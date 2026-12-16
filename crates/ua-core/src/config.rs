@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 use figment::Figment;
@@ -59,6 +59,11 @@ pub struct Config {
     pub db_path: Option<PathBuf>,
     /// Root that `fs_write`, `run_cmd` and `git_*` are confined to.
     pub workspace: Option<PathBuf>,
+    /// Operator-configured workspace roots for non-default organizations
+    /// (`[org_workspaces]`, task #3101). Keys are organization ids; values are
+    /// absolute directories (leading `~/` expanded). Checked at load
+    /// ([`Config::check_org_workspaces`]) and canonically on every call.
+    pub org_workspaces: BTreeMap<String, PathBuf>,
     /// Existing private directory for approval-gated file deliverable releases.
     pub deliverable_release_root: Option<PathBuf>,
     /// Extra read-only roots for `fs_read`/`fs_list`/`fs_search`.
@@ -916,6 +921,7 @@ impl Default for Config {
             home: default_home(),
             db_path: None,
             workspace: None,
+            org_workspaces: BTreeMap::new(),
             deliverable_release_root: None,
             read_roots: Vec::new(),
             vault_path: None,
@@ -1271,6 +1277,7 @@ impl Config {
         cfg.check_memory()?;
         cfg.check_slack_identities()?;
         cfg.check_trusted_proxies()?;
+        cfg.check_org_workspaces()?;
         for (name, h) in &cfg.harnesses {
             h.check(name)?;
         }
@@ -1377,6 +1384,101 @@ impl Config {
         Ok(())
     }
 
+    /// Hub-side paths that no non-default organization's workspace root may
+    /// equal, contain, or sit inside (`docs/org-workspaces.md`, task #3101):
+    /// `workspace_root`, `read_roots`, `agent_workspaces`, `home`, `vault_path`,
+    /// `deliverable_release_root`, and `db_path` (plus its parent directory)
+    /// when `db_path` is set outside `home`.
+    pub fn hub_side_paths(&self) -> Vec<(String, PathBuf)> {
+        let mut out = vec![
+            ("workspace_root".to_string(), expand_tilde(&self.workspace_root())),
+            ("home".to_string(), expand_tilde(&self.home)),
+        ];
+        for (i, r) in self.read_roots.iter().enumerate() {
+            out.push((format!("read_roots[{i}]"), expand_tilde(r)));
+        }
+        for (agent, raw) in &self.agent_workspaces {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("deny") {
+                out.push((format!("agent_workspaces[{agent:?}]"), expand_tilde(Path::new(trimmed))));
+            }
+        }
+        if let Some(v) = &self.vault_path {
+            out.push(("vault_path".to_string(), expand_tilde(v)));
+        }
+        if let Some(r) = &self.deliverable_release_root {
+            out.push(("deliverable_release_root".to_string(), expand_tilde(r)));
+        }
+        if let Some(db) = &self.db_path {
+            let db_exp = expand_tilde(db);
+            let home_norm = normalize_lexical(&expand_tilde(&self.home));
+            let db_norm = normalize_lexical(&db_exp);
+            if !paths_overlap(&db_norm, &home_norm) {
+                out.push(("db_path".to_string(), db_exp.clone()));
+                if let Some(parent) = db_exp.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    out.push(("db_path directory".to_string(), parent.to_path_buf()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Validate `[org_workspaces]` lexically at hub start
+    /// (`docs/org-workspaces.md`, task #3101): every entry must be keyed to a
+    /// non-default organization, be an absolute path after `~/` expansion, be
+    /// mutually disjoint from every other organization's root, and not overlap
+    /// any hub-side path ([`Config::hub_side_paths`]).
+    pub fn check_org_workspaces(&self) -> anyhow::Result<()> {
+        let mut entries: Vec<(&str, PathBuf)> = Vec::with_capacity(self.org_workspaces.len());
+        for (org, raw) in &self.org_workspaces {
+            let key = org.trim();
+            if key.is_empty() {
+                anyhow::bail!("org_workspaces contains an empty organization key");
+            }
+            if key == crate::DEFAULT_ORG {
+                anyhow::bail!(
+                    "org_workspaces[{key:?}]: the default organization uses `workspace`, not `[org_workspaces]`"
+                );
+            }
+            let expanded = expand_tilde(raw);
+            if !expanded.is_absolute() {
+                anyhow::bail!("org_workspaces[{key:?}] = {:?}: workspace root must be an absolute path", raw);
+            }
+            entries.push((key, normalize_lexical(&expanded)));
+        }
+
+        for i in 0..entries.len() {
+            for j in (i + 1)..entries.len() {
+                let (org_a, path_a) = &entries[i];
+                let (org_b, path_b) = &entries[j];
+                if paths_overlap(path_a, path_b) {
+                    anyhow::bail!(
+                        "org_workspaces[{org_a:?}] ({}) overlaps org_workspaces[{org_b:?}] ({})",
+                        path_a.display(),
+                        path_b.display()
+                    );
+                }
+            }
+        }
+
+        let hub_paths: Vec<(String, PathBuf)> =
+            self.hub_side_paths().into_iter().map(|(label, p)| (label, normalize_lexical(&p))).collect();
+        for (org, org_path) in &entries {
+            for (label, hub_path) in &hub_paths {
+                if hub_path.is_absolute() && paths_overlap(org_path, hub_path) {
+                    anyhow::bail!(
+                        "org_workspaces[{org:?}] ({}) overlaps hub path {label} ({})",
+                        org_path.display(),
+                        hub_path.display()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// API key for `openai_compat` embeddings, from `UA_EMBED_API_KEY` only
     /// (never from `config.toml`), trimmed; `None` when unset or blank.
     pub fn embed_api_key(&self) -> Option<SecretString> {
@@ -1465,6 +1567,8 @@ impl Config {
         self.home = expand_tilde(&self.home);
         self.db_path = self.db_path.map(|p| expand_tilde(&p));
         self.workspace = self.workspace.map(|p| expand_tilde(&p));
+        self.org_workspaces =
+            self.org_workspaces.into_iter().map(|(k, p)| (k.trim().to_string(), expand_tilde(&p))).collect();
         self.vault_path = self.vault_path.map(|p| expand_tilde(&p));
         self.deliverable_release_root = self.deliverable_release_root.map(|p| expand_tilde(&p));
         self.read_roots = self.read_roots.iter().map(|p| expand_tilde(p)).collect();
@@ -2255,4 +2359,106 @@ provider_fallback = true
             );
         }
     }
+
+    #[test]
+    fn check_org_workspaces_accepts_disjoint_and_refuses_every_overlap_case() {
+        let base = Config::for_home(PathBuf::from("/srv/ua/hubdata"));
+        let make = || {
+            let mut c = base.clone();
+            c.workspace = Some(PathBuf::from("/srv/ua/default-ws"));
+            c.read_roots = vec![PathBuf::from("/srv/ua/read-only")];
+            c.agent_workspaces.insert("agent-a".into(), "/srv/ua/agent-ws".into());
+            c.vault_path = Some(PathBuf::from("/srv/ua/vault"));
+            c.deliverable_release_root = Some(PathBuf::from("/srv/ua/releases"));
+            c.db_path = Some(PathBuf::from("/srv/ua/dbdir/ua.db"));
+            c
+        };
+
+        // Valid disjoint entries.
+        let mut ok = make();
+        ok.org_workspaces.insert("org-b".into(), PathBuf::from("/srv/ua/orgs/org-b"));
+        ok.org_workspaces.insert("org-c".into(), PathBuf::from("/srv/ua/orgs/org-c"));
+        ok.check_org_workspaces().unwrap();
+
+        // 1. Relative path.
+        let mut c = make();
+        c.org_workspaces.insert("org-b".into(), PathBuf::from("relative/org-b"));
+        assert!(c.check_org_workspaces().is_err(), "relative path must fail");
+
+        // 2. Key `default`.
+        let mut c = make();
+        c.org_workspaces.insert("default".into(), PathBuf::from("/srv/ua/orgs/default"));
+        assert!(c.check_org_workspaces().is_err(), "default key must fail");
+
+        // 3. Nested / equal org entries.
+        let mut c = make();
+        c.org_workspaces.insert("org-b".into(), PathBuf::from("/srv/ua/orgs/org-b"));
+        c.org_workspaces.insert("org-c".into(), PathBuf::from("/srv/ua/orgs/org-b/nested"));
+        assert!(c.check_org_workspaces().is_err(), "nested org entries must fail");
+
+        // 4. Inside or containing every hub-side path.
+        let overlapping = [
+            "/srv/ua/default-ws",
+            "/srv/ua/default-ws/sub",
+            "/srv/ua",
+            "/srv/ua/read-only/sub",
+            "/srv/ua/agent-ws/sub",
+            "/srv/ua/hubdata/sub",
+            "/srv/ua/vault/sub",
+            "/srv/ua/releases/sub",
+            "/srv/ua/dbdir",
+            "/srv/ua/dbdir/sub",
+            "/srv/ua/dbdir/ua.db",
+        ];
+        for bad in overlapping {
+            let mut c = make();
+            c.org_workspaces.insert("org-b".into(), PathBuf::from(bad));
+            assert!(c.check_org_workspaces().is_err(), "overlap with {bad} must fail");
+        }
+
+        // 5. db_path inside home does not block sibling dirs outside home.
+        let mut c = make();
+        c.db_path = Some(PathBuf::from("/srv/ua/hubdata/ua.db"));
+        c.org_workspaces.insert("org-b".into(), PathBuf::from("/srv/ua/dbdir/org-b"));
+        c.check_org_workspaces().unwrap();
+
+        // 6. TOML load expands leading `~/` and runs check_org_workspaces.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("c.toml");
+        std::fs::write(
+            &file,
+            "home = \"/srv/ua/hubdata\"\nworkspace = \"/srv/ua/default-ws\"\n[org_workspaces]\norg-b = \"/srv/ua/orgs/org-b\"\n",
+        )
+        .unwrap();
+        let loaded = Config::load_inner(Some(&file), false).unwrap();
+        assert_eq!(loaded.org_workspaces.get("org-b"), Some(&PathBuf::from("/srv/ua/orgs/org-b")));
+
+        let bad_file = dir.path().join("bad.toml");
+        std::fs::write(
+            &bad_file,
+            "home = \"/srv/ua/hubdata\"\nworkspace = \"/srv/ua/default-ws\"\n[org_workspaces]\norg-b = \"/srv/ua/default-ws/sub\"\n",
+        )
+        .unwrap();
+        assert!(Config::load_inner(Some(&bad_file), false).is_err());
+    }
+}
+
+fn normalize_lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
 }

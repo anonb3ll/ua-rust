@@ -125,6 +125,9 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     ("ua-memory/src/scope.rs", "org", 1),
     // Contradiction workbench resolve (task #3055): the resolved pair's org.
     ("ua-memory/src/workbench.rs", "&org", 1),
+    // `workspace::record` (task #3101): workspace events land on the caller's
+    // organization ledger.
+    ("ua-tools/src/families/workspace/mod.rs", "org", 1),
     ("ua-tools/src/families/vault/ingest.rs", "m.org", 1),
     ("ua-tools/src/families/node_queue/mod.rs", "org", 1),
     ("ua-tools/src/families/managed_secrets.rs", "org", 2),
@@ -188,7 +191,6 @@ const GLOBAL_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-tools/src/families/slack.rs", 10),
     ("ua-tools/src/families/tokens.rs", 1),
     ("ua-tools/src/families/vault/mod.rs", 1),
-    ("ua-tools/src/families/workspace/mod.rs", 1),
     ("ua-tools/src/families/zulip.rs", 5),
 ];
 

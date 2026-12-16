@@ -56,7 +56,8 @@ use ua_store::{EventInput, ledger};
 
 use crate::families::capability::is_operator;
 use crate::families::workspace::{
-    ScratchHome, base_env, guard_configured_hooks, guard_configured_hooks_dir, run_program, sandbox,
+    ScratchHome, base_env, guard_configured_hooks, guard_configured_hooks_dir, run_program,
+    sandbox_default_only,
 };
 use crate::registry::{Registry, ToolCtx, blocking, tool};
 
@@ -912,7 +913,7 @@ async fn python_lint_and_format(ctx: ToolCtx, a: LintArgs) -> UaResult<Value> {
         ));
     }
     guard_allowlisted(&ctx)?;
-    let sb = sandbox(&ctx)?;
+    let sb = sandbox_default_only(&ctx)?;
     let resolved = resolve_in_root(&a.path, std::slice::from_ref(&sb.root), true)?;
     let meta = std::fs::symlink_metadata(&resolved)
         .map_err(|_| UaError::invalid(format!("target path {:?} does not exist", a.path)))?;
