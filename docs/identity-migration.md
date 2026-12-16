@@ -2597,6 +2597,130 @@ host. Tests: `crates/ua-org/tests/recovery.rs` (sole owner cool-off and
 cancel, host confirmation, no grant to a non-member, label refused). Rollback:
 restore + previous build.
 
+#### Design note: lifting the `require_same_org` ceiling (`#3102`) — awaiting operator go
+
+> **Status: design note only.** No runtime authority code changes until the
+> operator approves the red-tier slices below. Measured on `9eb8a253` with a
+> provisioned `org-b` (the fixture `#410` uses). Role authority is already
+> scoped to the caller's own organization: `require_org_role`
+> (`crates/ua-org/src/authz.rs:339`) checks `caller.org_id == target_org`
+> itself, and the organization tools use `require_org_operator`
+> (`authz.rs:411`: a hub owner in `default`, or a person session's role in its
+> own organization). What still refuses `org-b` is
+> `ua_org::authz::require_same_org` (`authz.rs:468`), which demands both the
+> row's organization and `caller.org_id` be `DEFAULT_ORG`; three sites use it
+> for a non-default organization today: `deliverables::require_caller_org`
+> (`crates/ua-tools/src/families/deliverables.rs:126`),
+> `approvals::resolve` (`crates/ua-tools/src/approvals.rs:1157`) together with
+> its `human(&caller)` approve rule, and `Authz::org_ok` (`authz.rs:520`).
+
+**Rule after the change.**
+
+1. `require_same_org(caller, target_org)` becomes organization equality:
+   `caller.org_id == target_org`, else `denied org_mismatch` naming both
+   organizations (reason code unchanged; the "only default exists" wording
+   goes). It stops speaking for authority.
+2. **Hub authorities stay `default`-only.** `Authz::holds` / `Authz::require`
+   take hub-configuration authorities only (`Operator`, `LifecycleOperator`,
+   `LocalTrustReader`, `TransitionalHuman`). `org_ok` gets its own check that
+   keeps requiring `caller.org_id == DEFAULT_ORG && target_org == DEFAULT_ORG`
+   instead of calling the lifted equality. Lifting the row check therefore
+   grants no hub authority inside a non-default organization — not to a
+   hub-owner-kind session in `org-b`, not to a label the configuration lists,
+   not to a local reader. Those checks keep their current refusals.
+3. Existing role authority is unchanged by the lift: `require_org_role`,
+   `holds_org_role` and `require_org_operator` already judge a person session
+   by its live membership role in its own organization.
+
+**Call-site audit (every `require_same_org`, `require_org_role`,
+`require_org_operator` and `Authz::holds`/`require` site on `9eb8a253`).**
+
+| Site | After the lift |
+|---|---|
+| `require_org_role` (`authz.rs:339`) | already equality; unchanged. |
+| `require_org_operator` (`authz.rs:411`) | already: hub owner in `default`, or person session role in its own organization; unchanged. |
+| `Authz::org_ok` (`authz.rs:520`) | keeps its own `default`-only guard (rule 2) — no behavior change at any `holds`/`require` site. |
+| `members::administrator`, `members::list` (`members.rs:116`, `:380`) | already role-based (hub owner in `default`, else `require_org_role`/membership); unchanged. |
+| `members::require_hub_owner` (`members.rs:405`) | calls `require_same_org(caller, DEFAULT_ORG)`: still requires the caller in `default`; unchanged behavior. |
+| `approvals::resolve` (`approvals.rs:1157`) and its `human(&caller)` approve rule | changes: see slice B. `default` unchanged (verified human, self-approval and independent-approver rules untouched). A non-default organization is decided by its own people through their membership role, because `human()` is false for a `Person`-kind Control Center session. |
+| `deliverables::require_caller_org` (`deliverables.rs:126`) | equality after `require_org_exists`, but `ua-deliverables::row_org` (`ua-deliverables/src/lib.rs:104`) still refuses non-default and the six deliverable events write `default`: deliverables stay default-only until `#3107` (slice A does not lift them). |
+| `families/org.rs` (`require_org_operator` at :168–239), `github/credentials.rs:541`, `governance/lifecycle.rs:1355` | already `require_org_operator` (role in own org, hub owner in `default`); unchanged. |
+| all `Authz::holds(…, Operator/…)` sites (`dispatch/halt.rs:128`, `managed_secrets.rs:874`, `harness_config/mod.rs:1293`, `skill_registry.rs:1261`, `governance/proposals.rs:474`, `tasks/write.rs:556`, `runs.rs:124`, `wake.rs:1386`, `deliverables/files.rs:422`, …) | unchanged: the `org_ok` guard keeps hub authority `default`-only. A grep of `Authz::holds` / `Authz::require` / `require_same_org` is the ratchet for adding a site later. |
+
+**Approval events and the ledger (deferred to `#3106`).** `approvals.rs`
+writes `agent.approval.requested` / `.consumed` / `.resolved` / `.refused` to
+`DEFAULT_ORG` and blanks another organization's labels (`ORG-EVENT-DEFAULT`,
+the `org_guard` legacy cap of 4). Moving those four sites to the row's
+organization is the right end state so a non-default organization audits its
+own approvals, but the evidence-export code depends on the current layout:
+`CLASS_APPROVALS_IN_DEFAULT_LEDGER`, `cross_org_events`, the receipt binding
+and the redacted `resolved_by: null` rules in `evidence_bundle` and
+`docs/evidence-export.md` all read `ORG-EVENT-DEFAULT` approval rows. That is
+its own design and test change, filed as `#3106`; slice B below does **not**
+move the events and leaves `ledger_label` / `ledger_originator` as they are.
+
+**Operator decisions (2026-12-16).** A hub owner signed into another
+organization holds no hub authority there (rule 2 stands). Slices A and B are
+approved. Moving approval events to the row's organization is approved in
+direction and deferred to `#3106` (finding above). Approval roles in a
+non-default organization are **not** hard-coded: each organization's owner
+configures which roles may approve in it (the operator's direction is that an
+organization's permissions and configuration should be highly customizable
+by that organization's owner).
+
+**Owner self-approval decision (2026-12-16, given directly by the operator).** An
+`org_owner` may resolve approvals in its own organization, including its own
+requests; the resolved event records `self_approved: true` (together with
+the existing `resolver_is_requester`). Other approver roles still cannot
+approve their own requests, and whether they ever may is an owner-set
+per-organization setting to come (`approval_roles` first; more knobs later,
+default-safe). Rule 2 is unchanged: no hub authority follows, and a
+`default` human still cannot decide another organization's approvals. `#414`
+implements this in slice B (approver_refusal checks caller org = row org; the
+`default` organization keeps its verified-human rule and self-approval
+refusal).
+
+**Slices (red tier; operator go before each lands).**
+
+- **A — row equality (approved).** `require_same_org` becomes organization
+  equality; `Authz::org_ok` keeps its own `default`-only guard. Deliverables
+  are not lifted here: `ua-deliverables::row_org` and the deliverable ledger
+  events still hold `org-b` out, filed as `#3107`. Tests: a unit test in
+  `ua-org` (`require_same_org` equality for a non-default pair, `org_mismatch`
+  across organizations either way, and none of the four `Authority` variants
+  held by a non-default agent or human in its own or any organization or by
+  a `default` caller over another organization).
+- **B — non-default approval resolution (approved).** Approver predicate for
+  a non-default organization: a verified person session with a user principal
+  whose membership in the row's organization is active and whose role is in
+  that organization's configured approver roles, not the requester; `default`
+  keeps the verified-human rule. The org owner configures the approver roles
+  through an org-scoped setting (`orgs.approval_roles` via new schema part
+  `organization.v2.org_approval_roles` on the `org_settings_update` pattern
+  and `agent.org.settings` event, old and new values; default `[org_owner]`;
+  `org_settings_update` already requires `OrgRole::OrgOwner` through
+  `require_org_operator` and stays always-gated, so a second authorized
+  approver's one-time approval is needed; values are writer `OrgRole`s —
+  `org_owner`, `org_admin`, `team_lead`, `member`; `auditor` refused; empty
+  and duplicate lists refused; canonical order strongest first). Approval
+  events are **not** moved here (`#3106`). Tests
+  (`crates/ua-tools/tests/org_3102.rs`): `org-b`'s owner resolves `org-b`'s
+  pending approval and consumes the pass; `default`'s human cannot (answers
+  as missing); `org_admin`, `team_lead` and `member` are refused
+  `role_required` by default; only an owner changes the setting and bad
+  values refuse `invalid_argument`; after configuring roles the listed role
+  decides the next approval; requester self-approval still refuses
+  `self_approval`, requester withdrawal and owner deny work.
+
+**Acceptance for `#3102`.** A + B with the tests above
+(`crates/ua-tools/tests/org_3102.rs` and the `ua-org` unit test), the schema
+part `organization.v2.org_approval_roles`, the `#410` blocker assertions kept
+as they are (the `deliverable_create` blocker stays `org_mismatch` until
+`#3107`), `crates/ua-tools/tests/memberships.rs`, `approvals_tenant.rs`,
+`approvals` audit/contract tests and `org.rs` kept green, and docs
+(`docs/identity-migration.md`, `docs/organization.md`,
+`docs/operator-approvals.md`) updated to the lifted rule.
+
 ### Order
 
 ```
