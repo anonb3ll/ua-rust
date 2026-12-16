@@ -400,3 +400,89 @@ fn c2_no_builtin_tool_declares_full_output_argument() {
         assert!(!declared, "tool {} declares reserved opt-out arg {key}", def.name);
     }
 }
+
+#[test]
+fn c2_eligible_allowlist_is_pinned_and_registered() {
+    use std::collections::BTreeSet;
+    use ua_tools::families::workspace::outputs::{RESULT_CAP_ELIGIBLE, result_cap_eligible};
+
+    // Keep sorted + unique so binary_search works and diffs stay readable.
+    for w in RESULT_CAP_ELIGIBLE.windows(2) {
+        assert!(
+            w[0] < w[1],
+            "RESULT_CAP_ELIGIBLE must be strictly sorted and unique: {:?} >= {:?}",
+            w[0],
+            w[1]
+        );
+    }
+
+    let reg = builtin_registry();
+    let registered: BTreeSet<&str> = reg.all().map(|d| d.name).collect();
+    for &name in RESULT_CAP_ELIGIBLE {
+        assert!(registered.contains(name), "RESULT_CAP_ELIGIBLE names unknown tool {name:?}");
+        assert!(result_cap_eligible(name), "result_cap_eligible({name:?}) must be true");
+    }
+
+    // Machine payloads, self-capping proxies, cursor-paged lists, budgeted
+    // context builders, exports, and C1 handle tools must stay off the list.
+    for excluded in [
+        "node_config",
+        "mcp_gateway",
+        "run_cmd",
+        "tool_output_read",
+        "task_list",
+        "event_log_query",
+        "context_pack",
+        "session_packet",
+        "export_data",
+        "export_migration_manifest",
+    ] {
+        assert!(!result_cap_eligible(excluded), "{excluded:?} must not be on RESULT_CAP_ELIGIBLE");
+    }
+
+    // Pinned set: adding or removing a tool requires a deliberate, reviewed
+    // update here (matching read_only_audit.rs).
+    const EXPECTED: &[&str] = &[
+        "agent_activity",
+        "agent_list",
+        "check_anomalies",
+        "dash_list",
+        "dash_search",
+        "dash_view",
+        "delegate_list",
+        "deliverable_list",
+        "fs_list",
+        "fs_list_symbols",
+        "fs_read",
+        "fs_search",
+        "fs_search_symbols",
+        "git_diff_staged",
+        "git_worktree_list",
+        "graph_canvas_history",
+        "graph_canvas_read",
+        "graph_expand",
+        "graph_neighbors",
+        "graph_shortest_path",
+        "graph_traverse",
+        "handoff_list",
+        "memory_get",
+        "memory_list",
+        "memory_search",
+        "message_list",
+        "obsidian_active_note",
+        "obsidian_search",
+        "perf_summary",
+        "plan_list",
+        "run_list",
+        "session_list",
+        "vault_briefing_digest",
+        "vault_links",
+        "vault_list",
+        "vault_query",
+        "vault_read",
+        "vault_search",
+        "web_fetch",
+        "web_search",
+    ];
+    assert_eq!(RESULT_CAP_ELIGIBLE, EXPECTED);
+}

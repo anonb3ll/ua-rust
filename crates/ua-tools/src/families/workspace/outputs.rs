@@ -40,16 +40,63 @@ pub const RESULT_PREVIEW_CAP: usize = 2048;
 /// spilling at `Registry::call` (task #3072).
 pub const RESULT_CAP_OPT_OUT_ARG: &str = "full_output";
 
-/// Tools excluded from generic `Registry::call` oversized-result spilling:
-/// `tool_output_read` reads handles and already caps each window at
-/// [`READ_BUDGET`]; `run_cmd` produces its own C1 `output_handle`; cursor-paged
-/// list tools keep their structured contract and pagination instead.
-const RESULT_CAP_EXCLUDED: &[&str] = &["tool_output_read", "run_cmd", "task_list", "event_log_query"];
+/// Explicit allowlist of agent-context read, search, and listing tools
+/// eligible for generic oversized-result spilling at `Registry::call` (task
+/// #3072). Machine payloads (`node_config`), self-capping proxies
+/// (`mcp_gateway`), C1 handle producers/readers (`run_cmd`,
+/// `tool_output_read`), cursor-paged contracts (`task_list`,
+/// `event_log_query`), token-budgeted packets (`context_pack`,
+/// `session_packet`), exports/manifests, and mutating tools are intentionally
+/// absent. Pinned by `c2_eligible_allowlist_is_pinned_and_registered` in
+/// `crates/ua-tools/tests/tool_outputs.rs` so joining this list is a
+/// deliberate, reviewed change.
+pub const RESULT_CAP_ELIGIBLE: &[&str] = &[
+    "agent_activity",
+    "agent_list",
+    "check_anomalies",
+    "dash_list",
+    "dash_search",
+    "dash_view",
+    "delegate_list",
+    "deliverable_list",
+    "fs_list",
+    "fs_list_symbols",
+    "fs_read",
+    "fs_search",
+    "fs_search_symbols",
+    "git_diff_staged",
+    "git_worktree_list",
+    "graph_canvas_history",
+    "graph_canvas_read",
+    "graph_expand",
+    "graph_neighbors",
+    "graph_shortest_path",
+    "graph_traverse",
+    "handoff_list",
+    "memory_get",
+    "memory_list",
+    "memory_search",
+    "message_list",
+    "obsidian_active_note",
+    "obsidian_search",
+    "perf_summary",
+    "plan_list",
+    "run_list",
+    "session_list",
+    "vault_briefing_digest",
+    "vault_links",
+    "vault_list",
+    "vault_query",
+    "vault_read",
+    "vault_search",
+    "web_fetch",
+    "web_search",
+];
 
-/// Whether `tool` is eligible for generic oversized-result spilling at
-/// `Registry::call` (task #3072).
+/// Whether `tool` is on the explicit [`RESULT_CAP_ELIGIBLE`] allowlist for
+/// generic oversized-result spilling at `Registry::call` (task #3072).
 pub fn result_cap_eligible(tool: &str) -> bool {
-    !RESULT_CAP_EXCLUDED.contains(&tool)
+    RESULT_CAP_ELIGIBLE.binary_search(&tool).is_ok()
 }
 
 /// Largest UTF-8 character boundary in `s` at or before `max` bytes.
@@ -92,7 +139,7 @@ pub(crate) async fn maybe_spill_result(
     if cap == 0 || hours == 0 {
         return value;
     }
-    if !result_cap_eligible(tool) || routed.is_some_and(|r| !result_cap_eligible(r)) {
+    if !result_cap_eligible(tool) && !routed.is_some_and(result_cap_eligible) {
         return value;
     }
     let Ok(compact) = serde_json::to_vec(&value) else {
@@ -164,7 +211,7 @@ pub(crate) async fn maybe_spill_result(
         "redactions": redactions,
         "output_expires_at": expires_at,
         "preview": preview,
-        "hint": "Use tool_output_read(handle=...) to page or filter with contains, or re-call with full_output=true.",
+        "hint": "Use tool_output_read(handle=...) to page or search the stored pretty-printed JSON (bytes is the compact wire size), or re-call with full_output=true.",
     })
 }
 
