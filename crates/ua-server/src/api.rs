@@ -35,6 +35,22 @@ pub fn routes() -> Router<AppState> {
         .route("/api/tools", get(list_tools))
         .route("/api/tools/{name}", post(call_tool))
         .route("/api/events/stream", get(event_stream))
+        .route("/api/llm/v1/chat/completions", post(retired_broker))
+}
+
+/// One-release migration response (#3098). Never extract or forward the prompt.
+async fn retired_broker() -> Response {
+    retired_route("The hub makes no model calls. Call your provider directly from your agent.")
+}
+
+pub(crate) fn retired_route(message: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "ok": false, "error": "not_found", "reason_code": "route_not_ported", "message": message
+        })),
+    )
+        .into_response()
 }
 
 async fn healthz(State(state): State<AppState>) -> Json<Value> {

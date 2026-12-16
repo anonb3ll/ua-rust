@@ -730,6 +730,33 @@ pub fn not_ported(tool: &str, action: &str) -> UaError {
     )
 }
 
+/// Migration hints for one release (#3098). These names have no definition,
+/// profile entry, argument parser or handler. Remove the match in the next
+/// release so every miss goes back to the ordinary unknown-tool response.
+pub(crate) fn missing_tool(name: &str) -> UaError {
+    let instead = match name {
+        "gcloud_ops" | "gcloud_inventory" | "cloud_worker_recover" => {
+            "use the gcloud CLI. For remote use, request coordination_manage action node_command_start on a node that allows gcloud, with human approval"
+        }
+        "credential_pool_list" => "use provider_account_list",
+        "credential_pool_register" => "use provider_account_register or provider_account_update",
+        "credential_pool_revoke" => "use provider_account_disable",
+        "model_quota_status" => "use provider_quota_status",
+        "deployment_claim" => "use ua init and ua token issue on the hub host",
+        "gemini_ask" => "the hub makes no model calls. Call the provider directly from your agent",
+        "pi_run_task" => "use dispatch_task with a Pi harness",
+        "propose_skill_clusters" => {
+            "use memory_search to find promoted notes and the skill registry to version a skill"
+        }
+        "browser_derive_task_reference" => "no replacement is available",
+        "red_team_qa" => "use security_audit, CI and task checks",
+        "synthetic_workflow" => "no replacement is available for this legacy acceptance fixture",
+        "org_proposal" => "use coordination_manage action work_proposal_file",
+        _ => return UaError::not_found(format!("unknown tool {name:?}")),
+    };
+    UaError::invalid_code("tool_not_ported", format!("{name} is not ported to this hub. {instead}"))
+}
+
 /// Whether `action` (canonical) of `tool` is a [`Target::Refused`] action.
 pub fn is_refused(tool: &str, action: &str) -> bool {
     manager(tool).is_some_and(|m| m.actions.iter().any(|(a, t)| *a == action && *t == Refused))
