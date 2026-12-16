@@ -53,13 +53,61 @@ These are the 24 `&[Authority::Operator]` sites in `crates/ua-tools/src` on main
 | `families/skill_registry.rs:1261` | Adding or revoking a skill source, yanking a version | The hub fetches skill sources. This needs its own design before an owner may add sources. |
 | `families/vault/mod.rs:147` | Vault operator view | The hub host's vault. |
 
-## Not covered here
+## The combined checks (task #3111)
 
-Checks that combine Operator with `LifecycleOperator` or `LocalTrustReader` are a separate family: 26 sites on main 93ef40af, many of them on nodes. Exceptions: the `task_claim_release` check, which is changed above, and the mailbox reads (`conversation.rs:107`, `messaging.rs:513`), which are listed as hub-scoped.
-
-The rest are classified in follow-up task #3111. That task starts with `governance/lifecycle.rs:885` (`agent_pause`, `agent_resume`, `agent_terminate`, `agent_retire`), because the Control Center tells an org owner to pause its interactive agents during an emergency stop.
+Checks that combine Operator with `LifecycleOperator` or `LocalTrustReader` are their own family: 26 sites on main 93ef40af. Three were settled in #3110: `task_claim_release` is org-scoped (above), and the mailbox reads `conversation.rs:107` and `messaging.rs:513` are hub-scoped. The other 23 are classified here, with line numbers at main 7f735c30. The rule is the same as for the standalone checks, and it changes nothing for `LifecycleOperator`: a lifecycle operator is still a default-organization grant, and the org owner does not become one.
 
 A suspended organization's owner holds no operator authority. Its organization-wide reads, such as the org-wide cost rollup, fall back to its own scope. That is intentional: suspension leaves an owner read-only, and organization-wide reads use operator authority here.
+
+### Org-scoped: the owner passes
+
+| Site | Action | Why it is org-scoped |
+| --- | --- | --- |
+| `families/governance/lifecycle.rs:885` | `agent_pause`, `agent_resume` and `agent_terminate` of another agent in the owner's own organization, without `any_org` | Changes the lifecycle row of the organization's own agent, and stops that agent's own runs and node items in the same organization (the kill switch in #3110 already stops an organization's own node items). `action_org` refuses a label another organization holds, and hub recovery (`any_org`) stays with the default organization's lifecycle operators. The Control Center's emergency stop tells an owner to pause its interactive agents. |
+| `families/continuity/handoff.rs:288` | Reading another session's handoff note (`session_handoff_recover`, the resume packet) | Reads only the caller's organization's sessions and notes. |
+| `families/events.rs:113` | Seeing handoff note bodies in `event_log_query` | The same notes as `recover_note`, read through the ledger, which is already filtered to the caller's organization (`CALL_SCOPE`). The `unrestricted` read beside it is `may_read_all_mail` and stays hub-scoped. |
+| `families/continuity/merged.rs:542` | `queue_close_merged` with `dry_run=false` | Closes the organization's own tasks, with its own repo bindings and its own GitHub token. |
+| `families/continuity/queue.rs:164` | `queue_park`, `queue_fold`, `queue_unpark` as a maintainer | The organization's own queue rows. |
+| `families/continuity/workflow.rs:298` | Writing another claimant's task workflow record | The organization's own task. |
+| `families/governance/holds.rs:614` | `task_hold` as a maintainer (resume or restore another's hold) | Holds on the organization's own task subtree. |
+| `families/graph_store.rs:550` | `graph_edge_retract` of an edge another principal asserted | The organization's own graph. Domain-owned edges stay refused for everyone. |
+| `families/runs.rs:127` | Seeing every run in `run_list` and `run_get` | The viewer is already filtered to the caller's organization. Run visibility is one of the Control Center's day-one jobs. |
+| `families/skill_registry.rs:2568` | Resolving skills for another agent | The organization's own agents and pins. No source is fetched. |
+| `families/wake.rs:1389` | `session_wake_decline` for another agent's session | A decline only restricts. Today any `Human` passes, but an owner's `Person` session does not. |
+| `families/wake.rs:1486` | `session_wake_status` for every session | Reads the organization's own sessions. |
+
+### Hub-scoped: stays default-organization only (unchanged)
+
+| Site | Action | Why it stays at the hub |
+| --- | --- | --- |
+| `families/governance/lifecycle.rs:885` | `agent_retire`, `agent_unretire`, `agent_forget` | Retire revokes the agent's tokens and session credentials, and forget deletes its seat. #3110 keeps credential revocation at the hub (`node_queue/credentials.rs:1008`). These verbs are already lifecycle-operator only (`Verb::operator_only`), so the owner change goes through the non-operator-only verbs only. A later card may widen retire once credential rules exist per organization. |
+| `families/governance/worktrees.rs:287` | `cleanup_stale_worktrees` with `dry_run=false` | Removes directories on the hub host's filesystem. |
+| `families/harness_config/mod.rs:1382` | Harness config status for every node | Nodes. It is a read of the organization's rows, but node administration stays at the hub with the rest of the node family. |
+| `families/node_queue/acceptance.rs:743`, `:951` | Starting, evaluating or attesting device acceptance | Nodes, and attestation is a hub trust decision. |
+| `families/node_queue/command.rs:370` | Reading another's supervised command | Nodes. |
+| `families/node_queue/mod.rs:1494`, `:1577`, `:1882` | Controlling, reconciling and listing every node item | Nodes. |
+| `families/node_queue/relay.rs:487` | A follow-up on another's node item | Nodes. |
+| `families/skill_registry.rs:1234` | The registry's `operator` helper (sources, yanks) | The hub fetches skill sources (the same call as `skill_registry.rs:1261` in #3110). |
+| `families/skill_registry.rs:2639` | Skill drift for another agent | Reads the workspace on the hub host. A non-default organization has no workspace yet (#3101). |
+
+`families/nodes.rs:1233` (`node_list` full facts) checks `LifecycleOperator` alone, so it is outside both families. It stays at the hub.
+
+### How the org-scoped sites change
+
+Each org-scoped site keeps its `Authz::holds(.., [Operator, LifecycleOperator], ..)` check and ORs in `holds_org_operator` for the caller's own organization. Read sites call `ToolCtx::org_operator`. Write sites re-check it with `holds_org_operator` on the writing transaction, as the #3110 sites do. A failed membership read is an error, never a narrower answer.
+
+In `lifecycle.rs`, the hub `maintainer` flag stays as it is for the operator-only verbs and for `imposed_by` under hub recovery. The owner flag is a separate value that `authorize` accepts for `Pause`, `Resume` and `Terminate` only. When the owner stops another agent, `imposed_by` records the owner, so that agent cannot resume itself: an owner's stop is lifted by an owner or the hub operator.
+
+### Tests
+
+The tests are named here and written with the change:
+
+- An owner pauses, then resumes, another agent of its own organization, and the event goes on that organization's ledger. The paused agent cannot resume itself.
+- An owner is refused `agent_retire` and `agent_forget` (`not_lifecycle_operator`), is refused `any_org`, and gets `label_taken` for an agent that another organization holds.
+- An `org_admin`, a demoted owner and a suspended organization's owner are refused the pause.
+- An owner sees every run in its own organization's `run_list`, and an `org_admin` sees only its own.
+- An owner parks a task of its own organization (`queue_park`), and an `org_admin` is refused.
+- An owner declines a wake for another agent's session.
 
 ## Re-checking on the writing transaction
 
