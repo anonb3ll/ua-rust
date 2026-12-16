@@ -761,8 +761,10 @@ rules:
 #### `locked` — deny-by-default posture for untrusted or read-heavy sessions
 
 Sets `default_action: deny`, explicitly allows read-only inspection and
-coordination, gates workspace/task/memory mutations behind human approval, and
-denies shell execution, dispatch, outbound web access, and merges outright:
+coordination plus the dispatch stop/cancel controls (an operator must remain
+able to stop runs), gates workspace/task/memory mutations behind human
+approval, and denies shell execution, run-starting dispatch, outbound web
+access, and merges outright:
 
 ```yaml
 version: 1
