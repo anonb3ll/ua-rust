@@ -1002,6 +1002,10 @@ token issuance off until these proofs pass.
   own organization (owner decision 2026-12-16): the self-approval block does
   not apply to it there and the resolved event records `self_approved: true`;
   other configured approver roles still cannot approve their own requests.
+  This exemption is the approval's own rule only: a deliverable file release
+  keeps its independent-approver check (`require_independent` in
+  `deliverables/files.rs`), so a producer/requester still does not release
+  its own file.
   Requester withdrawal (deny or revoke by the requester) stays open. A gate or request for an organization `orgs` does not hold
   is refused (`unknown_organization`) before anything changes. The
   `agent.approval.*` events are `ORG-EVENT-DEFAULT` sites; for an approval

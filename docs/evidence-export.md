@@ -514,9 +514,15 @@ a different principal acted.
 
 **Egress.** Both pairs are on the export allow-list
 (`crates/ua-store/src/evidence_bundle/export_schema.rs`), as a principal-kind
-enum and an opaque id. That is not cosmetic: the exporter stubs any row carrying
-an unlisted key, so a pair left off the list would turn both approval events
-into hash-only stubs and take every receipt with them. The field check accepts
+enum and an opaque id. `self_approved: Bool` is allow-listed on
+`agent.approval.resolved` too (#3102): present only when an `org_owner`
+resolved its own request in its own non-default organization, absent
+otherwise. That is not cosmetic: the exporter stubs any row carrying an
+unlisted key, so a pair left off the list would turn both approval events
+into hash-only stubs and take every receipt with them. A `self_approved`
+receipt still carries `resolver_is_requester: true`; how the SoD check reads
+that fact when approval events move to the row's organization is tracked on
+#3106. The field check accepts
 `null`, so a **redacted** pair — another organization's — exports as `null`
 rather than stubbing the row. An **unrecorded** pair is different: the writer
 omits both keys, so it is absent from the payload altogether, and nothing
