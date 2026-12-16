@@ -34,6 +34,7 @@ pub mod bench;
 pub mod chunks;
 pub mod distill;
 pub mod embed;
+pub mod entities;
 pub mod lifecycle;
 pub mod maintenance;
 pub mod models;

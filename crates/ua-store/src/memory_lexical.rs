@@ -1175,6 +1175,83 @@ pub fn evidence_linked_ids_scoped(
     Ok(out)
 }
 
+/// A candidate of `context_pack`'s entity-match section ([`entity_matched_refs_scoped`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntityMatchRef {
+    /// The matched note id.
+    pub id: String,
+    /// The entity kind that matched first (`task`, `branch`, or `project`).
+    pub kind: String,
+    /// The normalized entity value that matched.
+    pub value: String,
+}
+
+/// Notes admitted by `elig` that carry a live `memory_entities` row matching
+/// one of `entities` (`(kind, value)` pairs in specificity order, e.g. `task`,
+/// then `branch`, then `project`), for `context_pack`'s entity-match section
+/// (`docs/memory.md` §6, task #3113).
+///
+/// Within each `(kind, value)` pair, notes are ordered by highest salience
+/// first, ties by note id. A note already matched by an earlier pair is not
+/// repeated. Every candidate passes the exact same [`build_eligibility_sql`]
+/// predicate used by `memory_search` and `evidence_linked_ids_scoped` (no
+/// second eligibility filter). Under `elig.as_of`, an entity retired after
+/// `as_of` still counts as live at `as_of`. A read only: it writes no counter.
+pub fn entity_matched_refs_scoped(
+    conn: &Connection,
+    elig: &MemoryEligibility,
+    entities: &[(String, String)],
+    limit: i64,
+) -> UaResult<Vec<EntityMatchRef>> {
+    if limit <= 0 || entities.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (filter_sql, base_p) = build_eligibility_sql(elig);
+    let retired_clause = match &elig.as_of {
+        None => "e.retired_at IS NULL",
+        Some(_) => "(e.retired_at IS NULL OR e.retired_at > ?)",
+    };
+    let sql = format!(
+        "SELECT m.id, m.author FROM memory m \
+         JOIN memory_entities e ON e.org_id = m.org_id AND e.note_id = m.id \
+         WHERE {filter_sql} \
+           AND {retired_clause} \
+           AND e.kind = ? AND e.value = ? \
+         ORDER BY COALESCE(m.salience, 0.5) DESC, m.id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for (kind, value) in entities {
+        if out.len() as i64 >= limit {
+            break;
+        }
+        let mut p = base_p.clone();
+        if let Some(at) = &elig.as_of {
+            p.push(SqlValue::Text(at.clone()));
+        }
+        p.push(SqlValue::Text(kind.clone()));
+        p.push(SqlValue::Text(value.clone()));
+        let mut rows = stmt.query(rusqlite::params_from_iter(p.iter()))?;
+        while let Some(row) = rows.next()? {
+            if let Some(want) = elig.author.as_deref() {
+                match row.get_ref(1)? {
+                    rusqlite::types::ValueRef::Text(got) if got == want.as_bytes() => {}
+                    _ => continue,
+                }
+            }
+            let id: String = row.get(0)?;
+            if seen.insert(id.clone()) {
+                out.push(EntityMatchRef { id, kind: kind.clone(), value: value.clone() });
+                if out.len() as i64 >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// A candidate of `context_pack`'s decisions section ([`decision_refs_scoped`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecisionRef {
