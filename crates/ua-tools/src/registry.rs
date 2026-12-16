@@ -1515,13 +1515,14 @@ pub(crate) async fn record_decision_routed(
         payload["action_tool"] = json!(a);
     }
     let originator = caller.label.clone();
+    // The denial belongs to the caller's organization: its audit stream, not
+    // the default organization's (a non-default org's refusals must stay
+    // readable by that org and hidden from `default`).
+    let org_id = caller.org_id.clone();
     let res = hub
         .db()
         .write_async(move |tx| {
-            ledger::append(
-                tx,
-                EventInput::new(ua_core::DEFAULT_ORG, "agent.gateway.decision", payload).by(originator),
-            )?;
+            ledger::append(tx, EventInput::new(&org_id, "agent.gateway.decision", payload).by(originator))?;
             Ok(())
         })
         .await;

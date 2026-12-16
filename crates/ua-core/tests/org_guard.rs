@@ -135,6 +135,9 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     ("ua-tools/src/families/routines.rs", "&org", 5),
     ("ua-tools/src/families/dispatch/halt.rs", "org", 1),
     ("ua-tools/src/families/tasks/mod.rs", "org", 1),
+    // `record_decision_routed` (task #3100): a gateway denial is written to
+    // the denied caller's own organization, never the default organization.
+    ("ua-tools/src/registry.rs", "&org_id", 1),
     // `ua_cost::record` (task #3077): `agent.cost.recorded` carries the
     // organization of the `cost_events` row it pairs with.
     ("ua-cost/src/record.rs", "org", 1),
@@ -161,7 +164,7 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
 /// Hub-global files whose `EventInput::new(DEFAULT_ORG, ...)` sites represent
 /// permanently hub-scoped state (login, OAuth, backup, evidence keys, ledger
 /// markers, bootstrap, hub-only MCP/Slack/Zulip/Vault/Workspace/provider
-/// accounts, CLI tokens, gateway decision log).
+/// accounts, CLI tokens).
 const GLOBAL_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-cli/src/main.rs", 2),
     ("ua-cli/src/ops/init.rs", 1),
@@ -187,7 +190,6 @@ const GLOBAL_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-tools/src/families/vault/mod.rs", 1),
     ("ua-tools/src/families/workspace/mod.rs", 1),
     ("ua-tools/src/families/zulip.rs", 5),
-    ("ua-tools/src/registry.rs", 1),
 ];
 
 /// Free-function and path-qualified emitter names that still hard-code
@@ -759,7 +761,7 @@ fn converted_and_unlisted_files_cannot_write_default_org_events() {
             .is_empty()
     );
     // Global files are also two-way exact: spare allowance cannot accumulate.
-    let spare = check_default("crates/ua-tools/src/registry.rs", "fn f() {}");
+    let spare = check_default("crates/ua-tools/src/families/zulip.rs", "fn f() {}");
     assert_eq!(spare.len(), 1, "{spare:?}");
     assert!(spare[0].contains("shrink or remove"), "{spare:?}");
 
