@@ -556,6 +556,9 @@ pub struct WriteTx<'c> {
     /// Nesting depth for [`WriteTx::savepoint`] so nested savepoints get
     /// distinct SQLite savepoint names.
     savepoint_depth: u32,
+    /// Set if a savepoint release or rollback fails so `run_write` refuses to
+    /// commit the enclosing transaction even if the caller swallows the error.
+    poisoned: Option<String>,
 }
 
 impl WriteTx<'_> {
@@ -570,8 +573,13 @@ impl WriteTx<'_> {
     /// queues plus the cached `actor_marker` written inside `f` are rolled back
     /// so a best-effort sub-operation that fails never leaves orphan rows,
     /// orphan ledger events, or ghost broadcast events when the outer
-    /// transaction commits.
+    /// transaction commits. If SQLite fails to release or roll back the
+    /// savepoint, the transaction is poisoned so `run_write` aborts and rolls
+    /// back the entire outer transaction even if the caller ignores the error.
     pub fn savepoint<T>(&mut self, f: impl FnOnce(&mut WriteTx<'_>) -> UaResult<T>) -> UaResult<T> {
+        if let Some(reason) = &self.poisoned {
+            return Err(UaError::internal(reason.clone()));
+        }
         let depth = self.savepoint_depth;
         let name = format!("ua_tx_sp_{depth}");
         let pending_len = self.pending.len();
@@ -583,7 +591,11 @@ impl WriteTx<'_> {
         self.savepoint_depth = depth;
         match outcome {
             Ok(v) => {
-                self.tx.execute_batch(&format!("RELEASE SAVEPOINT {name}"))?;
+                if let Err(e) = self.tx.execute_batch(&format!("RELEASE SAVEPOINT {name}")) {
+                    let msg = format!("savepoint {name} release failed: {e}");
+                    self.poisoned.get_or_insert_with(|| msg.clone());
+                    return Err(UaError::internal(msg));
+                }
                 Ok(v)
             }
             Err(e) => {
@@ -592,8 +604,12 @@ impl WriteTx<'_> {
                 self.actor_marker = saved_actor_marker;
                 // SQLite requires releasing after `ROLLBACK TO` so the
                 // savepoint does not remain active on the stack.
-                let _ =
-                    self.tx.execute_batch(&format!("ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}"));
+                if let Err(rb_err) =
+                    self.tx.execute_batch(&format!("ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}"))
+                {
+                    self.poisoned
+                        .get_or_insert_with(|| format!("savepoint {name} rollback failed: {rb_err}"));
+                }
                 Err(e)
             }
         }
@@ -632,16 +648,23 @@ fn run_write<T>(
             actor: actor.clone(),
             actor_marker: None,
             savepoint_depth: 0,
+            poisoned: None,
         };
         let out = f(&mut wtx);
-        let WriteTx { tx, pending, surviving, .. } = wtx;
-        match out {
-            Ok(v) => match tx.commit() {
-                Ok(()) => return (Ok(v), pending),
-                Err(e) => (UaError::from(e), surviving),
-            },
-            // Dropping the transaction rolls it back.
-            Err(e) => (e, surviving),
+        let WriteTx { tx, pending, surviving, poisoned, .. } = wtx;
+        if let Some(reason) = poisoned {
+            // Dropping the transaction rolls back the entire outer write even
+            // if the caller swallowed the savepoint error and returned Ok.
+            (UaError::internal(reason), surviving)
+        } else {
+            match out {
+                Ok(v) => match tx.commit() {
+                    Ok(()) => return (Ok(v), pending),
+                    Err(e) => (UaError::from(e), surviving),
+                },
+                // Dropping the transaction rolls it back.
+                Err(e) => (e, surviving),
+            }
         }
     };
     if surviving.is_empty() {
@@ -671,6 +694,7 @@ fn record_surviving(
             actor,
             actor_marker: None,
             savepoint_depth: 0,
+            poisoned: None,
         };
         for ev in events {
             crate::ledger::append(&mut wtx, ev)?;
@@ -1097,7 +1121,7 @@ mod tests {
             tx.execute("INSERT INTO t (v) VALUES (1)", [])?;
             let outer_ev = crate::ledger::append(
                 tx,
-                EventInput::new("default", "test.savepoint.outer", serde_json::json!({ "ok": true }))
+                EventInput::new("default", "agent.task.updated", serde_json::json!({ "ok": true }))
                     .by("tester"),
             )?;
             assert!(outer_ev.is_some());
@@ -1107,12 +1131,8 @@ mod tests {
                     sp.execute("INSERT INTO t (v) VALUES (2)", [])?;
                     let inner_ev = crate::ledger::append(
                         sp,
-                        EventInput::new(
-                            "default",
-                            "test.savepoint.inner",
-                            serde_json::json!({ "ok": false }),
-                        )
-                        .by("tester"),
+                        EventInput::new("default", "agent.cost.recorded", serde_json::json!({ "ok": false }))
+                            .by("tester"),
                     )?;
                     assert!(inner_ev.is_some());
                     Err::<(), _>(UaError::internal("simulated inner failure"))
@@ -1130,12 +1150,12 @@ mod tests {
             let vals: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
             assert_eq!(vals, vec!["1", "3"], "rolled-back savepoint row must not persist");
             let inner_count: i64 = c.query_row(
-                "SELECT COUNT(*) FROM event_log WHERE channel = 'test.savepoint.inner'",
+                "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.cost.recorded'",
                 [],
                 |r| r.get(0),
             )?;
             let outer_count: i64 = c.query_row(
-                "SELECT COUNT(*) FROM event_log WHERE channel = 'test.savepoint.outer'",
+                "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.task.updated'",
                 [],
                 |r| r.get(0),
             )?;
@@ -1150,12 +1170,33 @@ mod tests {
             channels.push(ev.channel);
         }
         assert!(
-            channels.iter().any(|c| c == "test.savepoint.outer"),
+            channels.iter().any(|c| c == "agent.task.updated"),
             "outer event must broadcast: {channels:?}"
         );
         assert!(
-            !channels.iter().any(|c| c == "test.savepoint.inner"),
+            !channels.iter().any(|c| c == "agent.cost.recorded"),
             "rolled-back savepoint event must not broadcast: {channels:?}"
         );
+    }
+
+    #[test]
+    fn write_tx_poisoned_by_failed_savepoint_rollback_aborts_outer_tx() {
+        let db = Db::open_in_memory(&[crate::ledger::SCHEMA, PART]).unwrap();
+        let err = db
+            .write(|tx| {
+                tx.execute("INSERT INTO t (v) VALUES ('outer')", [])?;
+                let _ = tx.savepoint(|sp| {
+                    sp.execute("INSERT INTO t (v) VALUES ('inner')", [])?;
+                    // Prematurely release the savepoint so `ROLLBACK TO` fails.
+                    sp.execute_batch("RELEASE SAVEPOINT ua_tx_sp_0")?;
+                    Err::<(), _>(UaError::internal("inner failed after release"))
+                });
+                // Caller swallows the savepoint error and returns Ok(()).
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("savepoint ua_tx_sp_0 rollback failed"), "{err}");
+        let count: i64 = db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(count, 0, "poisoned outer tx must roll back completely");
     }
 }
