@@ -532,7 +532,7 @@ pub(crate) async fn queue_park(ctx: ToolCtx, a: ParkArgs) -> UaResult<Value> {
     if note.is_some() && !writer.maintainer {
         return Err(UaError::denied(
             "operator_required",
-            "approved_by is recorded only for a verified human or lifecycle operator; it is a note, not authority",
+            "approved_by is recorded only for a verified human, lifecycle operator, or organization owner; it is a note, not authority",
         ));
     }
     let who = writer.who.clone();
@@ -548,7 +548,7 @@ pub(crate) async fn queue_park(ctx: ToolCtx, a: ParkArgs) -> UaResult<Value> {
             if note.is_some() && !writer.maintainer {
                 return Err(UaError::denied(
                     "operator_required",
-                    "approved_by is recorded only for a verified human or lifecycle operator; it is a note, not authority",
+                    "approved_by is recorded only for a verified human, lifecycle operator, or organization owner; it is a note, not authority",
                 ));
             }
             require_org(tx, &org)?;

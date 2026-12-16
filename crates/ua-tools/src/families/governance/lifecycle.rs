@@ -1497,13 +1497,25 @@ mod tests {
             since: String::new(),
             agent_id: None,
         };
-        assert!(authorize("a", false, "a", Verb::Resume, Some(&row("a", None))).is_ok());
-        assert!(authorize("a", false, "a", Verb::Resume, Some(&row("operator", None))).is_err());
+        assert!(authorize("a", false, false, "a", Verb::Resume, Some(&row("a", None))).is_ok());
+        assert!(authorize("a", false, false, "a", Verb::Resume, Some(&row("operator", None))).is_err());
         // The agent's own last transition does not make an operator's stop its own.
-        assert!(authorize("a", false, "a", Verb::Resume, Some(&row("a", Some("operator")))).is_err());
-        assert!(authorize("op", true, "a", Verb::Resume, Some(&row("a", Some("operator")))).is_ok());
-        assert!(authorize("a", false, "b", Verb::Pause, None).is_err());
-        assert!(authorize("a", false, "a", Verb::Retire, None).is_err());
-        assert!(authorize("op", true, "a", Verb::Retire, None).is_ok());
+        assert!(authorize("a", false, false, "a", Verb::Resume, Some(&row("a", Some("operator")))).is_err());
+        assert!(authorize("op", true, false, "a", Verb::Resume, Some(&row("a", Some("operator")))).is_ok());
+        assert!(authorize("a", false, false, "b", Verb::Pause, None).is_err());
+        assert!(authorize("a", false, false, "a", Verb::Retire, None).is_err());
+        assert!(authorize("op", true, false, "a", Verb::Retire, None).is_ok());
+        // Org owner passes Pause/Resume/Terminate for its own org's agents,
+        // is refused operator-only verbs and hub-recovery ("system") stops.
+        assert!(authorize("owner", false, true, "a", Verb::Pause, None).is_ok());
+        assert!(authorize("owner", false, true, "a", Verb::Terminate, None).is_ok());
+        assert!(
+            authorize("owner", false, true, "a", Verb::Resume, Some(&row("owner", Some("owner")))).is_ok()
+        );
+        assert!(
+            authorize("owner", false, true, "a", Verb::Resume, Some(&row("system", Some("system")))).is_err()
+        );
+        assert!(authorize("owner", false, true, "a", Verb::Retire, None).is_err());
+        assert!(authorize("owner", false, true, "a", Verb::Forget, None).is_err());
     }
 }
