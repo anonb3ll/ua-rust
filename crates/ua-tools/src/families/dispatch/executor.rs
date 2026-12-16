@@ -760,6 +760,7 @@ pub(crate) async fn launch(hub: &Hub, spec: LaunchSpec) -> UaResult<Value> {
     };
     let vars = launch_vars(&spec);
     let env = child_env(std::env::vars(), &spec.harness, &binding, &vars);
+    let billing_env = BillingEnvHints::from_env(&env);
     let redactor = Arc::new(LogRedactor::from_launch(&binding, &spec.harness, &env));
     drop(binding);
     let argv = render_argv(&spec.harness.argv, &vars);
@@ -941,7 +942,7 @@ pub(crate) async fn launch(hub: &Hub, spec: LaunchSpec) -> UaResult<Value> {
     });
     let hub2 = hub.clone();
     SUPERVISORS.spawn(async move {
-        supervise(hub2, spec, child, stdout, stderr, file, pid, kill, redactor).await;
+        supervise(hub2, spec, child, stdout, stderr, file, pid, kill, redactor, billing_env).await;
     });
     Ok(reply)
 }
@@ -1181,10 +1182,48 @@ fn forced_flush_split(buf: &[u8]) -> usize {
     utf8_floor_boundary(buf, split)
 }
 
+/// Non-secret billing hints captured from the child environment at launch,
+/// without retaining any secret values in supervisor memory.
+#[derive(Debug, Clone, Copy, Default)]
+struct BillingEnvHints {
+    has_claude_api_key: bool,
+    has_codex_provider_key: bool,
+}
+
+impl BillingEnvHints {
+    fn from_env(env: &BTreeMap<String, String>) -> Self {
+        Self {
+            has_claude_api_key: crate::families::cost::usage::CLAUDE_API_KEYS
+                .iter()
+                .any(|k| env.get(*k).is_some_and(|v| !v.is_empty())),
+            has_codex_provider_key: crate::families::cost::usage::CODEX_PROVIDER_KEYS
+                .iter()
+                .any(|k| env.get(*k).is_some_and(|v| !v.is_empty())),
+        }
+    }
+
+    fn resolve(
+        self,
+        kind: crate::families::cost::HarnessKind,
+        account_billing: Option<&str>,
+        parsed: Option<&crate::families::cost::ParsedUsage>,
+    ) -> ua_cost::Billing {
+        let mut synthetic_env = BTreeMap::new();
+        if self.has_claude_api_key {
+            synthetic_env.insert("ANTHROPIC_API_KEY".into(), "present".into());
+        }
+        if self.has_codex_provider_key {
+            synthetic_env.insert("OPENAI_API_KEY".into(), "present".into());
+        }
+        crate::families::cost::usage::resolve_executor_billing(kind, account_billing, parsed, &synthetic_env)
+    }
+}
+
 async fn write_redacted(
     bytes: &[u8],
     sink: &Sink,
     tail: &Option<Arc<Mutex<Tail>>>,
+    usage: &Option<Arc<Mutex<crate::families::cost::StreamUsageParser>>>,
     redactor: &LogRedactor,
     in_pem: &mut bool,
 ) -> bool {
@@ -1193,6 +1232,9 @@ async fn write_redacted(
     }
     let text = String::from_utf8_lossy(bytes);
     let scrubbed = redactor.redact(&text, in_pem);
+    if let Some(u) = usage {
+        u.lock().unwrap_or_else(|e| e.into_inner()).push_chunk(&scrubbed);
+    }
     let out = scrubbed.as_bytes();
     if let Some(t) = tail {
         t.lock().unwrap_or_else(|e| e.into_inner()).push(out);
@@ -1218,6 +1260,7 @@ async fn drain<R: AsyncRead + Unpin>(
     mut r: R,
     sink: Sink,
     tail: Option<Arc<Mutex<Tail>>>,
+    usage: Option<Arc<Mutex<crate::families::cost::StreamUsageParser>>>,
     redactor: Arc<LogRedactor>,
 ) {
     let mut chunk = [0u8; 8192];
@@ -1227,7 +1270,7 @@ async fn drain<R: AsyncRead + Unpin>(
         match r.read(&mut chunk).await {
             Ok(0) | Err(_) => {
                 if !pending.is_empty() {
-                    let _ = write_redacted(&pending, &sink, &tail, &redactor, &mut in_pem).await;
+                    let _ = write_redacted(&pending, &sink, &tail, &usage, &redactor, &mut in_pem).await;
                 }
                 break;
             }
@@ -1235,14 +1278,14 @@ async fn drain<R: AsyncRead + Unpin>(
                 pending.extend_from_slice(&chunk[..n]);
                 if let Some(last_nl) = pending.iter().rposition(|&b| b == b'\n') {
                     let ready: Vec<u8> = pending.drain(..=last_nl).collect();
-                    if !write_redacted(&ready, &sink, &tail, &redactor, &mut in_pem).await {
+                    if !write_redacted(&ready, &sink, &tail, &usage, &redactor, &mut in_pem).await {
                         break;
                     }
                 } else if pending.len() >= DRAIN_MAX_LINE_BYTES {
                     let keep_from = forced_flush_split(&pending);
                     if keep_from > 0 {
                         let ready: Vec<u8> = pending.drain(..keep_from).collect();
-                        if !write_redacted(&ready, &sink, &tail, &redactor, &mut in_pem).await {
+                        if !write_redacted(&ready, &sink, &tail, &usage, &redactor, &mut in_pem).await {
                             break;
                         }
                     }
@@ -1263,6 +1306,7 @@ async fn supervise(
     pid: Option<u32>,
     kill: Arc<Notify>,
     redactor: Arc<LogRedactor>,
+    billing_env: BillingEnvHints,
 ) {
     let sink: Sink = Arc::new(tokio::sync::Mutex::new(LogSink {
         file,
@@ -1273,12 +1317,22 @@ async fn supervise(
     }));
     let err_tail = Tail::shared(STDERR_TAIL_BYTES);
     let out_tail = spec.harness.quota_json_errors.then(|| Tail::shared(STDOUT_TAIL_BYTES));
+    let harness_kind =
+        crate::families::cost::HarnessKind::detect_from_harness(&spec.harness_name, &spec.harness.argv);
+    let usage_parser =
+        harness_kind.map(|k| Arc::new(Mutex::new(crate::families::cost::StreamUsageParser::new(k))));
     let mut readers = Vec::new();
     if let Some(o) = stdout {
-        readers.push(tokio::spawn(drain(o, sink.clone(), out_tail.clone(), redactor.clone())));
+        readers.push(tokio::spawn(drain(
+            o,
+            sink.clone(),
+            out_tail.clone(),
+            usage_parser.clone(),
+            redactor.clone(),
+        )));
     }
     if let Some(e) = stderr {
-        readers.push(tokio::spawn(drain(e, sink.clone(), Some(err_tail.clone()), redactor)));
+        readers.push(tokio::spawn(drain(e, sink.clone(), Some(err_tail.clone()), None, redactor)));
     }
 
     let lease = hub.cfg().dispatch_lease_seconds.max(1);
@@ -1409,11 +1463,55 @@ async fn supervise(
             None => ("failed", Some(why), Some("exit".to_string()), None),
         }
     };
-    let (rid, fence, org) = (spec.run_id.clone(), spec.fence, spec.org.clone());
+    let clean_exit = !hub_shutdown && !timed_out && !kill_switch_halted && code == Some(0);
+    let parsed_usage = usage_parser.map(|arc| {
+        let kind = arc.lock().unwrap_or_else(|e| e.into_inner()).kind();
+        let parser = match Arc::try_unwrap(arc) {
+            Ok(mutex) => mutex.into_inner().unwrap_or_else(|e| e.into_inner()),
+            Err(_) => crate::families::cost::StreamUsageParser::new(kind),
+        };
+        (kind, parser.finish(clean_exit))
+    });
+    let (rid, fence, org, agent, task_id, provider_account) = (
+        spec.run_id.clone(),
+        spec.fence,
+        spec.org.clone(),
+        spec.agent.clone(),
+        spec.task_id,
+        spec.harness.provider_account.clone(),
+    );
     let res = hub
         .db()
         .write_async(move |tx| {
             super::record_exit(tx, &org, &rid, fence, &exit)?;
+            let mut outcome_usage = None;
+            if let Some((kind, parsed)) = parsed_usage {
+                let acct_billing = provider_account
+                    .as_deref()
+                    .and_then(|label| crate::families::provider_accounts::load(tx, label).ok().flatten())
+                    .map(|a| a.billing);
+                let mut u = parsed.unwrap_or_default();
+                u.billing = billing_env.resolve(kind, acct_billing.as_deref(), Some(&u));
+                if !clean_exit {
+                    u.cost_complete = false;
+                }
+                outcome_usage = Some(u.to_json_value());
+                let idem_key = format!("dispatch:{rid}:{fence}");
+                if let Err(e) = crate::families::cost::record_executor_usage(
+                    tx,
+                    &org,
+                    &agent,
+                    Some(&rid),
+                    Some(task_id),
+                    None,
+                    fence.max(1),
+                    &idem_key,
+                    &u,
+                    "dispatch-supervisor",
+                ) {
+                    tracing::warn!(error = %e, run_id = %rid, "could not record executor usage");
+                }
+            }
             if !still_ours {
                 return Ok(json!({ "ok": false, "reason": "not_supervised" }));
             }
@@ -1443,7 +1541,7 @@ async fn supervise(
                     evidence,
                     failure_reason: reason,
                     failure_class: class,
-                    usage: None,
+                    usage: outcome_usage,
                     quota_signal,
                 },
             )

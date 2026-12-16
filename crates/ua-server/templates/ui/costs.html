@@ -1,0 +1,56 @@
+{% extends "ui/base.html" %}
+{% block content %}
+<h1>Costs</h1>
+<p class="muted">Read-only spend rollups from the cost ledger (integer micro-USD; unpriced runs stay marked incomplete, never $0). <a href="{{ api_href }}" hx-boost="false">JSON API</a></p>
+<form class="filters" method="get" action="/ui/costs" aria-label="Filter costs">
+  <label>Group by
+    <select name="group_by">{% for g in group_bys %}<option value="{{ g }}"{% if *g == group_by.as_str() %} selected{% endif %}>{{ g }}</option>{% endfor %}</select>
+  </label>
+  <label>Since (RFC 3339) <input type="text" name="since" value="{{ since }}" placeholder="current UTC month"></label>
+  <label>Until (RFC 3339) <input type="text" name="until" value="{{ until }}" placeholder="next UTC month"></label>
+  <button type="submit">Apply</button>
+</form>
+{% match report %}
+{% when Err(e) %}<p class="error" role="alert">{{ e }}</p>
+{% when Ok(r) %}
+<p class="muted">Organization <span class="mono">{{ r.org_id }}</span> · scope <span class="chip">{{ r.scope }}</span> · window <time>{{ r.since }}</time> .. <time>{{ r.until }}</time></p>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Priced spend</th><th scope="col">Runs</th><th scope="col">Unknown-cost runs</th><th scope="col">Incomplete runs</th><th scope="col">Input tokens</th><th scope="col">Output tokens</th><th scope="col">Cache read</th><th scope="col">Cache write</th><th scope="col">Reasoning</th></tr></thead>
+<tbody>
+<tr>
+  <td class="mono"><strong>{{ r.totals.priced_usd }}</strong></td>
+  <td>{{ r.totals.runs }}</td>
+  <td>{% if r.totals.unknown_cost_runs > 0 %}<span class="chip bad">{{ r.totals.unknown_cost_runs }}</span>{% else %}0{% endif %}</td>
+  <td>{% if r.totals.incomplete_runs > 0 %}<span class="chip bad">{{ r.totals.incomplete_runs }}</span>{% else %}0{% endif %}</td>
+  <td class="mono">{{ r.totals.input_tokens }}</td>
+  <td class="mono">{{ r.totals.output_tokens }}</td>
+  <td class="mono">{{ r.totals.cache_read_tokens }}</td>
+  <td class="mono">{{ r.totals.cache_write_tokens }}</td>
+  <td class="mono">{{ r.totals.reasoning_tokens }}</td>
+</tr>
+</tbody>
+</table></div>
+{% if r.groups.is_empty() %}<p class="muted">No cost events in this window.</p>{% else %}
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">{{ group_by }}</th><th scope="col">Priced spend</th><th scope="col">Events</th><th scope="col">Runs</th><th scope="col">Unknown-cost</th><th scope="col">Complete</th><th scope="col">Input</th><th scope="col">Output</th><th scope="col">Cache read</th><th scope="col">Cache write</th><th scope="col">Reasoning</th></tr></thead>
+<tbody>
+{% for g in r.groups %}
+<tr>
+  <td class="mono">{{ g.label }}</td>
+  <td class="mono">{{ g.priced_usd }}</td>
+  <td>{{ g.events }}</td>
+  <td>{{ g.runs }}</td>
+  <td>{{ g.unknown_cost_runs }}</td>
+  <td>{% if g.cost_complete %}<span class="chip">complete</span>{% else %}<span class="chip bad">incomplete</span>{% endif %}</td>
+  <td class="mono">{{ g.input_tokens }}</td>
+  <td class="mono">{{ g.output_tokens }}</td>
+  <td class="mono">{{ g.cache_read_tokens }}</td>
+  <td class="mono">{{ g.cache_write_tokens }}</td>
+  <td class="mono">{{ g.reasoning_tokens }}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table></div>
+{% endif %}
+{% endmatch %}
+{% endblock %}

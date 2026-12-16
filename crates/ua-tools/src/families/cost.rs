@@ -33,12 +33,16 @@ use ua_cost::{
     Billing, BudgetScope, GroupBy, NewEvent, NewOverride, Principal, Rounding, RunFence, Source, Tokens,
 };
 use ua_org::authz::{Authority, Authz};
-use ua_store::cost_events;
+use ua_store::{WriteTx, cost_events};
 
 use crate::approvals::{self, GateOutcome};
 use crate::registry::{Registry, ToolCtx, tool};
 
 pub use ua_cost::schema::{SCHEMA, TENANT_PART};
+pub use ua_cost::usage;
+pub use ua_cost::{
+    HarnessKind, ParsedUsage, StreamUsageParser, Window, format_microusd, microusd_decimal_string,
+};
 
 /// Tool name of the always-gated budget override request (`docs/cost-ledger.md` §7.3).
 pub(crate) const OVERRIDE_REQUEST_TOOL: &str = "budget_override_request";
@@ -634,6 +638,45 @@ async fn rollup(ctx: ToolCtx, a: RollupArgs) -> UaResult<Value> {
     out["until"] = json!(until);
     out["scope"] = json!(scope);
     Ok(out)
+}
+
+/// Record executor-parsed or node-receipt usage inside the caller's write
+/// transaction (`Source::ExecutorParsed`), resolving the agent's stable
+/// principal id when registered. Preserves sticky `cost_complete` and sticky
+/// `api` billing via `ua_cost::record`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_executor_usage(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    agent_label: &str,
+    run_id: Option<&str>,
+    task_id: Option<i64>,
+    session_id: Option<&str>,
+    attempt: i64,
+    idempotency_key: &str,
+    parsed: &ParsedUsage,
+    originator: &str,
+) -> UaResult<ua_cost::Recorded> {
+    let principal_id =
+        super::agents::holder_id(tx, org, agent_label)?.unwrap_or_else(|| agent_label.to_string());
+    let ev = NewEvent {
+        org_id: org.to_string(),
+        principal: Principal { kind: "agent".into(), id: principal_id, label: agent_label.to_string() },
+        run_id: run_id.and_then(usage::sanitize_id),
+        task_id: task_id.filter(|&t| t > 0),
+        session_id: session_id.and_then(usage::sanitize_id).or_else(|| parsed.session_id.clone()),
+        attempt: attempt.max(1),
+        idempotency_key: idempotency_key.to_string(),
+        source: Source::ExecutorParsed,
+        billing: parsed.billing,
+        provider: parsed.provider.clone().unwrap_or_default(),
+        model: parsed.model.clone().unwrap_or_default(),
+        tokens: parsed.tokens,
+        cost_microusd: parsed.cost_microusd,
+        cost_complete: parsed.cost_complete,
+    };
+    ev.validate()?;
+    ua_cost::record(tx, &ev, originator, RunFence::Enforced)
 }
 
 pub fn register(r: &mut Registry) {

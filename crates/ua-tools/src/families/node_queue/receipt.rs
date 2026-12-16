@@ -56,7 +56,11 @@ pub(crate) fn bounded(m: &Map<String, Value>, node: &str) -> Value {
             "state_path": text(lc, "state_path", 500),
         })
     });
-    json!({
+    let usage = m
+        .get("usage")
+        .and_then(crate::families::cost::ParsedUsage::from_receipt_json)
+        .map(|u| u.to_json_value());
+    let mut out = json!({
         "status": m.get("status").and_then(Value::as_str).unwrap_or(""),
         "reason": free_text(m, "reason", 300),
         "text": free_text(m, "text", 8000).unwrap_or_default(),
@@ -72,7 +76,38 @@ pub(crate) fn bounded(m: &Map<String, Value>, node: &str) -> Value {
         "log_capture": log_capture,
         "recorded_at": now(),
         "node": node,
-    })
+    });
+    if let Some(u) = usage {
+        out["usage"] = u;
+    }
+    out
+}
+
+/// Extract parsed usage from a node receipt: prefers explicit structured
+/// `receipt.usage`, else parses `receipt.usage_output` (or stream-JSON lines in
+/// `receipt.text`) with the item backend's parser. Forces `cost_complete = false`
+/// on non-finished or truncated receipts.
+fn extract_receipt_usage(
+    backend: &str,
+    status: &str,
+    truncated: bool,
+    receipt: &Map<String, Value>,
+) -> Option<crate::families::cost::ParsedUsage> {
+    let clean = status == "finished" && !truncated;
+    let mut parsed = if let Some(raw) = receipt.get("usage") {
+        crate::families::cost::ParsedUsage::from_receipt_json(raw)?
+    } else {
+        let kind = crate::families::cost::HarnessKind::parse(backend)?;
+        let stream = receipt
+            .get("usage_output")
+            .and_then(Value::as_str)
+            .or_else(|| receipt.get("text").and_then(Value::as_str))?;
+        crate::families::cost::usage::parse_harness_output(kind, stream, clean)?
+    };
+    if !clean {
+        parsed.cost_complete = false;
+    }
+    Some(parsed)
 }
 
 /// `Ok(Err(refusal))` is a refusal whose ledger record must still commit.
@@ -139,8 +174,18 @@ fn post(
             return Ok(Err(e));
         }
     }
-    let stored = bounded(receipt, &node);
-    let session = stored["session_id"].as_str().map(str::to_string);
+    let mut stored = bounded(receipt, &node);
+    let truncated = stored["truncated"].as_bool().unwrap_or(false);
+    let parsed_usage = extract_receipt_usage(&item.backend, status, truncated, receipt);
+    if let Some(u) = &parsed_usage {
+        // Store the normalized usage (including forced `cost_complete: false` on
+        // non-finished or truncated receipts) so `receipt_json` matches `cost_events`.
+        stored["usage"] = u.to_json_value();
+    }
+    let session = stored["session_id"]
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| parsed_usage.as_ref().and_then(|u| u.session_id.clone()));
     let ts = now();
     let n = tx.execute(
         "UPDATE node_dispatch SET status = ?2, receipt_json = ?3, completed_at = ?4, \
@@ -151,6 +196,38 @@ fn post(
     if n != 1 {
         return Err(UaError::conflict(format!("item {id} changed under this receipt")));
     }
+    let cost_event_id = if let Some(u) = &parsed_usage {
+        let idem_key = format!("node:{id}:{}", item.attempts.max(1));
+        match crate::families::cost::record_executor_usage(
+            tx,
+            org,
+            &item.agent,
+            item.run_id.as_deref(),
+            item.task_id,
+            session.as_deref(),
+            item.attempts.max(1),
+            &idem_key,
+            u,
+            agent,
+        ) {
+            Ok(rec) => Some(rec.cost_event_id),
+            Err(e) => {
+                // Best-effort like the supervised-executor path: a usage refusal
+                // (e.g. `run_fenced`, missing task, or `idempotency_conflict`) must
+                // never roll back receipt persistence, credential revocation, or
+                // linked run closure.
+                tracing::warn!(
+                    error = %e,
+                    item_id = %id,
+                    attempt = item.attempts,
+                    "could not record node receipt usage in cost ledger"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     if item.backend == "command" {
         command::record_completion(tx, &item, status, &stored)?;
     }
@@ -165,7 +242,7 @@ fn post(
     credentials::revoke_for_item(tx, org, id, "session_end", agent)?;
     let run = close_linked_run(tx, &item, status, stored["reason"].as_str(), agent, true)?;
     acceptance::on_receipt(tx, cfg, &item)?;
-    Ok(Ok(json!({
+    let mut reply = json!({
         "item_id": id,
         "duplicate": false,
         "status": status,
@@ -173,7 +250,11 @@ fn post(
         "event_id": event_id,
         "run_outcome": run,
         "receipt": stored,
-    })))
+    });
+    if let Some(cid) = cost_event_id {
+        reply["cost_event_id"] = json!(cid);
+    }
+    Ok(Ok(reply))
 }
 
 /// A cancel of a dispatch run that was routed to a node. A queued item is

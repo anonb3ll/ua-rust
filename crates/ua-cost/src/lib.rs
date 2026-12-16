@@ -20,6 +20,7 @@ pub mod money;
 pub mod record;
 pub mod rollup;
 pub mod schema;
+pub mod usage;
 
 pub use budget::{
     BudgetAction, BudgetEvaluation, BudgetPeriod, BudgetRule, BudgetScope, BudgetState, CHANNEL_BLOCKED,
@@ -33,3 +34,6 @@ pub use money::{MICROUSD_PER_USD, Rounding, checked_sum, parse_usd, parse_usd_f6
 pub use record::{CHANNEL_RECORDED, NewEvent, Principal, Recorded, RunFence, Tokens, record};
 pub use rollup::{GroupBy, month_window, rollup};
 pub use schema::{SCHEMA, SCHEMA_PART_NAME, TENANT_PART, TENANT_PART_NAME};
+pub use usage::{
+    HarnessKind, ParsedUsage, StreamUsageParser, Window, format_microusd, microusd_decimal_string,
+};

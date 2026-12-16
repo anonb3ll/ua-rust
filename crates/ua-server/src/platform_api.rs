@@ -6,6 +6,7 @@
 //! |---|---|
 //! | `GET  /api/runs` | `run_list` (SDK kinds unless `kind` says otherwise) |
 //! | `GET  /api/runs/{run_id}` | `run_get` (SDK kinds unless `kind` says otherwise) |
+//! | `GET  /api/costs` | `cost_rollup` (read-only spend rollups by org/agent/task/session/run/provider/model/billing) |
 //! | `GET  /api/platform/manifest` | `platform_manifest` |
 //! | `GET  /api/platform/objects/{kind}` | `platform_object_get` (collection kinds) |
 //! | `GET  /api/platform/objects/{kind}/{id}` | `platform_object_get` |
@@ -50,6 +51,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/runs", get(runs))
         .route("/api/runs/{run_id}", get(run_detail))
+        .route("/api/costs", get(costs))
         .route("/api/platform/manifest", get(manifest))
         .route("/api/platform/objects/{kind}", get(object_collection))
         .route("/api/platform/objects/{kind}/{id}", get(object))
@@ -239,6 +241,31 @@ async fn object(
 
 /// Query parameters `GET /api/evidence` passes to `evidence_report`.
 const REPORT_TEXT: [&str; 6] = ["since", "until", "agent", "project", "pr", "item"];
+
+/// `GET /api/costs`: read-only cost rollup via the governed `cost_rollup` tool.
+/// Accepts optional `group_by` (`org`, `agent`, `task`, `session`, `run`,
+/// `provider`, `model`, `billing`), `since`, and `until` (RFC 3339).
+async fn costs(
+    State(state): State<AppState>,
+    Extension(id): Extension<AuthIdentity>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let mut args = Map::new();
+    for k in ["group_by", "since", "until"] {
+        if let Some(v) = text_param(&q, k) {
+            args.insert(k.into(), json!(v));
+        }
+    }
+    let caller = caller(&state, &id, &headers);
+    let res =
+        ua_tools::grant::scope(id.grant.clone(), call(&state, &caller, "cost_rollup", Value::Object(args)))
+            .await;
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(r) => *r,
+    }
+}
 
 async fn evidence_report(
     State(state): State<AppState>,
