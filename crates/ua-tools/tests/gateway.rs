@@ -49,6 +49,68 @@ async fn profile_filter_and_denial_event() {
 }
 
 #[tokio::test]
+async fn gateway_denials_are_written_to_the_callers_organization() {
+    let hub = hub();
+    let reg = builtin_registry();
+    // B is created at the storage level, as no tool creates an organization yet.
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at)
+                 VALUES ('org-b', 'org-b', 'Org B', 'active', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // B's developer is refused: approval_resolve is not in its profile.
+    let b_dev = Caller {
+        label: "builder-b".into(),
+        org_id: "org-b".into(),
+        ..agent("builder-b", Profile::Developer)
+    };
+    let err = reg
+        .call(&hub, &b_dev, "approval_resolve", json!({"id": 1, "decision": "approve"}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "denied");
+
+    // The denial is in B's ledger stream, not the default organization's.
+    let stored: Vec<String> = hub
+        .db()
+        .read(|c| {
+            let mut stmt =
+                c.prepare("SELECT org_id FROM event_log WHERE channel = 'agent.gateway.decision'")?;
+            let rows = stmt.query_map([], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    assert_eq!(stored, vec!["org-b".to_string()]);
+
+    // B's operator reads B's denial; A's reader never sees it.
+    let b_op = Caller {
+        kind: ActorKind::Human,
+        label: "operator-b".into(),
+        org_id: "org-b".into(),
+        ..agent("operator-b", Profile::Operator)
+    };
+    let b_events = reg
+        .call(&hub, &b_op, "event_log_query", json!({"channels": ["agent.gateway.decision"]}))
+        .await
+        .unwrap();
+    assert_eq!(b_events["count"], 1, "{b_events}");
+    assert_eq!(b_events["events"][0]["payload"]["tool"], "approval_resolve");
+
+    let a_dev = agent("builder-1", Profile::Developer);
+    let a_events = reg
+        .call(&hub, &a_dev, "event_log_query", json!({"channels": ["agent.gateway.decision"]}))
+        .await
+        .unwrap();
+    assert_eq!(a_events["count"], 0, "{a_events}");
+}
+
+#[tokio::test]
 async fn unknown_arguments_are_refused() {
     let hub = hub();
     let reg = builtin_registry();
