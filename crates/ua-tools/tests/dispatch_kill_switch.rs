@@ -830,3 +830,51 @@ async fn org_owner_clears_a_task_quarantine_in_its_own_org() {
     h.ok(&owner, "task_update", json!({ "id": id, "untrusted": false })).await;
     assert_eq!(h.count(&format!("SELECT untrusted FROM tasks WHERE id = {id}")), 0);
 }
+
+/// A suspended organization's owner holds no operator authority (#3110).
+#[tokio::test]
+async fn suspended_org_owner_holds_no_operator_authority() {
+    let h = H::new();
+    h.member(ORG_B, B_OWNER, "b-owner", "org_owner");
+    h.sql(&format!("UPDATE orgs SET status = 'suspended' WHERE id = '{ORG_B}'"));
+    let owner = person_in(ORG_B, "b-owner", B_OWNER);
+    let e =
+        h.err(&owner, "dispatch_kill_switch", json!({ "action": "halt", "reason": "suspended owner" })).await;
+    assert!(
+        ["operator_authorization_required", "organization_suspended"].contains(&reason(&e).as_str()),
+        "{e}"
+    );
+    assert_eq!(h.count("SELECT COUNT(*) FROM dispatch_halts WHERE halted = 1"), 0);
+}
+
+/// The owner's operator authority on the other org-scoped sites (#3110): it
+/// sees the organization-wide cost rollup where an org_admin sees its own,
+/// and releases another agent's claim on the organization's task.
+#[tokio::test]
+async fn org_owner_reads_org_wide_cost_and_releases_claims_in_its_own_org() {
+    let h = H::new();
+    h.member(ORG_B, B_OWNER, "b-owner", "org_owner");
+    h.member(ORG_B, B_ADMIN, "b-admin", "org_admin");
+    let owner = person_in(ORG_B, "b-owner", B_OWNER);
+    let admin = person_in(ORG_B, "b-admin", B_ADMIN);
+
+    let rollup = h.ok(&owner, "cost_rollup", json!({})).await;
+    assert_eq!(rollup["scope"], "org", "{rollup}");
+    let rollup = h.ok(&admin, "cost_rollup", json!({})).await;
+    assert_eq!(rollup["scope"], "own", "{rollup}");
+
+    let id = h.task_in(ORG_B).await;
+    h.sql(&format!(
+        "UPDATE tasks SET status = 'doing', claimed_by = 'agent-b', claimed_at = '2026-01-01T00:00:00+00:00', \
+         lock_expires_at = '2999-01-01T00:00:00+00:00' WHERE id = {id}"
+    ));
+    let release = json!({
+        "action": "task_claim_release",
+        "params": { "task_id": id, "expected_claimant": "agent-b", "reason": "owner reassigns" },
+    });
+    let e = h.err(&admin, "coordination_manage", release.clone()).await;
+    assert_eq!(reason(&e), "not_lifecycle_operator");
+    let out = h.ok(&owner, "coordination_manage", release).await;
+    assert_eq!(out["released"]["authority"], "human_operator", "{out}");
+    assert_eq!(h.text(&format!("SELECT claimed_by FROM tasks WHERE id = {id}")), None);
+}

@@ -66,9 +66,9 @@ pub(crate) async fn task_claim_release(ctx: ToolCtx, a: ReleaseArgs) -> UaResult
     // Operator authority in the caller's organization (its owner, outside
     // the default organization), or a configured lifecycle operator.
     let org_operator = ctx.org_operator(&ctx.caller.org_id)?;
-    if !org_operator
-        && !Authz::new(ctx.hub.cfg()).holds(&ctx.caller, &[Authority::LifecycleOperator], &ctx.caller.org_id)
-    {
+    let lifecycle =
+        Authz::new(ctx.hub.cfg()).holds(&ctx.caller, &[Authority::LifecycleOperator], &ctx.caller.org_id);
+    if !org_operator && !lifecycle {
         return Err(UaError::denied(
             "not_lifecycle_operator",
             format!(
@@ -86,11 +86,20 @@ pub(crate) async fn task_claim_release(ctx: ToolCtx, a: ReleaseArgs) -> UaResult
     let expected_run = a.expected_run_id.map(|r| r.trim().to_string());
     let id = a.task_id;
     let org = ctx.caller.org_id.clone();
+    let (cfg, caller) = (ctx.hub.cfg().clone(), ctx.caller.clone());
 
     ctx.hub
         .db()
         .write_async(move |tx| {
             crate::families::tasks::require_org(tx, &org)?;
+            // An owner's authority is re-read on the writing transaction; a
+            // lifecycle operator's comes from configuration and cannot change.
+            if org_operator && !lifecycle && !ua_org::authz::holds_org_operator(tx, &cfg, &caller, &org)? {
+                return Err(UaError::denied(
+                    "not_lifecycle_operator",
+                    format!("{:?} no longer holds operator authority in organization {org:?}", caller.label),
+                ));
+            }
             let row = require_task(tx, &org, id)?;
             let status = str_field(&row, "status").unwrap_or("open").to_string();
             let holder = str_field(&row, "claimed_by").map(String::from);

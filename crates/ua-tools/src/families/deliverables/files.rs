@@ -425,6 +425,9 @@ async fn cancel_release(ctx: ToolCtx, a: CancelArgs) -> UaResult<Value> {
         .write_async(move |tx| {
             let org = &ctx.caller.org_id;
             require_caller_org(tx, &ctx)?;
+            // Re-read on the writing transaction: a membership changed since
+            // the check above acts no more.
+            ua_org::authz::require_org_operator_authority(tx, ctx.hub.cfg(), &ctx.caller, org)?;
             let r = files::release_by_approval(tx, org, approval_id)?
                 .ok_or_else(|| UaError::not_found("file release for this approval"))?;
             let (at, cancelled, cleanup) = if let Some(at) = &r.cancelled_at {
