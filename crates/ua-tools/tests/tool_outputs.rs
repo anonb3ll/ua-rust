@@ -403,7 +403,7 @@ fn c2_no_builtin_tool_declares_full_output_argument() {
 
 #[test]
 fn c2_eligible_allowlist_is_pinned_and_registered() {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use ua_tools::families::workspace::outputs::{
         RESULT_CAP_ELIGIBLE, result_cap_eligible, tool_result_cap_eligible,
     };
@@ -418,13 +418,29 @@ fn c2_eligible_allowlist_is_pinned_and_registered() {
         );
     }
 
+    // Optional Cargo features (e.g. `code-intel` under `--no-default-features`)
+    // omit their tools from the registry; derive that set directly from
+    // `BUILD_FEATURES` so the allowlist stays pinned across every feature matrix.
+    let disabled_optional_tools: BTreeSet<&str> = ua_tools::BUILD_FEATURES
+        .iter()
+        .filter(|f| !f.enabled)
+        .flat_map(|f| f.tools.iter().copied())
+        .collect();
+
     let reg = builtin_registry();
     let registered: BTreeMap<&str, &ua_tools::ToolDef> = reg.all().map(|d| (d.name, d)).collect();
     for &name in RESULT_CAP_ELIGIBLE {
+        assert!(result_cap_eligible(name), "result_cap_eligible({name:?}) must be true");
+        if disabled_optional_tools.contains(name) {
+            assert!(
+                !registered.contains_key(name),
+                "RESULT_CAP_ELIGIBLE tool {name:?} belongs to a disabled feature but was registered"
+            );
+            continue;
+        }
         let def =
             registered.get(name).unwrap_or_else(|| panic!("RESULT_CAP_ELIGIBLE names unknown tool {name:?}"));
         assert!(def.read_only, "RESULT_CAP_ELIGIBLE tool {name:?} must be declared read_only");
-        assert!(result_cap_eligible(name), "result_cap_eligible({name:?}) must be true");
         assert!(tool_result_cap_eligible(def), "tool_result_cap_eligible({name:?}) must be true");
     }
     // No non-read-only tool may ever be eligible to spill.
