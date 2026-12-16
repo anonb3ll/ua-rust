@@ -734,6 +734,44 @@ async fn org_create_is_closed_outside_a_rehearsal_store() {
         "org_owner:acme-owner",
         "the named user is the only member; the creator gets none"
     );
+
+    // Task #3096: `org_create` rejects non-org-assignable profiles (`operator`
+    // and `acp-session`) in `allowed_profiles`.
+    for (slug, reserved) in [("acme-op", "operator"), ("acme-acp", "acp-session")] {
+        let err = call(
+            &hub,
+            &owner(),
+            "org_create",
+            json!({
+                "slug": slug,
+                "display_name": "Bad Org",
+                "owner_user_id": op,
+                "owner_name": "owner-x",
+                "allowed_profiles": [reserved, "lead"],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.1.contains("invalid argument: allowed_profiles:") && err.1.contains(reserved),
+            "org_create must reject {reserved}: {err:?}"
+        );
+    }
+    let ok = call(
+        &hub,
+        &owner(),
+        "org_create",
+        json!({
+            "slug": "acme-ok",
+            "display_name": "Good Org",
+            "owner_user_id": op,
+            "owner_name": "good-owner",
+            "allowed_profiles": ["coordinator", "lead"],
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(ok["org_id"].as_str().unwrap().starts_with("org-"));
 }
 
 /// Regression coverage for #3016 CTO review findings #2, #4, #5, #6, #7, #9, #10:

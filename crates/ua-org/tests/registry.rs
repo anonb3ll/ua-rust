@@ -191,10 +191,12 @@ fn the_last_owner_cannot_be_demoted_and_labels_do_not_overlap() {
 #[test]
 fn a_session_credential_profile_cannot_be_an_office_profile() {
     let db = db();
-    let err = db
-        .write(|tx| register_office(tx, DEFAULT_ORG_ID, office("platform", &["acp-session"]), "operator"))
-        .unwrap_err();
-    assert_eq!(err.code(), "invalid_argument");
+    for reserved in ["acp-session", "operator"] {
+        let err = db
+            .write(|tx| register_office(tx, DEFAULT_ORG_ID, office("platform", &[reserved]), "operator"))
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid_argument", "office must reject {reserved}");
+    }
 }
 
 #[test]

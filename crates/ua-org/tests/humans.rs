@@ -731,3 +731,55 @@ fn resolve_person_profile_honors_membership_and_role_defaults_bounded_by_allowed
     sql(&db, &format!("UPDATE orgs SET allowed_profiles = '[\"reviewer\"]' WHERE id = '{ORG_B}'"));
     assert_eq!(resolve(ORG_B, PERSON_B), Profile::Reviewer);
 }
+
+/// Task #3096: `Profile::Operator` is hub-owner-only and never resolved for a
+/// person membership, neither via the `org_owner`/`org_admin` role-default
+/// ladder nor via an explicit `org_memberships.profile = 'operator'`, even
+/// when `orgs.allowed_profiles` includes `"operator"`.
+#[test]
+fn resolve_person_profile_never_assigns_operator_via_ladder_or_explicit_membership() {
+    use ua_core::Profile;
+    let db = db();
+    let resolve = |org: &str, uid: &str| {
+        let (o, u) = (org.to_string(), uid.to_string());
+        read(&db, move |c| people::resolve_person_profile(c, &o, &u))
+    };
+
+    user(&db, PERSON_B);
+    user(&db, OTHER);
+    member(&db, ORG_B, PERSON_B, "owner-b", "org_owner");
+    member(&db, ORG_B, OTHER, "admin-b", "org_admin");
+
+    // 1. Role-default ladder with allowed_profiles = ["operator", "lead"]:
+    // skips Operator and selects Lead.
+    sql(&db, &format!("UPDATE orgs SET allowed_profiles = '[\"operator\",\"lead\"]' WHERE id = '{ORG_B}'"));
+    assert_eq!(resolve(ORG_B, PERSON_B), Profile::Lead);
+    assert_eq!(resolve(ORG_B, OTHER), Profile::Lead);
+
+    // 2. Explicit `org_memberships.profile = 'operator'` is ignored even when
+    // `"operator"` is listed in `orgs.allowed_profiles`.
+    sql(
+        &db,
+        &format!(
+            "UPDATE org_memberships SET profile = 'operator' WHERE org_id = '{ORG_B}' AND user_id = '{PERSON_B}'"
+        ),
+    );
+    assert_eq!(resolve(ORG_B, PERSON_B), Profile::Lead);
+
+    // 3. Org admitting only `"operator"` fails narrow to `Public` for both
+    // explicit `'operator'` and NULL membership profiles.
+    sql(&db, &format!("UPDATE orgs SET allowed_profiles = '[\"operator\"]' WHERE id = '{ORG_B}'"));
+    assert_eq!(resolve(ORG_B, PERSON_B), Profile::Public);
+    assert_eq!(resolve(ORG_B, OTHER), Profile::Public);
+
+    // 4. Default org's seeded `allowed_profiles` still contains `"operator"`,
+    // yet an explicit `'operator'` membership there must still never resolve to Operator.
+    member(&db, DEFAULT_ORG, OTHER, "admin-default", "org_admin");
+    sql(
+        &db,
+        &format!(
+            "UPDATE org_memberships SET profile = 'operator' WHERE org_id = '{DEFAULT_ORG}' AND user_id = '{OTHER}'"
+        ),
+    );
+    assert_eq!(resolve(DEFAULT_ORG, OTHER), Profile::Coordinator);
+}

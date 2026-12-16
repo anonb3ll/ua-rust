@@ -696,7 +696,7 @@ fn clean_kind(raw: Option<&str>) -> UaResult<&'static str> {
 }
 
 fn one_profile<'a>(name: &str, allowed: &'a [String]) -> UaResult<&'a str> {
-    let profile = Profile::parse_assignable(name.trim()).map_err(UaError::invalid)?;
+    let profile = Profile::parse_org_assignable(name.trim()).map_err(UaError::invalid)?;
     allowed.iter().find(|p| p.as_str() == profile.as_str()).map(String::as_str).ok_or_else(|| {
         UaError::invalid(format!("profile {name:?} is outside this organization's allowed profiles"))
     })

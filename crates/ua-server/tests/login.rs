@@ -2225,4 +2225,20 @@ async fn real_session_profile_reachability_for_non_default_org_admins_and_hub_op
         who_bounded["profile"], "developer",
         "orgs.allowed_profiles must cap membership profile: {who_bounded}"
     );
+
+    // 5. Task #3096: `operator` is hub-owner-only and never resolved for a
+    // non-default org membership via either `allowed_profiles` or explicit
+    // `org_memberships.profile`.
+    exec(&hub, &format!("UPDATE orgs SET allowed_profiles = '[\"operator\",\"lead\"]' WHERE id = '{ORG_B}'"));
+    exec(
+        &hub,
+        &format!(
+            "UPDATE org_memberships SET profile = 'operator' WHERE org_id = '{ORG_B}' AND user_id = '{op_id}'"
+        ),
+    );
+    let who_no_op = json_body(hub.send(get("/api/whoami", Some(&owner_b_cookie), None)).await).await;
+    assert_eq!(
+        who_no_op["profile"], "lead",
+        "non-default org membership must never resolve to operator: {who_no_op}"
+    );
 }

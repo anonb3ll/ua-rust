@@ -105,6 +105,27 @@ impl Profile {
         Ok(p)
     }
 
+    /// Whether the profile may be assigned to an organization, an organization
+    /// membership, an office, or a seat (task #3096). Excludes both
+    /// `acp-session` (session credentials only) and `operator` (hub-owner
+    /// `[profiles]` config only, never assignable through `orgs.allowed_profiles`
+    /// or `org_memberships.profile`).
+    pub fn org_assignable(self) -> bool {
+        self.assignable() && self != Profile::Operator
+    }
+
+    /// Parse `name` as a profile an organization, member, office, or seat may
+    /// hold (see [`Profile::org_assignable`]).
+    pub fn parse_org_assignable(name: &str) -> Result<Profile, String> {
+        let p = Self::parse_assignable(name)?;
+        if !p.org_assignable() {
+            return Err(format!(
+                "profile {p} is reserved for hub owners and cannot be assigned to an organization"
+            ));
+        }
+        Ok(p)
+    }
+
     /// The legacy alias of this profile, if it had another name.
     pub fn legacy_alias(self) -> Option<&'static str> {
         Self::LEGACY_ALIASES.iter().find(|(_, p)| *p == self).map(|(n, _)| *n)
@@ -358,6 +379,19 @@ mod tests {
             assert_eq!(Profile::parse_assignable(p.as_str()), Ok(p));
         }
         assert_eq!(Profile::parse_assignable("cto"), Ok(Profile::Lead));
+    }
+
+    #[test]
+    fn operator_and_acp_session_are_not_org_assignable() {
+        assert!(!Profile::AcpSession.org_assignable());
+        assert!(!Profile::Operator.org_assignable());
+        assert!(Profile::parse_org_assignable("acp-session").is_err());
+        assert!(Profile::parse_org_assignable("operator").is_err());
+        for p in Profile::ALL.into_iter().filter(|p| !matches!(p, Profile::AcpSession | Profile::Operator)) {
+            assert!(p.org_assignable(), "{p} must be org_assignable");
+            assert_eq!(Profile::parse_org_assignable(p.as_str()), Ok(p));
+        }
+        assert_eq!(Profile::parse_org_assignable("cto"), Ok(Profile::Lead));
     }
 
     #[test]
