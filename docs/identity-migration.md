@@ -2668,6 +2668,18 @@ configures which roles may approve in it (the operator's direction is that an
 organization's permissions and configuration should be highly customizable
 by that organization's owner).
 
+**Owner self-approval decision (2026-12-16, given directly by the operator).** An
+`org_owner` may resolve approvals in its own organization, including its own
+requests; the resolved event records `self_approved: true` (together with
+the existing `resolver_is_requester`). Other approver roles still cannot
+approve their own requests, and whether they ever may is an owner-set
+per-organization setting to come (`approval_roles` first; more knobs later,
+default-safe). Rule 2 is unchanged: no hub authority follows, and a
+`default` human still cannot decide another organization's approvals. `#414`
+implements this in slice B (approver_refusal checks caller org = row org; the
+`default` organization keeps its verified-human rule and self-approval
+refusal).
+
 **Slices (red tier; operator go before each lands).**
 
 - **A — row equality (approved).** `require_same_org` becomes organization
