@@ -806,13 +806,41 @@ rules:
     type: tool
     tool: "git_diff_staged"
     action: allow
-  - name: preset-locked-allow-coordination-reads
+  - name: preset-locked-allow-agent-activity
     type: tool
-    tool: "agent_*"
+    tool: "agent_activity"
+    action: allow
+  - name: preset-locked-allow-agent-context
+    type: tool
+    tool: "agent_context"
+    action: allow
+  - name: preset-locked-allow-agent-list
+    type: tool
+    tool: "agent_list"
+    action: allow
+  - name: preset-locked-allow-agent-token-list
+    type: tool
+    tool: "agent_token_list"
     action: allow
   - name: preset-locked-allow-messages
     type: tool
     tool: "message_*"
+    action: allow
+  - name: preset-locked-allow-dispatch-kill-switch
+    type: tool
+    tool: "dispatch_kill_switch"
+    action: allow
+  - name: preset-locked-allow-dispatch-cancel
+    type: tool
+    tool: "dispatch_cancel"
+    action: allow
+  - name: preset-locked-allow-dispatch-confirm-cancellation
+    type: tool
+    tool: "dispatch_confirm_cancellation"
+    action: allow
+  - name: preset-locked-allow-dispatch-retry-cancellation
+    type: tool
+    tool: "dispatch_retry_cancellation"
     action: allow
   - name: preset-locked-approve-writes
     type: tool
@@ -834,9 +862,13 @@ rules:
     type: tool
     tool: "run_cmd*"
     action: deny
-  - name: preset-locked-deny-dispatch
+  - name: preset-locked-deny-dispatch-run
     type: tool
-    tool: "dispatch_*"
+    tool: "dispatch_run"
+    action: deny
+  - name: preset-locked-deny-dispatch-task
+    type: tool
+    tool: "dispatch_task"
     action: deny
   - name: preset-locked-deny-merge
     type: tool

@@ -866,11 +866,38 @@ fn preset_expands_each_named_baseline_and_refuses_an_unknown_one() {
     let locked = parse_policy("version: 1\npreset: locked\n").unwrap();
     assert_eq!(locked.preset, Some(Preset::Locked));
     assert!(locked.default_deny, "locked denies by default");
-    assert_eq!(locked.rules.len(), 21);
+    assert_eq!(locked.rules.len(), 29);
     assert!(locked.rules.iter().all(|r| r.name.starts_with("preset-locked-")));
     assert!(locked.rules.iter().any(|r| r.name == "preset-locked-allow-reads" && r.action == ua_tools::policy::RuleAction::Allow));
     assert!(locked.rules.iter().any(|r| r.name == "preset-locked-deny-shell" && r.matches_tool("run_cmd")));
     assert!(locked.rules.iter().any(|r| r.name == "preset-locked-deny-web" && r.matches_tool("web_search")));
+    // Locked blocks run-starting dispatch tools explicitly, but stopping work
+    // stays possible: every stop/cancel control is allowed (a deny glob must
+    // never capture them, and default-deny needs the allow).
+    let allows = |tool: &str| {
+        locked.rules.iter().any(|r| r.matches_tool(tool) && r.action == ua_tools::policy::RuleAction::Allow)
+    };
+    let denies = |tool: &str| {
+        locked.rules.iter().any(|r| r.matches_tool(tool) && r.action == ua_tools::policy::RuleAction::Deny)
+    };
+    assert!(denies("dispatch_run") && denies("dispatch_task"));
+    for stop in [
+        "dispatch_kill_switch",
+        "dispatch_cancel",
+        "dispatch_confirm_cancellation",
+        "dispatch_retry_cancellation",
+    ] {
+        assert!(allows(stop) && !denies(stop), "locked must allow {stop}");
+    }
+    // Token minting/rotation is not a coordination read: listed explicitly,
+    // never admitted by an `agent_*` glob under default-deny.
+    assert!(
+        allows("agent_activity")
+            && allows("agent_context")
+            && allows("agent_list")
+            && allows("agent_token_list")
+    );
+    assert!(!allows("agent_token_issue") && !allows("agent_token_rotate"));
 
     let err = parse_policy("version: 1\npreset: strict\n").unwrap_err();
     assert!(err.contains("unknown policy preset") && err.contains("observe, balanced, locked"), "{err}");
@@ -919,7 +946,7 @@ fn preset_refuses_any_setting_that_would_loosen_it() {
         "version: 1\npreset: locked\nrules:\n  - name: allow-reads-alias\n    type: tool\n    tool: fs_read\n    action: allow\n  - name: allow-builder\n    type: tool\n    tool: builder_push\n    action: allow\n",
     )
     .unwrap();
-    assert_eq!(locked_ok.rules.len(), 23);
+    assert_eq!(locked_ok.rules.len(), 31);
 
     // Absent default_action keeps the preset's default (deny for locked).
     let locked_default = parse_policy("version: 1\npreset: locked\n").unwrap();
