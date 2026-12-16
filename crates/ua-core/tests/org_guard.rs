@@ -125,9 +125,10 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     ("ua-memory/src/scope.rs", "org", 1),
     // Contradiction workbench resolve (task #3055): the resolved pair's org.
     ("ua-memory/src/workbench.rs", "&org", 1),
-    // `workspace::record` (task #3101): workspace events land on the caller's
-    // organization ledger.
+    // `workspace::record` and `export::deliver` (task #3101): workspace and
+    // file-export events land on the caller's organization ledger.
     ("ua-tools/src/families/workspace/mod.rs", "org", 1),
+    ("ua-tools/src/families/export.rs", "org", 1),
     ("ua-tools/src/families/vault/ingest.rs", "m.org", 1),
     ("ua-tools/src/families/node_queue/mod.rs", "org", 1),
     ("ua-tools/src/families/managed_secrets.rs", "org", 2),
@@ -353,7 +354,7 @@ const LEGACY_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-tools/src/families/dispatch/credential.rs", 3),
     ("ua-tools/src/families/dispatch/mod.rs", 1),
     ("ua-tools/src/families/evidence.rs", 2),
-    ("ua-tools/src/families/export.rs", 2),
+    ("ua-tools/src/families/export.rs", 1),
     ("ua-tools/src/families/github/authz.rs", 4),
     ("ua-tools/src/families/github/mod.rs", 1),
     ("ua-tools/src/families/github/poll.rs", 1),

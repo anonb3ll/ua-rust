@@ -313,6 +313,24 @@ async fn workspace_events_land_on_the_callers_ledger() {
         h.count("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.fs.written' AND org_id = 'default'"),
         0
     );
+
+    // File exports also write only under org-b's root and land their ledger
+    // event on org-b's ledger (never `default`).
+    h.ok(&b, "task_add", json!({ "title": "Org B export task" })).await;
+    let exported = h.ok(&b, "export_tasks", json!({ "format": "json", "write_to_vault": true })).await;
+    let rel = exported["path"].as_str().expect("export file path");
+    assert!(h.org_b_ws.join(rel).is_file(), "export must land under org-b root: {exported}");
+    assert!(!h.default_ws.join(rel).exists(), "export must not touch default root: {exported}");
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.export.written' AND org_id = 'org-b'"),
+        1
+    );
+    assert_eq!(
+        h.count(
+            "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.export.written' AND org_id = 'default'"
+        ),
+        0
+    );
 }
 
 #[tokio::test]
@@ -345,4 +363,19 @@ async fn doctor_org_workspaces_row_reports_dormant_live_and_overlaps() {
     let c_row =
         c_doc["checks"].as_array().unwrap().iter().find(|c| c["capability"] == "org_workspaces").unwrap();
     assert_eq!(c_row["status"], "DORMANT", "{c_row}");
+
+    // 4. Symlink swap into default workspace -> MISCONFIGURED (overlap_ok: false),
+    // and non-default caller still sees no host path.
+    std::fs::remove_dir_all(&h.org_b_ws).unwrap();
+    std::os::unix::fs::symlink(&h.default_ws, &h.org_b_ws).unwrap();
+    let doc = h.ok(&human_default(), "system_doctor", json!({})).await;
+    let row = doc["checks"].as_array().unwrap().iter().find(|c| c["capability"] == "org_workspaces").unwrap();
+    assert_eq!(row["status"], "MISCONFIGURED", "{row}");
+    assert_eq!(row["orgs"][0]["overlap_ok"], false, "{row}");
+
+    let b_doc = h.ok(&agent_in(ORG_B, "builder-1"), "system_doctor", json!({})).await;
+    let b_row =
+        b_doc["checks"].as_array().unwrap().iter().find(|c| c["capability"] == "org_workspaces").unwrap();
+    assert_eq!(b_row["status"], "MISCONFIGURED", "{b_row}");
+    assert!(!b_row.to_string().contains(&h.default_ws.to_string_lossy().to_string()), "{b_row}");
 }

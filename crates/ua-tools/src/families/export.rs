@@ -114,7 +114,6 @@ async fn deliver(
     rows: usize,
     to_file: bool,
 ) -> UaResult<Value> {
-    let org = ctx.caller.org_id.as_str();
     let root = if to_file { Some(export_root(ctx)?) } else { None };
     let cap = if to_file { FILE_MAX_BYTES } else { INLINE_MAX_BYTES };
     if content.len() > cap {
@@ -136,9 +135,8 @@ async fn deliver(
         Ok(file.strip_prefix(&root).unwrap_or(&file).to_string_lossy().into_owned())
     })
     .await?;
-    // ORG-EVENT-DEFAULT: only a default-organization file export reaches
-    // here; the originator rule matches the other families' anyway.
-    let by = if org == ua_core::DEFAULT_ORG { ctx.caller.label.clone() } else { "system".to_string() };
+    let org = ctx.caller.org_id.clone();
+    let by = ctx.caller.label.clone();
     let rel = path.clone();
     ctx.hub
         .db()
@@ -146,7 +144,7 @@ async fn deliver(
             ledger::append(
                 tx,
                 EventInput::new(
-                    ua_core::DEFAULT_ORG,
+                    org,
                     "agent.export.written",
                     json!({ "kind": name, "path": rel, "rows": rows, "bytes": bytes }),
                 )

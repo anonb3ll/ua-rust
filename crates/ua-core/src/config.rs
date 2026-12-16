@@ -1465,9 +1465,20 @@ impl Config {
 
         let hub_paths: Vec<(String, PathBuf)> =
             self.hub_side_paths().into_iter().map(|(label, p)| (label, normalize_lexical(&p))).collect();
+        if !entries.is_empty() {
+            for (label, hub_path) in &hub_paths {
+                if !hub_path.is_absolute() {
+                    anyhow::bail!(
+                        "org_workspaces cannot be checked safely against relative hub path {label} ({}); \
+                         configure an absolute path",
+                        hub_path.display()
+                    );
+                }
+            }
+        }
         for (org, org_path) in &entries {
             for (label, hub_path) in &hub_paths {
-                if hub_path.is_absolute() && paths_overlap(org_path, hub_path) {
+                if paths_overlap(org_path, hub_path) {
                     anyhow::bail!(
                         "org_workspaces[{org:?}] ({}) overlaps hub path {label} ({})",
                         org_path.display(),
@@ -1891,6 +1902,26 @@ where
         OneOrMany::Many(v) => v,
     };
     Ok(items.into_iter().map(T::from).collect())
+}
+
+fn normalize_lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
 }
 
 #[cfg(test)]
@@ -2422,6 +2453,12 @@ provider_fallback = true
         c.org_workspaces.insert("org-b".into(), PathBuf::from("/srv/ua/dbdir/org-b"));
         c.check_org_workspaces().unwrap();
 
+        // 5b. Relative hub-side path fails closed when org_workspaces is non-empty.
+        let mut c = make();
+        c.read_roots.push(PathBuf::from("relative/read-root"));
+        c.org_workspaces.insert("org-b".into(), PathBuf::from("/srv/ua/orgs/org-b"));
+        assert!(c.check_org_workspaces().is_err(), "relative hub-side path must fail");
+
         // 6. TOML load expands leading `~/` and runs check_org_workspaces.
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("c.toml");
@@ -2441,24 +2478,4 @@ provider_fallback = true
         .unwrap();
         assert!(Config::load_inner(Some(&bad_file), false).is_err());
     }
-}
-
-fn normalize_lexical(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in p.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp.as_os_str());
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-fn paths_overlap(a: &Path, b: &Path) -> bool {
-    a.starts_with(b) || b.starts_with(a)
 }
