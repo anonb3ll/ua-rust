@@ -1097,7 +1097,7 @@ mod tests {
             tx.execute("INSERT INTO t (v) VALUES (1)", [])?;
             let outer_ev = crate::ledger::append(
                 tx,
-                EventInput::new("default", "agent.test.outer", serde_json::json!({ "ok": true }))
+                EventInput::new("default", "test.savepoint.outer", serde_json::json!({ "ok": true }))
                     .by("tester"),
             )?;
             assert!(outer_ev.is_some());
@@ -1107,8 +1107,12 @@ mod tests {
                     sp.execute("INSERT INTO t (v) VALUES (2)", [])?;
                     let inner_ev = crate::ledger::append(
                         sp,
-                        EventInput::new("default", "agent.test.inner", serde_json::json!({ "ok": false }))
-                            .by("tester"),
+                        EventInput::new(
+                            "default",
+                            "test.savepoint.inner",
+                            serde_json::json!({ "ok": false }),
+                        )
+                        .by("tester"),
                     )?;
                     assert!(inner_ev.is_some());
                     Err::<(), _>(UaError::internal("simulated inner failure"))
@@ -1125,14 +1129,16 @@ mod tests {
             let mut stmt = c.prepare("SELECT v FROM t ORDER BY v")?;
             let vals: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
             assert_eq!(vals, vec!["1", "3"], "rolled-back savepoint row must not persist");
-            let inner_count: i64 =
-                c.query_row("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.test.inner'", [], |r| {
-                    r.get(0)
-                })?;
-            let outer_count: i64 =
-                c.query_row("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.test.outer'", [], |r| {
-                    r.get(0)
-                })?;
+            let inner_count: i64 = c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE channel = 'test.savepoint.inner'",
+                [],
+                |r| r.get(0),
+            )?;
+            let outer_count: i64 = c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE channel = 'test.savepoint.outer'",
+                [],
+                |r| r.get(0),
+            )?;
             assert_eq!(inner_count, 0, "rolled-back savepoint ledger event must not persist");
             assert_eq!(outer_count, 1, "outer ledger event must persist");
             Ok(())
@@ -1143,9 +1149,12 @@ mod tests {
         while let Ok(ev) = rx.try_recv() {
             channels.push(ev.channel);
         }
-        assert!(channels.iter().any(|c| c == "agent.test.outer"), "outer event must broadcast: {channels:?}");
         assert!(
-            !channels.iter().any(|c| c == "agent.test.inner"),
+            channels.iter().any(|c| c == "test.savepoint.outer"),
+            "outer event must broadcast: {channels:?}"
+        );
+        assert!(
+            !channels.iter().any(|c| c == "test.savepoint.inner"),
             "rolled-back savepoint event must not broadcast: {channels:?}"
         );
     }
