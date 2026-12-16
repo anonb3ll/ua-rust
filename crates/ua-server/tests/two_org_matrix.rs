@@ -535,8 +535,8 @@ async fn row3() -> Verified {
     let a1 = agent(A, AGENT_1);
     m.ok(&a1, "session_start", json!({ "kind": "interactive" })).await?;
     let a_view = || async {
-        let roster = m.ok(&a1, "agent_list", json!({})).await?;
-        let sessions = m.ok(&a1, "session_list", json!({})).await?;
+        let roster = strip_clock_fields(m.ok(&a1, "agent_list", json!({})).await?);
+        let sessions = strip_clock_fields(m.ok(&a1, "session_list", json!({})).await?);
         Ok::<_, String>(format!("{roster} {sessions}"))
     };
     let before = a_view().await?;
@@ -885,6 +885,33 @@ async fn row14() -> Verified {
         .into())
 }
 
+/// Recursively drop wall-clock-derived elapsed counters (`duration_s`,
+/// `heartbeat_age_s`) from `agent_list` and `session_list` snapshots so a
+/// one-second tick between `before` and `after` does not look like a state
+/// mutation. Stored timestamps (`started_at`, `ended_at`, `last_heartbeat_at`,
+/// `last_seen`, `last_seen_at`) and every other field stay in the comparison.
+fn strip_clock_fields(mut v: Value) -> Value {
+    fn strip_in_place(val: &mut Value) {
+        match val {
+            Value::Object(map) => {
+                map.remove("duration_s");
+                map.remove("heartbeat_age_s");
+                for child in map.values_mut() {
+                    strip_in_place(child);
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    strip_in_place(child);
+                }
+            }
+            _ => {}
+        }
+    }
+    strip_in_place(&mut v);
+    v
+}
+
 /// Row 15: Present A's agent token to act as `agent-1` in B: refused; B's row,
 /// sessions and grants untouched.
 async fn row15() -> Verified {
@@ -896,8 +923,8 @@ async fn row15() -> Verified {
     let b1 = agent(B, AGENT_1);
     m.ok(&b1, "session_start", json!({ "kind": "interactive" })).await?;
     let b_view = || async {
-        let roster = m.ok(&b1, "agent_list", json!({})).await?;
-        let sessions = m.ok(&b1, "session_list", json!({})).await?;
+        let roster = strip_clock_fields(m.ok(&b1, "agent_list", json!({})).await?);
+        let sessions = strip_clock_fields(m.ok(&b1, "session_list", json!({})).await?);
         Ok::<_, String>(format!("{roster} {sessions}"))
     };
     let before = b_view().await?;
@@ -918,7 +945,8 @@ async fn row15() -> Verified {
     let status = resp.status();
     let body = text_body(resp).await;
     ensure(!status.is_success(), format!("A's token started a session naming {AGENT_1}: {status} {body}"))?;
-    ensure(b_view().await? == before, "B's agent-1 roster or sessions changed")?;
+    let after = b_view().await?;
+    ensure(after == before, format!("B's agent-1 roster or sessions changed: {before} -> {after}"))?;
     let who = json_body(m.send(get("/api/whoami", None, Some(token))).await).await;
     ensure(who["identity"] == "builder-a", format!("whoami with A's token: {who}"))?;
     Ok(format!(
