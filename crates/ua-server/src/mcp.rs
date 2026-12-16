@@ -253,10 +253,21 @@ impl UaMcp {
 }
 
 pub fn to_mcp_tool(def: &ToolDef) -> Tool {
-    let schema = match &def.input_schema {
+    let mut schema = match &def.input_schema {
         Value::Object(m) => m.clone(),
         _ => serde_json::Map::new(),
     };
+    if ua_tools::families::workspace::outputs::result_cap_eligible(def.name) {
+        let props = schema.entry("properties").or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Value::Object(map) = props {
+            map.entry(ua_tools::families::workspace::outputs::RESULT_CAP_OPT_OUT_ARG).or_insert_with(|| {
+                json!({
+                    "type": "boolean",
+                    "description": "Return full result inline (skip oversized handle)."
+                })
+            });
+        }
+    }
     let mut tool = Tool::new(def.name, def.description, Arc::new(schema));
     tool.annotations = Some(ToolAnnotations::new().read_only(def.read_only).destructive(def.always_gated));
     tool

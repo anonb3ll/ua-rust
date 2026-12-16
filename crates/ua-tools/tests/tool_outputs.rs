@@ -236,3 +236,167 @@ async fn bad_arguments_are_refused() {
         .unwrap_err();
     assert_eq!(e.code(), "not_found");
 }
+
+// --- C2 (#3072): generic oversized-result handle at Registry::call ---------------------
+
+/// Write a workspace file whose `fs_read` result exceeds a small configured
+/// result cap, returning the filename.
+fn write_large_file(env: &Env, name: &str, body: &str) {
+    std::fs::write(env.ws.join(name), body).unwrap();
+}
+
+#[tokio::test]
+async fn c2_oversized_mcp_result_returns_envelope_readable_via_tool_output_read() {
+    let env = setup_with(|c| c.tool_result_cap_bytes = 512);
+    let body = (0..120).map(|i| format!("record-{i:04}: payload-value-{i:04}\n")).collect::<String>();
+    write_large_file(&env, "large.txt", &body);
+
+    let r = env.ok("fs_read", json!({ "path": "large.txt" })).await;
+    assert_eq!(r["oversized"], true);
+    assert_eq!(r["tool"], "fs_read");
+    let handle = r["output_handle"].as_str().expect("oversized envelope carries output_handle").to_string();
+    assert!(handle.starts_with("out_"));
+    let bytes = r["bytes"].as_u64().expect("envelope carries byte count");
+    assert!(bytes > 512, "bytes={bytes}");
+    let preview = r["preview"].as_str().expect("envelope carries bounded preview");
+    assert!(!preview.is_empty() && preview.len() <= 512);
+    assert!(r["output_expires_at"].is_string());
+    assert_eq!(r["stored_truncated"], false);
+
+    // Paging and substring search work on the stored pretty-printed JSON.
+    let page = env.ok("tool_output_read", json!({ "handle": handle, "offset": 0, "limit": 20 })).await;
+    assert_eq!(page["tool"], "fs_read");
+    assert_eq!(page["stream"], "stdout");
+    assert!(!page["lines"].as_array().unwrap().is_empty());
+
+    let found = env.ok("tool_output_read", json!({ "handle": handle, "contains": "record-0115" })).await;
+    let lines = found["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0]["text"].as_str().unwrap().contains("payload-value-0115"));
+}
+
+#[tokio::test]
+async fn c2_full_output_opts_out_per_call_and_rejects_non_boolean() {
+    let env = setup_with(|c| c.tool_result_cap_bytes = 512);
+    let body = "alpha-beta-gamma\n".repeat(80);
+    write_large_file(&env, "optout.txt", &body);
+
+    let inline = env.ok("fs_read", json!({ "path": "optout.txt", "full_output": true })).await;
+    assert!(inline.get("oversized").is_none(), "full_output=true skips envelope: {inline}");
+    assert_eq!(inline["content"].as_str().unwrap(), body.trim_end_matches('\n'));
+    assert!(env.stored_content().is_empty(), "opt-out writes nothing to tool_outputs");
+
+    let bad = env
+        .call_as(&builder(), "fs_read", json!({ "path": "optout.txt", "full_output": "yes" }))
+        .await
+        .unwrap_err();
+    assert_eq!(bad.code(), "invalid_argument");
+}
+
+#[tokio::test]
+async fn c2_programmatic_adapters_and_disabled_caps_return_inline() {
+    let env = setup_with(|c| c.tool_result_cap_bytes = 512);
+    let body = "row-data-value\n".repeat(80);
+    write_large_file(&env, "adapter.txt", &body);
+
+    let expected = body.trim_end_matches('\n');
+    for transport in [Transport::Http, Transport::Cli, Transport::Ui, Transport::Internal, Transport::Slack] {
+        let who = Caller { transport, ..builder() };
+        let r = env.call_as(&who, "fs_read", json!({ "path": "adapter.txt" })).await.unwrap();
+        assert!(r.get("oversized").is_none(), "{transport:?} must stay inline");
+        assert_eq!(r["content"].as_str().unwrap(), expected);
+    }
+    assert!(env.stored_content().is_empty());
+
+    // Stdio IS an interactive agent transport, so it spills just like MCP.
+    let stdio = Caller { transport: Transport::Stdio, ..builder() };
+    let r = env.call_as(&stdio, "fs_read", json!({ "path": "adapter.txt" })).await.unwrap();
+    assert_eq!(r["oversized"], true);
+
+    // tool_result_cap_bytes = 0 disables generic spilling everywhere.
+    let off = setup_with(|c| c.tool_result_cap_bytes = 0);
+    write_large_file(&off, "off.txt", &body);
+    let r = off.ok("fs_read", json!({ "path": "off.txt" })).await;
+    assert!(r.get("oversized").is_none());
+    assert_eq!(r["content"].as_str().unwrap(), expected);
+
+    // tool_output_retention_hours = 0 fails open inline instead of dropping the result.
+    let no_ret = setup_with(|c| {
+        c.tool_result_cap_bytes = 512;
+        c.tool_output_retention_hours = 0;
+    });
+    write_large_file(&no_ret, "noret.txt", &body);
+    let r = no_ret.ok("fs_read", json!({ "path": "noret.txt" })).await;
+    assert!(r.get("oversized").is_none());
+    assert_eq!(r["content"].as_str().unwrap(), expected);
+}
+
+#[tokio::test]
+async fn c2_excluded_cursor_paged_tools_never_spill() {
+    let env = setup_with(|c| c.tool_result_cap_bytes = 64);
+    for i in 0..5 {
+        env.ok("task_add", json!({ "title": format!("Cursor paged task {i} with padding text") })).await;
+    }
+    let listed = env.ok("task_list", json!({ "status": "open" })).await;
+    assert!(listed.get("oversized").is_none(), "task_list keeps cursor paging: {listed}");
+    assert_eq!(listed["tasks"].as_array().unwrap().len(), 5);
+
+    let events = env.ok("event_log_query", json!({ "limit": 20 })).await;
+    assert!(events.get("oversized").is_none(), "event_log_query keeps cursor paging: {events}");
+    assert!(events["events"].is_array());
+}
+
+#[tokio::test]
+async fn c2_owner_and_org_isolation_and_secret_redaction_hold() {
+    let env = setup_with(|c| c.tool_result_cap_bytes = 512);
+    env.hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at)
+                 VALUES ('org-b', 'org-b', 'Org B', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let key = format!("AKIA{}", "Q7RZ3MN8VB2KX5TD");
+    let body = format!("token={key}\n{}", "padding-line-data\n".repeat(80));
+    write_large_file(&env, "secret.txt", &body);
+
+    let r = env.ok("fs_read", json!({ "path": "secret.txt" })).await;
+    assert_eq!(r["oversized"], true);
+    assert!(r["redactions"].as_u64().unwrap() >= 1);
+    assert!(!r["preview"].as_str().unwrap().contains(&key), "secret leaked into preview");
+    for stored in env.stored_content() {
+        assert!(!stored.contains(&key), "secret leaked into tool_outputs");
+    }
+
+    let handle = r["output_handle"].as_str().unwrap();
+    let other_agent = agent("builder-2", DEFAULT_ORG);
+    let same_label_other_org = agent("builder-1", "org-b");
+    let other_principal =
+        Caller { principal_kind: None, principal_id: Some("agent-other".into()), ..builder() };
+    for who in [&other_agent, &same_label_other_org, &other_principal] {
+        let e = env.call_as(who, "tool_output_read", json!({ "handle": handle })).await.unwrap_err();
+        assert_eq!(e.code(), "not_found", "{} in {}: {e}", who.label, who.org_id);
+    }
+    // Owner reads cleanly.
+    let own = env.ok("tool_output_read", json!({ "handle": handle, "contains": "token=" })).await;
+    assert_eq!(own["lines"].as_array().unwrap().len(), 1);
+    assert!(!own["lines"][0]["text"].as_str().unwrap().contains(&key));
+}
+
+#[test]
+fn c2_no_builtin_tool_declares_full_output_argument() {
+    let reg = builtin_registry();
+    let key = ua_tools::families::workspace::outputs::RESULT_CAP_OPT_OUT_ARG;
+    for def in reg.all() {
+        let declared = def
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|p| p.contains_key(key));
+        assert!(!declared, "tool {} declares reserved opt-out arg {key}", def.name);
+    }
+}

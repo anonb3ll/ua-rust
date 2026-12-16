@@ -180,9 +180,13 @@ autonomy_max_cost_cents = 1000.0
 # dispatch_reaper_interval_s = 100
 # dispatch_log_retention_days = 30
 
-# Hours run_cmd keeps output it cut short, readable through its output_handle
-# with tool_output_read (redacted, up to 4 MiB per stream). 0 = keep nothing.
+# Hours stored tool outputs (run_cmd's output_handle and generic oversized
+# tool results, readable through tool_output_read) are kept (redacted, up to
+# 4 MiB per stream). 0 = keep nothing.
 # tool_output_retention_hours = 24
+# Max serialized JSON bytes returned inline on MCP/stdio before storing behind
+# an output_handle envelope (0 = off; HTTP/CLI/UI adapters are always inline).
+# tool_result_cap_bytes = 262144
 
 # Semantic memory embeddings (docs/memory.md). See [memory] below for backend
 # selection; API keys for openai_compat come exclusively from UA_EMBED_API_KEY

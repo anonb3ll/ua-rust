@@ -15,6 +15,17 @@ fn every_builtin_tool_carries_read_only_and_destructive_hints() {
         assert_eq!(ann.read_only_hint, Some(def.read_only), "{}: readOnlyHint", def.name);
         assert_eq!(ann.destructive_hint, Some(def.always_gated), "{}: destructiveHint", def.name);
         assert!(!(def.read_only && def.always_gated), "{} is both read-only and destructive", def.name);
+        let has_opt_out = tool
+            .input_schema
+            .get("properties")
+            .and_then(|p| p.get(ua_tools::families::workspace::outputs::RESULT_CAP_OPT_OUT_ARG))
+            .is_some();
+        assert_eq!(
+            has_opt_out,
+            ua_tools::families::workspace::outputs::result_cap_eligible(def.name),
+            "{}: MCP full_output schema matches eligibility",
+            def.name
+        );
         n += 1;
     }
     assert!(n > 100, "only {n} tools registered");
