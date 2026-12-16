@@ -10,9 +10,10 @@
 //!   credential names no principal id (stdio, an unauthenticated local
 //!   caller, the CLI) is recorded as `principal_kind` `user` when it is a
 //!   verified person and `agent` otherwise, with its label as
-//!   `principal_id`. Only an operator (`ua_org::authz`, `Authority::Operator`
-//!   in the caller's organization) may name another principal, and only an
-//!   operator may record `source: "manual_reconcile"`.
+//!   `principal_id`. Only an operator of the caller's organization
+//!   (`ua_org::authz::holds_org_operator`: the hub operator in the default
+//!   organization, the organization's owner in any other) may name another
+//!   principal, and only an operator may record `source: "manual_reconcile"`.
 //! - **A run is fenced to its principal.** A `run_id` that already has a row
 //!   of another principal in the organization is refused (`run_fenced`)
 //!   unless the caller is an operator; the check is judged against the
@@ -32,7 +33,6 @@ use ua_core::{Caller, UaError, UaResult};
 use ua_cost::{
     Billing, BudgetScope, GroupBy, NewEvent, NewOverride, Principal, Rounding, RunFence, Source, Tokens,
 };
-use ua_org::authz::{Authority, Authz};
 use ua_store::{WriteTx, cost_events};
 
 use crate::approvals::{self, GateOutcome};
@@ -233,9 +233,26 @@ pub struct RollupArgs {
     pub until: Option<String>,
 }
 
-/// Whether `caller` is an operator of its own organization.
-fn operator(ctx: &ToolCtx) -> bool {
-    Authz::new(ctx.hub.cfg()).holds(&ctx.caller, &[Authority::Operator], &ctx.caller.org_id)
+/// Whether `caller` is an operator of its own organization: the hub
+/// operator in the default organization, the organization's owner in any
+/// other ([`ToolCtx::org_operator`]). A failed membership read is an error,
+/// never a narrower answer.
+fn operator(ctx: &ToolCtx) -> UaResult<bool> {
+    ctx.org_operator(&ctx.caller.org_id)
+}
+
+/// Re-check [`operator`] on the writing transaction, for a write that relied
+/// on it: a membership changed since the first check acts no more.
+fn still_operator(
+    tx: &rusqlite::Connection,
+    cfg: &ua_core::Config,
+    caller: &Caller,
+    what: &str,
+) -> UaResult<()> {
+    if ua_org::authz::holds_org_operator(tx, cfg, caller, &caller.org_id)? {
+        return Ok(());
+    }
+    Err(operator_required(what))
 }
 
 /// The principal a caller's own spend is attributed to (see the module
@@ -294,7 +311,7 @@ pub(crate) fn halt_run_for_budget(
 }
 
 async fn record(ctx: ToolCtx, a: RecordArgs) -> UaResult<Value> {
-    let is_operator = operator(&ctx);
+    let is_operator = operator(&ctx)?;
     let source = Source::from(a.source);
     if source == Source::ManualReconcile && !is_operator {
         return Err(operator_required("source manual_reconcile"));
@@ -341,10 +358,14 @@ async fn record(ctx: ToolCtx, a: RecordArgs) -> UaResult<Value> {
     let originator = ctx.caller.label.clone();
     let fence = if is_operator { RunFence::Waived } else { RunFence::Enforced };
     let now = jiff::Timestamp::now();
+    let (cfg, caller) = (ctx.hub.cfg().clone(), ctx.caller.clone());
     let (rec, budget_warnings, budget_stop) = ctx
         .hub
         .db()
         .write_async(move |tx| {
+            if is_operator {
+                still_operator(tx, &cfg, &caller, "recording spend with operator authority")?;
+            }
             let rec = ua_cost::record(tx, &ev, &originator, fence)?;
             let mut warnings = Vec::new();
             let mut stopped = false;
@@ -453,7 +474,7 @@ pub struct OverrideRevokeArgs {
 
 async fn budget_status(ctx: ToolCtx, a: BudgetStatusArgs) -> UaResult<Value> {
     let budgets = crate::policy::loaded_budgets(ctx.hub.cfg())?;
-    let is_op = operator(&ctx);
+    let is_op = operator(&ctx)?;
     let own = own_principal(&ctx.caller);
     let target_pid = trimmed(a.principal_id);
     let target_label = trimmed(a.agent_label);
@@ -615,7 +636,7 @@ async fn budget_override_request(ctx: ToolCtx, a: OverrideRequestArgs) -> UaResu
 }
 
 async fn budget_override_revoke(ctx: ToolCtx, a: OverrideRevokeArgs) -> UaResult<Value> {
-    if !operator(&ctx) {
+    if !operator(&ctx)? {
         return Err(operator_required("revoking a budget override"));
     }
     let override_id = a.override_id.trim().to_string();
@@ -628,7 +649,13 @@ async fn budget_override_revoke(ctx: ToolCtx, a: OverrideRevokeArgs) -> UaResult
     let (row, ledger_ulid) = ctx
         .hub
         .db()
-        .write_async(move |tx| ua_cost::revoke_override(tx, &org, &override_id, now, &originator))
+        .write_async({
+            let (cfg, caller) = (ctx.hub.cfg().clone(), ctx.caller.clone());
+            move |tx| {
+                still_operator(tx, &cfg, &caller, "revoking a budget override")?;
+                ua_cost::revoke_override(tx, &org, &override_id, now, &originator)
+            }
+        })
         .await?;
     Ok(json!({
         "ok": true,
@@ -659,7 +686,7 @@ async fn rollup(ctx: ToolCtx, a: RollupArgs) -> UaResult<Value> {
         return Err(UaError::invalid(format!("since ({since}) must be before until ({until})")));
     }
     let org = ctx.caller.org_id.clone();
-    let own = (!operator(&ctx)).then(|| own_principal(&ctx.caller));
+    let own = (!operator(&ctx)?).then(|| own_principal(&ctx.caller));
     let scope = if own.is_some() { "own" } else { "org" };
     let (s, u, o) = (since.clone(), until.clone(), org.clone());
     let mut out = ctx
@@ -788,8 +815,9 @@ pub fn register(r: &mut Registry) {
     r.add(
         tool(
             "budget_override_revoke",
-            "Operator only (human Authority::Operator): revoke an active budget override early in the \
-             caller's organization and append agent.budget.override_revoked.",
+            "Operator only (a human operator, or the organization's owner outside the default \
+             organization): revoke an active budget override early in the caller's organization and append \
+             agent.budget.override_revoked.",
             budget_override_revoke,
         )
         .family("cost"),

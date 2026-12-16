@@ -107,11 +107,20 @@ pub struct KillSwitchArgs {
 
 /// Authorize toggling the kill switch for `global` vs `target_org`.
 ///
-/// Always routes through [`ua_org::authz::Authz`] (`Authority::Operator`).
 /// Global scope and cross-org targeting require hub-wide (`DEFAULT_ORG`)
-/// operator authority; same-org toggling admits an operator of `target_org`
-/// (or a hub-wide operator).
-fn require_toggle_authority(cfg: &Config, caller: &Caller, global: bool, target_org: &str) -> UaResult<()> {
+/// operator authority ([`ua_org::authz::Authz`], `Authority::Operator`).
+/// Same-org toggling admits operator authority over `target_org`'s own rows
+/// ([`ua_org::authz::holds_org_operator`]: the hub operator in the default
+/// organization, the organization's active owner in any other), or a
+/// hub-wide operator. `c` reads the caller's membership; the toggle calls
+/// this before its write and again inside the writing transaction.
+fn require_toggle_authority(
+    c: &Connection,
+    cfg: &Config,
+    caller: &Caller,
+    global: bool,
+    target_org: &str,
+) -> UaResult<()> {
     verified(caller, "dispatch_kill_switch")?;
     let authz = Authz::new(cfg);
     let hub_op = authz.holds(caller, &[Authority::Operator], ua_core::DEFAULT_ORG);
@@ -125,14 +134,15 @@ fn require_toggle_authority(cfg: &Config, caller: &Caller, global: bool, target_
         return Ok(());
     }
     let allowed = if target_org == caller.org_id {
-        authz.holds(caller, &[Authority::Operator], target_org) || hub_op
+        hub_op || ua_org::authz::holds_org_operator(c, cfg, caller, target_org)?
     } else {
         hub_op
     };
     if !allowed {
         return Err(UaError::denied(
             "operator_authorization_required",
-            "dispatch_kill_switch requires an operator (a verified human) for the target organization",
+            "dispatch_kill_switch requires an operator for the target organization (a verified human \
+             operator, or the organization's owner)",
         ));
     }
     Ok(())
@@ -224,7 +234,7 @@ async fn toggle(ctx: ToolCtx, a: KillSwitchArgs, halted: bool) -> UaResult<Value
         return Err(UaError::invalid("org_id cannot be set when scope is \"global\""));
     }
     let target_org = requested_org.unwrap_or(&ctx.caller.org_id).to_string();
-    require_toggle_authority(ctx.hub.cfg(), &ctx.caller, global, &target_org)?;
+    ctx.hub.db().read(|c| require_toggle_authority(c, ctx.hub.cfg(), &ctx.caller, global, &target_org))?;
 
     let reason = a.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
         UaError::invalid(format!("reason is required for action {:?}", if halted { "halt" } else { "clear" }))
@@ -243,11 +253,15 @@ async fn toggle(ctx: ToolCtx, a: KillSwitchArgs, halted: bool) -> UaResult<Value
     let target_for_tx = target_org.clone();
     let actor_for_tx = actor.clone();
     let ts_for_tx = ts.clone();
+    let (cfg_for_tx, caller_for_tx) = (ctx.hub.cfg().clone(), ctx.caller.clone());
 
     let (row, changed, event_ulid, live_runs, halted_node_items) = ctx
         .hub
         .db()
         .write_async(move |tx| {
+            // Re-read on the writing transaction: a membership changed since
+            // the check above (an owner demoted or removed) acts no more.
+            require_toggle_authority(tx, &cfg_for_tx, &caller_for_tx, global, &target_for_tx)?;
             let scope_org = if global {
                 None
             } else {

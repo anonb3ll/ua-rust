@@ -474,8 +474,9 @@ pub(crate) async fn work_proposal_file(ctx: ToolCtx, a: FileArgs) -> UaResult<Va
     let (who, filing_for_self) = match verified(&ctx.caller) {
         Some(v) => {
             // Filing for another identity is operator authority in the
-            // caller's organization (the default organization only, today).
-            let human = Authz::new(ctx.hub.cfg()).holds(&ctx.caller, &[Authority::Operator], &org);
+            // caller's organization: the hub operator in the default
+            // organization, the organization's owner in any other.
+            let human = ctx.org_operator(&org)?;
             match named {
                 Some(p) if !p.eq_ignore_ascii_case(v) && !human => {
                     return Err(UaError::denied(
@@ -504,10 +505,19 @@ pub(crate) async fn work_proposal_file(ctx: ToolCtx, a: FileArgs) -> UaResult<Va
     }
     let clean = a.items.iter().enumerate().map(|(i, it)| clean_item(it, i)).collect::<UaResult<Vec<_>>>()?;
     let id = format!("wp_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    let (cfg, caller) = (ctx.hub.cfg().clone(), ctx.caller.clone());
     ctx.hub
         .db()
         .write_async(move |tx| {
             require_org(tx, &org)?;
+            // Filing for another identity rested on operator authority:
+            // re-read it on the writing transaction.
+            if !filing_for_self && !ua_org::authz::holds_org_operator(tx, &cfg, &caller, &org)? {
+                return Err(UaError::denied(
+                    "identity_mismatch",
+                    format!("caller {:?} no longer holds operator authority to file as {who:?}", caller.label),
+                ));
+            }
             let ts = now();
             tx.execute(
                 "INSERT INTO work_proposals (org_id, id, title, proposer, status, reporting_mode, created_at, \
