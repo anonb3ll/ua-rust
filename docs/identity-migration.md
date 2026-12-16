@@ -2298,9 +2298,17 @@ call; it is never carried on the caller and never hub authority.
   cross-organization target with `org_mismatch`), then reads the caller's live
   membership in `caller.org_id` — default or non-default — refusing with
   `membership_required`, `organization_suspended` or `role_required`.
-  `approval_resolve` remains default-only (M5 work), so a non-default
-  organization's `org_settings_update` can only succeed after an approved
-  approval row. `a_role_refusal_names_its_reason_and_scopes_role_authority_to_the_callers_organization`
+  `require_same_org` itself is organization equality too (`#3102`), while the
+  four hub `Authority` variants keep their own `default`-only guard.
+  `approval_resolve` in a non-default organization is decided by that
+  organization's people through their membership role: a verified person
+  session with a user principal, active membership, and a role in the
+  organization's `approval_roles` setting (default `["org_owner"]`; writer
+  roles only, `auditor` refused, changed only by an `org_owner` through
+  `org_settings_update`). An `org_owner` may resolve its own request in its
+  own organization (`self_approved: true` on the event). `default` keeps the
+  verified-human rule.
+  `a_role_refusal_names_its_reason_and_scopes_role_authority_to_the_callers_organization`
   in `crates/ua-org/tests/humans.rs` pins this behavior.
 
 Role to authority, as built:

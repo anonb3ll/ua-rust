@@ -420,6 +420,10 @@ pub fn schema_parts() -> Vec<Part> {
     // generated organization triggers and no-move guards.
     parts.push(ua_store::dispatch_halt::DISPATCH_RUN_HALT_PART.into());
     parts.push(ua_store::dispatch_halt::DISPATCH_RUN_HALT_TENANT_PART.into());
+    // Per-organization approver roles for approvals in a non-default
+    // organization (`approval_roles`, task #3102). One additive column on
+    // `orgs`, after every part that creates or alters the table.
+    parts.push(ua_org::schema::ORG_APPROVAL_ROLES_PART.into());
     parts
 }
 

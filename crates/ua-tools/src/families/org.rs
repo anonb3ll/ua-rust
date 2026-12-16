@@ -109,8 +109,16 @@ struct ServiceArgs {
 #[serde(deny_unknown_fields)]
 struct SettingsUpdateArgs {
     /// Whether this organization permits sending memory notes and queries to a
-    /// non-loopback embedding endpoint. Defaults to false.
-    allow_remote_embedder: bool,
+    /// non-loopback embedding endpoint. Omit to leave it unchanged; defaults to
+    /// false when the organization has never set it.
+    #[serde(default)]
+    allow_remote_embedder: Option<bool>,
+    /// Roles whose membership in this organization may resolve its approvals
+    /// (task #3102): any of `org_owner`, `org_admin`, `team_lead`, `member`
+    /// (an `auditor` cannot approve). Omit to leave the setting unchanged; a
+    /// new organization defaults to `["org_owner"]`.
+    #[serde(default)]
+    approval_roles: Option<Vec<String>>,
 }
 
 /// The organization's agents, with their ids, for the registry findings.
@@ -231,7 +239,10 @@ async fn service(ctx: ToolCtx, args: ServiceArgs) -> UaResult<Value> {
 async fn settings_update(ctx: ToolCtx, args: SettingsUpdateArgs) -> UaResult<Value> {
     let org = ctx.caller.org_id.clone();
     let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
-    let input = UpdateOrgSettings { allow_remote_embedder: args.allow_remote_embedder };
+    let input = UpdateOrgSettings {
+        allow_remote_embedder: args.allow_remote_embedder,
+        approval_roles: args.approval_roles,
+    };
     let outcome = ctx
         .hub
         .db()
@@ -300,10 +311,14 @@ pub fn register(r: &mut Registry) {
     r.add(
         tool(
             "org_settings_update",
-            "Update organization settings for the caller's organization (currently \
-             allow_remote_embedder) and append an agent.org.settings ledger event with old and new \
-             values. Requires a verified human operator and always needs a one-time human approval. \
-             The organization is the caller's, never an argument. Returns {changed, settings}.",
+            "Update organization settings for the caller's organization: currently \
+             allow_remote_embedder (whether remote embedding endpoints are permitted) and \
+             approval_roles (the membership roles that may resolve this organization's \
+             approvals; default [\"org_owner\"]). Requires a verified owner of the \
+             organization (hub owner in default, or an org_owner person session) and always \
+             needs a one-time human approval. Appends an agent.org.settings ledger event with \
+             old and new values. The organization is the caller's, never an argument. Returns \
+             {changed, settings}.",
             settings_update,
         )
         .family("org")

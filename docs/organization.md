@@ -990,12 +990,23 @@ token issuance off until these proofs pass.
   organization's approval exactly as a missing id on every transport (MCP,
   HTTP, UI, CLI, Slack all resolve through it). Every existing resolver rule
   holds (`not_human`, `self_approval`, `resolver_mismatch`, Slack's
-  `can_approve`); approving, and a human's deny or revoke, also needs
-  `ua_org::authz::require_same_org`, which admits only the default
-  organization until memberships exist (a human identity is hub
-  configuration, so it always resolves there), so another organization's
-  approvals can be withdrawn by their requester but approved by no one yet:
-  fail closed. A gate or request for an organization `orgs` does not hold
+  `can_approve`). In `default`, approving and a human's deny or revoke keep
+  the verified-human rule. In any other organization, a decision by someone
+  other than the requester is made by its own people through their membership
+  role (`#3102`): a verified person session with a user principal, an active
+  membership in the organization, and a role in the organization's
+  `approval_roles` setting (default `["org_owner"]`; writer roles
+  `org_owner`, `org_admin`, `team_lead`, `member`, never `auditor`, changed
+  only by an `org_owner`). A role outside that set is refused
+  `role_required`. An `org_owner` may also resolve its own request in its
+  own organization (owner decision 2026-12-16): the self-approval block does
+  not apply to it there and the resolved event records `self_approved: true`;
+  other configured approver roles still cannot approve their own requests.
+  This exemption is the approval's own rule only: a deliverable file release
+  keeps its independent-approver check (`require_independent` in
+  `deliverables/files.rs`), so a producer/requester still does not release
+  its own file.
+  Requester withdrawal (deny or revoke by the requester) stays open. A gate or request for an organization `orgs` does not hold
   is refused (`unknown_organization`) before anything changes. The
   `agent.approval.*` events are `ORG-EVENT-DEFAULT` sites; for an approval
   outside the default organization `requested_by` and `resolved_by` are
@@ -2422,6 +2433,7 @@ which records an `agent.org.settings` ledger event with the old and new values:
 | `memory_default_visibility` | `'private'`; `'org'` for `'default'` | `org_admin` |
 | `self_organization` | on | `org_admin` |
 | `proposal_daily_limit` | 10 | `org_admin` |
+| `approval_roles` | `["org_owner"]` | `org_owner` only; writer roles `org_owner`, `org_admin`, `team_lead`, `member`, never `auditor`, at least one |
 | `memory_consolidator_label` | none | `org_admin`; must be an agent of the org |
 | `allow_remote_embedder` | off | `org_owner` (currently uses transitional `Authority::Operator` + `always_gated`; must map to `OrgRole { min: OrgOwner }`, not `OrgAdmin`, when memberships land) |
 

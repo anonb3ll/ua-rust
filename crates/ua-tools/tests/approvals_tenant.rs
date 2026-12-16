@@ -8,10 +8,10 @@
 //!
 //! A second organization is created at the storage level, as no tool creates
 //! one yet, and its callers are built by hand. Organization-B approvals are
-//! parked through the gate with an organization-B caller. An organization-B
-//! *pass* (an approved row) cannot be made through the tools while
-//! `ua_org::authz` admits only the default organization's humans, so the
-//! tests that need one seed it by SQL and say so.
+//! parked through the gate with an organization-B caller. Since #3102 an
+//! organization-B person session whose membership role is in
+//! `orgs.approval_roles` can approve through the tools; the tests that need a
+//! pass with a chosen `resolved_at` still seed it by SQL and say so.
 
 #[path = "common/legacy_identity.rs"]
 mod legacy_identity;
@@ -138,7 +138,8 @@ impl H {
     }
 
     /// Seed an approved, unconsumed pass of `org` resolved at `resolved_at`
-    /// (no tool can approve outside the default organization yet).
+    /// (pinned timestamp; since #3102 an org approver can also approve
+    /// through the tools, see approvals_tenant's organization_b test).
     fn seed_pass(&self, org: &str, requester: &str, title: &str, resolved_at: &str) -> i64 {
         let payload = approvals::canonical_payload(&json!({ "title": title }));
         let (org, requester, resolved_at) = (org.to_string(), requester.to_string(), resolved_at.to_string());
@@ -521,17 +522,23 @@ async fn organization_b_writes_land_in_organization_b() {
         .unwrap();
     assert_eq!(h.org_of(state.approval_id()), ORG_B);
 
-    // Until memberships exist, `ua_org::authz` admits only default-organization
-    // humans, so an organization-B human cannot approve, deny or revoke an
-    // organization-B approval; it stays pending.
+    // `default`'s human cannot read org-b's approval; an organization-B
+    // caller without a person session (an unbound human label) is refused
+    // `not_human` (#3102: a non-default organization is decided by its own
+    // people through their membership roles); the row stays pending.
     let before = h.snapshot();
     for decision in ["approve", "deny"] {
         let e = h
             .call(&human(ORG_B), "approval_resolve", json!({ "id": b, "decision": decision }))
             .await
             .unwrap_err();
-        assert_eq!(reason(&e), "org_mismatch", "{decision}: {e}");
+        assert_eq!(reason(&e), "not_human", "{decision}: {e}");
     }
+    let e = h
+        .call(&human(DEFAULT_ORG), "approval_resolve", json!({ "id": b, "decision": "approve" }))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&e), "not_found", "another organization's approval answers as missing");
     assert_eq!(h.snapshot(), before);
     // Every existing rule still holds before that: an agent cannot approve.
     let e = h

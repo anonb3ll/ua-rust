@@ -31,6 +31,7 @@ fn db() -> Db {
         Part::from(ua_store::ledger::META_SCHEMA),
         Part::from(ua_store::org::STORE_PART),
         Part::from(ua_org::SCHEMA),
+        Part::from(ua_org::ORG_APPROVAL_ROLES_PART),
         Part::from(PAIR_COLUMNS),
     ])
     .unwrap()
@@ -266,7 +267,14 @@ fn update_settings_scopes_changes_and_ledger_events_to_the_target_org() {
     // Flip `org-b` on: `org-b` updates, `default` stays off, ledger records `org-b` only
     // in `org-b`'s own ledger (leaving `default`'s ledger untouched).
     let enabled = db
-        .write(|tx| update_settings(tx, "org-b", UpdateOrgSettings { allow_remote_embedder: true }, "op-b"))
+        .write(|tx| {
+            update_settings(
+                tx,
+                "org-b",
+                UpdateOrgSettings { allow_remote_embedder: Some(true), approval_roles: None },
+                "op-b",
+            )
+        })
         .unwrap();
     assert!(enabled.changed);
     assert!(enabled.value.allow_remote_embedder);
@@ -303,7 +311,14 @@ fn update_settings_scopes_changes_and_ledger_events_to_the_target_org() {
 
     // Flip `org-b` back off: `org-b` returns to 0, `default` remains 0.
     let disabled = db
-        .write(|tx| update_settings(tx, "org-b", UpdateOrgSettings { allow_remote_embedder: false }, "op-b"))
+        .write(|tx| {
+            update_settings(
+                tx,
+                "org-b",
+                UpdateOrgSettings { allow_remote_embedder: Some(false), approval_roles: None },
+                "op-b",
+            )
+        })
         .unwrap();
     assert!(disabled.changed);
     assert!(!disabled.value.allow_remote_embedder);

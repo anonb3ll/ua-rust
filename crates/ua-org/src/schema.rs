@@ -86,6 +86,16 @@ pub fn schema_parts() -> Vec<SchemaPart> {
     vec![SCHEMA]
 }
 
+/// `organization.v2.org_approval_roles` (task #3102): the roles whose
+/// membership in an organization may resolve its approvals there, a JSON
+/// array of writer roles (`["org_owner"]` by default). One additive column on
+/// `orgs`; the registry validates values in `update_settings`.
+pub const ORG_APPROVAL_ROLES_PART: SchemaPart = SchemaPart {
+    name: "organization.v2.org_approval_roles",
+    sql: "ALTER TABLE orgs ADD COLUMN approval_roles TEXT NOT NULL DEFAULT '[\"org_owner\"]' \
+          CHECK (json_valid(approval_roles) AND json_type(approval_roles) = 'array');",
+};
+
 /// The name of [`PEOPLE_PART`].
 pub const PEOPLE_PART_NAME: &str = "organization.v2.people";
 

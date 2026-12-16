@@ -25,6 +25,8 @@ use ua_core::names::{self, NameKind};
 use ua_core::{Profile, UaError, UaResult};
 use ua_store::org::{ActorPair, NewSeat, OfficeRow, OrgRead, OrgWrite, RoleRow};
 
+use crate::authz::OrgRole;
+
 /// Ledger channel for a registry change. The payload's `kind` says which.
 pub const CHANNEL: &str = "agent.org.registry";
 
@@ -556,12 +558,39 @@ pub fn register_service(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OrgSettings {
     pub allow_remote_embedder: bool,
+    /// Roles whose membership in this organization may resolve approvals
+    /// there (task #3102). Default `["org_owner"]`.
+    pub approval_roles: Vec<String>,
 }
 
-/// Input for [`update_settings`].
+/// Input for [`update_settings`]. A `None` field leaves that setting as it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateOrgSettings {
-    pub allow_remote_embedder: bool,
+    pub allow_remote_embedder: Option<bool>,
+    pub approval_roles: Option<Vec<String>>,
+}
+
+/// Validate and canonicalize an organization's approver roles: at least one,
+/// unique, only writer roles (`org_owner`, `org_admin`, `team_lead`,
+/// `member`; never an `auditor`), strongest first as [`OrgRole::ALL`].
+pub fn validate_approver_roles(roles: &[String]) -> UaResult<Vec<String>> {
+    let mut chosen: Vec<OrgRole> = Vec::new();
+    for raw in roles {
+        let role = OrgRole::parse(raw.trim())
+            .ok_or_else(|| UaError::invalid(format!("approval roles: unknown role {raw:?}")))?;
+        if role == OrgRole::Auditor {
+            return Err(UaError::invalid("approval roles: an auditor reads only and cannot approve"));
+        }
+        if chosen.contains(&role) {
+            return Err(UaError::invalid(format!("approval roles: duplicate role {}", role.as_str())));
+        }
+        chosen.push(role);
+    }
+    if chosen.is_empty() {
+        return Err(UaError::invalid("approval roles must name at least one role"));
+    }
+    chosen.sort_by_key(|r| OrgRole::ALL.iter().position(|x| x == r).unwrap_or(usize::MAX));
+    Ok(chosen.into_iter().map(|r| r.as_str().to_string()).collect())
 }
 
 /// Update organization settings on `orgs` and append an `agent.org.settings`
@@ -572,22 +601,42 @@ pub fn update_settings(
     input: UpdateOrgSettings,
     actor: &str,
 ) -> UaResult<Outcome<OrgSettings>> {
-    let old = repo.allow_remote_embedder(org_id)?;
-    let new = input.allow_remote_embedder;
-    if old == new {
-        return Ok(Outcome { changed: false, value: OrgSettings { allow_remote_embedder: old } });
+    if input.allow_remote_embedder.is_none() && input.approval_roles.is_none() {
+        return Err(UaError::invalid("nothing to update: pass allow_remote_embedder or approval_roles"));
     }
-    repo.set_allow_remote_embedder(org_id, new)?;
+    let old_embedder = repo.allow_remote_embedder(org_id)?;
+    let old_roles = repo.approval_roles(org_id)?;
+    let new_embedder = input.allow_remote_embedder.unwrap_or(old_embedder);
+    let new_roles = match input.approval_roles {
+        Some(roles) => validate_approver_roles(&roles)?,
+        None => old_roles.clone(),
+    };
+    if old_embedder == new_embedder && old_roles == new_roles {
+        return Ok(Outcome {
+            changed: false,
+            value: OrgSettings { allow_remote_embedder: old_embedder, approval_roles: old_roles },
+        });
+    }
+    if old_embedder != new_embedder {
+        repo.set_allow_remote_embedder(org_id, new_embedder)?;
+    }
+    if old_roles != new_roles {
+        repo.set_approval_roles(org_id, &new_roles)?;
+    }
     repo.record(
         org_id,
         SETTINGS_CHANNEL,
         json!({
             "org_id": org_id,
-            "allow_remote_embedder": { "old": old, "new": new },
+            "allow_remote_embedder": { "old": old_embedder, "new": new_embedder },
+            "approval_roles": { "old": old_roles, "new": new_roles },
         }),
         actor,
     )?;
-    Ok(Outcome { changed: true, value: OrgSettings { allow_remote_embedder: new } })
+    Ok(Outcome {
+        changed: true,
+        value: OrgSettings { allow_remote_embedder: new_embedder, approval_roles: new_roles },
+    })
 }
 
 fn refuse_service(repo: &mut impl OrgRead, org_id: &str, label: &str) -> UaResult<()> {

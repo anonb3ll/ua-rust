@@ -266,6 +266,9 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
             // the receipt needs when the label is redacted (#2880). Absent on
             // a decision recorded before the field existed.
             ("resolver_is_requester", Bool),
+            // An org_owner approving its own request in its own organization
+            // (owner decision 2026-12-16, #3102). Absent otherwise.
+            ("self_approved", Bool),
             ("actor", Actor),
         ],
     ),

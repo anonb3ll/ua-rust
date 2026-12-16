@@ -1068,6 +1068,97 @@ fn resolver_is_requester(
     }
 }
 
+/// The membership roles configured to decide approvals in `org`
+/// (`orgs.approval_roles`, default `[org_owner]`; task #3102).
+fn approval_roles_of(c: &rusqlite::Connection, org: &str) -> UaResult<Vec<String>> {
+    ua_store::org::OrgRead::approval_roles(&mut ua_store::org::SqliteOrg::new(c), org)
+}
+
+/// Why `caller` may not decide an approval of `row`, or `None` when it may
+/// (task #3102). In `default`: a verified human, as before. In any other
+/// organization: a verified session with a user principal whose live
+/// membership there is active and holds a role in that organization's
+/// configured approver roles (`approval_roles`, default `[org_owner]`).
+fn approver_refusal(
+    c: &rusqlite::Connection,
+    row: &ApprovalRow,
+    caller: &Caller,
+) -> UaResult<Option<UaError>> {
+    if caller.org_id != row.org_id {
+        return Ok(Some(UaError::denied(
+            "org_mismatch",
+            format!(
+                "refusing to decide an approval of organization {:?} as a caller in {:?}",
+                row.org_id, caller.org_id
+            ),
+        )));
+    }
+    if row.org_id == ua_core::DEFAULT_ORG {
+        if ua_org::authz::human(caller) {
+            return Ok(None);
+        }
+        return Ok(Some(UaError::denied(
+            "not_human",
+            "only a verified human operator can approve (a human bearer token, or `ua call --label <human>` on the hub host)",
+        )));
+    }
+    if !ua_org::authz::person(caller) || ua_org::authz::person_user_id(caller).is_none() {
+        return Ok(Some(UaError::denied(
+            "not_human",
+            format!(
+                "only a verified person session of the organization can decide its approvals; {:?} is not one",
+                caller.label
+            ),
+        )));
+    }
+    let Some(m) = ua_org::authz::caller_membership(c, caller)? else {
+        return Ok(Some(UaError::denied(
+            "membership_required",
+            format!(
+                "{:?} holds no membership that signs in to organization {:?}",
+                caller.label, caller.org_id
+            ),
+        )));
+    };
+    if !m.org_active {
+        return Ok(Some(UaError::denied(
+            "organization_suspended",
+            format!("organization {:?} is suspended; no member may decide its approvals", caller.org_id),
+        )));
+    }
+    let roles = approval_roles_of(c, &row.org_id)?;
+    if roles.iter().any(|r| r == m.role.as_str()) {
+        return Ok(None);
+    }
+    Ok(Some(UaError::denied(
+        "role_required",
+        format!(
+            "deciding this approval needs one of the organization's approver roles ({}); the membership holds {}",
+            roles.join(", "),
+            m.role.as_str()
+        ),
+    )))
+}
+
+/// Whether `caller` is the verified `org_owner` of the non-default
+/// organization `org`: a person session with a user principal whose active
+/// membership there holds `org_owner`. The owner decision of 2026-12-16 makes
+/// an `org_owner` the one role that may resolve its own request in its own
+/// organization (recorded as `self_approved: true` on the event); `default`
+/// keeps the verified-human rule and its self-approval refusal.
+fn is_org_owner_of(c: &rusqlite::Connection, caller: &Caller, org: &str) -> UaResult<bool> {
+    if org == ua_core::DEFAULT_ORG || caller.org_id != org {
+        return Ok(false);
+    }
+    if !ua_org::authz::person(caller) || ua_org::authz::person_user_id(caller).is_none() {
+        return Ok(false);
+    }
+    let Some(m) = ua_org::authz::caller_membership(c, caller)? else {
+        return Ok(false);
+    };
+    Ok(m.org_active && m.role == ua_org::authz::OrgRole::OrgOwner)
+}
+
 fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
     let caller = ctx.caller.clone();
     let cfg = ctx.hub.cfg().clone();
@@ -1087,35 +1178,55 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
             ));
         }
         let now = ua_core::time::now();
+        let mut self_approved = false;
         let new_status = match args.decision.as_str() {
             "approve" => {
                 if row.status != "pending" {
                     return Err(UaError::conflict(format!("approval {} is {}, not pending", row.id, row.status)));
                 }
-                if !ua_org::authz::human(&caller) {
-                    return Err(UaError::denied(
-                        "not_human",
-                        "only a verified human operator can approve (a human bearer token, or `ua call --label <human>` on the hub host)",
-                    ));
+                if let Some(e) = approver_refusal(tx, &row, &caller)? {
+                    return Err(e);
                 }
                 // By pair or by the recorded label: a person who shares the
-                // requesting agent's label never approves its request.
-                if is_requester(tx, &row, &caller)? || row.requested_by.as_deref() == Some(caller.label.as_str()) {
-                    return Err(UaError::denied("self_approval", "the approver must differ from the requester"));
+                // requesting agent's label never approves its request - except
+                // the organization's own org_owner inside its organization
+                // (owner decision 2026-12-16), recorded as self_approved.
+                let requester = is_requester(tx, &row, &caller)?
+                    || row.requested_by.as_deref() == Some(caller.label.as_str());
+                if requester {
+                    if is_org_owner_of(tx, &caller, &row.org_id)? {
+                        self_approved = true;
+                    } else {
+                        return Err(UaError::denied(
+                            "self_approval",
+                            "the approver must differ from the requester",
+                        ));
+                    }
                 }
                 if row.tool == crate::families::deliverables::RELEASE_TOOL {
                     crate::families::deliverables::require_independent_approver(
                         &row.payload, row.requested_by.as_deref().unwrap_or_default(), &resolver,
                     )?;
                 }
-                if row.tool == crate::families::cost::OVERRIDE_REQUEST_TOOL
-                    && !ua_org::authz::Authz::new(&cfg)
-                        .holds(&caller, &[ua_org::authz::Authority::Operator], &caller.org_id)
-                {
-                    return Err(UaError::denied(
-                        "operator_authorization_required",
-                        "approving a budget override requires a human holding Authority::Operator in this organization",
-                    ));
+                if row.tool == crate::families::cost::OVERRIDE_REQUEST_TOOL {
+                    let allowed = if row.org_id == ua_core::DEFAULT_ORG {
+                        ua_org::authz::Authz::new(&cfg)
+                            .holds(&caller, &[ua_org::authz::Authority::Operator], &caller.org_id)
+                    } else {
+                        ua_org::authz::holds_org_role(
+                            tx,
+                            &caller,
+                            ua_org::authz::OrgRole::OrgOwner,
+                            &caller.org_id,
+                        )?
+                    };
+                    if !allowed {
+                        return Err(UaError::denied(
+                            "operator_authorization_required",
+                            "approving a budget override requires a human holding Authority::Operator in the \
+                             default organization, or an org_owner of another organization",
+                        ));
+                    }
                 }
                 "approved"
             }
@@ -1143,17 +1254,16 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
         // same way, by pair when both events record one (#2889), so a
         // renamed agent's withdrawal is exported as the agent's.
         let by_requester = is_requester(tx, &row, &caller)?;
-        if new_status != "approved" && !ua_org::authz::human(&caller) {
-            // Deny and revoke stay open to the requester.
-            if !by_requester {
-                return Err(UaError::denied("not_human", "only a human or the requester can deny or revoke"));
+        if new_status != "approved" && !by_requester {
+            // Deny and revoke by someone other than the requester need a
+            // decider role (a verified human in `default`; the organization's
+            // approver roles elsewhere).
+            if let Some(e) = approver_refusal(tx, &row, &caller)? {
+                return Err(e);
             }
         }
         if new_status == "approved" || !by_requester {
-            // A human decision: the human must be in the approval's
-            // organization, and until memberships exist `ua_org::authz`
-            // admits only the default one (a human identity is hub
-            // configuration, so it always resolves there).
+            // A decision: the decider must be in the approval's organization.
             ua_org::authz::require_same_org(&caller, &row.org_id)?;
         }
         let transport = transport_name(&caller);
@@ -1194,6 +1304,11 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
             // The expiry under the TTL configured when the human approved.
             event["expires_at"] = json!(pass_expires_at(&cfg, Some(&now)));
         }
+        if self_approved {
+            // An org_owner approving its own request in its own organization;
+            // said explicitly, not inferred from labels (owner decision).
+            event["self_approved"] = json!(true);
+        }
         put_pair(&mut event, "resolved_by", (kind, id), &row.org_id);
         // ORG-EVENT-DEFAULT: another organization's resolver label is `null`
         // in the payload and absent from the originator.
@@ -1219,7 +1334,11 @@ pub fn register(r: &mut Registry) {
     r.add(
         tool(
             "approval_resolve",
-            "Approve, deny or revoke one approval. Approve needs a human approver different from the requester.",
+            "Approve, deny or revoke one approval. In `default` approve needs a verified human \
+             approver different from the requester. In another organization approve needs a verified \
+             person session whose active membership role is in the organization's configured \
+             approver roles (default org_owner); an org_owner may resolve its own request there \
+             (recorded self_approved: true).",
             |ctx: ToolCtx, a: ResolveArgs| blocking(move || resolve(&ctx, a)),
         )
         .family("approvals"),

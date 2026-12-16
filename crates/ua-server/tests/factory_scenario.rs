@@ -2777,14 +2777,15 @@ async fn run_scenario(s: &Scenario) -> Card {
 
 /// L2 (#2792): Drive `Scenario::for_org("org-b")` with identical agent labels
 /// (`lead-1`, `builder-1`, `builder-2`) through the working non-workspace
-/// software factory pipeline (plan, task, memory, handoff), and assert the two
-/// exact measured product boundaries blocking full 64-check parity on `org-b`
-/// today:
+/// software factory pipeline (plan, task, memory, handoff), and assert the one
+/// exact measured product boundary still blocking full 64-check parity on
+/// `org-b` today:
 /// 1. Workspace tools (`git_worktree_add`) fail closed `org_unsupported` until
 ///    per-organization workspaces (#3101) exist (`workspace/mod.rs:108-110`).
-/// 2. Deliverables (`deliverable_create`) fail closed `org_mismatch` until
-///    `ua_org::authz::require_same_org` lifts its `DEFAULT_ORG` ceiling (#3102,
-///    `ua-org/src/authz.rs:468`).
+/// `deliverable_create` was the second measured blocker (`org_mismatch` from
+/// the `DEFAULT_ORG` ceiling in `require_same_org`); #3102 lifted it, so the
+/// test claims the task for its writer and measures the next gate, the
+/// project's missing repository binding (`repo_unbound`).
 #[tokio::test]
 async fn second_organization_factory_phase1_and_measured_blockers() {
     let s = Scenario::for_org(OTHER_ORG);
@@ -2844,8 +2845,11 @@ async fn second_organization_factory_phase1_and_measured_blockers() {
         .expect_err("org-b workspace call must fail closed until per-org workspaces (#3101) exist");
     assert_eq!(reason(&ws_err), "org_unsupported", "unexpected workspace refusal: {ws_err}");
 
-    // Measured L2 blocker #2 (#3102): `require_same_org` still refuses non-default
-    // organizations in `deliverable_create` (`crates/ua-org/src/authz.rs:468`).
+    // #3102: `require_same_org` is organization equality now, so a non-default
+    // organization's writer gets past the old `org_mismatch` ceiling and the
+    // workflow-record rule; the next measured gate is the missing repository
+    // binding for its project (`repo_unbound` until the project binds a repo).
+    s.must(&s.builder(), "task_claim", json!({ "id": task_id })).await;
     let del_err = s
         .call(
             &s.builder(),
@@ -2853,15 +2857,15 @@ async fn second_organization_factory_phase1_and_measured_blockers() {
             json!({ "task_id": task_id, "title": "org-b changelog generator" }),
         )
         .await
-        .expect_err("org-b deliverable_create is refused until #3102 lifts require_same_org");
-    assert_eq!(reason(&del_err), "org_mismatch", "unexpected deliverable refusal: {del_err}");
+        .expect_err("org-b deliverable_create stops at the unbound project until a repo is bound");
+    assert_eq!(reason(&del_err), "repo_unbound", "unexpected deliverable refusal: {del_err}");
 }
 
 /// L2 (#2792): Scenario-level cross-organization isolation probes on one hub
 /// with A (`default`) and B (`org-b`) active under identical agent labels:
 /// 1. Foreign-vs-absent parity on direct reads and conversation handoffs;
 /// 2. Approval non-transfer (A's approval never satisfies B, A cannot see or
-///    resolve B's pending approval; also records #3102 on B's own resolve);
+///    resolve B's pending approval; B's own org owner resolves B's approval);
 /// 3. Token non-transfer (A's managed bearer token for `builder-1` cannot act
 ///    as `builder-1` in B or observe B's tasks/notes);
 /// 4. Bidirectional task, memory, ledger, and export isolation.
@@ -2993,16 +2997,10 @@ async fn two_org_factory_cross_org_probes() {
         "A's approval must not satisfy B's plan_delete: {b_still_gated:?}"
     );
 
-    // Measured blocker #3102: B's own owner is currently refused by
-    // `require_same_org` (`crates/ua-tools/src/approvals.rs:1157`) until #3102
-    // lifts the DEFAULT_ORG ceiling; assert honestly rather than pretending it
-    // passes or skipping the probe.
-    let b_resolve =
-        s.call(&b_human, "approval_resolve", json!({ "id": b_approval_id, "decision": "approve" })).await;
-    assert!(
-        matches!(&b_resolve, Err(e) if reason(e) == "org_mismatch"),
-        "expected #3102 org_mismatch on B's own approval_resolve (update this assertion when #3102 lands): {b_resolve:?}"
-    );
+    // #3102: B's own org owner now resolves B's pending approval (the
+    // `DEFAULT_ORG` ceiling is lifted), and B's plan_delete then succeeds.
+    s.must(&b_human, "approval_resolve", json!({ "id": b_approval_id, "decision": "approve" })).await;
+    s.must(&b_lead, "plan_delete", json!({ "plan_id": b_plan })).await;
 
     // --- 3. Token non-transfer ---
     const A_BUILDER_TOKEN: &str = "a-builder-1-l2-probe-token-not-real-0004";
