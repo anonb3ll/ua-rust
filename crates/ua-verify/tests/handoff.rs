@@ -1,0 +1,243 @@
+//! All signatures are produced locally over disposable public test data.
+use std::{fs, path::Path, process::Command};
+
+use ed25519_dalek::{Signer, SigningKey};
+use serde_json::{Value, json};
+use ua_verify::canonical::{
+    RowFields, entry_hash, org_chain_fold, parse_jsonl_strict, sha256_hex, to_canonical_bytes,
+};
+use ua_verify::handoff::{MAX_BYTES, verify_handoff};
+use ua_verify::model::{CheckpointFile, Event, Manifest};
+use ua_verify::{Status, Trust, TrustKey, verify_bundle};
+
+fn signing_key() -> SigningKey {
+    SigningKey::from_bytes(&[42; 32])
+}
+
+fn trust() -> Trust {
+    Trust {
+        keys: vec![TrustKey {
+            key_id: "k-fixture-1".into(),
+            public_key: hex::encode(signing_key().verifying_key().to_bytes()),
+        }],
+        ..Trust::default()
+    }
+}
+
+fn sign(digest: &str) -> String {
+    hex::encode(signing_key().sign(&hex::decode(digest).unwrap()).to_bytes())
+}
+
+fn bytes(v: &Value) -> Vec<u8> {
+    to_canonical_bytes(v).unwrap()
+}
+
+fn target() -> Value {
+    json!({
+        "org_id": "acme", "repository":"sample/widget", "key_id":"k-fixture-1",
+        "task_id":101, "deliverable_id":7, "revision":2, "revision_id":9,
+        "reviewed_head":"b".repeat(40),
+        "merge_commit":"c".repeat(40), "binding_id":"d".repeat(32), "manifest_digest":"e".repeat(64)
+    })
+}
+
+fn receipt(t: &Value) -> Vec<u8> {
+    let statement = json!({"format":"ua.handoff.v1","target_sha256":sha256_hex(&bytes(t)), "sealed":true,"reviewed":true});
+    bytes(&json!({"signature":sign(&sha256_hex(&bytes(&statement))), "statement":statement}))
+}
+
+// Use the spec's org vector, replacing one event and the empty artifact
+// index. Recompute every hash and signature so negative cases also pass core.
+fn bundle(merge: Option<i64>) -> (tempfile::TempDir, Value) {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/evidence/vectors/bundles/valid-org");
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path();
+    let mut t = target();
+    let mut m: Manifest = serde_json::from_slice(&fs::read(src.join("manifest.json")).unwrap()).unwrap();
+    let mut cp: CheckpointFile =
+        serde_json::from_slice(&fs::read(src.join("ledger/checkpoint.json")).unwrap()).unwrap();
+    let mut events: Vec<Event> =
+        parse_jsonl_strict(&fs::read(src.join("ledger/events.jsonl")).unwrap()).unwrap();
+    if let Some(task_id) = merge {
+        let e = events.last_mut().unwrap();
+        e.channel = "agent.git.merged".into();
+        e.payload = json!({"task_id":task_id, "head":t["reviewed_head"], "commit_hash":t["merge_commit"]})
+            .to_string();
+        e.entry_hash = entry_hash(
+            2,
+            &RowFields {
+                prev_hash: e.prev_hash.as_deref(),
+                ulid: &e.ulid,
+                channel: &e.channel,
+                payload: &e.payload,
+                originator: e.originator.as_deref(),
+                episode_id: None,
+                causal_parent_id: None,
+                created_at: &e.created_at,
+                dedupe_key: None,
+                org_id: &e.org_id,
+            },
+        );
+        cp.checkpoint.global_head_hash = e.entry_hash.clone();
+        cp.checkpoint.org_chain_hash = Some(
+            events.iter().fold(String::new(), |h, e| org_chain_fold(&h, e.entry_hash.as_ref().unwrap())),
+        );
+    }
+    cp.digest = cp.checkpoint.digest();
+    cp.signature = Some(sign(&cp.digest));
+    m.counts.artifacts = 1;
+    for (name, digest) in &mut m.files {
+        let data = match name.as_str() {
+            "ledger/events.jsonl" => events
+                .iter()
+                .map(|e| serde_json::to_string(e).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into_bytes(),
+            "ledger/checkpoint.json" => to_canonical_bytes(&cp).unwrap(),
+            "artifacts/index.json" => bytes(&json!([{
+                "id":"deliverable:7","revision":2,"revision_id":9,"sha256":t["reviewed_head"],"task_id":101,
+                "size":0,"media_type":"application/vnd.ua.git-commit","release_status":"unreleased","recorded_at":"2026-11-29T12:29:04Z"
+            }])),
+            _ => fs::read(src.join(name)).unwrap(),
+        };
+        *digest = sha256_hex(&data);
+        fs::create_dir_all(dest.join(name).parent().unwrap()).unwrap();
+        fs::write(dest.join(name), data).unwrap();
+    }
+    m.digest = m.compute_digest().unwrap();
+    t["manifest_digest"] = json!(m.digest);
+    fs::write(dest.join("manifest.json"), to_canonical_bytes(&m).unwrap()).unwrap();
+    fs::write(dest.join("manifest.sig"), sign(&m.digest)).unwrap();
+    let core = verify_bundle(dest, &trust());
+    assert!(core.ok, "{core:?}");
+    (tmp, t)
+}
+
+#[test]
+fn a_hub_signature_alone_never_verifies_the_trace() {
+    let t = target();
+    let v = verify_handoff(&bytes(&t), &receipt(&t), None, &trust());
+    assert_eq!((v.exit_code, v.reason, v.hub_attestation), (2, "missing_bundle", Status::Verified));
+    assert!(!v.independently_verified);
+    let (tmp, t) = bundle(None);
+    let v = verify_handoff(&bytes(&t), &receipt(&t), Some(tmp.path()), &trust());
+    assert_eq!((v.exit_code, v.reason), (2, "missing_merge"));
+}
+
+#[test]
+fn replacing_even_one_pin_invalidates_an_otherwise_valid_receipt() {
+    let t = target();
+    for (field, value) in [
+        ("org_id", json!("other")),
+        ("repository", json!("elsewhere/widget")),
+        ("task_id", json!(102)),
+        ("deliverable_id", json!(8)),
+        ("revision", json!(3)),
+        ("revision_id", json!(10)),
+        ("reviewed_head", json!("2".repeat(40))),
+        ("merge_commit", json!("3".repeat(40))),
+        ("binding_id", json!("4".repeat(32))),
+        ("manifest_digest", json!("5".repeat(64))),
+        ("key_id", json!("different")),
+    ] {
+        let mut other = t.clone();
+        other[field] = value;
+        let v = verify_handoff(&bytes(&t), &receipt(&other), None, &trust());
+        assert_eq!((v.exit_code, v.reason), (1, "handoff_mismatch"), "{field}");
+    }
+}
+
+#[test]
+fn a_merge_for_another_task_cannot_complete_the_trace() {
+    let (tmp, t) = bundle(Some(102));
+    let v = verify_handoff(&bytes(&t), &receipt(&t), Some(tmp.path()), &trust());
+    assert_eq!((v.exit_code, v.reason), (1, "merge_mismatch"));
+    assert_eq!(v.merge_record, Status::Refused);
+}
+
+#[test]
+fn signed_scope_still_has_to_match_the_authenticated_records() {
+    let (tmp, t) = bundle(Some(101));
+    for (field, value, reason) in [
+        ("manifest_digest", json!("1".repeat(64)), "bundle_mismatch"),
+        ("org_id", json!("foreign"), "bundle_mismatch"),
+        ("revision_id", json!(10), "artifact_mismatch"),
+        ("reviewed_head", json!("3".repeat(40)), "artifact_mismatch"),
+        ("merge_commit", json!("4".repeat(40)), "missing_merge"),
+    ] {
+        let mut other = t.clone();
+        other[field] = value;
+        let v = verify_handoff(&bytes(&other), &receipt(&other), Some(tmp.path()), &trust());
+        assert_eq!(v.reason, reason, "{field}");
+        assert_ne!(v.exit_code, 0);
+    }
+    fs::write(tmp.path().join("artifacts/index.json"), "[]").unwrap();
+    let v = verify_handoff(&bytes(&t), &receipt(&t), Some(tmp.path()), &trust());
+    assert_eq!((v.exit_code, v.reason), (1, "bundle_refused"));
+}
+
+#[test]
+fn missing_malformed_unsigned_or_untrusted_inputs_fail_closed() {
+    let mut t = target();
+    let r = receipt(&t);
+    let check = |raw: &[u8], pins: &Trust| verify_handoff(&bytes(&t), raw, None, pins).reason;
+    assert_eq!(check(&[], &trust()), "missing_receipt");
+    assert_eq!(check(&vec![0; MAX_BYTES + 1], &trust()), "input_too_large");
+    assert_eq!(check(&r, &Trust::default()), "unknown_key");
+    let mut pins = trust();
+    pins.revoked_key_ids.push("k-fixture-1".into());
+    assert_eq!(check(&r, &pins), "revoked_key");
+    let mut pins = trust();
+    pins.keys.push(pins.keys[0].clone());
+    assert_eq!(check(&r, &pins), "ambiguous_key");
+    let mut v: Value = serde_json::from_slice(&r).unwrap();
+    v["signature"] = json!("1".repeat(128));
+    assert_eq!(check(&bytes(&v), &trust()), "invalid_signature");
+    for field in ["reviewed", "sealed"] {
+        let mut bad: Value = serde_json::from_slice(&r).unwrap();
+        bad["statement"][field] = json!(false);
+        assert_eq!(check(&bytes(&bad), &trust()), "handoff_mismatch");
+    }
+    let duplicate =
+        String::from_utf8(r.clone()).unwrap().replace("\"sealed\":true", "\"sealed\":false,\"sealed\":true");
+    assert_eq!(check(duplicate.as_bytes(), &trust()), "invalid_receipt");
+    t["reviewed_head"] = json!("abc123");
+    assert_eq!(verify_handoff(&bytes(&t), &receipt(&t), None, &trust()).reason, "invalid_target");
+}
+
+#[test]
+fn cli_exposes_only_the_verdict_even_on_malicious_input() {
+    let (tmp, t) = bundle(Some(101));
+    let extra = tempfile::tempdir().unwrap();
+    let target = extra.path().join("target.json");
+    let proof = extra.path().join("receipt.json");
+    fs::write(&target, bytes(&t)).unwrap();
+    fs::write(&proof, receipt(&t)).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ua-verify"));
+    cmd.arg(tmp.path()).arg("--handoff-target").arg(&target).args([
+        "--anchor-key-id",
+        "k-fixture-1",
+        "--anchor-key",
+        &trust().keys[0].public_key,
+        "--json",
+    ]);
+    assert_eq!(cmd.output().unwrap().status.code(), Some(2));
+    cmd.arg("--handoff-receipt").arg(&proof);
+    let ok = cmd.output().unwrap();
+    assert!(ok.status.success(), "{ok:?}");
+    let v: Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(v["hub_attestation"], "verified");
+    assert_eq!(v["independently_verified"], false);
+    assert_eq!(v["merge_record"], "verified");
+    assert_eq!(v["artifact_index"], "verified");
+    assert!(!String::from_utf8_lossy(&ok.stdout).contains("acme"));
+    let mut bad: Value = serde_json::from_slice(&receipt(&t)).unwrap();
+    bad["private-marker"] = json!("private-marker");
+    fs::write(&proof, bytes(&bad)).unwrap();
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    for stream in [out.stdout, out.stderr] {
+        assert!(!String::from_utf8_lossy(&stream).contains("private-marker"));
+    }
+}

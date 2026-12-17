@@ -425,6 +425,8 @@ pub fn schema_parts() -> Vec<Part> {
     // `orgs`, after every part that creates or alters the table.
     parts.push(ua_org::schema::ORG_APPROVAL_ROLES_PART.into());
     parts.push(families::memory::ENTITY_INDEX_PART.into());
+    // Modeled vs learned knowledge tier (`memory.tier.v1`, task #3118).
+    parts.push(families::memory::TIER_PART.into());
     parts
 }
 

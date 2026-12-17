@@ -125,6 +125,8 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     ("ua-memory/src/scope.rs", "org", 1),
     // Contradiction workbench resolve (task #3055): the resolved pair's org.
     ("ua-memory/src/workbench.rs", "&org", 1),
+    // Knowledge tier promotion/demotion (task #3118): the note's org.
+    ("ua-memory/src/tier.rs", "&org", 1),
     // `workspace::record` and `export::deliver` (task #3101): workspace and
     // file-export events land on the caller's organization ledger.
     ("ua-tools/src/families/workspace/mod.rs", "org", 1),
@@ -154,6 +156,9 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // row's organization (the membership's, the created organization's, or
     // the default organization for the hub-global `users` row).
     ("ua-store/src/people.rs", "org_id", 1),
+    // `ua_store::sync_guard::enforce_in_tx` (task #3119): override event lands
+    // on the replaced source's organization ledger.
+    ("ua-store/src/sync_guard.rs", "org", 1),
     // `approvals.rs` (task #3106): approval events (`requested`, `consumed`,
     // `resolved`, `refused`) are written to the approval row's organization.
     ("ua-tools/src/approvals.rs", "org", 3),

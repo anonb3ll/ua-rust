@@ -290,6 +290,14 @@ autonomy_max_cost_cents = 1000.0
 # openai_compat_url = "https://embeddings.example.com/v1"
 # openai_compat_model = "text-embedding-3-small"
 
+# Sync fail-safe guard for bulk source replacement (docs/policy.md): refuse
+# replacements that would remove more than min_removed items AND more than
+# max_share of the source's current live items unless force = true. Environment
+# overrides: UA_SYNC_GUARD_MIN_REMOVED, UA_SYNC_GUARD_MAX_SHARE.
+# [sync_guard]
+# min_removed = 10
+# max_share = 0.75
+
 # Logical channel names agents use, mapped to Zulip stream names.
 # [zulip_channels]
 # general = "general"

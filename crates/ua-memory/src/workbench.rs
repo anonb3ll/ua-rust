@@ -36,13 +36,14 @@ pub fn escape_html_text(s: &str) -> String {
 }
 
 fn summary(n: &Note) -> Value {
-    json!({
+    let mut v = json!({
         "id": n.id,
         "title": n.title,
         "author": n.author,
         "visibility": n.visibility,
         "owner_type": n.owner_type,
         "owner_id": n.owner_id,
+        "knowledge_tier": n.knowledge_tier,
         "created_at": n.created_at,
         "updated_at": n.updated_at,
         "valid_from": n.valid_from,
@@ -50,7 +51,17 @@ fn summary(n: &Note) -> Value {
         "superseded_by": n.superseded_by,
         "salience": n.salience,
         "confidence": n.confidence,
-    })
+    });
+    if let Some(by) = &n.promoted_by {
+        v["promoted_by"] = json!(by);
+    }
+    if let Some(at) = &n.promoted_at {
+        v["promoted_at"] = json!(at);
+    }
+    if let Some(reason) = &n.promoted_reason {
+        v["promoted_reason"] = json!(reason);
+    }
+    v
 }
 
 fn escaped(n: &Note) -> Value {
@@ -215,6 +226,7 @@ pub async fn resolve_conflict(
     let org = caller.org_id.clone();
     let actor = caller.label.clone();
     let resolution = req.resolution;
+    let cfg_write = cfg.clone();
     let clock = cfg.clock;
     db.write_async(move |tx| {
         note::require_org(tx, &org)?;
@@ -301,6 +313,9 @@ pub async fn resolve_conflict(
                 let Some(src) = note_for_id(&proposed.src_id) else {
                     return Err(UaError::internal("proposed contradiction names a note outside the pair"));
                 };
+                if src.is_canonical() {
+                    super::tier::require_canonical_authority(tx, &cfg_write, &who, &org)?;
+                }
                 let mut list = src.contradicts.clone();
                 if !list.iter().any(|id| id == &proposed.dst_id) {
                     list.push(proposed.dst_id.clone());
@@ -317,6 +332,10 @@ pub async fn resolve_conflict(
                 });
             }
             Resolution::Dismiss => {
+                if links.iter().any(|l| !l.proposed && note_for_id(&l.src_id).is_some_and(Note::is_canonical))
+                {
+                    super::tier::require_canonical_authority(tx, &cfg_write, &who, &org)?;
+                }
                 close_contradiction(tx)?;
             }
             Resolution::SupersedeA | Resolution::SupersedeB => {
@@ -325,6 +344,9 @@ pub async fn resolve_conflict(
                 } else {
                     (&a_note, &b_note)
                 };
+                if losing.is_canonical() {
+                    super::tier::require_canonical_authority(tx, &cfg_write, &who, &org)?;
+                }
                 if losing.superseded_by.is_some() || kept.superseded_by.is_some() {
                     return Err(UaError::invalid(
                         "both notes must be unsuperseded to supersede one with the other",
@@ -340,7 +362,7 @@ pub async fn resolve_conflict(
                 }
                 let valid_to = supersede_valid_to(losing, kept.valid_from.as_deref(), &now)?;
                 let mut tags = losing.tags.clone();
-                if authz::human(&who) {
+                if authz::human(&who) || losing.is_canonical() {
                     tags.push(SUPERSEDED_BY_HUMAN_TAG.to_string());
                     tags.sort();
                     tags.dedup();
@@ -368,6 +390,9 @@ pub async fn resolve_conflict(
                 });
             }
             Resolution::BothValid => {
+                if a_note.is_canonical() || b_note.is_canonical() {
+                    super::tier::require_canonical_authority(tx, &cfg_write, &who, &org)?;
+                }
                 if a_note.superseded_by.is_some() || b_note.superseded_by.is_some() {
                     return Err(UaError::invalid(
                         "both_valid needs two unsuperseded notes; supersede or restore one first",

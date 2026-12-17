@@ -3,7 +3,6 @@
 
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
-use ua_core::time::Clock;
 use ua_core::{Caller, Config, UaError, UaResult};
 use ua_store::{Db, WriteTx};
 
@@ -360,9 +359,11 @@ pub async fn save(db: &Db, cfg: &Config, caller: &Caller, req: SaveRequest) -> U
     let m = identity.clone();
     let creating = p.id.is_none();
     let redacted = p.redacted;
-    let clock = cfg.clock;
+    let cfg_write = cfg.clone();
     let outcome = db
-        .write_async(move |tx| write(tx, &caller, p, create_vecs.map(|(v, chunks)| (m, v, chunks)), clock))
+        .write_async(move |tx| {
+            write(tx, &cfg_write, &caller, p, create_vecs.map(|(v, chunks)| (m, v, chunks)))
+        })
         .await?;
     let mut result = outcome.result;
     if creating && result.get("similar").is_some() {
@@ -526,6 +527,7 @@ fn saved_receipt(
 
 fn idempotent_replay(
     tx: &WriteTx<'_>,
+    cfg: &Config,
     caller: &Caller,
     scope: &ReadScope,
     p: &Prepared,
@@ -559,6 +561,9 @@ fn idempotent_replay(
                  a save cannot clear meta:deleted or restore the note."
             )));
         }
+        if n.is_canonical() {
+            super::tier::require_canonical_authority(tx, cfg, caller, &caller.org_id)?;
+        }
         if p.tags.is_none() {
             replay_tags = n.tags;
         }
@@ -587,29 +592,30 @@ type CreateVectors = (String, Vec<f32>, Vec<Vec<f32>>);
 
 fn write(
     tx: &mut WriteTx<'_>,
+    cfg: &Config,
     caller: &Caller,
     p: Prepared,
     vectors: Option<CreateVectors>,
-    clock: Clock,
 ) -> UaResult<Outcome> {
     note::require_org(tx, &caller.org_id)?;
     // Every note this save reads (its target, a linked note, a receipt's
     // note) is read through the caller's scope: a hidden note is not_found.
     let scope = ReadScope::for_caller(tx, caller)?;
-    if let Some(cached) = idempotent_replay(tx, caller, &scope, &p)? {
+    if let Some(cached) = idempotent_replay(tx, cfg, caller, &scope, &p)? {
         return Ok(Outcome { result: cached, embed_after: None });
     }
     // Read inside the write transaction, so timestamps (and version
     // history) follow commit order under contention.
-    let ts = clock.now();
+    let ts = cfg.clock.now();
     match p.id.clone() {
-        Some(id) => update(tx, caller, &scope, p, &id, &ts),
-        None => create(tx, caller, &scope, p, vectors, &ts),
+        Some(id) => update(tx, cfg, caller, &scope, p, &id, &ts),
+        None => create(tx, cfg, caller, &scope, p, vectors, &ts),
     }
 }
 
 fn update(
     tx: &mut WriteTx<'_>,
+    cfg: &Config,
     caller: &Caller,
     scope: &ReadScope,
     p: Prepared,
@@ -638,9 +644,13 @@ fn update(
              a save cannot clear meta:deleted or restore the note."
         )));
     }
+    if old.is_canonical() {
+        super::tier::require_canonical_authority(tx, cfg, caller, org)?;
+    }
     let author = p.author.as_deref();
     let verified_actor = verified(caller);
     let human = ua_org::authz::human(caller);
+    let canonical_human = old.is_canonical();
     if !human && old.tags.iter().any(|t| t == SUPERSEDED_BY_HUMAN_TAG) {
         return Err(UaError::denied(
             "human_only",
@@ -657,7 +667,7 @@ fn update(
     let peer = has_owner && !is_owner;
     // Clobber guard: only the verified note owner or a verified human operator
     // with `overwrite=true` may replace an existing note in place.
-    if !p.append && peer && !(p.overwrite && human) {
+    if !p.append && peer && !(p.overwrite && (human || canonical_human)) {
         return Err(UaError::denied(
             "not_owner",
             format!(
@@ -713,7 +723,7 @@ fn update(
     // unless a verified human overwrites; other evidence refs may be added by
     // anyone.
     if peer
-        && !(p.overwrite && human)
+        && !(p.overwrite && (human || canonical_human))
         && (p.epistemic.is_some() || p.valid_from.is_some() || p.contradicts.is_some() || p.evidence_replace)
     {
         return Err(UaError::denied(
@@ -727,7 +737,7 @@ fn update(
         ));
     }
     let adding_task_ref = p.evidence.iter().any(|r| is_task_evidence_ref(r) && !old.evidence.contains(r));
-    if peer && !(p.overwrite && human) && adding_task_ref {
+    if peer && !(p.overwrite && (human || canonical_human)) && adding_task_ref {
         return Err(UaError::denied(
             "not_owner",
             format!(
@@ -937,6 +947,7 @@ fn new_note_id(tx: &WriteTx<'_>) -> UaResult<String> {
 
 fn create(
     tx: &mut WriteTx<'_>,
+    cfg: &Config,
     caller: &Caller,
     scope: &ReadScope,
     p: Prepared,
@@ -963,13 +974,17 @@ fn create(
                     "memory note {sid:?} is already superseded by {by:?}; supersede that note instead"
                 )));
             }
+            if target.is_canonical() {
+                super::tier::require_canonical_authority(tx, cfg, caller, org)?;
+            }
+            let target_canonical_human = target.is_canonical();
             let target_owner = target.author.as_deref();
             let target_has_owner = target_owner.is_some()
                 || (matches!(target.owner_type.as_deref(), Some("human" | "agent"))
                     && target.owner_id.is_some());
             let target_is_owner =
                 verified_actor.is_some() && scope::caller_owns_note(tx, caller, &target, verified_actor)?;
-            if target_has_owner && !target_is_owner && !(p.overwrite && human) {
+            if target_has_owner && !target_is_owner && !(p.overwrite && (human || target_canonical_human)) {
                 return Err(UaError::denied(
                     "not_owner",
                     format!(
@@ -1067,7 +1082,7 @@ fn create(
         // human can un-supersede it.
         let valid_to = supersede_valid_to(target, valid_from.as_deref(), ts)?;
         let mut target_tags = target.tags.clone();
-        if human {
+        if human || target.is_canonical() {
             target_tags.push(SUPERSEDED_BY_HUMAN_TAG.into());
             target_tags.sort();
             target_tags.dedup();

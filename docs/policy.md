@@ -415,6 +415,33 @@ hub; always set `type` explicitly.
 Deny beats allow: an `allow` match never cancels another rule's deny, an
 exhausted rate limit, or a `require_approval`.
 
+### Sync fail-safe guard (`sync_guard`)
+
+Bulk source-replacement operations (currently `fs_index_symbols` replacing
+`code_symbols` under a workspace path, and any future bulk vault, skill-source,
+or replica replacement built on `ua_store::sync_guard`) check the number of
+live items that would be removed against the source's current live count inside
+the same write transaction before any delete runs:
+
+- If **both** `removed > min_removed` (default `10`) **and**
+  `removed / current > max_share` (default `0.75`), the replacement is refused
+  with `sync_failsafe_refused` and nothing is modified.
+- Passing `force: true` overrides a tripped guard and records
+  `agent.sync.failsafe_overridden` (actor, timestamp, source, counts, share,
+  and thresholds) on the source's organization ledger in the same transaction.
+- Thresholds are configured in `config.toml` under `[sync_guard]`
+  (`min_removed`, `max_share`, or `UA_SYNC_GUARD_MIN_REMOVED` /
+  `UA_SYNC_GUARD_MAX_SHARE`) and may be overridden in the policy file:
+
+```yaml
+sync_guard:
+  min_removed: 10     # non-negative integer
+  max_share: 0.75     # finite float in 0.0..=1.0
+```
+
+An invalid `sync_guard` section fails policy loading closed
+(`policy_unavailable`).
+
 ## Prod-action gate
 
 Tools registered as always gated also check the caller's identity before an

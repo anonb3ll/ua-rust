@@ -60,6 +60,7 @@ What already exists, and what it is used for here:
 | Consolidation records | `memory.md` §4 (`memory_consolidations.summary_note_id REFERENCES memory(id)`, no delete action) | forget must clear it (D10) | a hard delete of a summary would fail the foreign key |
 | Maintenance candidates | `ua-memory/src/maintenance.rs` (`prune_candidates`: `access_count == 0`; `recall_maintenance`: `recalled_count == 0`) | report-only lists | local reads are not counted on the hub (Open questions, 8) |
 | AES-256-GCM, Ed25519 | `docs/stack.md`; `aes-gcm` and `ed25519-dalek` are already in `Cargo.lock` | key wrapping and the device key | none |
+| Sync fail-safe guard | `ua-store/src/sync_guard.rs` (`[sync_guard]` config + policy `sync_guard:`) | refuse any bulk source replacement removing `> 10` items and `> 75%` of live items unless `force` (ledgered on `agent.sync.failsafe_overridden`) | none — reuse in any bulk replica/source replace slice |
 
 There is no Rust node client today (`ua-cli` has no node mode). The node half
 of this design needs one, and the slice plan adds it.

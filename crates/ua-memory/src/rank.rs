@@ -39,6 +39,11 @@ pub(crate) const BM25_WEIGHTS: (f64, f64, f64) = (3.0, 1.0, 2.0);
 pub(crate) const FEEDBACK_INCREMENTS: [(f64, f64); 4] = [(1.0, 0.0), (0.0, 1.0), (0.0, 0.5), (0.0, 2.0)];
 pub(crate) const CONTRADICTION_BETA: f64 = 1.0;
 pub(crate) const MAX_COUNTED_CONTRADICTIONS: i64 = 5;
+/// Ranking multiplier applied to `canonical` notes in `memory_search`.
+pub const CANONICAL_BOOST: f64 = 1.20;
+/// Attenuation applied to a `learned` note that has an open contradiction with
+/// a `canonical` candidate in the same `memory_search` result set.
+pub const CONFLICTS_WITH_CANONICAL_FACTOR: f64 = 0.65;
 
 const STOPWORDS: &[&str] = &[
     "a", "about", "after", "again", "all", "am", "an", "and", "any", "are", "as", "at", "be", "been",

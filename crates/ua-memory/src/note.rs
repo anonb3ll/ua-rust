@@ -46,7 +46,8 @@ pub(crate) const NOTE_COLS: &str = "m.id, m.title, m.content, m.tags, m.author, 
      m.updated_at, m.salience, m.confidence, m.last_accessed, m.access_count, m.source_host, \
      m.superseded_by, m.expires_at, m.feedback_helpful, m.feedback_not_helpful, m.feedback_stale, \
      m.feedback_wrong, m.recalled_count, m.upvoted_count, m.epistemic, m.evidence, m.valid_from, \
-     m.valid_to, m.contradicts, m.seq, m.org_id, m.visibility, m.owner_type, m.owner_id, m.owner_verified";
+     m.valid_to, m.contradicts, m.seq, m.org_id, m.visibility, m.owner_type, m.owner_id, m.owner_verified, \
+     m.knowledge_tier, m.promoted_by, m.promoted_at, m.promoted_reason";
 
 /// One stored note.
 #[derive(Debug, Clone)]
@@ -86,6 +87,14 @@ pub(crate) struct Note {
     pub owner_id: Option<String>,
     /// The hub can prove the owner wrote it (or an operator attested it).
     pub owner_verified: bool,
+    /// `learned` (default) or `canonical` (`memory.tier.v1`).
+    pub knowledge_tier: String,
+    /// Verified human label that promoted the note to `canonical`.
+    pub promoted_by: Option<String>,
+    /// UTC timestamp when the note was promoted to `canonical`.
+    pub promoted_at: Option<String>,
+    /// Optional human-supplied reason recorded at promotion time.
+    pub promoted_reason: Option<String>,
 }
 
 pub(crate) fn json_list(raw: Option<String>) -> Vec<String> {
@@ -142,7 +151,24 @@ impl Note {
             owner_type: r.get(29)?,
             owner_id: r.get(30)?,
             owner_verified: r.get::<_, i64>(31)? != 0,
+            knowledge_tier: r.get(32)?,
+            promoted_by: r.get(33)?,
+            promoted_at: r.get(34)?,
+            promoted_reason: r.get(35)?,
         })
+    }
+
+    pub(crate) fn is_canonical(&self) -> bool {
+        self.knowledge_tier == "canonical"
+    }
+
+    /// Whether the note was canonical at `as_of` (or currently, when `as_of` is `None`).
+    pub(crate) fn is_canonical_at(&self, as_of: Option<&str>) -> bool {
+        self.is_canonical()
+            && match as_of {
+                None => true,
+                Some(at) => self.promoted_at.as_deref().is_some_and(|p| p <= at),
+            }
     }
 
     pub(crate) fn is_deleted(&self) -> bool {
@@ -192,7 +218,17 @@ impl Note {
             "owner_type": self.owner_type,
             "owner_id": self.owner_id,
             "owner_verified": self.owner_verified,
+            "knowledge_tier": self.knowledge_tier,
         });
+        if let Some(by) = &self.promoted_by {
+            v["promoted_by"] = json!(by);
+        }
+        if let Some(at) = &self.promoted_at {
+            v["promoted_at"] = json!(at);
+        }
+        if let Some(reason) = &self.promoted_reason {
+            v["promoted_reason"] = json!(reason);
+        }
         // Epistemic fields appear only on a labelled note.
         if let Some(e) = &self.epistemic {
             v["epistemic"] = json!(e);
@@ -284,6 +320,7 @@ impl Note {
             ["team_id", ""],
             ["owner_type", self.owner_type],
             ["owner_id", self.owner_id],
+            ["knowledge_tier", self.knowledge_tier],
         ]);
         format!("sha256:{}", hex::encode(Sha256::digest(state.to_string().as_bytes())))
     }
@@ -531,6 +568,7 @@ pub(crate) struct Eligibility {
     pub tags: Vec<String>,
     pub author: Option<String>,
     pub source_host: Option<String>,
+    pub knowledge_tier: Option<String>,
     pub include_expired: bool,
     /// Storage-form instant: validity replaces the supersede filter.
     pub as_of: Option<String>,
@@ -598,6 +636,10 @@ impl Eligibility {
         if let Some(a) = &self.author {
             sql.push("m.author = ?".into());
             p.push(SqlValue::Text(a.clone()));
+        }
+        if let Some(tier) = &self.knowledge_tier {
+            sql.push("m.knowledge_tier = ?".into());
+            p.push(SqlValue::Text(tier.clone()));
         }
         if !self.include_expired {
             sql.push("(m.expires_at IS NULL OR m.expires_at > ?)".into());
