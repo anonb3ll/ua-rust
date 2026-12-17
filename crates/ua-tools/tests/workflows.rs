@@ -308,6 +308,146 @@ async fn resume_continues_after_a_failed_step_without_replaying() {
     assert_eq!(e.code(), "conflict");
 }
 
+const FAN_OUT: &str = r#"
+name: fan-out
+inputs: [seed]
+steps:
+  - name: start
+    tool: task_add
+    args: { title: "start {{ inputs.seed }}" }
+  - name: left
+    tool: task_add
+    args: { title: "left {{ steps.start.id }}" }
+  - name: right
+    tool: task_add
+    needs: [start]
+    args: { title: "right {{ steps.start.id }}" }
+  - name: join
+    tool: task_update
+    needs: [left, right]
+    args:
+      id: "{{ steps.right.id }}"
+      append_note: "left={{ steps.left.id }} right={{ steps.right.id }}"
+"#;
+
+#[tokio::test]
+async fn fan_out_and_fan_in_run_in_definition_order_and_the_join_sees_both_outputs() {
+    let h = H::new();
+    let b = agent("builder-1");
+    h.def("fan-out", FAN_OUT);
+    let out = h.ok(&b, "workflow_run", json!({ "name": "fan-out", "inputs": { "seed": "s1" } })).await;
+    assert_eq!(out["status"], "done", "{out}");
+    let names: Vec<&str> =
+        out["steps"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["start", "left", "right", "join"], "{out}");
+    for s in out["steps"].as_array().unwrap() {
+        assert_eq!(s["status"], "done", "{out}");
+    }
+    let start = out["outputs"]["start"]["id"].as_i64().unwrap();
+    let left = out["outputs"]["left"]["id"].as_i64().unwrap();
+    let right = out["outputs"]["right"]["id"].as_i64().unwrap();
+    assert_eq!(h.task_count().await, 3);
+    // The join read both branch outputs through its transitive needs.
+    assert!(h.notes(right).await.contains(&format!("left={left} right={right}")));
+    // Checkpoints were recorded in deterministic definition order (lowest ready index first).
+    let cps = h.ok(&b, "langgraph_checkpoints", json!({ "run_id": out["run_id"] })).await;
+    let seen: Vec<&str> =
+        cps["records"].as_array().unwrap().iter().map(|r| r["node"].as_str().unwrap()).collect();
+    assert_eq!(seen, vec!["join", "right", "left", "start"], "newest first: {cps}");
+    assert!(start > 0);
+}
+
+#[tokio::test]
+async fn resume_mid_dag_does_not_replay_a_completed_branch_or_reorder_checkpoints() {
+    let h = H::with(|c| c.approval_tools = vec!["task_add".into()]);
+    let b = agent("builder-1");
+    h.def(
+        "resume-dag",
+        r#"
+name: resume-dag
+steps:
+  - { name: start, tool: task_list }
+  - { name: left, tool: task_list, needs: [start] }
+  - { name: right, tool: task_add, needs: [start], args: { title: branch } }
+  - { name: join, tool: task_list, needs: [left, right] }
+"#,
+    );
+    let out = h.ok(&b, "workflow_run", json!({ "name": "resume-dag" })).await;
+    assert_eq!(out["status"], "pending-approval", "{out}");
+    assert_eq!(out["pending_step"], "right", "{out}");
+    let approval = out["approval_id"].as_i64().unwrap();
+    assert_eq!(h.task_count().await, 0);
+    h.approve(approval).await;
+    let run_id = out["run_id"].as_str().unwrap();
+    let out =
+        h.ok(&b, "workflow_run", json!({ "name": "resume-dag", "run_id": run_id, "resume": true })).await;
+    assert_eq!(out["status"], "done", "{out}");
+    assert_eq!(h.task_count().await, 1, "the approved branch ran once");
+    let names: Vec<&str> =
+        out["steps"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["start", "left", "right", "join"]);
+    let cps = h.ok(&b, "langgraph_checkpoints", json!({ "run_id": run_id })).await;
+    let records = cps["records"].as_array().unwrap();
+    let pairs: Vec<(&str, &str)> =
+        records.iter().map(|r| (r["node"].as_str().unwrap(), r["status"].as_str().unwrap())).collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("join", "done"),
+            ("right", "done"),
+            ("right", "pending-approval"),
+            ("left", "done"),
+            ("start", "done"),
+        ],
+        "newest first; the completed left branch was not re-run: {cps}"
+    );
+}
+
+const BRANCHY_FAILURE: &str = r#"
+name: branchy-failure
+steps:
+  - { name: start, tool: task_add, args: { title: start } }
+  - name: bad
+    tool: task_list
+    needs: [start]
+    args: { not_a_field: true }
+  - { name: independent, tool: task_add, needs: [start], args: { title: independent } }
+  - { name: dependent, tool: task_add, needs: [bad], args: { title: dependent } }
+"#;
+
+#[tokio::test]
+async fn failed_step_with_on_failure_continue_lets_an_independent_branch_finish_and_run_still_fails() {
+    let h = H::new();
+    let b = agent("builder-1");
+    let yaml =
+        BRANCHY_FAILURE.replacen("    needs: [start]\n", "    needs: [start]\n    on_failure: continue\n", 1);
+    h.def("branchy-failure", &yaml);
+    let out = h.ok(&b, "workflow_run", json!({ "name": "branchy-failure" })).await;
+    assert_eq!(out["status"], "failed", "{out}");
+    assert!(out["error"].as_str().unwrap().contains("not_a_field"), "{out}");
+    let steps: Vec<(&str, &str)> = out["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["name"].as_str().unwrap(), s["status"].as_str().unwrap()))
+        .collect();
+    assert_eq!(steps, vec![("start", "done"), ("bad", "failed"), ("independent", "done")], "{out}");
+    assert_eq!(h.task_count().await, 2, "the independent branch ran; the dependent did not");
+}
+
+#[tokio::test]
+async fn failed_step_with_the_default_stop_never_starts_an_independent_branch() {
+    let h = H::new();
+    let b = agent("builder-1");
+    h.def("branchy-failure", BRANCHY_FAILURE);
+    let out = h.ok(&b, "workflow_run", json!({ "name": "branchy-failure" })).await;
+    assert_eq!(out["status"], "failed", "{out}");
+    let names: Vec<&str> =
+        out["steps"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["start", "bad"], "{out}");
+    assert_eq!(h.task_count().await, 1, "default on_failure stops the run at the failed step");
+}
+
 #[tokio::test]
 async fn approval_held_step_resumes_after_the_decision() {
     let h = H::with(|c| c.approval_tools = vec!["task_add".into()]);
