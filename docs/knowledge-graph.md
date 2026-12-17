@@ -258,13 +258,33 @@ Visibility is the source's, read through the same choke point graph.md uses for
    organization's membership, URLs and domains. Confidence 1.0 for keys,
    0.9 for aliases.
 3. **Model extractor** (optional, off by default). One trait,
-   `Extractor`, with an OpenAI-compatible-endpoint implementation configured
-   like the embedder (`[kg.extract]`, key from an environment variable only).
-   The prompt carries the published ontology; the output is JSON validated
-   against it. Source text is fenced as untrusted, and extracted text is data,
-   never instructions. A fact from it is `proposed` unless its predicate has
+   `Extractor`, with an OpenAI-compatible-endpoint implementation. The prompt
+   carries the published ontology; the output is JSON validated against it.
+   Source text is fenced as untrusted, and extracted text is data, never
+   instructions. A fact from it is `proposed` unless its predicate has
    `auto_accept` and its confidence is at least `accept_threshold`
-   (default 0.85).
+   (default 0.85). It is switched on in two places, both required, following
+   the `allow_remote_embedder` precedent:
+   - **Hub configuration** (`config.toml`, for a self-hosted hub) names the
+     endpoint and model. No section, no extractor:
+
+     ```toml
+     [kg.extract]
+     backend = "off"                 # off | openai_compat
+     # openai_compat_url = "https://llm.example.com/v1"
+     # openai_compat_model = "example-model"
+     # key from UA_KG_EXTRACT_API_KEY only, never from the file
+     # accept_threshold = 0.85        # hub default; an organization may raise it
+     # max_episodes_per_hour = 200    # per organization
+     ```
+
+   - **Organization settings** (columns on `orgs`, changed only through
+     `org_settings_update` with an `agent.org.settings` event):
+     `kg_model_extraction` (default off; `org_owner`, the same authority as
+     `allow_remote_embedder`) and `kg_accept_threshold` (default: the hub's;
+     `org_admin`; may only raise it). An organization with the setting on and
+     a hub with no endpoint reports the extractor as `unconfigured` in
+     `system_doctor` and ingests with the structural extractor alone.
 4. **Resolution** for every extracted entity, then fact writes, then source
    rows, all in one write transaction per episode with one
    `agent.kg.episode_ingested` event that lists counts.
@@ -473,16 +493,24 @@ an accepted fact with a person's review is the modeled tier.
    and its output is proposed unless the predicate opts in.
 7. Communities and summaries see only organization-wide facts.
 
-## Open questions
+## Rulings (2026-12-16)
 
-1. **Model extractor default.** Off by default (this document's assumption),
-   or on when an endpoint is configured?
-2. **Auto-accept.** Should any core predicate ship with `auto_accept = true`,
-   or does every model-extracted fact need review until the precision floor
-   has been met for a month?
-3. **Per-team communities.** Worth building in K8, or later?
-4. **Literal facts on operational nodes.** Allowed from K3 (for example a
-   task's estimate), or entity nodes only at first?
+The four open questions of the first draft, as decided:
+
+1. **Model extractor.** Off by default. It runs only when the hub configuration
+   names an endpoint (`[kg.extract]`, the self-hosted switch) **and** the
+   organization turns on `kg_model_extraction` (the per-organization switch).
+   The structural extractor always runs.
+2. **Auto-accept.** Every core predicate ships with `auto_accept = false`. A
+   predicate may be switched to `true` by the operator only after its
+   model-extraction precision has met the floor in `ua kg bench` for 30
+   consecutive days; the bench run is cited in the
+   `agent.kg.ontology_published` event.
+3. **Communities.** Organization-wide only in K8. Per-team communities are
+   later work, not part of K8.
+4. **Literal facts.** Entity nodes only. `kg_literals.node_id` must name an
+   `entity` node; literals on operational nodes are refused
+   (`invalid_endpoint_class`) until a later ruling here.
 
 ## Non-goals
 
