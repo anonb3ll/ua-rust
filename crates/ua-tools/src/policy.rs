@@ -260,6 +260,14 @@ impl PolicyRule {
     }
 }
 
+/// Optional policy override for the sync fail-safe guard (task #3119).
+/// Fields omitted in YAML fall back to the hub's `[sync_guard]` config.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SyncGuardPolicy {
+    pub min_removed: Option<usize>,
+    pub max_share: Option<f64>,
+}
+
 /// A parsed policy file.
 #[derive(Debug, Clone)]
 pub struct Policy {
@@ -275,6 +283,8 @@ pub struct Policy {
     pub profile_defaults: BTreeMap<String, String>,
     /// Budget rules (`docs/cost-ledger.md` §6, slice S2).
     pub budgets: Vec<ua_cost::BudgetRule>,
+    /// Optional sync fail-safe threshold overrides (`docs/policy.md`, task #3119).
+    pub sync_guard: Option<SyncGuardPolicy>,
 }
 
 impl Policy {
@@ -296,6 +306,7 @@ impl Default for Policy {
             rules: Vec::new(),
             profile_defaults: BTreeMap::new(),
             budgets: Vec::new(),
+            sync_guard: None,
         }
     }
 }
@@ -515,7 +526,47 @@ pub fn parse_policy_value(data: &Value) -> Result<Policy, String> {
     }
     let rules = preset_rules.into_iter().chain(rules).collect::<Vec<_>>();
     let budgets = ua_cost::parse_budgets_value(map.get("budgets"))?;
-    Ok(Policy { version, enabled, default_deny, preset, rules, profile_defaults, budgets })
+    let sync_guard = parse_sync_guard_value(map.get("sync_guard"))?;
+    Ok(Policy { version, enabled, default_deny, preset, rules, profile_defaults, budgets, sync_guard })
+}
+
+fn parse_sync_guard_value(raw: Option<&Value>) -> Result<Option<SyncGuardPolicy>, String> {
+    let Some(val) = raw else { return Ok(None) };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(map) = val.as_object() else {
+        return Err("policy 'sync_guard' must be a mapping".into());
+    };
+    let mut out = SyncGuardPolicy::default();
+    for (k, v) in map {
+        match k.as_str() {
+            "min_removed" => {
+                if v.is_null() {
+                    continue;
+                }
+                let n = v.as_u64().and_then(|u| usize::try_from(u).ok()).ok_or_else(|| {
+                    format!("policy 'sync_guard.min_removed' must be a non-negative integer, got {v}")
+                })?;
+                out.min_removed = Some(n);
+            }
+            "max_share" => {
+                if v.is_null() {
+                    continue;
+                }
+                let f = v.as_f64().filter(|x| x.is_finite() && (0.0..=1.0).contains(x)).ok_or_else(|| {
+                    format!("policy 'sync_guard.max_share' must be a finite number in 0.0..=1.0, got {v}")
+                })?;
+                out.max_share = Some(f);
+            }
+            other => {
+                return Err(format!(
+                    "policy 'sync_guard' has unknown field {other:?}; supported: min_removed, max_share"
+                ));
+            }
+        }
+    }
+    Ok(Some(out))
 }
 
 /// A glob pattern token for [`globs_overlap`]. `Class` holds the ASCII
@@ -912,6 +963,36 @@ pub fn loaded_budgets(cfg: &ua_core::Config) -> ua_core::UaResult<Vec<ua_cost::B
         return Ok(Vec::new());
     }
     Ok(policy.budgets.clone())
+}
+
+/// Resolve the effective sync fail-safe thresholds from `cfg.sync_guard`
+/// overlaid with any `sync_guard:` section in `cfg.policy_file` (task #3119).
+///
+/// - Validates `cfg.sync_guard` fail-closed.
+/// - When `policy_file` is unset, returns `cfg.sync_guard`.
+/// - When `policy_file` is configured and cannot be read or parsed, fails
+///   closed with `UaError::denied("policy_unavailable", ...)`.
+pub fn loaded_sync_guard(cfg: &ua_core::Config) -> ua_core::UaResult<ua_core::SyncGuardConfig> {
+    cfg.sync_guard.check().map_err(|e| UaError::invalid(e.to_string()))?;
+    let mut effective = cfg.sync_guard;
+    let Some(path) = cfg.policy_file.as_deref() else {
+        return Ok(effective);
+    };
+    let policy =
+        load(path).map_err(|e| UaError::denied("policy_unavailable", format!("policy file error: {e}")))?;
+    if !policy.enabled {
+        return Ok(effective);
+    }
+    if let Some(sg) = policy.sync_guard {
+        if let Some(min_removed) = sg.min_removed {
+            effective.min_removed = min_removed;
+        }
+        if let Some(max_share) = sg.max_share {
+            effective.max_share = max_share;
+        }
+    }
+    effective.check().map_err(|e| UaError::invalid(e.to_string()))?;
+    Ok(effective)
 }
 
 // ---------------------------------------------------------------------------
