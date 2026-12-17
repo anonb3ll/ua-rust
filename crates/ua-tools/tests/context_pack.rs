@@ -1962,3 +1962,43 @@ async fn entity_match_determinism_as_of_and_no_counter_touch() {
         "entity-match context_pack must not touch access/recall counters"
     );
 }
+
+#[tokio::test]
+async fn entity_backfill_repairs_only_missing_rows_in_the_requested_org() {
+    use ua_tools::families::memory::backfill_entities;
+    let h = H::new();
+    let owner = h.bound(AGENT, DEFAULT_ORG).await;
+    let peer = h.bound(OTHER, DEFAULT_ORG).await;
+    let t = h.task(&owner, "Unrelated title").await;
+    let private = h.save(&owner, json!({"content":format!("task #{t}"),"visibility":"private"})).await;
+    let retired = h.save(&owner, json!({"content":format!("task #{t} archived reference")})).await;
+    h.hub
+        .db()
+        .write(|tx| {
+            tx.execute("DELETE FROM memory_entities WHERE note_id=?1", [&private])?;
+            tx.execute("UPDATE memory_entities SET retired_at=?1 WHERE note_id=?2", [CLOCK, &retired])?;
+            for (id, org, tags, expires) in [
+                ("foreign", ORG_B, "[]", None),
+                ("gone", DEFAULT_ORG, r#"["meta:\u0064eleted"]"#, None),
+                ("expired", DEFAULT_ORG, "[]", Some("2000-01-01T00:00:00Z")),
+            ] {
+                tx.execute(
+                    "INSERT INTO memory (id,org_id,content,tags,expires_at,visibility,created_at,updated_at)
+                        VALUES (?1,?2,'project:web',?3,?4,'org',?5,?5)",
+                    rusqlite::params![id, org, tags, expires, CLOCK],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let before = h.counters();
+    let db = h.hub.db();
+    assert!(backfill_entities(db, "missing").is_err());
+    assert_eq!(backfill_entities(db, DEFAULT_ORG).unwrap(), 1);
+    assert_eq!(backfill_entities(db, DEFAULT_ORG).unwrap(), 0);
+    assert_eq!(backfill_entities(db, ORG_B).unwrap(), 1);
+    assert_eq!(h.counters(), before);
+    let args = json!({"task_id": t, "budget": 10000});
+    assert_eq!(ids(&h.ok(&owner, "context_pack", args.clone()).await), vec![private]);
+    assert!(ids(&h.ok(&peer, "context_pack", args).await).is_empty());
+}

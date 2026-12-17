@@ -2064,7 +2064,7 @@ fn generic_assertion_scope_refused_per_node_live_cap_and_source_kind_fallback() 
 }
 
 #[test]
-fn sql_deadline_enforcement_exact_ppr_scan_cap_skip_hubs_clamp_and_endpoint_node_kinds() {
+fn sql_deadline_enforcement_exact_ppr_visible_cap_skip_hubs_clamp_and_endpoint_node_kinds() {
     let db = open_graph_db();
     let n_a = ensure_org_node(&db, DEFAULT_ORG, NodeKind::MemoryNote, "dn-a");
     let n_b = ensure_org_node(&db, DEFAULT_ORG, NodeKind::MemoryNote, "dn-b");
@@ -2123,8 +2123,8 @@ fn sql_deadline_enforcement_exact_ppr_scan_cap_skip_hubs_clamp_and_endpoint_node
         .unwrap();
     assert_eq!(reach, ua_store::graph::AcyclicReachOutcome::BoundExceeded("deadline"));
 
-    // 3. exact_ppr_slice scan cap: seed 25 private edges (invisible to outsider) + 1 visible edge;
-    //    with max_edges = 10 (scan_cap = 20), exact_ppr_slice stops scanning and returns Ok(None).
+    // 3. One public edge plus 25 private edges. The previous raw scan cap
+    // switched the outsider to approximate ranking despite a single visible edge.
     let owner = VisibilityScope::for_principal("agent", "owner-scan", vec![]);
     let outsider = VisibilityScope::for_principal("agent", "outsider-scan", vec![]);
     db.write(|tx| {
@@ -2197,18 +2197,21 @@ fn sql_deadline_enforcement_exact_ppr_scan_cap_skip_hubs_clamp_and_endpoint_node
     })
     .unwrap();
 
-    let slice = db
-        .read_mut(|conn| {
-            let filter = ua_store::graph::EdgeFilter {
-                as_of: ua_core::time::now(),
-                edge_kinds: vec![],
-                node_kinds: vec![],
-                include_proposed: false,
-            };
-            SqliteGraph::new(conn).exact_ppr_slice(DEFAULT_ORG, &filter, &outsider, 5_000, 10)
-        })
-        .unwrap();
-    assert!(slice.is_none(), "exact_ppr_slice must bail out once scanned edges exceed scan cap");
+    let filter = ua_store::graph::EdgeFilter {
+        as_of: ua_core::time::now(),
+        edge_kinds: vec![],
+        node_kinds: vec![],
+        include_proposed: false,
+    };
+    let slice = |scope: &VisibilityScope, cap| {
+        db.read_mut(|conn| SqliteGraph::new(conn).exact_ppr_slice(DEFAULT_ORG, &filter, scope, 5_000, cap))
+            .unwrap()
+    };
+    let public = slice(&outsider, 1).expect("private links must not exhaust the visible edge budget");
+    assert_eq!(public.edges, vec![(n_a.id.clone(), n_b.id.clone(), 1.0)]);
+    assert!(slice(&outsider, 0).is_none());
+    assert!(slice(&owner, 25).is_none(), "visible overflow must still select bounded expansion");
+    assert_eq!(slice(&owner, 26).unwrap().edges.len(), 26);
 
     // 4. skip_hubs_over = usize::MAX is clamped safely (never wraps to SQL LIMIT -1).
     let kh = db
@@ -4360,4 +4363,79 @@ fn seed_expand_rejects_overflowing_total_seed_weight() {
             .expect_err("overflowing total seed weight must be rejected");
         assert!(matches!(err, ua_core::UaError::InvalidArgument(_)), "expected InvalidArgument, got {err:?}");
     }
+}
+
+#[test]
+fn non_default_org_person_requires_user_id_shape_not_label() {
+    let db = open_graph_db();
+    let n1 = ensure_org_node(&db, "org-b", NodeKind::MemoryNote, "p-b1");
+    let n2 = ensure_org_node(&db, "org-b", NodeKind::MemoryNote, "p-b2");
+
+    // A person label (not a UUIDv7 UserId) is refused by ua-graph before hitting storage.
+    let err = db
+        .write(|tx| {
+            assert_edge(
+                tx,
+                AssertEdgeRequest {
+                    org_id: "org-b".into(),
+                    src_id: n1.id.clone(),
+                    dst_id: n2.id.clone(),
+                    kind: EdgeKind::Extends,
+                    assertion_scope: String::new(),
+                    state: EdgeState::Active,
+                    weight: 1.0,
+                    provenance: Provenance {
+                        asserted_by: PrincipalId::new("operator-b").unwrap(),
+                        asserted_by_kind: AssertedByKind::Person,
+                        source_kind: SourceKind::Event,
+                        source_ref: "test:label".into(),
+                    },
+                    valid_from: None,
+                    valid_to: None,
+                    meta_json: None,
+                    scope: VisibilityScope::org_only(),
+                    generic: true,
+                    max_edges_per_org: 0,
+                    max_live_edges_per_node: 0,
+                    cycle_bounds: CycleCheckPolicy::default(),
+                },
+            )
+        })
+        .unwrap_err();
+    assert_eq!(err.reason_code(), Some("principal_id_required"), "{err}");
+
+    // A UUIDv7-shaped UserId passes ua-graph's shape check and fails closed in
+    // ua-store::graph::holds_principal_id on a graph-only store without org_memberships.
+    let uid = ua_store::people::mint_user_id().to_string();
+    let err = db
+        .write(|tx| {
+            assert_edge(
+                tx,
+                AssertEdgeRequest {
+                    org_id: "org-b".into(),
+                    src_id: n1.id.clone(),
+                    dst_id: n2.id.clone(),
+                    kind: EdgeKind::Extends,
+                    assertion_scope: String::new(),
+                    state: EdgeState::Active,
+                    weight: 1.0,
+                    provenance: Provenance {
+                        asserted_by: PrincipalId::new(uid.clone()).unwrap(),
+                        asserted_by_kind: AssertedByKind::Person,
+                        source_kind: SourceKind::Event,
+                        source_ref: "test:no-membership".into(),
+                    },
+                    valid_from: None,
+                    valid_to: None,
+                    meta_json: None,
+                    scope: VisibilityScope::org_only(),
+                    generic: true,
+                    max_edges_per_org: 0,
+                    max_live_edges_per_node: 0,
+                    cycle_bounds: CycleCheckPolicy::default(),
+                },
+            )
+        })
+        .unwrap_err();
+    assert_eq!(err.reason_code(), Some("principal_id_required"), "{err}");
 }

@@ -140,6 +140,15 @@ impl Destination {
             }
             Path::new(p).to_path_buf()
         }));
+        workspace_roots.extend(cfg.org_workspaces.values().map(|p| {
+            let raw = p.to_string_lossy();
+            if let Some(rest) = raw.strip_prefix("~/")
+                && let Some(home) = &home
+            {
+                return home.join(rest);
+            }
+            p.clone()
+        }));
         if private_home
             || workspace_roots.iter().any(|p| {
                 safety::canonicalize_lenient(p).is_ok_and(|p| root.starts_with(&p) || p.starts_with(&root))

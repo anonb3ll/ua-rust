@@ -520,6 +520,46 @@
       "reason": "unsigned_checkpoint",
       "rule": "§4.3",
       "trust": "trust/trust.json"
+    },
+    {
+      "description": "Case C: non-default org bundle with a migrated approval receipt carrying verified pairs and org_seq.",
+      "exit": 0,
+      "name": "valid-org-approval",
+      "reason": null,
+      "rule": "§8.5",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "Case B: non-default org bundle with a split-transition legacy_default receipt bounded by approvals_in_default_ledger.",
+      "exit": 0,
+      "name": "valid-org-legacy-default",
+      "reason": null,
+      "rule": "§8.5",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A legacy_default receipt exceeds withheld.classes[approvals_in_default_ledger] (0).",
+      "exit": 1,
+      "name": "receipt-legacy-default-excess",
+      "reason": "receipt_event_mismatch",
+      "rule": "§8.5",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "requester_pair_source legacy_default is rejected in a hub bundle.",
+      "exit": 1,
+      "name": "receipt-legacy-default-in-hub",
+      "reason": "receipt_event_mismatch",
+      "rule": "§8.5",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A non-default org receipt omits requester_pair_source even though approvals_in_default_ledger is 1.",
+      "exit": 1,
+      "name": "receipt-org-missing-pair-source",
+      "reason": "receipt_event_mismatch",
+      "rule": "§8.5",
+      "trust": "trust/trust.json"
     }
   ]
 }

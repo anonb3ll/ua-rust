@@ -356,6 +356,79 @@ async fn generic_assert_retract_authority_and_ledger_linkage() {
 }
 
 #[tokio::test]
+async fn a_private_bridge_changes_only_its_owners_view() {
+    let (hub, _dir) = hub_with_config(Config::default());
+    let reg = builtin_registry();
+    let owner = caller("builder-1", ActorKind::Agent, Profile::Developer, DEFAULT_ORG);
+    let reader = caller("builder-2", ActorKind::Agent, Profile::Developer, DEFAULT_ORG);
+    let public = |name| seed_node(&hub, DEFAULT_ORG, NodeKind::MemoryNote, name, Visibility::Org, None);
+    let start = public("start");
+    let next = public("next");
+    let end = public("end");
+    let connect = async |src: &str, dst: &str, weight: f64| {
+        reg.call(
+            &hub,
+            &owner,
+            "graph_edge_assert",
+            json!({
+                "src_id": src, "dst_id": dst, "kind": "extends", "weight": weight
+            }),
+        )
+        .await
+        .unwrap();
+    };
+    connect(&start, &next, 1.0).await;
+    let view = async |who: &Caller| {
+        let mut result = json!({});
+        for (tool, args) in [
+            ("graph_neighbors", json!({"node_id":start, "direction":"out", "limit":1})),
+            ("graph_neighbors", json!({"node_id":end, "direction":"in", "limit":1})),
+            (
+                "graph_traverse",
+                json!({"seed_ids":[start], "direction":"out", "max_hops":2,
+                "max_degree_per_node":1, "max_visited_edges":2, "skip_hubs_over":1}),
+            ),
+            ("graph_shortest_path", json!({"from_id":start, "to_id":end})),
+            ("graph_expand", json!({"seeds":[{"node_id":start,"weight":1.0}]})),
+        ] {
+            let key = if args["direction"] == "in" { "incoming" } else { tool };
+            result[key] = reg.call(&hub, who, tool, args).await.unwrap();
+        }
+        result
+    };
+    let before = view(&reader).await;
+    assert_eq!(before["graph_neighbors"]["node"]["id"], start);
+    assert_eq!(before["graph_neighbors"]["neighbors"][0]["node"]["id"], next);
+    assert_eq!(before["graph_traverse"]["visited_edges"], 1);
+    assert_eq!(before["graph_shortest_path"]["found"], false);
+    assert_eq!(before["graph_expand"]["graph"]["edges"], 1);
+
+    let hidden = seed_node(
+        &hub,
+        DEFAULT_ORG,
+        NodeKind::MemoryNote,
+        "bridge",
+        Visibility::Private,
+        Some((OwnerType::Agent, "builder-1")),
+    );
+    // A heavier first hop would displace the public link if filtered after LIMIT.
+    connect(&start, &hidden, 10.0).await;
+    connect(&hidden, &end, 10.0).await;
+    assert_eq!(view(&reader).await, before, "including cursors, counts, scores and truncation");
+    let authorized = view(&owner).await;
+    assert_eq!(authorized["graph_neighbors"]["neighbors"][0]["node"]["id"], hidden);
+    assert_eq!(authorized["graph_shortest_path"]["hops"], 2);
+    assert_eq!(authorized["graph_expand"]["graph"]["edges"], 3);
+    let denied = async |id: &str| {
+        reg.call(&hub, &reader, "graph_shortest_path", json!({"from_id":start,"to_id":id}))
+            .await
+            .unwrap_err()
+            .to_string()
+    };
+    assert_eq!(denied(&hidden).await, denied("missing").await);
+}
+
+#[tokio::test]
 async fn cross_org_zero_oracle_and_non_default_org_write_refusal() {
     let (hub, _dir) = hub_with_config(Config::default());
     let reg = builtin_registry();
@@ -966,4 +1039,224 @@ async fn non_default_org_graph_writes_take_the_verified_principal_id() {
         .unwrap();
     let err = reg.call(&hub, &by_id, "graph_edge_assert", edge).await.unwrap_err();
     assert_eq!(err.reason_code(), Some("principal_id_required"), "{err}");
+}
+
+/// #3125: verified `PrincipalKind::User` (`UserId`) with an active membership
+/// in `org-b` can assert and retract generic edges (recorded by `UserId` with
+/// `asserted_by_kind = "person"`), an active `org_owner` can retract another
+/// agent's generic edge, and label-only / non-UUIDv7 / foreign / suspended /
+/// removed user callers still fail closed with `principal_id_required` without
+/// leaking org-b names or ids to the default ledger.
+#[tokio::test]
+async fn non_default_org_graph_writes_and_retractions_admit_verified_user_members() {
+    let (hub, _dir) = hub_with_config(Config::default());
+    let reg = builtin_registry();
+    let ag_id = ua_store::principals::mint_agent_id().to_string();
+    let (owner_uid, admin_uid, foreign_uid) = hub
+        .db()
+        .write(|tx| {
+            let now = ua_core::time::now();
+            tx.execute(
+                "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+                 VALUES ('org-b', 'builder-b', ?1, ?1, ?2)",
+                rusqlite::params![now, ag_id],
+            )?;
+            let o = ua_store::people::insert_user(tx)?;
+            let a = ua_store::people::insert_user(tx)?;
+            let f = ua_store::people::insert_user(tx)?;
+            tx.execute(
+                "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at)
+                 VALUES ('org-b', ?1, 'kestrel-owner-b', 'org_owner', 'operator', ?4),
+                        ('org-b', ?2, 'kestrel-admin-b', 'org_admin', 'operator', ?4),
+                        ('default', ?3, 'default-owner', 'org_owner', 'operator', ?4)",
+                rusqlite::params![o, a, f, now],
+            )?;
+            Ok((o, a, f))
+        })
+        .unwrap();
+
+    let n1 = seed_node(&hub, "org-b", NodeKind::MemoryNote, "u-b1", Visibility::Org, None);
+    let n2 = seed_node(&hub, "org-b", NodeKind::MemoryNote, "u-b2", Visibility::Org, None);
+    let n3 = seed_node(&hub, "org-b", NodeKind::MemoryNote, "u-b3", Visibility::Org, None);
+
+    let person_in = |org: &str, label: &str, uid: &str| Caller {
+        label: label.into(),
+        kind: ActorKind::Person,
+        profile: Profile::Coordinator,
+        enforce_profile: true,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: org.into(),
+        principal_kind: Some(ua_core::PrincipalKind::User),
+        principal_id: Some(uid.into()),
+    };
+    let b_owner = person_in("org-b", "kestrel-owner-b", &owner_uid);
+    let b_admin = person_in("org-b", "kestrel-admin-b", &admin_uid);
+    let mut b_agent = caller("builder-b", ActorKind::Agent, Profile::Developer, "org-b");
+    b_agent.principal_kind = Some(ua_core::PrincipalKind::Agent);
+    b_agent.principal_id = Some(ag_id);
+
+    // 1. Active org_owner asserts and retracts their own generic edge by UserId.
+    let own_edge = reg
+        .call(&hub, &b_owner, "graph_edge_assert", json!({ "src_id": n1, "dst_id": n2, "kind": "extends" }))
+        .await
+        .unwrap();
+    assert_eq!(own_edge["edge"]["asserted_by"], json!(owner_uid));
+    assert_eq!(own_edge["edge"]["asserted_by_kind"], "person");
+    let own_edge_id = own_edge["edge"]["id"].as_str().unwrap().to_string();
+    let own_closed =
+        reg.call(&hub, &b_owner, "graph_edge_retract", json!({ "edge_id": own_edge_id })).await.unwrap();
+    assert!(own_closed["edge"]["valid_to"].is_string());
+
+    // 2. Agent asserts a generic edge; org_admin is refused authority_required;
+    //    org_owner succeeds in retracting the agent's edge.
+    let ag_edge = reg
+        .call(&hub, &b_agent, "graph_edge_assert", json!({ "src_id": n2, "dst_id": n3, "kind": "extends" }))
+        .await
+        .unwrap();
+    let ag_edge_id = ag_edge["edge"]["id"].as_str().unwrap().to_string();
+    let err =
+        reg.call(&hub, &b_admin, "graph_edge_retract", json!({ "edge_id": ag_edge_id })).await.unwrap_err();
+    assert_eq!(err.reason_code(), Some("authority_required"), "{err}");
+    let closed =
+        reg.call(&hub, &b_owner, "graph_edge_retract", json!({ "edge_id": ag_edge_id })).await.unwrap();
+    assert!(closed["edge"]["valid_to"].is_string());
+
+    // 3. Label-only person and a non-UUIDv7 member id still stop at principal_id_required
+    //    at verified_writer (before parse_edge_state / empty edge_id validation); an
+    //    unregistered non-UUIDv7 principal is stopped even earlier by membership_gate.
+    let label_only = Caller { principal_kind: None, principal_id: None, ..b_owner.clone() };
+    hub.db()
+        .write(|tx| {
+            let now = ua_core::time::now();
+            tx.execute("INSERT INTO users (id, created_at) VALUES ('u-legacy-not-uuidv7', ?1)", [&now])?;
+            tx.execute(
+                "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at)
+                 VALUES ('org-b', 'u-legacy-not-uuidv7', 'legacy-member-b', 'org_owner', 'operator', ?1)",
+                [&now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let bad_shape_member = person_in("org-b", "legacy-member-b", "u-legacy-not-uuidv7");
+    for who in [&label_only, &bad_shape_member] {
+        let err = reg
+            .call(
+                &hub,
+                who,
+                "graph_edge_assert",
+                json!({ "src_id": n1, "dst_id": n3, "kind": "extends", "state": "bogus" }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.reason_code(), Some("principal_id_required"), "{}: {err}", who.label);
+        let err = reg.call(&hub, who, "graph_edge_retract", json!({ "edge_id": "" })).await.unwrap_err();
+        assert_eq!(err.reason_code(), Some("principal_id_required"), "{}: {err}", who.label);
+    }
+    let bad_shape_stranger = person_in("org-b", "kestrel-owner-b", "not-a-uuidv7");
+    let err = reg
+        .call(
+            &hub,
+            &bad_shape_stranger,
+            "graph_edge_assert",
+            json!({ "src_id": n1, "dst_id": n3, "kind": "extends" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.reason_code(), Some("membership_required"), "{err}");
+
+    // 4. Store-level check refuses a stranger UserId, a foreign-org UserId, a
+    //    suspended user, and a removed membership with principal_id_required.
+    let stranger_uid = ua_store::people::mint_user_id().to_string();
+    for bad_uid in [&stranger_uid, &foreign_uid] {
+        let err = hub
+            .db()
+            .write(|tx| {
+                assert_edge(
+                    tx,
+                    AssertEdgeRequest {
+                        org_id: "org-b".into(),
+                        src_id: n1.clone(),
+                        dst_id: n3.clone(),
+                        kind: EdgeKind::Extends,
+                        assertion_scope: String::new(),
+                        state: EdgeState::Active,
+                        weight: 1.0,
+                        provenance: Provenance {
+                            asserted_by: PrincipalId::new(bad_uid.clone()).unwrap(),
+                            asserted_by_kind: AssertedByKind::Person,
+                            source_kind: SourceKind::Event,
+                            source_ref: "test:bad-user".into(),
+                        },
+                        valid_from: None,
+                        valid_to: None,
+                        meta_json: None,
+                        scope: VisibilityScope::org_only(),
+                        generic: true,
+                        max_edges_per_org: 0,
+                        max_live_edges_per_node: 0,
+                        cycle_bounds: CycleCheckPolicy::default(),
+                    },
+                )
+            })
+            .unwrap_err();
+        assert_eq!(err.reason_code(), Some("principal_id_required"), "{bad_uid}: {err}");
+    }
+
+    // Suspending the user refuses store-level writes and tool-level retractions.
+    hub.db()
+        .write(|tx| {
+            tx.execute("UPDATE users SET status = 'suspended' WHERE id = ?1", [&owner_uid])?;
+            Ok(())
+        })
+        .unwrap();
+    let err = hub
+        .db()
+        .write(|tx| {
+            assert_edge(
+                tx,
+                AssertEdgeRequest {
+                    org_id: "org-b".into(),
+                    src_id: n1.clone(),
+                    dst_id: n3.clone(),
+                    kind: EdgeKind::Extends,
+                    assertion_scope: String::new(),
+                    state: EdgeState::Active,
+                    weight: 1.0,
+                    provenance: Provenance {
+                        asserted_by: PrincipalId::new(owner_uid.clone()).unwrap(),
+                        asserted_by_kind: AssertedByKind::Person,
+                        source_kind: SourceKind::Event,
+                        source_ref: "test:suspended".into(),
+                    },
+                    valid_from: None,
+                    valid_to: None,
+                    meta_json: None,
+                    scope: VisibilityScope::org_only(),
+                    generic: true,
+                    max_edges_per_org: 0,
+                    max_live_edges_per_node: 0,
+                    cycle_bounds: CycleCheckPolicy::default(),
+                },
+            )
+        })
+        .unwrap_err();
+    assert_eq!(err.reason_code(), Some("principal_id_required"), "{err}");
+
+    // 5. No org-b user label or id reached the default ledger.
+    let ledger: String = hub
+        .db()
+        .read(|c| {
+            let mut stmt = c.prepare("SELECT originator, payload FROM event_log ORDER BY seq")?;
+            let rows: Vec<String> = stmt
+                .query_map([], |r| {
+                    Ok(format!("{:?} {}", r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<Result<_, _>>()?;
+            Ok(rows.join("\n"))
+        })
+        .unwrap();
+    for secret in ["kestrel-owner-b", "kestrel-admin-b", owner_uid.as_str(), admin_uid.as_str()] {
+        assert!(!ledger.contains(secret), "{secret} leaked into event_log:\n{ledger}");
+    }
 }

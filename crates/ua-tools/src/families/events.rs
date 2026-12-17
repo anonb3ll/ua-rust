@@ -152,10 +152,11 @@ impl EventReader {
         [
             &self.org,
             &self.unrestricted,
-            &DEFAULT_ORG,
+            // `agent.message.*` lives in each organization's own ledger partition (#3153).
+            &self.org,
             &self.unrestricted,
-            &self.party,
-            &self.party,
+            &self.own,
+            &self.own,
             &DEFAULT_ORG,
             &self.note_reader,
             &self.party,
@@ -165,12 +166,14 @@ impl EventReader {
             &self.party,
             &self.party,
             &self.party,
-            &DEFAULT_ORG,
+            // `agent.mailbox.*` lives in each organization's own ledger partition (#3153).
+            &self.org,
             &self.unrestricted,
             &DEFAULT_ORG,
             &self.note_reader,
-            &DEFAULT_ORG,
-            &self.party,
+            // A writer sees its own write within its own organization's partition.
+            &self.org,
+            &self.own,
         ]
     }
 

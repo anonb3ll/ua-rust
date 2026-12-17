@@ -71,14 +71,26 @@ Refusals, each with a reason code:
 
 ## File releases
 
-On a Unix hub, a verified default-organization task writer submits a relative
-worktree path with `deliverable_submit(task_id, title, path, summary?)`. The
-hub reads a regular file up to 1 MiB and records the path, size, SHA-256
-and producer. The path must stay in the caller's workspace. Symbolic links,
-multiply linked files, dependency or hook paths, and credential-looking
-paths are refused. Reusing a title records a new revision when the bytes
-change. Repeating the latest submission with identical metadata returns the
-existing revision. File revisions leave the commit workflow head untouched.
+On a Unix hub, a verified task writer submits a relative worktree path with
+`deliverable_submit(task_id, title, path, summary?)` inside its organization's
+configured workspace (`workspace` for `default`, `[org_workspaces]` for other
+organizations; unconfigured non-default organizations fail closed with
+`org_unsupported`). The hub reads a regular file up to 1 MiB and records the
+path, size, SHA-256 and producer, appending `agent.deliverable.created` and
+`agent.deliverable.revised` to the deliverable's own organization ledger. The
+path must stay in the caller's workspace. Symbolic links, multiply linked
+files, dependency or hook paths, and credential-looking paths are refused.
+Reusing a title records a new revision when the bytes change. Repeating the
+latest submission with identical metadata returns the existing revision. File
+revisions leave the commit workflow head untouched.
+
+Because `deliverable_release_root` is currently a single hub-wide directory,
+`deliverable_release`, `deliverable_release_cancel`, and `deliverable_verify`
+remain `default`-organization-only (`org_unsupported` for other organizations)
+until per-organization release roots are configured. Commit deliverables
+(`deliverable_create`, `deliverable_revise`, `deliverable_get`,
+`deliverable_list`) work in any active organization whose project binds a
+repository and write their events to that organization's ledger.
 
 Set `deliverable_release_root` to an existing canonical absolute directory
 owned by the hub user with mode `0700`. Keep it separate from the hub's

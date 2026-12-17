@@ -810,3 +810,501 @@ async fn task_driven_lookups_never_read_another_organizations_binding() {
     );
     assert!(!t.hits("owner-a/repo").is_empty());
 }
+
+/// #3141: an active `org_owner` of a non-default organization holds org-scoped
+/// Operator authority for `project_repo_bind`/`unbind`, `policy_authorization_record`/`revoke`
+/// (plus spend-time `org_operator_label` re-verification), and org-scoped
+/// dispatch operator calls — never cross-org, never for `org_admin`/agent/suspended,
+/// and never leaking `org-b` names into `DEFAULT_ORG` ledger rows.
+#[tokio::test]
+async fn org_b_active_owner_binds_unbinds_and_authorizes_without_cross_org_leak() {
+    let h = H::new();
+    let (owner_uid, admin_uid) = h
+        .hub
+        .db()
+        .write(|tx| {
+            let o = ua_store::people::insert_user(tx)?;
+            let a = ua_store::people::insert_user(tx)?;
+            tx.execute(
+                "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at)
+                 VALUES (?1, ?2, 'kestrel-b-owner', 'org_owner', 'operator', '2026-01-01T00:00:00+00:00'),
+                        (?1, ?3, 'kestrel-b-admin', 'org_admin', 'operator', '2026-01-01T00:00:00+00:00')",
+                rusqlite::params![ORG_B, o, a],
+            )?;
+            Ok((o, a))
+        })
+        .unwrap();
+
+    let person_in = |org: &str, label: &str, uid: &str| Caller {
+        label: label.into(),
+        kind: ActorKind::Person,
+        profile: Profile::Coordinator,
+        enforce_profile: true,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: org.into(),
+        principal_kind: Some(ua_core::PrincipalKind::User),
+        principal_id: Some(uid.into()),
+    };
+    let b_owner = person_in(ORG_B, "kestrel-b-owner", &owner_uid);
+    let b_admin = person_in(ORG_B, "kestrel-b-admin", &admin_uid);
+    let b_owner_cross_org = person_in(DEFAULT_ORG, "kestrel-b-owner", &owner_uid);
+
+    // 1. project_repo_bind / unbind: active org_owner succeeds; org_admin and cross-org refuse.
+    let e = h
+        .err(
+            &b_admin,
+            "project_repo_bind",
+            json!({ "project": "kestrel-proj", "repo": "kestrel-org/secret-repo" }),
+        )
+        .await;
+    assert_eq!(reason(&e), "operator_required", "{e:?}");
+    // A cross-org person with no default-org membership is refused at the
+    // registry membership gate before the handler even runs.
+    let e = h
+        .err(
+            &b_owner_cross_org,
+            "project_repo_bind",
+            json!({ "project": "kestrel-proj", "repo": "kestrel-org/secret-repo" }),
+        )
+        .await;
+    assert_eq!(reason(&e), "membership_required", "{e:?}");
+
+    let bound = h
+        .ok(
+            &b_owner,
+            "project_repo_bind",
+            json!({ "project": "kestrel-proj", "repo": "kestrel-org/secret-repo" }),
+        )
+        .await;
+    assert_eq!(bound["binding"]["repo"], "kestrel-org/secret-repo");
+
+    // Zero org-b text or owner labels leaked into DEFAULT_ORG's ledger rows.
+    let leaked: i64 = h
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE org_id = 'default' \
+                 AND (payload LIKE '%kestrel%' OR originator LIKE '%kestrel%')",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(leaked, 0, "project_repo_bind leaked org-b text into DEFAULT_ORG ledger");
+
+    // 2. policy_authorization_record / revoke + spend-time org_operator_label check.
+    let task_id = h
+        .reg
+        .call(&h.hub, &agent(ORG_B), "task_add", json!({ "title": "B task", "project": "kestrel-proj" }))
+        .await
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let head = "a".repeat(40);
+    let auth_args = json!({
+        "repo": "kestrel-org/secret-repo",
+        "head_sha": head,
+        "task_id": task_id,
+        "policy_ref": "release-policy-b"
+    });
+    let e = h.reg.call(&h.hub, &b_admin, "policy_authorization_record", auth_args.clone()).await.unwrap_err();
+    assert_eq!(reason(&e), "not_human", "{e:?}");
+    let e = h
+        .reg
+        .call(&h.hub, &b_owner_cross_org, "policy_authorization_record", auth_args.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&e), "membership_required", "{e:?}");
+
+    let rec = h.reg.call(&h.hub, &b_owner, "policy_authorization_record", auth_args).await.unwrap();
+    let auth_id = rec["authorization"]["id"].as_i64().unwrap();
+    assert_eq!(rec["authorization"]["authorized_by"], "kestrel-b-owner");
+
+    // Spend-time org_operator_label is true while active org_owner.
+    let cfg = h.hub.cfg().clone();
+    assert!(
+        h.hub.db().read(|c| ua_org::people::org_operator_label(c, &cfg, ORG_B, "kestrel-b-owner")).unwrap()
+    );
+    assert!(
+        !h.hub.db().read(|c| ua_org::people::org_operator_label(c, &cfg, ORG_B, "kestrel-b-admin")).unwrap()
+    );
+    assert!(
+        !h.hub
+            .db()
+            .read(|c| ua_org::people::org_operator_label(c, &cfg, DEFAULT_ORG, "kestrel-b-owner"))
+            .unwrap()
+    );
+
+    // org_admin cannot revoke; active org_owner can.
+    let e = h
+        .reg
+        .call(&h.hub, &b_admin, "policy_authorization_revoke", json!({ "id": auth_id, "reason": "no" }))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&e), "not_human", "{e:?}");
+    let rev = h
+        .reg
+        .call(
+            &h.hub,
+            &b_owner,
+            "policy_authorization_revoke",
+            json!({ "id": auth_id, "reason": "superseded" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rev["status"], "revoked");
+
+    // 3. Suspended org revokes org_owner operator authority immediately (both bind and spend-time check).
+    h.hub
+        .db()
+        .write(|tx| {
+            tx.execute("UPDATE orgs SET status = 'suspended' WHERE id = ?1", [ORG_B])?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        !h.hub.db().read(|c| ua_org::people::org_operator_label(c, &cfg, ORG_B, "kestrel-b-owner")).unwrap()
+    );
+    let e = h.err(&b_owner, "project_repo_unbind", json!({ "project": "kestrel-proj" })).await;
+    assert_ne!(e.code(), "ok", "suspended org owner must be refused: {e:?}");
+
+    // Restore org active, then demote owner to org_admin -> spend-time check turns false.
+    h.hub
+        .db()
+        .write(|tx| {
+            tx.execute("UPDATE orgs SET status = 'active' WHERE id = ?1", [ORG_B])?;
+            Ok(())
+        })
+        .unwrap();
+    let un = h.ok(&b_owner, "project_repo_unbind", json!({ "project": "kestrel-proj" })).await;
+    assert_eq!(un["unbound"], true);
+
+    h.hub
+        .db()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE org_memberships SET role = 'org_admin' WHERE org_id = ?1 AND user_id = ?2",
+                rusqlite::params![ORG_B, owner_uid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        !h.hub.db().read(|c| ua_org::people::org_operator_label(c, &cfg, ORG_B, "kestrel-b-owner")).unwrap()
+    );
+}
+
+/// #3141 CTO delta: `dispatch_task`, `dispatch_cancel`,
+/// `dispatch_retry_cancellation`, and `dispatch_confirm_cancellation` all
+/// re-check `holds_org_operator` / `check_agent_or_operator` INSIDE
+/// `write_async` (alongside `require_org`), closing the TOCTOU window where an
+/// `org_owner` is demoted or suspended between `read_async` and commit.
+#[tokio::test]
+async fn org_owner_dispatch_operator_in_tx_recheck_refuses_demoted_and_suspended() {
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::for_home(dir.path().join("home"));
+    cfg.human_identities = vec!["operator".into()];
+    // File-backed WAL hub so `read_async` runs on the reader pool while a
+    // writer transaction holds the exclusive write lock.
+    let hub = Arc::new(Hub::open(cfg).unwrap());
+    let reg = Arc::new(builtin_registry());
+    let (owner_uid, admin_uid) = hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at)
+                 VALUES (?1, ?1, 'Org B', '[\"developer\",\"coordinator\",\"operator\"]', '2026-01-01T00:00:00+00:00')",
+                [ORG_B],
+            )?;
+            let o = ua_store::people::insert_user(tx)?;
+            let a = ua_store::people::insert_user(tx)?;
+            tx.execute(
+                "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at)
+                 VALUES (?1, ?2, 'kestrel-b-owner', 'org_owner', 'operator', '2026-01-01T00:00:00+00:00'),
+                        (?1, ?3, 'kestrel-b-admin', 'org_admin', 'operator', '2026-01-01T00:00:00+00:00')",
+                rusqlite::params![ORG_B, o, a],
+            )?;
+            Ok((o, a))
+        })
+        .unwrap();
+
+    let person_in = |label: &str, uid: &str| Caller {
+        label: label.into(),
+        kind: ActorKind::Person,
+        profile: Profile::Coordinator,
+        enforce_profile: true,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: ORG_B.into(),
+        principal_kind: Some(ua_core::PrincipalKind::User),
+        principal_id: Some(uid.into()),
+    };
+    let b_owner = person_in("kestrel-b-owner", &owner_uid);
+    let b_admin = person_in("kestrel-b-admin", &admin_uid);
+    let b_agent = Caller {
+        label: "agent-b".into(),
+        kind: ActorKind::Agent,
+        profile: Profile::Developer,
+        enforce_profile: true,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: ORG_B.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+
+    let task1 = reg
+        .call(&hub, &b_agent, "task_add", json!({ "title": "Org B dispatch task 1" }))
+        .await
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let task2 = reg
+        .call(&hub, &b_agent, "task_add", json!({ "title": "Org B dispatch task 2" }))
+        .await
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    // 1. org_admin is refused on dispatch_task for another agent; active org_owner succeeds.
+    let e = reg
+        .call(&hub, &b_admin, "dispatch_task", json!({ "task_id": task1, "agent": "agent-b" }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.reason_code(), Some("identity_mismatch"), "{e:?}");
+
+    let parked = reg
+        .call(&hub, &b_owner, "dispatch_task", json!({ "task_id": task1, "agent": "agent-b" }))
+        .await
+        .unwrap_err();
+    let UaError::ApprovalRequired { approval_id, .. } = parked else {
+        panic!("expected ApprovalRequired for org_owner dispatch_task, got {parked:?}");
+    };
+    // Another org-b owner resolves (self-approval is refused), or seed approved pass cleanly:
+    hub.db()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE approvals SET status = 'approved', resolved_by = 'co-owner-b', \
+                 resolved_at = '2099-01-01T00:00:00+00:00' WHERE id = ?1",
+                [approval_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let launched = reg
+        .call(&hub, &b_owner, "dispatch_task", json!({ "task_id": task1, "agent": "agent-b" }))
+        .await
+        .unwrap();
+    let run1 = launched["run_id"].as_str().unwrap().to_string();
+
+    // org_admin cannot cancel agent-b's run; active org_owner can.
+    let e = reg.call(&hub, &b_admin, "dispatch_cancel", json!({ "run_id": run1 })).await.unwrap_err();
+    assert_eq!(e.reason_code(), Some("identity_mismatch"), "{e:?}");
+    let cancelled = reg
+        .call(&hub, &b_owner, "dispatch_cancel", json!({ "run_id": run1, "reason": "stop" }))
+        .await
+        .unwrap();
+    assert_eq!(cancelled["ok"], true, "{cancelled}");
+
+    // Seed an unconfirmed cancelled run to exercise retry + confirm cancellation.
+    let run_unconfirmed = "run-b-unconfirmed-1";
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO dispatch_runs \
+                 (run_id, task_id, agent_label, state, actor, attempt, fence, termination_outcome, \
+                  created_at, updated_at, org_id) \
+                 VALUES (?1, ?2, 'agent-b', 'cancelled', 'agent-b', 1, 1, 'unknown', \
+                         '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', ?3)",
+                rusqlite::params![run_unconfirmed, task2, ORG_B],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // org_admin is refused on retry and confirm cancellation.
+    for (tool, args) in [
+        ("dispatch_retry_cancellation", json!({ "run_id": run_unconfirmed })),
+        ("dispatch_confirm_cancellation", json!({ "run_id": run_unconfirmed, "note": "check" })),
+    ] {
+        let e = reg.call(&hub, &b_admin, tool, args).await.unwrap_err();
+        assert_eq!(e.reason_code(), Some("operator_authorization_required"), "{tool}: {e:?}");
+    }
+
+    // Helper: hold the exclusive SQLite writer lock while `call` completes its
+    // `membership_gate` + `read_async` pre-check on the WAL reader pool, then
+    // apply `mutate_sql` (demote or suspend) inside the held write tx before
+    // releasing the lock so the handler's in-tx `write_async` re-check fires.
+    async fn run_with_in_tx_revocation(
+        hub: &Arc<Hub>,
+        reg: &Arc<Registry>,
+        who: &Caller,
+        tool: &'static str,
+        args: Value,
+        mutate_sql: String,
+    ) -> Result<Value, UaError> {
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let hub_w = Arc::clone(hub);
+        let writer = tokio::spawn(async move {
+            hub_w
+                .db()
+                .write_async(move |tx| {
+                    let _ = locked_tx.send(());
+                    let _ = release_rx.recv();
+                    tx.execute_batch(&mutate_sql)?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        locked_rx.await.unwrap();
+
+        let hub_c = Arc::clone(hub);
+        let reg_c = Arc::clone(reg);
+        let who_c = who.clone();
+        let call = tokio::spawn(async move { reg_c.call(&hub_c, &who_c, tool, args).await });
+        // Give `membership_gate` + the handler's `read_async` pre-check time to
+        // pass on the WAL reader connection and park on the writer lock.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = release_tx.send(());
+        writer.await.unwrap();
+        call.await.unwrap()
+    }
+
+    let restore_owner = |hub: &Hub, uid: &str| {
+        let uid = uid.to_string();
+        hub.db()
+            .write(move |tx| {
+                tx.execute("UPDATE users SET status = 'active' WHERE id = ?1", [&uid])?;
+                tx.execute(
+                    "UPDATE org_memberships SET role = 'org_owner' WHERE org_id = ?1 AND user_id = ?2",
+                    rusqlite::params![ORG_B, uid],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    let demote_sql = format!(
+        "UPDATE org_memberships SET role = 'org_admin' WHERE org_id = '{ORG_B}' AND user_id = '{owner_uid}';"
+    );
+    let suspend_sql = format!("UPDATE users SET status = 'suspended' WHERE id = '{owner_uid}';");
+
+    // 2. In-tx demotion race on dispatch_task: zero approvals or runs written.
+    let approvals_before: i64 =
+        hub.db().read(|c| Ok(c.query_row("SELECT COUNT(*) FROM approvals", [], |r| r.get(0))?)).unwrap();
+    let e = run_with_in_tx_revocation(
+        &hub,
+        &reg,
+        &b_owner,
+        "dispatch_task",
+        json!({ "task_id": task2, "agent": "agent-b" }),
+        demote_sql.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.reason_code(), Some("identity_mismatch"), "dispatch_task race: {e:?}");
+    let approvals_after: i64 =
+        hub.db().read(|c| Ok(c.query_row("SELECT COUNT(*) FROM approvals", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(approvals_after, approvals_before, "refused dispatch_task must not park an approval");
+
+    // 3. In-tx demotion race on dispatch_cancel: live run stays untouched.
+    restore_owner(&hub, &owner_uid);
+    let live_run = "run-b-live-race";
+    let task3 =
+        reg.call(&hub, &b_agent, "task_add", json!({ "title": "Org B live race task" })).await.unwrap()["id"]
+            .as_i64()
+            .unwrap();
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO dispatch_runs \
+                 (run_id, task_id, agent_label, state, actor, attempt, fence, created_at, updated_at, org_id) \
+                 VALUES (?1, ?2, 'agent-b', 'launched', 'agent-b', 1, 1, \
+                         '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', ?3)",
+                rusqlite::params![live_run, task3, ORG_B],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let e = run_with_in_tx_revocation(
+        &hub,
+        &reg,
+        &b_owner,
+        "dispatch_cancel",
+        json!({ "run_id": live_run, "reason": "race" }),
+        demote_sql.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.reason_code(), Some("identity_mismatch"), "dispatch_cancel race: {e:?}");
+    let (st, term): (String, Option<String>) = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT state, termination_outcome FROM dispatch_runs WHERE run_id = ?1",
+                [live_run],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!((st.as_str(), term.as_deref()), ("launched", None), "demoted cancel must leave run untouched");
+
+    // 4. In-tx demotion race on dispatch_retry_cancellation: termination_outcome stays 'unknown'.
+    restore_owner(&hub, &owner_uid);
+    let e = run_with_in_tx_revocation(
+        &hub,
+        &reg,
+        &b_owner,
+        "dispatch_retry_cancellation",
+        json!({ "run_id": run_unconfirmed }),
+        demote_sql,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.reason_code(), Some("operator_authorization_required"), "retry race: {e:?}");
+
+    // 5. In-tx suspension race on dispatch_confirm_cancellation: stays 'unknown'.
+    restore_owner(&hub, &owner_uid);
+    let e = run_with_in_tx_revocation(
+        &hub,
+        &reg,
+        &b_owner,
+        "dispatch_confirm_cancellation",
+        json!({ "run_id": run_unconfirmed, "note": "race" }),
+        suspend_sql,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.reason_code(), Some("operator_authorization_required"), "confirm race: {e:?}");
+    let term: Option<String> = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT termination_outcome FROM dispatch_runs WHERE run_id = ?1",
+                [run_unconfirmed],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(term.as_deref(), Some("unknown"), "refused confirm must not flip termination_outcome");
+
+    // 6. Control: restored active org_owner succeeds on retry + confirm cancellation.
+    restore_owner(&hub, &owner_uid);
+    let confirmed = reg
+        .call(
+            &hub,
+            &b_owner,
+            "dispatch_confirm_cancellation",
+            json!({ "run_id": run_unconfirmed, "note": "verified gone" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(confirmed["ok"], true, "{confirmed}");
+    assert_eq!(confirmed["cessation"], "confirmed", "{confirmed}");
+}

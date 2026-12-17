@@ -487,7 +487,14 @@ pub(crate) async fn agent_states(ctx: ToolCtx, _a: StatesArgs) -> UaResult<Value
 
 // --- the transition -------------------------------------------------------------
 
-fn authorize(who: &str, maintainer: bool, label: &str, verb: Verb, current: Option<&Row>) -> UaResult<()> {
+fn authorize(
+    who: &str,
+    maintainer: bool,
+    org_owner: bool,
+    label: &str,
+    verb: Verb,
+    current: Option<&Row>,
+) -> UaResult<()> {
     if verb.operator_only() && !maintainer {
         return Err(UaError::denied(
             "not_lifecycle_operator",
@@ -499,6 +506,21 @@ fn authorize(who: &str, maintainer: bool, label: &str, verb: Verb, current: Opti
         ));
     }
     if maintainer {
+        return Ok(());
+    }
+    if org_owner && matches!(verb, Verb::Pause | Verb::Resume | Verb::Terminate) {
+        if verb == Verb::Resume
+            && let Some(r) = current
+            && r.state != "active"
+            && r.imposed_by.as_deref() == Some("system")
+        {
+            return Err(UaError::denied(
+                "resume_needs_operator",
+                format!(
+                    "{label:?} was stopped by hub recovery (\"system\"); only a hub lifecycle operator may resume it"
+                ),
+            ));
+        }
         return Ok(());
     }
     if !who.eq_ignore_ascii_case(label) {
@@ -885,19 +907,29 @@ async fn change(
         &[Authority::Operator, Authority::LifecycleOperator],
         &caller_org,
     );
-    if !maintainer && !ua_org::authz::agent(&ctx.caller) {
+    let org_owner = ctx.org_operator(&caller_org)?;
+    if !maintainer && !org_owner && !ua_org::authz::agent(&ctx.caller) {
         return Err(UaError::denied(
             "agent_identity_required",
             "changing an agent's lifecycle requires its agent identity or a lifecycle operator",
         ));
     }
     let (l2, w2, r2, co) = (label.clone(), who.clone(), reason.clone(), caller_org.clone());
+    let cfg = ctx.hub.cfg().clone();
+    let caller = ctx.caller.clone();
     let reserved = agents::Reserved::of(ctx.hub.cfg());
     let out = ctx
         .hub
         .db()
         .write_async(move |tx| {
             let (label, who, reason) = (l2, w2, r2);
+            let org_owner = ua_org::authz::holds_org_operator(tx, &cfg, &caller, &co)?;
+            if !maintainer && !org_owner && !ua_org::authz::agent(&caller) {
+                return Err(UaError::denied(
+                    "agent_identity_required",
+                    "changing an agent's lifecycle requires its agent identity or a lifecycle operator",
+                ));
+            }
             let org = action_org(tx, &reserved, &co, &label, hub)?;
             let cross_org = org != co;
             let target_actor = if cross_org { "system" } else { who.as_str() };
@@ -906,7 +938,7 @@ async fn change(
             let id = target_id(tx, &org, &label)?;
             let mut current = load_in(tx, &org, &label, id.as_deref())?;
             let state = current.as_ref().map_or("active", |r| r.state.as_str()).to_string();
-            authorize(&who, maintainer, &label, verb, current.as_ref())?;
+            authorize(&who, maintainer, org_owner, &label, verb, current.as_ref())?;
             // A rename left the agent's row under an earlier name: bring it
             // to the current one before anything is keyed by it.
             if let Some(id) = id.as_deref()
@@ -981,9 +1013,13 @@ async fn change(
             // row (even if that label matches the target agent).
             let imposed_by = if target == "active" {
                 None
-            } else if cross_org {
+            } else if cross_org
+                || (!maintainer
+                    && !hub
+                    && current.as_ref().and_then(|r| r.imposed_by.as_deref()) == Some("system"))
+            {
                 Some("system".to_string())
-            } else if (maintainer || hub) && !who.eq_ignore_ascii_case(&label) {
+            } else if (maintainer || org_owner || hub) && !who.eq_ignore_ascii_case(&label) {
                 Some(who.clone())
             } else {
                 current.as_ref().and_then(|r| r.imposed_by.clone())
@@ -1461,13 +1497,25 @@ mod tests {
             since: String::new(),
             agent_id: None,
         };
-        assert!(authorize("a", false, "a", Verb::Resume, Some(&row("a", None))).is_ok());
-        assert!(authorize("a", false, "a", Verb::Resume, Some(&row("operator", None))).is_err());
+        assert!(authorize("a", false, false, "a", Verb::Resume, Some(&row("a", None))).is_ok());
+        assert!(authorize("a", false, false, "a", Verb::Resume, Some(&row("operator", None))).is_err());
         // The agent's own last transition does not make an operator's stop its own.
-        assert!(authorize("a", false, "a", Verb::Resume, Some(&row("a", Some("operator")))).is_err());
-        assert!(authorize("op", true, "a", Verb::Resume, Some(&row("a", Some("operator")))).is_ok());
-        assert!(authorize("a", false, "b", Verb::Pause, None).is_err());
-        assert!(authorize("a", false, "a", Verb::Retire, None).is_err());
-        assert!(authorize("op", true, "a", Verb::Retire, None).is_ok());
+        assert!(authorize("a", false, false, "a", Verb::Resume, Some(&row("a", Some("operator")))).is_err());
+        assert!(authorize("op", true, false, "a", Verb::Resume, Some(&row("a", Some("operator")))).is_ok());
+        assert!(authorize("a", false, false, "b", Verb::Pause, None).is_err());
+        assert!(authorize("a", false, false, "a", Verb::Retire, None).is_err());
+        assert!(authorize("op", true, false, "a", Verb::Retire, None).is_ok());
+        // Org owner passes Pause/Resume/Terminate for its own org's agents,
+        // is refused operator-only verbs and hub-recovery ("system") stops.
+        assert!(authorize("owner", false, true, "a", Verb::Pause, None).is_ok());
+        assert!(authorize("owner", false, true, "a", Verb::Terminate, None).is_ok());
+        assert!(
+            authorize("owner", false, true, "a", Verb::Resume, Some(&row("owner", Some("owner")))).is_ok()
+        );
+        assert!(
+            authorize("owner", false, true, "a", Verb::Resume, Some(&row("system", Some("system")))).is_err()
+        );
+        assert!(authorize("owner", false, true, "a", Verb::Retire, None).is_err());
+        assert!(authorize("owner", false, true, "a", Verb::Forget, None).is_err());
     }
 }

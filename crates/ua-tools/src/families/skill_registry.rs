@@ -1343,7 +1343,7 @@ fn workspace_relative(ctx: &ToolCtx, raw: &str) -> UaResult<(PathBuf, Vec<String
     if raw_t.contains('\0') {
         return Err(not_found());
     }
-    let sb = crate::families::workspace::sandbox(ctx)?;
+    let sb = crate::families::workspace::sandbox_default_only(ctx)?;
     let ws_real = sb.root;
     let configured_root = match ctx.hub.cfg().agent_workspaces.get(&ctx.caller.label) {
         Some(v) => {
@@ -2568,6 +2568,7 @@ fn resolve_action(ctx: &ToolCtx, p: ResolveParams) -> UaResult<Value> {
             &[Authority::Operator, Authority::LifecycleOperator],
             &ctx.caller.org_id,
         )
+        && !ctx.org_operator(&ctx.caller.org_id)?
     {
         return Err(UaError::denied(
             "not_own_agent",
@@ -4340,7 +4341,7 @@ async fn install(ctx: ToolCtx, p: InstallParams) -> UaResult<Value> {
     // Resolve through the caller's workspace sandbox (enforces `agent_workspaces = deny`,
     // per-agent workspace roots, and non-default org refusal) and apply all
     // workspace safety guards to target_dir, destination, and every member path.
-    let sb = crate::families::workspace::sandbox(&ctx)?;
+    let sb = crate::families::workspace::sandbox_default_only(&ctx)?;
     let (parts, target_rel) = parse_install_target_parts(&sb, &p.target_dir)?;
     guard_install_paths(&sb, &target_rel, &p.target_dir, &name, &loaded.members).await?;
 

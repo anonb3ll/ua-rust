@@ -292,14 +292,22 @@ fn parse_ref(r: Option<CheckRef>) -> UaResult<Option<ParsedRef>> {
 /// caller: an unverified caller that names a human's label as its `actor` is
 /// not an operator (it still writes a task whose claimant or next owner it
 /// names, as every unverified write does).
-pub(crate) fn require_writer(ctx: &ToolCtx, task: &Map<String, Value>, who: &str, id: i64) -> UaResult<()> {
-    let allowed = Authz::new(ctx.hub.cfg()).holds(
-        &ctx.caller,
-        &[Authority::Operator, Authority::LifecycleOperator],
-        &ctx.caller.org_id,
-    ) || (!ua_org::authz::person(&ctx.caller)
-        && (same_label(str_field(task, "claimed_by"), who)
-            || same_label(str_field(task, "next_owner"), who)));
+pub(crate) fn require_writer(
+    conn: &Connection,
+    ctx: &ToolCtx,
+    task: &Map<String, Value>,
+    who: &str,
+    id: i64,
+) -> UaResult<()> {
+    let allowed =
+        Authz::new(ctx.hub.cfg()).holds(
+            &ctx.caller,
+            &[Authority::Operator, Authority::LifecycleOperator],
+            &ctx.caller.org_id,
+        ) || ua_org::authz::holds_org_operator(conn, ctx.hub.cfg(), &ctx.caller, &ctx.caller.org_id)?
+            || (!ua_org::authz::person(&ctx.caller)
+                && (same_label(str_field(task, "claimed_by"), who)
+                    || same_label(str_field(task, "next_owner"), who)));
     if allowed {
         Ok(())
     } else {
@@ -673,7 +681,7 @@ pub(crate) fn write_capsule(
     let org = ctx.caller.org_id.as_str();
     require_org(tx, org)?;
     let task = require_task(tx, org, id)?;
-    require_writer(ctx, &task, who, id)?;
+    require_writer(tx, ctx, &task, who, id)?;
     let revision: Option<i64> = tx
         .query_row(
             "SELECT revision FROM task_workflow WHERE org_id = ?1 AND task_id = ?2",
@@ -865,7 +873,7 @@ pub(crate) async fn task_check_record(ctx: ToolCtx, a: CheckRecordArgs) -> UaRes
         .write_async(move |tx| {
             require_org(tx, &org)?;
             let task = require_task(tx, &org, id)?;
-            require_writer(&ctx2, &task, &who2, id)?;
+            require_writer(tx, &ctx2, &task, &who2, id)?;
             let (kind, run, repo, job) = match parsed {
                 Some(p) => {
                     let bound = task_repo(tx, &org, &task)?;

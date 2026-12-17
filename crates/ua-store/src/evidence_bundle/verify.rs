@@ -39,9 +39,9 @@ use super::anchor::{
 };
 use super::canonical::{empty_org_chain_hash, org_chain_fold, sha256_hex};
 use super::egress::{
-    CLASS_APPROVALS_IN_DEFAULT_LEDGER, CLASS_CROSS_ORG_EVENTS, STUB_CLASSES, WithheldReport,
-    find_forbidden_in_text, find_forbidden_in_value, ledger_row_stub_class, parse_strict_json,
-    parse_strict_json_bytes,
+    CLASS_APPROVALS_IN_DEFAULT_LEDGER, CLASS_CROSS_ORG_EVENTS, CLASS_DELIVERABLES_IN_DEFAULT_LEDGER,
+    STUB_CLASSES, WithheldReport, find_forbidden_in_text, find_forbidden_in_value, ledger_row_stub_class,
+    parse_strict_json, parse_strict_json_bytes,
 };
 use super::export_schema::{CLASS_FREE_TEXT_PAYLOAD, CLASS_UNLISTED_PAYLOAD};
 use super::{
@@ -50,12 +50,12 @@ use super::{
     EvidenceRow, LABEL_PLACEHOLDER, PolicyRevisionRecord, PolicyTimeline, ProducerInfo, REDACTED_CHANNEL,
     RELEASE_NOT_IN_BUNDLE, RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE, RELEASE_RELEASED, RELEASE_REVOKED,
     RELEASE_UNRELEASED, REQUESTED_ID_BY_APPROVAL_ID, REQUESTED_ID_BY_REF_ID, REQUESTER_PAIR_SOURCE_BUNDLE,
-    REQUESTER_PAIR_SOURCE_LEDGER, REQUESTER_PAIR_UNAVAILABLE, REQUIRED_BUNDLE_FILES,
-    RESOLVER_IS_REQUESTER_BY_LABEL, RESOLVER_IS_REQUESTER_BY_SNAPSHOT, ReceiptPair, ReceiptPairRef,
-    ReleaseEvent, ReleaseState, cmp_ts, derive_evidence_row, extract_sod_tools_from_doc, is_evidence_channel,
-    is_known_bundle_format, labels_equal, normalize_decision, normalize_signature_hex, normalize_ts_utc,
-    receipt_resolver_is_requester, receipt_resolver_is_requester_source, receipts_carry_pairs,
-    release_events, release_state, requested_approval_id_and_source,
+    REQUESTER_PAIR_SOURCE_LEDGER, REQUESTER_PAIR_SOURCE_LEGACY_DEFAULT, REQUESTER_PAIR_UNAVAILABLE,
+    REQUIRED_BUNDLE_FILES, RESOLVER_IS_REQUESTER_BY_LABEL, RESOLVER_IS_REQUESTER_BY_SNAPSHOT, ReceiptPair,
+    ReceiptPairRef, ReleaseEvent, ReleaseState, cmp_ts, derive_evidence_row, extract_sod_tools_from_doc,
+    is_evidence_channel, is_known_bundle_format, labels_equal, normalize_decision, normalize_signature_hex,
+    normalize_ts_utc, receipt_resolver_is_requester, receipt_resolver_is_requester_source,
+    receipts_carry_pairs, release_events, release_state, requested_approval_id_and_source,
 };
 use crate::evidence::Window;
 use ua_core::DEFAULT_ORG;
@@ -1981,6 +1981,7 @@ pub fn verify_bundle_dir_with_limits(
         &timeline,
         &receipts,
         &policy_revisions,
+        &withheld,
         policy_absence_provable,
     )
     .is_err()
@@ -3193,6 +3194,16 @@ fn verify_receipts_and_cross_links(
     // Receipts whose policy citation the bundle cannot prove: an unbound
     // revision, or "none in force" outside a bundle that starts at genesis.
     let mut policy_asserted = 0usize;
+    let withheld_default = withheld.classes.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER).copied().unwrap_or(0);
+    // Split-transition Case B receipts in a non-default `org` bundle that
+    // carry `requester_pair_source = "legacy_default"`. Bounded by
+    // `withheld_default` so a tampered bundle cannot forge extra Case B
+    // receipts beyond the checkpoint's withheld count.
+    let mut legacy_default_receipts = 0usize;
+    // Split-transition Case B receipts in a `hub` bundle: the org-ledger
+    // resolved event carries a verified resolver pair, while the pre-migration
+    // `DEFAULT_ORG` requested event nulled `requested_by_kind`/`_id`.
+    let mut partial_legacy_pair_receipts = 0usize;
 
     // Check 7 & 8b: every receipt must resolve to an event and satisfy all bindings.
     for (&aid, receipt) in receipts {
@@ -3368,14 +3379,16 @@ fn verify_receipts_and_cross_links(
             );
         }
 
+        let legacy_resolved = receipt.org_id != DEFAULT_ORG && ev.org_id == DEFAULT_ORG;
         let placeholders =
             receipt.resolver.label == LABEL_PLACEHOLDER || receipt.requester.label == LABEL_PLACEHOLDER;
-        if placeholders && (class != CheckpointClass::Hub || receipt.org_id == DEFAULT_ORG) {
+        if placeholders && (class != CheckpointClass::Hub || !legacy_resolved) {
             return refuse_receipt(
                 verdict,
                 aid,
                 "receipt_label_placeholder",
-                "carries a label placeholder outside a hub bundle's non-default organization receipt".into(),
+                "carries a label placeholder outside a hub bundle's pre-migration non-default organization receipt"
+                    .into(),
                 "resolver",
             );
         }
@@ -3439,8 +3452,7 @@ fn verify_receipts_and_cross_links(
                 );
             }
         } else {
-            let default_org = receipt.org_id == DEFAULT_ORG;
-            if !default_org
+            if legacy_resolved
                 && let Some(field) = [
                     receipt.requester_pair.as_ref().map(|_| "requester_pair"),
                     receipt.resolver_pair.as_ref().map(|_| "resolver_pair"),
@@ -3457,8 +3469,8 @@ fn verify_receipts_and_cross_links(
                     aid,
                     "receipt_event_mismatch",
                     format!(
-                        "carries {field} for another organization's approval, whose principal pairs the \
-                         default organization's ledger never records (ORG-EVENT-DEFAULT)"
+                        "carries {field} for a pre-migration non-default organization approval whose resolved \
+                         event sits in the default organization's ledger (ORG-EVENT-DEFAULT)"
                     ),
                     field,
                 );
@@ -3476,14 +3488,63 @@ fn verify_receipts_and_cross_links(
                     "resolver_pair",
                 );
             }
-            // Where the requester pair came from: the requested event in this
-            // bundle (bound here), or a named ledger row before the bundle
-            // (the hub's word). A ref inside the bundle's window is accepted
-            // only on a hash-only stub whose hash it names: an event the
-            // bundle carries in clear must be the `bundle` source.
-            if default_org {
+            // Where the requester pair came from on non-legacy v2 receipts
+            // (`!legacy_resolved`):
+            // - Case B (`"legacy_default"`): permitted ONLY in a non-default
+            //   `org` bundle when no requested event is in the bundle and the
+            //   requester pair/ref/id_source fields are all absent; the total
+            //   count of `"legacy_default"` receipts is bounded by
+            //   `withheld.classes["approvals_in_default_ledger"]`.
+            // - Case C (`"bundle"` / `"ledger"`): bound to the requested event
+            //   in this bundle, or to a named ledger row before the bundle
+            //   (`seq` in `hub`, `org_seq` in `org`).
+            // Omitting `requester_pair_source` (`None`) on any `!legacy_resolved`
+            // v2 receipt is always refused, even when `withheld_default > 0`.
+            if !legacy_resolved {
                 let source = receipt.requester_pair_source.as_deref();
                 match (source, requested_payload) {
+                    (Some(REQUESTER_PAIR_SOURCE_LEGACY_DEFAULT), req) => {
+                        if class != CheckpointClass::Org || receipt.org_id == DEFAULT_ORG {
+                            return refuse_receipt(
+                                verdict,
+                                aid,
+                                "receipt_event_mismatch",
+                                "requester_pair_source \"legacy_default\" is permitted only in a non-default \
+                                 organization's org bundle"
+                                    .into(),
+                                "requester_pair_source",
+                            );
+                        }
+                        if req.is_some() {
+                            return refuse_receipt(
+                                verdict,
+                                aid,
+                                "receipt_event_mismatch",
+                                "requester_pair_source is \"legacy_default\" but the agent.approval.requested \
+                                 event is in this bundle; the source must be \"bundle\""
+                                    .into(),
+                                "requester_pair_source",
+                            );
+                        }
+                        if let Some(field) = [
+                            receipt.requester_pair.as_ref().map(|_| "requester_pair"),
+                            receipt.requester_pair_ref.as_ref().map(|_| "requester_pair_ref"),
+                            receipt.requested_id_source.as_ref().map(|_| "requested_id_source"),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .next()
+                        {
+                            return refuse_receipt(
+                                verdict,
+                                aid,
+                                "receipt_event_mismatch",
+                                format!("carries {field} with requester_pair_source \"legacy_default\""),
+                                field,
+                            );
+                        }
+                        legacy_default_receipts += 1;
+                    }
                     (Some(REQUESTER_PAIR_SOURCE_BUNDLE), Some(p)) => {
                         if receipt.requester_pair_ref.is_some() {
                             return refuse_receipt(
@@ -3523,6 +3584,12 @@ fn verify_receipts_and_cross_links(
                                 ),
                                 "requester_pair",
                             );
+                        }
+                        if receipt.org_id != DEFAULT_ORG
+                            && receipt.requester_pair.is_none()
+                            && receipt.resolver_pair.is_some()
+                        {
+                            partial_legacy_pair_receipts += 1;
                         }
                     }
                     (Some(REQUESTER_PAIR_SOURCE_BUNDLE), None) => {
@@ -3582,6 +3649,12 @@ fn verify_receipts_and_cross_links(
                             );
                         }
                         requester_pair_asserted += 1;
+                        if receipt.org_id != DEFAULT_ORG
+                            && receipt.requester_pair.is_none()
+                            && receipt.resolver_pair.is_some()
+                        {
+                            partial_legacy_pair_receipts += 1;
+                        }
                     }
                     (other, _) => {
                         return refuse_receipt(
@@ -3589,8 +3662,8 @@ fn verify_receipts_and_cross_links(
                             aid,
                             "receipt_event_mismatch",
                             format!(
-                                "requester_pair_source {other:?} is not \"bundle\" or \"ledger\"; format \
-                                 {BUNDLE_FORMAT:?} requires one"
+                                "requester_pair_source {other:?} is not \"bundle\", \"ledger\", or \
+                                 \"legacy_default\"; format {BUNDLE_FORMAT:?} requires one"
                             ),
                             "requester_pair_source",
                         );
@@ -3722,6 +3795,31 @@ fn verify_receipts_and_cross_links(
                 );
             }
         }
+    }
+
+    if (legacy_default_receipts as u64) > withheld_default {
+        verdict.integrity = ClaimReport::new(
+            ClaimStatus::Refused,
+            format!(
+                "{legacy_default_receipts} receipt(s) claim requester_pair_source \
+                 {REQUESTER_PAIR_SOURCE_LEGACY_DEFAULT:?}, exceeding {CLASS_APPROVALS_IN_DEFAULT_LEDGER} \
+                 ({withheld_default})"
+            ),
+        );
+        verdict.set_refuse(
+            "receipt_event_mismatch",
+            format!(
+                "{legacy_default_receipts} receipt(s) claim requester_pair_source \
+                 {REQUESTER_PAIR_SOURCE_LEGACY_DEFAULT:?}, which exceeds \
+                 withheld.classes[{CLASS_APPROVALS_IN_DEFAULT_LEDGER:?}] ({withheld_default})"
+            ),
+            Some(json!({
+                "field": "requester_pair_source",
+                "legacy_default_receipts": legacy_default_receipts,
+                "withheld_default": withheld_default,
+            })),
+        );
+        return Err(());
     }
 
     // Check 8a: every unredacted approval resolution must have a receipt.
@@ -3861,17 +3959,24 @@ fn verify_receipts_and_cross_links(
         }
     }
 
-    let org_without_approvals =
-        class == CheckpointClass::Org && bundle_org_id.is_some_and(|o| o != DEFAULT_ORG);
-    verdict.approvals = if org_without_approvals {
-        let omitted = withheld.classes.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER).copied().unwrap_or(0);
+    verdict.approvals = if withheld_default > 0 && receipts.is_empty() {
         ClaimReport::new(
             ClaimStatus::Unverified,
             format!(
-                "not covered: organization {:?} records its approval events in the default organization's ledger \
-                 (ORG-EVENT-DEFAULT), so this org bundle carries none of its approvals ({omitted} resolved in the \
-                 window, withheld as {CLASS_APPROVALS_IN_DEFAULT_LEDGER}); a release cannot be proved from it",
+                "not covered: organization {:?} has {withheld_default} resolved approval(s) in the default \
+                 organization's ledger (ORG-EVENT-DEFAULT), withheld as {CLASS_APPROVALS_IN_DEFAULT_LEDGER}; \
+                 this org bundle carries none of its approvals",
                 bundle_org_id.unwrap_or_default()
+            ),
+        )
+    } else if withheld_default > 0 {
+        ClaimReport::new(
+            ClaimStatus::Unverified,
+            format!(
+                "incomplete: {} receipt(s) bound to hash-verified agent.approval.resolved events, but \
+                 {withheld_default} approval(s) in this window still have request or resolution events in the \
+                 default organization's ledger (withheld as {CLASS_APPROVALS_IN_DEFAULT_LEDGER})",
+                receipts.len()
             ),
         )
     } else if receipts.is_empty() {
@@ -3907,25 +4012,39 @@ fn verify_receipts_and_cross_links(
                  receipt(s) (a pair is missing and a label is redacted)"
             ));
         }
-        if resolver_asserted > 0 || policy_asserted > 0 {
+        if resolver_asserted > 0 || policy_asserted > 0 || partial_legacy_pair_receipts > 0 {
+            let mut extra = Vec::new();
+            if resolver_asserted > 0 || policy_asserted > 0 {
+                extra.push(format!(
+                    "{resolver_asserted} resolver label(s) the ledger does not record (ORG-EVENT-DEFAULT) and \
+                     {policy_asserted} policy citation(s) the bundle cannot prove (an unbound revision, or no \
+                     revision in force outside a bundle that starts at genesis)"
+                ));
+            }
+            if partial_legacy_pair_receipts > 0 {
+                extra.push(format!(
+                    "{partial_legacy_pair_receipts} receipt(s) carry a verified resolver pair without a \
+                     recorded requester pair from a pre-migration request (pair_missing_requester)"
+                ));
+            }
             ClaimReport::new(
                 ClaimStatus::HubAsserted,
-                format!(
-                    "{base}; also hub-asserted: {resolver_asserted} resolver label(s) the ledger does not record \
-                     (ORG-EVENT-DEFAULT) and {policy_asserted} policy citation(s) the bundle cannot prove (an \
-                     unbound revision, or no revision in force outside a bundle that starts at genesis)"
-                ),
+                format!("{base}; also hub-asserted: {}", extra.join("; ")),
             )
         } else {
             ClaimReport::new(ClaimStatus::Verified, base)
         }
     };
 
-    verdict.separation_of_duties = if org_without_approvals {
+    verdict.separation_of_duties = if withheld_default > 0 && receipts.is_empty() {
         ClaimReport::new(ClaimStatus::NotApplicable, "no approvals of this organization are in an org bundle")
     } else if approves == 0 {
         ClaimReport::new(ClaimStatus::NotApplicable, "no approve resolution in clear in this bundle")
-    } else if approves_bound == approves && approves_by_pair == approves && label_agreed_pair_differed == 0 {
+    } else if withheld_default == 0
+        && approves_bound == approves
+        && approves_by_pair == approves
+        && label_agreed_pair_differed == 0
+    {
         ClaimReport::new(
             ClaimStatus::Verified,
             format!(
@@ -3955,6 +4074,12 @@ fn verify_receipts_and_cross_links(
             missing.push(format!(
                 "{label_agreed_pair_differed} where the labels agree but the pairs name different principals; \
                  the pair decides and no violation is reported"
+            ));
+        }
+        if withheld_default > 0 {
+            missing.push(format!(
+                "{withheld_default} pre-migration approval(s) in this window still reference the default \
+                 organization's ledger ({CLASS_APPROVALS_IN_DEFAULT_LEDGER})"
             ));
         }
         missing.extend(asserted_notes.into_iter().map(str::to_string));
@@ -4025,6 +4150,7 @@ fn verify_artifact_traces(
     timeline: &PolicyTimeline,
     receipts: &BTreeMap<i64, ApprovalReceipt>,
     policy_revisions: &[PolicyRevisionRecord],
+    withheld: &WithheldReport,
     complete_from_genesis: bool,
 ) -> Result<(), ()> {
     let history = ApprovalHistory::build(events);
@@ -4115,8 +4241,11 @@ fn verify_artifact_traces(
 
     let mut unbound = 0usize;
     let mut released_without_run = 0usize;
-    let org_without_approvals =
-        class == CheckpointClass::Org && bundle_org_id.is_some_and(|o| o != DEFAULT_ORG);
+    let is_non_default_org = class == CheckpointClass::Org && bundle_org_id.is_some_and(|o| o != DEFAULT_ORG);
+    let legacy_deliverables =
+        withheld.classes.get(CLASS_DELIVERABLES_IN_DEFAULT_LEDGER).copied().unwrap_or(0);
+    let legacy_approvals = withheld.classes.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER).copied().unwrap_or(0);
+    let allow_not_provable = is_non_default_org && (legacy_deliverables > 0 || legacy_approvals > 0);
 
     for art in artifacts {
         if art.task_id <= 0 {
@@ -4280,7 +4409,7 @@ fn verify_artifact_traces(
             ReleaseState::Revoked => art.release_status == RELEASE_REVOKED,
             ReleaseState::ApprovalNotInBundle => {
                 art.release_status == RELEASE_NOT_IN_BUNDLE
-                    || (org_without_approvals && art.release_status == RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE)
+                    || (allow_not_provable && art.release_status == RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE)
             }
             // A bundle complete from genesis holds every release event: no
             // event means never released.
@@ -4322,13 +4451,14 @@ fn verify_artifact_traces(
                         format!("carries approval_id but release_status is {:?}", art.release_status),
                     );
                 }
-                if art.release_status == RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE && !org_without_approvals {
+                if art.release_status == RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE && !allow_not_provable {
                     return refuse_trace(
                         verdict,
                         art,
                         "broken_artifact_trace",
                         "release_status",
-                        "not_provable_in_org_bundle is valid only in a non-default organization's org bundle"
+                        "not_provable_in_org_bundle is valid only in a non-default organization's org bundle \
+                         with pre-migration default-ledger deliverable or approval events"
                             .into(),
                     );
                 }
@@ -4470,16 +4600,16 @@ fn verify_artifact_traces(
     if policy_unbound > 0 {
         notes += &format!("; hub-asserted: {policy_unbound} policy citation(s) the bundle cannot prove");
     }
-    verdict.artifacts = if org_without_approvals {
-        // A non-default organization's deliverable rows sit in the default
-        // ledger (ORG-EVENT-DEFAULT): this bundle cannot show which artifacts
-        // exist, so the index can be neither checked for completeness nor
-        // read as "no artifact".
+    verdict.artifacts = if is_non_default_org && legacy_deliverables > 0 {
+        // Pre-migration deliverable rows of this organization sit in the default
+        // ledger (ORG-EVENT-DEFAULT), so this bundle cannot prove completeness
+        // of the artifact index across those legacy rows.
         ClaimReport::new(
             ClaimStatus::Unverified,
             format!(
-                "not covered: this organization's deliverable rows sit in the default ledger, so the index's \
-                 {} entr{} cannot be checked for completeness",
+                "not covered: {legacy_deliverables} pre-migration deliverable revision(s) of this \
+                 organization sit in the default ledger ({CLASS_DELIVERABLES_IN_DEFAULT_LEDGER}), so the \
+                 index's {} entr{} cannot be checked for completeness",
                 artifacts.len(),
                 if artifacts.len() == 1 { "y" } else { "ies" }
             ),
@@ -4511,9 +4641,9 @@ fn verify_artifact_traces(
 
 /// Rebuild `evidence/rows.jsonl` from the unredacted evidence-channel events
 /// and refuse any extra, missing or altered row. In `org` bundles the
-/// organization-local task ordinal cannot be recomputed offline, so a row
-/// may carry any positive ordinal (or none) where its event names a task, and
-/// must carry none where it does not; `approval_id` is always absent.
+/// organization-local task and approval ordinals cannot be recomputed offline,
+/// so a row may carry any positive ordinal (or none) where its event names a
+/// task or approval, and must carry none where it does not.
 fn verify_evidence_rows(
     verdict: &mut BundleVerdict,
     class: CheckpointClass,
@@ -4555,11 +4685,15 @@ fn verify_evidence_rows(
         let ids_ok = match class {
             CheckpointClass::Hub => row.task_id == want.task_id && row.approval_id == want.approval_id,
             CheckpointClass::Org => {
-                row.approval_id.is_none()
-                    && match want.task_id {
-                        None => row.task_id.is_none(),
-                        Some(_) => row.task_id.is_none_or(|t| t > 0),
-                    }
+                let approval_ok = match want.approval_id {
+                    None => row.approval_id.is_none(),
+                    Some(_) => row.approval_id.is_none_or(|a| a > 0),
+                };
+                let task_ok = match want.task_id {
+                    None => row.task_id.is_none(),
+                    Some(_) => row.task_id.is_none_or(|t| t > 0),
+                };
+                approval_ok && task_ok
             }
         };
         let rest_ok = row.id == want.id

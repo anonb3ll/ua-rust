@@ -282,12 +282,13 @@ fn latest_committed_note(conn: &Connection, org: &str, session_id: &str) -> UaRe
 pub(crate) fn recover_note(conn: &Connection, session_id: &str, ctx: &ToolCtx) -> UaResult<Option<Value>> {
     let org = ctx.caller.org_id.as_str();
     let who = verified(&ctx.caller).filter(|_| !ua_org::authz::ordinary_person(&ctx.caller));
-    let maintainer = who.is_some()
+    let maintainer = (who.is_some()
         && Authz::new(ctx.hub.cfg()).holds(
             &ctx.caller,
             &[Authority::Operator, Authority::LifecycleOperator],
             org,
-        );
+        ))
+        || ua_org::authz::holds_org_operator(conn, ctx.hub.cfg(), &ctx.caller, org)?;
     let owner: Option<String> = conn
         .query_row("SELECT agent FROM agent_sessions WHERE id = ?1 AND org_id = ?2", [session_id, org], |r| {
             r.get(0)

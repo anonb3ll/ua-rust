@@ -316,6 +316,41 @@ async fn retention_is_off_by_default_and_org_scoped_when_enabled() {
         .unwrap();
     assert!(listed.to_string().contains("ephemeral body"), "{listed}");
 
+    // Non-default org with message retention enabled (org-c = 7d) minimizes its
+    // body in its own ledger partition (`org_id = 'org-c'`) while serving the
+    // body from `message_index.org_payload` before expiry (#3153).
+    let sent_c = reg
+        .call(
+            &hub_on,
+            &agent("org-c", "builder-c1"),
+            "message_send",
+            json!({ "act": "inform", "to_agent": "builder-c2", "body": "org-c ephemeral body" }),
+        )
+        .await
+        .unwrap();
+    let ev_ulid_c = sent_c["event_ulid"].as_str().unwrap().to_string();
+    let (org_c, ledger_body_c): (String, Value) = hub_on
+        .db()
+        .read(move |c| {
+            let (o, raw): (String, String) =
+                c.query_row("SELECT org_id, payload FROM event_log WHERE ulid = ?1", [&ev_ulid_c], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+            Ok((o, serde_json::from_str(&raw).unwrap()))
+        })
+        .unwrap();
+    assert_eq!(org_c, "org-c");
+    assert_eq!(
+        ledger_body_c["body"],
+        Value::Null,
+        "non-default org event_log body must still be minimized when retention is enabled: {ledger_body_c}"
+    );
+    let listed_c = reg
+        .call(&hub_on, &agent("org-c", "builder-c2"), "message_list", json!({ "unread_only": false }))
+        .await
+        .unwrap();
+    assert!(listed_c.to_string().contains("org-c ephemeral body"), "{listed_c}");
+
     let events_before: i64 =
         hub_on.db().read(|c| Ok(c.query_row("SELECT COUNT(*) FROM event_log", [], |r| r.get(0))?)).unwrap();
     let sweep = reap_expired_leases(&hub_on).unwrap();
@@ -327,11 +362,12 @@ async fn retention_is_off_by_default_and_org_scoped_when_enabled() {
         let q = sql.to_string();
         hub_on.db().read(move |c| Ok(c.query_row(&q, [], |r| r.get(0))?)).unwrap()
     };
-    // org-b ("forever"), recent rows, live running session, and append-only event_log stay untouched.
+    // org-b ("forever"), recent rows (including fresh org-c message), live running session, and append-only event_log stay untouched.
     assert_eq!(count_on("SELECT COUNT(*) FROM message_index WHERE org_id = 'org-b'"), 1);
-    assert_eq!(count_on("SELECT COUNT(*) FROM message_index WHERE org_id = 'org-c'"), 0);
+    assert_eq!(count_on("SELECT COUNT(*) FROM message_index WHERE org_id = 'org-c'"), 1);
     assert_eq!(count_on("SELECT COUNT(*) FROM tool_calls WHERE org_id = 'org-b'"), 1);
-    assert_eq!(count_on("SELECT COUNT(*) FROM tool_calls WHERE org_id = 'org-c'"), 0);
+    assert_eq!(count_on("SELECT COUNT(*) FROM tool_calls WHERE org_id = 'org-c' AND tool = 'task_list'"), 0);
+    assert_eq!(count_on("SELECT COUNT(*) FROM tool_calls WHERE org_id = 'org-c'"), 2);
     assert_eq!(count_on("SELECT COUNT(*) FROM agent_sessions WHERE id = 's-def-live'"), 1);
     assert_eq!(count_on("SELECT COUNT(*) FROM agent_sessions WHERE id = 's-def-new'"), 1);
     assert_eq!(count_on("SELECT COUNT(*) FROM agent_sessions WHERE id = 's-b-ended'"), 1);

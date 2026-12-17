@@ -7,6 +7,9 @@ shared graph store before code landed; it stays the design of record, and a
 change to a landed shape goes through a ruling here before it goes into code.
 Its companions are [organization.md](organization.md), [memory.md](memory.md),
 [deliverables.md](deliverables.md), and [evidence-export.md](evidence-export.md).
+The knowledge layer built on this store (entities, facts, ontology,
+extraction and graph retrieval) is designed in
+[knowledge-graph.md](knowledge-graph.md).
 
 C2 progress: slice 1 (domain-only node and edge-weight updates), C2a
 (`task_dependencies` on `depends_on` edges) and C2b (the default
@@ -899,9 +902,14 @@ and mid-burst checkpoints, versus `16,383 edges/sec` and `2.53 ms` p95
   sub-org visibility (`memory_note`, and any future restricted kind), the
   caller's visibility predicate runs inside every adjacency query **before**
   degree counts, hub cutoffs, PPR transition normalization, shortest-path
-  expansion, and result caps. An outsider in the same organization receives
-  identical output before and after hidden nodes and edges are added (the Step 4
-  before/after invariant in [software-factory.md](software-factory.md)).
+  expansion, and result caps. A readable source stays visible when its target
+  is private. The link appears in neither direction and cannot connect two
+  readable nodes through a hidden intermediate node. Exact PPR counts a link
+  against the edge cap only when both endpoints are in the caller's filtered
+  node set. Adding hidden links cannot by itself exhaust that cap and switch
+  ranking to bounded expansion. This protects result content and metadata
+  (the Step 4 before/after invariant in [software-factory.md](software-factory.md)).
+  Query time can still vary, and the SQLite deadline still applies.
 
 ### Bounded traversal against DoS
 

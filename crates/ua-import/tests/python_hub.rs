@@ -1997,7 +1997,7 @@ fn import_skips_fix_self_ref_when_source_lacks_optional_self_ref_columns() {
 /// source `rowid` order) are missed by the `AFTER INSERT` mirror triggers
 /// during row-by-row copy and must be populated by the post-import rebuild.
 /// Re-running the import is idempotent, and Python's `memory_entities` table
-/// is reported as an accepted loss (#3081).
+/// is ignored in favor of deriving rows from local note text (#3124).
 #[test]
 fn memory_links_rebuild_captures_forward_refs_and_is_idempotent() {
     let dir = tempfile::tempdir().unwrap();
@@ -2025,7 +2025,7 @@ fn memory_links_rebuild_captures_forward_refs_and_is_idempotent() {
         c.execute(
             "INSERT INTO memory (id, title, content, tags, author, updated_by, created_at, updated_at, \
              superseded_by, contradicts, evidence) \
-             VALUES ('n-early', 'Early note', 'early body', '[]', 'builder-1', 'builder-1', ?1, ?1, \
+             VALUES ('n-early', 'Early note #199', 'early body', '[]', 'builder-1', 'builder-1', ?1, ?1, \
                      'n-later-sup', '[\"n-later-con\",\"n-missing\"]', \
                      '[\"memory:n-later-ev\",\"task:42\",\"memory:n-missing\",\"memory:n-early\"]')",
             [T0],
@@ -2034,7 +2034,7 @@ fn memory_links_rebuild_captures_forward_refs_and_is_idempotent() {
         // Rows 2-4 (inserted LATER): targets of row 1's forward links.
         for (id, title) in [
             ("n-later-sup", "Superseding note"),
-            ("n-later-con", "Contradicted note"),
+            ("n-later-con", "Contradicted note #177"),
             ("n-later-ev", "Evidence target note"),
         ] {
             c.execute(
@@ -2061,12 +2061,12 @@ fn memory_links_rebuild_captures_forward_refs_and_is_idempotent() {
         .unwrap();
     }
 
-    // Dry run notes memory_entities accepted loss and memory_links rebuild.
+    // Dry run notes memory_entities derivation and memory_links rebuild.
     let dry = ua_import::dry_run(&src_path).unwrap();
     assert!(dry.unmapped_tables.iter().any(|t| t == "memory_entities"), "{:?}", dry.unmapped_tables);
     assert!(dry.unmapped_tables.iter().any(|t| t == "memory_links"), "{:?}", dry.unmapped_tables);
     assert!(
-        dry.notes.iter().any(|note| note.contains("memory_entities") && note.contains("accepted loss")),
+        dry.notes.iter().any(|note| note.contains("memory_entities") && note.contains("derived locally")),
         "{:?}",
         dry.notes
     );
@@ -2093,7 +2093,7 @@ fn memory_links_rebuild_captures_forward_refs_and_is_idempotent() {
         report.notes
     );
     assert!(
-        report.notes.iter().any(|note| note.contains("memory_entities") && note.contains("accepted loss")),
+        report.notes.iter().any(|note| note.contains("memory_entities") && note.contains("derived locally")),
         "{:?}",
         report.notes
     );
@@ -2123,7 +2123,14 @@ fn memory_links_rebuild_captures_forward_refs_and_is_idempotent() {
     ];
     expected.sort();
     assert_eq!(links, expected);
-    assert_eq!(n(&db, "SELECT COUNT(*) FROM memory_entities"), 0);
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM memory_entities"), 1);
+    assert_eq!(
+        n(
+            &db,
+            "SELECT COUNT(*) FROM memory_entities WHERE note_id = 'n-later-con' AND kind = 'task' AND value = '177'"
+        ),
+        1
+    );
 
     // Idempotent re-run: zero new rows inserted and the link set is unchanged.
     let rerun = ua_import::import(&db, &src_path, &opts()).unwrap();
@@ -2134,6 +2141,13 @@ fn memory_links_rebuild_captures_forward_refs_and_is_idempotent() {
     );
     assert_eq!(n(&db, "SELECT COUNT(*) FROM memory_links"), 4);
 
+    assert!(!rerun.notes.iter().any(|s| s.starts_with("derived ")));
+    db.write(|tx| {
+        tx.execute("DELETE FROM memory_entities", [])?;
+        Ok(())
+    })
+    .unwrap();
+
     // Healing an already-imported DB (copied_any == false): deleting a link
     // and re-running import restores it idempotently.
     db.write(|tx| {
@@ -2143,6 +2157,7 @@ fn memory_links_rebuild_captures_forward_refs_and_is_idempotent() {
     .unwrap();
     assert_eq!(n(&db, "SELECT COUNT(*) FROM memory_links"), 3);
     let healed = ua_import::import(&db, &src_path, &opts()).unwrap();
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM memory_entities"), 1);
     assert!(
         healed
             .notes
@@ -2156,4 +2171,49 @@ fn memory_links_rebuild_captures_forward_refs_and_is_idempotent() {
         healed.notes
     );
     assert_eq!(n(&db, "SELECT COUNT(*) FROM memory_links"), 4);
+}
+
+#[tokio::test]
+#[ignore = "local comparison on an imported synthetic database"]
+async fn measure_imported_entity_pack() {
+    let f = fixture();
+    Connection::open(&f.path)
+        .unwrap()
+        .execute_batch(
+            "WITH RECURSIVE notes(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM notes WHERE i<10000)
+         INSERT INTO memory(id, content, tags, author, created_at, updated_at)
+         SELECT 'sample-' || i, 'task #' || i || ' project:sample-' || i, '[]', 'agent-1',
+                '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z' FROM notes",
+        )
+        .unwrap();
+    let db = target();
+    ua_import::import(&db, &f.path, &opts()).unwrap();
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM memory_entities"), 20000);
+    let home = tempfile::tempdir().unwrap();
+    let hub = Hub::new(Config::for_home(home.path()), db.clone());
+    let reg = builtin_registry();
+    let mut reference = None;
+    for indexed in [false, true] {
+        db.write(|tx| {
+            if indexed {
+                tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_memory_entities_kv ON memory_entities(org_id,kind,value,retired_at)")?;
+            } else {
+                tx.execute_batch("DROP INDEX IF EXISTS idx_memory_entities_kv")?;
+            }
+            Ok(())
+        }).unwrap();
+        let mut times = Vec::new();
+        for _ in 0..21 {
+            let start = std::time::Instant::now();
+            let pack = reg
+                .call(&hub, &operator(), "context_pack", json!({"task_id":1,"budget":10000}))
+                .await
+                .unwrap();
+            times.push(start.elapsed().as_micros());
+            assert!(pack.to_string().contains("sample-1\""));
+            assert_eq!(reference.get_or_insert_with(|| pack.clone()), &pack);
+        }
+        times.sort_unstable();
+        eprintln!("indexed={indexed} median={}us p95={}us", times[10], times[19]);
+    }
 }

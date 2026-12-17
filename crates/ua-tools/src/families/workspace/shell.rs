@@ -23,7 +23,7 @@ use ua_core::safety::{
 };
 use ua_core::{UaError, UaResult};
 
-use super::{Sandbox, base_env, outputs, record, run_program, sandbox, sha256_hex};
+use super::{Sandbox, base_env, outputs, record, run_program, sandbox_default_only, sha256_hex};
 use crate::approvals::{self, GateOutcome};
 use crate::registry::{Registry, ToolCtx, tool};
 
@@ -1242,7 +1242,7 @@ fn vet(ctx: &ToolCtx, cmd: &str) -> UaResult<ua_core::safety::VettedCommand> {
 }
 
 fn run_cmd_check(ctx: &ToolCtx, a: CheckArgs) -> UaResult<Value> {
-    let sb = sandbox(ctx)?;
+    let sb = sandbox_default_only(ctx)?;
     let mut findings = Vec::new();
     let argv: Vec<String> = match vet(ctx, &a.command) {
         Ok(v) => std::iter::once(v.program).chain(v.args).collect(),
@@ -1310,7 +1310,7 @@ async fn force_gate(ctx: &ToolCtx, payload: Value) -> UaResult<()> {
 }
 
 async fn run_cmd(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
-    let sb = sandbox(&ctx)?;
+    let sb = sandbox_default_only(&ctx)?;
     let vetted = vet(&ctx, &a.command)?;
     let workdir = resolve_cwd(&sb, &a.cwd)?;
     let argv: Vec<String> =

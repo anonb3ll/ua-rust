@@ -1030,8 +1030,9 @@ struct DbFacts {
     /// The default organization's only.
     last_delivery: Option<(String, Option<String>)>,
     quick_check: Option<String>,
-    /// The reader organization's registered nodes, or why they could not be
-    /// read.
+    /// Observation time shared by fleet status and the displayed ages.
+    fleet_at: Timestamp,
+    /// The reader organization's registered nodes, or why they could not be read.
     fleet: Result<nodes::Fleet, String>,
     /// Idempotency receipts the `idempotency.v2.tenant_keys` rebuild kept in
     /// the default organization under an organization prefix no single
@@ -1103,6 +1104,8 @@ fn db_facts(c: &Connection, cfg: &Config, org: &str, deep: bool) -> UaResult<DbF
     let embedder_state = super::memory::doctor::inspect_embedder_for_doctor(cfg, allow_remote_embedder);
     let mem_counts = ua_memory::embedding_freshness_counts(c, org, embedder_state.active_identity.as_deref())
         .unwrap_or_default();
+    // Grade and describe each heartbeat at the same observation time.
+    let fleet_at = cfg.clock.timestamp();
     Ok(DbFacts {
         journal_mode: c.query_row("PRAGMA journal_mode", [], |r| r.get(0))?,
         page_count: pragma_i64(c, "page_count")?,
@@ -1124,7 +1127,8 @@ fn db_facts(c: &Connection, cfg: &Config, org: &str, deep: bool) -> UaResult<DbF
             .unwrap_or(0),
         last_delivery,
         quick_check,
-        fleet: nodes::fleet(c, org, Timestamp::now()).map_err(|e| e.to_string()),
+        fleet_at,
+        fleet: nodes::fleet(c, org, fleet_at).map_err(|e| e.to_string()),
         idempotency_unplaced: (org == ua_core::DEFAULT_ORG)
             .then(|| crate::families::idempotency::unplaced_rows(c).ok())
             .flatten(),
@@ -1392,6 +1396,81 @@ fn workspace_check(cfg: &Config) -> Value {
     let w = if writable(&root) { "writable" } else { "read-only" };
     let status = if w == "writable" { LIVE } else { DEGRADED };
     finding("workspace_root", status, format!("workspace root present and {w}; {bindings}"), gate)
+}
+
+fn org_workspaces_check(cfg: &Config) -> Value {
+    let gate = "[org_workspaces]";
+    if cfg.org_workspaces.is_empty() {
+        return finding("org_workspaces", DORMANT, "no per-organization workspaces configured", gate);
+    }
+    let mut entries = Vec::with_capacity(cfg.org_workspaces.len());
+    let mut missing = 0usize;
+    let mut overlapping = 0usize;
+    for (org, path) in &cfg.org_workspaces {
+        let canonical = path.canonicalize().ok();
+        let exists = canonical.as_ref().is_some_and(|p| p.is_dir());
+        let overlap_ok =
+            canonical.as_ref().is_none_or(|c| !super::workspace::org_root_overlaps_canonical(cfg, org, c));
+        if !exists {
+            missing += 1;
+        }
+        if !overlap_ok {
+            overlapping += 1;
+        }
+        entries.push(json!({
+            "org_id": org,
+            "exists": exists,
+            "overlap_ok": overlap_ok,
+        }));
+    }
+    let status = if overlapping > 0 {
+        MISCONFIGURED
+    } else if missing > 0 {
+        DEGRADED
+    } else {
+        LIVE
+    };
+    let mut row = finding(
+        "org_workspaces",
+        status,
+        format!(
+            "{} configured organization workspace(s); {missing} missing, {overlapping} overlapping",
+            cfg.org_workspaces.len()
+        ),
+        gate,
+    );
+    row["orgs"] = json!(entries);
+    row
+}
+
+fn org_workspaces_for_caller(caller: &Caller, cfg: &Config) -> Value {
+    if caller.org_id == ua_core::DEFAULT_ORG {
+        return org_workspaces_check(cfg);
+    }
+    let gate = "[org_workspaces]";
+    let Some(path) = cfg.org_workspaces.get(&caller.org_id) else {
+        return finding("org_workspaces", DORMANT, "no workspace is configured for this organization", gate);
+    };
+    match path.canonicalize() {
+        Ok(canon) if canon.is_dir() => {
+            if super::workspace::org_root_overlaps_canonical(cfg, &caller.org_id, &canon) {
+                finding(
+                    "org_workspaces",
+                    MISCONFIGURED,
+                    "workspace is configured for this organization but overlaps another path",
+                    gate,
+                )
+            } else {
+                finding("org_workspaces", LIVE, "workspace is configured for this organization", gate)
+            }
+        }
+        _ => finding(
+            "org_workspaces",
+            DEGRADED,
+            "workspace is configured for this organization but does not exist on this host",
+            gate,
+        ),
+    }
 }
 
 const SEARCH_GATE: &str = "UA_SEARCH_PROVIDER, BRAVE_API_KEY, TAVILY_API_KEY";
@@ -2168,7 +2247,7 @@ fn fleet_nodes_check(facts: &DbFacts, require_acceptance: bool, hub_reader: bool
             return finding("fleet_nodes", UNKNOWN, format!("cannot read the node registry: {e}"), gate);
         }
     };
-    let now = Timestamp::now().as_second();
+    let now = facts.fleet_at.as_second();
     let describe = |n: &nodes::FleetNode| match n.last_heartbeat.as_deref().and_then(parse_ts) {
         Some(beat) if beat.as_second() > now => {
             format!(
@@ -2304,6 +2383,7 @@ async fn system_doctor(ctx: ToolCtx, a: DoctorArgs) -> UaResult<Value> {
         hub_resource_check(&ctx.caller, "workspace_root", "UA_WORKSPACE, UA_AGENT_WORKSPACES", || {
             workspace_check(cfg)
         }),
+        org_workspaces_for_caller(&ctx.caller, cfg),
         hub_resource_check(&ctx.caller, "search_provider", SEARCH_GATE, || search_check(reg)),
         build_features_check(),
         embeddings_check(cfg, &facts),

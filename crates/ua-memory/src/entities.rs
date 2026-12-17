@@ -268,6 +268,40 @@ pub fn retire_for_note(tx: &WriteTx<'_>, org_id: &str, note_id: &str, ts: &str) 
     memory_entities::retire_for_note(tx, org_id, note_id, ts)
 }
 
+/// Populate missing derived rows without changing notes, visibility, revisions
+/// or the source ledger. A retry skips committed rows, including retired ones.
+pub fn backfill_entities(db: &ua_store::Db, org: &str) -> UaResult<usize> {
+    let now = ua_core::time::now();
+    if db.read(|c| ua_store::org::org_status(c, org))?.is_none() {
+        return Err(ua_core::UaError::not_found("organization not found"));
+    }
+    let mut after = 0;
+    let mut total = 0;
+    loop {
+        let (last, added) = db.write(|tx| {
+            let page = memory_entities::missing_page(tx, org, after, &now)?;
+            let mut added = 0;
+            for note in &page {
+                let Ok(tags) = serde_json::from_str::<Vec<String>>(&note.tags) else {
+                    continue;
+                };
+                if tags.iter().any(|tag| tag == crate::note::DELETED_TAG) {
+                    continue;
+                }
+                let rows = extract(note.title.as_deref(), &note.content, &tags);
+                if !rows.is_empty() {
+                    memory_entities::replace_for_note(tx, org, &note.id, &rows, None)?;
+                    added += rows.len();
+                }
+            }
+            Ok((page.last().map(|n| n.seq), added))
+        })?;
+        total += added;
+        let Some(seq) = last else { return Ok(total) };
+        after = seq;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{MAX_NOTE_ENTITIES, extract};

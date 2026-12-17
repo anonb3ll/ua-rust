@@ -609,7 +609,7 @@ pub(crate) async fn task_hold(ctx: ToolCtx, a: HoldArgs) -> UaResult<Value> {
     let who = acting_identity(&ctx.caller, a.actor.as_deref())?;
     let is_verified = verified(&ctx.caller).is_some();
     let org = ctx.caller.org_id.clone();
-    let maintainer = Authz::new(ctx.hub.cfg()).holds(
+    let hub_maintainer = Authz::new(ctx.hub.cfg()).holds(
         &ctx.caller,
         &[Authority::Operator, Authority::LifecycleOperator],
         &org,
@@ -619,6 +619,7 @@ pub(crate) async fn task_hold(ctx: ToolCtx, a: HoldArgs) -> UaResult<Value> {
         matches!(verb.as_str(), "pause" | "cancel").then_some("hold a subtree"),
     )?;
     let root = a.root_task_id;
+    let cfg = ctx.hub.cfg().clone();
     let caller = ctx.caller.clone();
     let creator_uid = ua_org::authz::person_user_id(&caller).map(str::to_string);
     let (v2, w2, r2, o2) = (verb.clone(), who.clone(), reason.clone(), org.clone());
@@ -627,6 +628,7 @@ pub(crate) async fn task_hold(ctx: ToolCtx, a: HoldArgs) -> UaResult<Value> {
         .db()
         .write_async(move |tx| {
             let (verb, who, reason, org) = (v2, w2, r2, o2);
+            let maintainer = hub_maintainer || ua_org::authz::holds_org_operator(tx, &cfg, &caller, &org)?;
             crate::families::tasks::require_org(tx, &org)?;
             let mut existing = active_for_root(tx, &org, root)?;
             // A due after_active_runs_finish hold would release itself on the
@@ -744,7 +746,7 @@ pub(crate) async fn task_hold(ctx: ToolCtx, a: HoldArgs) -> UaResult<Value> {
     let mut result = json!({ "action": verb, "changed": out.changed });
     if out.cancel {
         result["cancel_requests"] =
-            json!(request_cancels(&ctx, &org, out.hold_id, root, &who, maintainer, &reason).await?);
+            json!(request_cancels(&ctx, &org, out.hold_id, root, &who, hub_maintainer, &reason).await?);
     }
     if verb == "resume" || verb == "restore" {
         result["released"] = json!(out.released);
@@ -773,10 +775,11 @@ async fn request_cancels(
     hold_id: i64,
     root: i64,
     who: &str,
-    maintainer: bool,
+    hub_maintainer: bool,
     reason: &str,
 ) -> UaResult<Vec<Value>> {
     let is_verified = verified(&ctx.caller).is_some();
+    let maintainer = hub_maintainer || ctx.org_operator(org)?;
     type Run = (String, i64, String, Option<String>);
     let org1 = org.to_string();
     let (runs, items): (Vec<Run>, Vec<(node_queue::Item, Option<String>)>) = ctx
@@ -832,11 +835,13 @@ async fn request_cancels(
         row["task_id"] = json!(task_id);
         outcomes.push(row);
     }
-    let (who2, why2, caller2) = (who.to_string(), why.clone(), ctx.caller.clone());
+    let (who2, why2, caller2, cfg2, org2) =
+        (who.to_string(), why.clone(), ctx.caller.clone(), ctx.hub.cfg().clone(), org.to_string());
     let mut node_out = ctx
         .hub
         .db()
         .write_async(move |tx| {
+            let maintainer = hub_maintainer || ua_org::authz::holds_org_operator(tx, &cfg2, &caller2, &org2)?;
             let mut out = Vec::new();
             for (item, claimant) in items {
                 let base = json!({ "task_id": item.task_id, "path": "node", "ref": item.id });

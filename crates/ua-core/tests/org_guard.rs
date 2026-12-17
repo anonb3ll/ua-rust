@@ -125,6 +125,10 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     ("ua-memory/src/scope.rs", "org", 1),
     // Contradiction workbench resolve (task #3055): the resolved pair's org.
     ("ua-memory/src/workbench.rs", "&org", 1),
+    // `workspace::record` and `export::deliver` (task #3101): workspace and
+    // file-export events land on the caller's organization ledger.
+    ("ua-tools/src/families/workspace/mod.rs", "org", 1),
+    ("ua-tools/src/families/export.rs", "org", 1),
     ("ua-tools/src/families/vault/ingest.rs", "m.org", 1),
     ("ua-tools/src/families/node_queue/mod.rs", "org", 1),
     ("ua-tools/src/families/managed_secrets.rs", "org", 2),
@@ -150,6 +154,18 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // row's organization (the membership's, the created organization's, or
     // the default organization for the hub-global `users` row).
     ("ua-store/src/people.rs", "org_id", 1),
+    // `approvals.rs` (task #3106): approval events (`requested`, `consumed`,
+    // `resolved`, `refused`) are written to the approval row's organization.
+    ("ua-tools/src/approvals.rs", "org", 3),
+    ("ua-tools/src/approvals.rs", "&row.org_id", 1),
+    // `ua-deliverables` (task #3107): deliverable lifecycle events (`created`,
+    // `revised`, `release_*`, `tampered`) are written to the deliverable's
+    // organization.
+    ("ua-deliverables/src/files.rs", "org", 4),
+    ("ua-deliverables/src/lib.rs", "org", 2),
+    // `messaging.rs` (task #3153): `agent.message.*` and `agent.mailbox.*`
+    // events are written to the organization's own ledger partition.
+    ("ua-tools/src/families/messaging.rs", "org", 2),
     // `ua_store::org::OrgWrite::record` (task #3015): registry and settings
     // audit events are written to the affected organization's ledger.
     ("ua-store/src/org.rs", "org_id", 1),
@@ -188,7 +204,6 @@ const GLOBAL_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-tools/src/families/slack.rs", 10),
     ("ua-tools/src/families/tokens.rs", 1),
     ("ua-tools/src/families/vault/mod.rs", 1),
-    ("ua-tools/src/families/workspace/mod.rs", 1),
     ("ua-tools/src/families/zulip.rs", 5),
 ];
 
@@ -333,13 +348,10 @@ fn find_free_calls<'a>(m: &'a str, callee: &'a str) -> Vec<usize> {
 /// ledger writes to `EVENT_ORG_ALLOWED`, so no converted file can regress to
 /// `DEFAULT_ORG` and no stale entry can linger.
 const LEGACY_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
-    ("ua-deliverables/src/files.rs", 4),
-    ("ua-deliverables/src/lib.rs", 2),
     ("ua-memory/src/lifecycle.rs", 4),
     ("ua-memory/src/note.rs", 1),
     ("ua-memory/src/save.rs", 3),
     ("ua-store/src/graph.rs", 1),
-    ("ua-tools/src/approvals.rs", 4),
     ("ua-tools/src/families/agents.rs", 8),
     ("ua-tools/src/families/code/index.rs", 1),
     ("ua-tools/src/families/code/lint.rs", 1),
@@ -351,7 +363,7 @@ const LEGACY_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-tools/src/families/dispatch/credential.rs", 3),
     ("ua-tools/src/families/dispatch/mod.rs", 1),
     ("ua-tools/src/families/evidence.rs", 2),
-    ("ua-tools/src/families/export.rs", 2),
+    ("ua-tools/src/families/export.rs", 1),
     ("ua-tools/src/families/github/authz.rs", 4),
     ("ua-tools/src/families/github/mod.rs", 1),
     ("ua-tools/src/families/github/poll.rs", 1),
@@ -363,7 +375,6 @@ const LEGACY_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-tools/src/families/governance/proposals.rs", 7),
     ("ua-tools/src/families/governance/worktrees.rs", 1),
     ("ua-tools/src/families/graph.rs", 2),
-    ("ua-tools/src/families/messaging.rs", 2),
     ("ua-tools/src/families/node_queue/claim.rs", 1),
     ("ua-tools/src/families/node_queue/credentials.rs", 3),
     ("ua-tools/src/families/node_queue/mod.rs", 1),

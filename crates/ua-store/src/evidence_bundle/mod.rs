@@ -42,12 +42,12 @@ pub use canonical::{
     empty_org_chain_hash, org_chain_fold, sha256_hex, to_canonical_bytes, to_canonical_string,
 };
 pub use egress::{
-    CLASS_APPROVALS_IN_DEFAULT_LEDGER, CLASS_AUTH_TOKENS, CLASS_CROSS_ORG_EVENTS, CLASS_MANAGED_SECRETS,
-    CLASS_PASSKEYS, CLASS_PRIVATE_MESSAGES, CLASS_PRIVATE_RECORDS, CLASS_PROVIDER_CREDENTIALS,
-    CLASS_SCANNER_WITHHELD, CLASS_SESSION_CREDENTIALS, CLASS_UNPARSEABLE_PAYLOAD, EgressFilter,
-    EgressViolation, MAX_SCANNED_STRING_BYTES, STUB_CLASSES, WithheldReport, find_forbidden_in_ledger_event,
-    find_forbidden_in_text, find_forbidden_in_value, is_restricted_channel, ledger_row_stub_class,
-    parse_strict_json, restricted_channel_class,
+    CLASS_APPROVALS_IN_DEFAULT_LEDGER, CLASS_AUTH_TOKENS, CLASS_CROSS_ORG_EVENTS,
+    CLASS_DELIVERABLES_IN_DEFAULT_LEDGER, CLASS_MANAGED_SECRETS, CLASS_PASSKEYS, CLASS_PRIVATE_MESSAGES,
+    CLASS_PRIVATE_RECORDS, CLASS_PROVIDER_CREDENTIALS, CLASS_SCANNER_WITHHELD, CLASS_SESSION_CREDENTIALS,
+    CLASS_UNPARSEABLE_PAYLOAD, EgressFilter, EgressViolation, MAX_SCANNED_STRING_BYTES, STUB_CLASSES,
+    WithheldReport, find_forbidden_in_ledger_event, find_forbidden_in_text, find_forbidden_in_value,
+    is_restricted_channel, ledger_row_stub_class, parse_strict_json, restricted_channel_class,
 };
 pub use export::{
     ExportAnchor, ExportBundleOptions, ExportBundleResult, OrgWindowSummary, compute_org_window_checkpoint,
@@ -1035,6 +1035,15 @@ pub const REQUESTER_PAIR_SOURCE_BUNDLE: &str = "bundle";
 /// pair (or its absence) comes from that hash-chained ledger event before the
 /// checkpoint, named by `requester_pair_ref`. Hub-asserted.
 pub const REQUESTER_PAIR_SOURCE_LEDGER: &str = "ledger";
+
+/// `requester_pair_source` for a migration-spanning non-default `org` bundle
+/// receipt whose `agent.approval.resolved` event sits in the organization's own
+/// ledger while its pre-migration `agent.approval.requested` event still sits
+/// in `DEFAULT_ORG` (`docs/org-approval-events.md`, Case B). Hashed into
+/// `receipt_id`; `requester_pair`, `requester_pair_ref`, and
+/// `requested_id_source` are absent, and the count of such receipts in an `org`
+/// bundle is bounded by `withheld.classes["approvals_in_default_ledger"]`.
+pub const REQUESTER_PAIR_SOURCE_LEGACY_DEFAULT: &str = "legacy_default";
 
 /// `resolver_is_requester_source` when both pairs decide it.
 pub const RESOLVER_IS_REQUESTER_BY_PAIR: &str = "pair";

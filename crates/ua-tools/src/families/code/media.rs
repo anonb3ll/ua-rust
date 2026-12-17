@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use ua_core::safety::resolve_in_root;
 use ua_core::{UaError, UaResult};
 
-use crate::families::workspace::{ReadRefusal, Sandbox, beneath, read_regular, sandbox};
+use crate::families::workspace::{ReadRefusal, Sandbox, beneath, read_regular, sandbox_default_only};
 use crate::registry::{Registry, ToolCtx, blocking, tool};
 
 /// Largest image `read_image` returns.
@@ -169,7 +169,7 @@ pub fn register(r: &mut Registry) {
             "Read a workspace image (PNG, JPEG, GIF, WebP, BMP; max 2 MB). Returns {base64, mime, width, \
              height, bytes, description}; the description is format, pixel size and byte size (no OCR).",
             |ctx: ToolCtx, a: ReadImageArgs| async move {
-                let sb = sandbox(&ctx)?;
+                let sb = sandbox_default_only(&ctx)?;
                 blocking(move || read_image(&sb, &a.path)).await
             },
         )

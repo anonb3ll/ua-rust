@@ -94,22 +94,53 @@ pub(crate) fn workspace_org_unsupported() -> UaError {
     )
 }
 
-/// Resolve the caller's sandbox, honouring a per-agent workspace override.
-///
-/// The hub's own workspace root (`cfg.workspace_root()`), its read roots
-/// and every `agent_workspaces` entry are the default organization's: an
-/// `agent_workspaces` key is a configuration-reserved label
-/// (`agents::Reserved`), which only the default organization may hold, so
-/// an entry never names another organization's agent even when the label
-/// text matches. Outside the default organization every workspace tool is
-/// therefore refused (`org_unsupported`) here, before any filesystem
-/// access, until per-organization workspaces exist. Every workspace tool
-/// resolves its roots through this function.
-pub(crate) fn sandbox(ctx: &ToolCtx) -> UaResult<Sandbox> {
-    let cfg = ctx.hub.cfg();
+/// Whether canonical organization root `canonical_root` for `org_id` overlaps
+/// any canonical hub-side path or any other existing organization's canonical
+/// root (`docs/org-workspaces.md`, task #3101). Another organization's root
+/// that does not exist on disk counts as non-overlapping (the load check
+/// already compared it lexically).
+pub(crate) fn org_root_overlaps_canonical(
+    cfg: &ua_core::Config,
+    org_id: &str,
+    canonical_root: &Path,
+) -> bool {
+    for (_, hub_path) in cfg.hub_side_paths() {
+        match ua_core::safety::canonicalize_lenient(&hub_path) {
+            Ok(hp) if canonical_root.starts_with(&hp) || hp.starts_with(canonical_root) => {
+                return true;
+            }
+            Ok(_) => {}
+            Err(_) => return true,
+        }
+    }
+    for (other_org, other_path) in &cfg.org_workspaces {
+        if other_org == org_id {
+            continue;
+        }
+        let expanded = expand_tilde(&other_path.to_string_lossy());
+        if let Ok(other_canon) = expanded.canonicalize()
+            && (canonical_root.starts_with(&other_canon) || other_canon.starts_with(canonical_root))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve the default organization's sandbox only, refusing every other
+/// organization with `org_unsupported`. Used by program-running and hub-host
+/// tools (`run_cmd`, code indexing/lint/media/devservers,
+/// `cleanup_stale_worktrees`, skill sources/drift; `docs/org-workspaces.md`,
+/// task #3101).
+pub(crate) fn sandbox_default_only(ctx: &ToolCtx) -> UaResult<Sandbox> {
     if ctx.caller.org_id != ua_core::DEFAULT_ORG {
         return Err(workspace_org_unsupported());
     }
+    default_sandbox(ctx)
+}
+
+fn default_sandbox(ctx: &ToolCtx) -> UaResult<Sandbox> {
+    let cfg = ctx.hub.cfg();
     let configured = match cfg.agent_workspaces.get(&ctx.caller.label) {
         Some(v) if v.trim().eq_ignore_ascii_case("deny") => {
             return Err(UaError::denied(
@@ -130,13 +161,51 @@ pub(crate) fn sandbox(ctx: &ToolCtx) -> UaResult<Sandbox> {
     Ok(Sandbox { root, read_roots })
 }
 
-/// Append one ledger event attributed to the caller.
+/// Resolve the caller's sandbox for file and git tools (`docs/org-workspaces.md`,
+/// task #3101).
+///
+/// The default organization uses `workspace_root`, `read_roots`, and
+/// `agent_workspaces`. Any other organization uses its operator-configured
+/// `[org_workspaces]` entry alone (empty `read_roots`, no `agent_workspaces`),
+/// canonicalized and re-checked against canonical hub-side paths and every
+/// other organization's canonical root on every call. An organization with no
+/// entry keeps `workspace_org_unsupported()`.
+pub(crate) fn sandbox(ctx: &ToolCtx) -> UaResult<Sandbox> {
+    let cfg = ctx.hub.cfg();
+    if ctx.caller.org_id == ua_core::DEFAULT_ORG {
+        return default_sandbox(ctx);
+    }
+    let Some(raw) = cfg.org_workspaces.get(&ctx.caller.org_id) else {
+        return Err(workspace_org_unsupported());
+    };
+    let configured = expand_tilde(&raw.to_string_lossy());
+    if !configured.is_absolute() {
+        return Err(UaError::denied(
+            "org_workspace_overlap",
+            "this organization's workspace root is invalid on this host; no file was read or written and no command ran",
+        ));
+    }
+    let root = configured
+        .canonicalize()
+        .map_err(|_| UaError::not_found("this organization's workspace root does not exist on this host"))?;
+    if org_root_overlaps_canonical(cfg, &ctx.caller.org_id, &root) {
+        return Err(UaError::denied(
+            "org_workspace_overlap",
+            "this organization's workspace root overlaps another configured path on this host; no file was read or written and no command ran",
+        ));
+    }
+    Ok(Sandbox { root, read_roots: Vec::new() })
+}
+
+/// Append one ledger event attributed to the caller on the caller's own
+/// organization ledger.
 pub(crate) async fn record(ctx: &ToolCtx, channel: &'static str, payload: Value) -> UaResult<()> {
     let by = ctx.caller.label.clone();
+    let org = ctx.caller.org_id.clone();
     ctx.hub
         .db()
         .write_async(move |tx| {
-            ledger::append(tx, EventInput::new(ua_core::DEFAULT_ORG, channel, payload).by(by))?;
+            ledger::append(tx, EventInput::new(org, channel, payload).by(by))?;
             Ok(())
         })
         .await
