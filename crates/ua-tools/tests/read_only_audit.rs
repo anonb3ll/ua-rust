@@ -83,6 +83,7 @@ const READ_ONLY: &[&str] = &[
     "horizon2_server_register",
     "horizon2_server_revoke",
     "injection_triage",
+    "kg_ontology_get",
     "langgraph_checkpoints",
     "lineage",
     "managed_secret_list",

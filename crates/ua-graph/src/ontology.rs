@@ -18,8 +18,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use ua_core::{DEFAULT_ORG, UaError, UaResult};
 use ua_store::WriteTx;
+use ua_store::graph::GraphRepo;
 use ua_store::kg::{self, KgClassRow, KgPredicateRow};
-use ua_store::ledger::{self, EventInput};
 use ulid::Ulid;
 
 use crate::types::{AssertedByKind, PrincipalId};
@@ -665,7 +665,9 @@ fn event_payload(org_id: &str, kind: &str, id: &str, name: &str, revision: i64) 
 }
 
 fn record(tx: &mut WriteTx<'_>, channel: &str, payload: Value, by: Option<&str>) -> UaResult<()> {
-    ledger::append(tx, EventInput::new(DEFAULT_ORG, channel, payload).by(by.unwrap_or("system")))?;
+    // Through the graph store's ledger hook, which records graph events the
+    // same way for every graph writer (`docs/graph.md`, ORG-EVENT-DEFAULT).
+    tx.record_event(channel, payload, by.unwrap_or("system"))?;
     Ok(())
 }
 

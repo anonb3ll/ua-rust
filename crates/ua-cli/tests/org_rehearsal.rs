@@ -59,6 +59,9 @@ const POST_M1: [&str; 25] = [
     ua_store::dispatch_halt::DISPATCH_RUN_HALT_TENANT_PART.name,
     "organization.v2.org_approval_roles",
     "memory.entities.v1.lookup",
+    "graph.v4.knowledge_columns",
+    "kg.v1.ontology",
+    "organization.v1.kg",
 ];
 
 use std::os::unix::fs::PermissionsExt;

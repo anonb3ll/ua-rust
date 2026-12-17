@@ -453,3 +453,46 @@ async fn reviewers_read_but_do_not_write_the_ontology() {
         .unwrap_err();
     assert_eq!(e.code(), "denied", "{e}");
 }
+
+#[test]
+fn events_for_another_organization_carry_no_names() {
+    use ua_graph::ontology::{ClassDraft, DefinitionKind, Writer};
+    use ua_graph::{AssertedByKind, PrincipalId};
+    let (hub, _dir) = hub();
+    let writer = Writer {
+        principal: PrincipalId::new("01JAGENT0000000000000000000").unwrap(),
+        kind: AssertedByKind::Agent,
+    };
+    hub.db()
+        .write(|tx| {
+            ua_graph::ontology::propose_class(
+                tx,
+                "org-b",
+                &writer,
+                ClassDraft {
+                    name: "SecretVendor".into(),
+                    parent: "Thing".into(),
+                    description: "hidden".into(),
+                },
+            )?;
+            ua_graph::ontology::publish(tx, "org-b", &writer, DefinitionKind::Class, "SecretVendor")?;
+            Ok(())
+        })
+        .unwrap();
+    let events: Vec<(String, String, Option<String>)> = hub
+        .db()
+        .read(|c| {
+            Ok(c.prepare(
+                "SELECT channel, payload, originator FROM event_log WHERE channel LIKE 'agent.kg.%'",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    for (channel, payload, originator) in events {
+        assert!(!payload.contains("SecretVendor") && !payload.contains("hidden"), "{channel}: {payload}");
+        assert!(payload.contains("\"org_id\":\"org-b\""), "{channel}: {payload}");
+        assert_eq!(originator.as_deref(), Some("system"), "{channel}");
+    }
+}
