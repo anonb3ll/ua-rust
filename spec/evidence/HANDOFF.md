@@ -1,0 +1,83 @@
+# Detached proof of a sealed handoff
+
+This experimental offline check supplements [core verification](SPEC.md).
+The hub attests that the reviewed commit had a sealed handoff at merge.
+No outside party verified the private exchange. Even a successful check
+leaves `independently_verified` false.
+
+Use this check only with an independently obtained release target and a
+trusted hub key. Keep both outside the export. A receipt cannot supply
+either one. No issuer or auditor access is enabled by this specification.
+The [binding design](../../docs/artifact-handoff.md) describes the required
+write-time checks before a hub could issue a receipt.
+
+```sh
+ua-verify --handoff-target target.json --handoff-receipt receipt.json \
+  --trust-file trust.json --json
+ua-verify bundle/ --handoff-target target.json --handoff-receipt receipt.json \
+  --trust-file trust.json --json
+```
+
+Use the second form only if already authorized to hold the organization
+bundle. A narrow handoff grant alone must never deliver that bundle.
+The receipt is detached and adds no file or field to either bundle version.
+
+## Inputs
+
+Both detached files use strict JSON (§1.4) and are limited to 16 KiB each.
+All listed members are required. Additional members are rejected. All
+hashes, commit names, opaque IDs and signatures are nonzero lowercase hex.
+
+The verifier's local target is an object containing these fields.
+
+| Field | Value |
+| --- | --- |
+| `key_id`, `org_id`, `repository` | Exact nonempty strings without surrounding whitespace or control characters |
+| `task_id`, `deliverable_id`, `revision`, `revision_id` | Positive signed 64-bit integers in the bundle's identifier space, including local ordinals where applicable |
+| `reviewed_head`, `merge_commit` | Full 40-character Git commit names |
+| `binding_id` | Opaque 128-bit value frozen at release for the one selected seal and review |
+| `manifest_digest` | The 64-character recomputed v2 manifest digest (§3.3), independent of file formatting |
+
+Obtain the binding and scope from the release record through a trusted
+channel. Never choose a binding by task, timestamp or matching commit.
+Without that pin, two attempts at the same commit are indistinguishable.
+
+A receipt contains exactly `statement` and `signature`. The statement has
+four members. The format string separates this signature from other uses
+of the key. The target digest commits to the entire scope without repeating
+its identifiers in the receipt.
+
+| Member | Value |
+| --- | --- |
+| `format` | `ua.handoff.v1` |
+| `target_sha256` | SHA-256 of the target encoded as bundle canonical JSON (§1.2) |
+| `sealed`, `reviewed` | Both boolean true, referring to the same binding at merge |
+
+The 128-character Ed25519 signature covers the **raw 32 bytes** of SHA-256
+of the statement's bundle canonical JSON. Verify strictly under the
+target's independently pinned key. Honor revocation. In the absence of
+an explicit anchor, require one unambiguous matching trust-file entry.
+
+## Verdict
+
+- Exit 2 means support is unavailable. A valid signature alone reports
+  `hub_attestation: verified` with `missing_bundle`. An unsupported version,
+  absent receipt, unknown key, missing artifact or withheld merge cannot
+  complete the check.
+- Exit 1 refuses malformed receipts, altered signatures, revoked keys,
+  scope conflicts, failed integrity checks and contradictory records.
+- Exit 0 (`hub_attested`) additionally requires a core-verified v2
+  organization bundle with the pinned digest and organization. Exactly
+  one artifact must match the deliverable, revision number, revision ID
+  and task. A commit uses media type `application/vnd.ua.git-commit` and
+  carries its full reviewed head in the index's `sha256` field. Exactly
+  one clear, hash-verified v2 `agent.git.merged` event for the merge commit
+  must agree on task and reviewed head.
+
+The result confirms only the scoped assertion and the named supporting
+records. The hub vouches for the repository binding and private facts.
+There is no claim about readership, distributed binaries, release status,
+approval provenance or completeness. Legacy approvals split across
+organizations remain partial. Existing exports can withhold merge rows,
+so a real trace can still be unavailable. No private data is needed to
+exercise the [synthetic signed cases](../../crates/ua-verify/tests/handoff.rs).

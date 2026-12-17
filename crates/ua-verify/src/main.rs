@@ -3,17 +3,29 @@
 //! Exit codes follow the spec: `0` verified, `1` refused, `2` cannot verify
 //! (also used for a usage error or an unreadable trust file).
 
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use ua_verify::handoff::{MAX_BYTES, verify_handoff};
 use ua_verify::{Trust, TrustFile, TrustKey, verify_bundle};
 
 const USAGE: &str = "usage: ua-verify <bundle_dir> [--trust-file PATH] [--anchor-key-id ID --anchor-key HEX] \
-[--revoked-key-id ID]... [--git-anchor-key 'ssh-ed25519 AAAA...']... [--json]";
+[--revoked-key-id ID]... [--git-anchor-key 'ssh-ed25519 AAAA...']... [--json]\n\
+       ua-verify [bundle_dir] --handoff-target PATH --handoff-receipt PATH [trust options] [--json]";
 
 fn fail(msg: &str) -> ExitCode {
     eprintln!("ua-verify: {msg}\n{USAGE}");
     ExitCode::from(2)
+}
+
+fn read_detached(path: &Path) -> std::io::Result<Vec<u8>> {
+    if !path.symlink_metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn main() -> ExitCode {
@@ -25,9 +37,17 @@ fn main() -> ExitCode {
     let mut revoked = Vec::new();
     let mut git_keys = Vec::new();
     let mut json = false;
+    let mut target: Option<PathBuf> = None;
+    let mut receipt: Option<PathBuf> = None;
     while let Some(a) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
         let r = match a.as_str() {
+            "--handoff-target" if target.is_none() => {
+                value("--handoff-target").map(|v| target = Some(v.into()))
+            }
+            "--handoff-receipt" if receipt.is_none() => {
+                value("--handoff-receipt").map(|v| receipt = Some(v.into()))
+            }
             "--trust-file" => value("--trust-file").map(|v| trust_file = Some(v.into())),
             "--anchor-key-id" => value("--anchor-key-id").map(|v| key_id = Some(v)),
             "--anchor-key" => value("--anchor-key").map(|v| key = Some(v)),
@@ -52,7 +72,6 @@ fn main() -> ExitCode {
             return fail(&e);
         }
     }
-    let Some(dir) = dir else { return fail("missing <bundle_dir>") };
     let mut trust = match &trust_file {
         Some(p) => {
             let parsed = std::fs::read(p)
@@ -77,6 +96,24 @@ fn main() -> ExitCode {
     trust.revoked_key_ids.extend(revoked);
     trust.git_anchor_keys.extend(git_keys);
 
+    if target.is_some() || receipt.is_some() {
+        let (Some(target), Some(receipt)) = (target, receipt) else {
+            return fail("--handoff-target and --handoff-receipt go together");
+        };
+        let Ok(target) = read_detached(&target) else { return fail("cannot read handoff target") };
+        let Ok(receipt) = read_detached(&receipt) else { return fail("cannot read handoff receipt") };
+        let v = verify_handoff(&target, &receipt, dir.as_deref(), &trust);
+        if json {
+            println!("{}", serde_json::to_string_pretty(&v).expect("fixed handoff verdict"));
+        } else {
+            println!(
+                "{} (exit {})\nhub_attestation: {:?}\nindependently_verified: {}\n{}",
+                v.reason, v.exit_code, v.hub_attestation, v.independently_verified, v.trust_limit
+            );
+        }
+        return ExitCode::from(v.exit_code);
+    }
+    let Some(dir) = dir else { return fail("missing <bundle_dir>") };
     let verdict = verify_bundle(&dir, &trust);
     if json {
         match serde_json::to_string_pretty(&verdict) {
