@@ -591,12 +591,11 @@ fn resolved_approval_stamps(
 fn default_ledger_deliverable_stamps(
     conn: &Connection,
     org: &str,
-    cutoff_seq: Option<i64>,
-    cutoff_ts: &str,
+    events: &ApprovalEventHistory,
 ) -> UaResult<Vec<SnapshotApprovalStamp>> {
-    if !table_exists(conn, "deliverable_revisions")?
+    if events.default_deliverable_stamps.is_empty()
+        || !table_exists(conn, "deliverable_revisions")?
         || !column_exists(conn, "deliverable_revisions", "org_id")?
-        || !table_exists(conn, "event_log")?
     {
         return Ok(Vec::new());
     }
@@ -605,38 +604,12 @@ fn default_ledger_deliverable_stamps(
     if org_revs.is_empty() {
         return Ok(Vec::new());
     }
-    let mut estmt = conn.prepare(
-        "SELECT seq, payload, created_at FROM event_log \
-         WHERE org_id = ?1 AND channel IN \
-           ('agent.deliverable.revised', 'agent.deliverable.release_authorized', \
-            'agent.deliverable.released', 'agent.deliverable.release_cancelled', \
-            'agent.deliverable.tampered') \
-         ORDER BY seq ASC",
-    )?;
-    let rows = estmt.query_map([DEFAULT_ORG], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-    })?;
-    let mut by_rev: BTreeMap<i64, SnapshotApprovalStamp> = BTreeMap::new();
-    for row in rows {
-        let (seq, payload, created_at) = row?;
-        let in_cutoff = match cutoff_seq {
-            Some(max_seq) => seq <= max_seq,
-            None => cmp_ts(&created_at, cutoff_ts) != Ordering::Greater,
-        };
-        if !in_cutoff {
-            continue;
-        }
-        let Ok(p) = super::egress::parse_strict_json(&payload) else { continue };
-        if let Some(rid) = p.get("revision_id").and_then(serde_json::Value::as_i64)
-            && org_revs.contains(&rid)
-        {
-            by_rev.insert(
-                rid,
-                SnapshotApprovalStamp { seq: Some(seq), created_at: normalize_ts_utc(&created_at) },
-            );
-        }
-    }
-    let mut stamps: Vec<SnapshotApprovalStamp> = by_rev.into_values().collect();
+    let mut stamps: Vec<SnapshotApprovalStamp> = events
+        .default_deliverable_stamps
+        .iter()
+        .filter(|(rid, _)| org_revs.contains(rid))
+        .map(|(_, stamp)| stamp.clone())
+        .collect();
     stamps.sort_by(|a, b| {
         a.seq
             .cmp(&b.seq)
@@ -668,8 +641,7 @@ pub fn snapshot_capture(conn: &Connection, cp: &Checkpoint) -> UaResult<ExportSn
         Some(o) => {
             if o != DEFAULT_ORG {
                 withheld_approval_stamps = resolved_approval_stamps(conn, o, &cutoff_ts, &resolved_events)?;
-                withheld_deliverable_stamps =
-                    default_ledger_deliverable_stamps(conn, o, cutoff_seq, &cutoff_ts)?;
+                withheld_deliverable_stamps = default_ledger_deliverable_stamps(conn, o, &resolved_events)?;
             }
             (org_ids(conn, "tasks", o)?, org_ids(conn, "approvals", o)?, org_ids(conn, "deliverables", o)?)
         }
@@ -963,6 +935,10 @@ struct ApprovalEventHistory {
     /// Latest `seq` of any `relay.cancelled` event that modified an approval
     /// row (`approval_status` non-null or omitted).
     latest_relay_cancel_seq: BTreeMap<i64, i64>,
+    /// Latest `DEFAULT_ORG` deliverable event stamp at or before the cutoff,
+    /// per `revision_id` (used to count pre-migration `deliverables_in_default_ledger`
+    /// without a separate `event_log` scan).
+    default_deliverable_stamps: BTreeMap<i64, SnapshotApprovalStamp>,
 }
 
 /// Scan `agent.approval.requested`, `agent.approval.resolved` and
@@ -986,7 +962,12 @@ fn resolved_events_at_cutoff(
     let org_col = if column_exists(conn, "event_log", "org_id")? { "org_id" } else { "'default'" };
     let mut stmt = conn.prepare(&format!(
         "SELECT seq, {org_col}, channel, payload, created_at FROM event_log \
-         WHERE channel IN ('agent.approval.requested', 'agent.approval.resolved', 'relay.cancelled') ORDER BY seq"
+         WHERE channel IN ( \
+           'agent.approval.requested', 'agent.approval.resolved', 'relay.cancelled', \
+           'agent.deliverable.revised', 'agent.deliverable.release_authorized', \
+           'agent.deliverable.released', 'agent.deliverable.release_cancelled', \
+           'agent.deliverable.tampered' \
+         ) ORDER BY seq"
     ))?;
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -1051,6 +1032,26 @@ fn resolved_events_at_cutoff(
             "relay.cancelled" if !matches!(payload.get("approval_status"), Some(serde_json::Value::Null)) => {
                 if let Some(approval_id) = payload.get("approval_id").and_then(serde_json::Value::as_i64) {
                     history.latest_relay_cancel_seq.insert(approval_id, seq);
+                }
+            }
+            "agent.deliverable.revised"
+            | "agent.deliverable.release_authorized"
+            | "agent.deliverable.released"
+            | "agent.deliverable.release_cancelled"
+            | "agent.deliverable.tampered"
+                if org_id == DEFAULT_ORG =>
+            {
+                let at_or_before = match cutoff_seq {
+                    Some(max_seq) => seq <= max_seq,
+                    None => cmp_ts(&created_at, cutoff_ts) != Ordering::Greater,
+                };
+                if at_or_before
+                    && let Some(rid) = payload.get("revision_id").and_then(serde_json::Value::as_i64)
+                {
+                    history.default_deliverable_stamps.insert(
+                        rid,
+                        SnapshotApprovalStamp { seq: Some(seq), created_at: normalize_ts_utc(&created_at) },
+                    );
                 }
             }
             _ => {}
