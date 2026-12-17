@@ -412,6 +412,17 @@ pub async fn search(db: &Db, cfg: &Config, scope: &ReadScope, a: SearchRequest) 
         item["combined_score"] = json!(0.0);
         item["recency"] = json!(round4(recency));
         item["explanation"] = explanation;
+        // OKF lifecycle (task #3156): a retired or stale concept ranks lower;
+        // nothing in the front matter can raise a note.
+        if let Some(concept) = super::okf::parse(&n.content) {
+            item["okf"] = concept.block(Some(at_ms));
+            item["explanation"]["okf_multiplier"] = json!(round4(concept.rank_factor(at_ms)));
+            if concept.is_retired() {
+                item["explanation"]["okf_why"] = json!("okf_retired");
+            } else if concept.is_stale_at(at_ms) {
+                item["explanation"]["okf_why"] = json!("okf_stale");
+            }
+        }
         cands.push(Candidate { note: n, item, age_day: age_days as i64, prior, lexical_hit, semantic_hit });
     }
 
@@ -468,7 +479,9 @@ pub async fn search(db: &Db, cfg: &Config, scope: &ReadScope, a: SearchRequest) 
             ("recency", recency_rank.get(id).copied()),
         ];
         let (rrf, parts) = rank::fuse(&ranks);
-        let combined = rrf * c.prior * tier_multiplier;
+        let okf_multiplier = c.item["explanation"]["okf_multiplier"].as_f64().unwrap_or(1.0);
+        let okf_why = c.item["explanation"]["okf_why"].as_str().map(str::to_string);
+        let combined = rrf * c.prior * tier_multiplier * okf_multiplier;
         c.item["combined_score"] = json!(combined);
         let prior_inputs = c.item["explanation"]["prior_inputs"].as_object().cloned().unwrap_or_default();
         let expl = &mut c.item["explanation"];
@@ -483,6 +496,9 @@ pub async fn search(db: &Db, cfg: &Config, scope: &ReadScope, a: SearchRequest) 
         let mut why = rank::why(&parts, c.lexical_hit, c.semantic_hit, &prior_inputs);
         if is_canon && !why.iter().any(|w| w == "canonical") {
             why.push("canonical".into());
+        }
+        if let Some(w) = okf_why {
+            why.push(w);
         }
         expl["why"] = json!(why);
     }
@@ -661,7 +677,14 @@ pub async fn list(db: &Db, cfg: &Config, scope: &ReadScope, a: ListRequest) -> U
             stmt.query_map(rusqlite::params_from_iter(p), Note::from_row)?.collect::<Result<_, _>>()?;
         let linked: Vec<String> = notes.iter().flat_map(Note::linked_ids).collect();
         let seen = note::visible_ids(c, &elig.scope, &linked)?;
-        let items: Vec<Value> = notes.iter().map(|n| n.summary_seen(&seen)).collect();
+        let items: Vec<Value> = notes
+            .iter()
+            .map(|n| {
+                let mut item = n.summary_seen(&seen);
+                n.add_okf(&mut item, &elig.now);
+                item
+            })
+            .collect();
         Ok(json!({ "items": items }))
     })
     .await
@@ -748,6 +771,7 @@ fn compose(
         )));
     }
     let mut res = n.summary_in(conn, scope)?;
+    n.add_okf(&mut res, as_of.unwrap_or(now));
     res["content"] = json!(n.content);
     res["updated_by"] = json!(n.updated_by);
     res["created_at"] = json!(n.created_at);

@@ -29,6 +29,14 @@
 //!
 //! A note already in an earlier section is not repeated in a later one.
 //!
+//! **OKF concepts** (task #3156, [`crate::okf`]): an item whose content is an
+//! OKF concept carries an `okf` block (type, lifecycle status, declared trust
+//! tier, `stale` at `as_of` or now). A retired concept (`status: deprecated`,
+//! or `superseded_by` set) is not current knowledge: it is skipped before the
+//! budget, counted in `omitted`, and listed in `okf_retired` by id, title,
+//! section and status. A stale concept stays in the pack with `stale: true`
+//! (OKF: stale means check again, not false).
+//!
 //! Every candidate passes the readers' eligibility rule: the caller's
 //! organization, its `org` notes plus the `private` notes it owns, no
 //! deleted, index, superseded or expired notes, and with `as_of` the notes
@@ -363,12 +371,29 @@ fn build(conn: &Connection, req: &PackRequest, elig: &Eligibility, tokens: &[Str
     let mut kept: Vec<(Candidate, Note, usize)> = Vec::new();
     let mut stopped_at = Value::Null;
     let mut total = 0usize;
+    let mut okf_retired: Vec<Value> = Vec::new();
+    let okf_at = elig.as_of.clone().unwrap_or_else(|| elig.now.clone());
     let mut cands = cands.into_iter();
     for c in cands.by_ref() {
         // Both sources admitted only eligible notes; the read is scoped too,
         // so a row the caller cannot see is never loaded.
         let Some(n) = note::fetch(conn, &elig.scope, &c.id)? else { continue };
         total += 1;
+        // A retired OKF concept (deprecated, or superseded) is not current
+        // knowledge: it is left out before the budget, like an ineligible
+        // note, and listed by id so the caller can still read it.
+        if let Some(concept) = super::okf::parse(&n.content)
+            && concept.is_retired()
+        {
+            okf_retired.push(json!({
+                "id": n.id,
+                "title": n.title,
+                "section": c.section,
+                "status": concept.status.as_str(),
+                "superseded_by": concept.superseded_by,
+            }));
+            continue;
+        }
         let cost = estimate_tokens(n.title.as_deref(), &n.content);
         if used + cost > budget {
             stopped_at = json!({ "id": n.id, "title": n.title, "section": c.section, "tokens": cost });
@@ -384,6 +409,7 @@ fn build(conn: &Connection, req: &PackRequest, elig: &Eligibility, tokens: &[Str
         .iter()
         .map(|(c, n, cost)| {
             let mut item = n.summary_seen(&seen);
+            n.add_okf(&mut item, &okf_at);
             item["content"] = json!(n.content);
             item["section"] = json!(c.section);
             item["why"] = json!(c.why);
@@ -403,6 +429,9 @@ fn build(conn: &Connection, req: &PackRequest, elig: &Eligibility, tokens: &[Str
         "token_estimate": format!("{CHARS_PER_TOKEN} characters per token"),
         "task_id": req.task_id,
     });
+    if !okf_retired.is_empty() {
+        out["okf_retired"] = json!(okf_retired);
+    }
     if let Some(at) = &elig.as_of {
         out["as_of"] = json!(at);
     }

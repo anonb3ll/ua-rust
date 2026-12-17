@@ -73,6 +73,14 @@ fn yaml_scalar(s: &str) -> String {
     serde_json::to_string(&clean).unwrap_or_else(|_| "\"\"".into())
 }
 
+/// `content` without a leading YAML front-matter block (`---` ... `---`).
+fn strip_front_matter(content: &str) -> &str {
+    match super::frontmatter::split(content) {
+        (Some(_), body) => body,
+        (None, _) => content,
+    }
+}
+
 /// Insert `line` into the managed block (created at the end when absent),
 /// sorted and de-duplicated by link target. Text outside the markers is kept.
 fn rewrite_index(index: &str, line: &str) -> String {
@@ -156,15 +164,38 @@ async fn promote(ctx: ToolCtx, a: PromoteArgs) -> UaResult<Value> {
     }
     let author = row.author.clone().unwrap_or_else(|| "unknown".into());
     let summary = a.summary.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let one_line = summary.unwrap_or_else(|| first_line(&row.content));
+    let one_line = summary.unwrap_or_else(|| first_line(strip_front_matter(&row.content)));
     let rel = format!("{PROMOTE_DIR}/{slug}.md");
     let day = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();
+    // OKF v0.3 trust and lifecycle fields (task #3156, `docs/memory.md`
+    // "OKF profile"). A page a verified human promotes is `stable` and
+    // human-verified; one an agent promotes is a `draft` nobody has reviewed.
+    let now = ctx.hub.cfg().clock.now();
+    let human = ua_org::authz::person(&ctx.caller) && ua_org::authz::verified_label(&ctx.caller).is_some();
+    let actor = if human { format!("human:{promoter}") } else { promoter.clone() };
+    let okf = if human {
+        format!(
+            "status: stable\ngenerated: {{ by: {a}, at: {t} }}\nverified: {{ by: {a}, at: {t} }}\n",
+            a = yaml_scalar(&actor),
+            t = yaml_scalar(&now),
+        )
+    } else {
+        format!("status: draft\ngenerated: {{ by: {}, at: {} }}\n", yaml_scalar(&actor), yaml_scalar(&now))
+    };
+    // A note copied in from the vault keeps its own front matter in its
+    // content; the page gets one front-matter block, so the copy's is dropped
+    // from the body (its source page still has it).
+    let body = strip_front_matter(&row.content);
     let page = format!(
-        "---\ntype: promoted-learning\nsource_memory_id: {}\npromoted_by: {}\npromoted_at: {day}\noriginal_author: {}\nconfidence: {confidence:.2}\ntags: [wiki, learning, promoted]\n---\n\n# {title}\n\n{}\n\n---\n\n*Promoted from memory note `{id}` by {promoter} on {day}. Original author: {author}.*\n",
+        "---\ntype: promoted-learning\ntitle: {}\ndescription: {}\n{okf}sources:\n  - {{ id: memory-note, resource: {}, author: {} }}\nsource_memory_id: {}\npromoted_by: {}\npromoted_at: {day}\noriginal_author: {}\nconfidence: {confidence:.2}\ntags: [wiki, learning, promoted]\n---\n\n# {title}\n\n{}\n\n---\n\n*Promoted from memory note `{id}` by {promoter} on {day}. Original author: {author}.*\n",
+        yaml_scalar(&title),
+        yaml_scalar(&one_line),
+        yaml_scalar(&format!("ua:memory/{id}")),
+        yaml_scalar(&author),
         yaml_scalar(&id),
         yaml_scalar(&promoter),
         yaml_scalar(&author),
-        row.content.trim(),
+        body.trim(),
     );
     let label = title.replace(['[', ']', '|', '\n'], " ");
     let tail =

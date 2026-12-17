@@ -284,6 +284,20 @@ impl Note {
         v
     }
 
+    /// The note's OKF concept block (`okf::Concept::block`) with `stale`
+    /// judged at `at` (storage form), or `None` when the content is not an
+    /// OKF concept (no front matter with a `type`).
+    pub(crate) fn okf_block(&self, at: &str) -> Option<Value> {
+        super::okf::block_for(&self.content, Some(ts_ms(at)?))
+    }
+
+    /// Set `item["okf"]` from [`Self::okf_block`]; leaves non-concepts alone.
+    pub(crate) fn add_okf(&self, item: &mut Value, at: &str) {
+        if let Some(b) = self.okf_block(at) {
+            item["okf"] = b;
+        }
+    }
+
     /// [`Self::summary_seen`] for `scope`, looking the links up.
     pub(crate) fn summary_in(&self, conn: &Connection, scope: &ReadScope) -> UaResult<Value> {
         Ok(self.summary_seen(&visible_ids(conn, scope, &self.linked_ids())?))

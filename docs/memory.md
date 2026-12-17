@@ -1549,3 +1549,72 @@ kept separate from knowledge-graph fact acceptance (`docs/knowledge-graph.md`):
     event; `memory_search` and `context_pack` prefer `canonical` over
     conflicting `learned` notes and render the tier; scoped visibility and
     differential isolation are unchanged.
+
+### 8. OKF profile (Open Knowledge Format concepts)
+
+Task #3156 (vault track B9, slice 3) reads [Open Knowledge Format][okf] v0.3
+front matter, so vault pages and memory notes are OKF concepts without a
+converter. OKF is a vendor-neutral format for knowledge as Markdown files with
+YAML front matter; a note is an OKF *concept* when its front matter is a
+mapping with a non-empty `type`. The reader is `crates/ua-memory/src/okf.rs`.
+
+- **No new storage.** `vault_to_memory_ingest` already copies a page with its
+  front matter into the note content, so the OKF metadata is read back from
+  the content on every read. Unknown keys (including `x-` extension keys) and
+  `locked` survive the copy verbatim.
+- **What readers return.** `vault_read`, `memory_get`, `memory_list`,
+  `memory_search` and `context_pack` add an `okf` block to every concept:
+  `type`, `status`, `current`, `trust_tier`, `trust_source`, `stale` (at
+  `as_of` when given, else now), and when present `status_raw`,
+  `stale_after`, `superseded_by`, `resource`, `generated`, the latest current
+  `verified` event with `current_count`, `verified_before_last_change`, and
+  the number of `sources`. A note that is not a concept has no `okf` key.
+- **Lifecycle.** `status` is `draft`, `stable` or `deprecated`; absent means
+  `stable`. Legacy vault statuses map through `STATUS_ALIASES` (`current`,
+  `active`, `done` and similar are `stable`; `proposed`, `wip`, `for-review`
+  and similar are `draft`; `archived`, `superseded`, `historical-reference` and
+  similar are `deprecated`). Any other value is `unknown` with its
+  `status_raw`; OKF does not count it as current, but recall does not demote
+  it, because older pages carry free-text statuses. `stale_after` is an
+  instant (an RFC 3339 date-time with an offset, or a date at 00:00 UTC); a
+  date-time without an offset is ignored. Stale means "check again", not
+  "false".
+- **Trust tier.** Derived from `verified` events that are *current* (at or
+  after `generated.at`, or all of them without `generated`): none is
+  `unverified`, non-human actors only is `machine-confirmed`, any `human:<id>`
+  actor is `human-reviewed`. A bare `{by, at}` mapping is a one-item list; an
+  event missing `by` or a valid `at` is ignored.
+- **Declared, never trusted.** Anyone who can write a note can write a
+  `human:` verification into it, so `trust_source` is `frontmatter` and the
+  tier never raises a rank or grants anything. ua's own verified-human signals
+  (the `canonical` tier, verified-human ownership, human-confirmed feedback)
+  stay the only authority. Lifecycle signals only lower a note:
+  - `memory_search` multiplies a retired concept (`deprecated`, or
+    `superseded_by` set) by `okf::RETIRED_FACTOR` (0.5) and a stale one by
+    `okf::STALE_FACTOR` (0.8), and reports `explanation.okf_multiplier` and
+    `okf_retired` / `okf_stale` in `explanation.why`. Notes that are not
+    concepts, and current ones, are unaffected, so `memory-bench` is unchanged.
+  - `context_pack` skips a retired concept before the budget (it counts in
+    `omitted`) and lists it in `okf_retired` with id, title, section, status
+    and `superseded_by`. A stale concept stays in the pack with `stale: true`.
+- **Write-back.** `memory_promote` writes `title`, `description`, `status`,
+  `generated` and `sources` (the memory note as `ua:memory/<id>`) next to its
+  existing keys. An agent's promotion is `status: draft` and unverified; a
+  verified human's is `stable` with a `human:<label>` verification, which ua
+  can stamp because the identity is verified. A note copied in from the vault
+  has its own front matter dropped from the promoted body, so the page has one
+  block.
+
+Actor convention (OKF §7) for pages ua agents write: `<label>/<model>` for an
+agent, `human:<id>` for a person, `process:<name>` for a scheduled job. OKF
+bundles (typed relationships as extension keys) and attested computations are
+later slices of the knowledge-graph and evidence tracks.
+
+31. **OKF profile** (task #3156). A vault page with OKF front matter keeps its
+    unknown keys and `locked` through ingest; `vault_read`, `memory_search`,
+    `memory_get` and `context_pack` report its type, lifecycle, declared
+    trust tier (counting only current events) and staleness; a deprecated or
+    superseded concept ranks lower and is left out of a pack (listed in
+    `okf_retired`); a declared human review never raises a rank.
+
+[okf]: https://github.com/open-knowledge-format/open-knowledge-format
