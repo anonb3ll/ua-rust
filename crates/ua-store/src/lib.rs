@@ -22,6 +22,7 @@ pub mod evidence_bundle;
 pub mod graph;
 pub mod identity;
 pub mod inbox_owed;
+pub mod kg;
 pub mod ledger;
 pub mod ledger_anchor;
 pub mod lock;

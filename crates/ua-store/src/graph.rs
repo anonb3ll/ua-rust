@@ -785,7 +785,7 @@ fn check_provenance(
 /// - `person`: an active user holding a membership in an active `org_id`
 ///   (`org_memberships` + `users` + `orgs`; `false` on a store without those
 ///   tables).
-fn holds_principal_id(conn: &Connection, org_id: &str, kind: &str, id: &str) -> UaResult<bool> {
+pub fn holds_principal_id(conn: &Connection, org_id: &str, kind: &str, id: &str) -> UaResult<bool> {
     if kind == "person" {
         let has_people: bool = conn.query_row(
             "SELECT COUNT(*) = 3 FROM sqlite_master WHERE type = 'table' AND name IN ('org_memberships', 'users', 'orgs')",

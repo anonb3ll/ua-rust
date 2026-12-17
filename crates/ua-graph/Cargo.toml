@@ -17,6 +17,7 @@ readme.workspace = true
 ua-core.workspace = true
 ua-store.workspace = true
 serde.workspace = true
+rusqlite.workspace = true
 serde_json.workspace = true
 ulid.workspace = true
 jiff.workspace = true
