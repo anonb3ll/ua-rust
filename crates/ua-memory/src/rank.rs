@@ -27,8 +27,11 @@ pub(crate) const DECAY_MONTHS: f64 = 6.0;
 pub(crate) const W_SALIENCE: f64 = 0.5;
 pub(crate) const W_FEEDBACK: f64 = 0.4;
 pub(crate) const W_VOTE: f64 = 0.35;
-/// Leg weights, in fusion order.
-pub(crate) const LEG_WEIGHTS: [(&str, f64); 3] = [("lexical", 1.0), ("semantic", 1.0), ("recency", 0.2)];
+/// Leg weights, in fusion order: content legs (lexical, semantic) lead,
+/// the one-hop entity/link graph leg expands at a lower weight, and recency
+/// breaks ties.
+pub(crate) const LEG_WEIGHTS: [(&str, f64); 4] =
+    [("lexical", 1.0), ("semantic", 1.0), ("graph", 0.4), ("recency", 0.2)];
 /// Column weights for bm25 over (title, content, tags).
 pub(crate) const BM25_WEIGHTS: (f64, f64, f64) = (3.0, 1.0, 2.0);
 

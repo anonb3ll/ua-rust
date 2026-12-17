@@ -11,14 +11,11 @@
 //! again.
 //!
 //! Retrieval legs: lexical (scoped BM25 over `memory_fts` matches and
-//! eligible-only statistics) and semantic (vectors, with the
-//! `embeddings` feature) are wired and fused. The graph leg reported in
-//! `retrieval.graph` is disabled: memory notes carry only typed revision
-//! links (`supersedes`, `contradicts`, `memory:` evidence refs), not topical
-//! links, and expanding hits along them would surface the superseded and
-//! disputed notes the default filters hide. Graph retrieval over linked
-//! notes is `vault_query` (Personalized PageRank over the vault's
-//! wikilinks).
+//! eligible-only statistics), semantic (vectors, with the `embeddings`
+//! feature), and the one-hop entity/link graph leg (`memory_entities` and
+//! `memory_links`, `docs/memory.md` §5) are wired and fused. The graph leg
+//! expands from up to 5 content-leg seeds with eligibility applied before
+//! every cap and adds only notes no content leg matched.
 
 use std::collections::{HashMap, HashSet};
 
@@ -27,6 +24,7 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use ua_core::{Config, UaError, UaResult};
 use ua_store::Db;
+use ua_store::memory_graph::{self, GRAPH_MAX_SEEDS, GraphHit, GraphVia};
 use ua_store::memory_lexical::{
     self, EligibleCorpus, MemoryEligibility, ReadSnapshot, SupersededMemoryRow,
     filter_or_tokens_for_kept_terms, score_pass, tokenize_query_tokens,
@@ -75,6 +73,8 @@ struct Gathered {
     and_q: String,
     or_q: String,
     semantic: Vec<(String, f32)>,
+    graph_seed_count: usize,
+    graph: Vec<GraphHit>,
     sims: HashMap<String, f32>,
     notes: Vec<Note>,
     contradictions: HashMap<String, i64>,
@@ -176,6 +176,56 @@ pub fn superseded_lineage_rows(
     memory_lexical::superseded_by_scoped(conn, &scope.org, scope.vis.memory_owner_binds(), live_ids)
 }
 
+/// Pick up to [`GRAPH_MAX_SEEDS`] content-leg seeds in deterministic content-RRF
+/// order (lexical + semantic; lexical only when `exact_guard` is active).
+fn select_graph_seeds(
+    lexical: &[(String, LexHit)],
+    semantic: &[(String, f32)],
+    exact_guard: bool,
+) -> Vec<String> {
+    let lex: HashMap<&str, &LexHit> = lexical.iter().map(|(id, h)| (id.as_str(), h)).collect();
+    let lex_ids: Vec<String> = lexical.iter().map(|(id, _)| id.clone()).collect();
+    let lexical_rank = rank::competition_ranks(&lex_ids, |id| {
+        lex.get(id).map(|h| (u8::from(!h.and_mode), round9(h.score))).unwrap_or((2, 0.0))
+    });
+    let sem: HashMap<&str, f32> = semantic.iter().map(|(id, s)| (id.as_str(), *s)).collect();
+    let sem_ids: Vec<String> = semantic.iter().map(|(id, _)| id.clone()).collect();
+    let semantic_rank =
+        rank::competition_ranks(&sem_ids, |id| -round9(f64::from(sem.get(id).copied().unwrap_or(0.0))));
+
+    let mut content_ids: Vec<String> = lex_ids;
+    if !exact_guard {
+        let seen: HashSet<&str> = content_ids.iter().map(String::as_str).collect();
+        let extra: Vec<String> =
+            semantic.iter().filter(|(id, _)| !seen.contains(id.as_str())).map(|(id, _)| id.clone()).collect();
+        content_ids.extend(extra);
+    }
+    content_ids.sort_by(|a, b| {
+        let ra = rank::fuse(&[
+            ("lexical", lexical_rank.get(a.as_str()).copied()),
+            ("semantic", if exact_guard { None } else { semantic_rank.get(a.as_str()).copied() }),
+        ])
+        .0;
+        let rb = rank::fuse(&[
+            ("lexical", lexical_rank.get(b.as_str()).copied()),
+            ("semantic", if exact_guard { None } else { semantic_rank.get(b.as_str()).copied() }),
+        ])
+        .0;
+        let la = lexical_rank.get(a.as_str()).copied().unwrap_or(usize::MAX);
+        let lb = lexical_rank.get(b.as_str()).copied().unwrap_or(usize::MAX);
+        let sa = semantic_rank.get(a.as_str()).copied().unwrap_or(usize::MAX);
+        let sb = semantic_rank.get(b.as_str()).copied().unwrap_or(usize::MAX);
+        round9(rb)
+            .partial_cmp(&round9(ra))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| la.cmp(&lb))
+            .then_with(|| sa.cmp(&sb))
+            .then_with(|| a.cmp(b))
+    });
+    content_ids.truncate(GRAPH_MAX_SEEDS);
+    content_ids
+}
+
 fn gather(
     conn: &Connection,
     tokens: &[String],
@@ -183,6 +233,9 @@ fn gather(
     qvec: Option<&[f32]>,
     model: &str,
 ) -> UaResult<Gathered> {
+    // Hold one consistent WAL snapshot across lexical, semantic, graph, and
+    // note fetch so concurrent writes cannot cause matched_count / rank drift.
+    let _snap = ReadSnapshot::open(conn)?;
     let filter = elig.filter();
     let reuse_contradictions = elig.tags.is_empty()
         && elig.author.is_none()
@@ -203,10 +256,25 @@ fn gather(
         }
         None => Vec::new(),
     };
+    let exact_guard =
+        tokens.len() == 1 && is_identifier_token(&tokens[0]) && lexical.iter().any(|(_, hit)| hit.and_mode);
+    let seeds = select_graph_seeds(&lexical, &semantic, exact_guard);
+    let mut exclude: HashSet<String> = lexical.iter().map(|(id, _)| id.clone()).collect();
+    exclude.extend(semantic.iter().map(|(id, _)| id.clone()));
+    let graph_exp = memory_graph::expand(conn, &store_eligibility(elig), &seeds, &exclude)?;
+    let graph_seed_count = graph_exp.seed_count;
+    let graph = graph_exp.hits;
+
     let mut ids: Vec<String> = lexical.iter().map(|(id, _)| id.clone()).collect();
+    let mut id_set: HashSet<String> = ids.iter().cloned().collect();
     for (id, _) in &semantic {
-        if !ids.contains(id) {
+        if id_set.insert(id.clone()) {
             ids.push(id.clone());
+        }
+    }
+    for h in &graph {
+        if id_set.insert(h.id.clone()) {
+            ids.push(h.id.clone());
         }
     }
     let notes = note::fetch_many(conn, &ids, &filter)?;
@@ -225,7 +293,19 @@ fn gather(
     };
     let linked: Vec<String> = notes.iter().flat_map(Note::linked_ids).collect();
     let seen = note::visible_ids(conn, &elig.scope, &linked)?;
-    Ok(Gathered { lexical, lexical_truncated, and_q, or_q, semantic, sims, notes, contradictions, seen })
+    Ok(Gathered {
+        lexical,
+        lexical_truncated,
+        and_q,
+        or_q,
+        semantic,
+        graph_seed_count,
+        graph,
+        sims,
+        notes,
+        contradictions,
+        seen,
+    })
 }
 
 fn snippet_of(content: &str) -> String {
@@ -350,6 +430,7 @@ pub async fn search(db: &Db, cfg: &Config, scope: &ReadScope, a: SearchRequest) 
 
     let lex: HashMap<&str, &LexHit> = g.lexical.iter().map(|(id, h)| (id.as_str(), h)).collect();
     let sem: HashMap<&str, f32> = g.semantic.iter().map(|(id, s)| (id.as_str(), *s)).collect();
+    let graph_hits: HashMap<&str, &GraphHit> = g.graph.iter().map(|h| (h.id.as_str(), h)).collect();
     let at = as_of.clone().unwrap_or_else(|| now.clone());
     let at_ms = note::ts_ms(&at).unwrap_or_else(|| cfg.clock.now_ms());
 
@@ -357,13 +438,15 @@ pub async fn search(db: &Db, cfg: &Config, scope: &ReadScope, a: SearchRequest) 
     for n in g.notes {
         let lexical_hit = lex.contains_key(n.id.as_str());
         let semantic_hit = sem.contains_key(n.id.as_str());
-        if !lexical_hit && !semantic_hit {
+        let graph_hit = !lexical_hit && !semantic_hit && graph_hits.contains_key(n.id.as_str());
+        if !lexical_hit && !semantic_hit && !graph_hit {
             continue;
         }
-        if exact_guard && !lexical_hit {
+        if exact_guard && !lexical_hit && !graph_hit {
             continue;
         }
         let fts = lex.get(n.id.as_str());
+        let graph_info = graph_hit.then(|| graph_hits[n.id.as_str()]);
         let similarity =
             sem.get(n.id.as_str()).copied().or_else(|| g.sims.get(&n.id).copied()).unwrap_or(0.0);
         let snippet = snippet_of(&n.content);
@@ -387,7 +470,7 @@ pub async fn search(db: &Db, cfg: &Config, scope: &ReadScope, a: SearchRequest) 
         let vote = rank::vote_term(0, n.upvoted_count);
         let (prior, prior_inputs) = rank::prior_multiplier(n.salience, effective, vote, discount);
 
-        let explanation = json!({
+        let mut explanation = json!({
             "lexical": round4(fts_norm),
             "lexical_mode": fts.map(|h| if h.and_mode { "and" } else { "or" }),
             "semantic": if has_semantic { Some(round4(f64::from(similarity))) } else { None },
@@ -403,8 +486,21 @@ pub async fn search(db: &Db, cfg: &Config, scope: &ReadScope, a: SearchRequest) 
             "superseded": n.superseded_seen(&g.seen),
             "expired": n.is_expired_at(&at),
             "matched_tags": matched_tags(&tokens, &n.tags),
-            "graph": null,
+            "graph": graph_info.map(|h| round4(h.score)),
         });
+        if let Some(gh) = graph_info {
+            let via_json: Vec<Value> = gh
+                .via
+                .iter()
+                .map(|v| match v {
+                    GraphVia::Link { seed, rel } => json!({ "seed": seed, "rel": rel }),
+                    GraphVia::Entity { seed, kind, value } => {
+                        json!({ "seed": seed, "entity": format!("{kind}:{value}") })
+                    }
+                })
+                .collect();
+            explanation["graph_via"] = json!(via_json);
+        }
         let mut item = n.summary_seen(&g.seen);
         item["snippet"] = json!(snippet);
         item["score"] = json!(fts.map(|h| h.score));
@@ -423,6 +519,9 @@ pub async fn search(db: &Db, cfg: &Config, scope: &ReadScope, a: SearchRequest) 
     let sem_ids: Vec<String> = g.semantic.iter().map(|(id, _)| id.clone()).collect();
     let semantic_rank =
         rank::competition_ranks(&sem_ids, |id| -round9(f64::from(sem.get(id).copied().unwrap_or(0.0))));
+    let graph_ids: Vec<String> = g.graph.iter().map(|h| h.id.clone()).collect();
+    let graph_rank =
+        rank::competition_ranks(&graph_ids, |id| -round9(graph_hits.get(id).map_or(0.0, |h| h.score)));
     let cand_ids: Vec<String> = cands.iter().map(|c| c.note.id.clone()).collect();
     let ages: HashMap<String, i64> = cands.iter().map(|c| (c.note.id.clone(), c.age_day)).collect();
     let recency_rank = rank::competition_ranks(&cand_ids, |id| ages.get(id).copied().unwrap_or(i64::MAX));
@@ -454,6 +553,7 @@ pub async fn search(db: &Db, cfg: &Config, scope: &ReadScope, a: SearchRequest) 
 
     for c in &mut cands {
         let id = c.note.id.as_str();
+        let gr = if !c.lexical_hit && !c.semantic_hit { graph_rank.get(id).copied() } else { None };
         let is_canon = canonical_ids.contains(id);
         let tier_multiplier = if is_canon {
             rank::CANONICAL_BOOST
@@ -465,6 +565,7 @@ pub async fn search(db: &Db, cfg: &Config, scope: &ReadScope, a: SearchRequest) 
         let ranks = [
             ("lexical", lexical_rank.get(id).copied()),
             ("semantic", semantic_rank.get(id).copied()),
+            ("graph", gr),
             ("recency", recency_rank.get(id).copied()),
         ];
         let (rrf, parts) = rank::fuse(&ranks);
@@ -475,7 +576,8 @@ pub async fn search(db: &Db, cfg: &Config, scope: &ReadScope, a: SearchRequest) 
         expl["ranks"] = json!({
             "lexical": ranks[0].1,
             "semantic": ranks[1].1,
-            "recency": ranks[2].1,
+            "graph": ranks[2].1,
+            "recency": ranks[3].1,
         });
         expl["rrf"] = json!((rrf * 1e6).round() / 1e6);
         expl["knowledge_tier"] = json!(if is_canon { "canonical" } else { "learned" });
@@ -579,10 +681,9 @@ pub async fn search(db: &Db, cfg: &Config, scope: &ReadScope, a: SearchRequest) 
                 "failure_category": semantic_failure,
             },
             "graph": {
-                "status": "disabled",
-                "reason": "memory notes have no topical link graph; use vault_query for graph retrieval",
-                "seed_count": 0,
-                "matched_count": 0,
+                "status": "queried",
+                "seed_count": g.graph_seed_count,
+                "matched_count": g.graph.len(),
             },
         },
     });
