@@ -39,12 +39,11 @@ use super::{
     RELEASE_NOT_IN_BUNDLE, RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE, RELEASE_RELEASED, RELEASE_REVOKED,
     RELEASE_UNRELEASED, REQUESTED_ID_BY_APPROVAL_ID, REQUESTER_PAIR_SOURCE_BUNDLE,
     REQUESTER_PAIR_SOURCE_LEDGER, REQUESTER_PAIR_SOURCE_LEGACY_DEFAULT, REQUESTER_PAIR_UNAVAILABLE,
-    ReceiptActor, ReceiptLedgerRef, ReceiptPair,
-    ReceiptPairRef, ReceiptResolver, ReleaseEvent, ReleaseState, RowOwner, WithheldReport,
-    bundle_complete_from_genesis, cmp_ts, config_policy_events, derive_evidence_row,
-    extract_sod_tools_from_doc, is_evidence_channel, normalize_decision, normalize_ts_utc,
-    receipt_resolver_is_requester, receipt_resolver_is_requester_source, release_events, release_state,
-    requested_approval_id_and_source, revised_event_positions, row_owner,
+    ReceiptActor, ReceiptLedgerRef, ReceiptPair, ReceiptPairRef, ReceiptResolver, ReleaseEvent, ReleaseState,
+    RowOwner, WithheldReport, bundle_complete_from_genesis, cmp_ts, config_policy_events,
+    derive_evidence_row, extract_sod_tools_from_doc, is_evidence_channel, normalize_decision,
+    normalize_ts_utc, receipt_resolver_is_requester, receipt_resolver_is_requester_source, release_events,
+    release_state, requested_approval_id_and_source, revised_event_positions, row_owner,
 };
 
 /// Options for [`export_bundle`].
@@ -1650,7 +1649,12 @@ fn collect_approval_receipts(
         let facts = match snapshot.approval_facts.get(&raw_aid) {
             Some(f) => f.clone(),
             None => SnapshotApprovalFacts {
-                request_digest: request_digest(redact_for_hub, &row_tool, &payload_raw, requested_by.as_deref())?,
+                request_digest: request_digest(
+                    redact_for_hub,
+                    &row_tool,
+                    &payload_raw,
+                    requested_by.as_deref(),
+                )?,
                 run_id: run_id.clone(),
                 attempt: None,
             },
@@ -1754,12 +1758,7 @@ fn requested_events_up_to(
          AND entry_hash IS NOT NULL AND seq <= ?1 ORDER BY seq ASC"
     ))?;
     let rows = stmt.query_map([head_seq], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-        ))
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
     })?;
     for row in rows {
         let (seq, ev_org, entry_hash, payload) = row?;

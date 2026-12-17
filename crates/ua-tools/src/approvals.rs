@@ -595,10 +595,7 @@ pub fn gate_via(
         if let Some(v) = via {
             event["via"] = json!(v);
         }
-        ledger::append(
-            tx,
-            EventInput::new(org, "agent.approval.consumed", event).by(&caller.label),
-        )?;
+        ledger::append(tx, EventInput::new(org, "agent.approval.consumed", event).by(&caller.label))?;
         return Ok(GateOutcome::Pass { approval_id: id });
     }
     if let Some((id, resolved_at)) = lapsed {
@@ -674,10 +671,7 @@ fn park(
         event["via"] = json!(v);
     }
     put_pair(&mut event, "requested_by", (kind, id.as_deref()));
-    ledger::append(
-        tx,
-        EventInput::new(org, "agent.approval.requested", event).by(&caller.label),
-    )?;
+    ledger::append(tx, EventInput::new(org, "agent.approval.requested", event).by(&caller.label))?;
     Ok(approval_id)
 }
 

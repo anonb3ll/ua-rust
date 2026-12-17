@@ -671,8 +671,7 @@ async fn organization_b_labels_never_reach_the_default_ledger() {
         "SELECT COUNT(*) FROM event_log WHERE channel LIKE 'agent.approval.%' AND org_id = '{ORG_B}'"
     );
     assert_eq!(h.count(&b_events), 6, "organization B's approval events");
-    let wrong_originators =
-        h.count(&format!("{b_events} AND originator IS NOT '{B_AGENT}'"));
+    let wrong_originators = h.count(&format!("{b_events} AND originator IS NOT '{B_AGENT}'"));
     assert_eq!(wrong_originators, 0, "organization B approval events must keep their real originator");
     // Organization B keeps its own text.
     let v = h.call(&b_agent, "approval_pending", json!({})).await.unwrap();
@@ -971,9 +970,7 @@ async fn non_default_org_approval_events_land_on_row_org_with_labels_and_pairs()
 
     // 1. Requested -> Approved -> Consumed
     let approved_id = h.pending(&requester, "beta approved");
-    h.call(&approver, "approval_resolve", json!({ "id": approved_id, "decision": "approve" }))
-        .await
-        .unwrap();
+    h.call(&approver, "approval_resolve", json!({ "id": approved_id, "decision": "approve" })).await.unwrap();
     assert!(matches!(
         h.gate(&requester, "beta approved").unwrap(),
         GateOutcome::Pass { approval_id } if approval_id == approved_id
@@ -981,9 +978,7 @@ async fn non_default_org_approval_events_land_on_row_org_with_labels_and_pairs()
 
     // 2. Requested -> Denied -> Refused
     let denied_id = h.pending(&requester, "beta denied");
-    h.call(&approver, "approval_resolve", json!({ "id": denied_id, "decision": "deny" }))
-        .await
-        .unwrap();
+    h.call(&approver, "approval_resolve", json!({ "id": denied_id, "decision": "deny" })).await.unwrap();
     assert!(matches!(h.gate(&requester, "beta denied").unwrap(), GateOutcome::Denied { .. }));
 
     // Zero approval events land on DEFAULT_ORG.

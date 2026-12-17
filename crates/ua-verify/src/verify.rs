@@ -1531,16 +1531,7 @@ impl Run<'_> {
                     ));
                 }
             } else {
-                self.check_v2_receipt(
-                    class,
-                    events,
-                    r,
-                    ev,
-                    p,
-                    req_payload,
-                    &mut legacy_default_count,
-                    &bad,
-                )?;
+                self.check_v2_receipt(class, events, r, ev, p, req_payload, &mut legacy_default_count, &bad)?;
             }
             if let Some(computed) = resolver_is_requester(r)
                 && computed != r.resolver_is_requester
@@ -1708,7 +1699,10 @@ impl Run<'_> {
                     .flatten()
                     .next()
                     {
-                        return Err(mismatch(field, "a \"legacy_default\" source carries no requester pair or ref"));
+                        return Err(mismatch(
+                            field,
+                            "a \"legacy_default\" source carries no requester pair or ref",
+                        ));
                     }
                     *legacy_default_count += 1;
                 }

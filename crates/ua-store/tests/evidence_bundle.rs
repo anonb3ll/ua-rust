@@ -13007,8 +13007,7 @@ fn seed_org_cp(
 #[test]
 fn non_default_org_bundle_verifies_approvals_and_separation_of_duties() {
     use ua_store::evidence_bundle::{
-        REQUESTED_ID_BY_APPROVAL_ID, REQUESTER_PAIR_SOURCE_BUNDLE, RESOLVER_IS_REQUESTER_BY_PAIR,
-        ReceiptPair,
+        REQUESTED_ID_BY_APPROVAL_ID, REQUESTER_PAIR_SOURCE_BUNDLE, RESOLVER_IS_REQUESTER_BY_PAIR, ReceiptPair,
     };
     let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
     let trust =
@@ -13153,7 +13152,11 @@ fn non_default_org_bundle_verifies_approvals_and_separation_of_duties() {
     assert!(v.approvals.basis.contains("1 receipt(s) bound"), "{:?}", v.approvals);
     assert!(v.approvals.basis.contains("0 resolver label(s)"), "{:?}", v.approvals);
     assert_ne!(v.separation_of_duties.status, ClaimStatus::NotApplicable, "{:?}", v.separation_of_duties);
-    assert!(v.separation_of_duties.basis.contains("1 of them compared by pair"), "{:?}", v.separation_of_duties);
+    assert!(
+        v.separation_of_duties.basis.contains("1 of them compared by pair"),
+        "{:?}",
+        v.separation_of_duties
+    );
     // Deliverable release events stay in DEFAULT_ORG until #3107.
     assert_eq!(v.artifacts.status, ClaimStatus::Unverified, "{:?}", v.artifacts);
 
@@ -13312,9 +13315,7 @@ fn migrated_org_bundle_verifies_dense_approval_ordinals_in_evidence_rows() {
 
 #[test]
 fn non_default_org_incremental_bundle_binds_ledger_requester_pair_by_org_seq() {
-    use ua_store::evidence_bundle::{
-        REQUESTED_ID_BY_APPROVAL_ID, REQUESTER_PAIR_SOURCE_LEDGER, ReceiptPair,
-    };
+    use ua_store::evidence_bundle::{REQUESTED_ID_BY_APPROVAL_ID, REQUESTER_PAIR_SOURCE_LEDGER, ReceiptPair};
     let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
     let (_d, db) = open_test_db();
     let canon = ua_core::canonical::to_string(&json!({ "title": "inc" }));
@@ -13434,8 +13435,8 @@ fn non_default_org_incremental_bundle_binds_ledger_requester_pair_by_org_seq() {
 #[test]
 fn request_in_default_resolve_in_org_degrades_cleanly_without_aborting_export() {
     use ua_store::evidence_bundle::{
-        REQUESTER_PAIR_SOURCE_BUNDLE, REQUESTER_PAIR_SOURCE_LEGACY_DEFAULT,
-        RESOLVER_IS_REQUESTER_BY_LABEL, RESOLVER_IS_REQUESTER_BY_PAIR, ReceiptPair,
+        REQUESTER_PAIR_SOURCE_BUNDLE, REQUESTER_PAIR_SOURCE_LEGACY_DEFAULT, RESOLVER_IS_REQUESTER_BY_LABEL,
+        RESOLVER_IS_REQUESTER_BY_PAIR, ReceiptPair,
     };
     let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
     let trust =
@@ -13546,7 +13547,12 @@ fn request_in_default_resolve_in_org_degrades_cleanly_without_aborting_export() 
     let v_org = verify_bundle_dir(&org_dir, &trust).unwrap();
     assert!(v_org.ok, "{v_org:?}");
     assert_eq!(v_org.approvals.status, ClaimStatus::Unverified, "{:?}", v_org.approvals);
-    assert_eq!(v_org.separation_of_duties.status, ClaimStatus::HubAsserted, "{:?}", v_org.separation_of_duties);
+    assert_eq!(
+        v_org.separation_of_duties.status,
+        ClaimStatus::HubAsserted,
+        "{:?}",
+        v_org.separation_of_duties
+    );
 
     // Self-approval on the split receipt is still refused outright.
     let self_org = out.path().join("org_split_self");
@@ -13570,14 +13576,17 @@ fn request_in_default_resolve_in_org_degrades_cleanly_without_aborting_export() 
     assert!(v_hub.ok, "{v_hub:?}");
     assert_eq!(v_hub.approvals.status, ClaimStatus::HubAsserted, "{:?}", v_hub.approvals);
     assert!(v_hub.approvals.basis.contains("pair_missing_requester"), "{:?}", v_hub.approvals);
-    assert_eq!(v_hub.separation_of_duties.status, ClaimStatus::HubAsserted, "{:?}", v_hub.separation_of_duties);
+    assert_eq!(
+        v_hub.separation_of_duties.status,
+        ClaimStatus::HubAsserted,
+        "{:?}",
+        v_hub.separation_of_duties
+    );
 }
 
 #[test]
 fn migration_spanning_org_bundle_refuses_stripped_case_c_receipt_and_excess_legacy_default() {
-    use ua_store::evidence_bundle::{
-        REQUESTER_PAIR_SOURCE_LEGACY_DEFAULT, RESOLVER_IS_REQUESTER_BY_LABEL,
-    };
+    use ua_store::evidence_bundle::{REQUESTER_PAIR_SOURCE_LEGACY_DEFAULT, RESOLVER_IS_REQUESTER_BY_LABEL};
     let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
     let (_d, db) = open_test_db();
     let canon = ua_core::canonical::to_string(&json!({ "title": "neg" }));
@@ -13894,7 +13903,11 @@ fn default_org_bundle_never_sees_migrated_non_default_approvals() {
         .collect();
     // Only the 2 default-ledger rows (evidence.key.added, task.created, and the 1 pre-migration stub).
     let stubs: Vec<&BundleLedgerEvent> = events.iter().filter(|e| e.redacted).collect();
-    assert_eq!(stubs.len(), 1, "only pre-migration default-ledger org-b row stubs as cross_org_events: {events:?}");
+    assert_eq!(
+        stubs.len(),
+        1,
+        "only pre-migration default-ledger org-b row stubs as cross_org_events: {events:?}"
+    );
     assert_eq!(stubs[0].redacted_class.as_deref(), Some(CLASS_CROSS_ORG_EVENTS));
     assert!(events.iter().all(|e| e.org_id == "default"));
 }
@@ -13965,7 +13978,12 @@ fn legacy_default_ledger_approval_rows_preserve_withheld_and_unverified_verdicts
     let v_org = verify_bundle_dir(&org_dir, &trust).unwrap();
     assert!(v_org.ok, "{v_org:?}");
     assert_eq!(v_org.approvals.status, ClaimStatus::Unverified, "{:?}", v_org.approvals);
-    assert_eq!(v_org.separation_of_duties.status, ClaimStatus::NotApplicable, "{:?}", v_org.separation_of_duties);
+    assert_eq!(
+        v_org.separation_of_duties.status,
+        ClaimStatus::NotApplicable,
+        "{:?}",
+        v_org.separation_of_duties
+    );
 
     // Hub bundle redacts legacy Case A labels and refuses pairs on the legacy receipt.
     let hub_dir = out.path().join("hub_legacy");
@@ -13989,8 +14007,7 @@ fn legacy_default_ledger_approval_rows_preserve_withheld_and_unverified_verdicts
 #[test]
 fn hub_bundle_verifies_migrated_non_default_org_approval_pairs() {
     use ua_store::evidence_bundle::{
-        REQUESTED_ID_BY_APPROVAL_ID, REQUESTER_PAIR_SOURCE_BUNDLE, RESOLVER_IS_REQUESTER_BY_PAIR,
-        ReceiptPair,
+        REQUESTED_ID_BY_APPROVAL_ID, REQUESTER_PAIR_SOURCE_BUNDLE, RESOLVER_IS_REQUESTER_BY_PAIR, ReceiptPair,
     };
     let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
     let trust =

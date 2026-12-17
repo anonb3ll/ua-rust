@@ -51,12 +51,11 @@ use super::{
     RELEASE_NOT_IN_BUNDLE, RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE, RELEASE_RELEASED, RELEASE_REVOKED,
     RELEASE_UNRELEASED, REQUESTED_ID_BY_APPROVAL_ID, REQUESTED_ID_BY_REF_ID, REQUESTER_PAIR_SOURCE_BUNDLE,
     REQUESTER_PAIR_SOURCE_LEDGER, REQUESTER_PAIR_SOURCE_LEGACY_DEFAULT, REQUESTER_PAIR_UNAVAILABLE,
-    REQUIRED_BUNDLE_FILES,
-    RESOLVER_IS_REQUESTER_BY_LABEL, RESOLVER_IS_REQUESTER_BY_SNAPSHOT, ReceiptPair, ReceiptPairRef,
-    ReleaseEvent, ReleaseState, cmp_ts, derive_evidence_row, extract_sod_tools_from_doc, is_evidence_channel,
-    is_known_bundle_format, labels_equal, normalize_decision, normalize_signature_hex, normalize_ts_utc,
-    receipt_resolver_is_requester, receipt_resolver_is_requester_source, receipts_carry_pairs,
-    release_events, release_state, requested_approval_id_and_source,
+    REQUIRED_BUNDLE_FILES, RESOLVER_IS_REQUESTER_BY_LABEL, RESOLVER_IS_REQUESTER_BY_SNAPSHOT, ReceiptPair,
+    ReceiptPairRef, ReleaseEvent, ReleaseState, cmp_ts, derive_evidence_row, extract_sod_tools_from_doc,
+    is_evidence_channel, is_known_bundle_format, labels_equal, normalize_decision, normalize_signature_hex,
+    normalize_ts_utc, receipt_resolver_is_requester, receipt_resolver_is_requester_source,
+    receipts_carry_pairs, release_events, release_state, requested_approval_id_and_source,
 };
 use crate::evidence::Window;
 use ua_core::DEFAULT_ORG;

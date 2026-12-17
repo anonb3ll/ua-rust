@@ -1254,25 +1254,26 @@ fn regenerate_vectors() {
         }
         h
     };
-    let make_acme_event = |org_seq: i64, prev: &str, ulid: &str, ts: &str, ch: &str, orig: &str, payload: &Value| {
-        let mut e = json!({
-            "causal_parent_id": Value::Null,
-            "channel": ch,
-            "created_at": ts,
-            "dedupe_key": Value::Null,
-            "entry_hash": "",
-            "episode_id": Value::Null,
-            "hash_v": 2,
-            "org_id": "acme",
-            "org_seq": org_seq,
-            "originator": orig,
-            "payload": String::from_utf8(to_canonical_bytes(payload).unwrap()).unwrap(),
-            "prev_hash": prev,
-            "ulid": ulid,
-        });
-        e["entry_hash"] = json!(row_hash(&e));
-        e
-    };
+    let make_acme_event =
+        |org_seq: i64, prev: &str, ulid: &str, ts: &str, ch: &str, orig: &str, payload: &Value| {
+            let mut e = json!({
+                "causal_parent_id": Value::Null,
+                "channel": ch,
+                "created_at": ts,
+                "dedupe_key": Value::Null,
+                "entry_hash": "",
+                "episode_id": Value::Null,
+                "hash_v": 2,
+                "org_id": "acme",
+                "org_seq": org_seq,
+                "originator": orig,
+                "payload": String::from_utf8(to_canonical_bytes(payload).unwrap()).unwrap(),
+                "prev_hash": prev,
+                "ulid": ulid,
+            });
+            e["entry_hash"] = json!(row_hash(&e));
+            e
+        };
     let make_acme_receipt = |resolved_org_seq: i64, resolved_hash: &str, extra: Value| -> Value {
         let mut r = json!({
             "action_digest": acme_digest,
