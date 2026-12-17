@@ -119,5 +119,6 @@ mailbox access or migration export may supply missing facts.
 Keep the existing privacy checks. Update the scorecard and fixture only
 when the product path passes these controls. Record independent results for
 authorization and traceability. Coordinate organization-specific evidence
-with the approval and deliverable event changes (#3106 and #3107). Any
+with the approval and deliverable event changes (#3106 and #3107) and the
+[organization-scoped evidence export design](org-evidence-export.md) (#3155). Any
 new grant, disclosure or policy requires owner approval before implementation.
