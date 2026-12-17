@@ -12,8 +12,8 @@ use ua_graph::{
 use ua_tools::{Hub, Registry, builtin_registry};
 
 const ORG_B: &str = "org-b";
-const B_OWNER: &str = "u-b-owner";
-const B_ADMIN: &str = "u-b-admin";
+const B_OWNER: &str = "019a3f2e-7c41-7d2a-9b3e-5f1a2b3c4d01";
+const B_ADMIN: &str = "019a3f2e-7c41-7d2a-9b3e-5f1a2b3c4d02";
 
 struct H {
     hub: Hub,
@@ -454,9 +454,10 @@ async fn org_owner_passes_remaining_combined_sites_and_org_admin_is_refused() {
     let rel = h.manage_ok(&owner, "task_hold", json!({ "root_task_id": tid, "mode": "resume" })).await;
     assert_eq!(rel["released"], true, "{rel}");
 
-    // 4. graph_edge_retract: verify the site checks org_operator without
-    // weakening non-default-org `principal_id_required` (which still gates
-    // `PrincipalKind::User` in `ua-graph` until #3125 lands).
+    // 4. graph_edge_retract (#3111 + #3125): active org_owner with a verified
+    // UserId retracts another agent's generic edge in org-b; org_admin and
+    // another agent are refused authority_required; a label-only person still
+    // stops at principal_id_required.
     let ag_id = ua_store::principals::mint_agent_id().to_string();
     h.sql(&format!(
         "INSERT INTO agents (org_id, label, kind, created_at, updated_at, agent_id) \
@@ -509,10 +510,19 @@ async fn org_owner_passes_remaining_combined_sites_and_org_admin_is_refused() {
     graph_other_b.principal_id = Some(ag_id2);
     let e = h.err(&graph_other_b, "graph_edge_retract", json!({ "edge_id": edge_id })).await;
     assert_eq!(reason(&e), "authority_required", "{e}");
-    // Person callers outside default org stop at principal_id_required in
-    // `verified_writer` / `ua-graph` (follow-up #3125).
-    let e = h.err(&owner, "graph_edge_retract", json!({ "edge_id": edge_id })).await;
+    // An org_admin with a real UserId passes principal_id_required and is
+    // refused authority_required (not org_owner).
+    let e = h.err(&admin, "graph_edge_retract", json!({ "edge_id": edge_id })).await;
+    assert_eq!(reason(&e), "authority_required", "{e}");
+    // A label-only person without a verified UserId still stops at principal_id_required.
+    let mut label_only_person = owner.clone();
+    label_only_person.principal_kind = None;
+    label_only_person.principal_id = None;
+    let e = h.err(&label_only_person, "graph_edge_retract", json!({ "edge_id": edge_id })).await;
     assert_eq!(reason(&e), "principal_id_required", "{e}");
+    // Active org_owner with verified UserId succeeds in retracting the agent's edge.
+    let closed = h.ok(&owner, "graph_edge_retract", json!({ "edge_id": edge_id })).await;
+    assert!(closed["edge"]["valid_to"].is_string(), "{closed}");
 
     // 5. skill_registry resolve for another agent
     let e = h

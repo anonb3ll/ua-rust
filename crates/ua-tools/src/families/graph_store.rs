@@ -238,8 +238,9 @@ fn caller_scope(ctx: &ToolCtx) -> VisibilityScope {
 /// In the default organization, the verified label (provisional, `docs/graph.md`
 /// ruling 2). In any other organization, the caller's verified principal id
 /// (`Caller::principal`, set only by the credential resolver; slice I7e of
-/// `docs/identity-migration.md`): a caller without one (a person until
-/// memberships exist, a legacy credential, an anonymous caller) is refused
+/// `docs/identity-migration.md` and #3125): a verified agent, node, or person
+/// (`PrincipalKind::User` carrying a UUIDv7 `UserId`). A caller without one
+/// (a label-only person, a legacy credential, an anonymous caller) is refused
 /// `principal_id_required`, and a label is never written there.
 fn verified_writer(ctx: &ToolCtx) -> UaResult<(PrincipalId, AssertedByKind)> {
     let label = verified_label(&ctx.caller).ok_or_else(|| {
@@ -252,6 +253,11 @@ fn verified_writer(ctx: &ToolCtx) -> UaResult<(PrincipalId, AssertedByKind)> {
             }
             Some((ua_core::PrincipalKind::Node, id)) if !human(&ctx.caller) => {
                 Some((id, AssertedByKind::Node))
+            }
+            Some((ua_core::PrincipalKind::User, id))
+                if person(&ctx.caller) && id.parse::<ua_core::names::UserId>().is_ok() =>
+            {
+                Some((id, AssertedByKind::Person))
             }
             _ => None,
         };
@@ -531,6 +537,19 @@ async fn handle_edge_retract(ctx: ToolCtx, a: EdgeRetractArgs) -> UaResult<Value
     ctx.hub
         .db()
         .write_async(move |tx| {
+            if org_id != DEFAULT_ORG && retractor_kind == AssertedByKind::Person {
+                let active = ua_store::people::membership_of(tx, &org_id, retractor.as_str())?
+                    .is_some_and(|m| m.user_active && m.org_active);
+                if !active {
+                    return Err(UaError::denied(
+                        "principal_id_required",
+                        format!(
+                            "graph edge retractions in non-default organization {org_id:?} require an \
+                             active organization membership for the caller's user id"
+                        ),
+                    ));
+                }
+            }
             let edge = tx
                 .get_edge_by_id(&org_id, &edge_id)?
                 .ok_or_else(|| UaError::not_found("graph edge not found"))?;
