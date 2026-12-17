@@ -443,7 +443,7 @@ on `ua kg bench`. Existing tasks are folded in, not duplicated.
 
 | Slice | Scope | Depends on | Gate |
 |---|---|---|---|
-| **K0** | This document. | — | Design read + steward diff read |
+| **K0** | This document. | — | Design read + independent diff read |
 | **K1** | `graph.v2` rebuild; ontology registry with the core pack; `kg_ontology_*` tools (#3121 4a). | K0 | Migration parity, C1 floors, refusal tests |
 | **K2** | Entities, aliases, keys, resolution tiers 1–2, merge and unmerge; `kg_entity_*` tools; `ua kg bench` harness and fixture. | K1 | ER floor, leak tests |
 | **K3** | Facts with predicate, world time, confidence, evidence; literals; invalidation and contradiction routing; `kg_fact_*`, `kg_facts`. | K2 | Temporal QA floor |
