@@ -741,14 +741,27 @@ pub(crate) fn classify_termination(termination: &str) -> &'static str {
     }
 }
 
-/// Whether `caller` may act for another agent: an operator (a verified
-/// human), the same rule governance uses. A profile grants nothing.
+/// Whether `caller` holds hub-wide operator authority (`DEFAULT_ORG`): used
+/// for global / cross-org kill-switch scopes.
 pub(crate) fn is_operator(cfg: &ua_core::Config, caller: &ua_core::Caller) -> bool {
     Authz::new(cfg).holds(caller, &[Authority::Operator], ua_core::DEFAULT_ORG)
 }
 
-/// Check that a verified caller is `agent` itself or an operator.
+/// Whether `caller` holds operator authority over its own organization (hub
+/// operator in `DEFAULT_ORG`, or an active `org_owner` membership of
+/// `caller.org_id` in another organization; never cross-org).
+pub(crate) fn is_org_operator(
+    c: &rusqlite::Connection,
+    cfg: &ua_core::Config,
+    caller: &ua_core::Caller,
+) -> UaResult<bool> {
+    ua_org::authz::holds_org_operator(c, cfg, caller, &caller.org_id)
+}
+
+/// Check that a verified caller is `agent` itself or an operator of its own
+/// organization.
 pub(crate) fn check_agent_or_operator(
+    c: &rusqlite::Connection,
     cfg: &ua_core::Config,
     caller: &ua_core::Caller,
     tool: &str,
@@ -764,7 +777,7 @@ pub(crate) fn check_agent_or_operator(
     // Refuse-only (slice I7c): the label must match, and when both the run
     // and the caller carry an agent id they must match too, so a rename can
     // only refuse a caller here, never admit one ([`same_agent`]).
-    if !same_agent(caller, agent, agent_id) && !is_operator(cfg, caller) {
+    if !same_agent(caller, agent, agent_id) && !is_org_operator(c, cfg, caller)? {
         return Err(UaError::denied(
             "identity_mismatch",
             format!(

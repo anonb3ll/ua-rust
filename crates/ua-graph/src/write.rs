@@ -235,28 +235,31 @@ pub struct RetractEdgeRequest {
 }
 
 /// Whether `who` is shaped as the immutable id of a `kind` principal (an
-/// agent's or a node's UUIDv7, slice I7e of `docs/identity-migration.md`).
-/// Only the shape: `ua-store` checks that the id is a live principal of the
-/// organization when a node or edge row is written (`principal_id_required`).
+/// agent's, node's, or user's UUIDv7, slice I7e of `docs/identity-migration.md`
+/// and #3125). Only the shape: `ua-store` checks that the id is a live
+/// principal or active organization member when a node or edge row is written
+/// (`principal_id_required`).
 fn is_principal_id(who: &PrincipalId, kind: AssertedByKind) -> bool {
     match kind {
         AssertedByKind::Agent => who.as_str().parse::<ua_core::names::AgentId>().is_ok(),
         AssertedByKind::Node => who.as_str().parse::<ua_core::names::NodeId>().is_ok(),
-        AssertedByKind::Person | AssertedByKind::System => false,
+        AssertedByKind::Person => who.as_str().parse::<ua_core::names::UserId>().is_ok(),
+        AssertedByKind::System => false,
     }
 }
 
 /// The non-default-organization fence (`docs/graph.md`, ruling 2, moved to
-/// ids by slice I7e): outside `'default'`, a write names its principal by
-/// immutable id (an agent's or a node's), never by label, or is the hub's
-/// own mirror or import. A person has no id until memberships exist, so a
-/// person's write there is still refused.
+/// ids by slice I7e and #3125): outside `'default'`, a write names its
+/// principal by immutable id (an agent's, node's, or user's UUIDv7), never by
+/// label, or is the hub's own mirror or import. A caller without an id is
+/// refused.
 fn principal_id_refusal(org_id: &str) -> UaError {
     UaError::denied(
         "principal_id_required",
         format!(
             "non-system graph writes in non-default organization {org_id:?} must name the writer by its \
-             immutable principal id (an agent's or a node's); a label, or a principal without an id, is refused"
+             immutable principal id (an agent's, node's, or user's); a label, or a principal without an id, \
+             is refused"
         ),
     )
 }

@@ -4364,3 +4364,78 @@ fn seed_expand_rejects_overflowing_total_seed_weight() {
         assert!(matches!(err, ua_core::UaError::InvalidArgument(_)), "expected InvalidArgument, got {err:?}");
     }
 }
+
+#[test]
+fn non_default_org_person_requires_user_id_shape_not_label() {
+    let db = open_graph_db();
+    let n1 = ensure_org_node(&db, "org-b", NodeKind::MemoryNote, "p-b1");
+    let n2 = ensure_org_node(&db, "org-b", NodeKind::MemoryNote, "p-b2");
+
+    // A person label (not a UUIDv7 UserId) is refused by ua-graph before hitting storage.
+    let err = db
+        .write(|tx| {
+            assert_edge(
+                tx,
+                AssertEdgeRequest {
+                    org_id: "org-b".into(),
+                    src_id: n1.id.clone(),
+                    dst_id: n2.id.clone(),
+                    kind: EdgeKind::Extends,
+                    assertion_scope: String::new(),
+                    state: EdgeState::Active,
+                    weight: 1.0,
+                    provenance: Provenance {
+                        asserted_by: PrincipalId::new("operator-b").unwrap(),
+                        asserted_by_kind: AssertedByKind::Person,
+                        source_kind: SourceKind::Event,
+                        source_ref: "test:label".into(),
+                    },
+                    valid_from: None,
+                    valid_to: None,
+                    meta_json: None,
+                    scope: VisibilityScope::org_only(),
+                    generic: true,
+                    max_edges_per_org: 0,
+                    max_live_edges_per_node: 0,
+                    cycle_bounds: CycleCheckPolicy::default(),
+                },
+            )
+        })
+        .unwrap_err();
+    assert_eq!(err.reason_code(), Some("principal_id_required"), "{err}");
+
+    // A UUIDv7-shaped UserId passes ua-graph's shape check and fails closed in
+    // ua-store::graph::holds_principal_id on a graph-only store without org_memberships.
+    let uid = ua_store::people::mint_user_id().to_string();
+    let err = db
+        .write(|tx| {
+            assert_edge(
+                tx,
+                AssertEdgeRequest {
+                    org_id: "org-b".into(),
+                    src_id: n1.id.clone(),
+                    dst_id: n2.id.clone(),
+                    kind: EdgeKind::Extends,
+                    assertion_scope: String::new(),
+                    state: EdgeState::Active,
+                    weight: 1.0,
+                    provenance: Provenance {
+                        asserted_by: PrincipalId::new(uid.clone()).unwrap(),
+                        asserted_by_kind: AssertedByKind::Person,
+                        source_kind: SourceKind::Event,
+                        source_ref: "test:no-membership".into(),
+                    },
+                    valid_from: None,
+                    valid_to: None,
+                    meta_json: None,
+                    scope: VisibilityScope::org_only(),
+                    generic: true,
+                    max_edges_per_org: 0,
+                    max_live_edges_per_node: 0,
+                    cycle_bounds: CycleCheckPolicy::default(),
+                },
+            )
+        })
+        .unwrap_err();
+    assert_eq!(err.reason_code(), Some("principal_id_required"), "{err}");
+}

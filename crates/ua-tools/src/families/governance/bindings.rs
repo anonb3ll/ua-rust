@@ -26,9 +26,10 @@ use ua_core::{UaError, UaResult};
 use ua_store::{EventInput, ledger};
 
 use super::{now, verified_actor};
-use crate::families::tasks::{acting_identity, check_slug, row_object};
+use crate::approvals::ledger_originator;
+use crate::families::tasks::{acting_identity, check_slug, ledger_text, row_object};
 use crate::registry::ToolCtx;
-use ua_org::authz::{Authority, Authz};
+use ua_org::authz::holds_org_operator;
 
 /// Forge hosts a binding may name.
 const ALLOWED_HOSTS: [&str; 2] = ["github.com", "www.github.com"];
@@ -172,22 +173,26 @@ pub struct GetArgs {
 #[serde(deny_unknown_fields)]
 pub struct ListArgs {}
 
-/// The verified operator changing a binding. A binding names the repository
-/// a task's CI checks are verified against, and the repository merges and
-/// policy authorizations name, and it is not approval-gated, so only an
-/// operator (a verified human) may change it, under its own name: `named`
-/// (the legacy `bound_by` / `unbound_by`) must be that caller when given. A
-/// lifecycle operator may not.
-fn binding_operator(ctx: &ToolCtx, named: Option<&str>, doing: &str) -> UaResult<String> {
-    let who = verified_actor(&ctx.caller, doing)?;
-    acting_identity(&ctx.caller, named)?;
-    if !Authz::new(ctx.hub.cfg()).holds(&ctx.caller, &[Authority::Operator], &ctx.caller.org_id) {
+/// Verify the caller has operator authority over `org`: a hub operator in
+/// `DEFAULT_ORG`, or an active `org_owner` membership of `org` in another
+/// organization (never cross-org, never a lifecycle operator).
+fn require_binding_operator(
+    c: &Connection,
+    cfg: &ua_core::Config,
+    caller: &ua_core::Caller,
+    org: &str,
+    who: &str,
+    doing: &str,
+) -> UaResult<()> {
+    if !holds_org_operator(c, cfg, caller, org)? {
         return Err(UaError::denied(
             "operator_required",
-            format!("{doing} is for an operator (a verified human); {who:?} is not one"),
+            format!(
+                "{doing} is for an operator (a verified human, or the organization's owner); {who:?} is not one"
+            ),
         ));
     }
-    Ok(who)
+    Ok(())
 }
 
 /// Refuse an organization `orgs` does not hold. Runs before the write, and
@@ -223,31 +228,49 @@ pub(crate) async fn project_repo_bind(ctx: ToolCtx, a: BindArgs) -> UaResult<Val
     let project = check_slug("project", &a.project)?;
     let repo = normalize_repo(&a.repo)?;
     let org = ctx.caller.org_id.clone();
+    let doing = "binding a project repository";
+    let who = verified_actor(&ctx.caller, doing)?;
+    acting_identity(&ctx.caller, a.bound_by.as_deref())?;
     // Refuse an unknown organization and a non-operator before taking the
-    // writer lock; the transaction checks the organization again.
-    let known = org.clone();
-    ctx.hub.db().read_async(move |c| require_org(c, &known)).await?;
-    let who = binding_operator(&ctx, a.bound_by.as_deref(), "binding a project repository")?;
+    // writer lock; the transaction checks both again.
+    let (known, cfg_pre, caller_pre, who_pre) =
+        (org.clone(), ctx.hub.cfg().clone(), ctx.caller.clone(), who.clone());
+    ctx.hub
+        .db()
+        .read_async(move |c| {
+            require_org(c, &known)?;
+            require_binding_operator(c, &cfg_pre, &caller_pre, &known, &who_pre, doing)
+        })
+        .await?;
     let branch = check_default_branch(a.default_branch.as_deref())?;
+    let (cfg, caller) = (ctx.hub.cfg().clone(), ctx.caller.clone());
     ctx.hub
         .db()
         .write_async(move |tx| {
             require_org(tx, &org)?;
+            require_binding_operator(tx, &cfg, &caller, &org, &who, doing)?;
             tx.execute(
                 "INSERT INTO project_repo_bindings (org_id, project, repo, default_branch, bound_by, bound_at) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (org_id, project) DO UPDATE SET repo = excluded.repo, \
                  default_branch = excluded.default_branch, bound_by = excluded.bound_by, bound_at = excluded.bound_at",
                 params![org, project, repo, branch, who, now()],
             )?;
-            // ORG-EVENT-DEFAULT: use the binding's organization once callers
-            // can resolve to other organizations and org_guard allows it.
+            // ORG-EVENT-DEFAULT: neutralize non-default org text and originator
+            // until project.repo.* events move off DEFAULT_ORG.
+            let ledger_branch = branch.as_deref().map(|b| ledger_text(&org, b));
             ledger::append(
                 tx,
-                EventInput::new(ua_core::DEFAULT_ORG,
+                EventInput::new(
+                    ua_core::DEFAULT_ORG,
                     "project.repo.bound",
-                    json!({ "project": project, "repo": repo, "default_branch": branch, "bound_by": who }),
+                    json!({
+                        "project": ledger_text(&org, &project),
+                        "repo": ledger_text(&org, &repo),
+                        "default_branch": ledger_branch,
+                        "bound_by": ledger_text(&org, &who),
+                    }),
                 )
-                .by(who.clone()),
+                .by(ledger_originator(&org, &who)),
             )?;
             Ok(json!({ "binding": binding(tx, &org, &project)? }))
         })
@@ -258,30 +281,42 @@ pub(crate) async fn project_repo_bind(ctx: ToolCtx, a: BindArgs) -> UaResult<Val
 pub(crate) async fn project_repo_unbind(ctx: ToolCtx, a: UnbindArgs) -> UaResult<Value> {
     let project = check_slug("project", &a.project)?;
     let org = ctx.caller.org_id.clone();
+    let doing = "unbinding a project repository";
+    let who = verified_actor(&ctx.caller, doing)?;
+    acting_identity(&ctx.caller, a.unbound_by.as_deref())?;
     // Refuse an unknown organization and a non-operator before taking the
-    // writer lock; the transaction checks the organization again.
-    let known = org.clone();
-    ctx.hub.db().read_async(move |c| require_org(c, &known)).await?;
-    let who = binding_operator(&ctx, a.unbound_by.as_deref(), "unbinding a project repository")?;
+    // writer lock; the transaction checks both again.
+    let (known, cfg_pre, caller_pre, who_pre) =
+        (org.clone(), ctx.hub.cfg().clone(), ctx.caller.clone(), who.clone());
+    ctx.hub
+        .db()
+        .read_async(move |c| {
+            require_org(c, &known)?;
+            require_binding_operator(c, &cfg_pre, &caller_pre, &known, &who_pre, doing)
+        })
+        .await?;
+    let (cfg, caller) = (ctx.hub.cfg().clone(), ctx.caller.clone());
     ctx.hub
         .db()
         .write_async(move |tx| {
             require_org(tx, &org)?;
+            require_binding_operator(tx, &cfg, &caller, &org, &who, doing)?;
             let previous = binding(tx, &org, &project)?;
             tx.execute(
                 "DELETE FROM project_repo_bindings WHERE org_id = ?1 AND project = ?2",
                 [&org, &project],
             )?;
-            // ORG-EVENT-DEFAULT: use the binding's organization once callers
-            // can resolve to other organizations and org_guard allows it.
+            // ORG-EVENT-DEFAULT: neutralize non-default org text and originator
+            // until project.repo.* events move off DEFAULT_ORG.
+            let ledger_previous = if org == ua_core::DEFAULT_ORG { json!(previous) } else { Value::Null };
             ledger::append(
                 tx,
                 EventInput::new(
                     ua_core::DEFAULT_ORG,
                     "project.repo.unbound",
-                    json!({ "project": project, "previous": previous }),
+                    json!({ "project": ledger_text(&org, &project), "previous": ledger_previous }),
                 )
-                .by(who.clone()),
+                .by(ledger_originator(&org, &who)),
             )?;
             Ok(json!({ "unbound": previous.is_some(), "previous": previous }))
         })

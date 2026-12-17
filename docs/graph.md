@@ -7,6 +7,9 @@ shared graph store before code landed; it stays the design of record, and a
 change to a landed shape goes through a ruling here before it goes into code.
 Its companions are [organization.md](organization.md), [memory.md](memory.md),
 [deliverables.md](deliverables.md), and [evidence-export.md](evidence-export.md).
+The knowledge layer built on this store (entities, facts, ontology,
+extraction and graph retrieval) is designed in
+[knowledge-graph.md](knowledge-graph.md).
 
 C2 progress: slice 1 (domain-only node and edge-weight updates), C2a
 (`task_dependencies` on `depends_on` edges) and C2b (the default
