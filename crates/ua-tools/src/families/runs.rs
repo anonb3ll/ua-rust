@@ -119,20 +119,21 @@ struct Viewer {
 }
 
 impl Viewer {
-    fn of(hub: &Hub, caller: &Caller) -> Self {
+    fn of(c: &Connection, hub: &Hub, caller: &Caller) -> UaResult<Self> {
         let who = verified(caller).filter(|_| !ua_org::authz::ordinary_person(caller)).map(str::to_string);
-        let maintainer = who.is_some()
+        let maintainer = (who.is_some()
             && Authz::new(hub.cfg()).holds(
                 caller,
                 &[Authority::Operator, Authority::LifecycleOperator],
                 ua_core::DEFAULT_ORG,
-            );
-        Self {
+            ))
+            || ua_org::authz::holds_org_operator(c, hub.cfg(), caller, &caller.org_id)?;
+        Ok(Self {
             who,
             requester_user_id: ua_org::authz::person_user_id(caller).map(str::to_owned),
             maintainer,
             org: caller.org_id.clone(),
-        }
+        })
     }
 }
 
@@ -631,7 +632,8 @@ pub(crate) fn read_one(
     run_id: &str,
 ) -> UaResult<Option<Value>> {
     let all: Vec<String> = KINDS.iter().map(|k| k.to_string()).collect();
-    get(conn, &Viewer::of(hub, caller), run_id, &all)
+    let viewer = Viewer::of(conn, hub, caller)?;
+    get(conn, &viewer, run_id, &all)
 }
 
 pub fn register(r: &mut Registry) {
@@ -647,8 +649,15 @@ pub fn register(r: &mut Registry) {
              back as cursor. Node items are listed only to their requester, the node's agent, a command's owner \
              and operators. Returns {runs, count, truncated, next_cursor, limit, kinds}.",
             |ctx: ToolCtx, a: ListArgs| async move {
-                let viewer = Viewer::of(&ctx.hub, &ctx.caller);
-                ctx.hub.db().read_async(move |c| list(c, &viewer, &a)).await
+                let hub = ctx.hub.clone();
+                let caller = ctx.caller.clone();
+                ctx.hub
+                    .db()
+                    .read_async(move |c| {
+                        let viewer = Viewer::of(c, &hub, &caller)?;
+                        list(c, &viewer, &a)
+                    })
+                    .await
             },
         )
         .family("runs")
@@ -662,10 +671,17 @@ pub fn register(r: &mut Registry) {
              unknown id, a run of a kind not asked for, or a node item not visible to you, is not found.",
             |ctx: ToolCtx, a: GetArgs| async move {
                 let kinds = resolve_kinds(a.kind.as_deref(), a.kinds.as_deref())?;
-                let viewer = Viewer::of(&ctx.hub, &ctx.caller);
+                let hub = ctx.hub.clone();
+                let caller = ctx.caller.clone();
                 let rid = a.run_id;
-                let row =
-                    ctx.hub.db().read_async(move |c| get(c, &viewer, &rid, &kinds).map(|r| (r, rid))).await?;
+                let row = ctx
+                    .hub
+                    .db()
+                    .read_async(move |c| {
+                        let viewer = Viewer::of(c, &hub, &caller)?;
+                        get(c, &viewer, &rid, &kinds).map(|r| (r, rid))
+                    })
+                    .await?;
                 match row {
                     (Some(run), _) => Ok(json!({ "run": run })),
                     (None, rid) => Err(UaError::not_found(format!("unknown run {rid:?}"))),

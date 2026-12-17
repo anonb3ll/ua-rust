@@ -332,7 +332,11 @@ fn build_packet_base(conn: &Connection, a: &PacketArgs, ctx: &ToolCtx) -> UaResu
     // The note follows the recovery tool's visibility rules. An inaccessible
     // or missing note leaves the section null.
     let handoff_note = match &sid_str {
-        Some(id) => super::continuity::recover_note(conn, id, ctx).ok().flatten().unwrap_or(Value::Null),
+        Some(id) => match super::continuity::recover_note(conn, id, ctx) {
+            Ok(note) => note.unwrap_or(Value::Null),
+            Err(UaError::NotFound(_)) => Value::Null,
+            Err(e) => return Err(e),
+        },
         None => Value::Null,
     };
     let workflow =

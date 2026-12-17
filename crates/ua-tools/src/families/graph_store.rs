@@ -545,11 +545,14 @@ async fn handle_edge_retract(ctx: ToolCtx, a: EdgeRetractArgs) -> UaResult<Value
                 ));
             }
             if edge.asserted_by != retractor.as_str() || edge.asserted_by_kind != retractor_kind.as_str() {
-                Authz::new(ctx2.hub.cfg()).require(
+                let hub_op = Authz::new(ctx2.hub.cfg()).holds(
                     &ctx2.caller,
                     &[Authority::Operator, Authority::LifecycleOperator],
                     &org_id,
-                )?;
+                );
+                if !hub_op {
+                    ua_org::authz::require_org_operator_authority(tx, ctx2.hub.cfg(), &ctx2.caller, &org_id)?;
+                }
             }
             let closed = ua_graph::retract_edge(
                 tx,

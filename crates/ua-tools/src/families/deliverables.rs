@@ -179,7 +179,7 @@ async fn create(ctx: ToolCtx, a: CreateArgs) -> UaResult<Value> {
             require_caller_org(tx, &ctx2)?;
             let org = ctx2.caller.org_id.as_str();
             let task = caller_task(tx, &ctx2, task_id)?;
-            require_writer(&ctx2, &task, &who, task_id)?;
+            require_writer(tx, &ctx2, &task, &who, task_id)?;
             let repo = bound_repo(tx, org, &task, task_id)?;
             let (d, created) = ua_deliverables::create(
                 tx,
@@ -207,7 +207,7 @@ async fn revise(ctx: ToolCtx, a: ReviseArgs) -> UaResult<Value> {
                 .ok_or_else(|| UaError::not_found(format!("no deliverable with id {id}")))?;
             let org = ctx2.caller.org_id.as_str();
             let task = caller_task(tx, &ctx2, d.task_id)?;
-            require_writer(&ctx2, &task, &who, d.task_id)?;
+            require_writer(tx, &ctx2, &task, &who, d.task_id)?;
             let repo = bound_repo(tx, org, &task, d.task_id)?;
             let (d, rev, recorded) = ua_deliverables::record_revision(
                 tx,

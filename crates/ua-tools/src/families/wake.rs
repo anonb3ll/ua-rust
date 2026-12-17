@@ -1372,7 +1372,13 @@ pub(crate) async fn session_wake_grant(ctx: ToolCtx, a: GrantArgs) -> UaResult<V
 
 pub(crate) async fn session_wake_decline(ctx: ToolCtx, a: DeclineArgs) -> UaResult<Value> {
     let org = ctx.caller.org_id.clone();
-    let actor = verified_identity(&ctx.caller, "session_wake_decline")?;
+    let org_op = ctx.org_operator(&org)?;
+    if !org_op {
+        super::messaging::require_mailbox(&ctx.caller)?;
+    }
+    let actor = verified(&ctx.caller).map(str::to_string).ok_or_else(|| {
+        UaError::denied("identity_required", "session_wake_decline requires an authenticated identity")
+    })?;
     let sid = check_session_id(&a.session_id)?;
     let reason = a
         .reason
@@ -1380,19 +1386,26 @@ pub(crate) async fn session_wake_decline(ctx: ToolCtx, a: DeclineArgs) -> UaResu
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(MAX_DECLINE_REASON).collect::<String>());
-    // A decline only restricts, so any verified human may make one, as may a
-    // lifecycle operator or the session's own agent.
+    // A decline only restricts, so any verified human, lifecycle operator,
+    // organization owner, or the session's own agent may make one.
     let human = ua_org::authz::human(&ctx.caller);
-    let maintainer = human
+    let hub_maintainer = human
         || Authz::new(ctx.hub.cfg()).holds(
             &ctx.caller,
             &[Authority::Operator, Authority::LifecycleOperator],
             &ctx.caller.org_id,
         );
+    let cfg = ctx.hub.cfg().clone();
+    let caller = ctx.caller.clone();
     ctx.hub
         .db()
         .write_async(move |tx| {
             node_queue::require_org(tx, &org)?;
+            let org_op = ua_org::authz::holds_org_operator(tx, &cfg, &caller, &org)?;
+            if !org_op {
+                super::messaging::require_mailbox(&caller)?;
+            }
+            let maintainer = hub_maintainer || org_op;
             let (agent, _) = session_agent(tx, &org, &sid)?;
             if !maintainer && agent != actor {
                 return Err(UaError::denied(
@@ -1479,13 +1492,19 @@ fn state_json(r: &Row<'_>) -> rusqlite::Result<Value> {
 }
 
 pub(crate) async fn session_wake_status(ctx: ToolCtx, a: StatusArgs) -> UaResult<Value> {
-    let who = verified_identity(&ctx.caller, "session_wake_status")?;
     let org = ctx.caller.org_id.clone();
+    let org_op = ctx.org_operator(&org)?;
+    if !org_op {
+        super::messaging::require_mailbox(&ctx.caller)?;
+    }
+    let who = verified(&ctx.caller).map(str::to_string).ok_or_else(|| {
+        UaError::denied("identity_required", "session_wake_status requires an authenticated identity")
+    })?;
     let maintainer = Authz::new(ctx.hub.cfg()).holds(
         &ctx.caller,
         &[Authority::Operator, Authority::LifecycleOperator],
         &org,
-    );
+    ) || org_op;
     let sid = a.session_id.as_deref().map(check_session_id).transpose()?;
     ctx.hub
         .db()

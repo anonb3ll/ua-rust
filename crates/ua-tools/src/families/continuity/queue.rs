@@ -149,21 +149,55 @@ pub struct UnparkArgs {
 // --- authority ----------------------------------------------------------------------
 
 /// A verified caller allowed to write the queue, and whether it holds
-/// operator authority (a human or a lifecycle operator).
+/// operator authority (a human, a lifecycle operator, or the caller's
+/// organization's owner).
 pub(super) struct Writer {
     pub(super) who: String,
     pub(super) maintainer: bool,
+    hub_maintainer: bool,
     agent: bool,
+    verb: &'static str,
 }
 
-pub(super) fn queue_writer(ctx: &ToolCtx, actor: Option<&str>, verb: &str) -> UaResult<Writer> {
+impl Writer {
+    /// Re-check organization-owner authority on the writing transaction `tx`
+    /// so a demoted or suspended owner loses authority before any write commits.
+    fn recheck_in_tx(
+        &self,
+        tx: &Connection,
+        cfg: &ua_core::Config,
+        caller: &ua_core::Caller,
+    ) -> UaResult<Self> {
+        let maintainer =
+            self.hub_maintainer || ua_org::authz::holds_org_operator(tx, cfg, caller, &caller.org_id)?;
+        if !maintainer && !QUEUE_WRITER_PROFILES.contains(&caller.profile) {
+            return Err(UaError::denied(
+                "profile_denied",
+                format!(
+                    "{} needs the coordinator, lead or developer profile, a lifecycle operator or a human",
+                    self.verb
+                ),
+            ));
+        }
+        Ok(Self {
+            who: self.who.clone(),
+            maintainer,
+            hub_maintainer: self.hub_maintainer,
+            agent: self.agent,
+            verb: self.verb,
+        })
+    }
+}
+
+pub(super) fn queue_writer(ctx: &ToolCtx, actor: Option<&str>, verb: &'static str) -> UaResult<Writer> {
     acting_identity(&ctx.caller, actor)?;
     let who = governance::verified_actor(&ctx.caller, verb)?;
-    let maintainer = Authz::new(ctx.hub.cfg()).holds(
+    let hub_maintainer = Authz::new(ctx.hub.cfg()).holds(
         &ctx.caller,
         &[Authority::Operator, Authority::LifecycleOperator],
         &ctx.caller.org_id,
     );
+    let maintainer = hub_maintainer || ctx.org_operator(&ctx.caller.org_id)?;
     if !maintainer && !QUEUE_WRITER_PROFILES.contains(&ctx.caller.profile) {
         return Err(UaError::denied(
             "profile_denied",
@@ -172,7 +206,7 @@ pub(super) fn queue_writer(ctx: &ToolCtx, actor: Option<&str>, verb: &str) -> Ua
             ),
         ));
     }
-    Ok(Writer { who, maintainer, agent: !ua_org::authz::person(&ctx.caller) })
+    Ok(Writer { who, maintainer, hub_maintainer, agent: !ua_org::authz::person(&ctx.caller), verb })
 }
 
 /// The agents holding a task: its claimant and next owner, when set.
@@ -498,16 +532,25 @@ pub(crate) async fn queue_park(ctx: ToolCtx, a: ParkArgs) -> UaResult<Value> {
     if note.is_some() && !writer.maintainer {
         return Err(UaError::denied(
             "operator_required",
-            "approved_by is recorded only for a verified human or lifecycle operator; it is a note, not authority",
+            "approved_by is recorded only for a verified human, lifecycle operator, or organization owner; it is a note, not authority",
         ));
     }
     let who = writer.who.clone();
     let fold = a.fold_children.unwrap_or(true);
     let (id, dry_run) = (a.task_id, a.dry_run);
     let org = ctx.caller.org_id.clone();
+    let cfg = ctx.hub.cfg().clone();
+    let caller = ctx.caller.clone();
     ctx.hub
         .db()
         .write_async(move |tx| {
+            let writer = writer.recheck_in_tx(tx, &cfg, &caller)?;
+            if note.is_some() && !writer.maintainer {
+                return Err(UaError::denied(
+                    "operator_required",
+                    "approved_by is recorded only for a verified human, lifecycle operator, or organization owner; it is a note, not authority",
+                ));
+            }
             require_org(tx, &org)?;
             let row = require_task(tx, &org, id)?;
             let st = status(&row).to_string();
@@ -618,9 +661,12 @@ pub(crate) async fn queue_fold(ctx: ToolCtx, a: FoldArgs) -> UaResult<Value> {
     let who = writer.who.clone();
     let (id, into, dry_run) = (a.task_id, a.into, a.dry_run);
     let org = ctx.caller.org_id.clone();
+    let cfg = ctx.hub.cfg().clone();
+    let caller = ctx.caller.clone();
     ctx.hub
         .db()
         .write_async(move |tx| {
+            let writer = writer.recheck_in_tx(tx, &cfg, &caller)?;
             require_org(tx, &org)?;
             let row = require_task(tx, &org, id)?;
             let root = require_task(tx, &org, into)?;
@@ -672,9 +718,12 @@ pub(crate) async fn queue_unpark(ctx: ToolCtx, a: UnparkArgs) -> UaResult<Value>
     let who = writer.who.clone();
     let (id, dry_run) = (a.task_id, a.dry_run);
     let org = ctx.caller.org_id.clone();
+    let cfg = ctx.hub.cfg().clone();
+    let caller = ctx.caller.clone();
     ctx.hub
         .db()
         .write_async(move |tx| {
+            let writer = writer.recheck_in_tx(tx, &cfg, &caller)?;
             require_org(tx, &org)?;
             let row = require_task(tx, &org, id)?;
             if !is_parked(&row) {
