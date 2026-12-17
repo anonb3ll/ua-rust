@@ -125,6 +125,8 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     ("ua-memory/src/scope.rs", "org", 1),
     // Contradiction workbench resolve (task #3055): the resolved pair's org.
     ("ua-memory/src/workbench.rs", "&org", 1),
+    // Knowledge tier promotion/demotion (task #3118): the note's org.
+    ("ua-memory/src/tier.rs", "&org", 1),
     // `workspace::record` and `export::deliver` (task #3101): workspace and
     // file-export events land on the caller's organization ledger.
     ("ua-tools/src/families/workspace/mod.rs", "org", 1),

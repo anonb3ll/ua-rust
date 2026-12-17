@@ -25,6 +25,7 @@ use ua_memory::pack::PackRequest;
 use ua_memory::save::SaveRequest;
 use ua_memory::scope::ReadScope;
 use ua_memory::search::{GetRequest, ListRequest, SearchRequest};
+use ua_memory::tier::KnowledgeTier;
 use ua_memory::workbench::{Resolution, ResolveRequest};
 
 use ua_store::SchemaPart;
@@ -43,7 +44,8 @@ pub use ua_memory::models;
 pub use ua_memory::schema::{
     CHUNKS_SCHEMA, CHUNKS_TENANT_PART, EMBEDDINGS_SCHEMA, ENTITY_INDEX_PART, EPISODES_PART,
     EPISODES_PART_NAME, FEEDBACK_SCHEMA, FEEDBACK_TENANT_PART, LINKS_PART, LINKS_PART_NAME,
-    LINKS_TENANT_PART, ORG_SCOPE, SCHEMA, SCOPE_BACKFILL_PART, SCOPE_PART, TENANT_PART, VERSIONS_SCHEMA,
+    LINKS_TENANT_PART, ORG_SCOPE, SCHEMA, SCOPE_BACKFILL_PART, SCOPE_PART, TENANT_PART, TIER_PART,
+    TIER_PART_NAME, VERSIONS_SCHEMA,
 };
 pub use ua_memory::scope;
 
@@ -240,6 +242,8 @@ pub struct SearchArgs {
     pub as_of: Option<String>,
     /// Keep notes by this exact author label.
     pub author: Option<String>,
+    /// Keep notes in this knowledge tier (`learned` or `canonical`).
+    pub knowledge_tier: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -256,6 +260,8 @@ pub struct ListArgs {
     pub author: Option<String>,
     /// Keep notes carrying ALL of these tags (together with `tag`).
     pub tags: Option<Vec<String>>,
+    /// Keep notes in this knowledge tier (`learned` or `canonical`).
+    pub knowledge_tier: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -276,15 +282,16 @@ pub struct GetArgs {
 
 impl From<SearchArgs> for SearchRequest {
     fn from(a: SearchArgs) -> Self {
-        let SearchArgs { query, tags, limit, source_host, include_expired, as_of, author } = a;
-        Self { query, tags, limit, source_host, include_expired, as_of, author }
+        let SearchArgs { query, tags, limit, source_host, include_expired, as_of, author, knowledge_tier } =
+            a;
+        Self { query, tags, limit, source_host, include_expired, as_of, author, knowledge_tier }
     }
 }
 
 impl From<ListArgs> for ListRequest {
     fn from(a: ListArgs) -> Self {
-        let ListArgs { tag, limit, include_expired, author, tags } = a;
-        Self { tag, limit, include_expired, author, tags }
+        let ListArgs { tag, limit, include_expired, author, tags, knowledge_tier } = a;
+        Self { tag, limit, include_expired, author, tags, knowledge_tier }
     }
 }
 
@@ -374,6 +381,20 @@ pub struct FeedbackArgs {
     pub signal: String,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TierSetArgs {
+    /// Note id.
+    pub id: String,
+    /// Target knowledge tier: `canonical` (promoted authoritative note) or
+    /// `learned` (default tier; demotes a canonical note back to learned).
+    pub tier: String,
+    /// Optional human-supplied reason recorded on promotion and on the ledger
+    /// event (at most 500 characters; omitted from ledger payload on private
+    /// notes).
+    pub reason: Option<String>,
+}
+
 // These take plain arguments; destructuring in full keeps the same guarantee.
 
 async fn delete(ctx: ToolCtx, a: IdArgs) -> UaResult<Value> {
@@ -389,6 +410,12 @@ async fn restore(ctx: ToolCtx, a: IdArgs) -> UaResult<Value> {
 async fn feedback(ctx: ToolCtx, a: FeedbackArgs) -> UaResult<Value> {
     let FeedbackArgs { id, signal } = a;
     ua_memory::lifecycle::feedback(ctx.hub.db(), ctx.hub.cfg(), &ctx.caller, id, signal).await
+}
+
+async fn tier_set(ctx: ToolCtx, a: TierSetArgs) -> UaResult<Value> {
+    let TierSetArgs { id, tier, reason } = a;
+    let tier = KnowledgeTier::parse(&tier)?;
+    ua_memory::tier::set_tier(ctx.hub.db(), ctx.hub.cfg(), &ctx.caller, id, tier, reason).await
 }
 
 fn register_lifecycle(r: &mut Registry) {
@@ -422,6 +449,20 @@ fn register_lifecycle(r: &mut Registry) {
              event (human or agent, by the verified caller); a verified human's helpful vote confirms a decision \
              note for context_pack. Returns the counters and confidence_posterior.",
             feedback,
+        )
+        .family("memory"),
+    );
+    r.add(
+        tool(
+            "memory_tier_set",
+            "Promote a memory note to `canonical` or demote it back to `learned`. Only a verified human with \
+             operator/org_admin authority in the note's organization may change a note's knowledge tier; agents \
+             and automated writes are refused and always land in `learned`. Records actor, timestamp, optional \
+             reason, and an agent.memory.promoted / agent.memory.demoted ledger event in the same write \
+             transaction. Canonical notes are preferred over conflicting learned notes in memory_search and \
+             context_pack and cannot be edited, superseded, or deleted by non-human callers. Scoped visibility \
+             rules are unchanged. Returns the updated note summary with previous_tier, changed, and revision.",
+            tier_set,
         )
         .family("memory"),
     );
