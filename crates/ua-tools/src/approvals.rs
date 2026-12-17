@@ -118,44 +118,27 @@ pub(crate) fn require_org(c: &rusqlite::Connection, org: &str) -> UaResult<()> {
     Ok(())
 }
 
-/// A label (a requester, a resolver) for an approval event's payload.
-/// Approval events are still written to the default organization's ledger
-/// (`ORG-EVENT-DEFAULT`), so another organization's labels are left out
-/// (`null`) rather than recorded there; the payload keeps its shape.
-fn ledger_label(org: &str, label: &str) -> Value {
-    if org == ua_core::DEFAULT_ORG { json!(label) } else { Value::Null }
-}
-
-/// The `originator` of an approval event for organization `org`. The
-/// column sits beside the payload in the default organization's ledger
-/// (`ORG-EVENT-DEFAULT`), so the rule of [`ledger_label`] applies to it too:
-/// another organization's requester or resolver label is never recorded
-/// there, and the event is attributed to [`NEUTRAL_ORIGINATOR`] instead.
+/// The `originator` of a remaining `ORG-EVENT-DEFAULT` event for organization
+/// `org` (still imported by non-approval families until their own migrations
+/// complete): another organization's label is replaced with
+/// [`NEUTRAL_ORIGINATOR`] when written into the default ledger.
 pub(crate) fn ledger_originator(org: &str, label: &str) -> String {
     if org == ua_core::DEFAULT_ORG { label.to_string() } else { NEUTRAL_ORIGINATOR.to_string() }
 }
 
 /// Write a verified `(kind, id)` pair into an approval event payload.
 ///
-/// Three cases, and they mean different things (`docs/evidence-export.md`,
-/// S5 — the pair lives in the event, not in a receipt field):
-///
-/// - the credential names a principal and the event belongs to the default
-///   organization's ledger: both halves are written;
-/// - it names one but the approval is another organization's: both halves are
-///   `null`, exactly as [`ledger_label`] writes that label `null`, so a `hub`
-///   ledger never carries another organization's pair;
-/// - it names none (a person before memberships exist, or a caller with no
-///   principal): both keys are **absent**, which a verifier reads as "not
-///   recorded" and never as a different principal.
-fn put_pair(event: &mut Value, side: &str, pair: (Option<&str>, Option<&str>), org: &str) {
+/// Approval events are written to the approval's own organization ledger
+/// (`docs/org-approval-events.md`), so whenever a caller carries a verified
+/// `(kind, id)` principal pair both halves are written in clear; when a caller
+/// carries none (a pre-membership identity or unbound actor), both keys are
+/// omitted, which verifiers read as "not recorded".
+fn put_pair(event: &mut Value, side: &str, pair: (Option<&str>, Option<&str>)) {
     let (Some(kind), Some(id)) = pair else {
         return;
     };
-    let (kind, id) =
-        if org == ua_core::DEFAULT_ORG { (json!(kind), json!(id)) } else { (Value::Null, Value::Null) };
-    event[format!("{side}_kind")] = kind;
-    event[format!("{side}_id")] = id;
+    event[format!("{side}_kind")] = json!(kind);
+    event[format!("{side}_id")] = json!(id);
 }
 
 /// The originator recorded for another organization's approval events: the
@@ -353,11 +336,11 @@ impl Refusal {
         self
     }
 
-    fn payload(&self, org: &str, requested_by: &str) -> Value {
+    fn payload(&self, requested_by: &str) -> Value {
         let mut out = json!({
             "tool": self.tool,
             "reason": self.reason.code(),
-            "requested_by": ledger_label(org, requested_by),
+            "requested_by": requested_by,
         });
         let fields: [(&str, Option<Value>); 10] = [
             ("approval_id", self.approval_id.map(Value::from)),
@@ -394,11 +377,7 @@ pub fn refused(
     r: &Refusal,
     dedupe: Option<String>,
 ) -> UaResult<()> {
-    // ORG-EVENT-DEFAULT: use `org` once org_guard allows it. Until then
-    // another organization's requester label is `null` in the payload and
-    // absent from the originator.
-    let mut input = EventInput::new(ua_core::DEFAULT_ORG, REFUSED, r.payload(org, requested_by))
-        .by(ledger_originator(org, requested_by));
+    let mut input = EventInput::new(org, REFUSED, r.payload(requested_by)).by(requested_by);
     if let Some(k) = dedupe {
         input = input.dedupe(k);
     }
@@ -616,13 +595,7 @@ pub fn gate_via(
         if let Some(v) = via {
             event["via"] = json!(v);
         }
-        // ORG-EVENT-DEFAULT: ids, the tool and a hash only; another
-        // organization's requester is not the originator either.
-        ledger::append(
-            tx,
-            EventInput::new(ua_core::DEFAULT_ORG, "agent.approval.consumed", event)
-                .by(ledger_originator(org, &caller.label)),
-        )?;
+        ledger::append(tx, EventInput::new(org, "agent.approval.consumed", event).by(&caller.label))?;
         return Ok(GateOutcome::Pass { approval_id: id });
     }
     if let Some((id, resolved_at)) = lapsed {
@@ -691,20 +664,14 @@ fn park(
     let mut event = json!({
         "approval_id": approval_id,
         "tool": tool,
-        "requested_by": ledger_label(org, &caller.label),
+        "requested_by": caller.label,
         "payload_sha256": canonical_sha256_of(tool, canon),
     });
     if let Some(v) = via {
         event["via"] = json!(v);
     }
-    put_pair(&mut event, "requested_by", (kind, id.as_deref()), org);
-    // ORG-EVENT-DEFAULT: another organization's requester label is `null`
-    // in the payload and absent from the originator.
-    ledger::append(
-        tx,
-        EventInput::new(ua_core::DEFAULT_ORG, "agent.approval.requested", event)
-            .by(ledger_originator(org, &caller.label)),
-    )?;
+    put_pair(&mut event, "requested_by", (kind, id.as_deref()));
+    ledger::append(tx, EventInput::new(org, "agent.approval.requested", event).by(&caller.label))?;
     Ok(approval_id)
 }
 
@@ -1288,7 +1255,7 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
             "approval_id": row.id,
             "tool": row.tool,
             "decision": args.decision,
-            "resolved_by": ledger_label(&row.org_id, &resolver),
+            "resolved_by": resolver,
             // Whether this decision was made by the requester, recorded as a
             // fact rather than inferred later from a label. Two things read it
             // and neither may lose it: a cross-organization receipt, whose
@@ -1309,13 +1276,10 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
             // said explicitly, not inferred from labels (owner decision).
             event["self_approved"] = json!(true);
         }
-        put_pair(&mut event, "resolved_by", (kind, id), &row.org_id);
-        // ORG-EVENT-DEFAULT: another organization's resolver label is `null`
-        // in the payload and absent from the originator.
+        put_pair(&mut event, "resolved_by", (kind, id));
         ledger::append(
             tx,
-            EventInput::new(ua_core::DEFAULT_ORG, "agent.approval.resolved", event)
-                .by(ledger_originator(&row.org_id, &caller.label)),
+            EventInput::new(&row.org_id, "agent.approval.resolved", event).by(&caller.label),
         )?;
         Ok(json!({ "ok": true, "approval": get(tx, &row.org_id, row.id)? }))
     })

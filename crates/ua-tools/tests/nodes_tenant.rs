@@ -867,11 +867,11 @@ async fn organization_b_node_names_prompts_and_outputs_never_reach_the_default_l
     assert!(transitions >= 2, "{transitions}");
     // Nothing from organization B leaks into the default organization's ledger,
     // and unconverted node/dispatch events in org-b's partition stay redacted
-    // (converted `agent.task.*` events now carry real org-b attribution inside
-    // org-b's isolated partition).
-    for (channel, originator, dedupe, payload) in
-        default_ledger.iter().chain(b_ledger.iter().filter(|(c, ..)| !c.starts_with("agent.task.")))
-    {
+    // (converted `agent.task.*` and `agent.approval.*` events now carry real
+    // org-b attribution inside org-b's isolated partition).
+    for (channel, originator, dedupe, payload) in default_ledger.iter().chain(
+        b_ledger.iter().filter(|(c, ..)| !c.starts_with("agent.task.") && !c.starts_with("agent.approval.")),
+    ) {
         let row = format!("{channel} {originator:?} {dedupe:?} {payload}");
         for secret in
             [NODE_B, ROOT_B, B_DEVICE, B_LEAD, B_PROMPT, B_PROGRESS, B_OUTPUT, "osprey-session-not-real"]

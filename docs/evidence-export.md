@@ -176,13 +176,26 @@ What an `org` bundle still exposes, because the ledger rows must hash:
   Rows of other families are already stubbed by the allow-list. What remains
   visible is each stub's position, time and hash, so other organizations'
   activity volume and timing still show.
-- **No approvals for a non-default organization.** The same rule puts every
-  non-default organization's approval events in the default ledger, so its
-  `org` bundle carries none of its own approvals. A released artifact reports
-  `release_status: "not_provable_in_org_bundle"` (never "unreleased"), the
-  approvals resolved in the window are counted in `withheld.json` as
-  `approvals_in_default_ledger`, and the verdict's `approvals` claim says
-  approvals are not covered. The hub bundle carries those receipts.
+- **Per-organization approval events vs. pre-migration history.** Approval
+  events (`agent.approval.*`) are written to the approval row's own
+  organization with clear labels, originator, and verified `(kind, id)` pairs,
+  so a non-default organization's `org` bundle exports and verifies its own
+  approvals, receipts, separation of duties, and dense per-organization
+  `approval_id` ordinals in `evidence/rows.jsonl` (mirroring `task_id`).
+  Pre-migration approval events written before this change remain permanently
+  in the append-only `default` ledger (Cases A and B in
+  `docs/org-approval-events.md`): any approval whose requested or resolved
+  event still sits in `default` is counted in `withheld.json` as
+  `approvals_in_default_ledger`. In a pure pre-migration window (`withheld > 0`,
+  no receipts), `verdict.approvals` is `unverified` and
+  `verdict.separation_of_duties` is `not_applicable`; in a migration-spanning
+  window (`withheld > 0`, with receipts), `verdict.approvals` is `unverified`
+  and `verdict.separation_of_duties` still refuses any self-approval while
+  capping a passing result at `hub-asserted`. Deliverable events
+  (`agent.deliverable.*`) remain in `default` until task #3107, so a released
+  artifact in a non-default `org` bundle still reports
+  `release_status: "not_provable_in_org_bundle"` (never `"unreleased"`) and
+  `verdict.artifacts` remains `unverified`.
 
 ## Bundle layout
 
@@ -375,9 +388,9 @@ without replaying the whole hub.
 | `resolver` | Identity label, kind, and transport (`ui`, `http`, `mcp`, `cli`, `slack`) | label and transport: the resolved event; kind hub-asserted |
 | `requester_pair` | The requester's verified `{kind, id}` (format `v2` only; absent when not recorded) | `requested_by_kind` / `_id` of `agent.approval.requested` when in the bundle; else hub-asserted, read from that ledger event, never from the `approvals` row |
 | `resolver_pair` | The resolver's verified `{kind, id}` (format `v2` only; absent when not recorded) | `resolved_by_kind` / `_id` of the resolved event this receipt binds |
-| `requester_pair_source` | Where `requester_pair` (or its absence) was read: `bundle` or `ledger` (format `v2`, the default organization's approvals only) | `bundle`: the requested event is in the bundle and the pair is bound to it; `ledger`: it is not, and the pair is hub-asserted |
+| `requester_pair_source` | Where `requester_pair` (or its absence) was read: `bundle`, `ledger`, or `legacy_default` (format `v2`, omitted only on pre-migration Case A receipts whose resolved event sits in `default`) | `bundle`: the requested event is in the bundle and the pair is bound to it; `ledger`: it is not, and the pair is hub-asserted; `legacy_default`: split-transition Case B receipt in a non-default `org` bundle whose requested event sits in `default` (bounded by `approvals_in_default_ledger`) |
 | `requester_pair_ref` | `{seq, head_hash}` of the `agent.approval.requested` ledger row a `ledger` pair was read from (`org_seq` in place of `seq` in an `org` bundle: the bundle's own organization's sequence, not a global one) | present exactly when the source is `ledger`; must lie before the bundle's window, or name a hash-only stub the bundle holds inside it by that stub's hash (a different hash is `receipt_event_mismatch`; a position inside the window the bundle holds no event at is `requester_pair_unavailable`) |
-| `requested_id_source` | Which key of the `agent.approval.requested` event named the approval: `approval_id`, or `ref_id` for the imported `{kind: "approval", ref_id}` shape (`approval_id` wins when an event carries both; format `v2`, the default organization's approvals only) | `bundle` source: recomputed from the requested event; `ledger` source: hub-asserted, and must be one of the two |
+| `requested_id_source` | Which key of the `agent.approval.requested` event named the approval: `approval_id`, or `ref_id` for the imported `{kind: "approval", ref_id}` shape (`approval_id` wins when an event carries both; format `v2`, present on `bundle` and `ledger` receipts) | `bundle` source: recomputed from the requested event; `ledger` source: hub-asserted, and must be one of the two; absent on Case A and `legacy_default` Case B receipts |
 | `resolver_is_requester` | Whether the resolver is the requester | recomputed from the two pairs when both are present (kind and id, never an id alone); else from clear labels; else the resolved event's own `resolver_is_requester`, which redaction does not touch and a later withdrawal cannot rewrite |
 | `resolver_is_requester_source` | Which rule decided `resolver_is_requester`: `pair`, `label` or `snapshot` (format `v2`) | recomputed: `pair` iff both pairs are present; `label` when a pair is missing and both labels are in clear; `snapshot` otherwise |
 | `decision` | `approved`, `denied` or `revoked` | the resolved event |
@@ -652,8 +665,8 @@ hub refused that withdrawal so it would wait for a person instead.
   carry `requester_pair` and `resolver_pair`, each `{kind, id}`, copied from
   the approval events (`requested_by_kind` / `_id`, `resolved_by_kind` /
   `_id`) and never from the `approvals` row. A pair the event does not record
-  (absent, or `null` for another organization's approval in a `hub` ledger) is
-  absent from the receipt; another organization's receipt never carries one.
+  (absent, or `null` for a pre-migration Case A approval in a `hub` ledger) is
+  absent from the receipt; a pre-migration Case A receipt never carries one.
 - Export and verify decide `resolver_is_requester` by the two pairs when both
   are present, comparing kind and id; otherwise by the labels when both are in
   clear, exactly as `v1`; otherwise by the resolved event's recorded fact
@@ -664,7 +677,9 @@ hub refused that withdrawal so it would wait for a person instead.
   the request reads it from that same hash-chained ledger event before the
   checkpoint; in such a bundle the requester pair is the hub's word and the
   approvals claim names it as hub-asserted. The receipt says which:
-  `requester_pair_source` is `bundle` or `ledger`, and a `ledger` pair names
+  `requester_pair_source` is `bundle`, `ledger`, or (for a split-transition
+  Case B approval in a non-default `org` bundle whose request still sits in
+  `default`) `legacy_default`. A `ledger` pair names
   its row in `requester_pair_ref` (`{seq, head_hash}` in a `hub` bundle,
   `{org_seq, head_hash}` in an `org` bundle, where `org_seq` is the bundle's
   own organization's sequence).
@@ -679,12 +694,14 @@ hub refused that withdrawal so it would wait for a person instead.
   matched in `requested_id_source`, so the fallback is visible rather than
   implicit.
 - Export fails closed when the requested event is in neither place: an
-  approval of the default organization whose `agent.approval.requested` event
-  is neither in the bundle nor in the hash-chained ledger before the
-  checkpoint stops the export with `requester_pair_unavailable` rather than
-  decide `resolver_is_requester` by labels. A requested event that is found but
-  records no pair (a pre-upgrade request) is not unavailable: the labels
-  decide, as before.
+  approval whose resolved event is in its own organization's ledger and whose
+  `agent.approval.requested` event is neither in the bundle nor in the
+  hash-chained ledger before the checkpoint (nor, for a non-default `org`
+  bundle, a pre-migration request in `default` yielding Case B
+  `legacy_default`) stops the export with `requester_pair_unavailable` rather
+  than decide `resolver_is_requester` by labels. A requested event that is
+  found but records no pair (a pre-upgrade request) is not unavailable: the
+  labels decide, as before.
 - `resolver_is_requester_source` names the rule that decided
   `resolver_is_requester`: `pair`, `label` or `snapshot`. The resolver's
   `agent` / `human` kind follows `resolver_is_requester`, so with a pair
@@ -698,18 +715,26 @@ hub refused that withdrawal so it would wait for a person instead.
 **What the verifier checks for a `v2` receipt.** `resolver_pair` must equal the
 bound resolved event's pair (both absent counts as equal); `requester_pair`
 must equal the requested event's pair when the bundle carries that event; a
-non-default organization's receipt with a pair, a `requester_pair_source` or a
-`requester_pair_ref` is refused; and `resolver_is_requester` must equal the
-recomputation above. A default-organization receipt must carry
-`requester_pair_source`: `bundle` requires the requested event in the bundle
-and no ref; `ledger` requires a ref and the requested event absent from the
-bundle, and the ref must carry the bundle's own sequence (`seq` in `hub`,
-`org_seq` in `org`), lie at or before the bundle's head, and, inside the
-bundle's event window, name a hash-only stub by its hash (an event the bundle
-carries in clear must be the `bundle` source). `resolver_is_requester_source`
+pre-migration Case A receipt (a non-default organization whose bound resolved
+event sits in `default`) with a pair, a `requester_pair_source`, a
+`requester_pair_ref`, or a `requested_id_source` is refused; and
+`resolver_is_requester` must equal the recomputation above. Every non-Case-A
+`v2` receipt must carry `requester_pair_source` (omitting it is always refused
+with `receipt_event_mismatch`, even in a migration-spanning bundle): `bundle`
+requires the requested event in the bundle and no ref; `ledger` requires a ref
+and the requested event absent from the bundle, and the ref must carry the
+bundle's own sequence (`seq` in `hub`, `org_seq` in `org`), lie at or before
+the bundle's head, and, inside the bundle's event window, name a hash-only stub
+by its hash (an event the bundle carries in clear must be the `bundle` source);
+`legacy_default` is accepted only in a non-default `org` bundle when the
+requested event is absent and `requester_pair`/`requester_pair_ref`/`requested_id_source`
+are absent, and the total count of `legacy_default` receipts must not exceed
+`withheld.classes["approvals_in_default_ledger"]`. `resolver_is_requester_source`
 must equal the rule the pairs and labels present select. The approvals claim
-counts the `ledger`-sourced requester pairs as hub-asserted, and lists how
-many receipts were decided by label and by the checkpoint's recorded fact. A disagreement is
+counts the `ledger`-sourced requester pairs as hub-asserted, flags
+split-transition `hub` receipts with a missing requester pair as `hub-asserted`
+(`pair_missing_requester`), and lists how many receipts were decided by label
+and by the checkpoint's recorded fact. A disagreement is
 `receipt_event_mismatch` (exit `1`). An absent pair is "not recorded", never a
 different principal. Pairs live inside the receipt body, so they are covered by
 `receipt_id` and by the manifest digest like every other field.
@@ -829,8 +854,9 @@ unsupported version). A refusal is never downgraded to a warning.
    resolver and requester labels and the policy in force are bound to
    hash-verified events in the bundle; otherwise it is `hub-asserted`, with the
    basis naming what is not bound. The `approvals` claim reports the receipts
-   bound to their events, `hub-asserted` resolvers, or, for a non-default
-   organization's `org` bundle, that approvals are not covered.
+   bound to their events, `hub-asserted` resolvers or partial legacy pairs, or
+   `unverified` when `withheld.classes["approvals_in_default_ledger"] > 0`
+   (pre-migration or migration-spanning non-default `org` bundles).
 8. **Cross-links** — every unredacted approval event has a receipt and every
    receipt has an event; `ledger.seq`/`ledger.org_seq` and `ledger.hash` in the
    receipt resolve.

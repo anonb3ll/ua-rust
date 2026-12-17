@@ -154,6 +154,10 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // row's organization (the membership's, the created organization's, or
     // the default organization for the hub-global `users` row).
     ("ua-store/src/people.rs", "org_id", 1),
+    // `approvals.rs` (task #3106): approval events (`requested`, `consumed`,
+    // `resolved`, `refused`) are written to the approval row's organization.
+    ("ua-tools/src/approvals.rs", "org", 3),
+    ("ua-tools/src/approvals.rs", "&row.org_id", 1),
     // `ua_store::org::OrgWrite::record` (task #3015): registry and settings
     // audit events are written to the affected organization's ledger.
     ("ua-store/src/org.rs", "org_id", 1),
@@ -342,7 +346,6 @@ const LEGACY_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-memory/src/note.rs", 1),
     ("ua-memory/src/save.rs", 3),
     ("ua-store/src/graph.rs", 1),
-    ("ua-tools/src/approvals.rs", 4),
     ("ua-tools/src/families/agents.rs", 8),
     ("ua-tools/src/families/code/index.rs", 1),
     ("ua-tools/src/families/code/lint.rs", 1),

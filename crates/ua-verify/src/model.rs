@@ -19,8 +19,12 @@ pub const BUNDLE_FORMAT_V2: &str = "ua.evidence.bundle.v2";
 pub const CHECKPOINT_FORMAT: &str = "ua.evidence.checkpoint.v1";
 /// The one `artifact_content` mode.
 pub const ARTIFACT_CONTENT_HASH_ONLY: &str = "hash_only";
-/// The organization whose ledger carries every organization's approvals.
+/// The default organization (`"default"`), which also holds pre-migration
+/// approval events written before per-organization approval ledgers.
 pub const DEFAULT_ORG: &str = "default";
+/// Withheld class counting non-default organization approvals whose request
+/// or resolution event sits in `DEFAULT_ORG`.
+pub const CLASS_APPROVALS_IN_DEFAULT_LEDGER: &str = "approvals_in_default_ledger";
 /// A redacted stub's `channel`.
 pub const REDACTED_CHANNEL: &str = "[redacted]";
 /// Another organization's label in a `hub` bundle receipt.
