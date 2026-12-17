@@ -158,6 +158,11 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // `resolved`, `refused`) are written to the approval row's organization.
     ("ua-tools/src/approvals.rs", "org", 3),
     ("ua-tools/src/approvals.rs", "&row.org_id", 1),
+    // `ua-deliverables` (task #3107): deliverable lifecycle events (`created`,
+    // `revised`, `release_*`, `tampered`) are written to the deliverable's
+    // organization.
+    ("ua-deliverables/src/files.rs", "org", 4),
+    ("ua-deliverables/src/lib.rs", "org", 2),
     // `ua_store::org::OrgWrite::record` (task #3015): registry and settings
     // audit events are written to the affected organization's ledger.
     ("ua-store/src/org.rs", "org_id", 1),
@@ -340,8 +345,6 @@ fn find_free_calls<'a>(m: &'a str, callee: &'a str) -> Vec<usize> {
 /// ledger writes to `EVENT_ORG_ALLOWED`, so no converted file can regress to
 /// `DEFAULT_ORG` and no stale entry can linger.
 const LEGACY_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
-    ("ua-deliverables/src/files.rs", 4),
-    ("ua-deliverables/src/lib.rs", 2),
     ("ua-memory/src/lifecycle.rs", 4),
     ("ua-memory/src/note.rs", 1),
     ("ua-memory/src/save.rs", 3),

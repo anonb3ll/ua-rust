@@ -143,13 +143,16 @@ What an `org` bundle still exposes, because the ledger rows must hash:
   organization's. A reader learns those foreign hashes and whether any foreign
   rows sit between two consecutive rows of this organization.
 - **Other organizations' ORG-EVENT-DEFAULT rows (default organization only).**
-  Until `org_guard` admits another organization's ledger, the hub writes most
-  events of every organization (tasks, memory, graph, tokens, deliverables,
-  approvals) to the default organization's ledger. Most families strip labels
-  and free text for other organizations at write time; deliverable events do
-  not. A default-organization `org` bundle therefore stubs, as
-  `cross_org_events`, every row the allow-list would export that is not
-  provably the default organization's. One ownership rule decides, from
+  Until `org_guard` admits another organization's ledger, the hub writes
+  remaining unconverted families (memory, graph, tokens, and pre-migration
+  historical approval/deliverable rows) to the default organization's ledger.
+  New `agent.approval.*` (#3106) and `agent.deliverable.*` (#3107) events are
+  written to the affected row's own organization ledger and never enter a
+  default-organization `org` bundle (not even as stubs). For remaining
+  `ORG-EVENT-DEFAULT` rows and any pre-migration foreign rows in `default`, a
+  default-organization `org` bundle stubs, as `cross_org_events`, every row the
+  allow-list would export that is not provably the default organization's. One
+  ownership rule decides, from
   recorded facts only and never from live tables:
   1. a payload `org_id` decides;
   2. hub-level configuration (policy revisions, the MCP registry, OAuth,
@@ -192,9 +195,17 @@ What an `org` bundle still exposes, because the ledger rows must hash:
   window (`withheld > 0`, with receipts), `verdict.approvals` is `unverified`
   and `verdict.separation_of_duties` still refuses any self-approval while
   capping a passing result at `hub-asserted`. Deliverable events
-  (`agent.deliverable.*`) remain in `default` until task #3107, so a released
-  artifact in a non-default `org` bundle still reports
-  `release_status: "not_provable_in_org_bundle"` (never `"unreleased"`) and
+  (`agent.deliverable.*`) are likewise written to the deliverable's own
+  organization ledger (#3107): when `withheld.classes.deliverables_in_default_ledger`
+  is `0` (absent), a non-default `org` bundle verifies artifact bindings,
+  release state, and index completeness (`artifact_index_incomplete`) by the
+  same rules as `default` (`verified`, `hub-asserted` when run links or policy
+  citations are unbound, or `not-applicable` when empty), and refuses forged
+  `release_status: "not_provable_in_org_bundle"` (`broken_artifact_trace`).
+  Only when pre-migration deliverable or approval rows sit in `default`
+  (`deliverables_in_default_ledger > 0` or `approvals_in_default_ledger > 0`)
+  does a non-default `org` bundle emit `release_status: "not_provable_in_org_bundle"`
+  (never `"unreleased"`), and when `deliverables_in_default_ledger > 0`,
   `verdict.artifacts` remains `unverified`.
 
 ## Bundle layout

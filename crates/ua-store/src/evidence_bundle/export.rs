@@ -24,7 +24,8 @@ use super::anchor::{
 };
 use super::canonical::{empty_org_chain_hash, org_chain_fold, sha256_hex, to_canonical_bytes};
 use super::egress::{
-    CLASS_CROSS_ORG_EVENTS, CLASS_SCANNER_WITHHELD, EgressFilter, LedgerEgressAction, find_forbidden_in_text,
+    CLASS_APPROVALS_IN_DEFAULT_LEDGER, CLASS_CROSS_ORG_EVENTS, CLASS_DELIVERABLES_IN_DEFAULT_LEDGER,
+    CLASS_SCANNER_WITHHELD, EgressFilter, LedgerEgressAction, find_forbidden_in_text,
     find_forbidden_in_value, ledger_row_stub_class, parse_strict_json,
 };
 use super::export_schema::is_safe_label;
@@ -294,12 +295,20 @@ pub fn export_bundle_anchored(
     // frozen export snapshot (captured live when none was stored), so a
     // re-export after deletes stays byte-identical. Counts are scoped to the
     // bundle window and, for `org` bundles, to the organization.
+    let mut has_legacy_deliverables = false;
+    let mut has_legacy_approvals = false;
     for (class, n) in snapshot.withheld_in_window(
         ledger_data.start_excl_ts.as_deref(),
         &ledger_data.cutoff_ts,
         ledger_data.seq_bounds,
         &ledger_data.redacted_ulids,
     ) {
+        if class == CLASS_DELIVERABLES_IN_DEFAULT_LEDGER && n > 0 {
+            has_legacy_deliverables = true;
+        }
+        if class == CLASS_APPROVALS_IN_DEFAULT_LEDGER && n > 0 {
+            has_legacy_approvals = true;
+        }
         filter.record_withheld(&class, n);
     }
 
@@ -365,6 +374,8 @@ pub fn export_bundle_anchored(
             timeline: &timeline,
             revised_pos: &revised_pos,
             complete_from_genesis,
+            has_legacy_deliverables,
+            has_legacy_approvals,
             id_mapper: &id_mapper,
             snapshot: &snapshot,
         },
@@ -607,6 +618,8 @@ struct ArtifactInputs<'a> {
     /// `bundle_complete_from_genesis`: a revision with no release event was
     /// never released.
     complete_from_genesis: bool,
+    has_legacy_deliverables: bool,
+    has_legacy_approvals: bool,
     id_mapper: &'a IdMapper<'a>,
     snapshot: &'a ExportSnapshot,
 }
@@ -1216,16 +1229,18 @@ fn collect_artifacts(
         return Ok((Vec::new(), BTreeMap::new()));
     }
     let has_files = table_exists(conn, "deliverable_files")?;
-    // A non-default organization's approval events sit in the default ledger
-    // (ORG-EVENT-DEFAULT), so its `org` bundle can never prove a release.
-    let org_bundle_without_approvals =
+    let is_non_default_org =
         inp.class == CheckpointClass::Org && inp.org_id.is_some_and(|o| o != DEFAULT_ORG);
-    // Such a bundle carries no deliverable row naming a hub revision id, so
-    // its entries carry organization-local ordinals (`local_revision_id`).
-    // Once it does carry them (its own ledger), the raw ids are already in
-    // its payloads and the verifier needs them to match each row.
-    let ordinal_revision_ids =
-        org_bundle_without_approvals && inp.revised_pos.is_empty() && inp.releases.is_empty();
+    let allow_not_provable = is_non_default_org && (inp.has_legacy_deliverables || inp.has_legacy_approvals);
+    // A pre-migration non-default org bundle with zero in-org deliverable rows
+    // carries organization-local ordinals (`local_revision_id`). Once the
+    // organization writes migrated deliverable events to its own ledger, the
+    // raw revision ids are already in its hash-verified payloads and the
+    // verifier matches each index entry against them.
+    let ordinal_revision_ids = is_non_default_org
+        && inp.has_legacy_deliverables
+        && inp.revised_pos.is_empty()
+        && inp.releases.is_empty();
 
     let sql = match inp.org_id {
         Some(_) => {
@@ -1384,7 +1399,7 @@ fn collect_artifacts(
             ReleaseState::NoEvent
                 if !inp.complete_from_genesis && inp.snapshot.has_live_release(rev_row_id) =>
             {
-                if org_bundle_without_approvals {
+                if allow_not_provable {
                     RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE
                 } else {
                     RELEASE_NOT_IN_BUNDLE

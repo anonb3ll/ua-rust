@@ -39,9 +39,9 @@ use super::anchor::{
 };
 use super::canonical::{empty_org_chain_hash, org_chain_fold, sha256_hex};
 use super::egress::{
-    CLASS_APPROVALS_IN_DEFAULT_LEDGER, CLASS_CROSS_ORG_EVENTS, STUB_CLASSES, WithheldReport,
-    find_forbidden_in_text, find_forbidden_in_value, ledger_row_stub_class, parse_strict_json,
-    parse_strict_json_bytes,
+    CLASS_APPROVALS_IN_DEFAULT_LEDGER, CLASS_CROSS_ORG_EVENTS, CLASS_DELIVERABLES_IN_DEFAULT_LEDGER,
+    STUB_CLASSES, WithheldReport, find_forbidden_in_text, find_forbidden_in_value, ledger_row_stub_class,
+    parse_strict_json, parse_strict_json_bytes,
 };
 use super::export_schema::{CLASS_FREE_TEXT_PAYLOAD, CLASS_UNLISTED_PAYLOAD};
 use super::{
@@ -1981,6 +1981,7 @@ pub fn verify_bundle_dir_with_limits(
         &timeline,
         &receipts,
         &policy_revisions,
+        &withheld,
         policy_absence_provable,
     )
     .is_err()
@@ -4149,6 +4150,7 @@ fn verify_artifact_traces(
     timeline: &PolicyTimeline,
     receipts: &BTreeMap<i64, ApprovalReceipt>,
     policy_revisions: &[PolicyRevisionRecord],
+    withheld: &WithheldReport,
     complete_from_genesis: bool,
 ) -> Result<(), ()> {
     let history = ApprovalHistory::build(events);
@@ -4239,8 +4241,11 @@ fn verify_artifact_traces(
 
     let mut unbound = 0usize;
     let mut released_without_run = 0usize;
-    let org_without_approvals =
-        class == CheckpointClass::Org && bundle_org_id.is_some_and(|o| o != DEFAULT_ORG);
+    let is_non_default_org = class == CheckpointClass::Org && bundle_org_id.is_some_and(|o| o != DEFAULT_ORG);
+    let legacy_deliverables =
+        withheld.classes.get(CLASS_DELIVERABLES_IN_DEFAULT_LEDGER).copied().unwrap_or(0);
+    let legacy_approvals = withheld.classes.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER).copied().unwrap_or(0);
+    let allow_not_provable = is_non_default_org && (legacy_deliverables > 0 || legacy_approvals > 0);
 
     for art in artifacts {
         if art.task_id <= 0 {
@@ -4404,7 +4409,7 @@ fn verify_artifact_traces(
             ReleaseState::Revoked => art.release_status == RELEASE_REVOKED,
             ReleaseState::ApprovalNotInBundle => {
                 art.release_status == RELEASE_NOT_IN_BUNDLE
-                    || (org_without_approvals && art.release_status == RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE)
+                    || (allow_not_provable && art.release_status == RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE)
             }
             // A bundle complete from genesis holds every release event: no
             // event means never released.
@@ -4446,13 +4451,14 @@ fn verify_artifact_traces(
                         format!("carries approval_id but release_status is {:?}", art.release_status),
                     );
                 }
-                if art.release_status == RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE && !org_without_approvals {
+                if art.release_status == RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE && !allow_not_provable {
                     return refuse_trace(
                         verdict,
                         art,
                         "broken_artifact_trace",
                         "release_status",
-                        "not_provable_in_org_bundle is valid only in a non-default organization's org bundle"
+                        "not_provable_in_org_bundle is valid only in a non-default organization's org bundle \
+                         with pre-migration default-ledger deliverable or approval events"
                             .into(),
                     );
                 }
@@ -4594,16 +4600,16 @@ fn verify_artifact_traces(
     if policy_unbound > 0 {
         notes += &format!("; hub-asserted: {policy_unbound} policy citation(s) the bundle cannot prove");
     }
-    verdict.artifacts = if org_without_approvals {
-        // A non-default organization's deliverable rows sit in the default
-        // ledger (ORG-EVENT-DEFAULT): this bundle cannot show which artifacts
-        // exist, so the index can be neither checked for completeness nor
-        // read as "no artifact".
+    verdict.artifacts = if is_non_default_org && legacy_deliverables > 0 {
+        // Pre-migration deliverable rows of this organization sit in the default
+        // ledger (ORG-EVENT-DEFAULT), so this bundle cannot prove completeness
+        // of the artifact index across those legacy rows.
         ClaimReport::new(
             ClaimStatus::Unverified,
             format!(
-                "not covered: this organization's deliverable rows sit in the default ledger, so the index's \
-                 {} entr{} cannot be checked for completeness",
+                "not covered: {legacy_deliverables} pre-migration deliverable revision(s) of this \
+                 organization sit in the default ledger ({CLASS_DELIVERABLES_IN_DEFAULT_LEDGER}), so the \
+                 index's {} entr{} cannot be checked for completeness",
                 artifacts.len(),
                 if artifacts.len() == 1 { "y" } else { "ies" }
             ),

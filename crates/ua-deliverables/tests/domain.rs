@@ -244,3 +244,205 @@ fn the_schema_keeps_revisions_immutable_ordered_and_in_their_organization() {
         .unwrap_err();
     assert_eq!(e.code(), "conflict", "{e}");
 }
+
+#[test]
+fn non_default_org_commit_and_file_deliverables_write_to_row_org() {
+    use ua_deliverables::files::{self, Release, ReleasePairs, Submission};
+
+    let db = db();
+    db.write(|tx| {
+        tx.execute(
+            "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
+             VALUES ('org-b', 'org-b', 'Org B', '[\"developer\",\"coordinator\",\"operator\"]', '2026-01-01T00:00:00Z')",
+            [],
+        )?;
+        tx.execute_batch(
+            "ALTER TABLE deliverable_releases ADD COLUMN requester_kind TEXT;
+             ALTER TABLE deliverable_releases ADD COLUMN requester_id TEXT;
+             ALTER TABLE deliverable_releases ADD COLUMN approver_kind TEXT;
+             ALTER TABLE deliverable_releases ADD COLUMN approver_id TEXT;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Commit deliverable create + revise in org-b.
+    let (d, created) = db
+        .write(|tx| {
+            ua_deliverables::create(
+                tx,
+                NewDeliverable {
+                    org_id: "org-b",
+                    task_id: 11,
+                    kind: Kind::Commit,
+                    title: "kestrel-commit",
+                    repo: REPO,
+                    by: "builder-b",
+                },
+            )
+        })
+        .unwrap();
+    assert!(created);
+    assert_eq!(d.org_id, "org-b");
+    let (_, rev1, recorded) = db
+        .write(|tx| {
+            ua_deliverables::record_revision(
+                tx,
+                NewRevision {
+                    org_id: "org-b",
+                    deliverable_id: d.id,
+                    commit: A,
+                    repo: REPO,
+                    summary: Some("initial"),
+                    producer: "builder-b",
+                },
+            )
+        })
+        .unwrap();
+    assert!(recorded);
+    let rev1_org: String = db
+        .read(|c| {
+            Ok(c.query_row("SELECT org_id FROM deliverable_revisions WHERE id = ?1", [rev1.id], |r| {
+                r.get(0)
+            })?)
+        })
+        .unwrap();
+    assert_eq!(rev1_org, "org-b");
+
+    // File deliverable submit (create + revise), authorize, complete, cancel, and tamper in org-b.
+    let (f1, rec1) = db
+        .write(|tx| {
+            files::submit(
+                tx,
+                Submission {
+                    org: "org-b",
+                    task_id: 12,
+                    title: "kestrel-file",
+                    source_path: "report.txt",
+                    bytes: b"v1",
+                    summary: Some("v1"),
+                    producer: "builder-b",
+                },
+            )
+        })
+        .unwrap();
+    assert!(rec1);
+    let (f2, rec2) = db
+        .write(|tx| {
+            files::submit(
+                tx,
+                Submission {
+                    org: "org-b",
+                    task_id: 12,
+                    title: "kestrel-file",
+                    source_path: "report.txt",
+                    bytes: b"v2",
+                    summary: Some("v2"),
+                    producer: "builder-b",
+                },
+            )
+        })
+        .unwrap();
+    assert!(rec2);
+    let rel1 = Release {
+        approval_id: 101,
+        revision_id: f1.revision.id,
+        requester: "builder-b".into(),
+        approver: "owner-b".into(),
+        destination: "v1.txt".into(),
+        root_identity: "root-b".into(),
+        staging_id: "stage-1".into(),
+        workflow_revision: 1,
+        ownership_generation: 1,
+        payload: Some(b"v1".to_vec()),
+        released_at: None,
+        cancelled_at: None,
+    };
+    let rel2 = Release {
+        approval_id: 102,
+        revision_id: f2.revision.id,
+        requester: "builder-b".into(),
+        approver: "owner-b".into(),
+        destination: "v2.txt".into(),
+        root_identity: "root-b".into(),
+        staging_id: "stage-2".into(),
+        workflow_revision: 2,
+        ownership_generation: 1,
+        payload: Some(b"v2".to_vec()),
+        released_at: None,
+        cancelled_at: None,
+    };
+    db.write(|tx| {
+        files::authorize(tx, &f1, &rel1, ReleasePairs::default())?;
+        files::complete(tx, &f1, &rel1)?;
+        files::authorize(tx, &f2, &rel2, ReleasePairs::default())?;
+        files::cancel(tx, &f2, &rel2, "owner-b")?;
+        files::record_tamper(tx, &f2, "builder-b")?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Every agent.deliverable.* row landed on org-b; zero on DEFAULT_ORG.
+    let (default_count, org_b_channels): (i64, Vec<String>) = db
+        .read(|c| {
+            let def: i64 = c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE channel LIKE 'agent.deliverable.%' AND org_id = ?1",
+                [DEFAULT_ORG],
+                |r| r.get(0),
+            )?;
+            let mut stmt = c.prepare(
+                "SELECT channel FROM event_log WHERE channel LIKE 'agent.deliverable.%' AND org_id = 'org-b' ORDER BY seq",
+            )?;
+            let chs = stmt.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
+            Ok((def, chs))
+        })
+        .unwrap();
+    assert_eq!(default_count, 0, "no org-b deliverable event may land on DEFAULT_ORG");
+    assert_eq!(
+        org_b_channels,
+        [
+            "agent.deliverable.created",
+            "agent.deliverable.revised",
+            "agent.deliverable.created",
+            "agent.deliverable.revised",
+            "agent.deliverable.revised",
+            "agent.deliverable.release_authorized",
+            "agent.deliverable.released",
+            "agent.deliverable.release_authorized",
+            "agent.deliverable.release_cancelled",
+            "agent.deliverable.tampered",
+        ]
+    );
+
+    // Unknown org still fails closed with unknown_organization.
+    let e = db
+        .write(|tx| {
+            ua_deliverables::create(
+                tx,
+                NewDeliverable {
+                    org_id: "missing-org",
+                    task_id: 99,
+                    kind: Kind::Commit,
+                    title: "nope",
+                    repo: REPO,
+                    by: "builder-b",
+                },
+            )
+        })
+        .unwrap_err();
+    assert_eq!(reason(&e), "unknown_organization", "{e}");
+
+    // Cross-org reads return None and cross-org revision inserts are blocked by trigger.
+    let cross = db.read(|c| ua_deliverables::deliverable(c, DEFAULT_ORG, d.id)).unwrap();
+    assert!(cross.is_none());
+    let e = db
+        .write(|tx| {
+            Ok(tx.execute(
+                "INSERT INTO deliverable_revisions (org_id, deliverable_id, rev_no, identity, producer, recorded_at) \
+                 VALUES ('default', ?1, 2, ?2, 'x', 'now')",
+                params![d.id, B],
+            )?)
+        })
+        .unwrap_err();
+    assert_eq!(e.code(), "conflict", "{e}");
+}
