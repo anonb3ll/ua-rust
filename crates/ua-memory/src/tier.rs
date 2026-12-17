@@ -12,11 +12,11 @@
 //! hash-chained ledger event (`agent.memory.promoted` / `agent.memory.demoted`)
 //! on the note's own organization ledger in the same write transaction.
 
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use ua_core::{Caller, Config, UaError, UaResult};
 use ua_org::authz::{self, OrgRole};
-use ua_store::{Db, EventInput, ledger};
+use ua_store::{Db, EventInput, ledger, memory_tier};
 
 use super::note;
 use super::scope::{ReadScope, Visibility};
@@ -147,20 +147,10 @@ pub async fn set_tier(
         let ts = clock.now();
         match tier {
             KnowledgeTier::Canonical => {
-                tx.execute(
-                    "UPDATE memory SET knowledge_tier = 'canonical', promoted_by = ?1, promoted_at = ?2, \
-                     promoted_reason = ?3, updated_at = ?2, updated_by = ?1 \
-                     WHERE id = ?4 AND org_id = ?5",
-                    params![actor, ts, reason, id, org],
-                )?;
+                memory_tier::promote(tx, &org, &id, &actor, &ts, reason.as_deref())?;
             }
             KnowledgeTier::Learned => {
-                tx.execute(
-                    "UPDATE memory SET knowledge_tier = 'learned', promoted_by = NULL, promoted_at = NULL, \
-                     promoted_reason = NULL, updated_at = ?1, updated_by = ?2 \
-                     WHERE id = ?3 AND org_id = ?4",
-                    params![ts, actor, id, org],
-                )?;
+                memory_tier::demote(tx, &org, &id, &actor, &ts)?;
             }
         }
 
