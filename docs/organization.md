@@ -1545,33 +1545,36 @@ token issuance off until these proofs pass.
     no one can approve it until memberships exist; and its drop file is
     written and read only for the default organization's callers, since
     the workspace it lives in is the hub's.
-  - **Events.** Message and mailbox events are `ORG-EVENT-DEFAULT` sites.
-    Another organization's `agent.message.*` event keeps the payload's
-    shape with only hub-minted ids, the act, the hop and flags: body,
-    typed handoff, every label, the conversation id, `reply_to`,
-    `event_id`, the client id, `task_id` and `delegation_id` (unchecked
-    integers the sender chooses) are `null`; the originator is `system`,
-    and it has no episode or causal parent.
-    The message itself is kept on its index row (`org_payload`), which only
-    its organization reads; a default-organization row leaves it `NULL`
-    and reads its event as before. Another organization's
-    `agent.mailbox.read` / `.acked` names no mailbox or client id and uses
-    `system`. Another organization's `agent.conversation.handoff` names no
-    actor (`by` is `null`, the originator `system`) and records its
-    conversation as `org/<digest of (organization, conversation id)>`,
-    with the dedupe key `conversation-handoff:org/<digest of
-    (organization, conversation id, task, actor)>`; `conversation_handoffs`
-    matches that organization's digest only, so a default reader who
-    reuses a leaked conversation id finds none of its rows. The digest is
-    not keyed: whoever knows both the organization id and the
-    conversation id can recompute it. The default organization's events
-    and keys are unchanged (`conversation_id` itself,
+  - **Events.** Message (`agent.message.*`) and mailbox
+    (`agent.mailbox.read` / `.acked`) events live in each organization's own
+    ledger partition (`#3153`, `ua-rust#438`), carrying full metadata for their
+    organization (sender or mailbox originator, episode, causal parent,
+    `task_id`, `delegation_id`, `handoff`, and client id). Rows without
+    message retention leave `message_index.org_payload` `NULL` and read their
+    payload directly from the org-partitioned `event_log` row; when message
+    retention is enabled for an organization, minimization nulls `body` and
+    `handoff` in the append-only ledger for every organization and keeps the
+    full retrievable payload on `message_index.org_payload` (also kept for
+    pre-migration rows). `agent.conversation.handoff` remains an
+    `ORG-EVENT-DEFAULT` site: another organization's row names no actor (`by`
+    is `null`, originator `system`) and records its conversation as
+    `org/<digest of (organization, conversation id)>`, with the dedupe key
+    `conversation-handoff:org/<digest of (organization, conversation id, task,
+    actor)>`; `conversation_handoffs` matches that organization's digest only,
+    so a default reader who reuses a leaked conversation id finds none of its
+    rows. The digest is not keyed: whoever knows both the organization id and
+    the conversation id can recompute it. The default organization's
+    `agent.conversation.handoff` events and keys are unchanged
+    (`conversation_id` itself,
     `conversation-handoff:<cid>:<task>:<actor>[:created]`), so they still
-    deduplicate. Accepted edge of `VISIBLE_EVENT`: a writer sees its own
-    rows by originator, so a default-organization reader whose verified
-    label is `system` matches every redacted event another organization
-    wrote with the `system` originator. Those rows carry no content; no
-    agent should be issued the label `system`.
+    deduplicate. `VISIBLE_EVENT`'s writer-sees-own-write fallback is
+    org-scoped (`org_id = self.org AND originator = self.own`), so the
+    accepted edge — a default-organization reader whose verified label is
+    `system` matching redacted rows written by another organization with the
+    `system` originator — now applies only to `agent.conversation.handoff`
+    rows (and other remaining `ORG-EVENT-DEFAULT` channels) that stay redacted
+    in the default ledger. Those rows carry no content; no agent should be
+    issued the label `system`.
   - **Client ids.** The send's idempotency key is
     `message_send/<sender>/<id>` in the default organization and
     `org:<org>/message_send/<sender>/<id>` elsewhere, each part with `%`
@@ -1719,7 +1722,8 @@ token issuance off until these proofs pass.
   (`message_index.org_id`), so each notice is mailed within its own
   organization: to the command's owner, an agent of that organization, in
   that organization's mailbox (its owner session looked up there), with the
-  message event's content kept out of the default ledger. A notice is never
+  message event written to that organization's ledger partition rather than
+  the default ledger (`#3153`). A notice is never
   mailed through another organization's mailbox. (Before that follow-up,
   another organization's notice was only recorded, unsent; such a row is
   sent by the next sweep.) The doctor counts another organization's notices
