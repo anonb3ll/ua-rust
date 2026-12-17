@@ -2868,10 +2868,11 @@ async fn second_organization_factory_phase1_and_measured_blockers() {
         "git_merge_task must pass the org workspace gate for a configured org: {merge_err}"
     );
 
-    // #3102: `require_same_org` is organization equality now, so a non-default
-    // organization's writer gets past the old `org_mismatch` ceiling and the
-    // workflow-record rule; the next measured gate is the missing repository
-    // binding for its project (`repo_unbound` until the project binds a repo).
+    // #3102 + #3107: before binding a repo, `deliverable_create` stops at
+    // `repo_unbound`; once `org-b`'s project binds a repo, `deliverable_create`
+    // and `deliverable_revise` succeed in `org-b`, append `agent.deliverable.*`
+    // strictly to `org-b`'s ledger (zero rows on `default`), and stay hidden
+    // from `default`.
     s.must(&s.builder(), "task_claim", json!({ "id": task_id })).await;
     let del_err = s
         .call(
@@ -2882,6 +2883,58 @@ async fn second_organization_factory_phase1_and_measured_blockers() {
         .await
         .expect_err("org-b deliverable_create stops at the unbound project until a repo is bound");
     assert_eq!(reason(&del_err), "repo_unbound", "unexpected deliverable refusal: {del_err}");
+
+    s.th.state
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO project_repo_bindings (org_id, project, repo, default_branch, bound_by, bound_at) \
+                 VALUES (?1, 'default', ?2, 'main', 'b-owner', '2026-01-01T00:00:00+00:00')",
+                rusqlite::params![OTHER_ORG, REPO],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let deliv = s
+        .must(
+            &s.builder(),
+            "deliverable_create",
+            json!({ "task_id": task_id, "title": "org-b changelog generator" }),
+        )
+        .await;
+    let deliv_id = deliv["deliverable"]["id"].as_i64().expect("org-b deliverable id");
+    let commit_sha = "b".repeat(40);
+    s.must(
+        &s.builder(),
+        "deliverable_revise",
+        json!({ "deliverable_id": deliv_id, "commit": commit_sha, "summary": "org-b initial" }),
+    )
+    .await;
+    let (default_deliv_events, org_b_deliv_events): (i64, Vec<String>) = s
+        .th
+        .state
+        .hub
+        .db()
+        .read(|c| {
+            let def: i64 = c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE channel LIKE 'agent.deliverable.%' AND org_id = 'default'",
+                [],
+                |r| r.get(0),
+            )?;
+            let mut stmt = c.prepare(
+                "SELECT channel FROM event_log WHERE channel LIKE 'agent.deliverable.%' AND org_id = ?1 ORDER BY seq",
+            )?;
+            let b = stmt.query_map([OTHER_ORG], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
+            Ok((def, b))
+        })
+        .unwrap();
+    assert_eq!(default_deliv_events, 0, "org-b deliverable events must not land on default ledger");
+    assert_eq!(org_b_deliv_events, ["agent.deliverable.created", "agent.deliverable.revised"]);
+    let default_lead =
+        caller_in(SCENARIO_ORG, "lead-1", ActorKind::Agent, Profile::Coordinator, Transport::Mcp);
+    let cross_get = s.call(&default_lead, "deliverable_get", json!({ "id": deliv_id })).await;
+    assert_eq!(cross_get.unwrap_err().code(), "not_found");
 }
 
 /// L2 (#2792): Scenario-level cross-organization isolation probes on one hub

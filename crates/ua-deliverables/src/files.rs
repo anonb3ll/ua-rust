@@ -81,7 +81,7 @@ pub fn submit(tx: &mut WriteTx<'_>, input: Submission<'_>) -> UaResult<(FileRevi
             ledger::append(
                 tx,
                 EventInput::new(
-                    DEFAULT_ORG,
+                    org,
                     CREATED,
                     json!({
                         "org_id": org, "task_id": input.task_id, "deliverable_id": id, "kind": "file",
@@ -130,7 +130,7 @@ pub fn submit(tx: &mut WriteTx<'_>, input: Submission<'_>) -> UaResult<(FileRevi
     )?;
     ledger::append(
         tx,
-        EventInput::new(DEFAULT_ORG, REVISED, json!({
+        EventInput::new(org, REVISED, json!({
             "org_id": org, "task_id": input.task_id, "deliverable_id": id, "kind": "file",
             "revision_id": revision_id, "rev_no": rev_no, "identity": identity, "size_bytes": input.bytes.len(),
         }))
@@ -246,7 +246,7 @@ pub fn authorize(
             release.root_identity, release.staging_id, release.workflow_revision, release.ownership_generation,
             release.payload, pairs.requester.0, pairs.requester.1, pairs.approver.0, pairs.approver.1],
     )?;
-    release_event(tx, file, release, AUTHORIZED, &release.requester)
+    release_event(tx, org, file, release, AUTHORIZED, &release.requester)
 }
 
 pub fn complete(tx: &mut WriteTx<'_>, file: &FileRevision, release: &Release) -> UaResult<String> {
@@ -261,7 +261,7 @@ pub fn complete(tx: &mut WriteTx<'_>, file: &FileRevision, release: &Release) ->
     if changed != 1 {
         return Err(UaError::conflict("release is already complete"));
     }
-    release_event(tx, file, release, RELEASED, &release.requester)?;
+    release_event(tx, org, file, release, RELEASED, &release.requester)?;
     Ok(now)
 }
 
@@ -277,12 +277,13 @@ pub fn cancel(tx: &mut WriteTx<'_>, file: &FileRevision, release: &Release, by: 
     if changed != 1 {
         return Err(UaError::conflict("release is no longer pending"));
     }
-    release_event(tx, file, release, CANCELLED, by)?;
+    release_event(tx, org, file, release, CANCELLED, by)?;
     Ok(now)
 }
 
 fn release_event(
     tx: &mut WriteTx<'_>,
+    org: &str,
     file: &FileRevision,
     release: &Release,
     channel: &str,
@@ -290,7 +291,7 @@ fn release_event(
 ) -> UaResult<()> {
     ledger::append(
         tx,
-        EventInput::new(DEFAULT_ORG, channel, json!({
+        EventInput::new(org, channel, json!({
             "task_id": file.deliverable.task_id, "deliverable_id": file.deliverable.id,
             "revision_id": file.revision.id, "sha256": file.revision.identity, "size_bytes": file.size_bytes,
             "approval_id": release.approval_id, "approver": release.approver,
@@ -302,11 +303,11 @@ fn release_event(
 }
 
 pub fn record_tamper(tx: &mut WriteTx<'_>, file: &FileRevision, requester: &str) -> UaResult<()> {
-    row_org(tx, &file.deliverable.org_id)?;
+    let org = row_org(tx, &file.deliverable.org_id)?;
     ledger::append(
         tx,
         EventInput::new(
-            DEFAULT_ORG,
+            org,
             TAMPERED,
             json!({
                 "task_id": file.deliverable.task_id, "deliverable_id": file.deliverable.id,

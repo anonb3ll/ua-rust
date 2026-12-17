@@ -75,6 +75,11 @@ pub const CLASS_UNPARSEABLE_PAYLOAD: &str = "unparseable_payload";
 /// default organization's ledger (`ORG-EVENT-DEFAULT`), so an `org` bundle for
 /// that organization cannot carry their receipts.
 pub const CLASS_APPROVALS_IN_DEFAULT_LEDGER: &str = "approvals_in_default_ledger";
+/// Deliverable revisions of a non-default organization whose pre-migration
+/// ledger events sit in the default organization's ledger (`ORG-EVENT-DEFAULT`),
+/// so an `org` bundle for that organization cannot prove artifact index
+/// completeness or release state from its own ledger.
+pub const CLASS_DELIVERABLES_IN_DEFAULT_LEDGER: &str = "deliverables_in_default_ledger";
 
 /// A row the backstop pattern scanner flagged (a token, key or credential
 /// pattern in a row the allow-list would otherwise export). Stubbed and

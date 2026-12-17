@@ -57,14 +57,21 @@ struct CancelArgs {
     approval_id: i64,
 }
 
-fn require_file_caller(caller: &Caller) -> UaResult<()> {
-    if caller.org_id != ua_core::DEFAULT_ORG {
-        return Err(crate::families::workspace::workspace_org_unsupported());
-    }
+fn require_verified_file_caller(caller: &Caller) -> UaResult<()> {
     if ua_org::authz::verified_label(caller).is_none() {
         return Err(UaError::Unauthenticated("file deliverables require a verified agent or human".into()));
     }
     Ok(())
+}
+
+/// File releases share a single flat hub-wide `deliverable_release_root`, so
+/// release/cancel/verify remain restricted to `DEFAULT_ORG` until per-org
+/// release roots exist (see `docs/org-deliverable-events.md`, task #3107).
+fn require_default_org_release(caller: &Caller) -> UaResult<()> {
+    if caller.org_id != ua_core::DEFAULT_ORG {
+        return Err(crate::families::workspace::workspace_org_unsupported());
+    }
+    require_verified_file_caller(caller)
 }
 
 fn destination_name(name: &str) -> UaResult<()> {
@@ -106,7 +113,7 @@ fn require_live(task: &serde_json::Map<String, Value>) -> UaResult<()> {
 }
 
 async fn submit(ctx: ToolCtx, a: SubmitArgs) -> UaResult<Value> {
-    require_file_caller(&ctx.caller)?;
+    require_verified_file_caller(&ctx.caller)?;
     let id = positive(a.task_id, "task_id")?;
     let title = ua_deliverables::title(&a.title)?;
     let summary = ua_deliverables::summary(a.summary.as_deref())?;
@@ -138,7 +145,7 @@ async fn submit(ctx: ToolCtx, a: SubmitArgs) -> UaResult<Value> {
 }
 
 async fn verify(ctx: ToolCtx, a: VerifyArgs) -> UaResult<Value> {
-    require_file_caller(&ctx.caller)?;
+    require_default_org_release(&ctx.caller)?;
     let id = positive(a.revision_id, "revision_id")?;
     let db = ctx.hub.db().clone();
     db.read_async(move |conn| {
@@ -328,7 +335,7 @@ fn release_output(file: &FileRevision, r: &Release, at: String, created: bool) -
 }
 
 async fn release(ctx: ToolCtx, a: ReleaseArgs) -> UaResult<Value> {
-    require_file_caller(&ctx.caller)?;
+    require_default_org_release(&ctx.caller)?;
     positive(a.revision_id, "revision_id")?;
     destination_name(&a.destination)?;
     let db = ctx.hub.db().clone();
@@ -417,7 +424,7 @@ async fn release(ctx: ToolCtx, a: ReleaseArgs) -> UaResult<Value> {
 }
 
 async fn cancel_release(ctx: ToolCtx, a: CancelArgs) -> UaResult<Value> {
-    require_file_caller(&ctx.caller)?;
+    require_default_org_release(&ctx.caller)?;
     ctx.require_org_operator(&ctx.caller.org_id)?;
     let approval_id = positive(a.approval_id, "approval_id")?;
     let db = ctx.hub.db().clone();
