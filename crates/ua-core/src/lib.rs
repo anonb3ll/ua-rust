@@ -17,7 +17,8 @@ pub mod safety;
 pub mod time;
 
 pub use config::{
-    Config, MemoryConfig, RetentionConfig, RetentionPolicy, SlackIdentity, TelemetryConfig, redact_url_origin,
+    Config, DEFAULT_SYNC_GUARD_MAX_SHARE, DEFAULT_SYNC_GUARD_MIN_REMOVED, MemoryConfig, RetentionConfig,
+    RetentionPolicy, SlackIdentity, SyncGuardConfig, TelemetryConfig, redact_url_origin,
 };
 pub use error::{UaError, UaResult};
 pub use identity::{ActorKind, Caller};

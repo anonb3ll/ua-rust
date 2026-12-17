@@ -479,6 +479,7 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
     stub_family("agent.session"),
     stub_family("agent.slack"),
     stub_family("agent.state"),
+    stub_family("agent.sync"),
     stub_family("agent.task"),
     stub_family("agent.token"),
     stub_family("agent.ui"),

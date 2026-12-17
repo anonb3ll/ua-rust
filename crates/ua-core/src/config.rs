@@ -217,6 +217,8 @@ pub struct Config {
     pub embed_model: String,
     /// Memory embedder backend configuration (`[memory]` table).
     pub memory: MemoryConfig,
+    /// Fail-safe thresholds for bulk source-replacement operations (`[sync_guard]` table, task #3119).
+    pub sync_guard: SyncGuardConfig,
 
     /// Operator-owned trace export configuration.
     pub telemetry: TelemetryConfig,
@@ -690,6 +692,45 @@ impl Default for MemoryConfig {
 /// Valid `[memory].embedder` values.
 pub const MEMORY_EMBEDDER_MODES: &[&str] = &["auto", "local", "ollama", "openai_compat", "off"];
 
+/// Default minimum removed items before the sync fail-safe share threshold trips.
+pub const DEFAULT_SYNC_GUARD_MIN_REMOVED: usize = 10;
+/// Default maximum removed share of current live items before refusing replacement.
+pub const DEFAULT_SYNC_GUARD_MAX_SHARE: f64 = 0.75;
+
+/// Fail-safe thresholds for bulk source-replacement operations (`[sync_guard]`
+/// table, task #3119).
+///
+/// A replacement that would remove strictly more than `min_removed` items AND
+/// strictly more than `max_share` of the source's current live items is
+/// refused with no mutation unless an explicit `force` override is passed.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SyncGuardConfig {
+    /// Minimum removed items before the share check can refuse (default `10`).
+    pub min_removed: usize,
+    /// Maximum allowed removed share of current live items in `[0.0, 1.0]` (default `0.75`).
+    pub max_share: f64,
+}
+
+impl Default for SyncGuardConfig {
+    fn default() -> Self {
+        Self { min_removed: DEFAULT_SYNC_GUARD_MIN_REMOVED, max_share: DEFAULT_SYNC_GUARD_MAX_SHARE }
+    }
+}
+
+impl SyncGuardConfig {
+    /// Validate that `max_share` is a finite fraction in `[0.0, 1.0]`.
+    pub fn check(&self) -> anyhow::Result<()> {
+        if !self.max_share.is_finite() || !(0.0..=1.0).contains(&self.max_share) {
+            anyhow::bail!(
+                "sync_guard.max_share = {:?}: must be a finite number between 0.0 and 1.0",
+                self.max_share
+            );
+        }
+        Ok(())
+    }
+}
+
 /// One Slack user the Slack routes accept, and the hub identity it acts as.
 /// Slack's `user_name` and display names are never used for identity: only
 /// this exact (`team_id`, `user_id`) pair.
@@ -968,6 +1009,7 @@ impl Default for Config {
             agent_workspaces: BTreeMap::new(),
             embed_model: "BAAI/bge-small-en-v1.5".into(),
             memory: MemoryConfig::default(),
+            sync_guard: SyncGuardConfig::default(),
             telemetry: TelemetryConfig::default(),
             embed_api_key_value: None,
             edition: "full".into(),
@@ -1275,6 +1317,7 @@ impl Config {
             });
         cfg.check_profiles()?;
         cfg.check_memory()?;
+        cfg.check_sync_guard()?;
         cfg.check_slack_identities()?;
         cfg.check_trusted_proxies()?;
         cfg.check_org_workspaces()?;
@@ -1382,6 +1425,11 @@ impl Config {
             );
         }
         Ok(())
+    }
+
+    /// Validate `[sync_guard]` settings.
+    pub fn check_sync_guard(&self) -> anyhow::Result<()> {
+        self.sync_guard.check()
     }
 
     /// Hub-side paths that no non-default organization's workspace root may
@@ -1538,15 +1586,25 @@ impl Config {
             // JSON-in-an-environment-variable form.
             fig = fig.merge(
                 Env::prefixed("UA_")
-                    .filter(|k| !k.as_str().to_ascii_lowercase().starts_with("telemetry_"))
+                    .filter(|k| {
+                        let lower = k.as_str().to_ascii_lowercase();
+                        !lower.starts_with("telemetry_") && !lower.starts_with("sync_guard_")
+                    })
                     .ignore(&[
                         "config",
                         "mcp_servers",
                         "slack_identities",
                         "embed_api_key",
+                        "sync_guard",
                         "telemetry",
                         "telemetry_otlp_headers",
                     ]),
+            );
+            // `[sync_guard]` table overrides: map ONLY the two supported keys.
+            fig = fig.merge(
+                Env::prefixed("UA_SYNC_GUARD_")
+                    .only(&["min_removed", "max_share"])
+                    .map(|k| format!("sync_guard.{}", k.as_str().to_ascii_lowercase()).into()),
             );
             // `[memory]` table overrides: map ONLY the five supported keys so
             // unrelated `UA_MEMORY_*` variables (e.g. from a shared Python hub

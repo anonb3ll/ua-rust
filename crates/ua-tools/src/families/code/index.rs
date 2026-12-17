@@ -3,17 +3,19 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use ua_core::safety::{DEPENDENCY_DIRS, HOOK_DIRS, readable_entry, resolve_in_root};
 use ua_core::{UaError, UaResult};
+use ua_store::code_symbols::{ReplaceSymbolsParams, SymbolRow, replace_scoped};
 use ua_store::{EventInput, ledger};
 
 use super::lang::{Lang, ParseFailure, SUPPORTED_LANGUAGES, Symbol, function_keyword, parse_symbols};
 use crate::families::workspace::beneath::{self, Kind};
 use crate::families::workspace::{ReadRefusal, Sandbox, read_regular, sandbox_default_only};
+use crate::policy;
 use crate::registry::{Registry, ToolCtx, blocking, tool};
 
 /// Directories never indexed, besides hook and dependency trees.
@@ -42,6 +44,12 @@ pub struct IndexArgs {
     /// Directory (or one file) to index, relative to the workspace root (default ".").
     #[serde(default = "dot")]
     pub path: String,
+    /// Override the sync fail-safe guard if re-indexing would remove more than
+    /// `sync_guard.min_removed` (default 10) AND more than `sync_guard.max_share`
+    /// (default 75%) of currently indexed symbols under this path. Overrides are
+    /// recorded on the organization's ledger (`agent.sync.failsafe_overridden`).
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -211,59 +219,9 @@ fn degraded_detail(failures: &BTreeMap<&'static str, usize>, sample: &[String]) 
     })
 }
 
-/// Replace the stored symbols of organization `org` under `prefix` with
-/// `files`. Returns rows written. An organization `orgs` does not hold is
-/// refused before anything changes, even when there is nothing to insert
-/// (the `code_symbols_org_exists` trigger only sees inserts).
-fn store(
-    tx: &rusqlite::Transaction<'_>,
-    org: &str,
-    ws: &str,
-    prefix: &str,
-    files: &[FileSymbols],
-) -> UaResult<usize> {
-    let known = tx.query_row("SELECT 1 FROM orgs WHERE id = ?1", [org], |_| Ok(())).optional()?.is_some();
-    if !known {
-        return Err(UaError::invalid(format!("unknown organization {org:?}; nothing was indexed")));
-    }
-    if prefix.is_empty() {
-        tx.execute("DELETE FROM code_symbols WHERE org_id = ?1 AND workspace = ?2", [org, ws])?;
-    } else {
-        tx.execute(
-            "DELETE FROM code_symbols WHERE org_id = ?1 AND workspace = ?2 \
-             AND (file_path = ?3 OR substr(file_path, 1, length(?3) + 1) = ?3 || '/')",
-            [org, ws, prefix],
-        )?;
-    }
-    let mut stmt = tx.prepare(
-        "INSERT INTO code_symbols (org_id, workspace, file_path, language, symbol_name, symbol_type, \
-         symbol_kind, parent_name, signature, docstring, line_no) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-    )?;
-    let mut n = 0;
-    for f in files {
-        for s in &f.symbols {
-            stmt.execute(rusqlite::params![
-                org,
-                ws,
-                f.rel,
-                f.language,
-                s.name,
-                s.sym_type,
-                s.kind,
-                s.parent,
-                s.signature,
-                s.docstring,
-                s.line_no as i64
-            ])?;
-            n += 1;
-        }
-    }
-    Ok(n)
-}
-
-pub(super) async fn index(ctx: &ToolCtx, path: String) -> UaResult<Value> {
+pub(super) async fn index(ctx: &ToolCtx, path: String, force: bool) -> UaResult<Value> {
     let sb = sandbox_default_only(ctx)?;
+    let thresholds = policy::loaded_sync_guard(ctx.hub.cfg())?;
     let ws = workspace_key(&sb);
     let sb2 = sb.clone();
     let scan = blocking(move || scan(&sb2, &path)).await?;
@@ -286,19 +244,50 @@ pub(super) async fn index(ctx: &ToolCtx, path: String) -> UaResult<Value> {
     });
     let by = ctx.caller.label.clone();
     let org = ctx.caller.org_id.clone();
-    let (ws2, prefix) = (ws.clone(), scan.prefix.clone());
+    let recorded_at = ctx.hub.cfg().clock.now();
+    let (ws2, prefix, shown2) = (ws.clone(), scan.prefix.clone(), shown_path.clone());
     let files = scan.files;
-    ctx.hub
+    let outcome = ctx
+        .hub
         .db()
         .write_async(move |tx| {
-            store(tx, &org, &ws2, &prefix, &files)?;
+            let rows: Vec<SymbolRow<'_>> = files
+                .iter()
+                .flat_map(|f| {
+                    f.symbols.iter().map(move |s| SymbolRow {
+                        file_path: f.rel.as_str(),
+                        language: f.language,
+                        symbol_name: s.name.as_str(),
+                        symbol_type: s.sym_type,
+                        symbol_kind: s.kind,
+                        parent_name: s.parent.as_deref(),
+                        signature: s.signature.as_str(),
+                        docstring: s.docstring.as_str(),
+                        line_no: s.line_no as i64,
+                    })
+                })
+                .collect();
+            let outcome = replace_scoped(
+                tx,
+                &ReplaceSymbolsParams {
+                    org_id: &org,
+                    workspace: &ws2,
+                    prefix: &prefix,
+                    shown_path: &shown2,
+                    force,
+                    actor: &by,
+                    recorded_at: &recorded_at,
+                    thresholds,
+                },
+                &rows,
+            )?;
             // ORG-EVENT-DEFAULT: the rows are the caller's organization's. The
             // event names DEFAULT_ORG, which is that organization for every
             // caller until memberships exist (the org_guard test holds every
             // event there). It must name the rows' organization in the same
             // change that lets a second organization have callers.
             ledger::append(tx, EventInput::new(ua_core::DEFAULT_ORG, "agent.code.indexed", event).by(by))?;
-            Ok(())
+            Ok(outcome)
         })
         .await?;
 
@@ -316,6 +305,10 @@ pub(super) async fn index(ctx: &ToolCtx, path: String) -> UaResult<Value> {
         "grammars": "statically linked: go, javascript (jsx), python, rust, typescript, tsx",
         "degraded": !scan.failures.is_empty(),
     });
+    if let Some(ulid) = outcome.decision.override_event_ulid() {
+        out["failsafe_overridden"] = json!(true);
+        out["override_event_ulid"] = json!(ulid);
+    }
     if !scan.failures.is_empty() {
         let detail = degraded_detail(&scan.failures, &scan.failed_files);
         out["warning"] = detail["warning"].clone();
@@ -639,7 +632,7 @@ async fn repo_map(ctx: ToolCtx, a: RepoMapArgs) -> UaResult<Value> {
     let (org, ws2) = (ctx.caller.org_id.clone(), ws.clone());
     let mut syms = ctx.hub.db().read_async(move |c| load_map_symbols(c, &org, &ws2)).await?;
     if syms.is_empty() {
-        index(&ctx, ".".into()).await?;
+        index(&ctx, ".".into(), false).await?;
         let (org, ws2) = (ctx.caller.org_id.clone(), ws.clone());
         syms = ctx.hub.db().read_async(move |c| load_map_symbols(c, &org, &ws2)).await?;
     }
@@ -661,9 +654,11 @@ pub fn register(r: &mut Registry) {
             "Index code symbols (classes, structs, traits, interfaces, functions, methods) under a \
              workspace directory with tree-sitter (Rust, Python, JS/JSX, TS/TSX, Go; grammars compiled \
              in). Skips VCS, dependency and build directories, gitignored paths and files over 1 MB, and \
-             replaces the stored symbols under that path. Returns {workspace, path, files_indexed, \
-             symbols_indexed, classes, functions, methods, languages, degraded, [warning]}.",
-            |ctx: ToolCtx, a: IndexArgs| async move { index(&ctx, a.path).await },
+             replaces the stored symbols under that path (guarded by the sync fail-safe: refuses if \
+             >10 symbols and >75% of the current scope would be removed unless force=true). Returns \
+             {workspace, path, files_indexed, symbols_indexed, classes, functions, methods, languages, \
+             degraded, [warning], [failsafe_overridden], [override_event_ulid]}.",
+            |ctx: ToolCtx, a: IndexArgs| async move { index(&ctx, a.path, a.force).await },
         )
         .family("code"),
     );
