@@ -1,0 +1,494 @@
+# Knowledge graph
+
+Status: **design (K0), no code.** Scope: the knowledge layer of track C
+(#2717), task #3142. This document is the review gate for the knowledge layer
+before code lands, in the same way [graph.md](graph.md) was for the graph store.
+A change to a shape it fixes goes through a ruling here first.
+
+Companions: [graph.md](graph.md) (the store this builds on),
+[memory.md](memory.md) (§4 links and entities, §5 graph leg, §6 context pack),
+[organization.md](organization.md) (tenancy, roles), and
+[evidence-export.md](evidence-export.md) (provenance).
+
+## Why
+
+`ua-graph` is a good **operational** graph. It has canonical node identity,
+closed and typed node and edge kinds, a tenant fence in the innermost
+predicate, immutable provenance, `[valid_from, valid_to)` validity with
+`as_of` reads, write-time cycle checks, and bounded `neighbors`, `k_hop`,
+`shortest_path` and Personalized PageRank (`seed_expand`). Tasks, goals and
+dependencies already live on it (C2a, C2b).
+
+It is not yet a **knowledge** graph. Checked against `main` at `dd75dae0`:
+
+| A knowledge graph needs | ua today |
+|---|---|
+| Canonical entities (people, projects, services, concepts) with names and aliases | Only domain objects (task, goal, agent, …). `memory_entity` is a string key `<kind>:<value>`, with no aliases and no merging. |
+| Entity resolution (one thing, many names) | None. |
+| Facts: subject, predicate, object, with evidence and confidence | Edges have kinds but no predicate vocabulary, no confidence and no evidence span. |
+| World time (when a fact was true) apart from record time (when ua learned it) | One interval. `valid_from` is the assertion time for every non-import write, so "the service moved region in March" cannot be stated in April. |
+| An ontology: classes, predicates, domain and range, cardinality | Closed `CHECK` lists, changed only by a schema part. #3121 is open at low priority. |
+| Ingestion: text in, entities and facts out | None. Vault links are walked from disk on every `vault_query`; memory notes write no edges. |
+| Graph retrieval in recall | The memory graph leg reports `"status": "disabled"` (`crates/ua-memory/src/search.rs`, "memory notes have no topical link graph"). Memory §4 and §5 are unbuilt. |
+| Global questions ("what are the main themes across this org?") | No clustering or summaries. |
+| Interchange | No export or import of the graph. |
+| A quality bar | The C1 benchmark measures latency and caps, not answer quality. |
+
+Peers have parts of this. Temporal knowledge-graph memory (Zep / Graphiti)
+separates world time from record time and invalidates facts instead of
+deleting them. GraphRAG and LightRAG cluster entities into communities and
+summarise them for global questions. Unity Ontology has a typed concept
+vocabulary, a draft-then-publish gate and per-link read filtering. All of them
+are single-tenant, and none has approvals, a hash-chained ledger, or
+visibility enforced before ranking. ua already has those. The aim of this
+design is to add the knowledge layer without giving any of them up.
+
+## The bar
+
+"Premiere" is defined by the acceptance tests, not by adjectives. The
+knowledge layer is done when all of these hold:
+
+1. **Cited answers.** Every fact returned carries its evidence (source
+   episode, span, extractor, confidence) and both time axes. A multi-hop
+   answer also returns the path that connects it.
+2. **Bitemporal.** `world_at` ("true when?") and `as_of` ("known when?") are
+   independent query parameters on every read, and both are reproducible.
+3. **Nothing is silently lost.** Merges, invalidations and retractions close
+   rows or add edges; they never delete. Every change appends a ledger event in
+   the same transaction.
+4. **The fence holds.** Organization, visibility and per-link filtering
+   (#3120) apply to entities, facts, evidence and community summaries alike,
+   before any cap, degree count or score.
+5. **Measured quality.** `ua kg bench` meets the floors in
+   [Evaluation](#evaluation) for extraction, resolution, multi-hop and temporal
+   QA, and latency. Each slice that touches quality gates on it.
+6. **Portable.** Export, then import into an empty organization, gives the same
+   entities and facts and no duplicates; drops are reported with reasons.
+
+## Layering
+
+```
+          ┌──────────────── knowledge layer (this document) ───────────────┐
+          │ ontology registry · entities + aliases · facts · episodes       │
+          │ resolution · extraction · communities · kg_search · interchange │
+          └─────────────────────────────┬───────────────────────────────────┘
+                                        │ GraphRepo (one store, graph.v2)
+          ┌─────────────────────────────┴───────────────────────────────────┐
+          │ operational graph (graph.md): task, goal, agent, run, memory_note│
+          │ vault_note, … closed kinds, domain-owned writers                 │
+          └──────────────────────────────────────────────────────────────────┘
+```
+
+- **One store.** The knowledge layer adds kinds, columns and side tables to
+  `graph_nodes` and `graph_edges`. It does not add a second edge store, for the
+  same reason as graph.md ruling 1.
+- **Operational kinds stay closed and domain-owned.** The knowledge layer never
+  writes `depends_on`, `serves_goal` or any other operational edge. An
+  operational node may be the subject or object of a fact ("task 412 is about
+  the billing service"), so the two layers join in one traversal.
+- **The ontology is open but governed.** New classes and predicates are rows in
+  a registry, versioned and published through a gate, not `CHECK` list
+  changes. Only the few structural kinds below are closed.
+
+## Ontology registry
+
+Absorbs #3121 (4a). Two tables, organization-scoped, versioned:
+
+- `kg_classes(org_id, id, name, parent_id, description, state, version, …)`.
+  Single inheritance, depth at most 8, acyclic.
+- `kg_predicates(org_id, id, name, inverse_name, domain_class_id,
+  range_class_id | range_datatype, cardinality, temporal, symmetric,
+  lifecycle, auto_accept, state, version, …)`.
+  - `cardinality`: `one` (functional: at most one live object per subject at a
+    given world time) or `many`.
+  - `temporal`: whether world time is meaningful (for example `works_on`) or
+    not (`born_in`).
+  - `lifecycle`: `topical` or `lineage`, with the same meaning as graph.md.
+  - `range_datatype` (string, integer, decimal, boolean, date, url, json)
+    makes the predicate literal-valued instead of entity-valued.
+  - `auto_accept`: whether a model-extracted fact for this predicate may
+    become `active` above the confidence threshold without review (default
+    false).
+- `state` is `draft` or `published`. Agents may write drafts. Publishing needs
+  the organization's operator role (or the org owner) and appends
+  `agent.kg.ontology_published`. Only published classes and predicates are
+  accepted on fact writes; a write naming a draft or unknown predicate is
+  refused (`unknown_predicate`), so typos cannot split traversals.
+- **Core pack.** Every organization starts with a published core:
+  `Person`, `Organization`, `Team`, `Project`, `Repository`, `Service`,
+  `Document`, `Concept`, `Decision`, `Event`, `Tool`, and predicates such as
+  `works_on`, `owns`, `depends_on_service`, `part_of`, `located_in`,
+  `decided`, `about`, `uses`, `alias_of`, `same_as`. Operational kinds are
+  declared as built-in classes (`Task`, `Goal`, `Agent`, `Run`, …) so they can
+  be a fact's domain or range.
+- Changes are additive. Retiring a predicate stops new writes; existing facts
+  stay readable. Renames keep the id.
+
+## Entities and resolution
+
+### Identity
+
+A new node kind `entity`. `external_id` is `<class_name>:<ULID>`, assigned at
+creation and never derived from a name, so renames do not move the node. The
+class is also stored in an indexed `class_id` column (not in `meta_json`),
+because class filters are on the hot path.
+
+Names live in a side table, not in the node:
+
+```
+graph_node_aliases(org_id, node_id, alias, alias_norm, kind, lang,
+                   source_kind, source_ref, asserted_by, created_at, retired_at)
+```
+
+`kind` is `label` (the preferred name, one live per node), `alias`, or `key`.
+A `key` is an exact external identifier (a repository URL, an e-mail domain, a
+package name, an agent id), unique among live keys in the organization.
+`alias_norm` is NFKC, case-folded and whitespace-collapsed, and is the
+match key. FTS5 (trigram) indexes `alias` for fuzzy candidates.
+
+`memory_entity` keys from memory §4 stay as they are (cheap, deterministic
+mention keys) and point at a resolved entity with a `refers_to` edge. A mention
+key that is not resolved yet still works for the memory graph leg, so §5 does
+not wait for resolution.
+
+### Resolution
+
+Resolution runs on every entity write from extraction or import, in tiers, and
+stops at the first tier that decides:
+
+1. **Key match.** Same live `key` in the organization: same entity. Automatic.
+2. **Exact normalised alias within one class.** Automatic when exactly one live
+   entity matches; when several do, step 4.
+3. **Candidates.** Trigram FTS over aliases plus cosine similarity of the
+   entity's description embedding (reusing the `ua-memory` embedder), top 10,
+   then a deterministic scorer (alias similarity, class compatibility, shared
+   neighbours, shared source episodes).
+4. **Decision.** At or above `merge_auto` (default 0.97, and only for tiers 1
+   and 2 unless the organization lowers it), merge. Between `merge_review`
+   (default 0.80) and `merge_auto`, create the new entity and a `same_as` edge
+   in `state = 'proposed'` for the review queue. Below, create a new entity.
+
+**Merging never deletes.** A merge asserts an active `same_as` edge from the
+merged node to the survivor and sets `merged_into` on the merged node. Reads
+follow `merged_into` (one hop; chains are collapsed on merge), so the old
+external id still resolves. Its aliases and facts are re-pointed by new rows,
+with the old rows closed. **Unmerge** closes the `same_as` edge and restores
+the closed rows, all in one transaction, with `agent.kg.entity_unmerged`.
+
+Who may merge: the resolver (automatic tiers), or an agent or person with
+write access to every fact being moved. A merge whose facts the caller cannot
+all see is refused (`merge_scope_denied`), so a merge cannot be used to probe
+hidden facts.
+
+## Facts
+
+### Shape
+
+A fact is an edge of kind `fact` with a predicate:
+
+- `predicate_id` (column, indexed): a published `kg_predicates` row whose
+  domain and range classes match the endpoints, or the write is refused
+  (`invalid_endpoint_class`).
+- `world_from`, `world_to` (columns, nullable): when the fact holds in the
+  world. `NULL` `world_from` means "unknown start"; `NULL` `world_to` means
+  "still true as far as we know".
+- `valid_from`, `valid_to`: unchanged from graph.md, and from now on named
+  **record time** in the docs: when ua believed the fact.
+- `confidence` (column, 0..1): the aggregated confidence of its sources.
+- `state`: `active` or `proposed` (graph.md allows `proposed` only for
+  `contradicts`; graph.v2 extends that to `fact` and `same_as`).
+
+Literal-valued facts (a service's port, a project's start date) go in
+`kg_literals(org_id, id, node_id, predicate_id, value_json, world_from,
+world_to, valid_from, valid_to, confidence, state, provenance…)` with the same
+rules, since an edge needs a node at both ends.
+
+Reifying every fact as a node was considered and rejected: it doubles the
+hops of every traversal and breaks PPR's edge-weight semantics. Evidence,
+which is the reason to reify, goes in a side table instead.
+
+### Evidence
+
+```
+graph_edge_sources(org_id, edge_id | literal_id, episode_id, span_json,
+                   extractor, extractor_version, confidence, created_at)
+```
+
+A fact may have many sources. Its `confidence` is `1 - Π(1 - c_i)` over live
+sources, capped at 0.99 for model-extracted facts. A source row is closed (not
+deleted) when its episode is replaced; a fact whose last live source closes is
+closed with it, unless a person asserted it directly.
+
+### Time and contradiction
+
+When a new fact is written for a `cardinality = one` predicate, and a live fact
+for the same subject and predicate has a different object and an overlapping
+world interval:
+
+- If the new fact's `world_from` is later than the old fact's, the old fact
+  is **invalidated**: a new row with `world_to = new.world_from` replaces it,
+  and the old row's record time closes. History stays readable with `as_of`.
+- Otherwise (same start, or the new fact is older), both stay and a proposed
+  `contradicts` edge goes to the contradiction workbench (memory §4).
+
+For `cardinality = many`, nothing is invalidated automatically.
+
+## Episodes and ingestion
+
+### Episodes
+
+A new node kind `episode`: one unit of source content, keyed
+`<source_kind>:<source_id>:<content_hash>`. Sources are memory notes, vault
+notes, task and pull-request comments, run summaries, and imported documents.
+An `episode` stores no text; it points at its source (`derived_from` edge to
+the `memory_note`, `vault_note`, `task` or `run` node, or an import reference).
+Visibility is the source's, read through the same choke point graph.md uses for
+`memory_note`.
+
+### Pipeline
+
+`kg_ingest` (tool and scheduled job) runs per source:
+
+1. **Hash gate.** Unchanged content is a no-op. Changed content creates a new
+   episode, and the old episode's sources close after the new extraction
+   commits.
+2. **Structural extractor** (deterministic, always on): `[[wikilinks]]` and
+   front-matter keys mapped through the ontology, task and pull-request
+   references, repository and branch names, agent ids, people from the
+   organization's membership, URLs and domains. Confidence 1.0 for keys,
+   0.9 for aliases.
+3. **Model extractor** (optional, off by default). One trait,
+   `Extractor`, with an OpenAI-compatible-endpoint implementation configured
+   like the embedder (`[kg.extract]`, key from an environment variable only).
+   The prompt carries the published ontology; the output is JSON validated
+   against it. Source text is fenced as untrusted, and extracted text is data,
+   never instructions. A fact from it is `proposed` unless its predicate has
+   `auto_accept` and its confidence is at least `accept_threshold`
+   (default 0.85).
+4. **Resolution** for every extracted entity, then fact writes, then source
+   rows, all in one write transaction per episode with one
+   `agent.kg.episode_ingested` event that lists counts.
+5. **Fail-safe** (#3119). Replacing a source that would close more than 10 of
+   its facts and more than 75% of them is refused unless forced, and a forced
+   run is ledgered.
+
+Caps per episode: 64 entities, 128 facts, 32 aliases per entity, 16 KiB of
+`span_json`. A cap hit truncates and reports; it never fails silently.
+
+## Retrieval
+
+### `kg_search`
+
+One tool for agents, with these legs:
+
+| Leg | Over | Notes |
+|---|---|---|
+| Lexical | FTS5 over aliases and a rendered fact sentence (`subject predicate object`) | Same scoring as memory's lexical leg |
+| Semantic | Entity description and fact sentence embeddings | Reuses the `ua-memory` embedder and chunk store pattern |
+| Graph | `seed_expand` PPR from the entities the first two legs matched | Hub cutoff, eligibility before caps (graph.md) |
+| Community | Summaries of the communities the seeds belong to | Only for `mode = "global"` |
+
+Fusion is reciprocal-rank fusion, as in memory. Parameters: `query`,
+`classes?`, `predicates?`, `world_at?`, `as_of?`, `mode` (`local` | `global`),
+`max_results`, `explain`. With `explain = true`, each result carries the
+shortest path from a seed and the evidence rows that support every hop.
+Evidence snippets are returned inside the same untrusted fence the context pack
+uses.
+
+Other read tools: `kg_entity_get` (label, aliases, class, facts grouped by
+predicate with both times, evidence counts, neighbours), `kg_entity_timeline`
+(facts ordered by world time), `kg_facts` (filter by subject, predicate,
+object, time), `kg_path` (explainable path between two entities).
+
+### Memory and context pack
+
+- **Memory §5 graph leg** is built on this layer: mention keys from §4 walk
+  `mentions` and, once resolved, `refers_to` into the entity layer. It joins
+  fusion at a lower weight than the content legs, as memory.md specifies. The
+  `"status": "disabled"` report goes away.
+- **Context pack** (memory §6, entity section from #3113) adds the top facts
+  about the entities in play, with evidence and world time, inside the pack's
+  fence.
+- `vault_query` reads indexed `vault_note` / `links_to` rows through
+  `seed_expand` (graph.md C2), keeping the disk walk as a fallback.
+
+## Communities
+
+For global questions. A scheduled job runs Leiden community detection over
+active, org-visible entity-to-entity facts (weights from confidence), and
+writes `community` nodes with `member_of` edges and a summary.
+
+- **Visibility.** Communities are computed only over facts readable by the
+  whole organization. Team and private facts never shape an organization-wide
+  community or its summary. Per-team communities are a later option, not a
+  default.
+- **Summaries.** Deterministic by default (top entities by PageRank, top
+  predicates, date range). A model summary is optional, labelled as generated,
+  and carries the ids of the facts it was given, so it can be checked.
+- **Versioned.** Each run closes the previous run's `member_of` edges and
+  writes new ones, so `as_of` shows the communities of the time.
+
+## Governance and security
+
+Everything in graph.md's security model applies. In addition:
+
+- **Writes.** Agents may write entities, aliases and proposed facts. Accepting
+  a proposed fact, publishing ontology, merging below `merge_auto` and forced
+  re-ingest need a reviewer: the operator role, or a seat the organization's
+  team spec gives `kg_curate`. A reviewer cannot accept a fact they asserted.
+- **Per-link filtering** (#3120) applies to facts: a fact whose other endpoint
+  or whose every source the reader cannot see is hidden, and the entity stays.
+- **Evidence follows its source.** A reader sees a source row only when they
+  can read its episode's source. A fact whose sources are all hidden is hidden
+  from that reader, even if its endpoints are visible.
+- **Ledger events:** `agent.kg.ontology_published`, `agent.kg.entity_created`,
+  `agent.kg.entity_merged`, `agent.kg.entity_unmerged`,
+  `agent.kg.fact_asserted`, `agent.kg.fact_accepted`,
+  `agent.kg.fact_invalidated`, `agent.kg.episode_ingested`,
+  `agent.kg.communities_rebuilt`. Outside the default organization they carry
+  ids and counts only, never labels or text (graph.md rule).
+- **Bounds.** All reads use graph.md's caps. `kg_search` adds at most 200
+  candidates per leg and 50 results. Ingest is limited per call (16 episodes)
+  and per organization per hour (configurable).
+- **Prompt injection.** Ingested text, aliases and summaries are data. They
+  are returned fenced and are never interpolated into an instruction position
+  of any prompt the hub builds, including the model extractor's.
+
+## Interchange
+
+Absorbs #3121 (4b), with the ordering that task settled:
+
+1. **Export** an organization's (or a class's) published ontology, entities,
+   aliases, facts and evidence references as JSON-LD, using PROV-O terms for
+   provenance and both time axes. Vocabulary also exports as Apache Ossie
+   YAML/JSON behind a versioned adapter.
+2. **Import** JSON-LD, and a plain JSONL shape (`entity`, `alias`, `fact`
+   records) for moving from other knowledge bases. Dry-run first; the report
+   lists created, merged (through resolution), and dropped records with
+   reasons. Imported rows carry `source_kind = 'import'` and may set historical
+   `valid_from` (graph.md rule).
+3. Turtle stays a specialist edge, export only, if someone needs it.
+
+The round trip is a test: export, import into an empty organization, export
+again, and compare.
+
+## Surfaces
+
+- **MCP tools** (through `Registry::call`, names final in K-slice PRs):
+  `kg_search`, `kg_entity_get`, `kg_entity_timeline`, `kg_facts`, `kg_path`,
+  `kg_fact_assert`, `kg_fact_review`, `kg_entity_merge`, `kg_entity_unmerge`,
+  `kg_ontology_get`, `kg_ontology_propose`, `kg_ontology_publish`,
+  `kg_ingest`, `kg_export`, `kg_import`. Read tools join the profiles that hold
+  `graph_neighbors`; write and review tools follow `graph_edge_assert`.
+- **HTTP and the TypeScript SDK** expose the same calls.
+- **Control Center:** an entity page (label, aliases, facts by predicate with a
+  timeline, evidence with source links, neighbours), a review queue (proposed
+  facts, proposed merges, draft ontology), and a bounded graph view of a
+  `kg_path` or `k_hop` result.
+- **CLI:** `ua kg ingest|search|export|import|bench`.
+
+## Evaluation
+
+`ua kg bench`, built like `ua memory bench` (fixtures in the bench harness,
+never in the shipped library):
+
+- **Fixture:** a synthetic organization corpus (memory notes, vault notes,
+  task comments) with ground-truth entities, aliases and facts, including
+  renames, merges, a moved service (world-time change), contradictions, and
+  private and team notes for leak tests.
+- **Metrics and initial floors** (set from the first measured run in K2 and
+  ratcheted, never lowered without a ruling here):
+
+| Metric | Initial floor |
+|---|---|
+| Structural extraction precision / recall | ≥ 0.98 / ≥ 0.95 |
+| Model extraction precision (accepted facts) | ≥ 0.90 |
+| Entity resolution pairwise F1 | ≥ 0.92 |
+| Multi-hop QA (2–3 hops) answer recall@10 with a valid cited path | ≥ 0.80 |
+| Temporal QA (`world_at` / `as_of`) accuracy | ≥ 0.90 |
+| Leak tests (hidden fact, source or member visible to a reader) | 0 |
+| `kg_search` p95 at 100k facts, warm, local leg set | ≤ 150 ms |
+| Memory recall with graph leg on vs off (LongMemEval-S slice) | no regression; report the delta |
+
+CI runs a small deterministic fixture; the full fixture runs on a pinned
+machine and is recorded on the slice PR (graph.md open question 2).
+
+## Schema (`graph.v2`)
+
+The `kind` lists are `CHECK` constraints, so adding kinds needs a table rebuild:
+a `graph.v2` schema part copies `graph_nodes` and `graph_edges` into new tables
+with the extended lists and columns, keeps every id, trigger and index, and
+records counts in `schema_procedures`. It runs once, in one transaction, and
+the C1 benchmark floor is re-run on the PR.
+
+- `graph_nodes.kind` adds `entity`, `episode`, `community`; new nullable
+  columns `class_id`, `merged_into`.
+- `graph_edges.kind` adds `fact`, `refers_to`, `same_as`, `derived_from`,
+  `member_of`; new nullable columns `predicate_id`, `world_from`, `world_to`,
+  `confidence`; `state = 'proposed'` allowed for `contradicts`, `fact`,
+  `same_as`.
+- New indexes: `(org_id, src_id, predicate_id, state, valid_to)`,
+  `(org_id, dst_id, predicate_id, state, valid_to)`, and
+  `(org_id, class_id)` on nodes.
+- New tables: `kg_classes`, `kg_predicates`, `graph_node_aliases` (+ FTS5),
+  `graph_edge_sources`, `kg_literals`, `kg_ingest_log`, and the embedding
+  tables for entity and fact sentences.
+- `GraphRepo` gains the matching primitives; `ua-graph` keeps the
+  algorithms. A second backend (graph.md) maps the new columns one to one.
+
+## Slices
+
+Each slice is one PR with its own tests, and the ones that touch quality gate
+on `ua kg bench`. Existing tasks are folded in, not duplicated.
+
+| Slice | Scope | Depends on | Gate |
+|---|---|---|---|
+| **K0** | This document. | — | Design read + steward diff read |
+| **K1** | `graph.v2` rebuild; ontology registry with the core pack; `kg_ontology_*` tools (#3121 4a). | K0 | Migration parity, C1 floors, refusal tests |
+| **K2** | Entities, aliases, keys, resolution tiers 1–2, merge and unmerge; `kg_entity_*` tools; `ua kg bench` harness and fixture. | K1 | ER floor, leak tests |
+| **K3** | Facts with predicate, world time, confidence, evidence; literals; invalidation and contradiction routing; `kg_fact_*`, `kg_facts`. | K2 | Temporal QA floor |
+| **K4** | Episodes, structural extractor, `kg_ingest` with hash gate and fail-safe (#3119); memory notes and vault notes as sources; vault `links_to` indexing (graph.md C2). | K3 | Structural extraction floors |
+| **K5** | Memory §4 mention store on `GraphRepo` and the §5 graph leg; `refers_to` from mention keys to entities. | K4 (§4 part may start after K1) | Memory bench no regression, leak tests |
+| **K6** | `kg_search` (four legs, fusion, `explain`), `kg_path`, context-pack facts section. | K4 | Multi-hop QA floor, latency floor |
+| **K7** | Model extractor (`Extractor` trait, OpenAI-compatible implementation, off by default), proposed-fact review queue; resolution tier 3. | K4 | Model-extraction precision floor, injection tests |
+| **K8** | Communities and summaries; `mode = "global"`. | K6 | Leak tests on summaries |
+| **K9** | Interchange: JSON-LD export and import, JSONL import, Ossie vocabulary export (#3121 4b). | K3 | Round-trip test |
+| **K10** | Control Center entity page, review queue, graph view; TypeScript SDK; `ua kg` CLI. | K6 | UI tests |
+
+#3120 (per-link read filtering) lands before K3 and K3 builds on it. #3118
+(modeled versus learned tier) maps onto fact `state` and reviewer acceptance:
+an accepted fact with a person's review is the modeled tier.
+
+## Decisions taken here
+
+1. One store; knowledge kinds are added to `graph_nodes` / `graph_edges` by a
+   rebuild, not a parallel store.
+2. Facts are edges with a predicate column, not nodes; evidence is a side
+   table.
+3. Bitemporal: world time is new columns; record time is the existing
+   validity interval.
+4. The ontology is data (registry with a publish gate), not `CHECK` lists.
+5. Entity identity is a ULID; names are aliases; merges are reversible edges.
+6. Deterministic extraction first and always on; model extraction is optional
+   and its output is proposed unless the predicate opts in.
+7. Communities and summaries see only organization-wide facts.
+
+## Open questions
+
+1. **Model extractor default.** Off by default (this document's assumption),
+   or on when an endpoint is configured?
+2. **Auto-accept.** Should any core predicate ship with `auto_accept = true`,
+   or does every model-extracted fact need review until the precision floor
+   has been met for a month?
+3. **Per-team communities.** Worth building in K8, or later?
+4. **Literal facts on operational nodes.** Allowed from K3 (for example a
+   task's estimate), or entity nodes only at first?
+
+## Non-goals
+
+- A reasoner (OWL, rules engine) or a general query language (SPARQL,
+  Cypher). Reads stay bounded tool calls.
+- A separate graph database. SQLite stays, with the second-backend mapping
+  graph.md describes.
+- Storing a model's answer as a fact without evidence rows.
+- Metrics over numeric data (#3123 is separate).
