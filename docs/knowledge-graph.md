@@ -23,13 +23,13 @@ It is not yet a **knowledge** graph. Checked against `main` at `dd75dae0`:
 
 | A knowledge graph needs | ua today |
 |---|---|
-| Canonical entities (people, projects, services, concepts) with names and aliases | Only domain objects (task, goal, agent, …). `memory_entity` is a string key `<kind>:<value>`, with no aliases and no merging. |
+| Canonical entities (people, projects, services, concepts) with names and aliases | Only domain objects (task, goal, agent, …). Memory has deterministic mention keys (`memory_entities`: task ids, branches, `project:` names, wikilinks; `memory.links.v1`, #3113, backfilled by #3124), but they are strings with no aliases, no class and no merging, and they are not in the graph store. |
 | Entity resolution (one thing, many names) | None. |
 | Facts: subject, predicate, object, with evidence and confidence | Edges have kinds but no predicate vocabulary, no confidence and no evidence span. |
 | World time (when a fact was true) apart from record time (when ua learned it) | One interval. `valid_from` is the assertion time for every non-import write, so "the service moved region in March" cannot be stated in April. |
 | An ontology: classes, predicates, domain and range, cardinality | Closed `CHECK` lists, changed only by a schema part. #3121 is open at low priority. |
 | Ingestion: text in, entities and facts out | None. Vault links are walked from disk on every `vault_query`; memory notes write no edges. |
-| Graph retrieval in recall | The memory graph leg reports `"status": "disabled"` (`crates/ua-memory/src/search.rs`, "memory notes have no topical link graph"). Memory §4 and §5 are unbuilt. |
+| Graph retrieval in recall | The memory graph leg reports `"status": "disabled"` (`crates/ua-memory/src/search.rs`, "memory notes have no topical link graph"). Memory §4's tables exist (`memory_entities`, `memory_links`); §5, the leg that ranks over them, is unbuilt. |
 | Global questions ("what are the main themes across this org?") | No clustering or summaries. |
 | Interchange | No export or import of the graph. |
 | A quality bar | The C1 benchmark measures latency and caps, not answer quality. |
@@ -146,10 +146,14 @@ package name, an agent id), unique among live keys in the organization.
 `alias_norm` is NFKC, case-folded and whitespace-collapsed, and is the
 match key. FTS5 (trigram) indexes `alias` for fuzzy candidates.
 
-`memory_entity` keys from memory §4 stay as they are (cheap, deterministic
-mention keys) and point at a resolved entity with a `refers_to` edge. A mention
-key that is not resolved yet still works for the memory graph leg, so §5 does
-not wait for resolution.
+Memory's mention keys stay where they are: `memory_entities` rows
+(`memory.links.v1`, written by memory save since #3113 and backfilled by
+#3124) remain authoritative for which note mentions what. The knowledge layer
+projects each distinct live `(kind, value)` key as a `memory_entity` node and
+links it to its resolved entity with a `refers_to` edge. A key that is not
+resolved yet still works for the memory graph leg, which reads
+`memory_entities` and `memory_links` directly, so §5 does not wait for
+resolution.
 
 ### Resolution
 
@@ -322,8 +326,9 @@ object, time), `kg_path` (explainable path between two entities).
 
 ### Memory and context pack
 
-- **Memory §5 graph leg** is built on this layer: mention keys from §4 walk
-  `mentions` and, once resolved, `refers_to` into the entity layer. It joins
+- **Memory §5 graph leg** reads the live §4 tables (`memory_entities`,
+  `memory_links`) with memory.md's caps and, once a key is resolved, follows
+  `refers_to` into the entity layer. It joins
   fusion at a lower weight than the content legs, as memory.md specifies. The
   `"status": "disabled"` report goes away.
 - **Context pack** (memory §6, entity section from #3113) adds the top facts
@@ -468,16 +473,18 @@ on `ua kg bench`. Existing tasks are folded in, not duplicated.
 | **K2** | Entities, aliases, keys, resolution tiers 1–2, merge and unmerge; `kg_entity_*` tools; `ua kg bench` harness and fixture. | K1 | ER floor, leak tests |
 | **K3** | Facts with predicate, world time, confidence, evidence; literals; invalidation and contradiction routing; `kg_fact_*`, `kg_facts`. | K2 | Temporal QA floor |
 | **K4** | Episodes, structural extractor, `kg_ingest` with hash gate and fail-safe (#3119); memory notes and vault notes as sources; vault `links_to` indexing (graph.md C2). | K3 | Structural extraction floors |
-| **K5** | Memory §4 mention store on `GraphRepo` and the §5 graph leg; `refers_to` from mention keys to entities. | K4 (§4 part may start after K1) | Memory bench no regression, leak tests |
+| **K5** | The memory §5 graph leg over the existing `memory_entities` / `memory_links` tables (#3113, #3124); projection of mention keys as `memory_entity` nodes with `refers_to` to resolved entities. | Leg: none (may start now). Projection: K2 | Memory bench no regression, leak tests |
 | **K6** | `kg_search` (four legs, fusion, `explain`), `kg_path`, context-pack facts section. | K4 | Multi-hop QA floor, latency floor |
 | **K7** | Model extractor (`Extractor` trait, OpenAI-compatible implementation, off by default), proposed-fact review queue; resolution tier 3. | K4 | Model-extraction precision floor, injection tests |
 | **K8** | Communities and summaries; `mode = "global"`. | K6 | Leak tests on summaries |
 | **K9** | Interchange: JSON-LD export and import, JSONL import, Ossie vocabulary export (#3121 4b). | K3 | Round-trip test |
 | **K10** | Control Center entity page, review queue, graph view; TypeScript SDK; `ua kg` CLI. | K6 | UI tests |
 
-#3120 (per-link read filtering) lands before K3 and K3 builds on it. #3118
-(modeled versus learned tier) maps onto fact `state` and reviewer acceptance:
-an accepted fact with a person's review is the modeled tier.
+#3120 (per-link read filtering) has landed (`b6b003b0`); K3 builds on it.
+#3118 (human-promoted canonical memory notes, Memory v2) stays separate from
+fact acceptance here, as #3123 (metrics) does: a canonical note may be an
+episode that facts cite, but accepting a fact does not promote a note, and
+promoting a note does not accept its facts.
 
 ## Decisions taken here
 
