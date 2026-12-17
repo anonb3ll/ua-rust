@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use ua_core::safety::{guard_secret_filename, resolve_for_read};
 use ua_core::{UaError, UaResult};
 
-use crate::families::workspace::{Sandbox, sandbox};
+use crate::families::workspace::{Sandbox, sandbox_default_only};
 use crate::registry::{Registry, ToolCtx, blocking, tool};
 
 const MANIFEST_MAX_BYTES: u64 = 200_000;
@@ -366,7 +366,7 @@ pub fn register(r: &mut Registry) {
              flagged in conflict (Linux only). Returns {root, configurations: [{name, \
              runtimeExecutable, runtimeArgs, port, source, note, conflict}], warnings}.",
             |ctx: ToolCtx, a: DetectArgs| async move {
-                let sb = sandbox(&ctx)?;
+                let sb = sandbox_default_only(&ctx)?;
                 blocking(move || detect(&sb, &a.path)).await
             },
         )

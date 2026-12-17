@@ -13,7 +13,7 @@ use ua_store::{EventInput, ledger};
 
 use super::lang::{Lang, ParseFailure, SUPPORTED_LANGUAGES, Symbol, function_keyword, parse_symbols};
 use crate::families::workspace::beneath::{self, Kind};
-use crate::families::workspace::{ReadRefusal, Sandbox, read_regular, sandbox};
+use crate::families::workspace::{ReadRefusal, Sandbox, read_regular, sandbox_default_only};
 use crate::registry::{Registry, ToolCtx, blocking, tool};
 
 /// Directories never indexed, besides hook and dependency trees.
@@ -263,7 +263,7 @@ fn store(
 }
 
 pub(super) async fn index(ctx: &ToolCtx, path: String) -> UaResult<Value> {
-    let sb = sandbox(ctx)?;
+    let sb = sandbox_default_only(ctx)?;
     let ws = workspace_key(&sb);
     let sb2 = sb.clone();
     let scan = blocking(move || scan(&sb2, &path)).await?;
@@ -629,7 +629,7 @@ fn render_map(path: &str, prefix: &str, all: Vec<MapSym>, budget: i64) -> String
 }
 
 async fn repo_map(ctx: ToolCtx, a: RepoMapArgs) -> UaResult<Value> {
-    let sb = sandbox(&ctx)?;
+    let sb = sandbox_default_only(&ctx)?;
     let target = resolve_in_root(&a.path, std::slice::from_ref(&sb.root), false)?;
     target_kind(&sb, &target, &a.path)?;
     let prefix = rel_slash(&sb.root, &target);
@@ -674,7 +674,7 @@ pub fn register(r: &mut Registry) {
              not indexed yet, by parsing it now. Returns {symbols: [{name, type, kind, parent, signature, \
              docstring, line_no}], degraded}.",
             |ctx: ToolCtx, a: ListArgs| async move {
-                let (sb, org) = (sandbox(&ctx)?, ctx.caller.org_id.clone());
+                let (sb, org) = (sandbox_default_only(&ctx)?, ctx.caller.org_id.clone());
                 ctx.hub.db().read_async(move |c| list_symbols(c, &org, &sb, &a.file_path)).await
             },
         )
@@ -689,7 +689,7 @@ pub fn register(r: &mut Registry) {
              {results: [{file_path, language, name, type, kind, parent, signature, docstring, line_no}], \
              degraded, [semantic, note]}.",
             |ctx: ToolCtx, a: SearchArgs| async move {
-                let (ws, org) = (workspace_key(&sandbox(&ctx)?), ctx.caller.org_id.clone());
+                let (ws, org) = (workspace_key(&sandbox_default_only(&ctx)?), ctx.caller.org_id.clone());
                 ctx.hub.db().read_async(move |c| search_symbols(c, &org, &ws, &a.query, a.semantic)).await
             },
         )

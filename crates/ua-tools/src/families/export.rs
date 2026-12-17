@@ -100,13 +100,12 @@ fn create_exclusive(dir: &Path, stem: &str, ext: &str, data: &[u8]) -> UaResult<
     Ok(path)
 }
 
-/// Return the export inline or write it to the workspace.
+/// Return the export inline or write it to the caller's workspace root.
 ///
-/// A file lands in the hub's shared workspace root, which belongs to the
-/// default organization, so another organization's caller is refused a file
-/// (`org_unsupported`, nothing written or ledgered) and asked for an inline
-/// export instead; its export is never silently switched to inline, so the
-/// reply's shape always matches the request.
+/// A non-default organization with no `[org_workspaces]` entry is refused
+/// (`org_unsupported`, nothing written or ledgered) by `sandbox(ctx)`; its
+/// export is never silently switched to inline, so the reply's shape always
+/// matches the request.
 async fn deliver(
     ctx: &ToolCtx,
     name: &'static str,
@@ -115,14 +114,7 @@ async fn deliver(
     rows: usize,
     to_file: bool,
 ) -> UaResult<Value> {
-    let org = ctx.caller.org_id.as_str();
-    if to_file && org != ua_core::DEFAULT_ORG {
-        return Err(UaError::denied(
-            "org_unsupported",
-            "a file export is written to the hub's shared workspace and is available to the default \
-             organization only; nothing was written. Pass write_to_vault=false for an inline export",
-        ));
-    }
+    let root = if to_file { Some(export_root(ctx)?) } else { None };
     let cap = if to_file { FILE_MAX_BYTES } else { INLINE_MAX_BYTES };
     if content.len() > cap {
         return Err(UaError::invalid(format!(
@@ -130,10 +122,9 @@ async fn deliver(
             content.len()
         )));
     }
-    if !to_file {
+    let Some(root) = root else {
         return Ok(json!({ "content": content, "rows": rows }));
-    }
-    let root = export_root(ctx)?;
+    };
     let bytes = content.len();
     let stamp = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ").to_string();
     let path = blocking(move || {
@@ -144,9 +135,8 @@ async fn deliver(
         Ok(file.strip_prefix(&root).unwrap_or(&file).to_string_lossy().into_owned())
     })
     .await?;
-    // ORG-EVENT-DEFAULT: only a default-organization file export reaches
-    // here; the originator rule matches the other families' anyway.
-    let by = if org == ua_core::DEFAULT_ORG { ctx.caller.label.clone() } else { "system".to_string() };
+    let org = ctx.caller.org_id.clone();
+    let by = ctx.caller.label.clone();
     let rel = path.clone();
     ctx.hub
         .db()
@@ -154,7 +144,7 @@ async fn deliver(
             ledger::append(
                 tx,
                 EventInput::new(
-                    ua_core::DEFAULT_ORG,
+                    org,
                     "agent.export.written",
                     json!({ "kind": name, "path": rel, "rows": rows, "bytes": bytes }),
                 )
