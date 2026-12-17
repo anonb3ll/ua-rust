@@ -46,7 +46,7 @@ use ua_core::{UaError, UaResult};
 use ua_store::{EventInput, ledger};
 
 use super::procscan::{Live, live_process_paths};
-use crate::families::workspace::{RunOutput, git_env, run_program, sandbox};
+use crate::families::workspace::{RunOutput, git_env, run_program, sandbox_default_only};
 use crate::registry::{Registry, ToolCtx, blocking, tool};
 use ua_org::authz::{Authority, Authz};
 
@@ -296,7 +296,7 @@ async fn cleanup_stale_worktrees(ctx: ToolCtx, a: CleanupArgs) -> UaResult<Value
             ));
         }
     }
-    let sb = sandbox(&ctx)?;
+    let sb = sandbox_default_only(&ctx)?;
     let root = sb.root.clone();
     // The caller's organization's tasks decide staleness. A worktree of
     // another organization's task is skipped, never judged against a task

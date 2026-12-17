@@ -476,6 +476,7 @@ struct Scenario {
     ws: PathBuf,
     _home: Scratch,
     _ws: Scratch,
+    _org_ws: Option<Scratch>,
 }
 
 impl Scenario {
@@ -495,6 +496,14 @@ impl Scenario {
         init_repo(&ws.0);
         let mut cfg = Config::for_home(&home.0);
         cfg.workspace = Some(ws.0.clone());
+        let org_ws = if org != ua_core::DEFAULT_ORG {
+            let dir = Scratch::new("ws-org");
+            init_repo(&dir.0);
+            cfg.org_workspaces.insert(org.into(), dir.0.clone());
+            Some(dir)
+        } else {
+            None
+        };
         cfg.public_url = Some(common::BASE.into());
         cfg.enforce_auth = true;
         cfg.human_identities = vec!["operator".into()];
@@ -532,9 +541,10 @@ impl Scenario {
             human,
             outsider_token,
             th,
-            ws: ws.0.clone(),
+            ws: org_ws.as_ref().map_or_else(|| ws.0.clone(), |d| d.0.clone()),
             _home: home,
             _ws: ws,
+            _org_ws: org_ws,
         }
     }
 
@@ -2776,16 +2786,10 @@ async fn run_scenario(s: &Scenario) -> Card {
 }
 
 /// L2 (#2792): Drive `Scenario::for_org("org-b")` with identical agent labels
-/// (`lead-1`, `builder-1`, `builder-2`) through the working non-workspace
-/// software factory pipeline (plan, task, memory, handoff), and assert the one
-/// exact measured product boundary still blocking full 64-check parity on
-/// `org-b` today:
-/// 1. Workspace tools (`git_worktree_add`) fail closed `org_unsupported` until
-///    per-organization workspaces (#3101) exist (`workspace/mod.rs:108-110`).
-/// `deliverable_create` was the second measured blocker (`org_mismatch` from
-/// the `DEFAULT_ORG` ceiling in `require_same_org`); #3102 lifted it, so the
-/// test claims the task for its writer and measures the next gate, the
-/// project's missing repository binding (`repo_unbound`).
+/// (`lead-1`, `builder-1`, `builder-2`) through the software factory pipeline
+/// (plan, task, memory, handoff, workspace/git worktree, file write/read),
+/// proving #3101 lifts the workspace boundary so `org-b` continues past
+/// phase 1 inside its own workspace root.
 #[tokio::test]
 async fn second_organization_factory_phase1_and_measured_blockers() {
     let s = Scenario::for_org(OTHER_ORG);
@@ -2837,13 +2841,32 @@ async fn second_organization_factory_phase1_and_measured_blockers() {
         "org-b builder-2 did not receive org-b handoff: {inbox}"
     );
 
-    // Measured L2 blocker #1 (#3101): non-default orgs cannot run workspace
-    // tools (`crates/ua-tools/src/families/workspace/mod.rs:108-110`).
-    let ws_err = s
-        .call(&s.builder(), "git_worktree_add", json!({ "branch": "task-1", "path": ".worktrees/task-1" }))
+    // #3101: with `[org_workspaces]` configured for `org-b`, `git_worktree_add`
+    // and file tools succeed inside `org-b`'s own workspace root, and
+    // `git_merge_task` reaches its normal gate instead of `org_unsupported`.
+    let wt = s
+        .must(&s.builder(), "git_worktree_add", json!({ "branch": "task-1", "path": ".worktrees/task-1" }))
+        .await;
+    assert!(wt["path"].as_str().is_some(), "org-b worktree add should succeed: {wt}");
+    s.must(
+        &s.builder(),
+        "fs_write",
+        json!({ "path": ".worktrees/task-1/changelog.md", "content": "# Org B\n" }),
+    )
+    .await;
+    let read_back =
+        s.must(&s.builder(), "fs_read", json!({ "path": ".worktrees/task-1/changelog.md" })).await;
+    assert_eq!(read_back["content"], "# Org B", "{read_back}");
+
+    let merge_err = s
+        .call(&s.lead(), "git_merge_task", json!({ "task_id": task_id }))
         .await
-        .expect_err("org-b workspace call must fail closed until per-org workspaces (#3101) exist");
-    assert_eq!(reason(&ws_err), "org_unsupported", "unexpected workspace refusal: {ws_err}");
+        .expect_err("task has no commit/binding yet, so merge stops past the workspace gate");
+    assert_ne!(
+        reason(&merge_err),
+        "org_unsupported",
+        "git_merge_task must pass the org workspace gate for a configured org: {merge_err}"
+    );
 
     // #3102: `require_same_org` is organization equality now, so a non-default
     // organization's writer gets past the old `org_mismatch` ceiling and the

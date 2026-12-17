@@ -311,9 +311,16 @@ operator = "operator"
 lead-1 = "lead"
 reviewer-1 = "reviewer"
 
-# Per-agent workspace roots, or "deny".
+# Per-agent workspace roots, or "deny" (default organization only).
 [agent_workspaces]
 # researcher-1 = "deny"
+
+# Per-organization workspace roots for non-default organizations (file and git
+# tools only; see docs/org-workspaces.md). Operator-configured only: absolute
+# paths, disjoint from each other and from hub-side paths (workspace, read_roots,
+# agent_workspaces, home, vault_path, deliverable_release_root, external db_path).
+[org_workspaces]
+# org-b = "/srv/ua/orgs/org-b"
 
 # Agent harnesses dispatch_task may start (see docs/dispatch.md). A harness
 # may name the provider account it bills (provider_account_register); dispatch
