@@ -241,7 +241,7 @@ fn caller_scope(ctx: &ToolCtx) -> VisibilityScope {
 /// `docs/identity-migration.md`): a caller without one (a person until
 /// memberships exist, a legacy credential, an anonymous caller) is refused
 /// `principal_id_required`, and a label is never written there.
-fn verified_writer(ctx: &ToolCtx) -> UaResult<(PrincipalId, AssertedByKind)> {
+pub(crate) fn verified_writer(ctx: &ToolCtx) -> UaResult<(PrincipalId, AssertedByKind)> {
     let label = verified_label(&ctx.caller).ok_or_else(|| {
         UaError::denied("unverified_identity", "graph edge writes require a verified human or agent identity")
     })?;

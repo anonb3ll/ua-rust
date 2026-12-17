@@ -13,6 +13,7 @@
 //! registry (`tests/dependencies.rs`). Authority checks run in `ua-tools`
 //! (`families/graph_store.rs`) before calling here.
 
+pub mod ontology;
 pub mod query;
 pub mod schema;
 pub mod types;

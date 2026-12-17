@@ -425,6 +425,11 @@ pub fn schema_parts() -> Vec<Part> {
     // `orgs`, after every part that creates or alters the table.
     parts.push(ua_org::schema::ORG_APPROVAL_ROLES_PART.into());
     parts.push(families::memory::ENTITY_INDEX_PART.into());
+    // The knowledge layer (`docs/knowledge-graph.md`, K1): the one-time
+    // rebuild of `graph_nodes` / `graph_edges` with the knowledge kinds and
+    // columns (standalone, after every graph writer above), then the ontology
+    // registry and its organization triggers.
+    parts.extend(families::kg::schema_parts());
     parts
 }
 
