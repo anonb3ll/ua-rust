@@ -29,7 +29,7 @@ pub use schema::{IDENTITY_PART, IDENTITY_PART_NAME, IDENTITY_REFS, SCHEMA, TENAN
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use ua_core::{DEFAULT_ORG, UaError, UaResult};
+use ua_core::{UaError, UaResult};
 use ua_store::{EventInput, WriteTx, ledger};
 
 /// Ledger channel of a new deliverable.
@@ -99,19 +99,11 @@ pub fn summary(raw: Option<&str>) -> UaResult<Option<String>> {
     Ok(Some(s.to_string()))
 }
 
-/// The organization a row is written in, checked: it must exist, and until
-/// organizations other than the default exist it must be the default one.
-fn row_org(conn: &Connection, org_id: &str) -> UaResult<&'static str> {
+/// The organization a row is written in, checked: it must exist in `orgs`
+/// (task #3107 lifted the pre-migration `DEFAULT_ORG` ceiling).
+fn row_org<'a>(conn: &Connection, org_id: &'a str) -> UaResult<&'a str> {
     require_org_exists(conn, org_id)?;
-    if org_id != DEFAULT_ORG {
-        return Err(UaError::denied(
-            "org_mismatch",
-            format!(
-                "only the {DEFAULT_ORG:?} organization holds tasks; refusing a deliverable in {org_id:?}"
-            ),
-        ));
-    }
-    Ok(DEFAULT_ORG)
+    Ok(org_id)
 }
 
 /// Refuse an organization that does not exist.
@@ -341,7 +333,7 @@ pub fn create(tx: &mut WriteTx<'_>, d: NewDeliverable<'_>) -> UaResult<(Delivera
     ledger::append(
         tx,
         EventInput::new(
-            DEFAULT_ORG,
+            org,
             CREATED,
             json!({
                 "org_id": org, "deliverable_id": id, "task_id": d.task_id, "kind": d.kind.as_str(), "repo": d.repo,
@@ -446,7 +438,7 @@ pub fn record_revision(tx: &mut WriteTx<'_>, r: NewRevision<'_>) -> UaResult<(De
     ledger::append(
         tx,
         EventInput::new(
-            DEFAULT_ORG,
+            org,
             REVISED,
             json!({
                 "org_id": org, "deliverable_id": d.id, "task_id": d.task_id, "revision_id": id, "rev_no": rev_no,

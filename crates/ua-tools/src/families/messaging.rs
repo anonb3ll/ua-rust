@@ -93,16 +93,17 @@ CREATE TABLE IF NOT EXISTS message_reads (
 pub const TENANT_PART: ua_store::Procedure =
     ua_store::org::tenant_part("organization.v1.tools.messaging", &["message_index", "message_reads"]);
 
-/// `messaging.v2.org_scope`: the full payload of a message outside the
-/// default organization (`org_payload`), indexes led by `org_id` for the
-/// mailbox reads, and triggers that keep a read receipt with its message's
+/// `messaging.v2.org_scope`: optional full payload on the index row
+/// (`org_payload`, used for pre-migration rows and when message retention
+/// minimizes `event_log` bodies), indexes led by `org_id` for the mailbox
+/// reads, and triggers that keep a read receipt with its message's
 /// organization and a reply with its parent's.
 ///
-/// A message's ledger event is still written to the default organization's
-/// ledger (`ORG-EVENT-DEFAULT`), so another organization's event carries no
-/// body, label or client text; the message itself is kept on its index row,
-/// which only that organization reads. A default-organization row leaves
-/// `org_payload` NULL and reads its event, as before.
+/// Since task #3153, every organization's message and mailbox ledger events
+/// are written to that organization's own ledger partition (`org_id = org`).
+/// Rows without retention minimization leave `org_payload` NULL and read their
+/// event directly; pre-migration rows and retention-minimized rows keep the
+/// retrievable payload on `org_payload`.
 ///
 /// A message's `task_id` and `delegation_id` get no trigger: they were never
 /// checked (a missing id is accepted), every reader filters on the message's
@@ -180,8 +181,8 @@ CREATE VIEW active_message_index AS SELECT * FROM message_index WHERE legacy_per
 };
 
 /// A message's payload as SQL over `message_index i` joined to its event
-/// `e`: the row's own `org_payload` (another organization's message, whose
-/// ledger event carries no content), else the event's payload.
+/// `e`: the row's own `org_payload` (pre-migration rows or retention-minimized
+/// rows whose ledger body is nulled), else the event's payload.
 pub(super) const MESSAGE_PAYLOAD: &str = "COALESCE(i.org_payload, e.payload)";
 /// [`MESSAGE_PAYLOAD`] over `message_index m`.
 const PAYLOAD_OF_M: &str = "COALESCE(m.org_payload, e.payload)";
@@ -204,42 +205,6 @@ pub(super) fn require_org(c: &Connection, org: &str) -> UaResult<()> {
             format!("organization {org:?} is suspended; no message was sent or changed"),
         )),
     }
-}
-
-/// The ledger payload of a message of organization `org`.
-///
-/// ORG-EVENT-DEFAULT: the event is written to the default organization's
-/// ledger until `org_guard` admits another, so another organization's event
-/// keeps the payload's shape but carries only hub-minted ids, the act,
-/// counts and flags: the body, the typed handoff, every label, the
-/// conversation id (an unrestricted sender may choose it), `reply_to` and
-/// `event_id` (client text), the client message id, and the `task_id` and
-/// `delegation_id` (unchecked integers the sender chooses) are `null`. The
-/// full payload is kept on the message's own index row (`org_payload`).
-fn ledger_payload(org: &str, full: &Value) -> Value {
-    if org == ua_core::DEFAULT_ORG {
-        return full.clone();
-    }
-    let text = |k: &str| full[k].as_str().map_or(Value::Null, |t| super::plans::ledger_text(org, t));
-    let label = |k: &str| super::plans::ledger_label(org, full[k].as_str());
-    json!({
-        "message_id": full["message_id"],
-        "client_message_id": text("client_message_id"),
-        "act": full["act"],
-        "conversation_id": text("conversation_id"),
-        "reply_to": text("reply_to"),
-        "from_agent": label("from_agent"),
-        "to_agent": label("to_agent"),
-        "to_session": label("to_session"),
-        "from_session": label("from_session"),
-        "hop": full["hop"],
-        "body": text("body"),
-        "task_id": Value::Null,
-        "delegation_id": Value::Null,
-        "event_id": text("event_id"),
-        "expects_reply": full["expects_reply"],
-        "sender_verified": full["sender_verified"],
-    })
 }
 
 const HANDOFF_FIELDS: [&str; 7] =
@@ -1050,22 +1015,20 @@ fn check_pair_streak(
     }))
 }
 
-/// Minimize a message payload for `event_log`: strip free-text `body` and
-/// `handoff` so the append-only ledger holds metadata while `message_index.org_payload`
-/// carries the retrievable body until retention prunes it.
-fn minimized_ledger_payload(org: &str, full: &Value, minimize_body: bool) -> Value {
-    if org == ua_core::DEFAULT_ORG && !minimize_body {
+/// Minimize a message payload for `event_log` when message retention is enabled
+/// for the organization: strip free-text `body` and `handoff` so the
+/// append-only ledger holds metadata while `message_index.org_payload` carries
+/// the retrievable body until retention prunes it.
+fn minimized_ledger_payload(full: &Value, minimize_body: bool) -> Value {
+    if !minimize_body {
         return full.clone();
     }
-    if org == ua_core::DEFAULT_ORG {
-        let mut p = full.clone();
-        if let Some(obj) = p.as_object_mut() {
-            obj.insert("body".into(), Value::Null);
-            obj.remove("handoff");
-        }
-        return p;
+    let mut p = full.clone();
+    if let Some(obj) = p.as_object_mut() {
+        obj.insert("body".into(), Value::Null);
+        obj.remove("handoff");
     }
-    ledger_payload(org, full)
+    p
 }
 
 fn send(
@@ -1272,27 +1235,22 @@ fn send(
     if let Some(h) = &typed {
         payload["handoff"] = h.clone();
     }
-    let default = org == ua_core::DEFAULT_ORG;
-    // ORG-EVENT-DEFAULT: another organization's message event carries no
-    // content (`ledger_payload`), the neutral originator, and no
-    // conversation or parent pointer; the message is kept on its own row.
-    // When message retention is enabled for `org`, the default organization
-    // also minimizes the ledger payload and keeps the body on `org_payload`
-    // so expired bodies leave `message_index` without deleting from `event_log`.
-    let event = ledger::append(
-        tx,
-        EventInput {
-            channel: format!("agent.message.{act}"),
-            payload: minimized_ledger_payload(org, &payload, minimize_body),
-            originator: Some(crate::approvals::ledger_originator(org, &sender)),
-            episode_id: default.then(|| conversation.clone()),
-            causal_parent_id: if default { reply.clone().or_else(|| event_id.clone()) } else { None },
-            dedupe_key: None,
-            org_id: ua_core::DEFAULT_ORG.into(),
-        },
-    )?
-    .ok_or_else(|| UaError::internal("message event was not appended"))?;
-    let org_payload = (!default || minimize_body).then(|| payload.to_string());
+    // Each organization writes its own `agent.message.<act>` events to its own
+    // ledger partition (task #3153). When message retention is enabled for
+    // `org`, the ledger payload omits `body` and `handoff` and keeps the full
+    // payload on `message_index.org_payload` so expired bodies leave
+    // `message_index` without mutating append-only `event_log`.
+    let mut input = EventInput::new(
+        org,
+        format!("agent.message.{act}"),
+        minimized_ledger_payload(&payload, minimize_body),
+    )
+    .by(&sender);
+    input.episode_id = Some(conversation.clone());
+    input.causal_parent_id = reply.clone().or_else(|| event_id.clone());
+    let event =
+        ledger::append(tx, input)?.ok_or_else(|| UaError::internal("message event was not appended"))?;
+    let org_payload = minimize_body.then(|| payload.to_string());
     let sender_pair =
         if v.identity.as_deref() == Some(sender.as_str()) { v.sender_pair.clone() } else { (None, None) };
     tx.execute(
@@ -1935,12 +1893,7 @@ fn ack(tx: &mut WriteTx<'_>, v: &Viewer, a: AckArgs) -> UaResult<Value> {
 
 /// Append a mailbox receipt event (`agent.mailbox.read` / `.acked`) about
 /// `mailbox` in organization `org`, with `payload`'s fields after the
-/// mailbox.
-///
-/// ORG-EVENT-DEFAULT: the event is written to the default organization's
-/// ledger, so another organization's receipt names no mailbox and no
-/// client-chosen message id (`plans::ledger_label` / `ledger_text`), and its
-/// originator is the neutral `system`.
+/// mailbox, to `org`'s own ledger partition (task #3153).
 fn mailbox_event(
     tx: &mut WriteTx<'_>,
     org: &str,
@@ -1948,20 +1901,11 @@ fn mailbox_event(
     mailbox: &str,
     payload: Value,
 ) -> UaResult<()> {
-    let mut p = json!({ "mailbox": super::plans::ledger_label(org, Some(mailbox)) });
+    let mut p = json!({ "mailbox": mailbox });
     if let (Some(out), Value::Object(fields)) = (p.as_object_mut(), payload) {
         out.extend(fields);
     }
-    if org != ua_core::DEFAULT_ORG
-        && let Some(m) = p.get("message_id").and_then(Value::as_str).map(str::to_string)
-    {
-        p["message_id"] = super::plans::ledger_text(org, &m);
-    }
-    ledger::append(
-        tx,
-        EventInput::new(ua_core::DEFAULT_ORG, channel, p)
-            .by(crate::approvals::ledger_originator(org, mailbox)),
-    )?;
+    ledger::append(tx, EventInput::new(org, channel, p).by(mailbox))?;
     Ok(())
 }
 

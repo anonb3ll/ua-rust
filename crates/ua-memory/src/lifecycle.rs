@@ -27,7 +27,8 @@ pub async fn delete(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRes
         ));
     };
     let human = ua_org::authz::human(caller);
-    let (who, label, org, clock) = (caller.clone(), caller.label.clone(), caller.org_id.clone(), cfg.clock);
+    let (who, label, org, cfg_write) =
+        (caller.clone(), caller.label.clone(), caller.org_id.clone(), cfg.clone());
     db.write_async(move |tx| {
         note::require_org(tx, &org)?;
         // A note the caller cannot see answers like a missing one.
@@ -36,8 +37,11 @@ pub async fn delete(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRes
         if n.is_deleted() {
             return Ok(json!({ "deleted": false }));
         }
+        if n.is_canonical() {
+            super::tier::require_canonical_authority(tx, &cfg_write, &who, &org)?;
+        }
         let is_owner = scope::caller_owns_note(tx, &who, &n, Some(actor.as_str()))?;
-        if !is_owner && !human {
+        if !is_owner && !human && !n.is_canonical() {
             return Err(UaError::denied(
                 "not_owner",
                 format!(
@@ -49,12 +53,12 @@ pub async fn delete(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRes
             ));
         }
         // Read inside the write, so timestamps follow commit order.
-        let ts = clock.now();
+        let ts = cfg_write.clock.now();
         let tombstone =
             note::tombstone_block(n.author.as_deref(), n.title.as_deref(), &n.content, Some(&actor), &ts);
         let mut tags = n.tags.clone();
         tags.push(DELETED_TAG.into());
-        if human {
+        if human || n.is_canonical() {
             tags.push(DELETED_BY_HUMAN_TAG.into());
         }
         tags.sort();
@@ -93,12 +97,16 @@ pub async fn restore(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRe
     let caller = caller.clone();
     // Only the human identities list, not the whole config.
     let humans = cfg.human_identities.clone();
+    let cfg_write = cfg.clone();
     let clock = cfg.clock;
     db.write_async(move |tx| {
         let org = caller.org_id.clone();
         note::require_org(tx, &org)?;
         let scope = ReadScope::for_caller(tx, &caller)?;
         let n = note::require(tx, &scope, &id)?;
+        if n.is_canonical() {
+            super::tier::require_canonical_authority(tx, &cfg_write, &caller, &org)?;
+        }
         // A replacement the caller cannot see is treated as no replacement
         // (as the eligibility filter treats it): its id is never returned.
         let superseded_by = match &n.superseded_by {
@@ -106,7 +114,7 @@ pub async fn restore(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRe
             _ => None,
         };
         let actor = verified(&caller).map(str::to_string);
-        let human = ua_org::authz::human(&caller);
+        let human = ua_org::authz::human(&caller) || n.is_canonical();
         if n.is_deleted() {
             let Some(actor) = actor else {
                 return Err(UaError::denied(

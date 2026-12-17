@@ -59,6 +59,8 @@ pub struct SearchRequest {
     pub as_of: Option<String>,
     /// Keep notes by this exact author label.
     pub author: Option<String>,
+    /// Keep notes in this knowledge tier (`learned` or `canonical`).
+    pub knowledge_tier: Option<String>,
 }
 
 pub(crate) struct LexHit {
@@ -97,6 +99,7 @@ pub(crate) fn store_eligibility(elig: &Eligibility) -> MemoryEligibility {
         tags: elig.tags.clone(),
         author: elig.author.clone(),
         source_host: elig.source_host.clone(),
+        knowledge_tier: elig.knowledge_tier.clone(),
         include_expired: elig.include_expired,
         as_of: elig.as_of.clone(),
         now: elig.now.clone(),
@@ -181,8 +184,11 @@ fn gather(
     model: &str,
 ) -> UaResult<Gathered> {
     let filter = elig.filter();
-    let reuse_contradictions =
-        elig.tags.is_empty() && elig.author.is_none() && elig.source_host.is_none() && !elig.include_expired;
+    let reuse_contradictions = elig.tags.is_empty()
+        && elig.author.is_none()
+        && elig.source_host.is_none()
+        && elig.knowledge_tier.is_none()
+        && !elig.include_expired;
     let LexicalLeg {
         hits: lexical,
         truncated: lexical_truncated,
@@ -281,6 +287,11 @@ pub async fn search(db: &Db, cfg: &Config, scope: &ReadScope, a: SearchRequest) 
         return Err(UaError::invalid("query must contain at least one search term"));
     }
     let as_of = a.as_of.as_deref().map(|v| note::parse_instant(v, "as_of", false)).transpose()?;
+    let knowledge_tier = a
+        .knowledge_tier
+        .as_deref()
+        .map(|v| super::tier::KnowledgeTier::parse(v).map(|t| t.as_str().to_string()))
+        .transpose()?;
     let limit = a.limit.unwrap_or(10).clamp(1, 50) as usize;
     let now = cfg.clock.now();
     let elig = Eligibility {
@@ -294,6 +305,7 @@ pub async fn search(db: &Db, cfg: &Config, scope: &ReadScope, a: SearchRequest) 
             .collect(),
         author: a.author,
         source_host: a.source_host,
+        knowledge_tier,
         include_expired: a.include_expired,
         as_of: as_of.clone(),
         now: now.clone(),
@@ -415,15 +427,48 @@ pub async fn search(db: &Db, cfg: &Config, scope: &ReadScope, a: SearchRequest) 
     let ages: HashMap<String, i64> = cands.iter().map(|c| (c.note.id.clone(), c.age_day)).collect();
     let recency_rank = rank::competition_ranks(&cand_ids, |id| ages.get(id).copied().unwrap_or(i64::MAX));
 
+    // Knowledge tier preference (task #3118): canonical notes (at `as_of` when
+    // set) receive a monotone boost; learned notes in an open contradiction
+    // with a visible canonical candidate in this result set are attenuated so
+    // the authoritative note wins decisively. When no canonical candidates are
+    // present, every multiplier is 1.0 and ranking is unchanged.
+    let canonical_ids: HashSet<String> = cands
+        .iter()
+        .filter(|c| c.note.is_canonical_at(as_of.as_deref()))
+        .map(|c| c.note.id.clone())
+        .collect();
+    let mut conflicts_with_canonical: HashSet<String> = HashSet::new();
+    if !canonical_ids.is_empty() {
+        for c in &cands {
+            if canonical_ids.contains(&c.note.id) {
+                for target in &c.note.contradicts {
+                    if !canonical_ids.contains(target) {
+                        conflicts_with_canonical.insert(target.clone());
+                    }
+                }
+            } else if c.note.contradicts.iter().any(|target| canonical_ids.contains(target)) {
+                conflicts_with_canonical.insert(c.note.id.clone());
+            }
+        }
+    }
+
     for c in &mut cands {
         let id = c.note.id.as_str();
+        let is_canon = canonical_ids.contains(id);
+        let tier_multiplier = if is_canon {
+            rank::CANONICAL_BOOST
+        } else if conflicts_with_canonical.contains(id) {
+            rank::CONFLICTS_WITH_CANONICAL_FACTOR
+        } else {
+            1.0
+        };
         let ranks = [
             ("lexical", lexical_rank.get(id).copied()),
             ("semantic", semantic_rank.get(id).copied()),
             ("recency", recency_rank.get(id).copied()),
         ];
         let (rrf, parts) = rank::fuse(&ranks);
-        let combined = rrf * c.prior;
+        let combined = rrf * c.prior * tier_multiplier;
         c.item["combined_score"] = json!(combined);
         let prior_inputs = c.item["explanation"]["prior_inputs"].as_object().cloned().unwrap_or_default();
         let expl = &mut c.item["explanation"];
@@ -433,7 +478,13 @@ pub async fn search(db: &Db, cfg: &Config, scope: &ReadScope, a: SearchRequest) 
             "recency": ranks[2].1,
         });
         expl["rrf"] = json!((rrf * 1e6).round() / 1e6);
-        expl["why"] = json!(rank::why(&parts, c.lexical_hit, c.semantic_hit, &prior_inputs));
+        expl["knowledge_tier"] = json!(if is_canon { "canonical" } else { "learned" });
+        expl["tier_multiplier"] = json!(round4(tier_multiplier));
+        let mut why = rank::why(&parts, c.lexical_hit, c.semantic_hit, &prior_inputs);
+        if is_canon && !why.iter().any(|w| w == "canonical") {
+            why.push("canonical".into());
+        }
+        expl["why"] = json!(why);
     }
     // Lever A: on an exact RRF tie, prefer the candidate the lexical leg ranked
     // higher. `exact-title` (`signing key`) ties `exact-key` (lex #1, sem #2)
@@ -569,12 +620,19 @@ pub struct ListRequest {
     pub author: Option<String>,
     /// Keep notes carrying ALL of these tags (together with `tag`).
     pub tags: Option<Vec<String>>,
+    /// Keep notes in this knowledge tier (`learned` or `canonical`).
+    pub knowledge_tier: Option<String>,
 }
 
 /// The live notes `scope` can see, newest first: returns `{items}`.
 /// `cfg.clock` decides expiry.
 pub async fn list(db: &Db, cfg: &Config, scope: &ReadScope, a: ListRequest) -> UaResult<Value> {
     let limit = a.limit.unwrap_or(50).clamp(1, 200);
+    let knowledge_tier = a
+        .knowledge_tier
+        .as_deref()
+        .map(|v| super::tier::KnowledgeTier::parse(v).map(|t| t.as_str().to_string()))
+        .transpose()?;
     let mut wanted: Vec<String> = a.tags.unwrap_or_default();
     if let Some(t) = a.tag {
         wanted.push(t);
@@ -585,6 +643,7 @@ pub async fn list(db: &Db, cfg: &Config, scope: &ReadScope, a: ListRequest) -> U
         scope: scope.clone(),
         tags: wanted,
         author: a.author,
+        knowledge_tier,
         include_expired: a.include_expired,
         now: cfg.clock.now(),
         ..Default::default()

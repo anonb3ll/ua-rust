@@ -276,6 +276,7 @@ pub fn org_parts() -> Vec<Part> {
         EPISODES_PART.into(),
         LINKS_PART.into(),
         LINKS_TENANT_PART.into(),
+        TIER_PART.into(),
     ]
 }
 
@@ -300,6 +301,44 @@ pub const ENTITY_INDEX_PART: SchemaPart = SchemaPart {
     name: "memory.entities.v1.lookup",
     sql: "CREATE INDEX IF NOT EXISTS idx_memory_entities_kv
           ON memory_entities(org_id, kind, value, retired_at);",
+};
+
+/// The name of [`TIER_PART`].
+pub const TIER_PART_NAME: &str = "memory.tier.v1";
+
+/// `memory.tier.v1` (`docs/memory.md`, Knowledge tiers): modeled (`canonical`)
+/// vs `learned` knowledge tier on `memory`, with promotion metadata
+/// (`promoted_by`, `promoted_at`, `promoted_reason`).
+///
+/// - Existing and newly created notes land in the conservative default
+///   `'learned'` with `NULL` promotion metadata (no historical or automated
+///   write is silently canonical).
+/// - Triggers enforce state consistency: a `canonical` row must record both
+///   `promoted_by` and `promoted_at`; a `learned` row must not carry stale
+///   promotion metadata.
+pub const TIER_PART: SchemaPart = SchemaPart {
+    name: TIER_PART_NAME,
+    sql: "
+ALTER TABLE memory ADD COLUMN knowledge_tier TEXT NOT NULL DEFAULT 'learned'
+    CHECK (knowledge_tier IN ('learned','canonical'));
+ALTER TABLE memory ADD COLUMN promoted_by TEXT;
+ALTER TABLE memory ADD COLUMN promoted_at TEXT;
+ALTER TABLE memory ADD COLUMN promoted_reason TEXT;
+
+CREATE TRIGGER IF NOT EXISTS memory_tier_canonical_insert BEFORE INSERT ON memory
+WHEN (NEW.knowledge_tier = 'canonical' AND (NEW.promoted_by IS NULL OR NEW.promoted_at IS NULL))
+  OR (NEW.knowledge_tier = 'learned' AND (NEW.promoted_by IS NOT NULL OR NEW.promoted_at IS NOT NULL OR NEW.promoted_reason IS NOT NULL))
+BEGIN SELECT RAISE(ABORT, 'canonical memory note requires promoted_by and promoted_at; learned note must not carry promotion metadata'); END;
+
+CREATE TRIGGER IF NOT EXISTS memory_tier_canonical_update
+BEFORE UPDATE OF knowledge_tier, promoted_by, promoted_at, promoted_reason ON memory
+WHEN (NEW.knowledge_tier = 'canonical' AND (NEW.promoted_by IS NULL OR NEW.promoted_at IS NULL))
+  OR (NEW.knowledge_tier = 'learned' AND (NEW.promoted_by IS NOT NULL OR NEW.promoted_at IS NOT NULL OR NEW.promoted_reason IS NOT NULL))
+BEGIN SELECT RAISE(ABORT, 'canonical memory note requires promoted_by and promoted_at; learned note must not carry promotion metadata'); END;
+
+CREATE INDEX IF NOT EXISTS idx_memory_org_tier
+    ON memory(org_id, knowledge_tier) WHERE knowledge_tier = 'canonical';
+",
 };
 
 /// The name of [`LINKS_PART`].

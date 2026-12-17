@@ -30,6 +30,7 @@ pub mod memory_entities;
 pub mod memory_episodes;
 pub mod memory_feedback;
 pub mod memory_lexical;
+pub mod memory_tier;
 pub mod org;
 pub mod people;
 pub mod principal_backfill;

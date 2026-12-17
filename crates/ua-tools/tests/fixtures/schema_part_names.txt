@@ -204,6 +204,7 @@ dispatch.v6.run_halt
 organization.v1.dispatch_run_halt
 organization.v2.org_approval_roles
 memory.entities.v1.lookup
+memory.tier.v1
 graph.v4.knowledge_columns
 kg.v1.ontology
 organization.v1.kg

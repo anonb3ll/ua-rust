@@ -29,8 +29,9 @@ use crate::ledger::GENESIS_HASH;
 
 use super::canonical::to_canonical_bytes;
 use super::egress::{
-    CLASS_APPROVALS_IN_DEFAULT_LEDGER, CLASS_AUTH_TOKENS, CLASS_MANAGED_SECRETS, CLASS_PASSKEYS,
-    CLASS_PRIVATE_MESSAGES, CLASS_PROVIDER_CREDENTIALS, CLASS_SESSION_CREDENTIALS,
+    CLASS_APPROVALS_IN_DEFAULT_LEDGER, CLASS_AUTH_TOKENS, CLASS_DELIVERABLES_IN_DEFAULT_LEDGER,
+    CLASS_MANAGED_SECRETS, CLASS_PASSKEYS, CLASS_PRIVATE_MESSAGES, CLASS_PROVIDER_CREDENTIALS,
+    CLASS_SESSION_CREDENTIALS,
 };
 use super::{cmp_ts, normalize_ts_utc};
 
@@ -143,6 +144,11 @@ pub struct ExportSnapshot {
     /// snapshots without this field fall back to `withheld_rows`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub withheld_approval_stamps: Vec<SnapshotApprovalStamp>,
+    /// Per-revision stamps for `deliverables_in_default_ledger` with ledger
+    /// `seq` (present on new `v3` snapshots when non-empty; older `v3`
+    /// snapshots without this field default to empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withheld_deliverable_stamps: Vec<SnapshotApprovalStamp>,
     pub message_rows: Vec<SnapshotMessageRow>,
     /// `org` checkpoints: the organization's ids, ascending. An id's ordinal
     /// is its 1-based position.
@@ -276,6 +282,20 @@ impl ExportSnapshot {
                 })
                 .count() as u64;
             out.push((CLASS_APPROVALS_IN_DEFAULT_LEDGER.to_string(), approvals));
+        }
+        if !self.withheld_deliverable_stamps.is_empty() {
+            let deliverables = self
+                .withheld_deliverable_stamps
+                .iter()
+                .filter(|row| {
+                    if let (Some((min_excl, max_incl)), Some(s)) = (seq_bounds, row.seq) {
+                        s > min_excl && s <= max_incl
+                    } else {
+                        in_time_window(&row.created_at, start_excl_ts, cutoff_ts)
+                    }
+                })
+                .count() as u64;
+            out.push((CLASS_DELIVERABLES_IN_DEFAULT_LEDGER.to_string(), deliverables));
         }
         let mut msgs = 0u64;
         for row in &self.message_rows {
@@ -564,6 +584,41 @@ fn resolved_approval_stamps(
     Ok(stamps)
 }
 
+/// Pre-migration deliverable revisions of non-default `org` whose ledger rows
+/// (`revised`, `release_authorized`, `released`, `release_cancelled`,
+/// `tampered`) sit in `DEFAULT_ORG` (`ORG-EVENT-DEFAULT`). Records one stamp
+/// (the latest in-cutoff `seq`) per distinct `revision_id` belonging to `org`.
+fn default_ledger_deliverable_stamps(
+    conn: &Connection,
+    org: &str,
+    events: &ApprovalEventHistory,
+) -> UaResult<Vec<SnapshotApprovalStamp>> {
+    if events.default_deliverable_stamps.is_empty()
+        || !table_exists(conn, "deliverable_revisions")?
+        || !column_exists(conn, "deliverable_revisions", "org_id")?
+    {
+        return Ok(Vec::new());
+    }
+    let mut rstmt = conn.prepare("SELECT id FROM deliverable_revisions WHERE org_id = ?1")?;
+    let org_revs: BTreeSet<i64> = rstmt.query_map([org], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    if org_revs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stamps: Vec<SnapshotApprovalStamp> = events
+        .default_deliverable_stamps
+        .iter()
+        .filter(|(rid, _)| org_revs.contains(rid))
+        .map(|(_, stamp)| stamp.clone())
+        .collect();
+    stamps.sort_by(|a, b| {
+        a.seq
+            .cmp(&b.seq)
+            .then_with(|| cmp_ts(&a.created_at, &b.created_at))
+            .then_with(|| a.created_at.cmp(&b.created_at))
+    });
+    Ok(stamps)
+}
+
 /// Capture a checkpoint's export inputs from the live tables.
 pub fn snapshot_capture(conn: &Connection, cp: &Checkpoint) -> UaResult<ExportSnapshot> {
     let cutoff_ts = checkpoint_cutoff_ts(conn, cp)?;
@@ -581,10 +636,12 @@ pub fn snapshot_capture(conn: &Connection, cp: &Checkpoint) -> UaResult<ExportSn
         }
     }
     let mut withheld_approval_stamps = Vec::new();
+    let mut withheld_deliverable_stamps = Vec::new();
     let (task_ids, approval_ids, deliverable_ids) = match org {
         Some(o) => {
             if o != DEFAULT_ORG {
                 withheld_approval_stamps = resolved_approval_stamps(conn, o, &cutoff_ts, &resolved_events)?;
+                withheld_deliverable_stamps = default_ledger_deliverable_stamps(conn, o, &resolved_events)?;
             }
             (org_ids(conn, "tasks", o)?, org_ids(conn, "approvals", o)?, org_ids(conn, "deliverables", o)?)
         }
@@ -619,6 +676,7 @@ pub fn snapshot_capture(conn: &Connection, cp: &Checkpoint) -> UaResult<ExportSn
         cutoff_ts,
         withheld_rows,
         withheld_approval_stamps,
+        withheld_deliverable_stamps,
         task_ids,
         approval_ids,
         deliverable_ids,
@@ -877,6 +935,10 @@ struct ApprovalEventHistory {
     /// Latest `seq` of any `relay.cancelled` event that modified an approval
     /// row (`approval_status` non-null or omitted).
     latest_relay_cancel_seq: BTreeMap<i64, i64>,
+    /// Latest `DEFAULT_ORG` deliverable event stamp at or before the cutoff,
+    /// per `revision_id` (used to count pre-migration `deliverables_in_default_ledger`
+    /// without a separate `event_log` scan).
+    default_deliverable_stamps: BTreeMap<i64, SnapshotApprovalStamp>,
 }
 
 /// Scan `agent.approval.requested`, `agent.approval.resolved` and
@@ -900,7 +962,12 @@ fn resolved_events_at_cutoff(
     let org_col = if column_exists(conn, "event_log", "org_id")? { "org_id" } else { "'default'" };
     let mut stmt = conn.prepare(&format!(
         "SELECT seq, {org_col}, channel, payload, created_at FROM event_log \
-         WHERE channel IN ('agent.approval.requested', 'agent.approval.resolved', 'relay.cancelled') ORDER BY seq"
+         WHERE channel IN ( \
+           'agent.approval.requested', 'agent.approval.resolved', 'relay.cancelled', \
+           'agent.deliverable.revised', 'agent.deliverable.release_authorized', \
+           'agent.deliverable.released', 'agent.deliverable.release_cancelled', \
+           'agent.deliverable.tampered' \
+         ) ORDER BY seq"
     ))?;
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -965,6 +1032,26 @@ fn resolved_events_at_cutoff(
             "relay.cancelled" if !matches!(payload.get("approval_status"), Some(serde_json::Value::Null)) => {
                 if let Some(approval_id) = payload.get("approval_id").and_then(serde_json::Value::as_i64) {
                     history.latest_relay_cancel_seq.insert(approval_id, seq);
+                }
+            }
+            "agent.deliverable.revised"
+            | "agent.deliverable.release_authorized"
+            | "agent.deliverable.released"
+            | "agent.deliverable.release_cancelled"
+            | "agent.deliverable.tampered"
+                if org_id == DEFAULT_ORG =>
+            {
+                let at_or_before = match cutoff_seq {
+                    Some(max_seq) => seq <= max_seq,
+                    None => cmp_ts(&created_at, cutoff_ts) != Ordering::Greater,
+                };
+                if at_or_before
+                    && let Some(rid) = payload.get("revision_id").and_then(serde_json::Value::as_i64)
+                {
+                    history.default_deliverable_stamps.insert(
+                        rid,
+                        SnapshotApprovalStamp { seq: Some(seq), created_at: normalize_ts_utc(&created_at) },
+                    );
                 }
             }
             _ => {}

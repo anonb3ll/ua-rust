@@ -521,6 +521,7 @@ pub struct MemoryEligibility {
     pub tags: Vec<String>,
     pub author: Option<String>,
     pub source_host: Option<String>,
+    pub knowledge_tier: Option<String>,
     pub include_expired: bool,
     pub as_of: Option<String>,
     pub now: String,
@@ -535,6 +536,7 @@ impl Default for MemoryEligibility {
             tags: Vec::new(),
             author: None,
             source_host: None,
+            knowledge_tier: None,
             include_expired: false,
             as_of: None,
             now: String::new(),
@@ -594,6 +596,10 @@ fn build_eligibility_sql(elig: &MemoryEligibility) -> (String, Vec<SqlValue>) {
     if let Some(h) = &elig.source_host {
         sql.push("LOWER(m.source_host) = LOWER(?)".into());
         p.push(SqlValue::Text(h.clone()));
+    }
+    if let Some(tier) = &elig.knowledge_tier {
+        sql.push("m.knowledge_tier = ?".into());
+        p.push(SqlValue::Text(tier.clone()));
     }
     if !elig.include_expired {
         sql.push("(m.expires_at IS NULL OR m.expires_at > ?)".into());
@@ -1152,9 +1158,13 @@ pub fn evidence_linked_ids_scoped(
         "SELECT m.id, m.author FROM memory m WHERE {filter_sql} \
          AND m.evidence IS NOT NULL AND json_valid(m.evidence) \
          AND EXISTS (SELECT 1 FROM json_each(m.evidence) e WHERE e.value = ?) \
-         ORDER BY COALESCE(m.salience, 0.5) DESC, m.id ASC"
+         ORDER BY (m.knowledge_tier = 'canonical' AND (? IS NULL OR m.promoted_at <= ?)) DESC, \
+                  COALESCE(m.salience, 0.5) DESC, m.id ASC"
     );
     p.push(SqlValue::Text(evidence_ref.to_string()));
+    let as_of = elig.as_of.clone().map_or(SqlValue::Null, SqlValue::Text);
+    p.push(as_of.clone());
+    p.push(as_of);
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(rusqlite::params_from_iter(p.iter()))?;
     let mut out = Vec::new();
@@ -1217,11 +1227,13 @@ pub fn entity_matched_refs_scoped(
          WHERE {filter_sql} \
            AND {retired_clause} \
            AND e.kind = ? AND e.value = ? \
-         ORDER BY COALESCE(m.salience, 0.5) DESC, m.id ASC"
+         ORDER BY (m.knowledge_tier = 'canonical' AND (? IS NULL OR m.promoted_at <= ?)) DESC, \
+                  COALESCE(m.salience, 0.5) DESC, m.id ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
+    let as_of = elig.as_of.clone().map_or(SqlValue::Null, SqlValue::Text);
     for (kind, value) in entities {
         if out.len() as i64 >= limit {
             break;
@@ -1232,6 +1244,8 @@ pub fn entity_matched_refs_scoped(
         }
         p.push(SqlValue::Text(kind.clone()));
         p.push(SqlValue::Text(value.clone()));
+        p.push(as_of.clone());
+        p.push(as_of.clone());
         let mut rows = stmt.query(rusqlite::params_from_iter(p.iter()))?;
         while let Some(row) = rows.next()? {
             if let Some(want) = elig.author.as_deref() {
@@ -1260,17 +1274,22 @@ pub struct DecisionRef {
     /// The note's salience.
     pub salience: f64,
     /// Owned by a verified human (`owner_type = 'human'` and
-    /// `owner_verified = 1`); when `false`, a verified human confirmed it.
+    /// `owner_verified = 1`); when `false`, a verified human confirmed or
+    /// promoted it.
     pub human_owned: bool,
+    /// Promoted to `canonical` by a verified human (at or before `as_of`).
+    pub canonical: bool,
 }
 
 /// The decisions `elig` admits, for `context_pack`'s decisions section
 /// (`docs/memory.md` §6): `org`-visible notes with salience at least
-/// `min_salience`, owned by a verified human or confirmed by one (a `helpful`
-/// row in `memory_feedback_events` with `actor_type = 'human'`, recorded at
-/// or before `elig.as_of` when one is set). Highest salience first, ties by
-/// note id, at most `limit`. The caller puts the `decision` tag in
-/// `elig.tags`, so the tag filter is the eligibility's own.
+/// `min_salience`, owned by a verified human, promoted to `canonical` by a
+/// verified human (at or before `elig.as_of` when set), or confirmed by one
+/// (a `helpful` row in `memory_feedback_events` with `actor_type = 'human'`,
+/// recorded at or before `elig.as_of` when one is set). Canonical notes come
+/// first, then highest salience, ties by note id, at most `limit`. The caller
+/// puts the `decision` tag in `elig.tags`, so the tag filter is the
+/// eligibility's own.
 ///
 /// The eligibility predicate is the one the scoped lexical corpus uses, so a
 /// note the caller cannot see is never returned. `team` visibility is not a
@@ -1285,26 +1304,35 @@ pub fn decision_refs_scoped(
     if limit <= 0 {
         return Ok(Vec::new());
     }
-    let (filter_sql, mut p) = build_eligibility_sql(elig);
+    let (filter_sql, p) = build_eligibility_sql(elig);
     let sql = format!(
         "SELECT m.id, m.author, COALESCE(m.salience, 0.5), \
-                (m.owner_type = 'human' AND m.owner_verified = 1) \
+                (m.owner_type = 'human' AND m.owner_verified = 1), \
+                (m.knowledge_tier = 'canonical' AND (? IS NULL OR m.promoted_at <= ?)) \
          FROM memory m WHERE {filter_sql} \
          AND m.visibility = 'org' \
          AND COALESCE(m.salience, 0.5) >= ? \
          AND ((m.owner_type = 'human' AND m.owner_verified = 1) \
+              OR (m.knowledge_tier = 'canonical' AND (? IS NULL OR m.promoted_at <= ?)) \
               OR EXISTS (SELECT 1 FROM memory_feedback_events f \
                           WHERE f.org_id = m.org_id AND f.note_id = m.id \
                             AND f.actor_type = 'human' AND f.kind = 'helpful' \
                             AND (? IS NULL OR f.at <= ?))) \
-         ORDER BY COALESCE(m.salience, 0.5) DESC, m.id ASC"
+         ORDER BY (m.knowledge_tier = 'canonical' AND (? IS NULL OR m.promoted_at <= ?)) DESC, \
+                  COALESCE(m.salience, 0.5) DESC, m.id ASC"
     );
-    p.push(SqlValue::Real(min_salience));
     let as_of = elig.as_of.clone().map_or(SqlValue::Null, SqlValue::Text);
-    p.push(as_of.clone());
-    p.push(as_of);
+    let mut binds = vec![as_of.clone(), as_of.clone()];
+    binds.extend(p);
+    binds.push(SqlValue::Real(min_salience));
+    binds.push(as_of.clone());
+    binds.push(as_of.clone());
+    binds.push(as_of.clone());
+    binds.push(as_of.clone());
+    binds.push(as_of.clone());
+    binds.push(as_of);
     let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query(rusqlite::params_from_iter(p.iter()))?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(binds.iter()))?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
         // An `author` filter applies in Rust, as `EligibleCorpus` applies it,
@@ -1319,12 +1347,44 @@ pub fn decision_refs_scoped(
             id: row.get(0)?,
             salience: row.get(2)?,
             human_owned: row.get::<_, Option<bool>>(3)?.unwrap_or(false),
+            canonical: row.get::<_, Option<bool>>(4)?.unwrap_or(false),
         });
         if out.len() as i64 >= limit {
             break;
         }
     }
     Ok(out)
+}
+
+/// Subset of `ids` admitted by `elig` whose `knowledge_tier` is `'canonical'`
+/// (and promoted at or before `elig.as_of` when set). Scoped strictly by
+/// `elig` so a hidden note is never matched.
+pub fn canonical_ids_scoped(
+    conn: &Connection,
+    elig: &MemoryEligibility,
+    ids: &[String],
+) -> UaResult<HashSet<String>> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let encoded =
+        serde_json::to_string(ids).map_err(|e| ua_core::UaError::internal(format!("encode ids: {e}")))?;
+    let (filter_sql, p) = build_eligibility_sql(elig);
+    let sql = format!(
+        "SELECT m.id FROM json_each(?) j \
+         CROSS JOIN memory m ON m.id = j.value \
+         WHERE {filter_sql} \
+           AND m.knowledge_tier = 'canonical' \
+           AND (? IS NULL OR m.promoted_at <= ?)"
+    );
+    let as_of = elig.as_of.clone().map_or(SqlValue::Null, SqlValue::Text);
+    let mut binds = vec![SqlValue::Text(encoded)];
+    binds.extend(p);
+    binds.push(as_of.clone());
+    binds.push(as_of);
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<Result<HashSet<_>, _>>()?)
 }
 
 /// A candidate of `context_pack`'s episodes section ([`episode_refs_scoped`]).
@@ -1515,7 +1575,9 @@ CREATE TABLE memory (
     confidence REAL,
     evidence TEXT,
     valid_from TEXT,
-    superseded_by TEXT
+    superseded_by TEXT,
+    knowledge_tier TEXT NOT NULL DEFAULT 'learned',
+    promoted_at TEXT
 );
 CREATE VIRTUAL TABLE memory_fts USING fts5(
     title, content, tags,

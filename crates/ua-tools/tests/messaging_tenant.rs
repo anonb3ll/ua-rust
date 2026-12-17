@@ -560,8 +560,9 @@ async fn every_mailbox_read_is_isolated_per_organization() {
     let (op_a, op_b) = (human("operator", DEFAULT_ORG), human("b-operator", ORG_B));
     let (a_sender, b_sender) = (agent(A_SENDER, DEFAULT_ORG), agent(B_SENDER, ORG_B));
 
-    // Rows land in the sender's organization; another organization's
-    // payload is kept on its row, the default organization's is not.
+    // Rows land in the sender's organization; without retention enabled,
+    // neither default nor org-b duplicates payloads onto `org_payload` because
+    // each org writes its message events to its own ledger partition (#3153).
     assert_eq!(h.count("SELECT COUNT(*) FROM message_index WHERE org_id = 'default'"), 2);
     assert_eq!(h.count("SELECT COUNT(*) FROM message_index WHERE org_id = 'org-b'"), 3);
     assert_eq!(
@@ -569,7 +570,7 @@ async fn every_mailbox_read_is_isolated_per_organization() {
         0
     );
     assert_eq!(
-        h.count("SELECT COUNT(*) FROM message_index WHERE org_id = 'org-b' AND org_payload IS NULL"),
+        h.count("SELECT COUNT(*) FROM message_index WHERE org_id = 'org-b' AND org_payload IS NOT NULL"),
         0
     );
 
@@ -727,11 +728,12 @@ async fn every_mailbox_read_is_isolated_per_organization() {
     assert_eq!(p["prior_handoff"]["message_id"], m.b_handoff["message_id"], "{p}");
     assert_eq!(p["prior_handoff"]["handoff"]["done"], json!([B_DONE]), "{p}");
 
-    // event_log_query: an ordinary default-org reader sees none of B's events
-    // (neither converted task events nor message events). A hub operator (`op_a`)
-    // sees every org's ledger partition by design (#2964), while unconverted
-    // `agent.message.*` and `agent.mailbox.*` events still keep B's content out
-    // of the default ledger. B's readers see no default message event.
+    // event_log_query: an ordinary default-org reader sees none of B's events,
+    // and even a default-org hub operator (`op_a`) sees none of B's
+    // `agent.message.*` / `agent.mailbox.*` events because they live in org-b's
+    // own ledger partition (#3153) and `VISIBLE_EVENT` scopes private channels
+    // to the reader's org. B's readers see B's own visible message events and
+    // zero default-org messages.
     let ev = h.ok(&a_reader, "event_log_query", json!({ "channel_prefix": "agent.", "limit": 1000 })).await;
     assert_no_b(&ev.to_string(), "the default agent ledger read");
     for prefix in ["agent.message.", "agent.mailbox."] {
@@ -742,36 +744,98 @@ async fn every_mailbox_read_is_isolated_per_organization() {
         let ev =
             h.ok(who, "event_log_query", json!({ "channel_prefix": "agent.message.", "limit": 1000 })).await;
         assert!(!ev.to_string().contains(A_BODY), "{ev}");
-        assert_eq!(ev["events"].as_array().map(Vec::len), Some(0), "{ev}");
+        assert!(!ev.to_string().contains(A_SENDER), "{ev}");
     }
+    let b_ev = h
+        .ok(&b_reader, "event_log_query", json!({ "channel_prefix": "agent.message.", "limit": 1000 }))
+        .await;
+    assert!(b_ev.to_string().contains(B_BODY), "b_reader sees org-b's own messages in org-b ledger: {b_ev}");
+    assert!(
+        b_ev.to_string().contains(B_DONE),
+        "b_reader sees org-b's handoff metadata in org-b ledger: {b_ev}"
+    );
+    // Same-org mailbox receipt isolation: `b_reader` sees none of `shared_b`'s
+    // receipts, while `shared_b` sees its own `agent.mailbox.*` receipts in
+    // org-b's partition (and never `shared_a`'s in default).
+    let b_reader_mb = h
+        .ok(&b_reader, "event_log_query", json!({ "channel_prefix": "agent.mailbox.", "limit": 1000 }))
+        .await;
+    assert_eq!(b_reader_mb["events"].as_array().map(Vec::len), Some(0), "{b_reader_mb}");
+    let shared_b_mb = h
+        .ok(&shared_b, "event_log_query", json!({ "channel_prefix": "agent.mailbox.", "limit": 1000 }))
+        .await;
+    assert!(
+        shared_b_mb["events"].as_array().is_some_and(|rows| !rows.is_empty()),
+        "shared_b sees its own org-b mailbox receipts: {shared_b_mb}"
+    );
+    assert!(!shared_b_mb.to_string().contains(A_READER), "{shared_b_mb}");
 
     // export: the hub-wide manifest (default organization hub-admin only) lists
-    // every ledger row; unconverted message/mailbox rows carry none of B's content.
+    // every ledger row across all organizations; converted task/message/mailbox
+    // rows carry org-b attribution inside org-b's partition while unconverted
+    // rows still carry none of B's content.
     let mut manifest = h
         .ok(&op_a, "export_migration_manifest", json!({ "events_since_ulid": "00000000000000000000000000" }))
         .await;
     assert!(manifest.to_string().contains(A_BODY), "the default organization's own rows are listed");
-    manifest["manifest"]["event_log"]["rows"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|e| !e["channel"].as_str().unwrap_or_default().starts_with("agent.task."));
+    manifest["manifest"]["event_log"]["rows"].as_array_mut().unwrap().retain(|e| {
+        let ch = e["channel"].as_str().unwrap_or_default();
+        !ch.starts_with("agent.task.")
+            && !ch.starts_with("agent.message.")
+            && !ch.starts_with("agent.mailbox.")
+    });
     assert_no_b(&manifest.to_string(), "the migration manifest");
     let e = h.call(&op_b, "export_migration_manifest", json!({})).await.unwrap_err();
     assert_eq!(reason(&e), "org_unsupported", "{e:?}");
 
-    // The ledger as a whole carries none of B's content, labels or client
-    // text; B's message events use the neutral originator.
-    assert_no_b(&h.ledger_text(), "the ledger");
-    let originators: Vec<String> = h
+    // The default organization's ledger carries none of B's content, labels,
+    // client text, or message/mailbox rows; every B message and mailbox event
+    // lands in org-b's own partition with its real acting originator.
+    assert_no_b(&h.ledger_text(), "the default ledger");
+    let (default_b_msgs, b_msg_orgs, b_msg_originators, b_mb_orgs, b_mb_originators): (
+        i64,
+        Vec<String>,
+        Vec<String>,
+        Vec<String>,
+        Vec<String>,
+    ) = h
         .hub
         .db()
         .read(move |c| {
-            let mut stmt =
-                c.prepare("SELECT DISTINCT originator FROM event_log WHERE json_extract(payload, '$.message_id') IN (SELECT message_id FROM message_index WHERE org_id = 'org-b')")?;
-            Ok(stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+            let def_b: i64 = c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE org_id = 'default' \
+                 AND json_extract(payload, '$.message_id') IN (SELECT message_id FROM message_index WHERE org_id = 'org-b')",
+                [],
+                |r| r.get(0),
+            )?;
+            let mut s1 = c.prepare(
+                "SELECT DISTINCT org_id FROM event_log \
+                 WHERE json_extract(payload, '$.message_id') IN (SELECT message_id FROM message_index WHERE org_id = 'org-b')",
+            )?;
+            let m_orgs = s1.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
+            let mut s2 = c.prepare(
+                "SELECT DISTINCT originator FROM event_log \
+                 WHERE channel LIKE 'agent.message.%' AND org_id = 'org-b' ORDER BY originator",
+            )?;
+            let m_origs = s2.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
+            let mut s3 = c.prepare(
+                "SELECT DISTINCT org_id FROM event_log WHERE channel LIKE 'agent.mailbox.%' AND org_id = 'org-b'",
+            )?;
+            let mb_orgs = s3.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
+            let mut s4 = c.prepare(
+                "SELECT DISTINCT originator FROM event_log WHERE channel LIKE 'agent.mailbox.%' AND org_id = 'org-b' ORDER BY originator",
+            )?;
+            let mb_origs = s4.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
+            Ok((def_b, m_orgs, m_origs, mb_orgs, mb_origs))
         })
         .unwrap();
-    assert_eq!(originators, ["system"]);
+    assert_eq!(default_b_msgs, 0, "no org-b message event may land in default ledger");
+    assert_eq!(b_msg_orgs, [ORG_B]);
+    assert!(b_msg_originators.contains(&B_SENDER.to_string()), "{b_msg_originators:?}");
+    assert!(!b_msg_originators.iter().any(|o| o == "system"), "{b_msg_originators:?}");
+    assert_eq!(b_mb_orgs, [ORG_B]);
+    assert!(b_mb_originators.contains(&SHARED.to_string()), "{b_mb_originators:?}");
+    assert!(!b_mb_originators.iter().any(|o| o == "system"), "{b_mb_originators:?}");
 }
 
 #[tokio::test]
@@ -1323,54 +1387,52 @@ async fn a_relay_draft_is_its_requesters_by_id_not_its_labels_next_holders() {
 
 // --- ledger events -----------------------------------------------------------------------------
 
-/// Another organization's message event carries no `task_id` or
-/// `delegation_id` (unchecked integers its sender chooses); its own row
-/// keeps them. The default organization's events are unchanged.
+/// Another organization's message events land in that organization's own
+/// ledger partition (#3153), carrying `task_id`, `delegation_id`, and
+/// `handoff` metadata while keeping the default ledger free of org-b rows.
 #[tokio::test]
-async fn another_organizations_message_event_carries_no_task_or_delegation_id() {
+async fn another_organizations_message_event_lives_in_its_own_org_partition() {
     let h = H::new();
     let m = seed(&h).await;
     let event_of = "FROM event_log e JOIN message_index i ON i.event_ulid = e.ulid";
     assert_eq!(
-        h.count(&format!(
-            "SELECT COUNT(*) {event_of} WHERE i.org_id = 'org-b' \
-             AND (json_extract(e.payload, '$.task_id') IS NOT NULL \
-                  OR json_extract(e.payload, '$.delegation_id') IS NOT NULL)"
-        )),
-        0
+        h.count(&format!("SELECT COUNT(*) {event_of} WHERE i.org_id = 'org-b' AND e.org_id <> 'org-b'")),
+        0,
+        "every org-b message event must live in org-b's ledger partition"
     );
     assert_eq!(
         h.count(&format!(
-            "SELECT COUNT(*) {event_of} WHERE i.org_id = 'org-b' \
-             AND json_type(e.payload, '$.task_id') = 'null' AND json_type(e.payload, '$.delegation_id') = 'null'"
+            "SELECT COUNT(*) {event_of} WHERE i.org_id = 'org-b' AND e.org_id = 'org-b' \
+             AND json_extract(e.payload, '$.task_id') IS NOT NULL"
         )),
-        3,
-        "the payload keeps its shape"
-    );
-    assert_eq!(
-        h.count(
-            "SELECT COUNT(*) FROM message_index WHERE org_id = 'org-b' \
-             AND json_extract(org_payload, '$.task_id') IS NOT NULL AND task_id IS NOT NULL"
-        ),
         3
     );
     assert_eq!(
         h.count(&format!(
-            "SELECT COUNT(*) FROM message_index WHERE org_id = 'org-b' \
-             AND json_extract(org_payload, '$.delegation_id') = {B_DELEGATION} AND delegation_id = {B_DELEGATION}"
+            "SELECT COUNT(*) {event_of} WHERE i.org_id = 'org-b' AND e.org_id = 'org-b' \
+             AND json_extract(e.payload, '$.task_id') = {}",
+            m.task_b
         )),
         1
     );
     assert_eq!(
         h.count(&format!(
-            "SELECT COUNT(*) {event_of} WHERE i.org_id = 'default' AND json_extract(e.payload, '$.task_id') = {}",
+            "SELECT COUNT(*) {event_of} WHERE i.org_id = 'org-b' AND e.org_id = 'org-b' \
+             AND json_extract(e.payload, '$.delegation_id') = {B_DELEGATION}"
+        )),
+        1
+    );
+    assert_eq!(
+        h.count(&format!(
+            "SELECT COUNT(*) {event_of} WHERE i.org_id = 'default' AND e.org_id = 'default' \
+             AND json_extract(e.payload, '$.task_id') = {}",
             m.task_a
         )),
         2,
         "the default organization's events keep their task id"
     );
     assert!(!h.ledger_text().contains(&B_DELEGATION.to_string()));
-    // Organization B's reader still sees both on its mail.
+    // Organization B's reader sees both on its mail.
     let b_list = h.ok(&agent(B_READER, ORG_B), "message_list", json!({})).await;
     let rows = b_list["messages"].as_array().unwrap();
     assert!(rows.iter().all(|r| r["task_id"].is_i64()), "{b_list}");

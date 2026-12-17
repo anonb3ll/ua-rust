@@ -274,8 +274,12 @@ fn candidates(
         if taken.contains(&d.id) {
             continue;
         }
-        let by =
-            if d.human_owned { "owned by a verified human" } else { "confirmed helpful by a verified human" };
+        let by = match (d.canonical, d.human_owned) {
+            (true, true) => "canonical, owned by a verified human",
+            (true, false) => "canonical (promoted by a verified human)",
+            (false, true) => "owned by a verified human",
+            (false, false) => "confirmed helpful by a verified human",
+        };
         out.push(Candidate {
             id: d.id,
             section: "decisions",
@@ -320,25 +324,33 @@ fn title_candidates(
 ) -> UaResult<()> {
     let taken: HashSet<String> = out.iter().map(|c| c.id.clone()).collect();
     let leg = lexical_leg(conn, tokens, elig, false)?;
+    let hit_ids: Vec<String> =
+        leg.hits.iter().filter(|(id, _)| !taken.contains(id)).map(|(id, _)| id.clone()).collect();
+    let canonical = memory_lexical::canonical_ids_scoped(conn, &store_eligibility(elig), &hit_ids)?;
     // The ranking key `memory_search` gives its lexical leg: AND-pass hits
-    // before OR-pass hits, then BM25 (lower is better), then note id.
-    let mut ranked: Vec<(String, (u8, f64))> = leg
+    // before OR-pass hits, then canonical notes ahead of learned notes within
+    // the same match mode, then BM25 (lower is better), then note id.
+    let mut ranked: Vec<(String, (u8, u8, f64))> = leg
         .hits
         .iter()
         .filter(|(id, _)| !taken.contains(id))
-        .map(|(id, h)| (id.clone(), (u8::from(!h.and_mode), round9(h.score))))
+        .map(|(id, h)| {
+            (id.clone(), (u8::from(!h.and_mode), u8::from(!canonical.contains(id)), round9(h.score)))
+        })
         .collect();
     ranked.sort_by(|(ia, ka), (ib, kb)| {
         ka.0.cmp(&kb.0)
-            .then(ka.1.partial_cmp(&kb.1).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| ka.1.cmp(&kb.1))
+            .then(ka.2.partial_cmp(&kb.2).unwrap_or(std::cmp::Ordering::Equal))
             .then_with(|| ia.cmp(ib))
     });
     for (i, (id, key)) in ranked.into_iter().enumerate() {
         let mode = if key.0 == 0 { "all terms" } else { "some terms" };
+        let tier = if key.1 == 0 { ", canonical" } else { "" };
         out.push(Candidate {
             id,
             section: "title",
-            why: format!("title/query match ({mode}), rank {}", i + 1),
+            why: format!("title/query match ({mode}{tier}), rank {}", i + 1),
         });
     }
     Ok(())
@@ -480,13 +492,17 @@ pub fn escape_pointer_title(title: &str, marker: &str) -> String {
 
 /// Whether a `context_pack` item's body may be injected directly into a
 /// session hook (`docs/memory.md` §6, "What may be injected"):
-/// - owned by a verified human (`owner_type == "human"` and `owner_verified == true`), or
+/// - owned by a verified human (`owner_type == "human"` and `owner_verified == true`),
+/// - promoted to `canonical` by a verified human (`knowledge_tier == "canonical"`), or
 /// - owned by the caller itself (`owner_type == "agent"` and `owner_id == caller_agent_id`).
 ///
 /// Team-seat injection waits for `memory.scope.v2`. Any other matching note
-/// (unverified/anonymous notes, or notes authored by another agent) is listed
-/// by id and escaped title only (pointer-only).
+/// (unverified/anonymous notes, or learned notes authored by another agent) is
+/// listed by id and escaped title only (pointer-only).
 pub fn is_hook_injectable(item: &Value, caller_agent_id: Option<&str>) -> bool {
+    if item.get("knowledge_tier").and_then(Value::as_str) == Some("canonical") {
+        return true;
+    }
     let owner_type = item.get("owner_type").and_then(Value::as_str);
     let owner_id = item.get("owner_id").and_then(Value::as_str);
     let owner_verified = item.get("owner_verified").and_then(Value::as_bool).unwrap_or(false);

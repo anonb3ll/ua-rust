@@ -282,9 +282,10 @@ fn sha256_hex(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
 }
 
-fn provision_other_org(hub: &Hub) {
+fn provision_other_org(hub: &Hub, scenario_org: &str) {
     let at = "2026-01-01T00:00:00+00:00";
     let b_tok_hash = sha256_hex(B_OUTSIDER_TOKEN);
+    let register_b_outsider = scenario_org != ua_core::DEFAULT_ORG;
     hub.db()
         .write(move |tx| {
             tx.execute(
@@ -302,11 +303,19 @@ fn provision_other_org(hub: &Hub) {
                  VALUES (?1, ?2, ?3, 'org_owner', 'operator', ?4)",
                 rusqlite::params![OTHER_ORG, B_OWNER_ID, B_OWNER, at],
             )?;
-            tx.execute(
-                "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, issued_by, note) \
-                 VALUES (?1, 'builder-3', ?2, ?3, ?4, 'L2 scenario outsider stream token')",
-                rusqlite::params![OTHER_ORG, b_tok_hash, at, B_OWNER],
-            )?;
+            if register_b_outsider {
+                tx.execute(
+                    "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, issued_by, note) \
+                     VALUES (?1, 'builder-3', ?2, ?3, ?4, 'L2 scenario outsider stream token')",
+                    rusqlite::params![OTHER_ORG, b_tok_hash, at, B_OWNER],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, issued_by, note) \
+                     VALUES ('default', 'builder-3', ?1, ?2, 'operator', 'L2 scenario default outsider stream token')",
+                    rusqlite::params![sha256_hex(OUTSIDER_TOKEN), at],
+                )?;
+            }
             Ok(())
         })
         .unwrap();
@@ -507,8 +516,7 @@ impl Scenario {
         cfg.public_url = Some(common::BASE.into());
         cfg.enforce_auth = true;
         cfg.human_identities = vec!["operator".into()];
-        cfg.agent_tokens =
-            Some(SecretString::from(format!("builder-3:{OUTSIDER_TOKEN},operator:{HUMAN_TOKEN}")));
+        cfg.agent_tokens = Some(SecretString::from(format!("operator:{HUMAN_TOKEN}")));
         // A profile is a tool list, not authority: the human's authority
         // comes from its identity. The coordinator list has every tool.
         cfg.profiles.insert("operator".into(), "coordinator".into());
@@ -521,7 +529,7 @@ impl Scenario {
         ua_tools::people::bootstrap(&hub).unwrap();
         // The second organization (#2792) the isolation checks run beside this
         // one. Provisioning only; the checks are what make the isolation claim.
-        provision_other_org(&hub);
+        provision_other_org(&hub, org);
         let state = AppState::new(hub, Arc::new(builtin_registry()));
         let app = ua_server::router(state.clone(), CancellationToken::new());
         let th = TestHub { state, app };
@@ -1031,7 +1039,10 @@ async fn plan_and_delegate(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
                      WHERE id = {rid} AND deliverable_id = {d} AND rev_no = 1"
                 ))
                 .ok_or("no deliverable_revisions row for the revision")?;
-            ensure(row == format!("{} {REPO} default", cx.head), format!("the stored revision is {row}"))?;
+            ensure(
+                row == format!("{} {REPO} {}", cx.head, s.org),
+                format!("the stored revision is {row}"),
+            )?;
             let ev = s
                 .ledger()
                 .into_iter()
@@ -1511,7 +1522,10 @@ async fn approve_and_release(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
             }
             let a = approved.clone()?;
             let auth = &a["authorization"];
-            ensure(auth["authorized_by"] == "operator" && auth["head_sha"] == cx.head.as_str(), format!("{a}"))?;
+            ensure(
+                auth["authorized_by"] == s.human().label.as_str() && auth["head_sha"] == cx.head.as_str(),
+                format!("{a}"),
+            )?;
             ensure(auth["task_id"] == cx.task && auth["repo"] == REPO, format!("{a}"))?;
             let consumed = after
                 .iter()
@@ -2492,10 +2506,11 @@ async fn verify_independently(s: &Scenario, card: &mut Card, cx: &Ctx) {
                         && payload(r)["authorization_id"] == cx.authorization
                 })
                 .ok_or("the export carries no record of who approved")?;
-            ensure(recorded["originator"] == "operator", format!("{recorded}"))?;
+            ensure(recorded["originator"] == s.human().label.as_str(), format!("{recorded}"))?;
             Ok(format!(
-                "the export carries authorization {} recorded by operator and spent by the merge at the reviewed head",
-                cx.authorization
+                "the export carries authorization {} recorded by {} and spent by the merge at the reviewed head",
+                cx.authorization,
+                s.human().label
             ))
         })(),
     );
@@ -2774,15 +2789,74 @@ async fn software_factory_scenario_scorecard() {
     );
 }
 
-async fn run_scenario(s: &Scenario) -> Card {
+async fn run_steps_1_to_4(s: &Scenario) -> (Card, Ctx) {
     let mut card = Card::default();
     let mut cx = Ctx::default();
     plan_and_delegate(s, &mut card, &mut cx).await;
     resume_and_review(s, &mut card, &mut cx).await;
     approve_and_release(s, &mut card, &mut cx).await;
     check_isolation(s, &mut card).await;
+    (card, cx)
+}
+
+async fn run_scenario(s: &Scenario) -> Card {
+    let (mut card, cx) = run_steps_1_to_4(s).await;
     verify_independently(s, &mut card, &cx).await;
     card
+}
+
+/// L2 (#2792): Run Steps 1–4 (47 checks) of the software factory scenario as
+/// `default` (A) and as `org-b` (B) with identical agent/node labels (`lead-1`,
+/// `builder-1`, `builder-2`, `worker-1`, `builder-3`, `auditor-1`) and
+/// heterogeneous harnesses (`mcp`/`harness-a`, `http`/`harness-b`), asserting
+/// line-for-line scorecard parity between A and B. Step 5 (`verify.*`, 17 checks)
+/// currently uses the hub-wide `export_migration_manifest` (`default`-only);
+/// assert that `org-b` is refused with `org_unsupported` until Step 5 moves to
+/// scoped organization evidence bundles.
+#[tokio::test]
+async fn two_org_software_factory_scorecard_parity() {
+    let a = Scenario::for_org(ua_core::DEFAULT_ORG);
+    let b = Scenario::for_org(OTHER_ORG);
+
+    let (card_a, _cx_a) = run_steps_1_to_4(&a).await;
+    let (card_b, _cx_b) = run_steps_1_to_4(&b).await;
+
+    let report_a = card_a.render();
+    let report_b = card_b.render();
+    println!("=== ORG A ({}) Steps 1-4 ===\n{report_a}", ua_core::DEFAULT_ORG);
+    println!("=== ORG B ({OTHER_ORG}) Steps 1-4 ===\n{report_b}");
+
+    let lines_a: Vec<String> =
+        card_a.rows.iter().map(|r| format!("{} {} {}", r.step, r.id, r.status.as_str())).collect();
+    let lines_b: Vec<String> =
+        card_b.rows.iter().map(|r| format!("{} {} {}", r.step, r.id, r.status.as_str())).collect();
+    let mut diffs = Vec::new();
+    for (idx, (la, lb)) in lines_a.iter().zip(&lines_b).enumerate() {
+        if la != lb {
+            let note_b = &card_b.rows[idx].note;
+            diffs.push(format!("A=`{la}` vs B=`{lb}` (B note: {note_b})"));
+        }
+    }
+    assert!(
+        lines_a.len() == lines_b.len() && diffs.is_empty(),
+        "org B Steps 1-4 scorecard differs from org A ({} vs {} rows):\n- {}\n{report_b}",
+        lines_a.len(),
+        lines_b.len(),
+        diffs.join("\n- ")
+    );
+
+    // Step 5 currently calls hub-wide export_migration_manifest (default-only).
+    let step5_b = b
+        .call(
+            &b.auditor(),
+            "export_migration_manifest",
+            json!({ "events_since_ulid": "00000000000000000000000000" }),
+        )
+        .await;
+    match step5_b {
+        Err(e) => assert_eq!(reason(&e), "org_unsupported", "unexpected refusal: {e}"),
+        Ok(_) => panic!("org-b auditor must not export the hub-wide migration manifest"),
+    }
 }
 
 /// L2 (#2792): Drive `Scenario::for_org("org-b")` with identical agent labels
@@ -2868,10 +2942,11 @@ async fn second_organization_factory_phase1_and_measured_blockers() {
         "git_merge_task must pass the org workspace gate for a configured org: {merge_err}"
     );
 
-    // #3102: `require_same_org` is organization equality now, so a non-default
-    // organization's writer gets past the old `org_mismatch` ceiling and the
-    // workflow-record rule; the next measured gate is the missing repository
-    // binding for its project (`repo_unbound` until the project binds a repo).
+    // #3102 + #3107: before binding a repo, `deliverable_create` stops at
+    // `repo_unbound`; once `org-b`'s project binds a repo, `deliverable_create`
+    // and `deliverable_revise` succeed in `org-b`, append `agent.deliverable.*`
+    // strictly to `org-b`'s ledger (zero rows on `default`), and stay hidden
+    // from `default`.
     s.must(&s.builder(), "task_claim", json!({ "id": task_id })).await;
     let del_err = s
         .call(
@@ -2882,6 +2957,58 @@ async fn second_organization_factory_phase1_and_measured_blockers() {
         .await
         .expect_err("org-b deliverable_create stops at the unbound project until a repo is bound");
     assert_eq!(reason(&del_err), "repo_unbound", "unexpected deliverable refusal: {del_err}");
+
+    s.th.state
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO project_repo_bindings (org_id, project, repo, default_branch, bound_by, bound_at) \
+                 VALUES (?1, 'default', ?2, 'main', 'b-owner', '2026-01-01T00:00:00+00:00')",
+                rusqlite::params![OTHER_ORG, REPO],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let deliv = s
+        .must(
+            &s.builder(),
+            "deliverable_create",
+            json!({ "task_id": task_id, "title": "org-b changelog generator" }),
+        )
+        .await;
+    let deliv_id = deliv["deliverable"]["id"].as_i64().expect("org-b deliverable id");
+    let commit_sha = "b".repeat(40);
+    s.must(
+        &s.builder(),
+        "deliverable_revise",
+        json!({ "deliverable_id": deliv_id, "commit": commit_sha, "summary": "org-b initial" }),
+    )
+    .await;
+    let (default_deliv_events, org_b_deliv_events): (i64, Vec<String>) = s
+        .th
+        .state
+        .hub
+        .db()
+        .read(|c| {
+            let def: i64 = c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE channel LIKE 'agent.deliverable.%' AND org_id = 'default'",
+                [],
+                |r| r.get(0),
+            )?;
+            let mut stmt = c.prepare(
+                "SELECT channel FROM event_log WHERE channel LIKE 'agent.deliverable.%' AND org_id = ?1 ORDER BY seq",
+            )?;
+            let b = stmt.query_map([OTHER_ORG], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
+            Ok((def, b))
+        })
+        .unwrap();
+    assert_eq!(default_deliv_events, 0, "org-b deliverable events must not land on default ledger");
+    assert_eq!(org_b_deliv_events, ["agent.deliverable.created", "agent.deliverable.revised"]);
+    let default_lead =
+        caller_in(SCENARIO_ORG, "lead-1", ActorKind::Agent, Profile::Coordinator, Transport::Mcp);
+    let cross_get = s.call(&default_lead, "deliverable_get", json!({ "id": deliv_id })).await;
+    assert_eq!(cross_get.unwrap_err().code(), "not_found");
 }
 
 /// L2 (#2792): Scenario-level cross-organization isolation probes on one hub

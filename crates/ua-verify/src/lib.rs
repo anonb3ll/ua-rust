@@ -1,7 +1,7 @@
 //! A standalone, offline verifier for ua evidence bundles.
 //!
 //! This crate implements the core conformance level of the open bundle spec
-//! (`spec/evidence/SPEC.md`) and nothing else: it reads a bundle directory and
+//! (`spec/evidence/SPEC.md`) plus an opt-in detached handoff check. It reads a bundle directory and
 //! out-of-band trust, and returns a verdict with an exit code (`0` verified,
 //! `1` refused, `2` cannot verify). It never opens a database, a network
 //! connection or a hub crate; `tests/boundary.rs` holds it to that.
@@ -17,6 +17,7 @@
 
 pub mod anchor;
 pub mod canonical;
+pub mod handoff;
 pub mod model;
 mod verify;
 

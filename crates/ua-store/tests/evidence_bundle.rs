@@ -15,13 +15,14 @@ use ua_store::evidence::{
 };
 use ua_store::evidence_bundle::{
     ApprovalReceipt, ArtifactIndexEntry, BundleCheckpointFile, BundleLedgerEvent, BundleManifest,
-    BundleVerifyTrust, CLASS_APPROVALS_IN_DEFAULT_LEDGER, CLASS_CROSS_ORG_EVENTS, CLASS_FREE_TEXT_PAYLOAD,
-    CLASS_PRIVATE_MESSAGES, CLASS_PRIVATE_RECORDS, CLASS_SCANNER_WITHHELD, CLASS_UNLISTED_PAYLOAD,
-    CLASS_UNPARSEABLE_PAYLOAD, ClaimStatus, EXPORT_SNAPSHOT_PART, EvidenceRow, ExportAnchor,
-    ExportBundleOptions, LABEL_PLACEHOLDER, PinnedHubHead, PinnedOrgHead, PolicyRevisionRecord, ProducerInfo,
-    REDACTED_CHANNEL, WithheldReport, compute_org_window_checkpoint, export_bundle, export_bundle_anchored,
-    load_verified_hub_cross_check, org_chain_fold, sha256_hex, snapshot_checkpoint, to_canonical_bytes,
-    verify_bundle_dir, verify_bundle_dir_with_limits,
+    BundleVerifyTrust, CLASS_APPROVALS_IN_DEFAULT_LEDGER, CLASS_CROSS_ORG_EVENTS,
+    CLASS_DELIVERABLES_IN_DEFAULT_LEDGER, CLASS_FREE_TEXT_PAYLOAD, CLASS_PRIVATE_MESSAGES,
+    CLASS_PRIVATE_RECORDS, CLASS_SCANNER_WITHHELD, CLASS_UNLISTED_PAYLOAD, CLASS_UNPARSEABLE_PAYLOAD,
+    ClaimStatus, EXPORT_SNAPSHOT_PART, EvidenceRow, ExportAnchor, ExportBundleOptions, LABEL_PLACEHOLDER,
+    PinnedHubHead, PinnedOrgHead, PolicyRevisionRecord, ProducerInfo, REDACTED_CHANNEL, WithheldReport,
+    compute_org_window_checkpoint, export_bundle, export_bundle_anchored, load_verified_hub_cross_check,
+    org_chain_fold, sha256_hex, snapshot_checkpoint, to_canonical_bytes, verify_bundle_dir,
+    verify_bundle_dir_with_limits,
 };
 use ua_store::ledger::{
     self, EventInput, GENESIS_HASH, HASH_V1, HASH_V2, compute_entry_hash, compute_entry_hash_v2,
@@ -4477,10 +4478,13 @@ fn org_bundle_reports_releases_and_approvals_as_not_covered() {
     assert_eq!(arts[0].approval_id, None);
     let withheld: WithheldReport = read_json(&dir.join("withheld.json"));
     assert_eq!(withheld.classes.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER), Some(&1));
+    assert_eq!(withheld.classes.get(CLASS_DELIVERABLES_IN_DEFAULT_LEDGER), Some(&1));
     let v = verify_bundle_dir(&dir, &trust).unwrap();
     assert!(v.ok, "{v:?}");
     assert_eq!(v.approvals.status, ClaimStatus::Unverified);
     assert!(v.approvals.basis.contains("not covered"), "{:?}", v.approvals);
+    assert_eq!(v.artifacts.status, ClaimStatus::Unverified);
+    assert!(v.artifacts.basis.contains(CLASS_DELIVERABLES_IN_DEFAULT_LEDGER), "{:?}", v.artifacts);
 
     // The claim cannot be forged as `released: false`-style "unreleased" plus
     // an approval id, nor as not_provable in a hub bundle.
@@ -14111,4 +14115,467 @@ fn hub_bundle_verifies_migrated_non_default_org_approval_pairs() {
     assert_eq!(v.approvals.status, ClaimStatus::Verified, "{:?}", v.approvals);
     assert_eq!(v.separation_of_duties.status, ClaimStatus::Verified, "{:?}", v.separation_of_duties);
     assert!(v.separation_of_duties.basis.contains("2 approve resolution(s)"), "{:?}", v.separation_of_duties);
+}
+
+/// #3107: A migrated non-default `org` bundle whose deliverable and approval
+/// events live in its own ledger verifies artifact bindings, release state, and
+/// completeness (never `Unverified`; `HubAsserted` when run links or policy
+/// citations are unbound), refuses forged `not_provable_in_org_bundle` when
+/// legacy default-ledger counts are 0, and refuses dropped revisions with
+/// `artifact_index_incomplete`.
+#[test]
+fn non_default_org_bundle_verifies_migrated_artifacts_and_completeness() {
+    let (sk, vk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: vk.clone() });
+    let (_d, db) = open_test_db();
+    let sha_rel = "a".repeat(64);
+    let sha_unrel = "b".repeat(64);
+    let canon = r#"{"destination":"out","revision_id":301}"#;
+    let digest = sha256_hex(format!("deliverable_release\n{canon}").as_bytes());
+    let org_cp = db
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
+                 VALUES ('acme', 'acme', 'Acme', '[\"developer\",\"operator\"]', '2026-11-20T00:00:00Z')",
+                [],
+            )?;
+            key_add(tx, FIXTURE_KEY_ID, &vk, "2026-11-20T00:00:00Z", None)?;
+            tx.execute(
+                "INSERT INTO tasks (id, org_id, title, created_at) \
+                 VALUES (301, 'acme', 'Acme migrated deliverable', '2026-11-20T00:01:00Z')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO deliverables (id, org_id, task_id, kind, title, created_by, created_at) \
+                 VALUES (301, 'acme', 301, 'file', 'released-doc', 'acme-bot', '2026-11-20T00:03:00Z'), \
+                        (302, 'acme', 301, 'commit', 'unreleased-commit', 'acme-bot', '2026-11-20T00:03:30Z')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO deliverable_revisions (id, org_id, deliverable_id, rev_no, identity, producer, recorded_at) \
+                 VALUES (301, 'acme', 301, 1, ?1, 'acme-bot', '2026-11-20T00:03:00Z'), \
+                        (302, 'acme', 302, 1, ?2, 'acme-bot', '2026-11-20T00:03:30Z')",
+                params![sha_rel, sha_unrel],
+            )?;
+            tx.execute(
+                "INSERT INTO approvals (id, org_id, tool, payload, requested_by, \
+                 status, resolved_by, resolved_transport, created_at, updated_at, resolved_at) \
+                 VALUES (320, 'acme', 'deliverable_release', ?1, 'acme-bot', \
+                         'consumed', 'acme-human', 'ui', \
+                         '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+                [&canon],
+            )?;
+            tx.execute(
+                "INSERT INTO deliverable_releases (approval_id, revision_id, org_id, requester, approver, destination, \
+                 root_identity, staging_id, workflow_revision, ownership_generation, released_at) \
+                 VALUES (320, 301, 'acme', 'acme-bot', 'acme-human', 'out', 'root', 'stage', 1, 1, '2026-11-20T00:06:00Z')",
+                [],
+            )?;
+            // All deliverable and approval events live in acme's own ledger (zero in default).
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "acme",
+                    "agent.deliverable.revised",
+                    json!({
+                        "org_id": "acme", "task_id": 301, "deliverable_id": 301, "kind": "file",
+                        "revision_id": 301, "rev_no": 1, "identity": sha_rel, "size_bytes": 0
+                    }),
+                )
+                .by("acme-bot"),
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "acme",
+                    "agent.deliverable.revised",
+                    json!({
+                        "org_id": "acme", "task_id": 301, "deliverable_id": 302, "kind": "commit",
+                        "revision_id": 302, "rev_no": 1, "identity": sha_unrel, "repo": "acme/repo"
+                    }),
+                )
+                .by("acme-bot"),
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "acme",
+                    "agent.approval.requested",
+                    json!({
+                        "approval_id": 320, "tool": "deliverable_release", "requested_by": "acme-bot",
+                        "requested_by_kind": "agent", "requested_by_id": "ag-acme-1",
+                        "payload_sha256": digest
+                    }),
+                )
+                .by("acme-bot"),
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "acme",
+                    "agent.approval.resolved",
+                    json!({
+                        "approval_id": 320, "tool": "deliverable_release", "decision": "approve",
+                        "resolved_by": "acme-human", "resolved_by_kind": "user", "resolved_by_id": "usr-acme-1",
+                        "transport": "ui", "payload_sha256": digest, "resolver_is_requester": false
+                    }),
+                )
+                .by("acme-human"),
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "acme",
+                    "agent.deliverable.released",
+                    json!({
+                        "task_id": 301, "deliverable_id": 301, "revision_id": 301, "sha256": sha_rel,
+                        "size_bytes": 0, "approval_id": 320, "approver": "acme-human",
+                        "destination": "out", "root_identity": "root"
+                    }),
+                )
+                .by("acme-bot"),
+            )?;
+            let sum = compute_org_window_checkpoint(tx, "acme", "2026-11-01T00:00:00Z", "2099-12-31T23:59:59Z", None)?;
+            let cp = Checkpoint {
+                checkpoint_id: "cp-acme-migrated-art".into(),
+                class: CheckpointClass::Org,
+                org_id: Some("acme".into()),
+                seq: None,
+                hash: None,
+                window: Some(sum.window),
+                global_from_hash: Some(sum.global_from_hash),
+                global_head_hash: Some(sum.global_head_hash),
+                org_row_count: Some(sum.org_row_count),
+                org_chain_hash: Some(sum.org_chain_hash),
+                key_id: FIXTURE_KEY_ID.into(),
+                signed_at: "2026-11-25T12:00:00Z".into(),
+            };
+            let d = checkpoint_write(tx, &cp, "2026-11-25T12:00:00Z")?;
+            checkpoint_attach(tx, &cp.checkpoint_id, &sign_hex_digest(&sk, &d))?;
+            Ok(cp.checkpoint_id)
+        })
+        .unwrap();
+
+    let out = tempdir().unwrap();
+    let dir = out.path().join("org_migrated");
+    export_signed(&db, &org_cp, &dir, &sk);
+
+    let withheld: WithheldReport = read_json(&dir.join("withheld.json"));
+    assert_eq!(withheld.classes.get(CLASS_DELIVERABLES_IN_DEFAULT_LEDGER).copied().unwrap_or(0), 0);
+    assert_eq!(withheld.classes.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER).copied().unwrap_or(0), 0);
+
+    let arts: Vec<ArtifactIndexEntry> = read_json(&dir.join("artifacts/index.json"));
+    assert_eq!(arts.len(), 2);
+    assert_eq!(arts[0].revision_id, 301);
+    assert_eq!(arts[0].release_status, "released");
+    assert!(arts[0].approval_id.is_some());
+    assert_eq!(arts[1].revision_id, 302);
+    assert_eq!(arts[1].release_status, "unreleased");
+
+    // Migrated org-b bundle verifies artifacts without falling back to Unverified;
+    // with no dispatch run link / policy config event in acme's ledger, it lands
+    // explicitly on HubAsserted (never promoted to Verified or degraded to Unverified).
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(v.ok, "{v:?}");
+    assert_eq!(v.artifacts.status, ClaimStatus::HubAsserted, "{:?}", v.artifacts);
+    assert!(v.artifacts.basis.contains("hub-asserted"), "{:?}", v.artifacts);
+
+    // 1. Forging not_provable_in_org_bundle on the unreleased artifact when legacy
+    //    counts are 0 must refuse with broken_artifact_trace (never downgrade).
+    let forged_np = out.path().join("forged_not_provable");
+    export_signed(&db, &org_cp, &forged_np, &sk);
+    let mut bad_arts = arts.clone();
+    bad_arts[1].release_status = "not_provable_in_org_bundle".into();
+    write_json(&forged_np.join("artifacts/index.json"), &bad_arts);
+    remanifest_and_resign(&forged_np, &sk, false);
+    assert_refused(&verify_bundle_dir(&forged_np, &trust).unwrap(), "broken_artifact_trace");
+
+    // 2. Downgrading a provable release in the migrated org bundle to
+    //    not_provable_in_org_bundle must refuse (caught as receipt_covers_mismatch
+    //    when the approval receipt still covers the release).
+    let downgraded = out.path().join("downgraded_release");
+    export_signed(&db, &org_cp, &downgraded, &sk);
+    let mut downgraded_arts = arts.clone();
+    downgraded_arts[0].release_status = "not_provable_in_org_bundle".into();
+    downgraded_arts[0].approval_id = None;
+    write_json(&downgraded.join("artifacts/index.json"), &downgraded_arts);
+    remanifest_and_resign(&downgraded, &sk, false);
+    assert_refused(&verify_bundle_dir(&downgraded, &trust).unwrap(), "receipt_covers_mismatch");
+
+    // 3. Dropping an org-b revision from artifacts/index.json must refuse with
+    //    artifact_index_incomplete (Check 8 / ADV-3 active for migrated orgs).
+    let dropped_dir = out.path().join("dropped_entry");
+    export_signed(&db, &org_cp, &dropped_dir, &sk);
+    let mut truncated = arts.clone();
+    truncated.pop();
+    write_json(&dropped_dir.join("artifacts/index.json"), &truncated);
+    remanifest_and_resign(&dropped_dir, &sk, false);
+    assert_refused(&verify_bundle_dir(&dropped_dir, &trust).unwrap(), "artifact_index_incomplete");
+}
+
+/// #3107 (CTO condition 3): `default`'s `org` bundle never sees another
+/// organization's migrated `agent.deliverable.*` rows (not even as
+/// `cross_org_events` stubs), while pre-migration foreign deliverable rows
+/// sitting in `default` still stub as `cross_org_events`.
+#[test]
+fn default_org_bundle_never_sees_migrated_non_default_deliverables() {
+    let (sk, vk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: vk.clone() });
+    let (_d, db) = open_test_db();
+    let sha_migrated = "c".repeat(64);
+    let sha_legacy = "d".repeat(64);
+    let def_cp = db
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
+                 VALUES ('acme', 'acme', 'Acme', '[\"developer\",\"operator\"]', '2026-11-20T00:00:00Z')",
+                [],
+            )?;
+            key_add(tx, FIXTURE_KEY_ID, &vk, "2026-11-20T00:00:00Z", None)?;
+            tx.execute(
+                "INSERT INTO tasks (id, org_id, title, created_at) \
+                 VALUES (401, 'default', 'Default task', '2026-11-20T00:01:00Z'), \
+                        (402, 'acme', 'Acme task', '2026-11-20T00:01:00Z')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO deliverables (id, org_id, task_id, kind, title, created_by, created_at) \
+                 VALUES (402, 'acme', 402, 'commit', 'acme-deliv', 'acme-bot', '2026-11-20T00:03:00Z')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO deliverable_revisions (id, org_id, deliverable_id, rev_no, identity, producer, recorded_at) \
+                 VALUES (402, 'acme', 402, 1, ?1, 'acme-bot', '2026-11-20T00:03:00Z'), \
+                        (403, 'acme', 402, 2, ?2, 'acme-bot', '2026-11-20T00:04:00Z')",
+                params![sha_legacy, sha_migrated],
+            )?;
+            // One default-org event so default has an org checkpoint window.
+            ledger::append(
+                tx,
+                EventInput::new("default", "agent.task.completed", json!({ "task_id": 401 })).by("builder-1"),
+            )?;
+            // One pre-migration foreign deliverable row sitting in DEFAULT_ORG: must stub as cross_org_events.
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "agent.deliverable.revised",
+                    json!({
+                        "org_id": "acme", "task_id": 402, "deliverable_id": 402, "kind": "commit",
+                        "revision_id": 402, "rev_no": 1, "identity": sha_legacy, "repo": "acme/legacy"
+                    }),
+                )
+                .by("acme-bot"),
+            )?;
+            // One migrated acme deliverable row sitting in acme's own ledger: must NEVER appear in default's bundle.
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "acme",
+                    "agent.deliverable.revised",
+                    json!({
+                        "org_id": "acme", "task_id": 402, "deliverable_id": 402, "kind": "commit",
+                        "revision_id": 403, "rev_no": 2, "identity": sha_migrated, "repo": "acme/migrated"
+                    }),
+                )
+                .by("acme-bot"),
+            )?;
+            let sum = compute_org_window_checkpoint(tx, "default", "2026-11-01T00:00:00Z", "2099-12-31T23:59:59Z", None)?;
+            let cp = Checkpoint {
+                checkpoint_id: "cp-default-no-acme-deliv".into(),
+                class: CheckpointClass::Org,
+                org_id: Some("default".into()),
+                seq: None,
+                hash: None,
+                window: Some(sum.window),
+                global_from_hash: Some(sum.global_from_hash),
+                global_head_hash: Some(sum.global_head_hash),
+                org_row_count: Some(sum.org_row_count),
+                org_chain_hash: Some(sum.org_chain_hash),
+                key_id: FIXTURE_KEY_ID.into(),
+                signed_at: "2026-11-25T12:00:00Z".into(),
+            };
+            let d = checkpoint_write(tx, &cp, "2026-11-25T12:00:00Z")?;
+            checkpoint_attach(tx, &cp.checkpoint_id, &sign_hex_digest(&sk, &d))?;
+            Ok(cp.checkpoint_id)
+        })
+        .unwrap();
+
+    let out = tempdir().unwrap();
+    let dir = out.path().join("default_org");
+    export_signed(&db, &def_cp, &dir, &sk);
+
+    let raw_events = std::fs::read_to_string(dir.join("ledger/events.jsonl")).unwrap();
+    assert!(!raw_events.contains(&sha_migrated), "migrated acme revision must not appear in default bundle");
+    assert!(!raw_events.contains("acme/migrated"));
+    assert!(!raw_events.contains(&sha_legacy), "legacy acme revision must be stubbed, not in clear");
+    assert!(!raw_events.contains("acme/legacy"));
+
+    let lines: Vec<BundleLedgerEvent> = raw_events
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    // Default's ledger contains only default-org rows: evidence.key.added,
+    // identity.actor.stamped_from, agent.task.completed (clear) + the 1 legacy
+    // acme deliverable row (redacted cross_org_events stub). The migrated acme
+    // row (org_id = 'acme') is completely absent — not even a stub.
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    let redacted_rows: Vec<&BundleLedgerEvent> = lines.iter().filter(|l| l.redacted).collect();
+    assert_eq!(redacted_rows.len(), 1, "{lines:?}");
+    assert_eq!(redacted_rows[0].redacted_class.as_deref(), Some(CLASS_CROSS_ORG_EVENTS));
+    assert!(lines.iter().all(|l| !l.channel.starts_with("agent.deliverable.")), "{lines:?}");
+
+    let withheld: WithheldReport = read_json(&dir.join("withheld.json"));
+    assert_eq!(withheld.classes.get(CLASS_CROSS_ORG_EVENTS), Some(&1));
+
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(v.ok, "{v:?}");
+}
+
+/// #3153: Migrated non-default `agent.message.*` and `agent.mailbox.*` rows
+/// live in their own organization's ledger partition: the org's own `org`
+/// bundle stubs both as `private_messages` (zero body/label leakage, no
+/// double-count against `message_index`), while `default`'s `org` bundle never
+/// sees them at all (not even as stubs).
+#[test]
+fn org_bundle_stubs_migrated_messages_without_leaking_into_default_org_bundle() {
+    let (sk, vk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: vk.clone() });
+    let (_d, db) = open_test_db();
+    let (acme_cp, default_cp) = db
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, created_at) \
+                 VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
+                [],
+            )?;
+            key_add(tx, FIXTURE_KEY_ID, &vk, "2026-11-20T00:00:00Z", None)?;
+            ledger::append(
+                tx,
+                EventInput::new("default", "agent.task.completed", json!({ "task_id": 1 })).by("builder-1"),
+            )?;
+            let msg_ev = ledger::append(
+                tx,
+                EventInput::new(
+                    "acme",
+                    "agent.message.handoff",
+                    json!({
+                        "message_id": "m-acme-1",
+                        "act": "handoff",
+                        "from_agent": "acme-sender",
+                        "to_agent": "acme-receiver",
+                        "body": "acme-secret-body-sentinel",
+                        "task_id": 77,
+                        "handoff": { "reviewed_head_sha": "a".repeat(40) }
+                    }),
+                )
+                .by("acme-sender"),
+            )?
+            .unwrap();
+            tx.execute(
+                "ALTER TABLE message_index ADD COLUMN org_id TEXT NOT NULL DEFAULT 'default'",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO message_index (org_id, message_id, recipient, sender, act, conversation_id, event_ulid, event_seq, created_at) \
+                 VALUES ('acme', 'm-acme-1', 'acme-receiver', 'acme-sender', 'handoff', 'c-acme-1', ?1, ?2, ?3)",
+                params![msg_ev.ulid, msg_ev.seq, msg_ev.created_at],
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "acme",
+                    "agent.mailbox.read",
+                    json!({ "mailbox": "acme-receiver", "count": 1 }),
+                )
+                .by("acme-receiver"),
+            )?;
+            let def_sum = compute_org_window_checkpoint(
+                tx,
+                "default",
+                "2026-11-01T00:00:00Z",
+                "2099-12-31T23:59:59Z",
+                None,
+            )?;
+            let cp_d = Checkpoint {
+                checkpoint_id: "cp-def-msg".into(),
+                class: CheckpointClass::Org,
+                org_id: Some("default".into()),
+                seq: None,
+                hash: None,
+                window: Some(def_sum.window),
+                global_from_hash: Some(def_sum.global_from_hash),
+                global_head_hash: Some(def_sum.global_head_hash),
+                org_row_count: Some(def_sum.org_row_count),
+                org_chain_hash: Some(def_sum.org_chain_hash),
+                key_id: FIXTURE_KEY_ID.into(),
+                signed_at: "2026-11-25T12:00:00Z".into(),
+            };
+            let dd = checkpoint_write(tx, &cp_d, "2026-11-25T12:00:00Z")?;
+            checkpoint_attach(tx, &cp_d.checkpoint_id, &sign_hex_digest(&sk, &dd))?;
+
+            let acme_sum = compute_org_window_checkpoint(
+                tx,
+                "acme",
+                "2026-11-01T00:00:00Z",
+                "2099-12-31T23:59:59Z",
+                None,
+            )?;
+            let cp_a = Checkpoint {
+                checkpoint_id: "cp-acme-msg".into(),
+                class: CheckpointClass::Org,
+                org_id: Some("acme".into()),
+                seq: None,
+                hash: None,
+                window: Some(acme_sum.window),
+                global_from_hash: Some(acme_sum.global_from_hash),
+                global_head_hash: Some(acme_sum.global_head_hash),
+                org_row_count: Some(acme_sum.org_row_count),
+                org_chain_hash: Some(acme_sum.org_chain_hash),
+                key_id: FIXTURE_KEY_ID.into(),
+                signed_at: "2026-11-25T12:00:00Z".into(),
+            };
+            let da = checkpoint_write(tx, &cp_a, "2026-11-25T12:00:00Z")?;
+            checkpoint_attach(tx, &cp_a.checkpoint_id, &sign_hex_digest(&sk, &da))?;
+            Ok((cp_a.checkpoint_id, cp_d.checkpoint_id))
+        })
+        .unwrap();
+
+    let out = tempdir().unwrap();
+    let acme_dir = out.path().join("acme_org");
+    export_signed(&db, &acme_cp, &acme_dir, &sk);
+    let acme_raw = std::fs::read_to_string(acme_dir.join("ledger/events.jsonl")).unwrap();
+    assert!(!acme_raw.contains("acme-secret-body-sentinel"));
+    assert!(!acme_raw.contains("acme-sender"));
+    assert!(!acme_raw.contains("acme-receiver"));
+    let acme_lines: Vec<BundleLedgerEvent> =
+        acme_raw.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(acme_lines.len(), 2, "{acme_lines:?}");
+    assert!(
+        acme_lines.iter().all(|l| l.redacted && l.redacted_class.as_deref() == Some(CLASS_PRIVATE_MESSAGES))
+    );
+    let acme_withheld: WithheldReport = read_json(&acme_dir.join("withheld.json"));
+    // Exactly 2 private_messages (1 message stub + 1 mailbox stub); message_index row is NOT double-counted.
+    assert_eq!(acme_withheld.classes.get(CLASS_PRIVATE_MESSAGES), Some(&2), "{acme_withheld:?}");
+    assert!(verify_bundle_dir(&acme_dir, &trust).unwrap().ok);
+
+    let def_dir = out.path().join("default_org");
+    export_signed(&db, &default_cp, &def_dir, &sk);
+    let def_raw = std::fs::read_to_string(def_dir.join("ledger/events.jsonl")).unwrap();
+    assert!(!def_raw.contains("acme-secret-body-sentinel"));
+    assert!(!def_raw.contains("acme-sender"));
+    let def_lines: Vec<BundleLedgerEvent> =
+        def_raw.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(
+        def_lines.iter().all(|l| !l.redacted),
+        "migrated acme messages must not enter default bundle: {def_lines:?}"
+    );
+    let def_withheld: WithheldReport = read_json(&def_dir.join("withheld.json"));
+    assert_eq!(def_withheld.classes.get(CLASS_PRIVATE_MESSAGES).copied().unwrap_or(0), 0);
+    assert_eq!(def_withheld.classes.get(CLASS_CROSS_ORG_EVENTS).copied().unwrap_or(0), 0);
+    assert!(verify_bundle_dir(&def_dir, &trust).unwrap().ok);
 }
