@@ -1042,9 +1042,11 @@ only, and only then are the scan budget and caps applied. Hidden notes
 therefore cannot push an entity over the cap, change a neighbour's score or use
 up the scan budget.
 
-The leg joins fusion as one more `LEG_WEIGHTS` entry at a lower weight than the
-content legs. `search.rs` stops dropping notes that only the graph leg found;
-a note a content leg already matched gets no graph rank.
+The leg joins fusion as one more `LEG_WEIGHTS` entry (`("graph", 0.4)`) at a
+lower weight than the content legs (`1.0`). `search.rs` keeps notes that only
+the graph leg found; a note a content leg already matched gets no graph rank.
+`retrieval.graph` reports `{"status": "queried", "seed_count": ..., "matched_count": ...}`
+(replacing the earlier `"disabled"` stub; implemented in task #3147 Slice 1).
 
 ### 6. Context pack and post-run distillation
 

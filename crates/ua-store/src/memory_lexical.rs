@@ -547,7 +547,7 @@ const DELETED_TAG: &str = "meta:deleted";
 const INDEX_TAG: &str = "meta:index";
 const UNTAGGED_TAG: &str = "untagged";
 
-fn build_eligibility_sql(elig: &MemoryEligibility) -> (String, Vec<SqlValue>) {
+pub(crate) fn build_eligibility_sql(elig: &MemoryEligibility) -> (String, Vec<SqlValue>) {
     let scope_binds =
         || vec![SqlValue::Text(elig.org.clone()), elig.owner_binds[0].clone(), elig.owner_binds[1].clone()];
     let mut p = scope_binds();
