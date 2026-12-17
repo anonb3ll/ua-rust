@@ -2,16 +2,18 @@
 //! routines.
 //!
 //! A run is a row in `workflow_runs`; every step outcome is a row in
-//! `workflow_checkpoints`. Steps run in order. A step either calls a tool
-//! through the governed [`Registry::call`] path with the run's caller, or is a
-//! local step whose output is its substituted arguments. A step may also carry
-//! an approval gate that must pass before it runs.
+//! `workflow_checkpoints`. Steps are a dependency graph (`needs`): at each tick
+//! the lowest-index step whose needs are all `done` runs, so a linear
+//! definition still runs in order. A step either calls a tool through the
+//! governed [`Registry::call`] path with the run's caller, or is a local step
+//! whose output is its substituted arguments. A step may also carry an
+//! approval gate that must pass before it runs.
 //!
 //! Resuming a run replays nothing: outputs of steps already checkpointed as
-//! `done` are read back into the scope and execution continues at the first
-//! step without a `done` checkpoint. One executor holds a run at a time (a
-//! lease in the run row); every checkpoint write checks the lease, so an
-//! executor whose lease was taken over records nothing further.
+//! `done` are read back into the scope and the ready set is re-derived from
+//! those checkpoints. One executor holds a run at a time (a lease in the run
+//! row); every checkpoint write checks the lease, so an executor whose lease
+//! was taken over records nothing further.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{LazyLock, OnceLock};
@@ -135,20 +137,38 @@ pub(crate) struct StepDef {
     /// Empty means the previous step. Omit it to keep linear resume digests stable.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<String>,
+    /// `Some("continue")` lets independent branches finish after this step
+    /// fails; the default `stop` is `None` and omitted so linear digests stay
+    /// stable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_failure: Option<String>,
 }
 
 impl StepDef {
     pub(crate) fn call(name: &str, tool: &str, args: Value) -> Self {
-        Self { name: name.into(), tool: Some(tool.into()), args, retries: 0, gate: None, needs: vec![] }
+        Self {
+            name: name.into(),
+            tool: Some(tool.into()),
+            args,
+            retries: 0,
+            gate: None,
+            needs: vec![],
+            on_failure: None,
+        }
     }
 
     pub(crate) fn local(name: &str, args: Value) -> Self {
-        Self { name: name.into(), tool: None, args, retries: 0, gate: None, needs: vec![] }
+        Self { name: name.into(), tool: None, args, retries: 0, gate: None, needs: vec![], on_failure: None }
     }
 
     pub(crate) fn gated(mut self, gate: &str) -> Self {
         self.gate = Some(gate.into());
         self
+    }
+
+    /// Whether a failure of this step lets independent branches finish.
+    fn continues_on_failure(&self) -> bool {
+        self.on_failure.as_deref() == Some("continue")
     }
 }
 
@@ -178,6 +198,10 @@ impl Definition {
         let mut canon = self.clone();
         for step in &mut canon.steps {
             step.args = ua_core::canonical::sorted(&step.args);
+            // `stop` is the default of `on_failure`; keep it out of the canonical form.
+            if step.on_failure.as_deref() == Some("stop") {
+                step.on_failure = None;
+            }
         }
         sha256_hex(&serde_json::to_string(&canon).unwrap_or_default())
     }
@@ -206,6 +230,14 @@ impl Definition {
             if step.retries > MAX_STEP_RETRIES {
                 return Err(UaError::invalid(format!(
                     "workflow {name:?} step {:?}: retries is at most {MAX_STEP_RETRIES}",
+                    step.name
+                )));
+            }
+            if let Some(on_failure) = &step.on_failure
+                && !matches!(on_failure.as_str(), "stop" | "continue")
+            {
+                return Err(UaError::invalid(format!(
+                    "workflow {name:?} step {:?}: on_failure must be \"stop\" or \"continue\", got {on_failure:?}",
                     step.name
                 )));
             }
@@ -316,6 +348,8 @@ struct RawStep {
     retries: Option<u32>,
     #[serde(default)]
     needs: Vec<String>,
+    #[serde(default)]
+    on_failure: Option<String>,
 }
 
 pub(crate) fn check_name(name: &str) -> UaResult<()> {
@@ -375,6 +409,11 @@ fn parse_definition(name: &str, text: &str) -> UaResult<Definition> {
                 retries: s.retries.unwrap_or(0),
                 needs: s.needs,
                 gate: None,
+                // `stop` is the default and is omitted from the canonical form.
+                on_failure: match s.on_failure.as_deref() {
+                    Some("stop") | None => None,
+                    _ => s.on_failure,
+                },
             })
             .collect(),
     };
@@ -854,6 +893,25 @@ pub(crate) async fn execute(hub: &Hub, caller: &Caller, run: &RunRow, def: &Defi
     }
 }
 
+/// The lowest definition index whose needs are all `done` and which has not
+/// already completed or failed in this pass. Deterministic ready-set
+/// scheduling: one executor, definition order (docs/workflow-graph.md §4).
+fn next_ready(
+    def: &Definition,
+    done: &BTreeSet<String>,
+    failed_this_pass: &BTreeSet<String>,
+) -> Option<usize> {
+    def.steps
+        .iter()
+        .enumerate()
+        .find(|(i, step)| {
+            !done.contains(&step.name)
+                && !failed_this_pass.contains(&step.name)
+                && def.needs(*i).iter().all(|need| done.contains(need))
+        })
+        .map(|(i, _)| i)
+}
+
 async fn finished_report(
     hub: &Hub,
     run: &RunRow,
@@ -982,6 +1040,9 @@ async fn run_one(hub: &Hub, caller: &Caller, run: &RunRow, step: &StepDef, scope
 }
 
 /// Record one step outcome. Returns false when the lease was lost.
+/// `next_step` is the lowest ready definition index after this outcome (or
+/// `steps.len()` when nothing is ready); it is written for compatibility and
+/// never read back — resume re-derives the ready set from done checkpoints.
 async fn checkpoint(
     hub: &Hub,
     caller: &Caller,
@@ -990,6 +1051,7 @@ async fn checkpoint(
     idx: usize,
     step: &StepDef,
     result: &(Outcome, i64),
+    next_step: i64,
 ) -> UaResult<bool> {
     let (outcome, attempts) = (&result.0, result.1);
     let (output, digest) = match outcome {
@@ -1008,7 +1070,6 @@ async fn checkpoint(
         }
     };
     let status = outcome.status();
-    let next_step = if status == "done" { idx + 1 } else { idx } as i64;
     let (rid, tok, label) = (run.run_id.clone(), token.to_string(), caller.label.clone());
     let (name, tool, org) = (step.name.clone(), step.tool.clone(), run.org_id.clone());
     hub.db()
@@ -1079,6 +1140,7 @@ async fn run_steps(
 ) -> UaResult<Report> {
     let (rid, d, org) = (run.run_id.clone(), def.clone(), run.org_id.clone());
     let (_, done_outputs) = hub.db().read_async(move |c| step_reports(c, &org, &rid, &d)).await?;
+    let mut done: BTreeSet<String> = done_outputs.keys().cloned().collect();
     let mut steps_scope = Map::new();
     for (name, out) in &done_outputs {
         steps_scope.insert(name.clone(), as_scope_value(out));
@@ -1091,12 +1153,22 @@ async fn run_steps(
     let mut error = None;
     let mut approval_id = None;
     let mut pending_step = None;
-    for (idx, step) in def.steps.iter().enumerate() {
-        if done_outputs.contains_key(&step.name) {
-            continue;
-        }
+    // Steps that failed in this pass and opted into `on_failure: continue`.
+    // Their dependents are never ready (a need must be `done`), so failed-need
+    // propagation is implicit in the ready set. Resume retries them because
+    // this set is local to the pass.
+    let mut failed_this_pass: BTreeSet<String> = BTreeSet::new();
+    while let Some(idx) = next_ready(def, &done, &failed_this_pass) {
+        let step = &def.steps[idx];
         let result = run_one(hub, caller, run, step, &scope).await;
-        if !checkpoint(hub, caller, run, token, idx, step, &result).await? {
+        let next_step = if matches!(result.0, Outcome::Done(_)) {
+            let mut done_after = done.clone();
+            done_after.insert(step.name.clone());
+            next_ready(def, &done_after, &failed_this_pass).map_or(def.steps.len() as i64, |i| i as i64)
+        } else {
+            idx as i64
+        };
+        if !checkpoint(hub, caller, run, token, idx, step, &result, next_step).await? {
             let mut report = finished_report(hub, run, def, "conflict", None, false).await?;
             report.code = Some("lease_lost".into());
             report.error = Some("this executor's lease expired and another took the run over".into());
@@ -1105,6 +1177,7 @@ async fn run_steps(
         match result.0 {
             Outcome::Done(v) => {
                 scope["steps"][&step.name] = as_scope_value(&v);
+                done.insert(step.name.clone());
             }
             Outcome::Pending { approval_id: id, error: e } => {
                 final_status = "pending-approval";
@@ -1120,14 +1193,30 @@ async fn run_steps(
                 break;
             }
             Outcome::Failed(e) => {
-                final_status = "failed";
-                error = Some(e);
-                break;
+                if step.continues_on_failure() {
+                    failed_this_pass.insert(step.name.clone());
+                    if final_status == "done" {
+                        final_status = "failed";
+                        error = Some(e);
+                    }
+                } else {
+                    final_status = "failed";
+                    error = Some(e);
+                    break;
+                }
             }
             Outcome::Indeterminate(e) => {
-                final_status = "indeterminate";
-                error = Some(e);
-                break;
+                if step.continues_on_failure() {
+                    failed_this_pass.insert(step.name.clone());
+                    if final_status == "done" {
+                        final_status = "indeterminate";
+                        error = Some(e);
+                    }
+                } else {
+                    final_status = "indeterminate";
+                    error = Some(e);
+                    break;
+                }
             }
         }
     }
@@ -1233,6 +1322,29 @@ steps:
         // The previous step belongs to a different branch, even through an implicit edge.
         let hidden = yaml.replace("    needs: [left, right]", "");
         assert!(parse(&hidden).unwrap_err().to_string().contains("steps.left.y"));
+    }
+
+    #[test]
+    fn on_failure_defaults_are_omitted_from_the_digest_and_continue_changes_it() {
+        let base = "steps:\n  - { name: a, tool: task_list }\n  - { name: b, tool: task_list }\n";
+        let with_stop =
+            base.replace("name: b, tool: task_list", "name: b, tool: task_list, on_failure: stop");
+        let with_continue =
+            base.replace("name: b, tool: task_list", "name: b, tool: task_list, on_failure: continue");
+        let d = parse_definition("f", base).unwrap();
+        let stop = parse_definition("f", &with_stop).unwrap();
+        assert_eq!(d.digest(), stop.digest());
+        assert_eq!(serde_json::to_string(&d).unwrap(), serde_json::to_string(&stop).unwrap());
+        assert_eq!(d.steps[1].on_failure, None);
+        let cont = parse_definition("f", &with_continue).unwrap();
+        assert_eq!(cont.steps[1].on_failure.as_deref(), Some("continue"));
+        assert_ne!(d.digest(), cont.digest());
+        let bad = base.replace("name: b, tool: task_list", "name: b, tool: task_list, on_failure: retry");
+        assert!(parse_definition("f", &bad).unwrap_err().to_string().contains("on_failure"));
+        // Programmatic `Some("stop")` is still the default in the canonical form.
+        let mut manual = d.clone();
+        manual.steps[1].on_failure = Some("stop".into());
+        assert_eq!(manual.digest(), d.digest());
     }
 
     #[test]

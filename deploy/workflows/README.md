@@ -19,7 +19,10 @@ the earlier steps a step depends on. An omitted or empty list depends on the
 previous step, except at the start. A template may read outputs from those
 dependencies and their ancestors. The hub rejects a reference to an unrelated
 branch when loading the file. Use `workflow_list` to inspect the resolved
-`needs` map. Execution remains sequential and stops on failure.
+`needs` map. Execution is one step at a time in definition order: the lowest
+index whose needs are all done runs next. A failed step stops the run by
+default; `on_failure: continue` on that step lets independent branches finish
+while the run still ends failed, and its dependents are not run.
 
 Changes from the Python definitions:
 

@@ -11,7 +11,7 @@
 //! name: smoke-echo            # optional; must match the file stem
 //! description: Echo an input and vet the result.
 //! inputs: [message]           # every input must be supplied, no others
-//! steps:                      # run in order
+//! steps:                      # a dependency graph; omitted `needs` = previous step
 //!   - name: echo
 //!     tool: run_cmd           # from the curated step tool list
 //!     args: { command: "echo {{ inputs.message }}" }
@@ -21,6 +21,11 @@
 //!     args: { command: "echo {{ steps.echo.stdout }}" }
 //!     retries: 1              # 0-3, read-only tools only; refusals and
 //!                             # approvals are never retried
+//!   - name: cleanup
+//!     tool: run_cmd_check
+//!     needs: [echo]
+//!     on_failure: continue    # independent branches finish; the run ends failed
+//!     args: { command: "true" }
 //! ```
 //!
 //! A failed step whose tool changes state is never retried: the run stops as
@@ -30,7 +35,7 @@
 //! caller's own identity and profile, so a step can never do what the caller
 //! could not do directly. Every step outcome is checkpointed; a run stopped by
 //! a failure or an approval continues with `workflow_run(name, run_id=...,
-//! resume=true)` from the first step that has not completed.
+//! resume=true)`, which re-derives the ready set from completed checkpoints.
 //!
 //! Both tables are tenant data (`org_id`, `organization.v1.tools.workflows`,
 //! `workflows.v2.org_indexes`). A run belongs to the organization of the

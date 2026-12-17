@@ -1,8 +1,9 @@
 # Workflow graph runner (C3) — design amendment
 
-Status: **C3a implemented.** Definitions validate dependencies at load time.
-Execution still follows document order and stops on failure. The scheduler,
-failure policy, and conditions below describe later slices.
+Status: **C3a and C3b implemented.** Definitions validate dependencies at load
+time, and execution runs on the deterministic ready-set scheduler with the
+per-step failure policy (`on_failure`). Persisted skip rows and conditions
+(`when`) below are C3c.
 
 This document supersedes the framing of
 the C3 row in [graph.md](graph.md#slices-and-gates) ("Dependency-driven workflow
@@ -137,6 +138,17 @@ under propagation.
 `on_failure` is a one-word opt-in on a step, not a retry policy. Retries keep
 today's rule: read-only tools only, ≤3, never on a refusal or an approval
 (`engine.rs:189-225`).
+
+**C3b execution detail (no schema slot).** The ready-set scheduler, fan-out and
+`on_failure` ship without `workflow_node_skips`. `on_failure: continue` covers
+both failure outcomes of a step — `failed` (read-only or local step error) and
+`indeterminate` (a state-changing step that may have partially acted) — and the
+run ends in that outcome's status carrying the first failure's error;
+approval-pending and denied still stop the run per step. A dependent of a
+failed step is never ready (a need must be `done`), so it does not run in C3b;
+its recorded skip row and reason (`need_failed` / `need_skipped`) arrive with
+C3c. The failed set is pass-local, so a resume retries a failed step once its
+needs are `done`, exactly as a linear resume retries the failed step.
 
 **Skip persistence.** Resume must distinguish "not reached" from "skipped", so a
 skip has to be a row. The run status enum in `workflows.v1` and the checkpoint
