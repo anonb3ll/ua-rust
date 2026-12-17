@@ -72,7 +72,7 @@ knowledge layer is done when all of these hold:
           │ ontology registry · entities + aliases · facts · episodes       │
           │ resolution · extraction · communities · kg_search · interchange │
           └─────────────────────────────┬───────────────────────────────────┘
-                                        │ GraphRepo (one store, graph.v2)
+                                        │ GraphRepo (one store, graph.v4)
           ┌─────────────────────────────┴───────────────────────────────────┐
           │ operational graph (graph.md): task, goal, agent, run, memory_note│
           │ vault_note, … closed kinds, domain-owned writers                 │
@@ -114,13 +114,19 @@ Absorbs #3121 (4a). Two tables, organization-scoped, versioned:
   `agent.kg.ontology_published`. Only published classes and predicates are
   accepted on fact writes; a write naming a draft or unknown predicate is
   refused (`unknown_predicate`), so typos cannot split traversals.
-- **Core pack.** Every organization starts with a published core:
-  `Person`, `Organization`, `Team`, `Project`, `Repository`, `Service`,
-  `Document`, `Concept`, `Decision`, `Event`, `Tool`, and predicates such as
-  `works_on`, `owns`, `depends_on_service`, `part_of`, `located_in`,
-  `decided`, `about`, `uses`, `alias_of`, `same_as`. Operational kinds are
-  declared as built-in classes (`Task`, `Goal`, `Agent`, `Run`, …) so they can
-  be a fact's domain or range.
+- **Core pack.** Every organization has the same published core, served by
+  `ua-graph` rather than stored, so it needs no per-organization seeding and
+  cannot drift. Classes form one tree under `Thing`: `Actor` (`Person`,
+  `Agent`, `Team`, `Organization`), `Work` (`Project`, `Task`, `Goal`,
+  `Plan`, `Run`, `Deliverable`), `Artifact` (`Document`, `Repository`,
+  `MemoryNote`, `VaultNote`, `Skill`), and `Service`, `Tool`, `Concept`,
+  `Decision`, `Event`, `Place`. The operational kinds appear as classes so
+  they can be a fact's domain or range. Predicates: `works_on`, `owns`,
+  `part_of`, `depends_on_service`, `located_in`, `decided`, `about`, `uses`,
+  `reports_to`, and the literal-valued `homepage` and `started_on`. Core ids
+  are `core:<name>`; an organization's own names may not reuse a core name.
+  Aliases and `same_as` are not predicates; they are the alias table and the
+  merge edge.
 - Changes are additive. Retiring a predicate stops new writes; existing facts
   stay readable. Renames keep the id.
 
@@ -200,7 +206,7 @@ A fact is an edge of kind `fact` with a predicate:
   **record time** in the docs: when ua believed the fact.
 - `confidence` (column, 0..1): the aggregated confidence of its sources.
 - `state`: `active` or `proposed` (graph.md allows `proposed` only for
-  `contradicts`; graph.v2 extends that to `fact` and `same_as`).
+  `contradicts`; graph.v4 extends that to `fact` and `same_as`).
 
 Literal-valued facts (a service's port, a project's start date) go in
 `kg_literals(org_id, id, node_id, predicate_id, value_json, world_from,
@@ -438,10 +444,11 @@ never in the shipped library):
 CI runs a small deterministic fixture; the full fixture runs on a pinned
 machine and is recorded on the slice PR (graph.md open question 2).
 
-## Schema (`graph.v2`)
+## Schema (`graph.v4`)
 
 The `kind` lists are `CHECK` constraints, so adding kinds needs a table rebuild:
-a `graph.v2` schema part copies `graph_nodes` and `graph_edges` into new tables
+a `graph.v4.knowledge_columns` schema part (the names `graph.v2.*` and
+`graph.v3.*` are taken by the counter parts) copies `graph_nodes` and `graph_edges` into new tables
 with the extended lists and columns, keeps every id, trigger and index, and
 records counts in `schema_procedures`. It runs once, in one transaction, and
 the C1 benchmark floor is re-run on the PR.
@@ -469,7 +476,7 @@ on `ua kg bench`. Existing tasks are folded in, not duplicated.
 | Slice | Scope | Depends on | Gate |
 |---|---|---|---|
 | **K0** | This document. | — | Design read + independent diff read |
-| **K1** | `graph.v2` rebuild; ontology registry with the core pack; `kg_ontology_*` tools (#3121 4a). | K0 | Migration parity, C1 floors, refusal tests |
+| **K1** | `graph.v4` rebuild; ontology registry with the core pack; `kg_ontology_*` tools (#3121 4a). | K0 | Migration parity, C1 floors, refusal tests |
 | **K2** | Entities, aliases, keys, resolution tiers 1–2, merge and unmerge; `kg_entity_*` tools; `ua kg bench` harness and fixture. | K1 | ER floor, leak tests |
 | **K3** | Facts with predicate, world time, confidence, evidence; literals; invalidation and contradiction routing; `kg_fact_*`, `kg_facts`. | K2 | Temporal QA floor |
 | **K4** | Episodes, structural extractor, `kg_ingest` with hash gate and fail-safe (#3119); memory notes and vault notes as sources; vault `links_to` indexing (graph.md C2). | K3 | Structural extraction floors |
