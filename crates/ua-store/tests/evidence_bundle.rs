@@ -14434,3 +14434,148 @@ fn default_org_bundle_never_sees_migrated_non_default_deliverables() {
     let v = verify_bundle_dir(&dir, &trust).unwrap();
     assert!(v.ok, "{v:?}");
 }
+
+/// #3153: Migrated non-default `agent.message.*` and `agent.mailbox.*` rows
+/// live in their own organization's ledger partition: the org's own `org`
+/// bundle stubs both as `private_messages` (zero body/label leakage, no
+/// double-count against `message_index`), while `default`'s `org` bundle never
+/// sees them at all (not even as stubs).
+#[test]
+fn org_bundle_stubs_migrated_messages_without_leaking_into_default_org_bundle() {
+    let (sk, vk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: vk.clone() });
+    let (_d, db) = open_test_db();
+    let (acme_cp, default_cp) = db
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, created_at) \
+                 VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
+                [],
+            )?;
+            key_add(tx, FIXTURE_KEY_ID, &vk, "2026-11-20T00:00:00Z", None)?;
+            ledger::append(
+                tx,
+                EventInput::new("default", "agent.task.completed", json!({ "task_id": 1 })).by("builder-1"),
+            )?;
+            let msg_ev = ledger::append(
+                tx,
+                EventInput::new(
+                    "acme",
+                    "agent.message.handoff",
+                    json!({
+                        "message_id": "m-acme-1",
+                        "act": "handoff",
+                        "from_agent": "acme-sender",
+                        "to_agent": "acme-receiver",
+                        "body": "acme-secret-body-sentinel",
+                        "task_id": 77,
+                        "handoff": { "reviewed_head_sha": "a".repeat(40) }
+                    }),
+                )
+                .by("acme-sender"),
+            )?
+            .unwrap();
+            tx.execute(
+                "ALTER TABLE message_index ADD COLUMN org_id TEXT NOT NULL DEFAULT 'default'",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO message_index (org_id, message_id, recipient, sender, act, conversation_id, event_ulid, event_seq, created_at) \
+                 VALUES ('acme', 'm-acme-1', 'acme-receiver', 'acme-sender', 'handoff', 'c-acme-1', ?1, ?2, ?3)",
+                params![msg_ev.ulid, msg_ev.seq, msg_ev.created_at],
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "acme",
+                    "agent.mailbox.read",
+                    json!({ "mailbox": "acme-receiver", "count": 1 }),
+                )
+                .by("acme-receiver"),
+            )?;
+            let def_sum = compute_org_window_checkpoint(
+                tx,
+                "default",
+                "2026-11-01T00:00:00Z",
+                "2099-12-31T23:59:59Z",
+                None,
+            )?;
+            let cp_d = Checkpoint {
+                checkpoint_id: "cp-def-msg".into(),
+                class: CheckpointClass::Org,
+                org_id: Some("default".into()),
+                seq: None,
+                hash: None,
+                window: Some(def_sum.window),
+                global_from_hash: Some(def_sum.global_from_hash),
+                global_head_hash: Some(def_sum.global_head_hash),
+                org_row_count: Some(def_sum.org_row_count),
+                org_chain_hash: Some(def_sum.org_chain_hash),
+                key_id: FIXTURE_KEY_ID.into(),
+                signed_at: "2026-11-25T12:00:00Z".into(),
+            };
+            let dd = checkpoint_write(tx, &cp_d, "2026-11-25T12:00:00Z")?;
+            checkpoint_attach(tx, &cp_d.checkpoint_id, &sign_hex_digest(&sk, &dd))?;
+
+            let acme_sum = compute_org_window_checkpoint(
+                tx,
+                "acme",
+                "2026-11-01T00:00:00Z",
+                "2099-12-31T23:59:59Z",
+                None,
+            )?;
+            let cp_a = Checkpoint {
+                checkpoint_id: "cp-acme-msg".into(),
+                class: CheckpointClass::Org,
+                org_id: Some("acme".into()),
+                seq: None,
+                hash: None,
+                window: Some(acme_sum.window),
+                global_from_hash: Some(acme_sum.global_from_hash),
+                global_head_hash: Some(acme_sum.global_head_hash),
+                org_row_count: Some(acme_sum.org_row_count),
+                org_chain_hash: Some(acme_sum.org_chain_hash),
+                key_id: FIXTURE_KEY_ID.into(),
+                signed_at: "2026-11-25T12:00:00Z".into(),
+            };
+            let da = checkpoint_write(tx, &cp_a, "2026-11-25T12:00:00Z")?;
+            checkpoint_attach(tx, &cp_a.checkpoint_id, &sign_hex_digest(&sk, &da))?;
+            Ok((cp_a.checkpoint_id, cp_d.checkpoint_id))
+        })
+        .unwrap();
+
+    let out = tempdir().unwrap();
+    let acme_dir = out.path().join("acme_org");
+    export_signed(&db, &acme_cp, &acme_dir, &sk);
+    let acme_raw = std::fs::read_to_string(acme_dir.join("ledger/events.jsonl")).unwrap();
+    assert!(!acme_raw.contains("acme-secret-body-sentinel"));
+    assert!(!acme_raw.contains("acme-sender"));
+    assert!(!acme_raw.contains("acme-receiver"));
+    let acme_lines: Vec<BundleLedgerEvent> =
+        acme_raw.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(acme_lines.len(), 2, "{acme_lines:?}");
+    assert!(
+        acme_lines.iter().all(|l| l.redacted && l.redacted_class.as_deref() == Some(CLASS_PRIVATE_MESSAGES))
+    );
+    let acme_withheld: WithheldReport = read_json(&acme_dir.join("withheld.json"));
+    // Exactly 2 private_messages (1 message stub + 1 mailbox stub); message_index row is NOT double-counted.
+    assert_eq!(acme_withheld.classes.get(CLASS_PRIVATE_MESSAGES), Some(&2), "{acme_withheld:?}");
+    assert!(verify_bundle_dir(&acme_dir, &trust).unwrap().ok);
+
+    let def_dir = out.path().join("default_org");
+    export_signed(&db, &default_cp, &def_dir, &sk);
+    let def_raw = std::fs::read_to_string(def_dir.join("ledger/events.jsonl")).unwrap();
+    assert!(!def_raw.contains("acme-secret-body-sentinel"));
+    assert!(!def_raw.contains("acme-sender"));
+    let def_lines: Vec<BundleLedgerEvent> =
+        def_raw.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(
+        def_lines.iter().all(|l| !l.redacted),
+        "migrated acme messages must not enter default bundle: {def_lines:?}"
+    );
+    let def_withheld: WithheldReport = read_json(&def_dir.join("withheld.json"));
+    assert_eq!(def_withheld.classes.get(CLASS_PRIVATE_MESSAGES).copied().unwrap_or(0), 0);
+    assert_eq!(def_withheld.classes.get(CLASS_CROSS_ORG_EVENTS).copied().unwrap_or(0), 0);
+    assert!(verify_bundle_dir(&def_dir, &trust).unwrap().ok);
+}
