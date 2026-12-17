@@ -127,6 +127,35 @@ impl H {
         Self { hub, reg: builtin_registry(), ws, _dir: dir, _ws: ws_dir }
     }
 
+    fn org_owner(&self, org: &str, label: &str) -> Caller {
+        let org_s = org.to_string();
+        let label_s = label.to_string();
+        let uid = self
+            .hub
+            .db()
+            .write(move |tx| {
+                let uid = ua_store::people::insert_user(tx)?;
+                tx.execute(
+                    "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at)
+                     VALUES (?1, ?2, ?3, 'org_owner', 'operator', '2026-01-01T00:00:00+00:00')",
+                    rusqlite::params![org_s, uid, label_s],
+                )?;
+                Ok(uid)
+            })
+            .unwrap();
+        Caller {
+            label: label.into(),
+            kind: ActorKind::Person,
+            profile: Profile::Operator,
+            enforce_profile: false,
+            session_key: Some(format!("{label}-s")),
+            transport: Transport::Http,
+            org_id: org.into(),
+            principal_kind: Some(ua_core::PrincipalKind::User),
+            principal_id: Some(uid),
+        }
+    }
+
     async fn call(&self, who: &Caller, tool: &str, args: Value) -> Result<Value, UaError> {
         self.reg.call(&self.hub, who, tool, args).await
     }
@@ -469,7 +498,7 @@ async fn policy_authorizations_are_isolated_per_organization() {
     let h = H::new();
     let git_head = have_git().then(|| workspace_with_branch(&h.ws));
     let op_a = human("operator", DEFAULT_ORG);
-    let op_b = human(B_HUMAN, ORG_B);
+    let op_b = h.org_owner(ORG_B, B_HUMAN);
     // The same agent label in both organizations.
     let builder_a = agent("builder-1", DEFAULT_ORG, Profile::Developer);
     let builder_b = agent("builder-1", ORG_B, Profile::Developer);

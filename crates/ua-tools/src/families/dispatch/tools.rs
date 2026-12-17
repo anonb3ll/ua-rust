@@ -224,15 +224,26 @@ pub(super) fn verified(caller: &Caller, tool: &str) -> UaResult<()> {
     Ok(())
 }
 
-fn operator(cfg: &ua_core::Config, caller: &Caller, tool: &str) -> UaResult<()> {
+fn require_operator_in_tx(
+    conn: &rusqlite::Connection,
+    cfg: &ua_core::Config,
+    caller: &Caller,
+    tool: &'static str,
+) -> UaResult<()> {
     verified(caller, tool)?;
-    if !super::is_operator(cfg, caller) {
+    if !super::is_org_operator(conn, cfg, caller)? {
         return Err(UaError::denied(
             "operator_authorization_required",
-            format!("{tool} requires an operator (a verified human)"),
+            format!("{tool} requires an operator (a verified human, or the organization's owner)"),
         ));
     }
     Ok(())
+}
+
+async fn operator(ctx: &ToolCtx, tool: &'static str) -> UaResult<()> {
+    verified(&ctx.caller, tool)?;
+    let (cfg, caller) = (ctx.hub.cfg().clone(), ctx.caller.clone());
+    ctx.hub.db().read_async(move |c| require_operator_in_tx(c, &cfg, &caller, tool)).await
 }
 
 fn trimmed(field: &str, v: &str) -> UaResult<String> {
@@ -709,7 +720,15 @@ fn route_to_node(
 
 async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
     let agent = check_slug("agent", &a.agent)?;
-    check_agent_or_operator(ctx.hub.cfg(), &ctx.caller, "dispatch_task", &agent, None)?;
+    {
+        let (cfg, caller, agent_check) = (ctx.hub.cfg().clone(), ctx.caller.clone(), agent.clone());
+        ctx.hub
+            .db()
+            .read_async(move |c| {
+                check_agent_or_operator(c, &cfg, &caller, "dispatch_task", &agent_check, None)
+            })
+            .await?;
+    }
     if let Err(refusal) = crate::policy::check_prod_action(ctx.hub.cfg(), &ctx.caller, "dispatch_task") {
         return Err(refusal.error);
     }
@@ -768,6 +787,7 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
         .db()
         .write_async(move |tx| {
             require_org(tx, &caller.org_id)?;
+            check_agent_or_operator(tx, hub.cfg(), &caller, "dispatch_task", &ag, None)?;
             halt::require_not_halted(tx, &caller.org_id)?;
             let task = require_task(tx, &caller.org_id, tid)?;
             let ag_id = agents::holder_id(tx, &caller.org_id, &ag)?;
@@ -1117,16 +1137,36 @@ async fn cancel(ctx: ToolCtx, a: CancelArgs) -> UaResult<Value> {
     verified(&ctx.caller, "dispatch_cancel")?;
     let rid = trimmed("run_id", &a.run_id)?;
     let run = require_run(&ctx, &rid).await?;
-    check_agent_or_operator(
-        ctx.hub.cfg(),
-        &ctx.caller,
-        "dispatch_cancel",
-        &run.agent_label,
-        run.agent_id.as_deref(),
-    )?;
+    {
+        let (cfg, caller, run_agent, run_agent_id) =
+            (ctx.hub.cfg().clone(), ctx.caller.clone(), run.agent_label.clone(), run.agent_id.clone());
+        ctx.hub
+            .db()
+            .read_async(move |c| {
+                check_agent_or_operator(
+                    c,
+                    &cfg,
+                    &caller,
+                    "dispatch_cancel",
+                    &run_agent,
+                    run_agent_id.as_deref(),
+                )
+            })
+            .await?;
+    }
     let reason =
         a.reason.map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).unwrap_or("client cancelled".into());
-    cancel_run(&ctx.hub, ctx.caller.org_id.clone(), ctx.caller.label.clone(), rid, reason).await
+    cancel_run_in(
+        &ctx.hub,
+        ctx.caller.org_id.clone(),
+        ctx.caller.label.clone(),
+        rid,
+        reason,
+        false,
+        false,
+        Some(ctx.caller.clone()),
+    )
+    .await
 }
 
 /// Cancel one run of organization `org` as `actor`: record the intent, stop
@@ -1140,13 +1180,13 @@ pub(crate) async fn cancel_run(
     rid: String,
     reason: String,
 ) -> UaResult<Value> {
-    cancel_run_in(hub, org, actor, rid, reason, false, false).await
+    cancel_run_in(hub, org, actor, rid, reason, false, false, None).await
 }
 
 /// Immediately halt one live run under the dispatch kill switch, recording
 /// `failure_reason = "dispatch_halted"` and `failure_class = "halt"`.
 pub(super) async fn halt_run(hub: &Hub, org: String, actor: String, rid: String) -> UaResult<Value> {
-    cancel_run_in(hub, org, actor, rid, halt::REASON_HALTED.to_string(), true, false).await
+    cancel_run_in(hub, org, actor, rid, halt::REASON_HALTED.to_string(), true, false, None).await
 }
 
 /// The live runs of an organization a hub owner has suspended, stopped
@@ -1190,6 +1230,7 @@ pub(crate) async fn stop_runs_of_suspended_org(
             reason.to_string(),
             false,
             true,
+            None,
         )
         .await;
         out.push(match res {
@@ -1205,6 +1246,7 @@ pub(crate) async fn stop_runs_of_suspended_org(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cancel_run_in(
     hub: &Hub,
     org: String,
@@ -1213,9 +1255,11 @@ async fn cancel_run_in(
     reason: String,
     is_halt: bool,
     suspended_org_stop: bool,
+    caller_check: Option<Caller>,
 ) -> UaResult<Value> {
     // 1. Record the intent (state unchanged) as a compare-and-swap.
-    let (rid2, actor2, reason2, org2) = (rid.clone(), actor.clone(), reason.clone(), org.clone());
+    let (rid2, actor2, reason2, org2, cfg_check) =
+        (rid.clone(), actor.clone(), reason.clone(), org.clone(), hub.cfg().clone());
     let intent = hub
         .db()
         .write_async(move |tx| {
@@ -1225,6 +1269,16 @@ async fn cancel_run_in(
             let Some(run) = load_run(tx, &org2, &rid2)? else {
                 return Ok(Err(refusal("unknown_run", &rid2, json!({}))));
             };
+            if let Some(ref who) = caller_check {
+                check_agent_or_operator(
+                    tx,
+                    &cfg_check,
+                    who,
+                    "dispatch_cancel",
+                    &run.agent_label,
+                    run.agent_id.as_deref(),
+                )?;
+            }
             if !states::is_live(&run.state) {
                 return Ok(Err(refusal("already_terminal", &rid2, json!({ "state": run.state }))));
             }
@@ -1335,7 +1389,7 @@ fn reconcilable_for_retry(run: &super::Run) -> bool {
 }
 
 async fn retry_cancellation(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
-    operator(ctx.hub.cfg(), &ctx.caller, "dispatch_retry_cancellation")?;
+    operator(&ctx, "dispatch_retry_cancellation").await?;
     let rid = trimmed("run_id", &a.run_id)?;
     let run = require_run(&ctx, &rid).await?;
     if !reconcilable_for_retry(&run) {
@@ -1347,11 +1401,14 @@ async fn retry_cancellation(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
     let expected_fence = run.fence;
     let termination = blocking(move || Ok(executor::terminate(&run))).await?;
     let cessation = classify_termination(termination);
-    let (actor, org) = (ctx.caller.label.clone(), ctx.caller.org_id.clone());
+    let (actor, org, cfg, caller) =
+        (ctx.caller.label.clone(), ctx.caller.org_id.clone(), ctx.hub.cfg().clone(), ctx.caller.clone());
     let res = ctx
         .hub
         .db()
         .write_async(move |tx| {
+            require_org(tx, &org)?;
+            require_operator_in_tx(tx, &cfg, &caller, "dispatch_retry_cancellation")?;
             let Some(current) = load_run(tx, &org, &rid)? else {
                 return Ok(refusal("unknown_run", &rid, json!({})));
             };
@@ -1393,7 +1450,7 @@ async fn retry_cancellation(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
 }
 
 async fn confirm_cancellation(ctx: ToolCtx, a: ConfirmArgs) -> UaResult<Value> {
-    operator(ctx.hub.cfg(), &ctx.caller, "dispatch_confirm_cancellation")?;
+    operator(&ctx, "dispatch_confirm_cancellation").await?;
     let rid = trimmed("run_id", &a.run_id)?;
     let run = require_run(&ctx, &rid).await?;
     if !matches!(run.state.as_str(), "cancelled" | "blocked")
@@ -1407,11 +1464,14 @@ async fn confirm_cancellation(ctx: ToolCtx, a: ConfirmArgs) -> UaResult<Value> {
     let expected_fence = run.fence;
     let note =
         a.note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or("operator_confirmed".into());
-    let (actor, org) = (ctx.caller.label.clone(), ctx.caller.org_id.clone());
+    let (actor, org, cfg, caller) =
+        (ctx.caller.label.clone(), ctx.caller.org_id.clone(), ctx.hub.cfg().clone(), ctx.caller.clone());
     let res = ctx
         .hub
         .db()
         .write_async(move |tx| {
+            require_org(tx, &org)?;
+            require_operator_in_tx(tx, &cfg, &caller, "dispatch_confirm_cancellation")?;
             let Some(current) = load_run(tx, &org, &rid)? else {
                 return Ok(refusal("unknown_run", &rid, json!({})));
             };
