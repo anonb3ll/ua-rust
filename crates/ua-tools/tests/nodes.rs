@@ -97,7 +97,7 @@ fn last_payload(hub: &Hub, channel: &str) -> Value {
 /// Set a node's stored heartbeat `secs` seconds ago (negative: in the future).
 fn beat_at(hub: &Hub, node: &str, secs: i64) {
     let ts = ua_core::time::format_ts(
-        jiff::Timestamp::now().checked_sub(jiff::SignedDuration::from_secs(secs)).unwrap(),
+        hub.cfg().clock.timestamp().checked_sub(jiff::SignedDuration::from_secs(secs)).unwrap(),
     );
     let node = node.to_string();
     hub.db()
@@ -463,7 +463,9 @@ fn doctor_row(report: &Value) -> Value {
 
 #[tokio::test]
 async fn doctor_reports_the_fleet() {
-    let (hub, reg) = (hub(), builtin_registry());
+    let mut cfg = config();
+    cfg.clock = ua_core::time::Clock::fixed("2026-01-15T12:00:00Z").unwrap();
+    let (hub, reg) = (hub_with(cfg), builtin_registry());
     let who = agent("reviewer-1");
     let row = doctor_row(&call(&reg, &hub, &who, "system_doctor", json!({})).await);
     assert_eq!(row["status"], "DORMANT", "{row}");
@@ -471,6 +473,10 @@ async fn doctor_reports_the_fleet() {
     let owner = agent("builder-1");
     call(&reg, &hub, &owner, "node_register", json!({ "node": "node-a" })).await;
     call(&reg, &hub, &owner, "node_register", json!({ "node": "node-b" })).await;
+    // Registration records wall time. Use the fixed doctor clock for both
+    // fixture heartbeats so a slow diagnostic cannot age either node.
+    beat_at(&hub, "node-a", 0);
+    beat_at(&hub, "node-b", 0);
     let row = doctor_row(&call(&reg, &hub, &who, "system_doctor", json!({})).await);
     assert_eq!(row["status"], "LIVE", "{row}");
 
