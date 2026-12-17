@@ -295,6 +295,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS memory_episode_key
 ",
 };
 
+/// Look up an entity within its organization before filtering candidate notes.
+pub const ENTITY_INDEX_PART: SchemaPart = SchemaPart {
+    name: "memory.entities.v1.lookup",
+    sql: "CREATE INDEX IF NOT EXISTS idx_memory_entities_kv
+          ON memory_entities(org_id, kind, value, retired_at);",
+};
+
 /// The name of [`LINKS_PART`].
 pub const LINKS_PART_NAME: &str = "memory.links.v1";
 

@@ -43,3 +43,37 @@ pub fn retire_for_note(tx: &WriteTx<'_>, org_id: &str, note_id: &str, ts: &str) 
     )?;
     Ok(())
 }
+
+/// One note from the pre-extraction era. Read a page and persist its derived
+/// rows in the same write transaction so an intervening edit cannot be lost.
+pub struct EntitySource {
+    pub seq: i64,
+    pub id: String,
+    pub title: Option<String>,
+    pub content: String,
+    pub tags: String,
+}
+
+/// Include notes without any derived rows. A retired row is intentional
+/// evidence of narrowing, so never replace or reactivate it during catch-up.
+pub fn missing_page(tx: &WriteTx<'_>, org: &str, after: i64, now: &str) -> UaResult<Vec<EntitySource>> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT m.seq, m.id, m.title, m.content, m.tags FROM memory m
+         WHERE m.org_id = ?1 AND m.seq > ?2 AND m.superseded_by IS NULL
+           AND (m.expires_at IS NULL OR m.expires_at > ?3)
+           AND NOT EXISTS (SELECT 1 FROM memory_entities e
+                           WHERE e.org_id = m.org_id AND e.note_id = m.id)
+         ORDER BY m.seq LIMIT 128",
+    )?;
+    Ok(stmt
+        .query_map(params![org, after, now], |r| {
+            Ok(EntitySource {
+                seq: r.get(0)?,
+                id: r.get(1)?,
+                title: r.get(2)?,
+                content: r.get(3)?,
+                tags: r.get(4)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?)
+}

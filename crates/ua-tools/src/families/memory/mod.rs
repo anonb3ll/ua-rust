@@ -33,6 +33,7 @@ pub use ua_memory::embed::{
     BruteForceIndex, EmbedError, Embedder, NoopEmbedder, VectorIndex, embed_batch, embedder_for,
     embedder_for_org, openai_compat_revision, register_embedder, register_remote_embedder, vector_identity,
 };
+pub use ua_memory::entities::backfill_entities;
 pub use ua_memory::maintenance::{
     BackfillReport, EmbeddingCounts, MAX_BACKFILL_BATCHES_PER_PASS, backfill_all_orgs_step,
     backfill_embeddings, backfill_embeddings_capped, embedding_freshness_counts,
@@ -40,9 +41,9 @@ pub use ua_memory::maintenance::{
 pub(crate) use ua_memory::mark_untrusted;
 pub use ua_memory::models;
 pub use ua_memory::schema::{
-    CHUNKS_SCHEMA, CHUNKS_TENANT_PART, EMBEDDINGS_SCHEMA, EPISODES_PART, EPISODES_PART_NAME, FEEDBACK_SCHEMA,
-    FEEDBACK_TENANT_PART, LINKS_PART, LINKS_PART_NAME, LINKS_TENANT_PART, ORG_SCOPE, SCHEMA,
-    SCOPE_BACKFILL_PART, SCOPE_PART, TENANT_PART, VERSIONS_SCHEMA,
+    CHUNKS_SCHEMA, CHUNKS_TENANT_PART, EMBEDDINGS_SCHEMA, ENTITY_INDEX_PART, EPISODES_PART,
+    EPISODES_PART_NAME, FEEDBACK_SCHEMA, FEEDBACK_TENANT_PART, LINKS_PART, LINKS_PART_NAME,
+    LINKS_TENANT_PART, ORG_SCOPE, SCHEMA, SCOPE_BACKFILL_PART, SCOPE_PART, TENANT_PART, VERSIONS_SCHEMA,
 };
 pub use ua_memory::scope;
 
