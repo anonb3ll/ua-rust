@@ -101,6 +101,7 @@ result is "as good as or better than a leading memory system" is currently
 | 4. Link store, consolidation, workbench | step 3 | `memory.links.v1`, `memory.consolidation.v1` |
 | 5. Graph leg | step 4 | none |
 | 6. Context pack, distillation | step 3 | `memory.feedback.v1` (built), `memory.episodes.v1` |
+| 7. Knowledge tiers (`learned` vs `canonical`) | step 6 | `memory.tier.v1` |
 
 ### 1. Evidence
 
@@ -1490,3 +1491,61 @@ Graph, pack, distillation, import
     deterministic 10,000 and reports `lexical_truncated: true`; hidden notes
     never change which visible matches are scored; p95 stays under 100 ms on the
     100,000-note stopword-heavy bench case.
+
+### 7. Knowledge tiers (`learned` vs `canonical`)
+
+Task #3118 adds a two-tier knowledge model to memory notes (`memory.tier.v1`),
+kept separate from knowledge-graph fact acceptance (`docs/knowledge-graph.md`):
+
+- **Schema (`memory.tier.v1`).** Adds `knowledge_tier TEXT NOT NULL DEFAULT 'learned'`
+  (`CHECK (knowledge_tier IN ('learned','canonical'))`), `promoted_by TEXT`,
+  `promoted_at TEXT`, and `promoted_reason TEXT` to `memory`, plus a partial
+  index on `(org_id, knowledge_tier) WHERE knowledge_tier = 'canonical'` and
+  insert/update triggers enforcing that `canonical` rows carry both
+  `promoted_by` and `promoted_at` while `learned` rows carry `NULL` promotion
+  metadata. The migration is additive: every historical row and every new
+  note created by `memory_save`, `memory_distill`, or import starts as
+  `learned` (no historical or automated write is silently canonical).
+- **Verified-human promotion and demotion (`memory_tier_set`).** Distinct from
+  the vault export tool `memory_promote`, `memory_tier_set(id, tier, reason?)`
+  promotes a live note to `canonical` or demotes a `canonical` note back to
+  `learned`. Only a verified human with canonical-tier authority in the note's
+  organization (a verified human operator in `default`, or an active
+  `org_admin`/`org_owner` person session in the note's organization, re-checked
+  inside the write transaction) may call it. Agents and unverified callers are
+  refused (`human_only` / `unverified`). Promotion refuses deleted or
+  superseded notes. Changing tier updates the note and appends
+  `agent.memory.promoted` or `agent.memory.demoted` on the note's own
+  organization ledger in the same write transaction (for `private` notes, free
+  text `reason` and label stay `null` in the ledger payload). Scoped visibility
+  is unchanged: invisible or cross-organization notes return `not_found`.
+- **Canonical write protection.** Once a note is `canonical`, non-human callers
+  (including the note's original agent author) are refused from editing or
+  appending (`memory_save`), superseding (`memory_save(supersedes=...)`),
+  soft-deleting or restoring (`memory_delete` / `memory_restore`), or
+  superseding/splitting it in `memory_conflict_resolve`. Verified humans with
+  canonical-tier authority can demote it back to `learned` or retire it via
+  `supersedes`.
+- **Ranking and rendering.** `memory_get`, `memory_list`, `memory_search`,
+  `memory_conflicts`, and `context_pack` always render `knowledge_tier` (and
+  `promoted_by`, `promoted_at`, `promoted_reason` when `canonical`). In
+  `memory_search`, canonical notes (at `as_of` when set) receive a monotone
+  `CANONICAL_BOOST` multiplier (`1.20`), and learned notes in an open
+  contradiction with a visible canonical candidate in the same result set are
+  attenuated (`CONFLICTS_WITH_CANONICAL_FACTOR = 0.65`) so the authoritative
+  note wins decisively without perturbing all-learned queries or `memory-bench`.
+  In `context_pack`, canonical notes rank ahead of learned notes within `task`,
+  `entity`, `title` (within the same match mode), and `decisions`, and an
+  `org`-visible `decision` note promoted to `canonical` (at or before `as_of`)
+  qualifies for the `decisions` section alongside verified-human-owned and
+  human-confirmed decisions.
+
+30. **Knowledge tiers** (task #3118). Existing notes migrate to `learned`;
+    triggers reject `canonical` without `promoted_by`/`promoted_at`; agents and
+    unverified callers cannot set `canonical` or edit/supersede/delete a
+    `canonical` note; verified humans (including non-default `org_admin`/
+    `org_owner` sessions with live membership re-check) can promote and demote
+    with an atomic `agent.memory.promoted` / `agent.memory.demoted` ledger
+    event; `memory_search` and `context_pack` prefer `canonical` over
+    conflicting `learned` notes and render the tier; scoped visibility and
+    differential isolation are unchanged.
