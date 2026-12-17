@@ -538,7 +538,16 @@ fn resolved_approval_stamps(
     let mut stamps = Vec::new();
     for (id, resolved_at) in rows {
         if let Some(ev) = events.decided.get(&id) {
-            stamps.push(SnapshotApprovalStamp { seq: Some(ev.seq), created_at: ev.created_at.clone() });
+            // Count an approval in `approvals_in_default_ledger` whenever its
+            // resolved event sits in `DEFAULT_ORG` (Case A) OR its requested
+            // event sits in `DEFAULT_ORG` / is absent from `org`'s own ledger
+            // (Case B). Fully migrated Case C approvals (both events in `org`)
+            // are not withheld (`docs/org-approval-events.md` §2).
+            let legacy_resolved = ev.org_id == DEFAULT_ORG;
+            let legacy_requested = events.requested_org.get(&id).is_none_or(|ro| ro != org);
+            if legacy_resolved || legacy_requested {
+                stamps.push(SnapshotApprovalStamp { seq: Some(ev.seq), created_at: ev.created_at.clone() });
+            }
         } else if !events.resolved_after_cutoff.contains(&id)
             && let Some(ts) = resolved_at
             && cmp_ts(&ts, cutoff_ts) != Ordering::Greater
@@ -743,16 +752,15 @@ fn org_text_ids(conn: &Connection, table: &str, col: &str, org: &str) -> UaResul
 }
 
 /// The receipt's request digest: the request as the requester submitted it,
-/// with another organization's requester label as the placeholder in a `hub`
-/// bundle (the ledger records `null` for it).
+/// with a legacy pre-migration (`ORG-EVENT-DEFAULT`) non-default organization's
+/// requester label redacted to the placeholder in a `hub` bundle.
 pub(crate) fn request_digest(
-    class: CheckpointClass,
-    row_org: &str,
+    redact_for_hub: bool,
     tool: &str,
     payload: &str,
     requested_by: Option<&str>,
 ) -> UaResult<String> {
-    let label = if class == CheckpointClass::Hub && row_org != DEFAULT_ORG {
+    let label = if redact_for_hub {
         super::LABEL_PLACEHOLDER.to_string()
     } else {
         requested_by.unwrap_or("unknown").to_string()
@@ -798,10 +806,13 @@ fn approval_facts(
                 .optional()?,
             _ => None,
         };
+        let legacy_resolved =
+            row_org != DEFAULT_ORG && events.decided.get(&id).is_none_or(|ev| ev.org_id == DEFAULT_ORG);
+        let redact_for_hub = class == CheckpointClass::Hub && legacy_resolved;
         out.insert(
             id,
             SnapshotApprovalFacts {
-                request_digest: request_digest(class, &row_org, &tool, &payload, requested_by.as_deref())?,
+                request_digest: request_digest(redact_for_hub, &tool, &payload, requested_by.as_deref())?,
                 run_id,
                 attempt,
             },
@@ -843,6 +854,7 @@ fn live_release_revisions(conn: &Connection, org: Option<&str>) -> UaResult<Vec<
 /// the checkpoint cutoff.
 struct ResolvedDecisionAtCutoff {
     seq: i64,
+    org_id: String,
     created_at: String,
     decision: Option<String>,
     resolved_by: Option<String>,
@@ -855,6 +867,10 @@ struct ApprovalEventHistory {
     /// Latest `agent.approval.resolved` event at or before the cutoff, per
     /// `approval_id`.
     decided: BTreeMap<i64, ResolvedDecisionAtCutoff>,
+    /// Latest `agent.approval.requested` event's `org_id` at or before the
+    /// cutoff, per `approval_id` (used to distinguish Case B split-transition
+    /// approvals from Case C fully migrated approvals).
+    requested_org: BTreeMap<i64, String>,
     /// Approvals that received another `agent.approval.resolved` event
     /// strictly after the cutoff (which rewrote the live `approvals` row).
     resolved_after_cutoff: BTreeSet<i64>,
@@ -863,9 +879,10 @@ struct ApprovalEventHistory {
     latest_relay_cancel_seq: BTreeMap<i64, i64>,
 }
 
-/// Scan `agent.approval.resolved` and `relay.cancelled` events ordered by
-/// `seq`, cutting resolved decisions by `seq` when the checkpoint names one
-/// (falling back to `created_at <= cutoff_ts` otherwise).
+/// Scan `agent.approval.requested`, `agent.approval.resolved` and
+/// `relay.cancelled` events ordered by `seq`, cutting decisions by `seq` when
+/// the checkpoint names one (falling back to `created_at <= cutoff_ts`
+/// otherwise).
 ///
 /// Presence in `decided` also proves the approval was resolved by the
 /// checkpoint even when a post-checkpoint `relay::cancel` overwrote
@@ -880,21 +897,39 @@ fn resolved_events_at_cutoff(
     if !table_exists(conn, "event_log")? {
         return Ok(history);
     }
-    let mut stmt = conn.prepare(
-        "SELECT seq, channel, payload, created_at FROM event_log \
-         WHERE channel IN ('agent.approval.resolved', 'relay.cancelled') ORDER BY seq",
-    )?;
+    let org_col = if column_exists(conn, "event_log", "org_id")? { "org_id" } else { "'default'" };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT seq, {org_col}, channel, payload, created_at FROM event_log \
+         WHERE channel IN ('agent.approval.requested', 'agent.approval.resolved', 'relay.cancelled') ORDER BY seq"
+    ))?;
     let rows = stmt.query_map([], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+        ))
     })?;
     for row in rows {
-        let (seq, channel, payload_raw, created_at) = row?;
+        let (seq, org_id, channel, payload_raw, created_at) = row?;
         let Ok(payload) = serde_json::from_str::<serde_json::Value>(&payload_raw) else { continue };
-        let Some(approval_id) = payload.get("approval_id").and_then(serde_json::Value::as_i64) else {
-            continue;
-        };
         match channel.as_str() {
+            "agent.approval.requested" => {
+                let at_or_before = match cutoff_seq {
+                    Some(max_seq) => seq <= max_seq,
+                    None => cmp_ts(&created_at, cutoff_ts) != Ordering::Greater,
+                };
+                if at_or_before
+                    && let Some((approval_id, _)) = super::requested_approval_id_and_source(&payload)
+                {
+                    history.requested_org.insert(approval_id, org_id);
+                }
+            }
             "agent.approval.resolved" => {
+                let Some(approval_id) = payload.get("approval_id").and_then(serde_json::Value::as_i64) else {
+                    continue;
+                };
                 let at_or_before = match cutoff_seq {
                     Some(max_seq) => seq <= max_seq,
                     None => cmp_ts(&created_at, cutoff_ts) != Ordering::Greater,
@@ -916,6 +951,7 @@ fn resolved_events_at_cutoff(
                         approval_id,
                         ResolvedDecisionAtCutoff {
                             seq,
+                            org_id,
                             created_at: normalize_ts_utc(&created_at),
                             decision,
                             resolved_by,
@@ -927,7 +963,9 @@ fn resolved_events_at_cutoff(
                 }
             }
             "relay.cancelled" if !matches!(payload.get("approval_status"), Some(serde_json::Value::Null)) => {
-                history.latest_relay_cancel_seq.insert(approval_id, seq);
+                if let Some(approval_id) = payload.get("approval_id").and_then(serde_json::Value::as_i64) {
+                    history.latest_relay_cancel_seq.insert(approval_id, seq);
+                }
             }
             _ => {}
         }

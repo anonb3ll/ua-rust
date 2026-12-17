@@ -1241,6 +1241,279 @@ fn regenerate_vectors() {
         "The checkpoint carries no signature.",
     ));
 
+    // --- Per-org approval events (Case B & Case C, #3106). ----------------
+    let acme_digest = "18fc3872525029ddfcf8d132af046e892da2b6b2d17f676c71bf3be581e34906";
+    let acme_policy_digest = "9334343608ff31928fa3ebff381aa17dd9ff1cb857c4b6cd2c1ba1beec08afdf";
+    let fold_org = |ev: &[Value]| -> String {
+        if ev.is_empty() {
+            return ua_verify::canonical::sha256_hex(b"");
+        }
+        let mut h = String::new();
+        for e in ev {
+            h = org_chain_fold(&h, e["entry_hash"].as_str().unwrap());
+        }
+        h
+    };
+    let make_acme_event = |org_seq: i64, prev: &str, ulid: &str, ts: &str, ch: &str, orig: &str, payload: &Value| {
+        let mut e = json!({
+            "causal_parent_id": Value::Null,
+            "channel": ch,
+            "created_at": ts,
+            "dedupe_key": Value::Null,
+            "entry_hash": "",
+            "episode_id": Value::Null,
+            "hash_v": 2,
+            "org_id": "acme",
+            "org_seq": org_seq,
+            "originator": orig,
+            "payload": String::from_utf8(to_canonical_bytes(payload).unwrap()).unwrap(),
+            "prev_hash": prev,
+            "ulid": ulid,
+        });
+        e["entry_hash"] = json!(row_hash(&e));
+        e
+    };
+    let make_acme_receipt = |resolved_org_seq: i64, resolved_hash: &str, extra: Value| -> Value {
+        let mut r = json!({
+            "action_digest": acme_digest,
+            "approval_id": 1,
+            "attempt": Value::Null,
+            "covers": [],
+            "decided_at": "2026-11-29T12:29:06Z",
+            "decision": "approved",
+            "expires_at": Value::Null,
+            "ledger": { "hash": resolved_hash, "org_seq": resolved_org_seq },
+            "org_id": "acme",
+            "policy_digest": acme_policy_digest,
+            "policy_revision": 1,
+            "receipt_id": "",
+            "request_digest": "dbf40f3ec80cccb7936103a13b09f5fd3945596d8f1c9823ca11ad9fda8f0c19",
+            "requester": { "kind": "agent", "label": "acme-bot" },
+            "resolver": { "kind": "human", "label": "acme-approver", "transport": "ui" },
+            "resolver_is_requester": false,
+            "resolver_pair": { "id": "usr-acme-1", "kind": "user" },
+            "run_id": Value::Null,
+            "tool": "task_add",
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            r[k] = v.clone();
+        }
+        let rec: Receipt = serde_json::from_value(r.clone()).unwrap();
+        r["receipt_id"] = json!(rec.compute_receipt_id().unwrap());
+        r
+    };
+    let acme_req_payload = json!({
+        "approval_id": 21,
+        "payload_sha256": acme_digest,
+        "requested_by": "acme-bot",
+        "requested_by_id": "ag-acme-1",
+        "requested_by_kind": "agent",
+        "tool": "task_add",
+    });
+    let acme_res_payload = json!({
+        "approval_id": 21,
+        "decision": "approve",
+        "payload_sha256": acme_digest,
+        "resolved_by": "acme-approver",
+        "resolved_by_id": "usr-acme-1",
+        "resolved_by_kind": "user",
+        "resolver_is_requester": false,
+        "tool": "task_add",
+        "transport": "ui",
+    });
+
+    // Case C: migrated non-default org bundle with full approval receipt.
+    let org_approval = new("valid-org-approval", &org.0);
+    let mut ev = org_approval.events();
+    let prev3 = ev.last().unwrap()["entry_hash"].as_str().unwrap().to_string();
+    let req_ev = make_acme_event(
+        4,
+        &prev3,
+        "01M8KMFHD2ACMEAPPROVALREQ1",
+        "2026-11-29T12:29:05+00:00",
+        "agent.approval.requested",
+        "acme-bot",
+        &acme_req_payload,
+    );
+    let prev4 = req_ev["entry_hash"].as_str().unwrap().to_string();
+    let res_ev = make_acme_event(
+        5,
+        &prev4,
+        "01M8KMFHD2ACMEAPPROVALRES1",
+        "2026-11-29T12:29:06+00:00",
+        "agent.approval.resolved",
+        "acme-approver",
+        &acme_res_payload,
+    );
+    let res_hash = res_ev["entry_hash"].as_str().unwrap().to_string();
+    ev.push(req_ev);
+    ev.push(res_ev);
+    org_approval.set_events(&ev);
+    let chain = fold_org(&ev);
+    org_approval.edit_checkpoint(FIXTURE_SEED, |cp| {
+        cp["org_row_count"] = json!(ev.len());
+        cp["org_chain_hash"] = json!(chain);
+        cp["global_head_hash"] = json!(res_hash);
+    });
+    let mut rows = read_jsonl(&org_approval.p("evidence/rows.jsonl"));
+    rows.push(json!({
+        "approval_id": 1,
+        "attempt": Value::Null,
+        "created_at": "2026-11-29T12:29:05Z",
+        "id": "01M8KMFHD2ACMEAPPROVALREQ1",
+        "kind": "agent.approval.requested",
+        "labels": ["agent.approval.requested"],
+        "org_id": "acme",
+        "policy_revision": 1,
+        "run_id": Value::Null,
+        "task_id": Value::Null,
+    }));
+    rows.push(json!({
+        "approval_id": 1,
+        "attempt": Value::Null,
+        "created_at": "2026-11-29T12:29:06Z",
+        "id": "01M8KMFHD2ACMEAPPROVALRES1",
+        "kind": "agent.approval.resolved",
+        "labels": ["agent.approval.resolved"],
+        "org_id": "acme",
+        "policy_revision": 1,
+        "run_id": Value::Null,
+        "task_id": Value::Null,
+    }));
+    write_jsonl(&org_approval.p("evidence/rows.jsonl"), &rows);
+    std::fs::create_dir_all(org_approval.p("approvals")).unwrap();
+    write_json(
+        &org_approval.p("approvals/1.json"),
+        &make_acme_receipt(
+            5,
+            &res_hash,
+            json!({
+                "requested_id_source": "approval_id",
+                "requester_pair": { "id": "ag-acme-1", "kind": "agent" },
+                "requester_pair_source": "bundle",
+                "resolver_is_requester_source": "pair",
+            }),
+        ),
+    );
+    org_approval.remanifest();
+    specs.push(ok(
+        "valid-org-approval",
+        "Case C: non-default org bundle with a migrated approval receipt carrying verified pairs and org_seq.",
+        "§8.5",
+    ));
+
+    // Case B: split-transition non-default org bundle (requested in default, resolved in acme).
+    let org_legacy = new("valid-org-legacy-default", &org.0);
+    let mut ev = org_legacy.events();
+    let prev3 = ev.last().unwrap()["entry_hash"].as_str().unwrap().to_string();
+    let res_ev = make_acme_event(
+        4,
+        &prev3,
+        "01M8KMFHD2ACMEAPPROVALRES2",
+        "2026-11-29T12:29:06+00:00",
+        "agent.approval.resolved",
+        "acme-approver",
+        &acme_res_payload,
+    );
+    let res_hash = res_ev["entry_hash"].as_str().unwrap().to_string();
+    ev.push(res_ev);
+    org_legacy.set_events(&ev);
+    let chain = fold_org(&ev);
+    org_legacy.edit_checkpoint(FIXTURE_SEED, |cp| {
+        cp["org_row_count"] = json!(ev.len());
+        cp["org_chain_hash"] = json!(chain);
+        cp["global_head_hash"] = json!(res_hash);
+    });
+    let mut rows = read_jsonl(&org_legacy.p("evidence/rows.jsonl"));
+    rows.push(json!({
+        "approval_id": 1,
+        "attempt": Value::Null,
+        "created_at": "2026-11-29T12:29:06Z",
+        "id": "01M8KMFHD2ACMEAPPROVALRES2",
+        "kind": "agent.approval.resolved",
+        "labels": ["agent.approval.resolved"],
+        "org_id": "acme",
+        "policy_revision": 1,
+        "run_id": Value::Null,
+        "task_id": Value::Null,
+    }));
+    write_jsonl(&org_legacy.p("evidence/rows.jsonl"), &rows);
+    org_legacy.edit_json("withheld.json", |w| {
+        w["classes"]["approvals_in_default_ledger"] = json!(1);
+        w["total"] = json!(w["total"].as_u64().unwrap() + 1);
+    });
+    org_legacy.edit_manifest(|m| {
+        m["counts"]["withheld_total"] = json!(m["counts"]["withheld_total"].as_u64().unwrap() + 1);
+    });
+    std::fs::create_dir_all(org_legacy.p("approvals")).unwrap();
+    write_json(
+        &org_legacy.p("approvals/1.json"),
+        &make_acme_receipt(
+            4,
+            &res_hash,
+            json!({
+                "requester_pair_source": "legacy_default",
+                "resolver_is_requester_source": "label",
+            }),
+        ),
+    );
+    org_legacy.remanifest();
+    specs.push(ok(
+        "valid-org-legacy-default",
+        "Case B: non-default org bundle with a split-transition legacy_default receipt bounded by approvals_in_default_ledger.",
+        "§8.5",
+    ));
+
+    // Negative Case B: legacy_default receipt count exceeds approvals_in_default_ledger.
+    let b = new("receipt-legacy-default-excess", &org_legacy.0);
+    b.edit_json("withheld.json", |w| {
+        w["classes"].as_object_mut().unwrap().remove("approvals_in_default_ledger");
+        w["total"] = json!(w["total"].as_u64().unwrap() - 1);
+    });
+    b.edit_manifest(|m| {
+        m["counts"]["withheld_total"] = json!(m["counts"]["withheld_total"].as_u64().unwrap() - 1);
+    });
+    b.remanifest();
+    specs.push(bad(
+        "receipt-legacy-default-excess",
+        1,
+        "receipt_event_mismatch",
+        "§8.5",
+        "A legacy_default receipt exceeds withheld.classes[approvals_in_default_ledger] (0).",
+    ));
+
+    // Negative Case B: legacy_default used in a hub bundle.
+    let b = new("receipt-legacy-default-in-hub", &hub.0);
+    b.edit_receipt(10, |r| {
+        let obj = r.as_object_mut().unwrap();
+        obj.remove("requester_pair");
+        obj.remove("requester_pair_ref");
+        obj.remove("requested_id_source");
+        obj.insert("requester_pair_source".into(), json!("legacy_default"));
+    });
+    b.remanifest();
+    specs.push(bad(
+        "receipt-legacy-default-in-hub",
+        1,
+        "receipt_event_mismatch",
+        "§8.5",
+        "requester_pair_source legacy_default is rejected in a hub bundle.",
+    ));
+
+    // Negative Case C: non-default org receipt omits requester_pair_source even when approvals_in_default_ledger = 1.
+    let b = new("receipt-org-missing-pair-source", &org_legacy.0);
+    b.edit_receipt(1, |r| {
+        r.as_object_mut().unwrap().remove("requester_pair_source");
+    });
+    b.remanifest();
+    specs.push(bad(
+        "receipt-org-missing-pair-source",
+        1,
+        "receipt_event_mismatch",
+        "§8.5",
+        "A non-default org receipt omits requester_pair_source even though approvals_in_default_ledger is 1.",
+    ));
+
     let vectors: Vec<Value> = specs
         .iter()
         .map(|s| {

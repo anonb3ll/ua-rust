@@ -638,37 +638,42 @@ async fn organization_b_labels_never_reach_the_default_ledger() {
     h.seed_pass(ORG_B, B_AGENT, "kestrel lapsed", LONG_AGO);
     assert!(matches!(h.gate(&b_agent, "kestrel lapsed").unwrap(), GateOutcome::Pending { .. }));
 
-    let requested = h.payloads("agent.approval.requested");
-    assert_eq!(requested.len(), 2, "{requested:?}");
-    assert!(
-        requested.iter().all(|p| p["requested_by"].is_null() && p["approval_id"].is_i64()),
-        "{requested:?}"
-    );
-    let resolved = h.payloads("agent.approval.resolved");
-    assert_eq!((resolved.len(), resolved[0]["resolved_by"].clone()), (1, Value::Null), "{resolved:?}");
-    assert_eq!(resolved[0]["decision"], "deny");
-    let refused = h.payloads(approvals::REFUSED);
-    let reasons: Vec<&str> = refused.iter().map(|p| p["reason"].as_str().unwrap()).collect();
-    assert_eq!(reasons, ["denied", "expired"], "{refused:?}");
-    assert!(refused.iter().all(|p| p["requested_by"].is_null()), "{refused:?}");
-    assert_eq!(h.payloads("agent.approval.consumed").len(), 1);
+    // None of organization B's approval events land on the default ledger.
+    let default_approvals = h.count(&format!(
+        "SELECT COUNT(*) FROM event_log WHERE channel LIKE 'agent.approval.%' AND org_id = '{DEFAULT_ORG}'"
+    ));
+    assert_eq!(default_approvals, 0, "organization B approval events must not land in DEFAULT_ORG");
     for needle in ["kestrel", "nightshift"] {
         let leaked = h.count(&format!(
-            "SELECT COUNT(*) FROM event_log WHERE payload LIKE '%{needle}%' OR originator LIKE '%{needle}%'"
+            "SELECT COUNT(*) FROM event_log WHERE org_id = '{DEFAULT_ORG}' \
+             AND (payload LIKE '%{needle}%' OR originator LIKE '%{needle}%')"
         ));
         assert_eq!(leaked, 0, "{needle:?} reached the default organization's ledger");
     }
     // Every one of organization B's approval events (requested twice,
-    // resolved, refused twice, consumed) is attributed to the neutral
-    // originator, never to its requester or resolver.
+    // resolved, refused twice, consumed) sits in organization B's own ledger
+    // with its clear label and real originator.
+    let requested = h.payloads("agent.approval.requested");
+    assert_eq!(requested.len(), 2, "{requested:?}");
+    assert!(
+        requested.iter().all(|p| p["requested_by"] == B_AGENT && p["approval_id"].is_i64()),
+        "{requested:?}"
+    );
+    let resolved = h.payloads("agent.approval.resolved");
+    assert_eq!((resolved.len(), resolved[0]["resolved_by"].as_str()), (1, Some(B_AGENT)), "{resolved:?}");
+    assert_eq!(resolved[0]["decision"], "deny");
+    let refused = h.payloads(approvals::REFUSED);
+    let reasons: Vec<&str> = refused.iter().map(|p| p["reason"].as_str().unwrap()).collect();
+    assert_eq!(reasons, ["denied", "expired"], "{refused:?}");
+    assert!(refused.iter().all(|p| p["requested_by"] == B_AGENT), "{refused:?}");
+    assert_eq!(h.payloads("agent.approval.consumed").len(), 1);
     let b_events = format!(
-        "SELECT COUNT(*) FROM event_log WHERE channel LIKE 'agent.approval.%' \
-         AND json_extract(payload, '$.approval_id') IN (SELECT id FROM approvals WHERE org_id = '{ORG_B}')"
+        "SELECT COUNT(*) FROM event_log WHERE channel LIKE 'agent.approval.%' AND org_id = '{ORG_B}'"
     );
     assert_eq!(h.count(&b_events), 6, "organization B's approval events");
-    let originators =
-        h.count(&format!("{b_events} AND originator IS NOT '{}'", approvals::NEUTRAL_ORIGINATOR));
-    assert_eq!(originators, 0, "an organization B approval event names a label as its originator");
+    let wrong_originators =
+        h.count(&format!("{b_events} AND originator IS NOT '{B_AGENT}'"));
+    assert_eq!(wrong_originators, 0, "organization B approval events must keep their real originator");
     // Organization B keeps its own text.
     let v = h.call(&b_agent, "approval_pending", json!({})).await.unwrap();
     assert_eq!(v["pending"][0]["requested_by"], B_AGENT, "{v}");
@@ -935,22 +940,100 @@ async fn a_caller_with_no_principal_omits_the_pair_instead_of_nulling_it() {
     assert!(resolved[0].get("resolved_by_id").is_none(), "{:?}", resolved[0]);
 }
 
-/// Another organization's pair is `null` in the default organization's ledger,
-/// exactly as its label already is: the pair is not withheld by omission, which
-/// would read as "this caller has no principal".
+/// Since #3106, non-default organization approval events (`requested`,
+/// `resolved`, `consumed`, `refused`) land on the row's own `org_id` with clear
+/// labels, non-system originator, and verified `(kind, id)` pairs; zero rows
+/// land on `DEFAULT_ORG`.
 #[tokio::test]
-async fn another_organizations_pair_is_null_in_the_default_ledger() {
+async fn non_default_org_approval_events_land_on_row_org_with_labels_and_pairs() {
     let h = H::new();
-    let id = seed_agent(&h, ORG_B, "builder-b");
-    let mut who = caller("builder-b", ActorKind::Agent, ORG_B);
-    who.principal_kind = Some(ua_core::PrincipalKind::Agent);
-    who.principal_id = Some(id);
-    h.pending(&who, "beta");
+    let agent_id = seed_agent(&h, ORG_B, "builder-b");
+    let mut requester = caller("builder-b", ActorKind::Agent, ORG_B);
+    requester.principal_kind = Some(ua_core::PrincipalKind::Agent);
+    requester.principal_id = Some(agent_id.clone());
+
+    let user_id = h
+        .hub
+        .db()
+        .write(|tx| {
+            let uid = ua_store::people::insert_user(tx)?;
+            tx.execute(
+                "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at)
+                 VALUES (?1, ?2, 'approver-b', 'org_owner', 'operator', ?3)",
+                rusqlite::params![ORG_B, uid, now()],
+            )?;
+            Ok(uid)
+        })
+        .unwrap();
+    let mut approver = caller("approver-b", ActorKind::Person, ORG_B);
+    approver.principal_kind = Some(ua_core::PrincipalKind::User);
+    approver.principal_id = Some(user_id.clone());
+
+    // 1. Requested -> Approved -> Consumed
+    let approved_id = h.pending(&requester, "beta approved");
+    h.call(&approver, "approval_resolve", json!({ "id": approved_id, "decision": "approve" }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        h.gate(&requester, "beta approved").unwrap(),
+        GateOutcome::Pass { approval_id } if approval_id == approved_id
+    ));
+
+    // 2. Requested -> Denied -> Refused
+    let denied_id = h.pending(&requester, "beta denied");
+    h.call(&approver, "approval_resolve", json!({ "id": denied_id, "decision": "deny" }))
+        .await
+        .unwrap();
+    assert!(matches!(h.gate(&requester, "beta denied").unwrap(), GateOutcome::Denied { .. }));
+
+    // Zero approval events land on DEFAULT_ORG.
+    assert_eq!(
+        h.count(&format!(
+            "SELECT COUNT(*) FROM event_log WHERE channel LIKE 'agent.approval.%' AND org_id = '{DEFAULT_ORG}'"
+        )),
+        0
+    );
+    // All 6 events (`requested` x2, `resolved` x2, `consumed`, `refused`) land
+    // on `ORG_B` with real originators (never `NEUTRAL_ORIGINATOR`).
+    assert_eq!(
+        h.count(&format!(
+            "SELECT COUNT(*) FROM event_log WHERE channel LIKE 'agent.approval.%' AND org_id = '{ORG_B}'"
+        )),
+        6
+    );
+    assert_eq!(
+        h.count(&format!(
+            "SELECT COUNT(*) FROM event_log WHERE channel LIKE 'agent.approval.%' AND org_id = '{ORG_B}' \
+             AND originator = '{}'",
+            approvals::NEUTRAL_ORIGINATOR
+        )),
+        0
+    );
 
     let requested = h.payloads("agent.approval.requested");
-    assert!(requested[0]["requested_by"].is_null(), "{:?}", requested[0]);
-    assert!(requested[0]["requested_by_kind"].is_null(), "{:?}", requested[0]);
-    assert!(requested[0]["requested_by_id"].is_null(), "{:?}", requested[0]);
+    assert_eq!(requested.len(), 2);
+    for p in &requested {
+        assert_eq!(p["requested_by"], "builder-b", "{p:?}");
+        assert_eq!(p["requested_by_kind"], "agent", "{p:?}");
+        assert_eq!(p["requested_by_id"], agent_id.as_str(), "{p:?}");
+    }
+
+    let resolved = h.payloads("agent.approval.resolved");
+    assert_eq!(resolved.len(), 2);
+    for p in &resolved {
+        assert_eq!(p["resolved_by"], "approver-b", "{p:?}");
+        assert_eq!(p["resolved_by_kind"], "user", "{p:?}");
+        assert_eq!(p["resolved_by_id"], user_id.as_str(), "{p:?}");
+    }
+
+    let consumed = h.payloads("agent.approval.consumed");
+    assert_eq!(consumed.len(), 1);
+    assert_eq!(consumed[0]["approval_id"], approved_id);
+
+    let refused = h.payloads(approvals::REFUSED);
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0]["requested_by"], "builder-b", "{refused:?}");
+    assert_eq!(refused[0]["reason"], "denied", "{refused:?}");
 }
 
 /// Slice I7c (condition D1), rename by SQL: whether the resolver is the

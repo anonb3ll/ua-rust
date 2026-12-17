@@ -657,7 +657,7 @@ impl Run<'_> {
         self.v.integrity = Claim::new(Status::Verified, basis);
 
         // Steps 14-16: receipts, cross-links, separation of duties.
-        self.check_receipts(&manifest, &events, &receipts)?;
+        self.check_receipts(&manifest, &events, &receipts, &withheld)?;
 
         if self.v.redacted_events > 0 {
             for c in [&mut self.v.completeness, &mut self.v.receipts, &mut self.v.separation_of_duties] {
@@ -1339,6 +1339,7 @@ impl Run<'_> {
         manifest: &Manifest,
         events: &[Event],
         receipts: &BTreeMap<i64, Receipt>,
+        withheld: &Withheld,
     ) -> Step<()> {
         let class = manifest.class;
         let v2 = manifest.format == BUNDLE_FORMAT_V2;
@@ -1383,6 +1384,8 @@ impl Run<'_> {
         let latest_by_org_seq: HashMap<i64, (i64, usize)> =
             latest.iter().filter_map(|(a, i)| events[*i].org_seq.map(|os| (os, (*a, *i)))).collect();
 
+        let withheld_default = withheld.classes.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER).copied().unwrap_or(0);
+        let mut legacy_default_count = 0usize;
         let mut matched: BTreeSet<i64> = BTreeSet::new();
         let mut receipt_for: HashMap<i64, &Receipt> = HashMap::new();
         for (&aid, r) in receipts {
@@ -1489,11 +1492,12 @@ impl Run<'_> {
                     "decided_at",
                 ));
             }
+            let legacy_resolved = r.org_id != DEFAULT_ORG && ev.org_id == DEFAULT_ORG;
             let placeholder = r.resolver.label == LABEL_PLACEHOLDER || r.requester.label == LABEL_PLACEHOLDER;
-            if placeholder && (class != Class::Hub || r.org_id == DEFAULT_ORG) {
+            if placeholder && (class != Class::Hub || !legacy_resolved) {
                 return Err(bad(
                     "receipt_label_placeholder",
-                    "a label placeholder appears outside a hub bundle's non-default organization receipt"
+                    "a label placeholder appears outside a hub bundle's pre-migration non-default organization receipt"
                         .into(),
                     "resolver",
                 ));
@@ -1527,7 +1531,16 @@ impl Run<'_> {
                     ));
                 }
             } else {
-                self.check_v2_receipt(class, events, r, p, req_payload, &bad)?;
+                self.check_v2_receipt(
+                    class,
+                    events,
+                    r,
+                    ev,
+                    p,
+                    req_payload,
+                    &mut legacy_default_count,
+                    &bad,
+                )?;
             }
             if let Some(computed) = resolver_is_requester(r)
                 && computed != r.resolver_is_requester
@@ -1545,6 +1558,21 @@ impl Run<'_> {
                     "resolver",
                 ));
             }
+        }
+        if (legacy_default_count as u64) > withheld_default {
+            return Err(refuse(
+                On::Receipts,
+                "receipt_event_mismatch",
+                format!(
+                    "{legacy_default_count} receipt(s) claim requester_pair_source \"legacy_default\", \
+                     exceeding withheld.classes[{CLASS_APPROVALS_IN_DEFAULT_LEDGER:?}] ({withheld_default})"
+                ),
+                Some(json!({
+                    "field": "requester_pair_source",
+                    "legacy_default_receipts": legacy_default_count,
+                    "withheld_default": withheld_default,
+                })),
+            ));
         }
         // Step 15: every resolution in clear has a receipt.
         for (raw, idx) in &latest {
@@ -1622,18 +1650,21 @@ impl Run<'_> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_v2_receipt(
         &self,
         class: Class,
         events: &[Event],
         r: &Receipt,
+        ev: &Event,
         p: &Value,
         req_payload: Option<&Value>,
+        legacy_default_count: &mut usize,
         bad: &dyn Fn(&str, String, &str) -> Stop,
     ) -> Step<()> {
         let mismatch = |field: &str, detail: &str| bad("receipt_event_mismatch", detail.to_string(), field);
-        let default_org = r.org_id == DEFAULT_ORG;
-        if !default_org
+        let legacy_resolved = r.org_id != DEFAULT_ORG && ev.org_id == DEFAULT_ORG;
+        if legacy_resolved
             && let Some(field) = [
                 r.requester_pair.as_ref().map(|_| "requester_pair"),
                 r.resolver_pair.as_ref().map(|_| "resolver_pair"),
@@ -1645,13 +1676,42 @@ impl Run<'_> {
             .flatten()
             .next()
         {
-            return Err(mismatch(field, "another organization's receipt carries pair provenance"));
+            return Err(mismatch(
+                field,
+                "a pre-migration non-default organization receipt carries pair provenance",
+            ));
         }
         if r.resolver_pair != ReceiptPair::from_event(p, "resolved_by") {
             return Err(mismatch("resolver_pair", "resolver_pair disagrees with the resolved event"));
         }
-        if default_org {
+        if !legacy_resolved {
             match (r.requester_pair_source.as_deref(), req_payload) {
+                (Some("legacy_default"), req) => {
+                    if class != Class::Org || r.org_id == DEFAULT_ORG {
+                        return Err(mismatch(
+                            "requester_pair_source",
+                            "source \"legacy_default\" is permitted only in a non-default organization's org bundle",
+                        ));
+                    }
+                    if req.is_some() {
+                        return Err(mismatch(
+                            "requester_pair_source",
+                            "source \"legacy_default\" but the requested event is in the bundle",
+                        ));
+                    }
+                    if let Some(field) = [
+                        r.requester_pair.as_ref().map(|_| "requester_pair"),
+                        r.requester_pair_ref.as_ref().map(|_| "requester_pair_ref"),
+                        r.requested_id_source.as_ref().map(|_| "requested_id_source"),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .next()
+                    {
+                        return Err(mismatch(field, "a \"legacy_default\" source carries no requester pair or ref"));
+                    }
+                    *legacy_default_count += 1;
+                }
                 (Some("bundle"), Some(q)) => {
                     if r.requester_pair_ref.is_some() {
                         return Err(mismatch("requester_pair_ref", "a \"bundle\" source carries no ref"));
@@ -1701,7 +1761,7 @@ impl Run<'_> {
                 _ => {
                     return Err(mismatch(
                         "requester_pair_source",
-                        "requester_pair_source must be bundle or ledger",
+                        "requester_pair_source must be bundle, ledger, or legacy_default",
                     ));
                 }
             }

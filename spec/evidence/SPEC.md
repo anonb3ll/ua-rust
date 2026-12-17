@@ -532,11 +532,12 @@ else `receipt_id_filename_mismatch`), `org_id`, `tool`, `action_digest`,
 (nullable), `attempt` (nullable), `covers` (array of `{id, revision,
 sha256}`), and in format v2 only the
 optional `requester_pair`, `resolver_pair` (`{kind, id}`),
-`requester_pair_source` (`bundle` | `ledger`), `requester_pair_ref`
-(`{seq | org_seq, head_hash}`), `requested_id_source` (`approval_id` |
-`ref_id`) and `resolver_is_requester_source` (`pair` | `label` |
-`snapshot`). A label of another organization in a `hub` bundle is the
-placeholder `[redacted-label]`.
+`requester_pair_source` (`bundle` | `ledger` | `legacy_default`),
+`requester_pair_ref` (`{seq | org_seq, head_hash}`), `requested_id_source`
+(`approval_id` | `ref_id`) and `resolver_is_requester_source` (`pair` |
+`label` | `snapshot`). A label of a pre-migration non-default organization
+approval in a `hub` bundle (whose bound resolved event sits in `default`) is
+the placeholder `[redacted-label]`.
 
 ### 8.2 Receipt id
 
@@ -571,7 +572,8 @@ the bound event `E` and its payload `P`:
 5. `decided_at` and `E.created_at` are strict RFC 3339 and the same instant
    (`receipt_decided_at_out_of_range`).
 6. A placeholder label appears only in a `hub` bundle receipt of a
-   non-default organization (`receipt_label_placeholder`).
+   pre-migration non-default organization approval whose bound resolved event
+   has `org_id` `default` (`receipt_label_placeholder`).
 7. `resolver.label` equals `P.resolved_by`, and `requester.label` the
    requested event's `requested_by`, when present; labels compare trimmed
    and ASCII case-insensitively (`receipt_event_mismatch`).
@@ -593,19 +595,33 @@ A format v1 bundle's receipts MUST NOT carry a v2-only member
 (`receipt_format_mismatch`). In format v2 (`receipt_event_mismatch` unless
 stated):
 
-1. A receipt of an organization other than `default` carries no pair,
-   pair source, pair ref or `requested_id_source`.
+1. **Case A** — a receipt of an organization other than `default` whose
+   bound resolved event `E` has `org_id` `default` (pre-migration
+   ORG-EVENT-DEFAULT history): carries no pair, pair source, pair ref or
+   `requested_id_source`.
 2. `resolver_pair` equals `P`'s `resolved_by_kind`/`resolved_by_id`, or is
    absent when `P` does not record both.
-3. For org `default`: `requester_pair_source` is `bundle` exactly when the
-   requested event is in the bundle; then `requester_pair_ref` is absent,
-   `requested_id_source` names how that event names the approval, and
-   `requester_pair` equals its `requested_by_kind`/`requested_by_id`. With
-   `ledger`, `requester_pair_ref` is present, names only the bundle's own
-   sequence, does not lie past the head, and, inside the bundle's range,
-   names a redacted stub with that `head_hash` (else
-   `requester_pair_unavailable` when no row is there); `requested_id_source`
-   is `approval_id` or `ref_id`.
+3. For every v2 receipt outside Case A (every `default` receipt, and every
+   non-default organization receipt whose bound resolved event `E` carries
+   its own `org_id`), omitting `requester_pair_source` is
+   `receipt_event_mismatch`:
+   - **Case B** (`requester_pair_source` is `legacy_default`): permitted ONLY
+     in an `org` bundle for an organization other than `default`, when no
+     requested event for the approval is in the bundle, and
+     `requester_pair`, `requester_pair_ref`, and `requested_id_source` are
+     all absent. The total count of `legacy_default` receipts in the bundle
+     MUST NOT exceed `withheld.classes["approvals_in_default_ledger"]` (else
+     `receipt_event_mismatch`).
+   - **Case C** (`requester_pair_source` is `bundle` or `ledger`):
+     `requester_pair_source` is `bundle` exactly when the requested event is
+     in the bundle; then `requester_pair_ref` is absent,
+     `requested_id_source` names how that event names the approval, and
+     `requester_pair` equals its `requested_by_kind`/`requested_by_id`. With
+     `ledger`, `requester_pair_ref` is present, names only the bundle's own
+     sequence (`seq` in a `hub` bundle, `org_seq` in an `org` bundle), does
+     not lie past the head, and, inside the bundle's range, names a redacted
+     stub with that `head_hash` (else `requester_pair_unavailable` when no
+     row is there); `requested_id_source` is `approval_id` or `ref_id`.
 4. `resolver_is_requester_source` is `pair` when both pairs are present,
    else `snapshot` when either label is the placeholder, else `label`.
 
