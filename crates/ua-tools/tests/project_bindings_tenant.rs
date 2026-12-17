@@ -810,3 +810,188 @@ async fn task_driven_lookups_never_read_another_organizations_binding() {
     );
     assert!(!t.hits("owner-a/repo").is_empty());
 }
+
+/// #3141: an active `org_owner` of a non-default organization holds org-scoped
+/// Operator authority for `project_repo_bind`/`unbind`, `policy_authorization_record`/`revoke`
+/// (plus spend-time `org_operator_label` re-verification), and org-scoped
+/// dispatch operator calls — never cross-org, never for `org_admin`/agent/suspended,
+/// and never leaking `org-b` names into `DEFAULT_ORG` ledger rows.
+#[tokio::test]
+async fn org_b_active_owner_binds_unbinds_and_authorizes_without_cross_org_leak() {
+    let h = H::new();
+    let (owner_uid, admin_uid) = h
+        .hub
+        .db()
+        .write(|tx| {
+            let o = ua_store::people::insert_user(tx)?;
+            let a = ua_store::people::insert_user(tx)?;
+            tx.execute(
+                "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at)
+                 VALUES (?1, ?2, 'kestrel-b-owner', 'org_owner', 'operator', '2026-01-01T00:00:00+00:00'),
+                        (?1, ?3, 'kestrel-b-admin', 'org_admin', 'operator', '2026-01-01T00:00:00+00:00')",
+                rusqlite::params![ORG_B, o, a],
+            )?;
+            Ok((o, a))
+        })
+        .unwrap();
+
+    let person_in = |org: &str, label: &str, uid: &str| Caller {
+        label: label.into(),
+        kind: ActorKind::Person,
+        profile: Profile::Coordinator,
+        enforce_profile: true,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: org.into(),
+        principal_kind: Some(ua_core::PrincipalKind::User),
+        principal_id: Some(uid.into()),
+    };
+    let b_owner = person_in(ORG_B, "kestrel-b-owner", &owner_uid);
+    let b_admin = person_in(ORG_B, "kestrel-b-admin", &admin_uid);
+    let b_owner_cross_org = person_in(DEFAULT_ORG, "kestrel-b-owner", &owner_uid);
+
+    // 1. project_repo_bind / unbind: active org_owner succeeds; org_admin and cross-org refuse.
+    let e = h
+        .err(
+            &b_admin,
+            "project_repo_bind",
+            json!({ "project": "kestrel-proj", "repo": "kestrel-org/secret-repo" }),
+        )
+        .await;
+    assert_eq!(reason(&e), "operator_required", "{e:?}");
+    // A cross-org person with no default-org membership is refused at the
+    // registry membership gate before the handler even runs.
+    let e = h
+        .err(
+            &b_owner_cross_org,
+            "project_repo_bind",
+            json!({ "project": "kestrel-proj", "repo": "kestrel-org/secret-repo" }),
+        )
+        .await;
+    assert_eq!(reason(&e), "membership_required", "{e:?}");
+
+    let bound = h
+        .ok(
+            &b_owner,
+            "project_repo_bind",
+            json!({ "project": "kestrel-proj", "repo": "kestrel-org/secret-repo" }),
+        )
+        .await;
+    assert_eq!(bound["binding"]["repo"], "kestrel-org/secret-repo");
+
+    // Zero org-b text or owner labels leaked into DEFAULT_ORG's ledger rows.
+    let leaked: i64 = h
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE org_id = 'default' \
+                 AND (payload LIKE '%kestrel%' OR originator LIKE '%kestrel%')",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(leaked, 0, "project_repo_bind leaked org-b text into DEFAULT_ORG ledger");
+
+    // 2. policy_authorization_record / revoke + spend-time org_operator_label check.
+    let task_id = h
+        .reg
+        .call(&h.hub, &agent(ORG_B), "task_add", json!({ "title": "B task", "project": "kestrel-proj" }))
+        .await
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let head = "a".repeat(40);
+    let auth_args = json!({
+        "repo": "kestrel-org/secret-repo",
+        "head_sha": head,
+        "task_id": task_id,
+        "policy_ref": "release-policy-b"
+    });
+    let e = h.reg.call(&h.hub, &b_admin, "policy_authorization_record", auth_args.clone()).await.unwrap_err();
+    assert_eq!(reason(&e), "not_human", "{e:?}");
+    let e = h
+        .reg
+        .call(&h.hub, &b_owner_cross_org, "policy_authorization_record", auth_args.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&e), "membership_required", "{e:?}");
+
+    let rec = h.reg.call(&h.hub, &b_owner, "policy_authorization_record", auth_args).await.unwrap();
+    let auth_id = rec["authorization"]["id"].as_i64().unwrap();
+    assert_eq!(rec["authorization"]["authorized_by"], "kestrel-b-owner");
+
+    // Spend-time org_operator_label is true while active org_owner.
+    let cfg = h.hub.cfg().clone();
+    assert!(
+        h.hub.db().read(|c| ua_org::people::org_operator_label(c, &cfg, ORG_B, "kestrel-b-owner")).unwrap()
+    );
+    assert!(
+        !h.hub.db().read(|c| ua_org::people::org_operator_label(c, &cfg, ORG_B, "kestrel-b-admin")).unwrap()
+    );
+    assert!(
+        !h.hub
+            .db()
+            .read(|c| ua_org::people::org_operator_label(c, &cfg, DEFAULT_ORG, "kestrel-b-owner"))
+            .unwrap()
+    );
+
+    // org_admin cannot revoke; active org_owner can.
+    let e = h
+        .reg
+        .call(&h.hub, &b_admin, "policy_authorization_revoke", json!({ "id": auth_id, "reason": "no" }))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&e), "not_human", "{e:?}");
+    let rev = h
+        .reg
+        .call(
+            &h.hub,
+            &b_owner,
+            "policy_authorization_revoke",
+            json!({ "id": auth_id, "reason": "superseded" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rev["status"], "revoked");
+
+    // 3. Suspended org revokes org_owner operator authority immediately (both bind and spend-time check).
+    h.hub
+        .db()
+        .write(|tx| {
+            tx.execute("UPDATE orgs SET status = 'suspended' WHERE id = ?1", [ORG_B])?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        !h.hub.db().read(|c| ua_org::people::org_operator_label(c, &cfg, ORG_B, "kestrel-b-owner")).unwrap()
+    );
+    let e = h.err(&b_owner, "project_repo_unbind", json!({ "project": "kestrel-proj" })).await;
+    assert_ne!(e.code(), "ok", "suspended org owner must be refused: {e:?}");
+
+    // Restore org active, then demote owner to org_admin -> spend-time check turns false.
+    h.hub
+        .db()
+        .write(|tx| {
+            tx.execute("UPDATE orgs SET status = 'active' WHERE id = ?1", [ORG_B])?;
+            Ok(())
+        })
+        .unwrap();
+    let un = h.ok(&b_owner, "project_repo_unbind", json!({ "project": "kestrel-proj" })).await;
+    assert_eq!(un["unbound"], true);
+
+    h.hub
+        .db()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE org_memberships SET role = 'org_admin' WHERE org_id = ?1 AND user_id = ?2",
+                rusqlite::params![ORG_B, owner_uid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        !h.hub.db().read(|c| ua_org::people::org_operator_label(c, &cfg, ORG_B, "kestrel-b-owner")).unwrap()
+    );
+}

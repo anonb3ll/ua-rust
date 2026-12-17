@@ -224,12 +224,14 @@ pub(super) fn verified(caller: &Caller, tool: &str) -> UaResult<()> {
     Ok(())
 }
 
-fn operator(cfg: &ua_core::Config, caller: &Caller, tool: &str) -> UaResult<()> {
-    verified(caller, tool)?;
-    if !super::is_operator(cfg, caller) {
+async fn operator(ctx: &ToolCtx, tool: &'static str) -> UaResult<()> {
+    verified(&ctx.caller, tool)?;
+    let (cfg, caller) = (ctx.hub.cfg().clone(), ctx.caller.clone());
+    let ok = ctx.hub.db().read_async(move |c| super::is_org_operator(c, &cfg, &caller)).await?;
+    if !ok {
         return Err(UaError::denied(
             "operator_authorization_required",
-            format!("{tool} requires an operator (a verified human)"),
+            format!("{tool} requires an operator (a verified human, or the organization's owner)"),
         ));
     }
     Ok(())
@@ -709,7 +711,15 @@ fn route_to_node(
 
 async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
     let agent = check_slug("agent", &a.agent)?;
-    check_agent_or_operator(ctx.hub.cfg(), &ctx.caller, "dispatch_task", &agent, None)?;
+    {
+        let (cfg, caller, agent_check) = (ctx.hub.cfg().clone(), ctx.caller.clone(), agent.clone());
+        ctx.hub
+            .db()
+            .read_async(move |c| {
+                check_agent_or_operator(c, &cfg, &caller, "dispatch_task", &agent_check, None)
+            })
+            .await?;
+    }
     if let Err(refusal) = crate::policy::check_prod_action(ctx.hub.cfg(), &ctx.caller, "dispatch_task") {
         return Err(refusal.error);
     }
@@ -1117,13 +1127,23 @@ async fn cancel(ctx: ToolCtx, a: CancelArgs) -> UaResult<Value> {
     verified(&ctx.caller, "dispatch_cancel")?;
     let rid = trimmed("run_id", &a.run_id)?;
     let run = require_run(&ctx, &rid).await?;
-    check_agent_or_operator(
-        ctx.hub.cfg(),
-        &ctx.caller,
-        "dispatch_cancel",
-        &run.agent_label,
-        run.agent_id.as_deref(),
-    )?;
+    {
+        let (cfg, caller, run_agent, run_agent_id) =
+            (ctx.hub.cfg().clone(), ctx.caller.clone(), run.agent_label.clone(), run.agent_id.clone());
+        ctx.hub
+            .db()
+            .read_async(move |c| {
+                check_agent_or_operator(
+                    c,
+                    &cfg,
+                    &caller,
+                    "dispatch_cancel",
+                    &run_agent,
+                    run_agent_id.as_deref(),
+                )
+            })
+            .await?;
+    }
     let reason =
         a.reason.map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).unwrap_or("client cancelled".into());
     cancel_run(&ctx.hub, ctx.caller.org_id.clone(), ctx.caller.label.clone(), rid, reason).await
@@ -1335,7 +1355,7 @@ fn reconcilable_for_retry(run: &super::Run) -> bool {
 }
 
 async fn retry_cancellation(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
-    operator(ctx.hub.cfg(), &ctx.caller, "dispatch_retry_cancellation")?;
+    operator(&ctx, "dispatch_retry_cancellation").await?;
     let rid = trimmed("run_id", &a.run_id)?;
     let run = require_run(&ctx, &rid).await?;
     if !reconcilable_for_retry(&run) {
@@ -1393,7 +1413,7 @@ async fn retry_cancellation(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
 }
 
 async fn confirm_cancellation(ctx: ToolCtx, a: ConfirmArgs) -> UaResult<Value> {
-    operator(ctx.hub.cfg(), &ctx.caller, "dispatch_confirm_cancellation")?;
+    operator(&ctx, "dispatch_confirm_cancellation").await?;
     let rid = trimmed("run_id", &a.run_id)?;
     let run = require_run(&ctx, &rid).await?;
     if !matches!(run.state.as_str(), "cancelled" | "blocked")

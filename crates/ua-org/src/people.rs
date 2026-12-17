@@ -136,6 +136,29 @@ pub fn hub_owner_label(c: &Connection, cfg: &Config, label: &str) -> UaResult<bo
     is_hub_owner(c, cfg, &t.user_id)
 }
 
+/// Whether `label` currently holds operator authority in `org_id` at spend
+/// time:
+/// - In [`DEFAULT_ORG`]: [`hub_owner_label`] (an active bootstrapped hub owner
+///   still listed in `cfg.human_identities`).
+/// - In any other organization: an active user holding an `org_owner`
+///   membership under `label` in an active `org_id` (re-read from the store;
+///   demoting, removing, renaming, or suspending either the user or the
+///   organization revokes authority).
+pub fn org_operator_label(c: &Connection, cfg: &Config, org_id: &str, label: &str) -> UaResult<bool> {
+    if org_id == DEFAULT_ORG {
+        return hub_owner_label(c, cfg, label);
+    }
+    let label = label.trim();
+    if label.is_empty() {
+        return Ok(false);
+    }
+    Ok(store::membership_by_name(c, org_id, label)?.is_some_and(|m| {
+        m.user_active
+            && m.org_active
+            && crate::authz::OrgRole::parse(&m.role) == Some(crate::authz::OrgRole::OrgOwner)
+    }))
+}
+
 /// Whether an agent credential subject is reserved for a configured human
 /// identity or a bootstrap tombstone in the default organization.
 pub fn reserved_agent_subject(c: &Connection, cfg: &Config, org_id: &str, label: &str) -> UaResult<bool> {

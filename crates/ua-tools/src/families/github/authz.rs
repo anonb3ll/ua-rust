@@ -213,11 +213,23 @@ fn refuse(tx: &mut WriteTx<'_>, org: &str, caller: &str, r: Refusal, err: UaErro
 
 /// `policy_authorization_record`.
 async fn record(ctx: ToolCtx, a: RecordArgs) -> UaResult<Value> {
-    if !ua_org::authz::human(&ctx.caller) {
-        return Err(UaError::denied(
-            "not_human",
-            "only a verified human records a policy authorization; an agent asks for an approval instead",
-        ));
+    let org = ctx.caller.org_id.clone();
+    {
+        let (org_pre, cfg_pre, caller_pre) = (org.clone(), ctx.hub.cfg().clone(), ctx.caller.clone());
+        ctx.hub
+            .db()
+            .read_async(move |c| {
+                require_org(c, &org_pre)?;
+                if !ua_org::authz::holds_org_operator(c, &cfg_pre, &caller_pre, &org_pre)? {
+                    return Err(UaError::denied(
+                        "not_human",
+                        "only a verified human operator (or the organization's owner) records a policy \
+                         authorization; an agent asks for an approval instead",
+                    ));
+                }
+                Ok(())
+            })
+            .await?;
     }
     let who = ctx.caller.label.clone();
     let repo = normalize_repo(&a.repo)?;
@@ -230,11 +242,18 @@ async fn record(ctx: ToolCtx, a: RecordArgs) -> UaResult<Value> {
         return Err(UaError::invalid(format!("expires_in_hours must be 1-{MAX_HOURS}")));
     }
     let (id, pr, in_flight) = (a.task_id, a.pr, a.allow_in_flight);
-    let org = ctx.caller.org_id.clone();
+    let (cfg, caller) = (ctx.hub.cfg().clone(), ctx.caller.clone());
     ctx.hub
         .db()
         .write_async(move |tx| {
             require_org(tx, &org)?;
+            if !ua_org::authz::holds_org_operator(tx, &cfg, &caller, &org)? {
+                return Err(UaError::denied(
+                    "not_human",
+                    "only a verified human operator (or the organization's owner) records a policy authorization; \
+                     an agent asks for an approval instead",
+                ));
+            }
             // The task's organization's bindings decide: the task is looked
             // up in the caller's organization, so that is the task row's.
             BoundRepo::check(tx, &org, &repo)?;
@@ -325,18 +344,39 @@ async fn list(ctx: ToolCtx, a: ListArgs) -> UaResult<Value> {
 
 /// `policy_authorization_revoke`.
 async fn revoke(ctx: ToolCtx, a: RevokeArgs) -> UaResult<Value> {
-    if !ua_org::authz::human(&ctx.caller) {
-        return Err(UaError::denied("not_human", "only a verified human revokes a policy authorization"));
+    let org = ctx.caller.org_id.clone();
+    {
+        let (org_pre, cfg_pre, caller_pre) = (org.clone(), ctx.hub.cfg().clone(), ctx.caller.clone());
+        ctx.hub
+            .db()
+            .read_async(move |c| {
+                require_org(c, &org_pre)?;
+                if !ua_org::authz::holds_org_operator(c, &cfg_pre, &caller_pre, &org_pre)? {
+                    return Err(UaError::denied(
+                        "not_human",
+                        "only a verified human operator (or the organization's owner) revokes a policy \
+                         authorization",
+                    ));
+                }
+                Ok(())
+            })
+            .await?;
     }
     let who = ctx.caller.label.clone();
     let reason =
         a.reason.as_deref().map(|r| crate::families::continuity::bounded(r, "reason", 500)).transpose()?;
     let id = a.id;
-    let org = ctx.caller.org_id.clone();
+    let (cfg, caller) = (ctx.hub.cfg().clone(), ctx.caller.clone());
     ctx.hub
         .db()
         .write_async(move |tx| {
             require_org(tx, &org)?;
+            if !ua_org::authz::holds_org_operator(tx, &cfg, &caller, &org)? {
+                return Err(UaError::denied(
+                    "not_human",
+                    "only a verified human operator (or the organization's owner) revokes a policy authorization",
+                ));
+            }
             let row =
                 get(tx, &org, id)?.ok_or_else(|| UaError::not_found(format!("policy authorization {id}")))?;
             if str_field(&row, "status") != Some("active") {
@@ -455,16 +495,16 @@ pub(crate) fn covering(
             mismatch("the authorizer may not spend its own authorization".into()),
         ));
     }
-    // The authority is the human's: someone who is no longer a hub owner (the
-    // configuration no longer lists them, or their user is suspended; slice
-    // M2b) cannot cover a merge any more.
+    // The authority is the operator's: in DEFAULT_ORG an active hub owner
+    // (still listed in config, not suspended; slice M2b); in another
+    // organization an active `org_owner` membership in an active organization.
     let by = str_field(&row, "authorized_by").unwrap_or_default().to_string();
-    if !ua_org::people::hub_owner_label(tx, cfg, &by)? {
+    if !ua_org::people::org_operator_label(tx, cfg, org, &by)? {
         let r = base(RefusalReason::NotEligible).detail("authorizer_not_human");
         let err = UaError::denied(
             "authorizer_not_human",
             format!(
-                "policy authorization {auth_id} was recorded by {by:?}, who is no longer a human identity"
+                "policy authorization {auth_id} was recorded by {by:?}, who no longer holds operator authority"
             ),
         );
         return Err(refuse(tx, org, caller, r, err));
