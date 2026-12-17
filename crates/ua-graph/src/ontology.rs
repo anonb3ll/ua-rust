@@ -537,11 +537,24 @@ pub struct PredicateDraft {
     pub description: String,
 }
 
-/// Outside the default organization `ua-tools` passes the writer's immutable
-/// principal id, never a label (`docs/graph.md` ruling 2).
-fn check_writer(w: &Writer) -> UaResult<()> {
+/// Outside the default organization the writer is recorded by immutable
+/// principal id, never a label (`docs/graph.md` ruling 2), and must be a live
+/// agent or node, or an active member, of that organization: the same rule
+/// the graph store applies to edge writers (#3125).
+fn check_writer(conn: &Connection, org_id: &str, w: &Writer) -> UaResult<()> {
     if w.kind == AssertedByKind::System {
-        return Err(UaError::invalid("ontology definitions are proposed by an agent, person or node"));
+        return Err(UaError::invalid("ontology definitions are written by an agent, person or node"));
+    }
+    if org_id != DEFAULT_ORG
+        && !ua_store::graph::holds_principal_id(conn, org_id, w.kind.as_str(), w.principal.as_str())?
+    {
+        return Err(UaError::denied(
+            "principal_id_required",
+            format!(
+                "ontology writes in organization {org_id:?} need the immutable id of a live agent, node or \
+                 active member of that organization"
+            ),
+        ));
     }
     Ok(())
 }
@@ -675,7 +688,7 @@ fn record(tx: &mut WriteTx<'_>, channel: &str, payload: Value, by: Option<&str>)
 /// name. The parent must be a published class, and the new class must sit at
 /// most [`MAX_CLASS_DEPTH`] below the root.
 pub fn propose_class(tx: &mut WriteTx<'_>, org_id: &str, w: &Writer, d: ClassDraft) -> UaResult<ClassView> {
-    check_writer(w)?;
+    check_writer(tx, org_id, w)?;
     let name = d.name.trim().to_string();
     let parent = d.parent.trim().to_string();
     check_class_name(&name)?;
@@ -734,7 +747,7 @@ pub fn propose_predicate(
     w: &Writer,
     d: PredicateDraft,
 ) -> UaResult<PredicateView> {
-    check_writer(w)?;
+    check_writer(tx, org_id, w)?;
     let name = d.name.trim().to_string();
     let inverse = d.inverse_name.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     check_predicate_name(&name)?;
@@ -843,6 +856,7 @@ pub fn publish(
     kind: DefinitionKind,
     name: &str,
 ) -> UaResult<Value> {
+    check_writer(tx, org_id, publisher)?;
     let name = name.trim();
     let now = ua_core::time::now();
     match kind {

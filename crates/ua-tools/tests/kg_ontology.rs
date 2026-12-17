@@ -8,6 +8,9 @@ use ua_core::identity::Transport;
 use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, Profile};
 use ua_tools::{Hub, builtin_registry};
 
+#[path = "common/old_store.rs"]
+mod old_store;
+
 const KG_PARTS: [&str; 3] = ["graph.v4.knowledge_columns", "kg.v1.ontology", "organization.v1.kg"];
 
 fn caller(label: &str, kind: ActorKind, profile: Profile, org_id: &str) -> Caller {
@@ -65,7 +68,9 @@ fn the_rebuild_keeps_every_row_index_and_trigger_and_admits_the_knowledge_kinds(
     let dir = tempfile::tempdir().unwrap();
     let cfg = Config::for_home(dir.path());
     let old: Vec<ua_store::Part> =
-        ua_tools::schema_parts().into_iter().filter(|p| !KG_PARTS.contains(&p.name)).collect();
+        // Every part before the knowledge parts: the shared old-store filter
+        // already leaves out the identity and post-M1 parts, K1's included.
+        old_store::without(|name| KG_PARTS.contains(&name));
     let (nodes_before, edges_before, triggers_before, indexes_before) = {
         let db = ua_store::Db::open(&cfg.db_path(), &old).unwrap();
         db.write(|tx| {
@@ -459,10 +464,8 @@ fn events_for_another_organization_carry_no_names() {
     use ua_graph::ontology::{ClassDraft, DefinitionKind, Writer};
     use ua_graph::{AssertedByKind, PrincipalId};
     let (hub, _dir) = hub();
-    let writer = Writer {
-        principal: PrincipalId::new("01JAGENT0000000000000000000").unwrap(),
-        kind: AssertedByKind::Agent,
-    };
+    let (agent_id, _, _) = seed_org_b_people(&hub);
+    let writer = Writer { principal: PrincipalId::new(agent_id).unwrap(), kind: AssertedByKind::Agent };
     hub.db()
         .write(|tx| {
             ua_graph::ontology::propose_class(
@@ -495,4 +498,134 @@ fn events_for_another_organization_carry_no_names() {
         assert!(payload.contains("\"org_id\":\"org-b\""), "{channel}: {payload}");
         assert_eq!(originator.as_deref(), Some("system"), "{channel}");
     }
+}
+
+/// An agent (by agent id) and two people (by user id) of `org-b`: the owner
+/// and an admin. Returns `(agent_id, owner_user_id, admin_user_id)`.
+fn seed_org_b_people(hub: &Hub) -> (String, String, String) {
+    let agent_id = ua_store::principals::mint_agent_id().to_string();
+    hub.db()
+        .write(|tx| {
+            let now = ua_core::time::now();
+            tx.execute(
+                "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+                 VALUES ('org-b', 'builder-b', ?1, ?1, ?2)",
+                rusqlite::params![now, agent_id],
+            )?;
+            let owner = ua_store::people::insert_user(tx)?;
+            let admin = ua_store::people::insert_user(tx)?;
+            tx.execute(
+                "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at)
+                 VALUES ('org-b', ?1, 'owner-b', 'org_owner', 'operator', ?3),
+                        ('org-b', ?2, 'admin-b', 'org_admin', 'operator', ?3)",
+                rusqlite::params![owner, admin, now],
+            )?;
+            Ok((agent_id.clone(), owner, admin))
+        })
+        .unwrap()
+}
+
+fn person_in(org: &str, label: &str, user_id: &str) -> Caller {
+    Caller {
+        label: label.into(),
+        kind: ActorKind::Person,
+        profile: Profile::Coordinator,
+        enforce_profile: true,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: org.into(),
+        principal_kind: Some(ua_core::PrincipalKind::User),
+        principal_id: Some(user_id.into()),
+    }
+}
+
+#[tokio::test]
+async fn an_organization_owner_publishes_its_own_vocabulary() {
+    let (hub, _dir) = hub();
+    let reg = builtin_registry();
+    let (agent_id, owner_id, admin_id) = seed_org_b_people(&hub);
+    let owner = person_in("org-b", "owner-b", &owner_id);
+    let admin = person_in("org-b", "admin-b", &admin_id);
+    let mut agent = caller("builder-b", ActorKind::Agent, Profile::Developer, "org-b");
+    agent.principal_kind = Some(ua_core::PrincipalKind::Agent);
+    agent.principal_id = Some(agent_id.clone());
+
+    // An org-b agent proposes; the draft is recorded by its agent id.
+    let draft = reg
+        .call(
+            &hub,
+            &agent,
+            "kg_ontology_propose",
+            json!({ "class": { "name": "Vendor", "parent": "Organization" } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(draft["class"]["state"], json!("draft"));
+    let proposed_by: (String, String) = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT proposed_by, proposed_by_kind FROM kg_classes WHERE org_id = 'org-b' AND name = 'Vendor'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(proposed_by, (agent_id, "agent".to_string()));
+
+    // Neither the agent nor an admin holds operator authority in org-b.
+    for who in [&agent, &admin] {
+        let e = reg
+            .call(&hub, who, "kg_ontology_publish", json!({ "kind": "class", "name": "Vendor" }))
+            .await
+            .unwrap_err();
+        assert_eq!(e.reason_code(), Some("authority_required"), "{}: {e}", who.label);
+    }
+
+    // The owner publishes, recorded by user id.
+    let published = reg
+        .call(&hub, &owner, "kg_ontology_publish", json!({ "kind": "class", "name": "Vendor" }))
+        .await
+        .unwrap();
+    assert_eq!(published["class"]["state"], json!("published"));
+    let published_by: String = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT published_by FROM kg_classes WHERE org_id = 'org-b' AND name = 'Vendor'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(published_by, owner_id);
+
+    // The default organization does not see org-b's class.
+    let default_agent = caller("builder-1", ActorKind::Agent, Profile::Developer, DEFAULT_ORG);
+    let seen = reg.call(&hub, &default_agent, "kg_ontology_get", json!({ "name": "Vendor" })).await.unwrap();
+    assert!(seen["classes"].as_array().unwrap().is_empty());
+
+    // An id that is not a live principal of org-b is refused in the domain
+    // layer too, whatever the tool layer passed.
+    let ghost = ua_graph::ontology::Writer {
+        principal: ua_graph::PrincipalId::new(ua_store::principals::mint_agent_id().to_string()).unwrap(),
+        kind: ua_graph::AssertedByKind::Agent,
+    };
+    let e = hub
+        .db()
+        .write(|tx| {
+            ua_graph::ontology::propose_class(
+                tx,
+                "org-b",
+                &ghost,
+                ua_graph::ontology::ClassDraft {
+                    name: "Ghost".into(),
+                    parent: "Thing".into(),
+                    description: String::new(),
+                },
+            )
+            .map(|_| ())
+        })
+        .unwrap_err();
+    assert_eq!(e.reason_code(), Some("principal_id_required"), "{e}");
 }
