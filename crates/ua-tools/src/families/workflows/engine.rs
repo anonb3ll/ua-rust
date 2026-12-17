@@ -1039,21 +1039,22 @@ async fn run_one(hub: &Hub, caller: &Caller, run: &RunRow, step: &StepDef, scope
     }
 }
 
-/// Record one step outcome. Returns false when the lease was lost.
-/// `next_step` is the lowest ready definition index after this outcome (or
-/// `steps.len()` when nothing is ready); it is written for compatibility and
-/// never read back — resume re-derives the ready set from done checkpoints.
-async fn checkpoint(
-    hub: &Hub,
-    caller: &Caller,
-    run: &RunRow,
-    token: &str,
+/// One step's checkpoint inputs, bundled to keep [`checkpoint`]'s argument
+/// list readable. `next_step` is the lowest ready definition index after this
+/// outcome (or `steps.len()` when nothing is ready); it is written for
+/// compatibility and never read back — resume re-derives the ready set from
+/// done checkpoints.
+struct StepCheckpoint<'a> {
+    token: &'a str,
     idx: usize,
-    step: &StepDef,
-    result: &(Outcome, i64),
+    step: &'a StepDef,
+    result: &'a (Outcome, i64),
     next_step: i64,
-) -> UaResult<bool> {
-    let (outcome, attempts) = (&result.0, result.1);
+}
+
+/// Record one step outcome. Returns false when the lease was lost.
+async fn checkpoint(hub: &Hub, caller: &Caller, run: &RunRow, cp: &StepCheckpoint<'_>) -> UaResult<bool> {
+    let (outcome, attempts) = (&cp.result.0, cp.result.1);
     let (output, digest) = match outcome {
         Outcome::Done(v) => {
             let text = serde_json::to_string(v)?;
@@ -1070,8 +1071,9 @@ async fn checkpoint(
         }
     };
     let status = outcome.status();
-    let (rid, tok, label) = (run.run_id.clone(), token.to_string(), caller.label.clone());
-    let (name, tool, org) = (step.name.clone(), step.tool.clone(), run.org_id.clone());
+    let (rid, tok, label) = (run.run_id.clone(), cp.token.to_string(), caller.label.clone());
+    let (name, tool, org) = (cp.step.name.clone(), cp.step.tool.clone(), run.org_id.clone());
+    let (idx, next_step) = (cp.idx, cp.next_step);
     hub.db()
         .write_async(move |tx: &mut WriteTx<'_>| {
             let now = ua_core::time::now();
@@ -1168,7 +1170,8 @@ async fn run_steps(
         } else {
             idx as i64
         };
-        if !checkpoint(hub, caller, run, token, idx, step, &result, next_step).await? {
+        let cp = StepCheckpoint { token, idx, step, result: &result, next_step };
+        if !checkpoint(hub, caller, run, &cp).await? {
             let mut report = finished_report(hub, run, def, "conflict", None, false).await?;
             report.code = Some("lease_lost".into());
             report.error = Some("this executor's lease expired and another took the run over".into());
