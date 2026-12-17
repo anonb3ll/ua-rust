@@ -2064,7 +2064,7 @@ fn generic_assertion_scope_refused_per_node_live_cap_and_source_kind_fallback() 
 }
 
 #[test]
-fn sql_deadline_enforcement_exact_ppr_scan_cap_skip_hubs_clamp_and_endpoint_node_kinds() {
+fn sql_deadline_enforcement_exact_ppr_visible_cap_skip_hubs_clamp_and_endpoint_node_kinds() {
     let db = open_graph_db();
     let n_a = ensure_org_node(&db, DEFAULT_ORG, NodeKind::MemoryNote, "dn-a");
     let n_b = ensure_org_node(&db, DEFAULT_ORG, NodeKind::MemoryNote, "dn-b");
@@ -2123,8 +2123,8 @@ fn sql_deadline_enforcement_exact_ppr_scan_cap_skip_hubs_clamp_and_endpoint_node
         .unwrap();
     assert_eq!(reach, ua_store::graph::AcyclicReachOutcome::BoundExceeded("deadline"));
 
-    // 3. exact_ppr_slice scan cap: seed 25 private edges (invisible to outsider) + 1 visible edge;
-    //    with max_edges = 10 (scan_cap = 20), exact_ppr_slice stops scanning and returns Ok(None).
+    // 3. One public edge plus 25 private edges. The previous raw scan cap
+    // switched the outsider to approximate ranking despite a single visible edge.
     let owner = VisibilityScope::for_principal("agent", "owner-scan", vec![]);
     let outsider = VisibilityScope::for_principal("agent", "outsider-scan", vec![]);
     db.write(|tx| {
@@ -2197,18 +2197,21 @@ fn sql_deadline_enforcement_exact_ppr_scan_cap_skip_hubs_clamp_and_endpoint_node
     })
     .unwrap();
 
-    let slice = db
-        .read_mut(|conn| {
-            let filter = ua_store::graph::EdgeFilter {
-                as_of: ua_core::time::now(),
-                edge_kinds: vec![],
-                node_kinds: vec![],
-                include_proposed: false,
-            };
-            SqliteGraph::new(conn).exact_ppr_slice(DEFAULT_ORG, &filter, &outsider, 5_000, 10)
-        })
-        .unwrap();
-    assert!(slice.is_none(), "exact_ppr_slice must bail out once scanned edges exceed scan cap");
+    let filter = ua_store::graph::EdgeFilter {
+        as_of: ua_core::time::now(),
+        edge_kinds: vec![],
+        node_kinds: vec![],
+        include_proposed: false,
+    };
+    let slice = |scope: &VisibilityScope, cap| {
+        db.read_mut(|conn| SqliteGraph::new(conn).exact_ppr_slice(DEFAULT_ORG, &filter, scope, 5_000, cap))
+            .unwrap()
+    };
+    let public = slice(&outsider, 1).expect("private links must not exhaust the visible edge budget");
+    assert_eq!(public.edges, vec![(n_a.id.clone(), n_b.id.clone(), 1.0)]);
+    assert!(slice(&outsider, 0).is_none());
+    assert!(slice(&owner, 25).is_none(), "visible overflow must still select bounded expansion");
+    assert_eq!(slice(&owner, 26).unwrap().edges.len(), 26);
 
     // 4. skip_hubs_over = usize::MAX is clamped safely (never wraps to SQL LIMIT -1).
     let kh = db

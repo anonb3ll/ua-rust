@@ -367,6 +367,11 @@ pub fn import(db: &Db, source: &Path, opts: &Options) -> anyhow::Result<Report> 
         })?;
         report.notes.push("full-text indexes rebuilt".into());
     }
+    // Also heal an earlier import whose copy cursor is already at the end.
+    let entities = ua_tools::families::memory::backfill_entities(db, ua_core::DEFAULT_ORG)?;
+    if entities > 0 {
+        report.notes.push(format!("derived {entities} memory_entities row(s) from note text and tags"));
+    }
     let rebuilt_links = db.write(ua_store::memory_conflicts::rebuild_mirrored_links)?;
     if rebuilt_links.total() > 0 {
         report.notes.push(format!(
@@ -796,9 +801,7 @@ fn append_clear_notes(report: &mut Report) {
     }
     if report.unmapped_tables.iter().any(|t| t == "memory_entities") {
         report.notes.push(
-            "memory_entities is not imported (accepted loss): ua-rust has no entity extractor yet \
-             (deferred to a later memory wave; see docs/parity.md)"
-                .into(),
+            "Python memory_entities is not copied directly; derived locally from imported notes".into(),
         );
     }
 }

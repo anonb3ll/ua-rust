@@ -424,6 +424,7 @@ pub fn schema_parts() -> Vec<Part> {
     // organization (`approval_roles`, task #3102). One additive column on
     // `orgs`, after every part that creates or alters the table.
     parts.push(ua_org::schema::ORG_APPROVAL_ROLES_PART.into());
+    parts.push(families::memory::ENTITY_INDEX_PART.into());
     parts
 }
 

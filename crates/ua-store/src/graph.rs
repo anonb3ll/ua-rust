@@ -21,7 +21,6 @@
 //!    `source_kind == "import"` (which requires `valid_from <= asserted_at`).
 
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -1702,19 +1701,18 @@ fn exact_ppr_slice_sql(
     if node_ids.len() > max_nodes {
         return Ok(None);
     }
-    let visible: HashSet<&str> = node_ids.iter().map(String::as_str).collect();
-
-    // Bounded covering-index scan over `idx_graph_edges_out` filtered in-memory
-    // against the exact visible node set (`visible`, <= max_nodes). Caps BOTH
-    // matched edges (`max_edges`) and total scanned edges (`scan_cap = 2 * max_edges`)
-    // so selective node-kind/visibility filters cannot trigger an unbounded org scan.
-    // Callers also install `with_deadline` so SQLite's `progress_handler` enforces
-    // the wall-clock deadline mid-scan.
-    let scan_cap = max_edges.saturating_mul(2).max(max_edges);
+    // Bind the bounded node set once, including the caller's note and kind
+    // filters. Both endpoints must qualify before LIMIT: counting raw edges
+    // lets a private subgraph force a switch to approximate ranking. The
+    // outgoing index can seek by (org_id, src_id), and the caller's SQLite
+    // progress handler still bounds work when many destinations are hidden.
     let mut esql = String::from(
-        "SELECT src_id, dst_id, weight FROM graph_edges INDEXED BY idx_graph_edges_out WHERE org_id = ?1",
+        "SELECT src_id, dst_id, weight FROM graph_edges INDEXED BY idx_graph_edges_out \
+         WHERE org_id = ?1 AND src_id IN (SELECT value FROM json_each(?2)) \
+         AND dst_id IN (SELECT value FROM json_each(?2))",
     );
-    let mut ebind = vec![SqlValue::Text(org_id.to_string())];
+    let mut ebind =
+        vec![SqlValue::Text(org_id.to_string()), SqlValue::Text(serde_json::to_string(&node_ids)?)];
     if filter.include_proposed {
         esql.push_str(" AND state IN ('active','proposed')");
     } else {
@@ -1733,34 +1731,22 @@ fn exact_ppr_slice_sql(
         }
         esql.push_str(&format!(" AND kind IN ({})", ph.join(",")));
     }
-    ebind.push(SqlValue::Integer(sql_limit(scan_cap.saturating_add(1))));
+    ebind.push(SqlValue::Integer(sql_limit(max_edges.saturating_add(1))));
     let elim = ebind.len();
     esql.push_str(&format!(" LIMIT ?{elim}"));
 
-    let mut edges: Vec<(String, String, f64)> = Vec::new();
-    let mut scanned = 0usize;
-    {
-        let mut stmt = conn.prepare_cached(&esql).map_err(map_sql_err)?;
-        let mut rows = stmt.query(params_from_iter(ebind.iter())).map_err(map_sql_err)?;
-        while let Some(r) = rows.next().map_err(map_sql_err)? {
-            scanned += 1;
-            if scanned > scan_cap {
-                return Ok(None);
-            }
-            let s: String = r.get(0).map_err(map_sql_err)?;
-            if !visible.contains(s.as_str()) {
-                continue;
-            }
-            let d: String = r.get(1).map_err(map_sql_err)?;
-            if !visible.contains(d.as_str()) {
-                continue;
-            }
-            if edges.len() >= max_edges {
-                return Ok(None);
-            }
-            let w: f64 = r.get(2).map_err(map_sql_err)?;
-            edges.push((s, d, w));
+    let mut edges = Vec::new();
+    let mut stmt = conn.prepare_cached(&esql).map_err(map_sql_err)?;
+    let mut rows = stmt.query(params_from_iter(ebind.iter())).map_err(map_sql_err)?;
+    while let Some(r) = rows.next().map_err(map_sql_err)? {
+        if edges.len() >= max_edges {
+            return Ok(None);
         }
+        edges.push((
+            r.get(0).map_err(map_sql_err)?,
+            r.get(1).map_err(map_sql_err)?,
+            r.get(2).map_err(map_sql_err)?,
+        ));
     }
     Ok(Some(ExactPprSlice { node_ids, edges }))
 }
