@@ -1036,6 +1036,15 @@ pub const REQUESTER_PAIR_SOURCE_BUNDLE: &str = "bundle";
 /// checkpoint, named by `requester_pair_ref`. Hub-asserted.
 pub const REQUESTER_PAIR_SOURCE_LEDGER: &str = "ledger";
 
+/// `requester_pair_source` for a migration-spanning non-default `org` bundle
+/// receipt whose `agent.approval.resolved` event sits in the organization's own
+/// ledger while its pre-migration `agent.approval.requested` event still sits
+/// in `DEFAULT_ORG` (`docs/org-approval-events.md`, Case B). Hashed into
+/// `receipt_id`; `requester_pair`, `requester_pair_ref`, and
+/// `requested_id_source` are absent, and the count of such receipts in an `org`
+/// bundle is bounded by `withheld.classes["approvals_in_default_ledger"]`.
+pub const REQUESTER_PAIR_SOURCE_LEGACY_DEFAULT: &str = "legacy_default";
+
 /// `resolver_is_requester_source` when both pairs decide it.
 pub const RESOLVER_IS_REQUESTER_BY_PAIR: &str = "pair";
 

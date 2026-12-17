@@ -306,14 +306,16 @@ impl H {
         out.join("\n")
     }
 
-    /// The whole ledger as text, for leak checks.
+    /// The default organization's ledger as text, for cross-org leak checks.
+    /// Migrated per-organization events (such as `agent.approval.*` since
+    /// #3106) sit on their own `org_id` and never enter the default ledger.
     fn ledger_text(&self) -> String {
         self.hub
             .db()
             .read(|c| {
                 let mut stmt = c.prepare(
                     "SELECT channel, COALESCE(originator, ''), payload, COALESCE(episode_id, ''), \
-                     COALESCE(dedupe_key, '') FROM event_log ORDER BY seq",
+                     COALESCE(dedupe_key, '') FROM event_log WHERE org_id = 'default' ORDER BY seq",
                 )?;
                 let rows = stmt.query_map([], |r| {
                     Ok(format!(

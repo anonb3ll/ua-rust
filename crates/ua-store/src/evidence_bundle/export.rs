@@ -38,12 +38,12 @@ use super::{
     ManifestCounts, PolicyRevisionRecord, PolicyTimeline, ProducerInfo, REDACTED_CHANNEL,
     RELEASE_NOT_IN_BUNDLE, RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE, RELEASE_RELEASED, RELEASE_REVOKED,
     RELEASE_UNRELEASED, REQUESTED_ID_BY_APPROVAL_ID, REQUESTER_PAIR_SOURCE_BUNDLE,
-    REQUESTER_PAIR_SOURCE_LEDGER, REQUESTER_PAIR_UNAVAILABLE, ReceiptActor, ReceiptLedgerRef, ReceiptPair,
-    ReceiptPairRef, ReceiptResolver, ReleaseEvent, ReleaseState, RowOwner, WithheldReport,
-    bundle_complete_from_genesis, cmp_ts, config_policy_events, derive_evidence_row,
-    extract_sod_tools_from_doc, is_evidence_channel, normalize_decision, normalize_ts_utc,
-    receipt_resolver_is_requester, receipt_resolver_is_requester_source, release_events, release_state,
-    requested_approval_id_and_source, revised_event_positions, row_owner,
+    REQUESTER_PAIR_SOURCE_LEDGER, REQUESTER_PAIR_SOURCE_LEGACY_DEFAULT, REQUESTER_PAIR_UNAVAILABLE,
+    ReceiptActor, ReceiptLedgerRef, ReceiptPair, ReceiptPairRef, ReceiptResolver, ReleaseEvent, ReleaseState,
+    RowOwner, WithheldReport, bundle_complete_from_genesis, cmp_ts, config_policy_events,
+    derive_evidence_row, extract_sod_tools_from_doc, is_evidence_channel, normalize_decision,
+    normalize_ts_utc, receipt_resolver_is_requester, receipt_resolver_is_requester_source, release_events,
+    release_state, requested_approval_id_and_source, revised_event_positions, row_owner,
 };
 
 /// Options for [`export_bundle`].
@@ -317,6 +317,7 @@ pub fn export_bundle_anchored(
             aid,
             ApprovalEventRef {
                 idx,
+                org_id: ev.org_id.clone(),
                 ledger: ReceiptLedgerRef { seq: ev.seq, org_seq: ev.org_seq, hash: eh.to_string() },
                 payload: history.payloads[&idx].clone(),
                 created_at: ev.created_at.clone(),
@@ -578,6 +579,9 @@ type ApprovalImmutables = (String, String, String, Option<String>, Option<String
 struct ApprovalEventRef {
     /// The resolved event's position in the bundle.
     idx: usize,
+    /// The resolved event's ledger `org_id` (distinguishes legacy `DEFAULT_ORG`
+    /// rows from migrated per-org approval events).
+    org_id: String,
     ledger: ReceiptLedgerRef,
     payload: Value,
     /// The resolved event's `created_at` (hash-verified): the decision time.
@@ -1461,12 +1465,21 @@ fn collect_approval_receipts(
         policy_revisions.iter().filter(|p| p.kind == "policy").map(|p| (p.revision, p)).collect();
     // The requester pairs of requests this bundle does not carry (an
     // incremental bundle that starts after the request), read from the
-    // hash-chained ledger rather than the approvals row.
-    let prior_requested = if approval_event_refs.values().any(|r| r.requested.is_none()) {
-        requested_events_up_to(conn, head_seq)?
-    } else {
-        HashMap::new()
-    };
+    // hash-chained ledger rather than the approvals row. In an `org` bundle,
+    // scoped strictly to `org_id`; for non-default `org` bundles, we also check
+    // (boolean presence only) whether a pre-migration request sits in
+    // `DEFAULT_ORG` so Case B split-transition approvals degrade cleanly
+    // without leaking any `DEFAULT_ORG` seq/hash/payload.
+    let (prior_requested, legacy_requested_in_default) =
+        if approval_event_refs.values().any(|r| r.requested.is_none()) {
+            let target_org = match class {
+                CheckpointClass::Org => org_id,
+                CheckpointClass::Hub => None,
+            };
+            requested_events_up_to(conn, head_seq, target_org)?
+        } else {
+            (HashMap::new(), BTreeSet::new())
+        };
     let mut out = Vec::new();
     for (&raw_aid, ev_ref) in approval_event_refs {
         let ev_payload = &ev_ref.payload;
@@ -1506,10 +1519,15 @@ fn collect_approval_receipts(
             }
         };
 
-        // Labels: the ledger's own labels when it records them; another
-        // organization's labels (`null` in the ledger) are a placeholder in a
-        // `hub` bundle.
-        let redact_for_hub = class == CheckpointClass::Hub && row_org != DEFAULT_ORG;
+        // Legacy discriminator (`docs/org-approval-events.md` §2):
+        // Case A: non-default approval whose resolved event sits in `DEFAULT_ORG`
+        //   (pre-migration ORG-EVENT-DEFAULT row).
+        // Case B: non-default `org` bundle whose resolved event is in `row_org`
+        //   while its pre-migration requested event sits in `DEFAULT_ORG`.
+        // Case C: all other approvals (all `default` approvals and all migrated
+        //   per-org approvals).
+        let legacy_resolved = row_org != DEFAULT_ORG && ev_ref.org_id == DEFAULT_ORG;
+        let redact_for_hub = class == CheckpointClass::Hub && legacy_resolved;
         let ledger_requester = ev_ref
             .requested
             .as_ref()
@@ -1538,20 +1556,30 @@ fn collect_approval_receipts(
                 receipt_label(ledger_resolver.as_deref().unwrap_or(LABEL_PLACEHOLDER)),
             )
         };
-        // The verified pairs (#2889), only ever from the approval events: the
-        // resolver's from the resolved event this receipt binds, the
-        // requester's from the requested event (in the bundle when it is,
-        // else from the ledger before the checkpoint). Another
-        // organization's pairs are `null` in the default ledger and never
-        // reach a receipt.
-        //
-        // A pair read from the ledger names its row (`requester_pair_ref`).
-        // When the requested event is in neither place, export fails closed
-        // (`requester_pair_unavailable`) instead of deciding by labels; a
-        // requested event that records no pair (a pre-upgrade request) still
-        // decides by labels.
         let (requester_pair, resolver_pair, requester_pair_source, requester_pair_ref, requested_id_source) =
-            if row_org == DEFAULT_ORG {
+            if legacy_resolved {
+                // Case A: pre-migration ORG-EVENT-DEFAULT row.
+                (None, None, None, None, None)
+            } else if class == CheckpointClass::Org
+                && row_org != DEFAULT_ORG
+                && ev_ref.requested.is_none()
+                && !prior_requested.contains_key(&raw_aid)
+                && legacy_requested_in_default.contains(&raw_aid)
+            {
+                // Case B: requested pre-migration in DEFAULT_ORG, resolved
+                // post-migration in row_org. Emit a receipt bound to the
+                // org-ledger resolved event with positive `legacy_default`
+                // marker so Check 8a passes without copying DEFAULT_ORG refs.
+                (
+                    None,
+                    ReceiptPair::from_event(ev_payload, "resolved_by"),
+                    Some(REQUESTER_PAIR_SOURCE_LEGACY_DEFAULT.to_string()),
+                    None,
+                    None,
+                )
+            } else {
+                // Case C (plus Case B in a `hub` bundle where the global
+                // ledger carries the pre-migration `DEFAULT_ORG` requested row).
                 let (requester_pair, source, pair_ref, id_source) = match ev_ref.requested.as_ref() {
                     Some(p) => (
                         ReceiptPair::from_event(p, "requested_by"),
@@ -1593,8 +1621,6 @@ fn collect_approval_receipts(
                     pair_ref,
                     Some(id_source.to_string()),
                 )
-            } else {
-                (None, None, None, None, None)
             };
         // By pair when both sides carry one, by label otherwise (the rule of
         // every pre-upgrade receipt); the checkpoint's recorded fact when a
@@ -1624,8 +1650,7 @@ fn collect_approval_receipts(
             Some(f) => f.clone(),
             None => SnapshotApprovalFacts {
                 request_digest: request_digest(
-                    class,
-                    &row_org,
+                    redact_for_hub,
                     &row_tool,
                     &payload_raw,
                     requested_by.as_deref(),
@@ -1711,36 +1736,54 @@ struct RequestedRow {
 
 /// The `agent.approval.requested` row of every approval whose hash-verified
 /// event is at or before global `head_seq`, keyed by raw approval id (the last
-/// one when an approval has several). Ledger rows are append-only, so a
-/// re-export of the same checkpoint reads the same rows; the `approvals`
-/// row's pair columns are never read.
-fn requested_events_up_to(conn: &Connection, head_seq: i64) -> UaResult<HashMap<i64, RequestedRow>> {
+/// one when an approval has several). When `target_org` is `Some(org)` (`org`
+/// bundles), only rows in `org`'s own ledger are returned in the map; for a
+/// non-default `org`, the second return value records only the set of raw
+/// approval ids whose pre-migration requested row sits in `DEFAULT_ORG` (used
+/// as a boolean Case B detector without copying any `DEFAULT_ORG` seq/hash).
+fn requested_events_up_to(
+    conn: &Connection,
+    head_seq: i64,
+    target_org: Option<&str>,
+) -> UaResult<(HashMap<i64, RequestedRow>, BTreeSet<i64>)> {
     let mut out = HashMap::new();
+    let mut legacy_in_default = BTreeSet::new();
     if !table_exists(conn, "event_log")? {
-        return Ok(out);
+        return Ok((out, legacy_in_default));
     }
-    let mut stmt = conn.prepare(
-        "SELECT seq, entry_hash, payload FROM event_log WHERE channel = 'agent.approval.requested' \
-         AND entry_hash IS NOT NULL AND seq <= ?1 ORDER BY seq ASC",
-    )?;
+    let has_org = column_exists(conn, "event_log", "org_id")?;
+    let org_col = if has_org { "org_id" } else { "'default'" };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT seq, {org_col}, entry_hash, payload FROM event_log WHERE channel = 'agent.approval.requested' \
+         AND entry_hash IS NOT NULL AND seq <= ?1 ORDER BY seq ASC"
+    ))?;
     let rows = stmt.query_map([head_seq], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
     })?;
     for row in rows {
-        let (seq, entry_hash, payload) = row?;
+        let (seq, ev_org, entry_hash, payload) = row?;
         let Ok(payload) = parse_strict_json(&payload) else { continue };
         let Some((aid, id_source)) = requested_approval_id_and_source(&payload) else { continue };
-        out.insert(
-            aid,
-            RequestedRow {
-                seq,
-                entry_hash,
-                pair: ReceiptPair::from_event(&payload, "requested_by"),
-                id_source,
-            },
-        );
+        match target_org {
+            Some(org) if ev_org != org => {
+                if org != DEFAULT_ORG && ev_org == DEFAULT_ORG {
+                    legacy_in_default.insert(aid);
+                }
+            }
+            _ => {
+                out.insert(
+                    aid,
+                    RequestedRow {
+                        seq,
+                        entry_hash,
+                        pair: ReceiptPair::from_event(&payload, "requested_by"),
+                        id_source,
+                    },
+                );
+            }
+        }
     }
-    Ok(out)
+    Ok((out, legacy_in_default))
 }
 
 /// The organization-local position (`org_seq`) of the global ledger row at
@@ -1769,10 +1812,10 @@ fn collect_evidence_rows(
         let Ok(parsed) = parse_strict_json(&ev.payload) else { continue };
         let mut row = derive_evidence_row(pos, ev, &parsed, timeline);
         if id_mapper.is_org() {
-            // Dense organization-local task ordinal (or none for a task that is
-            // not this organization's); the raw hub approval id is dropped.
+            // Dense organization-local ordinals (or none when not this
+            // organization's row); raw hub ids never appear in `org` bundles.
             row.task_id = row.task_id.and_then(|tid| id_mapper.task_id(tid));
-            row.approval_id = None;
+            row.approval_id = row.approval_id.and_then(|aid| id_mapper.approval_id(aid));
         }
         let val = serde_json::to_value(&row).map_err(|e| UaError::internal(e.to_string()))?;
         if filter.allow_evidence_row(&val)? {
