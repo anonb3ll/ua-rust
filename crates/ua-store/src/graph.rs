@@ -14,8 +14,9 @@
 //! 1. Every query binds `org_id` explicitly and runs the caller's visibility
 //!    predicate inside the innermost SQL query before degree counts or `LIMIT`.
 //! 2. Non-default-org principal fence: a non-`'system'` `asserted_by` for
-//!    `org_id != 'default'` must be the immutable id of a live agent or node
-//!    of that organization (slice I7e), else `principal_id_required`.
+//!    `org_id != 'default'` must be the immutable id of a live agent, node, or
+//!    active organization member of that organization (slice I7e, #3125), else
+//!    `principal_id_required`.
 //! 3. Temporal write invariants: `valid_to <= now` on insert and close,
 //!    `valid_to >= valid_from`, and `valid_from == asserted_at` except for
 //!    `source_kind == "import"` (which requires `valid_from <= asserted_at`).
@@ -771,17 +772,33 @@ fn check_provenance(
             "principal_id_required",
             format!(
                 "non-system graph writes in non-default organization {org_id:?} must name the writer by the \
-                 immutable id of a live agent or node of that organization"
+                 immutable id of a live agent, node, or active organization member of that organization"
             ),
         ));
     }
     Ok(())
 }
 
-/// Whether `id` is the id of a live `kind` principal (`agent` or `node`) of
-/// `org_id`: an open `principal_names` interval holds it. `false` on a store
-/// without the timeline.
+/// Whether `id` is the id of a live `kind` principal of `org_id`:
+/// - `agent` or `node`: an open `principal_names` interval holds it (`false` on
+///   a store without the timeline).
+/// - `person`: an active user holding a membership in an active `org_id`
+///   (`org_memberships` + `users` + `orgs`; `false` on a store without those
+///   tables).
 fn holds_principal_id(conn: &Connection, org_id: &str, kind: &str, id: &str) -> UaResult<bool> {
+    if kind == "person" {
+        let has_people: bool = conn.query_row(
+            "SELECT COUNT(*) = 3 FROM sqlite_master WHERE type = 'table' AND name IN ('org_memberships', 'users', 'orgs')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_people {
+            return Ok(false);
+        }
+        return Ok(
+            crate::people::membership_of(conn, org_id, id)?.is_some_and(|m| m.user_active && m.org_active)
+        );
+    }
     if !matches!(kind, "agent" | "node") {
         return Ok(false);
     }
