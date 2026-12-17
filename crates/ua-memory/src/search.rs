@@ -210,10 +210,13 @@ fn select_graph_seeds(
         .0;
         let la = lexical_rank.get(a.as_str()).copied().unwrap_or(usize::MAX);
         let lb = lexical_rank.get(b.as_str()).copied().unwrap_or(usize::MAX);
+        let sa = semantic_rank.get(a.as_str()).copied().unwrap_or(usize::MAX);
+        let sb = semantic_rank.get(b.as_str()).copied().unwrap_or(usize::MAX);
         round9(rb)
             .partial_cmp(&round9(ra))
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| la.cmp(&lb))
+            .then_with(|| sa.cmp(&sb))
             .then_with(|| a.cmp(b))
     });
     content_ids.truncate(GRAPH_MAX_SEEDS);
@@ -227,6 +230,9 @@ fn gather(
     qvec: Option<&[f32]>,
     model: &str,
 ) -> UaResult<Gathered> {
+    // Hold one consistent WAL snapshot across lexical, semantic, graph, and
+    // note fetch so concurrent writes cannot cause matched_count / rank drift.
+    let _snap = ReadSnapshot::open(conn)?;
     let filter = elig.filter();
     let reuse_contradictions =
         elig.tags.is_empty() && elig.author.is_none() && elig.source_host.is_none() && !elig.include_expired;
@@ -248,9 +254,7 @@ fn gather(
         tokens.len() == 1 && is_identifier_token(&tokens[0]) && lexical.iter().any(|(_, hit)| hit.and_mode);
     let seeds = select_graph_seeds(&lexical, &semantic, exact_guard);
     let mut exclude: HashSet<String> = lexical.iter().map(|(id, _)| id.clone()).collect();
-    if !exact_guard {
-        exclude.extend(semantic.iter().map(|(id, _)| id.clone()));
-    }
+    exclude.extend(semantic.iter().map(|(id, _)| id.clone()));
     let graph_exp = memory_graph::expand(conn, &store_eligibility(elig), &seeds, &exclude)?;
     let graph_seed_count = graph_exp.seed_count;
     let graph = graph_exp.hits;

@@ -89,7 +89,8 @@ fn matches_author(row_author: rusqlite::types::ValueRef<'_>, want: Option<&str>)
 }
 
 /// Filter `seeds` to eligible notes under `elig` (deduplicated, preserving
-/// seed priority order, capped at [`GRAPH_MAX_SEEDS`]).
+/// seed priority order), then cap at [`GRAPH_MAX_SEEDS`]. Eligibility runs
+/// before the cap so ineligible early seeds never consume a slot.
 fn eligible_seeds(
     conn: &Connection,
     elig: &MemoryEligibility,
@@ -102,9 +103,6 @@ fn eligible_seeds(
     for s in seeds {
         if seen.insert(s.as_str()) {
             ordered.push(s.clone());
-            if ordered.len() >= GRAPH_MAX_SEEDS {
-                break;
-            }
         }
     }
     if ordered.is_empty() {
@@ -127,12 +125,13 @@ fn eligible_seeds(
             allowed.insert(row.get::<_, String>(0)?);
         }
     }
-    Ok(ordered.into_iter().filter(|s| allowed.contains(s)).collect())
+    Ok(ordered.into_iter().filter(|s| allowed.contains(s)).take(GRAPH_MAX_SEEDS).collect())
 }
 
 /// Accepted, unretired `memory_links` neighbors of `seed` in both directions,
 /// strictly filtered by `elig` and `skip` BEFORE applying scan budget and
-/// fanout caps.
+/// fanout caps. Deduplicates `(neighbor, rel)` across directions and multiple
+/// `asserted_by` rows so mutual links never double-count or duplicate `graph_via`.
 fn link_neighbors(
     conn: &Connection,
     elig: &MemoryEligibility,
@@ -140,24 +139,24 @@ fn link_neighbors(
     filter_params: &[SqlValue],
     seed: &str,
     skip: &HashSet<String>,
-) -> UaResult<Vec<(String, String)>> {
-    let order = if elig.as_of.is_some() { "ASC" } else { "DESC" };
+) -> UaResult<Vec<(String, i64, String)>> {
     let link_time_clause = match &elig.as_of {
         None => "l.retired_at IS NULL",
         Some(_) => "l.created_at <= ? AND (l.retired_at IS NULL OR l.retired_at > ?)",
     };
     let mut out = Vec::new();
+    let mut seen_edges: HashSet<(String, String)> = HashSet::new();
     for (mine, other) in [("src_id", "dst_id"), ("dst_id", "src_id")] {
-        // Eligibility sits directly inside the query before LIMIT, so hidden
+        // Eligibility sits directly inside the query before any cap, so hidden
         // or ineligible rows never consume scan budget or fanout slots.
         let sql = format!(
-            "SELECT m.id, l.rel, m.author \
+            "SELECT m.id, m.seq, l.rel, m.author \
              FROM memory_links l \
              JOIN memory m ON m.id = l.{other} \
              WHERE l.org_id = ? AND l.{mine} = ? \
                AND l.proposed = 0 AND {link_time_clause} \
                AND {filter_sql} \
-             ORDER BY l.created_at {order}, m.id ASC, l.rel ASC"
+             ORDER BY l.created_at DESC, m.seq ASC, l.rel ASC, l.asserted_by ASC"
         );
         let mut binds = vec![SqlValue::Text(elig.org.clone()), SqlValue::Text(seed.to_string())];
         if let Some(at) = &elig.as_of {
@@ -170,14 +169,15 @@ fn link_neighbors(
         let mut scanned_eligible = 0usize;
         let mut taken = 0usize;
         while let Some(row) = rows.next()? {
-            if !matches_author(row.get_ref(2)?, elig.author.as_deref()) {
+            if !matches_author(row.get_ref(3)?, elig.author.as_deref()) {
                 continue;
             }
             scanned_eligible += 1;
             let nb: String = row.get(0)?;
-            if !skip.contains(&nb) {
-                let rel: String = row.get(1)?;
-                out.push((nb, rel));
+            let seq: i64 = row.get(1)?;
+            let rel: String = row.get(2)?;
+            if !skip.contains(&nb) && seen_edges.insert((nb.clone(), rel.clone())) {
+                out.push((nb, seq, rel));
                 taken += 1;
                 if taken >= GRAPH_FANOUT {
                     break;
@@ -191,8 +191,18 @@ fn link_neighbors(
     Ok(out)
 }
 
+struct EntityNeighbor {
+    id: String,
+    seq: i64,
+    kind: String,
+    value: String,
+    df: usize,
+}
+
 /// Notes sharing a live `memory_entities` row with `seed`, skipping hubs whose
-/// **eligible** document frequency exceeds [`GRAPH_HUB_CUTOFF`].
+/// **eligible** document frequency exceeds [`GRAPH_HUB_CUTOFF`]. Returns every
+/// eligible non-hub neighbor so `expand()` sums multi-entity and link weights
+/// before applying the per-seed [`GRAPH_FANOUT`] cap.
 fn entity_neighbors(
     conn: &Connection,
     elig: &MemoryEligibility,
@@ -200,7 +210,7 @@ fn entity_neighbors(
     filter_params: &[SqlValue],
     seed: &str,
     skip: &HashSet<String>,
-) -> UaResult<Vec<(String, String, String, usize)>> {
+) -> UaResult<Vec<EntityNeighbor>> {
     let retired_clause = match &elig.as_of {
         None => "e.retired_at IS NULL",
         Some(_) => "(e.retired_at IS NULL OR e.retired_at > ?)",
@@ -237,12 +247,12 @@ fn entity_neighbors(
     // eligibility predicate BEFORE counting eligible df or collecting
     // neighbors, stopping at `GRAPH_HUB_CUTOFF + 1` eligible rows.
     let member_sql = format!(
-        "SELECT m.id, m.author \
+        "SELECT m.id, m.seq, m.author \
          FROM memory_entities e \
          JOIN memory m ON m.id = e.note_id \
          WHERE e.org_id = ? AND e.kind = ? AND e.value = ? \
            AND {retired_clause} AND {filter_sql} \
-         ORDER BY m.id ASC"
+         ORDER BY m.seq ASC, m.id ASC"
     );
     let mut member_stmt = conn.prepare(&member_sql)?;
     let mut out = Vec::new();
@@ -257,12 +267,12 @@ fn entity_neighbors(
         }
         binds.extend(filter_params.iter().cloned());
         let mut rows = member_stmt.query(rusqlite::params_from_iter(binds.iter()))?;
-        let mut eligible_ids: Vec<String> = Vec::with_capacity(GRAPH_HUB_CUTOFF + 1);
+        let mut eligible_ids: Vec<(String, i64)> = Vec::with_capacity(GRAPH_HUB_CUTOFF + 1);
         while let Some(row) = rows.next()? {
-            if !matches_author(row.get_ref(1)?, elig.author.as_deref()) {
+            if !matches_author(row.get_ref(2)?, elig.author.as_deref()) {
                 continue;
             }
-            eligible_ids.push(row.get::<_, String>(0)?);
+            eligible_ids.push((row.get::<_, String>(0)?, row.get::<_, i64>(1)?));
             if eligible_ids.len() > GRAPH_HUB_CUTOFF {
                 break;
             }
@@ -271,16 +281,11 @@ fn entity_neighbors(
         if !(2..=GRAPH_HUB_CUTOFF).contains(&df) {
             continue;
         }
-        let mut taken = 0usize;
-        for nb in eligible_ids {
+        for (nb, seq) in eligible_ids {
             if skip.contains(&nb) {
                 continue;
             }
-            out.push((nb, kind.clone(), value.clone(), df));
-            taken += 1;
-            if taken >= GRAPH_FANOUT {
-                break;
-            }
+            out.push(EntityNeighbor { id: nb, seq, kind: kind.clone(), value: value.clone(), df });
         }
     }
     Ok(out)
@@ -311,6 +316,7 @@ pub fn expand(
     }
 
     let mut scores: HashMap<String, f64> = HashMap::new();
+    let mut seq_by_id: HashMap<String, i64> = HashMap::new();
     let mut via: HashMap<String, Vec<GraphVia>> = HashMap::new();
 
     for (idx, seed) in seeds.iter().enumerate() {
@@ -318,11 +324,15 @@ pub fn expand(
         let mut strength: HashMap<String, f64> = HashMap::new();
         let mut reasons: HashMap<String, Vec<GraphVia>> = HashMap::new();
 
-        for (nb, rel) in link_neighbors(conn, elig, &filter_sql, &filter_params, seed, &skip)? {
+        for (nb, seq, rel) in link_neighbors(conn, elig, &filter_sql, &filter_params, seed, &skip)? {
+            seq_by_id.entry(nb.clone()).or_insert(seq);
             *strength.entry(nb.clone()).or_insert(0.0) += LINK_WEIGHT;
             reasons.entry(nb).or_default().push(GraphVia::Link { seed: seed.clone(), rel });
         }
-        for (nb, kind, value, df) in entity_neighbors(conn, elig, &filter_sql, &filter_params, seed, &skip)? {
+        for EntityNeighbor { id: nb, seq, kind, value, df } in
+            entity_neighbors(conn, elig, &filter_sql, &filter_params, seed, &skip)?
+        {
+            seq_by_id.entry(nb.clone()).or_insert(seq);
             let delta = kind_weight(&kind) / (1.0 + df as f64).log2();
             *strength.entry(nb.clone()).or_insert(0.0) += delta;
             reasons.entry(nb).or_default().push(GraphVia::Entity { seed: seed.clone(), kind, value });
@@ -330,9 +340,12 @@ pub fn expand(
 
         let mut ranked: Vec<(String, f64)> = strength.into_iter().collect();
         ranked.sort_by(|a, b| {
+            let sa = seq_by_id.get(&a.0).copied().unwrap_or(i64::MAX);
+            let sb = seq_by_id.get(&b.0).copied().unwrap_or(i64::MAX);
             round9(b.1)
                 .partial_cmp(&round9(a.1))
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| sa.cmp(&sb))
                 .then_with(|| a.0.cmp(&b.0))
         });
         ranked.truncate(GRAPH_FANOUT);
@@ -347,7 +360,13 @@ pub fn expand(
 
     let mut ordered: Vec<(String, f64)> = scores.into_iter().collect();
     ordered.sort_by(|a, b| {
-        round9(b.1).partial_cmp(&round9(a.1)).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.cmp(&b.0))
+        let sa = seq_by_id.get(&a.0).copied().unwrap_or(i64::MAX);
+        let sb = seq_by_id.get(&b.0).copied().unwrap_or(i64::MAX);
+        round9(b.1)
+            .partial_cmp(&round9(a.1))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| sa.cmp(&sb))
+            .then_with(|| a.0.cmp(&b.0))
     });
     ordered.truncate(GRAPH_MAX_RESULTS);
 

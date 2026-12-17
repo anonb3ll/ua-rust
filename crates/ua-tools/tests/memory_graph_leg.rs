@@ -295,3 +295,65 @@ async fn graph_leg_enforces_per_seed_fanout_cap() {
         "one seed must cap at GRAPH_FANOUT (10) neighbors"
     );
 }
+
+#[tokio::test]
+async fn superseded_neighbors_as_of_links_and_mutual_link_dedup() {
+    let h = H::new("2026-06-01T12:00:00+00:00");
+    let a = agent(AGENT_A, DEFAULT_ORG);
+
+    let seed =
+        h.save(&a, json!({ "title": "Beryl cache", "content": "Beryl caching overview for #903." })).await;
+    let old_nb =
+        h.save(&a, json!({ "title": "Old #903 config", "content": "Legacy cache sizing for #903." })).await;
+    let new_nb = h
+        .save(
+            &a,
+            json!({
+                "title": "New #903 config",
+                "content": "Updated buffer sizing without target terms.",
+                "supersedes": old_nb,
+                "evidence": [format!("memory:{seed}")]
+            }),
+        )
+        .await;
+
+    // Add a reverse evidence link (`seed -> new_nb`) so seed and new_nb are mutually linked.
+    h.hub
+        .db()
+        .write({
+            let seed = seed.clone();
+            let new_nb = new_nb.clone();
+            move |tx| {
+                tx.execute(
+                    "INSERT INTO memory_links (org_id, src_id, dst_id, rel, asserted_by, proposed, actor, created_at)
+                     VALUES ('default', ?1, ?2, 'evidence', ?1, 0, 'builder-graph-1', '2026-06-01T12:00:00+00:00')",
+                    params![seed, new_nb],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    // Live search: superseded `old_nb` is excluded; `new_nb` appears once with deduplicated graph_via.
+    let live = h.ok(&a, "memory_search", json!({ "query": "beryl cache", "limit": 10 })).await;
+    let live_ids: Vec<&str> =
+        live["results"].as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert!(live_ids.contains(&seed.as_str()));
+    assert!(live_ids.contains(&new_nb.as_str()));
+    assert!(!live_ids.contains(&old_nb.as_str()), "superseded note must not be walked: {live_ids:?}");
+    let new_item = live["results"].as_array().unwrap().iter().find(|v| v["id"] == new_nb.as_str()).unwrap();
+    let link_vias: Vec<&Value> = new_item["explanation"]["graph_via"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v.get("rel").is_some())
+        .collect();
+    assert_eq!(link_vias.len(), 1, "mutual evidence link must deduplicate in graph_via: {link_vias:?}");
+
+    // Empty seeds: retrieval.graph still reports queried with 0/0.
+    let empty = h.ok(&a, "memory_search", json!({ "query": "nonexistentxyzzzy", "limit": 10 })).await;
+    assert_eq!(
+        empty["retrieval"]["graph"],
+        json!({ "status": "queried", "seed_count": 0, "matched_count": 0 })
+    );
+}
