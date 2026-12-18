@@ -1047,7 +1047,13 @@ The leg joins fusion as one more `LEG_WEIGHTS` entry (`("graph", 0.4)`) at a
 lower weight than the content legs (`1.0`). `search.rs` keeps notes that only
 the graph leg found; a note a content leg already matched gets no graph rank.
 `retrieval.graph` reports `{"status": "queried", "seed_count": ..., "matched_count": ...}`
-(replacing the earlier `"disabled"` stub; implemented in task #3147 Slice 1).
+(replacing the earlier `"disabled"` stub; Slice 1 in task #3147). When a seed's
+mention key is projected as a `memory_entity` node with an active `refers_to`
+edge to a visible canonical `entity` (Slice 2 in task #3147,
+[knowledge-graph.md](knowledge-graph.md) K5), the leg also follows `refers_to`
+to surface eligible notes carrying peer mention keys of the same entity,
+applying `VisibilityScope`, `as_of`, `merged_into`, and the eligible-only hub
+cutoff before any cap.
 
 ### 6. Context pack and post-run distillation
 

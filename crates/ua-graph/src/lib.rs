@@ -18,6 +18,7 @@ pub mod extract;
 pub mod facts;
 pub mod ingest;
 pub mod ontology;
+pub mod projection;
 pub mod query;
 pub mod schema;
 pub mod types;

@@ -261,7 +261,7 @@ fn gather(
     let seeds = select_graph_seeds(&lexical, &semantic, exact_guard);
     let mut exclude: HashSet<String> = lexical.iter().map(|(id, _)| id.clone()).collect();
     exclude.extend(semantic.iter().map(|(id, _)| id.clone()));
-    let graph_exp = memory_graph::expand(conn, &store_eligibility(elig), &seeds, &exclude)?;
+    let graph_exp = memory_graph::expand(conn, &store_eligibility(elig), &elig.scope.vis, &seeds, &exclude)?;
     let graph_seed_count = graph_exp.seed_count;
     let graph = graph_exp.hits;
 
@@ -497,6 +497,12 @@ pub async fn search(db: &Db, cfg: &Config, scope: &ReadScope, a: SearchRequest) 
                     GraphVia::Entity { seed, kind, value } => {
                         json!({ "seed": seed, "entity": format!("{kind}:{value}") })
                     }
+                    GraphVia::ResolvedEntity { seed, entity_id, seed_key, matched_key } => json!({
+                        "seed": seed,
+                        "refers_to": entity_id,
+                        "via": seed_key,
+                        "matched": matched_key,
+                    }),
                 })
                 .collect();
             explanation["graph_via"] = json!(via_json);
