@@ -106,6 +106,138 @@ fn scope_predicate(prefix_col: &str, prefix: &str) -> String {
     }
 }
 
+/// `code.v2.qualified_names`: adds `code_symbols.qualified_name`, indexes it,
+/// and backfills old rows from parent and short name so an upgraded database
+/// stays searchable before its next index. Idempotent so a crashed start can
+/// re-run it.
+pub const QUALIFIED_NAMES_PART: crate::Procedure = crate::Procedure {
+    name: "code.v2.qualified_names",
+    version: 1,
+    standalone: false,
+    run: qualified_names,
+    args: &[],
+};
+
+fn qualified_names(conn: &Connection, _args: &'static [&'static str]) -> anyhow::Result<String> {
+    let mut log = String::new();
+    let has_column: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('code_symbols') WHERE name = 'qualified_name'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_column == 0 {
+        let sql = "ALTER TABLE code_symbols ADD COLUMN qualified_name TEXT NOT NULL DEFAULT ''";
+        conn.execute_batch(sql)?;
+        log.push_str(sql);
+        log.push_str(";\n");
+    }
+    let index =
+        "CREATE INDEX IF NOT EXISTS idx_code_symbols_qualified ON code_symbols(workspace, qualified_name)";
+    conn.execute_batch(index)?;
+    log.push_str(index);
+    log.push_str(";\n");
+    let backfill = "UPDATE code_symbols SET qualified_name = CASE \
+        WHEN parent_name IS NOT NULL AND parent_name != '' THEN parent_name || '.' || symbol_name \
+        ELSE symbol_name END WHERE qualified_name = ''";
+    let changed = conn.execute(backfill, [])?;
+    log.push_str(&format!("-- backfilled {changed} code_symbols row(s)\n"));
+    Ok(log)
+}
+
+/// Aggregate state of the qualified code index under one workspace prefix.
+#[derive(Debug, Clone)]
+pub struct CodeIndexStatus {
+    pub files_indexed: i64,
+    pub symbols_indexed: i64,
+    pub references_indexed: i64,
+    pub files_with_truncated_refs: i64,
+    pub files_without_records: i64,
+    pub latest_indexed_at: Option<String>,
+}
+
+/// One syntactic reference candidate row.
+#[derive(Debug, Clone)]
+pub struct CodeReferenceRow {
+    pub file_path: String,
+    pub language: String,
+    pub name: String,
+    pub occurrence: String,
+    pub line_no: i64,
+    pub column: i64,
+}
+
+/// Read the stored index status for `(org_id, workspace, prefix)`.
+pub fn index_status(
+    conn: &Connection,
+    org_id: &str,
+    workspace: &str,
+    prefix: &str,
+) -> UaResult<CodeIndexStatus> {
+    let scope = " AND (?3 = '' OR file_path = ?3 OR substr(file_path, 1, length(?3) + 1) = ?3 || '/')";
+    let file_sql = format!(
+        "SELECT COUNT(*), COALESCE(SUM(refs_truncated), 0), MAX(indexed_at) \
+         FROM code_symbol_files WHERE org_id = ?1 AND workspace = ?2{scope}"
+    );
+    let (files_indexed, files_with_truncated_refs, latest_indexed_at): (i64, i64, Option<String>) = conn
+        .query_row(&file_sql, params![org_id, workspace, prefix], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+    let symbols_sql =
+        format!("SELECT COUNT(*) FROM code_symbols WHERE org_id = ?1 AND workspace = ?2{scope}");
+    let symbols_indexed: i64 =
+        conn.query_row(&symbols_sql, params![org_id, workspace, prefix], |r| r.get(0))?;
+    let references_sql =
+        format!("SELECT COUNT(*) FROM code_symbol_refs WHERE org_id = ?1 AND workspace = ?2{scope}");
+    let references_indexed: i64 =
+        conn.query_row(&references_sql, params![org_id, workspace, prefix], |r| r.get(0))?;
+    let missing_sql = format!(
+        "SELECT COUNT(*) FROM (\
+           SELECT DISTINCT file_path FROM code_symbols WHERE org_id = ?1 AND workspace = ?2{scope} \
+           EXCEPT \
+           SELECT file_path FROM code_symbol_files WHERE org_id = ?1 AND workspace = ?2{scope}\
+         )"
+    );
+    let files_without_records: i64 =
+        conn.query_row(&missing_sql, params![org_id, workspace, prefix], |r| r.get(0))?;
+    Ok(CodeIndexStatus {
+        files_indexed,
+        symbols_indexed,
+        references_indexed,
+        files_with_truncated_refs,
+        files_without_records,
+        latest_indexed_at,
+    })
+}
+
+/// The first occurrence per file and occurrence kind for `symbol_name` under
+/// the prefix, at most 100 rows, definitions before references.
+pub fn reference_candidates(
+    conn: &Connection,
+    org_id: &str,
+    workspace: &str,
+    symbol_name: &str,
+    prefix: &str,
+) -> UaResult<Vec<CodeReferenceRow>> {
+    let sql = "SELECT file_path, language, symbol_name, occurrence, line_no, column_no \
+               FROM code_symbol_refs \
+               WHERE org_id = ?1 AND workspace = ?2 AND symbol_name = ?3 \
+               AND (?4 = '' OR file_path = ?4 OR substr(file_path, 1, length(?4) + 1) = ?4 || '/') \
+               ORDER BY CASE occurrence WHEN 'definition' THEN 0 ELSE 1 END, file_path, line_no \
+               LIMIT 100";
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params![org_id, workspace, symbol_name, prefix], |r| {
+        Ok(CodeReferenceRow {
+            file_path: r.get(0)?,
+            language: r.get(1)?,
+            name: r.get(2)?,
+            occurrence: r.get(3)?,
+            line_no: r.get(4)?,
+            column: r.get(5)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 /// Load the stored per-file records under `(org_id, workspace, prefix)`.
 pub fn load_file_records(
     conn: &Connection,
@@ -113,18 +245,11 @@ pub fn load_file_records(
     workspace: &str,
     prefix: &str,
 ) -> UaResult<HashMap<String, StoredFile>> {
-    let pred = scope_predicate("file_path", prefix);
-    let sql = format!(
-        "SELECT file_path, language, size, mtime_ns, content_sha256
-         FROM code_symbol_files
-         WHERE org_id = ?1 AND workspace = ?2{pred}"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let mut rows = if prefix.is_empty() {
-        stmt.query(params![org_id, workspace])?
-    } else {
-        stmt.query(params![org_id, workspace, prefix])?
-    };
+    let sql = "SELECT file_path, language, size, mtime_ns, content_sha256 \
+               FROM code_symbol_files WHERE org_id = ?1 AND workspace = ?2 \
+               AND (?3 = '' OR file_path = ?3 OR substr(file_path, 1, length(?3) + 1) = ?3 || '/')";
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = stmt.query(params![org_id, workspace, prefix])?;
     let mut out = HashMap::new();
     while let Some(r) = rows.next()? {
         let rec = StoredFile {
@@ -148,21 +273,20 @@ pub fn load_known_code_files(
     workspace: &str,
     prefix: &str,
 ) -> UaResult<HashSet<String>> {
-    let pred = scope_predicate("file_path", prefix);
+    let sql = "SELECT DISTINCT file_path FROM (\
+               SELECT file_path FROM code_symbols WHERE org_id = ?1 AND workspace = ?2 \
+                 AND (?3 = '' OR file_path = ?3 OR substr(file_path, 1, length(?3) + 1) = ?3 || '/') \
+               UNION ALL \
+               SELECT file_path FROM code_symbol_refs WHERE org_id = ?1 AND workspace = ?2 \
+                 AND (?3 = '' OR file_path = ?3 OR substr(file_path, 1, length(?3) + 1) = ?3 || '/') \
+               UNION ALL \
+               SELECT file_path FROM code_symbol_files WHERE org_id = ?1 AND workspace = ?2 \
+                 AND (?3 = '' OR file_path = ?3 OR substr(file_path, 1, length(?3) + 1) = ?3 || '/'))";
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params![org_id, workspace, prefix], |r| r.get::<_, String>(0))?;
     let mut out = HashSet::new();
-    for table in ["code_symbols", "code_symbol_refs", "code_symbol_files"] {
-        let sql =
-            format!("SELECT DISTINCT file_path FROM {table} WHERE org_id = ?1 AND workspace = ?2{pred}");
-        let mut stmt = conn.prepare(&sql)?;
-        let mut rows = if prefix.is_empty() {
-            stmt.query(params![org_id, workspace])?
-        } else {
-            stmt.query(params![org_id, workspace, prefix])?
-        };
-        while let Some(r) = rows.next()? {
-            let path: String = r.get(0)?;
-            out.insert(path);
-        }
+    for path in rows {
+        out.insert(path?);
     }
     Ok(out)
 }

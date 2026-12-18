@@ -20,7 +20,6 @@ pub mod media;
 #[cfg(feature = "code-intel")]
 mod query_ast;
 
-use rusqlite::Connection;
 use ua_store::{Procedure, SchemaPart};
 
 use crate::registry::Registry;
@@ -97,39 +96,7 @@ CREATE INDEX IF NOT EXISTS idx_code_symbol_refs_file ON code_symbol_refs(org_id,
 /// and backfills old rows from parent and short name so an upgraded database
 /// stays searchable before its next index. Idempotent so a crashed start can
 /// re-run it.
-pub const V2_QUALIFIED: Procedure = Procedure {
-    name: "code.v2.qualified_names",
-    version: 1,
-    standalone: false,
-    run: qualified_names,
-    args: &[],
-};
-
-fn qualified_names(conn: &Connection, _args: &'static [&'static str]) -> anyhow::Result<String> {
-    let mut log = String::new();
-    let has_column: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('code_symbols') WHERE name = 'qualified_name'",
-        [],
-        |r| r.get(0),
-    )?;
-    if has_column == 0 {
-        let sql = "ALTER TABLE code_symbols ADD COLUMN qualified_name TEXT NOT NULL DEFAULT ''";
-        conn.execute_batch(sql)?;
-        log.push_str(sql);
-        log.push_str(";\n");
-    }
-    let index =
-        "CREATE INDEX IF NOT EXISTS idx_code_symbols_qualified ON code_symbols(workspace, qualified_name)";
-    conn.execute_batch(index)?;
-    log.push_str(index);
-    log.push_str(";\n");
-    let backfill = "UPDATE code_symbols SET qualified_name = CASE \
-        WHEN parent_name IS NOT NULL AND parent_name != '' THEN parent_name || '.' || symbol_name \
-        ELSE symbol_name END WHERE qualified_name = ''";
-    let changed = conn.execute(backfill, [])?;
-    log.push_str(&format!("-- backfilled {changed} code_symbols row(s)\n"));
-    Ok(log)
-}
+pub const V2_QUALIFIED: Procedure = ua_store::code_symbols::QUALIFIED_NAMES_PART;
 
 /// `organization.v1.tools.code_v2`: the generated tenant triggers for the
 /// per-file and reference candidate tables. Applied after `code.v2.index`.

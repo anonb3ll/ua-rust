@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, params_from_iter};
+use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -13,8 +13,9 @@ use sha2::{Digest, Sha256};
 use ua_core::safety::{DEPENDENCY_DIRS, HOOK_DIRS, readable_entry, resolve_in_root};
 use ua_core::{UaError, UaResult};
 use ua_store::code_symbols::{
-    FileRow, IndexedFile, ReferenceRow, ReplaceSymbolsParams, SymbolRow, load_file_records,
-    load_known_code_files, replace_scoped,
+    FileRow, IndexedFile, ReferenceRow, ReplaceSymbolsParams, SymbolRow, index_status as store_index_status,
+    load_file_records, load_known_code_files, reference_candidates as store_reference_candidates,
+    replace_scoped,
 };
 use ua_store::{EventInput, ledger};
 
@@ -538,14 +539,6 @@ fn like_escape(q: &str) -> String {
     s
 }
 
-fn prefix_clause(prefix: &str, param: usize) -> String {
-    if prefix.is_empty() {
-        String::new()
-    } else {
-        format!(" AND (file_path = ?{param} OR substr(file_path, 1, length(?{param}) + 1) = ?{param} || '/')")
-    }
-}
-
 fn search_symbols(conn: &Connection, org: &str, ws: &str, query: &str, semantic: bool) -> UaResult<Value> {
     let q = query.trim();
     let mut stmt = conn.prepare(
@@ -570,48 +563,22 @@ fn search_symbols(conn: &Connection, org: &str, ws: &str, query: &str, semantic:
 }
 
 fn index_status(conn: &Connection, org: &str, ws: &str, prefix: &str) -> UaResult<Value> {
-    let pred = prefix_clause(prefix, 3);
-    let args: Vec<&str> = if prefix.is_empty() { vec![org, ws] } else { vec![org, ws, prefix] };
-    let file_sql = format!(
-        "SELECT COUNT(*), COALESCE(SUM(refs_truncated), 0), COALESCE(MAX(indexed_at), '')
-         FROM code_symbol_files WHERE org_id = ?1 AND workspace = ?2{pred}"
-    );
-    let mut stmt = conn.prepare(&file_sql)?;
-    let (files_indexed, truncated_ref_files, latest): (i64, i64, String) =
-        stmt.query_row(params_from_iter(args.iter().copied()), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-
-    let count_sql =
-        |table: &str| format!("SELECT COUNT(*) FROM {table} WHERE org_id = ?1 AND workspace = ?2{pred}");
-    let symbols: i64 = {
-        let mut stmt = conn.prepare(&count_sql("code_symbols"))?;
-        stmt.query_row(params_from_iter(args.iter().copied()), |r| r.get(0))?
-    };
-    let references: i64 = {
-        let mut stmt = conn.prepare(&count_sql("code_symbol_refs"))?;
-        stmt.query_row(params_from_iter(args.iter().copied()), |r| r.get(0))?
-    };
-    let missing_sql = format!(
-        "SELECT COUNT(*) FROM (
-           SELECT DISTINCT file_path FROM code_symbols WHERE org_id = ?1 AND workspace = ?2{pred}
-           EXCEPT
-           SELECT file_path FROM code_symbol_files WHERE org_id = ?1 AND workspace = ?2{pred}
-         )"
-    );
-    let files_without_records: i64 = {
-        let mut stmt = conn.prepare(&missing_sql)?;
-        stmt.query_row(params_from_iter(args.iter().copied()), |r| r.get(0))?
-    };
+    let status = store_index_status(conn, org, ws, prefix)?;
     let shown = if prefix.is_empty() { "." } else { prefix };
     Ok(json!({
         "workspace": ws,
         "path": shown,
         "index_version": 2,
-        "files_indexed": files_indexed,
-        "symbols_indexed": symbols,
-        "references_indexed": references,
-        "files_without_records": files_without_records,
-        "files_with_truncated_refs": truncated_ref_files,
-        "latest_indexed_at": if latest.is_empty() { Value::Null } else { json!(latest) },
+        "files_indexed": status.files_indexed,
+        "symbols_indexed": status.symbols_indexed,
+        "references_indexed": status.references_indexed,
+        "files_without_records": status.files_without_records,
+        "files_with_truncated_refs": status.files_with_truncated_refs,
+        "latest_indexed_at": status
+            .latest_indexed_at
+            .filter(|s| !s.is_empty())
+            .map(Value::String)
+            .unwrap_or(Value::Null),
         "degraded": false,
     }))
 }
@@ -627,32 +594,20 @@ fn reference_candidates(
     if symbol.is_empty() {
         return Err(UaError::invalid("symbol must not be empty"));
     }
-    let pred = prefix_clause(prefix, 4);
-    let sql = format!(
-        "SELECT file_path, language, symbol_name, occurrence, line_no, column_no
-         FROM code_symbol_refs
-         WHERE org_id = ?1 AND workspace = ?2 AND symbol_name = ?3{pred}
-         ORDER BY CASE occurrence WHEN 'definition' THEN 0 ELSE 1 END, file_path, line_no
-         LIMIT ?{}",
-        if prefix.is_empty() { 4 } else { 5 }
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
-        Ok(json!({
-            "file_path": r.get::<_, String>(0)?,
-            "language": r.get::<_, String>(1)?,
-            "name": r.get::<_, String>(2)?,
-            "occurrence": r.get::<_, String>(3)?,
-            "line_no": r.get::<_, i64>(4)?,
-            "column": r.get::<_, i64>(5)?,
-        }))
-    };
-    let results: Vec<Value> = if prefix.is_empty() {
-        stmt.query_map(rusqlite::params![org, ws, symbol, SEARCH_LIMIT], map)?.collect::<Result<_, _>>()?
-    } else {
-        stmt.query_map(rusqlite::params![org, ws, symbol, prefix, SEARCH_LIMIT], map)?
-            .collect::<Result<_, _>>()?
-    };
+    let rows = store_reference_candidates(conn, org, ws, symbol, prefix)?;
+    let results: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "file_path": r.file_path,
+                "language": r.language,
+                "name": r.name,
+                "occurrence": r.occurrence,
+                "line_no": r.line_no,
+                "column": r.column,
+            })
+        })
+        .collect();
     Ok(json!({
         "symbol": symbol,
         "results": results,
