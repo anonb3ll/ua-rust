@@ -83,7 +83,7 @@ build has.
 
 | Feature | Default | Pulls in | Enables | Without it |
 |---|---|---|---|---|
-| `code-intel` | on | tree-sitter and five grammars | `fs_index_symbols`, `fs_list_symbols`, `fs_search_symbols`, `fs_repo_map` | Those four tools are not registered. |
+| `code-intel` | on | tree-sitter and five grammars | `fs_index_symbols`, `fs_list_symbols`, `fs_search_symbols`, `fs_repo_map`, `fs_query_ast` | Those tools are not registered. |
 | `readability` | on | dom_smoothie | The article pass in `web_fetch` and `dash_view` | The whole page is converted; results carry `extraction: "full-page"`. |
 | `mcp-gateway` | on | rmcp (client) | `mcp_gateway`, the downstream MCP client | No `mcp_gateway`; `mcp_server_register` refuses, and the `mcp_server_*` descriptions and results say no gateway is compiled in. |
 | `mcp-server` | on | rmcp (server) | The `/mcp` route, `ua mcp`, the `/mcp` OAuth protected resource | `ua serve` warns at startup and serves the JSON API and UI only; OAuth issues hub-wide tokens; `ua mcp` exits with an error naming the feature. |

@@ -1,10 +1,11 @@
 //! Code family: symbol indexing and repository maps (`fs_*_symbols`,
-//! `fs_repo_map`), `read_image`, `format_render`, `detect_dev_servers`,
-//! `python_lint_and_format` and the offline docset tools (`dash_*`).
+//! `fs_repo_map`), structural source queries (`fs_query_ast`), `read_image`,
+//! `format_render`, `detect_dev_servers`, `python_lint_and_format` and the
+//! offline docset tools (`dash_*`).
 //!
-//! Paths go through the workspace family's sandbox: indexing, symbol listing
-//! and images stay inside the workspace root; `detect_dev_servers` may also
-//! read an absolute path inside a read root.
+//! Paths go through the workspace family's sandbox: indexing, symbol listing,
+//! structural queries and images stay inside the workspace root;
+//! `detect_dev_servers` may also read an absolute path inside a read root.
 
 mod dash;
 mod devservers;
@@ -15,6 +16,8 @@ mod index;
 pub mod lang;
 pub mod lint;
 pub mod media;
+#[cfg(feature = "code-intel")]
+mod query_ast;
 
 use ua_store::{Procedure, SchemaPart};
 
@@ -61,6 +64,8 @@ pub fn register(r: &mut Registry) {
     format::register(r);
     #[cfg(feature = "code-intel")]
     index::register(r);
+    #[cfg(feature = "code-intel")]
+    query_ast::register(r);
     lint::register(r);
     media::register(r);
 }
