@@ -71,5 +71,7 @@ pub fn people_parts() -> Vec<&'static str> {
     names.push(ua_store::kg::KNOWLEDGE_COLUMNS.name);
     names.push(ua_store::kg::ONTOLOGY_SCHEMA.name);
     names.push(ua_store::kg::ONTOLOGY_TENANT_PART.name);
+    names.push(ua_store::kg::ALIASES_SCHEMA.name);
+    names.push(ua_store::kg::ALIASES_TENANT_PART.name);
     names
 }

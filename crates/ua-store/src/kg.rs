@@ -694,3 +694,306 @@ pub fn publish_predicate(conn: &Connection, org_id: &str, name: &str, by: &str, 
     )?;
     Ok(n == 1)
 }
+
+// ---------------------------------------------------------------------------
+// kg.v2.aliases (slice K2): entity names and keys
+// ---------------------------------------------------------------------------
+
+/// `kg.v2.aliases`: the names of entity nodes (`docs/knowledge-graph.md`,
+/// "Entities and resolution").
+///
+/// `graph_node_aliases` holds one row per name of a node: `label` (the
+/// preferred name, at most one live per node), `alias`, or `key` (an exact
+/// external identifier, unique among the organization's live keys).
+/// `alias_norm` is the match key (NFKC, case-folded, whitespace collapsed,
+/// computed by `ua-graph`). Rows are never deleted or edited: a name is
+/// retired by setting `retired_at`, once.
+///
+/// `graph_node_aliases_fts` is a trigram FTS5 index over `alias`, kept by an
+/// insert trigger (the indexed text never changes), for fuzzy candidates in
+/// resolution tier 3 (slice K7).
+pub const ALIASES_SCHEMA: SchemaPart = SchemaPart {
+    name: "kg.v2.aliases",
+    sql: "
+CREATE TABLE IF NOT EXISTS graph_node_aliases (
+    seq              INTEGER PRIMARY KEY,
+    id               TEXT NOT NULL UNIQUE,
+    org_id           TEXT NOT NULL,
+    node_id          TEXT NOT NULL,
+    alias            TEXT NOT NULL CHECK (length(alias) BETWEEN 1 AND 256),
+    alias_norm       TEXT NOT NULL CHECK (length(alias_norm) BETWEEN 1 AND 256),
+    kind             TEXT NOT NULL CHECK (kind IN ('label','alias','key')),
+    lang             TEXT CHECK (lang IS NULL OR length(lang) BETWEEN 1 AND 35),
+    source_kind      TEXT NOT NULL CHECK (source_kind IN ('tool','event','mirror','import')),
+    source_ref       TEXT NOT NULL CHECK (length(source_ref) BETWEEN 1 AND 256),
+    asserted_by      TEXT NOT NULL CHECK (length(asserted_by) BETWEEN 1 AND 128),
+    asserted_by_kind TEXT NOT NULL CHECK (asserted_by_kind IN ('agent','person','node','system')),
+    created_at       TEXT NOT NULL,
+    retired_at       TEXT,
+    FOREIGN KEY (org_id, node_id) REFERENCES graph_nodes(org_id, id),
+    CHECK ((asserted_by = 'system') = (asserted_by_kind = 'system')),
+    CHECK (retired_at IS NULL OR retired_at >= created_at)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_graph_node_aliases_live_label
+    ON graph_node_aliases (org_id, node_id) WHERE kind = 'label' AND retired_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_graph_node_aliases_live_key
+    ON graph_node_aliases (org_id, alias_norm) WHERE kind = 'key' AND retired_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_graph_node_aliases_live_name
+    ON graph_node_aliases (org_id, node_id, kind, alias_norm) WHERE retired_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_graph_node_aliases_norm
+    ON graph_node_aliases (org_id, alias_norm) WHERE retired_at IS NULL;
+
+CREATE TRIGGER IF NOT EXISTS graph_node_aliases_frozen
+BEFORE UPDATE ON graph_node_aliases
+WHEN NEW.seq IS NOT OLD.seq OR NEW.id IS NOT OLD.id OR NEW.org_id IS NOT OLD.org_id
+  OR NEW.node_id IS NOT OLD.node_id OR NEW.alias IS NOT OLD.alias
+  OR NEW.alias_norm IS NOT OLD.alias_norm OR NEW.kind IS NOT OLD.kind OR NEW.lang IS NOT OLD.lang
+  OR NEW.source_kind IS NOT OLD.source_kind OR NEW.source_ref IS NOT OLD.source_ref
+  OR NEW.asserted_by IS NOT OLD.asserted_by OR NEW.asserted_by_kind IS NOT OLD.asserted_by_kind
+  OR NEW.created_at IS NOT OLD.created_at
+  OR (OLD.retired_at IS NOT NULL AND NEW.retired_at IS NOT OLD.retired_at)
+BEGIN
+    SELECT RAISE(ABORT, 'an entity name is retired once, never edited');
+END;
+
+CREATE TRIGGER IF NOT EXISTS graph_node_aliases_no_delete
+BEFORE DELETE ON graph_node_aliases
+BEGIN
+    SELECT RAISE(ABORT, 'entity names are retired, never deleted');
+END;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS graph_node_aliases_fts USING fts5(
+    alias, content='graph_node_aliases', content_rowid='seq', tokenize='trigram'
+);
+CREATE TRIGGER IF NOT EXISTS graph_node_aliases_fts_ai AFTER INSERT ON graph_node_aliases BEGIN
+    INSERT INTO graph_node_aliases_fts(rowid, alias) VALUES (new.seq, new.alias);
+END;
+INSERT INTO graph_node_aliases_fts(graph_node_aliases_fts) VALUES ('rebuild');
+",
+};
+
+/// `organization.v1.kg_aliases`: generated `*_org_exists` and
+/// `*_org_immutable` triggers for `graph_node_aliases`.
+pub const ALIASES_TENANT_PART: Procedure =
+    crate::org::tenant_part("organization.v1.kg_aliases", &["graph_node_aliases"]);
+
+/// One row of `graph_node_aliases`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KgAliasRow {
+    pub id: String,
+    pub org_id: String,
+    pub node_id: String,
+    pub alias: String,
+    pub alias_norm: String,
+    pub kind: String,
+    pub lang: Option<String>,
+    pub source_kind: String,
+    pub source_ref: String,
+    pub asserted_by: String,
+    pub asserted_by_kind: String,
+    pub created_at: String,
+    pub retired_at: Option<String>,
+}
+
+const ALIAS_COLS: &str = "id, org_id, node_id, alias, alias_norm, kind, lang, source_kind, source_ref, \
+     asserted_by, asserted_by_kind, created_at, retired_at";
+
+fn alias_row(r: &Row<'_>) -> rusqlite::Result<KgAliasRow> {
+    Ok(KgAliasRow {
+        id: r.get(0)?,
+        org_id: r.get(1)?,
+        node_id: r.get(2)?,
+        alias: r.get(3)?,
+        alias_norm: r.get(4)?,
+        kind: r.get(5)?,
+        lang: r.get(6)?,
+        source_kind: r.get(7)?,
+        source_ref: r.get(8)?,
+        asserted_by: r.get(9)?,
+        asserted_by_kind: r.get(10)?,
+        created_at: r.get(11)?,
+        retired_at: r.get(12)?,
+    })
+}
+
+/// Insert one name row. The caller has checked the node and the writer.
+pub fn insert_alias(conn: &Connection, row: &KgAliasRow) -> UaResult<()> {
+    conn.execute(
+        "INSERT INTO graph_node_aliases (id, org_id, node_id, alias, alias_norm, kind, lang, source_kind, \
+         source_ref, asserted_by, asserted_by_kind, created_at, retired_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            row.id,
+            row.org_id,
+            row.node_id,
+            row.alias,
+            row.alias_norm,
+            row.kind,
+            row.lang,
+            row.source_kind,
+            row.source_ref,
+            row.asserted_by,
+            row.asserted_by_kind,
+            row.created_at,
+            row.retired_at
+        ],
+    )?;
+    Ok(())
+}
+
+/// Retire the live name `alias_id` of `org_id`. Returns `false` when no live
+/// name has that id.
+pub fn retire_alias(conn: &Connection, org_id: &str, alias_id: &str, at: &str) -> UaResult<bool> {
+    let n = conn.execute(
+        "UPDATE graph_node_aliases SET retired_at = ?3 WHERE org_id = ?1 AND id = ?2 AND retired_at IS NULL",
+        params![org_id, alias_id, at],
+    )?;
+    Ok(n == 1)
+}
+
+/// The live names of node `node_id`: label first, then aliases, then keys,
+/// each by creation.
+pub fn live_aliases(conn: &Connection, org_id: &str, node_id: &str) -> UaResult<Vec<KgAliasRow>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {ALIAS_COLS} FROM graph_node_aliases \
+         WHERE org_id = ?1 AND node_id = ?2 AND retired_at IS NULL \
+         ORDER BY CASE kind WHEN 'label' THEN 0 WHEN 'alias' THEN 1 ELSE 2 END, seq"
+    ))?;
+    let rows = stmt.query_map(params![org_id, node_id], alias_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The node holding the live key `key_norm` in `org_id`, if any. Keys are
+/// unique among live keys, so there is at most one. Visibility is not
+/// applied: keys are only ever given to organization-visible entities.
+pub fn find_key_holder(conn: &Connection, org_id: &str, key_norm: &str) -> UaResult<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT node_id FROM graph_node_aliases \
+             WHERE org_id = ?1 AND alias_norm = ?2 AND kind = 'key' AND retired_at IS NULL",
+            params![org_id, key_norm],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Live, unmerged, unarchived entity nodes of `org_id` visible in `scope`
+/// whose class is one of `classes` and that carry a live `label` or `alias`
+/// whose normalised form is `alias_norm`. At most `limit` ids, oldest first.
+pub fn find_entities_by_alias(
+    conn: &Connection,
+    org_id: &str,
+    classes: &[String],
+    alias_norm: &str,
+    scope: &crate::graph::VisibilityScope,
+    limit: usize,
+) -> UaResult<Vec<String>> {
+    use rusqlite::types::Value as SqlValue;
+    if classes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut bind = vec![SqlValue::Text(org_id.to_string()), SqlValue::Text(alias_norm.to_string())];
+    let mut placeholders = Vec::with_capacity(classes.len());
+    for c in classes {
+        bind.push(SqlValue::Text(c.clone()));
+        placeholders.push(format!("?{}", bind.len()));
+    }
+    let mut sql = format!(
+        "SELECT DISTINCT n.id, n.created_at FROM graph_node_aliases a \
+         JOIN graph_nodes n ON n.org_id = a.org_id AND n.id = a.node_id \
+         WHERE a.org_id = ?1 AND a.alias_norm = ?2 AND a.kind IN ('label','alias') AND a.retired_at IS NULL \
+         AND n.kind = 'entity' AND n.merged_into IS NULL AND n.class_id IN ({})",
+        placeholders.join(",")
+    );
+    crate::graph::push_visibility_sql(&mut sql, &mut bind, "n", scope);
+    bind.push(SqlValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+    sql.push_str(&format!(" ORDER BY n.created_at, n.id LIMIT ?{}", bind.len()));
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(bind.iter()), |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// An entity node with its knowledge columns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EntityRow {
+    #[serde(flatten)]
+    pub node: crate::graph::GraphNodeRow,
+    pub class_id: String,
+    pub merged_into: Option<String>,
+}
+
+/// Insert a new `entity` node of class `class_id`. The caller has checked the
+/// writer, the class and the visibility columns.
+pub fn insert_entity_node(
+    conn: &Connection,
+    node: &crate::graph::NewGraphNode,
+    class_id: &str,
+) -> UaResult<()> {
+    conn.execute(
+        "INSERT INTO graph_nodes (id, org_id, kind, external_id, display_label, visibility, team_id, \
+         owner_type, owner_id, asserted_by, asserted_by_kind, source_kind, source_ref, meta_json, \
+         created_at, updated_at, class_id) \
+         VALUES (?1, ?2, 'entity', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        params![
+            node.id,
+            node.org_id,
+            node.external_id,
+            node.display_label,
+            node.visibility,
+            node.team_id,
+            node.owner_type,
+            node.owner_id,
+            node.asserted_by,
+            node.asserted_by_kind,
+            node.source_kind,
+            node.source_ref,
+            node.meta_json,
+            node.created_at,
+            node.updated_at,
+            class_id
+        ],
+    )?;
+    Ok(())
+}
+
+/// The entity node `id_or_external` of `org_id` (matched by node id, or by
+/// `external_id`), when it is visible in `scope`. Archived and merged
+/// entities are returned too; the caller follows `merged_into`.
+pub fn get_entity(
+    conn: &Connection,
+    org_id: &str,
+    id_or_external: &str,
+    scope: &crate::graph::VisibilityScope,
+) -> UaResult<Option<EntityRow>> {
+    use rusqlite::types::Value as SqlValue;
+    let mut bind = vec![SqlValue::Text(org_id.to_string()), SqlValue::Text(id_or_external.to_string())];
+    let mut sql = format!(
+        "SELECT {}, n.class_id, n.merged_into FROM graph_nodes n \
+         WHERE n.org_id = ?1 AND n.kind = 'entity' AND (n.id = ?2 OR n.external_id = ?2)",
+        crate::graph::NODE_COLS_N
+    );
+    // `push_visibility_sql` also requires `archived_at IS NULL`: an archived
+    // entity is not readable through the knowledge tools.
+    crate::graph::push_visibility_sql(&mut sql, &mut bind, "n", scope);
+    sql.push_str(" LIMIT 1");
+    let mut stmt = conn.prepare(&sql)?;
+    Ok(stmt
+        .query_row(rusqlite::params_from_iter(bind.iter()), |r| {
+            Ok(EntityRow {
+                node: crate::graph::decode_node(r, 0)?,
+                class_id: r.get(17)?,
+                merged_into: r.get(18)?,
+            })
+        })
+        .optional()?)
+}
+
+/// Number of live entity nodes of `org_id` (for the quota check).
+pub fn count_entities(conn: &Connection, org_id: &str) -> UaResult<i64> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM graph_nodes WHERE org_id = ?1 AND kind = 'entity' AND archived_at IS NULL",
+        params![org_id],
+        |r| r.get(0),
+    )?)
+}

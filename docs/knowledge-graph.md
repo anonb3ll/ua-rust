@@ -185,6 +185,14 @@ external id still resolves. Its aliases and facts are re-pointed by new rows,
 with the old rows closed. **Unmerge** closes the `same_as` edge and restores
 the closed rows, all in one transaction, with `agent.kg.entity_unmerged`.
 
+In K2a, `kg_entity_upsert` runs tiers 1 and 2 and `kg_entity_get` reads an
+entity. Two rules settled there: keys are only given to organization-visible
+entities (so a key match never reveals a private or team entity), and when
+the caller gives keys and none matches, an entity that carries keys of its
+own is not a tier-2 match. Tier 2 matches the exact class only; when several
+entities match, the new entity is created and the matches are returned as
+`candidates` until tiers 3 and 4 land (K7).
+
 Who may merge: the resolver (automatic tiers), or an agent or person with
 write access to every fact being moved. A merge whose facts the caller cannot
 all see is refused (`merge_scope_denied`), so a merge cannot be used to probe

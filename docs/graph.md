@@ -182,9 +182,15 @@ rebuilds both tables once to extend the closed lists. Node kinds add
 may carry `world_from`, `world_to` and `confidence`), `refers_to`, `same_as`,
 `derived_from` and `member_of`; `state = 'proposed'` is allowed for `fact` and
 `same_as` as well as `contradicts`. The Rust kind enums, the endpoint matrix
-and the writers for these kinds arrive with the slices that use them (K2
-onward); until then nothing writes them. The rebuild keeps every row, id,
-index and trigger, and checks `PRAGMA foreign_key_check` before it commits.
+and the writers for these kinds arrive with the slices that use them. The
+rebuild keeps every row, id, index and trigger, and checks
+`PRAGMA foreign_key_check` before it commits.
+
+Entity nodes (K2a) are written only by `ua-graph`'s `entity` module, never by
+the generic node tools: `external_id` is `<Class>:<ULID>`, and names live in
+`graph_node_aliases` (`kg.v2.aliases`; `label`, `alias` or `key`, retired
+rather than deleted, keys unique among an organization's live keys and only
+on organization-visible entities).
 
 ## Provenance and temporal validity
 

@@ -187,6 +187,7 @@ const TENANT: &[&str] = &[
     // birth, triggers from `organization.v1.kg`
     "kg_classes",
     "kg_predicates",
+    "graph_node_aliases",
     // the principal name timeline (`identity.v1.store`): org_id and both
     // triggers from birth
     "principal_names",
@@ -241,7 +242,7 @@ const TENANT: &[&str] = &[
 /// is empty and the guard now holds every tenant table to the full check.
 const TENANT_MISSING_ORG_ID: &[&str] = &[];
 
-const DERIVED_INDEX: &[&str] = &["task_fts", "memory_fts"];
+const DERIVED_INDEX: &[&str] = &["task_fts", "memory_fts", "graph_node_aliases_fts"];
 
 /// FTS5 shadow tables are `<index>_<suffix>`.
 const FTS_SHADOW_SUFFIXES: &[&str] = &["data", "idx", "content", "docsize", "config"];
@@ -972,6 +973,8 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         "dispatch_run_halts",
         "kg_classes",
         "kg_predicates",
+        "graph_node_aliases",
+        "graph_node_aliases_fts",
     ];
     let without_people = |l: Lists<'static>| -> Vec<String> {
         problems(&conn, &l)
