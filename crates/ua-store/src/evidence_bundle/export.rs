@@ -954,6 +954,28 @@ impl<'a> IdMapper<'a> {
     }
 }
 
+/// Whether a `sdk.*` row in the `default` ledger partition provably belongs to
+/// `default` rather than a legacy pre-upgrade non-default organization whose
+/// `evidence_append` calls previously landed in `default`.
+///
+/// 1. A ledger-stamped `actor.org_id` (slice I7e) or explicit payload `org_id`
+///    decides authoritatively (`default` -> true, anything else -> false).
+/// 2. Legacy rows without `actor.org_id` / `org_id` qualify only when their
+///    originator is uniquely owned by `default` in the frozen snapshot
+///    (`sdk_originators`); ambiguous or foreign originators stay bare hash
+///    stubs so ORG-EVENT-DEFAULT is never broken.
+fn sdk_row_owned_by_default(payload: &str, orig: Option<&str>, snapshot: &ExportSnapshot) -> bool {
+    if let Ok(p) = parse_strict_json(payload) {
+        if let Some(actor_org) = p.get("actor").and_then(|a| a.get("org_id")).and_then(Value::as_str) {
+            return actor_org == DEFAULT_ORG;
+        }
+        if let Some(row_org) = p.get("org_id").and_then(Value::as_str) {
+            return row_org == DEFAULT_ORG;
+        }
+    }
+    orig.is_some_and(|label| snapshot.owns("sdk_originators", label))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_redacted_stub(
     seq: Option<i64>,
@@ -1260,7 +1282,10 @@ fn collect_ledger_events(
                     LedgerEgressAction::RedactToHashOnly(class) => {
                         redacted_events += 1;
                         redacted_ulids.insert(ulid.clone());
-                        if class == CLASS_UNLISTED_PAYLOAD
+                        let sdk_owned = target_org != DEFAULT_ORG
+                            || sdk_row_owned_by_default(&payload, orig.as_deref(), snapshot);
+                        if sdk_owned
+                            && class == CLASS_UNLISTED_PAYLOAD
                             && channel.starts_with("sdk.")
                             && is_safe_label(&channel)
                             && find_forbidden_in_text(&channel).is_none()

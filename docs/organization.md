@@ -1413,7 +1413,9 @@ token issuance off until these proofs pass.
   `revoked`, `consumed`, `restored`) are partitioned per organization
   (`#3155`) and carry each organization's repository, policy reference, reason
   and acting originator inside its own ledger partition, never in `default`'s
-  ledger; `agent.approval.refused` is likewise partitioned per organization
+  ledger (an unrestricted hub operator may still inspect non-default partitions
+  through `event_log_query`, matching the `org.rs` precedent);
+  `agent.approval.refused` is likewise partitioned per organization
   (`#3106`). Replies keep
   their shape (no `org_id`). The importer has no mapping for the table.
 - Tool-call telemetry: `organization.v1.tools.tool_calls` gives

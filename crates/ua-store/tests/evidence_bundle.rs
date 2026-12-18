@@ -14630,3 +14630,130 @@ fn client_asserted_sdk_rows_are_cross_checked_against_stubs() {
     check_refused("mismatched org_id", &|r| r.org_id = "other-org".into());
     check_refused("mismatched created_at", &|r| r.created_at = "2020-01-01T00:00:00Z".into());
 }
+
+/// `#3155` B1 regression: a pre-upgrade non-default `sdk.*` row sitting in the
+/// `default` ledger partition must NOT become a `client_asserted` evidence row
+/// in a `default` organization bundle (no foreign `author:` label or channel
+/// leak), while a default-owned `sdk.*` row still emits its metadata row.
+#[test]
+fn legacy_foreign_sdk_row_in_default_partition_stays_bare_stub_in_default_org_bundle() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_dir, db) = open_test_db();
+    db.write(|tx| {
+        tx.execute_batch(
+            "INSERT OR IGNORE INTO orgs (id, slug, display_name, created_at)
+             VALUES ('org-b', 'org-b', 'Org B', '2026-11-20T00:00:00Z');
+             CREATE TABLE IF NOT EXISTS agents (org_id TEXT NOT NULL, label TEXT NOT NULL);
+             INSERT INTO agents (org_id, label) VALUES ('default', 'def-agent-only'), ('org-b', 'orgb-secret-agent');",
+        )?;
+        key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-25T00:00:00Z", None)?;
+        // 1. Legacy pre-upgrade org-b sdk.* row sitting in the default partition (no actor.org_id).
+        append_legacy_actor_row(
+            tx,
+            "default",
+            "sdk.orgb_private_channel",
+            &json!({ "note": "org-b-secret-body" }),
+            "orgb-secret-agent",
+        );
+        // 2. Legacy default-only sdk.* row in default partition (uniquely owned by default).
+        append_legacy_actor_row(
+            tx,
+            "default",
+            "sdk.default_legacy",
+            &json!({ "note": "default-legacy-body" }),
+            "def-agent-only",
+        );
+        // 3. Post-I7e default sdk.* row carrying stamped actor.org_id = "default".
+        append_legacy_actor_row(
+            tx,
+            "default",
+            "sdk.default_stamped",
+            &json!({
+                "note": "default-stamped-body",
+                "actor": { "org_id": "default", "kind": "agent", "id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b" }
+            }),
+            "shared-builder",
+        );
+        Ok(())
+    })
+    .unwrap();
+
+    let cp_id = db
+        .write(|tx| {
+            let head: String = tx.query_row(
+                "SELECT entry_hash FROM event_log WHERE entry_hash IS NOT NULL ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?;
+            let mut chain = String::new();
+            let mut count = 0i64;
+            let mut stmt = tx.prepare(
+                "SELECT entry_hash FROM event_log WHERE org_id = 'default' AND entry_hash IS NOT NULL ORDER BY seq ASC",
+            )?;
+            for h in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                chain = org_chain_fold(&chain, &h?);
+                count += 1;
+            }
+            drop(stmt);
+            let cp = Checkpoint {
+                checkpoint_id: "cp-default-b1".into(),
+                class: CheckpointClass::Org,
+                org_id: Some("default".into()),
+                window: Some(Window {
+                    start: "2026-01-01T00:00:00Z".into(),
+                    end: "2027-01-01T00:00:00Z".into(),
+                }),
+                seq: None,
+                hash: None,
+                global_from_hash: Some(GENESIS_HASH.into()),
+                global_head_hash: Some(head),
+                org_row_count: Some(count),
+                org_chain_hash: Some(chain),
+                key_id: FIXTURE_KEY_ID.into(),
+                signed_at: "2026-11-25T12:00:00Z".into(),
+            };
+            let digest = checkpoint_write(tx, &cp, "2026-11-25T12:00:00Z")?;
+            checkpoint_attach(tx, &cp.checkpoint_id, &sign_hex_digest(&sk, &digest))?;
+            snapshot_checkpoint(tx, &cp.checkpoint_id, "2026-11-25T12:00:00Z")?;
+            Ok(cp.checkpoint_id)
+        })
+        .unwrap();
+
+    let out = tempdir().unwrap();
+    let def_dir = out.path().join("default_org");
+    export_signed(&db, &cp_id, &def_dir, &sk);
+    assert!(verify_bundle_dir(&def_dir, &trust).unwrap().ok);
+
+    let rows_raw = std::fs::read_to_string(def_dir.join("evidence/rows.jsonl")).unwrap();
+    assert!(
+        !rows_raw.contains("orgb-secret-agent"),
+        "foreign originator leaked into default rows.jsonl: {rows_raw}"
+    );
+    assert!(
+        !rows_raw.contains("sdk.orgb_private_channel"),
+        "foreign sdk channel leaked into default rows.jsonl: {rows_raw}"
+    );
+    assert!(!rows_raw.contains("org-b-secret-body"));
+    let rows: Vec<EvidenceRow> =
+        rows_raw.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect();
+    let kinds: Vec<&str> = rows.iter().map(|r| r.kind.as_str()).collect();
+    assert!(kinds.contains(&"sdk.default_legacy"), "default-only legacy sdk row missing: {rows:?}");
+    assert!(kinds.contains(&"sdk.default_stamped"), "stamped default sdk row missing: {rows:?}");
+    assert!(
+        !kinds.contains(&"sdk.orgb_private_channel"),
+        "legacy foreign sdk row must stay a bare stub: {rows:?}"
+    );
+
+    // All three sdk.* ledger rows are still present as redacted unlisted_payload stubs.
+    let ledger_raw = std::fs::read_to_string(def_dir.join("ledger/events.jsonl")).unwrap();
+    let events: Vec<BundleLedgerEvent> = ledger_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let stubs: Vec<&BundleLedgerEvent> = events.iter().filter(|e| e.redacted).collect();
+    assert_eq!(stubs.len(), 3, "{stubs:?}");
+    assert!(stubs.iter().all(|e| e.redacted_class.as_deref() == Some(CLASS_UNLISTED_PAYLOAD)));
+}
