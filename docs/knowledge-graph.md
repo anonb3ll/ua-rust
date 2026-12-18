@@ -181,9 +181,19 @@ stops at the first tier that decides:
 **Merging never deletes.** A merge asserts an active `same_as` edge from the
 merged node to the survivor and sets `merged_into` on the merged node. Reads
 follow `merged_into` (one hop; chains are collapsed on merge), so the old
-external id still resolves. Its aliases and facts are re-pointed by new rows,
-with the old rows closed. **Unmerge** closes the `same_as` edge and restores
-the closed rows, all in one transaction, with `agent.kg.entity_unmerged`.
+external id still resolves. Its names and facts are re-pointed by new rows,
+with the old rows closed: each live name is retired and copied to the
+survivor (its label becomes an alias there; a name the survivor already
+carries is not copied), and each live fact is closed and re-written on the
+survivor with its live sources copied. A fact between the two entities, or
+one the survivor already carries, is closed without a successor. **Unmerge**
+closes the `same_as` edge, clears `merged_into` and writes the merged
+entity's names and facts back on it, all in one transaction, with
+`agent.kg.entity_unmerged`. Names, facts and sources are never reopened, so
+the restored rows are new rows; `kg_merge_moves` records what each merge
+moved, so an unmerge restores exactly that. A moved fact closed after the
+merge (invalidated, rejected) stays closed history, and facts asserted on the
+survivor after the merge stay on the survivor.
 
 In K2a, `kg_entity_upsert` runs tiers 1 and 2 and `kg_entity_get` reads an
 entity. Two rules settled there: keys are only given to organization-visible
@@ -201,6 +211,17 @@ Who may merge: the resolver (automatic tiers), or an agent or person with
 write access to every fact being moved. A merge whose facts the caller cannot
 all see is refused (`merge_scope_denied`), so a merge cannot be used to probe
 hidden facts.
+
+Shipped in K2b (`kg.v4.merges`, tools `kg_entity_merge`, `kg_entity_unmerge`):
+both need reviewer authority (operator, or an organization owner/admin, as
+`kg_fact_review`); the two entities must be visible, live, unmerged, of
+related classes and in the same visibility partition (visibility, team,
+owner), so a merge never publishes a private entity's names or facts
+(`merge_visibility_mismatch`); at most 1000 live facts and 1000 live names
+move in one merge (`merge_too_large`). An entity whose survivor has itself
+been merged since is unmerged after that survivor (`survivor_merged`).
+Cardinality-one conflict routing is not run on the facts a merge brings
+together; reviewing those conflicts is part of K7.
 
 ## Facts
 
@@ -543,7 +564,8 @@ the C1 benchmark floor is re-run on the PR.
   `graph_edge_sources`, `kg_literals`, `kg_ingest_log`, and the embedding
   tables for entity and fact sentences. K3 ships `kg_literals` and
   `graph_edge_sources` in the `kg.v3.facts` schema part with the
-  `organization.v1.kg_facts` tenant triggers; an entity fact uses
+  `organization.v1.kg_facts` tenant triggers; K2b adds `kg_merge_moves`
+  (`kg.v4.merges`, `organization.v1.kg_merges`); an entity fact uses
   `graph_edges(kind = 'fact')` with `assertion_scope = predicate_id` so
   distinct predicates between the same endpoints coexist.
 - `GraphRepo` gains the matching primitives; `ua-graph` keeps the

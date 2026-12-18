@@ -27,9 +27,10 @@
 //!    bracket-quoted identifiers (including Rust-escaped `\"` / `\'`), any
 //!    `<schema>.` prefix, and Rust string line continuations. Allowed ONLY at
 //!    exact sanctioned sites:
-//!    - `crates/ua-store/src/graph.rs`: 1 `UPDATE graph_nodes`
-//!      (`update_node_mutable`) and 2 `UPDATE graph_edges` (`close_edge` +
-//!      `update_edge_weight`).
+//!    - `crates/ua-store/src/graph.rs`: 2 `UPDATE graph_nodes`
+//!      (`update_node_mutable`, and `set_entity_merged_into` for the
+//!      knowledge-graph entity merge, which no generic tool reaches) and 2
+//!      `UPDATE graph_edges` (`close_edge` + `update_edge_weight`).
 //!    - `crates/ua-graph/src/schema.rs`: 3 `INSERT INTO graph_org_counts ...
 //!      ON CONFLICT ... DO UPDATE` (`graph.v2.counters` backfill + two
 //!      `AFTER INSERT` triggers).
@@ -864,8 +865,9 @@ fn graph_table_updates_only_exist_in_sanctioned_primitives() {
 
     assert!(violations.is_empty(), "graph update guard violations:\n{}", violations.join("\n"));
     assert_eq!(
-        store_node_updates, 1,
-        "expected exactly 1 UPDATE graph_nodes in crates/ua-store/src/graph.rs (update_node_mutable), found {store_node_updates}"
+        store_node_updates, 2,
+        "expected exactly 2 UPDATE graph_nodes in crates/ua-store/src/graph.rs (update_node_mutable + \
+         set_entity_merged_into), found {store_node_updates}"
     );
     assert_eq!(
         store_edge_updates, 2,

@@ -15,6 +15,7 @@
 
 pub mod entity;
 pub mod facts;
+pub mod merge;
 pub mod ontology;
 pub mod query;
 pub mod schema;
