@@ -43,10 +43,11 @@ pub enum NodeKind {
     VaultNote,
     Approval,
     PolicyRevision,
+    Entity,
 }
 
 impl NodeKind {
-    pub const ALL: [NodeKind; 13] = [
+    pub const ALL: [NodeKind; 14] = [
         NodeKind::Agent,
         NodeKind::Person,
         NodeKind::Skill,
@@ -60,6 +61,7 @@ impl NodeKind {
         NodeKind::VaultNote,
         NodeKind::Approval,
         NodeKind::PolicyRevision,
+        NodeKind::Entity,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -77,6 +79,7 @@ impl NodeKind {
             NodeKind::VaultNote => "vault_note",
             NodeKind::Approval => "approval",
             NodeKind::PolicyRevision => "policy_revision",
+            NodeKind::Entity => "entity",
         }
     }
 
@@ -95,6 +98,7 @@ impl NodeKind {
             "vault_note" => Ok(Self::VaultNote),
             "approval" => Ok(Self::Approval),
             "policy_revision" => Ok(Self::PolicyRevision),
+            "entity" => Ok(Self::Entity),
             other => Err(UaError::invalid(format!("unknown graph node kind {other:?}"))),
         }
     }
@@ -135,10 +139,11 @@ pub enum EdgeKind {
     Evidence,
     Extends,
     Derives,
+    RefersTo,
 }
 
 impl EdgeKind {
-    pub const ALL: [EdgeKind; 25] = [
+    pub const ALL: [EdgeKind; 26] = [
         EdgeKind::DependsOn,
         EdgeKind::SubtaskOf,
         EdgeKind::ServesGoal,
@@ -164,6 +169,7 @@ impl EdgeKind {
         EdgeKind::Evidence,
         EdgeKind::Extends,
         EdgeKind::Derives,
+        EdgeKind::RefersTo,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -193,6 +199,7 @@ impl EdgeKind {
             EdgeKind::Evidence => "evidence",
             EdgeKind::Extends => "extends",
             EdgeKind::Derives => "derives",
+            EdgeKind::RefersTo => "refers_to",
         }
     }
 
@@ -223,6 +230,7 @@ impl EdgeKind {
             "evidence" => Ok(Self::Evidence),
             "extends" => Ok(Self::Extends),
             "derives" => Ok(Self::Derives),
+            "refers_to" => Ok(Self::RefersTo),
             other => Err(UaError::invalid(format!("unknown graph edge kind {other:?}"))),
         }
     }
@@ -261,6 +269,7 @@ impl EdgeKind {
             }
             EdgeKind::Extends => matches!((src, dst), (MemoryNote, MemoryNote)),
             EdgeKind::Derives => matches!((src, dst), (MemoryNote, MemoryNote)),
+            EdgeKind::RefersTo => matches!((src, dst), (MemoryEntity, Entity)),
         }
     }
 

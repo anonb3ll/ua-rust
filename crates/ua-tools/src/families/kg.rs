@@ -290,7 +290,32 @@ async fn handle_entity_upsert(ctx: ToolCtx, a: EntityUpsertArgs) -> UaResult<Val
         scope: caller_scope(&ctx),
         max_nodes_per_org: ctx.hub.cfg().graph_max_nodes_per_org,
     };
-    ctx.hub.db().write_async(move |tx| Ok(json!(entity::resolve_or_create(tx, req)?))).await
+    let org_id = ctx.caller.org_id.clone();
+    let now = ctx.hub.cfg().clock.now();
+    let max_nodes = ctx.hub.cfg().graph_max_nodes_per_org;
+    let max_edges = ctx.hub.cfg().graph_max_edges_per_org;
+    let max_live = ctx.hub.cfg().graph_max_live_edges_per_node;
+    ctx.hub
+        .db()
+        .write_async(move |tx| {
+            let res = entity::resolve_or_create(tx, req)?;
+            if res.entity.visibility == Visibility::Org.as_str()
+                && let Err(err) = ua_graph::projection::reconcile_mentions_for_entity(
+                    tx,
+                    &org_id,
+                    &res.entity.id,
+                    &now,
+                    max_nodes,
+                    max_edges,
+                    max_live,
+                )
+                && !matches!(err.reason_code(), Some("graph_quota_exceeded" | "node_edge_limit_exceeded"))
+            {
+                return Err(err);
+            }
+            Ok(json!(res))
+        })
+        .await
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
