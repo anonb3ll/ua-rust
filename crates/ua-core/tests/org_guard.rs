@@ -156,9 +156,12 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // row's organization (the membership's, the created organization's, or
     // the default organization for the hub-global `users` row).
     ("ua-store/src/people.rs", "org_id", 1),
-    // `ua_store::sync_guard::enforce_in_tx` (task #3119): override event lands
+    // `ua-store::sync_guard::enforce_in_tx` (task #3119): override event lands
     // on the replaced source's organization ledger.
     ("ua-store/src/sync_guard.rs", "org", 1),
+    // `ua_store::kg::record_kg_event` (task #3145): knowledge-graph fact
+    // events land on the affected organization's ledger partition.
+    ("ua-store/src/kg.rs", "org_id", 1),
     // `approvals.rs` (task #3106): approval events (`requested`, `consumed`,
     // `resolved`, `refused`) are written to the approval row's organization.
     ("ua-tools/src/approvals.rs", "org", 3),

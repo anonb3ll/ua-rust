@@ -188,6 +188,8 @@ const TENANT: &[&str] = &[
     "kg_classes",
     "kg_predicates",
     "graph_node_aliases",
+    "graph_edge_sources",
+    "kg_literals",
     // the principal name timeline (`identity.v1.store`): org_id and both
     // triggers from birth
     "principal_names",
@@ -974,6 +976,8 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         "kg_classes",
         "kg_predicates",
         "graph_node_aliases",
+        "graph_edge_sources",
+        "kg_literals",
         "graph_node_aliases_fts",
     ];
     let without_people = |l: Lists<'static>| -> Vec<String> {
