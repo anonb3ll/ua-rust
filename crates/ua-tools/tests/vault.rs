@@ -788,3 +788,167 @@ async fn okf_front_matter_flows_from_vault_to_memory_reads() {
     let stale = items.iter().find(|i| i["title"] == "Stale").unwrap();
     assert_eq!(stale["okf"]["stale"], true);
 }
+
+#[tokio::test]
+async fn vault_write_and_move_index_links_to_and_vault_query_uses_seed_expand() {
+    let t = T::new();
+    let a = agent("builder-1");
+    let op = human();
+
+    // Write `Rust.md` and `Ownership.md` BEFORE `Cargo.md` to prove forward-reference backfill.
+    t.ok(
+        &a,
+        "vault_write",
+        json!({"path": "Wiki/Rust.md", "content": "# Rust language\nRust is fast. See [[Cargo]].\n"}),
+    )
+    .await;
+    t.ok(
+        &a,
+        "vault_write",
+        json!({"path": "Wiki/Ownership.md", "content": "# Ownership\nA rust idea. See [[Cargo]] and [[Rust]].\n"}),
+    )
+    .await;
+    t.ok(&a, "vault_write", json!({"path": "Wiki/Cargo.md", "content": "# Cargo\nThe build tool.\n"})).await;
+    t.ok(&a, "vault_write", json!({"path": "Wiki/Island.md", "content": "# Island\nUnrelated text.\n"}))
+        .await;
+
+    // Verify `vault_note` nodes and `links_to` edges are indexed in the graph store.
+    let cargo_node =
+        t.ok(&a, "graph_node_get", json!({"kind": "vault_note", "external_id": "Wiki/Cargo.md"})).await;
+    assert_eq!(cargo_node["node"]["kind"], "vault_note");
+    assert_eq!(cargo_node["node"]["display_label"], "Cargo");
+
+    let nbs = t
+        .ok(
+            &a,
+            "graph_neighbors",
+            json!({
+                "kind": "vault_note",
+                "external_id": "Wiki/Cargo.md",
+                "direction": "in",
+                "edge_kinds": ["links_to"],
+                "node_kinds": ["vault_note"]
+            }),
+        )
+        .await;
+    assert_eq!(nbs["neighbors"].as_array().unwrap().len(), 2, "expected 2 incoming links_to: {nbs}");
+
+    // `vault_query` uses indexed `seed_expand` (`graph.source == "graph"`).
+    let q = t.ok(&a, "vault_query", json!({"query": "rust"})).await;
+    assert_eq!(q["graph"]["source"], "graph", "{q}");
+    assert_eq!(q["graph"]["notes"], 4);
+    assert_eq!(q["graph"]["edges"], 3);
+    assert_eq!(q["graph"]["seeds"], 2);
+    let paths: Vec<&str> =
+        q["results"].as_array().unwrap().iter().map(|r| r["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, ["Wiki/Rust.md", "Wiki/Ownership.md", "Wiki/Cargo.md"]);
+    let cargo = &q["results"][2];
+    assert_eq!(cargo["lexical"], 0.0);
+    assert!(cargo["pagerank"].as_f64().unwrap() > 0.0);
+    assert_eq!(cargo["links_in"], 2);
+
+    // Removing a wikilink retracts (closes with `valid_to`), never deletes, the old `links_to` edge.
+    t.ok(
+        &a,
+        "vault_write",
+        json!({"path": "Wiki/Rust.md", "content": "# Rust language\nRust is fast without links.\n"}),
+    )
+    .await;
+    let nbs_after = t
+        .ok(
+            &a,
+            "graph_neighbors",
+            json!({
+                "kind": "vault_note",
+                "external_id": "Wiki/Cargo.md",
+                "direction": "in",
+                "edge_kinds": ["links_to"],
+                "node_kinds": ["vault_note"]
+            }),
+        )
+        .await;
+    assert_eq!(nbs_after["neighbors"].as_array().unwrap().len(), 1);
+    let closed_count: i64 = t
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM graph_edges WHERE kind = 'links_to' AND valid_to IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(closed_count, 1, "retracted links_to edge must remain in history");
+
+    // Moving a note archives the old `vault_note` node and indexes the destination.
+    t.ok(&op, "vault_move", json!({"source": "Wiki/Cargo.md", "destination": "Wiki/CargoRenamed.md"})).await;
+    let old_err =
+        t.err(&a, "graph_node_get", json!({"kind": "vault_note", "external_id": "Wiki/Cargo.md"})).await;
+    assert_eq!(old_err.code(), "not_found");
+    let moved_node = t
+        .ok(&a, "graph_node_get", json!({"kind": "vault_note", "external_id": "Wiki/CargoRenamed.md"}))
+        .await;
+    assert_eq!(moved_node["node"]["kind"], "vault_note");
+}
+
+#[tokio::test]
+async fn sync_vault_graph_enforces_3119_failsafe_and_ledgers_forced_override() {
+    let t = T::new();
+    let op = human();
+
+    let mut hub_body = String::from("# Hub\n");
+    for i in 0..12 {
+        t.put(&format!("Wiki/Leaf{i}.md"), &format!("# Leaf {i}\nBody {i}.\n"));
+        hub_body.push_str(&format!("- [[Leaf{i}]]\n"));
+    }
+    t.put("Wiki/Hub.md", &hub_body);
+
+    // First full sync indexes all 13 notes and 12 `links_to` edges.
+    let first = ua_tools::families::vault::graph_index::sync_vault_for_hub(&t.hub, &op, false).unwrap();
+    assert_eq!(first.notes_seen, 13);
+    assert_eq!(first.nodes_created, 13);
+    assert_eq!(first.edges_created, 12);
+    assert!(!first.forced);
+
+    // Second sync with unchanged disk is strictly idempotent.
+    let second = ua_tools::families::vault::graph_index::sync_vault_for_hub(&t.hub, &op, false).unwrap();
+    assert_eq!(second.nodes_created, 0);
+    assert_eq!(second.nodes_updated, 0);
+    assert_eq!(second.edges_created, 0);
+    assert_eq!(second.edges_retracted, 0);
+
+    // Clearing Hub's links would close 12 of 12 (100% > 10 and > 75%): refused without force!
+    t.put("Wiki/Hub.md", "# Hub\nAll links removed.\n");
+    let err = ua_tools::families::vault::graph_index::sync_vault_for_hub(&t.hub, &op, false).unwrap_err();
+    assert_eq!(err.reason_code(), Some("ingest_failsafe_triggered"));
+    let still_live: i64 = t
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM graph_edges WHERE kind = 'links_to' AND valid_to IS NULL",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(still_live, 12, "refused sync must leave all live edges intact");
+
+    // Passing force=true overrides the fail-safe, retracts all 12 edges, and records the override event.
+    let forced = ua_tools::families::vault::graph_index::sync_vault_for_hub(&t.hub, &op, true).unwrap();
+    assert!(forced.forced);
+    assert_eq!(forced.edges_retracted, 12);
+    let override_events: i64 = t
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.vault.graph_sync_forced'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(override_events, 1, "forced fail-safe override must be ledgered");
+}

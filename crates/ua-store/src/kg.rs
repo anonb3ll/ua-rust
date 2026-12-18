@@ -1006,6 +1006,86 @@ pub fn count_entities(conn: &Connection, org_id: &str) -> UaResult<i64> {
     )?)
 }
 
+// ---------------------------------------------------------------------------
+// Vault graph indexing helpers (graph.md C2 / K4 slice 1, task #3146)
+// ---------------------------------------------------------------------------
+
+/// Live (unarchived) `vault_note` nodes `(id, external_id, display_label)` of
+/// `org_id`, ordered deterministically by `external_id`.
+pub fn live_vault_note_nodes(
+    conn: &Connection,
+    org_id: &str,
+) -> UaResult<Vec<(String, String, Option<String>)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, external_id, display_label FROM graph_nodes \
+         WHERE org_id = ?1 AND kind = 'vault_note' AND archived_at IS NULL \
+         ORDER BY external_id ASC",
+    )?;
+    let rows = stmt.query_map(params![org_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Live (`valid_to IS NULL`, `state = 'active'`) outgoing `links_to` edges
+/// `(edge_id, dst_id)` from `src_node_id` in `org_id` under `assertion_scope`.
+pub fn live_vault_links_from(
+    conn: &Connection,
+    org_id: &str,
+    src_node_id: &str,
+    assertion_scope: &str,
+) -> UaResult<Vec<(String, String)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, dst_id FROM graph_edges \
+         WHERE org_id = ?1 AND src_id = ?2 AND kind = 'links_to' \
+           AND assertion_scope = ?3 AND state = 'active' AND valid_to IS NULL \
+         ORDER BY asserted_at DESC, id ASC",
+    )?;
+    let rows = stmt.query_map(params![org_id, src_node_id, assertion_scope], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// All live `links_to` edges `(edge_id, src_id, dst_id)` of `org_id` in
+/// `assertion_scope` (used by full-vault sync to compute closing counts for
+/// the `#3119` fail-safe guard before mutating any row).
+pub fn live_vault_links_in_scope(
+    conn: &Connection,
+    org_id: &str,
+    assertion_scope: &str,
+) -> UaResult<Vec<(String, String, String)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, src_id, dst_id FROM graph_edges \
+         WHERE org_id = ?1 AND kind = 'links_to' \
+           AND assertion_scope = ?2 AND state = 'active' AND valid_to IS NULL \
+         ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map(params![org_id, assertion_scope], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// All live `links_to` edge ids touching `node_id` (outgoing or incoming) in
+/// `org_id` under `assertion_scope`.
+pub fn live_vault_links_touching(
+    conn: &Connection,
+    org_id: &str,
+    node_id: &str,
+    assertion_scope: &str,
+) -> UaResult<Vec<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id FROM graph_edges \
+         WHERE org_id = ?1 AND kind = 'links_to' AND assertion_scope = ?2 \
+           AND state = 'active' AND valid_to IS NULL \
+           AND (src_id = ?3 OR dst_id = ?3) \
+         ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map(params![org_id, assertion_scope, node_id], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 #[cfg(test)]
 mod tests {
     use rusqlite::types::Value as SqlValue;
