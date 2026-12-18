@@ -146,13 +146,25 @@ What an `org` bundle still exposes, because the ledger rows must hash:
   Until `org_guard` admits another organization's ledger, the hub writes
   remaining unconverted families (memory, graph, tokens, and pre-migration
   historical approval/deliverable rows) to the default organization's ledger.
-  New `agent.approval.*` (#3106) and `agent.deliverable.*` (#3107) events are
-  written to the affected row's own organization ledger and never enter a
+  New `agent.approval.*` (#3106), `agent.deliverable.*` (#3107),
+  `agent.github.policy_authorization.*` (#3155), `agent.task.workflow`
+  (#3155), and client `sdk.*` (`evidence_append`, #3155) events are written to
+  the affected row's own organization ledger and never enter a
   default-organization `org` bundle (not even as stubs). For remaining
   `ORG-EVENT-DEFAULT` rows and any pre-migration foreign rows in `default`, a
   default-organization `org` bundle stubs, as `cross_org_events`, every row the
-  allow-list would export that is not provably the default organization's. One
-  ownership rule decides, from
+  allow-list would export that is not provably the default organization's.
+
+  Organizations may also export an unsigned `ua.evidence.bundle.v2` `org`
+  bundle directly over MCP/HTTP via the read-only `evidence_bundle_export`
+  tool (`#3155`, capped at 2 MiB inline). Access is gated by the handler's
+  `require_org_operator(..., OrgRole::Auditor, &org)` authority check (verified
+  humans holding `OrgOwner`, `OrgAdmin`, or `Auditor` in the caller's
+  organization, or hub `Operator` in `default`; all agents are refused by the
+  handler while preserving the `Developer ⊇ Reviewer` profile ladder). Client `sdk.*` rows remain stubbed whole in
+  `ledger/events.jsonl` (`unlisted_payload`) while emitting a server-derived,
+  metadata-only `client_asserted` provenance row in `evidence/rows.jsonl`
+  carrying zero client payload text. One ownership rule decides, from
   recorded facts only and never from live tables:
   1. a payload `org_id` decides;
   2. hub-level configuration (policy revisions, the MCP registry, OAuth,
