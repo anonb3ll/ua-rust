@@ -40,6 +40,7 @@ pub mod connect_probe;
 pub mod families;
 pub mod grant;
 pub mod hub;
+pub mod kg_bench;
 pub mod people;
 pub mod policy;
 pub mod registry;
