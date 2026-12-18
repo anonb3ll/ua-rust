@@ -693,6 +693,36 @@ async fn a_receipt_naming_another_organizations_note_is_never_replayed() {
     );
 }
 
+/// With an active embedder, replaying a create's `idempotency_key` returns the
+/// exact cached receipt without overwriting `similar` with the just-created
+/// note itself (task #3162).
+#[tokio::test]
+async fn idempotent_replay_preserves_original_similar_with_active_embedder() {
+    register_embedder(std::sync::Arc::new(ConceptEmbedder));
+    let h = H::with_model(MODEL);
+    let a = agent(DEFAULT_ORG);
+
+    // 1. First create with no prior similar notes: replay keeps `similar: []`.
+    let first_args = json!({ "content": "apple orchard note", "idempotency_key": "idem-embed-1" });
+    let first = h.ok(&a, "memory_save", first_args.clone()).await;
+    assert_eq!(first["similar"], json!([]));
+    let first_replay = h.ok(&a, "memory_save", first_args).await;
+    assert_eq!(
+        first_replay, first,
+        "idempotent replay must not self-match the newly created note in `similar`"
+    );
+
+    // 2. Second create that matches the first note in `similar`: replay keeps the
+    //    exact initial `similar` list (only the first note, never itself).
+    let second_args = json!({ "content": "banana fruit harvest", "idempotency_key": "idem-embed-2" });
+    let second = h.ok(&a, "memory_save", second_args.clone()).await;
+    let sim = second["similar"].as_array().unwrap();
+    assert_eq!(sim.len(), 1, "expected only the prior similar note: {second}");
+    assert_eq!(sim[0]["id"], first["id"]);
+    let second_replay = h.ok(&a, "memory_save", second_args).await;
+    assert_eq!(second_replay, second, "idempotent replay must return the exact first receipt");
+}
+
 // --- exports -----------------------------------------------------------------------------------
 
 /// A file export lands in the hub's shared workspace, so another

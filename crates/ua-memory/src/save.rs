@@ -357,21 +357,13 @@ pub async fn save(db: &Db, cfg: &Config, caller: &Caller, req: SaveRequest) -> U
     let org = caller.org_id.clone();
     let caller = caller.clone();
     let m = identity.clone();
-    let creating = p.id.is_none();
-    let redacted = p.redacted;
     let cfg_write = cfg.clone();
     let outcome = db
         .write_async(move |tx| {
-            write(tx, &cfg_write, &caller, p, create_vecs.map(|(v, chunks)| (m, v, chunks)))
+            write(tx, &cfg_write, &caller, p, create_vecs.map(|(v, chunks)| (m, v, chunks)), similar)
         })
         .await?;
-    let mut result = outcome.result;
-    if creating && result.get("similar").is_some() {
-        result["similar"] = json!(similar);
-    }
-    if redacted > 0 {
-        result["redacted"] = json!(redacted);
-    }
+    let result = outcome.result;
 
     // Update: embed the committed text (single vector plus chunks for long
     // notes), and store the vectors only if the note still holds that text.
@@ -596,6 +588,7 @@ fn write(
     caller: &Caller,
     p: Prepared,
     vectors: Option<CreateVectors>,
+    similar: Vec<Value>,
 ) -> UaResult<Outcome> {
     note::require_org(tx, &caller.org_id)?;
     // Every note this save reads (its target, a linked note, a receipt's
@@ -609,7 +602,7 @@ fn write(
     let ts = cfg.clock.now();
     match p.id.clone() {
         Some(id) => update(tx, cfg, caller, &scope, p, &id, &ts),
-        None => create(tx, cfg, caller, &scope, p, vectors, &ts),
+        None => create(tx, cfg, caller, &scope, p, vectors, similar, &ts),
     }
 }
 
@@ -844,7 +837,10 @@ fn update(
         }),
         &caller.label,
     )?;
-    let result = json!({ "id": id, "created": false, "revision": revision });
+    let mut result = json!({ "id": id, "created": false, "revision": revision });
+    if p.redacted > 0 {
+        result["redacted"] = json!(p.redacted);
+    }
     record_idempotency(tx, caller, &p, &result, ts)?;
     let changed =
         (old.title.as_deref(), old.content.as_str()) != (saved.title.as_deref(), saved.content.as_str());
@@ -945,6 +941,7 @@ fn new_note_id(tx: &WriteTx<'_>) -> UaResult<String> {
     Err(UaError::internal("could not allocate a memory note id"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create(
     tx: &mut WriteTx<'_>,
     cfg: &Config,
@@ -952,6 +949,7 @@ fn create(
     scope: &ReadScope,
     p: Prepared,
     vectors: Option<CreateVectors>,
+    similar: Vec<Value>,
     ts: &str,
 ) -> UaResult<Outcome> {
     let org = caller.org_id.as_str();
@@ -1140,9 +1138,12 @@ fn create(
         }),
         &caller.label,
     )?;
-    let mut result = json!({ "id": id, "created": true, "similar": [], "revision": revision });
+    let mut result = json!({ "id": id, "created": true, "similar": similar, "revision": revision });
     if let Some(sid) = &p.supersedes {
         result["supersedes"] = json!(sid);
+    }
+    if p.redacted > 0 {
+        result["redacted"] = json!(p.redacted);
     }
     record_idempotency(tx, caller, &p, &result, ts)?;
     Ok(Outcome { result, embed_after: None })
