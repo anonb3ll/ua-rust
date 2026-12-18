@@ -100,6 +100,7 @@ fn ua_log_format_json_emits_valid_json_lines_on_stderr() {
     assert!(!non_empty.is_empty(), "expected JSON log lines on stderr");
 
     let mut saw_listening = false;
+    let mut saw_shutdown = false;
     for line in &non_empty {
         let v: serde_json::Value = serde_json::from_str(line)
             .unwrap_or_else(|e| panic!("stderr line is not valid JSON ({e}): {line:?}"));
@@ -109,6 +110,11 @@ fn ua_log_format_json_emits_valid_json_lines_on_stderr() {
         if v["fields"]["message"].as_str() == Some("hub listening") {
             saw_listening = true;
         }
+        if v["fields"]["message"].as_str() == Some("shutting down: draining connections and background tasks")
+        {
+            saw_shutdown = true;
+        }
     }
     assert!(saw_listening, "expected a JSON log line with message 'hub listening': {non_empty:?}");
+    assert!(saw_shutdown, "expected a JSON log line for graceful shutdown after SIGTERM: {non_empty:?}");
 }

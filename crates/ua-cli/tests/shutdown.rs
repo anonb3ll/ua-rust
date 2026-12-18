@@ -286,3 +286,35 @@ fn a_second_signal_exits_at_once_and_kills_run_groups() {
     assert!(log.contains("second signal: exiting now"), "{log}");
     assert!(gone_soon(grandchild), "grandchild {grandchild} outlived the forced exit\n{log}");
 }
+
+/// Regression for #3161: sending SIGTERM immediately upon seeing "hub listening"
+/// (with zero delay or HTTP setup) must always trigger graceful shutdown, never
+/// terminate the process with default SIGTERM disposition (status 15).
+#[test]
+fn immediate_sigterm_on_hub_listening_always_drains_cleanly() {
+    for iter in 0..5 {
+        let home = tempfile::tempdir().unwrap();
+        let (mut child, _port, reader, _listening) =
+            spawn_serve(home.path(), &[("UA_ENFORCE_AUTH", "false"), ("UA_LOG", "info")]);
+        let started = Instant::now();
+        let status = Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap();
+        assert!(status.success(), "iter {iter}: kill -TERM failed");
+        let exit = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break s;
+            }
+            if started.elapsed() > Duration::from_secs(20) {
+                let _ = child.kill();
+                panic!("iter {iter}: hub did not exit after immediate SIGTERM:\n{}", reader.join().unwrap());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        let log = reader.join().unwrap();
+        assert!(exit.success(), "iter {iter}: exit {exit:?}\n{log}");
+        assert!(
+            log.contains("shutting down: draining connections and background tasks"),
+            "iter {iter}: missing graceful shutdown log:\n{log}"
+        );
+        assert!(log.contains("hub stopped"), "iter {iter}: missing hub stopped log:\n{log}");
+    }
+}
