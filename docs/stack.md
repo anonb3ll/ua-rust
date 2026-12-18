@@ -37,7 +37,7 @@ were considered and are not used are under [Planned or not adopted](#planned-or-
 | Git | The `git` CLI, run through the workspace command runner | gix 0.90, git2 0.21 | gix cannot yet remove worktrees or run merges. |
 | HTTP client | reqwest 0.13 (rustls) | ureq 3 | rustls is now the default backend. |
 | Content extraction | dom_smoothie 0.19 + htmd 0.6 | trafilatura 0.6 | Readability-style main content, then Markdown. dom_smoothie is behind the `readability` cargo feature (on by default); without it the whole page is converted and results say `extraction: "full-page"`. |
-| Code intelligence | tree-sitter 0.27 + the Rust, Python, JavaScript, TypeScript and Go grammar crates | tree-sitter-language-pack, ast-grep-language | Five grammars, one crate each. Behind the `code-intel` cargo feature (on by default); without it the four symbol tools are not registered. |
+| Code intelligence | tree-sitter 0.27 + the Rust, Python, JavaScript, TypeScript and Go grammar crates | tree-sitter-language-pack, ast-grep-language | Five grammars, one crate each. Behind the `code-intel` cargo feature (on by default); without it the five code tools are not registered. |
 | Markdown / vault | comrak 1.0 (wikilinks, front matter) | pulldown-cmark 0.13 | Mutable AST for note rewrites. |
 | YAML | serde-saphyr 2.2 | yaml_serde 0.10 | serde_yaml is deprecated; serde_yml is unsound. |
 | Durable workflows | Hand-written state machine with SQLite checkpoints | graph-flow, apalis | No mature LangGraph equivalent. |

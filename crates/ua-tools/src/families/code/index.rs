@@ -1,4 +1,5 @@
 //! `fs_index_symbols`, `fs_list_symbols`, `fs_search_symbols`, `fs_repo_map`.
+//! The structural query tool `fs_query_ast` lives in `query_ast`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
