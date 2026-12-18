@@ -1,7 +1,8 @@
 //! Code family: symbol indexing and repository maps (`fs_*_symbols`,
-//! `fs_repo_map`), structural source queries (`fs_query_ast`), `read_image`,
-//! `format_render`, `detect_dev_servers`, `python_lint_and_format` and the
-//! offline docset tools (`dash_*`).
+//! `fs_repo_map`, `fs_index_status`, `fs_reference_candidates`), structural
+//! source queries (`fs_query_ast`), `read_image`, `format_render`,
+//! `detect_dev_servers`, `python_lint_and_format` and the offline docset tools
+//! (`dash_*`).
 //!
 //! Paths go through the workspace family's sandbox: indexing, symbol listing,
 //! structural queries and images stay inside the workspace root;
