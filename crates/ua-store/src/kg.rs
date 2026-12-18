@@ -1671,7 +1671,7 @@ pub fn insert_source(conn: &Connection, row: &KgSourceRow) -> UaResult<()> {
 pub fn sources_for_edge(conn: &Connection, org_id: &str, edge_id: &str) -> UaResult<Vec<KgSourceRow>> {
     let sql = format!(
         "SELECT {SOURCE_COLS} FROM graph_edge_sources \
-         WHERE org_id = ?1 AND edge_id = ?2 ORDER BY created_at, id"
+         WHERE org_id = ?1 AND edge_id = ?2 ORDER BY rowid"
     );
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(params![org_id, edge_id], source_row)?.collect::<rusqlite::Result<_>>()?;
@@ -1683,7 +1683,7 @@ pub fn sources_for_edge(conn: &Connection, org_id: &str, edge_id: &str) -> UaRes
 pub fn sources_for_literal(conn: &Connection, org_id: &str, literal_id: &str) -> UaResult<Vec<KgSourceRow>> {
     let sql = format!(
         "SELECT {SOURCE_COLS} FROM graph_edge_sources \
-         WHERE org_id = ?1 AND literal_id = ?2 ORDER BY created_at, id"
+         WHERE org_id = ?1 AND literal_id = ?2 ORDER BY rowid"
     );
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(params![org_id, literal_id], source_row)?.collect::<rusqlite::Result<_>>()?;
@@ -1700,7 +1700,7 @@ pub fn close_episode_sources(
 ) -> UaResult<Vec<KgSourceRow>> {
     let sql = format!(
         "SELECT {SOURCE_COLS} FROM graph_edge_sources \
-         WHERE org_id = ?1 AND episode_id = ?2 AND closed_at IS NULL ORDER BY created_at, id"
+         WHERE org_id = ?1 AND episode_id = ?2 AND closed_at IS NULL ORDER BY rowid"
     );
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows: Vec<KgSourceRow> =

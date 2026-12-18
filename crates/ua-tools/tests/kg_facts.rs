@@ -1456,3 +1456,44 @@ fn fact_tables_are_closed_not_deleted_and_keep_their_checks() {
         "a source closes once"
     );
 }
+
+#[tokio::test]
+async fn operator_profile_can_assert_review_and_read_facts() {
+    let (hub, _dir) = hub();
+    let reg = builtin_registry();
+    let op = caller("operator", ActorKind::Human, Profile::Operator, DEFAULT_ORG);
+    let dev = agent("builder-1");
+    seed_predicate(&hub, DEFAULT_ORG, "depends_on_service", "Project", Some("Service"), None, "many", false);
+    let proj = id_of(&upsert(&reg, &hub, &dev, "Project", "migration").await);
+    let svc = id_of(&upsert(&reg, &hub, &dev, "Service", "api").await);
+    // A verified human operator (Profile::Operator) writes an active fact.
+    let active = assert_fact(
+        &reg,
+        &hub,
+        &op,
+        json!({
+            "subject": proj, "predicate": "depends_on_service", "object": svc,
+            "world_from": "2026-03-01T00:00:00Z"
+        }),
+    )
+    .await;
+    assert_eq!(active["fact"]["state"], "active", "{active}");
+    // An agent's assertion is proposed; the operator profile can accept it.
+    let svc2 = id_of(&upsert(&reg, &hub, &dev, "Service", "cache").await);
+    let proposed = assert_fact(
+        &reg,
+        &hub,
+        &dev,
+        json!({ "subject": proj, "predicate": "depends_on_service", "object": svc2 }),
+    )
+    .await;
+    assert_eq!(proposed["fact"]["state"], "proposed", "{proposed}");
+    let fid = proposed["fact"]["id"].as_str().unwrap().to_string();
+    let reviewed =
+        reg.call(&hub, &op, "kg_fact_review", json!({ "fact_id": fid, "decision": "accept" })).await.unwrap();
+    assert_eq!(reviewed["decision"], "accepted", "{reviewed}");
+    assert_eq!(reviewed["fact"]["state"], "active", "{reviewed}");
+    let facts =
+        read_facts(&reg, &hub, &op, json!({ "subject": proj, "predicate": "depends_on_service" })).await;
+    assert_eq!(facts.len(), 2, "{facts:?}");
+}

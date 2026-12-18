@@ -228,6 +228,8 @@
   "graph_shortest_path",
   "graph_traverse",
   "kg_entity_get",
+  "kg_fact_assert",
+  "kg_fact_review",
   "kg_facts",
   "kg_ontology_get",
   "managed_secret_delete",
