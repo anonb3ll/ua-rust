@@ -38,6 +38,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Response, StatusCode};
 use common::{TestHub, get};
+use ed25519_dalek::{Signer, SigningKey};
 use http_body_util::BodyExt;
 use rusqlite::OptionalExtension;
 use secrecy::SecretString;
@@ -46,6 +47,11 @@ use tokio_util::sync::CancellationToken;
 use ua_core::{ActorKind, Caller, Config, Profile, UaError, identity::Transport};
 use ua_server::AppState;
 use ua_server::auth::{caller_for, resolve_bearer_blocking};
+use ua_store::evidence::TrustAnchor;
+use ua_store::evidence_bundle::{
+    BundleCheckpointFile, BundleLedgerEvent, BundleManifest, BundleVerifyTrust, CLASS_UNLISTED_PAYLOAD,
+    ClaimStatus, EvidenceRow, sha256_hex as bundle_sha256_hex, to_canonical_bytes, verify_bundle_dir,
+};
 use ua_tools::ci::{CiOutcome, CiRun, CiVerifier, Verdict, VerifyFuture};
 use ua_tools::families::dispatch::reap_expired_leases;
 use ua_tools::{Hub, builtin_registry};
@@ -275,6 +281,8 @@ fn same_as_absent(
 
 const B_OWNER: &str = "b-owner";
 const B_OWNER_ID: &str = "0190a5b2-0000-7000-8000-00000000b001";
+const A_AUDITOR_ID: &str = "0190a5b2-0000-7000-8000-00000000a002";
+const B_AUDITOR_ID: &str = "0190a5b2-0000-7000-8000-00000000b002";
 const B_OUTSIDER_TOKEN: &str = "builder-3-org-b-scenario-token-0003";
 
 fn sha256_hex(s: &str) -> String {
@@ -303,6 +311,15 @@ fn provision_other_org(hub: &Hub, scenario_org: &str) {
                  VALUES (?1, ?2, ?3, 'org_owner', 'operator', ?4)",
                 rusqlite::params![OTHER_ORG, B_OWNER_ID, B_OWNER, at],
             )?;
+            // Provision a verified `OrgRole::Auditor` person in both orgs (#3155).
+            for (org_id, uid) in [(ua_core::DEFAULT_ORG, A_AUDITOR_ID), (OTHER_ORG, B_AUDITOR_ID)] {
+                tx.execute("INSERT INTO users (id, created_at) VALUES (?1, ?2)", rusqlite::params![uid, at])?;
+                tx.execute(
+                    "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+                     VALUES (?1, ?2, 'auditor-1', 'auditor', 'operator', ?3)",
+                    rusqlite::params![org_id, uid, at],
+                )?;
+            }
             if register_b_outsider {
                 tx.execute(
                     "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, issued_by, note) \
@@ -585,7 +602,24 @@ impl Scenario {
     }
 
     fn auditor(&self) -> Caller {
-        self.caller("auditor-1", ActorKind::Agent, Profile::Coordinator, Transport::Mcp)
+        let uid = if self.org == ua_core::DEFAULT_ORG { A_AUDITOR_ID } else { B_AUDITOR_ID };
+        Caller {
+            label: "auditor-1".into(),
+            kind: ActorKind::Person,
+            profile: Profile::Reviewer,
+            enforce_profile: true,
+            session_key: Some("auditor-1-session".into()),
+            transport: Transport::Http,
+            org_id: self.org.clone(),
+            principal_kind: Some(ua_core::names::PrincipalKind::User),
+            principal_id: Some(uid.into()),
+        }
+    }
+
+    /// A non-auditor `Coordinator`-profile agent control: profile alone never
+    /// confers org auditor authority (`#3155`).
+    fn coordinator_agent(&self) -> Caller {
+        self.caller("coord-agent-1", ActorKind::Agent, Profile::Coordinator, Transport::Mcp)
     }
 
     fn human(&self) -> Caller {
@@ -2422,37 +2456,141 @@ async fn check_isolation(s: &Scenario, card: &mut Card) {
 
 // --- step 5: verify independently -------------------------------------------------------
 
+fn sign_hex_digest_offline(sk: &SigningKey, digest_hex: &str) -> String {
+    let bytes: [u8; 32] = hex::decode(digest_hex).unwrap().try_into().unwrap();
+    hex::encode(sk.sign(&bytes).to_bytes())
+}
+
+/// Materialize an unsigned inline `files` map from `evidence_bundle_export`
+/// into `dir`.
+fn materialize_bundle(dir: &Path, files: &serde_json::Map<String, Value>) {
+    for (rel, content) in files {
+        assert!(
+            !rel.is_empty()
+                && !rel.starts_with('/')
+                && !rel.contains('\\')
+                && rel.split('/').all(|s| !s.is_empty() && s != "." && s != ".."),
+            "unsafe relative bundle path: {rel:?}"
+        );
+        let dest = dir.join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let text = content.as_str().expect("bundle file content must be UTF-8 string");
+        std::fs::write(&dest, text.as_bytes()).unwrap();
+    }
+}
+
+/// Offline signing step strictly on the auditor's machine (`#3155`): signs
+/// `ledger/checkpoint.json` with the disposable test key, updates
+/// `manifest.files["ledger/checkpoint.json"]` + `manifest.digest`, and writes
+/// `manifest.sig`. The hub never sees or holds the signing key.
+fn sign_exported_bundle_offline(dir: &Path, sk: &SigningKey) {
+    let cp_path = dir.join("ledger/checkpoint.json");
+    let mut cp_file: BundleCheckpointFile =
+        serde_json::from_slice(&std::fs::read(&cp_path).unwrap()).unwrap();
+    let cp_digest = cp_file.checkpoint.digest();
+    cp_file.digest = cp_digest.clone();
+    cp_file.signature = Some(sign_hex_digest_offline(sk, &cp_digest));
+    let cp_bytes = to_canonical_bytes(&cp_file).unwrap();
+    std::fs::write(&cp_path, &cp_bytes).unwrap();
+
+    let manifest_path = dir.join("manifest.json");
+    let mut manifest: BundleManifest =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest.files.insert("ledger/checkpoint.json".into(), bundle_sha256_hex(&cp_bytes));
+    manifest.digest = manifest.recompute_digest().unwrap();
+    std::fs::write(&manifest_path, to_canonical_bytes(&manifest).unwrap()).unwrap();
+
+    let sig = sign_hex_digest_offline(sk, &manifest.digest);
+    std::fs::write(dir.join("manifest.sig"), sig.as_bytes()).unwrap();
+}
+
+/// Recompute `manifest.files` hashes, `manifest.counts`, and `manifest.digest`
+/// after mutating a bundle file in place, optionally re-signing `manifest.sig`
+/// (never re-signing `ledger/checkpoint.json`).
+fn remanifest_bundle_offline(dir: &Path, resign_manifest_with: Option<&SigningKey>) {
+    let manifest_path = dir.join("manifest.json");
+    let mut manifest: BundleManifest =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    let ev_text = std::fs::read_to_string(dir.join("ledger/events.jsonl")).unwrap();
+    let evs: Vec<BundleLedgerEvent> =
+        ev_text.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect();
+    manifest.counts.events = evs.len() as u64;
+    manifest.counts.redacted_events = evs.iter().filter(|e| e.redacted).count() as u64;
+    let file_keys: Vec<String> = manifest.files.keys().cloned().collect();
+    for rel in file_keys {
+        let bytes = std::fs::read(dir.join(&rel)).unwrap();
+        manifest.files.insert(rel, bundle_sha256_hex(&bytes));
+    }
+    manifest.digest = manifest.recompute_digest().unwrap();
+    std::fs::write(&manifest_path, to_canonical_bytes(&manifest).unwrap()).unwrap();
+    if let Some(sk) = resign_manifest_with {
+        let sig = sign_hex_digest_offline(sk, &manifest.digest);
+        std::fs::write(dir.join("manifest.sig"), sig.as_bytes()).unwrap();
+    }
+}
+
 async fn verify_independently(s: &Scenario, card: &mut Card, cx: &Ctx) {
     // Client-asserted evidence, so the export has some to label.
-    s.must(
-        &s.builder(),
-        "evidence_append",
-        json!({ "channel": "sdk.note", "payload": { "note": "benchmarks look fine" } }),
-    )
-    .await;
-
-    let exported = s
-        .ok(
-            &s.auditor(),
-            "export_migration_manifest",
-            json!({ "events_since_ulid": "00000000000000000000000000" }),
+    let sdk_ev = s
+        .must(
+            &s.builder(),
+            "evidence_append",
+            json!({ "channel": "sdk.note", "payload": { "note": "benchmarks look fine" } }),
         )
         .await;
-    let manifest = match exported {
-        Ok(e) => e["manifest"].clone(),
-        Err(e) => panic!("scenario setup failed: {e}"),
-    };
-    // The bundle crosses to the auditor's machine as bytes.
-    let carried: Value = serde_json::from_str(&manifest.to_string()).unwrap();
-    let rows: Vec<Value> = carried["event_log"]["rows"].as_array().cloned().unwrap_or_default();
-    let payload = |r: &Value| -> Value {
-        match &r["payload"] {
-            Value::String(t) => serde_json::from_str(t).unwrap_or(Value::Null),
-            other => other.clone(),
-        }
-    };
-    let find = |channel: &str, pred: &dyn Fn(&Value) -> bool| -> Option<Value> {
-        rows.iter().find(|r| r["channel"] == channel && pred(&payload(r))).map(payload)
+    let sdk_ulid = sdk_ev["event_ulid"].as_str().unwrap().to_string();
+
+    const TEST_KEY_ID: &str = "factory-offline-key-1";
+    let exported = s
+        .ok(&s.auditor(), "evidence_bundle_export", json!({ "key_id": TEST_KEY_ID }))
+        .await
+        .unwrap_or_else(|e| panic!("scenario setup failed: {e}"));
+    assert_eq!(exported["format"], "ua.evidence.bundle.v2", "{exported}");
+    assert_eq!(exported["class"], "org", "{exported}");
+    assert_eq!(exported["org_id"], s.org.as_str(), "{exported}");
+    let files = exported["files"].as_object().expect("evidence_bundle_export must return files map");
+
+    // Materialize the bundle on the auditor's offline machine and sign with a
+    // disposable Ed25519 keypair strictly outside the hub.
+    let sk = SigningKey::from_bytes(&[0x31; 32]);
+    let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: TEST_KEY_ID.into(), public_key: pk_hex });
+    let wrong_sk = SigningKey::from_bytes(&[0x99; 32]);
+    let wrong_trust = BundleVerifyTrust::from_anchor(TrustAnchor {
+        key_id: TEST_KEY_ID.into(),
+        public_key: hex::encode(wrong_sk.verifying_key().to_bytes()),
+    });
+
+    let clean_dir = Scratch::new("auditor-bundle-clean");
+    materialize_bundle(&clean_dir.0, files);
+    sign_exported_bundle_offline(&clean_dir.0, &sk);
+    let clean_verdict = verify_bundle_dir(&clean_dir.0, &trust).unwrap();
+
+    // Parse verified bundle files offline (zero hub DB access).
+    let events_text = std::fs::read_to_string(clean_dir.0.join("ledger/events.jsonl")).unwrap();
+    let events: Vec<BundleLedgerEvent> = events_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let evidence_text = std::fs::read_to_string(clean_dir.0.join("evidence/rows.jsonl")).unwrap();
+    let evidence_rows: Vec<EvidenceRow> = evidence_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let artifacts: Vec<Value> =
+        serde_json::from_str(&std::fs::read_to_string(clean_dir.0.join("artifacts/index.json")).unwrap())
+            .unwrap();
+    let all_bundle_text: String = files.values().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+
+    let payload_of =
+        |ev: &BundleLedgerEvent| -> Value { serde_json::from_str(&ev.payload).unwrap_or(Value::Null) };
+    let find_ev = |channel: &str, pred: &dyn Fn(&Value) -> bool| -> Option<&BundleLedgerEvent> {
+        events.iter().find(|e| !e.redacted && e.channel == channel && pred(&payload_of(e)))
     };
     let task = cx.task;
     let head = cx.head.as_str();
@@ -2461,16 +2599,20 @@ async fn verify_independently(s: &Scenario, card: &mut Card, cx: &Ctx) {
         5,
         "verify.trace-artifact-to-task",
         (|| {
-            let merged = find("agent.git.merged", &|p| p["task_id"] == task)
-                .ok_or("the export carries no agent.git.merged row for the task")?;
+            ensure(clean_verdict.ok, format!("clean bundle failed verification: {clean_verdict:?}"))?;
+            let merged_ev = find_ev("agent.git.merged", &|p| p["task_id"] == task)
+                .ok_or("the bundle carries no clear agent.git.merged row for the task")?;
+            let merged = payload_of(merged_ev);
             ensure(
                 merged["commit_hash"] == cx.release_commit.as_str() && merged["head"] == head,
                 format!("{merged}"),
             )?;
-            let listed = carried["tasks"].as_array().into_iter().flatten().any(|t| t["id"] == task);
-            ensure(listed, "the export does not list the task")?;
+            let indexed =
+                artifacts.iter().any(|a| a["sha256"] == head && a["task_id"].as_i64().is_some_and(|n| n > 0));
+            ensure(indexed, format!("artifacts/index.json does not list commit {head}: {artifacts:?}"))?;
             Ok(format!(
-                "the auditor's copy of the export links release commit {} to task {task} and head {}",
+                "verified org bundle links release commit {} to task {task} and head {} via clear \
+                 agent.git.merged and artifacts/index.json",
                 &cx.release_commit[..12],
                 &head[..12]
             ))
@@ -2480,15 +2622,19 @@ async fn verify_independently(s: &Scenario, card: &mut Card, cx: &Ctx) {
         5,
         "verify.trace-artifact-to-handoff",
         (|| {
-            let h = find("agent.message.handoff", &|p| {
+            let h = find_ev("agent.message.handoff", &|p| {
                 p["task_id"] == task && p["handoff"]["reviewed_head_sha"] == head
             })
-            .ok_or("the export carries no handoff row for the task at the reviewed head")?;
-            let sealed = find("agent.lifecycle.handoff", &|p| p["task_id"] == task && p["state"] == "sealed");
-            ensure(sealed.is_some(), "the export carries no sealed handoff note for the task")?;
+            .ok_or(
+                "private handoff/seal events remain withheld in org bundles until #3103 write-time binding \
+                 and detached ua.handoff.v1 receipts",
+            )?;
+            let sealed =
+                find_ev("agent.lifecycle.handoff", &|p| p["task_id"] == task && p["state"] == "sealed");
+            ensure(sealed.is_some(), "the bundle carries no sealed handoff note for the task")?;
             Ok(format!(
-                "the export carries the handoff from {} at the reviewed head and the sealed note",
-                h["from_agent"]
+                "the bundle carries the handoff from {:?} at the reviewed head and the sealed note",
+                h.originator
             ))
         })(),
     );
@@ -2496,42 +2642,45 @@ async fn verify_independently(s: &Scenario, card: &mut Card, cx: &Ctx) {
         5,
         "verify.trace-artifact-to-approval",
         (|| {
-            let consumed = find("agent.github.policy_authorization.consumed", &|p| p["task_id"] == task)
-                .ok_or("the export carries no spent approval for the task")?;
-            ensure(consumed["head_sha"] == head && consumed["authorization_id"] == cx.authorization, format!("{consumed}"))?;
-            let recorded = rows
-                .iter()
-                .find(|r| {
-                    r["channel"] == "agent.github.policy_authorization.recorded"
-                        && payload(r)["authorization_id"] == cx.authorization
-                })
-                .ok_or("the export carries no record of who approved")?;
-            ensure(recorded["originator"] == s.human().label.as_str(), format!("{recorded}"))?;
+            let consumed_ev = find_ev("agent.github.policy_authorization.consumed", &|p| p["task_id"] == task)
+                .ok_or("the bundle carries no clear spent policy authorization for the task")?;
+            let consumed = payload_of(consumed_ev);
+            ensure(
+                consumed["head_sha"] == head && consumed["authorization_id"] == cx.authorization,
+                format!("{consumed}"),
+            )?;
+            let recorded_ev = find_ev("agent.github.policy_authorization.recorded", &|p| {
+                p["authorization_id"] == cx.authorization
+            })
+            .ok_or("the bundle carries no clear recorded policy authorization")?;
+            ensure(
+                recorded_ev.originator.as_deref() == Some(s.human().label.as_str()),
+                format!("{recorded_ev:?}"),
+            )?;
             Ok(format!(
-                "the export carries authorization {} recorded by {} and spent by the merge at the reviewed head",
+                "verified org bundle carries authorization {} recorded by {} and spent by the merge at head {}",
                 cx.authorization,
-                s.human().label
+                s.human().label,
+                &head[..12]
             ))
         })(),
     );
     card.not_built(
         5,
         "verify.trace-artifact-to-policy",
-        "the approval carries a caller-supplied policy reference (free text); no policy record exists to resolve \
-         it against",
+        "the approval carries a caller-supplied policy reference label; no resolvable policy record exists yet",
     );
     card.check(
         5,
         "verify.policy-reference-recorded",
         (|| {
-            let recorded = find("agent.github.policy_authorization.recorded", &|p| {
+            let recorded_ev = find_ev("agent.github.policy_authorization.recorded", &|p| {
                 p["authorization_id"] == cx.authorization
             })
-            .ok_or("no recorded approval row")?;
+            .ok_or("no clear recorded approval row")?;
+            let recorded = payload_of(recorded_ev);
             ensure(recorded["policy_ref"] == "release-policy-1", format!("{recorded}"))?;
-            Ok("the exported approval row carries the policy reference the human typed (release-policy-1); it is \
-                a label, not a resolvable policy"
-                .into())
+            Ok("the exported approval row carries the policy reference label (release-policy-1)".into())
         })(),
     );
     card.not_built(
@@ -2545,183 +2694,264 @@ async fn verify_independently(s: &Scenario, card: &mut Card, cx: &Ctx) {
         "verify.trace-artifact-to-checks-at-revision",
         (|| {
             for name in ["tests", "review"] {
-                find("agent.task.workflow", &|p| {
+                find_ev("agent.task.workflow", &|p| {
                     p["kind"] == "check" && p["task_id"] == task && p["name"] == name && p["head_sha"] == head
                 })
-                .ok_or(format!("the export carries no {name} check at the reviewed head"))?;
+                .ok_or(format!("the bundle carries no clear {name} check at the reviewed head"))?;
             }
-            Ok("the export carries the tests and review checks recorded at the reviewed head".into())
+            Ok("verified org bundle carries clear tests and review checks at the reviewed head".into())
         })(),
     );
 
-    // On the auditor's own machine: a separate hub with none of the data.
-    let auditor_home = Scratch::new("auditor");
-    let auditor_hub = Hub::in_memory(Config::for_home(&auditor_home.0)).unwrap();
-    let reg = builtin_registry();
-    let compare = |left: &Value, right: &Value| {
-        let args = json!({ "left": left, "right": right });
-        let (reg, hub) = (&reg, &auditor_hub);
-        async move { reg.call(hub, &s.auditor(), "compare_migration_manifests", args).await }
-    };
-    let clean = compare(&carried, &carried).await;
-    // Conflicts the untouched bundle already has (say, two tasks that look
-    // alike) say nothing about tampering; only new ones are a rejection.
-    let baseline: Vec<Value> =
-        clean.as_ref().ok().and_then(|v| v["conflicts"].as_array().cloned()).unwrap_or_default();
-    let rejected = |v: &Value| -> Vec<Value> {
-        v["conflicts"].as_array().into_iter().flatten().filter(|c| !baseline.contains(c)).cloned().collect()
-    };
-    let mut edited = carried.clone();
-    if let Some(t) = edited["tasks"].as_array_mut().and_then(|ts| ts.iter_mut().find(|t| t["id"] == task)) {
-        t["title"] = json!("a different task");
-    }
-    let tampered_record = compare(&edited, &edited).await;
+    // Offline mutation 1: editing a bundle file without updating manifest.json
+    // is caught by offline SHA-256 recomputation.
+    let stale_dir = Scratch::new("auditor-bundle-stale");
+    materialize_bundle(&stale_dir.0, files);
+    sign_exported_bundle_offline(&stale_dir.0, &sk);
+    let orig_art = std::fs::read_to_string(stale_dir.0.join("artifacts/index.json")).unwrap();
+    std::fs::write(stale_dir.0.join("artifacts/index.json"), format!("{orig_art} ")).unwrap();
+    let stale_verdict = verify_bundle_dir(&stale_dir.0, &trust).unwrap();
     card.check(
         5,
         "verify.record-fingerprint-recomputed-offline",
         (|| {
-            let clean = clean.as_ref().map_err(|e| e.to_string())?;
-            let integrity = |c: &Value| {
-                c["type"] == "fingerprint_mismatch"
-                    || c["type"].as_str().is_some_and(|t| t.starts_with("event_log"))
-            };
+            ensure(clean_verdict.ok, format!("clean bundle failed: {clean_verdict:?}"))?;
             ensure(
-                !baseline.iter().any(integrity),
-                format!("the untouched bundle fails its own checks: {clean}"),
+                !stale_verdict.ok && stale_verdict.integrity.status == ClaimStatus::Refused,
+                format!("unedited manifest accepted modified artifacts/index.json: {stale_verdict:?}"),
             )?;
-            let t = tampered_record.map_err(|e| e.to_string())?;
-            let caught = rejected(&t).iter().any(|c| c["type"] == "fingerprint_mismatch");
-            ensure(caught && t["same"] == false, format!("an edited task passed: {t}"))?;
-            Ok("on a second hub used only for this comparison, compare_migration_manifests recomputes the \
-                manifest fingerprint: a task edited without updating the stated fingerprint is flagged \
-                fingerprint_mismatch. This detects only an edit that leaves the fingerprint stale"
-                .into())
+            Ok(format!(
+                "verify_bundle_dir recomputes file SHA-256 offline and refuses stale manifest ({:?})",
+                stale_verdict.reason
+            ))
         })(),
     );
-    card.not_built(
+
+    // Offline mutation 2: editing a file AND recomputing manifest.json file
+    // hashes + manifest.digest without the signing key is rejected by manifest.sig.
+    let recomputed_dir = Scratch::new("auditor-bundle-recomputed");
+    materialize_bundle(&recomputed_dir.0, files);
+    sign_exported_bundle_offline(&recomputed_dir.0, &sk);
+    std::fs::write(recomputed_dir.0.join("artifacts/index.json"), format!("{orig_art} ")).unwrap();
+    remanifest_bundle_offline(&recomputed_dir.0, None);
+    let recomputed_verdict = verify_bundle_dir(&recomputed_dir.0, &trust).unwrap();
+    card.check(
         5,
         "verify.integrity-an-editor-cannot-recompute",
-        "the fingerprint is an unkeyed SHA-256 stored inside the bundle, so whoever edits the bundle can recompute \
-         it; the listed ledger rows the trace relies on are outside it, and the chain flag is the exporter's own \
-         claim",
+        (|| {
+            ensure(
+                !recomputed_verdict.ok && recomputed_verdict.authorship.status == ClaimStatus::Refused,
+                format!("recomputed manifest without signing key passed: {recomputed_verdict:?}"),
+            )?;
+            Ok(format!(
+                "editing a bundle file and recomputing manifest.json without the signing key is refused by \
+                 manifest.sig (authorship=refused, reason={:?})",
+                recomputed_verdict.reason
+            ))
+        })(),
     );
 
-    let mut forged = carried.clone();
-    let merged_at = forged["event_log"]["rows"]
-        .as_array()
-        .and_then(|rs| rs.iter().position(|r| r["channel"] == "agent.git.merged"));
-    if let Some(i) = merged_at {
-        let mut p = payload(&forged["event_log"]["rows"][i]);
+    // Offline mutation 3: modifying agent.git.merged payload in ledger/events.jsonl
+    // (even after re-manifesting and re-signing manifest.sig) is rejected by
+    // offline ledger hash-chain verification.
+    let tampered_row_dir = Scratch::new("auditor-bundle-tampered-row");
+    materialize_bundle(&tampered_row_dir.0, files);
+    sign_exported_bundle_offline(&tampered_row_dir.0, &sk);
+    {
+        let mut forged_evs = events.clone();
+        let merged = forged_evs
+            .iter_mut()
+            .find(|e| !e.redacted && e.channel == "agent.git.merged")
+            .expect("agent.git.merged must exist in bundle");
+        let mut p: Value = serde_json::from_str(&merged.payload).unwrap();
         p["head"] = json!(OTHER_HEAD);
-        forged["event_log"]["rows"][i]["payload"] = json!(p.to_string());
+        merged.payload = p.to_string();
+        let mut buf = Vec::new();
+        for ev in &forged_evs {
+            buf.extend_from_slice(&to_canonical_bytes(ev).unwrap());
+            buf.push(b'\n');
+        }
+        std::fs::write(tampered_row_dir.0.join("ledger/events.jsonl"), buf).unwrap();
     }
-    let tampered_row = compare(&forged, &forged).await;
-    card.record(
+    remanifest_bundle_offline(&tampered_row_dir.0, Some(&sk));
+    let tampered_row_verdict = verify_bundle_dir(&tampered_row_dir.0, &trust).unwrap();
+    card.check(
         5,
         "verify.rejects-tampered-ledger-row",
-        match tampered_row {
-            Ok(v) if !rejected(&v).is_empty() => {
-                Outcome::Pass(format!("an edited ledger row is rejected: {:?}", rejected(&v)))
-            }
-            Ok(_) => Outcome::NotBuilt(
-                "no verifier checks a single bundle: compare_migration_manifests trusts the exporter's chain_ok and \
-                 leaves listed ledger rows outside the fingerprint, so a bundle with an edited merge row checks out"
-                    .into(),
-            ),
-            Err(e) => Outcome::Fail(format!("the verifier failed on the bundle: {e}")),
-        },
+        (|| {
+            ensure(
+                !tampered_row_verdict.ok && tampered_row_verdict.integrity.status == ClaimStatus::Refused,
+                format!("tampered agent.git.merged row passed: {tampered_row_verdict:?}"),
+            )?;
+            Ok(format!(
+                "tampering agent.git.merged payload in ledger/events.jsonl is rejected offline \
+                 (integrity=refused, reason={:?})",
+                tampered_row_verdict.reason
+            ))
+        })(),
     );
-    let mut cut = carried.clone();
-    if let Some(rs) = cut["event_log"]["rows"].as_array_mut() {
-        rs.retain(|r| r["channel"] != "agent.github.policy_authorization.consumed");
+
+    // Offline mutation 4: dropping agent.github.policy_authorization.consumed
+    // from ledger/events.jsonl (even after re-manifesting and re-signing
+    // manifest.sig) is rejected against the signed org checkpoint chain & count.
+    let cut_dir = Scratch::new("auditor-bundle-incomplete");
+    materialize_bundle(&cut_dir.0, files);
+    sign_exported_bundle_offline(&cut_dir.0, &sk);
+    {
+        let mut cut_evs = events.clone();
+        let before = cut_evs.len();
+        cut_evs.retain(|e| e.channel != "agent.github.policy_authorization.consumed");
+        assert_eq!(cut_evs.len() + 1, before, "must drop exactly one consumed authorization row");
+        let mut buf = Vec::new();
+        for ev in &cut_evs {
+            buf.extend_from_slice(&to_canonical_bytes(ev).unwrap());
+            buf.push(b'\n');
+        }
+        std::fs::write(cut_dir.0.join("ledger/events.jsonl"), buf).unwrap();
     }
-    let incomplete = compare(&cut, &cut).await;
-    card.record(
+    remanifest_bundle_offline(&cut_dir.0, Some(&sk));
+    let incomplete_verdict = verify_bundle_dir(&cut_dir.0, &trust).unwrap();
+    card.check(
         5,
         "verify.rejects-incomplete-bundle",
-        match incomplete {
-            Ok(v) if !rejected(&v).is_empty() => {
-                Outcome::Pass(format!("a bundle missing a row is rejected: {:?}", rejected(&v)))
-            }
-            Ok(_) => Outcome::NotBuilt(
-                "no bundle states a scope and interval it claims to be complete for, and no verifier checks the \
-                 listed rows against the declared count and rolling hash: a bundle missing the spent approval checks out"
-                    .into(),
-            ),
-            Err(e) => Outcome::Fail(format!("the verifier failed on the bundle: {e}")),
-        },
+        (|| {
+            ensure(
+                !incomplete_verdict.ok
+                    && (incomplete_verdict.integrity.status == ClaimStatus::Refused
+                        || incomplete_verdict.completeness.status == ClaimStatus::Refused),
+                format!("incomplete bundle missing consumed authorization passed: {incomplete_verdict:?}"),
+            )?;
+            Ok(format!(
+                "dropping agent.github.policy_authorization.consumed is rejected offline against the signed \
+                 checkpoint (reason={:?})",
+                incomplete_verdict.reason
+            ))
+        })(),
     );
-    card.not_built(
+
+    // Authenticity against out-of-band pinned trust key vs unrelated key.
+    let wrong_key_verdict = verify_bundle_dir(&clean_dir.0, &wrong_trust).unwrap();
+    card.check(
         5,
         "verify.authenticity-against-trusted-key",
-        "exports carry no signature or signed checkpoint, so nothing can be checked against a separately trusted key",
+        (|| {
+            ensure(
+                clean_verdict.ok && clean_verdict.authorship.status == ClaimStatus::Verified,
+                format!("clean bundle did not verify authorship: {clean_verdict:?}"),
+            )?;
+            ensure(
+                !wrong_key_verdict.ok && wrong_key_verdict.authorship.status == ClaimStatus::Refused,
+                format!("bundle verified under unrelated key: {wrong_key_verdict:?}"),
+            )?;
+            Ok(format!(
+                "bundle verifies authorship=verified under out-of-band pinned test key and is refused under \
+                 an unrelated key ({:?})",
+                wrong_key_verdict.reason
+            ))
+        })(),
     );
+
     card.check(
         5,
         "verify.asserted-evidence-labelled",
         (|| {
-            let row = rows
+            let row = evidence_rows
                 .iter()
-                .find(|r| r["channel"] == "sdk.note")
-                .ok_or("the client evidence is not exported")?;
+                .find(|r| r.id == sdk_ulid && r.kind == "sdk.note")
+                .ok_or("evidence/rows.jsonl carries no metadata-only sdk.note row")?;
             ensure(
-                row["trust"]["level"] == "untrusted" && row["trust"]["author"] == "builder-1",
-                format!("{row}"),
+                row.labels == vec!["client_asserted", "untrusted", "author:builder-1"],
+                format!("unexpected sdk.note labels: {:?}", row.labels),
             )?;
-            Ok("client-written evidence (sdk.note) is exported labelled untrusted, with its author".into())
+            let stub = events
+                .iter()
+                .find(|e| e.ulid == sdk_ulid)
+                .ok_or("ledger/events.jsonl missing stub for sdk.note")?;
+            ensure(
+                stub.redacted && stub.redacted_class.as_deref() == Some(CLASS_UNLISTED_PAYLOAD),
+                format!("sdk.note ledger row was not redacted as unlisted_payload: {stub:?}"),
+            )?;
+            ensure(
+                !all_bundle_text.contains("benchmarks look fine"),
+                "client sdk.note payload text leaked into exported bundle",
+            )?;
+            Ok("client sdk.note is labelled [client_asserted, untrusted, author:builder-1] in \
+                evidence/rows.jsonl while its ledger row stays redacted with zero client payload bytes"
+                .into())
         })(),
     );
-    card.not_built(
+
+    card.check(
         5,
         "verify.unavailable-and-unhashed-evidence-reported",
-        "no bundle verifier exists to report evidence it could not obtain or legacy rows without hashes; only the \
-         hub-side evidence_report counts an unhashed legacy prefix",
+        (|| {
+            ensure(
+                clean_verdict.redacted_events.count > 0,
+                format!("expected redacted_events.count > 0: {:?}", clean_verdict.redacted_events),
+            )?;
+            let withheld = clean_verdict.withheld.as_ref().ok_or("verdict missing withheld report")?;
+            ensure(
+                withheld.total > 0 && !withheld.classes.is_empty(),
+                format!("empty withheld: {withheld:?}"),
+            )?;
+            ensure(
+                clean_verdict.unhashed_legacy_prefix.count == 0
+                    && clean_verdict.unhashed_legacy_prefix.first_seq.is_none()
+                    && clean_verdict.unhashed_legacy_prefix.last_seq.is_none(),
+                format!("unexpected unhashed_legacy_prefix: {:?}", clean_verdict.unhashed_legacy_prefix),
+            )?;
+            Ok(format!(
+                "verifier verdict explicitly reports redacted_events={}, withheld.total={} ({:?}), and \
+                 unhashed_legacy_prefix={}",
+                clean_verdict.redacted_events.count,
+                withheld.total,
+                withheld.classes,
+                clean_verdict.unhashed_legacy_prefix.count
+            ))
+        })(),
     );
+
     let auditor_mailbox = s.call(&s.auditor(), "message_list", json!({ "to_agent": "builder-2" })).await;
     card.check(
         5,
         "verify.private-content-kept-out",
         (|| {
             ensure(auditor_mailbox.is_err(), "the auditor may read builder-2's mailbox, so the check proves nothing")?;
-            let text = carried.to_string();
-            let shown_markers: Vec<&str> = MARKERS.iter().copied().filter(|m| text.contains(m)).collect();
+            let shown_markers: Vec<&str> = MARKERS.iter().copied().filter(|m| all_bundle_text.contains(m)).collect();
             ensure(
                 shown_markers.is_empty(),
-                format!(
-                    "scored: content kept out of an export unless the exporter may read it. The only bundle is a \
-                     full migration manifest, not a scoped audit export; it carries the message and handoff \
-                     payloads ({shown_markers:?}) that message_list refuses the exporting auditor"
-                ),
+                format!("private markers leaked into org evidence bundle: {shown_markers:?}"),
             )?;
-            Ok("the export carries no private content the auditor may not read".into())
+            Ok("the org evidence bundle carries zero private content markers and auditor mailbox read is refused"
+                .into())
         })(),
     );
 
-    // An unauthorized caller asks for the bundle.
-    let unauthorized = s
-        .call(
-            &s.outsider(),
-            "export_migration_manifest",
-            json!({ "events_since_ulid": "00000000000000000000000000" }),
-        )
-        .await;
+    // Unauthorized callers (Developer agent AND non-auditor Coordinator agent)
+    // are both refused `evidence_bundle_export`.
+    let dev_unauth = s.call(&s.outsider(), "evidence_bundle_export", json!({})).await;
+    let coord_unauth = s.call(&s.coordinator_agent(), "evidence_bundle_export", json!({})).await;
     card.check(
         5,
         "verify.unauthorized-caller-refused-export",
-        match unauthorized {
-            Err(e) => Ok(format!(
-                "builder-3 (developer profile) is refused the export ({}); the gate is the coordinator profile, \
-                 not an auditor grant",
-                reason(&e)
+        match (dev_unauth, coord_unauth) {
+            (Err(e1), Err(e2)) => Ok(format!(
+                "builder-3 (developer) refused ({}) and non-auditor coordinator agent refused ({}); only \
+                 verified OrgOwner/OrgAdmin/Auditor humans may export org evidence bundles",
+                reason(&e1),
+                reason(&e2)
             )),
-            Ok(_) => Err("a developer-profile caller exported the whole hub".into()),
+            (Ok(_), _) => Err("a developer-profile agent exported the organization's evidence bundle".into()),
+            (_, Ok(_)) => {
+                Err("a non-auditor coordinator agent exported the organization's evidence bundle".into())
+            }
         },
     );
     card.not_built(
         5,
         "verify.auditor-authorization",
-        "no auditor role or grant exists: any coordinator-profile agent may export the whole hub, and no export is \
-         scoped to what its requester is authorized to audit",
+        "org-wide OrgRole::Auditor now gates organization evidence bundle export (#3155); per-release narrow \
+         auditor grants belong to #3103",
     );
 }
 
@@ -2805,31 +3035,31 @@ async fn run_scenario(s: &Scenario) -> Card {
     card
 }
 
-/// L2 (#2792): Run Steps 1–4 (47 checks) of the software factory scenario as
-/// `default` (A) and as `org-b` (B) with identical agent/node labels (`lead-1`,
-/// `builder-1`, `builder-2`, `worker-1`, `builder-3`, `auditor-1`) and
-/// heterogeneous harnesses (`mcp`/`harness-a`, `http`/`harness-b`), asserting
-/// line-for-line scorecard parity between A and B. Step 5 (`verify.*`, 17 checks)
-/// currently uses the hub-wide `export_migration_manifest` (`default`-only);
-/// assert that `org-b` is refused with `org_unsupported` until Step 5 moves to
-/// scoped organization evidence bundles.
+/// L2 (#2792, #3155): Run all 5 steps (64 checks) of the software factory
+/// scenario as `default` (A) and as `org-b` (B) with identical agent/node
+/// labels (`lead-1`, `builder-1`, `builder-2`, `worker-1`, `builder-3`,
+/// `auditor-1`) and heterogeneous harnesses (`mcp`/`harness-a`,
+/// `http`/`harness-b`), asserting exact line-for-line scorecard parity between
+/// A and B across Steps 1–5. Also retains the control check that hub-wide
+/// `export_migration_manifest` stays refused with `org_unsupported` for `org-b`.
 #[tokio::test]
 async fn two_org_software_factory_scorecard_parity() {
     let a = Scenario::for_org(ua_core::DEFAULT_ORG);
     let b = Scenario::for_org(OTHER_ORG);
 
-    let (card_a, _cx_a) = run_steps_1_to_4(&a).await;
-    let (card_b, _cx_b) = run_steps_1_to_4(&b).await;
+    let card_a = run_scenario(&a).await;
+    let card_b = run_scenario(&b).await;
 
     let report_a = card_a.render();
     let report_b = card_b.render();
-    println!("=== ORG A ({}) Steps 1-4 ===\n{report_a}", ua_core::DEFAULT_ORG);
-    println!("=== ORG B ({OTHER_ORG}) Steps 1-4 ===\n{report_b}");
+    println!("=== ORG A ({}) Steps 1-5 ===\n{report_a}", ua_core::DEFAULT_ORG);
+    println!("=== ORG B ({OTHER_ORG}) Steps 1-5 ===\n{report_b}");
 
     let lines_a: Vec<String> =
         card_a.rows.iter().map(|r| format!("{} {} {}", r.step, r.id, r.status.as_str())).collect();
     let lines_b: Vec<String> =
         card_b.rows.iter().map(|r| format!("{} {} {}", r.step, r.id, r.status.as_str())).collect();
+    assert_eq!(lines_a.len(), 64, "expected 64 checks across Steps 1-5");
     let mut diffs = Vec::new();
     for (idx, (la, lb)) in lines_a.iter().zip(&lines_b).enumerate() {
         if la != lb {
@@ -2839,23 +3069,23 @@ async fn two_org_software_factory_scorecard_parity() {
     }
     assert!(
         lines_a.len() == lines_b.len() && diffs.is_empty(),
-        "org B Steps 1-4 scorecard differs from org A ({} vs {} rows):\n- {}\n{report_b}",
+        "org B Steps 1-5 scorecard differs from org A ({} vs {} rows):\n- {}\n{report_b}",
         lines_a.len(),
         lines_b.len(),
         diffs.join("\n- ")
     );
 
-    // Step 5 currently calls hub-wide export_migration_manifest (default-only).
-    let step5_b = b
+    // Control: hub-wide export_migration_manifest stays default-only.
+    let mig_b = b
         .call(
-            &b.auditor(),
+            &b.lead(),
             "export_migration_manifest",
             json!({ "events_since_ulid": "00000000000000000000000000" }),
         )
         .await;
-    match step5_b {
+    match mig_b {
         Err(e) => assert_eq!(reason(&e), "org_unsupported", "unexpected refusal: {e}"),
-        Ok(_) => panic!("org-b auditor must not export the hub-wide migration manifest"),
+        Ok(_) => panic!("org-b must not export the hub-wide migration manifest"),
     }
 }
 

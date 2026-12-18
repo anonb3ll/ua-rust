@@ -655,6 +655,9 @@ pub fn snapshot_capture(conn: &Connection, cp: &Checkpoint) -> UaResult<ExportSn
             owned_ids.insert(table.to_string(), org_text_ids(conn, table, col, o)?);
         }
         owned_ids.insert("evidence_checkpoint".to_string(), owned_checkpoints(conn, o)?);
+        if o == DEFAULT_ORG {
+            owned_ids.insert("sdk_originators".to_string(), default_only_sdk_originators(conn)?);
+        }
     }
     for stamps in withheld_rows.values_mut() {
         stamps.sort_by(|a, b| cmp_ts(a, b).then(a.cmp(b)));
@@ -686,6 +689,36 @@ pub fn snapshot_capture(conn: &Connection, cp: &Checkpoint) -> UaResult<ExportSn
 /// Checkpoint ids of `org`'s `org` checkpoints, plus every `hub` checkpoint
 /// for the default organization. Checkpoint rows are never deleted, so an id
 /// missing here is another organization's.
+/// Sorted list of principal labels that belong to `default` and are not
+/// claimed by any non-default organization. Used when exporting a `default`
+/// organization bundle to decide whether a legacy pre-I7e `sdk.*` row (written
+/// before `ledger::append` stamped `actor.org_id`) provably belongs to
+/// `default` rather than a pre-upgrade foreign organization.
+fn default_only_sdk_originators(conn: &Connection) -> UaResult<Vec<String>> {
+    let mut def = BTreeSet::new();
+    let mut foreign = BTreeSet::new();
+    let queries: &[(&str, &str, &str)] = &[
+        ("agents", "label", "SELECT org_id, label FROM agents WHERE label IS NOT NULL"),
+        ("org_memberships", "name", "SELECT org_id, name FROM org_memberships WHERE name IS NOT NULL"),
+    ];
+    for &(table, col, sql) in queries {
+        if !column_exists(conn, table, "org_id")? || !column_exists(conn, table, col)? {
+            continue;
+        }
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (org_id, label) = row?;
+            if org_id == DEFAULT_ORG {
+                def.insert(label);
+            } else {
+                foreign.insert(label);
+            }
+        }
+    }
+    Ok(def.into_iter().filter(|label| !foreign.contains(label)).collect())
+}
+
 fn owned_checkpoints(conn: &Connection, org: &str) -> UaResult<Vec<String>> {
     if !table_exists(conn, "evidence_checkpoint")? {
         return Ok(Vec::new());

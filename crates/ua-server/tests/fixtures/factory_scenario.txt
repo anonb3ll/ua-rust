@@ -68,12 +68,12 @@
 5 verify.trace-artifact-to-run-attempt not-built
 5 verify.trace-artifact-to-checks-at-revision pass
 5 verify.record-fingerprint-recomputed-offline pass
-5 verify.integrity-an-editor-cannot-recompute not-built
-5 verify.rejects-tampered-ledger-row not-built
-5 verify.rejects-incomplete-bundle not-built
-5 verify.authenticity-against-trusted-key not-built
+5 verify.integrity-an-editor-cannot-recompute pass
+5 verify.rejects-tampered-ledger-row pass
+5 verify.rejects-incomplete-bundle pass
+5 verify.authenticity-against-trusted-key pass
 5 verify.asserted-evidence-labelled pass
-5 verify.unavailable-and-unhashed-evidence-reported not-built
+5 verify.unavailable-and-unhashed-evidence-reported pass
 5 verify.private-content-kept-out pass
 5 verify.unauthorized-caller-refused-export pass
 5 verify.auditor-authorization not-built
