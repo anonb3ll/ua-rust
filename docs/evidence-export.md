@@ -157,9 +157,11 @@ What an `org` bundle still exposes, because the ledger rows must hash:
 
   Organizations may also export an unsigned `ua.evidence.bundle.v2` `org`
   bundle directly over MCP/HTTP via the read-only `evidence_bundle_export`
-  tool (`#3155`, capped at 2 MiB inline, gated to verified humans holding
-  `OrgOwner`, `OrgAdmin`, or `Auditor` in the caller's organization, or hub
-  `Operator` in `default`). Client `sdk.*` rows remain stubbed whole in
+  tool (`#3155`, capped at 2 MiB inline). Access is gated by the handler's
+  `require_org_operator(..., OrgRole::Auditor, &org)` authority check (verified
+  humans holding `OrgOwner`, `OrgAdmin`, or `Auditor` in the caller's
+  organization, or hub `Operator` in `default`; all agents are refused by the
+  handler while preserving the `Developer ⊇ Reviewer` profile ladder). Client `sdk.*` rows remain stubbed whole in
   `ledger/events.jsonl` (`unlisted_payload`) while emitting a server-derived,
   metadata-only `client_asserted` provenance row in `evidence/rows.jsonl`
   carrying zero client payload text. One ownership rule decides, from

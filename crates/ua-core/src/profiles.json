@@ -21,7 +21,6 @@
   "dispatch_confirm_cancellation",
   "dispatch_kill_switch",
   "dispatch_retry_cancellation",
-  "evidence_bundle_export",
   "export_migration_manifest",
   "git_commit_staged",
   "git_merge_task",
