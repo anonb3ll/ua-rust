@@ -526,7 +526,7 @@ fn idempotent_replay(
 ) -> UaResult<Option<Value>> {
     let Some(key) = &p.idempotency_key else { return Ok(None) };
     let Some(raw) = saved_receipt(tx, caller, scope, key)? else { return Ok(None) };
-    let cached: Value = serde_json::from_str(&raw).map_err(|e| UaError::internal(e.to_string()))?;
+    let mut cached: Value = serde_json::from_str(&raw).map_err(|e| UaError::internal(e.to_string()))?;
     // A receipt names a note the caller can see, or it is not returned:
     // notes are never hard-deleted, so a receipt whose note this caller
     // cannot see names another organization's note or one narrowed away
@@ -561,6 +561,22 @@ fn idempotent_replay(
         }
     }
     assert_privileged(caller, &replay_tags, p.salience)?;
+    // Filter cached `similar` entries against the caller's current read scope
+    // so a replay never hands back the id or title of a note since narrowed
+    // away from this caller.
+    if let Some(entries) = cached.get_mut("similar").and_then(Value::as_array_mut) {
+        let mut visible = Vec::with_capacity(entries.len());
+        for entry in entries.drain(..) {
+            let keep = match entry.get("id").and_then(Value::as_str) {
+                Some(id) => note::fetch(tx, scope, id)?.is_some(),
+                None => false,
+            };
+            if keep {
+                visible.push(entry);
+            }
+        }
+        *entries = visible;
+    }
     Ok(Some(cached))
 }
 

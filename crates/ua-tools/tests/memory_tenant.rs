@@ -721,6 +721,68 @@ async fn idempotent_replay_preserves_original_similar_with_active_embedder() {
     assert_eq!(sim[0]["id"], first["id"]);
     let second_replay = h.ok(&a, "memory_save", second_args).await;
     assert_eq!(second_replay, second, "idempotent replay must return the exact first receipt");
+
+    // 3. If a note listed in the cached `similar` array is later narrowed away
+    //    from the caller, replaying the receipt must drop it (never leaking its
+    //    id or title).
+    let mut owner = agent_named("owner-agent", DEFAULT_ORG);
+    h.ok(&owner, "agent_heartbeat", json!({})).await;
+    let owner_id: String = h
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT agent_id FROM agents WHERE org_id = 'default' AND label = 'owner-agent'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    owner.principal_kind = Some(ua_core::PrincipalKind::Agent);
+    owner.principal_id = Some(owner_id);
+    let peer_note = h
+        .ok(
+            &owner,
+            "memory_save",
+            json!({
+                "title": "Narrowed vehicle title",
+                "content": "car maintenance schedule",
+                "visibility": "org",
+            }),
+        )
+        .await;
+    let peer_id = peer_note["id"].as_str().unwrap().to_string();
+    let third_args = json!({
+        "content": "automobile engine notes",
+        "idempotency_key": "idem-embed-3",
+    });
+    let third = h.ok(&a, "memory_save", third_args.clone()).await;
+    assert!(
+        third["similar"].as_array().unwrap().iter().any(|s| s["id"] == peer_id),
+        "expected peer note in initial similar list: {third}"
+    );
+    // Owner narrows the peer note to private; caller `a` can no longer see it.
+    h.ok(
+        &owner,
+        "memory_save",
+        json!({
+            "id": peer_id,
+            "content": "car maintenance schedule",
+            "visibility": "private",
+        }),
+    )
+    .await;
+    let third_replay = h.ok(&a, "memory_save", third_args).await;
+    assert_eq!(third_replay["id"], third["id"]);
+    assert_eq!(
+        third_replay["similar"],
+        json!([]),
+        "narrowed note must be stripped from replayed similar list: {third_replay}"
+    );
+    assert!(
+        !third_replay.to_string().contains("Narrowed vehicle title"),
+        "narrowed note title must not leak on idempotent replay: {third_replay}"
+    );
 }
 
 // --- exports -----------------------------------------------------------------------------------
