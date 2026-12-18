@@ -192,6 +192,14 @@ the generic node tools: `external_id` is `<Class>:<ULID>`, and names live in
 rather than deleted, keys unique among an organization's live keys and only
 on organization-visible entities).
 
+`refers_to` edges (K5 Slice 2, #3147) are domain-owned (`memory_entity → entity`
+only; never generic-assertable). `ua-graph`'s `projection` module projects
+distinct live `(kind, value)` keys backed by at least one live, `org`-visible
+memory note into `memory_entity` nodes (`external_id = <kind>:<value>`,
+`visibility = 'org'`, `source_kind = 'mirror'`) and reconciles
+`auto:mention_projection` `refers_to` edges to canonical, `org`-visible
+`entity` nodes; private-only mention keys are never projected.
+
 ## Provenance and temporal validity
 
 ### Node and edge provenance

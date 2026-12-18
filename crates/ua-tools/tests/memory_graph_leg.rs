@@ -357,3 +357,702 @@ async fn superseded_neighbors_as_of_links_and_mutual_link_dedup() {
         json!({ "status": "queried", "seed_count": 0, "matched_count": 0 })
     );
 }
+
+// ---------------------------------------------------------------------------
+// Slice 2: memory_entity projection + refers_to traversal + leak tests (#3147)
+// ---------------------------------------------------------------------------
+
+fn seed_org_b_agent(hub: &Hub) -> String {
+    let agent_id = ua_store::principals::mint_agent_id().to_string();
+    hub.db()
+        .write({
+            let agent_id = agent_id.clone();
+            move |tx| {
+                let now = ua_core::time::now();
+                tx.execute(
+                    "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+                     VALUES (?1, ?2, ?3, ?3, ?4)",
+                    params![ORG_B, AGENT_ORG_B, now, agent_id],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    agent_id
+}
+
+#[tokio::test]
+async fn refers_to_bridges_cross_alias_mentions_in_both_orders_and_is_idempotent() {
+    let h = H::new("2026-06-01T12:00:00+00:00");
+    let a = agent(AGENT_A, DEFAULT_ORG);
+
+    // Order A (entity-first): create entity, then save notes using distinct mention keys.
+    let repo_ent = h
+        .ok(
+            &a,
+            "kg_entity_upsert",
+            json!({
+                "class": "Repository",
+                "label": "ua-rust",
+                "aliases": ["unified-agent-rust"],
+                "keys": ["https://github.com/example/ua-rust"]
+            }),
+        )
+        .await;
+    let repo_ext = repo_ent["entity"]["external_id"].as_str().unwrap().to_string();
+
+    let seed_a = h
+        .save(
+            &a,
+            json!({
+                "title": "Quartz telemetry guide",
+                "content": "Quartz telemetry pipeline for [[ua-rust]]."
+            }),
+        )
+        .await;
+    let peer_a = h
+        .save(
+            &a,
+            json!({
+                "title": "Release checklist",
+                "content": "Verify reproducible checksums for project:unified-agent-rust."
+            }),
+        )
+        .await;
+
+    // Projected `memory_entity` nodes are visible via `graph_node_get` and linked by `refers_to`.
+    let m_wiki = h
+        .ok(&a, "graph_node_get", json!({ "kind": "memory_entity", "external_id": "wikilink:ua-rust" }))
+        .await;
+    assert_eq!(m_wiki["node"]["kind"], "memory_entity");
+    let m_proj = h
+        .ok(
+            &a,
+            "graph_node_get",
+            json!({ "kind": "memory_entity", "external_id": "project:unified-agent-rust" }),
+        )
+        .await;
+    assert_eq!(m_proj["node"]["kind"], "memory_entity");
+
+    let nbs = h
+        .ok(
+            &a,
+            "graph_neighbors",
+            json!({
+                "kind": "memory_entity",
+                "external_id": "wikilink:ua-rust",
+                "direction": "out",
+                "edge_kinds": ["refers_to"],
+                "node_kinds": ["entity"]
+            }),
+        )
+        .await;
+    let nb_arr = nbs["neighbors"].as_array().unwrap();
+    assert_eq!(nb_arr.len(), 1, "expected one refers_to target: {nbs}");
+    assert_eq!(nb_arr[0]["node"]["external_id"], repo_ext.as_str());
+
+    // `memory_search` follows `refers_to` to bridge `[[ua-rust]]` -> `project:unified-agent-rust`.
+    let res_a = h.ok(&a, "memory_search", json!({ "query": "quartz telemetry", "limit": 10 })).await;
+    assert_eq!(res_a["retrieval"]["graph"]["status"], "queried");
+    assert_eq!(res_a["retrieval"]["graph"]["matched_count"], 1);
+    let peer_item = res_a["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == peer_a.as_str())
+        .expect("cross-alias neighbor must be surfaced via refers_to");
+    let via = peer_item["explanation"]["graph_via"].as_array().unwrap();
+    assert!(
+        via.iter().any(|v| {
+            v["seed"] == seed_a.as_str()
+                && v["refers_to"] == repo_ext.as_str()
+                && v["via"] == "wikilink:ua-rust"
+                && v["matched"] == "project:unified-agent-rust"
+        }),
+        "expected ResolvedEntity provenance in graph_via: {via:?}"
+    );
+
+    // Order B (note-first): save notes first (unresolved), then upsert entity -> auto-links.
+    let seed_b = h
+        .save(
+            &a,
+            json!({
+                "title": "Cobalt ledger design",
+                "content": "Cobalt ledger invariants for [[billing-core]]."
+            }),
+        )
+        .await;
+    let peer_b = h
+        .save(
+            &a,
+            json!({
+                "title": "Failover runbook",
+                "content": "Drain queues before promoting project:payments-engine."
+            }),
+        )
+        .await;
+
+    let before_ent = h.ok(&a, "memory_search", json!({ "query": "cobalt ledger", "limit": 10 })).await;
+    let before_ids: Vec<&str> =
+        before_ent["results"].as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert_eq!(before_ids, vec![seed_b.as_str()], "unresolved distinct keys must not bridge yet");
+
+    let svc_ent = h
+        .ok(
+            &a,
+            "kg_entity_upsert",
+            json!({
+                "class": "Service",
+                "label": "billing-core",
+                "aliases": ["payments-engine"]
+            }),
+        )
+        .await;
+    let svc_ext = svc_ent["entity"]["external_id"].as_str().unwrap().to_string();
+
+    let after_ent = h.ok(&a, "memory_search", json!({ "query": "cobalt ledger", "limit": 10 })).await;
+    let after_ids: Vec<&str> =
+        after_ent["results"].as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert!(after_ids.contains(&peer_b.as_str()), "entity upsert must reconcile refers_to: {after_ids:?}");
+    let b_item =
+        after_ent["results"].as_array().unwrap().iter().find(|v| v["id"] == peer_b.as_str()).unwrap();
+    assert!(
+        b_item["explanation"]["graph_via"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["refers_to"] == svc_ext.as_str()),
+        "{b_item}"
+    );
+
+    // Re-running batch org projection is strictly idempotent (0 new nodes/edges/retractions).
+    let report = h
+        .hub
+        .db()
+        .write(|tx| {
+            ua_graph::projection::project_org_mentions(
+                tx,
+                DEFAULT_ORG,
+                "2026-06-01T12:00:00+00:00",
+                ua_graph::projection::DEFAULT_ORG_PROJECTION_LIMIT,
+                0,
+                0,
+                0,
+            )
+        })
+        .unwrap();
+    assert_eq!(report.nodes_created, 0, "{report:?}");
+    assert_eq!(report.edges_created, 0, "{report:?}");
+    assert_eq!(report.edges_retracted, 0, "{report:?}");
+    assert!(report.resolved >= 4, "{report:?}");
+
+    // Generic `graph_edge_assert` must refuse `refers_to` (domain-owned).
+    let generic_err = h
+        .reg
+        .call(
+            &h.hub,
+            &a,
+            "graph_edge_assert",
+            json!({
+                "src_id": m_wiki["node"]["id"],
+                "dst_id": repo_ent["entity"]["id"],
+                "kind": "refers_to"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(generic_err.reason_code(), Some("domain_owned_edge"));
+}
+
+#[tokio::test]
+async fn merged_entity_survivor_bridges_refers_to_and_ambiguity_retracts_auto_edge() {
+    let h = H::new("2026-06-01T12:00:00+00:00");
+    let a = agent(AGENT_A, DEFAULT_ORG);
+
+    // Create two separate entities and link two different mention keys to them.
+    let e1 = h
+        .ok(
+            &a,
+            "kg_entity_upsert",
+            json!({ "class": "Service", "label": "star-legacy", "keys": ["svc:star-1"] }),
+        )
+        .await;
+    let e2 = h
+        .ok(
+            &a,
+            "kg_entity_upsert",
+            json!({ "class": "Service", "label": "nebula-hub", "keys": ["svc:nebula-2"] }),
+        )
+        .await;
+    let e1_id = e1["entity"]["id"].as_str().unwrap().to_string();
+    let e2_id = e2["entity"]["id"].as_str().unwrap().to_string();
+    let e2_ext = e2["entity"]["external_id"].as_str().unwrap().to_string();
+
+    let seed = h
+        .save(
+            &a,
+            json!({ "title": "Orion migration", "content": "Orion migration plan for [[star-legacy]]." }),
+        )
+        .await;
+    let peer = h
+        .save(
+            &a,
+            json!({ "title": "Traffic shift", "content": "Shift ingress gradually to project:nebula-hub." }),
+        )
+        .await;
+
+    // Before merge: distinct entities -> no bridge.
+    let before = h.ok(&a, "memory_search", json!({ "query": "orion migration", "limit": 10 })).await;
+    let before_ids: Vec<&str> =
+        before["results"].as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert_eq!(before_ids, vec![seed.as_str()]);
+
+    // Mark e1 as merged into survivor e2. Even before re-running projection,
+    // `memory_graph` follows `merged_into` to the canonical visible survivor e2.
+    h.hub
+        .db()
+        .write({
+            let e1_id = e1_id.clone();
+            let e2_id = e2_id.clone();
+            move |tx| {
+                tx.execute(
+                    "UPDATE graph_nodes SET merged_into = ?1 WHERE org_id = 'default' AND id = ?2",
+                    params![e2_id, e1_id],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    let after_merge = h.ok(&a, "memory_search", json!({ "query": "orion migration", "limit": 10 })).await;
+    let peer_item = after_merge["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == peer.as_str())
+        .expect("merged entity must bridge to survivor's peer mentions");
+    assert!(
+        peer_item["explanation"]["graph_via"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["refers_to"] == e2_ext.as_str()),
+        "provenance must cite canonical survivor external_id: {peer_item}"
+    );
+
+    // Ambiguity retraction: unique name links, then a second entity with the same name
+    // makes the alias ambiguous and retracts the auto-projected `refers_to` edge.
+    let f1 = h
+        .ok(
+            &a,
+            "kg_entity_upsert",
+            json!({ "class": "Project", "label": "falcon", "aliases": ["raptor-ops"], "keys": ["proj:falcon-1"] }),
+        )
+        .await;
+    assert_eq!(f1["tier"], "created");
+    let f_seed = h
+        .save(&a, json!({ "title": "Kestrel telemetry", "content": "Kestrel telemetry for [[falcon]]." }))
+        .await;
+    let f_peer = h
+        .save(&a, json!({ "title": "Ops runbook", "content": "Rotation guide for project:raptor-ops." }))
+        .await;
+
+    let linked = h.ok(&a, "memory_search", json!({ "query": "kestrel telemetry", "limit": 10 })).await;
+    assert!(
+        linked["results"].as_array().unwrap().iter().any(|v| v["id"] == f_peer.as_str()),
+        "unique alias must bridge before ambiguity"
+    );
+
+    // Create a second Project also labeled "falcon" (different key -> new entity).
+    let f2 = h
+        .ok(
+            &a,
+            "kg_entity_upsert",
+            json!({ "class": "Project", "label": "falcon", "keys": ["proj:falcon-2"] }),
+        )
+        .await;
+    assert_eq!(f2["tier"], "created");
+
+    let ambiguous = h.ok(&a, "memory_search", json!({ "query": "kestrel telemetry", "limit": 10 })).await;
+    let amb_ids: Vec<&str> =
+        ambiguous["results"].as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert_eq!(amb_ids, vec![f_seed.as_str()], "ambiguous alias must retract auto refers_to edge");
+}
+
+#[tokio::test]
+async fn as_of_respects_historical_refers_to_validity_windows() {
+    let h = H::new("2026-06-01T12:00:00+00:00");
+    let a = agent(AGENT_A, DEFAULT_ORG);
+
+    let ent = h
+        .ok(
+            &a,
+            "kg_entity_upsert",
+            json!({ "class": "Service", "label": "aphelion-v2", "keys": ["svc:aphelion"] }),
+        )
+        .await;
+    let ent_id = ent["entity"]["id"].as_str().unwrap().to_string();
+
+    let seed = h
+        .save(
+            &a,
+            json!({
+                "title": "Helios benchmark",
+                "content": "Helios throughput numbers for [[solaris-old]].",
+                "valid_from": "2026-03-10T00:00:00+00:00"
+            }),
+        )
+        .await;
+    let peer = h
+        .save(
+            &a,
+            json!({
+                "title": "Latency budget",
+                "content": "Target p99 latency for project:aphelion-v2.",
+                "valid_from": "2026-03-10T00:00:00+00:00"
+            }),
+        )
+        .await;
+
+    // Backdate note created_at + wire historical refers_to windows:
+    // - wikilink:solaris-old -> ent valid [2026-03-01, 2026-04-01) (closed!)
+    // - project:aphelion-v2 -> ent valid [2026-03-01, NULL) (live)
+    h.hub
+        .db()
+        .write({
+            let seed = seed.clone();
+            let peer = peer.clone();
+            let ent_id = ent_id.clone();
+            move |tx| {
+                tx.execute(
+                    "UPDATE memory SET created_at = '2026-03-10T00:00:00+00:00' WHERE id IN (?1, ?2)",
+                    params![seed, peer],
+                )?;
+                let m_old: String = tx.query_row(
+                    "SELECT id FROM graph_nodes WHERE org_id = 'default' AND kind = 'memory_entity' AND external_id = 'wikilink:solaris-old'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let m_new: String = tx.query_row(
+                    "SELECT id FROM graph_nodes WHERE org_id = 'default' AND kind = 'memory_entity' AND external_id = 'project:aphelion-v2'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                // Close auto edge on m_new and re-seed with historical import valid_from.
+                tx.execute(
+                    "UPDATE graph_edges SET valid_to = valid_from WHERE org_id = 'default' AND src_id = ?1 AND kind = 'refers_to' AND valid_to IS NULL",
+                    params![m_new],
+                )?;
+                tx.execute(
+                    "INSERT INTO graph_edges (id, org_id, src_id, dst_id, kind, assertion_scope, state, weight,
+                        asserted_by, asserted_by_kind, asserted_at, source_kind, source_ref, valid_from, valid_to, meta_json)
+                     VALUES (?1, 'default', ?2, ?3, 'refers_to', 'hist', 'active', 1.0,
+                        'system', 'system', '2026-06-01T12:00:00+00:00', 'import', 'import:hist',
+                        '2026-03-01T00:00:00+00:00', '2026-04-01T00:00:00+00:00', '{}')",
+                    params![ulid::Ulid::generate().to_string(), m_old, ent_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO graph_edges (id, org_id, src_id, dst_id, kind, assertion_scope, state, weight,
+                        asserted_by, asserted_by_kind, asserted_at, source_kind, source_ref, valid_from, valid_to, meta_json)
+                     VALUES (?1, 'default', ?2, ?3, 'refers_to', 'hist', 'active', 1.0,
+                        'system', 'system', '2026-06-01T12:00:00+00:00', 'import', 'import:hist',
+                        '2026-03-01T00:00:00+00:00', NULL, '{}')",
+                    params![ulid::Ulid::generate().to_string(), m_new, ent_id],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    // Live search: closed edge does not bridge.
+    let live = h.ok(&a, "memory_search", json!({ "query": "helios benchmark", "limit": 10 })).await;
+    let live_ids: Vec<&str> =
+        live["results"].as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert_eq!(live_ids, vec![seed.as_str()], "closed refers_to must not bridge live search");
+
+    // Historical search inside [2026-03-01, 2026-04-01): DOES bridge!
+    let past = h
+        .ok(
+            &a,
+            "memory_search",
+            json!({ "query": "helios benchmark", "as_of": "2026-03-15T00:00:00+00:00", "limit": 10 }),
+        )
+        .await;
+    let past_ids: Vec<&str> =
+        past["results"].as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert!(past_ids.contains(&peer.as_str()), "as_of inside validity window must bridge: {past_ids:?}");
+
+    // Historical search after valid_to (2026-04-15): does NOT bridge.
+    let after = h
+        .ok(
+            &a,
+            "memory_search",
+            json!({ "query": "helios benchmark", "as_of": "2026-04-15T00:00:00+00:00", "limit": 10 }),
+        )
+        .await;
+    let after_ids: Vec<&str> =
+        after["results"].as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert_eq!(after_ids, vec![seed.as_str()], "as_of after valid_to must not bridge");
+}
+
+#[tokio::test]
+async fn leak_tests_private_notes_private_entities_cross_org_and_hub_cutoff_isolation() {
+    let h = H::new("2026-06-01T12:00:00+00:00");
+    let a = agent(AGENT_A, DEFAULT_ORG);
+    let b = human();
+
+    // 1. Private-note mention keys must NEVER be projected as org-visible `memory_entity` nodes.
+    h.save(
+        &b,
+        json!({
+            "title": "Private strategy",
+            "content": "Confidential plan for [[ultra-secret-codename]] and project:hidden-merger.",
+            "visibility": "private"
+        }),
+    )
+    .await;
+    h.hub
+        .db()
+        .write(|tx| {
+            ua_graph::projection::project_org_mentions(
+                tx,
+                DEFAULT_ORG,
+                "2026-06-01T12:00:00+00:00",
+                ua_graph::projection::DEFAULT_ORG_PROJECTION_LIMIT,
+                0,
+                0,
+                0,
+            )
+        })
+        .unwrap();
+    for ext in ["wikilink:ultra-secret-codename", "project:hidden-merger"] {
+        let err = h
+            .reg
+            .call(&h.hub, &a, "graph_node_get", json!({ "kind": "memory_entity", "external_id": ext }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "not_found", "private mention {ext} leaked into graph_nodes: {err:?}");
+    }
+
+    // 2. Private entity with `refers_to` edges must NEVER bridge notes for another caller.
+    let _seed_priv = h
+        .save(
+            &a,
+            json!({
+                "title": "Topaz compliance audit",
+                "content": "Topaz compliance notes for [[alpha-code]]."
+            }),
+        )
+        .await;
+    let _peer_priv = h
+        .save(
+            &a,
+            json!({
+                "title": "Unrelated deployment",
+                "content": "Canary rollout steps for project:beta-code."
+            }),
+        )
+        .await;
+
+    let baseline_priv = h.ok(&a, "memory_search", json!({ "query": "topaz compliance", "limit": 10 })).await;
+    assert_eq!(baseline_priv["retrieval"]["graph"]["matched_count"], 0);
+
+    let priv_ent = h
+        .ok(
+            &b,
+            "kg_entity_upsert",
+            json!({
+                "class": "Project",
+                "label": "alpha-code",
+                "aliases": ["beta-code"],
+                "visibility": "private"
+            }),
+        )
+        .await;
+    let priv_ent_id = priv_ent["entity"]["id"].as_str().unwrap().to_string();
+
+    // Even if `refers_to` edges are explicitly wired to `b`'s private entity, `a` must see ZERO bridge.
+    h.hub
+        .db()
+        .write({
+            let priv_ent_id = priv_ent_id.clone();
+            move |tx| {
+                for ext in ["wikilink:alpha-code", "project:beta-code"] {
+                    let mid: String = tx.query_row(
+                        "SELECT id FROM graph_nodes WHERE org_id = 'default' AND kind = 'memory_entity' AND external_id = ?1",
+                        params![ext],
+                        |r| r.get(0),
+                    )?;
+                    tx.execute(
+                        "INSERT INTO graph_edges (id, org_id, src_id, dst_id, kind, assertion_scope, state, weight,
+                            asserted_by, asserted_by_kind, asserted_at, source_kind, source_ref, valid_from, valid_to, meta_json)
+                         VALUES (?1, 'default', ?2, ?3, 'refers_to', 'priv-test', 'active', 1.0,
+                            'operator', 'person', '2026-06-01T12:00:00+00:00', 'tool', 'tool:test',
+                            '2026-06-01T12:00:00+00:00', NULL, '{}')",
+                        params![ulid::Ulid::generate().to_string(), mid, priv_ent_id],
+                    )?;
+                }
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    let after_priv = h.ok(&a, "memory_search", json!({ "query": "topaz compliance", "limit": 10 })).await;
+    assert_eq!(
+        strip_access(baseline_priv),
+        strip_access(after_priv),
+        "private entity refers_to must never bridge notes or change visible output for another caller"
+    );
+
+    // 3. Cross-org isolation + ORG-EVENT-DEFAULT on projected nodes/edges in ORG_B.
+    let org_b_id = seed_org_b_agent(&h.hub);
+    let org_b_caller = Caller {
+        principal_kind: Some(ua_core::PrincipalKind::Agent),
+        principal_id: Some(org_b_id),
+        ..agent(AGENT_ORG_B, ORG_B)
+    };
+    h.ok(
+        &org_b_caller,
+        "kg_entity_upsert",
+        json!({
+            "class": "Repository",
+            "label": "orgb-secret-repo",
+            "aliases": ["orgb-secret-alias"]
+        }),
+    )
+    .await;
+    let _org_b_seed = h
+        .save(
+            &org_b_caller,
+            json!({
+                "title": "Org B crimson pipeline",
+                "content": "Crimson build details for [[orgb-secret-repo]].",
+                "visibility": "org"
+            }),
+        )
+        .await;
+    let org_b_peer = h
+        .save(
+            &org_b_caller,
+            json!({
+                "title": "Org B artifact policy",
+                "content": "Signing steps for project:orgb-secret-alias.",
+                "visibility": "org"
+            }),
+        )
+        .await;
+
+    // ORG_B bridges its own notes via refers_to.
+    let org_b_res =
+        h.ok(&org_b_caller, "memory_search", json!({ "query": "crimson build", "limit": 10 })).await;
+    assert!(
+        org_b_res["results"].as_array().unwrap().iter().any(|v| v["id"] == org_b_peer.as_str()),
+        "ORG_B must bridge its own cross-alias mentions: {org_b_res}"
+    );
+
+    // Default org caller sees nothing from ORG_B and zero ORG_B text reaches default event_log.
+    let default_cross = h.ok(&a, "memory_search", json!({ "query": "crimson build", "limit": 10 })).await;
+    assert!(default_cross["results"].as_array().unwrap().is_empty());
+    let leaked_events: i64 = h
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM event_log \
+                 WHERE payload LIKE '%orgb-secret-repo%' OR payload LIKE '%orgb-secret-alias%'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(leaked_events, 0, "ORG-EVENT-DEFAULT must keep ORG_B mention strings out of event_log");
+
+    // 4. Hub cutoff over a resolved entity counts ELIGIBLE notes only (differential isolation).
+    h.ok(
+        &a,
+        "kg_entity_upsert",
+        json!({
+            "class": "Service",
+            "label": "garnet",
+            "aliases": ["rubycube-core"]
+        }),
+    )
+    .await;
+    let garnet_seed = h
+        .save(
+            &a,
+            json!({
+                "title": "Sapphire routing table",
+                "content": "Sapphire routing rules for [[garnet]]."
+            }),
+        )
+        .await;
+    let garnet_peer = h
+        .save(
+            &a,
+            json!({
+                "title": "Retry schedule",
+                "content": "Exponential backoff for project:rubycube-core."
+            }),
+        )
+        .await;
+
+    let garnet_baseline =
+        h.ok(&a, "memory_search", json!({ "query": "sapphire routing", "limit": 10 })).await;
+    assert_eq!(garnet_baseline["retrieval"]["graph"]["matched_count"], 1);
+    assert!(
+        garnet_baseline["results"].as_array().unwrap().iter().any(|v| v["id"] == garnet_peer.as_str()),
+        "garnet peer must be found via refers_to before hidden noise"
+    );
+
+    // Add 30 private notes (owned by `b`) and 30 ORG_B notes mentioning `project:rubycube-core` / `[[garnet]]`.
+    for i in 0..30 {
+        h.save(
+            &b,
+            json!({
+                "title": format!("Hidden private {i}"),
+                "content": format!("Private note {i} on project:rubycube-core and [[garnet]]."),
+                "visibility": "private"
+            }),
+        )
+        .await;
+        h.save(
+            &org_b_caller,
+            json!({
+                "title": format!("Hidden orgb {i}"),
+                "content": format!("Org B note {i} on project:rubycube-core."),
+                "visibility": "org"
+            }),
+        )
+        .await;
+    }
+
+    let garnet_after_hidden =
+        h.ok(&a, "memory_search", json!({ "query": "sapphire routing", "limit": 10 })).await;
+    assert_eq!(
+        strip_access(garnet_baseline),
+        strip_access(garnet_after_hidden),
+        "hidden notes on resolved entity aliases must never trip hub cutoff or shift visible scores"
+    );
+
+    // Now add > GRAPH_HUB_CUTOFF visible org notes mentioning `project:rubycube-core` -> hub cutoff trips!
+    for i in 0..=GRAPH_HUB_CUTOFF {
+        h.save(
+            &a,
+            json!({
+                "title": format!("Visible member {i}"),
+                "content": format!("Visible member {i} for project:rubycube-core.")
+            }),
+        )
+        .await;
+    }
+    let garnet_hub = h.ok(&a, "memory_search", json!({ "query": "sapphire routing", "limit": 50 })).await;
+    let garnet_hub_ids: Vec<&str> =
+        garnet_hub["results"].as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert_eq!(
+        garnet_hub_ids,
+        vec![garnet_seed.as_str()],
+        "resolved entity with >25 eligible notes across aliases must trip hub cutoff"
+    );
+    assert_eq!(garnet_hub["retrieval"]["graph"]["matched_count"], 0);
+}
