@@ -1155,6 +1155,209 @@ async fn hidden_endpoints_and_hidden_sources_filter_facts() {
 }
 
 // ---------------------------------------------------------------------------
+// 9b. Conflict routing, duplicates and review respect fact visibility
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn conflict_routing_duplicates_and_review_ignore_hidden_facts() {
+    let (hub, _dir) = hub();
+    let reg = builtin_registry();
+    let op = operator();
+    let a1 = agent("builder-1");
+    let a2 = agent("builder-2");
+
+    seed_predicate(&hub, DEFAULT_ORG, "primary_service", "Project", Some("Service"), None, "one", true);
+    seed_predicate(&hub, DEFAULT_ORG, "diagram_url", "Project", None, Some("string"), "one", true);
+    seed_predicate(&hub, DEFAULT_ORG, "one_liner", "Project", None, Some("string"), "one", false);
+    seed_predicate(&hub, DEFAULT_ORG, "backup_service", "Project", Some("Service"), None, "one", false);
+
+    let proj = id_of(&upsert(&reg, &hub, &op, "Project", "migration").await);
+    let pub_svc = id_of(&upsert(&reg, &hub, &op, "Service", "public-svc").await);
+    let priv_svc = id_of(
+        &upsert_with(
+            &reg,
+            &hub,
+            &op,
+            json!({ "class": "Service", "label": "private-svc", "visibility": "private" }),
+        )
+        .await,
+    );
+
+    // (1) Hidden endpoint: the operator's active fact points at its own
+    // private service, which builder-1 cannot see.
+    let hidden_edge = assert_fact(
+        &reg,
+        &hub,
+        &op,
+        json!({
+            "subject": proj, "predicate": "primary_service", "object": priv_svc,
+            "world_from": "2026-01-01T00:00:00Z"
+        }),
+    )
+    .await;
+    let hidden_edge_id = hidden_edge["fact"]["id"].as_str().unwrap().to_string();
+    assert_eq!(hidden_edge["fact"]["state"], "active");
+
+    // A conflicting active assertion from builder-1 must neither invalidate
+    // the hidden fact nor leak its id or entity through contradiction routing.
+    let by_a1 = assert_fact(
+        &reg,
+        &hub,
+        &a1,
+        json!({
+            "subject": proj, "predicate": "primary_service", "object": pub_svc,
+            "world_from": "2026-02-01T00:00:00Z"
+        }),
+    )
+    .await;
+    assert!(by_a1.get("invalidated").is_none(), "nothing is invalidated: {by_a1}");
+    assert_eq!(by_a1["contradiction"], Value::Null, "{by_a1}");
+    assert_eq!(by_a1["contradiction_edge_id"], Value::Null, "{by_a1}");
+    assert_eq!(by_a1["fact"]["state"], "active");
+
+    // Same fence on the proposed (contradicts-edge) path: builder-1's proposed
+    // assertion under a non-auto-accepted predicate must not create an edge
+    // touching the private service or naming the hidden fact.
+    assert_fact(
+        &reg,
+        &hub,
+        &op,
+        json!({
+            "subject": proj, "predicate": "backup_service", "object": priv_svc,
+            "world_from": "2026-01-01T00:00:00Z"
+        }),
+    )
+    .await;
+    let proposed = assert_fact(
+        &reg,
+        &hub,
+        &a1,
+        json!({
+            "subject": proj, "predicate": "backup_service", "object": pub_svc,
+            "world_from": "2026-02-01T00:00:00Z"
+        }),
+    )
+    .await;
+    assert_eq!(proposed["fact"]["state"], "proposed");
+    assert!(proposed.get("invalidated").is_none(), "nothing is invalidated: {proposed}");
+    assert_eq!(proposed["contradiction"], Value::Null, "{proposed}");
+    assert_eq!(proposed["contradiction_edge_id"], Value::Null, "{proposed}");
+    let contradicts: i64 = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM graph_edges WHERE kind = 'contradicts'", [], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(contradicts, 0, "no contradicts edge may touch a hidden fact");
+
+    let op_live =
+        read_facts(&reg, &hub, &op, json!({ "subject": proj, "predicate": "primary_service" })).await;
+    assert_eq!(op_live.len(), 2, "both facts stay live for the operator: {op_live:?}");
+    assert!(op_live.iter().any(|f| f["id"] == hidden_edge_id.as_str()));
+    let a1_live =
+        read_facts(&reg, &hub, &a1, json!({ "subject": proj, "predicate": "primary_service" })).await;
+    assert_eq!(a1_live.len(), 1, "builder-1 sees only its own fact: {a1_live:?}");
+
+    // (2) All-hidden sources: the operator's active literal fact rests on an
+    // episode private to builder-1, so builder-2 cannot see it.
+    seed_episode(&hub, DEFAULT_ORG, "ep-agent", "private", Some(("agent", "builder-1")));
+    let hidden_lit = assert_fact(
+        &reg,
+        &hub,
+        &op,
+        json!({
+            "subject": proj, "predicate": "diagram_url", "literal": "https://example.com/private",
+            "world_from": "2026-01-01T00:00:00Z",
+            "sources": [ { "episode_id": "ep-agent", "extractor": "structural",
+                           "extractor_version": "1", "confidence": 0.9 } ]
+        }),
+    )
+    .await;
+    let hidden_lit_id = hidden_lit["fact"]["id"].as_str().unwrap().to_string();
+    assert_eq!(hidden_lit["fact"]["state"], "active");
+
+    let by_a2 = assert_fact(
+        &reg,
+        &hub,
+        &a2,
+        json!({
+            "subject": proj, "predicate": "diagram_url", "literal": "https://example.com/public",
+            "world_from": "2026-02-01T00:00:00Z"
+        }),
+    )
+    .await;
+    assert!(by_a2.get("invalidated").is_none(), "nothing is invalidated: {by_a2}");
+    assert_eq!(by_a2["contradiction"], Value::Null, "{by_a2}");
+    assert_eq!(by_a2["contradiction_edge_id"], Value::Null, "{by_a2}");
+    let new_lit_id = by_a2["fact"]["id"].as_str().unwrap();
+    let meta: String = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT meta_json FROM kg_literals WHERE org_id = ?1 AND id = ?2",
+                rusqlite::params![DEFAULT_ORG, new_lit_id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(meta, "{}", "the new fact must not carry contradicts_facts naming a hidden fact");
+
+    let a1_home = read_facts(&reg, &hub, &a1, json!({ "subject": proj, "predicate": "diagram_url" })).await;
+    assert_eq!(a1_home.len(), 2, "builder-1 sees both its private-source fact and the new one: {a1_home:?}");
+    let a2_home = read_facts(&reg, &hub, &a2, json!({ "subject": proj, "predicate": "diagram_url" })).await;
+    assert_eq!(a2_home.len(), 1, "{a2_home:?}");
+    let op_home = read_facts(&reg, &hub, &op, json!({ "subject": proj, "predicate": "diagram_url" })).await;
+    assert_eq!(op_home.len(), 1, "the all-hidden-source fact stays hidden from the operator: {op_home:?}");
+
+    // (3) A duplicate refusal must not name a hidden existing fact.
+    let dup = refused(
+        &reg,
+        &hub,
+        &a2,
+        "kg_fact_assert",
+        json!({ "subject": proj, "predicate": "diagram_url", "literal": "https://example.com/private" }),
+    )
+    .await;
+    assert!(dup.contains("duplicate_fact"), "{dup}");
+    assert!(!dup.contains(&hidden_lit_id), "the refusal must not name the hidden fact: {dup}");
+
+    // (4) A reviewer cannot review a fact hidden from it: not_found, and the
+    // proposed fact stays open.
+    let hidden_prop = assert_fact(
+        &reg,
+        &hub,
+        &a1,
+        json!({
+            "subject": proj, "predicate": "one_liner", "literal": "builder-one-only",
+            "world_from": "2026-01-01T00:00:00Z",
+            "sources": [ { "episode_id": "ep-agent", "extractor": "structural",
+                           "extractor_version": "1", "confidence": 0.8 } ]
+        }),
+    )
+    .await;
+    let hidden_prop_id = hidden_prop["fact"]["id"].as_str().unwrap().to_string();
+    assert_eq!(hidden_prop["fact"]["state"], "proposed");
+    let e = refused(
+        &reg,
+        &hub,
+        &op,
+        "kg_fact_review",
+        json!({ "fact_id": hidden_prop_id, "decision": "accept" }),
+    )
+    .await;
+    assert!(e.contains("not found"), "a hidden fact reads as absent to the reviewer: {e}");
+    let still = read_facts(
+        &reg,
+        &hub,
+        &a1,
+        json!({ "subject": proj, "predicate": "one_liner", "include_proposed": true }),
+    )
+    .await;
+    assert_eq!(still.len(), 1);
+    assert_eq!(still[0]["state"], "proposed");
+}
+
+// ---------------------------------------------------------------------------
 // 10. Organization isolation and ids-only events
 // ---------------------------------------------------------------------------
 

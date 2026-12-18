@@ -238,8 +238,9 @@ Shipped in K3 (`kg.v3.facts`, tools `kg_fact_assert`, `kg_fact_review`,
   `kg_entity_get`'s visibility rule inside the write transaction, validates
   the published predicate's domain and range (subclasses allowed), and
   refuses a live duplicate `(subject, predicate, object)` or
-  `(subject, predicate, value)` with `duplicate_fact`. A verified human
-  operator (or an organization owner/admin person session) writes an
+  `(subject, predicate, value)` with `duplicate_fact` (the refusal names the
+  existing fact id only when that fact is visible to the caller). A verified
+  human operator (or an organization owner/admin person session) writes an
   `active` fact. Any other caller writes a `proposed` fact, except that a
   predicate with `auto_accept = true` activates a **non-model** assertion
   directly; a model-extracted assertion (`extractor = "model"`) stays
@@ -248,7 +249,12 @@ Shipped in K3 (`kg.v3.facts`, tools `kg_fact_assert`, `kg_fact_review`,
   `kg_fact_review` accepts or rejects a proposed fact and needs
   reviewer authority (operator, or an organization owner/admin person
   session); a reviewer cannot review a fact they asserted
-  (`self_review_forbidden`).
+  (`self_review_forbidden`), and a fact hidden from the reviewer reads as
+  `not_found`. Conflict routing for `cardinality = one` predicates considers
+  only facts the caller can see (the `kg_facts` visibility rule: endpoints
+  visible, and a fact with sources has at least one visible source); hidden
+  facts are neither invalidated nor named in a `contradicts` edge, and the
+  duplicate refusal above drops a hidden fact's id.
 - **Acceptance and rejection.** Acceptance closes the proposed row's record
   time and writes an active successor row with the same content, confidence
   and copied live source rows (`accepted_from` names the closed row);

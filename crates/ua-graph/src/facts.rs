@@ -544,6 +544,38 @@ fn literal_view(
     Ok((view, hidden))
 }
 
+/// Whether the caller's visibility scope may see the fact at all: both
+/// endpoints must be visible (one node for a literal) and a fact with sources
+/// must have at least one visible source, the same rule `edge_view`,
+/// `literal_view` and `read_facts` apply. Conflict routing, duplicate detection
+/// and review gating use this so hidden facts neither leak ids nor get
+/// rewritten.
+fn fact_visible(
+    conn: &Connection,
+    org_id: &str,
+    edge: Option<&KgFactEdgeRow>,
+    literal: Option<&KgLiteralRow>,
+    scope: &VisibilityScope,
+) -> UaResult<bool> {
+    if let Some(row) = edge {
+        if kg::visible_node_kind(conn, org_id, &row.src_id, scope)?.is_none()
+            || kg::visible_node_kind(conn, org_id, &row.dst_id, scope)?.is_none()
+        {
+            return Ok(false);
+        }
+        let (_, hidden) = fact_sources(conn, org_id, Some(&row.id), None, scope)?;
+        return Ok(!hidden);
+    }
+    if let Some(row) = literal {
+        if kg::visible_node_kind(conn, org_id, &row.node_id, scope)?.is_none() {
+            return Ok(false);
+        }
+        let (_, hidden) = fact_sources(conn, org_id, None, Some(&row.id), scope)?;
+        return Ok(!hidden);
+    }
+    Ok(false)
+}
+
 fn originator<'a>(org_id: &str, w: &'a FactWriter) -> &'a str {
     if org_id == DEFAULT_ORG { w.principal.as_str() } else { "system" }
 }
@@ -756,25 +788,30 @@ pub fn assert_fact(tx: &mut WriteTx<'_>, req: AssertFactRequest) -> UaResult<Ass
     };
 
     // A live duplicate is refused rather than silently merged or duplicated.
+    // The refusal never names a fact the caller cannot see.
     if let Some(object) = &object {
         if let Some(existing) =
             kg::find_live_fact_edge(tx, org_id, &subject.node.id, &object.node.id, &predicate.id)?
         {
-            return Err(UaError::conflict_code(
-                "duplicate_fact",
+            let message = if fact_visible(tx, org_id, Some(&existing), None, &req.scope)? {
                 format!(
                     "a live fact with this subject, predicate and object already exists ({})",
                     existing.id
-                ),
-            ));
+                )
+            } else {
+                "a live fact with this subject, predicate and object already exists".to_string()
+            };
+            return Err(UaError::conflict_code("duplicate_fact", message));
         }
     } else if let Some(vj) = &value_json
         && let Some(existing) = kg::find_live_literal(tx, org_id, &subject.node.id, &predicate.id, vj)?
     {
-        return Err(UaError::conflict_code(
-            "duplicate_fact",
-            format!("a live fact with this subject, predicate and value already exists ({})", existing.id),
-        ));
+        let message = if fact_visible(tx, org_id, None, Some(&existing), &req.scope)? {
+            format!("a live fact with this subject, predicate and value already exists ({})", existing.id)
+        } else {
+            "a live fact with this subject, predicate and value already exists".to_string()
+        };
+        return Err(UaError::conflict_code("duplicate_fact", message));
     }
 
     let now = ua_core::time::now();
@@ -861,6 +898,12 @@ pub fn assert_fact(tx: &mut WriteTx<'_>, req: AssertFactRequest) -> UaResult<Ass
         if let Some(object) = &object {
             let olds = kg::live_active_fact_edges(tx, org_id, &subject.node.id, &predicate.id)?;
             for old in olds {
+                // Hidden facts (private endpoint, or sources none of which the
+                // caller can see) neither leak into the response nor get
+                // closed or linked by a caller who cannot read them.
+                if !fact_visible(tx, org_id, Some(&old), None, &req.scope)? {
+                    continue;
+                }
                 if old.dst_id == object.node.id {
                     continue;
                 }
@@ -975,6 +1018,10 @@ pub fn assert_fact(tx: &mut WriteTx<'_>, req: AssertFactRequest) -> UaResult<Ass
             let olds = kg::live_active_literals(tx, org_id, &subject.node.id, &predicate.id)?;
             let mut conflicting = Vec::new();
             for old in olds {
+                // Same visibility fence as entity-valued facts above.
+                if !fact_visible(tx, org_id, None, Some(&old), &req.scope)? {
+                    continue;
+                }
                 if old.value_json == value_json.clone().unwrap_or_default() {
                     continue;
                 }
@@ -1085,6 +1132,9 @@ pub fn review_fact(tx: &mut WriteTx<'_>, req: ReviewFactRequest) -> UaResult<Rev
     let now = ua_core::time::now();
 
     if let Some(old) = kg::fetch_fact_edge(tx, org_id, fact_id)? {
+        if !fact_visible(tx, org_id, Some(&old), None, &req.scope)? {
+            return Err(UaError::not_found("fact not found"));
+        }
         if old.valid_to.is_some() {
             return Err(UaError::conflict_code("fact_not_open", "this fact is already closed"));
         }
@@ -1176,6 +1226,9 @@ pub fn review_fact(tx: &mut WriteTx<'_>, req: ReviewFactRequest) -> UaResult<Rev
     }
 
     if let Some(old) = kg::fetch_literal(tx, org_id, fact_id)? {
+        if !fact_visible(tx, org_id, None, Some(&old), &req.scope)? {
+            return Err(UaError::not_found("fact not found"));
+        }
         if old.valid_to.is_some() {
             return Err(UaError::conflict_code("fact_not_open", "this fact is already closed"));
         }
