@@ -60,7 +60,8 @@ const GUARDED_TABLES: &[&str] = &["graph_nodes", "graph_edges", "graph_org_count
 /// Empty in C2 slice 1: each C2 domain consumer adds its owning file in its
 /// own PR. Generic graph tools (`crates/ua-tools/src/families/graph_store.rs`)
 /// and `crates/ua-server/` must NEVER be added here.
-const DOMAIN_UPDATE_CALL_ALLOWLIST: &[&str] = &["crates/ua-tools/src/families/vault/graph_index.rs"];
+const DOMAIN_UPDATE_CALL_ALLOWLIST: &[&str] =
+    &["crates/ua-graph/src/projection.rs", "crates/ua-tools/src/families/vault/graph_index.rs"];
 
 /// Non-test workspace source files (suffixes, forward-slash normalized)
 /// permitted to reference `MigrationGraph` outside its definition

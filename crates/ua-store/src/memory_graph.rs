@@ -1,25 +1,31 @@
 //! Scoped one-hop graph expansion leg for `memory_search`
-//! (`docs/memory.md` §5, task #3147 Slice 1).
+//! (`docs/memory.md` §5, `docs/knowledge-graph.md` K5, task #3147).
 //!
-//! Walks live, accepted, unretired `memory_links` in either direction and
-//! notes sharing a live `memory_entities` row from up to [`GRAPH_MAX_SEEDS`]
-//! seed notes returned by the content legs.
+//! Walks live, accepted, unretired `memory_links` in either direction, notes
+//! sharing a live `memory_entities` row, and — when a seed's mention key is
+//! projected as a visible `memory_entity` node with an active `refers_to`
+//! edge to a visible canonical `entity` — eligible notes carrying peer
+//! mention keys that resolve to the same canonical entity, from up to
+//! [`GRAPH_MAX_SEEDS`] seed notes returned by the content legs.
 //!
 //! **Eligibility comes before every limit.** Every SQL query joins `memory m`
 //! under [`crate::memory_lexical::build_eligibility_sql`] (the exact same
 //! scoped eligibility predicate `memory_search` uses for BM25 and vectors)
-//! *before* applying document-frequency counts, hub cutoffs, fanout limits,
-//! or scan budgets. Hidden notes (another organization's, another owner's
-//! `private` notes, deleted, superseded, expired, or filtered-out notes) can
-//! therefore never push an entity over [`GRAPH_HUB_CUTOFF`], shift a visible
-//! neighbor's score, or consume scan budget.
+//! and enforces [`crate::graph::VisibilityScope`] on every `memory_entity`
+//! and `entity` node (including `merged_into` survivors) *before* applying
+//! document-frequency counts, hub cutoffs, fanout limits, or scan budgets.
+//! Hidden notes and hidden entities can therefore never push an entity over
+//! [`GRAPH_HUB_CUTOFF`], shift a visible neighbor's score, bridge notes for
+//! another caller, or consume scan budget.
 
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::Connection;
 use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, OptionalExtension, params};
 use ua_core::UaResult;
 
+use crate::graph::VisibilityScope;
+use crate::kg;
 use crate::memory_lexical::{MemoryEligibility, build_eligibility_sql};
 
 /// Maximum seed notes expanded from the content legs (`docs/memory.md` §5).
@@ -54,11 +60,32 @@ fn round9(x: f64) -> f64 {
     (x * 1e9).round() / 1e9
 }
 
+/// Maximum peer `memory_entity` nodes scanned per canonical resolved entity.
+const MAX_RESOLVED_MENTION_KEYS: usize = 64;
+/// Maximum active `refers_to` targets followed per seed mention key.
+const MAX_REFERS_TO_PER_KEY: i64 = 4;
+
+/// Constant visibility predicate on `graph_nodes` alias `m_src` (mirrors `kg::ENTITY_SCOPE_N`).
+const NODE_SCOPE_MSRC: &str = "m_src.archived_at IS NULL AND (m_src.visibility = 'org' \
+     OR (m_src.visibility = 'private' AND m_src.owner_type = ? AND m_src.owner_id = ?) \
+     OR (m_src.visibility = 'team' AND m_src.team_id IN (SELECT value FROM json_each(?))))";
+
+/// Constant visibility predicate on `graph_nodes` alias `d` (mirrors `kg::ENTITY_SCOPE_N`).
+const NODE_SCOPE_D: &str = "d.archived_at IS NULL AND (d.visibility = 'org' \
+     OR (d.visibility = 'private' AND d.owner_type = ? AND d.owner_id = ?) \
+     OR (d.visibility = 'team' AND d.team_id IN (SELECT value FROM json_each(?))))";
+
+/// Constant visibility predicate on `graph_nodes` alias `m_peer` (mirrors `kg::ENTITY_SCOPE_N`).
+const NODE_SCOPE_MPEER: &str = "m_peer.archived_at IS NULL AND (m_peer.visibility = 'org' \
+     OR (m_peer.visibility = 'private' AND m_peer.owner_type = ? AND m_peer.owner_id = ?) \
+     OR (m_peer.visibility = 'team' AND m_peer.team_id IN (SELECT value FROM json_each(?))))";
+
 /// One provenance hop explaining why a graph hit was surfaced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GraphVia {
     Link { seed: String, rel: String },
     Entity { seed: String, kind: String, value: String },
+    ResolvedEntity { seed: String, entity_id: String, seed_key: String, matched_key: String },
 }
 
 /// One candidate note discovered by the graph leg.
@@ -199,18 +226,61 @@ struct EntityNeighbor {
     df: usize,
 }
 
-/// Notes sharing a live `memory_entities` row with `seed`, skipping hubs whose
-/// **eligible** document frequency exceeds [`GRAPH_HUB_CUTOFF`]. Returns every
-/// eligible non-hub neighbor so `expand()` sums multi-entity and link weights
-/// before applying the per-seed [`GRAPH_FANOUT`] cap.
-fn entity_neighbors(
+struct ResolvedEntityNeighbor {
+    id: String,
+    seq: i64,
+    entity_id: String,
+    seed_key: String,
+    matched_key: String,
+    df: usize,
+}
+
+/// Fast O(1) guard: whether `graph.v4` knowledge tables are installed AND
+/// `org_id` has at least one active `refers_to` edge. Keeps search overhead
+/// negligible when an organization has no resolved mention edges yet (and
+/// stays safe on bare `ua-memory`-only test databases).
+fn has_active_refers_to(conn: &Connection, org_id: &str) -> UaResult<bool> {
+    let has_kg_col: bool = conn
+        .query_row(
+            "SELECT 1 FROM pragma_table_info('graph_nodes') WHERE name = 'merged_into' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !has_kg_col {
+        return Ok(false);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM graph_edges WHERE org_id = ?1 AND kind = 'refers_to' AND state = 'active' LIMIT 1",
+            params![org_id],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+fn push_scope_binds(binds: &mut Vec<SqlValue>, scope: &VisibilityScope) {
+    let (ot, oid, teams) = kg::scope_binds(scope);
+    binds.push(match ot {
+        Some(v) => SqlValue::Text(v),
+        None => SqlValue::Null,
+    });
+    binds.push(match oid {
+        Some(v) => SqlValue::Text(v),
+        None => SqlValue::Null,
+    });
+    binds.push(SqlValue::Text(teams));
+}
+
+/// Live `memory_entities` `(kind, value)` keys of `seed`, sorted by priority
+/// and capped at [`MAX_SEED_ENTITIES`].
+fn seed_mention_keys(
     conn: &Connection,
     elig: &MemoryEligibility,
-    filter_sql: &str,
-    filter_params: &[SqlValue],
     seed: &str,
-    skip: &HashSet<String>,
-) -> UaResult<Vec<EntityNeighbor>> {
+) -> UaResult<Vec<(String, String)>> {
     let retired_clause = match &elig.as_of {
         None => "e.retired_at IS NULL",
         Some(_) => "(e.retired_at IS NULL OR e.retired_at > ?)",
@@ -238,10 +308,28 @@ fn entity_neighbors(
             .then_with(|| a.1.cmp(&b.1))
     });
     entities.truncate(MAX_SEED_ENTITIES);
+    Ok(entities)
+}
 
+/// Notes sharing a live `memory_entities` row with `seed`, skipping hubs whose
+/// **eligible** document frequency exceeds [`GRAPH_HUB_CUTOFF`]. Returns every
+/// eligible non-hub neighbor so `expand()` sums multi-entity and link weights
+/// before applying the per-seed [`GRAPH_FANOUT`] cap.
+fn entity_neighbors(
+    conn: &Connection,
+    elig: &MemoryEligibility,
+    filter_sql: &str,
+    filter_params: &[SqlValue],
+    entities: &[(String, String)],
+    skip: &HashSet<String>,
+) -> UaResult<Vec<EntityNeighbor>> {
     if entities.is_empty() {
         return Ok(Vec::new());
     }
+    let retired_clause = match &elig.as_of {
+        None => "e.retired_at IS NULL",
+        Some(_) => "(e.retired_at IS NULL OR e.retired_at > ?)",
+    };
 
     // One query per seed entity: joins `memory m` under the exact scoped
     // eligibility predicate BEFORE counting eligible df or collecting
@@ -291,13 +379,227 @@ fn entity_neighbors(
     Ok(out)
 }
 
+/// Follow active `refers_to` edges from `seed`'s mention keys into visible
+/// canonical `entity` nodes (respecting `graph_scope`, `as_of`, and
+/// `merged_into`), then surface eligible notes carrying *other* mention keys
+/// that resolve to the same canonical entity.
+///
+/// Eligibility runs inside SQL before hub cutoff (`GRAPH_HUB_CUTOFF`) and
+/// notes that already share a direct `(kind, value)` key with `seed` are not
+/// double-counted.
+#[allow(clippy::too_many_arguments)]
+fn resolved_entity_neighbors(
+    conn: &Connection,
+    elig: &MemoryEligibility,
+    graph_scope: &VisibilityScope,
+    filter_sql: &str,
+    filter_params: &[SqlValue],
+    entities: &[(String, String)],
+    skip: &HashSet<String>,
+) -> UaResult<Vec<ResolvedEntityNeighbor>> {
+    if entities.is_empty() {
+        return Ok(Vec::new());
+    }
+    let edge_time_clause = match &elig.as_of {
+        None => "e.valid_to IS NULL",
+        Some(_) => "e.valid_from <= ? AND (e.valid_to IS NULL OR ? < e.valid_to)",
+    };
+    let retired_clause = match &elig.as_of {
+        None => "e.retired_at IS NULL",
+        Some(_) => "(e.retired_at IS NULL OR e.retired_at > ?)",
+    };
+
+    // 1. Resolve seed mention keys -> visible canonical entities.
+    let target_sql = format!(
+        "SELECT d.id, d.external_id, d.merged_into \
+         FROM graph_nodes m_src \
+         JOIN graph_edges e ON e.org_id = m_src.org_id AND e.src_id = m_src.id \
+         JOIN graph_nodes d ON d.org_id = e.org_id AND d.id = e.dst_id \
+         WHERE m_src.org_id = ? AND m_src.kind = 'memory_entity' AND m_src.external_id = ? \
+           AND {NODE_SCOPE_MSRC} \
+           AND e.kind = 'refers_to' AND e.state = 'active' AND {edge_time_clause} \
+           AND d.kind = 'entity' AND {NODE_SCOPE_D} \
+         ORDER BY e.asserted_at DESC, e.id ASC LIMIT ?"
+    );
+    let mut target_stmt = conn.prepare(&target_sql)?;
+    let mut canonical_targets: Vec<(String, String, String)> = Vec::new();
+    let mut seen_canon: HashSet<String> = HashSet::new();
+
+    for (kind, value) in entities {
+        let seed_ext = format!("{kind}:{value}");
+        let mut binds = vec![SqlValue::Text(elig.org.clone()), SqlValue::Text(seed_ext.clone())];
+        push_scope_binds(&mut binds, graph_scope);
+        if let Some(at) = &elig.as_of {
+            binds.push(SqlValue::Text(at.clone()));
+            binds.push(SqlValue::Text(at.clone()));
+        }
+        push_scope_binds(&mut binds, graph_scope);
+        binds.push(SqlValue::Integer(MAX_REFERS_TO_PER_KEY));
+
+        let rows: Vec<(String, String, Option<String>)> = target_stmt
+            .query_map(rusqlite::params_from_iter(binds.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        for (dst_id, dst_ext, merged_into) in rows {
+            let (canon_id, canon_ext) = match merged_into {
+                None => (dst_id, dst_ext),
+                Some(survivor_id) => {
+                    // Fail closed if the canonical survivor is not visible to the caller.
+                    let Some(survivor) = kg::get_entity(conn, &elig.org, &survivor_id, graph_scope)? else {
+                        continue;
+                    };
+                    (survivor.node.id, survivor.node.external_id)
+                }
+            };
+            if seen_canon.insert(canon_id.clone()) {
+                canonical_targets.push((canon_id, canon_ext, seed_ext.clone()));
+            }
+        }
+    }
+
+    if canonical_targets.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // 2. For each canonical entity, find all visible peer `memory_entity` keys
+    //    pointing to it (directly or via a visible merged entity).
+    let peer_sql = format!(
+        "SELECT DISTINCT m_peer.external_id \
+         FROM graph_nodes d \
+         JOIN graph_edges e ON e.org_id = d.org_id AND e.dst_id = d.id \
+         JOIN graph_nodes m_peer ON m_peer.org_id = e.org_id AND m_peer.id = e.src_id \
+         WHERE d.org_id = ? AND d.kind = 'entity' AND (d.id = ? OR d.merged_into = ?) \
+           AND {NODE_SCOPE_D} \
+           AND e.kind = 'refers_to' AND e.state = 'active' AND {edge_time_clause} \
+           AND m_peer.kind = 'memory_entity' AND {NODE_SCOPE_MPEER} \
+         ORDER BY m_peer.external_id ASC LIMIT ?"
+    );
+    let mut peer_stmt = conn.prepare(&peer_sql)?;
+
+    let member_sql = format!(
+        "SELECT m.id, m.seq, m.author, e.kind, e.value \
+         FROM memory_entities e \
+         JOIN memory m ON m.id = e.note_id \
+         WHERE e.org_id = ? \
+           AND (e.kind || ':' || e.value) IN (SELECT value FROM json_each(?)) \
+           AND {retired_clause} AND {filter_sql} \
+         ORDER BY m.seq ASC, m.id ASC, e.kind ASC, e.value ASC"
+    );
+    let mut member_stmt = conn.prepare(&member_sql)?;
+
+    let direct_keys: HashSet<String> = entities.iter().map(|(k, v)| format!("{k}:{v}")).collect();
+    let mut out = Vec::new();
+
+    for (canon_id, canon_ext, seed_ext) in canonical_targets {
+        let mut pbinds = vec![
+            SqlValue::Text(elig.org.clone()),
+            SqlValue::Text(canon_id.clone()),
+            SqlValue::Text(canon_id.clone()),
+        ];
+        push_scope_binds(&mut pbinds, graph_scope);
+        if let Some(at) = &elig.as_of {
+            pbinds.push(SqlValue::Text(at.clone()));
+            pbinds.push(SqlValue::Text(at.clone()));
+        }
+        push_scope_binds(&mut pbinds, graph_scope);
+        pbinds.push(SqlValue::Integer(MAX_RESOLVED_MENTION_KEYS as i64));
+
+        let peer_exts: Vec<String> = peer_stmt
+            .query_map(rusqlite::params_from_iter(pbinds.iter()), |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // Must have at least one peer key distinct from the seed's own direct keys
+        // to discover cross-alias neighbors not already covered by direct matching.
+        if !peer_exts.iter().any(|k| !direct_keys.contains(k)) {
+            continue;
+        }
+
+        let peer_json = serde_json::to_string(&peer_exts)
+            .map_err(|e| ua_core::UaError::internal(format!("encode resolved mention keys: {e}")))?;
+
+        let mut mbinds = vec![SqlValue::Text(elig.org.clone()), SqlValue::Text(peer_json)];
+        if let Some(at) = &elig.as_of {
+            mbinds.push(SqlValue::Text(at.clone()));
+        }
+        mbinds.extend(filter_params.iter().cloned());
+
+        let mut rows = member_stmt.query(rusqlite::params_from_iter(mbinds.iter()))?;
+        // Per distinct eligible note: (seq, first_non_direct_key, has_direct_overlap)
+        let mut by_note: HashMap<String, (i64, Option<String>, bool)> =
+            HashMap::with_capacity(GRAPH_HUB_CUTOFF + 1);
+        let mut order: Vec<String> = Vec::with_capacity(GRAPH_HUB_CUTOFF + 1);
+
+        while let Some(row) = rows.next()? {
+            if !matches_author(row.get_ref(2)?, elig.author.as_deref()) {
+                continue;
+            }
+            let note_id: String = row.get(0)?;
+            let seq: i64 = row.get(1)?;
+            let k: String = row.get(3)?;
+            let v: String = row.get(4)?;
+            let ext = format!("{k}:{v}");
+            let is_direct = direct_keys.contains(&ext);
+
+            if let Some(entry) = by_note.get_mut(&note_id) {
+                if is_direct {
+                    entry.2 = true;
+                } else if entry.1.is_none() {
+                    entry.1 = Some(ext);
+                }
+            } else {
+                if by_note.len() >= GRAPH_HUB_CUTOFF {
+                    // Observing a (GRAPH_HUB_CUTOFF + 1)th distinct eligible note trips the hub cap.
+                    by_note.insert(note_id, (seq, None, false));
+                    break;
+                }
+                order.push(note_id.clone());
+                let matched = (!is_direct).then_some(ext);
+                by_note.insert(note_id, (seq, matched, is_direct));
+            }
+        }
+
+        let df = by_note.len();
+        if !(2..=GRAPH_HUB_CUTOFF).contains(&df) {
+            continue;
+        }
+        for nb in order {
+            if skip.contains(&nb) {
+                continue;
+            }
+            let Some((seq, matched_opt, has_direct_overlap)) = by_note.remove(&nb) else {
+                continue;
+            };
+            if has_direct_overlap {
+                continue;
+            }
+            let Some(matched_key) = matched_opt else {
+                continue;
+            };
+            out.push(ResolvedEntityNeighbor {
+                id: nb,
+                seq,
+                entity_id: canon_ext.clone(),
+                seed_key: seed_ext.clone(),
+                matched_key,
+                df,
+            });
+        }
+    }
+
+    Ok(out)
+}
+
 /// Expand up to [`GRAPH_MAX_SEEDS`] content-leg seeds by one hop over live
-/// `memory_links` and `memory_entities`, strictly under `elig`. Notes in
-/// `exclude` (typically every note already matched by the lexical or semantic
-/// legs) are never returned and never consume fanout slots.
+/// `memory_links`, `memory_entities`, and active `refers_to` entity links,
+/// strictly under `elig` and `graph_scope`. Notes in `exclude` (typically
+/// every note already matched by the lexical or semantic legs) are never
+/// returned and never consume fanout slots.
 pub fn expand(
     conn: &Connection,
     elig: &MemoryEligibility,
+    graph_scope: &VisibilityScope,
     seeds: &[String],
     exclude: &HashSet<String>,
 ) -> UaResult<GraphExpansion> {
@@ -314,6 +616,7 @@ pub fn expand(
     for s in &seeds {
         skip.insert(s.clone());
     }
+    let follow_refers_to = has_active_refers_to(conn, &elig.org)?;
 
     let mut scores: HashMap<String, f64> = HashMap::new();
     let mut seq_by_id: HashMap<String, i64> = HashMap::new();
@@ -329,13 +632,37 @@ pub fn expand(
             *strength.entry(nb.clone()).or_insert(0.0) += LINK_WEIGHT;
             reasons.entry(nb).or_default().push(GraphVia::Link { seed: seed.clone(), rel });
         }
+        let seed_keys = seed_mention_keys(conn, elig, seed)?;
         for EntityNeighbor { id: nb, seq, kind, value, df } in
-            entity_neighbors(conn, elig, &filter_sql, &filter_params, seed, &skip)?
+            entity_neighbors(conn, elig, &filter_sql, &filter_params, &seed_keys, &skip)?
         {
             seq_by_id.entry(nb.clone()).or_insert(seq);
             let delta = kind_weight(&kind) / (1.0 + df as f64).log2();
             *strength.entry(nb.clone()).or_insert(0.0) += delta;
             reasons.entry(nb).or_default().push(GraphVia::Entity { seed: seed.clone(), kind, value });
+        }
+        if follow_refers_to {
+            for ResolvedEntityNeighbor { id: nb, seq, entity_id, seed_key, matched_key, df } in
+                resolved_entity_neighbors(
+                    conn,
+                    elig,
+                    graph_scope,
+                    &filter_sql,
+                    &filter_params,
+                    &seed_keys,
+                    &skip,
+                )?
+            {
+                seq_by_id.entry(nb.clone()).or_insert(seq);
+                let delta = DEFAULT_KIND_WEIGHT / (1.0 + df as f64).log2();
+                *strength.entry(nb.clone()).or_insert(0.0) += delta;
+                reasons.entry(nb).or_default().push(GraphVia::ResolvedEntity {
+                    seed: seed.clone(),
+                    entity_id,
+                    seed_key,
+                    matched_key,
+                });
+            }
         }
 
         let mut ranked: Vec<(String, f64)> = strength.into_iter().collect();

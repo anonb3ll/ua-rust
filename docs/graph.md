@@ -208,6 +208,19 @@ carries a `meta_json.contradicts_facts` note instead). Ledger channels
 `agent.kg.fact_invalidated` land on the affected organization's ledger and,
 outside the default organization, carry ids and counts only.
 
+`refers_to` edges (K5 Slice 2, #3147) are domain-owned (`memory_entity → entity`
+only; never generic-assertable). `ua-graph`'s `projection` module projects
+distinct live `(kind, value)` keys backed by at least one live, `org`-visible
+memory note into `memory_entity` nodes (`external_id = <kind>:<value>`,
+`visibility = 'org'`, `source_kind = 'mirror'`) and reconciles
+`auto:mention_projection` `refers_to` edges to canonical, `org`-visible
+`entity` nodes; private-only mention keys are never projected. When a backing
+note narrows to `private`, loses a mention, is superseded/deleted, or expires
+with no other live `org`-visible backing note, projection retracts its
+`auto:mention_projection` `refers_to` edges (`valid_to = now`) and archives
+the unbacked `memory_entity` node via `graph_node_update` (unarchiving it if
+later re-backed by a live `org`-visible note).
+
 ## Provenance and temporal validity
 
 ### Node and edge provenance
