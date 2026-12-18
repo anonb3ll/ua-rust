@@ -213,8 +213,14 @@ async fn private_entities_are_neither_read_nor_matched_by_others() {
     let id = private["entity"]["id"].as_str().unwrap().to_string();
     let ext = private["entity"]["external_id"].as_str().unwrap().to_string();
 
-    // The owner reads and matches it.
-    let mine = upsert(&reg, &hub, &owner, json!({ "class": "Project", "label": "codename falcon" })).await;
+    // The owner reads it, and matches it with a private mention.
+    let mine = upsert(
+        &reg,
+        &hub,
+        &owner,
+        json!({ "class": "Project", "label": "codename falcon", "visibility": "private" }),
+    )
+    .await;
     assert_eq!(mine["entity"]["id"], id.as_str());
     reg.call(&hub, &owner, "kg_entity_get", json!({ "id": ext })).await.unwrap();
 
@@ -228,6 +234,45 @@ async fn private_entities_are_neither_read_nor_matched_by_others() {
     assert_eq!(theirs["tier"], "created");
     assert_ne!(theirs["entity"]["id"], id.as_str());
     assert!(theirs.get("candidates").is_none(), "{theirs}");
+}
+
+#[tokio::test]
+async fn tier_two_matches_only_the_requested_visibility() {
+    let (hub, _dir) = hub();
+    let reg = builtin_registry();
+    let owner = agent("builder-1");
+    let other = agent("builder-2");
+    let private = |label: &str, aliases: &[&str]| json!({ "class": "Project", "label": label, "aliases": aliases, "visibility": "private" });
+
+    // An organization-visible mention does not land on the caller's own
+    // private namesake: shared knowledge would be hidden on it.
+    let nightjar = upsert(&reg, &hub, &owner, private("Nightjar", &[])).await;
+    let shared = upsert(&reg, &hub, &owner, json!({ "class": "Project", "label": "Nightjar" })).await;
+    assert_eq!(shared["tier"], "created");
+    assert_eq!(shared["entity"]["visibility"], "org");
+    assert_ne!(shared["entity"]["id"], nightjar["entity"]["id"]);
+    assert!(shared.get("candidates").is_none(), "{shared}");
+    // Others now reach the shared one.
+    let seen = upsert(&reg, &hub, &other, json!({ "class": "Project", "label": "nightjar" })).await;
+    assert_eq!(seen["tier"], "alias");
+    assert_eq!(seen["entity"]["id"], shared["entity"]["id"]);
+
+    // A private mention does not add its names to an organization entity:
+    // they would be published to the whole organization.
+    let atlas = upsert(&reg, &hub, &other, json!({ "class": "Project", "label": "Atlas" })).await;
+    let notes = upsert(&reg, &hub, &owner, private("Atlas", &["atlas hiring plan"])).await;
+    assert_eq!(notes["tier"], "created");
+    assert_eq!(notes["entity"]["visibility"], "private");
+    assert_ne!(notes["entity"]["id"], atlas["entity"]["id"]);
+    let read = reg.call(&hub, &other, "kg_entity_get", json!({ "id": atlas["entity"]["id"] })).await.unwrap();
+    assert_eq!(read["entity"]["aliases"], json!([]), "{read}");
+
+    // With both an organization entity and the caller's private one, a
+    // private mention resolves to the private one, not ambiguously.
+    let again = upsert(&reg, &hub, &owner, private("ATLAS", &[])).await;
+    assert_eq!(again["tier"], "alias");
+    assert_eq!(again["entity"]["id"], notes["entity"]["id"]);
+    assert!(again.get("candidates").is_none(), "{again}");
 }
 
 #[tokio::test]

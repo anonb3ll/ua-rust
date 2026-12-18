@@ -1,4 +1,4 @@
 {
-  "resolution": { "precision": 0.96, "recall": 1.0, "f1": 0.98 },
+  "resolution": { "precision": 1.0, "recall": 1.0, "f1": 1.0 },
   "leaks": { "max_failures": 0 }
 }
