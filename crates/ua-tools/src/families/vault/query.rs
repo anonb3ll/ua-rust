@@ -19,7 +19,7 @@ use ua_graph::{EdgeKind, NodeKind, SeedExpandRequest, SeedInput, WalkDirection, 
 use ua_store::graph::{SqliteGraph, VisibilityScope};
 use ua_store::kg;
 
-use super::{SEARCH_FILE_MAX_BYTES, Vault, links, read_text_lossy, stem, vault};
+use super::{SEARCH_FILE_MAX_BYTES, Vault, graph_index, links, read_text_lossy, stem, vault};
 use crate::registry::{Registry, ToolCtx, blocking, tool};
 
 const DAMPING: f64 = 0.85;
@@ -66,6 +66,7 @@ struct ScannedCorpus {
     lexical: Vec<f64>,
     seeds: usize,
     cap: usize,
+    is_vault_root: bool,
 }
 
 fn snippet(content: &str, terms: &[String]) -> String {
@@ -134,24 +135,45 @@ fn scan_corpus(v: &Vault, a: &QueryArgs) -> UaResult<ScannedCorpus> {
         }
     }
     let seeds = lexical.iter().filter(|x| **x > 0.0).count();
-    Ok(ScannedCorpus { notes, index, terms, lexical, seeds, cap })
+    let is_vault_root = root == v.root;
+    Ok(ScannedCorpus { notes, index, terms, lexical, seeds, cap, is_vault_root })
 }
 
-/// Run Personalized PageRank through [`ua_graph::seed_expand`] when every note
-/// in `corpus` is indexed as a live `vault_note` node in the graph store.
-/// Returns `Ok(None)` when the queried subtree is not fully indexed yet so the
-/// caller falls back to the disk walk.
+/// Run Personalized PageRank through [`ua_graph::seed_expand`] when querying
+/// the vault root and the live `vault_note` index matches the scanned disk
+/// corpus 1-to-1 in both path set and per-note `content_sha256`.
+///
+/// Returns `Ok(None)` — falling back to [`disk_walk_ppr`] — when:
+/// - `path` targets a subdirectory (so subtree `notes`, `edges`, and PPR mass
+///   stay strictly scoped to the requested directory), or
+/// - any note is missing from the index, extra live `vault_note` rows remain
+///   after an external deletion, or any note's disk content hash differs from
+///   its indexed `meta_json.content_sha256` (e.g. external disk edit).
 fn try_indexed_ppr(conn: &mut Connection, corpus: &ScannedCorpus) -> UaResult<Option<Value>> {
-    if corpus.notes.is_empty() || corpus.seeds == 0 {
+    if !corpus.is_vault_root || corpus.notes.is_empty() || corpus.seeds == 0 {
         return Ok(None);
     }
     let indexed = kg::live_vault_note_nodes(conn, DEFAULT_ORG)?;
-    if indexed.is_empty() {
+    if indexed.len() != corpus.notes.len() {
         return Ok(None);
     }
-    let id_by_path: HashMap<String, String> = indexed.into_iter().map(|(id, ext, _)| (ext, id)).collect();
-    if !corpus.notes.iter().all(|n| id_by_path.contains_key(&n.path)) {
-        return Ok(None);
+    let mut indexed_by_path: HashMap<String, (String, Option<String>)> =
+        HashMap::with_capacity(indexed.len());
+    for node in indexed {
+        let digest = serde_json::from_str::<Value>(&node.meta_json).ok().and_then(|v| {
+            v.get(graph_index::META_CONTENT_SHA256).and_then(Value::as_str).map(str::to_string)
+        });
+        indexed_by_path.insert(node.external_id, (node.id, digest));
+    }
+    let mut id_by_path: HashMap<&str, &str> = HashMap::with_capacity(corpus.notes.len());
+    for note in &corpus.notes {
+        let Some((id, stored_hash)) = indexed_by_path.get(&note.path) else {
+            return Ok(None);
+        };
+        if stored_hash.as_deref() != Some(graph_index::content_sha256(&note.content).as_str()) {
+            return Ok(None);
+        }
+        id_by_path.insert(note.path.as_str(), id.as_str());
     }
 
     // Top lexical seeds (up to PPR_MAX_SEEDS), deterministic order.
@@ -167,8 +189,8 @@ fn try_indexed_ppr(conn: &mut Connection, corpus: &ScannedCorpus) -> UaResult<Op
         .iter()
         .filter_map(|&i| {
             id_by_path
-                .get(&corpus.notes[i].path)
-                .map(|id| SeedInput { node_id: id.clone(), weight: corpus.lexical[i] })
+                .get(corpus.notes[i].path.as_str())
+                .map(|id| SeedInput { node_id: (*id).to_string(), weight: corpus.lexical[i] })
         })
         .collect();
     if seed_inputs.is_empty() {

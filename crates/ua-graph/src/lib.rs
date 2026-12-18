@@ -15,6 +15,7 @@
 
 pub mod entity;
 pub mod extract;
+pub mod facts;
 pub mod ontology;
 pub mod query;
 pub mod schema;

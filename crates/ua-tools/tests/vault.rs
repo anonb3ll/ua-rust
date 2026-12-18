@@ -952,3 +952,80 @@ async fn sync_vault_graph_enforces_3119_failsafe_and_ledgers_forced_override() {
         .unwrap();
     assert_eq!(override_events, 1, "forced fail-safe override must be ledgered");
 }
+
+#[tokio::test]
+async fn vault_query_falls_back_on_external_disk_drift_and_scopes_subdirectory_queries() {
+    let t = T::new();
+    let a = agent("builder-1");
+    let op = human();
+
+    // Index a 2-directory vault through `vault_write` so both subtrees are indexed.
+    t.ok(
+        &a,
+        "vault_write",
+        json!({"path": "Wiki/Sub/Alpha.md", "content": "# Alpha\nQuartz query term. See [[Beta]] and [[Outside]].\n"}),
+    )
+    .await;
+    t.ok(&a, "vault_write", json!({"path": "Wiki/Sub/Beta.md", "content": "# Beta\nLocal peer note.\n"}))
+        .await;
+    t.ok(
+        &a,
+        "vault_write",
+        json!({"path": "Wiki/Outside.md", "content": "# Outside\nExternal neighbor linked from Alpha.\n"}),
+    )
+    .await;
+
+    // 1. Vault-root query uses the fresh graph index (`graph.source == "graph"`).
+    let root_q = t.ok(&a, "vault_query", json!({"query": "quartz"})).await;
+    assert_eq!(root_q["graph"]["source"], "graph", "{root_q}");
+    assert_eq!(root_q["graph"]["notes"], 3);
+    assert_eq!(root_q["graph"]["edges"], 2);
+    let root_paths: Vec<&str> =
+        root_q["results"].as_array().unwrap().iter().map(|r| r["path"].as_str().unwrap()).collect();
+    assert!(root_paths.contains(&"Wiki/Sub/Beta.md"));
+    assert!(root_paths.contains(&"Wiki/Outside.md"));
+
+    // 2. Subdirectory query (`path: "Wiki/Sub"`) falls back to subtree disk walk so
+    //    `graph.notes`, `graph.edges`, and `links_out` never leak out-of-subtree notes.
+    let sub_q = t.ok(&a, "vault_query", json!({"query": "quartz", "path": "Wiki/Sub"})).await;
+    assert!(sub_q["graph"].get("source").is_none(), "subtree query must use disk walk: {sub_q}");
+    assert_eq!(sub_q["graph"]["notes"], 2, "subtree must count only Wiki/Sub notes: {sub_q}");
+    assert_eq!(sub_q["graph"]["edges"], 1, "subtree must count only Wiki/Sub internal edges: {sub_q}");
+    let sub_paths: Vec<&str> =
+        sub_q["results"].as_array().unwrap().iter().map(|r| r["path"].as_str().unwrap()).collect();
+    assert_eq!(sub_paths, ["Wiki/Sub/Alpha.md", "Wiki/Sub/Beta.md"]);
+    assert_eq!(sub_q["results"][0]["links_out"], 1, "Alpha -> Outside must not count inside Wiki/Sub");
+
+    // 3. External disk edit (outside hub) removing [[Beta]] from Alpha.md:
+    //    `vault_query` detects `content_sha256` drift and falls back to disk walk immediately.
+    t.put("Wiki/Sub/Alpha.md", "# Alpha\nQuartz query term. See [[Outside]].\n");
+    let after_edit = t.ok(&a, "vault_query", json!({"query": "quartz"})).await;
+    assert!(
+        after_edit["graph"].get("source").is_none(),
+        "external disk edit must invalidate graph index fallback: {after_edit}"
+    );
+    assert_eq!(after_edit["graph"]["edges"], 1);
+    let edit_paths: Vec<&str> =
+        after_edit["results"].as_array().unwrap().iter().map(|r| r["path"].as_str().unwrap()).collect();
+    assert_eq!(edit_paths, ["Wiki/Sub/Alpha.md", "Wiki/Outside.md"]);
+
+    // Re-syncing restores fresh indexed `seed_expand` reads.
+    ua_tools::families::vault::graph_index::sync_vault_for_hub(&t.hub, &op, false).unwrap();
+    let resynced = t.ok(&a, "vault_query", json!({"query": "quartz"})).await;
+    assert_eq!(resynced["graph"]["source"], "graph", "{resynced}");
+    assert_eq!(resynced["graph"]["edges"], 1);
+
+    // 4. External file deletion on disk (outside hub) removing Wiki/Outside.md:
+    //    `vault_query` detects the extra live `vault_note` node and falls back to disk walk.
+    std::fs::remove_file(t.root.join("Wiki/Outside.md")).unwrap();
+    let after_delete = t.ok(&a, "vault_query", json!({"query": "quartz"})).await;
+    assert!(
+        after_delete["graph"].get("source").is_none(),
+        "external file delete must invalidate graph index fallback: {after_delete}"
+    );
+    assert_eq!(after_delete["graph"]["notes"], 2);
+    assert_eq!(after_delete["graph"]["edges"], 0);
+    let del_paths: Vec<&str> =
+        after_delete["results"].as_array().unwrap().iter().map(|r| r["path"].as_str().unwrap()).collect();
+    assert_eq!(del_paths, ["Wiki/Sub/Alpha.md"]);
+}

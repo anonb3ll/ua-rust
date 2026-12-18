@@ -18,7 +18,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use ua_core::{DEFAULT_ORG, UaResult};
 use ua_graph::{
     AssertEdgeRequest, AssertedByKind, CycleCheckPolicy, EdgeKind, EdgeState, EnsureNodeRequest, FieldPatch,
@@ -66,6 +67,17 @@ fn mirror_provenance(rel_path: &str) -> Provenance {
         source_kind: SourceKind::Mirror,
         source_ref,
     }
+}
+
+/// `meta_json` key holding the lowercase hex SHA-256 digest of a vault note's
+/// indexed Markdown content, verified by `vault_query` before trusting the
+/// indexed graph.
+pub(crate) const META_CONTENT_SHA256: &str = "content_sha256";
+
+pub(crate) fn content_sha256(content: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(content.as_bytes());
+    hex::encode(hasher.finalize())
 }
 
 fn note_title(content: &str, fallback_stem: &str) -> String {
@@ -130,10 +142,12 @@ fn ensure_vault_node(
     tx: &mut WriteTx<'_>,
     rel_path: &str,
     title: &str,
+    content_hash: Option<&str>,
     max_nodes: u64,
     report: &mut VaultSyncReport,
 ) -> UaResult<(String, bool)> {
     let prov = mirror_provenance(rel_path);
+    let initial_meta = content_hash.map(|h| json!({ META_CONTENT_SHA256: h }));
     let (node, created) = graph_node_ensure(
         tx,
         EnsureNodeRequest {
@@ -146,7 +160,7 @@ fn ensure_vault_node(
             owner_type: None,
             owner_id: None,
             provenance: prov,
-            meta_json: None,
+            meta_json: initial_meta,
             max_nodes_per_org: max_nodes,
         },
     )?;
@@ -156,7 +170,23 @@ fn ensure_vault_node(
     }
     let label_changed = node.display_label.as_deref() != Some(title);
     let was_archived = node.archived_at.is_some();
-    if label_changed || was_archived {
+    let updated_meta = match content_hash {
+        Some(h) => {
+            let mut obj = serde_json::from_str::<Value>(&node.meta_json)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            let same = obj.get(META_CONTENT_SHA256).and_then(Value::as_str) == Some(h);
+            if same {
+                None
+            } else {
+                obj.insert(META_CONTENT_SHA256.to_string(), Value::String(h.to_string()));
+                Some(Value::Object(obj))
+            }
+        }
+        None => None,
+    };
+    if label_changed || was_archived || updated_meta.is_some() {
         graph_node_update(
             tx,
             UpdateNodeRequest {
@@ -173,7 +203,7 @@ fn ensure_vault_node(
                 } else {
                     FieldPatch::Unchanged
                 },
-                meta_json: None,
+                meta_json: updated_meta,
                 archived_at: if was_archived { FieldPatch::Clear } else { FieldPatch::Unchanged },
             },
         )?;
@@ -257,7 +287,7 @@ pub(crate) fn sync_vault_graph(
     max_live_edges: u64,
 ) -> UaResult<VaultSyncReport> {
     let catalog = VaultCatalog::scan(v);
-    let mut notes_data: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
+    let mut notes_data: BTreeMap<String, (String, String, BTreeSet<String>)> = BTreeMap::new();
     let mut desired_pairs: BTreeSet<(String, String)> = BTreeSet::new();
 
     for (rel, path) in &catalog.files {
@@ -265,17 +295,18 @@ pub(crate) fn sync_vault_graph(
             continue;
         };
         let title = note_title(&content, &stem(path));
+        let digest = content_sha256(&content);
         let targets = catalog.resolved_links(rel, &content);
         for dst in &targets {
             desired_pairs.insert((rel.clone(), dst.clone()));
         }
-        notes_data.insert(rel.clone(), (title, targets));
+        notes_data.insert(rel.clone(), (title, digest, targets));
     }
 
     // Read existing live nodes & edges to evaluate `#3119` fail-safe BEFORE any write.
     let existing_nodes = kg::live_vault_note_nodes(tx, DEFAULT_ORG)?;
     let path_by_id: HashMap<String, String> =
-        existing_nodes.iter().map(|(id, ext, _)| (id.clone(), ext.clone())).collect();
+        existing_nodes.iter().map(|n| (n.id.clone(), n.external_id.clone())).collect();
     let live_edges = kg::live_vault_links_in_scope(tx, DEFAULT_ORG, VAULT_LINK_SCOPE)?;
     let closing_count = live_edges
         .iter()
@@ -303,14 +334,15 @@ pub(crate) fn sync_vault_graph(
 
     // 1. Ensure/update every live vault note node.
     let mut id_by_path: HashMap<String, String> = HashMap::with_capacity(notes_data.len());
-    for (rel, (title, _)) in &notes_data {
-        let (node_id, _) = ensure_vault_node(tx, rel, title, max_nodes, &mut report)?;
+    for (rel, (title, digest, _)) in &notes_data {
+        let (node_id, _) = ensure_vault_node(tx, rel, title, Some(digest.as_str()), max_nodes, &mut report)?;
         id_by_path.insert(rel.clone(), node_id);
     }
 
     // 2. Archive vault_note nodes that no longer exist on disk and retract their edges.
     let now = ua_core::time::now();
-    for (node_id, ext, _) in &existing_nodes {
+    for node in &existing_nodes {
+        let (node_id, ext) = (&node.id, &node.external_id);
         if notes_data.contains_key(ext) {
             continue;
         }
@@ -348,7 +380,7 @@ pub(crate) fn sync_vault_graph(
     }
 
     // 3. Reconcile outgoing `links_to` edges for every live note.
-    for (rel, (_, targets)) in &notes_data {
+    for (rel, (_, _, targets)) in &notes_data {
         let Some(src_id) = id_by_path.get(rel) else { continue };
         let dst_ids: BTreeSet<String> = targets.iter().filter_map(|t| id_by_path.get(t).cloned()).collect();
         reconcile_outgoing_links(tx, rel, src_id, &dst_ids, max_edges, max_live_edges, &mut report)?;
@@ -377,9 +409,11 @@ pub(crate) fn sync_vault_note(
     };
     let catalog = VaultCatalog::scan(v);
     let title = note_title(&content, &stem(&full));
+    let digest = content_sha256(&content);
     report.notes_seen = 1;
 
-    let (src_id, created) = ensure_vault_node(tx, rel_path, &title, max_nodes, &mut report)?;
+    let (src_id, created) =
+        ensure_vault_node(tx, rel_path, &title, Some(digest.as_str()), max_nodes, &mut report)?;
     let targets = catalog.resolved_links(rel_path, &content);
     let mut dst_ids = BTreeSet::new();
     for dst_rel in &targets {
@@ -390,7 +424,10 @@ pub(crate) fn sync_vault_note(
                 read_text_lossy(&v.root, &p, SEARCH_FILE_MAX_BYTES).map(|c| note_title(&c, &stem(&p)))
             })
             .unwrap_or_else(|| dst_rel.clone());
-        let (dst_id, _) = ensure_vault_node(tx, dst_rel, &dst_title, max_nodes, &mut report)?;
+        // Pass `None` for `content_hash`: only stamp a target's digest when its
+        // own outgoing links have been reconciled, so an externally created
+        // target stub never tricks `vault_query` into trusting an incomplete index.
+        let (dst_id, _) = ensure_vault_node(tx, dst_rel, &dst_title, None, max_nodes, &mut report)?;
         dst_ids.insert(dst_id);
     }
     reconcile_outgoing_links(tx, rel_path, &src_id, &dst_ids, max_edges, max_live_edges, &mut report)?;
@@ -399,7 +436,8 @@ pub(crate) fn sync_vault_note(
     // on disk that already carried a `[[wikilink]]` pointing to it.
     if created {
         let existing_nodes = kg::live_vault_note_nodes(tx, DEFAULT_ORG)?;
-        for (other_id, other_rel, _) in existing_nodes {
+        for other in existing_nodes {
+            let (other_id, other_rel) = (other.id, other.external_id);
             if other_rel == rel_path {
                 continue;
             }
@@ -454,9 +492,10 @@ pub(crate) fn sync_vault_move(
     max_live_edges: u64,
 ) -> UaResult<VaultSyncReport> {
     let mut report = VaultSyncReport::default();
-    if let Some((old_id, _, _)) =
-        kg::live_vault_note_nodes(tx, DEFAULT_ORG)?.into_iter().find(|(_, ext, _)| ext == source_rel)
+    if let Some(old) =
+        kg::live_vault_note_nodes(tx, DEFAULT_ORG)?.into_iter().find(|n| n.external_id == source_rel)
     {
+        let old_id = old.id;
         for edge_id in kg::live_vault_links_touching(tx, DEFAULT_ORG, &old_id, VAULT_LINK_SCOPE)? {
             retract_edge(
                 tx,

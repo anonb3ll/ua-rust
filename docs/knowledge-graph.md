@@ -206,10 +206,12 @@ A fact is an edge of kind `fact` with a predicate:
 
 - `predicate_id` (column, indexed): a published `kg_predicates` row whose
   domain and range classes match the endpoints, or the write is refused
-  (`invalid_endpoint_class`).
+  (`invalid_endpoint_class`). A draft or unknown predicate is refused
+  `unknown_predicate`.
 - `world_from`, `world_to` (columns, nullable): when the fact holds in the
   world. `NULL` `world_from` means "unknown start"; `NULL` `world_to` means
-  "still true as far as we know".
+  "still true as far as we know". Both are validated RFC 3339 and normalized
+  to the storage form; `world_to >= world_from`.
 - `valid_from`, `valid_to`: unchanged from graph.md, and from now on named
   **record time** in the docs: when ua believed the fact.
 - `confidence` (column, 0..1): the aggregated confidence of its sources.
@@ -218,38 +220,101 @@ A fact is an edge of kind `fact` with a predicate:
 
 Literal-valued facts (a service's port, a project's start date) go in
 `kg_literals(org_id, id, node_id, predicate_id, value_json, world_from,
-world_to, valid_from, valid_to, confidence, state, provenance…)` with the same
-rules, since an edge needs a node at both ends.
+world_to, valid_from, valid_to, confidence, state, provenance…, meta_json)`
+with the same rules, since an edge needs a node at both ends. `node_id` must
+name an `entity` node (K0 ruling 4); a literal on any other node kind is
+refused `invalid_endpoint_class`. `value_json` must match the predicate's
+`range_datatype` (`string`, `integer`, `decimal`, `boolean`, `date`, `url`,
+`json`); a value of another type is refused `invalid_endpoint_class`.
 
 Reifying every fact as a node was considered and rejected: it doubles the
 hops of every traversal and breaks PPR's edge-weight semantics. Evidence,
 which is the reason to reify, goes in a side table instead.
 
+Shipped in K3 (`kg.v3.facts`, tools `kg_fact_assert`, `kg_fact_review`,
+`kg_facts`):
+
+- **Writes and state.** `kg_fact_assert` resolves subject and object through
+  `kg_entity_get`'s visibility rule inside the write transaction, validates
+  the published predicate's domain and range (subclasses allowed), and
+  refuses a live duplicate `(subject, predicate, object)` or
+  `(subject, predicate, value)` with `duplicate_fact` (the refusal names the
+  existing fact id only when that fact is visible to the caller). A verified
+  human operator (or an organization owner/admin person session) writes an
+  `active` fact. Any other caller writes a `proposed` fact, except that a
+  predicate with `auto_accept = true` activates a **non-model** assertion
+  directly; a model-extracted assertion (`extractor = "model"`) stays
+  `proposed` (K7's ingestion accept threshold is a separate K7 rule; K3's
+  direct `kg_fact_assert` never auto-accepts a model-extracted assertion).
+  `kg_fact_review` accepts or rejects a proposed fact and needs
+  reviewer authority (operator, or an organization owner/admin person
+  session); a reviewer cannot review a fact they asserted
+  (`self_review_forbidden`), and a fact hidden from the reviewer reads as
+  `not_found`. Conflict routing for `cardinality = one` predicates considers
+  only facts the caller can see (the `kg_facts` visibility rule: endpoints
+  visible, and a fact with sources has at least one visible source); hidden
+  facts are neither invalidated nor named in a `contradicts` edge, and the
+  duplicate refusal above drops a hidden fact's id.
+- **Acceptance and rejection.** Acceptance closes the proposed row's record
+  time and writes an active successor row with the same content, confidence
+  and copied live source rows (`accepted_from` names the closed row);
+  `graph_edges` rows are closed, never state-flipped. Rejection closes the
+  proposed row and records `agent.kg.fact_invalidated` with a review note on
+  the event.
+- **Reads.** `kg_facts` filters by subject, predicate, object, literal value,
+  `as_of` (record time: `valid_from <= as_of < valid_to`, or live rows when
+  omitted) and `world_at` (world time: `(world_from IS NULL OR world_from <=
+  world_at) AND (world_to IS NULL OR world_to > world_at)`), with
+  `include_proposed` and a bounded `limit` (default 100, max 200). Endpoint
+  visibility and evidence visibility are applied before returning rows (see
+  Governance and security).
+
 ### Evidence
 
 ```
 graph_edge_sources(org_id, edge_id | literal_id, episode_id, span_json,
-                   extractor, extractor_version, confidence, created_at)
+                   extractor, extractor_version, confidence, closed_at,
+                   created_at)
 ```
 
-A fact may have many sources. Its `confidence` is `1 - Π(1 - c_i)` over live
-sources, capped at 0.99 for model-extracted facts. A source row is closed (not
-deleted) when its episode is replaced; a fact whose last live source closes is
-closed with it, unless a person asserted it directly.
+A fact may have many sources; a source names exactly one of `edge_id` and
+`literal_id`, and `(fact, episode_id, extractor)` is unique among live rows.
+`episode_id` is validated as 1–128 bytes with no control characters; it gains
+its node foreign key in K4 when episode nodes are written. Rows are never
+deleted or edited; a source row is closed (`closed_at`) when its episode is
+replaced, and `ua_graph::facts::close_episode_sources` closes the affected
+facts whose last live source closed, unless a person asserted the fact
+directly. A fact's `confidence` is `1 - Π(1 - c_i)` over its live sources,
+capped at 0.99 when any source's extractor is `model`. A direct assertion with
+no sources carries the caller's confidence (default 1.0).
 
 ### Time and contradiction
 
-When a new fact is written for a `cardinality = one` predicate, and a live fact
-for the same subject and predicate has a different object and an overlapping
-world interval:
+When a new fact is written for a `cardinality = one` predicate, and a live
+active fact for the same subject and predicate has a different object and an
+overlapping world interval:
 
-- If the new fact's `world_from` is later than the old fact's, the old fact
-  is **invalidated**: a new row with `world_to = new.world_from` replaces it,
-  and the old row's record time closes. History stays readable with `as_of`.
-- Otherwise (same start, or the new fact is older), both stay and a proposed
-  `contradicts` edge goes to the contradiction workbench (memory §4).
+- If the new fact is `active` and its `world_from` is later than the old
+  fact's (a `NULL` old start counts as earlier), the old fact is
+  **invalidated**: its record time closes (`valid_to = now`) and a new row
+  with `world_to = new.world_from` and `valid_from = now` replaces it, with
+  its live source rows copied. The event is `agent.kg.fact_invalidated`
+  (reason `superseded_later_world_time`). History stays readable with
+  `as_of`.
+- Otherwise (same start, older start, or the new fact is only `proposed`),
+  both stay and a contradiction is routed to review:
+  - **Entity-valued facts:** fact rows are not nodes, so a proposed
+    `contradicts` edge is written from the new object entity to the old
+    object entity (`state = 'proposed'`, `meta_json.contradicts_facts`
+    carrying both fact ids, plus `predicate_id` and `subject_id`). Unless an
+    identical live proposed edge already exists, one edge is written per
+    conflicting old fact.
+  - **Literal-valued facts:** there is no object node; the new row carries
+    `meta_json.contradicts_facts` listing the old literal ids, and a proposed
+    new fact is surfaced by the proposed-fact review queue (K7).
 
-For `cardinality = many`, nothing is invalidated automatically.
+For `cardinality = many`, nothing is invalidated automatically; overlapping
+facts stay active. A proposed fact never invalidates an active fact.
 
 ## Episodes and ingestion
 
@@ -472,7 +537,11 @@ the C1 benchmark floor is re-run on the PR.
   `(org_id, class_id)` on nodes.
 - New tables: `kg_classes`, `kg_predicates`, `graph_node_aliases` (+ FTS5),
   `graph_edge_sources`, `kg_literals`, `kg_ingest_log`, and the embedding
-  tables for entity and fact sentences.
+  tables for entity and fact sentences. K3 ships `kg_literals` and
+  `graph_edge_sources` in the `kg.v3.facts` schema part with the
+  `organization.v1.kg_facts` tenant triggers; an entity fact uses
+  `graph_edges(kind = 'fact')` with `assertion_scope = predicate_id` so
+  distinct predicates between the same endpoints coexist.
 - `GraphRepo` gains the matching primitives; `ua-graph` keeps the
   algorithms. A second backend (graph.md) maps the new columns one to one.
 

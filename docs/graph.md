@@ -194,6 +194,20 @@ the generic node tools: `external_id` is `<Class>:<ULID>`, and names live in
 rather than deleted, keys unique among an organization's live keys and only
 on organization-visible entities).
 
+Facts (K3) are written only by `ua-graph`'s `facts` module, never by the
+generic edge tools. An entity-valued fact is a `graph_edges(kind = 'fact')`
+row whose `assertion_scope` carries the predicate id; a literal-valued fact
+lives in `kg_literals`, and evidence in `graph_edge_sources` (`kg.v3.facts`,
+with the `organization.v1.kg_facts` tenant triggers). Both tables are closed
+once, never edited or deleted; sources are closed when their episode is
+replaced. Invalidation closes the old row's record time and inserts a
+replacement row; a same/older-start contradiction between entity facts writes
+a proposed `contradicts` edge between the two object entities (a literal
+carries a `meta_json.contradicts_facts` note instead). Ledger channels
+`agent.kg.fact_asserted`, `agent.kg.fact_accepted` and
+`agent.kg.fact_invalidated` land on the affected organization's ledger and,
+outside the default organization, carry ids and counts only.
+
 ## Provenance and temporal validity
 
 ### Node and edge provenance

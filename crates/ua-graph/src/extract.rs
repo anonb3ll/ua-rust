@@ -706,11 +706,12 @@ fn extract_wikilinks(text: &str, col: &mut Collector) {
                             json!({ "source": "wikilink", "target": target }),
                         );
                     }
+                    i = start + rel_end + 2;
+                    continue;
                 }
-                i = start + rel_end + 2;
-                continue;
             }
-            break;
+            i += 2;
+            continue;
         }
         i += 1;
     }
@@ -1343,5 +1344,23 @@ Inline decoy `[[FakeInline]] #777 PR #666 https://decoy.example/x` stays ignored
         });
         assert_eq!(a_res.entities[0].aliases.len(), MAX_ALIASES_PER_ENTITY);
         assert!(a_res.truncated.aliases_truncated);
+    }
+
+    #[test]
+    fn unclosed_wikilink_opener_does_not_drop_later_valid_wikilinks() {
+        let res = extract_structural(&ExtractInput {
+            title: None,
+            content: "see [[ broken then [[Real]] and also [[ unclosed at end",
+            ..Default::default()
+        });
+        assert_eq!(res.wikilink_targets, vec!["Real"]);
+        assert!(res.entities.iter().any(|e| e.label == "Real" && e.class == "Concept"));
+
+        let multiline = extract_structural(&ExtractInput {
+            title: None,
+            content: "first [[ unclosed\nsecond [[AfterNewline]]",
+            ..Default::default()
+        });
+        assert_eq!(multiline.wikilink_targets, vec!["AfterNewline"]);
     }
 }

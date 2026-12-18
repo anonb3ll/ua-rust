@@ -1010,19 +1010,30 @@ pub fn count_entities(conn: &Connection, org_id: &str) -> UaResult<i64> {
 // Vault graph indexing helpers (graph.md C2 / K4 slice 1, task #3146)
 // ---------------------------------------------------------------------------
 
-/// Live (unarchived) `vault_note` nodes `(id, external_id, display_label)` of
-/// `org_id`, ordered deterministically by `external_id`.
-pub fn live_vault_note_nodes(
-    conn: &Connection,
-    org_id: &str,
-) -> UaResult<Vec<(String, String, Option<String>)>> {
+/// One live (unarchived) `vault_note` row returned by [`live_vault_note_nodes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultNoteNodeRow {
+    pub id: String,
+    pub external_id: String,
+    pub display_label: Option<String>,
+    pub meta_json: String,
+}
+
+/// Live (unarchived) `vault_note` nodes of `org_id`, ordered deterministically
+/// by `external_id`.
+pub fn live_vault_note_nodes(conn: &Connection, org_id: &str) -> UaResult<Vec<VaultNoteNodeRow>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT id, external_id, display_label FROM graph_nodes \
+        "SELECT id, external_id, display_label, meta_json FROM graph_nodes \
          WHERE org_id = ?1 AND kind = 'vault_note' AND archived_at IS NULL \
          ORDER BY external_id ASC",
     )?;
     let rows = stmt.query_map(params![org_id], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
+        Ok(VaultNoteNodeRow {
+            id: r.get(0)?,
+            external_id: r.get(1)?,
+            display_label: r.get(2)?,
+            meta_json: r.get(3)?,
+        })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -1084,6 +1095,813 @@ pub fn live_vault_links_touching(
     )?;
     let rows = stmt.query_map(params![org_id, assertion_scope, node_id], |r| r.get::<_, String>(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+// ---------------------------------------------------------------------------
+// kg.v3.facts (slice K3): bitemporal facts, literals and evidence
+// ---------------------------------------------------------------------------
+
+/// `kg.v3.facts`: literal-valued facts and fact evidence
+/// (`docs/knowledge-graph.md`, "Facts" and "Evidence").
+///
+/// Entity-valued facts are `graph_edges` rows of kind `fact` (created by
+/// `graph.v4.knowledge_columns`); literal-valued facts live in `kg_literals`
+/// with the same temporal, confidence and state columns, plus a mutable
+/// `meta_json` for the contradiction note a literal cannot express as an edge.
+/// Evidence lives in `graph_edge_sources`, one row per
+/// `(fact, episode, extractor)` live source, closed rather than deleted when
+/// its episode is replaced.
+///
+/// Rows are never deleted. Identity, provenance and content columns are
+/// immutable; record time closes once; an active row never reverts to
+/// proposed.
+pub const FACTS_SCHEMA: SchemaPart = SchemaPart {
+    name: "kg.v3.facts",
+    sql: "
+CREATE UNIQUE INDEX IF NOT EXISTS idx_graph_edges_org_id_pk
+    ON graph_edges (org_id, id);
+
+CREATE TABLE IF NOT EXISTS kg_literals (
+    id               TEXT PRIMARY KEY,
+    org_id           TEXT NOT NULL,
+    node_id          TEXT NOT NULL,
+    predicate_id     TEXT NOT NULL CHECK (length(predicate_id) BETWEEN 1 AND 128),
+    value_json       TEXT NOT NULL CHECK (json_valid(value_json) AND length(value_json) <= 16384),
+    world_from       TEXT,
+    world_to         TEXT,
+    valid_from       TEXT NOT NULL,
+    valid_to         TEXT,
+    confidence       REAL NOT NULL CHECK (confidence >= 0.0 AND confidence <= 1.0),
+    state            TEXT NOT NULL CHECK (state IN ('active','proposed')),
+    asserted_by      TEXT NOT NULL CHECK (length(asserted_by) BETWEEN 1 AND 128),
+    asserted_by_kind TEXT NOT NULL CHECK (asserted_by_kind IN ('agent','person','node','system')),
+    source_kind      TEXT NOT NULL CHECK (source_kind IN ('tool','event','mirror','import')),
+    source_ref       TEXT NOT NULL CHECK (length(source_ref) BETWEEN 1 AND 256),
+    meta_json        TEXT NOT NULL DEFAULT '{}'
+                     CHECK (json_valid(meta_json) AND length(meta_json) <= 4096),
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    UNIQUE (org_id, id),
+    CHECK (valid_to IS NULL OR valid_to >= valid_from),
+    CHECK (world_to IS NULL OR world_from IS NULL OR world_to >= world_from),
+    CHECK ((asserted_by = 'system') = (asserted_by_kind = 'system')),
+    FOREIGN KEY (org_id, node_id) REFERENCES graph_nodes(org_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_kg_literals_subject
+    ON kg_literals (org_id, node_id, predicate_id, state, valid_to);
+CREATE INDEX IF NOT EXISTS idx_kg_literals_predicate
+    ON kg_literals (org_id, predicate_id);
+
+CREATE TRIGGER IF NOT EXISTS kg_literals_immutable
+BEFORE UPDATE ON kg_literals
+WHEN NEW.id IS NOT OLD.id OR NEW.org_id IS NOT OLD.org_id OR NEW.node_id IS NOT OLD.node_id
+  OR NEW.predicate_id IS NOT OLD.predicate_id OR NEW.value_json IS NOT OLD.value_json
+  OR NEW.world_from IS NOT OLD.world_from OR NEW.world_to IS NOT OLD.world_to
+  OR NEW.valid_from IS NOT OLD.valid_from OR NEW.confidence IS NOT OLD.confidence
+  OR NEW.asserted_by IS NOT OLD.asserted_by OR NEW.asserted_by_kind IS NOT OLD.asserted_by_kind
+  OR NEW.source_kind IS NOT OLD.source_kind OR NEW.source_ref IS NOT OLD.source_ref
+  OR NEW.created_at IS NOT OLD.created_at
+BEGIN
+    SELECT RAISE(ABORT, 'literal fact identity and provenance are immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS kg_literals_valid_to_once
+BEFORE UPDATE OF valid_to ON kg_literals
+WHEN OLD.valid_to IS NOT NULL AND NEW.valid_to IS NOT OLD.valid_to
+BEGIN
+    SELECT RAISE(ABORT, 'a closed literal fact cannot be reopened; assert a new fact');
+END;
+
+CREATE TRIGGER IF NOT EXISTS kg_literals_state_no_revert
+BEFORE UPDATE OF state ON kg_literals
+WHEN OLD.state = 'active' AND NEW.state != 'active'
+BEGIN
+    SELECT RAISE(ABORT, 'an active literal fact cannot revert to proposed');
+END;
+
+CREATE TRIGGER IF NOT EXISTS kg_literals_no_delete
+BEFORE DELETE ON kg_literals
+BEGIN
+    SELECT RAISE(ABORT, 'literal facts are closed with valid_to, never deleted');
+END;
+
+CREATE TABLE IF NOT EXISTS graph_edge_sources (
+    id                TEXT PRIMARY KEY,
+    org_id            TEXT NOT NULL,
+    edge_id           TEXT CHECK (edge_id IS NULL OR length(edge_id) BETWEEN 1 AND 128),
+    literal_id        TEXT CHECK (literal_id IS NULL OR length(literal_id) BETWEEN 1 AND 128),
+    episode_id        TEXT NOT NULL CHECK (length(episode_id) BETWEEN 1 AND 128),
+    span_json         TEXT NOT NULL DEFAULT '{}'
+                      CHECK (json_valid(span_json) AND length(span_json) <= 16384),
+    extractor         TEXT NOT NULL CHECK (length(extractor) BETWEEN 1 AND 64),
+    extractor_version TEXT NOT NULL CHECK (length(extractor_version) BETWEEN 1 AND 64),
+    confidence        REAL NOT NULL CHECK (confidence >= 0.0 AND confidence <= 1.0),
+    closed_at         TEXT,
+    created_at        TEXT NOT NULL,
+    CHECK ((edge_id IS NULL) != (literal_id IS NULL)),
+    CHECK (closed_at IS NULL OR closed_at >= created_at),
+    FOREIGN KEY (org_id, edge_id) REFERENCES graph_edges(org_id, id),
+    FOREIGN KEY (org_id, literal_id) REFERENCES kg_literals(org_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_graph_edge_sources_edge
+    ON graph_edge_sources (org_id, edge_id) WHERE edge_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_graph_edge_sources_literal
+    ON graph_edge_sources (org_id, literal_id) WHERE literal_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_graph_edge_sources_episode
+    ON graph_edge_sources (org_id, episode_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_graph_edge_sources_live_edge
+    ON graph_edge_sources (org_id, edge_id, episode_id, extractor)
+    WHERE edge_id IS NOT NULL AND closed_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_graph_edge_sources_live_literal
+    ON graph_edge_sources (org_id, literal_id, episode_id, extractor)
+    WHERE literal_id IS NOT NULL AND closed_at IS NULL;
+
+CREATE TRIGGER IF NOT EXISTS graph_edge_sources_immutable
+BEFORE UPDATE ON graph_edge_sources
+WHEN NEW.id IS NOT OLD.id OR NEW.org_id IS NOT OLD.org_id OR NEW.edge_id IS NOT OLD.edge_id
+  OR NEW.literal_id IS NOT OLD.literal_id OR NEW.episode_id IS NOT OLD.episode_id
+  OR NEW.span_json IS NOT OLD.span_json OR NEW.extractor IS NOT OLD.extractor
+  OR NEW.extractor_version IS NOT OLD.extractor_version OR NEW.confidence IS NOT OLD.confidence
+  OR NEW.created_at IS NOT OLD.created_at
+  OR (OLD.closed_at IS NOT NULL AND NEW.closed_at IS NOT OLD.closed_at)
+BEGIN
+    SELECT RAISE(ABORT, 'a fact source is closed once, never edited');
+END;
+
+CREATE TRIGGER IF NOT EXISTS graph_edge_sources_no_delete
+BEFORE DELETE ON graph_edge_sources
+BEGIN
+    SELECT RAISE(ABORT, 'fact sources are closed, never deleted');
+END;
+",
+};
+
+/// `organization.v1.kg_facts`: generated `*_org_exists` and
+/// `*_org_immutable` triggers for `kg_literals` and `graph_edge_sources`.
+pub const FACTS_TENANT_PART: Procedure =
+    crate::org::tenant_part("organization.v1.kg_facts", &["kg_literals", "graph_edge_sources"]);
+
+/// Parameters for inserting an entity-valued `fact` edge row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewFactEdge {
+    pub id: String,
+    pub org_id: String,
+    pub src_id: String,
+    pub dst_id: String,
+    pub state: String,
+    pub predicate_id: String,
+    pub world_from: Option<String>,
+    pub world_to: Option<String>,
+    pub valid_from: String,
+    pub valid_to: Option<String>,
+    pub confidence: f64,
+    pub asserted_by: String,
+    pub asserted_by_kind: String,
+    pub source_kind: String,
+    pub source_ref: String,
+    pub meta_json: String,
+    pub asserted_at: String,
+}
+
+/// One entity-valued `fact` edge row with its knowledge columns.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct KgFactEdgeRow {
+    pub id: String,
+    pub org_id: String,
+    pub src_id: String,
+    pub dst_id: String,
+    pub state: String,
+    pub predicate_id: String,
+    pub world_from: Option<String>,
+    pub world_to: Option<String>,
+    pub valid_from: String,
+    pub valid_to: Option<String>,
+    pub confidence: f64,
+    pub asserted_by: String,
+    pub asserted_by_kind: String,
+    pub source_kind: String,
+    pub source_ref: String,
+    pub meta_json: String,
+    pub asserted_at: String,
+}
+
+/// Parameters for inserting a literal-valued fact row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewKgLiteral {
+    pub id: String,
+    pub org_id: String,
+    pub node_id: String,
+    pub predicate_id: String,
+    pub value_json: String,
+    pub world_from: Option<String>,
+    pub world_to: Option<String>,
+    pub valid_from: String,
+    pub valid_to: Option<String>,
+    pub confidence: f64,
+    pub state: String,
+    pub asserted_by: String,
+    pub asserted_by_kind: String,
+    pub source_kind: String,
+    pub source_ref: String,
+    pub meta_json: String,
+    pub created_at: String,
+}
+
+/// One `kg_literals` row.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct KgLiteralRow {
+    pub id: String,
+    pub org_id: String,
+    pub node_id: String,
+    pub predicate_id: String,
+    pub value_json: String,
+    pub world_from: Option<String>,
+    pub world_to: Option<String>,
+    pub valid_from: String,
+    pub valid_to: Option<String>,
+    pub confidence: f64,
+    pub state: String,
+    pub asserted_by: String,
+    pub asserted_by_kind: String,
+    pub source_kind: String,
+    pub source_ref: String,
+    pub meta_json: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// One `graph_edge_sources` row.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct KgSourceRow {
+    pub id: String,
+    pub org_id: String,
+    pub edge_id: Option<String>,
+    pub literal_id: Option<String>,
+    pub episode_id: String,
+    pub span_json: String,
+    pub extractor: String,
+    pub extractor_version: String,
+    pub confidence: f64,
+    pub closed_at: Option<String>,
+    pub created_at: String,
+}
+
+/// Parameters for inserting a `contradicts` edge between two entity nodes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewContradictsEdge {
+    pub id: String,
+    pub org_id: String,
+    pub src_id: String,
+    pub dst_id: String,
+    pub asserted_by: String,
+    pub asserted_by_kind: String,
+    pub source_kind: String,
+    pub source_ref: String,
+    pub meta_json: String,
+    pub at: String,
+}
+
+const FACT_EDGE_COLS: &str = "id, org_id, src_id, dst_id, state, predicate_id, world_from, world_to, \
+     valid_from, valid_to, confidence, asserted_by, asserted_by_kind, source_kind, source_ref, meta_json, \
+     asserted_at";
+
+fn fact_edge_row(r: &Row<'_>) -> rusqlite::Result<KgFactEdgeRow> {
+    Ok(KgFactEdgeRow {
+        id: r.get(0)?,
+        org_id: r.get(1)?,
+        src_id: r.get(2)?,
+        dst_id: r.get(3)?,
+        state: r.get(4)?,
+        predicate_id: r.get(5)?,
+        world_from: r.get(6)?,
+        world_to: r.get(7)?,
+        valid_from: r.get(8)?,
+        valid_to: r.get(9)?,
+        confidence: r.get(10)?,
+        asserted_by: r.get(11)?,
+        asserted_by_kind: r.get(12)?,
+        source_kind: r.get(13)?,
+        source_ref: r.get(14)?,
+        meta_json: r.get(15)?,
+        asserted_at: r.get(16)?,
+    })
+}
+
+const LITERAL_COLS: &str = "id, org_id, node_id, predicate_id, value_json, world_from, world_to, valid_from, \
+     valid_to, confidence, state, asserted_by, asserted_by_kind, source_kind, source_ref, meta_json, \
+     created_at, updated_at";
+
+fn literal_row(r: &Row<'_>) -> rusqlite::Result<KgLiteralRow> {
+    Ok(KgLiteralRow {
+        id: r.get(0)?,
+        org_id: r.get(1)?,
+        node_id: r.get(2)?,
+        predicate_id: r.get(3)?,
+        value_json: r.get(4)?,
+        world_from: r.get(5)?,
+        world_to: r.get(6)?,
+        valid_from: r.get(7)?,
+        valid_to: r.get(8)?,
+        confidence: r.get(9)?,
+        state: r.get(10)?,
+        asserted_by: r.get(11)?,
+        asserted_by_kind: r.get(12)?,
+        source_kind: r.get(13)?,
+        source_ref: r.get(14)?,
+        meta_json: r.get(15)?,
+        created_at: r.get(16)?,
+        updated_at: r.get(17)?,
+    })
+}
+
+const SOURCE_COLS: &str = "id, org_id, edge_id, literal_id, episode_id, span_json, extractor, \
+     extractor_version, confidence, closed_at, created_at";
+
+fn source_row(r: &Row<'_>) -> rusqlite::Result<KgSourceRow> {
+    Ok(KgSourceRow {
+        id: r.get(0)?,
+        org_id: r.get(1)?,
+        edge_id: r.get(2)?,
+        literal_id: r.get(3)?,
+        episode_id: r.get(4)?,
+        span_json: r.get(5)?,
+        extractor: r.get(6)?,
+        extractor_version: r.get(7)?,
+        confidence: r.get(8)?,
+        closed_at: r.get(9)?,
+        created_at: r.get(10)?,
+    })
+}
+
+/// Insert one entity-valued `fact` edge row. The caller has checked the
+/// predicate, endpoints, writer and temporal values. `assertion_scope` carries
+/// the predicate id, so the live-uniqueness index separates different
+/// predicates between the same endpoints.
+pub fn insert_fact_edge(conn: &Connection, row: &NewFactEdge) -> UaResult<()> {
+    conn.execute(
+        "INSERT INTO graph_edges (id, org_id, src_id, dst_id, kind, assertion_scope, state, weight, \
+         asserted_by, asserted_by_kind, asserted_at, source_kind, source_ref, valid_from, valid_to, \
+         meta_json, predicate_id, world_from, world_to, confidence) \
+         VALUES (?1, ?2, ?3, ?4, 'fact', ?5, ?6, 1.0, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?5, ?15, ?16, ?17)",
+        params![
+            row.id,
+            row.org_id,
+            row.src_id,
+            row.dst_id,
+            row.predicate_id,
+            row.state,
+            row.asserted_by,
+            row.asserted_by_kind,
+            row.asserted_at,
+            row.source_kind,
+            row.source_ref,
+            row.valid_from,
+            row.valid_to,
+            row.meta_json,
+            row.world_from,
+            row.world_to,
+            row.confidence
+        ],
+    )?;
+    Ok(())
+}
+
+/// The entity-valued `fact` edge `id` of `org_id`, in any state.
+pub fn fetch_fact_edge(conn: &Connection, org_id: &str, id: &str) -> UaResult<Option<KgFactEdgeRow>> {
+    let sql =
+        format!("SELECT {FACT_EDGE_COLS} FROM graph_edges WHERE org_id = ?1 AND id = ?2 AND kind = 'fact'");
+    let mut stmt = conn.prepare_cached(&sql)?;
+    Ok(stmt.query_row(params![org_id, id], fact_edge_row).optional()?)
+}
+
+/// The live (`valid_to IS NULL`) entity-valued fact between `src`, `dst` and
+/// `predicate` in `org_id`, if any.
+pub fn find_live_fact_edge(
+    conn: &Connection,
+    org_id: &str,
+    src_id: &str,
+    dst_id: &str,
+    predicate_id: &str,
+) -> UaResult<Option<KgFactEdgeRow>> {
+    let sql = format!(
+        "SELECT {FACT_EDGE_COLS} FROM graph_edges \
+         WHERE org_id = ?1 AND kind = 'fact' AND src_id = ?2 AND dst_id = ?3 AND predicate_id = ?4 \
+         AND valid_to IS NULL LIMIT 1"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    Ok(stmt.query_row(params![org_id, src_id, dst_id, predicate_id], fact_edge_row).optional()?)
+}
+
+/// Live active entity-valued facts of `src` and `predicate` in `org_id`, by
+/// record time.
+pub fn live_active_fact_edges(
+    conn: &Connection,
+    org_id: &str,
+    src_id: &str,
+    predicate_id: &str,
+) -> UaResult<Vec<KgFactEdgeRow>> {
+    let sql = format!(
+        "SELECT {FACT_EDGE_COLS} FROM graph_edges \
+         WHERE org_id = ?1 AND kind = 'fact' AND src_id = ?2 AND predicate_id = ?3 \
+         AND state = 'active' AND valid_to IS NULL ORDER BY valid_from, id"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt
+        .query_map(params![org_id, src_id, predicate_id], fact_edge_row)?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// Entity-valued facts matching the filters that both endpoints' visibility
+/// allow, bounded by `limit`. `subject`, `predicate`, `object`, `as_of` and
+/// `world_at` are optional; `include_proposed` includes proposed rows.
+#[allow(clippy::too_many_arguments)]
+pub fn list_fact_edges(
+    conn: &Connection,
+    org_id: &str,
+    subject: Option<&str>,
+    predicate: Option<&str>,
+    object: Option<&str>,
+    as_of: Option<&str>,
+    world_at: Option<&str>,
+    include_proposed: bool,
+    scope: &crate::graph::VisibilityScope,
+    limit: usize,
+) -> UaResult<Vec<KgFactEdgeRow>> {
+    let sql = "SELECT e.id, e.org_id, e.src_id, e.dst_id, e.state, e.predicate_id, e.world_from, e.world_to, \
+         e.valid_from, e.valid_to, e.confidence, e.asserted_by, e.asserted_by_kind, e.source_kind, \
+         e.source_ref, e.meta_json, e.asserted_at \
+         FROM graph_edges e \
+         JOIN graph_nodes s ON s.org_id = e.org_id AND s.id = e.src_id AND s.kind = 'entity' \
+         AND s.archived_at IS NULL AND (s.visibility = 'org' \
+             OR (s.visibility = 'private' AND s.owner_type = ?9 AND s.owner_id = ?10) \
+             OR (s.visibility = 'team' AND s.team_id IN (SELECT value FROM json_each(?11)))) \
+         JOIN graph_nodes o ON o.org_id = e.org_id AND o.id = e.dst_id AND o.kind = 'entity' \
+         AND o.archived_at IS NULL AND (o.visibility = 'org' \
+             OR (o.visibility = 'private' AND o.owner_type = ?12 AND o.owner_id = ?13) \
+             OR (o.visibility = 'team' AND o.team_id IN (SELECT value FROM json_each(?14)))) \
+         WHERE e.org_id = ?1 AND e.kind = 'fact' \
+         AND (?2 IS NULL OR e.src_id = ?2) \
+         AND (?3 IS NULL OR e.predicate_id = ?3) \
+         AND (?4 IS NULL OR e.dst_id = ?4) \
+         AND (?5 IS NULL OR (e.valid_from <= ?5 AND (e.valid_to IS NULL OR ?5 < e.valid_to))) \
+         AND ((?5 IS NOT NULL) OR e.valid_to IS NULL) \
+         AND (?6 IS NULL OR ((e.world_from IS NULL OR e.world_from <= ?6) \
+             AND (e.world_to IS NULL OR e.world_to > ?6))) \
+         AND (?7 = 1 OR e.state = 'active') \
+         ORDER BY e.valid_from, e.id LIMIT ?8";
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let mut stmt = conn.prepare_cached(sql)?;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let rows = stmt
+        .query_map(
+            params![
+                org_id,
+                subject,
+                predicate,
+                object,
+                as_of,
+                world_at,
+                i64::from(include_proposed),
+                limit,
+                owner_type,
+                owner_id,
+                teams,
+                owner_type,
+                owner_id,
+                teams
+            ],
+            fact_edge_row,
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// Insert one literal-valued fact row.
+pub fn insert_literal(conn: &Connection, row: &NewKgLiteral) -> UaResult<()> {
+    conn.execute(
+        "INSERT INTO kg_literals (id, org_id, node_id, predicate_id, value_json, world_from, world_to, \
+         valid_from, valid_to, confidence, state, asserted_by, asserted_by_kind, source_kind, source_ref, \
+         meta_json, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17)",
+        params![
+            row.id,
+            row.org_id,
+            row.node_id,
+            row.predicate_id,
+            row.value_json,
+            row.world_from,
+            row.world_to,
+            row.valid_from,
+            row.valid_to,
+            row.confidence,
+            row.state,
+            row.asserted_by,
+            row.asserted_by_kind,
+            row.source_kind,
+            row.source_ref,
+            row.meta_json,
+            row.created_at
+        ],
+    )?;
+    Ok(())
+}
+
+/// The literal fact `id` of `org_id`, in any state.
+pub fn fetch_literal(conn: &Connection, org_id: &str, id: &str) -> UaResult<Option<KgLiteralRow>> {
+    let sql = format!("SELECT {LITERAL_COLS} FROM kg_literals WHERE org_id = ?1 AND id = ?2");
+    let mut stmt = conn.prepare_cached(&sql)?;
+    Ok(stmt.query_row(params![org_id, id], literal_row).optional()?)
+}
+
+/// The live literal fact of `node`, `predicate` and `value_json` in `org_id`.
+pub fn find_live_literal(
+    conn: &Connection,
+    org_id: &str,
+    node_id: &str,
+    predicate_id: &str,
+    value_json: &str,
+) -> UaResult<Option<KgLiteralRow>> {
+    let sql = format!(
+        "SELECT {LITERAL_COLS} FROM kg_literals \
+         WHERE org_id = ?1 AND node_id = ?2 AND predicate_id = ?3 AND value_json = ?4 \
+         AND valid_to IS NULL LIMIT 1"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    Ok(stmt.query_row(params![org_id, node_id, predicate_id, value_json], literal_row).optional()?)
+}
+
+/// Live active literal facts of `node` and `predicate` in `org_id`.
+pub fn live_active_literals(
+    conn: &Connection,
+    org_id: &str,
+    node_id: &str,
+    predicate_id: &str,
+) -> UaResult<Vec<KgLiteralRow>> {
+    let sql = format!(
+        "SELECT {LITERAL_COLS} FROM kg_literals \
+         WHERE org_id = ?1 AND node_id = ?2 AND predicate_id = ?3 AND state = 'active' AND valid_to IS NULL \
+         ORDER BY valid_from, id"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt
+        .query_map(params![org_id, node_id, predicate_id], literal_row)?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// Literal facts matching the filters of a visible subject entity, bounded by
+/// `limit`.
+#[allow(clippy::too_many_arguments)]
+pub fn list_literals(
+    conn: &Connection,
+    org_id: &str,
+    subject: Option<&str>,
+    predicate: Option<&str>,
+    value_json: Option<&str>,
+    as_of: Option<&str>,
+    world_at: Option<&str>,
+    include_proposed: bool,
+    scope: &crate::graph::VisibilityScope,
+    limit: usize,
+) -> UaResult<Vec<KgLiteralRow>> {
+    let sql = "SELECT l.id, l.org_id, l.node_id, l.predicate_id, l.value_json, l.world_from, l.world_to, \
+         l.valid_from, l.valid_to, l.confidence, l.state, l.asserted_by, l.asserted_by_kind, l.source_kind, \
+         l.source_ref, l.meta_json, l.created_at, l.updated_at \
+         FROM kg_literals l \
+         JOIN graph_nodes n ON n.org_id = l.org_id AND n.id = l.node_id AND n.kind = 'entity' \
+         AND n.archived_at IS NULL AND (n.visibility = 'org' \
+             OR (n.visibility = 'private' AND n.owner_type = ?9 AND n.owner_id = ?10) \
+             OR (n.visibility = 'team' AND n.team_id IN (SELECT value FROM json_each(?11)))) \
+         WHERE l.org_id = ?1 \
+         AND (?2 IS NULL OR l.node_id = ?2) \
+         AND (?3 IS NULL OR l.predicate_id = ?3) \
+         AND (?4 IS NULL OR l.value_json = ?4) \
+         AND (?5 IS NULL OR (l.valid_from <= ?5 AND (l.valid_to IS NULL OR ?5 < l.valid_to))) \
+         AND ((?5 IS NOT NULL) OR l.valid_to IS NULL) \
+         AND (?6 IS NULL OR ((l.world_from IS NULL OR l.world_from <= ?6) \
+             AND (l.world_to IS NULL OR l.world_to > ?6))) \
+         AND (?7 = 1 OR l.state = 'active') \
+         ORDER BY l.valid_from, l.id LIMIT ?8";
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let mut stmt = conn.prepare_cached(sql)?;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let rows = stmt
+        .query_map(
+            params![
+                org_id,
+                subject,
+                predicate,
+                value_json,
+                as_of,
+                world_at,
+                i64::from(include_proposed),
+                limit,
+                owner_type,
+                owner_id,
+                teams
+            ],
+            literal_row,
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// Close the record time of the live literal fact `id` of `org_id`.
+pub fn close_literal(conn: &Connection, org_id: &str, id: &str, at: &str) -> UaResult<bool> {
+    let n = conn.execute(
+        "UPDATE kg_literals SET valid_to = ?3, updated_at = ?3 \
+         WHERE org_id = ?1 AND id = ?2 AND valid_to IS NULL",
+        params![org_id, id, at],
+    )?;
+    Ok(n == 1)
+}
+
+/// Replace the `meta_json` of the literal fact `id` of `org_id`.
+pub fn set_literal_meta(
+    conn: &Connection,
+    org_id: &str,
+    id: &str,
+    meta_json: &str,
+    at: &str,
+) -> UaResult<()> {
+    conn.execute(
+        "UPDATE kg_literals SET meta_json = ?3, updated_at = ?4 WHERE org_id = ?1 AND id = ?2",
+        params![org_id, id, meta_json, at],
+    )?;
+    Ok(())
+}
+
+/// Insert one evidence source row.
+pub fn insert_source(conn: &Connection, row: &KgSourceRow) -> UaResult<()> {
+    conn.execute(
+        "INSERT INTO graph_edge_sources (id, org_id, edge_id, literal_id, episode_id, span_json, extractor, \
+         extractor_version, confidence, closed_at, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            row.id,
+            row.org_id,
+            row.edge_id,
+            row.literal_id,
+            row.episode_id,
+            row.span_json,
+            row.extractor,
+            row.extractor_version,
+            row.confidence,
+            row.closed_at,
+            row.created_at
+        ],
+    )?;
+    Ok(())
+}
+
+/// Every source row of the entity-valued fact `edge_id` of `org_id`, by
+/// creation.
+pub fn sources_for_edge(conn: &Connection, org_id: &str, edge_id: &str) -> UaResult<Vec<KgSourceRow>> {
+    let sql = format!(
+        "SELECT {SOURCE_COLS} FROM graph_edge_sources \
+         WHERE org_id = ?1 AND edge_id = ?2 ORDER BY rowid"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map(params![org_id, edge_id], source_row)?.collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// Every source row of the literal fact `literal_id` of `org_id`, by
+/// creation.
+pub fn sources_for_literal(conn: &Connection, org_id: &str, literal_id: &str) -> UaResult<Vec<KgSourceRow>> {
+    let sql = format!(
+        "SELECT {SOURCE_COLS} FROM graph_edge_sources \
+         WHERE org_id = ?1 AND literal_id = ?2 ORDER BY rowid"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map(params![org_id, literal_id], source_row)?.collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// Close the live source rows of `episode_id` in `org_id`, returning the ones
+/// that were open.
+pub fn close_episode_sources(
+    conn: &Connection,
+    org_id: &str,
+    episode_id: &str,
+    at: &str,
+) -> UaResult<Vec<KgSourceRow>> {
+    let sql = format!(
+        "SELECT {SOURCE_COLS} FROM graph_edge_sources \
+         WHERE org_id = ?1 AND episode_id = ?2 AND closed_at IS NULL ORDER BY rowid"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows: Vec<KgSourceRow> =
+        stmt.query_map(params![org_id, episode_id], source_row)?.collect::<rusqlite::Result<_>>()?;
+    for row in &rows {
+        conn.execute(
+            "UPDATE graph_edge_sources SET closed_at = ?3 \
+             WHERE org_id = ?1 AND id = ?2 AND closed_at IS NULL",
+            params![org_id, row.id, at],
+        )?;
+    }
+    Ok(rows)
+}
+
+/// Whether the episode node `episode_id` of `org_id` is visible in `scope`.
+/// An episode that does not exist yet (before K4 ingestion writes episodes) is
+/// not visible, so a source whose episode node is missing is hidden.
+pub fn episode_visible(
+    conn: &Connection,
+    org_id: &str,
+    episode_id: &str,
+    scope: &crate::graph::VisibilityScope,
+) -> UaResult<bool> {
+    let sql = format!(
+        "SELECT 1 FROM graph_nodes n \
+         WHERE n.org_id = ?1 AND n.id = ?2 AND n.kind = 'episode' AND {ENTITY_SCOPE_N} LIMIT 1"
+    );
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let found =
+        stmt.query_row(params![org_id, episode_id, owner_type, owner_id, teams], |_| Ok(())).optional()?;
+    Ok(found.is_some())
+}
+
+/// The kind of the first visible, non-archived node of `org_id` matching
+/// `id_or_external` by node id or `external_id`, if any. Used to tell a
+/// non-entity endpoint (`invalid_endpoint_class`) from a missing or hidden
+/// one.
+pub fn visible_node_kind(
+    conn: &Connection,
+    org_id: &str,
+    id_or_external: &str,
+    scope: &crate::graph::VisibilityScope,
+) -> UaResult<Option<String>> {
+    let sql = format!(
+        "SELECT n.kind FROM graph_nodes n \
+         WHERE n.org_id = ?1 AND (n.id = ?2 OR n.external_id = ?2) AND {ENTITY_SCOPE_N} LIMIT 1"
+    );
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let mut stmt = conn.prepare_cached(&sql)?;
+    Ok(stmt
+        .query_row(params![org_id, id_or_external, owner_type, owner_id, teams], |r| r.get(0))
+        .optional()?)
+}
+
+/// Insert a proposed `contradicts` edge between two entity nodes.
+pub fn insert_contradicts_edge(conn: &Connection, row: &NewContradictsEdge) -> UaResult<()> {
+    conn.execute(
+        "INSERT INTO graph_edges (id, org_id, src_id, dst_id, kind, assertion_scope, state, weight, \
+         asserted_by, asserted_by_kind, asserted_at, source_kind, source_ref, valid_from, valid_to, meta_json) \
+         VALUES (?1, ?2, ?3, ?4, 'contradicts', '', 'proposed', 1.0, ?5, ?6, ?7, ?8, ?9, ?7, NULL, ?10)",
+        params![
+            row.id,
+            row.org_id,
+            row.src_id,
+            row.dst_id,
+            row.asserted_by,
+            row.asserted_by_kind,
+            row.at,
+            row.source_kind,
+            row.source_ref,
+            row.meta_json
+        ],
+    )?;
+    Ok(())
+}
+
+/// The id of a live proposed `contradicts` edge from `src_id` to `dst_id` in
+/// `org_id`, if one exists.
+pub fn live_proposed_contradicts_edge(
+    conn: &Connection,
+    org_id: &str,
+    src_id: &str,
+    dst_id: &str,
+) -> UaResult<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM graph_edges \
+             WHERE org_id = ?1 AND kind = 'contradicts' AND state = 'proposed' AND src_id = ?2 \
+             AND dst_id = ?3 AND valid_to IS NULL LIMIT 1",
+            params![org_id, src_id, dst_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Append a knowledge-graph ledger event to `org_id`'s own ledger partition in
+/// the caller's write transaction. Unlike the graph writer's hook (which
+/// records on the default organization), this carries the affected row's
+/// organization, so another organization's events stay on its ledger and
+/// carry ids and counts only (`docs/graph.md`, ORG-EVENT-DEFAULT).
+pub fn record_kg_event(
+    tx: &mut crate::WriteTx<'_>,
+    org_id: &str,
+    channel: &str,
+    payload: serde_json::Value,
+    originator: &str,
+) -> UaResult<()> {
+    crate::ledger::append(tx, crate::EventInput::new(org_id, channel, payload).by(originator.to_string()))?;
+    Ok(())
 }
 
 #[cfg(test)]
