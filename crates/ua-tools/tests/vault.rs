@@ -514,7 +514,11 @@ async fn memory_promote_dry_run_and_write() {
     assert_eq!(dry["promoted"], false);
     assert_eq!(dry["path"], "Wiki/Learnings/small-prs-win.md");
     assert_eq!(dry["index_line"], "- [[Wiki/Learnings/small-prs-win|Small PRs win]] — Prefer small PRs.");
-    assert!(dry["markdown"].as_str().unwrap().contains("type: promoted-learning"));
+    let md = dry["markdown"].as_str().unwrap();
+    assert!(md.contains("type: promoted-learning"));
+    // OKF fields (task #3156): an agent's promotion is an unreviewed draft.
+    assert!(md.contains("status: draft\ngenerated: { by: \"builder-1\", at: "), "{md}");
+    assert!(md.contains(&format!("resource: \"ua:memory/{id}\"")), "{md}");
     assert!(!t.root.join("Wiki/Learnings/small-prs-win.md").exists());
 
     t.put("Wiki/Index.md", "# Index\n\nCurated text.\n");
@@ -523,6 +527,9 @@ async fn memory_promote_dry_run_and_write() {
     assert_eq!(done["index_updated"], true);
     assert_eq!(done["promoted_by"], "builder-1");
     let page = t.get("Wiki/Learnings/small-prs-win.md");
+    let r = t.ok(&a, "vault_read", json!({"path": "Wiki/Learnings/small-prs-win.md"})).await;
+    assert_eq!(r["okf"]["status"], "draft");
+    assert_eq!(r["okf"]["trust_tier"], "unverified");
     assert!(page.contains(&format!("source_memory_id: \"{id}\"")), "{page}");
     assert!(page.contains("# Small PRs win\n\nPrefer small PRs.\nThey review faster."));
     let index = t.get("Wiki/Index.md");
@@ -690,4 +697,94 @@ async fn vault_tools_open_beneath_root_and_refuse_hard_links_and_escape_symlinks
         "outside-secret",
         "hard-linked outside file must remain untouched"
     );
+}
+
+/// OKF v0.3 concept metadata (task #3156): vault notes keep their front
+/// matter through ingest, and `vault_read`, `memory_search`, `memory_get` and
+/// `context_pack` report type, lifecycle, declared trust tier and staleness.
+#[tokio::test]
+async fn okf_front_matter_flows_from_vault_to_memory_reads() {
+    let t = T::new();
+    let a = agent("builder-1");
+    let page = |fm: &str, body: &str| format!("---\n{fm}\n---\n\n# Body\n\n{body} zephyrprobe.\n");
+    t.put(
+        "Wiki/Human.md",
+        &page(
+            "type: Metric\nlocked: true\nx-ua-owner: builder-1\n\
+             generated: { by: agent-1/model-a, at: 2026-06-01T00:00:00Z }\n\
+             verified: { by: \"human:reviewer-1\", at: 2026-06-02T00:00:00Z }",
+            "Reviewed revenue definition",
+        ),
+    );
+    t.put(
+        "Wiki/Machine.md",
+        &page(
+            "type: Metric\ngenerated: { by: agent-1/model-a, at: 2026-06-01T00:00:00Z }\n\
+             verified:\n  - { by: \"human:reviewer-1\", at: 2026-05-01T00:00:00Z }\n  - { by: \"process:nightly\", at: 2026-06-03T00:00:00Z }",
+            "Nightly checked margin",
+        ),
+    );
+    t.put("Wiki/Plain.md", &page("type: Playbook\nstale_after: 2999-01-01", "Unreviewed playbook"));
+    t.put("Wiki/Stale.md", &page("type: Playbook\nstale_after: 2020-01-01", "Old freshness alert steps"));
+    t.put(
+        "Wiki/Old.md",
+        &page("type: Playbook\nstatus: deprecated\nsuperseded_by: /Wiki/Plain.md", "Retired runbook"),
+    );
+    t.put("Wiki/Legacy.md", &page("type: assessment\nstatus: current", "Legacy status page"));
+    t.put("Wiki/NoType.md", &page("title: untyped", "Untyped page"));
+
+    let r = t.ok(&a, "vault_read", json!({"path": "Wiki/Human.md"})).await;
+    assert_eq!(r["locked"], true);
+    assert_eq!(r["okf"]["type"], "Metric");
+    assert_eq!(r["okf"]["trust_tier"], "human-reviewed");
+    assert_eq!(r["okf"]["trust_source"], "frontmatter");
+    let r = t.ok(&a, "vault_read", json!({"path": "Wiki/NoType.md"})).await;
+    assert!(r.get("okf").is_none(), "a note without a type is not an OKF concept");
+
+    let r = t.ok(&a, "vault_to_memory_ingest", json!({"subdirs": ["Wiki"]})).await;
+    assert_eq!(r["ingested_count"], 7);
+
+    let hits = t.ok(&a, "memory_search", json!({"query": "zephyrprobe", "limit": 20})).await;
+    let results = hits["results"].as_array().unwrap();
+    assert_eq!(results.len(), 7, "{hits}");
+    let by_title = |title: &str| -> Value {
+        results.iter().find(|r| r["title"] == title).cloned().unwrap_or_else(|| panic!("{title} missing"))
+    };
+    assert_eq!(by_title("Human")["okf"]["trust_tier"], "human-reviewed");
+    assert_eq!(by_title("Machine")["okf"]["trust_tier"], "machine-confirmed");
+    assert_eq!(by_title("Machine")["okf"]["verified_before_last_change"], 1);
+    assert_eq!(by_title("Plain")["okf"]["trust_tier"], "unverified");
+    assert_eq!(by_title("Plain")["okf"]["stale"], false);
+    assert_eq!(by_title("Stale")["okf"]["stale"], true);
+    assert_eq!(by_title("Stale")["explanation"]["okf_multiplier"], 0.8);
+    assert!(by_title("Stale")["explanation"]["why"].to_string().contains("okf_stale"));
+    let old = by_title("Old");
+    assert_eq!(old["okf"]["status"], "deprecated");
+    assert_eq!(old["okf"]["current"], false);
+    assert_eq!(old["explanation"]["okf_multiplier"], 0.5);
+    assert!(old["explanation"]["why"].to_string().contains("okf_retired"));
+    assert_eq!(by_title("Legacy")["okf"]["status"], "stable");
+    assert_eq!(by_title("Legacy")["okf"]["status_raw"], "current");
+    assert!(by_title("NoType").get("okf").is_none());
+    // A declared human review never raises a note: its multiplier is absent or 1.
+    assert_eq!(by_title("Human")["explanation"]["okf_multiplier"], 1.0);
+
+    // The copy keeps the page's front matter verbatim: unknown keys and the lock.
+    let id = by_title("Human")["id"].as_str().unwrap().to_string();
+    let got = t.ok(&a, "memory_get", json!({"id": id})).await;
+    let content = got["content"].as_str().unwrap();
+    assert!(content.contains("x-ua-owner: builder-1") && content.contains("locked: true"), "{content}");
+    assert_eq!(got["okf"]["trust_tier"], "human-reviewed");
+
+    let pack = t.ok(&a, "context_pack", json!({"query": "zephyrprobe", "budget": 20000})).await;
+    let items = pack["items"].as_array().unwrap();
+    let titles: Vec<&str> = items.iter().filter_map(|i| i["title"].as_str()).collect();
+    assert!(!titles.contains(&"Old"), "a retired concept is not packed: {titles:?}");
+    assert!(titles.contains(&"Stale"), "a stale concept stays, flagged: {titles:?}");
+    let retired = pack["okf_retired"].as_array().unwrap();
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0]["title"], "Old");
+    assert_eq!(retired[0]["superseded_by"], "/Wiki/Plain.md");
+    let stale = items.iter().find(|i| i["title"] == "Stale").unwrap();
+    assert_eq!(stale["okf"]["stale"], true);
 }

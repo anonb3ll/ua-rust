@@ -39,6 +39,7 @@ pub mod lifecycle;
 pub mod maintenance;
 pub mod models;
 pub(crate) mod note;
+pub mod okf;
 pub mod pack;
 pub mod rank;
 pub mod save;

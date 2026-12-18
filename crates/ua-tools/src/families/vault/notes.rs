@@ -130,7 +130,7 @@ pub struct LinksArgs {
 
 // ── read ───────────────────────────────────────────────────────────────────
 
-fn vault_read(v: &Vault, a: ReadArgs) -> UaResult<Value> {
+fn vault_read(v: &Vault, a: ReadArgs, now_ms: i64) -> UaResult<Value> {
     let p = v.resolve(&a.path)?;
     match beneath::stat(&v.root, &p) {
         Ok(entry) if entry.kind == Kind::Dir => {
@@ -149,6 +149,8 @@ fn vault_read(v: &Vault, a: ReadArgs) -> UaResult<Value> {
     let head = &raw[..raw.len().min(LOCK_HEAD_BYTES)];
     let locked = frontmatter::head_is_locked(head, raw.len() > LOCK_HEAD_BYTES);
     let mut content = String::from_utf8_lossy(&raw).into_owned();
+    // OKF concept metadata of the note itself, read before embeds expand.
+    let okf = ua_memory::okf::block_for(&content, Some(now_ms));
     let mut embedded_untrusted = false;
     if a.expand_embeds {
         let (expanded, untrusted) = expand_embeds(v, &content, &p);
@@ -168,6 +170,9 @@ fn vault_read(v: &Vault, a: ReadArgs) -> UaResult<Value> {
         "revision": revision,
         "locked": locked,
     });
+    if let Some(b) = okf {
+        out["okf"] = b;
+    }
     if v.is_inbox(&rel) || embedded_untrusted {
         mark_untrusted(&mut out);
     }
@@ -680,10 +685,11 @@ pub fn register(r: &mut Registry) {
     r.add(
         tool(
             "vault_read",
-            "Read a vault note (max 1 MB, up to 5000 lines per call; page with offset). expand_embeds=true expands ![[note]] transclusions two levels deep. Returns {path, content, total_lines, truncated, revision, locked}; pass revision to vault_write(expected_revision=...). Inbox notes carry a trust marker.",
+            "Read a vault note (max 1 MB, up to 5000 lines per call; page with offset). expand_embeds=true expands ![[note]] transclusions two levels deep. Returns {path, content, total_lines, truncated, revision, locked, okf?}; okf is the note's Open Knowledge Format concept metadata when its front matter has a type (status, declared trust_tier, stale, generated, verified). Pass revision to vault_write(expected_revision=...). Inbox notes carry a trust marker.",
             |ctx: ToolCtx, a: ReadArgs| async move {
                 let v = vault(&ctx)?;
-                blocking(move || vault_read(&v, a)).await
+                let now_ms = ctx.hub.cfg().clock.now_ms();
+                blocking(move || vault_read(&v, a, now_ms)).await
             },
         )
         .family("vault")
