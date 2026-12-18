@@ -208,7 +208,7 @@ for redacted `sdk.*` ledger rows whose channel passes `FieldType::Label`:
     callers, and cross-organization callers.
 - **Exact profile edits (`crates/ua-core/src/profiles.json`, matching `crates/ua-core/src/profiles.rs:161-168`):**
   - `OPERATOR_ALLOWED_TOOLS` (`Operator` is allow-list): **add** `"evidence_bundle_export"`.
-  - `DEVELOPER_DENIED_TOOLS` (`Developer` is deny-list; `Lead` inherits `developer_denied`): **add** `"evidence_bundle_export"` so both `Developer` and `Lead` deny it.
+  - `DEVELOPER_DENIED_TOOLS` (`Developer` is deny-list; `Lead` inherits `developer_denied`): **omit** `"evidence_bundle_export"` so the `Developer ⊇ Reviewer` profile-ladder invariant (`policy::overlay_allowed`) holds; every agent (including `Developer`, `Lead`, and `Coordinator`) is refused by the handler's `require_org_operator(..., OrgRole::Auditor, &org)` authority check.
   - `REVIEWER_DENIED_TOOLS` (`Reviewer` is deny-list): **omit** `"evidence_bundle_export"` so `OrgRole::Auditor` person sessions (restricted to `[Reviewer, Public]` by `crates/ua-org/src/people.rs:295`) can reach the handler; non-auditor `Reviewer` callers are refused by `require_org_operator`.
   - `PUBLIC_ALLOWED_TOOLS` (`Public` is allow-list): **omit** `"evidence_bundle_export"`.
 
@@ -301,7 +301,7 @@ In `crates/ua-server/tests/factory_scenario.rs`:
 - `crates/ua-store/src/evidence_bundle/export_schema.rs` (4 typed `Export` channel rules without `actor`)
 - `crates/ua-store/src/evidence_bundle/export.rs` & `verify.rs` (read-only org-window bundle export helper with `INLINE_BUNDLE_MAX_BYTES = 2 MiB`, `checkpoint_id` class/org + frozen-snapshot handling, `sdk.*` metadata-only `EvidenceRow` + verifier cross-check)
 - `crates/ua-tools/src/families/evidence.rs` (`evidence_bundle_export` `.read_only()` tool gated by `require_org_operator(..., OrgRole::Auditor, &caller.org_id)`)
-- `crates/ua-core/src/profiles.json` (`OPERATOR_ALLOWED_TOOLS` + `DEVELOPER_DENIED_TOOLS` additions; omitted from `REVIEWER_DENIED_TOOLS` and `PUBLIC_ALLOWED_TOOLS`)
+- `crates/ua-core/src/profiles.json` (`OPERATOR_ALLOWED_TOOLS` addition; omitted from `DEVELOPER_DENIED_TOOLS`, `REVIEWER_DENIED_TOOLS`, and `PUBLIC_ALLOWED_TOOLS` so `Developer ⊇ Reviewer` holds and authority is enforced by the handler)
 - `crates/ua-tools/tests/read_only_audit.rs` (add `"evidence_bundle_export"` to pinned `READ_ONLY` list; passes write-verb and no-`action` checks with zero exceptions)
 - `crates/ua-org/src/authz.rs` (only if any helper signature adjustment is needed; `require_org_operator` + `OrgRole::Auditor` already exist)
 - `crates/ua-server/Cargo.toml` (`ed25519-dalek` dev-dep if not already present), `crates/ua-server/tests/factory_scenario.rs`, `crates/ua-server/tests/fixtures/factory_scenario.txt`
@@ -311,7 +311,7 @@ In `crates/ua-server/tests/factory_scenario.rs`:
 
 Before writing implementation code for `#3155`, owner sign-off is required on:
 
-1. **Authority & profile placement:** Adding `.read_only()` `evidence_bundle_export` to `OPERATOR_ALLOWED_TOOLS` and `DEVELOPER_DENIED_TOOLS` in `profiles.json` (allowed on `Reviewer` by omission, omitted from `Public`), pinning it in `read_only_audit.rs`, and gating the handler by `require_org_operator(..., OrgRole::Auditor, &caller.org_id)` (verified humans holding `OrgOwner`/`OrgAdmin`/`Auditor` only; all agents refused).
+1. **Authority & profile placement:** Adding `.read_only()` `evidence_bundle_export` to `OPERATOR_ALLOWED_TOOLS` in `profiles.json` (omitted from `DEVELOPER_DENIED_TOOLS` and `REVIEWER_DENIED_TOOLS` to preserve the `Developer ⊇ Reviewer` ladder, omitted from `PUBLIC_ALLOWED_TOOLS`), pinning it in `read_only_audit.rs`, and enforcing access via the handler authority check `require_org_operator(..., OrgRole::Auditor, &caller.org_id)` (verified humans holding `OrgOwner`/`OrgAdmin`/`Auditor` only; all agents refused).
 2. **Export egress allow-list additions (`export_schema.rs`):** Exporting strictly typed fields of `agent.git.merged` (`cleanup_skipped`/`branch_retained` as `FreeText`), `agent.github.policy_authorization.{recorded,consumed}`, and `agent.task.workflow` (`kind` in `["check", "verify"]`, exact `verdict` Enum `verified|mismatch|insufficient|unverifiable`) in clear in v2 bundles without adding `actor` payload keys, plus server-derived metadata-only `sdk.*` provenance rows in `evidence/rows.jsonl` (keeping `sdk.*` payloads stubbed in `ledger/events.jsonl`).
 3. **Per-org event migration:** Moving `agent.github.policy_authorization.*` (4 sites) and `agent.task.workflow` (5 sites, including `review_ready.checks`) out of `DEFAULT_ORG` into each organization's own ledger partition.
 4. **Offline signing custody preserved:** `evidence_bundle_export` returns an unsigned `ua.evidence.bundle.v2` bundle with zero hub signing key (capped at `INLINE_BUNDLE_MAX_BYTES = 2 MiB`); signing (`ledger/checkpoint.json` + `manifest.sig`) happens strictly offline.
