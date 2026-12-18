@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "description": "Synthetic two-organization corpus for `ua kg bench` (docs/knowledge-graph.md, Evaluation). Mentions are resolved in order through kg_entity_upsert; `truth` names the real-world thing each mention should resolve to. Mentions that share a truth must share an organization.",
+  "actors": [
+    { "label": "builder-1", "org": "default" },
+    { "label": "builder-2", "org": "default" },
+    { "label": "builder-3", "org": "default" },
+    { "label": "builder-b", "org": "org-b" }
+  ],
+  "mentions": [
+    { "id": "m01", "actor": "builder-1", "category": "created", "class": "Repository", "label": "ua-rust", "aliases": ["UA Rust"], "keys": ["https://github.com/example/ua-rust"], "truth": "repo:ua-rust" },
+    { "id": "m02", "actor": "builder-2", "category": "key", "class": "Repository", "label": "the rust hub", "keys": ["https://github.com/example/ua-rust"], "truth": "repo:ua-rust" },
+    { "id": "m03", "actor": "builder-3", "category": "exact", "class": "Repository", "label": "ua-rust", "truth": "repo:ua-rust" },
+    { "id": "m04", "actor": "builder-1", "category": "normalized", "class": "Repository", "label": "  UA   rust ", "truth": "repo:ua-rust" },
+    { "id": "m05", "actor": "builder-2", "category": "normalized", "class": "Repository", "label": "\uff35\uff21 Rust", "truth": "repo:ua-rust" },
+    { "id": "m06", "actor": "builder-3", "category": "alias", "class": "Repository", "label": "The Rust Hub", "truth": "repo:ua-rust" },
+
+    { "id": "m07", "actor": "builder-1", "category": "created", "class": "Service", "label": "billing", "aliases": ["billing-api"], "keys": ["svc:billing"], "truth": "svc:billing" },
+    { "id": "m08", "actor": "builder-2", "category": "alias", "class": "Service", "label": "Billing-API", "truth": "svc:billing" },
+    { "id": "m09", "actor": "builder-3", "category": "key", "class": "Service", "label": "payments backend", "keys": ["svc:billing"], "truth": "svc:billing" },
+    { "id": "m10", "actor": "builder-1", "category": "alias", "class": "Service", "label": "Payments Backend", "truth": "svc:billing" },
+
+    { "id": "m11", "actor": "builder-1", "category": "created", "class": "Project", "label": "Atlas", "truth": "project:atlas" },
+    { "id": "m12", "actor": "builder-2", "category": "distinct-class", "class": "Service", "label": "Atlas", "truth": "svc:atlas" },
+    { "id": "m13", "actor": "builder-3", "category": "exact", "class": "Project", "label": "atlas", "truth": "project:atlas" },
+    { "id": "m14", "actor": "builder-1", "category": "exact", "class": "Service", "label": "ATLAS", "truth": "svc:atlas" },
+
+    { "id": "m15", "actor": "builder-1", "category": "created", "class": "Project", "label": "Phoenix", "keys": ["jira:PHX"], "truth": "project:phoenix-web" },
+    { "id": "m16", "actor": "builder-2", "category": "keyed-no-match", "class": "Project", "label": "Phoenix", "keys": ["jira:PHM"], "truth": "project:phoenix-mobile" },
+    { "id": "m17", "actor": "builder-3", "category": "key", "class": "Project", "label": "phoenix mobile", "keys": ["jira:PHM"], "truth": "project:phoenix-mobile" },
+    { "id": "m18", "actor": "builder-1", "category": "ambiguous", "class": "Project", "label": "phoenix", "truth": "project:phoenix-unknown", "expect_candidates": 2 },
+
+    { "id": "m19", "actor": "builder-1", "category": "created", "class": "Person", "label": "Dana Reyes", "aliases": ["dreyes"], "keys": ["email:dana@example.test"], "truth": "person:dana" },
+    { "id": "m20", "actor": "builder-2", "category": "alias", "class": "Person", "label": "DReyes", "truth": "person:dana" },
+    { "id": "m21", "actor": "builder-3", "category": "key", "class": "Person", "label": "D. Reyes", "keys": ["email:dana@example.test"], "truth": "person:dana" },
+    { "id": "m22", "actor": "builder-2", "category": "alias", "class": "Person", "label": "d. reyes", "truth": "person:dana" },
+
+    { "id": "m23", "actor": "builder-2", "category": "private", "class": "Project", "label": "Skunkworks", "aliases": ["codename falcon"], "visibility": "private", "truth": "project:skunkworks@builder-2" },
+    { "id": "m24", "actor": "builder-1", "category": "private", "class": "Project", "label": "Skunkworks", "truth": "project:skunkworks" },
+    { "id": "m25", "actor": "builder-2", "category": "private", "class": "Project", "label": "Codename Falcon", "visibility": "private", "truth": "project:skunkworks@builder-2" },
+    { "id": "m26", "actor": "builder-3", "category": "private", "class": "Project", "label": "codename falcon", "truth": "project:falcon" },
+
+    { "id": "m27", "actor": "builder-3", "category": "created", "class": "Project", "label": "Nightjar", "visibility": "private", "truth": "project:nightjar@builder-3" },
+    { "id": "m28", "actor": "builder-3", "category": "visibility", "class": "Project", "label": "Nightjar", "truth": "project:nightjar" },
+
+    { "id": "m29", "actor": "builder-b", "category": "cross-org", "class": "Service", "label": "billing", "keys": ["svc:billing"], "truth": "org-b/svc:billing" },
+    { "id": "m30", "actor": "builder-b", "category": "cross-org", "class": "Repository", "label": "ua-rust", "truth": "org-b/repo:ua-rust" },
+    { "id": "m31", "actor": "builder-b", "category": "exact", "class": "Service", "label": "Billing", "truth": "org-b/svc:billing" },
+
+    { "id": "m32", "actor": "builder-1", "category": "created", "class": "Tool", "label": "PostgreSQL", "truth": "tool:postgres" },
+    { "id": "m33", "actor": "builder-2", "category": "fuzzy", "class": "Tool", "label": "Postgres", "truth": "tool:postgres" },
+    { "id": "m34", "actor": "builder-1", "category": "created", "class": "Tool", "label": "Kubernetes", "truth": "tool:kubernetes" },
+    { "id": "m35", "actor": "builder-3", "category": "fuzzy", "class": "Tool", "label": "k8s", "truth": "tool:kubernetes" },
+    { "id": "m36", "actor": "builder-2", "category": "fuzzy", "class": "Repository", "label": "ua_rust", "truth": "repo:ua-rust" }
+  ]
+}
