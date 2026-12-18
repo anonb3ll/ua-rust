@@ -136,7 +136,7 @@ pub struct Event {
 }
 
 impl Event {
-    fn is_human(&self) -> bool {
+    fn claims_human_review(&self) -> bool {
         self.by.trim_start().to_ascii_lowercase().starts_with("human:")
     }
 }
@@ -266,8 +266,11 @@ impl Concept {
     pub fn trust_tier(&self) -> TrustTier {
         let mut tier = TrustTier::Unverified;
         for e in self.current_verifications() {
-            tier =
-                tier.max(if e.is_human() { TrustTier::HumanReviewed } else { TrustTier::MachineConfirmed });
+            tier = tier.max(if e.claims_human_review() {
+                TrustTier::HumanReviewed
+            } else {
+                TrustTier::MachineConfirmed
+            });
         }
         tier
     }
