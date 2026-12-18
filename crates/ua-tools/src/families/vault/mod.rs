@@ -26,6 +26,7 @@
 
 mod custodian;
 mod frontmatter;
+pub mod graph_index;
 mod ingest;
 mod journal;
 mod links;

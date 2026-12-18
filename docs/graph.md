@@ -12,9 +12,11 @@ extraction and graph retrieval) is designed in
 [knowledge-graph.md](knowledge-graph.md).
 
 C2 progress: slice 1 (domain-only node and edge-weight updates), C2a
-(`task_dependencies` on `depends_on` edges) and C2b (the default
-organization's `task_goal_links` on `serves_goal` edges,
-[C2 slice b](#c2-slice-b-task_goal_links--serves_goal)) have landed.
+(`task_dependencies` on `depends_on` edges), C2b (the default organization's
+`task_goal_links` on `serves_goal` edges,
+[C2 slice b](#c2-slice-b-task_goal_links--serves_goal)), and vault `links_to`
+indexing (`vault_note` / `links_to` projection + `vault_query` via
+`seed_expand`, with disk-walk fallback; task #3146 Slice 1) have landed.
 
 ## Why one graph store
 
