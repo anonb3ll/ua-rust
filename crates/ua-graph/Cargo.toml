@@ -21,6 +21,7 @@ rusqlite.workspace = true
 serde_json.workspace = true
 ulid.workspace = true
 jiff.workspace = true
+unicode-normalization.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

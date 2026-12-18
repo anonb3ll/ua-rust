@@ -874,7 +874,7 @@ const NODE_COLS: &str = "id, org_id, kind, external_id, display_label, visibilit
     owner_type, owner_id, asserted_by, asserted_by_kind, source_kind, source_ref, meta_json, \
     created_at, updated_at, archived_at";
 
-const NODE_COLS_N: &str = "n.id, n.org_id, n.kind, n.external_id, n.display_label, n.visibility, \
+pub(crate) const NODE_COLS_N: &str = "n.id, n.org_id, n.kind, n.external_id, n.display_label, n.visibility, \
     n.team_id, n.owner_type, n.owner_id, n.asserted_by, n.asserted_by_kind, n.source_kind, \
     n.source_ref, n.meta_json, n.created_at, n.updated_at, n.archived_at";
 
@@ -886,7 +886,7 @@ const EDGE_COLS_E: &str = "e.id, e.org_id, e.src_id, e.dst_id, e.kind, e.asserti
     e.state, e.weight, e.asserted_by, e.asserted_by_kind, e.asserted_at, e.source_kind, \
     e.source_ref, e.valid_from, e.valid_to, e.meta_json";
 
-fn decode_node(r: &Row<'_>, off: usize) -> rusqlite::Result<GraphNodeRow> {
+pub(crate) fn decode_node(r: &Row<'_>, off: usize) -> rusqlite::Result<GraphNodeRow> {
     Ok(GraphNodeRow {
         id: r.get(off)?,
         org_id: r.get(off + 1)?,
@@ -942,7 +942,12 @@ const MEMORY_NOTE_KIND: &str = "memory_note";
 const MEMORY_DELETED_TAG: &str = "meta:deleted";
 
 /// Append a parameterized visibility predicate on node alias `alias` (e.g. `"n"` or `""`).
-fn push_visibility_sql(sql: &mut String, bind: &mut Vec<SqlValue>, alias: &str, scope: &VisibilityScope) {
+pub(crate) fn push_visibility_sql(
+    sql: &mut String,
+    bind: &mut Vec<SqlValue>,
+    alias: &str,
+    scope: &VisibilityScope,
+) {
     let p = if alias.is_empty() { String::new() } else { format!("{alias}.") };
     sql.push_str(&format!(" AND {p}archived_at IS NULL AND ({p}visibility = 'org'"));
     if let (Some(ot), Some(oid)) = (&scope.owner_type, &scope.owner_id) {

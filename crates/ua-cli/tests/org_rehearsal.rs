@@ -33,7 +33,7 @@ const M1: [&str; 5] = [
 /// `organization.v1.memory_links`, `tool_outputs.v1`,
 /// `organization.v1.tools.tool_outputs`, `cost.v1`, `organization.v1.cost`,
 /// `dispatch.v6.run_halt`, `organization.v1.dispatch_run_halt`).
-const POST_M1: [&str; 29] = [
+const POST_M1: [&str; 31] = [
     "oauth.v3.grant_approver_user_id",
     "memory.scope.v1",
     "memory.scope.v1.backfill",
@@ -63,6 +63,8 @@ const POST_M1: [&str; 29] = [
     "graph.v4.knowledge_columns",
     "kg.v1.ontology",
     "organization.v1.kg",
+    "kg.v2.aliases",
+    "organization.v1.kg_aliases",
 ];
 
 use std::os::unix::fs::PermissionsExt;

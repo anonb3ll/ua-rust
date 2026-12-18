@@ -694,3 +694,376 @@ pub fn publish_predicate(conn: &Connection, org_id: &str, name: &str, by: &str, 
     )?;
     Ok(n == 1)
 }
+
+// ---------------------------------------------------------------------------
+// kg.v2.aliases (slice K2): entity names and keys
+// ---------------------------------------------------------------------------
+
+/// `kg.v2.aliases`: the names of entity nodes (`docs/knowledge-graph.md`,
+/// "Entities and resolution").
+///
+/// `graph_node_aliases` holds one row per name of a node: `label` (the
+/// preferred name, at most one live per node), `alias`, or `key` (an exact
+/// external identifier, unique among the organization's live keys).
+/// `alias_norm` is the match key (NFKC, case-folded, whitespace collapsed,
+/// computed by `ua-graph`). Rows are never deleted or edited: a name is
+/// retired by setting `retired_at`, once.
+///
+/// `graph_node_aliases_fts` is a trigram FTS5 index over `alias`, kept by an
+/// insert trigger (the indexed text never changes), for fuzzy candidates in
+/// resolution tier 3 (slice K7).
+pub const ALIASES_SCHEMA: SchemaPart = SchemaPart {
+    name: "kg.v2.aliases",
+    sql: "
+CREATE TABLE IF NOT EXISTS graph_node_aliases (
+    seq              INTEGER PRIMARY KEY,
+    id               TEXT NOT NULL UNIQUE,
+    org_id           TEXT NOT NULL,
+    node_id          TEXT NOT NULL,
+    alias            TEXT NOT NULL CHECK (length(alias) BETWEEN 1 AND 256),
+    alias_norm       TEXT NOT NULL CHECK (length(alias_norm) BETWEEN 1 AND 256),
+    kind             TEXT NOT NULL CHECK (kind IN ('label','alias','key')),
+    lang             TEXT CHECK (lang IS NULL OR length(lang) BETWEEN 1 AND 35),
+    source_kind      TEXT NOT NULL CHECK (source_kind IN ('tool','event','mirror','import')),
+    source_ref       TEXT NOT NULL CHECK (length(source_ref) BETWEEN 1 AND 256),
+    asserted_by      TEXT NOT NULL CHECK (length(asserted_by) BETWEEN 1 AND 128),
+    asserted_by_kind TEXT NOT NULL CHECK (asserted_by_kind IN ('agent','person','node','system')),
+    created_at       TEXT NOT NULL,
+    retired_at       TEXT,
+    FOREIGN KEY (org_id, node_id) REFERENCES graph_nodes(org_id, id),
+    CHECK ((asserted_by = 'system') = (asserted_by_kind = 'system')),
+    CHECK (retired_at IS NULL OR retired_at >= created_at)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_graph_node_aliases_live_label
+    ON graph_node_aliases (org_id, node_id) WHERE kind = 'label' AND retired_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_graph_node_aliases_live_key
+    ON graph_node_aliases (org_id, alias_norm) WHERE kind = 'key' AND retired_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_graph_node_aliases_live_name
+    ON graph_node_aliases (org_id, node_id, kind, alias_norm) WHERE retired_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_graph_node_aliases_norm
+    ON graph_node_aliases (org_id, alias_norm) WHERE retired_at IS NULL;
+
+CREATE TRIGGER IF NOT EXISTS graph_node_aliases_frozen
+BEFORE UPDATE ON graph_node_aliases
+WHEN NEW.seq IS NOT OLD.seq OR NEW.id IS NOT OLD.id OR NEW.org_id IS NOT OLD.org_id
+  OR NEW.node_id IS NOT OLD.node_id OR NEW.alias IS NOT OLD.alias
+  OR NEW.alias_norm IS NOT OLD.alias_norm OR NEW.kind IS NOT OLD.kind OR NEW.lang IS NOT OLD.lang
+  OR NEW.source_kind IS NOT OLD.source_kind OR NEW.source_ref IS NOT OLD.source_ref
+  OR NEW.asserted_by IS NOT OLD.asserted_by OR NEW.asserted_by_kind IS NOT OLD.asserted_by_kind
+  OR NEW.created_at IS NOT OLD.created_at
+  OR (OLD.retired_at IS NOT NULL AND NEW.retired_at IS NOT OLD.retired_at)
+BEGIN
+    SELECT RAISE(ABORT, 'an entity name is retired once, never edited');
+END;
+
+CREATE TRIGGER IF NOT EXISTS graph_node_aliases_no_delete
+BEFORE DELETE ON graph_node_aliases
+BEGIN
+    SELECT RAISE(ABORT, 'entity names are retired, never deleted');
+END;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS graph_node_aliases_fts USING fts5(
+    alias, content='graph_node_aliases', content_rowid='seq', tokenize='trigram'
+);
+CREATE TRIGGER IF NOT EXISTS graph_node_aliases_fts_ai AFTER INSERT ON graph_node_aliases BEGIN
+    INSERT INTO graph_node_aliases_fts(rowid, alias) VALUES (new.seq, new.alias);
+END;
+INSERT INTO graph_node_aliases_fts(graph_node_aliases_fts) VALUES ('rebuild');
+",
+};
+
+/// `organization.v1.kg_aliases`: generated `*_org_exists` and
+/// `*_org_immutable` triggers for `graph_node_aliases`.
+pub const ALIASES_TENANT_PART: Procedure =
+    crate::org::tenant_part("organization.v1.kg_aliases", &["graph_node_aliases"]);
+
+/// One row of `graph_node_aliases`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KgAliasRow {
+    pub id: String,
+    pub org_id: String,
+    pub node_id: String,
+    pub alias: String,
+    pub alias_norm: String,
+    pub kind: String,
+    pub lang: Option<String>,
+    pub source_kind: String,
+    pub source_ref: String,
+    pub asserted_by: String,
+    pub asserted_by_kind: String,
+    pub created_at: String,
+    pub retired_at: Option<String>,
+}
+
+const ALIAS_COLS: &str = "id, org_id, node_id, alias, alias_norm, kind, lang, source_kind, source_ref, \
+     asserted_by, asserted_by_kind, created_at, retired_at";
+
+fn alias_row(r: &Row<'_>) -> rusqlite::Result<KgAliasRow> {
+    Ok(KgAliasRow {
+        id: r.get(0)?,
+        org_id: r.get(1)?,
+        node_id: r.get(2)?,
+        alias: r.get(3)?,
+        alias_norm: r.get(4)?,
+        kind: r.get(5)?,
+        lang: r.get(6)?,
+        source_kind: r.get(7)?,
+        source_ref: r.get(8)?,
+        asserted_by: r.get(9)?,
+        asserted_by_kind: r.get(10)?,
+        created_at: r.get(11)?,
+        retired_at: r.get(12)?,
+    })
+}
+
+/// Insert one name row. The caller has checked the node and the writer.
+pub fn insert_alias(conn: &Connection, row: &KgAliasRow) -> UaResult<()> {
+    conn.execute(
+        "INSERT INTO graph_node_aliases (id, org_id, node_id, alias, alias_norm, kind, lang, source_kind, \
+         source_ref, asserted_by, asserted_by_kind, created_at, retired_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            row.id,
+            row.org_id,
+            row.node_id,
+            row.alias,
+            row.alias_norm,
+            row.kind,
+            row.lang,
+            row.source_kind,
+            row.source_ref,
+            row.asserted_by,
+            row.asserted_by_kind,
+            row.created_at,
+            row.retired_at
+        ],
+    )?;
+    Ok(())
+}
+
+/// Retire the live name `alias_id` of `org_id`. Returns `false` when no live
+/// name has that id.
+pub fn retire_alias(conn: &Connection, org_id: &str, alias_id: &str, at: &str) -> UaResult<bool> {
+    let n = conn.execute(
+        "UPDATE graph_node_aliases SET retired_at = ?3 WHERE org_id = ?1 AND id = ?2 AND retired_at IS NULL",
+        params![org_id, alias_id, at],
+    )?;
+    Ok(n == 1)
+}
+
+/// The live names of node `node_id`: label first, then aliases, then keys,
+/// each by creation.
+pub fn live_aliases(conn: &Connection, org_id: &str, node_id: &str) -> UaResult<Vec<KgAliasRow>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {ALIAS_COLS} FROM graph_node_aliases \
+         WHERE org_id = ?1 AND node_id = ?2 AND retired_at IS NULL \
+         ORDER BY CASE kind WHEN 'label' THEN 0 WHEN 'alias' THEN 1 ELSE 2 END, seq"
+    ))?;
+    let rows = stmt.query_map(params![org_id, node_id], alias_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The node holding the live key `key_norm` in `org_id`, if any. Keys are
+/// unique among live keys, so there is at most one. Visibility is not
+/// applied: keys are only ever given to organization-visible entities.
+pub fn find_key_holder(conn: &Connection, org_id: &str, key_norm: &str) -> UaResult<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT node_id FROM graph_node_aliases \
+             WHERE org_id = ?1 AND alias_norm = ?2 AND kind = 'key' AND retired_at IS NULL",
+            params![org_id, key_norm],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// The node-visibility rule of `graph.rs`'s `push_visibility_sql` on node
+/// alias `n`, as constant text for the entity reads below: an unarchived
+/// node that is organization-visible, the caller's own private node, or a
+/// team node of one of the caller's teams. Binds, in order: owner type and
+/// owner id (`NULL` for a caller with no owner key, which then matches no
+/// private node), then the caller's team ids as a JSON array. A unit test
+/// pins it against `push_visibility_sql`.
+pub const ENTITY_SCOPE_N: &str = "n.archived_at IS NULL AND (n.visibility = 'org' \
+     OR (n.visibility = 'private' AND n.owner_type = ? AND n.owner_id = ?) \
+     OR (n.visibility = 'team' AND n.team_id IN (SELECT value FROM json_each(?))))";
+
+fn scope_binds(scope: &crate::graph::VisibilityScope) -> (Option<String>, Option<String>, String) {
+    match (&scope.owner_type, &scope.owner_id) {
+        (Some(t), Some(id)) => (Some(t.clone()), Some(id.clone()), json_ids(&scope.team_ids)),
+        _ => (None, None, json_ids(&scope.team_ids)),
+    }
+}
+
+fn json_ids(ids: &[String]) -> String {
+    serde_json::to_string(ids).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// Live, unmerged, unarchived entity nodes of `org_id` and class `class_id`,
+/// visible in `scope`, that carry a live `label` or `alias` whose normalised
+/// form is `alias_norm`. At most `limit` ids, oldest first.
+pub fn find_entities_by_alias(
+    conn: &Connection,
+    org_id: &str,
+    class_id: &str,
+    alias_norm: &str,
+    scope: &crate::graph::VisibilityScope,
+    limit: usize,
+) -> UaResult<Vec<String>> {
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT DISTINCT n.id, n.created_at FROM graph_node_aliases a \
+         JOIN graph_nodes n ON n.org_id = a.org_id AND n.id = a.node_id \
+         WHERE a.org_id = ? AND a.alias_norm = ? AND a.kind IN ('label','alias') AND a.retired_at IS NULL \
+         AND n.kind = 'entity' AND n.merged_into IS NULL AND n.class_id = ? AND {ENTITY_SCOPE_N} \
+         ORDER BY n.created_at, n.id LIMIT ?"
+    ))?;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let rows = stmt
+        .query_map(params![org_id, alias_norm, class_id, owner_type, owner_id, teams, limit], |r| {
+            r.get::<_, String>(0)
+        })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// An entity node with its knowledge columns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EntityRow {
+    #[serde(flatten)]
+    pub node: crate::graph::GraphNodeRow,
+    pub class_id: String,
+    pub merged_into: Option<String>,
+}
+
+/// Insert a new `entity` node of class `class_id`. The caller has checked the
+/// writer, the class and the visibility columns.
+pub fn insert_entity_node(
+    conn: &Connection,
+    node: &crate::graph::NewGraphNode,
+    class_id: &str,
+) -> UaResult<()> {
+    conn.execute(
+        "INSERT INTO graph_nodes (id, org_id, kind, external_id, display_label, visibility, team_id, \
+         owner_type, owner_id, asserted_by, asserted_by_kind, source_kind, source_ref, meta_json, \
+         created_at, updated_at, class_id) \
+         VALUES (?1, ?2, 'entity', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        params![
+            node.id,
+            node.org_id,
+            node.external_id,
+            node.display_label,
+            node.visibility,
+            node.team_id,
+            node.owner_type,
+            node.owner_id,
+            node.asserted_by,
+            node.asserted_by_kind,
+            node.source_kind,
+            node.source_ref,
+            node.meta_json,
+            node.created_at,
+            node.updated_at,
+            class_id
+        ],
+    )?;
+    Ok(())
+}
+
+/// The entity node `id_or_external` of `org_id` (matched by node id, or by
+/// `external_id`), when it is visible in `scope` and not archived. Merged
+/// entities are returned too; the caller follows `merged_into`.
+pub fn get_entity(
+    conn: &Connection,
+    org_id: &str,
+    id_or_external: &str,
+    scope: &crate::graph::VisibilityScope,
+) -> UaResult<Option<EntityRow>> {
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {}, n.class_id, n.merged_into FROM graph_nodes n \
+         WHERE n.org_id = ? AND n.kind = 'entity' AND (n.id = ? OR n.external_id = ?) AND {ENTITY_SCOPE_N} \
+         LIMIT 1",
+        crate::graph::NODE_COLS_N
+    ))?;
+    Ok(stmt
+        .query_row(params![org_id, id_or_external, id_or_external, owner_type, owner_id, teams], |r| {
+            Ok(EntityRow {
+                node: crate::graph::decode_node(r, 0)?,
+                class_id: r.get(17)?,
+                merged_into: r.get(18)?,
+            })
+        })
+        .optional()?)
+}
+
+/// Number of live entity nodes of `org_id` (for the quota check).
+pub fn count_entities(conn: &Connection, org_id: &str) -> UaResult<i64> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM graph_nodes WHERE org_id = ?1 AND kind = 'entity' AND archived_at IS NULL",
+        params![org_id],
+        |r| r.get(0),
+    )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::types::Value as SqlValue;
+    use rusqlite::{Connection, params_from_iter};
+
+    use super::{ENTITY_SCOPE_N, scope_binds};
+    use crate::graph::{VisibilityScope, push_visibility_sql};
+
+    /// `ENTITY_SCOPE_N` admits exactly the entity rows `push_visibility_sql`
+    /// admits, for every kind of caller.
+    #[test]
+    fn the_entity_scope_text_matches_the_graph_visibility_rule() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE graph_nodes (id TEXT, org_id TEXT, kind TEXT, external_id TEXT, archived_at TEXT,
+                 visibility TEXT, team_id TEXT, owner_type TEXT, owner_id TEXT);
+             CREATE TABLE memory (org_id TEXT, id TEXT, superseded_by TEXT, tags TEXT, expires_at TEXT,
+                 visibility TEXT, owner_type TEXT, owner_id TEXT);
+             INSERT INTO graph_nodes VALUES
+                 ('o',  'x', 'entity', 'o',  NULL, 'org', NULL, NULL, NULL),
+                 ('oa', 'x', 'entity', 'oa', '2026-01-01T00:00:00+00:00', 'org', NULL, NULL, NULL),
+                 ('pa', 'x', 'entity', 'pa', NULL, 'private', NULL, 'agent', 'a1'),
+                 ('ph', 'x', 'entity', 'ph', NULL, 'private', NULL, 'human', 'a1'),
+                 ('pb', 'x', 'entity', 'pb', NULL, 'private', NULL, 'agent', 'b1'),
+                 ('t1', 'x', 'entity', 't1', NULL, 'team', 'team-1', NULL, NULL),
+                 ('t2', 'x', 'entity', 't2', NULL, 'team', 'team-2', NULL, NULL);",
+        )
+        .unwrap();
+        let scopes = [
+            VisibilityScope::org_only(),
+            VisibilityScope::for_principal("agent", "a1", Vec::new()),
+            VisibilityScope::for_principal("human", "a1", vec!["team-2".into()]),
+            VisibilityScope::for_principal("agent", "b1", vec!["team-1".into(), "team-2".into()]),
+            VisibilityScope { owner_type: None, owner_id: None, team_ids: vec!["team-1".into()] },
+        ];
+        for scope in scopes {
+            let mut sql = "SELECT n.id FROM graph_nodes n WHERE n.org_id = 'x'".to_string();
+            let mut bind: Vec<SqlValue> = Vec::new();
+            push_visibility_sql(&mut sql, &mut bind, "n", &scope);
+            sql.push_str(" ORDER BY n.id");
+            let want: Vec<String> = c
+                .prepare(&sql)
+                .unwrap()
+                .query_map(params_from_iter(bind.iter()), |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let (ot, oid, teams) = scope_binds(&scope);
+            let got: Vec<String> = c
+                .prepare(&format!(
+                    "SELECT n.id FROM graph_nodes n WHERE n.org_id = 'x' AND {ENTITY_SCOPE_N} ORDER BY n.id"
+                ))
+                .unwrap()
+                .query_map(rusqlite::params![ot, oid, teams], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(got, want, "{scope:?}");
+        }
+    }
+}

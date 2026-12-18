@@ -223,7 +223,7 @@ pub struct EdgeRetractArgs {
 // Parsing & caller scope helpers
 // ---------------------------------------------------------------------------
 
-fn caller_scope(ctx: &ToolCtx) -> VisibilityScope {
+pub(crate) fn caller_scope(ctx: &ToolCtx) -> VisibilityScope {
     match verified_label(&ctx.caller) {
         Some(label) => {
             let owner_type = if person(&ctx.caller) { "human" } else { "agent" };
