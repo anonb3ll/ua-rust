@@ -814,27 +814,28 @@ async fn hidden_sourced_literals_do_not_crowd_out_visible_literals() {
     let (hub, _dir) = hub_with_model(None);
     let reg = builtin_registry();
     let op = operator();
-    let alice = agent("alice-1");
     let bob = agent("bob-1");
 
     // Publish a cardinality=many literal predicate so one org entity can carry
-    // 12 older private-sourced literals + 1 newer visible literal concurrently.
+    // 12 older private-sourced active literals + 1 newer visible active literal.
     reg.call(
         &hub,
         &op,
-        "kg_ontology_publish",
+        "kg_ontology_propose",
         json!({
-            "predicates": [{
+            "predicate": {
                 "name": "endpoint_url",
-                "domain_class": "Service",
+                "domain": "Service",
                 "range_datatype": "url",
-                "cardinality": "many",
-                "auto_accept": true
-            }]
+                "cardinality": "many"
+            }
         }),
     )
     .await
     .unwrap();
+    reg.call(&hub, &op, "kg_ontology_publish", json!({ "kind": "predicate", "name": "endpoint_url" }))
+        .await
+        .unwrap();
 
     let svc = reg
         .call(&hub, &op, "kg_entity_upsert", json!({ "class": "Service", "label": "CrowdGuardSvc" }))
@@ -842,26 +843,19 @@ async fn hidden_sourced_literals_do_not_crowd_out_visible_literals() {
         .unwrap()["entity"]
         .clone();
 
-    seed_episode(
-        &hub,
-        DEFAULT_ORG,
-        "ep-priv-crowd",
-        "priv:alice:crowd",
-        "private",
-        Some(("agent", "alice-1")),
-    );
+    seed_episode(&hub, DEFAULT_ORG, "ep-priv-crowd", "priv:op:crowd", "private", Some(("human", "operator")));
 
-    // Seed 12 older active literals sourced ONLY from Alice's private episode
+    // Seed 12 older active literals sourced ONLY from operator's private episode
     // (more than context_pack's LIMIT 10 and timeline's tight LIMIT 1).
     for i in 0..12 {
         reg.call(
             &hub,
-            &alice,
+            &op,
             "kg_fact_assert",
             json!({
                 "subject": svc["id"],
                 "predicate": "endpoint_url",
-                "value": format!("https://secret-{i:02}.internal.example.com"),
+                "literal": format!("https://secret-{i:02}.internal.example.com"),
                 "world_from": format!("2026-01-{:02}T00:00:00Z", i + 1),
                 "sources": [{
                     "episode_id": "ep-priv-crowd",
@@ -883,7 +877,7 @@ async fn hidden_sourced_literals_do_not_crowd_out_visible_literals() {
         json!({
             "subject": svc["id"],
             "predicate": "endpoint_url",
-            "value": "https://visible-public.example.com",
+            "literal": "https://visible-public.example.com",
             "world_from": "2026-02-01T00:00:00Z"
         }),
     )
@@ -891,7 +885,7 @@ async fn hidden_sourced_literals_do_not_crowd_out_visible_literals() {
     .unwrap();
 
     // 1. context_pack (LIMIT 10 per entity): Bob must see the visible literal,
-    //    never crowded out by Alice's 12 older hidden-sourced literals.
+    //    never crowded out by operator's 12 older hidden-sourced literals.
     let pack = reg
         .call(&hub, &bob, "context_pack", json!({ "query": "CrowdGuardSvc", "budget": 4000 }))
         .await
@@ -910,9 +904,9 @@ async fn hidden_sourced_literals_do_not_crowd_out_visible_literals() {
         )
         .await
         .unwrap();
-    let tl_facts = tl["facts"].as_array().unwrap();
-    assert_eq!(tl_facts.len(), 1, "hidden literals crowded out timeline limit=1: {tl}");
-    assert_eq!(tl_facts[0]["value"], json!("https://visible-public.example.com"));
+    let tl_entries = tl["timeline"].as_array().unwrap();
+    assert_eq!(tl_entries.len(), 1, "hidden literals crowded out timeline limit=1: {tl}");
+    assert_eq!(tl_entries[0]["fact"]["value"], json!("https://visible-public.example.com"));
 
     // 3. kg_search: Bob sees the visible literal and zero hidden literals.
     let search = reg
