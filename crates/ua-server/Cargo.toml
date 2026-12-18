@@ -21,7 +21,7 @@ mcp-gateway = ["ua-tools/mcp-gateway"]
 # The hub's own MCP server: the `/mcp` route, `serve_stdio` (`ua mcp`) and the
 # OAuth protected resource metadata for `/mcp`. Without it the hub serves the
 # JSON API, the UI and OAuth for `/api` only.
-mcp-server = ["dep:rmcp", "ua-tools/mcp-server"]
+mcp-server = ["dep:rmcp", "dep:async-trait", "ua-tools/mcp-server"]
 # Slack Socket Mode: an outbound WebSocket to Slack, so a hub with no public
 # URL can serve Slack. On by default (it adds only tungstenite's protocol code;
 # the dial and TLS are `ua_ingress::socket`), and
