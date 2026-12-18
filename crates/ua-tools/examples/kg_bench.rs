@@ -3,14 +3,17 @@
 //! `ua kg bench` arrives with the `ua kg` CLI (slice K10); until then run:
 //!
 //! ```text
-//! cargo run -p ua-tools --bin kg-bench
-//! cargo run -p ua-tools --bin kg-bench -- --fixture my-fixture.json --out report.json
+//! cargo run -p ua-tools --example kg_bench
+//! cargo run -p ua-tools --example kg_bench -- --fixture my-fixture.json --out report.json
 //! ```
 //!
 //! Prints the JSON report on stdout and a summary on stderr; exits 1 when a
 //! floor in `bench/kg/floor.json` is not met.
 
 use std::path::PathBuf;
+
+#[path = "../bench/kg/harness.rs"]
+mod kg_bench;
 
 #[tokio::main]
 async fn main() {
@@ -39,9 +42,8 @@ async fn entry() -> Result<i32, String> {
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
-    let report =
-        ua_tools::kg_bench::run(ua_tools::kg_bench::Options { fixture }).await.map_err(|e| e.to_string())?;
-    eprint!("{}", ua_tools::kg_bench::table(&report));
+    let report = kg_bench::run(kg_bench::Options { fixture }).await.map_err(|e| e.to_string())?;
+    eprint!("{}", kg_bench::table(&report));
     let body = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())? + "\n";
     if let Some(path) = &out {
         std::fs::write(path, &body).map_err(|e| format!("write {}: {e}", path.display()))?;

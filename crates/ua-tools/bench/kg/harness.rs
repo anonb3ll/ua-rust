@@ -1,4 +1,7 @@
 //! `ua kg bench`: the knowledge layer's quality harness
+//! (included by `examples/kg_bench.rs` and `tests/kg_bench.rs`; it is not
+//! part of the shipped library, so fixtures and bench-only callers stay out
+//! of `src/`)
 //! (`docs/knowledge-graph.md`, "Evaluation"; `docs/evals/kg-bench.md`).
 //!
 //! The fixture (`bench/kg/fixture.json`) is a synthetic two-organization
@@ -20,6 +23,9 @@
 //!
 //! The report carries no ids or timestamps, so two runs print the same bytes.
 
+// The example and the test each use a subset of this module.
+#![allow(dead_code)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -29,10 +35,10 @@ use sha2::{Digest, Sha256};
 use ua_core::identity::Transport;
 use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, PrincipalKind, Profile, UaError, UaResult};
 
-use crate::{Hub, Registry, builtin_registry};
+use ua_tools::{Hub, Registry, builtin_registry};
 
-const FIXTURE: &str = include_str!("../bench/kg/fixture.json");
-const FLOOR: &str = include_str!("../bench/kg/floor.json");
+const FIXTURE: &str = include_str!("fixture.json");
+const FLOOR: &str = include_str!("floor.json");
 
 /// Categories that need resolution tier 3 (slice K7); reported, never scored.
 pub const UNSCORED_CATEGORIES: &[&str] = &["fuzzy"];

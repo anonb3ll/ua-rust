@@ -2,7 +2,10 @@
 //! every floor in `bench/kg/floor.json` met, and no leak.
 
 use serde_json::json;
-use ua_tools::kg_bench::{self, Fixture, Options};
+#[path = "../bench/kg/harness.rs"]
+mod kg_bench;
+
+use kg_bench::{Fixture, Options};
 
 #[tokio::test]
 async fn fixture_bench_is_deterministic_and_meets_its_floor() {

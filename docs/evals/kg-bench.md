@@ -6,11 +6,11 @@ checked-in fixture is a CI gate (`crates/ua-tools/tests/kg_bench.rs`); a run
 below a floor in `crates/ua-tools/bench/kg/floor.json` fails it.
 
 `ua kg bench` arrives with the `ua kg` CLI (slice K10). Until then run the
-`kg-bench` binary:
+`kg_bench` example:
 
 ```text
-cargo run -p ua-tools --bin kg-bench
-cargo run -p ua-tools --bin kg-bench -- --fixture my-fixture.json --out report.json
+cargo run -p ua-tools --example kg_bench
+cargo run -p ua-tools --example kg_bench -- --fixture my-fixture.json --out report.json
 ```
 
 It prints the JSON report on stdout and a summary on stderr. It exits 0 when
@@ -55,7 +55,7 @@ until that slice adds it. To add one:
 
 1. Add its fixture arrays (for example `facts` and `questions`) to `Fixture`
    and to `fixture.json`.
-2. Add a `*_section` function to `crates/ua-tools/src/kg_bench.rs`. Run it
+2. Add a `*_section` function to `crates/ua-tools/bench/kg/harness.rs`. Run it
    after resolution, so it can use the resolved entities.
 3. Remove the section from `NOT_BUILT`.
 4. Add its floor keys to `floor.json` and to `Floor`, and check them in
