@@ -277,6 +277,87 @@ fn view(conn: &Connection, row: &EntityRow) -> UaResult<EntityView> {
     })
 }
 
+pub(crate) fn view_row(conn: &Connection, row: &EntityRow) -> UaResult<EntityView> {
+    view(conn, row)
+}
+
+/// Add a single `alias` or `key` to an existing visible entity. Returns
+/// `Ok(true)` if a new row was inserted, or `Ok(false)` if the entity already
+/// carries that normalised name in the same family.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_name_to_entity(
+    tx: &mut WriteTx<'_>,
+    org_id: &str,
+    entity_ref: &str,
+    kind: &str,
+    raw_name: &str,
+    lang: Option<String>,
+    writer: &EntityWriter,
+    scope: &VisibilityScope,
+) -> UaResult<bool> {
+    tx.require_org_exists(org_id)?;
+    check_writer(tx, org_id, writer)?;
+    let kind = match kind.trim() {
+        "alias" => "alias",
+        "key" => "key",
+        other => {
+            return Err(UaError::invalid(format!("alias kind must be \"alias\" or \"key\", not {other:?}")));
+        }
+    };
+    let name = check_name(raw_name, kind)?;
+    let lang = match lang {
+        None => None,
+        Some(l) => {
+            let trimmed = l.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.len() > 16 || trimmed.chars().any(char::is_control) {
+                return Err(UaError::invalid("lang must be 1-16 bytes without control characters"));
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    };
+    let row = kg::get_entity(tx, org_id, entity_ref.trim(), scope)?
+        .ok_or_else(|| UaError::not_found("entity not found"))?;
+    let row = canonical(tx, org_id, row, scope)?;
+    if kind == "key" && row.node.visibility != Visibility::Org.as_str() {
+        return Err(UaError::invalid_code(
+            "key_requires_org_visibility",
+            "keys identify an entity across the organization, so only organization-visible entities carry them",
+        ));
+    }
+    let live = kg::live_aliases(tx, org_id, &row.node.id)?;
+    let is_key = kind == "key";
+    if live.iter().any(|a| a.alias_norm == name.1 && (a.kind == "key") == is_key) {
+        return Ok(false);
+    }
+    if is_key
+        && let Some(holder) = kg::find_key_holder(tx, org_id, &name.1)?
+        && holder != row.node.id
+    {
+        return Err(UaError::conflict_code(
+            "key_already_claimed",
+            "that key already identifies another entity in this organization",
+        ));
+    }
+    let now = ua_core::time::now();
+    let mut row_to_insert = alias_row(org_id, &row.node.id, &name, kind, writer, &now);
+    row_to_insert.lang = lang;
+    kg::insert_alias(tx, &row_to_insert)?;
+    let label = live.iter().find(|a| a.kind == "label").map_or("", |a| a.alias.as_str());
+    let payload = names_payload(
+        org_id,
+        &row.node.id,
+        &row.class_id,
+        &row.node.external_id,
+        label,
+        json!({ "names_added": 1 }),
+    );
+    tx.record_event(EVENT_ENTITY_NAMED, payload, originator(org_id, writer))?;
+    Ok(true)
+}
+
 fn names_payload(
     org_id: &str,
     node_id: &str,

@@ -131,6 +131,9 @@ pub struct AssertFactRequest {
     pub value: Option<Value>,
     pub world_from: Option<String>,
     pub world_to: Option<String>,
+    /// Historical record-time start (RFC 3339, `<= now`); accepted only when
+    /// `writer.source_kind == SourceKind::Import` (`docs/graph.md`).
+    pub valid_from: Option<String>,
     /// Confidence for a direct assertion without sources.
     pub confidence: Option<f64>,
     pub sources: Vec<SourceInput>,
@@ -462,7 +465,10 @@ fn source_view(row: &KgSourceRow) -> SourceView {
 }
 
 /// The visible sources of a fact, and whether the fact is hidden from the
-/// reader because it has sources and none of them are visible.
+/// reader because it has sources and none of its relevant sources are visible.
+/// When a fact carries live (`closed_at IS NULL`) sources, at least one live
+/// source must be visible; a closed historical source never keeps a narrowed
+/// live fact visible.
 fn fact_sources(
     conn: &Connection,
     org_id: &str,
@@ -475,15 +481,39 @@ fn fact_sources(
         (None, Some(l)) => kg::sources_for_literal(conn, org_id, l)?,
         (None, None) => Vec::new(),
     };
-    let total = rows.len();
+    let has_live = rows.iter().any(|r| r.closed_at.is_none());
     let mut visible = Vec::new();
+    let mut visible_live = 0usize;
     for row in &rows {
         if kg::episode_visible(conn, org_id, &row.episode_id, scope)? {
+            if row.closed_at.is_none() {
+                visible_live += 1;
+            }
             visible.push(source_view(row));
         }
     }
-    let hidden = total > 0 && visible.is_empty();
+    let hidden = if has_live { visible_live == 0 } else { !rows.is_empty() && visible.is_empty() };
     Ok((visible, hidden))
+}
+
+pub(crate) fn visible_edge_fact(
+    conn: &Connection,
+    org_id: &str,
+    row: &KgFactEdgeRow,
+    scope: &VisibilityScope,
+) -> UaResult<Option<FactView>> {
+    let (view, hidden) = edge_view(conn, org_id, row, scope)?;
+    Ok((!hidden).then_some(view))
+}
+
+pub(crate) fn visible_literal_fact(
+    conn: &Connection,
+    org_id: &str,
+    row: &KgLiteralRow,
+    scope: &VisibilityScope,
+) -> UaResult<Option<FactView>> {
+    let (view, hidden) = literal_view(conn, org_id, row, scope)?;
+    Ok((!hidden).then_some(view))
 }
 
 fn edge_view(
@@ -766,6 +796,24 @@ pub fn assert_fact(tx: &mut WriteTx<'_>, req: AssertFactRequest) -> UaResult<Ass
         return Err(UaError::invalid("world_to must be >= world_from"));
     }
 
+    let now = ua_core::time::now();
+    let valid_from = match req.valid_from.as_deref() {
+        Some(raw) => {
+            if req.writer.source_kind != SourceKind::Import {
+                return Err(UaError::invalid_code(
+                    "valid_from_import_only",
+                    "historical valid_from is only accepted on import writes",
+                ));
+            }
+            let ts = normalize_timestamp(raw, "valid_from")?;
+            if ts > now {
+                return Err(UaError::invalid("valid_from must not be in the future"));
+            }
+            ts
+        }
+        None => now.clone(),
+    };
+
     let (prepared, computed_confidence, model_extracted) = if req.sources.is_empty() {
         let conf = req.confidence.unwrap_or(1.0);
         if !conf.is_finite() || !(0.0..=1.0).contains(&conf) {
@@ -814,7 +862,6 @@ pub fn assert_fact(tx: &mut WriteTx<'_>, req: AssertFactRequest) -> UaResult<Ass
         return Err(UaError::conflict_code("duplicate_fact", message));
     }
 
-    let now = ua_core::time::now();
     let fact_id = Ulid::generate().to_string();
     let fact_kind = if object.is_some() { "edge" } else { "literal" };
     let source_ref = req.writer.source_ref.trim().to_string();
@@ -834,7 +881,7 @@ pub fn assert_fact(tx: &mut WriteTx<'_>, req: AssertFactRequest) -> UaResult<Ass
                 predicate_id: predicate.id.clone(),
                 world_from: world_from.clone(),
                 world_to: world_to.clone(),
-                valid_from: now.clone(),
+                valid_from: valid_from.clone(),
                 valid_to: None,
                 confidence: computed_confidence,
                 asserted_by: asserted_by.clone(),
@@ -856,7 +903,7 @@ pub fn assert_fact(tx: &mut WriteTx<'_>, req: AssertFactRequest) -> UaResult<Ass
                 value_json: value_json.clone().unwrap_or_else(|| "null".to_string()),
                 world_from: world_from.clone(),
                 world_to: world_to.clone(),
-                valid_from: now.clone(),
+                valid_from: valid_from.clone(),
                 valid_to: None,
                 confidence: computed_confidence,
                 state: state.to_string(),

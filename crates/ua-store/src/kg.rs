@@ -1006,6 +1006,34 @@ pub fn count_entities(conn: &Connection, org_id: &str) -> UaResult<i64> {
     )?)
 }
 
+/// Live, unmerged, unarchived entity nodes of `org_id` visible in `scope`,
+/// ordered deterministically by class, creation time and id, bounded by `limit`.
+pub fn list_visible_entities(
+    conn: &Connection,
+    org_id: &str,
+    scope: &crate::graph::VisibilityScope,
+    limit: usize,
+) -> UaResult<Vec<EntityRow>> {
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {}, n.class_id, n.merged_into FROM graph_nodes n \
+         WHERE n.org_id = ? AND n.kind = 'entity' AND n.merged_into IS NULL AND {ENTITY_SCOPE_N} \
+         ORDER BY n.class_id, n.created_at, n.id LIMIT ?",
+        crate::graph::NODE_COLS_N
+    ))?;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let rows = stmt
+        .query_map(params![org_id, owner_type, owner_id, teams, limit], |r| {
+            Ok(EntityRow {
+                node: crate::graph::decode_node(r, 0)?,
+                class_id: r.get(17)?,
+                merged_into: r.get(18)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
 // ---------------------------------------------------------------------------
 // kg.v3.facts (slice K3): bitemporal facts, literals and evidence
 // ---------------------------------------------------------------------------
@@ -1726,13 +1754,90 @@ pub fn episode_visible(
 ) -> UaResult<bool> {
     let sql = format!(
         "SELECT 1 FROM graph_nodes n \
-         WHERE n.org_id = ?1 AND n.id = ?2 AND n.kind = 'episode' AND {ENTITY_SCOPE_N} LIMIT 1"
+         WHERE n.org_id = ? AND n.id = ? AND n.kind = 'episode' AND {ENTITY_SCOPE_N} LIMIT 1"
     );
     let (owner_type, owner_id, teams) = scope_binds(scope);
     let mut stmt = conn.prepare_cached(&sql)?;
     let found =
         stmt.query_row(params![org_id, episode_id, owner_type, owner_id, teams], |_| Ok(())).optional()?;
     Ok(found.is_some())
+}
+
+/// The `external_id` of the visible episode node `episode_id` in `org_id`, if any.
+pub fn episode_external_id(
+    conn: &Connection,
+    org_id: &str,
+    episode_id: &str,
+    scope: &crate::graph::VisibilityScope,
+) -> UaResult<Option<String>> {
+    let sql = format!(
+        "SELECT n.external_id FROM graph_nodes n \
+         WHERE n.org_id = ? AND n.id = ? AND n.kind = 'episode' AND {ENTITY_SCOPE_N} LIMIT 1"
+    );
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let mut stmt = conn.prepare_cached(&sql)?;
+    Ok(stmt.query_row(params![org_id, episode_id, owner_type, owner_id, teams], |r| r.get(0)).optional()?)
+}
+
+/// The node id of a visible episode node in `org_id` matching `id_or_external`
+/// by `id` or `external_id`.
+pub fn find_visible_episode_by_ref(
+    conn: &Connection,
+    org_id: &str,
+    id_or_external: &str,
+    scope: &crate::graph::VisibilityScope,
+) -> UaResult<Option<String>> {
+    let sql = format!(
+        "SELECT n.id FROM graph_nodes n \
+         WHERE n.org_id = ? AND n.kind = 'episode' AND (n.id = ? OR n.external_id = ?) \
+         AND {ENTITY_SCOPE_N} LIMIT 1"
+    );
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let mut stmt = conn.prepare_cached(&sql)?;
+    Ok(stmt
+        .query_row(params![org_id, id_or_external, id_or_external, owner_type, owner_id, teams], |r| r.get(0))
+        .optional()?)
+}
+
+/// Whether `graph_nodes` already holds an episode row with `(org_id, external_id)`
+/// (used only to avoid UNIQUE collisions without revealing hidden episodes).
+pub fn episode_external_id_exists(conn: &Connection, org_id: &str, external_id: &str) -> UaResult<bool> {
+    let found = conn
+        .query_row(
+            "SELECT 1 FROM graph_nodes WHERE org_id = ?1 AND kind = 'episode' AND external_id = ?2 LIMIT 1",
+            params![org_id, external_id],
+            |_| Ok(()),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+/// Insert a new `episode` node (for imported evidence provenance).
+pub fn insert_episode_node(conn: &Connection, node: &crate::graph::NewGraphNode) -> UaResult<()> {
+    conn.execute(
+        "INSERT INTO graph_nodes (id, org_id, kind, external_id, display_label, visibility, team_id, \
+         owner_type, owner_id, asserted_by, asserted_by_kind, source_kind, source_ref, meta_json, \
+         created_at, updated_at) \
+         VALUES (?1, ?2, 'episode', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        params![
+            node.id,
+            node.org_id,
+            node.external_id,
+            node.display_label,
+            node.visibility,
+            node.team_id,
+            node.owner_type,
+            node.owner_id,
+            node.asserted_by,
+            node.asserted_by_kind,
+            node.source_kind,
+            node.source_ref,
+            node.meta_json,
+            node.created_at,
+            node.updated_at,
+        ],
+    )?;
+    Ok(())
 }
 
 /// The kind of the first visible, non-archived node of `org_id` matching
