@@ -891,7 +891,7 @@ async fn export_and_import_enforce_visibility_profiles_tenant_fence_and_caps() {
 /// reuse the caller's own visible episode.
 #[tokio::test]
 async fn import_never_reveals_hidden_episode_existence_via_external_id_or_readback() {
-    let hub = test_hub();
+    let (hub, _dir) = hub();
     let reg = builtin_registry();
     let alice = caller("alice-1", ActorKind::Agent, Profile::Developer, DEFAULT_ORG);
     let bob = caller("bob-1", ActorKind::Agent, Profile::Developer, DEFAULT_ORG);
@@ -903,31 +903,34 @@ async fn import_never_reveals_hidden_episode_existence_via_external_id_or_readba
 
     // Bob imports two facts: one guessing Alice's hidden episode ref, one guessing
     // a ref that does not exist anywhere.
-    let probe_doc = json!({
-        "@context": {},
-        "@graph": [
-            { "@id": "urn:ua:entity:svc-hit", "@type": "ua:Service", "label": "Probe Hit Svc" },
-            { "@id": "urn:ua:entity:svc-miss", "@type": "ua:Service", "label": "Probe Miss Svc" },
-            { "@id": "urn:ua:entity:tool-a", "@type": "ua:Tool", "label": "Probe Tool A" },
-            {
-                "@type": "ua:Fact",
-                "subject": "urn:ua:entity:svc-hit",
-                "predicate": "uses",
-                "object": "urn:ua:entity:tool-a",
-                "evidence": [{ "episode": secret_ref, "extractor": "import", "confidence": 0.9 }]
-            },
-            {
-                "@type": "ua:Fact",
-                "subject": "urn:ua:entity:svc-miss",
-                "predicate": "uses",
-                "object": "urn:ua:entity:tool-a",
-                "evidence": [{ "episode": miss_ref, "extractor": "import", "confidence": 0.9 }]
-            }
-        ]
-    });
-    let imp =
-        reg.call(&hub, &bob, "kg_import", json!({ "format": "jsonld", "data": probe_doc })).await.unwrap();
-    assert_eq!(imp["counts"]["facts_created"], 2, "{imp}");
+    let probe_jsonl = [
+        json!({ "type": "entity", "id": "svc-hit", "class": "Service", "label": "Probe Hit Svc" }),
+        json!({ "type": "entity", "id": "svc-miss", "class": "Service", "label": "Probe Miss Svc" }),
+        json!({ "type": "entity", "id": "tool-a", "class": "Tool", "label": "Probe Tool A" }),
+        json!({
+            "type": "fact",
+            "subject": "svc-hit",
+            "predicate": "uses",
+            "object": "tool-a",
+            "evidence": [{ "episode": secret_ref, "extractor": "import", "confidence": 0.9 }]
+        }),
+        json!({
+            "type": "fact",
+            "subject": "svc-miss",
+            "predicate": "uses",
+            "object": "tool-a",
+            "evidence": [{ "episode": miss_ref, "extractor": "import", "confidence": 0.9 }]
+        }),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let imp = reg
+        .call(&hub, &bob, "kg_import", json!({ "format": "jsonl", "data": probe_jsonl, "dry_run": false }))
+        .await
+        .unwrap();
+    assert_eq!(imp["created"]["facts"], 2, "{imp}");
 
     // Read back both imported facts via kg_facts: neither links to Alice's hidden
     // episode id, and BOTH minted episode rows have opaque `import:<ULID>` external_ids.
@@ -975,7 +978,7 @@ async fn import_never_reveals_hidden_episode_existence_via_external_id_or_readba
         .as_array()
         .unwrap()
         .iter()
-        .filter(|n| n.get("@type").and_then(Value::as_str) == Some("ua:Fact"))
+        .filter(|n| n.get("@type").and_then(Value::as_str) == Some("Fact"))
         .filter_map(|n| n["evidence"][0]["episode"].as_str())
         .collect();
     assert!(exp_eps.contains(&secret_ref), "export missing secret_ref: {bob_exp}");
@@ -983,23 +986,26 @@ async fn import_never_reveals_hidden_episode_existence_via_external_id_or_readba
 
     // A second import by Bob citing secret_ref reuses Bob's own visible episode
     // via `meta_json.import_episode_ref` (still never touching Alice's hidden episode).
-    let second_doc = json!({
-        "@context": {},
-        "@graph": [
-            { "@id": "urn:ua:entity:svc-hit", "@type": "ua:Service", "label": "Probe Hit Svc" },
-            { "@id": "urn:ua:entity:tool-b", "@type": "ua:Tool", "label": "Probe Tool B" },
-            {
-                "@type": "ua:Fact",
-                "subject": "urn:ua:entity:svc-hit",
-                "predicate": "uses",
-                "object": "urn:ua:entity:tool-b",
-                "evidence": [{ "episode": secret_ref, "extractor": "import", "confidence": 0.9 }]
-            }
-        ]
-    });
-    let imp2 =
-        reg.call(&hub, &bob, "kg_import", json!({ "format": "jsonld", "data": second_doc })).await.unwrap();
-    assert_eq!(imp2["counts"]["facts_created"], 1, "{imp2}");
+    let second_jsonl = [
+        json!({ "type": "entity", "id": "svc-hit", "class": "Service", "label": "Probe Hit Svc" }),
+        json!({ "type": "entity", "id": "tool-b", "class": "Tool", "label": "Probe Tool B" }),
+        json!({
+            "type": "fact",
+            "subject": "svc-hit",
+            "predicate": "uses",
+            "object": "tool-b",
+            "evidence": [{ "episode": secret_ref, "extractor": "import", "confidence": 0.9 }]
+        }),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let imp2 = reg
+        .call(&hub, &bob, "kg_import", json!({ "format": "jsonl", "data": second_jsonl, "dry_run": false }))
+        .await
+        .unwrap();
+    assert_eq!(imp2["created"]["facts"], 1, "{imp2}");
 
     let bob_facts2 = reg
         .call(&hub, &bob, "kg_facts", json!({ "predicate": "uses", "include_proposed": true }))
