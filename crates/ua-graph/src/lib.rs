@@ -16,6 +16,7 @@
 pub mod entity;
 pub mod facts;
 pub mod ontology;
+pub mod projection;
 pub mod query;
 pub mod retrieval;
 pub mod schema;

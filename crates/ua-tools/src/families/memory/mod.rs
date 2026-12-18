@@ -197,8 +197,37 @@ impl From<SaveArgs> for SaveRequest {
     }
 }
 
+async fn reconcile_note_mentions_best_effort(ctx: &ToolCtx, note_id: String) {
+    let org_id = ctx.caller.org_id.clone();
+    let now = ctx.hub.cfg().clock.now();
+    let max_nodes = ctx.hub.cfg().graph_max_nodes_per_org;
+    let max_edges = ctx.hub.cfg().graph_max_edges_per_org;
+    let max_live = ctx.hub.cfg().graph_max_live_edges_per_node;
+    // Project live org-visible mention keys as `memory_entity` nodes +
+    // `refers_to` edges and archive/retract keys that lost their last live
+    // org-visible backing note (`docs/knowledge-graph.md`, K5).
+    // `memory_entities` stays authoritative even if graph quotas are reached.
+    if let Err(err) = ctx
+        .hub
+        .db()
+        .write_async(move |tx| {
+            ua_graph::projection::project_note_mentions(
+                tx, &org_id, &note_id, &now, max_nodes, max_edges, max_live,
+            )
+        })
+        .await
+    {
+        tracing::debug!(error = %err, "memory: mention projection skipped");
+    }
+}
+
 async fn save(ctx: ToolCtx, a: SaveArgs) -> UaResult<Value> {
-    ua_memory::save::save(ctx.hub.db(), ctx.hub.cfg(), &ctx.caller, a.into()).await
+    let check_only = a.check_only;
+    let res = ua_memory::save::save(ctx.hub.db(), ctx.hub.cfg(), &ctx.caller, a.into()).await?;
+    if !check_only && let Some(note_id) = res.get("id").and_then(Value::as_str).map(str::to_string) {
+        reconcile_note_mentions_best_effort(&ctx, note_id).await;
+    }
+    Ok(res)
 }
 
 fn register_save(r: &mut Registry) {
@@ -399,12 +428,20 @@ pub struct TierSetArgs {
 
 async fn delete(ctx: ToolCtx, a: IdArgs) -> UaResult<Value> {
     let IdArgs { id } = a;
-    ua_memory::lifecycle::delete(ctx.hub.db(), ctx.hub.cfg(), &ctx.caller, id).await
+    let res = ua_memory::lifecycle::delete(ctx.hub.db(), ctx.hub.cfg(), &ctx.caller, id.clone()).await?;
+    if res.get("deleted").and_then(Value::as_bool) == Some(true) {
+        reconcile_note_mentions_best_effort(&ctx, id).await;
+    }
+    Ok(res)
 }
 
 async fn restore(ctx: ToolCtx, a: IdArgs) -> UaResult<Value> {
     let IdArgs { id } = a;
-    ua_memory::lifecycle::restore(ctx.hub.db(), ctx.hub.cfg(), &ctx.caller, id).await
+    let res = ua_memory::lifecycle::restore(ctx.hub.db(), ctx.hub.cfg(), &ctx.caller, id.clone()).await?;
+    if res.get("restored").and_then(Value::as_bool) == Some(true) {
+        reconcile_note_mentions_best_effort(&ctx, id).await;
+    }
+    Ok(res)
 }
 
 async fn feedback(ctx: ToolCtx, a: FeedbackArgs) -> UaResult<Value> {
@@ -633,7 +670,7 @@ async fn distill(ctx: ToolCtx, a: DistillArgs) -> UaResult<Value> {
         }
         (format!("run:{rid}"), vec![format!("run:{rid}")])
     };
-    ua_memory::distill::distill(
+    let res = ua_memory::distill::distill(
         ctx.hub.db(),
         ctx.hub.cfg(),
         &ctx.caller,
@@ -646,7 +683,11 @@ async fn distill(ctx: ToolCtx, a: DistillArgs) -> UaResult<Value> {
             open_questions,
         },
     )
-    .await
+    .await?;
+    if let Some(note_id) = res.get("id").and_then(Value::as_str).map(str::to_string) {
+        reconcile_note_mentions_best_effort(&ctx, note_id).await;
+    }
+    Ok(res)
 }
 
 fn register_distill(r: &mut Registry) {
