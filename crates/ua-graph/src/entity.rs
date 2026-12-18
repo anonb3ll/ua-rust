@@ -402,14 +402,7 @@ pub fn resolve_or_create(tx: &mut WriteTx<'_>, req: ResolveRequest) -> UaResult<
     let mut found = BTreeSet::new();
     let mut ordered = Vec::new();
     for (_, norm) in std::iter::once(&names.label).chain(names.aliases.iter()) {
-        for id in kg::find_entities_by_alias(
-            tx,
-            org_id,
-            std::slice::from_ref(&class),
-            norm,
-            &req.scope,
-            MAX_CANDIDATES + 1,
-        )? {
+        for id in kg::find_entities_by_alias(tx, org_id, &class, norm, &req.scope, MAX_CANDIDATES + 1)? {
             if found.insert(id.clone()) {
                 ordered.push(id);
             }

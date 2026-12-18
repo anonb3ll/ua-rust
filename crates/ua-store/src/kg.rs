@@ -878,39 +878,52 @@ pub fn find_key_holder(conn: &Connection, org_id: &str, key_norm: &str) -> UaRes
         .optional()?)
 }
 
-/// Live, unmerged, unarchived entity nodes of `org_id` visible in `scope`
-/// whose class is one of `classes` and that carry a live `label` or `alias`
-/// whose normalised form is `alias_norm`. At most `limit` ids, oldest first.
+/// The node-visibility rule of `graph.rs`'s `push_visibility_sql` on node
+/// alias `n`, as constant text for the entity reads below: an unarchived
+/// node that is organization-visible, the caller's own private node, or a
+/// team node of one of the caller's teams. Binds, in order: owner type and
+/// owner id (`NULL` for a caller with no owner key, which then matches no
+/// private node), then the caller's team ids as a JSON array. A unit test
+/// pins it against `push_visibility_sql`.
+pub const ENTITY_SCOPE_N: &str = "n.archived_at IS NULL AND (n.visibility = 'org' \
+     OR (n.visibility = 'private' AND n.owner_type = ? AND n.owner_id = ?) \
+     OR (n.visibility = 'team' AND n.team_id IN (SELECT value FROM json_each(?))))";
+
+fn scope_binds(scope: &crate::graph::VisibilityScope) -> (Option<String>, Option<String>, String) {
+    match (&scope.owner_type, &scope.owner_id) {
+        (Some(t), Some(id)) => (Some(t.clone()), Some(id.clone()), json_ids(&scope.team_ids)),
+        _ => (None, None, json_ids(&scope.team_ids)),
+    }
+}
+
+fn json_ids(ids: &[String]) -> String {
+    serde_json::to_string(ids).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// Live, unmerged, unarchived entity nodes of `org_id` and class `class_id`,
+/// visible in `scope`, that carry a live `label` or `alias` whose normalised
+/// form is `alias_norm`. At most `limit` ids, oldest first.
 pub fn find_entities_by_alias(
     conn: &Connection,
     org_id: &str,
-    classes: &[String],
+    class_id: &str,
     alias_norm: &str,
     scope: &crate::graph::VisibilityScope,
     limit: usize,
 ) -> UaResult<Vec<String>> {
-    use rusqlite::types::Value as SqlValue;
-    if classes.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut bind = vec![SqlValue::Text(org_id.to_string()), SqlValue::Text(alias_norm.to_string())];
-    let mut placeholders = Vec::with_capacity(classes.len());
-    for c in classes {
-        bind.push(SqlValue::Text(c.clone()));
-        placeholders.push(format!("?{}", bind.len()));
-    }
-    let mut sql = format!(
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT DISTINCT n.id, n.created_at FROM graph_node_aliases a \
          JOIN graph_nodes n ON n.org_id = a.org_id AND n.id = a.node_id \
-         WHERE a.org_id = ?1 AND a.alias_norm = ?2 AND a.kind IN ('label','alias') AND a.retired_at IS NULL \
-         AND n.kind = 'entity' AND n.merged_into IS NULL AND n.class_id IN ({})",
-        placeholders.join(",")
-    );
-    crate::graph::push_visibility_sql(&mut sql, &mut bind, "n", scope);
-    bind.push(SqlValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
-    sql.push_str(&format!(" ORDER BY n.created_at, n.id LIMIT ?{}", bind.len()));
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(bind.iter()), |r| r.get::<_, String>(0))?;
+         WHERE a.org_id = ? AND a.alias_norm = ? AND a.kind IN ('label','alias') AND a.retired_at IS NULL \
+         AND n.kind = 'entity' AND n.merged_into IS NULL AND n.class_id = ? AND {ENTITY_SCOPE_N} \
+         ORDER BY n.created_at, n.id LIMIT ?"
+    ))?;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let rows = stmt
+        .query_map(params![org_id, alias_norm, class_id, owner_type, owner_id, teams, limit], |r| {
+            r.get::<_, String>(0)
+        })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -958,7 +971,7 @@ pub fn insert_entity_node(
 }
 
 /// The entity node `id_or_external` of `org_id` (matched by node id, or by
-/// `external_id`), when it is visible in `scope`. Archived and merged
+/// `external_id`), when it is visible in `scope` and not archived. Merged
 /// entities are returned too; the caller follows `merged_into`.
 pub fn get_entity(
     conn: &Connection,
@@ -966,20 +979,15 @@ pub fn get_entity(
     id_or_external: &str,
     scope: &crate::graph::VisibilityScope,
 ) -> UaResult<Option<EntityRow>> {
-    use rusqlite::types::Value as SqlValue;
-    let mut bind = vec![SqlValue::Text(org_id.to_string()), SqlValue::Text(id_or_external.to_string())];
-    let mut sql = format!(
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT {}, n.class_id, n.merged_into FROM graph_nodes n \
-         WHERE n.org_id = ?1 AND n.kind = 'entity' AND (n.id = ?2 OR n.external_id = ?2)",
+         WHERE n.org_id = ? AND n.kind = 'entity' AND (n.id = ? OR n.external_id = ?) AND {ENTITY_SCOPE_N} \
+         LIMIT 1",
         crate::graph::NODE_COLS_N
-    );
-    // `push_visibility_sql` also requires `archived_at IS NULL`: an archived
-    // entity is not readable through the knowledge tools.
-    crate::graph::push_visibility_sql(&mut sql, &mut bind, "n", scope);
-    sql.push_str(" LIMIT 1");
-    let mut stmt = conn.prepare(&sql)?;
+    ))?;
     Ok(stmt
-        .query_row(rusqlite::params_from_iter(bind.iter()), |r| {
+        .query_row(params![org_id, id_or_external, id_or_external, owner_type, owner_id, teams], |r| {
             Ok(EntityRow {
                 node: crate::graph::decode_node(r, 0)?,
                 class_id: r.get(17)?,
@@ -996,4 +1004,66 @@ pub fn count_entities(conn: &Connection, org_id: &str) -> UaResult<i64> {
         params![org_id],
         |r| r.get(0),
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::types::Value as SqlValue;
+    use rusqlite::{Connection, params_from_iter};
+
+    use super::{ENTITY_SCOPE_N, scope_binds};
+    use crate::graph::{VisibilityScope, push_visibility_sql};
+
+    /// `ENTITY_SCOPE_N` admits exactly the entity rows `push_visibility_sql`
+    /// admits, for every kind of caller.
+    #[test]
+    fn the_entity_scope_text_matches_the_graph_visibility_rule() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE graph_nodes (id TEXT, org_id TEXT, kind TEXT, external_id TEXT, archived_at TEXT,
+                 visibility TEXT, team_id TEXT, owner_type TEXT, owner_id TEXT);
+             CREATE TABLE memory (org_id TEXT, id TEXT, superseded_by TEXT, tags TEXT, expires_at TEXT,
+                 visibility TEXT, owner_type TEXT, owner_id TEXT);
+             INSERT INTO graph_nodes VALUES
+                 ('o',  'x', 'entity', 'o',  NULL, 'org', NULL, NULL, NULL),
+                 ('oa', 'x', 'entity', 'oa', '2026-01-01T00:00:00+00:00', 'org', NULL, NULL, NULL),
+                 ('pa', 'x', 'entity', 'pa', NULL, 'private', NULL, 'agent', 'a1'),
+                 ('ph', 'x', 'entity', 'ph', NULL, 'private', NULL, 'human', 'a1'),
+                 ('pb', 'x', 'entity', 'pb', NULL, 'private', NULL, 'agent', 'b1'),
+                 ('t1', 'x', 'entity', 't1', NULL, 'team', 'team-1', NULL, NULL),
+                 ('t2', 'x', 'entity', 't2', NULL, 'team', 'team-2', NULL, NULL);",
+        )
+        .unwrap();
+        let scopes = [
+            VisibilityScope::org_only(),
+            VisibilityScope::for_principal("agent", "a1", Vec::new()),
+            VisibilityScope::for_principal("human", "a1", vec!["team-2".into()]),
+            VisibilityScope::for_principal("agent", "b1", vec!["team-1".into(), "team-2".into()]),
+            VisibilityScope { owner_type: None, owner_id: None, team_ids: vec!["team-1".into()] },
+        ];
+        for scope in scopes {
+            let mut sql = "SELECT n.id FROM graph_nodes n WHERE n.org_id = 'x'".to_string();
+            let mut bind: Vec<SqlValue> = Vec::new();
+            push_visibility_sql(&mut sql, &mut bind, "n", &scope);
+            sql.push_str(" ORDER BY n.id");
+            let want: Vec<String> = c
+                .prepare(&sql)
+                .unwrap()
+                .query_map(params_from_iter(bind.iter()), |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let (ot, oid, teams) = scope_binds(&scope);
+            let got: Vec<String> = c
+                .prepare(&format!(
+                    "SELECT n.id FROM graph_nodes n WHERE n.org_id = 'x' AND {ENTITY_SCOPE_N} ORDER BY n.id"
+                ))
+                .unwrap()
+                .query_map(rusqlite::params![ot, oid, teams], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(got, want, "{scope:?}");
+        }
+    }
 }
