@@ -1859,6 +1859,9 @@ pub fn record_kg_event(
 pub const MERGES_SCHEMA: SchemaPart = SchemaPart {
     name: "kg.v4.merges",
     sql: "
+CREATE UNIQUE INDEX IF NOT EXISTS idx_graph_edges_org_id_pk
+    ON graph_edges (org_id, id);
+
 CREATE TABLE IF NOT EXISTS kg_merge_moves (
     seq        INTEGER PRIMARY KEY,
     org_id     TEXT NOT NULL,
