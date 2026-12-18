@@ -1,19 +1,27 @@
-//! `fs_index_symbols`, `fs_list_symbols`, `fs_search_symbols`, `fs_repo_map`.
+//! `fs_index_symbols`, `fs_list_symbols`, `fs_search_symbols`, `fs_repo_map`,
+//! `fs_index_status`, `fs_reference_candidates`.
 //! The structural query tool `fs_query_ast` lives in `query_ast`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, params_from_iter};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use ua_core::safety::{DEPENDENCY_DIRS, HOOK_DIRS, readable_entry, resolve_in_root};
 use ua_core::{UaError, UaResult};
-use ua_store::code_symbols::{ReplaceSymbolsParams, SymbolRow, replace_scoped};
+use ua_store::code_symbols::{
+    FileRow, IndexedFile, ReferenceRow, ReplaceSymbolsParams, SymbolRow, load_file_records,
+    load_known_code_files, replace_scoped,
+};
 use ua_store::{EventInput, ledger};
 
-use super::lang::{Lang, ParseFailure, SUPPORTED_LANGUAGES, Symbol, function_keyword, parse_symbols};
+use super::lang::{
+    Lang, ParseFailure, SUPPORTED_LANGUAGES, function_keyword, module_prefix, parse_indexed,
+    qualified_symbol_name,
+};
 use crate::families::workspace::beneath::{self, Kind};
 use crate::families::workspace::{ReadRefusal, Sandbox, read_regular, sandbox_default_only};
 use crate::policy;
@@ -81,6 +89,24 @@ pub struct RepoMapArgs {
     pub token_budget: i64,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StatusArgs {
+    /// Directory or file whose indexed records to report (default ".").
+    #[serde(default = "dot")]
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReferenceArgs {
+    /// Symbol short name to look up in the reference candidate map.
+    pub symbol: String,
+    /// Directory or file to search (default ".").
+    #[serde(default = "dot")]
+    pub path: String,
+}
+
 pub(super) fn dot() -> String {
     ".".into()
 }
@@ -107,15 +133,11 @@ fn skip_dir(name: &str) -> bool {
         || SKIP_DIRS.contains(&lower.as_str())
 }
 
-struct FileSymbols {
-    rel: String,
-    language: &'static str,
-    symbols: Vec<Symbol>,
-}
-
 struct Scan {
     prefix: String,
-    files: Vec<FileSymbols>,
+    files: Vec<IndexedFile>,
+    unchanged: usize,
+    removed: Vec<String>,
     failures: BTreeMap<&'static str, usize>,
     failed_files: Vec<String>,
     skipped_large: usize,
@@ -139,7 +161,14 @@ pub(super) fn source_files(dir: &Path) -> impl Iterator<Item = ignore::DirEntry>
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
 }
 
-fn scan(sb: &Sandbox, path: &str) -> UaResult<Scan> {
+fn scan(
+    sb: &Sandbox,
+    path: &str,
+    force: bool,
+    records: &HashMap<String, ua_store::code_symbols::StoredFile>,
+    known: &HashSet<String>,
+    recorded_at: &str,
+) -> UaResult<Scan> {
     let roots = std::slice::from_ref(&sb.root);
     let target = resolve_in_root(path, roots, false)?;
     // Checked beneath the root, without following a link swapped in since.
@@ -148,6 +177,8 @@ fn scan(sb: &Sandbox, path: &str) -> UaResult<Scan> {
     let mut scan = Scan {
         prefix,
         files: Vec::new(),
+        unchanged: 0,
+        removed: Vec::new(),
         failures: BTreeMap::new(),
         failed_files: Vec::new(),
         skipped_large: 0,
@@ -158,7 +189,8 @@ fn scan(sb: &Sandbox, path: &str) -> UaResult<Scan> {
     } else {
         Box::new(source_files(&target).map(ignore::DirEntry::into_path))
     };
-    let mut parsed = 0usize;
+    let mut considered = 0usize;
+    let mut seen: HashSet<String> = HashSet::new();
     for p in candidates {
         let Some(lang) = Lang::from_path(&p) else { continue };
         let Some((real, root)) = readable_entry(&p, roots) else { continue };
@@ -172,10 +204,11 @@ fn scan(sb: &Sandbox, path: &str) -> UaResult<Scan> {
             scan.skipped_large += 1;
             continue;
         }
-        if parsed >= INDEX_MAX_FILES {
+        if considered >= INDEX_MAX_FILES {
             scan.truncated = true;
             break;
         }
+        considered += 1;
         let bytes = match read_regular(&root, &real, INDEX_FILE_MAX_BYTES) {
             Ok(bytes) => bytes,
             Err(ReadRefusal::TooLarge(_)) => {
@@ -184,18 +217,79 @@ fn scan(sb: &Sandbox, path: &str) -> UaResult<Scan> {
             }
             Err(_) => continue,
         };
-        parsed += 1;
-        let text = String::from_utf8_lossy(&bytes);
         let rel = rel_slash(&sb.root, &p);
-        match parse_symbols(lang, &text) {
-            Ok(symbols) => scan.files.push(FileSymbols { rel, language: lang.name(), symbols }),
+        let sha256 = hex::encode(Sha256::digest(&bytes));
+        if !force
+            && let Some(rec) = records.get(&rel)
+            && rec.language == lang.name()
+            && rec.size == meta.len as i64
+            && rec.content_sha256 == sha256
+        {
+            scan.unchanged += 1;
+            seen.insert(rel);
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let parsed = match parse_indexed(lang, &text) {
+            Ok(parsed) => parsed,
             Err(f) => {
                 *scan.failures.entry(f.code()).or_default() += 1;
                 if scan.failed_files.len() < 20 {
                     scan.failed_files.push(rel);
                 }
+                continue;
             }
-        }
+        };
+        let prefix = module_prefix(lang, &rel, &text);
+        let symbols: Vec<SymbolRow> = parsed
+            .symbols
+            .into_iter()
+            .map(|s| {
+                let qualified_name = qualified_symbol_name(prefix.as_deref(), &s);
+                SymbolRow {
+                    file_path: rel.clone(),
+                    language: lang.name().to_string(),
+                    symbol_name: s.name,
+                    qualified_name,
+                    symbol_type: s.sym_type.to_string(),
+                    symbol_kind: s.kind.to_string(),
+                    parent_name: s.parent,
+                    signature: s.signature,
+                    docstring: s.docstring,
+                    line_no: s.line_no as i64,
+                }
+            })
+            .collect();
+        let references: Vec<ReferenceRow> = parsed
+            .references
+            .into_iter()
+            .map(|r| ReferenceRow {
+                file_path: rel.clone(),
+                language: lang.name().to_string(),
+                symbol_name: r.name,
+                occurrence: r.occurrence.to_string(),
+                line_no: r.line_no as i64,
+                column_no: r.column as i64,
+            })
+            .collect();
+        let file = FileRow {
+            file_path: rel.clone(),
+            language: lang.name().to_string(),
+            size: meta.len as i64,
+            mtime_ns: meta.mtime_ns,
+            content_sha256: sha256,
+            symbols_count: symbols.len(),
+            references_count: references.len(),
+            refs_truncated: parsed.references_truncated,
+            indexed_at: recorded_at.to_string(),
+        };
+        seen.insert(rel);
+        scan.files.push(IndexedFile { file, symbols, references });
+    }
+    if !scan.truncated {
+        let mut removed: Vec<String> = known.iter().filter(|p| !seen.contains(*p)).cloned().collect();
+        removed.sort();
+        scan.removed = removed;
     }
     Ok(scan)
 }
@@ -224,18 +318,34 @@ pub(super) async fn index(ctx: &ToolCtx, path: String, force: bool) -> UaResult<
     let sb = sandbox_default_only(ctx)?;
     let thresholds = policy::loaded_sync_guard(ctx.hub.cfg())?;
     let ws = workspace_key(&sb);
-    let sb2 = sb.clone();
-    let scan = blocking(move || scan(&sb2, &path)).await?;
+    let target = resolve_in_root(&path, std::slice::from_ref(&sb.root), false)?;
+    target_kind(&sb, &target, &path)?;
+    let prefix = rel_slash(&sb.root, &target);
+    let org = ctx.caller.org_id.clone();
+    let (ws_load, prefix_load, org_load) = (ws.clone(), prefix.clone(), org.clone());
+    let (records, known) = ctx
+        .hub
+        .db()
+        .read_async(move |c| {
+            let records = load_file_records(c, &org_load, &ws_load, &prefix_load)?;
+            let known = load_known_code_files(c, &org_load, &ws_load, &prefix_load)?;
+            Ok((records, known))
+        })
+        .await?;
+    let recorded_at = ctx.hub.cfg().clock.now();
+    let (sb2, path2, recorded_at_scan) = (sb.clone(), path.clone(), recorded_at.clone());
+    let mut scan = blocking(move || scan(&sb2, &path2, force, &records, &known, &recorded_at_scan)).await?;
 
-    let all: Vec<&Symbol> = scan.files.iter().flat_map(|f| f.symbols.iter()).collect();
-    let count = |t: &str| all.iter().filter(|s| s.sym_type == t).count();
+    let count =
+        |t: &str| scan.files.iter().flat_map(|f| f.symbols.iter()).filter(|s| s.symbol_type == t).count();
     let (classes, functions, methods) = (count("class"), count("function"), count("method"));
-    let mut languages: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut languages: BTreeMap<String, usize> = BTreeMap::new();
     for f in &scan.files {
-        *languages.entry(f.language).or_default() += 1;
+        *languages.entry(f.file.language.clone()).or_default() += 1;
     }
     let files_indexed = scan.files.len();
-    let symbols_indexed = all.len();
+    let symbols_indexed: usize = scan.files.iter().map(|f| f.symbols.len()).sum();
+    let files_unchanged = scan.unchanged;
     let shown_path = if scan.prefix.is_empty() { ".".to_string() } else { scan.prefix.clone() };
 
     let event = json!({
@@ -243,51 +353,40 @@ pub(super) async fn index(ctx: &ToolCtx, path: String, force: bool) -> UaResult<
         "files_indexed": files_indexed,
         "symbols_indexed": symbols_indexed,
     });
-    let by = ctx.caller.label.clone();
-    let org = ctx.caller.org_id.clone();
-    let recorded_at = ctx.hub.cfg().clock.now();
-    let (ws2, prefix, shown2) = (ws.clone(), scan.prefix.clone(), shown_path.clone());
-    let files = scan.files;
+    let by_actor = ctx.caller.label.clone();
+    let by_event = ctx.caller.label.clone();
+    let recorded_at2 = recorded_at.clone();
+    let (ws2, prefix_prefix, shown2) = (ws.clone(), scan.prefix.clone(), shown_path.clone());
+    let files = std::mem::take(&mut scan.files);
+    let removed = std::mem::take(&mut scan.removed);
     let outcome = ctx
         .hub
         .db()
         .write_async(move |tx| {
-            let rows: Vec<SymbolRow<'_>> = files
-                .iter()
-                .flat_map(|f| {
-                    f.symbols.iter().map(move |s| SymbolRow {
-                        file_path: f.rel.as_str(),
-                        language: f.language,
-                        symbol_name: s.name.as_str(),
-                        symbol_type: s.sym_type,
-                        symbol_kind: s.kind,
-                        parent_name: s.parent.as_deref(),
-                        signature: s.signature.as_str(),
-                        docstring: s.docstring.as_str(),
-                        line_no: s.line_no as i64,
-                    })
-                })
-                .collect();
             let outcome = replace_scoped(
                 tx,
                 &ReplaceSymbolsParams {
                     org_id: &org,
                     workspace: &ws2,
-                    prefix: &prefix,
+                    prefix: &prefix_prefix,
                     shown_path: &shown2,
                     force,
-                    actor: &by,
-                    recorded_at: &recorded_at,
+                    actor: &by_actor,
+                    recorded_at: &recorded_at2,
                     thresholds,
                 },
-                &rows,
+                &files,
+                &removed,
             )?;
             // ORG-EVENT-DEFAULT: the rows are the caller's organization's. The
             // event names DEFAULT_ORG, which is that organization for every
             // caller until memberships exist (the org_guard test holds every
             // event there). It must name the rows' organization in the same
             // change that lets a second organization have callers.
-            ledger::append(tx, EventInput::new(ua_core::DEFAULT_ORG, "agent.code.indexed", event).by(by))?;
+            ledger::append(
+                tx,
+                EventInput::new(ua_core::DEFAULT_ORG, "agent.code.indexed", event).by(by_event),
+            )?;
             Ok(outcome)
         })
         .await?;
@@ -295,8 +394,11 @@ pub(super) async fn index(ctx: &ToolCtx, path: String, force: bool) -> UaResult<
     let mut out = json!({
         "workspace": ws,
         "path": shown_path,
-        "files_indexed": files_indexed,
-        "symbols_indexed": symbols_indexed,
+        "files_indexed": outcome.files_written,
+        "symbols_indexed": outcome.written,
+        "references_indexed": outcome.references_written,
+        "files_unchanged": files_unchanged,
+        "files_removed": outcome.files_removed,
         "classes": classes,
         "functions": functions,
         "methods": methods,
@@ -321,6 +423,7 @@ pub(super) async fn index(ctx: &ToolCtx, path: String, force: bool) -> UaResult<
 fn row_json(r: &rusqlite::Row<'_>, with_file: bool) -> rusqlite::Result<Value> {
     let mut v = json!({
         "name": r.get::<_, String>("symbol_name")?,
+        "qualified_name": r.get::<_, String>("qualified_name")?,
         "type": r.get::<_, String>("symbol_type")?,
         "kind": r.get::<_, String>("symbol_kind")?,
         "parent": r.get::<_, Option<String>>("parent_name")?,
@@ -385,8 +488,28 @@ fn list_symbols(conn: &Connection, org: &str, sb: &Sandbox, file_path: &str) -> 
         ReadRefusal::Io(e) if beneath::is_symlink_refusal(&e) => beneath::to_ua(e, file_path),
         ReadRefusal::Io(e) => UaError::invalid(format!("cannot read {file_path}: {e}")),
     })?;
-    match parse_symbols(lang, &String::from_utf8_lossy(&bytes)) {
-        Ok(symbols) => Ok(json!({ "symbols": symbols, "degraded": false, "source": "parse" })),
+    let text = String::from_utf8_lossy(&bytes);
+    match parse_indexed(lang, &text) {
+        Ok(parsed) => {
+            let prefix = module_prefix(lang, &rel, &text);
+            let symbols: Vec<Value> = parsed
+                .symbols
+                .iter()
+                .map(|s| {
+                    json!({
+                        "name": s.name,
+                        "qualified_name": qualified_symbol_name(prefix.as_deref(), s),
+                        "type": s.sym_type,
+                        "kind": s.kind,
+                        "parent": s.parent,
+                        "signature": s.signature,
+                        "docstring": s.docstring,
+                        "line_no": s.line_no,
+                    })
+                })
+                .collect();
+            Ok(json!({ "symbols": symbols, "degraded": false, "source": "parse" }))
+        }
         Err(f) => {
             let mut failures = BTreeMap::new();
             failures.insert(f.code(), 1);
@@ -415,11 +538,22 @@ fn like_escape(q: &str) -> String {
     s
 }
 
+fn prefix_clause(prefix: &str, param: usize) -> String {
+    if prefix.is_empty() {
+        String::new()
+    } else {
+        format!(" AND (file_path = ?{param} OR substr(file_path, 1, length(?{param}) + 1) = ?{param} || '/')")
+    }
+}
+
 fn search_symbols(conn: &Connection, org: &str, ws: &str, query: &str, semantic: bool) -> UaResult<Value> {
     let q = query.trim();
     let mut stmt = conn.prepare(
-        "SELECT * FROM code_symbols WHERE org_id = ?1 AND workspace = ?2 AND symbol_name LIKE ?3 ESCAPE '\\' \
+        "SELECT * FROM code_symbols WHERE org_id = ?1 AND workspace = ?2 \
+         AND (symbol_name LIKE ?3 ESCAPE '\\' OR qualified_name LIKE ?3 ESCAPE '\\') \
          ORDER BY (lower(symbol_name) = lower(?4)) DESC, \
+                  (lower(qualified_name) = lower(?4)) DESC, \
+                  (substr(lower(qualified_name), 1, length(?4)) = lower(?4)) DESC, \
                   (substr(lower(symbol_name), 1, length(?4)) = lower(?4)) DESC, \
                   length(symbol_name), symbol_name, file_path, line_no \
          LIMIT ?5",
@@ -433,6 +567,100 @@ fn search_symbols(conn: &Connection, org: &str, ws: &str, query: &str, semantic:
         out["note"] = json!(SEMANTIC_NOTE);
     }
     Ok(out)
+}
+
+fn index_status(conn: &Connection, org: &str, ws: &str, prefix: &str) -> UaResult<Value> {
+    let pred = prefix_clause(prefix, 3);
+    let args: Vec<&str> = if prefix.is_empty() { vec![org, ws] } else { vec![org, ws, prefix] };
+    let file_sql = format!(
+        "SELECT COUNT(*), COALESCE(SUM(refs_truncated), 0), COALESCE(MAX(indexed_at), '')
+         FROM code_symbol_files WHERE org_id = ?1 AND workspace = ?2{pred}"
+    );
+    let mut stmt = conn.prepare(&file_sql)?;
+    let (files_indexed, truncated_ref_files, latest): (i64, i64, String) =
+        stmt.query_row(params_from_iter(args.iter().copied()), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+
+    let count_sql =
+        |table: &str| format!("SELECT COUNT(*) FROM {table} WHERE org_id = ?1 AND workspace = ?2{pred}");
+    let symbols: i64 = {
+        let mut stmt = conn.prepare(&count_sql("code_symbols"))?;
+        stmt.query_row(params_from_iter(args.iter().copied()), |r| r.get(0))?
+    };
+    let references: i64 = {
+        let mut stmt = conn.prepare(&count_sql("code_symbol_refs"))?;
+        stmt.query_row(params_from_iter(args.iter().copied()), |r| r.get(0))?
+    };
+    let missing_sql = format!(
+        "SELECT COUNT(*) FROM (
+           SELECT DISTINCT file_path FROM code_symbols WHERE org_id = ?1 AND workspace = ?2{pred}
+           EXCEPT
+           SELECT file_path FROM code_symbol_files WHERE org_id = ?1 AND workspace = ?2{pred}
+         )"
+    );
+    let files_without_records: i64 = {
+        let mut stmt = conn.prepare(&missing_sql)?;
+        stmt.query_row(params_from_iter(args.iter().copied()), |r| r.get(0))?
+    };
+    let shown = if prefix.is_empty() { "." } else { prefix };
+    Ok(json!({
+        "workspace": ws,
+        "path": shown,
+        "index_version": 2,
+        "files_indexed": files_indexed,
+        "symbols_indexed": symbols,
+        "references_indexed": references,
+        "files_without_records": files_without_records,
+        "files_with_truncated_refs": truncated_ref_files,
+        "latest_indexed_at": if latest.is_empty() { Value::Null } else { json!(latest) },
+        "degraded": false,
+    }))
+}
+
+fn reference_candidates(
+    conn: &Connection,
+    org: &str,
+    ws: &str,
+    symbol: &str,
+    prefix: &str,
+) -> UaResult<Value> {
+    let symbol = symbol.trim();
+    if symbol.is_empty() {
+        return Err(UaError::invalid("symbol must not be empty"));
+    }
+    let pred = prefix_clause(prefix, 4);
+    let sql = format!(
+        "SELECT file_path, language, symbol_name, occurrence, line_no, column_no
+         FROM code_symbol_refs
+         WHERE org_id = ?1 AND workspace = ?2 AND symbol_name = ?3{pred}
+         ORDER BY CASE occurrence WHEN 'definition' THEN 0 ELSE 1 END, file_path, line_no
+         LIMIT ?{}",
+        if prefix.is_empty() { 4 } else { 5 }
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
+        Ok(json!({
+            "file_path": r.get::<_, String>(0)?,
+            "language": r.get::<_, String>(1)?,
+            "name": r.get::<_, String>(2)?,
+            "occurrence": r.get::<_, String>(3)?,
+            "line_no": r.get::<_, i64>(4)?,
+            "column": r.get::<_, i64>(5)?,
+        }))
+    };
+    let results: Vec<Value> = if prefix.is_empty() {
+        stmt.query_map(rusqlite::params![org, ws, symbol, SEARCH_LIMIT], map)?.collect::<Result<_, _>>()?
+    } else {
+        stmt.query_map(rusqlite::params![org, ws, symbol, prefix, SEARCH_LIMIT], map)?
+            .collect::<Result<_, _>>()?
+    };
+    Ok(json!({
+        "symbol": symbol,
+        "results": results,
+        "degraded": false,
+        "semantic": false,
+        "note": "syntactic identifier candidates from the code index (first occurrence per file and \
+                 occurrence kind); this is not a semantic reference query and does not list every occurrence",
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -654,11 +882,14 @@ pub fn register(r: &mut Registry) {
             "fs_index_symbols",
             "Index code symbols (classes, structs, traits, interfaces, functions, methods) under a \
              workspace directory with tree-sitter (Rust, Python, JS/JSX, TS/TSX, Go; grammars compiled \
-             in). Skips VCS, dependency and build directories, gitignored paths and files over 1 MB, and \
-             replaces the stored symbols under that path (guarded by the sync fail-safe: refuses if \
-             >10 symbols and >75% of the current scope would be removed unless force=true). Returns \
-             {workspace, path, files_indexed, symbols_indexed, classes, functions, methods, languages, \
-             degraded, [warning], [failsafe_overridden], [override_event_ulid]}.",
+             in). Skips VCS, dependency and build directories, gitignored paths and files over 1 MB. \
+             Changed files are reparsed and replaced individually using per-file content hashes; \
+             unchanged files and deleted-file cleanup are reported. Adds qualified names and bounded \
+             syntactic reference candidates (guarded by the sync fail-safe: refuses if >10 symbols \
+             and >75% of the affected files' current symbols would be removed unless force=true). \
+             Returns {workspace, path, files_indexed, symbols_indexed, references_indexed, \
+             files_unchanged, files_removed, classes, functions, methods, languages, degraded, \
+             [warning], [failsafe_overridden], [override_event_ulid]}.",
             |ctx: ToolCtx, a: IndexArgs| async move { index(&ctx, a.path, a.force).await },
         )
         .family("code"),
@@ -667,8 +898,8 @@ pub fn register(r: &mut Registry) {
         tool(
             "fs_list_symbols",
             "List the symbols of one workspace file in line order, from the index or, when the file is \
-             not indexed yet, by parsing it now. Returns {symbols: [{name, type, kind, parent, signature, \
-             docstring, line_no}], degraded}.",
+             not indexed yet, by parsing it now. Returns {symbols: [{name, qualified_name, type, kind, \
+             parent, signature, docstring, line_no}], degraded}.",
             |ctx: ToolCtx, a: ListArgs| async move {
                 let (sb, org) = (sandbox_default_only(&ctx)?, ctx.caller.org_id.clone());
                 ctx.hub.db().read_async(move |c| list_symbols(c, &org, &sb, &a.file_path)).await
@@ -680,10 +911,11 @@ pub fn register(r: &mut Registry) {
     r.add(
         tool(
             "fs_search_symbols",
-            "Search indexed symbols of this workspace by name substring (exact and prefix matches first, \
-             max 100). semantic=true is accepted but answered with the name match and a note. Returns \
-             {results: [{file_path, language, name, type, kind, parent, signature, docstring, line_no}], \
-             degraded, [semantic, note]}.",
+            "Search indexed symbols of this workspace by short name or qualified name substring \
+             (exact and prefix matches first, max 100). semantic=true is accepted but answered with \
+             the name match and a note. Returns {results: [{file_path, language, name, \
+             qualified_name, type, kind, parent, signature, docstring, line_no}], degraded, \
+             [semantic, note]}.",
             |ctx: ToolCtx, a: SearchArgs| async move {
                 let (ws, org) = (workspace_key(&sandbox_default_only(&ctx)?), ctx.caller.org_id.clone());
                 ctx.hub.db().read_async(move |c| search_symbols(c, &org, &ws, &a.query, a.semantic)).await
@@ -702,5 +934,47 @@ pub fn register(r: &mut Registry) {
             repo_map,
         )
         .family("code"),
+    );
+    r.add(
+        tool(
+            "fs_index_status",
+            "Report the stored qualified code index for a workspace path: indexed files, symbols, \
+             reference candidates, files whose old rows lack a per-file record, files with truncated \
+             reference maps and the latest index time. Reads the database only; does not scan disk. \
+             Returns {workspace, path, index_version, files_indexed, symbols_indexed, \
+             references_indexed, files_without_records, files_with_truncated_refs, latest_indexed_at, \
+             degraded}.",
+            |ctx: ToolCtx, a: StatusArgs| async move {
+                let (sb, org) = (sandbox_default_only(&ctx)?, ctx.caller.org_id.clone());
+                let ws = workspace_key(&sb);
+                let target = resolve_in_root(&a.path, std::slice::from_ref(&sb.root), false)?;
+                target_kind(&sb, &target, &a.path)?;
+                let prefix = rel_slash(&sb.root, &target);
+                ctx.hub.db().read_async(move |c| index_status(c, &org, &ws, &prefix)).await
+            },
+        )
+        .family("code")
+        .read_only(),
+    );
+    r.add(
+        tool(
+            "fs_reference_candidates",
+            "Look up syntactic name occurrences stored by the code index for one symbol short name \
+             (first occurrence per file and occurrence kind, definition before references, max 100). \
+             Candidates are not resolved references and do not list every occurrence; use a \
+             language-server backend for exact references. Optional path narrows the workspace subtree. \
+             Returns {symbol, results: [{file_path, language, name, occurrence, line_no, column}], \
+             degraded, semantic, note}.",
+            |ctx: ToolCtx, a: ReferenceArgs| async move {
+                let (sb, org) = (sandbox_default_only(&ctx)?, ctx.caller.org_id.clone());
+                let ws = workspace_key(&sb);
+                let target = resolve_in_root(&a.path, std::slice::from_ref(&sb.root), false)?;
+                target_kind(&sb, &target, &a.path)?;
+                let prefix = rel_slash(&sb.root, &target);
+                ctx.hub.db().read_async(move |c| reference_candidates(c, &org, &ws, &a.symbol, &prefix)).await
+            },
+        )
+        .family("code")
+        .read_only(),
     );
 }

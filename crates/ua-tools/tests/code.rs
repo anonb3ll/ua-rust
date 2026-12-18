@@ -450,6 +450,105 @@ async fn search_list_and_reindex() {
 
 #[cfg(feature = "code-intel")]
 #[tokio::test]
+async fn qualified_index_v2_qualifies_references_and_increments() {
+    let env = setup();
+    let first = env.ok("fs_index_symbols", json!({ "path": "." })).await;
+    assert_eq!(first["files_indexed"], 5, "{first}");
+    assert!(first["symbols_indexed"].as_u64().unwrap() > 10, "{first}");
+    assert!(first["references_indexed"].as_u64().unwrap() > 10, "{first}");
+    assert_eq!(first["files_unchanged"], 0, "{first}");
+    assert_eq!(first["files_removed"], 0, "{first}");
+
+    // Qualified names carry the module path and enclosing type.
+    for (query, qualified, name) in [
+        ("app.inventory.Inventory.count", "app.inventory.Inventory.count", "count"),
+        ("main.Server.Start", "main.Server.Start", "Start"),
+        ("web.shapes.Circle.area", "web.shapes.Circle.area", "area"),
+        ("web.widget.Widget.render", "web.widget.Widget.render", "render"),
+        ("Greeter.new", "Greeter.new", "new"),
+    ] {
+        let found = env.ok("fs_search_symbols", json!({ "query": query })).await;
+        let top = &found["results"][0];
+        assert_eq!(top["qualified_name"], qualified, "{query}: {found}");
+        assert_eq!(top["name"], name, "{query}: {found}");
+    }
+
+    // Status reads the stored v2 records.
+    let status = env.ok("fs_index_status", json!({ "path": "." })).await;
+    assert_eq!(status["index_version"], 2, "{status}");
+    assert_eq!(status["files_indexed"], 5, "{status}");
+    assert_eq!(status["symbols_indexed"], first["symbols_indexed"], "{status}");
+    assert_eq!(status["references_indexed"], first["references_indexed"], "{status}");
+    assert_eq!(status["files_without_records"], 0, "{status}");
+    assert_eq!(status["files_with_truncated_refs"], 0, "{status}");
+    assert!(status["latest_indexed_at"].is_string(), "{status}");
+    let latest_before = status["latest_indexed_at"].clone();
+
+    // Reference candidates: first definition and first reference per file.
+    let refs = env.ok("fs_reference_candidates", json!({ "symbol": "Greeter", "path": "src" })).await;
+    let rows = refs["results"].as_array().unwrap();
+    assert!(rows.len() >= 2, "{refs}");
+    assert_eq!(rows[0]["file_path"], "src/lib.rs", "{refs}");
+    assert_eq!(rows[0]["occurrence"], "definition", "{refs}");
+    assert!(
+        rows.iter().any(|r| r["occurrence"] == "reference" && r["line_no"].as_u64().unwrap() > 5),
+        "{refs}"
+    );
+    assert_eq!(refs["semantic"], false, "{refs}");
+    let empty = env.call("fs_reference_candidates", json!({ "symbol": "  " })).await.unwrap_err();
+    assert_eq!(empty.code(), "invalid_argument");
+
+    // Unchanged files are not rewritten or reparsed.
+    let again = env.ok("fs_index_symbols", json!({ "path": "." })).await;
+    assert_eq!(again["files_indexed"], 0, "{again}");
+    assert_eq!(again["files_unchanged"], 5, "{again}");
+    assert_eq!(again["symbols_indexed"], 0, "{again}");
+    assert_eq!(again["references_indexed"], 0, "{again}");
+    let status_again = env.ok("fs_index_status", json!({ "path": "." })).await;
+    assert_eq!(status_again["latest_indexed_at"], latest_before, "unchanged files do not rewrite records");
+    assert_eq!(status_again["symbols_indexed"], status["symbols_indexed"]);
+
+    // On-the-fly parsing reports the same qualified form; a new file is added
+    // on the next index without touching the five unchanged files.
+    write(&env.ws, "extra/late.py", "def arrived_late():\n    pass\n");
+    let late = env.ok("fs_list_symbols", json!({ "file_path": "extra/late.py" })).await;
+    assert_eq!(late["source"], "parse");
+    assert_eq!(late["symbols"][0]["qualified_name"], "extra.late.arrived_late");
+    let added_file = env.ok("fs_index_symbols", json!({ "path": "." })).await;
+    assert_eq!(added_file["files_indexed"], 1, "{added_file}");
+    assert_eq!(added_file["files_unchanged"], 5, "{added_file}");
+    assert_eq!(added_file["symbols_indexed"], 1, "{added_file}");
+    let status_six = env.ok("fs_index_status", json!({ "path": "." })).await;
+    assert_eq!(status_six["files_indexed"], 6, "{status_six}");
+    assert_eq!(status_six["files_without_records"], 0, "{status_six}");
+
+    // Changing one file replaces only that file.
+    write(&env.ws, "app/inventory.py", format!("{PY_SRC}\ndef added_v2():\n    pass\n"));
+    let changed = env.ok("fs_index_symbols", json!({ "path": "." })).await;
+    assert_eq!(changed["files_indexed"], 1, "{changed}");
+    assert_eq!(changed["files_unchanged"], 5, "{changed}");
+    assert_eq!(changed["files_removed"], 0, "{changed}");
+    let added = env.ok("fs_search_symbols", json!({ "query": "added_v2" })).await;
+    assert_eq!(added["results"][0]["qualified_name"], "app.inventory.added_v2", "{added}");
+    assert!(env.ok("fs_index_status", json!({ "path": "app" })).await["files_indexed"] == 1);
+
+    // Deleting a file removes its rows, reference candidates and file record.
+    std::fs::remove_file(env.ws.join("web/widget.js")).unwrap();
+    let removed = env.ok("fs_index_symbols", json!({ "path": "." })).await;
+    assert_eq!(removed["files_removed"], 1, "{removed}");
+    assert_eq!(removed["files_indexed"], 0, "{removed}");
+    assert_eq!(removed["files_unchanged"], 5, "{removed}");
+    let gone = env.ok("fs_search_symbols", json!({ "query": "Widget" })).await;
+    assert_eq!(gone["results"].as_array().unwrap().len(), 0, "{gone}");
+    let gone_refs = env.ok("fs_reference_candidates", json!({ "symbol": "Widget" })).await;
+    assert_eq!(gone_refs["results"].as_array().unwrap().len(), 0, "{gone_refs}");
+    let final_status = env.ok("fs_index_status", json!({ "path": "." })).await;
+    assert_eq!(final_status["files_indexed"], 5, "{final_status}");
+    assert_eq!(final_status["files_without_records"], 0, "{final_status}");
+}
+
+#[cfg(feature = "code-intel")]
+#[tokio::test]
 async fn ast_query_returns_captures_and_bounds() {
     let env = setup();
 

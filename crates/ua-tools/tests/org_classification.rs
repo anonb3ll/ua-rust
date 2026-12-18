@@ -162,6 +162,8 @@ const TENANT: &[&str] = &[
     "tool_calls",
     "web_search_cache",
     "code_symbols",
+    "code_symbol_files",
+    "code_symbol_refs",
     // the GitHub poller's per-organization state: org_id and the triggers from birth
     "github_poll_repos",
     // inbound deliveries (`ua-ingress`): org_id and the triggers from birth

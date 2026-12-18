@@ -70,6 +70,10 @@ pub fn schema_parts() -> Vec<Part> {
     parts.push(families::org::TENANT_PART.into());
     // The organization column and triggers of the code family's table.
     parts.push(families::code::TENANT_PART.into());
+    // Qualified symbol index v2: tenant triggers for the new tables and the
+    // qualified-name column on the existing symbol table.
+    parts.push(families::code::V2_TENANT_PART.into());
+    parts.push(families::code::V2_QUALIFIED.into());
     parts.push(families::graph::TENANT_KEYS.into());
     parts.push(families::graph::TENANT_PART.into());
     // The organization key rebuild and triggers of the web search cache table.
@@ -511,9 +515,17 @@ pub const BUILD_FEATURES: &[BuildFeature] = &[
         feature: "code-intel",
         key: "code_intel",
         enabled: cfg!(feature = "code-intel"),
-        tools: &["fs_index_symbols", "fs_list_symbols", "fs_search_symbols", "fs_repo_map", "fs_query_ast"],
+        tools: &[
+            "fs_index_symbols",
+            "fs_list_symbols",
+            "fs_search_symbols",
+            "fs_repo_map",
+            "fs_query_ast",
+            "fs_index_status",
+            "fs_reference_candidates",
+        ],
         without: "no tree-sitter code tools (fs_index_symbols, fs_list_symbols, fs_search_symbols, \
-                  fs_repo_map, fs_query_ast)",
+                  fs_repo_map, fs_query_ast, fs_index_status, fs_reference_candidates)",
     },
     BuildFeature {
         feature: "readability",
