@@ -2178,13 +2178,12 @@ fn build_import_sources(
                 } else {
                     (Visibility::Org.as_str().to_string(), None, None)
                 };
-                // Avoid UNIQUE collision with a hidden episode owned by another caller.
-                let external_id = if kg::episode_external_id_exists(tx, org_id, ep_ref)? {
-                    format!("import:{}", Ulid::generate())
-                } else {
-                    ep_ref.to_string()
-                };
+                // Always mint an opaque `import:<ULID>` external_id and store
+                // the requested ref in `meta_json.import_episode_ref` so new
+                // imported episodes never probe or reveal hidden episodes.
                 let ep_id = Ulid::generate().to_string();
+                let external_id = format!("import:{ep_id}");
+                let meta_json = json!({ "import_episode_ref": ep_ref }).to_string();
                 let now = ua_core::time::now();
                 kg::insert_episode_node(
                     tx,
@@ -2202,7 +2201,7 @@ fn build_import_sources(
                         asserted_by_kind: req.writer_kind.as_str().to_string(),
                         source_kind: SourceKind::Import.as_str().to_string(),
                         source_ref: source_ref.to_string(),
-                        meta_json: "{}".to_string(),
+                        meta_json,
                         created_at: now.clone(),
                         updated_at: now,
                     },

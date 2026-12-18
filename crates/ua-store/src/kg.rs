@@ -1763,7 +1763,10 @@ pub fn episode_visible(
     Ok(found.is_some())
 }
 
-/// The `external_id` of the visible episode node `episode_id` in `org_id`, if any.
+/// The external reference of the visible episode node `episode_id` in `org_id`,
+/// preferring `meta_json.import_episode_ref` for imported episodes (whose
+/// `external_id` is always an opaque `import:<ULID>` so imports never reveal
+/// hidden episode existence) and falling back to `external_id`.
 pub fn episode_external_id(
     conn: &Connection,
     org_id: &str,
@@ -1771,7 +1774,8 @@ pub fn episode_external_id(
     scope: &crate::graph::VisibilityScope,
 ) -> UaResult<Option<String>> {
     let sql = format!(
-        "SELECT n.external_id FROM graph_nodes n \
+        "SELECT COALESCE(NULLIF(json_extract(n.meta_json, '$.import_episode_ref'), ''), n.external_id) \
+         FROM graph_nodes n \
          WHERE n.org_id = ? AND n.id = ? AND n.kind = 'episode' AND {ENTITY_SCOPE_N} LIMIT 1"
     );
     let (owner_type, owner_id, teams) = scope_binds(scope);
@@ -1780,7 +1784,8 @@ pub fn episode_external_id(
 }
 
 /// The node id of a visible episode node in `org_id` matching `id_or_external`
-/// by `id` or `external_id`.
+/// by `id`, `external_id`, or `meta_json.import_episode_ref` (never probing
+/// hidden episodes).
 pub fn find_visible_episode_by_ref(
     conn: &Connection,
     org_id: &str,
@@ -1789,27 +1794,19 @@ pub fn find_visible_episode_by_ref(
 ) -> UaResult<Option<String>> {
     let sql = format!(
         "SELECT n.id FROM graph_nodes n \
-         WHERE n.org_id = ? AND n.kind = 'episode' AND (n.id = ? OR n.external_id = ?) \
-         AND {ENTITY_SCOPE_N} LIMIT 1"
+         WHERE n.org_id = ? AND n.kind = 'episode' \
+           AND (n.id = ? OR n.external_id = ? \
+                OR json_extract(n.meta_json, '$.import_episode_ref') = ?) \
+           AND {ENTITY_SCOPE_N} LIMIT 1"
     );
     let (owner_type, owner_id, teams) = scope_binds(scope);
     let mut stmt = conn.prepare_cached(&sql)?;
     Ok(stmt
-        .query_row(params![org_id, id_or_external, id_or_external, owner_type, owner_id, teams], |r| r.get(0))
-        .optional()?)
-}
-
-/// Whether `graph_nodes` already holds an episode row with `(org_id, external_id)`
-/// (used only to avoid UNIQUE collisions without revealing hidden episodes).
-pub fn episode_external_id_exists(conn: &Connection, org_id: &str, external_id: &str) -> UaResult<bool> {
-    let found = conn
         .query_row(
-            "SELECT 1 FROM graph_nodes WHERE org_id = ?1 AND kind = 'episode' AND external_id = ?2 LIMIT 1",
-            params![org_id, external_id],
-            |_| Ok(()),
+            params![org_id, id_or_external, id_or_external, id_or_external, owner_type, owner_id, teams],
+            |r| r.get(0),
         )
-        .optional()?;
-    Ok(found.is_some())
+        .optional()?)
 }
 
 /// Insert a new `episode` node (for imported evidence provenance).

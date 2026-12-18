@@ -882,3 +882,148 @@ async fn export_and_import_enforce_visibility_profiles_tenant_fence_and_caps() {
         reg.call(&hub, &op, "kg_import", json!({ "format": "jsonl", "data": too_many })).await.unwrap_err();
     assert_eq!(count_err.reason_code(), Some("import_too_many_records"));
 }
+
+/// Regression test (#457 B1): importing a fact whose evidence cites an episode
+/// ref matching a hidden private episode must NEVER reveal that hidden episode's
+/// existence via `external_id`, `kg_facts`, or `kg_export`. Both a colliding
+/// hidden-episode ref and a nonexistent ref mint opaque `import:<ULID>` nodes
+/// carrying `meta_json.import_episode_ref`, while subsequent visible imports
+/// reuse the caller's own visible episode.
+#[tokio::test]
+async fn import_never_reveals_hidden_episode_existence_via_external_id_or_readback() {
+    let hub = test_hub();
+    let reg = builtin_registry();
+    let alice = caller("alice-1", ActorKind::Agent, Profile::Developer, DEFAULT_ORG);
+    let bob = caller("bob-1", ActorKind::Agent, Profile::Developer, DEFAULT_ORG);
+
+    // Seed Alice's private (hidden from Bob) episode with a guessable external_id.
+    let secret_ref = "secret:alice:incident-42";
+    let miss_ref = "secret:alice:nonexistent-99";
+    seed_episode(&hub, DEFAULT_ORG, "ep-alice-hidden-b1", secret_ref, "private", Some(("agent", "alice-1")));
+
+    // Bob imports two facts: one guessing Alice's hidden episode ref, one guessing
+    // a ref that does not exist anywhere.
+    let probe_doc = json!({
+        "@context": {},
+        "@graph": [
+            { "@id": "urn:ua:entity:svc-hit", "@type": "ua:Service", "label": "Probe Hit Svc" },
+            { "@id": "urn:ua:entity:svc-miss", "@type": "ua:Service", "label": "Probe Miss Svc" },
+            { "@id": "urn:ua:entity:tool-a", "@type": "ua:Tool", "label": "Probe Tool A" },
+            {
+                "@type": "ua:Fact",
+                "subject": "urn:ua:entity:svc-hit",
+                "predicate": "uses",
+                "object": "urn:ua:entity:tool-a",
+                "evidence": [{ "episode": secret_ref, "extractor": "import", "confidence": 0.9 }]
+            },
+            {
+                "@type": "ua:Fact",
+                "subject": "urn:ua:entity:svc-miss",
+                "predicate": "uses",
+                "object": "urn:ua:entity:tool-a",
+                "evidence": [{ "episode": miss_ref, "extractor": "import", "confidence": 0.9 }]
+            }
+        ]
+    });
+    let imp =
+        reg.call(&hub, &bob, "kg_import", json!({ "format": "jsonld", "data": probe_doc })).await.unwrap();
+    assert_eq!(imp["counts"]["facts_created"], 2, "{imp}");
+
+    // Read back both imported facts via kg_facts: neither links to Alice's hidden
+    // episode id, and BOTH minted episode rows have opaque `import:<ULID>` external_ids.
+    let bob_facts = reg
+        .call(&hub, &bob, "kg_facts", json!({ "predicate": "uses", "include_proposed": true }))
+        .await
+        .unwrap();
+    let facts = bob_facts["facts"].as_array().unwrap();
+    assert_eq!(facts.len(), 2, "{bob_facts}");
+    let mut hit_ep_id = String::new();
+    let mut miss_ep_id = String::new();
+    for f in facts {
+        let ep_id = f["sources"][0]["episode_id"].as_str().unwrap().to_string();
+        assert_ne!(ep_id, "ep-alice-hidden-b1", "import attached to hidden episode!");
+        let (ext, meta): (String, String) = hub
+            .db()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT external_id, meta_json FROM graph_nodes WHERE org_id = ?1 AND id = ?2",
+                    rusqlite::params![DEFAULT_ORG, ep_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert!(
+            ext.starts_with("import:"),
+            "every newly imported episode must use opaque import:<ULID> external_id (no oracle): got {ext}"
+        );
+        let meta_val: Value = serde_json::from_str(&meta).unwrap();
+        match meta_val["import_episode_ref"].as_str() {
+            Some(r) if r == secret_ref => hit_ep_id = ep_id,
+            Some(r) if r == miss_ref => miss_ep_id = ep_id,
+            other => panic!("unexpected import_episode_ref: {other:?}"),
+        }
+    }
+    assert!(!hit_ep_id.is_empty() && !miss_ep_id.is_empty());
+
+    // Read back via kg_export: BOTH facts echo the caller's own requested ref,
+    // revealing zero difference between hidden-episode-exists vs absent.
+    let bob_exp = reg
+        .call(&hub, &bob, "kg_export", json!({ "format": "jsonld", "include_proposed": true }))
+        .await
+        .unwrap();
+    let exp_eps: Vec<&str> = bob_exp["document"]["@graph"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n.get("@type").and_then(Value::as_str) == Some("ua:Fact"))
+        .filter_map(|n| n["evidence"][0]["episode"].as_str())
+        .collect();
+    assert!(exp_eps.contains(&secret_ref), "export missing secret_ref: {bob_exp}");
+    assert!(exp_eps.contains(&miss_ref), "export missing miss_ref: {bob_exp}");
+
+    // A second import by Bob citing secret_ref reuses Bob's own visible episode
+    // via `meta_json.import_episode_ref` (still never touching Alice's hidden episode).
+    let second_doc = json!({
+        "@context": {},
+        "@graph": [
+            { "@id": "urn:ua:entity:svc-hit", "@type": "ua:Service", "label": "Probe Hit Svc" },
+            { "@id": "urn:ua:entity:tool-b", "@type": "ua:Tool", "label": "Probe Tool B" },
+            {
+                "@type": "ua:Fact",
+                "subject": "urn:ua:entity:svc-hit",
+                "predicate": "uses",
+                "object": "urn:ua:entity:tool-b",
+                "evidence": [{ "episode": secret_ref, "extractor": "import", "confidence": 0.9 }]
+            }
+        ]
+    });
+    let imp2 =
+        reg.call(&hub, &bob, "kg_import", json!({ "format": "jsonld", "data": second_doc })).await.unwrap();
+    assert_eq!(imp2["counts"]["facts_created"], 1, "{imp2}");
+
+    let bob_facts2 = reg
+        .call(&hub, &bob, "kg_facts", json!({ "predicate": "uses", "include_proposed": true }))
+        .await
+        .unwrap();
+    let reused_count = bob_facts2["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["sources"][0]["episode_id"].as_str() == Some(hit_ep_id.as_str()))
+        .count();
+    assert_eq!(reused_count, 2, "expected Bob's visible imported episode to be reused: {bob_facts2}");
+
+    // Meanwhile Alice (who CAN see her own private episode) still sees it untouched.
+    let alice_ep_ext: String = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT external_id FROM graph_nodes WHERE org_id = ?1 AND id = 'ep-alice-hidden-b1'",
+                rusqlite::params![DEFAULT_ORG],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(alice_ep_ext, secret_ref);
+    let _ = alice;
+}
