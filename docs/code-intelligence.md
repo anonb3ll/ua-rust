@@ -72,8 +72,12 @@ particular argument, every struct field of a type, every match arm with a
 binding. It does not require the index to be fresh.
 
 The result carries `files_scanned`, `files_parsed`, `parse_failed`,
-`skipped_large_files`, `truncated`, `budget_exhausted` and `matches`. A file
-that cannot be parsed is reported, never silently treated as empty.
+`parse_failed_files`, `parse_errors`, `parse_error_files`,
+`skipped_large_files`, `truncated`, `budget_exhausted` and `matches`. A
+file whose tree has syntax errors is still queried, but counted in
+`parse_errors` and named in `parse_error_files`, and the result is
+`degraded`; a file that cannot be parsed at all is counted in `parse_failed`.
+A failed or partial file is reported, never silently treated as empty.
 
 ### 2. Symbol index
 

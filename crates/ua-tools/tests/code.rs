@@ -589,6 +589,44 @@ async fn ast_query_returns_captures_and_bounds() {
 
 #[cfg(feature = "code-intel")]
 #[tokio::test]
+async fn ast_query_reports_partial_parse_and_stops_at_limit() {
+    let env = setup();
+    write(&env.ws, "src/broken.rs", "fn broken( {\n    let x = ;\n");
+    let out = env
+        .ok(
+            "fs_query_ast",
+            json!({
+                "language": "rust",
+                "query": "(function_item name: (identifier) @name)",
+                "path": "src"
+            }),
+        )
+        .await;
+    assert_eq!(out["degraded"], true, "{out}");
+    assert!(out["parse_errors"].as_u64().unwrap() >= 1, "{out}");
+    let bad = out["parse_error_files"].as_array().unwrap();
+    assert!(bad.iter().any(|f| f == "src/broken.rs"), "{out}");
+    assert!(out["warning"].as_str().unwrap().contains("syntax errors"), "{out}");
+
+    // Reaching the match limit stops the file walk instead of scanning the rest.
+    let one = env
+        .ok(
+            "fs_query_ast",
+            json!({
+                "language": "rust",
+                "query": "(identifier) @id",
+                "path": ".",
+                "limit": 1
+            }),
+        )
+        .await;
+    assert_eq!(one["truncated"], true, "{one}");
+    assert_eq!(one["matches"].as_array().unwrap().len(), 1, "{one}");
+    assert_eq!(one["files_scanned"], 1, "{one}");
+}
+
+#[cfg(feature = "code-intel")]
+#[tokio::test]
 async fn repo_map_ranks_and_budgets() {
     let env = setup();
     // No index yet: the map builds one.

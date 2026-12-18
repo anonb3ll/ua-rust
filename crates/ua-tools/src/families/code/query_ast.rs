@@ -122,6 +122,8 @@ fn run_query(sb: &Sandbox, lang: Lang, path: &str, query_src: &str, limit: usize
     let mut files_parsed = 0usize;
     let mut parse_failed = 0usize;
     let mut parse_failed_files: Vec<String> = Vec::new();
+    let mut parse_errors = 0usize;
+    let mut parse_error_files: Vec<String> = Vec::new();
     let mut skipped_large = 0usize;
     let mut truncated = false;
     let mut budget_exhausted = false;
@@ -171,6 +173,12 @@ fn run_query(sb: &Sandbox, lang: Lang, path: &str, query_src: &str, limit: usize
             }
             continue;
         };
+        if tree.root_node().has_error() {
+            parse_errors += 1;
+            if parse_error_files.len() < 20 {
+                parse_error_files.push(rel.clone());
+            }
+        }
         files_parsed += 1;
 
         let mut ticks = 0u32;
@@ -232,6 +240,10 @@ fn run_query(sb: &Sandbox, lang: Lang, path: &str, query_src: &str, limit: usize
             truncated = true;
             break;
         }
+        if results.len() >= limit {
+            truncated = true;
+            break;
+        }
     }
 
     let mut out = json!({
@@ -242,18 +254,25 @@ fn run_query(sb: &Sandbox, lang: Lang, path: &str, query_src: &str, limit: usize
         "files_parsed": files_parsed,
         "parse_failed": parse_failed,
         "parse_failed_files": parse_failed_files,
+        "parse_errors": parse_errors,
+        "parse_error_files": parse_error_files,
         "skipped_large_files": skipped_large,
-        "degraded": parse_failed > 0,
+        "degraded": parse_failed > 0 || parse_errors > 0,
         "truncated": truncated,
         "budget_exhausted": budget_exhausted,
         "match_limit_exceeded": match_limit_exceeded,
         "limit": limit,
         "matches": results,
     });
-    if parse_failed > 0 {
-        out["warning"] = json!(format!(
-            "{parse_failed} file(s) could not be parsed; results are incomplete for those files."
-        ));
+    if parse_failed > 0 || parse_errors > 0 {
+        let mut parts = Vec::new();
+        if parse_failed > 0 {
+            parts.push(format!("{parse_failed} file(s) could not be parsed"));
+        }
+        if parse_errors > 0 {
+            parts.push(format!("{parse_errors} file(s) parsed with syntax errors (partial results)"));
+        }
+        out["warning"] = json!(format!("{}; results are incomplete for those files.", parts.join("; ")));
     }
     Ok(out)
 }
@@ -285,8 +304,8 @@ pub fn register(r: &mut Registry) {
              typescript (short aliases accepted). Skips VCS, dependency, hook and build directories, \
              gitignored paths and files over 1 MB. limit defaults to 100 and is capped at 500. \
              Returns {workspace, path, language, files_scanned, files_parsed, parse_failed, \
-             parse_failed_files, skipped_large_files, degraded, truncated, budget_exhausted, \
-             match_limit_exceeded, limit, matches, [warning]}.",
+             parse_failed_files, parse_errors, parse_error_files, skipped_large_files, degraded, \
+             truncated, budget_exhausted, match_limit_exceeded, limit, matches, [warning]}.",
             |ctx: ToolCtx, a: AstQueryArgs| async move { query(ctx, a).await },
         )
         .family("code")
