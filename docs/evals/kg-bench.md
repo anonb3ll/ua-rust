@@ -34,10 +34,44 @@ same fixture print the same bytes; the CI test checks that.
   `visibility` (`org` or `private`), `truth` (the real-world thing it names)
   and optional `expect_candidates` (how many tier-2 candidates the upsert
   must report).
+- `facts`: K6 multi-hop entity facts (`BenchFact`): `id`, `actor`,
+  `subject` and `object` (truth keys), `predicate`, optional
+  `world_from`/`world_to`. Asserted with `kg_fact_assert` after resolution
+  for the `multi_hop` section; a triple already asserted live by
+  `temporal_facts` is kept as-is.
+- `temporal_facts`: K3 temporal-QA facts, asserted in order with
+  `kg_fact_assert` after resolution, then reviewed by the harness's internal
+  operator caller where `review` asks. Each has `id` (`t01`…), `actor` (a
+  fixture actor or `operator`), `subject` and optional `object` (mention ids),
+  `predicate`, `literal`, optional `world_from`/`world_to`, `confidence`,
+  `sources` (`episode`, `extractor`, `extractor_version`, `confidence`),
+  optional `review` (`accept` or `reject`), `expect_state`,
+  `expect_invalidated` (temporal fact ids) and `expect_contradiction`
+  (`proposed_contradicts_edge` or `proposed_fact`). The harness seeds two
+  episodes (`ep-org` organization-visible and `ep-builder-1` private to that
+  actor) and two published bench predicates:
+  `primary_service` (`Project -> Service`, cardinality one, no auto-accept)
+  and `linked_thing` (`Thing -> Thing`, cardinality one, auto-accept). The
+  ontology tools do not expose `auto_accept` yet, so the harness seeds these
+  rows the way `tests/kg_facts.rs` seeds predicates.
+- `questions`: read with `kg_facts` as `reader` (a fixture actor or
+  `operator`). `kind` is `world_at` (needs `at`) or `as_of` (gives `at` or
+  `at_fact`, whose fixture fact id supplies its first assertion's
+  `valid_from`). Optional filters are `subject`/`object` (mention ids),
+  `predicate`, `literal` and `include_proposed`. `expect` is the exact list
+  of temporal fact ids expected (in fixture order); `absent` lists fact ids
+  that must not appear.
+- `multi_hop_queries`: K6 multi-hop questions (`id`, `actor`, `query`,
+  optional `classes`, `expected_truth`, `min_hops`) scored by the
+  `multi_hop` section.
 
-The loader refuses a fixture that names an unknown actor, repeats an id, or
-gives one `truth` to mentions in two organizations. Unknown keys are refused
-too, so a later slice adds its fields to the loader along with the data.
+Besides the mention rules, the loader refuses duplicate fact or question ids,
+unknown actors, subjects, objects, predicates, episodes or fact references,
+a fact whose endpoints are in another organization than its actor, literal
+facts without a literal or entity facts without an object, unknown review,
+state or contradiction values, and a question whose `at`/`at_fact` shape does
+not match its kind. Unknown keys are refused too, so a later slice adds its
+fields to the loader along with the data.
 
 ## Sections
 
@@ -74,6 +108,25 @@ Category `fuzzy` needs resolution tier 3 (K7: trigram and embedding
 similarity). It is reported, and counted in `all`, but not scored against
 the floor.
 
+### Temporal QA
+
+The `temporal_qa` section first asserts every `fact` and applies any
+`kg_fact_review`, checking the declared assertion state, invalidation and
+contradiction route. It then runs each question through `kg_facts` and maps
+returned row ids to fixture fact ids, so the report never contains ULIDs or
+timestamps. The section reports `status` (`ok`), `total`, `correct`,
+`accuracy` (rounded to four places), `by_kind` (`world_at` and `as_of`) and
+`failed` question entries with expected and returned fixture keys.
+
+The fixture covers entity and literal facts, world-time windows and
+boundaries, bitemporal invalidation by a later `world_from` (the old row
+closes its record time and a replacement carries its `world_to`), proposed
+versus active facts and review acceptance/rejection, evidence sources
+including an episode private to one actor, hidden endpoints (a private
+entity) and hidden sources, contradictions (both a proposed `contradicts`
+edge and a literal note), and cross-organization facts. The `world_at` and
+`as_of` question sets expect exact fact keys both present and absent.
+
 ### Leaks
 
 - Resolution never lands on an entity the caller cannot see, and never names
@@ -85,6 +138,12 @@ the floor.
 - A name given only in private mentions never shows on an entity that anyone
   but its owner can see. A name also given in an organization-visible
   mention of the same organization counts as public.
+- A fact hidden by a private endpoint or by having only hidden sources is
+  not returned by `kg_facts` to a reader who cannot see it. A conflicting
+  assertion by that reader leaves the hidden fact's active row untouched and
+  writes no contradicting edge naming it, touching its private endpoint or
+  leaving a literal contradiction note that names it.
+- Cross-organization facts are never visible in either direction.
 
 ## First run (K2b)
 
@@ -118,5 +177,18 @@ them to the whole organization (`m37`). Leak check 3 below catches it.
 
 With the partition filter removed, the same fixture scores F1 0.9143 and
 fails leak check 3 on `m37`.
+
+## First run (K3)
+
+The fixture gains 23 `temporal_facts` and 60 questions (38 `world_at`, 22 `as_of`).
+
+| Metric | Value | Floor |
+|---|---:|---:|
+| Temporal QA accuracy (`world_at` / `as_of`) | 1.0 / 1.0 | 1.0 |
+| Leak checks (entity, fact and cross-organization) | 170, 0 failures | 0 failures |
+
+The temporal-QA floor started at the `knowledge-graph.md` gate of 0.90 and
+was ratcheted to the first measured accuracy, 1.0. Resolution precision,
+recall and F1 remain 1.0.
 
 Floors only move up. Lowering one needs a ruling in `knowledge-graph.md`.
