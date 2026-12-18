@@ -183,6 +183,10 @@ const TENANT: &[&str] = &[
     "graph_nodes",
     "graph_edges",
     "graph_org_counts",
+    // the knowledge-graph ontology registry (`kg.v1.ontology`): org_id from
+    // birth, triggers from `organization.v1.kg`
+    "kg_classes",
+    "kg_predicates",
     // the principal name timeline (`identity.v1.store`): org_id and both
     // triggers from birth
     "principal_names",
@@ -966,6 +970,8 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         "cost_events",
         "budget_overrides",
         "dispatch_run_halts",
+        "kg_classes",
+        "kg_predicates",
     ];
     let without_people = |l: Lists<'static>| -> Vec<String> {
         problems(&conn, &l)

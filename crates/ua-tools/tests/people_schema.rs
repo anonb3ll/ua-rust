@@ -171,6 +171,9 @@ fn the_legacy_store_through_i6_takes_m1_and_keeps_every_row() {
             ua_org::ORG_APPROVAL_ROLES_PART.name,
             ua_tools::families::memory::ENTITY_INDEX_PART.name,
             ua_tools::families::memory::TIER_PART.name,
+            ua_store::kg::KNOWLEDGE_COLUMNS.name,
+            ua_store::kg::ONTOLOGY_SCHEMA.name,
+            ua_store::kg::ONTOLOGY_TENANT_PART.name,
         ])
         .collect();
     assert_eq!(applied, expected, "only the M1 and post-M1 parts were pending");

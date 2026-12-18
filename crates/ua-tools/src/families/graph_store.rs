@@ -242,7 +242,7 @@ fn caller_scope(ctx: &ToolCtx) -> VisibilityScope {
 /// (`PrincipalKind::User` carrying a UUIDv7 `UserId`). A caller without one
 /// (a label-only person, a legacy credential, an anonymous caller) is refused
 /// `principal_id_required`, and a label is never written there.
-fn verified_writer(ctx: &ToolCtx) -> UaResult<(PrincipalId, AssertedByKind)> {
+pub(crate) fn verified_writer(ctx: &ToolCtx) -> UaResult<(PrincipalId, AssertedByKind)> {
     let label = verified_label(&ctx.caller).ok_or_else(|| {
         UaError::denied("unverified_identity", "graph edge writes require a verified human or agent identity")
     })?;

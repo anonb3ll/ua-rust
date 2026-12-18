@@ -463,6 +463,7 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
     stub_family("agent.graph"),
     stub_family("agent.harness_config"),
     stub_family("agent.journal"),
+    stub_family("agent.kg"),
     stub_family("agent.lifecycle"),
     stub_family("agent.mcp_gateway"),
     stub_family("agent.memory"),

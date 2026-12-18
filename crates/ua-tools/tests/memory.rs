@@ -667,8 +667,9 @@ async fn search_and_get_are_reads_with_access_telemetry_only() {
 
     let r = t.ok(&b1, "memory_search", json!({ "query": "build cache" })).await;
     assert_eq!(r["results"][0]["id"], id.as_str());
-    assert_eq!(r["retrieval"]["graph"]["status"], "disabled");
-    assert!(r["retrieval"]["graph"]["reason"].as_str().unwrap().contains("vault_query"), "{r}");
+    assert_eq!(r["retrieval"]["graph"]["status"], "queried");
+    assert_eq!(r["retrieval"]["graph"]["seed_count"], 1);
+    assert_eq!(r["retrieval"]["graph"]["matched_count"], 0);
     let counted = t.ok(&b1, "memory_get", json!({ "id": id })).await;
 
     // Two accesses counted, nothing else moved.
