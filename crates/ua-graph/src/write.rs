@@ -361,6 +361,11 @@ pub fn graph_node_ensure<R: GraphRepo>(
     repo: &mut R,
     req: EnsureNodeRequest,
 ) -> UaResult<(GraphNodeRow, bool)> {
+    if req.kind == NodeKind::Entity {
+        return Err(UaError::invalid(
+            "entity nodes are written by ua_graph::entity::resolve_or_create, not graph_node_ensure",
+        ));
+    }
     repo.require_org_exists(&req.org_id)?;
     req.provenance.validate()?;
     check_non_default_org_principal(&req.org_id, &req.provenance)?;
