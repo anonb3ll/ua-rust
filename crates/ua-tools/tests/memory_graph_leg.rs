@@ -1056,3 +1056,328 @@ async fn leak_tests_private_notes_private_entities_cross_org_and_hub_cutoff_isol
     );
     assert_eq!(garnet_hub["retrieval"]["graph"]["matched_count"], 0);
 }
+
+#[tokio::test]
+async fn mention_projection_retracts_and_archives_unbacked_keys_on_narrow_edit_delete_supersede_and_expiry() {
+    let h = H::new("2026-06-01T12:00:00+00:00");
+    let a = agent(AGENT_A, DEFAULT_ORG);
+    let b = human();
+
+    let count_live_auto_refers_to = |hub: &ua_tools::Hub, ext_id: &str| -> (Option<String>, i64, i64) {
+        hub.db()
+            .read(|c| {
+                let (node_id, archived_at): (String, Option<String>) = c.query_row(
+                    "SELECT id, archived_at FROM graph_nodes \
+                     WHERE org_id = 'default' AND kind = 'memory_entity' AND external_id = ?1",
+                    params![ext_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let live_edges: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM graph_edges \
+                     WHERE org_id = 'default' AND src_id = ?1 AND kind = 'refers_to' \
+                       AND assertion_scope = ?2 AND valid_to IS NULL",
+                    params![node_id, ua_graph::projection::AUTO_PROJECTION_SCOPE],
+                    |r| r.get(0),
+                )?;
+                let closed_edges: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM graph_edges \
+                     WHERE org_id = 'default' AND src_id = ?1 AND kind = 'refers_to' \
+                       AND assertion_scope = ?2 AND valid_to IS NOT NULL",
+                    params![node_id, ua_graph::projection::AUTO_PROJECTION_SCOPE],
+                    |r| r.get(0),
+                )?;
+                Ok((archived_at, live_edges, closed_edges))
+            })
+            .unwrap()
+    };
+
+    // Canonical entity with aliases for each lifecycle case.
+    h.ok(
+        &b,
+        "kg_entity_upsert",
+        json!({
+            "class": "Project",
+            "label": "secret-codename",
+            "aliases": [
+                "public-bridge-peer",
+                "removable-mention",
+                "kept-mention",
+                "superseded-codename",
+                "deleted-codename",
+                "shared-codename",
+                "expiring-codename"
+            ]
+        }),
+    )
+    .await;
+
+    // Peer org note for bridge checks.
+    let _peer = h
+        .save(
+            &b,
+            json!({
+                "title": "Public bridge peer",
+                "content": "Deployment checklist for project:public-bridge-peer.",
+                "visibility": "org"
+            }),
+        )
+        .await;
+
+    // (a) Org note with [[secret-codename]] updated to visibility = "private".
+    let narrow_note = h
+        .save(
+            &b,
+            json!({
+                "title": "Quartz milestone",
+                "content": "Quartz milestone targets [[secret-codename]].",
+                "visibility": "org"
+            }),
+        )
+        .await;
+    // Live before narrowing, and `a` can inspect & bridge via `secret-codename`.
+    let node_before = h
+        .ok(
+            &a,
+            "graph_node_get",
+            json!({ "kind": "memory_entity", "external_id": "wikilink:secret-codename" }),
+        )
+        .await;
+    assert_eq!(node_before["node"]["external_id"], "wikilink:secret-codename");
+    let (arch_before, live_before, _) = count_live_auto_refers_to(&h.hub, "wikilink:secret-codename");
+    assert!(arch_before.is_none());
+    assert_eq!(live_before, 1);
+
+    h.ok(
+        &b,
+        "memory_save",
+        json!({
+            "id": narrow_note,
+            "content": "Quartz milestone targets [[secret-codename]].",
+            "visibility": "private"
+        }),
+    )
+    .await;
+
+    let err_after_narrow = h
+        .reg
+        .call(
+            &h.hub,
+            &a,
+            "graph_node_get",
+            json!({ "kind": "memory_entity", "external_id": "wikilink:secret-codename" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_after_narrow.code(), "not_found", "narrowed note key must be archived");
+    let (arch_after, live_after, closed_after) =
+        count_live_auto_refers_to(&h.hub, "wikilink:secret-codename");
+    assert!(arch_after.is_some(), "memory_entity row must be archived, not deleted");
+    assert_eq!(live_after, 0, "auto refers_to edge must be retracted");
+    assert_eq!(closed_after, 1, "retracted edge history must be preserved");
+    let search_a = h.ok(&a, "memory_search", json!({ "query": "quartz milestone", "limit": 10 })).await;
+    assert!(search_a["results"].as_array().unwrap().is_empty());
+
+    // (b) Mention removed from an org note while the note stays org-visible.
+    let edit_note = h
+        .save(
+            &b,
+            json!({
+                "title": "Edited org note",
+                "content": "References [[removable-mention]] and [[kept-mention]].",
+                "visibility": "org"
+            }),
+        )
+        .await;
+    assert_eq!(count_live_auto_refers_to(&h.hub, "wikilink:removable-mention").1, 1);
+    assert_eq!(count_live_auto_refers_to(&h.hub, "wikilink:kept-mention").1, 1);
+
+    h.ok(
+        &b,
+        "memory_save",
+        json!({
+            "id": edit_note,
+            "content": "Now references only [[kept-mention]].",
+            "visibility": "org"
+        }),
+    )
+    .await;
+    let err_removed = h
+        .reg
+        .call(
+            &h.hub,
+            &a,
+            "graph_node_get",
+            json!({ "kind": "memory_entity", "external_id": "wikilink:removable-mention" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_removed.code(), "not_found");
+    let (arch_rem, live_rem, closed_rem) = count_live_auto_refers_to(&h.hub, "wikilink:removable-mention");
+    assert!(arch_rem.is_some());
+    assert_eq!(live_rem, 0);
+    assert_eq!(closed_rem, 1);
+    let (arch_kept, live_kept, _) = count_live_auto_refers_to(&h.hub, "wikilink:kept-mention");
+    assert!(arch_kept.is_none());
+    assert_eq!(live_kept, 1);
+
+    // (c1) Note superseded via `supersedes`.
+    let old_note = h
+        .save(
+            &b,
+            json!({
+                "title": "Old design",
+                "content": "Design for [[superseded-codename]].",
+                "visibility": "org"
+            }),
+        )
+        .await;
+    assert_eq!(count_live_auto_refers_to(&h.hub, "wikilink:superseded-codename").1, 1);
+    let _replacement = h
+        .save(
+            &b,
+            json!({
+                "title": "New design",
+                "content": "Design moved to [[kept-mention]].",
+                "supersedes": old_note,
+                "visibility": "org"
+            }),
+        )
+        .await;
+    let err_sup = h
+        .reg
+        .call(
+            &h.hub,
+            &a,
+            "graph_node_get",
+            json!({ "kind": "memory_entity", "external_id": "wikilink:superseded-codename" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_sup.code(), "not_found");
+    let (arch_sup, live_sup, closed_sup) = count_live_auto_refers_to(&h.hub, "wikilink:superseded-codename");
+    assert!(arch_sup.is_some());
+    assert_eq!(live_sup, 0);
+    assert_eq!(closed_sup, 1);
+
+    // (c2) Note deleted (tombstone) via `memory_delete`, then restored via `memory_restore`.
+    let del_note = h
+        .save(
+            &b,
+            json!({
+                "title": "Deletable note",
+                "content": "Notes about [[deleted-codename]].",
+                "visibility": "org"
+            }),
+        )
+        .await;
+    assert_eq!(count_live_auto_refers_to(&h.hub, "wikilink:deleted-codename").1, 1);
+    h.ok(&b, "memory_delete", json!({ "id": del_note })).await;
+    let err_del = h
+        .reg
+        .call(
+            &h.hub,
+            &a,
+            "graph_node_get",
+            json!({ "kind": "memory_entity", "external_id": "wikilink:deleted-codename" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_del.code(), "not_found");
+    let (arch_del, live_del, closed_del) = count_live_auto_refers_to(&h.hub, "wikilink:deleted-codename");
+    assert!(arch_del.is_some());
+    assert_eq!(live_del, 0);
+    assert_eq!(closed_del, 1);
+
+    // Restoring re-backs the key: memory_entity unarchives and a fresh refers_to edge is asserted!
+    h.ok(&b, "memory_restore", json!({ "id": del_note })).await;
+    let restored_node = h
+        .ok(
+            &a,
+            "graph_node_get",
+            json!({ "kind": "memory_entity", "external_id": "wikilink:deleted-codename" }),
+        )
+        .await;
+    assert_eq!(restored_node["node"]["external_id"], "wikilink:deleted-codename");
+    let (arch_res, live_res, closed_res) = count_live_auto_refers_to(&h.hub, "wikilink:deleted-codename");
+    assert!(arch_res.is_none());
+    assert_eq!(live_res, 1);
+    assert_eq!(closed_res, 1, "previous retracted edge remains in history");
+
+    // (d) Two org notes share a key; one goes private -> node and edge stay live.
+    let shared_one = h
+        .save(
+            &b,
+            json!({
+                "title": "Shared note 1",
+                "content": "First note on [[shared-codename]].",
+                "visibility": "org"
+            }),
+        )
+        .await;
+    let _shared_two = h
+        .save(
+            &a,
+            json!({
+                "title": "Shared note 2",
+                "content": "Second note on [[shared-codename]].",
+                "visibility": "org"
+            }),
+        )
+        .await;
+    h.ok(
+        &b,
+        "memory_save",
+        json!({
+            "id": shared_one,
+            "content": "First note on [[shared-codename]].",
+            "visibility": "private"
+        }),
+    )
+    .await;
+    let shared_node = h
+        .ok(
+            &a,
+            "graph_node_get",
+            json!({ "kind": "memory_entity", "external_id": "wikilink:shared-codename" }),
+        )
+        .await;
+    assert_eq!(shared_node["node"]["external_id"], "wikilink:shared-codename");
+    let (arch_sh, live_sh, closed_sh) = count_live_auto_refers_to(&h.hub, "wikilink:shared-codename");
+    assert!(arch_sh.is_none());
+    assert_eq!(live_sh, 1);
+    assert_eq!(closed_sh, 0);
+
+    // (e) Expired org note pruned on batch `project_org_mentions` at a later timestamp.
+    let _exp_note = h
+        .save(
+            &b,
+            json!({
+                "title": "Expiring note",
+                "content": "Short-lived note for [[expiring-codename]].",
+                "expires_at": "2026-06-02T00:00:00+00:00",
+                "visibility": "org"
+            }),
+        )
+        .await;
+    assert_eq!(count_live_auto_refers_to(&h.hub, "wikilink:expiring-codename").1, 1);
+    let report = h
+        .hub
+        .db()
+        .write(|tx| {
+            ua_graph::projection::project_org_mentions(
+                tx,
+                DEFAULT_ORG,
+                "2026-06-03T00:00:00+00:00",
+                ua_graph::projection::DEFAULT_ORG_PROJECTION_LIMIT,
+                0,
+                0,
+                0,
+            )
+        })
+        .unwrap();
+    assert!(report.nodes_archived >= 1, "expired key must be archived by batch projection: {report:?}");
+    let (arch_exp, live_exp, closed_exp) = count_live_auto_refers_to(&h.hub, "wikilink:expiring-codename");
+    assert!(arch_exp.is_some());
+    assert_eq!(live_exp, 0);
+    assert_eq!(closed_exp, 1);
+}

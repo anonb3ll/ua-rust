@@ -14,6 +14,7 @@
 //! (`families/graph_store.rs`) before calling here.
 
 pub mod entity;
+pub mod facts;
 pub mod ontology;
 pub mod projection;
 pub mod query;

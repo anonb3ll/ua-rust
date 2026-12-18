@@ -22,6 +22,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use ua_core::{UaError, UaResult};
 use ua_graph::entity::{self, EntityInput, EntityWriter, ResolveRequest};
+use ua_graph::facts::{
+    self, AssertFactRequest, FactWriter, ReadFactsRequest, ReviewFactRequest, SourceInput,
+};
 use ua_graph::ontology::{
     self, Cardinality, ClassDraft, DefinitionKind, Lifecycle, ListFilter, PredicateDraft, Writer,
 };
@@ -45,6 +48,8 @@ pub fn schema_parts() -> Vec<Part> {
         ua_store::kg::ONTOLOGY_TENANT_PART.into(),
         ua_store::kg::ALIASES_SCHEMA.into(),
         ua_store::kg::ALIASES_TENANT_PART.into(),
+        ua_store::kg::FACTS_SCHEMA.into(),
+        ua_store::kg::FACTS_TENANT_PART.into(),
     ]
 }
 
@@ -313,6 +318,199 @@ async fn handle_entity_upsert(ctx: ToolCtx, a: EntityUpsertArgs) -> UaResult<Val
         .await
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FactSourceArg {
+    /// Episode node id supporting the fact, 1-128 bytes.
+    pub episode_id: String,
+    /// Evidence span as a JSON object (default `{}`).
+    pub span: Option<Value>,
+    /// Extractor name (`structural`, `model`, or another). `model` caps the aggregated confidence at 0.99 and is never auto-accepted.
+    pub extractor: String,
+    /// Extractor version, 1-64 bytes.
+    pub extractor_version: String,
+    /// Source confidence in [0, 1].
+    pub confidence: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FactAssertArgs {
+    /// Subject entity node id or external id (`<Class>:<ULID>`); must be visible to the caller.
+    pub subject: String,
+    /// Published predicate name.
+    pub predicate: String,
+    /// Object entity node id or external id, for an entity-valued predicate.
+    pub object: Option<String>,
+    /// Literal value, for a literal-valued predicate.
+    pub literal: Option<Value>,
+    /// World-time start (RFC 3339): when the fact became true in the world.
+    pub world_from: Option<String>,
+    /// World-time end (RFC 3339): when the fact stopped being true in the world.
+    pub world_to: Option<String>,
+    /// Confidence for a direct assertion without sources, in [0, 1] (default `1.0`).
+    pub confidence: Option<f64>,
+    /// Evidence sources (at most 64); with sources the confidence is `1 - Π(1 - c_i)` over them, capped at 0.99 for `model` extraction.
+    #[serde(default)]
+    pub sources: Vec<FactSourceArg>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FactReviewArgs {
+    /// Id of a proposed fact (an entity fact edge id or a literal fact id).
+    pub fact_id: String,
+    /// `accept` or `reject`.
+    pub decision: String,
+    /// Optional reason recorded with a rejection.
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FactsReadArgs {
+    /// Subject entity node id or external id.
+    pub subject: Option<String>,
+    /// Predicate name or id.
+    pub predicate: Option<String>,
+    /// Object entity node id or external id, for entity-valued facts.
+    pub object: Option<String>,
+    /// Literal value filter, for literal-valued facts.
+    pub literal: Option<Value>,
+    /// Record-time view (RFC 3339): facts ua believed at that instant.
+    pub as_of: Option<String>,
+    /// World-time view (RFC 3339): facts true at that instant.
+    pub world_at: Option<String>,
+    /// Include proposed facts in addition to active ones (default `false`).
+    #[serde(default)]
+    pub include_proposed: bool,
+    /// Maximum facts returned, 1-200 (default 100).
+    pub limit: Option<usize>,
+}
+
+async fn handle_fact_assert(ctx: ToolCtx, a: FactAssertArgs) -> UaResult<Value> {
+    let (principal, kind) = verified_writer(&ctx)?;
+    let writer =
+        FactWriter { principal, kind, source_kind: SourceKind::Tool, source_ref: "kg_fact_assert".into() };
+    let org_id = ctx.caller.org_id.clone();
+    let scope = caller_scope(&ctx);
+    let sources = a
+        .sources
+        .into_iter()
+        .map(|s| SourceInput {
+            episode_id: s.episode_id,
+            span: s.span,
+            extractor: s.extractor,
+            extractor_version: s.extractor_version,
+            confidence: s.confidence,
+        })
+        .collect();
+    let ctx2 = ctx.clone();
+    ctx.hub
+        .db()
+        .write_async(move |tx| {
+            // Operator authority (or an organization owner/admin person
+            // session) writes an active fact; other callers write proposed.
+            let curator = ua_org::authz::require_org_operator(
+                tx,
+                ctx2.hub.cfg(),
+                &ctx2.caller,
+                ua_org::authz::OrgRole::OrgAdmin,
+                &org_id,
+            )
+            .is_ok();
+            let out = facts::assert_fact(
+                tx,
+                AssertFactRequest {
+                    org_id: org_id.clone(),
+                    subject: a.subject,
+                    predicate: a.predicate,
+                    object: a.object,
+                    value: a.literal,
+                    world_from: a.world_from,
+                    world_to: a.world_to,
+                    confidence: a.confidence,
+                    sources,
+                    writer,
+                    scope,
+                    curator,
+                },
+            )?;
+            Ok(json!(out))
+        })
+        .await
+}
+
+async fn handle_fact_review(ctx: ToolCtx, a: FactReviewArgs) -> UaResult<Value> {
+    let accept = match a.decision.trim() {
+        "accept" => true,
+        "reject" => false,
+        other => {
+            return Err(UaError::invalid(format!(
+                "decision must be \"accept\" or \"reject\", not {other:?}"
+            )));
+        }
+    };
+    let (principal, kind) = verified_writer(&ctx)?;
+    let actor =
+        FactWriter { principal, kind, source_kind: SourceKind::Tool, source_ref: "kg_fact_review".into() };
+    let org_id = ctx.caller.org_id.clone();
+    let scope = caller_scope(&ctx);
+    let ctx2 = ctx.clone();
+    ctx.hub
+        .db()
+        .write_async(move |tx| {
+            // Reviewer authority: operator, or an organization owner/admin
+            // person session, re-read inside the transaction.
+            ua_org::authz::require_org_operator(
+                tx,
+                ctx2.hub.cfg(),
+                &ctx2.caller,
+                ua_org::authz::OrgRole::OrgAdmin,
+                &org_id,
+            )?;
+            let out = facts::review_fact(
+                tx,
+                ReviewFactRequest {
+                    org_id: org_id.clone(),
+                    fact_id: a.fact_id,
+                    accept,
+                    reason: a.reason,
+                    actor,
+                    scope,
+                },
+            )?;
+            Ok(json!(out))
+        })
+        .await
+}
+
+async fn handle_facts(ctx: ToolCtx, a: FactsReadArgs) -> UaResult<Value> {
+    let org_id = ctx.caller.org_id.clone();
+    let scope = caller_scope(&ctx);
+    ctx.hub
+        .db()
+        .read_async(move |conn| {
+            let facts = facts::read_facts(
+                conn,
+                ReadFactsRequest {
+                    org_id,
+                    subject: a.subject,
+                    predicate: a.predicate,
+                    object: a.object,
+                    value: a.literal,
+                    as_of: a.as_of,
+                    world_at: a.world_at,
+                    include_proposed: a.include_proposed,
+                    scope,
+                    limit: a.limit,
+                },
+            )?;
+            Ok(json!({ "facts": facts }))
+        })
+        .await
+}
+
 pub fn register(r: &mut Registry) {
     r.add(
         tool(
@@ -355,5 +553,30 @@ pub fn register(r: &mut Registry) {
             handle_entity_upsert,
         )
         .family(FAMILY),
+    );
+    r.add(
+        tool(
+            "kg_fact_assert",
+            "Assert a knowledge-graph fact about a visible entity: a published predicate, an entity object or a literal value validated against the predicate's domain, range and datatype, optional world time and evidence sources. Operator authority (or an organization owner/admin) and predicates with `auto_accept` write an active fact; other callers write a proposed fact for review. Confidence is given directly or computed as noisy-or over sources (capped at 0.99 for model extraction). A `cardinality = one` conflict invalidates an older-world-time active fact bitemporally or routes a proposed `contradicts` edge / proposed fact. Returns {fact, invalidated, contradiction, contradiction_edge_id}.",
+            handle_fact_assert,
+        )
+        .family(FAMILY),
+    );
+    r.add(
+        tool(
+            "kg_fact_review",
+            "Accept or reject a proposed knowledge-graph fact in the caller's organization. Needs reviewer authority (operator, or an organization owner/admin); a reviewer cannot review a fact they asserted. Acceptance closes the proposed row and writes an active successor row with its live sources copied; rejection closes the proposed row (`agent.kg.fact_invalidated`). Returns {decision, fact, accepted_from}.",
+            handle_fact_review,
+        )
+        .family(FAMILY),
+    );
+    r.add(
+        tool(
+            "kg_facts",
+            "Read knowledge-graph facts of the caller's organization, filtered by subject, predicate, object, literal value, record time (`as_of`) and world time (`world_at`). Only facts whose endpoints are visible are returned; source rows are visible only when their episode node is visible, and a fact whose sources are all hidden is hidden. Returns {facts}.",
+            handle_facts,
+        )
+        .family(FAMILY)
+        .read_only(),
     );
 }

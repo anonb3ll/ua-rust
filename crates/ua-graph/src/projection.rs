@@ -36,8 +36,8 @@ use crate::types::{
     PrincipalId, Provenance, SOURCE_REF_MAX_BYTES, SourceKind, Visibility,
 };
 use crate::write::{
-    AssertEdgeRequest, CycleCheckPolicy, EnsureNodeRequest, RetractEdgeRequest, assert_edge,
-    graph_node_ensure, retract_edge,
+    AssertEdgeRequest, CycleCheckPolicy, EnsureNodeRequest, FieldPatch, RetractEdgeRequest,
+    UpdateNodeRequest, assert_edge, graph_node_ensure, graph_node_update, retract_edge,
 };
 
 /// `assertion_scope` stamped on automatically reconciled `refers_to` edges so
@@ -58,10 +58,25 @@ pub const DEFAULT_ENTITY_RECONCILE_LIMIT: usize = 256;
 pub struct ProjectionReport {
     pub keys_seen: usize,
     pub nodes_created: usize,
+    pub nodes_unarchived: usize,
+    pub nodes_archived: usize,
     pub edges_created: usize,
     pub edges_retracted: usize,
     pub resolved: usize,
     pub unresolved: usize,
+}
+
+impl ProjectionReport {
+    fn merge(&mut self, other: Self) {
+        self.keys_seen += other.keys_seen;
+        self.nodes_created += other.nodes_created;
+        self.nodes_unarchived += other.nodes_unarchived;
+        self.nodes_archived += other.nodes_archived;
+        self.edges_created += other.edges_created;
+        self.edges_retracted += other.edges_retracted;
+        self.resolved += other.resolved;
+        self.unresolved += other.unresolved;
+    }
 }
 
 /// Canonical `graph_nodes.external_id` (`"<kind>:<value>"`) for a
@@ -250,7 +265,7 @@ pub fn project_mention_keys(
         let display = (value.len() <= DISPLAY_LABEL_MAX_BYTES).then(|| value.to_string());
         let prov = mirror_provenance(&ext_id);
 
-        let (node, created) = graph_node_ensure(
+        let (mut node, created) = graph_node_ensure(
             tx,
             EnsureNodeRequest {
                 org_id: org_id.to_string(),
@@ -268,6 +283,27 @@ pub fn project_mention_keys(
         )?;
         if created {
             report.nodes_created += 1;
+        } else if node.archived_at.is_some() {
+            let (updated, changed) = graph_node_update(
+                tx,
+                UpdateNodeRequest {
+                    org_id: org_id.to_string(),
+                    node_id: node.id.clone(),
+                    actor: PrincipalId::system(),
+                    actor_kind: AssertedByKind::System,
+                    visibility: None,
+                    team_id: FieldPatch::Unchanged,
+                    owner_type: FieldPatch::Unchanged,
+                    owner_id: FieldPatch::Unchanged,
+                    display_label: FieldPatch::Unchanged,
+                    meta_json: None,
+                    archived_at: FieldPatch::Clear,
+                },
+            )?;
+            node = updated;
+            if changed {
+                report.nodes_unarchived += 1;
+            }
         }
 
         let target = resolve_mention_to_org_entity(tx, org_id, kind, value)?;
@@ -343,8 +379,59 @@ pub fn project_mention_keys(
     Ok(report)
 }
 
+fn archive_unbacked_memory_entity_node(
+    tx: &mut WriteTx<'_>,
+    org_id: &str,
+    node_id: &str,
+    report: &mut ProjectionReport,
+) -> UaResult<()> {
+    let existing = kg::live_refers_to_edges(tx, org_id, node_id, AUTO_PROJECTION_SCOPE)?;
+    for (edge_id, _) in existing {
+        retract_edge(
+            tx,
+            RetractEdgeRequest {
+                org_id: org_id.to_string(),
+                edge_id,
+                retractor: PrincipalId::system(),
+                retractor_kind: AssertedByKind::System,
+                valid_to: None,
+                generic: false,
+            },
+        )?;
+        report.edges_retracted += 1;
+    }
+    let (_, changed) = graph_node_update(
+        tx,
+        UpdateNodeRequest {
+            org_id: org_id.to_string(),
+            node_id: node_id.to_string(),
+            actor: PrincipalId::system(),
+            actor_kind: AssertedByKind::System,
+            visibility: None,
+            team_id: FieldPatch::Unchanged,
+            owner_type: FieldPatch::Unchanged,
+            owner_id: FieldPatch::Unchanged,
+            display_label: FieldPatch::Unchanged,
+            meta_json: None,
+            archived_at: FieldPatch::Set(ua_core::time::now()),
+        },
+    )?;
+    if changed {
+        report.nodes_archived += 1;
+    }
+    Ok(())
+}
+
 /// Project all live mention keys of one note if (and only if) that note is
-/// live, non-deleted, non-superseded, non-expired, and `org`-visible.
+/// live, non-deleted, non-superseded, non-expired, and `org`-visible, AND
+/// retract `auto:mention_projection` `refers_to` edges + archive any live
+/// `memory_entity` node in `org_id` that no longer has any live, `org`-visible
+/// backing note.
+///
+/// Unbacked nodes are pruned before projecting new keys (handling visibility
+/// narrowing, mention removal where `memory_entities::replace_for_note`
+/// replaces prior rows, superseding, deletion, and expiry) so pruning cannot
+/// be blocked by node/edge quota ceilings.
 pub fn project_note_mentions(
     tx: &mut WriteTx<'_>,
     org_id: &str,
@@ -354,15 +441,31 @@ pub fn project_note_mentions(
     max_edges_per_org: u64,
     max_live_edges_per_node: u64,
 ) -> UaResult<ProjectionReport> {
-    let keys = kg::live_org_note_mentions(tx, org_id, note_id, now)?;
-    if keys.is_empty() {
-        return Ok(ProjectionReport::default());
+    let mut report = ProjectionReport::default();
+    let unbacked = kg::unbacked_live_memory_entity_nodes(tx, org_id, now, DEFAULT_ORG_PROJECTION_LIMIT)?;
+    for node_id in unbacked {
+        archive_unbacked_memory_entity_node(tx, org_id, &node_id, &mut report)?;
     }
-    project_mention_keys(tx, org_id, &keys, max_nodes_per_org, max_edges_per_org, max_live_edges_per_node)
+
+    let live_keys = kg::live_org_note_mentions(tx, org_id, note_id, now)?;
+    if !live_keys.is_empty() {
+        let projected = project_mention_keys(
+            tx,
+            org_id,
+            &live_keys,
+            max_nodes_per_org,
+            max_edges_per_org,
+            max_live_edges_per_node,
+        )?;
+        report.merge(projected);
+    }
+    Ok(report)
 }
 
 /// Batch-project distinct live `org`-backed mention keys of `org_id` into
-/// `memory_entity` nodes and reconcile their `refers_to` edges.
+/// `memory_entity` nodes, reconcile their `refers_to` edges, and prune any
+/// live `memory_entity` nodes that are no longer backed by a live,
+/// `org`-visible note (e.g. after expiry or out-of-band updates).
 pub fn project_org_mentions(
     tx: &mut WriteTx<'_>,
     org_id: &str,
@@ -372,11 +475,24 @@ pub fn project_org_mentions(
     max_edges_per_org: u64,
     max_live_edges_per_node: u64,
 ) -> UaResult<ProjectionReport> {
-    let keys = kg::distinct_live_org_mentions(tx, org_id, now, limit)?;
-    if keys.is_empty() {
-        return Ok(ProjectionReport::default());
+    let mut report = ProjectionReport::default();
+    let unbacked = kg::unbacked_live_memory_entity_nodes(tx, org_id, now, limit)?;
+    for node_id in unbacked {
+        archive_unbacked_memory_entity_node(tx, org_id, &node_id, &mut report)?;
     }
-    project_mention_keys(tx, org_id, &keys, max_nodes_per_org, max_edges_per_org, max_live_edges_per_node)
+    let keys = kg::distinct_live_org_mentions(tx, org_id, now, limit)?;
+    if !keys.is_empty() {
+        let projected = project_mention_keys(
+            tx,
+            org_id,
+            &keys,
+            max_nodes_per_org,
+            max_edges_per_org,
+            max_live_edges_per_node,
+        )?;
+        report.merge(projected);
+    }
+    Ok(report)
 }
 
 /// Incrementally reconcile live `org`-backed mention keys whose value or

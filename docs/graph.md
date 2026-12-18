@@ -192,13 +192,32 @@ the generic node tools: `external_id` is `<Class>:<ULID>`, and names live in
 rather than deleted, keys unique among an organization's live keys and only
 on organization-visible entities).
 
+Facts (K3) are written only by `ua-graph`'s `facts` module, never by the
+generic edge tools. An entity-valued fact is a `graph_edges(kind = 'fact')`
+row whose `assertion_scope` carries the predicate id; a literal-valued fact
+lives in `kg_literals`, and evidence in `graph_edge_sources` (`kg.v3.facts`,
+with the `organization.v1.kg_facts` tenant triggers). Both tables are closed
+once, never edited or deleted; sources are closed when their episode is
+replaced. Invalidation closes the old row's record time and inserts a
+replacement row; a same/older-start contradiction between entity facts writes
+a proposed `contradicts` edge between the two object entities (a literal
+carries a `meta_json.contradicts_facts` note instead). Ledger channels
+`agent.kg.fact_asserted`, `agent.kg.fact_accepted` and
+`agent.kg.fact_invalidated` land on the affected organization's ledger and,
+outside the default organization, carry ids and counts only.
+
 `refers_to` edges (K5 Slice 2, #3147) are domain-owned (`memory_entity → entity`
 only; never generic-assertable). `ua-graph`'s `projection` module projects
 distinct live `(kind, value)` keys backed by at least one live, `org`-visible
 memory note into `memory_entity` nodes (`external_id = <kind>:<value>`,
 `visibility = 'org'`, `source_kind = 'mirror'`) and reconciles
 `auto:mention_projection` `refers_to` edges to canonical, `org`-visible
-`entity` nodes; private-only mention keys are never projected.
+`entity` nodes; private-only mention keys are never projected. When a backing
+note narrows to `private`, loses a mention, is superseded/deleted, or expires
+with no other live `org`-visible backing note, projection retracts its
+`auto:mention_projection` `refers_to` edges (`valid_to = now`) and archives
+the unbacked `memory_entity` node via `graph_node_update` (unarchiving it if
+later re-backed by a live `org`-visible note).
 
 ## Provenance and temporal validity
 
