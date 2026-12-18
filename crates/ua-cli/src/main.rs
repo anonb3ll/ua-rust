@@ -357,26 +357,85 @@ fn confirm_on_tty(label: &str) -> bool {
 /// How long a shutdown waits for open connections and background tasks.
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Wait for SIGINT (Ctrl-C) or, on Unix, SIGTERM (service managers,
-/// containers). Returns the signal's name.
-async fn shutdown_signal() -> &'static str {
+/// Pre-registered OS signal listeners for graceful shutdown and hard
+/// second-signal exit (`#3161`).
+///
+/// Calling [`ShutdownSignals::register`] installs the Unix `SIGTERM`/`SIGINT`
+/// handlers synchronously *before* `ua_server::serve_http_on` binds and logs
+/// `"hub listening"`, so a signal delivered immediately on readiness always
+/// triggers graceful drain instead of the default OS termination disposition.
+/// Reusing the same registered stream for the second signal also avoids
+/// dropping a rapid double-signal between the first and second waits.
+struct ShutdownSignals {
     #[cfg(unix)]
-    let term = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut s) => {
-                s.recv().await;
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "cannot listen for SIGTERM; only Ctrl-C stops the hub gracefully");
-                std::future::pending::<()>().await;
+    term: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    int: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignals {
+    fn register() -> Self {
+        #[cfg(unix)]
+        {
+            let term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    tracing::warn!(error = %e, "cannot listen for SIGTERM; only Ctrl-C stops the hub gracefully");
+                    None
+                }
+            };
+            let int = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    tracing::warn!(error = %e, "cannot listen for SIGINT; falling back to ctrl_c");
+                    None
+                }
+            };
+            Self { term, int }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    /// Wait for SIGINT (Ctrl-C) or, on Unix, SIGTERM (service managers,
+    /// containers). Returns the signal's name.
+    async fn recv(&mut self) -> &'static str {
+        #[cfg(unix)]
+        {
+            let term = async {
+                match self.term.as_mut() {
+                    Some(s) => {
+                        if s.recv().await.is_none() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            let int = async {
+                match self.int.as_mut() {
+                    Some(s) => {
+                        if s.recv().await.is_none() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    None => {
+                        let _ = tokio::signal::ctrl_c().await;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = int => "SIGINT",
+                _ = term => "SIGTERM",
             }
         }
-    };
-    #[cfg(not(unix))]
-    let term = std::future::pending::<()>();
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => "SIGINT",
-        _ = term => "SIGTERM",
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+            "SIGINT"
+        }
     }
 }
 
@@ -799,16 +858,20 @@ async fn run_cmd(
                                     Err(e) => tracing::warn!(error = %e, "could not reconcile routine fires"),
                                 }
                             }));
+                            // Register SIGTERM/SIGINT handlers synchronously *before*
+                            // binding or logging "hub listening" so an immediate signal
+                            // on readiness always drains cleanly (#3161).
+                            let mut signals = ShutdownSignals::register();
                             let signal_ct = ct.clone();
                             tokio::spawn(async move {
-                                let which = shutdown_signal().await;
+                                let which = signals.recv().await;
                                 tracing::info!(
                                     signal = which,
                                     "shutting down: draining connections and background tasks"
                                 );
                                 signal_ct.cancel();
                                 // A second signal does not wait for the drain.
-                                let again = shutdown_signal().await;
+                                let again = signals.recv().await;
                                 let killed = ua_tools::families::dispatch::executor::kill_live_groups();
                                 tracing::warn!(
                                     signal = again,
