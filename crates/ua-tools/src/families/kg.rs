@@ -318,7 +318,7 @@ pub struct FactAssertArgs {
     /// Object entity node id or external id, for an entity-valued predicate.
     pub object: Option<String>,
     /// Literal value, for a literal-valued predicate.
-    pub value: Option<Value>,
+    pub literal: Option<Value>,
     /// World-time start (RFC 3339): when the fact became true in the world.
     pub world_from: Option<String>,
     /// World-time end (RFC 3339): when the fact stopped being true in the world.
@@ -351,7 +351,7 @@ pub struct FactsReadArgs {
     /// Object entity node id or external id, for entity-valued facts.
     pub object: Option<String>,
     /// Literal value filter, for literal-valued facts.
-    pub value: Option<Value>,
+    pub literal: Option<Value>,
     /// Record-time view (RFC 3339): facts ua believed at that instant.
     pub as_of: Option<String>,
     /// World-time view (RFC 3339): facts true at that instant.
@@ -401,7 +401,7 @@ async fn handle_fact_assert(ctx: ToolCtx, a: FactAssertArgs) -> UaResult<Value> 
                     subject: a.subject,
                     predicate: a.predicate,
                     object: a.object,
-                    value: a.value,
+                    value: a.literal,
                     world_from: a.world_from,
                     world_to: a.world_to,
                     confidence: a.confidence,
@@ -473,7 +473,7 @@ async fn handle_facts(ctx: ToolCtx, a: FactsReadArgs) -> UaResult<Value> {
                     subject: a.subject,
                     predicate: a.predicate,
                     object: a.object,
-                    value: a.value,
+                    value: a.literal,
                     as_of: a.as_of,
                     world_at: a.world_at,
                     include_proposed: a.include_proposed,

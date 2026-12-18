@@ -223,7 +223,7 @@ async fn predicate_domain_range_and_literal_types_are_enforced() {
 
     // Wrong shape: entity predicate given a value, literal predicate given an object.
     assert!(
-        bad(json!({ "subject": proj, "predicate": "depends_on_service", "value": "x" }))
+        bad(json!({ "subject": proj, "predicate": "depends_on_service", "literal": "x" }))
             .await
             .contains("invalid_endpoint_class")
     );
@@ -248,14 +248,15 @@ async fn predicate_domain_range_and_literal_types_are_enforced() {
         seed_predicate(&hub, "default", name, "Thing", None, Some(datatype), "many", false);
         if *name != "tag_json" {
             assert!(
-                bad(json!({ "subject": proj, "predicate": name, "value": bad_value }))
+                bad(json!({ "subject": proj, "predicate": name, "literal": bad_value }))
                     .await
                     .contains("invalid_endpoint_class"),
                 "{name} should refuse {bad_value}"
             );
         }
         let got =
-            assert_fact(&reg, &hub, &op, json!({ "subject": proj, "predicate": name, "value": good })).await;
+            assert_fact(&reg, &hub, &op, json!({ "subject": proj, "predicate": name, "literal": good }))
+                .await;
         assert_eq!(got["fact"]["kind"], "literal", "{name}");
         assert_eq!(got["fact"]["value"], *good, "{name}");
     }
@@ -265,11 +266,11 @@ async fn predicate_domain_range_and_literal_types_are_enforced() {
         &reg,
         &hub,
         &op,
-        json!({ "subject": svc, "predicate": "homepage", "value": "https://example.com/billing" }),
+        json!({ "subject": svc, "predicate": "homepage", "literal": "https://example.com/billing" }),
     )
     .await;
     assert!(
-        bad(json!({ "subject": svc, "predicate": "homepage", "value": "nope" }))
+        bad(json!({ "subject": svc, "predicate": "homepage", "literal": "nope" }))
             .await
             .contains("invalid_endpoint_class")
     );
@@ -288,7 +289,7 @@ async fn predicate_domain_range_and_literal_types_are_enforced() {
         })
         .unwrap();
     assert!(
-        bad(json!({ "subject": "TASK1", "predicate": "tag_string", "value": "x" }))
+        bad(json!({ "subject": "TASK1", "predicate": "tag_string", "literal": "x" }))
             .await
             .contains("invalid_endpoint_class")
     );
@@ -369,20 +370,20 @@ async fn world_time_and_record_time_filter_independently() {
         &hub,
         &op,
         json!({
-            "subject": proj, "predicate": "started_on", "value": "2026-01-02",
+            "subject": proj, "predicate": "started_on", "literal": "2026-01-02",
             "world_from": "2026-01-02T00:00:00Z"
         }),
     )
     .await;
     assert_eq!(lit["fact"]["kind"], "literal");
     assert_eq!(
-        count(json!({ "subject": proj, "predicate": "started_on", "value": "2026-01-02",
+        count(json!({ "subject": proj, "predicate": "started_on", "literal": "2026-01-02",
                       "world_at": "2026-01-03T00:00:00Z" }))
         .await,
         1
     );
     assert_eq!(
-        count(json!({ "subject": proj, "predicate": "started_on", "value": "2026-01-02",
+        count(json!({ "subject": proj, "predicate": "started_on", "literal": "2026-01-02",
                       "world_at": "2026-01-01T00:00:00Z" }))
         .await,
         0
@@ -1018,7 +1019,7 @@ async fn same_or_older_starts_route_contradictions_instead_of_invalidating() {
         &reg,
         &hub,
         &op,
-        json!({ "subject": proj, "predicate": "started_on", "value": "2026-01-01",
+        json!({ "subject": proj, "predicate": "started_on", "literal": "2026-01-01",
                 "world_from": "2026-01-01T00:00:00Z" }),
     )
     .await;
@@ -1027,7 +1028,7 @@ async fn same_or_older_starts_route_contradictions_instead_of_invalidating() {
         &reg,
         &hub,
         &op,
-        json!({ "subject": proj, "predicate": "started_on", "value": "2026-02-01",
+        json!({ "subject": proj, "predicate": "started_on", "literal": "2026-02-01",
                 "world_from": "2026-01-01T00:00:00Z" }),
     )
     .await;
