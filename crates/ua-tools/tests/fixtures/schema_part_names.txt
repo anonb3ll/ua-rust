@@ -210,3 +210,5 @@ kg.v1.ontology
 organization.v1.kg
 kg.v2.aliases
 organization.v1.kg_aliases
+kg.v3.facts
+organization.v1.kg_facts
