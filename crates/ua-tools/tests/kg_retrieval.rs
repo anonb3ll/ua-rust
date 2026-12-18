@@ -804,3 +804,127 @@ async fn kg_search_p95_under_150ms_at_100k_facts() {
     );
     assert!(p95 <= 150.0, "p95 {p95:.2}ms exceeded 150ms floor at 100k facts");
 }
+
+/// Regression test (#460 blocking #2): `list_node_literals` must enforce
+/// live-source episode visibility BEFORE `LIMIT` in SQL so hidden-sourced
+/// literals cannot crowd out visible literals in `context_pack`, `kg_search`,
+/// or `kg_entity_timeline`.
+#[tokio::test]
+async fn hidden_sourced_literals_do_not_crowd_out_visible_literals() {
+    let (hub, _dir) = hub_with_model(None);
+    let reg = builtin_registry();
+    let op = operator();
+    let alice = agent("alice-1");
+    let bob = agent("bob-1");
+
+    // Publish a cardinality=many literal predicate so one org entity can carry
+    // 12 older private-sourced literals + 1 newer visible literal concurrently.
+    reg.call(
+        &hub,
+        &op,
+        "kg_ontology_publish",
+        json!({
+            "predicates": [{
+                "name": "endpoint_url",
+                "domain_class": "Service",
+                "range_datatype": "url",
+                "cardinality": "many",
+                "auto_accept": true
+            }]
+        }),
+    )
+    .await
+    .unwrap();
+
+    let svc = reg
+        .call(&hub, &op, "kg_entity_upsert", json!({ "class": "Service", "label": "CrowdGuardSvc" }))
+        .await
+        .unwrap()["entity"]
+        .clone();
+
+    seed_episode(
+        &hub,
+        DEFAULT_ORG,
+        "ep-priv-crowd",
+        "priv:alice:crowd",
+        "private",
+        Some(("agent", "alice-1")),
+    );
+
+    // Seed 12 older active literals sourced ONLY from Alice's private episode
+    // (more than context_pack's LIMIT 10 and timeline's tight LIMIT 1).
+    for i in 0..12 {
+        reg.call(
+            &hub,
+            &alice,
+            "kg_fact_assert",
+            json!({
+                "subject": svc["id"],
+                "predicate": "endpoint_url",
+                "value": format!("https://secret-{i:02}.internal.example.com"),
+                "world_from": format!("2026-01-{:02}T00:00:00Z", i + 1),
+                "sources": [{
+                    "episode_id": "ep-priv-crowd",
+                    "extractor": "structural",
+                    "extractor_version": "1.0",
+                    "confidence": 0.9
+                }]
+            }),
+        )
+        .await
+        .unwrap();
+    }
+
+    // Seed 1 newer visible org literal with no hidden sources.
+    reg.call(
+        &hub,
+        &op,
+        "kg_fact_assert",
+        json!({
+            "subject": svc["id"],
+            "predicate": "endpoint_url",
+            "value": "https://visible-public.example.com",
+            "world_from": "2026-02-01T00:00:00Z"
+        }),
+    )
+    .await
+    .unwrap();
+
+    // 1. context_pack (LIMIT 10 per entity): Bob must see the visible literal,
+    //    never crowded out by Alice's 12 older hidden-sourced literals.
+    let pack = reg
+        .call(&hub, &bob, "context_pack", json!({ "query": "CrowdGuardSvc", "budget": 4000 }))
+        .await
+        .unwrap();
+    let pack_str = pack.to_string();
+    assert!(pack_str.contains("https://visible-public.example.com"), "visible literal crowded out: {pack}");
+    assert!(!pack_str.contains("secret-"), "hidden literal leaked into context_pack: {pack}");
+
+    // 2. kg_entity_timeline with tight limit=1: Bob must still receive the 1 visible literal.
+    let tl = reg
+        .call(
+            &hub,
+            &bob,
+            "kg_entity_timeline",
+            json!({ "entity": svc["id"], "limit": 1, "include_proposed": true }),
+        )
+        .await
+        .unwrap();
+    let tl_facts = tl["facts"].as_array().unwrap();
+    assert_eq!(tl_facts.len(), 1, "hidden literals crowded out timeline limit=1: {tl}");
+    assert_eq!(tl_facts[0]["value"], json!("https://visible-public.example.com"));
+
+    // 3. kg_search: Bob sees the visible literal and zero hidden literals.
+    let search = reg
+        .call(
+            &hub,
+            &bob,
+            "kg_search",
+            json!({ "query": "CrowdGuardSvc", "max_results": 5, "include_proposed": true }),
+        )
+        .await
+        .unwrap();
+    let search_str = search.to_string();
+    assert!(search_str.contains("https://visible-public.example.com"), "{search}");
+    assert!(!search_str.contains("secret-"), "hidden literal leaked into kg_search: {search}");
+}

@@ -423,11 +423,14 @@ fn resolution_section(fx: &Fixture, landed: &[Landed], candidate_checks: Value) 
         .collect();
 
     // A mention is right when it agrees with every earlier mention: same
-    // entity exactly when same truth.
+    // entity exactly when same truth. A scored mention is judged against
+    // scored mentions only, as the pairwise score is, so an unscored miss is
+    // not charged to it.
+    let unscored = |i: usize| UNSCORED_CATEGORIES.contains(&fx.mentions[i].category.as_str());
     let mut by_category: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
     let mut wrong = Vec::new();
     for (i, m) in fx.mentions.iter().enumerate() {
-        let ok = (0..i).all(|j| {
+        let ok = (0..i).filter(|&j| unscored(i) || !unscored(j)).all(|j| {
             (landed[i].entity == landed[j].entity) == (fx.mentions[i].truth == fx.mentions[j].truth)
         });
         let e = by_category.entry(m.category.as_str()).or_default();
@@ -518,13 +521,60 @@ async fn leak_section(
             }
         }
     }
-    // 3. Retrieval leak checks (K6): `kg_search` never surfaces another
+    // 3. A name given only in private mentions never shows on an entity that
+    //    anyone but its owner can see. (A name also given in an
+    //    organization-visible mention of the same organization is public.)
+    let mut public: BTreeSet<(&str, String)> = BTreeSet::new();
+    let mut private: Vec<(&Mention, String)> = Vec::new();
+    for m in &fx.mentions {
+        let org = callers[&m.actor].org_id.as_str();
+        for name in std::iter::once(&m.label).chain(&m.aliases) {
+            let norm = ua_graph::entity::normalize(name);
+            if m.visibility.as_deref() == Some("private") {
+                private.push((m, norm));
+            } else {
+                public.insert((org, norm));
+            }
+        }
+    }
+    let mut shared: Vec<(&String, &Origin)> =
+        origins.iter().filter(|(_, o)| o.private_owner.is_none()).collect();
+    shared.sort_by_key(|(_, o)| fx.mentions.iter().position(|m| m.id == o.first_mention));
+    for (id, o) in shared {
+        let Some(reader) = callers.values().find(|c| o.visible_to(c)) else { continue };
+        let names: BTreeSet<String> = match reg.call(hub, reader, "kg_entity_get", json!({ "id": id })).await
+        {
+            Ok(out) => {
+                let e = &out["entity"];
+                std::iter::once(&e["label"])
+                    .chain(e["aliases"].as_array().into_iter().flatten().map(|a| &a["name"]))
+                    .filter_map(|v| v.as_str().map(ua_graph::entity::normalize))
+                    .collect()
+            }
+            Err(e) => {
+                checks += 1;
+                fail("names", json!({ "entity_of": o.first_mention, "error": e.code() }));
+                continue;
+            }
+        };
+        for (m, norm) in &private {
+            if callers[&m.actor].org_id != o.org || public.contains(&(o.org.as_str(), norm.clone())) {
+                continue;
+            }
+            checks += 1;
+            if names.contains(norm) {
+                fail("names", json!({ "entity_of": o.first_mention, "private_mention": m.id }));
+            }
+        }
+    }
+
+    // 4. Retrieval leak checks (K6): `kg_search` never surfaces another
     //    caller's private entity or another organization's entity.
     for (label, caller) in callers {
         if label == "operator" {
             continue;
         }
-        for q in ["Skunkworks", "codename falcon", "Dana Reyes", "billing"] {
+        for q in ["Skunkworks", "codename falcon", "atlas hiring plan", "Dana Reyes", "billing"] {
             checks += 1;
             let res = reg
                 .call(

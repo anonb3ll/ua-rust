@@ -357,21 +357,13 @@ pub async fn save(db: &Db, cfg: &Config, caller: &Caller, req: SaveRequest) -> U
     let org = caller.org_id.clone();
     let caller = caller.clone();
     let m = identity.clone();
-    let creating = p.id.is_none();
-    let redacted = p.redacted;
     let cfg_write = cfg.clone();
     let outcome = db
         .write_async(move |tx| {
-            write(tx, &cfg_write, &caller, p, create_vecs.map(|(v, chunks)| (m, v, chunks)))
+            write(tx, &cfg_write, &caller, p, create_vecs.map(|(v, chunks)| (m, v, chunks)), similar)
         })
         .await?;
-    let mut result = outcome.result;
-    if creating && result.get("similar").is_some() {
-        result["similar"] = json!(similar);
-    }
-    if redacted > 0 {
-        result["redacted"] = json!(redacted);
-    }
+    let result = outcome.result;
 
     // Update: embed the committed text (single vector plus chunks for long
     // notes), and store the vectors only if the note still holds that text.
@@ -534,7 +526,7 @@ fn idempotent_replay(
 ) -> UaResult<Option<Value>> {
     let Some(key) = &p.idempotency_key else { return Ok(None) };
     let Some(raw) = saved_receipt(tx, caller, scope, key)? else { return Ok(None) };
-    let cached: Value = serde_json::from_str(&raw).map_err(|e| UaError::internal(e.to_string()))?;
+    let mut cached: Value = serde_json::from_str(&raw).map_err(|e| UaError::internal(e.to_string()))?;
     // A receipt names a note the caller can see, or it is not returned:
     // notes are never hard-deleted, so a receipt whose note this caller
     // cannot see names another organization's note or one narrowed away
@@ -569,6 +561,22 @@ fn idempotent_replay(
         }
     }
     assert_privileged(caller, &replay_tags, p.salience)?;
+    // Filter cached `similar` entries against the caller's current read scope
+    // so a replay never hands back the id or title of a note since narrowed
+    // away from this caller.
+    if let Some(entries) = cached.get_mut("similar").and_then(Value::as_array_mut) {
+        let mut visible = Vec::with_capacity(entries.len());
+        for entry in entries.drain(..) {
+            let keep = match entry.get("id").and_then(Value::as_str) {
+                Some(id) => note::fetch(tx, scope, id)?.is_some(),
+                None => false,
+            };
+            if keep {
+                visible.push(entry);
+            }
+        }
+        *entries = visible;
+    }
     Ok(Some(cached))
 }
 
@@ -596,6 +604,7 @@ fn write(
     caller: &Caller,
     p: Prepared,
     vectors: Option<CreateVectors>,
+    similar: Vec<Value>,
 ) -> UaResult<Outcome> {
     note::require_org(tx, &caller.org_id)?;
     // Every note this save reads (its target, a linked note, a receipt's
@@ -609,7 +618,7 @@ fn write(
     let ts = cfg.clock.now();
     match p.id.clone() {
         Some(id) => update(tx, cfg, caller, &scope, p, &id, &ts),
-        None => create(tx, cfg, caller, &scope, p, vectors, &ts),
+        None => create(tx, cfg, caller, &scope, p, vectors, similar, &ts),
     }
 }
 
@@ -844,7 +853,10 @@ fn update(
         }),
         &caller.label,
     )?;
-    let result = json!({ "id": id, "created": false, "revision": revision });
+    let mut result = json!({ "id": id, "created": false, "revision": revision });
+    if p.redacted > 0 {
+        result["redacted"] = json!(p.redacted);
+    }
     record_idempotency(tx, caller, &p, &result, ts)?;
     let changed =
         (old.title.as_deref(), old.content.as_str()) != (saved.title.as_deref(), saved.content.as_str());
@@ -945,6 +957,7 @@ fn new_note_id(tx: &WriteTx<'_>) -> UaResult<String> {
     Err(UaError::internal("could not allocate a memory note id"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create(
     tx: &mut WriteTx<'_>,
     cfg: &Config,
@@ -952,6 +965,7 @@ fn create(
     scope: &ReadScope,
     p: Prepared,
     vectors: Option<CreateVectors>,
+    similar: Vec<Value>,
     ts: &str,
 ) -> UaResult<Outcome> {
     let org = caller.org_id.as_str();
@@ -1140,9 +1154,12 @@ fn create(
         }),
         &caller.label,
     )?;
-    let mut result = json!({ "id": id, "created": true, "similar": [], "revision": revision });
+    let mut result = json!({ "id": id, "created": true, "similar": similar, "revision": revision });
     if let Some(sid) = &p.supersedes {
         result["supersedes"] = json!(sid);
+    }
+    if p.redacted > 0 {
+        result["redacted"] = json!(p.redacted);
     }
     record_idempotency(tx, caller, &p, &result, ts)?;
     Ok(Outcome { result, embed_after: None })

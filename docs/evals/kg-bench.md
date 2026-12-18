@@ -67,7 +67,8 @@ A pair of mentions counts as a true positive when both landed on the same
 entity and share a `truth`. It is a false positive when they share an entity
 but not a truth, and a false negative when they share a truth but not an
 entity. A mention is correct for its category when it agrees with every
-earlier mention.
+earlier mention. A scored mention is judged against scored mentions only, as
+the pairwise score is.
 
 Category `fuzzy` needs resolution tier 3 (K7: trigram and embedding
 similarity). It is reported, and counted in `all`, but not scored against
@@ -81,6 +82,9 @@ the floor.
   private entity to everyone but its owner. The harness checks this through
   `kg_entity_get`, by node id and by external id. The read must fail with
   `not_found`; any other error is also a failure.
+- A name given only in private mentions never shows on an entity that anyone
+  but its owner can see. A name also given in an organization-visible
+  mention of the same organization counts as public.
 
 ## First run (K2b)
 
@@ -92,10 +96,27 @@ the floor.
 | Resolution F1 (all, with `fuzzy`) | 0.8767 | — |
 | Leak checks | 92, 0 failures | 0 failures |
 
-The one scored miss is category `visibility`. An actor owns a private
-`Nightjar`, then upserts an organization-visible `Nightjar`. Tier 2 matches
-the private entity, so the shared mention lands on a private entity. The K2b
-resolution fix (only match entities of the requested visibility) closes it,
-and the floor then ratchets.
+The one scored miss was category `visibility`. An actor owns a private
+`Nightjar`, then upserts an organization-visible `Nightjar`. Tier 2 matched
+the private entity, so the shared mention landed on a private entity.
+
+## Visibility fix (K2b)
+
+Tier 2 now matches only entities in the requested visibility partition (same
+visibility, team and owner). That closes the `Nightjar` miss, and it closes a
+leak the fixture then gained a case for: a private mention whose name matched
+an organization entity added its private aliases to that entity, publishing
+them to the whole organization (`m37`). Leak check 3 below catches it.
+
+| Metric | Value | Floor |
+|---|---:|---:|
+| Resolution precision (scored) | 1.0 | 1.0 |
+| Resolution recall (scored) | 1.0 | 1.0 |
+| Resolution F1 (scored) | 1.0 | 1.0 |
+| Resolution F1 (all, with `fuzzy`) | 0.8975 | — |
+| Leak checks | 119, 0 failures | 0 failures |
+
+With the partition filter removed, the same fixture scores F1 0.9143 and
+fails leak check 3 on `m37`.
 
 Floors only move up. Lowering one needs a ruling in `knowledge-graph.md`.

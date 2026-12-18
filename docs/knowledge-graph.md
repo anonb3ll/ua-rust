@@ -189,9 +189,13 @@ In K2a, `kg_entity_upsert` runs tiers 1 and 2 and `kg_entity_get` reads an
 entity. Two rules settled there: keys are only given to organization-visible
 entities (so a key match never reveals a private or team entity), and when
 the caller gives keys and none matches, an entity that carries keys of its
-own is not a tier-2 match. Tier 2 matches the exact class only; when several
-entities match, the new entity is created and the matches are returned as
-`candidates` until tiers 3 and 4 land (K7).
+own is not a tier-2 match. Tier 2 matches the exact class and the requested
+visibility partition only (same visibility, team and owner): an
+organization-visible mention never lands on a private or team namesake, and
+a private or team mention never adds its names to a wider entity, which
+would publish them (K2b). When several entities match, the new entity is
+created and the matches are returned as `candidates` until tiers 3 and 4
+land (K7).
 
 Who may merge: the resolver (automatic tiers), or an agent or person with
 write access to every fact being moved. A merge whose facts the caller cannot

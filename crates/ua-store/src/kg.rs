@@ -900,15 +900,28 @@ fn json_ids(ids: &[String]) -> String {
     serde_json::to_string(ids).unwrap_or_else(|_| "[]".to_string())
 }
 
+/// The visibility columns of one entity: `visibility`, plus `team_id` for a
+/// team entity and `owner_type`/`owner_id` for a private one (`None`
+/// otherwise).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodePartition<'a> {
+    pub visibility: &'a str,
+    pub team_id: Option<&'a str>,
+    pub owner_type: Option<&'a str>,
+    pub owner_id: Option<&'a str>,
+}
+
 /// Live, unmerged, unarchived entity nodes of `org_id` and class `class_id`,
-/// visible in `scope`, that carry a live `label` or `alias` whose normalised
-/// form is `alias_norm`. At most `limit` ids, oldest first.
+/// visible in `scope` and in exactly the visibility partition `partition`,
+/// that carry a live `label` or `alias` whose normalised form is
+/// `alias_norm`. At most `limit` ids, oldest first.
 pub fn find_entities_by_alias(
     conn: &Connection,
     org_id: &str,
     class_id: &str,
     alias_norm: &str,
     scope: &crate::graph::VisibilityScope,
+    partition: NodePartition<'_>,
     limit: usize,
 ) -> UaResult<Vec<String>> {
     let (owner_type, owner_id, teams) = scope_binds(scope);
@@ -917,13 +930,26 @@ pub fn find_entities_by_alias(
          JOIN graph_nodes n ON n.org_id = a.org_id AND n.id = a.node_id \
          WHERE a.org_id = ? AND a.alias_norm = ? AND a.kind IN ('label','alias') AND a.retired_at IS NULL \
          AND n.kind = 'entity' AND n.merged_into IS NULL AND n.class_id = ? AND {ENTITY_SCOPE_N} \
+         AND n.visibility = ? AND n.team_id IS ? AND n.owner_type IS ? AND n.owner_id IS ? \
          ORDER BY n.created_at, n.id LIMIT ?"
     ))?;
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let rows = stmt
-        .query_map(params![org_id, alias_norm, class_id, owner_type, owner_id, teams, limit], |r| {
-            r.get::<_, String>(0)
-        })?;
+    let rows = stmt.query_map(
+        params![
+            org_id,
+            alias_norm,
+            class_id,
+            owner_type,
+            owner_id,
+            teams,
+            partition.visibility,
+            partition.team_id,
+            partition.owner_type,
+            partition.owner_id,
+            limit
+        ],
+        |r| r.get::<_, String>(0),
+    )?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -2155,8 +2181,9 @@ pub fn list_incoming_fact_edges(
     Ok(rows)
 }
 
-/// Literal-valued facts of a single visible subject entity `node_id`, indexed
-/// directly via `idx_kg_literals_subject (org_id, node_id, predicate_id, state, valid_to)`.
+/// Literal-valued facts of a single visible subject entity `node_id` whose
+/// live-source evidence (if any) is visible in `scope`, indexed directly via
+/// `idx_kg_literals_subject (org_id, node_id, predicate_id, state, valid_to)`.
 #[allow(clippy::too_many_arguments)]
 pub fn list_node_literals(
     conn: &Connection,
@@ -2182,6 +2209,21 @@ pub fn list_node_literals(
          AND (?4 IS NULL OR ((l.world_from IS NULL OR l.world_from <= ?4) \
              AND (l.world_to IS NULL OR l.world_to > ?4))) \
          AND (?5 = 1 OR l.state = 'active') \
+         AND (NOT EXISTS (SELECT 1 FROM graph_edge_sources es WHERE es.org_id = l.org_id AND es.literal_id = l.id) \
+              OR EXISTS (SELECT 1 FROM graph_edge_sources es \
+                  JOIN graph_nodes ep ON ep.org_id = es.org_id AND ep.id = es.episode_id AND ep.kind = 'episode' \
+                  AND ep.archived_at IS NULL AND (ep.visibility = 'org' \
+                      OR (ep.visibility = 'private' AND ep.owner_type = ?7 AND ep.owner_id = ?8) \
+                      OR (ep.visibility = 'team' AND ep.team_id IN (SELECT value FROM json_each(?9)))) \
+                  WHERE es.org_id = l.org_id AND es.literal_id = l.id AND es.closed_at IS NULL) \
+              OR (NOT EXISTS (SELECT 1 FROM graph_edge_sources es \
+                      WHERE es.org_id = l.org_id AND es.literal_id = l.id AND es.closed_at IS NULL) \
+                  AND EXISTS (SELECT 1 FROM graph_edge_sources es \
+                      JOIN graph_nodes ep ON ep.org_id = es.org_id AND ep.id = es.episode_id AND ep.kind = 'episode' \
+                      AND ep.archived_at IS NULL AND (ep.visibility = 'org' \
+                          OR (ep.visibility = 'private' AND ep.owner_type = ?7 AND ep.owner_id = ?8) \
+                          OR (ep.visibility = 'team' AND ep.team_id IN (SELECT value FROM json_each(?9)))) \
+                      WHERE es.org_id = l.org_id AND es.literal_id = l.id))) \
          ORDER BY l.valid_from, l.id LIMIT ?6";
     let (owner_type, owner_id, teams) = scope_binds(scope);
     let mut stmt = conn.prepare_cached(sql)?;
