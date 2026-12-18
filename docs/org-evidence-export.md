@@ -98,18 +98,18 @@ Restricted channels (`agent.message.*`, `agent.mailbox.*`,
 organization `policy/revisions.json` `document` / `sod_tools` remain withheld
 and unchanged.
 
-None of the four channels below carries an `actor` key in its event payload
-(the acting identity is the ledger row's `BundleLedgerEvent.originator`), so
-no `actor` key is added to their payload shapes or allow-list rules.
+All four channels below accept the ledger's stamped `actor: Actor` field
+(`{org_id, kind, id}`, stamped automatically by `ledger::append` under slice
+I7e of `docs/identity-migration.md`, alongside `BundleLedgerEvent.originator`).
 
 ### New exact `Export` rules (strictly typed, zero free-text leakage)
 
 | Channel | Allowed keys and `FieldType` | Notes |
 |---|---|---|
-| `agent.git.merged` | `task_id: Int`, `branch: Label`, `head: Hex`, `target: Label`, `commit_hash: Hex`, `cleanup_skipped: FreeText`, `branch_retained: FreeText` | `workspace/git.rs:680-690` always serializes `cleanup_skipped` and `branch_retained` (even as `null`). Typing both as `FreeText` exports clean merges (`null`/`""`) in clear — including historical rows — while stubbing any merge with non-empty retention/cleanup text whole (`CLASS_FREE_TEXT_PAYLOAD`). Step 5 merges cleanly. |
-| `agent.github.policy_authorization.recorded` | `authorization_id: Int`, `repo: Label`, `pr: Int`, `head_sha: Hex`, `task_id: Int`, `policy_ref: Label`, `expires_at: Timestamp`, `allow_in_flight: Bool`, `payload_sha256: Hex` | Matches `github/authz.rs:301-308`. Requires `policy_ref` and `repo` to satisfy `FieldType::Label` (`[A-Za-z0-9._:@/+-]`, no whitespace); any free-text `policy_ref` stubs the row whole. |
-| `agent.github.policy_authorization.consumed` | `authorization_id: Int`, `task_id: Int`, `head_sha: Hex`, `tool: Label`, `payload_sha256: Hex` | Matches `github/authz.rs:566-571`. Binds spent standing-policy authorization to task, head, and merge tool. |
-| `agent.task.workflow` | `kind: Enum(&["check", "verify"])`, `task_id: Int`, `name: Label`, `head_sha: Hex`, `outcome: Enum(&["pass", "fail"])`, `grade: Enum(&["attested", "verified", "unknown"])`, `verdict: Enum(&["verified", "mismatch", "insufficient", "unverifiable"])` | Exact per-kind payload keys: `check` (`workflow.rs:939-940`) = `{kind, task_id, name, head_sha, outcome, grade}`; `verify` (`workflow.rs:1094-1097`, `ci.rs:84-99`) = `{kind, task_id, name, head_sha, grade, verdict}`. `capsule`, `review_ready`, and `review_ready_suppressed` carry other `kind` values and extra keys (`fields`, `checks`, `reason`) and automatically stub whole as `CLASS_UNLISTED_PAYLOAD`. |
+| `agent.git.merged` | `task_id: Int`, `branch: Label`, `head: Hex`, `target: Label`, `commit_hash: Hex`, `cleanup_skipped: FreeText`, `branch_retained: FreeText`, `actor: Actor` | `workspace/git.rs:680-690` always serializes `cleanup_skipped` and `branch_retained` (even as `null`). Typing both as `FreeText` exports clean merges (`null`/`""`) in clear — including historical rows — while stubbing any merge with non-empty retention/cleanup text whole (`CLASS_FREE_TEXT_PAYLOAD`). Step 5 merges cleanly. |
+| `agent.github.policy_authorization.recorded` | `authorization_id: Int`, `repo: Label`, `pr: Int`, `head_sha: Hex`, `task_id: Int`, `policy_ref: Label`, `expires_at: Timestamp`, `allow_in_flight: Bool`, `payload_sha256: Hex`, `actor: Actor` | Matches `github/authz.rs:301-308`. Requires `policy_ref` and `repo` to satisfy `FieldType::Label` (`[A-Za-z0-9._:@/+-]`, no whitespace); any free-text `policy_ref` stubs the row whole. |
+| `agent.github.policy_authorization.consumed` | `authorization_id: Int`, `task_id: Int`, `head_sha: Hex`, `tool: Label`, `payload_sha256: Hex`, `actor: Actor` | Matches `github/authz.rs:566-571`. Binds spent standing-policy authorization to task, head, and merge tool. |
+| `agent.task.workflow` | `kind: Enum(&["check", "verify"])`, `task_id: Int`, `name: Label`, `head_sha: Hex`, `outcome: Enum(&["pass", "fail"])`, `grade: Enum(&["attested", "verified", "unknown"])`, `verdict: Enum(&["verified", "mismatch", "insufficient", "unverifiable"])`, `actor: Actor` | Exact per-kind payload keys: `check` (`workflow.rs:939-940`) = `{kind, task_id, name, head_sha, outcome, grade}`; `verify` (`workflow.rs:1094-1097`, `ci.rs:84-99`) = `{kind, task_id, name, head_sha, grade, verdict}`. `capsule`, `review_ready`, and `review_ready_suppressed` carry other `kind` values and extra keys (`fields`, `checks`, `reason`) and automatically stub whole as `CLASS_UNLISTED_PAYLOAD`. |
 
 All other `agent.git.*`, `agent.github.*` (including `revoked` and `restored`),
 and `agent.task.*` channels remain covered by their existing `stub_family(...)`
@@ -298,7 +298,7 @@ In `crates/ua-server/tests/factory_scenario.rs`:
 - `crates/ua-tools/src/families/github/authz.rs` (4 per-org event migrations + comment update)
 - `crates/ua-tools/src/families/continuity/workflow.rs` (5 per-org event migrations, dropping `ledger_text` nulling and `review_ready`'s `if org == DEFAULT_ORG` `checks` nulling)
 - `crates/ua-core/tests/org_guard.rs` (move `github/authz.rs` and `continuity/workflow.rs` from `LEGACY_DEFAULT_EVENT_FILES` to `EVENT_ORG_ALLOWED`)
-- `crates/ua-store/src/evidence_bundle/export_schema.rs` (4 typed `Export` channel rules without `actor`)
+- `crates/ua-store/src/evidence_bundle/export_schema.rs` (4 typed `Export` channel rules, each accepting the ledger-stamped `actor: Actor` field)
 - `crates/ua-store/src/evidence_bundle/export.rs` & `verify.rs` (read-only org-window bundle export helper with `INLINE_BUNDLE_MAX_BYTES = 2 MiB`, `checkpoint_id` class/org + frozen-snapshot handling, `sdk.*` metadata-only `EvidenceRow` + verifier cross-check)
 - `crates/ua-tools/src/families/evidence.rs` (`evidence_bundle_export` `.read_only()` tool gated by `require_org_operator(..., OrgRole::Auditor, &caller.org_id)`)
 - `crates/ua-core/src/profiles.json` (`OPERATOR_ALLOWED_TOOLS` addition; omitted from `DEVELOPER_DENIED_TOOLS`, `REVIEWER_DENIED_TOOLS`, and `PUBLIC_ALLOWED_TOOLS` so `Developer ⊇ Reviewer` holds and authority is enforced by the handler)
@@ -312,6 +312,6 @@ In `crates/ua-server/tests/factory_scenario.rs`:
 Before writing implementation code for `#3155`, owner sign-off is required on:
 
 1. **Authority & profile placement:** Adding `.read_only()` `evidence_bundle_export` to `OPERATOR_ALLOWED_TOOLS` in `profiles.json` (omitted from `DEVELOPER_DENIED_TOOLS` and `REVIEWER_DENIED_TOOLS` to preserve the `Developer ⊇ Reviewer` ladder, omitted from `PUBLIC_ALLOWED_TOOLS`), pinning it in `read_only_audit.rs`, and enforcing access via the handler authority check `require_org_operator(..., OrgRole::Auditor, &caller.org_id)` (verified humans holding `OrgOwner`/`OrgAdmin`/`Auditor` only; all agents refused).
-2. **Export egress allow-list additions (`export_schema.rs`):** Exporting strictly typed fields of `agent.git.merged` (`cleanup_skipped`/`branch_retained` as `FreeText`), `agent.github.policy_authorization.{recorded,consumed}`, and `agent.task.workflow` (`kind` in `["check", "verify"]`, exact `verdict` Enum `verified|mismatch|insufficient|unverifiable`) in clear in v2 bundles without adding `actor` payload keys, plus server-derived metadata-only `sdk.*` provenance rows in `evidence/rows.jsonl` (keeping `sdk.*` payloads stubbed in `ledger/events.jsonl`).
+2. **Export egress allow-list additions (`export_schema.rs`):** Exporting strictly typed fields of `agent.git.merged` (`cleanup_skipped`/`branch_retained` as `FreeText`), `agent.github.policy_authorization.{recorded,consumed}`, and `agent.task.workflow` (`kind` in `["check", "verify"]`, exact `verdict` Enum `verified|mismatch|insufficient|unverifiable`) in clear in v2 bundles (each accepting the ledger-stamped `actor: Actor` field), plus server-derived metadata-only `sdk.*` provenance rows in `evidence/rows.jsonl` (keeping `sdk.*` payloads stubbed in `ledger/events.jsonl`).
 3. **Per-org event migration:** Moving `agent.github.policy_authorization.*` (4 sites) and `agent.task.workflow` (5 sites, including `review_ready.checks`) out of `DEFAULT_ORG` into each organization's own ledger partition.
 4. **Offline signing custody preserved:** `evidence_bundle_export` returns an unsigned `ua.evidence.bundle.v2` bundle with zero hub signing key (capped at `INLINE_BUNDLE_MAX_BYTES = 2 MiB`); signing (`ledger/checkpoint.json` + `manifest.sig`) happens strictly offline.
