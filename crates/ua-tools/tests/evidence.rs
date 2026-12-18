@@ -1494,3 +1494,315 @@ async fn ordinary_channel_events_are_org_isolated_across_query_and_evidence() {
         assert!(!s.contains("DEFAULT_SDK_SECRET"), "default sdk event leaked: {asserted}");
     }
 }
+
+/// `#3155`: `evidence_bundle_export` authority, pure-read guarantee,
+/// `checkpoint_id` class/org opacity + frozen snapshot, and `evidence_append`
+/// per-org isolation.
+#[tokio::test]
+async fn evidence_bundle_export_authority_scoping_and_pure_read() {
+    use ua_core::names::PrincipalKind;
+    use ua_store::evidence::{Checkpoint, CheckpointClass, checkpoint_write, key_add};
+    use ua_store::evidence_bundle::{
+        BundleLedgerEvent, EvidenceRow, compute_org_window_checkpoint, snapshot_checkpoint,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::for_home(dir.path());
+    cfg.human_identities = vec!["operator".into()];
+    let hub = Hub::in_memory(cfg).unwrap();
+    ua_tools::people::bootstrap(&hub).unwrap();
+    let reg = builtin_registry();
+
+    const ORG_B: &str = "org-b";
+    const UID_DEF_AUDITOR: &str = "0190a5b2-0000-7000-8000-0000000000a1";
+    const UID_DEF_MEMBER: &str = "0190a5b2-0000-7000-8000-0000000000a2";
+    const UID_B_OWNER: &str = "0190a5b2-0000-7000-8000-0000000000b1";
+    const UID_B_AUDITOR: &str = "0190a5b2-0000-7000-8000-0000000000b2";
+    const UID_B_TEAM_LEAD: &str = "0190a5b2-0000-7000-8000-0000000000b3";
+    const UID_B_MEMBER: &str = "0190a5b2-0000-7000-8000-0000000000b4";
+    let at = "2026-01-01T00:00:00+00:00";
+
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
+                 VALUES (?1, ?1, 'Org B', '[\"developer\",\"lead\",\"reviewer\",\"coordinator\"]', ?2)",
+                rusqlite::params![ORG_B, at],
+            )?;
+            for (org, uid, name, role) in [
+                (ua_core::DEFAULT_ORG, UID_DEF_AUDITOR, "auditor-a", "auditor"),
+                (ua_core::DEFAULT_ORG, UID_DEF_MEMBER, "member-a", "member"),
+                (ORG_B, UID_B_OWNER, "owner-b", "org_owner"),
+                (ORG_B, UID_B_AUDITOR, "auditor-b", "auditor"),
+                (ORG_B, UID_B_TEAM_LEAD, "lead-person-b", "team_lead"),
+                (ORG_B, UID_B_MEMBER, "member-b", "member"),
+            ] {
+                tx.execute("INSERT INTO users (id, created_at) VALUES (?1, ?2)", rusqlite::params![uid, at])?;
+                tx.execute(
+                    "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+                     VALUES (?1, ?2, ?3, ?4, 'operator', ?5)",
+                    rusqlite::params![org, uid, name, role, at],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let person = |org: &str, label: &str, uid: &str, profile: Profile| Caller {
+        label: label.into(),
+        kind: ActorKind::Person,
+        profile,
+        enforce_profile: true,
+        session_key: Some(format!("{label}-s")),
+        transport: Transport::Http,
+        org_id: org.into(),
+        principal_kind: Some(PrincipalKind::User),
+        principal_id: Some(uid.into()),
+    };
+    let agent_in = |org: &str, label: &str, profile: Profile| Caller {
+        label: label.into(),
+        kind: ActorKind::Agent,
+        profile,
+        enforce_profile: true,
+        session_key: Some(format!("{label}-s")),
+        transport: Transport::Mcp,
+        org_id: org.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+
+    let def_op = Caller {
+        label: "operator".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: true,
+        session_key: Some("op-s".into()),
+        transport: Transport::Http,
+        org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    let def_auditor = person(ua_core::DEFAULT_ORG, "auditor-a", UID_DEF_AUDITOR, Profile::Reviewer);
+    let def_member = person(ua_core::DEFAULT_ORG, "member-a", UID_DEF_MEMBER, Profile::Reviewer);
+    let b_owner = person(ORG_B, "owner-b", UID_B_OWNER, Profile::Coordinator);
+    let b_auditor = person(ORG_B, "auditor-b", UID_B_AUDITOR, Profile::Reviewer);
+    let b_team_lead = person(ORG_B, "lead-person-b", UID_B_TEAM_LEAD, Profile::Reviewer);
+    let b_member = person(ORG_B, "member-b", UID_B_MEMBER, Profile::Reviewer);
+    let b_dev_agent = agent_in(ORG_B, "dev-b", Profile::Developer);
+    let b_lead_agent = agent_in(ORG_B, "lead-b", Profile::Lead);
+    let b_coord_agent = agent_in(ORG_B, "coord-b", Profile::Coordinator);
+    let b_public = agent_in(ORG_B, "pub-b", Profile::Public);
+    let anon = Caller { org_id: ORG_B.into(), ..Caller::local("anon", Transport::Mcp) };
+    let unknown_org_auditor = person("org-missing", "auditor-x", UID_B_AUDITOR, Profile::Reviewer);
+
+    // 1. Seed per-org `evidence_append` rows and verify they stay partitioned.
+    let def_sdk = call(
+        &reg,
+        &hub,
+        &agent_in(ua_core::DEFAULT_ORG, "builder-a", Profile::Developer),
+        "evidence_append",
+        json!({ "channel": "sdk.note", "payload": { "secret": "DEFAULT-ONLY-CLIENT-TEXT" }, "dedupe_key": "same-key" }),
+    )
+    .await;
+    let b_sdk = call(
+        &reg,
+        &hub,
+        &b_dev_agent,
+        "evidence_append",
+        json!({ "channel": "sdk.note", "payload": { "secret": "ORG-B-ONLY-CLIENT-TEXT" }, "dedupe_key": "same-key" }),
+    )
+    .await;
+    assert_eq!(def_sdk["inserted"], true);
+    assert_eq!(b_sdk["inserted"], true, "per-org dedupe keys must not collide across orgs");
+    assert_ne!(def_sdk["event_ulid"], b_sdk["event_ulid"]);
+
+    // 2. Unauthorized callers are all refused.
+    for (name, who) in [
+        ("developer agent", &b_dev_agent),
+        ("lead agent", &b_lead_agent),
+        ("coordinator agent", &b_coord_agent),
+        ("public", &b_public),
+        ("anonymous", &anon),
+        ("team_lead person", &b_team_lead),
+        ("member person", &b_member),
+        ("default member person", &def_member),
+        ("unknown org", &unknown_org_auditor),
+    ] {
+        let err = reg.call(&hub, who, "evidence_bundle_export", json!({})).await.unwrap_err();
+        assert!(err.code() == "denied" || err.code() == "not_found", "{name} should be refused, got {err:?}");
+    }
+
+    // 3. Authorized callers succeed and write NOTHING to event_log /
+    //    evidence_checkpoint / export_snapshot (pure-read).
+    let counts = || -> (i64, i64, i64) {
+        hub.db()
+            .read(|c| {
+                let ev: i64 = c.query_row("SELECT COUNT(*) FROM event_log", [], |r| r.get(0))?;
+                let cp: i64 = c.query_row("SELECT COUNT(*) FROM evidence_checkpoint", [], |r| r.get(0))?;
+                let sn: i64 =
+                    c.query_row("SELECT COUNT(*) FROM evidence_export_snapshot", [], |r| r.get(0))?;
+                Ok((ev, cp, sn))
+            })
+            .unwrap()
+    };
+    let before = counts();
+
+    for (name, who, want_org, want_ulid, foreign_ulid, forbidden_text) in [
+        (
+            "default operator",
+            &def_op,
+            ua_core::DEFAULT_ORG,
+            def_sdk["event_ulid"].as_str().unwrap(),
+            b_sdk["event_ulid"].as_str().unwrap(),
+            "DEFAULT-ONLY-CLIENT-TEXT",
+        ),
+        (
+            "default auditor",
+            &def_auditor,
+            ua_core::DEFAULT_ORG,
+            def_sdk["event_ulid"].as_str().unwrap(),
+            b_sdk["event_ulid"].as_str().unwrap(),
+            "ORG-B-ONLY-CLIENT-TEXT",
+        ),
+        (
+            "org-b owner",
+            &b_owner,
+            ORG_B,
+            b_sdk["event_ulid"].as_str().unwrap(),
+            def_sdk["event_ulid"].as_str().unwrap(),
+            "DEFAULT-ONLY-CLIENT-TEXT",
+        ),
+        (
+            "org-b auditor",
+            &b_auditor,
+            ORG_B,
+            b_sdk["event_ulid"].as_str().unwrap(),
+            def_sdk["event_ulid"].as_str().unwrap(),
+            "ORG-B-ONLY-CLIENT-TEXT",
+        ),
+    ] {
+        let out = call(&reg, &hub, who, "evidence_bundle_export", json!({ "key_id": "test-key" })).await;
+        assert_eq!(out["format"], "ua.evidence.bundle.v2", "{name}");
+        assert_eq!(out["class"], "org", "{name}");
+        assert_eq!(out["org_id"], want_org, "{name}");
+        let files = out["files"].as_object().unwrap();
+        let all_text: String = files.values().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+        assert!(!all_text.contains(forbidden_text), "{name}: client payload leaked");
+        assert!(!all_text.contains(foreign_ulid), "{name}: foreign org sdk ulid leaked");
+        let rows: Vec<EvidenceRow> = files["evidence/rows.jsonl"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let sdk_row = rows.iter().find(|r| r.id == want_ulid).expect("own sdk provenance row present");
+        assert_eq!(sdk_row.kind, "sdk.note", "{name}");
+        assert_eq!(sdk_row.labels[0], "client_asserted");
+        assert_eq!(sdk_row.labels[1], "untrusted");
+        let evs: Vec<BundleLedgerEvent> = files["ledger/events.jsonl"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            evs.iter().any(|e| e.ulid == want_ulid
+                && e.redacted
+                && e.redacted_class.as_deref() == Some("unlisted_payload")),
+            "{name}: sdk ledger row must be stubbed"
+        );
+    }
+    assert_eq!(counts(), before, "evidence_bundle_export must not write to the database");
+
+    // 4. `checkpoint_id` strict scoping: a `hub` checkpoint and another org's
+    //    `org` checkpoint answer identically to an absent id (`not_found`),
+    //    while the org's own stored `org` checkpoint reads its frozen snapshot.
+    let (hub_cp_id, def_org_cp_id, b_org_cp_id) = ("cp-hub-1", "cp-def-1", "cp-b-1");
+    hub.db()
+        .write(|tx| {
+            let now = ua_core::time::now();
+            key_add(tx, "k1", &hex::encode([0x11u8; 32]), &now, None)?;
+            let (max_seq, head_hash): (i64, String) = tx.query_row(
+                "SELECT seq, entry_hash FROM event_log WHERE entry_hash IS NOT NULL ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let hub_cp = Checkpoint {
+                checkpoint_id: hub_cp_id.into(),
+                class: CheckpointClass::Hub,
+                org_id: None,
+                seq: Some(max_seq),
+                hash: Some(head_hash),
+                window: None,
+                global_from_hash: None,
+                global_head_hash: None,
+                org_row_count: None,
+                org_chain_hash: None,
+                key_id: "k1".into(),
+                signed_at: now.clone(),
+            };
+            checkpoint_write(tx, &hub_cp, "operator")?;
+            for (cid, org_id) in [(def_org_cp_id, ua_core::DEFAULT_ORG), (b_org_cp_id, ORG_B)] {
+                let sum = compute_org_window_checkpoint(
+                    tx,
+                    org_id,
+                    "2020-01-01T00:00:00Z",
+                    &now,
+                    Some(ua_store::ledger::GENESIS_HASH),
+                )?;
+                let cp = Checkpoint {
+                    checkpoint_id: cid.into(),
+                    class: CheckpointClass::Org,
+                    org_id: Some(org_id.into()),
+                    seq: None,
+                    hash: None,
+                    window: Some(sum.window),
+                    global_from_hash: Some(sum.global_from_hash),
+                    global_head_hash: Some(sum.global_head_hash),
+                    org_row_count: Some(sum.org_row_count),
+                    org_chain_hash: Some(sum.org_chain_hash),
+                    key_id: "k1".into(),
+                    signed_at: now.clone(),
+                };
+                checkpoint_write(tx, &cp, "operator")?;
+                snapshot_checkpoint(tx, &cp.checkpoint_id, &now)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let absent_err = reg
+        .call(&hub, &b_auditor, "evidence_bundle_export", json!({ "checkpoint_id": "cp-absent" }))
+        .await
+        .unwrap_err();
+    assert_eq!(absent_err.code(), "not_found");
+    for foreign_cp in [hub_cp_id, def_org_cp_id] {
+        let err = reg
+            .call(&hub, &b_auditor, "evidence_bundle_export", json!({ "checkpoint_id": foreign_cp }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "not_found", "{foreign_cp} must answer not_found");
+        assert_eq!(
+            err.to_string().replace(foreign_cp, "CP"),
+            absent_err.to_string().replace("cp-absent", "CP"),
+            "existence must not leak across org or hub checkpoints"
+        );
+    }
+    let own_cp =
+        call(&reg, &hub, &b_auditor, "evidence_bundle_export", json!({ "checkpoint_id": b_org_cp_id })).await;
+    assert_eq!(own_cp["org_id"], ORG_B);
+    assert!(own_cp["files"]["ledger/checkpoint.json"].as_str().unwrap().contains(b_org_cp_id));
+
+    // 5. Input validation checks.
+    for bad_args in [
+        json!({ "key_id": "bad key with spaces" }),
+        json!({ "from_org_seq": -1 }),
+        json!({ "window_from": "2026-12-20T00:00:00Z", "window_to": "2026-12-19T00:00:00Z" }),
+        json!({ "checkpoint_id": b_org_cp_id, "window_from": "2026-01-01T00:00:00Z" }),
+    ] {
+        let err = reg.call(&hub, &b_auditor, "evidence_bundle_export", bad_args.clone()).await.unwrap_err();
+        assert_eq!(err.code(), "invalid_argument", "{bad_args}: {err:?}");
+    }
+}

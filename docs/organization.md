@@ -1164,10 +1164,13 @@ token issuance off until these proofs pass.
   `org_id` (owner decision (d)). The hub's head re-verification
   (`reverify_head`, from the webhook and the poller) scans only the checks
   of the organization the delivery or poll belongs to, and looks runs up
-  with that organization's token. Events
-  stay `ORG-EVENT-DEFAULT`: for another organization, check names and hold
-  reasons, actors and outcomes are `null` and the originator is `system`;
-  workflow goals and focus never reach an event. The importer writes legacy
+  with that organization's token. Workflow events (`agent.task.workflow`:
+  `capsule`, `check`, `verify`, `review_ready`, `review_ready_suppressed`) are
+  partitioned per organization (`#3155`) and carry each organization's own
+  check names, `checks` list, and acting originator inside its own ledger
+  partition; `agent.task.hold` stays `ORG-EVENT-DEFAULT` (for another
+  organization, hold reasons, actors and outcomes are `null` and the
+  originator is `system`); workflow goals and focus never reach an event. The importer writes legacy
   workflow records, checks, holds and members to `default`; its
   active-hold clash probe stays hub-wide, because the one-active-hold index
   is. `crates/ua-tools/tests/continuity_tenant.rs` holds the upgrade and the
@@ -1406,11 +1409,12 @@ token issuance off until these proofs pass.
   write only the caller's organization's rows, so the check never sees
   another organization's authorization: it answers as a missing one. A
   record or revoke for an unknown organization is refused before anything
-  changes. The `agent.github.policy_authorization.*` events and the
-  refusals are `ORG-EVENT-DEFAULT` sites: for another organization the
-  repository, policy reference and revoke or restore reason are `null` and
-  the originator is `system`; ids, the head SHA, the pull request number
-  and the binding hash stay, as in the other GitHub events. Replies keep
+  changes. The `agent.github.policy_authorization.*` events (`recorded`,
+  `revoked`, `consumed`, `restored`) are partitioned per organization
+  (`#3155`) and carry each organization's repository, policy reference, reason
+  and acting originator inside its own ledger partition, never in `default`'s
+  ledger; `agent.approval.refused` is likewise partitioned per organization
+  (`#3106`). Replies keep
   their shape (no `org_id`). The importer has no mapping for the table.
 - Tool-call telemetry: `organization.v1.tools.tool_calls` gives
   `tool_calls` its `org_id` and triggers (every existing row is the default

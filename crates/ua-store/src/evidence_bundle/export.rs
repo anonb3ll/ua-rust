@@ -28,7 +28,7 @@ use super::egress::{
     CLASS_SCANNER_WITHHELD, EgressFilter, LedgerEgressAction, find_forbidden_in_text,
     find_forbidden_in_value, ledger_row_stub_class, parse_strict_json,
 };
-use super::export_schema::is_safe_label;
+use super::export_schema::{CLASS_UNLISTED_PAYLOAD, is_safe_label};
 use super::snapshot::{
     ExportSnapshot, SnapshotApprovalFacts, column_exists, in_time_window, request_digest, snapshot_capture,
     snapshot_load, table_exists,
@@ -42,10 +42,15 @@ use super::{
     REQUESTER_PAIR_SOURCE_LEDGER, REQUESTER_PAIR_SOURCE_LEGACY_DEFAULT, REQUESTER_PAIR_UNAVAILABLE,
     ReceiptActor, ReceiptLedgerRef, ReceiptPair, ReceiptPairRef, ReceiptResolver, ReleaseEvent, ReleaseState,
     RowOwner, WithheldReport, bundle_complete_from_genesis, cmp_ts, config_policy_events,
-    derive_evidence_row, extract_sod_tools_from_doc, is_evidence_channel, normalize_decision,
-    normalize_ts_utc, receipt_resolver_is_requester, receipt_resolver_is_requester_source, release_events,
-    release_state, requested_approval_id_and_source, revised_event_positions, row_owner,
+    derive_evidence_row, extract_sod_tools_from_doc, is_evidence_channel, is_strict_rfc3339,
+    normalize_decision, normalize_ts_utc, receipt_resolver_is_requester,
+    receipt_resolver_is_requester_source, release_events, release_state, requested_approval_id_and_source,
+    revised_event_positions, row_owner,
 };
+
+/// Maximum total byte size of all UTF-8 files returned inline by
+/// [`export_org_bundle_in_memory`] (`evidence_bundle_export` MCP/HTTP tool).
+pub const INLINE_BUNDLE_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// Options for [`export_bundle`].
 #[derive(Debug, Clone)]
@@ -99,6 +104,24 @@ pub fn compute_org_window_checkpoint(
     window_end: &str,
     prev_global_head_hash: Option<&str>,
 ) -> UaResult<OrgWindowSummary> {
+    compute_org_window_checkpoint_inner(
+        conn,
+        org_id,
+        Some(window_start),
+        window_end,
+        prev_global_head_hash,
+        None,
+    )
+}
+
+fn compute_org_window_checkpoint_inner(
+    conn: &Connection,
+    org_id: &str,
+    window_start: Option<&str>,
+    window_end: &str,
+    prev_global_head_hash: Option<&str>,
+    from_org_seq: Option<i64>,
+) -> UaResult<OrgWindowSummary> {
     if org_id.trim().is_empty() {
         return Err(UaError::invalid("org_id must not be empty"));
     }
@@ -121,17 +144,52 @@ pub fn compute_org_window_checkpoint(
         ))
     })?;
 
-    let mut start_seq_exclusive: i64 = 0;
-    let mut global_from_hash = GENESIS_HASH.to_string();
-    let mut global_head_hash: Option<String> = None;
-    let mut end_seq: i64 = 0;
-
     let mut all_rows = Vec::new();
     for row in rows {
         all_rows.push(row?);
     }
 
-    if let Some(prev_hash) = prev_global_head_hash {
+    let resolved_start: String = match window_start {
+        Some(s) => s.to_string(),
+        None => all_rows
+            .iter()
+            .find(|(_, _, eh, row_org)| row_org == org_id && eh.is_some())
+            .map(|(_, ts, _, _)| ts.clone())
+            .unwrap_or_else(|| window_end.to_string()),
+    };
+    if cmp_ts(&resolved_start, window_end) == Ordering::Greater {
+        return Err(UaError::invalid("window_from must be <= window_to"));
+    }
+
+    let resolved_prev_hash: Option<String> = if let Some(p) = prev_global_head_hash {
+        Some(p.to_string())
+    } else if window_start.is_none() {
+        match from_org_seq {
+            None | Some(0) => Some(GENESIS_HASH.to_string()),
+            Some(n) => {
+                let nth = all_rows
+                    .iter()
+                    .filter(|(_, _, eh, row_org)| row_org == org_id && eh.is_some())
+                    .nth((n - 1) as usize)
+                    .and_then(|(_, _, eh, _)| eh.clone());
+                let Some(h) = nth else {
+                    return Err(UaError::invalid(format!(
+                        "from_org_seq ({n}) exceeds hashed event count for organization {org_id:?}"
+                    )));
+                };
+                Some(h)
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut start_seq_exclusive: i64 = 0;
+    let mut global_from_hash = GENESIS_HASH.to_string();
+    let mut global_head_hash: Option<String> = None;
+    let mut end_seq: i64 = 0;
+
+    if let Some(prev_hash) = resolved_prev_hash.as_deref() {
         if prev_hash == GENESIS_HASH {
             start_seq_exclusive = 0;
             global_from_hash = GENESIS_HASH.to_string();
@@ -151,7 +209,7 @@ pub fn compute_org_window_checkpoint(
 
     for (seq, created_at, entry_hash, _) in &all_rows {
         let Some(eh) = entry_hash.as_deref() else { continue };
-        if prev_global_head_hash.is_none() && cmp_ts(created_at, window_start) == Ordering::Less {
+        if resolved_prev_hash.is_none() && cmp_ts(created_at, &resolved_start) == Ordering::Less {
             start_seq_exclusive = *seq;
             global_from_hash = eh.to_string();
         }
@@ -188,7 +246,7 @@ pub fn compute_org_window_checkpoint(
 
     Ok(OrgWindowSummary {
         org_id: org_id.to_string(),
-        window: Window { start: normalize_ts_utc(window_start), end: normalize_ts_utc(window_end) },
+        window: Window { start: normalize_ts_utc(&resolved_start), end: normalize_ts_utc(window_end) },
         global_from_hash,
         global_head_hash: closing_hash,
         org_row_count: cumulative_count,
@@ -217,6 +275,183 @@ pub fn export_bundle(
     opts: &ExportBundleOptions,
 ) -> UaResult<ExportBundleResult> {
     export_bundle_anchored(conn, out_dir, opts, None)
+}
+
+/// Options for [`export_org_bundle_in_memory`] (pure-read governed org bundle export).
+#[derive(Debug, Clone)]
+pub struct OrgBundleExportOptions {
+    /// Target organization id (caller's organization).
+    pub org_id: String,
+    /// Optional RFC 3339 UTC lower bound (defaults to the first hashed row of `org_id`).
+    pub window_from: Option<String>,
+    /// Optional RFC 3339 UTC upper bound (defaults to `exported_at`).
+    pub window_to: Option<String>,
+    /// Optional exclusive lower `org_seq` bound for incremental org exports.
+    pub from_org_seq: Option<i64>,
+    /// Optional key identifier recorded in `ledger/checkpoint.json` for offline signing.
+    pub key_id: Option<String>,
+    /// Optional id of an existing stored `org` checkpoint belonging to `org_id`.
+    pub checkpoint_id: Option<String>,
+    /// Export timestamp written into unhashed `producer.json` and used as default `window_to`.
+    pub exported_at: String,
+    /// Host label written into unhashed `producer.json`.
+    pub host: String,
+    /// Tool version written into unhashed `producer.json`.
+    pub tool_version: String,
+}
+
+/// Inline unsigned `ua.evidence.bundle.v2` bundle returned by [`export_org_bundle_in_memory`].
+#[derive(Debug, Clone)]
+pub struct InlineOrgBundle {
+    pub manifest: BundleManifest,
+    pub withheld: WithheldReport,
+    pub total_bytes: usize,
+    pub files: BTreeMap<String, String>,
+}
+
+struct AssembledBundle {
+    manifest: BundleManifest,
+    withheld: WithheldReport,
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+/// Pure-read, in-memory `org`-class evidence bundle export (`#3155`).
+///
+/// Writes nothing to the database or disk and never holds or uses a signing key.
+/// Returns all canonical `ua.evidence.bundle.v2` files (capped at
+/// [`INLINE_BUNDLE_MAX_BYTES`]) ready for offline signing and `verify_bundle_dir`.
+pub fn export_org_bundle_in_memory(
+    conn: &Connection,
+    opts: &OrgBundleExportOptions,
+) -> UaResult<InlineOrgBundle> {
+    if opts.org_id.trim().is_empty() {
+        return Err(UaError::invalid("org_id must not be empty"));
+    }
+    let exists: bool = conn
+        .query_row("SELECT 1 FROM orgs WHERE id = ?1", [&opts.org_id], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false);
+    if !exists {
+        return Err(UaError::not_found(format!("organization {:?} does not exist", opts.org_id)));
+    }
+    if let Some(ref k) = opts.key_id
+        && !k.is_empty()
+        && !is_safe_label(k)
+    {
+        return Err(UaError::invalid("key_id must be a safe label (1-200 chars of [A-Za-z0-9._:@/+-])"));
+    }
+    if let Some(n) = opts.from_org_seq
+        && n < 0
+    {
+        return Err(UaError::invalid("from_org_seq must be non-negative"));
+    }
+
+    let (checkpoint, stored_digest, signature, snapshot) = if let Some(ref cp_id) = opts.checkpoint_id {
+        if opts.window_from.is_some() || opts.window_to.is_some() {
+            return Err(UaError::invalid("window_from and window_to cannot be combined with checkpoint_id"));
+        }
+        let not_found = || UaError::not_found(format!("no checkpoint {cp_id:?}"));
+        let cp = checkpoint_get(conn, cp_id)?.ok_or_else(not_found)?;
+        if cp.class != CheckpointClass::Org || cp.org_id.as_deref() != Some(opts.org_id.as_str()) {
+            return Err(not_found());
+        }
+        let (stored_digest, signature) = checkpoint_signature(conn, cp_id)?.ok_or_else(not_found)?;
+        if cp.digest() != stored_digest {
+            return Err(UaError::conflict(format!(
+                "checkpoint {cp_id:?} stored digest does not match its fields"
+            )));
+        }
+        let snapshot = match snapshot_load(conn, cp_id)? {
+            Some(s) if s.is_for(&cp) => s,
+            Some(_) => {
+                return Err(UaError::conflict(format!(
+                    "export snapshot for {cp_id:?} was captured for a different checkpoint (class, \
+                     organization or digest); refusing to export from it"
+                )));
+            }
+            None => snapshot_capture(conn, &cp)?,
+        };
+        (cp, stored_digest, signature, snapshot)
+    } else {
+        if let Some(ref wf) = opts.window_from
+            && !is_strict_rfc3339(wf.trim())
+        {
+            return Err(UaError::invalid(format!("window_from is not a strict RFC 3339 timestamp: {wf:?}")));
+        }
+        if let Some(ref wt) = opts.window_to
+            && !is_strict_rfc3339(wt.trim())
+        {
+            return Err(UaError::invalid(format!("window_to is not a strict RFC 3339 timestamp: {wt:?}")));
+        }
+        let window_from = opts.window_from.as_deref().map(str::trim);
+        let window_to = opts.window_to.as_deref().map(str::trim).unwrap_or(opts.exported_at.as_str());
+        let summary = compute_org_window_checkpoint_inner(
+            conn,
+            &opts.org_id,
+            window_from,
+            window_to,
+            None,
+            opts.from_org_seq,
+        )?;
+        let cp = Checkpoint {
+            class: CheckpointClass::Org,
+            checkpoint_id: format!("ephemeral-{}", ulid::Ulid::generate()),
+            signed_at: normalize_ts_utc(&opts.exported_at),
+            key_id: opts.key_id.clone().unwrap_or_default(),
+            seq: None,
+            hash: None,
+            org_id: Some(opts.org_id.clone()),
+            window: Some(summary.window),
+            global_from_hash: Some(summary.global_from_hash),
+            global_head_hash: Some(summary.global_head_hash),
+            org_row_count: Some(summary.org_row_count),
+            org_chain_hash: Some(summary.org_chain_hash),
+        };
+        let digest = cp.digest();
+        let snapshot = snapshot_capture(conn, &cp)?;
+        (cp, digest, None, snapshot)
+    };
+
+    let assembled = assemble_bundle_files(
+        conn,
+        &checkpoint,
+        stored_digest,
+        signature,
+        &snapshot,
+        None,
+        opts.from_org_seq,
+        &opts.exported_at,
+        &opts.host,
+        &opts.tool_version,
+        None,
+    )?;
+
+    let mut total_bytes = 0usize;
+    let mut files = BTreeMap::new();
+    for (rel, bytes) in assembled.files {
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.contains('\\')
+            || rel.split('/').any(|s| s.is_empty() || s == "." || s == "..")
+        {
+            return Err(UaError::internal(format!("invalid bundle relative path: {rel:?}")));
+        }
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        if total_bytes > INLINE_BUNDLE_MAX_BYTES {
+            return Err(UaError::invalid_code(
+                "bundle_too_large",
+                format!(
+                    "evidence bundle exceeds the {INLINE_BUNDLE_MAX_BYTES}-byte inline limit; narrow \
+                     window_from/window_to or use CLI `ua evidence export`"
+                ),
+            ));
+        }
+        let text = String::from_utf8(bytes)
+            .map_err(|e| UaError::internal(format!("bundle file {rel:?} is not valid UTF-8: {e}")))?;
+        files.insert(rel, text);
+    }
+
+    Ok(InlineOrgBundle { manifest: assembled.manifest, withheld: assembled.withheld, total_bytes, files })
 }
 
 /// [`export_bundle`] with an optional external anchor (S6). The anchor must
@@ -253,6 +488,61 @@ pub fn export_bundle_anchored(
         )));
     }
 
+    let snapshot = match snapshot_load(conn, &opts.checkpoint_id)? {
+        Some(s) if s.is_for(&checkpoint) => s,
+        Some(_) => {
+            return Err(UaError::conflict(format!(
+                "export snapshot for {:?} was captured for a different checkpoint (class, organization or \
+                 digest); refusing to export from it",
+                opts.checkpoint_id
+            )));
+        }
+        None => snapshot_capture(conn, &checkpoint)?,
+    };
+
+    let assembled = assemble_bundle_files(
+        conn,
+        &checkpoint,
+        stored_digest,
+        signature,
+        &snapshot,
+        opts.from_seq,
+        opts.from_org_seq,
+        &opts.exported_at,
+        &opts.host,
+        &opts.tool_version,
+        anchor,
+    )?;
+
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| UaError::internal(format!("creating {}: {e}", out_dir.display())))?;
+    for (rel, bytes) in &assembled.files {
+        let dest = out_dir.join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| UaError::internal(format!("creating {}: {e}", parent.display())))?;
+        }
+        std::fs::write(&dest, bytes)
+            .map_err(|e| UaError::internal(format!("writing {}: {e}", dest.display())))?;
+    }
+
+    Ok(ExportBundleResult { manifest: assembled.manifest, withheld: assembled.withheld })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_bundle_files(
+    conn: &Connection,
+    checkpoint: &Checkpoint,
+    stored_digest: String,
+    signature: Option<String>,
+    snapshot: &ExportSnapshot,
+    from_seq: Option<i64>,
+    from_org_seq: Option<i64>,
+    exported_at: &str,
+    host: &str,
+    tool_version: &str,
+    anchor: Option<&ExportAnchor>,
+) -> UaResult<AssembledBundle> {
     let anchor_record = match anchor {
         None => None,
         Some(a) => {
@@ -277,19 +567,7 @@ pub fn export_bundle_anchored(
 
     // 1. Collect ledger rows covered by the checkpoint. Restricted channels and
     //    cross-org ORG-EVENT-DEFAULT rows in org exports become hash-only stubs.
-    let snapshot = match snapshot_load(conn, &opts.checkpoint_id)? {
-        Some(s) if s.is_for(&checkpoint) => s,
-        Some(_) => {
-            return Err(UaError::conflict(format!(
-                "export snapshot for {:?} was captured for a different checkpoint (class, organization or \
-                 digest); refusing to export from it",
-                opts.checkpoint_id
-            )));
-        }
-        None => snapshot_capture(conn, &checkpoint)?,
-    };
-    let ledger_data =
-        collect_ledger_events(conn, &checkpoint, opts.from_seq, opts.from_org_seq, &snapshot, &mut filter)?;
+    let ledger_data = collect_ledger_events(conn, checkpoint, from_seq, from_org_seq, snapshot, &mut filter)?;
 
     // Withheld table counts and `org` ordinals come from the checkpoint's
     // frozen export snapshot (captured live when none was stored), so a
@@ -335,7 +613,7 @@ pub fn export_bundle_anchored(
         );
     }
 
-    let id_mapper = IdMapper::new(checkpoint.class, checkpoint.org_id.as_deref(), &snapshot);
+    let id_mapper = IdMapper::new(checkpoint.class, checkpoint.org_id.as_deref(), snapshot);
 
     // 2. Load policy revisions up to the checkpoint cutoff (reading the actual
     //    policy `document` and deriving `sod_tools` from it — never hard-coded).
@@ -377,7 +655,7 @@ pub fn export_bundle_anchored(
             has_legacy_deliverables,
             has_legacy_approvals,
             id_mapper: &id_mapper,
-            snapshot: &snapshot,
+            snapshot,
         },
         &mut filter,
     )?;
@@ -391,10 +669,16 @@ pub fn export_bundle_anchored(
         &all_policy_revisions,
         &covers_by_raw_approval,
         &id_mapper,
-        &snapshot,
+        snapshot,
         &mut filter,
     )?;
-    let evidence_rows = collect_evidence_rows(&ledger_data.events, &timeline, &id_mapper, &mut filter)?;
+    let evidence_rows = collect_evidence_rows(
+        &ledger_data.events,
+        &ledger_data.redacted_sdk,
+        &timeline,
+        &id_mapper,
+        &mut filter,
+    )?;
     let config_revs: BTreeSet<i64> =
         config_policy_events(&ledger_data.events).into_iter().map(|(_, r, _)| r).collect();
     // `org` bundles carry the digest of each cited policy revision without its
@@ -539,34 +823,32 @@ pub fn export_bundle_anchored(
     let manifest_bytes = to_canonical_bytes(&manifest)?;
 
     let producer = ProducerInfo {
-        exported_at: normalize_ts_utc(&opts.exported_at),
-        host: opts.host.clone(),
-        tool_version: opts.tool_version.clone(),
+        exported_at: normalize_ts_utc(exported_at),
+        host: host.to_string(),
+        tool_version: tool_version.to_string(),
     };
     let producer_bytes = serde_json::to_vec_pretty(&producer)
         .map_err(|e| UaError::internal(format!("encoding producer.json: {e}")))?;
 
-    // 6. Write all files into out_dir.
-    std::fs::create_dir_all(out_dir)
-        .map_err(|e| UaError::internal(format!("creating {}: {e}", out_dir.display())))?;
-    for (rel, bytes) in &staged {
-        let dest = out_dir.join(rel);
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| UaError::internal(format!("creating {}: {e}", parent.display())))?;
-        }
-        std::fs::write(&dest, bytes)
-            .map_err(|e| UaError::internal(format!("writing {}: {e}", dest.display())))?;
-    }
-    std::fs::write(out_dir.join("manifest.json"), &manifest_bytes)
-        .map_err(|e| UaError::internal(format!("writing manifest.json: {e}")))?;
-    std::fs::write(out_dir.join("producer.json"), &producer_bytes)
-        .map_err(|e| UaError::internal(format!("writing producer.json: {e}")))?;
+    staged.insert("manifest.json".into(), manifest_bytes);
+    staged.insert("producer.json".into(), producer_bytes);
 
-    Ok(ExportBundleResult { manifest, withheld })
+    Ok(AssembledBundle { manifest, withheld, files: staged })
 }
 
 type ArtifactCollection = (Vec<ArtifactIndexEntry>, BTreeMap<i64, Vec<CoveredArtifact>>);
+
+/// Server-derived metadata for a redacted client `sdk.*` ledger row (#3155).
+/// Zero payload text is retained; used only to emit a metadata-only
+/// `client_asserted` row in `evidence/rows.jsonl`.
+struct RedactedSdkMeta {
+    pos: usize,
+    ulid: String,
+    channel: String,
+    org_id: String,
+    originator: Option<String>,
+    created_at: String,
+}
 
 struct CollectedLedger {
     events: Vec<BundleLedgerEvent>,
@@ -582,6 +864,7 @@ struct CollectedLedger {
     /// resolution: a write after the head can share the head's second).
     window_seqs: (i64, i64),
     redacted_ulids: BTreeSet<String>,
+    redacted_sdk: Vec<RedactedSdkMeta>,
 }
 
 /// An approval's immutable columns: org, tool, payload, requester, run.
@@ -757,6 +1040,7 @@ fn collect_ledger_events(
             let mut out = Vec::new();
             let mut redacted_events = 0u64;
             let mut redacted_ulids = BTreeSet::new();
+            let mut redacted_sdk = Vec::new();
             let mut unhashed_prefix = 0u64;
             let mut seen_hashed = false;
             let mut first_ts: Option<String> = None;
@@ -808,6 +1092,20 @@ fn collect_ledger_events(
                     LedgerEgressAction::RedactToHashOnly(class) => {
                         redacted_events += 1;
                         redacted_ulids.insert(ulid.clone());
+                        if class == CLASS_UNLISTED_PAYLOAD
+                            && channel.starts_with("sdk.")
+                            && is_safe_label(&channel)
+                            && find_forbidden_in_text(&channel).is_none()
+                        {
+                            redacted_sdk.push(RedactedSdkMeta {
+                                pos: out.len(),
+                                ulid: ulid.clone(),
+                                channel,
+                                org_id: org_id.clone(),
+                                originator: orig,
+                                created_at: ts.clone(),
+                            });
+                        }
                         out.push(make_redacted_stub(
                             Some(seq),
                             None,
@@ -835,6 +1133,7 @@ fn collect_ledger_events(
                 seq_bounds: Some((min_excl, max_seq)),
                 window_seqs: (min_excl, max_seq),
                 redacted_ulids,
+                redacted_sdk,
             })
         }
         CheckpointClass::Org => {
@@ -891,6 +1190,7 @@ fn collect_ledger_events(
             let mut out = Vec::new();
             let mut redacted_events = 0u64;
             let mut redacted_ulids = BTreeSet::new();
+            let mut redacted_sdk = Vec::new();
             let mut cumulative_org_seq = 0i64;
             let mut org_count_before_window = 0i64;
             let mut chain_hash = String::new();
@@ -960,6 +1260,20 @@ fn collect_ledger_events(
                     LedgerEgressAction::RedactToHashOnly(class) => {
                         redacted_events += 1;
                         redacted_ulids.insert(ulid.clone());
+                        if class == CLASS_UNLISTED_PAYLOAD
+                            && channel.starts_with("sdk.")
+                            && is_safe_label(&channel)
+                            && find_forbidden_in_text(&channel).is_none()
+                        {
+                            redacted_sdk.push(RedactedSdkMeta {
+                                pos: out.len(),
+                                ulid: ulid.clone(),
+                                channel,
+                                org_id: org_id.clone(),
+                                originator: orig,
+                                created_at: ts.clone(),
+                            });
+                        }
                         out.push(make_redacted_stub(
                             None,
                             Some(cumulative_org_seq),
@@ -1004,6 +1318,7 @@ fn collect_ledger_events(
                 seq_bounds: Some((start_seq_excl, end_seq)),
                 window_seqs: (start_seq_excl, end_seq),
                 redacted_ulids,
+                redacted_sdk,
             })
         }
     }
@@ -1814,14 +2129,46 @@ fn org_seq_of(conn: &Connection, org_id: &str, seq: i64) -> UaResult<i64> {
 
 fn collect_evidence_rows(
     events: &[BundleLedgerEvent],
+    redacted_sdk: &[RedactedSdkMeta],
     timeline: &PolicyTimeline,
     id_mapper: &IdMapper<'_>,
     filter: &mut EgressFilter,
 ) -> UaResult<Vec<EvidenceRow>> {
+    let sdk_by_pos: HashMap<usize, &RedactedSdkMeta> = redacted_sdk.iter().map(|m| (m.pos, m)).collect();
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for (pos, ev) in events.iter().enumerate() {
-        if ev.redacted || !is_evidence_channel(&ev.channel) || !seen.insert(ev.ulid.clone()) {
+        if ev.redacted {
+            if let Some(meta) = sdk_by_pos.get(&pos)
+                && seen.insert(meta.ulid.clone())
+            {
+                let mut labels = vec!["client_asserted".to_string(), "untrusted".to_string()];
+                if let Some(orig) = meta.originator.as_deref()
+                    && is_safe_label(orig)
+                    && find_forbidden_in_text(orig).is_none()
+                {
+                    labels.push(format!("author:{orig}"));
+                }
+                let row = EvidenceRow {
+                    id: meta.ulid.clone(),
+                    kind: meta.channel.clone(),
+                    org_id: meta.org_id.clone(),
+                    task_id: None,
+                    run_id: None,
+                    attempt: None,
+                    policy_revision: None,
+                    approval_id: None,
+                    labels,
+                    created_at: normalize_ts_utc(&meta.created_at),
+                };
+                let val = serde_json::to_value(&row).map_err(|e| UaError::internal(e.to_string()))?;
+                if filter.allow_evidence_row(&val)? {
+                    out.push(row);
+                }
+            }
+            continue;
+        }
+        if !is_evidence_channel(&ev.channel) || !seen.insert(ev.ulid.clone()) {
             continue;
         }
         let Ok(parsed) = parse_strict_json(&ev.payload) else { continue };

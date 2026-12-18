@@ -14579,3 +14579,54 @@ fn org_bundle_stubs_migrated_messages_without_leaking_into_default_org_bundle() 
     assert_eq!(def_withheld.classes.get(CLASS_CROSS_ORG_EVENTS).copied().unwrap_or(0), 0);
     assert!(verify_bundle_dir(&def_dir, &trust).unwrap().ok);
 }
+
+/// `#3155`: metadata-only `client_asserted` (`sdk.*`) rows in `evidence/rows.jsonl`
+/// must match a redacted `unlisted_payload` stub in `ledger/events.jsonl`, carry
+/// only validated provenance labels, and carry zero task/run/policy/approval
+/// fields; forged or tampered rows are refused offline.
+#[test]
+fn client_asserted_sdk_rows_are_cross_checked_against_stubs() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust = BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk });
+    let (_d, db, cp) = seed_hub_rows(&[("sdk.note", json!({ "note": "client-only-secret-text" }))]);
+    let base = tempdir().unwrap();
+    let dir = base.path().join("clean");
+    export_signed(&db, &cp, &dir, &sk);
+
+    // Baseline verifies and carries zero client payload text.
+    let raw_rows = std::fs::read_to_string(dir.join("evidence/rows.jsonl")).unwrap();
+    assert!(!raw_rows.contains("client-only-secret-text"));
+    let orig_rows: Vec<EvidenceRow> =
+        raw_rows.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect();
+    let sdk_idx = orig_rows.iter().position(|r| r.kind == "sdk.note").expect("sdk.note evidence row present");
+    assert_eq!(orig_rows[sdk_idx].labels[0], "client_asserted");
+    assert_eq!(orig_rows[sdk_idx].labels[1], "untrusted");
+    assert!(verify_bundle_dir(&dir, &trust).unwrap().ok);
+
+    let check_refused = |label: &str, mutate: &dyn Fn(&mut EvidenceRow)| {
+        let mut rows = orig_rows.clone();
+        mutate(&mut rows[sdk_idx]);
+        let work = tempdir().unwrap();
+        let copy = work.path().join("b");
+        export_signed(&db, &cp, &copy, &sk);
+        let mut buf = Vec::new();
+        for r in &rows {
+            buf.extend_from_slice(&to_canonical_bytes(r).unwrap());
+            buf.push(b'\n');
+        }
+        std::fs::write(copy.join("evidence/rows.jsonl"), buf).unwrap();
+        remanifest_and_resign(&copy, &sk, false);
+        let v = verify_bundle_dir(&copy, &trust).unwrap();
+        assert!(!v.ok, "{label}: forged client_asserted row was accepted: {v:?}");
+        assert_eq!(v.reason.as_deref(), Some("evidence_row_mismatch"), "{label}: {v:?}");
+    };
+
+    check_refused("missing stub ulid", &|r| r.id = "01ZZZZZZZZZZZZZZZZZZZZZZZZ".into());
+    check_refused("forged task_id", &|r| r.task_id = Some(42));
+    check_refused("dropped untrusted label", &|r| r.labels = vec!["client_asserted".into()]);
+    check_refused("free-text author label", &|r| {
+        r.labels = vec!["client_asserted".into(), "untrusted".into(), "author:bad actor name".into()];
+    });
+    check_refused("mismatched org_id", &|r| r.org_id = "other-org".into());
+    check_refused("mismatched created_at", &|r| r.created_at = "2020-01-01T00:00:00Z".into());
+}

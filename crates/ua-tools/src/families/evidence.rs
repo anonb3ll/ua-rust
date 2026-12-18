@@ -41,8 +41,10 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use ua_core::{ActorKind, UaError, UaResult};
-use ua_org::authz::{Authority, Authz};
-use ua_store::evidence_bundle::BundleVerifyTrust;
+use ua_org::authz::{Authority, Authz, OrgRole, require_org_operator};
+use ua_store::evidence_bundle::{
+    BUNDLE_FORMAT, BundleVerifyTrust, OrgBundleExportOptions, export_org_bundle_in_memory,
+};
 use ua_store::{EventInput, ledger};
 
 use crate::families::compliance_packs;
@@ -880,22 +882,26 @@ pub struct AppendArgs {
     pub dedupe_key: Option<String>,
 }
 
-/// The stored dedupe key: namespaced by caller, so one identity can neither
-/// observe nor pre-empt another's keys.
-fn client_dedupe_key(label: &str, key: &str) -> String {
-    format!("sdk-evidence:{label}:{key}")
+/// The stored dedupe key: namespaced by organization and caller, so one
+/// organization or identity can neither observe nor pre-empt another's keys.
+fn client_dedupe_key(org: &str, label: &str, key: &str) -> String {
+    if org == ua_core::DEFAULT_ORG {
+        format!("sdk-evidence:{label}:{key}")
+    } else {
+        format!("org:{}/sdk-evidence:{label}:{key}", org.replace('%', "%25").replace('/', "%2F"))
+    }
 }
 
-/// `sdk.` events and their stored payload bytes that `label` appended in the
-/// last hour, read from the ledger.
-fn client_usage(c: &Connection, label: &str) -> UaResult<(i64, i64)> {
+/// `sdk.` events and their stored payload bytes that `label` appended in `org`
+/// in the last hour, read from the ledger.
+fn client_usage(c: &Connection, org: &str, label: &str) -> UaResult<(i64, i64)> {
     let cutoff = jiff::Timestamp::from_millisecond(ua_core::time::now_ms() - 3_600_000)
         .map(ua_core::time::format_ts)
         .map_err(|e| UaError::internal(format!("clock: {e}")))?;
     Ok(c.query_row(
         "SELECT COUNT(*), COALESCE(SUM(length(CAST(payload AS BLOB))), 0) FROM event_log \
-         WHERE channel >= 'sdk.' AND channel < 'sdk/' AND originator = ?1 AND created_at > ?2",
-        rusqlite::params![label, cutoff],
+         WHERE org_id = ?1 AND channel >= 'sdk.' AND channel < 'sdk/' AND originator = ?2 AND created_at > ?3",
+        rusqlite::params![org, label, cutoff],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?)
 }
@@ -931,25 +937,31 @@ async fn evidence_append(ctx: ToolCtx, a: AppendArgs) -> UaResult<Value> {
     if size > PAYLOAD_MAX_BYTES {
         return Err(UaError::invalid(format!("payload is larger than {PAYLOAD_MAX_BYTES} bytes")));
     }
+    let org = ctx.caller.org_id.clone();
     let label = ctx.caller.label.clone();
-    let stored_key = dedupe.as_deref().map(|k| client_dedupe_key(&label, k));
+    let stored_key = dedupe.as_deref().map(|k| client_dedupe_key(&org, &label, k));
     let max_events = i64::from(ctx.hub.cfg().evidence_append_max_per_hour);
     let max_bytes = i64::try_from(ctx.hub.cfg().evidence_append_max_bytes_per_hour).unwrap_or(i64::MAX);
     let (ulid, inserted) = ctx
         .hub
         .db()
         .write_async(move |tx| {
+            crate::families::tasks::require_org(tx, &org)?;
             // A repeat returns the first event and costs nothing.
             if let Some(k) = &stored_key
                 && let Some(ulid) = tx
-                    .query_row("SELECT ulid FROM event_log WHERE dedupe_key = ?1", [k], |r| r.get(0))
+                    .query_row(
+                        "SELECT ulid FROM event_log WHERE org_id = ?1 AND dedupe_key = ?2",
+                        rusqlite::params![&org, k],
+                        |r| r.get(0),
+                    )
                     .optional()?
             {
                 return Ok((ulid, false));
             }
             // Counted inside the write transaction: the single writer
             // serializes appends, so concurrent calls cannot overshoot.
-            let (events, bytes) = client_usage(tx, &label)?;
+            let (events, bytes) = client_usage(tx, &org, &label)?;
             if events + 1 > max_events || bytes.saturating_add(size as i64) > max_bytes {
                 return Err(UaError::denied(
                     "rate_limited",
@@ -960,7 +972,7 @@ async fn evidence_append(ctx: ToolCtx, a: AppendArgs) -> UaResult<Value> {
                     ),
                 ));
             }
-            let mut input = EventInput::new(ua_core::DEFAULT_ORG, channel, payload).by(label);
+            let mut input = EventInput::new(&org, channel, payload).by(label);
             if let Some(k) = &stored_key {
                 input = input.dedupe(k.clone());
             }
@@ -1177,9 +1189,79 @@ async fn compliance_pack_report(ctx: ToolCtx, a: CompliancePackReportArgs) -> Ua
 }
 
 // ---------------------------------------------------------------------------
+// Governed org-scoped evidence bundle export (`#3155`).
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceBundleExportArgs {
+    /// Optional RFC 3339 UTC lower bound (defaults to the first hashed row of
+    /// the caller's organization). Mutually exclusive with `checkpoint_id`.
+    pub window_from: Option<String>,
+    /// Optional RFC 3339 UTC upper bound (defaults to the hub clock `now`).
+    /// Mutually exclusive with `checkpoint_id`.
+    pub window_to: Option<String>,
+    /// Optional exclusive lower `org_seq` bound within the caller's
+    /// organization chain.
+    pub from_org_seq: Option<i64>,
+    /// Optional signing key identifier recorded in `ledger/checkpoint.json`
+    /// for offline signing (defaults to `""` when omitted).
+    pub key_id: Option<String>,
+    /// Optional id of an existing stored `org` checkpoint belonging to the
+    /// caller's organization.
+    pub checkpoint_id: Option<String>,
+}
+
+async fn evidence_bundle_export(ctx: ToolCtx, a: EvidenceBundleExportArgs) -> UaResult<Value> {
+    let org = ctx.caller.org_id.clone();
+    let cfg = ctx.hub.cfg().clone();
+    let caller = ctx.caller.clone();
+    let opts = OrgBundleExportOptions {
+        org_id: org.clone(),
+        window_from: a.window_from,
+        window_to: a.window_to,
+        from_org_seq: a.from_org_seq,
+        key_id: a.key_id,
+        checkpoint_id: a.checkpoint_id,
+        exported_at: ua_core::time::now(),
+        host: "hub".to_string(),
+        tool_version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+    let bundle = ctx
+        .hub
+        .db()
+        .read_async(move |c| {
+            crate::families::tasks::require_org(c, &org)?;
+            require_org_operator(c, &cfg, &caller, OrgRole::Auditor, &org)?;
+            export_org_bundle_in_memory(c, &opts)
+        })
+        .await?;
+    Ok(json!({
+        "format": BUNDLE_FORMAT,
+        "class": "org",
+        "org_id": bundle.manifest.org_id,
+        "manifest_digest": bundle.manifest.digest,
+        "bytes": bundle.total_bytes,
+        "files": bundle.files,
+    }))
+}
+
+// ---------------------------------------------------------------------------
 // Registration.
 
 pub fn register(r: &mut Registry) {
+    r.add(
+        tool(
+            "evidence_bundle_export",
+            "Read-only, organization-scoped evidence bundle export (`ua.evidence.bundle.v2`, `org` class). \
+             Gated to verified humans holding OrgOwner, OrgAdmin, or Auditor in the caller's organization \
+             (or hub Operator in `default`); all agents and cross-org callers are refused. Writes nothing \
+             to the database or disk and never holds a signing key (inline payload capped at 2 MiB; sign \
+             and verify offline). Returns {format, class, org_id, manifest_digest, bytes, files}.",
+            evidence_bundle_export,
+        )
+        .family("evidence")
+        .read_only(),
+    );
     r.add(
         tool(
             "compliance_pack_report",
