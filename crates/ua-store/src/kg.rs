@@ -889,7 +889,7 @@ pub const ENTITY_SCOPE_N: &str = "n.archived_at IS NULL AND (n.visibility = 'org
      OR (n.visibility = 'private' AND n.owner_type = ? AND n.owner_id = ?) \
      OR (n.visibility = 'team' AND n.team_id IN (SELECT value FROM json_each(?))))";
 
-fn scope_binds(scope: &crate::graph::VisibilityScope) -> (Option<String>, Option<String>, String) {
+pub(crate) fn scope_binds(scope: &crate::graph::VisibilityScope) -> (Option<String>, Option<String>, String) {
     match (&scope.owner_type, &scope.owner_id) {
         (Some(t), Some(id)) => (Some(t.clone()), Some(id.clone()), json_ids(&scope.team_ids)),
         _ => (None, None, json_ids(&scope.team_ids)),
@@ -900,15 +900,28 @@ fn json_ids(ids: &[String]) -> String {
     serde_json::to_string(ids).unwrap_or_else(|_| "[]".to_string())
 }
 
+/// The visibility columns of one entity: `visibility`, plus `team_id` for a
+/// team entity and `owner_type`/`owner_id` for a private one (`None`
+/// otherwise).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodePartition<'a> {
+    pub visibility: &'a str,
+    pub team_id: Option<&'a str>,
+    pub owner_type: Option<&'a str>,
+    pub owner_id: Option<&'a str>,
+}
+
 /// Live, unmerged, unarchived entity nodes of `org_id` and class `class_id`,
-/// visible in `scope`, that carry a live `label` or `alias` whose normalised
-/// form is `alias_norm`. At most `limit` ids, oldest first.
+/// visible in `scope` and in exactly the visibility partition `partition`,
+/// that carry a live `label` or `alias` whose normalised form is
+/// `alias_norm`. At most `limit` ids, oldest first.
 pub fn find_entities_by_alias(
     conn: &Connection,
     org_id: &str,
     class_id: &str,
     alias_norm: &str,
     scope: &crate::graph::VisibilityScope,
+    partition: NodePartition<'_>,
     limit: usize,
 ) -> UaResult<Vec<String>> {
     let (owner_type, owner_id, teams) = scope_binds(scope);
@@ -917,13 +930,26 @@ pub fn find_entities_by_alias(
          JOIN graph_nodes n ON n.org_id = a.org_id AND n.id = a.node_id \
          WHERE a.org_id = ? AND a.alias_norm = ? AND a.kind IN ('label','alias') AND a.retired_at IS NULL \
          AND n.kind = 'entity' AND n.merged_into IS NULL AND n.class_id = ? AND {ENTITY_SCOPE_N} \
+         AND n.visibility = ? AND n.team_id IS ? AND n.owner_type IS ? AND n.owner_id IS ? \
          ORDER BY n.created_at, n.id LIMIT ?"
     ))?;
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let rows = stmt
-        .query_map(params![org_id, alias_norm, class_id, owner_type, owner_id, teams, limit], |r| {
-            r.get::<_, String>(0)
-        })?;
+    let rows = stmt.query_map(
+        params![
+            org_id,
+            alias_norm,
+            class_id,
+            owner_type,
+            owner_id,
+            teams,
+            partition.visibility,
+            partition.team_id,
+            partition.owner_type,
+            partition.owner_id,
+            limit
+        ],
+        |r| r.get::<_, String>(0),
+    )?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -1032,6 +1058,197 @@ pub fn list_visible_entities(
         })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(rows)
+}
+
+// ---------------------------------------------------------------------------
+// Mention-key projection & refers_to helpers (K5 slice 2, task #3147)
+// ---------------------------------------------------------------------------
+
+/// Constant predicate selecting live, non-deleted, non-superseded, non-expired,
+/// organization-visible `memory` rows on alias `m`. Binds one parameter (`now`).
+///
+/// Mirrors `push_memory_note_eligibility_sql` (`graph.rs`) so private-only
+/// mention keys never enter organization-visible `memory_entity` nodes.
+const ORG_LIVE_NOTE_M: &str = "m.visibility = 'org' \
+     AND m.superseded_by IS NULL \
+     AND (CASE WHEN instr(m.tags, 'meta:deleted') = 0 AND instr(m.tags, '\\') = 0 THEN 0 \
+          WHEN json_valid(m.tags, 3) \
+          THEN EXISTS (SELECT 1 FROM json_each(m.tags) WHERE json_each.value = 'meta:deleted') \
+          ELSE 1 END) = 0 \
+     AND (m.expires_at IS NULL OR m.expires_at > ?)";
+
+/// Distinct live `(kind, value)` mention keys of one live, `org`-visible note
+/// in `org_id`. Returns empty if the note is private, deleted, superseded,
+/// expired, or absent.
+pub fn live_org_note_mentions(
+    conn: &Connection,
+    org_id: &str,
+    note_id: &str,
+    now: &str,
+) -> UaResult<Vec<(String, String)>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT DISTINCT e.kind, e.value \
+         FROM memory_entities e \
+         JOIN memory m ON m.org_id = e.org_id AND m.id = e.note_id \
+         WHERE e.org_id = ? AND e.note_id = ? AND e.retired_at IS NULL AND {ORG_LIVE_NOTE_M} \
+         ORDER BY e.kind ASC, e.value ASC"
+    ))?;
+    let rows = stmt
+        .query_map(params![org_id, note_id, now], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Distinct live `(kind, value)` mention keys backed by at least one live,
+/// `org`-visible note in `org_id`, capped at `limit`.
+pub fn distinct_live_org_mentions(
+    conn: &Connection,
+    org_id: &str,
+    now: &str,
+    limit: usize,
+) -> UaResult<Vec<(String, String)>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT DISTINCT e.kind, e.value \
+         FROM memory_entities e \
+         JOIN memory m ON m.org_id = e.org_id AND m.id = e.note_id \
+         WHERE e.org_id = ? AND e.retired_at IS NULL AND {ORG_LIVE_NOTE_M} \
+         ORDER BY e.kind ASC, e.value ASC LIMIT ?"
+    ))?;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let rows = stmt
+        .query_map(params![org_id, now, limit], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Distinct live `(kind, value)` mention keys backed by at least one live,
+/// `org`-visible note in `org_id` whose `value` or `kind || ':' || value`
+/// matches an entry in `candidates` (pre-lowercased), capped at `limit`.
+pub fn live_org_mentions_matching_values(
+    conn: &Connection,
+    org_id: &str,
+    candidates: &[String],
+    now: &str,
+    limit: usize,
+) -> UaResult<Vec<(String, String)>> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let encoded = json_ids(candidates);
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT DISTINCT e.kind, e.value \
+         FROM memory_entities e \
+         JOIN memory m ON m.org_id = e.org_id AND m.id = e.note_id \
+         WHERE e.org_id = ? AND e.retired_at IS NULL AND {ORG_LIVE_NOTE_M} \
+           AND (e.value IN (SELECT value FROM json_each(?)) \
+                OR (e.kind || ':' || e.value) IN (SELECT value FROM json_each(?))) \
+         ORDER BY e.kind ASC, e.value ASC LIMIT ?"
+    ))?;
+    let rows = stmt.query_map(params![org_id, now, encoded, encoded, limit], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Live, unmerged, unarchived, organization-visible `entity` node ids in
+/// `org_id` across all classes carrying a live `label` or `alias` with
+/// normalised form `alias_norm`. At most `limit` ids, oldest first.
+pub fn find_org_entities_by_alias_any_class(
+    conn: &Connection,
+    org_id: &str,
+    alias_norm: &str,
+    limit: usize,
+) -> UaResult<Vec<String>> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(
+        "SELECT DISTINCT n.id, n.created_at FROM graph_node_aliases a \
+         JOIN graph_nodes n ON n.org_id = a.org_id AND n.id = a.node_id \
+         WHERE a.org_id = ?1 AND a.alias_norm = ?2 AND a.kind IN ('label','alias') AND a.retired_at IS NULL \
+           AND n.kind = 'entity' AND n.merged_into IS NULL AND n.archived_at IS NULL AND n.visibility = 'org' \
+         ORDER BY n.created_at, n.id LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![org_id, alias_norm, limit], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Live, unmerged, unarchived, organization-visible `entity` node ids in
+/// `org_id` whose `class_id` is in `classes` carrying a live `label` or
+/// `alias` with normalised form `alias_norm`. At most `limit` ids, oldest first.
+pub fn find_org_entities_by_alias_in_classes(
+    conn: &Connection,
+    org_id: &str,
+    classes: &[String],
+    alias_norm: &str,
+    limit: usize,
+) -> UaResult<Vec<String>> {
+    if classes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let encoded = json_ids(classes);
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(
+        "SELECT DISTINCT n.id, n.created_at FROM graph_node_aliases a \
+         JOIN graph_nodes n ON n.org_id = a.org_id AND n.id = a.node_id \
+         WHERE a.org_id = ?1 AND a.alias_norm = ?2 AND a.kind IN ('label','alias') AND a.retired_at IS NULL \
+           AND n.kind = 'entity' AND n.merged_into IS NULL AND n.archived_at IS NULL AND n.visibility = 'org' \
+           AND n.class_id IN (SELECT value FROM json_each(?3)) \
+         ORDER BY n.created_at, n.id LIMIT ?4",
+    )?;
+    let rows = stmt.query_map(params![org_id, alias_norm, encoded, limit], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Live (`valid_to IS NULL`, `state = 'active'`) outgoing `refers_to` edges
+/// `(edge_id, dst_id)` from `src_node_id` in `org_id` under `assertion_scope`.
+pub fn live_refers_to_edges(
+    conn: &Connection,
+    org_id: &str,
+    src_node_id: &str,
+    assertion_scope: &str,
+) -> UaResult<Vec<(String, String)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, dst_id FROM graph_edges \
+         WHERE org_id = ?1 AND src_id = ?2 AND kind = 'refers_to' \
+           AND assertion_scope = ?3 AND state = 'active' AND valid_to IS NULL \
+         ORDER BY asserted_at DESC, id ASC",
+    )?;
+    let rows = stmt.query_map(params![org_id, src_node_id, assertion_scope], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Live (unarchived) `memory_entity` node ids in `org_id` that have no live,
+/// non-deleted, non-superseded, non-expired, `org`-visible backing note at
+/// `now`, oldest first, capped at `limit`.
+///
+/// Splits `n.external_id` (`<kind>:<value>`, where `kind` never contains `:`)
+/// with `instr`/`substr` so the `NOT EXISTS` probe seeks `idx_memory_entities_kv`.
+pub fn unbacked_live_memory_entity_nodes(
+    conn: &Connection,
+    org_id: &str,
+    now: &str,
+    limit: usize,
+) -> UaResult<Vec<String>> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT n.id \
+         FROM graph_nodes n \
+         WHERE n.org_id = ? AND n.kind = 'memory_entity' AND n.archived_at IS NULL \
+           AND NOT EXISTS ( \
+               SELECT 1 \
+               FROM memory_entities e \
+               JOIN memory m ON m.org_id = e.org_id AND m.id = e.note_id \
+               WHERE e.org_id = n.org_id \
+                 AND instr(n.external_id, ':') > 1 \
+                 AND e.kind = substr(n.external_id, 1, instr(n.external_id, ':') - 1) \
+                 AND e.value = substr(n.external_id, instr(n.external_id, ':') + 1) \
+                 AND e.retired_at IS NULL \
+                 AND {ORG_LIVE_NOTE_M} \
+           ) \
+         ORDER BY n.created_at ASC, n.id ASC LIMIT ?"
+    ))?;
+    let rows = stmt.query_map(params![org_id, now, limit], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 // ---------------------------------------------------------------------------

@@ -10,8 +10,9 @@
 //!
 //! 1. **Key match.** A live key of the organization names the entity.
 //! 2. **Exact normalised alias within the class.** Exactly one visible, live,
-//!    unmerged entity of the same class carries the label or an alias with the
-//!    same normalised form.
+//!    unmerged entity of the same class and the same visibility partition
+//!    (visibility, team, owner) carries the label or an alias with the same
+//!    normalised form.
 //!
 //! When the caller gives keys and none matched, an entity that carries keys of
 //! its own is not a tier-2 match: keys are exact identifiers.
@@ -22,7 +23,9 @@
 //!
 //! Keys are only given to organization-visible entities, so a key match never
 //! reveals a private or team entity. Tier 2 only sees entities the caller can
-//! see.
+//! see, and only those in the partition the caller asked for: an
+//! organization-visible mention does not land on a private namesake, and a
+//! private mention does not add its names to an organization entity.
 
 use std::collections::BTreeSet;
 
@@ -479,11 +482,18 @@ pub fn resolve_or_create(tx: &mut WriteTx<'_>, req: ResolveRequest) -> UaResult<
         return add_names(tx, &req, row, &names, Tier::Key, Vec::new());
     }
 
-    // Tier 2: exact normalised name within the class.
+    // Tier 2: exact normalised name within the class and the requested
+    // visibility partition. An organization-visible mention never lands on a
+    // private or team entity (it would hide shared knowledge), and a private
+    // or team mention never adds its names to a wider entity (it would publish
+    // them).
+    let partition = requested_partition(&req.input);
     let mut found = BTreeSet::new();
     let mut ordered = Vec::new();
     for (_, norm) in std::iter::once(&names.label).chain(names.aliases.iter()) {
-        for id in kg::find_entities_by_alias(tx, org_id, &class, norm, &req.scope, MAX_CANDIDATES + 1)? {
+        for id in
+            kg::find_entities_by_alias(tx, org_id, &class, norm, &req.scope, partition, MAX_CANDIDATES + 1)?
+        {
             if found.insert(id.clone()) {
                 ordered.push(id);
             }
@@ -513,6 +523,17 @@ pub fn resolve_or_create(tx: &mut WriteTx<'_>, req: ResolveRequest) -> UaResult<
         }
     }
     create(tx, &req, &class, &names, candidates)
+}
+
+/// The visibility columns a new entity for `input` gets; tier 2 matches only
+/// entities with the same columns.
+fn requested_partition(input: &EntityInput) -> kg::NodePartition<'_> {
+    let (team_id, owner_type, owner_id) = match input.visibility {
+        Visibility::Org => (None, None, None),
+        Visibility::Team => (input.team_id.as_deref(), None, None),
+        Visibility::Private => (None, input.owner_type.map(|o| o.as_str()), input.owner_id.as_deref()),
+    };
+    kg::NodePartition { visibility: input.visibility.as_str(), team_id, owner_type, owner_id }
 }
 
 /// Whether `a` and `b` are the same class or one inherits from the other.

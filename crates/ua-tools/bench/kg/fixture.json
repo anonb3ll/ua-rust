@@ -51,6 +51,10 @@
     { "id": "m33", "actor": "builder-2", "category": "fuzzy", "class": "Tool", "label": "Postgres", "truth": "tool:postgres" },
     { "id": "m34", "actor": "builder-1", "category": "created", "class": "Tool", "label": "Kubernetes", "truth": "tool:kubernetes" },
     { "id": "m35", "actor": "builder-3", "category": "fuzzy", "class": "Tool", "label": "k8s", "truth": "tool:kubernetes" },
-    { "id": "m36", "actor": "builder-2", "category": "fuzzy", "class": "Repository", "label": "ua_rust", "truth": "repo:ua-rust" }
+    { "id": "m36", "actor": "builder-2", "category": "fuzzy", "class": "Repository", "label": "ua_rust", "truth": "repo:ua-rust" },
+
+    { "id": "m37", "actor": "builder-2", "category": "visibility", "class": "Project", "label": "Atlas", "aliases": ["atlas hiring plan"], "visibility": "private", "truth": "project:atlas@builder-2" },
+    { "id": "m38", "actor": "builder-2", "category": "visibility", "class": "Project", "label": "Skunkworks", "visibility": "private", "truth": "project:skunkworks@builder-2" },
+    { "id": "m39", "actor": "builder-1", "category": "exact", "class": "Project", "label": "nightjar", "truth": "project:nightjar" }
   ]
 }
