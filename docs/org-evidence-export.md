@@ -136,6 +136,15 @@ for redacted `sdk.*` ledger rows whose channel passes `FieldType::Label`:
   never from the untrusted client payload).
 - `created_at`: the ledger row's timestamp.
 - Zero payload text, zero user-controlled free text.
+- **Default-partition ownership rule (`ORG-EVENT-DEFAULT`):** in an `org`
+  bundle for `default`, a `sdk.*` row in the `default` ledger partition emits a
+  `client_asserted` row only when its server-recorded `originator` is uniquely
+  owned by `default` in the frozen export snapshot (`sdk_originators` —
+  registered in `default` and in no other organization). Because `sdk.*`
+  payloads are client-written and never server-stamped, payload fields
+  (`org_id`, `actor.org_id`, etc.) never decide ownership; foreign, ambiguous,
+  or missing-originator `sdk.*` rows stay bare `unlisted_payload` hash stubs so
+  pre-upgrade non-default `sdk.*` rows never leak into a `default` bundle.
 - `verify.rs` cross-checks that every `client_asserted` row in
   `evidence/rows.jsonl` references an existing `redacted: true`,
   `redacted_class: "unlisted_payload"` row in `ledger/events.jsonl` with the
