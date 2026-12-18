@@ -14665,16 +14665,18 @@ fn legacy_foreign_sdk_row_in_default_partition_stays_bare_stub_in_default_org_bu
             &json!({ "note": "default-legacy-body" }),
             "def-agent-only",
         );
-        // 3. Post-I7e default sdk.* row carrying stamped actor.org_id = "default".
+        // 3. Negative: legacy org-b sdk.* row forging payload org_id / actor.org_id = "default"
+        //    must STILL stay a bare stub (sdk.* payloads are client-written and never decide ownership).
         append_legacy_actor_row(
             tx,
             "default",
-            "sdk.default_stamped",
+            "sdk.orgb_forged_default_claim",
             &json!({
-                "note": "default-stamped-body",
+                "note": "org-b-forged-body",
+                "org_id": "default",
                 "actor": { "org_id": "default", "kind": "agent", "id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b" }
             }),
-            "shared-builder",
+            "orgb-secret-agent",
         );
         Ok(())
     })
@@ -14736,14 +14738,18 @@ fn legacy_foreign_sdk_row_in_default_partition_stays_bare_stub_in_default_org_bu
         "foreign sdk channel leaked into default rows.jsonl: {rows_raw}"
     );
     assert!(!rows_raw.contains("org-b-secret-body"));
+    assert!(!rows_raw.contains("org-b-forged-body"));
     let rows: Vec<EvidenceRow> =
         rows_raw.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect();
     let kinds: Vec<&str> = rows.iter().map(|r| r.kind.as_str()).collect();
     assert!(kinds.contains(&"sdk.default_legacy"), "default-only legacy sdk row missing: {rows:?}");
-    assert!(kinds.contains(&"sdk.default_stamped"), "stamped default sdk row missing: {rows:?}");
     assert!(
         !kinds.contains(&"sdk.orgb_private_channel"),
         "legacy foreign sdk row must stay a bare stub: {rows:?}"
+    );
+    assert!(
+        !kinds.contains(&"sdk.orgb_forged_default_claim"),
+        "forged payload org_id / actor.org_id must never emit a default client_asserted row: {rows:?}"
     );
 
     // All three sdk.* ledger rows are still present as redacted unlisted_payload stubs.
