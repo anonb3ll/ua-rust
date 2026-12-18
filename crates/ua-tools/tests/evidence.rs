@@ -1595,11 +1595,15 @@ async fn evidence_bundle_export_authority_scoping_and_pure_read() {
     let anon = Caller { org_id: ORG_B.into(), ..Caller::local("anon", Transport::Mcp) };
     let unknown_org_auditor = person("org-missing", "auditor-x", UID_B_AUDITOR, Profile::Reviewer);
 
-    // 1. Seed per-org `evidence_append` rows and verify they stay partitioned.
+    // 1. Seed per-org `evidence_append` rows (registering `builder-a` in
+    //    `default` so it is uniquely owned by `default` in `sdk_originators`)
+    //    and verify they stay partitioned.
+    let def_builder = agent_in(ua_core::DEFAULT_ORG, "builder-a", Profile::Developer);
+    call(&reg, &hub, &def_builder, "agent_heartbeat", json!({})).await;
     let def_sdk = call(
         &reg,
         &hub,
-        &agent_in(ua_core::DEFAULT_ORG, "builder-a", Profile::Developer),
+        &def_builder,
         "evidence_append",
         json!({ "channel": "sdk.note", "payload": { "secret": "DEFAULT-ONLY-CLIENT-TEXT" }, "dedupe_key": "same-key" }),
     )
