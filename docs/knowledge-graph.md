@@ -403,6 +403,33 @@ predicate with both times, evidence counts, neighbours), `kg_entity_timeline`
 (facts ordered by world time), `kg_facts` (filter by subject, predicate,
 object, time), `kg_path` (explainable path between two entities).
 
+Shipped in K6 (`ua_graph::retrieval`, tools `kg_search`, `kg_path`,
+`kg_entity_timeline`, plus `context_pack` facts section):
+
+- **`kg_search`** (`.read_only()`): lexical leg (trigram FTS5 over live
+  `retired_at IS NULL` aliases + exact normalized alias/key lookup + scoped
+  BM25 over rendered visible fact sentences without cross-org `bm25()` stats),
+  optional semantic leg reusing `ua-memory`'s `embedder_for_org`, and bounded
+  3-hop ego Personalized PageRank over visible `fact` edges (honoring
+  `world_at`, `as_of`, `include_proposed`, `predicates`, hub cutoff, and
+  live-source evidence visibility before caps), fused with Reciprocal Rank
+  Fusion. Caps: 200 candidates per leg, 50 results. `mode = "global"` reports
+  `community_leg = "not_built"` until K8. With `explain = true`, returns the
+  shortest visible path from a matched seed plus visible evidence per hop
+  inside a fresh 128-bit OS-CSPRNG untrusted fence (`<<<UA_KG_EVIDENCE:...>>>`)
+  with case-insensitive marker scrubbing.
+- **`kg_path`** (`.read_only()`): bounded bidirectional BFS (1–6 hops) over
+  visible `fact` edges returning an explainable shortest path with fenced
+  evidence per hop; hidden endpoints return `not_found`, and hidden bridges or
+  private-only episodes are never traversed.
+- **`kg_entity_timeline`** (`.read_only()`): visible outgoing, incoming, and
+  literal facts touching an entity ordered chronologically by world time
+  (`world_from`, `world_to`, `valid_from`).
+- **`context_pack` facts section**: attaches up to 15 visible active KG facts
+  matching task/branch/project/query anchors (skipped under narrowed
+  `SessionGrant`), rendered inside the pack's 128-bit untrusted fence in
+  `format = "hook"` with raw unfenced `kg_facts` stripped.
+
 ### Memory and context pack
 
 - **Memory §5 graph leg** reads the live §4 tables (`memory_entities`,

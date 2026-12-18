@@ -805,6 +805,25 @@ async fn context_pack(ctx: ToolCtx, a: PackArgs) -> UaResult<Value> {
         _ => None,
     };
     let skip_entity_matches = crate::grant::current().is_some();
+    let kg_anchors: Vec<String> = if skip_entity_matches {
+        Vec::new()
+    } else {
+        let mut anchors = Vec::new();
+        if let Some(p) = task_project.as_deref().filter(|s| !s.trim().is_empty()) {
+            anchors.push(p.to_string());
+        }
+        if let Some(b) = task_branch.as_deref().filter(|s| !s.trim().is_empty()) {
+            anchors.push(b.to_string());
+        }
+        if let Some(t) = task_title.as_deref().filter(|s| !s.trim().is_empty()) {
+            anchors.push(t.to_string());
+        }
+        if let Some(q) = query.as_deref().filter(|s| !s.trim().is_empty()) {
+            anchors.push(q.to_string());
+        }
+        anchors
+    };
+    let as_of_for_kg = as_of.clone();
     let req = PackRequest {
         task_id,
         task_title,
@@ -819,6 +838,27 @@ async fn context_pack(ctx: ToolCtx, a: PackArgs) -> UaResult<Value> {
         allow_empty_anchor: hook_mode,
     };
     let mut out = ua_memory::pack::context_pack(ctx.hub.db(), ctx.hub.cfg(), &scope, req).await?;
+    if !kg_anchors.is_empty() {
+        let org_id = ctx.caller.org_id.clone();
+        let kg_scope = crate::families::graph_store::caller_scope(&ctx);
+        let kg_facts = ctx
+            .hub
+            .db()
+            .read_async(move |c| {
+                ua_graph::retrieval::context_pack_facts(
+                    c,
+                    &org_id,
+                    &kg_scope,
+                    &kg_anchors,
+                    as_of_for_kg.as_deref(),
+                    ua_graph::retrieval::MAX_PACK_FACTS,
+                )
+            })
+            .await?;
+        if !kg_facts.is_empty() {
+            out["kg_facts"] = serde_json::json!(kg_facts);
+        }
+    }
     if hook_mode {
         let rendered = ua_memory::pack::render_hook_block(
             &out,
@@ -826,11 +866,12 @@ async fn context_pack(ctx: ToolCtx, a: PackArgs) -> UaResult<Value> {
             None,
             ua_memory::pack::DEFAULT_HOOK_MAX_CHARS,
         );
-        // Drop raw unfenced `items` in hook mode so callers (and the
-        // `ua://memory/context-pack` MCP resource) cannot accidentally inject
-        // pointer-only note bodies outside the fence. JSON callers use `format="json"`.
+        // Drop raw unfenced `items` and `kg_facts` in hook mode so callers (and
+        // the `ua://memory/context-pack` MCP resource) cannot accidentally
+        // inject unfenced bodies outside the fence. JSON callers use `format="json"`.
         if let Some(obj) = out.as_object_mut() {
             obj.remove("items");
+            obj.remove("kg_facts");
         }
         out["hook_block"] = serde_json::json!(rendered.text);
         out["fence_marker"] = serde_json::json!(rendered.marker);

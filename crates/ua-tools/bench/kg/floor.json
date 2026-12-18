@@ -1,4 +1,5 @@
 {
   "resolution": { "precision": 0.96, "recall": 1.0, "f1": 0.98 },
+  "multi_hop": { "recall_at_10": 0.8, "cited_path_rate": 0.8 },
   "leaks": { "max_failures": 0 }
 }

@@ -17,6 +17,8 @@
 //! Every call binds `org_id` from `ctx.caller.org_id`; no argument names an
 //! organization.
 
+use std::sync::Arc;
+
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -28,6 +30,7 @@ use ua_graph::facts::{
 use ua_graph::ontology::{
     self, Cardinality, ClassDraft, DefinitionKind, Lifecycle, ListFilter, PredicateDraft, Writer,
 };
+use ua_graph::retrieval::{self, PathRequest, SearchRequest, SemanticScorer, TimelineRequest};
 use ua_graph::{OwnerType, SourceKind, Visibility};
 use ua_org::authz::{person, verified_label};
 use ua_store::Part;
@@ -486,6 +489,190 @@ async fn handle_facts(ctx: ToolCtx, a: FactsReadArgs) -> UaResult<Value> {
         .await
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KgSearchArgs {
+    /// Natural-language or keyword query (1-1000 bytes).
+    pub query: String,
+    /// Optional published class names to filter results (subclasses included).
+    pub classes: Option<Vec<String>>,
+    /// Optional published predicate names to filter facts and graph traversal.
+    pub predicates: Option<Vec<String>>,
+    /// Optional world-time view (RFC 3339): facts true at that instant.
+    pub world_at: Option<String>,
+    /// Optional record-time view (RFC 3339): facts believed at that instant.
+    pub as_of: Option<String>,
+    /// `"local"` (default) or `"global"` (reports community leg status until K8).
+    pub mode: Option<String>,
+    /// Include proposed facts in addition to active ones (default `false`).
+    #[serde(default)]
+    pub include_proposed: bool,
+    /// Maximum results to return, 1-50 (default 10).
+    pub max_results: Option<usize>,
+    /// Include shortest visible path from a matched seed plus visible evidence per hop inside an untrusted fence (default `false`).
+    #[serde(default)]
+    pub explain: bool,
+    /// Optional per-node fact-degree hub cutoff (default 500, max 100000).
+    pub skip_hubs_over: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KgPathArgs {
+    /// Start entity node id or external id (`<Class>:<ULID>`).
+    pub from: String,
+    /// Target entity node id or external id (`<Class>:<ULID>`).
+    pub to: String,
+    /// Optional published predicate names restricting traversed facts.
+    pub predicates: Option<Vec<String>>,
+    /// Optional world-time view (RFC 3339).
+    pub world_at: Option<String>,
+    /// Optional record-time view (RFC 3339).
+    pub as_of: Option<String>,
+    /// Include proposed facts in addition to active ones (default `false`).
+    #[serde(default)]
+    pub include_proposed: bool,
+    /// Maximum hops to explore, 1-6 (default 4).
+    pub max_hops: Option<usize>,
+    /// Optional per-node fact-degree hub cutoff (default 500, max 100000).
+    pub skip_hubs_over: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KgEntityTimelineArgs {
+    /// Entity node id or external id (`<Class>:<ULID>`).
+    pub entity: String,
+    /// Optional published predicate names to filter facts.
+    pub predicates: Option<Vec<String>>,
+    /// Optional record-time view (RFC 3339).
+    pub as_of: Option<String>,
+    /// Include proposed facts in addition to active ones (default `false`).
+    #[serde(default)]
+    pub include_proposed: bool,
+    /// Maximum facts returned, 1-200 (default 100).
+    pub limit: Option<usize>,
+}
+
+struct MemoryEmbedderScorer {
+    embedder: Arc<dyn ua_memory::embed::Embedder>,
+}
+
+impl SemanticScorer for MemoryEmbedderScorer {
+    fn score(&self, query: &str, items: &[(String, String)]) -> Option<Vec<f64>> {
+        if !self.embedder.available() || items.is_empty() {
+            return None;
+        }
+        let mut texts = Vec::with_capacity(items.len() + 1);
+        texts.push(query.to_string());
+        for (_, text) in items {
+            texts.push(text.clone());
+        }
+        let vecs = self.embedder.embed(&texts).ok()?;
+        let qv = vecs.first()?;
+        let qnorm = l2_norm(qv);
+        if qnorm == 0.0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for v in vecs.iter().skip(1) {
+            let vnorm = l2_norm(v);
+            if vnorm == 0.0 || v.len() != qv.len() {
+                out.push(0.0);
+            } else {
+                let dot: f64 = qv.iter().zip(v.iter()).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
+                out.push(dot / (qnorm * vnorm));
+            }
+        }
+        Some(out)
+    }
+}
+
+fn l2_norm(v: &[f32]) -> f64 {
+    v.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>().sqrt()
+}
+
+async fn handle_search(ctx: ToolCtx, a: KgSearchArgs) -> UaResult<Value> {
+    let org_id = ctx.caller.org_id.clone();
+    let scope = caller_scope(&ctx);
+    let embedder = ua_memory::embed::embedder_for_org(ctx.hub.db(), ctx.hub.cfg(), &org_id).await;
+    let scorer = embedder.available().then_some(MemoryEmbedderScorer { embedder });
+    let mode = a.mode.unwrap_or_else(|| "local".to_string());
+    ctx.hub
+        .db()
+        .read_async(move |conn| {
+            let res = retrieval::kg_search(
+                conn,
+                SearchRequest {
+                    org_id,
+                    query: a.query,
+                    classes: a.classes,
+                    predicates: a.predicates,
+                    world_at: a.world_at,
+                    as_of: a.as_of,
+                    mode,
+                    include_proposed: a.include_proposed,
+                    max_results: a.max_results,
+                    explain: a.explain,
+                    skip_hubs_over: a.skip_hubs_over,
+                    scope,
+                },
+                scorer.as_ref().map(|s| s as &dyn SemanticScorer),
+            )?;
+            Ok(json!(res))
+        })
+        .await
+}
+
+async fn handle_path(ctx: ToolCtx, a: KgPathArgs) -> UaResult<Value> {
+    let org_id = ctx.caller.org_id.clone();
+    let scope = caller_scope(&ctx);
+    ctx.hub
+        .db()
+        .read_async(move |conn| {
+            let res = retrieval::kg_path(
+                conn,
+                PathRequest {
+                    org_id,
+                    from: a.from,
+                    to: a.to,
+                    predicates: a.predicates,
+                    world_at: a.world_at,
+                    as_of: a.as_of,
+                    include_proposed: a.include_proposed,
+                    max_hops: a.max_hops,
+                    skip_hubs_over: a.skip_hubs_over,
+                    scope,
+                },
+            )?;
+            Ok(json!(res))
+        })
+        .await
+}
+
+async fn handle_entity_timeline(ctx: ToolCtx, a: KgEntityTimelineArgs) -> UaResult<Value> {
+    let org_id = ctx.caller.org_id.clone();
+    let scope = caller_scope(&ctx);
+    ctx.hub
+        .db()
+        .read_async(move |conn| {
+            let res = retrieval::kg_entity_timeline(
+                conn,
+                TimelineRequest {
+                    org_id,
+                    entity: a.entity,
+                    predicates: a.predicates,
+                    as_of: a.as_of,
+                    include_proposed: a.include_proposed,
+                    limit: a.limit,
+                    scope,
+                },
+            )?;
+            Ok(json!(res))
+        })
+        .await
+}
+
 pub fn register(r: &mut Registry) {
     r.add(
         tool(
@@ -550,6 +737,33 @@ pub fn register(r: &mut Registry) {
             "kg_facts",
             "Read knowledge-graph facts of the caller's organization, filtered by subject, predicate, object, literal value, record time (`as_of`) and world time (`world_at`). Only facts whose endpoints are visible are returned; source rows are visible only when their episode node is visible, and a fact whose sources are all hidden is hidden. Returns {facts}.",
             handle_facts,
+        )
+        .family(FAMILY)
+        .read_only(),
+    );
+    r.add(
+        tool(
+            "kg_search",
+            "Search the caller organization's knowledge graph across lexical (alias FTS5 + rendered fact sentences), optional semantic embeddings, and bounded Personalized PageRank over visible facts, fused with Reciprocal Rank Fusion. Caps: 200 candidates per leg, 50 results. With `explain = true`, returns the shortest visible path from a matched seed and visible evidence per hop inside a fresh untrusted fence.",
+            handle_search,
+        )
+        .family(FAMILY)
+        .read_only(),
+    );
+    r.add(
+        tool(
+            "kg_path",
+            "Find an explainable shortest path between two visible knowledge-graph entities over visible facts (bounded bidirectional BFS, up to 6 hops), honoring `predicates`, `world_at`, `as_of`, hub cutoffs, and live-source evidence visibility at every hop. Returns {found, from, to, hops, path, fenced_evidence, fence_marker, truncated}.",
+            handle_path,
+        )
+        .family(FAMILY)
+        .read_only(),
+    );
+    r.add(
+        tool(
+            "kg_entity_timeline",
+            "Return visible knowledge-graph facts touching an entity (outgoing, incoming, and literal), ordered chronologically by world time (`world_from`, `world_to`, `valid_from`). Honors `predicates`, `as_of`, `include_proposed`, and endpoint/evidence visibility.",
+            handle_entity_timeline,
         )
         .family(FAMILY)
         .read_only(),
