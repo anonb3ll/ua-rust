@@ -25,7 +25,7 @@ pub struct ScheduledCommunitiesSummary {
 
 /// Run one bounded community rebuild pass across every active organization.
 pub async fn communities_scheduled_pass(hub: &Hub) -> UaResult<ScheduledCommunitiesSummary> {
-    let org_ids = hub.db().read_async(ua_store::kg::list_active_org_ids).await?;
+    let org_ids = hub.db().read_async(ua_store::kg_communities::list_active_org_ids).await?;
     let cfg = hub.cfg().clone();
     let now = cfg.clock.now();
     let mut summary = ScheduledCommunitiesSummary::default();

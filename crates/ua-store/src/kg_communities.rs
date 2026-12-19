@@ -48,6 +48,14 @@ pub struct LiveCommunityMembership {
     pub entity_id: String,
 }
 
+/// Active organization ids in `orgs`, ordered deterministically (never
+/// suspended organizations), used by the scheduled community rebuild job.
+pub fn list_active_org_ids(conn: &Connection) -> UaResult<Vec<String>> {
+    let mut stmt = conn.prepare_cached("SELECT id FROM orgs WHERE status = 'active' ORDER BY id ASC")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 fn json_ids(ids: &[String]) -> String {
     serde_json::to_string(ids).unwrap_or_else(|_| "[]".to_string())
 }
