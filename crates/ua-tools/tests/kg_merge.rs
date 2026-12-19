@@ -1,0 +1,484 @@
+//! Knowledge layer, slice K2b (`docs/knowledge-graph.md`, "Entities and
+//! resolution"): `kg_entity_merge` and `kg_entity_unmerge`.
+
+use serde_json::{Value, json};
+use ua_core::identity::Transport;
+use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, Profile};
+use ua_tools::{Hub, Registry, builtin_registry};
+
+fn caller(label: &str, kind: ActorKind, profile: Profile, org_id: &str) -> Caller {
+    Caller {
+        label: label.into(),
+        kind,
+        profile,
+        enforce_profile: true,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: org_id.into(),
+        principal_kind: None,
+        principal_id: None,
+    }
+}
+
+fn agent(label: &str) -> Caller {
+    caller(label, ActorKind::Agent, Profile::Developer, DEFAULT_ORG)
+}
+
+fn operator() -> Caller {
+    caller("operator", ActorKind::Human, Profile::Developer, DEFAULT_ORG)
+}
+
+fn hub() -> (Hub, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config { human_identities: vec!["operator".into()], ..Config::default() };
+    cfg.home = dir.path().to_path_buf();
+    cfg.db_path = Some(dir.path().join("ua.db"));
+    let hub = Hub::open(cfg).unwrap();
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, status, created_at) \
+                 VALUES ('org', 'org-b', 'org-b', 'Org B', 'active', ?1)",
+                [ua_core::time::now()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    (hub, dir)
+}
+
+async fn ok(reg: &Registry, hub: &Hub, who: &Caller, tool: &str, args: Value) -> Value {
+    reg.call(hub, who, tool, args).await.unwrap_or_else(|e| panic!("{tool}: {e}"))
+}
+
+async fn refused(reg: &Registry, hub: &Hub, who: &Caller, tool: &str, args: Value) -> String {
+    let e = reg.call(hub, who, tool, args).await.unwrap_err();
+    format!("{} {e}", e.reason_code().unwrap_or("-"))
+}
+
+async fn upsert(reg: &Registry, hub: &Hub, who: &Caller, args: Value) -> Value {
+    ok(reg, hub, who, "kg_entity_upsert", args).await["entity"].clone()
+}
+
+fn id_of(entity: &Value) -> String {
+    entity["id"].as_str().unwrap().to_string()
+}
+
+fn names(entity: &Value, field: &str) -> Vec<String> {
+    let mut out: Vec<String> =
+        entity[field].as_array().unwrap().iter().map(|n| n["name"].as_str().unwrap().to_string()).collect();
+    out.sort();
+    out
+}
+
+async fn facts_of(reg: &Registry, hub: &Hub, who: &Caller, subject: &str) -> Vec<Value> {
+    ok(reg, hub, who, "kg_facts", json!({ "subject": subject, "include_proposed": true })).await["facts"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+fn seed_predicate(hub: &Hub, org: &str, name: &str, domain: &str, range_class: &str) {
+    let id = format!("P-{name}");
+    hub.db()
+        .write(|tx| {
+            let now = ua_core::time::now();
+            tx.execute(
+                "INSERT INTO kg_predicates (id, org_id, name, inverse_name, domain_class, range_class, \
+                 range_datatype, cardinality, temporal, symmetric, lifecycle, auto_accept, description, state, \
+                 revision, proposed_by, proposed_by_kind, created_at, updated_at, published_by, published_at) \
+                 VALUES (?1, ?2, ?3, NULL, ?4, ?5, NULL, 'many', 1, 0, 'topical', 1, '', 'published', 1, \
+                 'builder-1', 'agent', ?6, ?6, 'operator', ?6)",
+                rusqlite::params![id, org, name, domain, range_class, now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn seed_episode(hub: &Hub, org: &str, id: &str, visibility: &str, owner: Option<(&str, &str)>) {
+    let (owner_type, owner_id) = match owner {
+        Some((t, i)) => (Some(t), Some(i)),
+        None => (None, None),
+    };
+    hub.db()
+        .write(|tx| {
+            let now = ua_core::time::now();
+            tx.execute(
+                "INSERT INTO graph_nodes (id, org_id, kind, external_id, visibility, team_id, owner_type, \
+                 owner_id, asserted_by, asserted_by_kind, source_kind, source_ref, meta_json, created_at, \
+                 updated_at) \
+                 VALUES (?1, ?2, 'episode', ?1, ?3, NULL, ?4, ?5, 'builder-1', 'agent', 'tool', 'test', '{}', ?6, ?6)",
+                rusqlite::params![id, org, visibility, owner_type, owner_id, now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn events(hub: &Hub, channel: &str) -> Vec<(String, String, Option<String>)> {
+    hub.db()
+        .read(|c| {
+            Ok(c.prepare(
+                "SELECT org_id, payload, originator FROM event_log WHERE channel = ?1 ORDER BY seq",
+            )?
+            .query_map([channel], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?)
+        })
+        .unwrap()
+}
+
+fn live_same_as(hub: &Hub) -> i64 {
+    hub.db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM graph_edges WHERE kind = 'same_as' AND valid_to IS NULL",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap()
+}
+
+fn predicates(facts: &[Value]) -> Vec<String> {
+    let mut out: Vec<String> = facts.iter().map(|f| f["predicate"].as_str().unwrap().to_string()).collect();
+    out.sort();
+    out
+}
+
+#[tokio::test]
+async fn a_merge_moves_names_and_facts_and_an_unmerge_restores_them() {
+    let (hub, _dir) = hub();
+    let reg = builtin_registry();
+    let op = operator();
+    seed_predicate(&hub, DEFAULT_ORG, "relates_to_project", "Project", "Project");
+    seed_episode(&hub, DEFAULT_ORG, "ep-1", "org", None);
+
+    let a = upsert(
+        &reg,
+        &hub,
+        &op,
+        json!({ "class": "Project", "label": "Atlas", "aliases": ["atlas-old"], "keys": ["jira:ATL"] }),
+    )
+    .await;
+    let b = upsert(
+        &reg,
+        &hub,
+        &op,
+        json!({ "class": "Project", "label": "Atlas Program", "aliases": ["atlasprog"], "keys": ["jira:ATP"] }),
+    )
+    .await;
+    let (a_id, b_id) = (id_of(&a), id_of(&b));
+    let b_ext = b["external_id"].as_str().unwrap().to_string();
+    let svc = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Service", "label": "billing" })).await);
+    let svc2 = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Service", "label": "ledger" })).await);
+
+    let assert = |args: Value| ok(&reg, &hub, &op, "kg_fact_assert", args);
+    assert(json!({ "subject": b_id, "predicate": "depends_on_service", "object": svc })).await;
+    assert(json!({
+        "subject": b_id, "predicate": "depends_on_service", "object": svc2,
+        "sources": [{ "episode_id": "ep-1", "extractor": "structural", "extractor_version": "1", "confidence": 0.9 }]
+    }))
+    .await;
+    assert(json!({ "subject": b_id, "predicate": "homepage", "literal": "https://atlas.example.test" }))
+        .await;
+    // A fact between the two entities becomes a self-loop and is closed.
+    assert(json!({ "subject": a_id, "predicate": "relates_to_project", "object": b_id })).await;
+
+    let out = ok(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": a_id, "merged": b_ext })).await;
+    assert_eq!(out["survivor_id"], a_id.as_str());
+    assert_eq!(out["merged_id"], b_id.as_str());
+    assert_eq!(out["names_moved"], 3, "{out}");
+    assert_eq!(out["facts_moved"], 2, "{out}");
+    assert_eq!(out["literals_moved"], 1, "{out}");
+    assert_eq!(out["facts_closed"], 1, "{out}");
+    assert_eq!(out["collapsed"], 0, "{out}");
+
+    // The old ids resolve to the survivor, which carries every name.
+    for key in [b_id.as_str(), b_ext.as_str()] {
+        let got = ok(&reg, &hub, &op, "kg_entity_get", json!({ "id": key })).await;
+        assert_eq!(got["entity"]["id"], a_id.as_str());
+        assert_eq!(got["resolved_from"], b_id.as_str());
+    }
+    let survivor = ok(&reg, &hub, &op, "kg_entity_get", json!({ "id": a_id })).await["entity"].clone();
+    assert_eq!(survivor["label"], "Atlas");
+    assert_eq!(names(&survivor, "aliases"), ["Atlas Program", "atlas-old", "atlasprog"]);
+    assert_eq!(names(&survivor, "keys"), ["jira:ATL", "jira:ATP"]);
+    // The moved key still names one entity, now the survivor.
+    let by_key = ok(
+        &reg,
+        &hub,
+        &op,
+        "kg_entity_upsert",
+        json!({ "class": "Project", "label": "Atlas", "keys": ["jira:ATP"] }),
+    )
+    .await;
+    assert_eq!(by_key["tier"], "key");
+    assert_eq!(by_key["names_added"], 0);
+    assert_eq!(by_key["entity"]["id"], a_id.as_str());
+
+    // The facts are on the survivor, sources copied; the self-loop is gone.
+    let on_a = facts_of(&reg, &hub, &op, &a_id).await;
+    assert_eq!(predicates(&on_a), ["depends_on_service", "depends_on_service", "homepage"]);
+    let sourced = on_a.iter().find(|f| f["object_id"] == svc2.as_str()).unwrap();
+    assert_eq!(sourced["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(live_same_as(&hub), 1);
+
+    // A second merge of the merged entity is refused.
+    let e = refused(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": svc, "merged": b_id })).await;
+    assert!(e.contains("already_merged") || e.contains("class_mismatch"), "{e}");
+
+    // Unmerge restores names and facts on the merged entity, as new rows.
+    let back = ok(&reg, &hub, &op, "kg_entity_unmerge", json!({ "entity": b_ext })).await;
+    assert_eq!(back["entity_id"], b_id.as_str());
+    assert_eq!(back["survivor_id"], a_id.as_str());
+    assert_eq!(back["names_restored"], 3, "{back}");
+    assert_eq!(back["facts_restored"], 3, "{back}");
+    assert_eq!(back["literals_restored"], 1, "{back}");
+    assert_eq!(back["facts_kept_closed"], 0, "{back}");
+    assert_eq!(live_same_as(&hub), 0);
+
+    let restored = ok(&reg, &hub, &op, "kg_entity_get", json!({ "id": b_id })).await;
+    assert!(restored.get("resolved_from").is_none(), "{restored}");
+    assert_eq!(restored["entity"]["label"], "Atlas Program");
+    assert_eq!(names(&restored["entity"], "aliases"), ["atlasprog"]);
+    assert_eq!(names(&restored["entity"], "keys"), ["jira:ATP"]);
+    let survivor = ok(&reg, &hub, &op, "kg_entity_get", json!({ "id": a_id })).await["entity"].clone();
+    assert_eq!(names(&survivor, "aliases"), ["atlas-old"]);
+    assert_eq!(names(&survivor, "keys"), ["jira:ATL"]);
+
+    let on_b = facts_of(&reg, &hub, &op, &b_id).await;
+    assert_eq!(predicates(&on_b), ["depends_on_service", "depends_on_service", "homepage"]);
+    let sourced = on_b.iter().find(|f| f["object_id"] == svc2.as_str()).unwrap();
+    assert_eq!(sourced["sources"].as_array().unwrap().len(), 1);
+    let on_a = facts_of(&reg, &hub, &op, &a_id).await;
+    assert_eq!(predicates(&on_a), ["relates_to_project"], "the self-loop fact is back between the two");
+    assert_eq!(on_a[0]["object_id"], b_id.as_str());
+
+    let by_key = ok(
+        &reg,
+        &hub,
+        &op,
+        "kg_entity_upsert",
+        json!({ "class": "Project", "label": "Atlas Program", "keys": ["jira:ATP"] }),
+    )
+    .await;
+    assert_eq!(by_key["entity"]["id"], b_id.as_str());
+
+    // Unmerging again is refused; the entity can be merged again.
+    let e = refused(&reg, &hub, &op, "kg_entity_unmerge", json!({ "entity": b_id })).await;
+    assert!(e.contains("not_merged"), "{e}");
+    ok(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": a_id, "merged": b_id })).await;
+
+    let merged = events(&hub, "agent.kg.entity_merged");
+    let unmerged = events(&hub, "agent.kg.entity_unmerged");
+    assert_eq!((merged.len(), unmerged.len()), (2, 1));
+    assert!(merged[0].1.contains(&b_id) && merged[0].1.contains("\"facts_moved\":2"), "{}", merged[0].1);
+}
+
+#[tokio::test]
+async fn merges_are_refused_without_authority_or_across_partitions_classes_scope_and_orgs() {
+    let (hub, _dir) = hub();
+    let reg = builtin_registry();
+    let op = operator();
+    let dev = agent("builder-1");
+    let other = agent("builder-2");
+
+    let a = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Project", "label": "Atlas" })).await);
+    let b = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Project", "label": "Atlas 2" })).await);
+    let svc = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Service", "label": "billing" })).await);
+    let mine = id_of(
+        &upsert(&reg, &hub, &op, json!({ "class": "Project", "label": "Notes", "visibility": "private" }))
+            .await,
+    );
+
+    // Reviewer authority.
+    let e = refused(&reg, &hub, &dev, "kg_entity_merge", json!({ "survivor": a, "merged": b })).await;
+    assert!(e.contains("denied") || e.contains("operator") || e.contains("owner"), "{e}");
+    let e = refused(&reg, &hub, &dev, "kg_entity_unmerge", json!({ "entity": b })).await;
+    assert!(e.contains("denied") || e.contains("operator") || e.contains("owner"), "{e}");
+
+    // Shape rules.
+    let e = refused(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": a, "merged": a })).await;
+    assert!(e.contains("merge_same_entity"), "{e}");
+    let e = refused(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": a, "merged": svc })).await;
+    assert!(e.contains("class_mismatch"), "{e}");
+    let e = refused(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": a, "merged": mine })).await;
+    assert!(e.contains("merge_visibility_mismatch"), "{e}");
+    let e = refused(&reg, &hub, &op, "kg_entity_unmerge", json!({ "entity": a })).await;
+    assert!(e.contains("not_merged"), "{e}");
+
+    // A fact whose only source the curator cannot see blocks the merge, and
+    // the refusal names neither the fact nor the episode.
+    seed_episode(&hub, DEFAULT_ORG, "ep-hidden", "private", Some(("agent", "builder-2")));
+    let hidden = ok(
+        &reg,
+        &hub,
+        &other,
+        "kg_fact_assert",
+        json!({
+            "subject": b, "predicate": "depends_on_service", "object": svc,
+            "sources": [{ "episode_id": "ep-hidden", "extractor": "structural", "extractor_version": "1",
+                          "confidence": 0.9 }]
+        }),
+    )
+    .await;
+    let hidden_id = hidden["fact"]["id"].as_str().unwrap().to_string();
+    let e = refused(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": a, "merged": b })).await;
+    assert!(e.contains("merge_scope_denied"), "{e}");
+    assert!(!e.contains(&hidden_id) && !e.contains("ep-hidden"), "{e}");
+    assert_eq!(live_same_as(&hub), 0, "nothing was written");
+    let got = ok(&reg, &hub, &op, "kg_entity_get", json!({ "id": b })).await;
+    assert!(got.get("resolved_from").is_none());
+
+    // Another organization's entity is not found.
+    let (agent_id, _) = seed_org_b_people(&hub);
+    let b_agent = Caller {
+        principal_kind: Some(ua_core::PrincipalKind::Agent),
+        principal_id: Some(agent_id),
+        ..caller("builder-b", ActorKind::Agent, Profile::Developer, "org-b")
+    };
+    let foreign = id_of(&upsert(&reg, &hub, &b_agent, json!({ "class": "Project", "label": "Atlas" })).await);
+    let e = refused(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": a, "merged": foreign })).await;
+    assert!(e.contains("not found"), "{e}");
+    let e = refused(&reg, &hub, &op, "kg_entity_unmerge", json!({ "entity": foreign })).await;
+    assert!(e.contains("not found"), "{e}");
+}
+
+#[tokio::test]
+async fn chains_collapse_on_merge_and_unwind_on_unmerge() {
+    let (hub, _dir) = hub();
+    let reg = builtin_registry();
+    let op = operator();
+    let a = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Project", "label": "Alpha" })).await);
+    let b = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Project", "label": "Beta" })).await);
+    let c = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Project", "label": "Gamma" })).await);
+    let resolves_to = |id: String| {
+        let (reg, hub, op) = (&reg, &hub, &op);
+        async move { ok(reg, hub, op, "kg_entity_get", json!({ "id": id })).await["entity"]["id"].clone() }
+    };
+
+    ok(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": c, "merged": b })).await;
+    let out = ok(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": a, "merged": c })).await;
+    assert_eq!(out["collapsed"], 1, "{out}");
+    assert_eq!(resolves_to(b.clone()).await, a.as_str(), "one hop to the final survivor");
+
+    // B's survivor (C) is itself merged: unmerge C first.
+    let e = refused(&reg, &hub, &op, "kg_entity_unmerge", json!({ "entity": b })).await;
+    assert!(e.contains("survivor_merged"), "{e}");
+    let back = ok(&reg, &hub, &op, "kg_entity_unmerge", json!({ "entity": c })).await;
+    assert_eq!(back["redirects_restored"], 1, "{back}");
+    assert_eq!(resolves_to(b.clone()).await, c.as_str());
+    assert_eq!(resolves_to(c.clone()).await, c.as_str());
+    ok(&reg, &hub, &op, "kg_entity_unmerge", json!({ "entity": b })).await;
+    assert_eq!(resolves_to(b.clone()).await, b.as_str());
+    let beta = ok(&reg, &hub, &op, "kg_entity_get", json!({ "id": b })).await;
+    assert_eq!(beta["entity"]["label"], "Beta");
+}
+
+#[tokio::test]
+async fn a_fact_closed_after_the_merge_stays_closed_on_unmerge() {
+    let (hub, _dir) = hub();
+    let reg = builtin_registry();
+    let op = operator();
+    let dev = agent("builder-1");
+    let a = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Project", "label": "Alpha" })).await);
+    let b = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Project", "label": "Beta" })).await);
+    let svc = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Service", "label": "billing" })).await);
+
+    // A proposed fact on B, moved by the merge, then rejected on the survivor.
+    let proposed = ok(
+        &reg,
+        &hub,
+        &dev,
+        "kg_fact_assert",
+        json!({ "subject": b, "predicate": "depends_on_service", "object": svc }),
+    )
+    .await;
+    assert_eq!(proposed["fact"]["state"], "proposed");
+    ok(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": a, "merged": b })).await;
+    let moved = facts_of(&reg, &hub, &op, &a).await;
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0]["state"], "proposed");
+    ok(
+        &reg,
+        &hub,
+        &op,
+        "kg_fact_review",
+        json!({ "fact_id": moved[0]["id"], "decision": "reject", "reason": "duplicate" }),
+    )
+    .await;
+
+    let back = ok(&reg, &hub, &op, "kg_entity_unmerge", json!({ "entity": b })).await;
+    assert_eq!(back["facts_restored"], 0, "{back}");
+    assert_eq!(back["facts_kept_closed"], 1, "{back}");
+    assert!(facts_of(&reg, &hub, &op, &b).await.is_empty());
+}
+
+fn seed_org_b_people(hub: &Hub) -> (String, String) {
+    let agent_id = ua_store::principals::mint_agent_id().to_string();
+    let owner_id = hub
+        .db()
+        .write(|tx| {
+            let now = ua_core::time::now();
+            tx.execute(
+                "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+                 VALUES ('org-b', 'builder-b', ?1, ?1, ?2)",
+                rusqlite::params![now, agent_id],
+            )?;
+            let owner = ua_store::people::insert_user(tx)?;
+            tx.execute(
+                "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+                 VALUES ('org-b', ?1, 'owner-b', 'org_owner', 'operator', ?2)",
+                rusqlite::params![owner, now],
+            )?;
+            Ok(owner)
+        })
+        .unwrap();
+    (agent_id, owner_id)
+}
+
+#[tokio::test]
+async fn another_organizations_merge_events_carry_ids_and_counts_only() {
+    let (hub, _dir) = hub();
+    let reg = builtin_registry();
+    let (agent_id, owner_id) = seed_org_b_people(&hub);
+    let b_agent = Caller {
+        principal_kind: Some(ua_core::PrincipalKind::Agent),
+        principal_id: Some(agent_id),
+        ..caller("builder-b", ActorKind::Agent, Profile::Developer, "org-b")
+    };
+    let b_owner = Caller {
+        principal_kind: Some(ua_core::PrincipalKind::User),
+        principal_id: Some(owner_id),
+        ..caller("owner-b", ActorKind::Person, Profile::Coordinator, "org-b")
+    };
+    let x = id_of(&upsert(&reg, &hub, &b_agent, json!({ "class": "Project", "label": "SecretAlpha" })).await);
+    let y = id_of(
+        &upsert(
+            &reg,
+            &hub,
+            &b_agent,
+            json!({ "class": "Project", "label": "SecretBeta", "keys": ["SecretKey"] }),
+        )
+        .await,
+    );
+    // An agent of org-b is not a reviewer; the owner is.
+    let e = refused(&reg, &hub, &b_agent, "kg_entity_merge", json!({ "survivor": x, "merged": y })).await;
+    assert!(!e.is_empty());
+    ok(&reg, &hub, &b_owner, "kg_entity_merge", json!({ "survivor": x, "merged": y })).await;
+    ok(&reg, &hub, &b_owner, "kg_entity_unmerge", json!({ "entity": y })).await;
+
+    for channel in ["agent.kg.entity_merged", "agent.kg.entity_unmerged"] {
+        let rows = events(&hub, channel);
+        assert_eq!(rows.len(), 1, "{channel}");
+        for (org, payload, originator) in rows {
+            assert_eq!(org, "org-b", "{channel}: {payload}");
+            assert_eq!(originator.as_deref(), Some("system"), "{channel}: {payload}");
+            for word in ["SecretAlpha", "SecretBeta", "SecretKey", "Project", "owner-b", "builder-b"] {
+                assert!(!payload.contains(word), "{channel} leaks {word}: {payload}");
+            }
+            assert!(payload.contains(&x) && payload.contains(&y), "{channel}: {payload}");
+        }
+    }
+}

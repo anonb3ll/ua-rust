@@ -1,17 +1,25 @@
 //! `vault_query`: embedding-free graph retrieval. Lexical seeds are walked
 //! through Personalized PageRank (Haveliwala 2002) over the `[[wikilink]]`
-//! graph. No index, no network: just the notes on disk.
+//! graph — using indexed `vault_note` / `links_to` rows in the shared graph
+//! store via [`ua_graph::seed_expand`] when available (`docs/graph.md` C2,
+//! `docs/knowledge-graph.md` K4), with the disk walk kept as a seamless
+//! fallback for unindexed notes.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 use regex::Regex;
+use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use ua_core::{UaError, UaResult};
+use ua_core::{DEFAULT_ORG, UaError, UaResult};
+use ua_graph::query::{PPR_MAX_RESULTS, PPR_MAX_SEEDS};
+use ua_graph::{EdgeKind, NodeKind, SeedExpandRequest, SeedInput, WalkDirection, seed_expand};
+use ua_store::graph::{SqliteGraph, VisibilityScope};
+use ua_store::kg;
 
-use super::{SEARCH_FILE_MAX_BYTES, Vault, links, read_text_lossy, stem, vault};
+use super::{SEARCH_FILE_MAX_BYTES, Vault, graph_index, links, read_text_lossy, stem, vault};
 use crate::registry::{Registry, ToolCtx, blocking, tool};
 
 const DAMPING: f64 = 0.85;
@@ -51,6 +59,16 @@ struct Note {
     targets: Vec<String>,
 }
 
+struct ScannedCorpus {
+    notes: Vec<Note>,
+    index: HashMap<String, usize>,
+    terms: Vec<String>,
+    lexical: Vec<f64>,
+    seeds: usize,
+    cap: usize,
+    is_vault_root: bool,
+}
+
 fn snippet(content: &str, terms: &[String]) -> String {
     let pick = content
         .lines()
@@ -67,7 +85,7 @@ fn round4(x: f64) -> f64 {
     (x * 10_000.0).round() / 10_000.0
 }
 
-fn vault_query(v: &Vault, a: QueryArgs) -> UaResult<Value> {
+fn scan_corpus(v: &Vault, a: &QueryArgs) -> UaResult<ScannedCorpus> {
     if a.query.trim().is_empty() {
         return Err(UaError::invalid("query must not be empty"));
     }
@@ -98,33 +116,12 @@ fn vault_query(v: &Vault, a: QueryArgs) -> UaResult<Value> {
             targets,
         });
     }
-    if notes.is_empty() {
-        return Ok(json!({"results": [], "graph": {"notes": 0, "edges": 0, "seeds": 0}}));
-    }
 
-    // Stage 2: directed adjacency for reporting, undirected union for the walk.
-    let n = notes.len();
-    let mut out_adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
-    let mut in_adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
-    for (i, note) in notes.iter().enumerate() {
-        for t in &note.targets {
-            if let Some(&j) = index.get(t)
-                && j != i
-            {
-                out_adj[i].insert(j);
-                in_adj[j].insert(i);
-            }
-        }
-    }
-    let undirected: Vec<Vec<usize>> =
-        (0..n).map(|i| out_adj[i].union(&in_adj[i]).copied().collect()).collect();
-    let edges: usize = out_adj.iter().map(BTreeSet::len).sum();
-
-    // Stage 3: lexical seeds.
+    // Stage 2: lexical seed scores.
     let lowered = a.query.to_lowercase();
     let terms: Vec<String> =
         TOKEN.find_iter(&lowered).map(|m| m.as_str().to_string()).filter(|t| t.len() >= 2).collect();
-    let mut lexical = vec![0.0f64; n];
+    let mut lexical = vec![0.0f64; notes.len()];
     for (i, note) in notes.iter().enumerate() {
         let hay = format!("{} {}", note.stem_lower, note.title.to_lowercase());
         for t in &terms {
@@ -138,15 +135,172 @@ fn vault_query(v: &Vault, a: QueryArgs) -> UaResult<Value> {
         }
     }
     let seeds = lexical.iter().filter(|x| **x > 0.0).count();
-    let graph = json!({"notes": n, "edges": edges, "seeds": seeds});
-    if seeds == 0 {
-        return Ok(json!({"results": [], "graph": graph}));
+    let is_vault_root = root == v.root;
+    Ok(ScannedCorpus { notes, index, terms, lexical, seeds, cap, is_vault_root })
+}
+
+/// Run Personalized PageRank through [`ua_graph::seed_expand`] when querying
+/// the vault root and the live `vault_note` index matches the scanned disk
+/// corpus 1-to-1 in both path set and per-note `content_sha256`.
+///
+/// Returns `Ok(None)` — falling back to [`disk_walk_ppr`] — when:
+/// - `path` targets a subdirectory (so subtree `notes`, `edges`, and PPR mass
+///   stay strictly scoped to the requested directory), or
+/// - any note is missing from the index, extra live `vault_note` rows remain
+///   after an external deletion, or any note's disk content hash differs from
+///   its indexed `meta_json.content_sha256` (e.g. external disk edit).
+fn try_indexed_ppr(conn: &mut Connection, corpus: &ScannedCorpus) -> UaResult<Option<Value>> {
+    if !corpus.is_vault_root || corpus.notes.is_empty() || corpus.seeds == 0 {
+        return Ok(None);
+    }
+    let indexed = kg::live_vault_note_nodes(conn, DEFAULT_ORG)?;
+    if indexed.len() != corpus.notes.len() {
+        return Ok(None);
+    }
+    let mut indexed_by_path: HashMap<String, (String, Option<String>)> =
+        HashMap::with_capacity(indexed.len());
+    for node in indexed {
+        let digest = serde_json::from_str::<Value>(&node.meta_json).ok().and_then(|v| {
+            v.get(graph_index::META_CONTENT_SHA256).and_then(Value::as_str).map(str::to_string)
+        });
+        indexed_by_path.insert(node.external_id, (node.id, digest));
+    }
+    let mut id_by_path: HashMap<&str, &str> = HashMap::with_capacity(corpus.notes.len());
+    for note in &corpus.notes {
+        let Some((id, stored_hash)) = indexed_by_path.get(&note.path) else {
+            return Ok(None);
+        };
+        if stored_hash.as_deref() != Some(graph_index::content_sha256(&note.content).as_str()) {
+            return Ok(None);
+        }
+        id_by_path.insert(note.path.as_str(), id.as_str());
     }
 
-    // Stage 4: Personalized PageRank by power iteration. Dangling mass
-    // returns to the teleport distribution instead of vanishing.
-    let total: f64 = lexical.iter().sum();
-    let teleport: Vec<f64> = lexical.iter().map(|x| x / total).collect();
+    // Top lexical seeds (up to PPR_MAX_SEEDS), deterministic order.
+    let mut seed_indices: Vec<usize> = (0..corpus.notes.len()).filter(|&i| corpus.lexical[i] > 0.0).collect();
+    seed_indices.sort_by(|&a, &b| {
+        corpus.lexical[b]
+            .partial_cmp(&corpus.lexical[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| corpus.notes[a].path.cmp(&corpus.notes[b].path))
+    });
+    seed_indices.truncate(PPR_MAX_SEEDS);
+    let seed_inputs: Vec<SeedInput> = seed_indices
+        .iter()
+        .filter_map(|&i| {
+            id_by_path
+                .get(corpus.notes[i].path.as_str())
+                .map(|id| SeedInput { node_id: (*id).to_string(), weight: corpus.lexical[i] })
+        })
+        .collect();
+    if seed_inputs.is_empty() {
+        return Ok(None);
+    }
+
+    let mut repo = SqliteGraph::new(conn);
+    let expanded = seed_expand(
+        &mut repo,
+        SeedExpandRequest {
+            org_id: DEFAULT_ORG.to_string(),
+            seeds: seed_inputs,
+            edge_kinds: vec![EdgeKind::LinksTo],
+            node_kinds: vec![NodeKind::VaultNote],
+            as_of: None,
+            include_proposed: false,
+            walk_direction: WalkDirection::Undirected,
+            damping: Some(DAMPING),
+            max_iters: Some(MAX_ITERS),
+            eps: Some(EPS),
+            max_results: Some(PPR_MAX_RESULTS),
+            skip_hubs_over: None,
+            deadline_ms: None,
+            scope: VisibilityScope::org_only(),
+        },
+    )?;
+
+    let ppr_by_path: HashMap<&str, (f64, usize, usize)> = expanded
+        .results
+        .iter()
+        .map(|item| (item.external_id.as_str(), (item.pagerank_norm, item.links_out, item.links_in)))
+        .collect();
+
+    let max_lex = corpus.lexical.iter().cloned().fold(0.0, f64::max);
+    let mut ranked: Vec<(f64, f64, f64, usize, usize, usize)> = (0..corpus.notes.len())
+        .filter_map(|i| {
+            let lex = corpus.lexical[i];
+            let (pn, lout, lin) =
+                ppr_by_path.get(corpus.notes[i].path.as_str()).copied().unwrap_or((0.0, 0, 0));
+            if lex <= 0.0 && pn <= 0.0 {
+                return None;
+            }
+            let ln = if max_lex > 0.0 { lex / max_lex } else { 0.0 };
+            Some((0.5 * ln + 0.5 * pn, ln, pn, lout, lin, i))
+        })
+        .collect();
+    ranked.sort_by(|x, y| {
+        y.0.partial_cmp(&x.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| corpus.notes[x.5].path.cmp(&corpus.notes[y.5].path))
+    });
+
+    let results: Vec<Value> = ranked
+        .into_iter()
+        .take(corpus.cap)
+        .map(|(score, ln, pn, lout, lin, i)| {
+            let note = &corpus.notes[i];
+            json!({
+                "path": note.path,
+                "title": note.title,
+                "score": round4(score),
+                "lexical": round4(ln),
+                "pagerank": round4(pn),
+                "snippet": snippet(&note.content, &corpus.terms),
+                "links_out": lout,
+                "links_in": lin,
+            })
+        })
+        .collect();
+
+    let graph = json!({
+        "notes": corpus.notes.len(),
+        "edges": expanded.graph.edges,
+        "seeds": corpus.seeds,
+        "source": "graph",
+    });
+    Ok(Some(json!({ "results": results, "graph": graph })))
+}
+
+fn disk_walk_ppr(corpus: ScannedCorpus) -> Value {
+    let n = corpus.notes.len();
+    if n == 0 {
+        return json!({"results": [], "graph": {"notes": 0, "edges": 0, "seeds": 0}});
+    }
+
+    // Directed adjacency for reporting, undirected union for the walk.
+    let mut out_adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    let mut in_adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    for (i, note) in corpus.notes.iter().enumerate() {
+        for t in &note.targets {
+            if let Some(&j) = corpus.index.get(t)
+                && j != i
+            {
+                out_adj[i].insert(j);
+                in_adj[j].insert(i);
+            }
+        }
+    }
+    let undirected: Vec<Vec<usize>> =
+        (0..n).map(|i| out_adj[i].union(&in_adj[i]).copied().collect()).collect();
+    let edges: usize = out_adj.iter().map(BTreeSet::len).sum();
+    let graph = json!({"notes": n, "edges": edges, "seeds": corpus.seeds});
+    if corpus.seeds == 0 {
+        return json!({"results": [], "graph": graph});
+    }
+
+    // Personalized PageRank by power iteration. Dangling mass returns to the
+    // teleport distribution instead of vanishing.
+    let total: f64 = corpus.lexical.iter().sum();
+    let teleport: Vec<f64> = corpus.lexical.iter().map(|x| x / total).collect();
     let mut p = teleport.clone();
     for _ in 0..MAX_ITERS {
         let mut next: Vec<f64> = teleport.iter().map(|t| (1.0 - DAMPING) * t).collect();
@@ -174,13 +328,12 @@ fn vault_query(v: &Vault, a: QueryArgs) -> UaResult<Value> {
         }
     }
 
-    // Stage 5: both signals normalized to 0..1, then averaged.
-    let max_lex = lexical.iter().cloned().fold(0.0, f64::max);
+    let max_lex = corpus.lexical.iter().cloned().fold(0.0, f64::max);
     let max_ppr = p.iter().cloned().fold(0.0, f64::max);
     let mut ranked: Vec<(f64, f64, f64, usize)> = (0..n)
-        .filter(|&i| lexical[i] > 0.0 || p[i] > 0.0)
+        .filter(|&i| corpus.lexical[i] > 0.0 || p[i] > 0.0)
         .map(|i| {
-            let ln = if max_lex > 0.0 { lexical[i] / max_lex } else { 0.0 };
+            let ln = if max_lex > 0.0 { corpus.lexical[i] / max_lex } else { 0.0 };
             let pn = if max_ppr > 0.0 { p[i] / max_ppr } else { 0.0 };
             (0.5 * ln + 0.5 * pn, ln, pn, i)
         })
@@ -188,32 +341,46 @@ fn vault_query(v: &Vault, a: QueryArgs) -> UaResult<Value> {
     ranked.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap_or(std::cmp::Ordering::Equal));
     let results: Vec<Value> = ranked
         .into_iter()
-        .take(cap)
+        .take(corpus.cap)
         .map(|(score, ln, pn, i)| {
-            let note = &notes[i];
+            let note = &corpus.notes[i];
             json!({
                 "path": note.path,
                 "title": note.title,
                 "score": round4(score),
                 "lexical": round4(ln),
                 "pagerank": round4(pn),
-                "snippet": snippet(&note.content, &terms),
+                "snippet": snippet(&note.content, &corpus.terms),
                 "links_out": out_adj[i].len(),
                 "links_in": in_adj[i].len(),
             })
         })
         .collect();
-    Ok(json!({"results": results, "graph": graph}))
+    json!({"results": results, "graph": graph})
 }
 
 pub fn register(r: &mut Registry) {
     r.add(
         tool(
             "vault_query",
-            "Embedding-free graph retrieval over [[wikilinks]]: lexical seeds walked through Personalized PageRank, so well-linked neighbours of matching notes rank too. No index and no network. Returns {results: [{path, title, score, lexical, pagerank, snippet, links_out, links_in}], graph: {notes, edges, seeds}}. max_results is capped at 50.",
+            "Embedding-free graph retrieval over [[wikilinks]]: lexical seeds walked through Personalized PageRank (via indexed vault_note / links_to rows in the graph store when indexed, with disk-walk fallback). Returns {results: [{path, title, score, lexical, pagerank, snippet, links_out, links_in}], graph: {notes, edges, seeds, source?}}. max_results is capped at 50.",
             |ctx: ToolCtx, a: QueryArgs| async move {
                 let v = vault(&ctx)?;
-                blocking(move || vault_query(&v, a)).await
+                let corpus = blocking(move || scan_corpus(&v, &a)).await?;
+                if corpus.notes.is_empty() || corpus.seeds == 0 {
+                    return Ok(disk_walk_ppr(corpus));
+                }
+                let db = ctx.hub.db().clone();
+                let (indexed, corpus) = db
+                    .read_mut_async(move |conn| {
+                        let out = try_indexed_ppr(conn, &corpus)?;
+                        Ok((out, corpus))
+                    })
+                    .await?;
+                match indexed {
+                    Some(v) => Ok(v),
+                    None => Ok(disk_walk_ppr(corpus)),
+                }
             },
         )
         .family("vault")
