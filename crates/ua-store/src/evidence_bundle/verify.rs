@@ -4644,6 +4644,11 @@ fn verify_artifact_traces(
 /// organization-local task and approval ordinals cannot be recomputed offline,
 /// so a row may carry any positive ordinal (or none) where its event names a
 /// task or approval, and must carry none where it does not.
+///
+/// Server-derived metadata-only `sdk.*` rows (`client_asserted`) correspond to
+/// redacted `unlisted_payload` stubs in `ledger/events.jsonl`; each is
+/// cross-checked against its stub (`ulid`, `org_id`, `created_at`) and must
+/// carry only validated labels and zero payload/free-text fields (`#3155`).
 fn verify_evidence_rows(
     verdict: &mut BundleVerdict,
     class: CheckpointClass,
@@ -4660,6 +4665,13 @@ fn verify_evidence_rows(
         let Ok(parsed) = parse_strict_json(&ev.payload) else { continue };
         expected.push(derive_evidence_row(pos, ev, &parsed, timeline));
     }
+    let stub_by_ulid: HashMap<&str, &BundleLedgerEvent> = events
+        .iter()
+        .filter(|ev| {
+            ev.redacted && ev.redacted_class.as_deref() == Some(super::export_schema::CLASS_UNLISTED_PAYLOAD)
+        })
+        .map(|ev| (ev.ulid.as_str(), ev))
+        .collect();
     let refuse = |verdict: &mut BundleVerdict, idx: usize, detail: String| {
         verdict.integrity =
             ClaimReport::new(ClaimStatus::Refused, format!("evidence row {}: {detail}", idx + 1));
@@ -4670,18 +4682,81 @@ fn verify_evidence_rows(
         );
         Err(())
     };
-    if rows.len() != expected.len() {
+    let mut unredacted_rows: Vec<(usize, &EvidenceRow)> = Vec::new();
+    let mut seen_client_ulids: BTreeSet<&str> = BTreeSet::new();
+    for (idx, row) in rows.iter().enumerate() {
+        if row.kind.starts_with("sdk.") {
+            if !seen_client_ulids.insert(row.id.as_str()) {
+                return refuse(verdict, idx, format!("duplicate client_asserted evidence row {}", row.id));
+            }
+            if !super::export_schema::is_safe_label(&row.kind) {
+                return refuse(
+                    verdict,
+                    idx,
+                    format!("client_asserted kind {:?} is not a safe label", row.kind),
+                );
+            }
+            if row.task_id.is_some()
+                || row.run_id.is_some()
+                || row.attempt.is_some()
+                || row.policy_revision.is_some()
+                || row.approval_id.is_some()
+            {
+                return refuse(
+                    verdict,
+                    idx,
+                    format!("client_asserted row {} must not carry task/run/policy/approval fields", row.id),
+                );
+            }
+            let labels_ok = match row.labels.as_slice() {
+                [a, b] => a == "client_asserted" && b == "untrusted",
+                [a, b, c] => {
+                    a == "client_asserted"
+                        && b == "untrusted"
+                        && c.strip_prefix("author:").is_some_and(super::export_schema::is_safe_label)
+                }
+                _ => false,
+            };
+            if !labels_ok {
+                return refuse(
+                    verdict,
+                    idx,
+                    format!("client_asserted row {} has invalid labels {:?}", row.id, row.labels),
+                );
+            }
+            let Some(stub) = stub_by_ulid.get(row.id.as_str()) else {
+                return refuse(
+                    verdict,
+                    idx,
+                    format!(
+                        "client_asserted row {} does not reference a redacted unlisted_payload ledger stub",
+                        row.id
+                    ),
+                );
+            };
+            if stub.org_id != row.org_id || normalize_ts_utc(&stub.created_at) != row.created_at {
+                return refuse(
+                    verdict,
+                    idx,
+                    format!("client_asserted row {} does not match ledger stub metadata", row.id),
+                );
+            }
+        } else {
+            unredacted_rows.push((idx, row));
+        }
+    }
+    if unredacted_rows.len() != expected.len() {
         return refuse(
             verdict,
-            rows.len().min(expected.len()),
+            unredacted_rows.len().min(expected.len()),
             format!(
                 "{} row(s) present, {} unredacted evidence event(s) in the ledger",
-                rows.len(),
+                unredacted_rows.len(),
                 expected.len()
             ),
         );
     }
-    for (idx, (row, want)) in rows.iter().zip(expected.iter()).enumerate() {
+    for ((idx, row), want) in unredacted_rows.into_iter().zip(expected.iter()) {
         let ids_ok = match class {
             CheckpointClass::Hub => row.task_id == want.task_id && row.approval_id == want.approval_id,
             CheckpointClass::Org => {

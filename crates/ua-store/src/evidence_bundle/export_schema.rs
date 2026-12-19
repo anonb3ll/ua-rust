@@ -420,6 +420,66 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
         &[("task_id", Int), ("title", FreeText), ("priority", Int), ("parent_id", Int), ("actor", Actor)],
     ),
     export("agent.task.completed", &[("task_id", Int), ("actor", Actor)]),
+    // Task workflow check/verify events (`ua-tools/src/families/continuity/workflow.rs`, #3155):
+    // `capsule`, `review_ready`, and `review_ready_suppressed` carry other `kind` values and
+    // extra keys and automatically stub whole as `CLASS_UNLISTED_PAYLOAD`.
+    export(
+        "agent.task.workflow",
+        &[
+            ("kind", Enum(&["check", "verify"])),
+            ("task_id", Int),
+            ("name", Label),
+            ("head_sha", Hex),
+            ("outcome", Enum(&["pass", "fail"])),
+            ("grade", Enum(&["attested", "verified", "unknown"])),
+            ("verdict", Enum(&["verified", "mismatch", "insufficient", "unverifiable"])),
+            ("actor", Actor),
+        ],
+    ),
+    // Git merge events (`ua-tools/src/families/workspace/git.rs`, #3155):
+    // `cleanup_skipped` and `branch_retained` are typed `FreeText` so clean merges (`null`/`""`)
+    // export in clear while merges carrying retention/cleanup notes stub whole.
+    export(
+        "agent.git.merged",
+        &[
+            ("task_id", Int),
+            ("branch", Label),
+            ("head", Hex),
+            ("target", Label),
+            ("commit_hash", Hex),
+            ("cleanup_skipped", FreeText),
+            ("branch_retained", FreeText),
+            ("actor", Actor),
+        ],
+    ),
+    // Standing policy authorizations (`ua-tools/src/families/github/authz.rs`, #3155):
+    // `revoked` and `restored` carry free-text `reason` and stay stubbed by `stub_family("agent.github")`.
+    export(
+        "agent.github.policy_authorization.recorded",
+        &[
+            ("authorization_id", Int),
+            ("repo", Label),
+            ("pr", Int),
+            ("head_sha", Hex),
+            ("task_id", Int),
+            ("policy_ref", Label),
+            ("expires_at", Timestamp),
+            ("allow_in_flight", Bool),
+            ("payload_sha256", Hex),
+            ("actor", Actor),
+        ],
+    ),
+    export(
+        "agent.github.policy_authorization.consumed",
+        &[
+            ("authorization_id", Int),
+            ("task_id", Int),
+            ("head_sha", Hex),
+            ("tool", Label),
+            ("payload_sha256", Hex),
+            ("actor", Actor),
+        ],
+    ),
     export("agent.session.reaped", &[("session_ids", IdArray), ("count", Int), ("actor", Actor)]),
     // Cost ledger (`ua-cost/src/record.rs`, `docs/cost-ledger.md` §5): ids,
     // enums, counts and integer micro-USD only. `cost_record` refuses a run
@@ -944,5 +1004,131 @@ mod tests {
         );
         let reaped = json!({"session_ids":["s-1","s-2"],"count":2});
         assert_eq!(schema_stub_class("agent.session.reaped", &reaped, HUB), None);
+    }
+
+    /// `#3155`: the four Step 5 egress rules (`agent.git.merged`,
+    /// `agent.github.policy_authorization.{recorded,consumed}`, and
+    /// `agent.task.workflow`) export only strictly typed fields, stub free-text
+    /// retention/cleanup notes whole, and keep `capsule`, `review_ready`,
+    /// `revoked`, and `restored` stubbed.
+    #[test]
+    fn step5_merge_policy_authz_and_workflow_rules_are_strictly_typed() {
+        let actor = json!({"org_id":"org-b","kind":"agent","id":"0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"});
+        let sha = "a".repeat(40);
+
+        // Clean merge (`null` and `""` free-text slots) exports in clear.
+        let clean_merge = json!({
+            "task_id": 7,
+            "branch": "task-7-fix",
+            "head": sha,
+            "target": "main",
+            "commit_hash": "b".repeat(40),
+            "cleanup_skipped": null,
+            "branch_retained": "",
+            "actor": actor,
+        });
+        assert_eq!(schema_stub_class("agent.git.merged", &clean_merge, ORG), None);
+        // Non-empty cleanup/retention text stubs whole as free text.
+        let dirty_merge = json!({
+            "task_id": 7,
+            "branch": "task-7-fix",
+            "head": sha,
+            "target": "main",
+            "commit_hash": "b".repeat(40),
+            "cleanup_skipped": "worktree had untracked files",
+            "branch_retained": null,
+        });
+        assert_eq!(schema_stub_class("agent.git.merged", &dirty_merge, ORG), Some(CLASS_FREE_TEXT_PAYLOAD));
+
+        // Policy authorization recorded & consumed export in clear when typed.
+        let recorded = json!({
+            "authorization_id": 3,
+            "repo": "example/widgets",
+            "pr": 42,
+            "head_sha": sha,
+            "task_id": 7,
+            "policy_ref": "release-policy-1",
+            "expires_at": "2026-12-20T00:00:00+00:00",
+            "allow_in_flight": false,
+            "payload_sha256": "c".repeat(64),
+            "actor": actor,
+        });
+        assert_eq!(schema_stub_class("agent.github.policy_authorization.recorded", &recorded, ORG), None);
+        let free_text_policy = json!({
+            "authorization_id": 3,
+            "repo": "example/widgets",
+            "head_sha": sha,
+            "task_id": 7,
+            "policy_ref": "approved in chat by Bob",
+            "expires_at": "2026-12-20T00:00:00+00:00",
+            "allow_in_flight": false,
+            "payload_sha256": "c".repeat(64),
+        });
+        assert_eq!(
+            schema_stub_class("agent.github.policy_authorization.recorded", &free_text_policy, ORG),
+            Some(CLASS_UNLISTED_PAYLOAD)
+        );
+        let consumed = json!({
+            "authorization_id": 3,
+            "task_id": 7,
+            "head_sha": sha,
+            "tool": "git_merge_task",
+            "payload_sha256": "c".repeat(64),
+            "actor": actor,
+        });
+        assert_eq!(schema_stub_class("agent.github.policy_authorization.consumed", &consumed, ORG), None);
+        // Revoked and restored carry free-text reason and stay stubbed by `agent.github`.
+        for ch in ["agent.github.policy_authorization.revoked", "agent.github.policy_authorization.restored"]
+        {
+            assert_eq!(
+                schema_stub_class(ch, &json!({"authorization_id": 3, "reason": "paused"}), ORG),
+                Some(CLASS_FREE_TEXT_PAYLOAD),
+                "{ch}"
+            );
+        }
+
+        // `agent.task.workflow`: check & verify export in clear; all 4 verdicts accepted.
+        let check = json!({
+            "kind": "check",
+            "task_id": 7,
+            "name": "tests",
+            "head_sha": sha,
+            "outcome": "pass",
+            "grade": "attested",
+            "actor": actor,
+        });
+        assert_eq!(schema_stub_class("agent.task.workflow", &check, ORG), None);
+        for verdict in ["verified", "mismatch", "insufficient", "unverifiable"] {
+            let verify = json!({
+                "kind": "verify",
+                "task_id": 7,
+                "name": "tests",
+                "head_sha": sha,
+                "grade": "verified",
+                "verdict": verdict,
+                "actor": actor,
+            });
+            assert_eq!(schema_stub_class("agent.task.workflow", &verify, ORG), None, "{verdict}");
+        }
+        // Invalid verdict and non-check/verify workflow kinds stub whole.
+        assert_eq!(
+            schema_stub_class(
+                "agent.task.workflow",
+                &json!({"kind": "verify", "task_id": 7, "name": "tests", "head_sha": sha, "grade": "attested", "verdict": "contradicted"}),
+                ORG
+            ),
+            Some(CLASS_UNLISTED_PAYLOAD)
+        );
+        for non_export in [
+            json!({"kind": "capsule", "task_id": 7, "stage": "review", "fields": ["goal"], "revision": 1}),
+            json!({"kind": "review_ready", "task_id": 7, "head_sha": sha, "checks": ["tests"]}),
+            json!({"kind": "review_ready_suppressed", "task_id": 7, "head_sha": sha, "reason": "rate limited"}),
+        ] {
+            assert_eq!(
+                schema_stub_class("agent.task.workflow", &non_export, ORG),
+                Some(CLASS_UNLISTED_PAYLOAD),
+                "{non_export}"
+            );
+        }
     }
 }

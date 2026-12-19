@@ -701,9 +701,24 @@ pub fn register(r: &mut Registry) {
             "Create, overwrite or append to a .md/.txt note inside the vault write directories (max 2 MB). mode: overwrite | append | create. template instantiates a vault template ({{date}}, {{time}}, {{datetime}}, {{yesterday}}, {{tomorrow}}, {{title}}, {{content}}). A note with front matter `locked: true` is refused unless a verified human passes force=true. expected_revision makes the write conditional. Returns {path, bytes_written, mode, append, total_lines_after, revision}.",
             |ctx: ToolCtx, a: WriteArgs| async move {
                 let v = vault(&ctx)?;
+                let v_sync = v.clone();
                 let require = ctx.hub.cfg().vault_require_revision;
                 let w = blocking(move || vault_write(&v, a, require)).await?;
                 record(&ctx, "agent.vault.written", w.event()).await?;
+                let rel = w.rel.clone();
+                let max_nodes = ctx.hub.cfg().graph_max_nodes_per_org;
+                let max_edges = ctx.hub.cfg().graph_max_edges_per_org;
+                let max_live = ctx.hub.cfg().graph_max_live_edges_per_node;
+                if let Err(err) = ctx
+                    .hub
+                    .db()
+                    .write_async(move |tx| {
+                        super::graph_index::sync_vault_note(tx, &v_sync, &rel, max_nodes, max_edges, max_live)
+                    })
+                    .await
+                {
+                    tracing::debug!(error = %err, "vault_write: graph sync skipped");
+                }
                 Ok(w.to_json())
             },
         )
@@ -715,8 +730,29 @@ pub fn register(r: &mut Registry) {
             "Move or rename one note inside the vault write directories (coordinator profile or a verified human). A locked source or an existing destination is refused unless a verified human passes force=true. Returns {source, destination, bytes_moved}.",
             |ctx: ToolCtx, a: MoveArgs| async move {
                 let v = vault(&ctx)?;
+                let v_sync = v.clone();
                 let out = blocking(move || vault_move(&v, a)).await?;
                 record(&ctx, "agent.vault.moved", out.clone()).await?;
+                if let (Some(src), Some(dst)) = (
+                    out.get("source").and_then(Value::as_str).map(str::to_string),
+                    out.get("destination").and_then(Value::as_str).map(str::to_string),
+                ) {
+                    let max_nodes = ctx.hub.cfg().graph_max_nodes_per_org;
+                    let max_edges = ctx.hub.cfg().graph_max_edges_per_org;
+                    let max_live = ctx.hub.cfg().graph_max_live_edges_per_node;
+                    if let Err(err) = ctx
+                        .hub
+                        .db()
+                        .write_async(move |tx| {
+                            super::graph_index::sync_vault_move(
+                                tx, &v_sync, &src, &dst, max_nodes, max_edges, max_live,
+                            )
+                        })
+                        .await
+                    {
+                        tracing::debug!(error = %err, "vault_move: graph sync skipped");
+                    }
+                }
                 Ok(out)
             },
         )

@@ -900,15 +900,28 @@ fn json_ids(ids: &[String]) -> String {
     serde_json::to_string(ids).unwrap_or_else(|_| "[]".to_string())
 }
 
+/// The visibility columns of one entity: `visibility`, plus `team_id` for a
+/// team entity and `owner_type`/`owner_id` for a private one (`None`
+/// otherwise).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodePartition<'a> {
+    pub visibility: &'a str,
+    pub team_id: Option<&'a str>,
+    pub owner_type: Option<&'a str>,
+    pub owner_id: Option<&'a str>,
+}
+
 /// Live, unmerged, unarchived entity nodes of `org_id` and class `class_id`,
-/// visible in `scope`, that carry a live `label` or `alias` whose normalised
-/// form is `alias_norm`. At most `limit` ids, oldest first.
+/// visible in `scope` and in exactly the visibility partition `partition`,
+/// that carry a live `label` or `alias` whose normalised form is
+/// `alias_norm`. At most `limit` ids, oldest first.
 pub fn find_entities_by_alias(
     conn: &Connection,
     org_id: &str,
     class_id: &str,
     alias_norm: &str,
     scope: &crate::graph::VisibilityScope,
+    partition: NodePartition<'_>,
     limit: usize,
 ) -> UaResult<Vec<String>> {
     let (owner_type, owner_id, teams) = scope_binds(scope);
@@ -917,13 +930,26 @@ pub fn find_entities_by_alias(
          JOIN graph_nodes n ON n.org_id = a.org_id AND n.id = a.node_id \
          WHERE a.org_id = ? AND a.alias_norm = ? AND a.kind IN ('label','alias') AND a.retired_at IS NULL \
          AND n.kind = 'entity' AND n.merged_into IS NULL AND n.class_id = ? AND {ENTITY_SCOPE_N} \
+         AND n.visibility = ? AND n.team_id IS ? AND n.owner_type IS ? AND n.owner_id IS ? \
          ORDER BY n.created_at, n.id LIMIT ?"
     ))?;
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let rows = stmt
-        .query_map(params![org_id, alias_norm, class_id, owner_type, owner_id, teams, limit], |r| {
-            r.get::<_, String>(0)
-        })?;
+    let rows = stmt.query_map(
+        params![
+            org_id,
+            alias_norm,
+            class_id,
+            owner_type,
+            owner_id,
+            teams,
+            partition.visibility,
+            partition.team_id,
+            partition.owner_type,
+            partition.owner_id,
+            limit
+        ],
+        |r| r.get::<_, String>(0),
+    )?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -1004,6 +1030,97 @@ pub fn count_entities(conn: &Connection, org_id: &str) -> UaResult<i64> {
         params![org_id],
         |r| r.get(0),
     )?)
+}
+
+// ---------------------------------------------------------------------------
+// Vault graph indexing helpers (graph.md C2 / K4 slice 1, task #3146)
+// ---------------------------------------------------------------------------
+
+/// One live (unarchived) `vault_note` row returned by [`live_vault_note_nodes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultNoteNodeRow {
+    pub id: String,
+    pub external_id: String,
+    pub display_label: Option<String>,
+    pub meta_json: String,
+}
+
+/// Live (unarchived) `vault_note` nodes of `org_id`, ordered deterministically
+/// by `external_id`.
+pub fn live_vault_note_nodes(conn: &Connection, org_id: &str) -> UaResult<Vec<VaultNoteNodeRow>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, external_id, display_label, meta_json FROM graph_nodes \
+         WHERE org_id = ?1 AND kind = 'vault_note' AND archived_at IS NULL \
+         ORDER BY external_id ASC",
+    )?;
+    let rows = stmt.query_map(params![org_id], |r| {
+        Ok(VaultNoteNodeRow {
+            id: r.get(0)?,
+            external_id: r.get(1)?,
+            display_label: r.get(2)?,
+            meta_json: r.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Live (`valid_to IS NULL`, `state = 'active'`) outgoing `links_to` edges
+/// `(edge_id, dst_id)` from `src_node_id` in `org_id` under `assertion_scope`.
+pub fn live_vault_links_from(
+    conn: &Connection,
+    org_id: &str,
+    src_node_id: &str,
+    assertion_scope: &str,
+) -> UaResult<Vec<(String, String)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, dst_id FROM graph_edges \
+         WHERE org_id = ?1 AND src_id = ?2 AND kind = 'links_to' \
+           AND assertion_scope = ?3 AND state = 'active' AND valid_to IS NULL \
+         ORDER BY asserted_at DESC, id ASC",
+    )?;
+    let rows = stmt.query_map(params![org_id, src_node_id, assertion_scope], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// All live `links_to` edges `(edge_id, src_id, dst_id)` of `org_id` in
+/// `assertion_scope` (used by full-vault sync to compute closing counts for
+/// the `#3119` fail-safe guard before mutating any row).
+pub fn live_vault_links_in_scope(
+    conn: &Connection,
+    org_id: &str,
+    assertion_scope: &str,
+) -> UaResult<Vec<(String, String, String)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, src_id, dst_id FROM graph_edges \
+         WHERE org_id = ?1 AND kind = 'links_to' \
+           AND assertion_scope = ?2 AND state = 'active' AND valid_to IS NULL \
+         ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map(params![org_id, assertion_scope], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// All live `links_to` edge ids touching `node_id` (outgoing or incoming) in
+/// `org_id` under `assertion_scope`.
+pub fn live_vault_links_touching(
+    conn: &Connection,
+    org_id: &str,
+    node_id: &str,
+    assertion_scope: &str,
+) -> UaResult<Vec<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id FROM graph_edges \
+         WHERE org_id = ?1 AND kind = 'links_to' AND assertion_scope = ?2 \
+           AND state = 'active' AND valid_to IS NULL \
+           AND (src_id = ?3 OR dst_id = ?3) \
+         ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map(params![org_id, assertion_scope, node_id], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 // ---------------------------------------------------------------------------

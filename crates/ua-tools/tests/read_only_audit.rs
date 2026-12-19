@@ -57,6 +57,7 @@ const READ_ONLY: &[&str] = &[
     "dispatch_delivery_receipts_list",
     "event_log_query",
     "event_log_verify",
+    "evidence_bundle_export",
     "evidence_report",
     "format_render",
     "fs_index_status",
