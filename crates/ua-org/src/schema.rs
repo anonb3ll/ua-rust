@@ -96,6 +96,19 @@ pub const ORG_APPROVAL_ROLES_PART: SchemaPart = SchemaPart {
           CHECK (json_valid(approval_roles) AND json_type(approval_roles) = 'array');",
 };
 
+/// `organization.v2.kg_extraction` (task #3149, KG K7): per-organization
+/// opt-in for model-assisted KG extraction (`kg_model_extraction`, default off;
+/// `org_owner` authority) and optional per-organization confidence floor
+/// override (`kg_accept_threshold`, `org_admin` authority; may only raise the
+/// hub default, never lower it).
+pub const ORG_KG_EXTRACTION_PART: SchemaPart = SchemaPart {
+    name: "organization.v2.kg_extraction",
+    sql: "ALTER TABLE orgs ADD COLUMN kg_model_extraction INTEGER NOT NULL DEFAULT 0 \
+          CHECK (kg_model_extraction IN (0,1));\n\
+          ALTER TABLE orgs ADD COLUMN kg_accept_threshold REAL \
+          CHECK (kg_accept_threshold IS NULL OR (kg_accept_threshold >= 0.0 AND kg_accept_threshold <= 1.0));",
+};
+
 /// The name of [`PEOPLE_PART`].
 pub const PEOPLE_PART_NAME: &str = "organization.v2.people";
 

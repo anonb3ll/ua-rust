@@ -424,6 +424,9 @@ pub fn schema_parts() -> Vec<Part> {
     // organization (`approval_roles`, task #3102). One additive column on
     // `orgs`, after every part that creates or alters the table.
     parts.push(ua_org::schema::ORG_APPROVAL_ROLES_PART.into());
+    // Per-organization KG model extraction opt-in and confidence floor
+    // (`kg_model_extraction`, `kg_accept_threshold`, task #3149, K7).
+    parts.push(ua_org::schema::ORG_KG_EXTRACTION_PART.into());
     parts.push(families::memory::ENTITY_INDEX_PART.into());
     // Modeled vs learned knowledge tier (`memory.tier.v1`, task #3118).
     parts.push(families::memory::TIER_PART.into());

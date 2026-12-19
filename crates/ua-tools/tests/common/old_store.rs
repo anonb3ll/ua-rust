@@ -66,6 +66,7 @@ pub fn people_parts() -> Vec<&'static str> {
     names.push(ua_store::dispatch_halt::DISPATCH_RUN_HALT_PART.name);
     names.push(ua_store::dispatch_halt::DISPATCH_RUN_HALT_TENANT_PART.name);
     names.push(ua_org::ORG_APPROVAL_ROLES_PART.name);
+    names.push(ua_org::ORG_KG_EXTRACTION_PART.name);
     names.push(ua_tools::families::memory::ENTITY_INDEX_PART.name);
     names.push(ua_tools::families::memory::TIER_PART.name);
     names.push(ua_store::kg::KNOWLEDGE_COLUMNS.name);

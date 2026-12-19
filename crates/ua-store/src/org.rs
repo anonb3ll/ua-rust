@@ -896,6 +896,10 @@ pub trait OrgRead {
     fn allow_remote_embedder(&mut self, org_id: &str) -> UaResult<bool>;
     /// The organization's configured approver roles (`approval_roles`).
     fn approval_roles(&mut self, org_id: &str) -> UaResult<Vec<String>>;
+    /// Whether the organization opted into model-assisted KG extraction.
+    fn kg_model_extraction(&mut self, org_id: &str) -> UaResult<bool>;
+    /// Optional organization-specific KG auto-accept confidence floor.
+    fn kg_accept_threshold(&mut self, org_id: &str) -> UaResult<Option<f64>>;
     fn offices(&mut self, org_id: &str) -> UaResult<Vec<OfficeRow>>;
     fn roles(&mut self, org_id: &str) -> UaResult<Vec<RoleRow>>;
     fn seats(&mut self, org_id: &str) -> UaResult<Vec<SeatRow>>;
@@ -925,6 +929,8 @@ pub trait OrgWrite: OrgRead {
     fn insert_service(&mut self, org_id: &str, label: &str) -> UaResult<()>;
     fn set_allow_remote_embedder(&mut self, org_id: &str, allow: bool) -> UaResult<()>;
     fn set_approval_roles(&mut self, org_id: &str, roles: &[String]) -> UaResult<()>;
+    fn set_kg_model_extraction(&mut self, org_id: &str, enabled: bool) -> UaResult<()>;
+    fn set_kg_accept_threshold(&mut self, org_id: &str, threshold: Option<f64>) -> UaResult<()>;
     fn record(&mut self, org_id: &str, channel: &str, payload: Value, originator: &str) -> UaResult<()>;
 }
 
@@ -970,6 +976,44 @@ fn approval_roles_sql(c: &Connection, org_id: &str) -> UaResult<Vec<String>> {
         return Err(UaError::not_found(format!("unknown organization {org_id}")));
     };
     decode_profiles(&raw)
+}
+
+/// Whether organization `org_id` has opted into model-assisted KG extraction.
+/// Fails closed (`false`) if the column or organization is absent.
+pub fn kg_model_extraction_enabled(c: &Connection, org_id: &str) -> bool {
+    c.query_row("SELECT kg_model_extraction FROM orgs WHERE id = ?1", [org_id], |r| r.get::<_, i64>(0))
+        .map(|v| v != 0)
+        .unwrap_or(false)
+}
+
+/// Optional per-organization KG auto-accept confidence threshold (`None` when
+/// unset or unavailable).
+pub fn kg_accept_threshold_for(c: &Connection, org_id: &str) -> Option<f64> {
+    c.query_row("SELECT kg_accept_threshold FROM orgs WHERE id = ?1", [org_id], |r| {
+        r.get::<_, Option<f64>>(0)
+    })
+    .ok()
+    .flatten()
+}
+
+fn kg_model_extraction_sql(c: &Connection, org_id: &str) -> UaResult<bool> {
+    let raw: Option<i64> = c
+        .query_row("SELECT kg_model_extraction FROM orgs WHERE id = ?1", [org_id], |r| r.get(0))
+        .optional()?;
+    let Some(raw) = raw else {
+        return Err(UaError::not_found(format!("unknown organization {org_id}")));
+    };
+    Ok(raw != 0)
+}
+
+fn kg_accept_threshold_sql(c: &Connection, org_id: &str) -> UaResult<Option<f64>> {
+    let raw: Option<Option<f64>> = c
+        .query_row("SELECT kg_accept_threshold FROM orgs WHERE id = ?1", [org_id], |r| r.get(0))
+        .optional()?;
+    let Some(raw) = raw else {
+        return Err(UaError::not_found(format!("unknown organization {org_id}")));
+    };
+    Ok(raw)
 }
 
 fn offices_sql(c: &Connection, org_id: &str) -> UaResult<Vec<OfficeRow>> {
@@ -1060,6 +1104,12 @@ impl OrgRead for SqliteOrg<'_> {
     fn approval_roles(&mut self, org_id: &str) -> UaResult<Vec<String>> {
         approval_roles_sql(self.conn, org_id)
     }
+    fn kg_model_extraction(&mut self, org_id: &str) -> UaResult<bool> {
+        kg_model_extraction_sql(self.conn, org_id)
+    }
+    fn kg_accept_threshold(&mut self, org_id: &str) -> UaResult<Option<f64>> {
+        kg_accept_threshold_sql(self.conn, org_id)
+    }
     fn offices(&mut self, org_id: &str) -> UaResult<Vec<OfficeRow>> {
         offices_sql(self.conn, org_id)
     }
@@ -1083,6 +1133,12 @@ impl OrgRead for WriteTx<'_> {
     }
     fn approval_roles(&mut self, org_id: &str) -> UaResult<Vec<String>> {
         approval_roles_sql(self, org_id)
+    }
+    fn kg_model_extraction(&mut self, org_id: &str) -> UaResult<bool> {
+        kg_model_extraction_sql(self, org_id)
+    }
+    fn kg_accept_threshold(&mut self, org_id: &str) -> UaResult<Option<f64>> {
+        kg_accept_threshold_sql(self, org_id)
     }
     fn offices(&mut self, org_id: &str) -> UaResult<Vec<OfficeRow>> {
         offices_sql(self, org_id)
@@ -1218,6 +1274,26 @@ impl OrgWrite for WriteTx<'_> {
     fn set_approval_roles(&mut self, org_id: &str, roles: &[String]) -> UaResult<()> {
         let raw = serde_json::to_string(roles)?;
         let n = self.execute("UPDATE orgs SET approval_roles = ?1 WHERE id = ?2", params![raw, org_id])?;
+        if n == 0 {
+            return Err(UaError::not_found(format!("unknown organization {org_id}")));
+        }
+        Ok(())
+    }
+
+    fn set_kg_model_extraction(&mut self, org_id: &str, enabled: bool) -> UaResult<()> {
+        let n = self.execute(
+            "UPDATE orgs SET kg_model_extraction = ?1 WHERE id = ?2",
+            params![i64::from(enabled), org_id],
+        )?;
+        if n == 0 {
+            return Err(UaError::not_found(format!("unknown organization {org_id}")));
+        }
+        Ok(())
+    }
+
+    fn set_kg_accept_threshold(&mut self, org_id: &str, threshold: Option<f64>) -> UaResult<()> {
+        let n = self
+            .execute("UPDATE orgs SET kg_accept_threshold = ?1 WHERE id = ?2", params![threshold, org_id])?;
         if n == 0 {
             return Err(UaError::not_found(format!("unknown organization {org_id}")));
         }

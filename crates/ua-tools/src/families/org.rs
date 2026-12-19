@@ -119,6 +119,15 @@ struct SettingsUpdateArgs {
     /// new organization defaults to `["org_owner"]`.
     #[serde(default)]
     approval_roles: Option<Vec<String>>,
+    /// Whether this organization opts into model-assisted KG extraction (task #3149).
+    /// Requires `org_owner` authority (and hub `[kg.extract]` configuration).
+    #[serde(default)]
+    kg_model_extraction: Option<bool>,
+    /// Optional organization-specific confidence threshold for auto-accepting
+    /// model-extracted facts on `auto_accept` predicates (`org_admin` authority;
+    /// may only raise above the hub default `[kg.extract].accept_threshold`).
+    #[serde(default)]
+    kg_accept_threshold: Option<f64>,
 }
 
 /// The organization's agents, with their ids, for the registry findings.
@@ -239,15 +248,42 @@ async fn service(ctx: ToolCtx, args: ServiceArgs) -> UaResult<Value> {
 async fn settings_update(ctx: ToolCtx, args: SettingsUpdateArgs) -> UaResult<Value> {
     let org = ctx.caller.org_id.clone();
     let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
+    let hub_threshold = hub.cfg().kg.extract.accept_threshold;
+    if let Some(t) = args.kg_accept_threshold {
+        if !t.is_finite() || !(0.0..=1.0).contains(&t) {
+            return Err(ua_core::UaError::invalid(
+                "kg_accept_threshold must be a finite number between 0.0 and 1.0",
+            ));
+        }
+        if t < hub_threshold {
+            return Err(ua_core::UaError::invalid(format!(
+                "kg_accept_threshold ({t}) cannot be lower than the hub default ({hub_threshold})"
+            )));
+        }
+    }
+    // `kg_accept_threshold` alone needs `org_admin`; toggling remote egress
+    // (`allow_remote_embedder`, `kg_model_extraction`) or `approval_roles`
+    // requires `org_owner`.
+    let required_role = if args.allow_remote_embedder.is_some()
+        || args.approval_roles.is_some()
+        || args.kg_model_extraction.is_some()
+        || args.kg_accept_threshold.is_none()
+    {
+        OrgRole::OrgOwner
+    } else {
+        OrgRole::OrgAdmin
+    };
     let input = UpdateOrgSettings {
         allow_remote_embedder: args.allow_remote_embedder,
         approval_roles: args.approval_roles,
+        kg_model_extraction: args.kg_model_extraction,
+        kg_accept_threshold: args.kg_accept_threshold,
     };
     let outcome = ctx
         .hub
         .db()
         .write_async(move |tx| {
-            require_org_operator(tx, hub.cfg(), &caller, OrgRole::OrgOwner, &org)?;
+            require_org_operator(tx, hub.cfg(), &caller, required_role, &org)?;
             ua_org::update_settings(tx, &org, input, &caller.label)
         })
         .await?;

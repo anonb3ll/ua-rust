@@ -28,6 +28,7 @@ pub mod harness_config;
 pub mod idempotency;
 pub mod injection;
 pub mod kg;
+pub mod kg_model_extract;
 pub mod ledger_anchor;
 pub mod managed_secrets;
 pub mod mcp;
@@ -125,6 +126,7 @@ pub fn register(r: &mut Registry) {
     graph::register(r);
     graph_store::register(r);
     kg::register(r);
+    kg_model_extract::register(r);
     harness_config::register(r);
     injection::register(r);
     managed_secrets::register(r);

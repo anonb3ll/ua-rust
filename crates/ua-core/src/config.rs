@@ -217,6 +217,8 @@ pub struct Config {
     pub embed_model: String,
     /// Memory embedder backend configuration (`[memory]` table).
     pub memory: MemoryConfig,
+    /// Knowledge-graph model extraction and resolution configuration (`[kg]` table, task #3149).
+    pub kg: KgConfig,
     /// Fail-safe thresholds for bulk source-replacement operations (`[sync_guard]` table, task #3119).
     pub sync_guard: SyncGuardConfig,
 
@@ -226,6 +228,11 @@ pub struct Config {
     /// of through `UA_EMBED_API_KEY`. It cannot be set from TOML or the environment.
     #[serde(skip)]
     pub embed_api_key_value: Option<SecretString>,
+    /// Test hook: OpenAI-compatible KG model-extractor API key handed in directly
+    /// instead of through `UA_KG_EXTRACT_API_KEY`. It cannot be set from TOML or
+    /// the environment.
+    #[serde(skip)]
+    pub kg_extract_api_key_value: Option<SecretString>,
     /// Edition: `full` (default) or `core`, which hides ledger features.
     pub edition: String,
     /// Public base URL of the hub, e.g. `https://hub.example.com`. It is the
@@ -692,6 +699,143 @@ impl Default for MemoryConfig {
 /// Valid `[memory].embedder` values.
 pub const MEMORY_EMBEDDER_MODES: &[&str] = &["auto", "local", "ollama", "openai_compat", "off"];
 
+/// Valid `[kg.extract].backend` values (`docs/knowledge-graph.md`, K7).
+pub const KG_EXTRACT_BACKENDS: &[&str] = &["off", "openai_compat"];
+
+/// Default hub confidence threshold for model-extracted `auto_accept` predicates.
+pub const DEFAULT_KG_ACCEPT_THRESHOLD: f64 = 0.85;
+
+/// Default per-organization hourly episode budget for model extraction.
+pub const DEFAULT_KG_MAX_EPISODES_PER_HOUR: u32 = 200;
+
+/// Default Tier-3 entity resolution review threshold (`same_as` in `state = 'proposed'`).
+pub const DEFAULT_KG_MERGE_REVIEW: f64 = 0.80;
+
+/// Default entity resolution automatic-merge threshold (tiers 1-2 by default).
+pub const DEFAULT_KG_MERGE_AUTO: f64 = 0.97;
+
+/// Model-assisted knowledge-graph extraction settings (`[kg.extract]` table,
+/// `docs/knowledge-graph.md`, K7, task #3149).
+///
+/// Off by default (`backend = "off"`). Enabling requires BOTH hub
+/// configuration here AND per-organization opt-in (`orgs.kg_model_extraction = 1`).
+/// API keys come exclusively from `UA_KG_EXTRACT_API_KEY` (never `config.toml`).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct KgExtractConfig {
+    /// Extraction backend: `off` (default) or `openai_compat`.
+    pub backend: String,
+    /// OpenAI-compatible `/v1` base URL (or full `/chat/completions` URL).
+    pub openai_compat_url: Option<String>,
+    /// Model name sent to the OpenAI-compatible chat-completions endpoint.
+    pub openai_compat_model: Option<String>,
+    /// Hub default confidence threshold for predicates with `auto_accept = true`
+    /// (default `0.85`). Organizations may raise this via `kg_accept_threshold`
+    /// but never lower it below the hub default.
+    pub accept_threshold: f64,
+    /// Maximum episodes per organization per rolling hour eligible for model
+    /// extraction (default `200`; `0` disables model extraction calls).
+    pub max_episodes_per_hour: u32,
+}
+
+impl Default for KgExtractConfig {
+    fn default() -> Self {
+        Self {
+            backend: "off".into(),
+            openai_compat_url: None,
+            openai_compat_model: None,
+            accept_threshold: DEFAULT_KG_ACCEPT_THRESHOLD,
+            max_episodes_per_hour: DEFAULT_KG_MAX_EPISODES_PER_HOUR,
+        }
+    }
+}
+
+impl KgExtractConfig {
+    pub fn check(&self) -> anyhow::Result<()> {
+        let backend = self.backend.as_str();
+        if !KG_EXTRACT_BACKENDS.contains(&backend) {
+            anyhow::bail!(
+                "kg.extract.backend = {:?}: must be one of {}",
+                backend,
+                KG_EXTRACT_BACKENDS.join(", ")
+            );
+        }
+        if !self.accept_threshold.is_finite() || !(0.0..=1.0).contains(&self.accept_threshold) {
+            anyhow::bail!(
+                "kg.extract.accept_threshold = {:?}: must be a finite number between 0.0 and 1.0",
+                self.accept_threshold
+            );
+        }
+        Ok(())
+    }
+
+    /// True when the hub operator configured `openai_compat` with both a
+    /// non-empty URL and non-empty model name.
+    pub fn is_endpoint_configured(&self) -> bool {
+        self.backend == "openai_compat"
+            && self.openai_compat_url.as_deref().is_some_and(|s| !s.trim().is_empty())
+            && self.openai_compat_model.as_deref().is_some_and(|s| !s.trim().is_empty())
+    }
+}
+
+/// Entity resolution Tier 3/4 scoring thresholds (`[kg.resolution]` table).
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct KgResolutionConfig {
+    /// Minimum deterministic score to emit a `state = 'proposed'` `same_as`
+    /// edge for the review queue (default `0.80`).
+    pub merge_review: f64,
+    /// Automatic-merge threshold (default `0.97`, tiers 1-2 unless lowered).
+    pub merge_auto: f64,
+}
+
+impl Default for KgResolutionConfig {
+    fn default() -> Self {
+        Self { merge_review: DEFAULT_KG_MERGE_REVIEW, merge_auto: DEFAULT_KG_MERGE_AUTO }
+    }
+}
+
+impl KgResolutionConfig {
+    pub fn check(&self) -> anyhow::Result<()> {
+        if !self.merge_review.is_finite() || !(0.0..=1.0).contains(&self.merge_review) {
+            anyhow::bail!(
+                "kg.resolution.merge_review = {:?}: must be a finite number between 0.0 and 1.0",
+                self.merge_review
+            );
+        }
+        if !self.merge_auto.is_finite() || !(0.0..=1.0).contains(&self.merge_auto) {
+            anyhow::bail!(
+                "kg.resolution.merge_auto = {:?}: must be a finite number between 0.0 and 1.0",
+                self.merge_auto
+            );
+        }
+        if self.merge_review > self.merge_auto {
+            anyhow::bail!(
+                "kg.resolution.merge_review ({}) must not exceed kg.resolution.merge_auto ({})",
+                self.merge_review,
+                self.merge_auto
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Knowledge-graph configuration (`[kg]` table in `config.toml`).
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct KgConfig {
+    pub extract: KgExtractConfig,
+    pub resolution: KgResolutionConfig,
+}
+
+impl KgConfig {
+    pub fn check(&self) -> anyhow::Result<()> {
+        self.extract.check()?;
+        self.resolution.check()?;
+        Ok(())
+    }
+}
+
 /// Default minimum removed items before the sync fail-safe share threshold trips.
 pub const DEFAULT_SYNC_GUARD_MIN_REMOVED: usize = 10;
 /// Default maximum removed share of current live items before refusing replacement.
@@ -1009,9 +1153,11 @@ impl Default for Config {
             agent_workspaces: BTreeMap::new(),
             embed_model: "BAAI/bge-small-en-v1.5".into(),
             memory: MemoryConfig::default(),
+            kg: KgConfig::default(),
             sync_guard: SyncGuardConfig::default(),
             telemetry: TelemetryConfig::default(),
             embed_api_key_value: None,
+            kg_extract_api_key_value: None,
             edition: "full".into(),
             public_url: None,
             oauth_enabled: false,
@@ -1317,6 +1463,7 @@ impl Config {
             });
         cfg.check_profiles()?;
         cfg.check_memory()?;
+        cfg.check_kg()?;
         cfg.check_sync_guard()?;
         cfg.check_slack_identities()?;
         cfg.check_trusted_proxies()?;
@@ -1432,6 +1579,11 @@ impl Config {
         self.sync_guard.check()
     }
 
+    /// Validate `[kg]` (`[kg.extract]` and `[kg.resolution]`) settings.
+    pub fn check_kg(&self) -> anyhow::Result<()> {
+        self.kg.check()
+    }
+
     /// Hub-side paths that no non-default organization's workspace root may
     /// equal, contain, or sit inside (`docs/org-workspaces.md`, task #3101):
     /// `workspace_root`, `read_roots`, `agent_workspaces`, `home`, `vault_path`,
@@ -1542,6 +1694,13 @@ impl Config {
     /// (never from `config.toml`), trimmed; `None` when unset or blank.
     pub fn embed_api_key(&self) -> Option<SecretString> {
         secret_from(&self.embed_api_key_value, Some("UA_EMBED_API_KEY"))
+    }
+
+    /// API key for `[kg.extract]` `openai_compat` model extraction, from
+    /// `UA_KG_EXTRACT_API_KEY` only (never from `config.toml`, never a Google
+    /// API-key path), trimmed; `None` when unset or blank.
+    pub fn kg_extract_api_key(&self) -> Option<SecretString> {
+        secret_from(&self.kg_extract_api_key_value, Some("UA_KG_EXTRACT_API_KEY"))
     }
 
     /// The Slack signing secret, trimmed; `None` when unset or blank.
@@ -2535,5 +2694,41 @@ provider_fallback = true
         )
         .unwrap();
         assert!(Config::load_inner(Some(&bad_file), false).is_err());
+    }
+
+    #[test]
+    fn kg_extract_and_resolution_config_defaults_and_validation() {
+        let def = Config::default();
+        assert_eq!(def.kg.extract.backend, "off");
+        assert!(!def.kg.extract.is_endpoint_configured());
+        assert_eq!(def.kg.extract.accept_threshold, DEFAULT_KG_ACCEPT_THRESHOLD);
+        assert_eq!(def.kg.extract.max_episodes_per_hour, DEFAULT_KG_MAX_EPISODES_PER_HOUR);
+        assert_eq!(def.kg.resolution.merge_review, DEFAULT_KG_MERGE_REVIEW);
+        assert_eq!(def.kg.resolution.merge_auto, DEFAULT_KG_MERGE_AUTO);
+
+        let dir = tempfile::tempdir().unwrap();
+        let ok_file = dir.path().join("kg-ok.toml");
+        std::fs::write(
+            &ok_file,
+            "[kg.extract]\nbackend = \"openai_compat\"\nopenai_compat_url = \"https://llm.example.com/v1\"\n\
+             openai_compat_model = \"example-model\"\naccept_threshold = 0.9\nmax_episodes_per_hour = 50\n\
+             [kg.resolution]\nmerge_review = 0.82\nmerge_auto = 0.98\n",
+        )
+        .unwrap();
+        let ok = Config::load_inner(Some(&ok_file), false).unwrap();
+        assert!(ok.kg.extract.is_endpoint_configured());
+        assert_eq!(ok.kg.extract.accept_threshold, 0.9);
+        assert_eq!(ok.kg.extract.max_episodes_per_hour, 50);
+        assert_eq!(ok.kg.resolution.merge_review, 0.82);
+        assert_eq!(ok.kg.resolution.merge_auto, 0.98);
+
+        // Unknown backend and inverted thresholds fail closed.
+        let bad_backend = dir.path().join("kg-bad-backend.toml");
+        std::fs::write(&bad_backend, "[kg.extract]\nbackend = \"google\"\n").unwrap();
+        assert!(Config::load_inner(Some(&bad_backend), false).is_err());
+
+        let bad_res = dir.path().join("kg-bad-res.toml");
+        std::fs::write(&bad_res, "[kg.resolution]\nmerge_review = 0.99\nmerge_auto = 0.80\n").unwrap();
+        assert!(Config::load_inner(Some(&bad_res), false).is_err());
     }
 }

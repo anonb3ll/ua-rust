@@ -16,9 +16,12 @@
 pub mod entity;
 pub mod extract;
 pub mod facts;
+pub mod model_extract;
 pub mod ontology;
 pub mod projection;
 pub mod query;
+pub mod resolution;
+pub mod review_queue;
 pub mod schema;
 pub mod types;
 pub mod write;
