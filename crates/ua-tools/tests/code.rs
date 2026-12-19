@@ -284,6 +284,14 @@ async fn symbol_reads_refuse_a_fifo_or_link_swapped_in() {
         for (tool, args) in [
             ("fs_list_symbols", json!({ "file_path": "src/swap.rs" })),
             ("fs_index_symbols", json!({ "path": "src" })),
+            (
+                "fs_query_ast",
+                json!({
+                    "language": "rust",
+                    "query": "(function_item name: (identifier) @name)",
+                    "path": "src"
+                }),
+            ),
         ] {
             let r = tokio::time::timeout(Duration::from_secs(10), env.call(tool, args))
                 .await
@@ -438,6 +446,183 @@ async fn search_list_and_reindex() {
     assert_eq!(reason(&err), "dependency_dir");
     let err = env.call("fs_index_symbols", json!({ "path": "nope" })).await.unwrap_err();
     assert_eq!(err.code(), "not_found");
+}
+
+#[cfg(feature = "code-intel")]
+#[tokio::test]
+async fn ast_query_returns_captures_and_bounds() {
+    let env = setup();
+
+    // Rust: a structural query sees nested functions the symbol index skips.
+    let out = env
+        .ok(
+            "fs_query_ast",
+            json!({
+                "language": "rust",
+                "query": "(function_item name: (identifier) @name)",
+                "path": "src"
+            }),
+        )
+        .await;
+    assert_eq!(out["files_scanned"], 1, "{out}");
+    assert_eq!(out["files_parsed"], 1, "{out}");
+    assert_eq!(out["degraded"], false, "{out}");
+    assert_eq!(out["truncated"], false, "{out}");
+    let matches = out["matches"].as_array().unwrap();
+    let names: Vec<&str> =
+        matches.iter().filter(|m| m["capture"] == "name").map(|m| m["text"].as_str().unwrap()).collect();
+    assert!(names.contains(&"new") && names.contains(&"greet"), "{names:?}");
+    assert!(names.contains(&"make_greeter") && names.contains(&"inner_not_indexed"), "{names:?}");
+    let new = matches.iter().find(|m| m["text"] == "new").unwrap();
+    assert_eq!(new["file_path"], "src/lib.rs");
+    assert_eq!(new["language"], "rust");
+    assert_eq!(new["capture"], "name");
+    assert_eq!(new["node_kind"], "identifier");
+    assert_eq!(new["line_no"], 19, "{new}");
+    assert_eq!(new["column"], 12, "{new}");
+    assert_eq!(new["end_line_no"], 19, "{new}");
+    assert!(new["end_column"].as_u64().unwrap() > new["column"].as_u64().unwrap());
+
+    // Python: nested defs are captures too, not just top-level declarations.
+    let py = env
+        .ok(
+            "fs_query_ast",
+            json!({
+                "language": "python",
+                "query": "(function_definition name: (identifier) @fn)",
+                "path": "app"
+            }),
+        )
+        .await;
+    let py_names: Vec<&str> =
+        py["matches"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap()).collect();
+    assert_eq!(py_names, ["__init__", "count", "load_inventory", "nested"], "{py}");
+
+    // Limit truncation and clamping (a zero limit becomes one).
+    let one = env
+        .ok(
+            "fs_query_ast",
+            json!({
+                "language": "rust",
+                "query": "(function_item name: (identifier) @name)",
+                "path": "src",
+                "limit": 0
+            }),
+        )
+        .await;
+    assert_eq!(one["limit"], 1, "{one}");
+    assert_eq!(one["matches"].as_array().unwrap().len(), 1, "{one}");
+    assert_eq!(one["truncated"], true, "{one}");
+
+    // Long captures are bounded and flagged.
+    let long = "x".repeat(500);
+    write(&env.ws, "src/long.rs", format!("const S: &str = \"{long}\";\n"));
+    let capped = env
+        .ok(
+            "fs_query_ast",
+            json!({
+                "language": "rust",
+                "query": "(string_literal) @s",
+                "path": "src/long.rs"
+            }),
+        )
+        .await;
+    let hit = &capped["matches"][0];
+    assert_eq!(hit["text_truncated"], true, "{hit}");
+    assert_eq!(hit["text"].as_str().unwrap().chars().count(), 401, "{hit}");
+
+    // Columns count characters, not UTF-8 bytes.
+    write(&env.ws, "src/unicode.rs", "/* é */ pub fn café() {}\n");
+    let uni = env
+        .ok(
+            "fs_query_ast",
+            json!({
+                "language": "rust",
+                "query": "(function_item name: (identifier) @name)",
+                "path": "src/unicode.rs"
+            }),
+        )
+        .await;
+    let hit = &uni["matches"][0];
+    assert_eq!(hit["text"], "café", "{hit}");
+    assert_eq!(hit["column"], 16, "{hit}");
+
+    // Query errors are explicit and name the problem.
+    let bad = env
+        .call("fs_query_ast", json!({ "language": "rust", "query": "(function_item name: (identifier)" }))
+        .await
+        .unwrap_err();
+    assert_eq!(bad.code(), "invalid_argument");
+    assert!(bad.to_string().contains("invalid tree-sitter query"), "{bad}");
+
+    let no_capture = env
+        .call("fs_query_ast", json!({ "language": "rust", "query": "(function_item)" }))
+        .await
+        .unwrap_err();
+    assert_eq!(no_capture.code(), "invalid_argument");
+    assert!(no_capture.to_string().contains("capture"), "{no_capture}");
+
+    let unknown = env
+        .call("fs_query_ast", json!({ "language": "cobol", "query": "(function_item) @f" }))
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.code(), "invalid_argument");
+    assert!(unknown.to_string().contains("unsupported language"), "{unknown}");
+
+    let wrong_file = env
+        .call(
+            "fs_query_ast",
+            json!({ "language": "rust", "query": "(function_item) @f", "path": "README.md" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(wrong_file.code(), "invalid_argument");
+    assert!(wrong_file.to_string().contains("not a rust file"), "{wrong_file}");
+
+    // Paths stay inside the workspace.
+    let outside = env
+        .call("fs_query_ast", json!({ "language": "rust", "query": "(function_item) @f", "path": "../" }))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&outside), "outside_sandbox", "{outside}");
+}
+
+#[cfg(feature = "code-intel")]
+#[tokio::test]
+async fn ast_query_reports_partial_parse_and_stops_at_limit() {
+    let env = setup();
+    write(&env.ws, "src/broken.rs", "fn broken( {\n    let x = ;\n");
+    let out = env
+        .ok(
+            "fs_query_ast",
+            json!({
+                "language": "rust",
+                "query": "(function_item name: (identifier) @name)",
+                "path": "src"
+            }),
+        )
+        .await;
+    assert_eq!(out["degraded"], true, "{out}");
+    assert!(out["parse_errors"].as_u64().unwrap() >= 1, "{out}");
+    let bad = out["parse_error_files"].as_array().unwrap();
+    assert!(bad.iter().any(|f| f == "src/broken.rs"), "{out}");
+    assert!(out["warning"].as_str().unwrap().contains("syntax errors"), "{out}");
+
+    // Reaching the match limit stops the file walk instead of scanning the rest.
+    let one = env
+        .ok(
+            "fs_query_ast",
+            json!({
+                "language": "rust",
+                "query": "(identifier) @id",
+                "path": ".",
+                "limit": 1
+            }),
+        )
+        .await;
+    assert_eq!(one["truncated"], true, "{one}");
+    assert_eq!(one["matches"].as_array().unwrap().len(), 1, "{one}");
+    assert_eq!(one["files_scanned"], 1, "{one}");
 }
 
 #[cfg(feature = "code-intel")]

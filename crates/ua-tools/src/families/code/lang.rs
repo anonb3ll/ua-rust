@@ -43,6 +43,21 @@ impl Lang {
         })
     }
 
+    /// Parse a language name accepted by tools that take an explicit language.
+    /// Canonical names come from [`SUPPORTED_LANGUAGES`]; common short aliases
+    /// are accepted so callers do not have to guess.
+    pub fn from_name(name: &str) -> Option<Lang> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "rust" | "rs" => Some(Lang::Rust),
+            "python" | "py" => Some(Lang::Python),
+            "javascript" | "js" | "jsx" => Some(Lang::JavaScript),
+            "typescript" | "ts" => Some(Lang::TypeScript),
+            "tsx" => Some(Lang::Tsx),
+            "go" => Some(Lang::Go),
+            _ => None,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Lang::Rust => "rust",
@@ -54,7 +69,7 @@ impl Lang {
         }
     }
 
-    fn grammar(self) -> Language {
+    pub(super) fn grammar(self) -> Language {
         match self {
             Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
             Lang::Python => tree_sitter_python::LANGUAGE.into(),
