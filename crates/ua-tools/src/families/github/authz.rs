@@ -39,13 +39,13 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use ua_core::{Config, UaError, UaResult};
-use ua_store::WriteTx;
+use ua_store::{EventInput, WriteTx, ledger};
 
 use super::client::{BoundRepo, full_sha};
 use crate::approvals::{self, Refusal, RefusalReason};
 use crate::families::continuity::same_label;
 use crate::families::governance::{bound_repo, normalize_repo};
-use crate::families::tasks::{emit, is_terminal, require_org, require_task, row_object, str_field};
+use crate::families::tasks::{is_terminal, require_org, require_task, row_object, str_field};
 use crate::registry::{Registry, ToolCtx, tool};
 
 const DEFAULT_HOURS: u32 = 24;
@@ -154,17 +154,6 @@ fn get(conn: &Connection, org: &str, id: i64) -> UaResult<Option<Map<String, Val
             reply_row,
         )
         .optional()?)
-}
-
-/// What a policy-authorization event may say about `text` (a repository or
-/// a policy reference) of organization `org`. These events are still written
-/// to the default organization's ledger (`ORG-EVENT-DEFAULT`), so another
-/// organization's names are `null` there; ids, the head SHA, the pull request
-/// number and the binding hash stay, as in the other `agent.github.*` events
-/// (`docs/organization.md`, "What another organization's GitHub events still
-/// show").
-fn ledger(org: &str, text: &str) -> Value {
-    crate::families::tasks::ledger_text(org, text)
 }
 
 /// One authorization row of organization `org`, if it exists.
@@ -295,17 +284,19 @@ async fn record(ctx: ToolCtx, a: RecordArgs) -> UaResult<Value> {
             )?;
             let auth_id = tx.last_insert_rowid();
             let sha = binding_sha256(&binding(id, Some(&repo), &head));
-            emit(
+            ledger::append(
                 tx,
-                &org,
-                "agent.github.policy_authorization.recorded",
-                json!({
-                    "authorization_id": auth_id, "repo": ledger(&org, &repo), "pr": pr, "head_sha": head,
-                    "task_id": id,
-                    "policy_ref": ledger(&org, &policy), "expires_at": expires, "allow_in_flight": in_flight,
-                    "payload_sha256": sha,
-                }),
-                &who,
+                EventInput::new(
+                    &org,
+                    "agent.github.policy_authorization.recorded",
+                    json!({
+                        "authorization_id": auth_id, "repo": repo, "pr": pr, "head_sha": head,
+                        "task_id": id,
+                        "policy_ref": policy, "expires_at": expires, "allow_in_flight": in_flight,
+                        "payload_sha256": sha,
+                    }),
+                )
+                .by(who.clone()),
             )?;
             let row = get(tx, &org, auth_id)?.unwrap_or_default();
             Ok(json!({ "status": "recorded", "authorization": public(row) }))
@@ -394,13 +385,14 @@ async fn revoke(ctx: ToolCtx, a: RevokeArgs) -> UaResult<Value> {
             if n != 1 {
                 return Err(UaError::conflict(format!("policy authorization {id} changed meanwhile")));
             }
-            emit(
+            ledger::append(
                 tx,
-                &org,
-                "agent.github.policy_authorization.revoked",
-                json!({ "authorization_id": id, "task_id": row.get("task_id"),
-                        "reason": reason.as_deref().map(|r| crate::families::tasks::ledger_text(&org, r)) }),
-                &who,
+                EventInput::new(
+                    &org,
+                    "agent.github.policy_authorization.revoked",
+                    json!({ "authorization_id": id, "task_id": row.get("task_id"), "reason": reason }),
+                )
+                .by(who.clone()),
             )?;
             let row = get(tx, &org, id)?.unwrap_or_default();
             Ok(json!({ "status": "revoked", "authorization": public(row) }))
@@ -560,15 +552,17 @@ pub(crate) fn consume(
     if n != 1 {
         return Err(UaError::conflict(format!("policy authorization {auth_id} was spent meanwhile")));
     }
-    emit(
+    ledger::append(
         tx,
-        org,
-        "agent.github.policy_authorization.consumed",
-        json!({
-            "authorization_id": auth_id, "task_id": task_id, "head_sha": head, "tool": MERGE_TOOL,
-            "payload_sha256": binding_sha256(&row_binding(auth)),
-        }),
-        caller,
+        EventInput::new(
+            org,
+            "agent.github.policy_authorization.consumed",
+            json!({
+                "authorization_id": auth_id, "task_id": task_id, "head_sha": head, "tool": MERGE_TOOL,
+                "payload_sha256": binding_sha256(&row_binding(auth)),
+            }),
+        )
+        .by(caller.to_string()),
     )?;
     Ok(now)
 }
@@ -593,13 +587,14 @@ pub(crate) fn restore(
     )?;
     if n == 1 {
         let why: String = why.chars().take(300).collect();
-        emit(
+        ledger::append(
             tx,
-            org,
-            "agent.github.policy_authorization.restored",
-            json!({ "authorization_id": auth_id, "head_sha": head,
-                    "reason": crate::families::tasks::ledger_text(org, &why) }),
-            caller,
+            EventInput::new(
+                org,
+                "agent.github.policy_authorization.restored",
+                json!({ "authorization_id": auth_id, "head_sha": head, "reason": why }),
+            )
+            .by(caller.to_string()),
         )?;
     }
     Ok(n == 1)

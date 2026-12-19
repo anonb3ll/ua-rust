@@ -50,8 +50,9 @@ pub use egress::{
     is_restricted_channel, ledger_row_stub_class, parse_strict_json, restricted_channel_class,
 };
 pub use export::{
-    ExportAnchor, ExportBundleOptions, ExportBundleResult, OrgWindowSummary, compute_org_window_checkpoint,
-    export_bundle, export_bundle_anchored,
+    ExportAnchor, ExportBundleOptions, ExportBundleResult, INLINE_BUNDLE_MAX_BYTES, InlineOrgBundle,
+    OrgBundleExportOptions, OrgWindowSummary, compute_org_window_checkpoint, export_bundle,
+    export_bundle_anchored, export_org_bundle_in_memory,
 };
 pub use export_schema::{CHANNEL_RULES, CLASS_FREE_TEXT_PAYLOAD, CLASS_UNLISTED_PAYLOAD, rule_for};
 pub use snapshot::{
@@ -439,6 +440,8 @@ pub fn has_ownership_arm(channel: &str) -> bool {
         // `org_id`, which decides (rule 1 of [`row_owner`]).
         || channel == "agent.cost.recorded"
         || channel.starts_with("agent.budget.")
+        || channel == "agent.git.merged"
+        || channel.starts_with("agent.github.policy_authorization.")
         || neutral_originator_family(channel)
 }
 
@@ -530,6 +533,10 @@ pub fn row_owner(
             owner_of_all(facts, E::Deliverable, payload.get("deliverable_id"))
         }
         c if c.starts_with("agent.task.") => owner_of_all(facts, E::Task, payload.get("task_id")),
+        "agent.git.merged" => owner_of_all(facts, E::Task, payload.get("task_id")),
+        c if c.starts_with("agent.github.policy_authorization.") => {
+            owner_of_all(facts, E::Task, payload.get("task_id"))
+        }
         "agent.token.issued" => owner_of_all(facts, E::Token, payload.get("token_id")),
         "agent.token.rotated" => owner_of_all(facts, E::Token, payload.get("new_token_id")),
         "agent.token.revoked" => owner_of_all(facts, E::Token, payload.get("token_ids")),

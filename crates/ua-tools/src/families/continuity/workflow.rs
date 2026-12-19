@@ -58,13 +58,12 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use ua_core::{UaError, UaResult};
+use ua_store::{EventInput, ledger};
 
 use super::{bounded, now_micros, same_label};
 use crate::ci::{CiRun, Verdict};
 use crate::families::governance;
-use crate::families::tasks::{
-    acting_identity, emit, ledger_text, require_org, require_task, str_field, task_org,
-};
+use crate::families::tasks::{acting_identity, require_org, require_task, str_field, task_org};
 use crate::registry::ToolCtx;
 use ua_org::authz::{Authority, Authz};
 
@@ -735,12 +734,14 @@ pub(crate) fn write_capsule(
     });
     let mut sorted = names.clone();
     sorted.sort_unstable();
-    emit(
+    ledger::append(
         tx,
-        org,
-        CHANNEL,
-        json!({ "kind": "capsule", "task_id": id, "stage": stage.flatten(), "fields": sorted, "revision": current + 1 }),
-        who,
+        EventInput::new(
+            org,
+            CHANNEL,
+            json!({ "kind": "capsule", "task_id": id, "stage": stage.flatten(), "fields": sorted, "revision": current + 1 }),
+        )
+        .by(who.to_string()),
     )?;
     view(tx, org, id, None)
 }
@@ -932,13 +933,15 @@ pub(crate) async fn task_check_record(ctx: ToolCtx, a: CheckRecordArgs) -> UaRes
                     "check {name2:?} on task {id} at {head2} was not recorded; retry"
                 )));
             }
-            emit(
+            ledger::append(
                 tx,
-                &org,
-                CHANNEL,
-                json!({ "kind": "check", "task_id": id, "name": ledger_text(&org, &name2), "head_sha": head2,
-                        "outcome": outcome, "grade": ATTESTED }),
-                &who2,
+                EventInput::new(
+                    &org,
+                    CHANNEL,
+                    json!({ "kind": "check", "task_id": id, "name": name2, "head_sha": head2,
+                            "outcome": outcome, "grade": ATTESTED }),
+                )
+                .by(who2),
             )?;
             Ok(has_repo)
         })
@@ -1087,15 +1090,17 @@ async fn verify_stored(ctx: &ToolCtx, id: i64, name: &str, head: &str, who: &str
                 ],
             )?;
             if updated == 1 {
-                emit(
+                ledger::append(
                     tx,
-                    &org,
-                    CHANNEL,
-                    json!({
-                        "kind": "verify", "task_id": id, "name": ledger_text(&org, &n), "head_sha": h, "grade": grade,
-                        "verdict": verification.as_ref().map(|v| v["verdict"].clone()),
-                    }),
-                    &who,
+                    EventInput::new(
+                        &org,
+                        CHANNEL,
+                        json!({
+                            "kind": "verify", "task_id": id, "name": n, "head_sha": h, "grade": grade,
+                            "verdict": verification.as_ref().map(|v| v["verdict"].clone()),
+                        }),
+                    )
+                    .by(who),
                 )?;
             }
             view(tx, &org, id, Some(&h))
@@ -1173,13 +1178,15 @@ pub(crate) async fn review_ready(hub: &crate::Hub, task_id: i64) {
                 .optional()?
                 .is_some();
             if recent {
-                emit(
+                ledger::append(
                     tx,
-                    &org,
-                    CHANNEL,
-                    json!({ "kind": "review_ready_suppressed", "task_id": task_id, "head_sha": head,
-                            "reason": "rate limited: one notice per task per 10 minutes" }),
-                    REVIEW_READY_AGENT,
+                    EventInput::new(
+                        &org,
+                        CHANNEL,
+                        json!({ "kind": "review_ready_suppressed", "task_id": task_id, "head_sha": head,
+                                "reason": "rate limited: one notice per task per 10 minutes" }),
+                    )
+                    .by(REVIEW_READY_AGENT.to_string()),
                 )?;
                 return Ok(None);
             }
@@ -1191,13 +1198,14 @@ pub(crate) async fn review_ready(hub: &crate::Hub, task_id: i64) {
                 "UPDATE task_workflow SET review_notified_head = ?1 WHERE org_id = ?2 AND task_id = ?3",
                 params![head, org, task_id],
             )?;
-            let checks = if org == ua_core::DEFAULT_ORG { json!(expected) } else { Value::Null };
-            emit(
+            ledger::append(
                 tx,
-                &org,
-                CHANNEL,
-                json!({ "kind": "review_ready", "task_id": task_id, "head_sha": head, "checks": checks }),
-                REVIEW_READY_AGENT,
+                EventInput::new(
+                    &org,
+                    CHANNEL,
+                    json!({ "kind": "review_ready", "task_id": task_id, "head_sha": head, "checks": expected }),
+                )
+                .by(REVIEW_READY_AGENT.to_string()),
             )?;
             Ok(Some((org, review_ready_message(task_id, &head, &expected))))
         })

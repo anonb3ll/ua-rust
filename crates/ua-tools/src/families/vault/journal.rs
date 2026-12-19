@@ -261,6 +261,7 @@ pub fn register(r: &mut Registry) {
             "Append a timestamped, agent-attributed line to today's Logs/YYYY-MM-DD.md (created with front matter on first write). Entries are capped at 240 characters: point at the task, commit or memory note that holds the detail. A locked day note takes no appends. Returns {path, entry, created_note}.",
             |ctx: ToolCtx, a: JournalArgs| async move {
                 let v = vault(&ctx)?;
+                let v_sync = v.clone();
                 let out = blocking(move || journal(&v, a)).await?;
                 let event = json!({
                     "path": out["path"],
@@ -269,6 +270,21 @@ pub fn register(r: &mut Registry) {
                     "created_note": out["created_note"],
                 });
                 record(&ctx, "agent.journal.appended", event).await?;
+                if let Some(rel) = out.get("path").and_then(Value::as_str).map(str::to_string) {
+                    let max_nodes = ctx.hub.cfg().graph_max_nodes_per_org;
+                    let max_edges = ctx.hub.cfg().graph_max_edges_per_org;
+                    let max_live = ctx.hub.cfg().graph_max_live_edges_per_node;
+                    if let Err(err) = ctx
+                        .hub
+                        .db()
+                        .write_async(move |tx| {
+                            super::graph_index::sync_vault_note(tx, &v_sync, &rel, max_nodes, max_edges, max_live)
+                        })
+                        .await
+                    {
+                        tracing::debug!(error = %err, "vault_journal: graph sync skipped");
+                    }
+                }
                 Ok(out)
             },
         )

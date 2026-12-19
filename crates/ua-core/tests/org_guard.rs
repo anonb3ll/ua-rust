@@ -174,6 +174,16 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // `messaging.rs` (task #3153): `agent.message.*` and `agent.mailbox.*`
     // events are written to the organization's own ledger partition.
     ("ua-tools/src/families/messaging.rs", "org", 2),
+    // `github/authz.rs` and `continuity/workflow.rs` (task #3155):
+    // `agent.github.policy_authorization.*` and `agent.task.workflow` events
+    // are written to the organization's own ledger partition.
+    ("ua-tools/src/families/github/authz.rs", "&org", 2),
+    ("ua-tools/src/families/github/authz.rs", "org", 2),
+    ("ua-tools/src/families/continuity/workflow.rs", "org", 1),
+    ("ua-tools/src/families/continuity/workflow.rs", "&org", 4),
+    // `evidence.rs` (`evidence_append`, task #3155): client `sdk.*` events
+    // land on the caller's organization ledger.
+    ("ua-tools/src/families/evidence.rs", "&org", 1),
     // `ua_store::org::OrgWrite::record` (task #3015): registry and settings
     // audit events are written to the affected organization's ledger.
     ("ua-store/src/org.rs", "org_id", 1),
@@ -367,12 +377,10 @@ const LEGACY_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-tools/src/families/continuity/handoff.rs", 7),
     ("ua-tools/src/families/continuity/merged.rs", 2),
     ("ua-tools/src/families/continuity/queue.rs", 4),
-    ("ua-tools/src/families/continuity/workflow.rs", 5),
     ("ua-tools/src/families/dispatch/credential.rs", 3),
     ("ua-tools/src/families/dispatch/mod.rs", 1),
-    ("ua-tools/src/families/evidence.rs", 2),
+    ("ua-tools/src/families/evidence.rs", 1),
     ("ua-tools/src/families/export.rs", 1),
-    ("ua-tools/src/families/github/authz.rs", 4),
     ("ua-tools/src/families/github/mod.rs", 1),
     ("ua-tools/src/families/github/poll.rs", 1),
     ("ua-tools/src/families/github/webhook.rs", 2),

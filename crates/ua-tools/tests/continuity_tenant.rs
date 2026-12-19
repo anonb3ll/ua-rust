@@ -923,22 +923,46 @@ async fn organization_b_text_and_labels_never_reach_the_default_ledger() {
             .collect::<Result<_, _>>()?)
         })
         .unwrap();
-    for channel in ["agent.task.workflow", "agent.task.hold"] {
-        assert!(rows.iter().filter(|r| r.0 == channel).count() >= 3, "{channel} was ledgered");
-    }
+    // `agent.task.workflow` is now partitioned per organization (#3155), so none
+    // of org-b's workflow rows reach `default`'s ledger; `agent.task.hold` stays
+    // in `default` with redacted text until its own migration.
+    assert!(
+        !rows.iter().any(|r| r.0 == "agent.task.workflow"),
+        "org-b workflow events must not land in default ledger: {rows:?}"
+    );
+    assert!(rows.iter().filter(|r| r.0 == "agent.task.hold").count() >= 3, "agent.task.hold was ledgered");
     for (_, payload, originator) in &rows {
         for s in [B_AGENT, B_REASON, B_CHECK, B_DETAIL, B_GOAL, B_FOCUS, B_DONE] {
             assert!(!payload.contains(s), "{s:?} reached a default ledger payload: {payload}");
             assert!(!originator.as_deref().unwrap_or_default().contains(s), "{s:?} is an originator");
         }
     }
+    let org_b_workflow: Vec<(String, Option<String>)> = h
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.prepare(
+                "SELECT payload, originator FROM event_log WHERE org_id = 'org-b' AND channel = 'agent.task.workflow' ORDER BY seq",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    assert!(org_b_workflow.len() >= 4, "org-b workflow events land in org-b ledger: {org_b_workflow:?}");
+    assert!(
+        org_b_workflow.iter().any(|(p, o)| {
+            p.contains("\"kind\":\"check\"") && p.contains(B_CHECK) && o.as_deref() == Some(B_AGENT)
+        }),
+        "org-b check event keeps check name and originator in org-b ledger: {org_b_workflow:?}"
+    );
     let ready = h
         .text(&format!(
-            "SELECT payload FROM event_log WHERE json_extract(payload, '$.kind') = 'review_ready' \
+            "SELECT payload FROM event_log WHERE org_id = 'org-b' \
+             AND json_extract(payload, '$.kind') = 'review_ready' \
              AND json_extract(payload, '$.task_id') = {tb}"
         ))
         .unwrap();
-    assert!(ready.contains("\"checks\":null"), "{ready}");
+    assert!(ready.contains(B_CHECK), "org-b review_ready keeps expected checks in org-b ledger: {ready}");
 
     // The default organization's events keep their text and originator.
     let a = agent(DEFAULT_ORG);
