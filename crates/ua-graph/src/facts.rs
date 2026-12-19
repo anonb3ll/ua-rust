@@ -461,13 +461,23 @@ fn source_view(row: &KgSourceRow) -> SourceView {
     }
 }
 
-/// The visible sources of a fact, and whether the fact is hidden from the
-/// reader because it has sources and none of them are visible.
+/// The visible sources of a fact at `as_of` (or live when `as_of` is `None`),
+/// and whether the fact is hidden from the reader because it has relevant
+/// sources and none of them are visible.
+///
+/// When at least one source is active at `as_of` (`closed_at IS NULL` for
+/// current reads; `created_at <= as_of AND (closed_at IS NULL OR as_of < closed_at)`
+/// for historical reads), only active sources count toward visibility so a
+/// closed visible source never keeps a fact readable when only hidden live
+/// sources remain (#3173). When all relevant sources are closed (e.g. a
+/// person-asserted fact whose episode closed), visibility falls back to the
+/// closed sources so closing a private episode never reveals a hidden fact.
 fn fact_sources(
     conn: &Connection,
     org_id: &str,
     edge_id: Option<&str>,
     literal_id: Option<&str>,
+    as_of: Option<&str>,
     scope: &VisibilityScope,
 ) -> UaResult<(Vec<SourceView>, bool)> {
     let rows = match (edge_id, literal_id) {
@@ -475,9 +485,20 @@ fn fact_sources(
         (None, Some(l)) => kg::sources_for_literal(conn, org_id, l)?,
         (None, None) => Vec::new(),
     };
-    let total = rows.len();
+    let relevant: Vec<&KgSourceRow> =
+        rows.iter().filter(|r| as_of.is_none_or(|t| r.created_at.as_str() <= t)).collect();
+    let active: Vec<&KgSourceRow> = relevant
+        .iter()
+        .copied()
+        .filter(|r| match as_of {
+            None => r.closed_at.is_none(),
+            Some(t) => r.closed_at.as_deref().is_none_or(|c| t < c),
+        })
+        .collect();
+    let pool = if !active.is_empty() { active } else { relevant };
+    let total = pool.len();
     let mut visible = Vec::new();
-    for row in &rows {
+    for row in pool {
         if kg::episode_visible(conn, org_id, &row.episode_id, scope)? {
             visible.push(source_view(row));
         }
@@ -490,9 +511,10 @@ fn edge_view(
     conn: &Connection,
     org_id: &str,
     row: &KgFactEdgeRow,
+    as_of: Option<&str>,
     scope: &VisibilityScope,
 ) -> UaResult<(FactView, bool)> {
-    let (sources, hidden) = fact_sources(conn, org_id, Some(&row.id), None, scope)?;
+    let (sources, hidden) = fact_sources(conn, org_id, Some(&row.id), None, as_of, scope)?;
     let predicate = predicate_name(conn, org_id, &row.predicate_id)?;
     let view = FactView {
         id: row.id.clone(),
@@ -519,9 +541,10 @@ fn literal_view(
     conn: &Connection,
     org_id: &str,
     row: &KgLiteralRow,
+    as_of: Option<&str>,
     scope: &VisibilityScope,
 ) -> UaResult<(FactView, bool)> {
-    let (sources, hidden) = fact_sources(conn, org_id, None, Some(&row.id), scope)?;
+    let (sources, hidden) = fact_sources(conn, org_id, None, Some(&row.id), as_of, scope)?;
     let predicate = predicate_name(conn, org_id, &row.predicate_id)?;
     let view = FactView {
         id: row.id.clone(),
@@ -563,14 +586,14 @@ pub(crate) fn fact_visible(
         {
             return Ok(false);
         }
-        let (_, hidden) = fact_sources(conn, org_id, Some(&row.id), None, scope)?;
+        let (_, hidden) = fact_sources(conn, org_id, Some(&row.id), None, None, scope)?;
         return Ok(!hidden);
     }
     if let Some(row) = literal {
         if kg::visible_node_kind(conn, org_id, &row.node_id, scope)?.is_none() {
             return Ok(false);
         }
-        let (_, hidden) = fact_sources(conn, org_id, None, Some(&row.id), scope)?;
+        let (_, hidden) = fact_sources(conn, org_id, None, Some(&row.id), None, scope)?;
         return Ok(!hidden);
     }
     Ok(false)
@@ -980,35 +1003,42 @@ pub fn assert_fact(tx: &mut WriteTx<'_>, req: AssertFactRequest) -> UaResult<Ass
                     }
                 } else {
                     contradiction = Some("proposed_contradicts_edge".to_string());
-                    let edge_id =
-                        match kg::live_proposed_contradicts_edge(tx, org_id, &object.node.id, &old.dst_id)? {
-                            Some(id) => id,
-                            None => {
-                                let id = Ulid::generate().to_string();
-                                let meta = json!({
-                                    "contradicts_facts": [&fact_id, &old.id],
-                                    "predicate_id": predicate.id,
-                                    "subject_id": subject.node.id,
-                                })
-                                .to_string();
-                                kg::insert_contradicts_edge(
-                                    tx,
-                                    &NewContradictsEdge {
-                                        id: id.clone(),
-                                        org_id: org_id.to_string(),
-                                        src_id: object.node.id.clone(),
-                                        dst_id: old.dst_id.clone(),
-                                        asserted_by: asserted_by.clone(),
-                                        asserted_by_kind: asserted_by_kind.clone(),
-                                        source_kind: source_kind.clone(),
-                                        source_ref: source_ref.clone(),
-                                        meta_json: meta,
-                                        at: now.clone(),
-                                    },
-                                )?;
-                                id
-                            }
-                        };
+                    let c_scope = format!("kg:{fact_id}:{}", old.id);
+                    let edge_id = match kg::live_proposed_contradicts_edge(
+                        tx,
+                        org_id,
+                        &object.node.id,
+                        &old.dst_id,
+                        &c_scope,
+                    )? {
+                        Some(id) => id,
+                        None => {
+                            let id = Ulid::generate().to_string();
+                            let meta = json!({
+                                "contradicts_facts": [&fact_id, &old.id],
+                                "predicate_id": predicate.id,
+                                "subject_id": subject.node.id,
+                            })
+                            .to_string();
+                            kg::insert_contradicts_edge(
+                                tx,
+                                &NewContradictsEdge {
+                                    id: id.clone(),
+                                    org_id: org_id.to_string(),
+                                    src_id: object.node.id.clone(),
+                                    dst_id: old.dst_id.clone(),
+                                    assertion_scope: c_scope,
+                                    asserted_by: asserted_by.clone(),
+                                    asserted_by_kind: asserted_by_kind.clone(),
+                                    source_kind: source_kind.clone(),
+                                    source_ref: source_ref.clone(),
+                                    meta_json: meta,
+                                    at: now.clone(),
+                                },
+                            )?;
+                            id
+                        }
+                    };
                     if contradiction_edge_id.is_none() {
                         contradiction_edge_id = Some(edge_id);
                     }
@@ -1111,11 +1141,11 @@ pub fn assert_fact(tx: &mut WriteTx<'_>, req: AssertFactRequest) -> UaResult<Ass
     let (fact, _) = if object.is_some() {
         let row = kg::fetch_fact_edge(tx, org_id, &fact_id)?
             .ok_or_else(|| UaError::internal("the fact vanished after insert"))?;
-        edge_view(tx, org_id, &row, &req.scope)?
+        edge_view(tx, org_id, &row, None, &req.scope)?
     } else {
         let row = kg::fetch_literal(tx, org_id, &fact_id)?
             .ok_or_else(|| UaError::internal("the fact vanished after insert"))?;
-        literal_view(tx, org_id, &row, &req.scope)?
+        literal_view(tx, org_id, &row, None, &req.scope)?
     };
 
     Ok(AssertOutcome { fact, invalidated, contradiction, contradiction_edge_id })
@@ -1205,7 +1235,7 @@ pub fn review_fact(tx: &mut WriteTx<'_>, req: ReviewFactRequest) -> UaResult<Rev
             kg::record_kg_event(tx, org_id, EVENT_FACT_ACCEPTED, payload, originator(org_id, &req.actor))?;
             let updated = kg::fetch_fact_edge(tx, org_id, &new_id)?
                 .ok_or_else(|| UaError::internal("the accepted fact vanished"))?;
-            let (fact, _) = edge_view(tx, org_id, &updated, &req.scope)?;
+            let (fact, _) = edge_view(tx, org_id, &updated, None, &req.scope)?;
             return Ok(ReviewOutcome { decision: "accepted".to_string(), fact, accepted_from: Some(old.id) });
         }
         tx.close_edge(org_id, &old.id, &now)?
@@ -1221,7 +1251,7 @@ pub fn review_fact(tx: &mut WriteTx<'_>, req: ReviewFactRequest) -> UaResult<Rev
         );
         kg::record_kg_event(tx, org_id, EVENT_FACT_INVALIDATED, payload, originator(org_id, &req.actor))?;
         let closed = kg::fetch_fact_edge(tx, org_id, &old.id)?.unwrap_or(old);
-        let (fact, _) = edge_view(tx, org_id, &closed, &req.scope)?;
+        let (fact, _) = edge_view(tx, org_id, &closed, None, &req.scope)?;
         return Ok(ReviewOutcome { decision: "rejected".to_string(), fact, accepted_from: None });
     }
 
@@ -1300,7 +1330,7 @@ pub fn review_fact(tx: &mut WriteTx<'_>, req: ReviewFactRequest) -> UaResult<Rev
             kg::record_kg_event(tx, org_id, EVENT_FACT_ACCEPTED, payload, originator(org_id, &req.actor))?;
             let updated = kg::fetch_literal(tx, org_id, &new_id)?
                 .ok_or_else(|| UaError::internal("the accepted fact vanished"))?;
-            let (fact, _) = literal_view(tx, org_id, &updated, &req.scope)?;
+            let (fact, _) = literal_view(tx, org_id, &updated, None, &req.scope)?;
             return Ok(ReviewOutcome { decision: "accepted".to_string(), fact, accepted_from: Some(old.id) });
         }
         if !kg::close_literal(tx, org_id, &old.id, &now)? {
@@ -1317,7 +1347,7 @@ pub fn review_fact(tx: &mut WriteTx<'_>, req: ReviewFactRequest) -> UaResult<Rev
         );
         kg::record_kg_event(tx, org_id, EVENT_FACT_INVALIDATED, payload, originator(org_id, &req.actor))?;
         let closed = kg::fetch_literal(tx, org_id, &old.id)?.unwrap_or(old);
-        let (fact, _) = literal_view(tx, org_id, &closed, &req.scope)?;
+        let (fact, _) = literal_view(tx, org_id, &closed, None, &req.scope)?;
         return Ok(ReviewOutcome { decision: "rejected".to_string(), fact, accepted_from: None });
     }
 
@@ -1454,7 +1484,7 @@ pub fn read_facts(conn: &Connection, req: ReadFactsRequest) -> UaResult<Vec<Fact
             limit,
         )?;
         for e in &edges {
-            let (view, hidden) = edge_view(conn, org_id, e, &req.scope)?;
+            let (view, hidden) = edge_view(conn, org_id, e, as_of.as_deref(), &req.scope)?;
             if !hidden {
                 out.push(view);
             }
@@ -1474,7 +1504,7 @@ pub fn read_facts(conn: &Connection, req: ReadFactsRequest) -> UaResult<Vec<Fact
             limit,
         )?;
         for l in &literals {
-            let (view, hidden) = literal_view(conn, org_id, l, &req.scope)?;
+            let (view, hidden) = literal_view(conn, org_id, l, as_of.as_deref(), &req.scope)?;
             if !hidden {
                 out.push(view);
             }

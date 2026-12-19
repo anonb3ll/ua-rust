@@ -1572,6 +1572,7 @@ pub struct NewContradictsEdge {
     pub org_id: String,
     pub src_id: String,
     pub dst_id: String,
+    pub assertion_scope: String,
     pub asserted_by: String,
     pub asserted_by_kind: String,
     pub source_kind: String,
@@ -1732,8 +1733,10 @@ pub fn live_active_fact_edges(
 }
 
 /// Entity-valued facts matching the filters that both endpoints' visibility
-/// allow, bounded by `limit`. `subject`, `predicate`, `object`, `as_of` and
-/// `world_at` are optional; `include_proposed` includes proposed rows.
+/// and live-source episode visibility allow, bounded by `limit`. `subject`,
+/// `predicate`, `object`, `as_of` and `world_at` are optional;
+/// `include_proposed` includes proposed rows. Source visibility is enforced in
+/// SQL before `LIMIT` (#3120, #3173).
 #[allow(clippy::too_many_arguments)]
 pub fn list_fact_edges(
     conn: &Connection,
@@ -1757,8 +1760,8 @@ pub fn list_fact_edges(
              OR (s.visibility = 'team' AND s.team_id IN (SELECT value FROM json_each(?11)))) \
          JOIN graph_nodes o ON o.org_id = e.org_id AND o.id = e.dst_id AND o.kind = 'entity' \
          AND o.archived_at IS NULL AND (o.visibility = 'org' \
-             OR (o.visibility = 'private' AND o.owner_type = ?12 AND o.owner_id = ?13) \
-             OR (o.visibility = 'team' AND o.team_id IN (SELECT value FROM json_each(?14)))) \
+             OR (o.visibility = 'private' AND o.owner_type = ?9 AND o.owner_id = ?10) \
+             OR (o.visibility = 'team' AND o.team_id IN (SELECT value FROM json_each(?11)))) \
          WHERE e.org_id = ?1 AND e.kind = 'fact' \
          AND (?2 IS NULL OR e.src_id = ?2) \
          AND (?3 IS NULL OR e.predicate_id = ?3) \
@@ -1768,6 +1771,24 @@ pub fn list_fact_edges(
          AND (?6 IS NULL OR ((e.world_from IS NULL OR e.world_from <= ?6) \
              AND (e.world_to IS NULL OR e.world_to > ?6))) \
          AND (?7 = 1 OR e.state = 'active') \
+         AND (SELECT CASE \
+             WHEN COUNT(*) = 0 THEN 1 \
+             WHEN SUM(CASE WHEN (?5 IS NULL AND src.closed_at IS NULL) \
+                           OR (?5 IS NOT NULL AND (src.closed_at IS NULL OR ?5 < src.closed_at)) \
+                      THEN 1 ELSE 0 END) > 0 \
+                 THEN MAX(CASE WHEN ((?5 IS NULL AND src.closed_at IS NULL) \
+                                 OR (?5 IS NOT NULL AND (src.closed_at IS NULL OR ?5 < src.closed_at))) \
+                                AND ep.id IS NOT NULL THEN 1 ELSE 0 END) \
+             ELSE MAX(CASE WHEN ep.id IS NOT NULL THEN 1 ELSE 0 END) \
+         END \
+         FROM graph_edge_sources src \
+         LEFT JOIN graph_nodes ep ON ep.org_id = src.org_id AND ep.id = src.episode_id \
+           AND ep.kind = 'episode' AND ep.archived_at IS NULL \
+           AND (ep.visibility = 'org' \
+               OR (ep.visibility = 'private' AND ep.owner_type = ?9 AND ep.owner_id = ?10) \
+               OR (ep.visibility = 'team' AND ep.team_id IN (SELECT value FROM json_each(?11)))) \
+         WHERE src.org_id = e.org_id AND src.edge_id = e.id \
+           AND (?5 IS NULL OR src.created_at <= ?5)) = 1 \
          ORDER BY e.valid_from, e.id LIMIT ?8";
     let (owner_type, owner_id, teams) = scope_binds(scope);
     let mut stmt = conn.prepare_cached(sql)?;
@@ -1783,9 +1804,6 @@ pub fn list_fact_edges(
                 world_at,
                 i64::from(include_proposed),
                 limit,
-                owner_type,
-                owner_id,
-                teams,
                 owner_type,
                 owner_id,
                 teams
@@ -1869,8 +1887,8 @@ pub fn live_active_literals(
     Ok(rows)
 }
 
-/// Literal facts matching the filters of a visible subject entity, bounded by
-/// `limit`.
+/// Literal facts matching the filters of a visible subject entity and live
+/// source-episode visibility, bounded by `limit` in SQL (#3120, #3173).
 #[allow(clippy::too_many_arguments)]
 pub fn list_literals(
     conn: &Connection,
@@ -1901,6 +1919,24 @@ pub fn list_literals(
          AND (?6 IS NULL OR ((l.world_from IS NULL OR l.world_from <= ?6) \
              AND (l.world_to IS NULL OR l.world_to > ?6))) \
          AND (?7 = 1 OR l.state = 'active') \
+         AND (SELECT CASE \
+             WHEN COUNT(*) = 0 THEN 1 \
+             WHEN SUM(CASE WHEN (?5 IS NULL AND src.closed_at IS NULL) \
+                           OR (?5 IS NOT NULL AND (src.closed_at IS NULL OR ?5 < src.closed_at)) \
+                      THEN 1 ELSE 0 END) > 0 \
+                 THEN MAX(CASE WHEN ((?5 IS NULL AND src.closed_at IS NULL) \
+                                 OR (?5 IS NOT NULL AND (src.closed_at IS NULL OR ?5 < src.closed_at))) \
+                                AND ep.id IS NOT NULL THEN 1 ELSE 0 END) \
+             ELSE MAX(CASE WHEN ep.id IS NOT NULL THEN 1 ELSE 0 END) \
+         END \
+         FROM graph_edge_sources src \
+         LEFT JOIN graph_nodes ep ON ep.org_id = src.org_id AND ep.id = src.episode_id \
+           AND ep.kind = 'episode' AND ep.archived_at IS NULL \
+           AND (ep.visibility = 'org' \
+               OR (ep.visibility = 'private' AND ep.owner_type = ?9 AND ep.owner_id = ?10) \
+               OR (ep.visibility = 'team' AND ep.team_id IN (SELECT value FROM json_each(?11)))) \
+         WHERE src.org_id = l.org_id AND src.literal_id = l.id \
+           AND (?5 IS NULL OR src.created_at <= ?5)) = 1 \
          ORDER BY l.valid_from, l.id LIMIT ?8";
     let (owner_type, owner_id, teams) = scope_binds(scope);
     let mut stmt = conn.prepare_cached(sql)?;
@@ -2069,12 +2105,13 @@ pub fn insert_contradicts_edge(conn: &Connection, row: &NewContradictsEdge) -> U
     conn.execute(
         "INSERT INTO graph_edges (id, org_id, src_id, dst_id, kind, assertion_scope, state, weight, \
          asserted_by, asserted_by_kind, asserted_at, source_kind, source_ref, valid_from, valid_to, meta_json) \
-         VALUES (?1, ?2, ?3, ?4, 'contradicts', '', 'proposed', 1.0, ?5, ?6, ?7, ?8, ?9, ?7, NULL, ?10)",
+         VALUES (?1, ?2, ?3, ?4, 'contradicts', ?5, 'proposed', 1.0, ?6, ?7, ?8, ?9, ?10, ?8, NULL, ?11)",
         params![
             row.id,
             row.org_id,
             row.src_id,
             row.dst_id,
+            row.assertion_scope,
             row.asserted_by,
             row.asserted_by_kind,
             row.at,
@@ -2087,19 +2124,20 @@ pub fn insert_contradicts_edge(conn: &Connection, row: &NewContradictsEdge) -> U
 }
 
 /// The id of a live proposed `contradicts` edge from `src_id` to `dst_id` in
-/// `org_id`, if one exists.
+/// `org_id` under `assertion_scope`, if one exists.
 pub fn live_proposed_contradicts_edge(
     conn: &Connection,
     org_id: &str,
     src_id: &str,
     dst_id: &str,
+    assertion_scope: &str,
 ) -> UaResult<Option<String>> {
     Ok(conn
         .query_row(
             "SELECT id FROM graph_edges \
              WHERE org_id = ?1 AND kind = 'contradicts' AND state = 'proposed' AND src_id = ?2 \
-             AND dst_id = ?3 AND valid_to IS NULL LIMIT 1",
-            params![org_id, src_id, dst_id],
+             AND dst_id = ?3 AND assertion_scope = ?4 AND valid_to IS NULL LIMIT 1",
+            params![org_id, src_id, dst_id, assertion_scope],
             |r| r.get(0),
         )
         .optional()?)

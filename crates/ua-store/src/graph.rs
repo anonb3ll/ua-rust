@@ -962,8 +962,10 @@ const MEMORY_NOTE_KIND: &str = "memory_note";
 /// rename there fails a test rather than silently exposing deleted notes.
 const MEMORY_DELETED_TAG: &str = "meta:deleted";
 
-/// Append a parameterized visibility predicate on node alias `alias` (e.g. `"n"` or `""`).
-pub(crate) fn push_visibility_sql(
+/// Append a parameterized visibility predicate on node alias `alias` (without
+/// the `memory_note` domain check — used for `entity` and `episode` nodes
+/// inside KG fact/contradiction subqueries).
+fn push_node_scope_only_sql(
     sql: &mut String,
     bind: &mut Vec<SqlValue>,
     alias: &str,
@@ -989,6 +991,17 @@ pub(crate) fn push_visibility_sql(
         sql.push_str(&format!(" OR ({p}visibility = 'team' AND {p}team_id IN ({}))", placeholders.join(",")));
     }
     sql.push(')');
+}
+
+/// Append a parameterized visibility predicate on node alias `alias` (e.g. `"n"` or `""`).
+pub(crate) fn push_visibility_sql(
+    sql: &mut String,
+    bind: &mut Vec<SqlValue>,
+    alias: &str,
+    scope: &VisibilityScope,
+) {
+    let p = if alias.is_empty() { String::new() } else { format!("{alias}.") };
+    push_node_scope_only_sql(sql, bind, alias, scope);
     push_memory_note_eligibility_sql(sql, bind, alias, p, scope);
 }
 
@@ -1053,8 +1066,155 @@ fn push_memory_note_eligibility_sql(
     sql.push_str("))");
 }
 
-/// Append edge temporal, state, and optional kind filters for alias `e` and node alias `n`.
-fn push_edge_and_node_filter_sql(sql: &mut String, bind: &mut Vec<SqlValue>, filter: &EdgeFilter) {
+fn has_fact_sources_table(conn: &Connection) -> UaResult<bool> {
+    conn.prepare_cached(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'graph_edge_sources' LIMIT 1",
+    )
+    .map_err(map_sql_err)?
+    .query_row([], |_| Ok(true))
+    .optional()
+    .map_err(map_sql_err)
+    .map(|v| v.unwrap_or(false))
+}
+
+/// Append the single-scan half-open `[created_at, closed_at)` source-episode
+/// visibility predicate for fact edge alias `edge_alias` at bound `?as_of_idx`.
+///
+/// 1. Sourceless facts (`COUNT(*) = 0` with `created_at <= as_of`) stay visible.
+/// 2. Facts with at least one source active at `as_of` are visible iff at least
+///    one active source joins to a visible `episode` node.
+/// 3. Facts whose sources are all closed at `as_of` (e.g., person-asserted
+///    facts whose episode closed) are visible iff at least one historical source
+///    joins to a visible `episode` node, so closing a private episode never
+///    exposes a previously hidden fact.
+fn push_fact_source_visibility_sql(
+    sql: &mut String,
+    bind: &mut Vec<SqlValue>,
+    edge_alias: &str,
+    as_of_idx: usize,
+    scope: &VisibilityScope,
+) {
+    sql.push_str(&format!(
+        "(SELECT CASE \
+             WHEN COUNT(*) = 0 THEN 1 \
+             WHEN SUM(CASE WHEN src.closed_at IS NULL OR ?{as_of_idx} < src.closed_at THEN 1 ELSE 0 END) > 0 \
+                 THEN MAX(CASE WHEN (src.closed_at IS NULL OR ?{as_of_idx} < src.closed_at) \
+                                AND ep.id IS NOT NULL THEN 1 ELSE 0 END) \
+             ELSE MAX(CASE WHEN ep.id IS NOT NULL THEN 1 ELSE 0 END) \
+         END \
+         FROM graph_edge_sources src \
+         LEFT JOIN graph_nodes ep ON ep.org_id = src.org_id AND ep.id = src.episode_id \
+           AND ep.kind = 'episode'"
+    ));
+    push_node_scope_only_sql(sql, bind, "ep", scope);
+    sql.push_str(&format!(
+        " WHERE src.org_id = {edge_alias}.org_id AND src.edge_id = {edge_alias}.id \
+           AND src.created_at <= ?{as_of_idx}) = 1"
+    ));
+}
+
+/// Append visibility enforcement on `kind = 'fact'` edges (live-source episode
+/// visibility) and KG-generated `kind = 'contradicts'` edges (visibility of the
+/// referenced `subject_id` and every fact in `contradicts_facts`), evaluated in
+/// SQL before any `LIMIT` or cap (#3172).
+fn push_edge_visibility_sql(
+    sql: &mut String,
+    bind: &mut Vec<SqlValue>,
+    edge_alias: &str,
+    as_of_idx: usize,
+    scope: &VisibilityScope,
+    has_sources: bool,
+    include_proposed: bool,
+) {
+    if has_sources {
+        sql.push_str(&format!(" AND ({edge_alias}.kind <> 'fact' OR "));
+        push_fact_source_visibility_sql(sql, bind, edge_alias, as_of_idx, scope);
+        sql.push(')');
+    } else {
+        sql.push_str(&format!(" AND {edge_alias}.kind <> 'fact'"));
+    }
+
+    if !include_proposed {
+        // `contradicts` edges are always `state = 'proposed'`, so active-only
+        // reads cannot return them; skip the metadata subquery on the hot path.
+        return;
+    }
+
+    sql.push_str(&format!(
+        " AND ({edge_alias}.kind <> 'contradicts' OR ( \
+           (json_type({edge_alias}.meta_json, '$.subject_id') IS NULL \
+            AND json_type({edge_alias}.meta_json, '$.contradicts_facts') IS NULL) \
+           OR ((json_type({edge_alias}.meta_json, '$.subject_id') IS NULL \
+                OR EXISTS ( \
+                    SELECT 1 FROM graph_nodes subj \
+                    WHERE subj.org_id = {edge_alias}.org_id \
+                      AND subj.id = json_extract({edge_alias}.meta_json, '$.subject_id')"
+    ));
+    push_node_scope_only_sql(sql, bind, "subj", scope);
+    sql.push_str("))");
+    if has_sources {
+        sql.push_str(&format!(
+            " AND (json_type({edge_alias}.meta_json, '$.contradicts_facts') IS NULL \
+               OR (json_type({edge_alias}.meta_json, '$.contradicts_facts') = 'array' \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM json_each({edge_alias}.meta_json, '$.contradicts_facts') cf \
+                       WHERE NOT EXISTS ( \
+                           SELECT 1 FROM graph_edges fe \
+                           JOIN graph_nodes fs ON fs.org_id = fe.org_id AND fs.id = fe.src_id"
+        ));
+        push_node_scope_only_sql(sql, bind, "fs", scope);
+        sql.push_str(" JOIN graph_nodes fo ON fo.org_id = fe.org_id AND fo.id = fe.dst_id");
+        push_node_scope_only_sql(sql, bind, "fo", scope);
+        sql.push_str(&format!(
+            " WHERE fe.org_id = {edge_alias}.org_id AND fe.id = cf.value AND fe.kind = 'fact' AND "
+        ));
+        push_fact_source_visibility_sql(sql, bind, "fe", as_of_idx, scope);
+        sql.push_str("))))))");
+    } else {
+        sql.push_str(&format!(" AND json_type({edge_alias}.meta_json, '$.contradicts_facts') IS NULL))"));
+    }
+    sql.push(')');
+}
+
+/// Whether `edge_id` of `org_id` (and its endpoints plus any KG `fact` source
+/// or `contradicts` metadata references) is visible in `scope` at `as_of`.
+pub fn is_edge_visible_in_scope(
+    conn: &Connection,
+    org_id: &str,
+    edge_id: &str,
+    as_of: &str,
+    scope: &VisibilityScope,
+) -> UaResult<bool> {
+    let has_sources = has_fact_sources_table(conn)?;
+    let mut sql = String::from(
+        "SELECT 1 FROM graph_edges e \
+         JOIN graph_nodes s ON s.org_id = e.org_id AND s.id = e.src_id \
+         JOIN graph_nodes d ON d.org_id = e.org_id AND d.id = e.dst_id \
+         WHERE e.org_id = ?1 AND e.id = ?2",
+    );
+    let mut bind = vec![
+        SqlValue::Text(org_id.to_string()),
+        SqlValue::Text(edge_id.to_string()),
+        SqlValue::Text(as_of.to_string()),
+    ];
+    let as_of_idx = 3;
+    push_visibility_sql(&mut sql, &mut bind, "s", scope);
+    push_visibility_sql(&mut sql, &mut bind, "d", scope);
+    push_edge_visibility_sql(&mut sql, &mut bind, "e", as_of_idx, scope, has_sources, true);
+    sql.push_str(" LIMIT 1");
+    let mut stmt = conn.prepare_cached(&sql).map_err(map_sql_err)?;
+    let found = stmt.query_row(params_from_iter(bind.iter()), |_| Ok(())).optional().map_err(map_sql_err)?;
+    Ok(found.is_some())
+}
+
+/// Append edge temporal, state, visibility, and optional kind filters for alias `e` and node alias `n`.
+fn push_edge_and_node_filter_sql(
+    sql: &mut String,
+    bind: &mut Vec<SqlValue>,
+    filter: &EdgeFilter,
+    scope: &VisibilityScope,
+    has_sources: bool,
+) {
     if filter.include_proposed {
         sql.push_str(" AND e.state IN ('active','proposed')");
     } else {
@@ -1081,6 +1241,7 @@ fn push_edge_and_node_filter_sql(sql: &mut String, bind: &mut Vec<SqlValue>, fil
         }
         sql.push_str(&format!(" AND n.kind IN ({})", ph.join(",")));
     }
+    push_edge_visibility_sql(sql, bind, "e", as_of_idx, scope, has_sources, filter.include_proposed);
 }
 
 /// Append keyset cursor predicate matching `ORDER BY e.weight DESC, e.asserted_at DESC, e.id ASC`.
@@ -1312,9 +1473,10 @@ fn query_directed_full(
          JOIN graph_nodes n ON n.org_id = e.org_id AND n.id = e.{nbr_col} \
          WHERE e.org_id = ?1 AND e.{seed_col} = ?2"
     );
+    let has_sources = has_fact_sources_table(conn)?;
     let mut bind = vec![SqlValue::Text(q.org_id.clone()), SqlValue::Text(q.node_id.clone())];
     push_visibility_sql(&mut sql, &mut bind, "n", &q.scope);
-    push_edge_and_node_filter_sql(&mut sql, &mut bind, &q.filter);
+    push_edge_and_node_filter_sql(&mut sql, &mut bind, &q.filter, &q.scope, has_sources);
     push_cursor_sql(&mut sql, &mut bind, q.cursor.as_ref());
     bind.push(SqlValue::Integer(sql_limit(q.limit)));
     let lim = bind.len();
@@ -1363,14 +1525,17 @@ fn adjacent_edges_sql(conn: &Connection, q: &AdjacencyQuery) -> UaResult<Vec<Adj
     }
 }
 
-/// Build the covering-index SQL and constant bind list for one direction of
-/// `compact_adjacent`. Slot 2 (`?2`) is `node_id` and slot `lim_idx` is `limit`.
-fn build_compact_sql(
+/// Prepare the covering-index statement and bind constant parameters for one
+/// direction of `compact_adjacent`. Slot 2 (`?2`) is `node_id` and slot
+/// `lim_idx` is `limit`.
+fn prepare_compact_stmt<'a>(
+    conn: &'a Connection,
     org_id: &str,
     dir: EdgeDirection,
     filter: &EdgeFilter,
     scope: &VisibilityScope,
-) -> (String, Vec<SqlValue>, usize) {
+    has_sources: bool,
+) -> UaResult<(rusqlite::CachedStatement<'a>, usize)> {
     let (seed_col, nbr_col, idx_name) = match dir {
         EdgeDirection::Out => ("src_id", "dst_id", "idx_graph_edges_out"),
         EdgeDirection::In => ("dst_id", "src_id", "idx_graph_edges_in"),
@@ -1386,11 +1551,15 @@ fn build_compact_sql(
     );
     let mut bind = vec![SqlValue::Text(org_id.to_string()), SqlValue::Text(String::new())];
     push_visibility_sql(&mut sql, &mut bind, "n", scope);
-    push_edge_and_node_filter_sql(&mut sql, &mut bind, filter);
+    push_edge_and_node_filter_sql(&mut sql, &mut bind, filter, scope, has_sources);
     bind.push(SqlValue::Integer(0));
     let lim = bind.len();
     sql.push_str(&format!(" ORDER BY e.weight DESC, e.rowid ASC LIMIT ?{lim}"));
-    (sql, bind, lim)
+    let mut stmt = conn.prepare_cached(&sql).map_err(map_sql_err)?;
+    for (i, v) in bind.iter().enumerate() {
+        stmt.raw_bind_parameter(i + 1, v).map_err(map_sql_err)?;
+    }
+    Ok((stmt, lim))
 }
 
 fn step_compact_stmt(
@@ -1424,11 +1593,8 @@ fn query_directed_compact(
     scope: &VisibilityScope,
     limit: usize,
 ) -> UaResult<Vec<CompactAdjEdge>> {
-    let (sql, bind, lim_idx) = build_compact_sql(org_id, dir, filter, scope);
-    let mut stmt = conn.prepare_cached(&sql).map_err(map_sql_err)?;
-    for (i, v) in bind.iter().enumerate() {
-        stmt.raw_bind_parameter(i + 1, v).map_err(map_sql_err)?;
-    }
+    let has_sources = has_fact_sources_table(conn)?;
+    let (mut stmt, lim_idx) = prepare_compact_stmt(conn, org_id, dir, filter, scope, has_sources)?;
     let mut out = Vec::with_capacity(limit.min(256));
     step_compact_stmt(&mut stmt, node_id, lim_idx, limit, dir, &mut out)?;
     Ok(out)
@@ -1477,23 +1643,14 @@ where
         &mut dyn FnMut(&str, EdgeDirection, usize, &mut Vec<CompactAdjEdge>) -> UaResult<()>,
     ) -> UaResult<T>,
 {
+    let has_sources = has_fact_sources_table(conn)?;
     let mut out_stmt = if matches!(directions, EdgeDirection::Out | EdgeDirection::Both) {
-        let (sql, bind, lim_idx) = build_compact_sql(org_id, EdgeDirection::Out, filter, scope);
-        let mut s = conn.prepare_cached(&sql).map_err(map_sql_err)?;
-        for (i, v) in bind.iter().enumerate() {
-            s.raw_bind_parameter(i + 1, v).map_err(map_sql_err)?;
-        }
-        Some((s, lim_idx))
+        Some(prepare_compact_stmt(conn, org_id, EdgeDirection::Out, filter, scope, has_sources)?)
     } else {
         None
     };
     let mut in_stmt = if matches!(directions, EdgeDirection::In | EdgeDirection::Both) {
-        let (sql, bind, lim_idx) = build_compact_sql(org_id, EdgeDirection::In, filter, scope);
-        let mut s = conn.prepare_cached(&sql).map_err(map_sql_err)?;
-        for (i, v) in bind.iter().enumerate() {
-            s.raw_bind_parameter(i + 1, v).map_err(map_sql_err)?;
-        }
-        Some((s, lim_idx))
+        Some(prepare_compact_stmt(conn, org_id, EdgeDirection::In, filter, scope, has_sources)?)
     } else {
         None
     };
@@ -1644,9 +1801,10 @@ fn eligible_degree_dir(
          JOIN graph_nodes n ON n.org_id = e.org_id AND n.id = e.{nbr_col} \
          WHERE e.org_id = ?1 AND e.{seed_col} = ?2"
     );
+    let has_sources = has_fact_sources_table(conn)?;
     let mut bind = vec![SqlValue::Text(org_id.to_string()), SqlValue::Text(node_id.to_string())];
     push_visibility_sql(&mut sql, &mut bind, "n", scope);
-    push_edge_and_node_filter_sql(&mut sql, &mut bind, filter);
+    push_edge_and_node_filter_sql(&mut sql, &mut bind, filter, scope, has_sources);
     bind.push(SqlValue::Integer(sql_limit(cap_plus_one)));
     let lim = bind.len();
     sql.push_str(&format!(" LIMIT ?{lim})"));
@@ -1749,22 +1907,23 @@ fn exact_ppr_slice_sql(
     // lets a private subgraph force a switch to approximate ranking. The
     // outgoing index can seek by (org_id, src_id), and the caller's SQLite
     // progress handler still bounds work when many destinations are hidden.
+    let has_sources = has_fact_sources_table(conn)?;
     let mut esql = String::from(
-        "SELECT src_id, dst_id, weight FROM graph_edges INDEXED BY idx_graph_edges_out \
-         WHERE org_id = ?1 AND src_id IN (SELECT value FROM json_each(?2)) \
-         AND dst_id IN (SELECT value FROM json_each(?2))",
+        "SELECT e.src_id, e.dst_id, e.weight FROM graph_edges e INDEXED BY idx_graph_edges_out \
+         WHERE e.org_id = ?1 AND e.src_id IN (SELECT value FROM json_each(?2)) \
+         AND e.dst_id IN (SELECT value FROM json_each(?2))",
     );
     let mut ebind =
         vec![SqlValue::Text(org_id.to_string()), SqlValue::Text(serde_json::to_string(&node_ids)?)];
     if filter.include_proposed {
-        esql.push_str(" AND state IN ('active','proposed')");
+        esql.push_str(" AND e.state IN ('active','proposed')");
     } else {
-        esql.push_str(" AND state = 'active'");
+        esql.push_str(" AND e.state = 'active'");
     }
     ebind.push(SqlValue::Text(filter.as_of.clone()));
     let as_of_idx = ebind.len();
     esql.push_str(&format!(
-        " AND valid_from <= ?{as_of_idx} AND (valid_to IS NULL OR ?{as_of_idx} < valid_to)"
+        " AND e.valid_from <= ?{as_of_idx} AND (e.valid_to IS NULL OR ?{as_of_idx} < e.valid_to)"
     ));
     if !filter.edge_kinds.is_empty() {
         let mut ph = Vec::with_capacity(filter.edge_kinds.len());
@@ -1772,8 +1931,17 @@ fn exact_ppr_slice_sql(
             ebind.push(SqlValue::Text(k.clone()));
             ph.push(format!("?{}", ebind.len()));
         }
-        esql.push_str(&format!(" AND kind IN ({})", ph.join(",")));
+        esql.push_str(&format!(" AND e.kind IN ({})", ph.join(",")));
     }
+    push_edge_visibility_sql(
+        &mut esql,
+        &mut ebind,
+        "e",
+        as_of_idx,
+        scope,
+        has_sources,
+        filter.include_proposed,
+    );
     ebind.push(SqlValue::Integer(sql_limit(max_edges.saturating_add(1))));
     let elim = ebind.len();
     esql.push_str(&format!(" LIMIT ?{elim}"));
