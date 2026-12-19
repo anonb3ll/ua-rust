@@ -24,6 +24,7 @@ jiff.workspace = true
 unicode-normalization.workspace = true
 sha2.workspace = true
 hex.workspace = true
+serde-saphyr = "2.2"
 
 [dev-dependencies]
 tempfile.workspace = true

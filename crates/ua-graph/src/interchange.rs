@@ -48,6 +48,7 @@ use ulid::Ulid;
 
 use crate::entity::{self, EntityInput, EntityView, EntityWriter, ResolveRequest};
 use crate::facts::{self, AssertFactRequest, FactView, FactWriter, SourceInput};
+use crate::okf::{self, OKF_ADAPTER_VERSION, OkfAdapterV03, OkfBundleSupplement};
 use crate::ontology::{
     self, Cardinality, ClassDraft, ClassView, DefinitionKind, Lifecycle, ListFilter, PredicateDraft,
     PredicateView, Writer as OntologyWriter,
@@ -87,6 +88,7 @@ pub enum ExportFormat {
     OssieJson,
     OssieYaml,
     Turtle,
+    Okf,
 }
 
 impl ExportFormat {
@@ -96,6 +98,7 @@ impl ExportFormat {
             Self::OssieJson => "ossie_json",
             Self::OssieYaml => "ossie_yaml",
             Self::Turtle => "turtle",
+            Self::Okf => "okf",
         }
     }
 
@@ -105,6 +108,7 @@ impl ExportFormat {
             Self::OssieJson => "application/json",
             Self::OssieYaml => "application/yaml",
             Self::Turtle => "text/turtle",
+            Self::Okf => "application/json",
         }
     }
 
@@ -114,8 +118,9 @@ impl ExportFormat {
             "ossie_json" | "ossie-json" => Ok(Self::OssieJson),
             "ossie_yaml" | "ossie-yaml" | "ossie" => Ok(Self::OssieYaml),
             "turtle" | "ttl" => Ok(Self::Turtle),
+            "okf" | "okf-0.3" | "okf_0_3" => Ok(Self::Okf),
             other => Err(UaError::invalid(format!(
-                "format must be one of jsonld, ossie_json, ossie_yaml, turtle; got {other:?}"
+                "format must be one of jsonld, ossie_json, ossie_yaml, turtle, okf; got {other:?}"
             ))),
         }
     }
@@ -126,6 +131,7 @@ impl ExportFormat {
 pub enum ImportFormat {
     JsonLd,
     Jsonl,
+    Okf,
 }
 
 impl ImportFormat {
@@ -133,6 +139,7 @@ impl ImportFormat {
         match self {
             Self::JsonLd => "jsonld",
             Self::Jsonl => "jsonl",
+            Self::Okf => "okf",
         }
     }
 
@@ -140,9 +147,10 @@ impl ImportFormat {
         match raw.trim().to_ascii_lowercase().as_str() {
             "jsonld" | "json-ld" => Ok(Self::JsonLd),
             "jsonl" | "ndjson" => Ok(Self::Jsonl),
-            other => {
-                Err(UaError::invalid(format!("import format must be one of jsonld, jsonl; got {other:?}")))
-            }
+            "okf" | "okf-0.3" | "okf_0_3" => Ok(Self::Okf),
+            other => Err(UaError::invalid(format!(
+                "import format must be one of jsonld, jsonl, okf; got {other:?}"
+            ))),
         }
     }
 }
@@ -164,6 +172,10 @@ pub struct ExportRequest {
     pub scope: VisibilityScope,
     pub max_entities: Option<usize>,
     pub max_facts: Option<usize>,
+    /// Optional OKF v0.3 supplement (canonical visible memory notes, Wiki
+    /// pages, typed edges, and ledger change log entries) assembled by
+    /// `ua-tools` when `format == ExportFormat::Okf`.
+    pub okf_supplement: Option<OkfBundleSupplement>,
 }
 
 /// Counts of exported items.
@@ -273,52 +285,52 @@ pub struct ImportReport {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct ExportedEvidence {
-    episode: String,
-    extractor: String,
-    extractor_version: String,
-    confidence: f64,
-    span: Value,
+pub(crate) struct ExportedEvidence {
+    pub(crate) episode: String,
+    pub(crate) extractor: String,
+    pub(crate) extractor_version: String,
+    pub(crate) confidence: f64,
+    pub(crate) span: Value,
 }
 
 #[derive(Debug, Clone)]
-struct ExportedEntity {
-    id: String,
-    external_id: String,
-    class: String,
-    label: String,
-    aliases: Vec<String>,
-    keys: Vec<String>,
-    visibility: String,
+pub(crate) struct ExportedEntity {
+    pub(crate) id: String,
+    pub(crate) external_id: String,
+    pub(crate) class: String,
+    pub(crate) label: String,
+    pub(crate) aliases: Vec<String>,
+    pub(crate) keys: Vec<String>,
+    pub(crate) visibility: String,
 }
 
 #[derive(Debug, Clone)]
-struct ExportedFact {
-    id: String,
-    kind: String,
-    subject_external_id: String,
-    subject_label: String,
-    predicate: String,
-    object_external_id: Option<String>,
-    object_label: Option<String>,
-    value: Option<Value>,
-    state: String,
-    world_from: Option<String>,
-    world_to: Option<String>,
-    valid_from: String,
-    valid_to: Option<String>,
-    confidence: f64,
-    asserted_by: String,
-    asserted_by_kind: String,
-    evidence: Vec<ExportedEvidence>,
+pub(crate) struct ExportedFact {
+    pub(crate) id: String,
+    pub(crate) kind: String,
+    pub(crate) subject_external_id: String,
+    pub(crate) subject_label: String,
+    pub(crate) predicate: String,
+    pub(crate) object_external_id: Option<String>,
+    pub(crate) object_label: Option<String>,
+    pub(crate) value: Option<Value>,
+    pub(crate) state: String,
+    pub(crate) world_from: Option<String>,
+    pub(crate) world_to: Option<String>,
+    pub(crate) valid_from: String,
+    pub(crate) valid_to: Option<String>,
+    pub(crate) confidence: f64,
+    pub(crate) asserted_by: String,
+    pub(crate) asserted_by_kind: String,
+    pub(crate) evidence: Vec<ExportedEvidence>,
 }
 
-struct ExportSnapshot {
-    classes: Vec<ClassView>,
-    predicates: Vec<PredicateView>,
-    entities: Vec<ExportedEntity>,
-    facts: Vec<ExportedFact>,
-    truncated: bool,
+pub(crate) struct ExportSnapshot {
+    pub(crate) classes: Vec<ClassView>,
+    pub(crate) predicates: Vec<PredicateView>,
+    pub(crate) entities: Vec<ExportedEntity>,
+    pub(crate) facts: Vec<ExportedFact>,
+    pub(crate) truncated: bool,
 }
 
 fn parse_opt_ts(raw: Option<&str>, field: &str) -> UaResult<Option<String>> {
@@ -647,6 +659,15 @@ pub fn export_graph(conn: &Connection, req: ExportRequest) -> UaResult<ExportRes
             counts,
             truncated: snap.truncated,
         }),
+        ExportFormat::Okf => Ok(ExportResult {
+            format: req.format.as_str().to_string(),
+            content_type: req.format.content_type().to_string(),
+            adapter_version: Some(OKF_ADAPTER_VERSION.to_string()),
+            document: Some(OkfAdapterV03::render(&snap, req.okf_supplement.as_ref())),
+            text: None,
+            counts,
+            truncated: snap.truncated,
+        }),
     }
 }
 
@@ -951,7 +972,7 @@ impl OssieAdapterV011 {
 /// Deterministic, zero-dependency YAML 1.2 block renderer for `serde_json::Value`.
 /// All strings are double-quoted with JSON-compatible escapes so the output is
 /// guaranteed to round-trip losslessly through any YAML 1.2 parser.
-fn render_yaml(v: &Value) -> String {
+pub(crate) fn render_yaml(v: &Value) -> String {
     let mut out = String::new();
     write_yaml_value(&mut out, v, 0);
     if !out.ends_with('\n') {
@@ -1199,82 +1220,82 @@ fn turtle_literal_value(v: &Value) -> String {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct ParsedClass {
-    index: usize,
-    name: String,
-    parent: String,
-    description: String,
-    core: bool,
+pub(crate) struct ParsedClass {
+    pub(crate) index: usize,
+    pub(crate) name: String,
+    pub(crate) parent: String,
+    pub(crate) description: String,
+    pub(crate) core: bool,
 }
 
 #[derive(Debug, Clone)]
-struct ParsedPredicate {
-    index: usize,
-    name: String,
-    inverse_name: Option<String>,
-    domain: String,
-    range_class: Option<String>,
-    range_datatype: Option<String>,
-    cardinality: String,
-    temporal: bool,
-    symmetric: bool,
-    lifecycle: String,
-    description: String,
-    core: bool,
+pub(crate) struct ParsedPredicate {
+    pub(crate) index: usize,
+    pub(crate) name: String,
+    pub(crate) inverse_name: Option<String>,
+    pub(crate) domain: String,
+    pub(crate) range_class: Option<String>,
+    pub(crate) range_datatype: Option<String>,
+    pub(crate) cardinality: String,
+    pub(crate) temporal: bool,
+    pub(crate) symmetric: bool,
+    pub(crate) lifecycle: String,
+    pub(crate) description: String,
+    pub(crate) core: bool,
 }
 
 #[derive(Debug, Clone)]
-struct ParsedEntity {
-    index: usize,
-    refs: Vec<String>,
-    class: String,
-    label: String,
-    aliases: Vec<String>,
-    keys: Vec<String>,
-    visibility: Option<String>,
+pub(crate) struct ParsedEntity {
+    pub(crate) index: usize,
+    pub(crate) refs: Vec<String>,
+    pub(crate) class: String,
+    pub(crate) label: String,
+    pub(crate) aliases: Vec<String>,
+    pub(crate) keys: Vec<String>,
+    pub(crate) visibility: Option<String>,
 }
 
 #[derive(Debug, Clone)]
-struct ParsedAlias {
-    index: usize,
-    entity_ref: String,
-    name: String,
-    kind: String,
-    lang: Option<String>,
+pub(crate) struct ParsedAlias {
+    pub(crate) index: usize,
+    pub(crate) entity_ref: String,
+    pub(crate) name: String,
+    pub(crate) kind: String,
+    pub(crate) lang: Option<String>,
 }
 
 #[derive(Debug, Clone)]
-struct ParsedEvidence {
-    episode: String,
-    extractor: String,
-    extractor_version: String,
-    confidence: f64,
-    span: Option<Value>,
+pub(crate) struct ParsedEvidence {
+    pub(crate) episode: String,
+    pub(crate) extractor: String,
+    pub(crate) extractor_version: String,
+    pub(crate) confidence: f64,
+    pub(crate) span: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
-struct ParsedFact {
-    index: usize,
-    subject: String,
-    predicate: String,
-    object: Option<String>,
-    value: Option<Value>,
-    world_from: Option<String>,
-    world_to: Option<String>,
-    valid_from: Option<String>,
-    confidence: Option<f64>,
-    evidence: Vec<ParsedEvidence>,
+pub(crate) struct ParsedFact {
+    pub(crate) index: usize,
+    pub(crate) subject: String,
+    pub(crate) predicate: String,
+    pub(crate) object: Option<String>,
+    pub(crate) value: Option<Value>,
+    pub(crate) world_from: Option<String>,
+    pub(crate) world_to: Option<String>,
+    pub(crate) valid_from: Option<String>,
+    pub(crate) confidence: Option<f64>,
+    pub(crate) evidence: Vec<ParsedEvidence>,
 }
 
 #[derive(Default)]
-struct ParsedBatch {
-    classes: Vec<ParsedClass>,
-    predicates: Vec<ParsedPredicate>,
-    entities: Vec<ParsedEntity>,
-    aliases: Vec<ParsedAlias>,
-    facts: Vec<ParsedFact>,
-    dropped: Vec<DroppedRecord>,
-    total_records: usize,
+pub(crate) struct ParsedBatch {
+    pub(crate) classes: Vec<ParsedClass>,
+    pub(crate) predicates: Vec<ParsedPredicate>,
+    pub(crate) entities: Vec<ParsedEntity>,
+    pub(crate) aliases: Vec<ParsedAlias>,
+    pub(crate) facts: Vec<ParsedFact>,
+    pub(crate) dropped: Vec<DroppedRecord>,
+    pub(crate) total_records: usize,
 }
 
 fn check_payload_size(payload: &ImportPayload) -> UaResult<usize> {
@@ -1296,6 +1317,7 @@ fn parse_batch(format: ImportFormat, payload: &ImportPayload) -> UaResult<Parsed
     match format {
         ImportFormat::JsonLd => parse_jsonld_batch(payload),
         ImportFormat::Jsonl => parse_jsonl_batch(payload),
+        ImportFormat::Okf => okf::parse_okf_batch(payload),
     }
 }
 
