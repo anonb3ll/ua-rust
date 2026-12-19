@@ -44,8 +44,7 @@ const FLOOR: &str = include_str!("floor.json");
 pub const UNSCORED_CATEGORIES: &[&str] = &["fuzzy"];
 
 /// Sections later slices fill in, with the slice that owns each.
-const NOT_BUILT: &[(&str, &str)] =
-    &[("temporal_qa", "K3"), ("extraction", "K4"), ("multi_hop", "K6"), ("latency", "K6")];
+const NOT_BUILT: &[(&str, &str)] = &[("temporal_qa", "K3"), ("extraction", "K4"), ("latency", "K6")];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,6 +53,40 @@ pub struct Fixture {
     pub description: String,
     pub actors: Vec<Actor>,
     pub mentions: Vec<Mention>,
+    #[serde(default)]
+    pub facts: Vec<BenchFact>,
+    #[serde(default)]
+    pub multi_hop_queries: Vec<MultiHopQuery>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BenchFact {
+    pub id: String,
+    /// Actor label from `actors`, or `"operator"` for default-org active assertions.
+    pub actor: String,
+    /// `truth` key of the subject entity.
+    pub subject: String,
+    pub predicate: String,
+    /// `truth` key of the object entity.
+    pub object: String,
+    #[serde(default)]
+    pub world_from: Option<String>,
+    #[serde(default)]
+    pub world_to: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MultiHopQuery {
+    pub id: String,
+    pub actor: String,
+    pub query: String,
+    #[serde(default)]
+    pub classes: Vec<String>,
+    pub expected_truth: String,
+    #[serde(default)]
+    pub min_hops: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -172,9 +205,31 @@ fn org_id(org: &str) -> &str {
 /// Open a hub, create the fixture's organizations and register a live agent
 /// (with an immutable id) for each actor outside the default organization.
 fn setup(fx: &Fixture, home: &std::path::Path) -> UaResult<(Hub, BTreeMap<String, Caller>)> {
-    let cfg = Config { home: home.to_path_buf(), db_path: Some(home.join("ua.db")), ..Config::default() };
+    let mut cfg = Config {
+        home: home.to_path_buf(),
+        db_path: Some(home.join("ua.db")),
+        human_identities: vec!["operator".into()],
+        ..Config::default()
+    };
+    // Keep bench strictly offline and deterministic regardless of host embedders.
+    cfg.memory.embedder = "off".into();
+    cfg.embed_model = "bench-lexical".into();
     let hub = Hub::open(cfg).map_err(|e| UaError::internal(format!("kg bench hub: {e:#}")))?;
     let mut callers = BTreeMap::new();
+    callers.insert(
+        "operator".into(),
+        Caller {
+            label: "operator".into(),
+            kind: ActorKind::Human,
+            profile: Profile::Developer,
+            enforce_profile: true,
+            session_key: None,
+            transport: Transport::Http,
+            org_id: DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
+        },
+    );
     for a in &fx.actors {
         let org = org_id(&a.org).to_string();
         let mut caller = Caller {
@@ -278,10 +333,14 @@ pub async fn run(opts: Options) -> UaResult<Value> {
 
     let (landed, origins, candidate_checks) = resolve_all(&fx, &hub, &reg, &callers).await?;
     let resolution = resolution_section(&fx, &landed, candidate_checks);
+    let truth_to_entity = truth_entity_map(&fx, &landed);
+    assert_bench_facts(&fx, &hub, &reg, &callers, &truth_to_entity).await?;
+    let multi_hop = multi_hop_section(&fx, &hub, &reg, &callers, &truth_to_entity).await?;
     let leaks = leak_section(&fx, &hub, &reg, &callers, &landed, &origins).await;
 
     let mut sections = serde_json::Map::new();
     sections.insert("resolution".into(), resolution);
+    sections.insert("multi_hop".into(), multi_hop);
     sections.insert("leaks".into(), leaks);
     for (name, slice) in NOT_BUILT {
         sections.insert((*name).into(), json!({ "status": "not_built", "slice": slice }));
@@ -462,7 +521,6 @@ async fn leak_section(
             }
         }
     }
-
     // 3. A name given only in private mentions never shows on an entity that
     //    anyone but its owner can see. (A name also given in an
     //    organization-visible mention of the same organization is public.)
@@ -509,14 +567,169 @@ async fn leak_section(
             }
         }
     }
+
+    // 4. Retrieval leak checks (K6): `kg_search` never surfaces another
+    //    caller's private entity or another organization's entity.
+    for (label, caller) in callers {
+        if label == "operator" {
+            continue;
+        }
+        for q in ["Skunkworks", "codename falcon", "atlas hiring plan", "Dana Reyes", "billing"] {
+            checks += 1;
+            let res = reg
+                .call(
+                    hub,
+                    caller,
+                    "kg_search",
+                    json!({ "query": q, "max_results": 20, "include_proposed": true }),
+                )
+                .await;
+            match res {
+                Ok(val) => {
+                    for hit in val["results"].as_array().into_iter().flatten() {
+                        if let Some(eid) = hit["entity"]["id"].as_str()
+                            && let Some(origin) = origins.get(eid)
+                            && !origin.visible_to(caller)
+                        {
+                            fail(
+                                "search_leak",
+                                json!({ "reader": label, "query": q, "entity_of": origin.first_mention }),
+                            );
+                        }
+                    }
+                }
+                Err(e) => fail("search_error", json!({ "reader": label, "query": q, "error": e.code() })),
+            }
+        }
+    }
     json!({ "checks": checks, "failures": failures.len(), "failed": failures })
+}
+
+fn truth_entity_map(fx: &Fixture, landed: &[Landed]) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for (m, l) in fx.mentions.iter().zip(landed) {
+        map.entry(m.truth.clone()).or_insert_with(|| l.entity.clone());
+    }
+    map
+}
+
+async fn assert_bench_facts(
+    fx: &Fixture,
+    hub: &Hub,
+    reg: &Registry,
+    callers: &BTreeMap<String, Caller>,
+    truth_to_entity: &BTreeMap<String, String>,
+) -> UaResult<()> {
+    for f in &fx.facts {
+        let caller = callers.get(&f.actor).ok_or_else(|| {
+            UaError::invalid(format!("kg bench fact {}: unknown actor {:?}", f.id, f.actor))
+        })?;
+        let sub = truth_to_entity.get(&f.subject).ok_or_else(|| {
+            UaError::invalid(format!("kg bench fact {}: unknown subject {:?}", f.id, f.subject))
+        })?;
+        let obj = truth_to_entity.get(&f.object).ok_or_else(|| {
+            UaError::invalid(format!("kg bench fact {}: unknown object {:?}", f.id, f.object))
+        })?;
+        let mut args = json!({
+            "subject": sub,
+            "predicate": f.predicate,
+            "object": obj,
+        });
+        if let Some(wf) = &f.world_from {
+            args["world_from"] = json!(wf);
+        }
+        if let Some(wt) = &f.world_to {
+            args["world_to"] = json!(wt);
+        }
+        reg.call(hub, caller, "kg_fact_assert", args)
+            .await
+            .map_err(|e| UaError::internal(format!("kg bench fact {}: {e}", f.id)))?;
+    }
+    Ok(())
+}
+
+async fn multi_hop_section(
+    fx: &Fixture,
+    hub: &Hub,
+    reg: &Registry,
+    callers: &BTreeMap<String, Caller>,
+    truth_to_entity: &BTreeMap<String, String>,
+) -> UaResult<Value> {
+    let mut hits = 0usize;
+    let mut cited_hits = 0usize;
+    let mut details = Vec::new();
+    for q in &fx.multi_hop_queries {
+        let caller = callers.get(&q.actor).ok_or_else(|| {
+            UaError::invalid(format!("kg bench query {}: unknown actor {:?}", q.id, q.actor))
+        })?;
+        let want_id = truth_to_entity.get(&q.expected_truth).ok_or_else(|| {
+            UaError::invalid(format!(
+                "kg bench query {}: unknown expected_truth {:?}",
+                q.id, q.expected_truth
+            ))
+        })?;
+        let mut args = json!({
+            "query": q.query,
+            "max_results": 10,
+            "explain": true,
+        });
+        if !q.classes.is_empty() {
+            args["classes"] = json!(q.classes);
+        }
+        let out = reg
+            .call(hub, caller, "kg_search", args)
+            .await
+            .map_err(|e| UaError::internal(format!("kg bench query {}: {e}", q.id)))?;
+        let found = out["results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| r["entity"]["id"].as_str() == Some(want_id.as_str()));
+        let mut hit = false;
+        let mut cited = false;
+        let mut got_hops = 0usize;
+        if let Some(item) = found {
+            hit = true;
+            hits += 1;
+            let explain = &item["explain"];
+            got_hops = explain["hops"].as_u64().unwrap_or(0) as usize;
+            let path_ok =
+                explain["path"].as_array().is_some_and(|p| p.len() == got_hops && got_hops >= q.min_hops);
+            let fenced_ok =
+                explain["fenced_evidence"].as_str().is_some_and(|s| s.contains("<<<UA_KG_EVIDENCE:"));
+            if path_ok && fenced_ok {
+                cited = true;
+                cited_hits += 1;
+            }
+        }
+        details.push(
+            json!({ "id": q.id, "hit": hit, "cited": cited, "hops": got_hops, "min_hops": q.min_hops }),
+        );
+    }
+    let total = fx.multi_hop_queries.len();
+    Ok(json!({
+        "queries": total,
+        "hits_at_10": hits,
+        "cited_hits": cited_hits,
+        "recall_at_10": ratio(hits, total),
+        "cited_path_rate": ratio(cited_hits, total),
+        "details": details,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Floor {
     resolution: ResolutionFloor,
+    multi_hop: MultiHopFloor,
     leaks: LeakFloor,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MultiHopFloor {
+    recall_at_10: f64,
+    cited_path_rate: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -547,6 +760,10 @@ fn floor(report: &Value) -> UaResult<Value> {
     at_least("resolution.precision", num(&res["precision"]), f.resolution.precision);
     at_least("resolution.recall", num(&res["recall"]), f.resolution.recall);
     at_least("resolution.f1", num(&res["f1"]), f.resolution.f1);
+    let mh = &report["sections"]["multi_hop"];
+    at_least("multi_hop.recall_at_10", num(&mh["recall_at_10"]), f.multi_hop.recall_at_10);
+    at_least("multi_hop.cited_path_rate", num(&mh["cited_path_rate"]), f.multi_hop.cited_path_rate);
+    drop(at_least);
     let cand_failed = res["candidates"]["failed"].as_u64().unwrap_or(u64::MAX) as usize;
     checks.push(json!({ "metric": "resolution.candidates.failed", "max": 0, "value": cand_failed, "ok": cand_failed == 0 }));
     let leaks = report["sections"]["leaks"]["failures"].as_u64().unwrap_or(u64::MAX) as usize;
@@ -580,6 +797,12 @@ pub fn table(report: &Value) -> String {
             c["accuracy"]
         ));
     }
+    out.push_str(&format!(
+        "multi_hop: {} queries, recall@10 {}, cited_path_rate {}\n",
+        report["sections"]["multi_hop"]["queries"],
+        report["sections"]["multi_hop"]["recall_at_10"],
+        report["sections"]["multi_hop"]["cited_path_rate"],
+    ));
     out.push_str(&format!(
         "leaks: {} checks, {} failures\n",
         report["sections"]["leaks"]["checks"], report["sections"]["leaks"]["failures"]

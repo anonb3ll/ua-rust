@@ -465,12 +465,10 @@ fn source_view(row: &KgSourceRow) -> SourceView {
 }
 
 /// The visible sources of a fact, and whether the fact is hidden from the
-/// reader because it has sources and none of them are visible.
-///
-/// When a fact has live (`closed_at IS NULL`) sources, at least one **live**
-/// source must be visible to the reader — a closed historical `org` source
-/// cannot keep a fact visible to other callers after the note narrowed to
-/// `private` and replaced its episode.
+/// reader because it has sources and none of its relevant sources are visible.
+/// When a fact carries live (`closed_at IS NULL`) sources, at least one live
+/// source must be visible; a closed historical source never keeps a narrowed
+/// live fact visible.
 fn fact_sources(
     conn: &Connection,
     org_id: &str,
@@ -483,20 +481,39 @@ fn fact_sources(
         (None, Some(l)) => kg::sources_for_literal(conn, org_id, l)?,
         (None, None) => Vec::new(),
     };
-    let total = rows.len();
     let has_live = rows.iter().any(|r| r.closed_at.is_none());
     let mut visible = Vec::new();
-    let mut visible_live = false;
+    let mut visible_live = 0usize;
     for row in &rows {
         if kg::episode_visible(conn, org_id, &row.episode_id, scope)? {
             if row.closed_at.is_none() {
-                visible_live = true;
+                visible_live += 1;
             }
             visible.push(source_view(row));
         }
     }
-    let hidden = if has_live { !visible_live } else { total > 0 && visible.is_empty() };
+    let hidden = if has_live { visible_live == 0 } else { !rows.is_empty() && visible.is_empty() };
     Ok((visible, hidden))
+}
+
+pub(crate) fn visible_edge_fact(
+    conn: &Connection,
+    org_id: &str,
+    row: &KgFactEdgeRow,
+    scope: &VisibilityScope,
+) -> UaResult<Option<FactView>> {
+    let (view, hidden) = edge_view(conn, org_id, row, scope)?;
+    Ok((!hidden).then_some(view))
+}
+
+pub(crate) fn visible_literal_fact(
+    conn: &Connection,
+    org_id: &str,
+    row: &KgLiteralRow,
+    scope: &VisibilityScope,
+) -> UaResult<Option<FactView>> {
+    let (view, hidden) = literal_view(conn, org_id, row, scope)?;
+    Ok((!hidden).then_some(view))
 }
 
 fn edge_view(
