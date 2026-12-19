@@ -52,6 +52,38 @@ use super::{
 /// [`export_org_bundle_in_memory`] (`evidence_bundle_export` MCP/HTTP tool).
 pub const INLINE_BUNDLE_MAX_BYTES: usize = 2 * 1024 * 1024;
 
+/// Running byte budget enforced while streaming and staging an inline bundle
+/// so oversized windows fail closed with `bundle_too_large` without buffering
+/// the entire ledger or bundle in memory (#3164).
+struct ByteBudget {
+    limit: usize,
+    used: usize,
+}
+
+impl ByteBudget {
+    fn new(limit: usize) -> Self {
+        Self { limit, used: 0 }
+    }
+
+    fn charge(&mut self, bytes: usize) -> UaResult<()> {
+        self.used = self.used.saturating_add(bytes);
+        if self.used > self.limit {
+            return Err(bundle_too_large_error(self.limit));
+        }
+        Ok(())
+    }
+}
+
+fn bundle_too_large_error(limit: usize) -> UaError {
+    UaError::invalid_code(
+        "bundle_too_large",
+        format!(
+            "evidence bundle exceeds the {limit}-byte inline limit; narrow \
+             window_from/window_to or use CLI `ua evidence export`"
+        ),
+    )
+}
+
 /// Options for [`export_bundle`].
 #[derive(Debug, Clone)]
 pub struct ExportBundleOptions {
@@ -338,6 +370,14 @@ pub fn export_org_bundle_in_memory(
     conn: &Connection,
     opts: &OrgBundleExportOptions,
 ) -> UaResult<InlineOrgBundle> {
+    export_org_bundle_in_memory_with_limit(conn, opts, INLINE_BUNDLE_MAX_BYTES)
+}
+
+fn export_org_bundle_in_memory_with_limit(
+    conn: &Connection,
+    opts: &OrgBundleExportOptions,
+    max_bytes: usize,
+) -> UaResult<InlineOrgBundle> {
     if opts.org_id.trim().is_empty() {
         return Err(UaError::invalid("org_id must not be empty"));
     }
@@ -438,6 +478,7 @@ pub fn export_org_bundle_in_memory(
         &opts.host,
         &opts.tool_version,
         None,
+        Some(max_bytes),
     )?;
 
     let mut total_bytes = 0usize;
@@ -451,14 +492,8 @@ pub fn export_org_bundle_in_memory(
             return Err(UaError::internal(format!("invalid bundle relative path: {rel:?}")));
         }
         total_bytes = total_bytes.saturating_add(bytes.len());
-        if total_bytes > INLINE_BUNDLE_MAX_BYTES {
-            return Err(UaError::invalid_code(
-                "bundle_too_large",
-                format!(
-                    "evidence bundle exceeds the {INLINE_BUNDLE_MAX_BYTES}-byte inline limit; narrow \
-                     window_from/window_to or use CLI `ua evidence export`"
-                ),
-            ));
+        if total_bytes > max_bytes {
+            return Err(bundle_too_large_error(max_bytes));
         }
         let text = String::from_utf8(bytes)
             .map_err(|e| UaError::internal(format!("bundle file {rel:?} is not valid UTF-8: {e}")))?;
@@ -526,6 +561,7 @@ pub fn export_bundle_anchored(
         &opts.host,
         &opts.tool_version,
         anchor,
+        None,
     )?;
 
     std::fs::create_dir_all(out_dir)
@@ -556,7 +592,9 @@ fn assemble_bundle_files(
     host: &str,
     tool_version: &str,
     anchor: Option<&ExportAnchor>,
+    max_bytes: Option<usize>,
 ) -> UaResult<AssembledBundle> {
+    let mut budget = max_bytes.map(ByteBudget::new);
     let anchor_record = match anchor {
         None => None,
         Some(a) => {
@@ -581,7 +619,15 @@ fn assemble_bundle_files(
 
     // 1. Collect ledger rows covered by the checkpoint. Restricted channels and
     //    cross-org ORG-EVENT-DEFAULT rows in org exports become hash-only stubs.
-    let ledger_data = collect_ledger_events(conn, checkpoint, from_seq, from_org_seq, snapshot, &mut filter)?;
+    let ledger_data = collect_ledger_events(
+        conn,
+        checkpoint,
+        from_seq,
+        from_org_seq,
+        snapshot,
+        &mut filter,
+        budget.as_mut(),
+    )?;
 
     // Withheld table counts and `org` ordinals come from the checkpoint's
     // frozen export snapshot (captured live when none was stored), so a
@@ -750,16 +796,18 @@ fn assemble_bundle_files(
     let withheld = filter.into_report();
 
     // 5. Serialize every hashed file canonically and compute per-file SHA-256.
+    //    When a running inline byte budget is active, every staged file and
+    //    JSONL line is charged as it is built so oversized bundles abort early.
     let mut staged: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let charge_bytes = |budget: &mut Option<ByteBudget>, len: usize| -> UaResult<()> {
+        if let Some(b) = budget.as_mut() {
+            b.charge(len)?;
+        }
+        Ok(())
+    };
 
-    // ledger/events.jsonl
-    let mut events_bytes = Vec::new();
-    for ev in &ledger_data.events {
-        let line = to_canonical_bytes(ev)?;
-        events_bytes.extend_from_slice(&line);
-        events_bytes.push(b'\n');
-    }
-    staged.insert("ledger/events.jsonl".into(), events_bytes);
+    // ledger/events.jsonl (already serialized and charged row-by-row during collect_ledger_events)
+    staged.insert("ledger/events.jsonl".into(), ledger_data.events_bytes);
 
     // ledger/checkpoint.json
     let cp_file = BundleCheckpointFile {
@@ -768,34 +816,46 @@ fn assemble_bundle_files(
         digest: stored_digest,
         signature,
     };
-    staged.insert("ledger/checkpoint.json".into(), to_canonical_bytes(&cp_file)?);
+    let cp_bytes = to_canonical_bytes(&cp_file)?;
+    charge_bytes(&mut budget, cp_bytes.len())?;
+    staged.insert("ledger/checkpoint.json".into(), cp_bytes);
 
     // approvals/<id>.json (sorted by approval_id via BTreeMap)
     for receipt in &approvals {
         let rel = format!("approvals/{}.json", receipt.approval_id);
-        staged.insert(rel, to_canonical_bytes(receipt)?);
+        let bytes = to_canonical_bytes(receipt)?;
+        charge_bytes(&mut budget, bytes.len())?;
+        staged.insert(rel, bytes);
     }
 
     // evidence/rows.jsonl
     let mut ev_rows_bytes = Vec::new();
     for row in &evidence_rows {
         let line = to_canonical_bytes(row)?;
+        charge_bytes(&mut budget, line.len().saturating_add(1))?;
         ev_rows_bytes.extend_from_slice(&line);
         ev_rows_bytes.push(b'\n');
     }
     staged.insert("evidence/rows.jsonl".into(), ev_rows_bytes);
 
     // policy/revisions.json
-    staged.insert("policy/revisions.json".into(), to_canonical_bytes(&policy_revisions)?);
+    let policy_bytes = to_canonical_bytes(&policy_revisions)?;
+    charge_bytes(&mut budget, policy_bytes.len())?;
+    staged.insert("policy/revisions.json".into(), policy_bytes);
 
     // artifacts/index.json
-    staged.insert("artifacts/index.json".into(), to_canonical_bytes(&artifacts)?);
+    let artifacts_bytes = to_canonical_bytes(&artifacts)?;
+    charge_bytes(&mut budget, artifacts_bytes.len())?;
+    staged.insert("artifacts/index.json".into(), artifacts_bytes);
 
     // withheld.json
-    staged.insert("withheld.json".into(), to_canonical_bytes(&withheld)?);
+    let withheld_bytes = to_canonical_bytes(&withheld)?;
+    charge_bytes(&mut budget, withheld_bytes.len())?;
+    staged.insert("withheld.json".into(), withheld_bytes);
 
     // anchor/commit (S6): the raw commit object, hashed like any bundle file.
     if let Some((_, commit)) = &anchor_record {
+        charge_bytes(&mut budget, commit.len())?;
         staged.insert(ANCHOR_COMMIT_FILE.into(), commit.clone());
     }
 
@@ -835,6 +895,7 @@ fn assemble_bundle_files(
     };
     manifest.digest = manifest.recompute_digest()?;
     let manifest_bytes = to_canonical_bytes(&manifest)?;
+    charge_bytes(&mut budget, manifest_bytes.len())?;
 
     let producer = ProducerInfo {
         exported_at: normalize_ts_utc(exported_at),
@@ -843,6 +904,7 @@ fn assemble_bundle_files(
     };
     let producer_bytes = serde_json::to_vec_pretty(&producer)
         .map_err(|e| UaError::internal(format!("encoding producer.json: {e}")))?;
+    charge_bytes(&mut budget, producer_bytes.len())?;
 
     staged.insert("manifest.json".into(), manifest_bytes);
     staged.insert("producer.json".into(), producer_bytes);
@@ -866,6 +928,7 @@ struct RedactedSdkMeta {
 
 struct CollectedLedger {
     events: Vec<BundleLedgerEvent>,
+    events_bytes: Vec<u8>,
     redacted_events: u64,
     unhashed_legacy_prefix: u64,
     window: Window,
@@ -1015,26 +1078,45 @@ fn make_redacted_stub(
     }
 }
 
-fn collect_ledger_events(
-    conn: &Connection,
-    checkpoint: &Checkpoint,
-    from_seq: Option<i64>,
-    from_org_seq: Option<i64>,
-    snapshot: &ExportSnapshot,
-    filter: &mut EgressFilter,
-) -> UaResult<CollectedLedger> {
-    let has_org: bool = conn
-        .query_row("SELECT 1 FROM pragma_table_info('event_log') WHERE name = 'hash_v'", [], |_| Ok(true))
-        .optional()?
-        .unwrap_or(false);
-    let (org_col, hv_col) = if has_org { ("org_id", "hash_v") } else { ("'default'", "1") };
+type RawEventRow = (
+    i64,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    i64,
+);
 
+/// Stream `event_log` rows through a single SQL read site (keeping the
+/// `event_log_reader_guard` direct-read count unchanged while supporting
+/// primary-key range streaming and point/hash lookups).
+fn stream_event_log_rows<F>(
+    conn: &Connection,
+    org_col: &str,
+    hv_col: &str,
+    seq_min: i64,
+    seq_max: i64,
+    hash_filter: Option<&str>,
+    mut on_row: F,
+) -> UaResult<()>
+where
+    F: FnMut(RawEventRow) -> UaResult<bool>,
+{
     let mut stmt = conn.prepare(&format!(
         "SELECT seq, ulid, channel, payload, originator, episode_id, causal_parent_id, created_at, \
                 dedupe_key, prev_hash, entry_hash, {org_col}, {hv_col} \
-         FROM event_log ORDER BY seq ASC"
+         FROM event_log \
+         WHERE seq >= ?1 AND seq <= ?2 AND (?3 IS NULL OR LOWER(entry_hash) = LOWER(?3)) \
+         ORDER BY seq ASC"
     ))?;
-    let all_rows = stmt.query_map([], |r| {
+    let rows = stmt.query_map(rusqlite::params![seq_min, seq_max, hash_filter], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
@@ -1051,22 +1133,75 @@ fn collect_ledger_events(
             r.get::<_, i64>(12)?,
         ))
     })?;
-
-    let mut rows = Vec::new();
-    for r in all_rows {
-        rows.push(r?);
+    for row in rows {
+        if !on_row(row?)? {
+            break;
+        }
     }
+    Ok(())
+}
+
+fn find_event_seq_by_hash(
+    conn: &Connection,
+    org_col: &str,
+    hv_col: &str,
+    hash: &str,
+) -> UaResult<Option<(i64, String)>> {
+    let mut found = None;
+    stream_event_log_rows(conn, org_col, hv_col, 0, i64::MAX, Some(hash), |row| {
+        found = Some((row.0, row.7));
+        Ok(false)
+    })?;
+    Ok(found)
+}
+
+fn push_serialized_event(
+    out: &mut Vec<BundleLedgerEvent>,
+    events_bytes: &mut Vec<u8>,
+    budget: &mut Option<&mut ByteBudget>,
+    ev: BundleLedgerEvent,
+) -> UaResult<()> {
+    let line = to_canonical_bytes(&ev)?;
+    if let Some(b) = budget.as_deref_mut() {
+        b.charge(line.len().saturating_add(1))?;
+    }
+    events_bytes.extend_from_slice(&line);
+    events_bytes.push(b'\n');
+    out.push(ev);
+    Ok(())
+}
+
+fn collect_ledger_events(
+    conn: &Connection,
+    checkpoint: &Checkpoint,
+    from_seq: Option<i64>,
+    from_org_seq: Option<i64>,
+    snapshot: &ExportSnapshot,
+    filter: &mut EgressFilter,
+    mut budget: Option<&mut ByteBudget>,
+) -> UaResult<CollectedLedger> {
+    let has_org: bool = conn
+        .query_row("SELECT 1 FROM pragma_table_info('event_log') WHERE name = 'hash_v'", [], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false);
+    let (org_col, hv_col) = if has_org { ("org_id", "hash_v") } else { ("'default'", "1") };
 
     match checkpoint.class {
         CheckpointClass::Hub => {
             let max_seq = checkpoint.seq.ok_or_else(|| UaError::invalid("hub checkpoint has no seq"))?;
             let min_excl = from_seq.unwrap_or(0);
             let start_excl_ts = if min_excl > 0 {
-                rows.iter().find(|r| r.0 == min_excl).map(|r| normalize_ts_utc(&r.7))
+                let mut found = None;
+                stream_event_log_rows(conn, org_col, hv_col, min_excl, min_excl, None, |row| {
+                    found = Some(normalize_ts_utc(&row.7));
+                    Ok(false)
+                })?;
+                found
             } else {
                 None
             };
             let mut out = Vec::new();
+            let mut events_bytes = Vec::new();
             let mut redacted_events = 0u64;
             let mut redacted_ulids = BTreeSet::new();
             let mut redacted_sdk = Vec::new();
@@ -1074,86 +1209,102 @@ fn collect_ledger_events(
             let mut seen_hashed = false;
             let mut first_ts: Option<String> = None;
             let mut last_ts: Option<String> = None;
-            for (seq, ulid, channel, payload, orig, ep, cp, ts, dedupe, prev, entry, org_id, hash_v) in rows {
-                if seq > max_seq {
-                    break;
-                }
-                if seq <= min_excl {
-                    continue;
-                }
-                let action = filter.inspect_ledger_event(
-                    checkpoint.class,
-                    &channel,
-                    &payload,
-                    &[orig.as_deref(), ep.as_deref(), cp.as_deref(), dedupe.as_deref()],
-                );
-                if entry.is_none() && !seen_hashed {
-                    unhashed_prefix += 1;
-                } else if entry.is_some() {
-                    seen_hashed = true;
-                }
-                let norm_ts = normalize_ts_utc(&ts);
-                if first_ts.is_none() {
-                    first_ts = Some(norm_ts.clone());
-                }
-                last_ts = Some(norm_ts);
-                match action {
-                    LedgerEgressAction::Allow => {
-                        out.push(BundleLedgerEvent {
-                            seq: Some(seq),
-                            org_seq: None,
-                            ulid,
-                            channel,
-                            payload,
-                            originator: orig,
-                            episode_id: ep,
-                            causal_parent_id: cp,
-                            created_at: ts,
-                            dedupe_key: dedupe,
-                            prev_hash: prev,
-                            entry_hash: entry,
-                            org_id,
-                            hash_v,
-                            redacted: false,
-                            redacted_class: None,
-                        });
-                    }
-                    LedgerEgressAction::RedactToHashOnly(class) => {
-                        redacted_events += 1;
-                        redacted_ulids.insert(ulid.clone());
-                        if class == CLASS_UNLISTED_PAYLOAD
-                            && channel.starts_with("sdk.")
-                            && is_safe_label(&channel)
-                            && find_forbidden_in_text(&channel).is_none()
-                        {
-                            redacted_sdk.push(RedactedSdkMeta {
-                                pos: out.len(),
-                                ulid: ulid.clone(),
-                                channel,
-                                org_id: org_id.clone(),
-                                originator: orig,
-                                created_at: ts.clone(),
-                            });
+            if max_seq > min_excl {
+                stream_event_log_rows(
+                    conn,
+                    org_col,
+                    hv_col,
+                    min_excl.saturating_add(1),
+                    max_seq,
+                    None,
+                    |(seq, ulid, channel, payload, orig, ep, cp, ts, dedupe, prev, entry, org_id, hash_v)| {
+                        let action = filter.inspect_ledger_event(
+                            checkpoint.class,
+                            &channel,
+                            &payload,
+                            &[orig.as_deref(), ep.as_deref(), cp.as_deref(), dedupe.as_deref()],
+                        );
+                        if entry.is_none() && !seen_hashed {
+                            unhashed_prefix += 1;
+                        } else if entry.is_some() {
+                            seen_hashed = true;
                         }
-                        out.push(make_redacted_stub(
-                            Some(seq),
-                            None,
-                            ulid,
-                            ts,
-                            prev,
-                            entry,
-                            org_id,
-                            hash_v,
-                            class,
-                        ));
-                    }
-                }
+                        let norm_ts = normalize_ts_utc(&ts);
+                        if first_ts.is_none() {
+                            first_ts = Some(norm_ts.clone());
+                        }
+                        last_ts = Some(norm_ts);
+                        match action {
+                            LedgerEgressAction::Allow => {
+                                push_serialized_event(
+                                    &mut out,
+                                    &mut events_bytes,
+                                    &mut budget,
+                                    BundleLedgerEvent {
+                                        seq: Some(seq),
+                                        org_seq: None,
+                                        ulid,
+                                        channel,
+                                        payload,
+                                        originator: orig,
+                                        episode_id: ep,
+                                        causal_parent_id: cp,
+                                        created_at: ts,
+                                        dedupe_key: dedupe,
+                                        prev_hash: prev,
+                                        entry_hash: entry,
+                                        org_id,
+                                        hash_v,
+                                        redacted: false,
+                                        redacted_class: None,
+                                    },
+                                )?;
+                            }
+                            LedgerEgressAction::RedactToHashOnly(class) => {
+                                redacted_events += 1;
+                                redacted_ulids.insert(ulid.clone());
+                                if class == CLASS_UNLISTED_PAYLOAD
+                                    && channel.starts_with("sdk.")
+                                    && is_safe_label(&channel)
+                                    && find_forbidden_in_text(&channel).is_none()
+                                {
+                                    redacted_sdk.push(RedactedSdkMeta {
+                                        pos: out.len(),
+                                        ulid: ulid.clone(),
+                                        channel,
+                                        org_id: org_id.clone(),
+                                        originator: orig,
+                                        created_at: ts.clone(),
+                                    });
+                                }
+                                push_serialized_event(
+                                    &mut out,
+                                    &mut events_bytes,
+                                    &mut budget,
+                                    make_redacted_stub(
+                                        Some(seq),
+                                        None,
+                                        ulid,
+                                        ts,
+                                        prev,
+                                        entry,
+                                        org_id,
+                                        hash_v,
+                                        class,
+                                    ),
+                                )?;
+                            }
+                        }
+                        Ok(true)
+                    },
+                )?;
             }
             let cutoff_ts = last_ts.clone().unwrap_or_else(|| normalize_ts_utc(&checkpoint.signed_at));
             let window =
                 Window { start: first_ts.unwrap_or_else(|| cutoff_ts.clone()), end: cutoff_ts.clone() };
             Ok(CollectedLedger {
                 events: out,
+                events_bytes,
                 redacted_events,
                 unhashed_legacy_prefix: unhashed_prefix,
                 window,
@@ -1186,28 +1337,24 @@ fn collect_ledger_events(
             let (start_seq_excl, start_excl_ts): (i64, Option<String>) = if global_from == GENESIS_HASH {
                 (0, None)
             } else {
-                let row = rows
-                    .iter()
-                    .find(|r| r.10.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(global_from)))
-                    .ok_or_else(|| {
+                let (seq, ts) =
+                    find_event_seq_by_hash(conn, org_col, hv_col, global_from)?.ok_or_else(|| {
                         UaError::not_found(format!(
                             "org checkpoint global_from_hash {global_from:?} not found in event_log"
                         ))
                     })?;
-                (row.0, Some(normalize_ts_utc(&row.7)))
+                (seq, Some(normalize_ts_utc(&ts)))
             };
             let (end_seq, head_row_ts): (i64, Option<String>) = if global_head == GENESIS_HASH {
                 (0, None)
             } else {
-                let row = rows
-                    .iter()
-                    .find(|r| r.10.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(global_head)))
-                    .ok_or_else(|| {
+                let (seq, ts) =
+                    find_event_seq_by_hash(conn, org_col, hv_col, global_head)?.ok_or_else(|| {
                         UaError::not_found(format!(
                             "org checkpoint global_head_hash {global_head:?} not found in event_log"
                         ))
                     })?;
-                (row.0, Some(normalize_ts_utc(&row.7)))
+                (seq, Some(normalize_ts_utc(&ts)))
             };
             if end_seq < start_seq_excl {
                 return Err(UaError::invalid(
@@ -1217,110 +1364,139 @@ fn collect_ledger_events(
             let cutoff_ts = head_row_ts.unwrap_or_else(|| window.end.clone());
 
             let mut out = Vec::new();
+            let mut events_bytes = Vec::new();
             let mut redacted_events = 0u64;
             let mut redacted_ulids = BTreeSet::new();
             let mut redacted_sdk = Vec::new();
             let mut cumulative_org_seq = 0i64;
             let mut org_count_before_window = 0i64;
+            let mut from_org_seq_checked = false;
             let mut chain_hash = String::new();
-            for (seq, ulid, channel, payload, orig, ep, cp, ts, dedupe, prev, entry, org_id, hash_v) in rows {
-                if seq > end_seq {
-                    break;
-                }
-                if org_id != target_org {
-                    continue;
-                }
-                // `org_chain_hash` and `org_row_count` fold only hashed rows;
-                // unhashed legacy rows are not emitted in an `org` bundle, so
-                // `unhashed_legacy_prefix` is always 0 for `org` class.
-                let Some(eh) = entry.as_deref() else {
-                    continue;
-                };
-                chain_hash = org_chain_fold(&chain_hash, eh);
-                cumulative_org_seq += 1;
-                if seq <= start_seq_excl {
-                    org_count_before_window = cumulative_org_seq;
-                    continue;
-                }
-                if let Some(min_excl) = from_org_seq
-                    && cumulative_org_seq <= min_excl
-                {
-                    continue;
-                }
-                // Under ORG-EVENT-DEFAULT, the hub writes most events of every
-                // organization to the default ledger. In a default-organization
-                // bundle, any row the allow-list would export but that is not
-                // provably the default organization's (`row_owner`: payload
-                // `org_id`, writer-recorded labels and originator, then the
-                // frozen snapshot's ids) is a `cross_org_events` stub.
-                let envelope = [orig.as_deref(), ep.as_deref(), cp.as_deref(), dedupe.as_deref()];
-                let foreign = target_org == DEFAULT_ORG
-                    && ledger_row_stub_class(checkpoint.class, &channel, &payload, &envelope).is_none()
-                    && parse_strict_json(&payload).map_or(true, |p| {
-                        row_owner(&channel, &p, orig.as_deref(), snapshot) != RowOwner::Default
-                    });
-                let action = if foreign {
-                    filter.record_withheld(CLASS_CROSS_ORG_EVENTS, 1);
-                    LedgerEgressAction::RedactToHashOnly(CLASS_CROSS_ORG_EVENTS)
-                } else {
-                    filter.inspect_ledger_event(checkpoint.class, &channel, &payload, &envelope)
-                };
-                match action {
-                    LedgerEgressAction::Allow => {
-                        out.push(BundleLedgerEvent {
-                            seq: None,
-                            org_seq: Some(cumulative_org_seq),
-                            ulid,
-                            channel,
-                            payload,
-                            originator: orig,
-                            episode_id: ep,
-                            causal_parent_id: cp,
-                            created_at: ts,
-                            dedupe_key: dedupe,
-                            prev_hash: prev,
-                            entry_hash: entry,
-                            org_id,
-                            hash_v,
-                            redacted: false,
-                            redacted_class: None,
-                        });
+            stream_event_log_rows(
+                conn,
+                org_col,
+                hv_col,
+                0,
+                end_seq,
+                None,
+                |(seq, ulid, channel, payload, orig, ep, cp, ts, dedupe, prev, entry, org_id, hash_v)| {
+                    if org_id != target_org {
+                        return Ok(true);
                     }
-                    LedgerEgressAction::RedactToHashOnly(class) => {
-                        redacted_events += 1;
-                        redacted_ulids.insert(ulid.clone());
-                        let sdk_owned =
-                            target_org != DEFAULT_ORG || sdk_row_owned_by_default(orig.as_deref(), snapshot);
-                        if sdk_owned
-                            && class == CLASS_UNLISTED_PAYLOAD
-                            && channel.starts_with("sdk.")
-                            && is_safe_label(&channel)
-                            && find_forbidden_in_text(&channel).is_none()
+                    // `org_chain_hash` and `org_row_count` fold only hashed rows;
+                    // unhashed legacy rows are not emitted in an `org` bundle, so
+                    // `unhashed_legacy_prefix` is always 0 for `org` class.
+                    let Some(eh) = entry.as_deref() else {
+                        return Ok(true);
+                    };
+                    chain_hash = org_chain_fold(&chain_hash, eh);
+                    cumulative_org_seq += 1;
+                    if seq <= start_seq_excl {
+                        org_count_before_window = cumulative_org_seq;
+                        return Ok(true);
+                    }
+                    if !from_org_seq_checked {
+                        from_org_seq_checked = true;
+                        if let Some(min_excl) = from_org_seq
+                            && min_excl != org_count_before_window
                         {
-                            redacted_sdk.push(RedactedSdkMeta {
-                                pos: out.len(),
-                                ulid: ulid.clone(),
-                                channel,
-                                org_id: org_id.clone(),
-                                originator: orig,
-                                created_at: ts.clone(),
-                            });
+                            return Err(UaError::invalid(format!(
+                                "from_org_seq ({min_excl}) does not match org row count before global_from_hash ({org_count_before_window})"
+                            )));
                         }
-                        out.push(make_redacted_stub(
-                            None,
-                            Some(cumulative_org_seq),
-                            ulid,
-                            ts,
-                            prev,
-                            entry,
-                            org_id,
-                            hash_v,
-                            class,
-                        ));
                     }
-                }
-            }
-            if let Some(min_excl) = from_org_seq
+                    if let Some(min_excl) = from_org_seq
+                        && cumulative_org_seq <= min_excl
+                    {
+                        return Ok(true);
+                    }
+                    // Under ORG-EVENT-DEFAULT, the hub writes most events of every
+                    // organization to the default ledger. In a default-organization
+                    // bundle, any row the allow-list would export but that is not
+                    // provably the default organization's (`row_owner`: payload
+                    // `org_id`, writer-recorded labels and originator, then the
+                    // frozen snapshot's ids) is a `cross_org_events` stub.
+                    let envelope = [orig.as_deref(), ep.as_deref(), cp.as_deref(), dedupe.as_deref()];
+                    let foreign = target_org == DEFAULT_ORG
+                        && ledger_row_stub_class(checkpoint.class, &channel, &payload, &envelope).is_none()
+                        && parse_strict_json(&payload).map_or(true, |p| {
+                            row_owner(&channel, &p, orig.as_deref(), snapshot) != RowOwner::Default
+                        });
+                    let action = if foreign {
+                        filter.record_withheld(CLASS_CROSS_ORG_EVENTS, 1);
+                        LedgerEgressAction::RedactToHashOnly(CLASS_CROSS_ORG_EVENTS)
+                    } else {
+                        filter.inspect_ledger_event(checkpoint.class, &channel, &payload, &envelope)
+                    };
+                    match action {
+                        LedgerEgressAction::Allow => {
+                            push_serialized_event(
+                                &mut out,
+                                &mut events_bytes,
+                                &mut budget,
+                                BundleLedgerEvent {
+                                    seq: None,
+                                    org_seq: Some(cumulative_org_seq),
+                                    ulid,
+                                    channel,
+                                    payload,
+                                    originator: orig,
+                                    episode_id: ep,
+                                    causal_parent_id: cp,
+                                    created_at: ts,
+                                    dedupe_key: dedupe,
+                                    prev_hash: prev,
+                                    entry_hash: entry,
+                                    org_id,
+                                    hash_v,
+                                    redacted: false,
+                                    redacted_class: None,
+                                },
+                            )?;
+                        }
+                        LedgerEgressAction::RedactToHashOnly(class) => {
+                            redacted_events += 1;
+                            redacted_ulids.insert(ulid.clone());
+                            let sdk_owned = target_org != DEFAULT_ORG
+                                || sdk_row_owned_by_default(orig.as_deref(), snapshot);
+                            if sdk_owned
+                                && class == CLASS_UNLISTED_PAYLOAD
+                                && channel.starts_with("sdk.")
+                                && is_safe_label(&channel)
+                                && find_forbidden_in_text(&channel).is_none()
+                            {
+                                redacted_sdk.push(RedactedSdkMeta {
+                                    pos: out.len(),
+                                    ulid: ulid.clone(),
+                                    channel,
+                                    org_id: org_id.clone(),
+                                    originator: orig,
+                                    created_at: ts.clone(),
+                                });
+                            }
+                            push_serialized_event(
+                                &mut out,
+                                &mut events_bytes,
+                                &mut budget,
+                                make_redacted_stub(
+                                    None,
+                                    Some(cumulative_org_seq),
+                                    ulid,
+                                    ts,
+                                    prev,
+                                    entry,
+                                    org_id,
+                                    hash_v,
+                                    class,
+                                ),
+                            )?;
+                        }
+                    }
+                    Ok(true)
+                },
+            )?;
+            if !from_org_seq_checked
+                && let Some(min_excl) = from_org_seq
                 && min_excl != org_count_before_window
             {
                 return Err(UaError::invalid(format!(
@@ -1342,6 +1518,7 @@ fn collect_ledger_events(
             }
             Ok(CollectedLedger {
                 events: out,
+                events_bytes,
                 redacted_events,
                 unhashed_legacy_prefix: 0,
                 window,
@@ -2217,4 +2394,122 @@ fn collect_evidence_rows(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Db;
+    use crate::evidence::{CHECKPOINT_CHECKS_PART, KEY_STORE_PART};
+    use crate::evidence_bundle::EXPORT_SNAPSHOT_PART;
+    use crate::ledger::{self, EventInput, META_SCHEMA, SCHEMA};
+    use crate::org::STORE_PART as ORG_PART;
+    use serde_json::json;
+
+    #[test]
+    fn inline_bundle_byte_budget_matches_exact_boundary_and_aborts_ledger_scan_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let parts: Vec<crate::schema::Part> = vec![
+            SCHEMA.into(),
+            META_SCHEMA.into(),
+            ORG_PART.into(),
+            KEY_STORE_PART.into(),
+            CHECKPOINT_CHECKS_PART.into(),
+            EXPORT_SNAPSHOT_PART.into(),
+        ];
+        let db = Db::open(&dir.path().join("hub.db"), &parts).unwrap();
+        let last_hash = db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO orgs (id, slug, display_name, created_at) \
+                     VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
+                    [],
+                )?;
+                let mut head = String::new();
+                for i in 1..=12 {
+                    let ev = ledger::append(
+                        tx,
+                        EventInput::new(
+                            "acme",
+                            "agent.task.created",
+                            json!({ "org_id": "acme", "task_id": i }),
+                        )
+                        .by("builder-1"),
+                    )?
+                    .expect("event inserted");
+                    head = ev.entry_hash.expect("hashed");
+                }
+                Ok(head)
+            })
+            .unwrap();
+
+        let opts = OrgBundleExportOptions {
+            org_id: "acme".into(),
+            window_from: None,
+            window_to: None,
+            from_org_seq: None,
+            checkpoint_id: None,
+            exported_at: "2026-11-25T12:00:00Z".into(),
+            host: "test-host".into(),
+            tool_version: "0.1.0-test".into(),
+            key_id: None,
+        };
+
+        // Exact boundary: limit == total_bytes succeeds; limit == total_bytes - 1 fails with bundle_too_large.
+        let full = db.read(|conn| export_org_bundle_in_memory(conn, &opts)).unwrap();
+        let exact = db
+            .read(|conn| export_org_bundle_in_memory_with_limit(conn, &opts, full.total_bytes))
+            .expect("exact boundary should succeed");
+        assert_eq!(exact.total_bytes, full.total_bytes);
+
+        let over = db
+            .read(|conn| export_org_bundle_in_memory_with_limit(conn, &opts, full.total_bytes - 1))
+            .unwrap_err();
+        assert_eq!(over.reason_code(), Some("bundle_too_large"), "unexpected error: {over}");
+
+        // Early abort proof: build a checkpoint with a bogus org_row_count (999)
+        // that would fail with Conflict if collect_ledger_events scanned the full
+        // window. With a 512-byte budget it aborts mid-scan with bundle_too_large.
+        let bogus_cp = Checkpoint {
+            class: CheckpointClass::Org,
+            checkpoint_id: "cp-early-abort".into(),
+            signed_at: "2026-11-25T12:00:00Z".into(),
+            key_id: String::new(),
+            seq: None,
+            hash: None,
+            org_id: Some("acme".into()),
+            window: Some(Window { start: "2026-01-01T00:00:00Z".into(), end: "2099-01-01T00:00:00Z".into() }),
+            global_from_hash: Some(GENESIS_HASH.into()),
+            global_head_hash: Some(last_hash),
+            org_row_count: Some(999),
+            org_chain_hash: Some("0".repeat(64)),
+        };
+        let snapshot = db.read(|conn| snapshot_capture(conn, &bogus_cp)).unwrap();
+
+        let early_err = db
+            .read(|conn| {
+                let mut filter = EgressFilter::new();
+                let mut budget = ByteBudget::new(512);
+                collect_ledger_events(conn, &bogus_cp, None, None, &snapshot, &mut filter, Some(&mut budget))
+            })
+            .err()
+            .expect("tiny budget should fail early");
+        assert_eq!(
+            early_err.reason_code(),
+            Some("bundle_too_large"),
+            "expected early bundle_too_large before end-of-window count check, got: {early_err}"
+        );
+
+        let unbounded_err = db
+            .read(|conn| {
+                let mut filter = EgressFilter::new();
+                collect_ledger_events(conn, &bogus_cp, None, None, &snapshot, &mut filter, None)
+            })
+            .err()
+            .expect("unbounded scan should hit count mismatch");
+        assert!(
+            unbounded_err.to_string().contains("org_row_count"),
+            "expected org_row_count mismatch on unbounded scan, got: {unbounded_err}"
+        );
+    }
 }
