@@ -110,25 +110,15 @@ jobs:
       # embeddings feature (fastembed; ort downloads its runtime) must compile.
       - run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
       - run: cargo check -p ua-memory --features embeddings
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-      # ingress_guard runs an offline `cargo metadata --all-features`, which
-      # needs every platform's crates on disk; a build does not download
-      # target-specific packages, so it passed only while the cache held them
-      # (it failed on `android_system_properties` once Cargo.lock changed,
-      # #3044). `cargo fetch` downloads all of them, as in `check-shard`.
-      - run: cargo fetch
-      - run: cargo nextest run --workspace --no-tests=pass
-      - run: cargo nextest run --workspace --no-tests=pass --no-default-features
       - run: cargo test --workspace --doc
 
-  # #2879 pilot, NOT a required check: the nextest passes of `check` split
-  # four ways (`--partition count:K/4`), both feature modes in every shard,
-  # doc tests in shard 4. `check` stays the merge gate and is unchanged; this
-  # runs beside it so the wall time and the coverage can be compared on real
-  # PRs before anyone proposes promoting it (a separate red-tier change to the
-  # ruleset and the landing script). Lint and fmt stay in `check`.
+  # Workspace test gate (#2879, promoted by #3182): the nextest passes are
+  # split four ways (`--partition count:K/4`) for both feature modes in every
+  # shard, with doc tests in shard 4. `check-shards` is the gate name the
+  # landing gate requires; `check` runs only lint, fmt, feature builds and doc tests
+  # so a landing no longer waits on two serial full nextest runs (~3h) while
+  # the shards finish in ~25 minutes. Coverage is identical to the old serial
+  # runs, and `check-shard-coverage` proves the partition is exact.
   check-shard:
     runs-on: ubuntu-latest
     strategy:
@@ -197,10 +187,10 @@ jobs:
             echo "- rust-cache hit: ${{ steps.cache.outputs.cache-hit || 'false' }}"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # The four partitions select exactly the tests `check` runs: each mode's
-  # shard lists are disjoint and their union is the whole list. Doc tests are
-  # outside this comparison (`nextest list` does not see them); shard 4 runs
-  # them whole, as `check` does.
+  # The four partitions select exactly the whole workspace test list in each
+  # mode: each mode's shard lists are disjoint and their union is the full
+  # list. Doc tests are outside this comparison (`nextest list` does not see
+  # them); shard 4 runs them whole, as `check` also does.
   check-shard-coverage:
     needs: check-shard
     if: ${{ !cancelled() }}
@@ -232,8 +222,9 @@ jobs:
             echo "$mode: $(wc -l < "$mode-all.txt") tests, partitioned exactly"
           done
 
-  # The one name to promote later: green only when every shard and the
-  # coverage check succeeded. A skipped or cancelled shard is not a pass.
+  # The workspace test gate: green only when every shard and the coverage
+  # check succeeded. A skipped or cancelled shard is not a pass. The landing
+  # gate requires this check alongside `check`, `vocab` and `dispatch-macos`.
   check-shards:
     needs: [check-shard, check-shard-coverage]
     if: ${{ always() }}
