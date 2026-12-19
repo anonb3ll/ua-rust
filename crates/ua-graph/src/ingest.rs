@@ -249,8 +249,21 @@ fn resolve_entity_for_episode(
         // Private episodes never mint org-unique keys and never attach private
         // aliases onto an existing org-visible entity.
         let norm_label = entity::normalize(label);
-        let org_matches =
-            kg::find_entities_by_alias(tx, &req.org_id, class, &norm_label, &VisibilityScope::org_only(), 2)?;
+        let org_partition = kg::NodePartition {
+            visibility: Visibility::Org.as_str(),
+            team_id: None,
+            owner_type: None,
+            owner_id: None,
+        };
+        let org_matches = kg::find_entities_by_alias(
+            tx,
+            &req.org_id,
+            class,
+            &norm_label,
+            &VisibilityScope::org_only(),
+            org_partition,
+            2,
+        )?;
         if org_matches.len() == 1 {
             // Exact match to one org-visible entity: reference it read-only
             // without mutating its aliases or keys.
