@@ -483,6 +483,7 @@ fn c2_eligible_allowlist_is_pinned_and_registered() {
         "deliverable_list",
         "fs_list",
         "fs_list_symbols",
+        "fs_query_ast",
         "fs_read",
         "fs_search",
         "fs_search_symbols",

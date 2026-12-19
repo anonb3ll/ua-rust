@@ -511,8 +511,9 @@ pub const BUILD_FEATURES: &[BuildFeature] = &[
         feature: "code-intel",
         key: "code_intel",
         enabled: cfg!(feature = "code-intel"),
-        tools: &["fs_index_symbols", "fs_list_symbols", "fs_search_symbols", "fs_repo_map"],
-        without: "no tree-sitter symbol tools (fs_index_symbols, fs_list_symbols, fs_search_symbols, fs_repo_map)",
+        tools: &["fs_index_symbols", "fs_list_symbols", "fs_search_symbols", "fs_repo_map", "fs_query_ast"],
+        without: "no tree-sitter code tools (fs_index_symbols, fs_list_symbols, fs_search_symbols, \
+                  fs_repo_map, fs_query_ast)",
     },
     BuildFeature {
         feature: "readability",

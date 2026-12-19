@@ -62,6 +62,7 @@ const READ_ONLY: &[&str] = &[
     "format_render",
     "fs_list",
     "fs_list_symbols",
+    "fs_query_ast",
     "fs_read",
     "fs_search",
     "fs_search_symbols",
