@@ -19,8 +19,8 @@ default = ["code-intel", "readability", "mcp-gateway", "mcp-server", "slack-sock
 embeddings = ["ua-memory/embeddings"]
 # Same local semantic search loading ONNX Runtime dynamically (`ort/load-dynamic`).
 embeddings-dynamic = ["ua-memory/embeddings-dynamic"]
-# Symbol indexing with tree-sitter: `fs_index_symbols`, `fs_list_symbols`,
-# `fs_search_symbols`, `fs_repo_map`.
+# Code intelligence with tree-sitter: `fs_index_symbols`, `fs_list_symbols`,
+# `fs_search_symbols`, `fs_repo_map`, `fs_query_ast`.
 code-intel = [
     "dep:tree-sitter",
     "dep:tree-sitter-rust",

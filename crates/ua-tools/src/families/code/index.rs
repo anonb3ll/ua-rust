@@ -1,4 +1,5 @@
 //! `fs_index_symbols`, `fs_list_symbols`, `fs_search_symbols`, `fs_repo_map`.
+//! The structural query tool `fs_query_ast` lives in `query_ast`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -31,9 +32,9 @@ const SKIP_DIRS: &[&str] = &[
     ".worktrees",
 ];
 /// Source files larger than this are skipped.
-const INDEX_FILE_MAX_BYTES: u64 = 1024 * 1024;
+pub(super) const INDEX_FILE_MAX_BYTES: u64 = 1024 * 1024;
 /// Upper bound on files one index run parses.
-const INDEX_MAX_FILES: usize = 20_000;
+pub(super) const INDEX_MAX_FILES: usize = 20_000;
 const SEARCH_LIMIT: i64 = 100;
 const SEMANTIC_NOTE: &str = "semantic symbol search is not available in this build (no symbol embeddings); \
                              these results are a lexical name match";
@@ -80,7 +81,7 @@ pub struct RepoMapArgs {
     pub token_budget: i64,
 }
 
-fn dot() -> String {
+pub(super) fn dot() -> String {
     ".".into()
 }
 
@@ -89,12 +90,12 @@ fn default_budget() -> i64 {
 }
 
 /// The key symbols are stored under: the canonical workspace root.
-fn workspace_key(sb: &Sandbox) -> String {
+pub(super) fn workspace_key(sb: &Sandbox) -> String {
     sb.root.to_string_lossy().into_owned()
 }
 
 /// `p` relative to the workspace root with `/` separators ("" for the root).
-fn rel_slash(root: &Path, p: &Path) -> String {
+pub(super) fn rel_slash(root: &Path, p: &Path) -> String {
     let rel = p.strip_prefix(root).unwrap_or(p);
     rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
 }
@@ -121,7 +122,7 @@ struct Scan {
     truncated: bool,
 }
 
-fn source_files(dir: &Path) -> impl Iterator<Item = ignore::DirEntry> {
+pub(super) fn source_files(dir: &Path) -> impl Iterator<Item = ignore::DirEntry> {
     ignore::WalkBuilder::new(dir)
         .hidden(false)
         .follow_links(false)
@@ -337,7 +338,7 @@ fn row_json(r: &rusqlite::Row<'_>, with_file: bool) -> rusqlite::Result<Value> {
 /// The kind of a resolved target, stat-ed beneath the workspace root
 /// without following a symlink: a link found there (swapped in after the
 /// check, or dangling) is refused, a missing path is `not_found`.
-fn target_kind(sb: &Sandbox, target: &Path, shown: &str) -> UaResult<Kind> {
+pub(super) fn target_kind(sb: &Sandbox, target: &Path, shown: &str) -> UaResult<Kind> {
     match beneath::stat(&sb.root, target) {
         Ok(e) if e.kind == Kind::Symlink => Err(beneath::symlink_refused(shown)),
         Ok(e) => Ok(e.kind),

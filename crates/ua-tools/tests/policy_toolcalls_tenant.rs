@@ -219,6 +219,23 @@ impl H {
             .unwrap()
     }
 
+    fn ledger_for(&self, org: &str) -> Vec<(String, Option<String>, Value)> {
+        let org = org.to_string();
+        self.hub
+            .db()
+            .read(move |c| {
+                let mut stmt = c.prepare(
+                    "SELECT channel, originator, payload FROM event_log WHERE org_id = ?1 ORDER BY seq",
+                )?;
+                let rows = stmt.query_map([org], |r| {
+                    let p: String = r.get(2)?;
+                    Ok((r.get(0)?, r.get(1)?, serde_json::from_str(&p).unwrap_or(Value::Null)))
+                })?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            })
+            .unwrap()
+    }
+
     fn last_event(&self, channel: &str) -> (Option<String>, Value) {
         self.ledger().into_iter().rev().find(|(c, _, _)| c == channel).map(|(_, o, p)| (o, p)).unwrap()
     }
@@ -537,18 +554,27 @@ async fn policy_authorizations_are_isolated_per_organization() {
         1
     );
 
-    // Organization B's event is in the default ledger without its names.
+    // Organization B's event is partitioned into organization B's own ledger
+    // (#3155) with its real names and originator, never in `default`'s ledger.
     let recorded = h
-        .ledger()
+        .ledger_for(ORG_B)
         .into_iter()
         .find(|(c, _, p)| {
             c == "agent.github.policy_authorization.recorded" && p["authorization_id"] == auth_b
         })
         .unwrap();
-    assert_eq!(recorded.1.as_deref(), Some("system"), "{recorded:?}");
-    assert_eq!((recorded.2["repo"].clone(), recorded.2["policy_ref"].clone()), (Value::Null, Value::Null));
-    assert_eq!(recorded.2["head_sha"], HEAD_B, "SHAs stay, as in the other GitHub events");
+    assert_eq!(recorded.1.as_deref(), Some(B_HUMAN), "{recorded:?}");
+    assert_eq!(recorded.2["repo"], B_REPO);
+    assert_eq!(recorded.2["policy_ref"], B_POLICY);
+    assert_eq!(recorded.2["head_sha"], HEAD_B);
     assert!(recorded.2["payload_sha256"].is_string());
+    assert!(
+        !h.ledger_for("default")
+            .iter()
+            .any(|(c, _, p)| c == "agent.github.policy_authorization.recorded"
+                && p["authorization_id"] == auth_b),
+        "org-b recorded event must not land in default ledger"
+    );
 
     let before = h.snapshot();
     let events = h.ledger().len();
@@ -641,12 +667,21 @@ async fn policy_authorizations_are_isolated_per_organization() {
         "another organization's check never spends organization B's authorization"
     );
 
-    // Organization B revokes its own; the event carries no reason or human.
+    // Organization B revokes its own; the event lands in org-b's own ledger
+    // with its originator and reason, never in `default`'s ledger.
     let v =
         h.ok(&op_b, "policy_authorization_revoke", json!({ "id": auth_b, "reason": "Falcon paused" })).await;
     assert_eq!(v["authorization"]["status"], "revoked", "{v}");
-    let (by, p) = h.last_event("agent.github.policy_authorization.revoked");
-    assert_eq!((by.as_deref(), p["reason"].clone()), (Some("system"), Value::Null), "{p}");
+    let revoked_b = h
+        .ledger_for(ORG_B)
+        .into_iter()
+        .rev()
+        .find(|(c, _, _)| c == "agent.github.policy_authorization.revoked")
+        .unwrap();
+    assert_eq!(
+        (revoked_b.1.as_deref(), revoked_b.2["reason"].as_str()),
+        (Some(B_HUMAN), Some("Falcon paused"))
+    );
     assert_eq!(
         h.count(&format!(
             "SELECT COUNT(*) FROM policy_authorizations WHERE id = {auth_a} AND status = 'active'"
@@ -655,7 +690,7 @@ async fn policy_authorizations_are_isolated_per_organization() {
     );
 
     // Nothing organization B named reaches the default organization's ledger.
-    for (channel, originator, payload) in h.ledger() {
+    for (channel, originator, payload) in h.ledger_for("default") {
         let text = format!("{originator:?} {payload}");
         for leak in [B_REPO, B_POLICY, B_HUMAN, "Falcon paused"] {
             assert!(!text.contains(leak), "{channel}: {text}");

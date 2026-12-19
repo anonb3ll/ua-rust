@@ -1,0 +1,220 @@
+# Code intelligence
+
+Status: **design, with the first structural-query slice implemented**. This
+document is the contract for the code-intelligence tools an agent calls through
+the hub. It is not an editor design: the hub exposes read-only answers about
+code; a person's editor and terminal stay outside the hub.
+
+## Why this exists
+
+Agents need answers about source that are cheaper and more exact than reading
+whole files:
+
+- where a symbol is defined and where it is used;
+- what an expression or declaration is shaped like across the workspace;
+- which symbols a repository contains and how they relate;
+- what a language server says about types, diagnostics and implementations;
+- which code is semantically close to a query.
+
+Every answer must pass through the same governed call wrapper as every other
+tool: authentication, profile, policy, approval gate, validation and the event
+ledger. An answer that cannot be produced must say so; it must not be guessed
+from text search and presented as semantic truth.
+
+## Principles
+
+1. **Read-only by default.** The first tools return locations and text; they do
+   not edit files, run builds, or start programs. Anything that can execute
+   repository code is not a read-only tool.
+2. **The hub never executes repository code.** Parsing a file with a compiled
+   tree-sitter grammar is data processing. A language server may load a
+   project, run build scripts, proc macros or an interpreter's startup hooks;
+   it therefore belongs with the workspace host/node executor, never in the
+   hub process.
+3. **Workspace confinement.** Every path is resolved through the workspace
+   sandbox. Symlinks and FIFOs swapped in after a check are refused, not
+   followed or blocked on. Dependency, hook, build and version-control trees are
+   skipped, as are gitignored paths and oversized files.
+4. **Bounded work.** File count, file size, query length, capture limit and wall
+   clock are capped. A truncated answer says `truncated`; a partial parse says
+   `degraded` and names the affected files.
+5. **Honest degradation.** Missing is not the same as absent. If a language has
+   no compiled grammar, or a file failed to parse, the result says so and the
+   caller treats the answer as unknown for that file.
+6. **Tenant and profile boundaries.** Stored symbol and reference rows carry
+   `org_id`; tools read only the caller's organization. Allow-list profiles
+   gain a new tool only when their list names it; deny-list profiles keep new
+   read tools unless they are denied.
+7. **No editor surface.** Layout, terminals, key bindings, rendering and file
+   trees are not goals. The hub returns structured answers that any client can
+   use.
+
+## Layers
+
+| Layer | Question it answers | Where it runs | Status |
+|---|---|---|---|
+| Syntax / structural | What is the syntax tree shaped like? | Hub or workspace host, in-process tree-sitter | `fs_query_ast` implemented; `fs_index_symbols` already existed |
+| Symbol index | Where are declarations, and later qualified names and reference candidates? | Hub SQLite today; moves to the node with the executor split | v1 exists (`code_symbols`); v2 planned |
+| Language server | What are the exact definitions, references, implementations, types and diagnostics? | Workspace host / node only | Planned, after the node executor supports long-lived workspace services |
+| Semantic search | Which code means something close to this query? | Hub with local embeddings (optional feature) | Planned; reuse the existing embedding stack |
+
+### 1. Syntax and structural search
+
+Compiled grammars currently cover Rust, Python, JavaScript/JSX, TypeScript/TSX
+and Go. Tree-sitter gives a parse tree without compiling or executing the
+project.
+
+`fs_query_ast` accepts a tree-sitter S-expression query for one of those
+languages, walks the selected workspace path, and returns every capture with
+its file, line, column, node kind and a bounded text snippet. It is the tool
+for questions about shape: every function with an attribute, every call with a
+particular argument, every struct field of a type, every match arm with a
+binding. It does not require the index to be fresh.
+
+The result carries `files_scanned`, `files_parsed`, `parse_failed`,
+`parse_failed_files`, `parse_errors`, `parse_error_files`,
+`skipped_large_files`, `truncated`, `budget_exhausted` and `matches`. A
+file whose tree has syntax errors is still queried, but counted in
+`parse_errors` and named in `parse_error_files`, and the result is
+`degraded`; a file that cannot be parsed at all is counted in `parse_failed`.
+A failed or partial file is reported, never silently treated as empty.
+
+### 2. Symbol index
+
+The current index stores declarations (`symbol_name`, kind, parent, signature,
+docstring, line) per organization and workspace. It is rebuilt for a path with
+a sync fail-safe, and `fs_repo_map` ranks indexed files for a repository map.
+
+The next version adds:
+
+- **Qualified names.** Names resolved through the file's module, package, type
+  and imports (for example `server.Handler.ServeHTTP`) rather than only the
+  short declaration name. Search prefers an exact qualified match, then a
+  suffix match, then a substring match.
+- **Reference candidates.** The first occurrence of a symbol name per file and
+  kind, tied to its definition, so "where is this used?" has a starting set
+  before a language server answers exactly.
+- **File records.** Modification time and the files that contributed a name,
+  so a re-index replaces only changed files and reports unchanged files
+  counted, not reparsed.
+- **Index status.** A read tool reports the indexed paths, last index time,
+  language coverage, and files skipped or degraded.
+
+The index is a navigation aid, not a compiler database. It never claims to
+know inferred types, visibility or build configuration; those answers require
+the language-server layer.
+
+### 3. Language server backend (node only)
+
+Language servers are the only layer that gives compiler-accurate answers. They
+are also the layer that can execute a repository: `rust-analyzer` can run
+build scripts and proc macros, `gopls` can load a module's environment, and
+Python tooling can import project code. The hub must not spawn them.
+
+The design is therefore a **workspace-host service** owned by the node
+executor:
+
+- A node capability brokers long-lived language-server processes per workspace
+  and language, under the node's unprivileged identity and cgroup.
+- Which servers may start is an explicit deployment allowlist and per-workspace
+  configuration; the hub never auto-installs a toolchain or a language server.
+- Requests and responses are bounded JSON-RPC messages forwarded by the node;
+  the hub validates the request, applies the registry wrapper and records the
+  call, but does not execute the server.
+- The service starts lazily, is idle-reaped, and has memory/CPU/time caps. A
+  server that dies or times out yields `degraded` with a reason, not a stale
+  cached location.
+- The tool surface is read-only: definition, declaration, references,
+  implementation, hover/type information, diagnostics and workspace symbol
+  search. Rename is a preview that returns edits to the caller and does not
+  apply them.
+
+This layer is blocked on the node executor supporting long-lived workspace
+services; it is not a hub-side feature to build early.
+
+### 4. Semantic code search
+
+Semantic search embeds code chunks with the existing local embedding stack and
+ranks them against a natural-language query. It is an optional feature because
+the model and index have a real cost. When the feature is off, search remains
+lexical and says so; the word `semantic` never labels a lexical fallback.
+
+Semantic results include the model identity, chunk boundaries, index freshness
+and scores. Embeddings are derived data scoped to the organization and
+workspace; deleting the index returns the tool to `unavailable` until rebuilt.
+
+## Tool surface
+
+| Tool | Kind | Layer | Status |
+|---|---|---|---|
+| `fs_index_symbols` | index write (read-only parsing, stored derived rows) | syntax/index | existing |
+| `fs_list_symbols` | read-only | index/syntax | existing |
+| `fs_search_symbols` | read-only | index | existing; semantic flag reports unavailability |
+| `fs_repo_map` | read-only (may build the index) | index | existing |
+| `fs_query_ast` | read-only | syntax | **this slice** |
+| `fs_index_status` | read-only | index | planned |
+| `fs_definition`, `fs_references`, `fs_implementations` | read-only | language server | planned |
+| `fs_symbol_info`, `fs_diagnostics` | read-only | language server | planned |
+| `fs_semantic_code_search` | read-only | embeddings | planned |
+
+Names above are the contract once implemented; a planned name is not a tool
+until it is registered and listed in this document as implemented.
+
+## Security and governance
+
+- **Registry wrapper.** Register with `tool(...)`, call only through
+  `Registry::call`. Read-only tools declare `.read_only()` and are pinned in
+  the read-only audit list; a write behind a read-only name fails review.
+- **Sandbox.** Reuse the code family's workspace sandbox and walker rather than
+  adding a second path parser. Reject paths outside the workspace, dependency
+  or hook trees, symlinks and non-regular files.
+- **Resource caps.** File size limit (1 MiB), file count limit (20,000), query
+  source length cap, capture cap (default 100, maximum 500), per-call time
+  budget, and tree-sitter match limit. Hitting a cap returns a truncated result
+  with the reason.
+- **Tenant isolation.** Index and reference tables carry `org_id` with the
+  standard tenant triggers; every read filters by the caller's organization.
+  Workspace keys use the canonical workspace root, never a display path.
+- **Ledger.** Index mutations append an `agent.code.indexed` event in the same
+  transaction as the rows. Pure reads are recorded by the call wrapper; they
+  append no domain event.
+- **No secrets, no execution.** Parse only source bytes from the sandbox; never
+  expand environment variables, invoke a shell, or load repository
+  configuration.
+
+## Slice plan
+
+1. **Structural query slice (implemented here).** `fs_query_ast` over the five
+   compiled grammars, sandboxed, bounded, read-only, with tests for query
+   captures, language/path errors, truncation and symlink/FIFO safety. Profile
+   and build-feature reporting updated.
+2. **Symbol index v2.** Qualified names, reference candidates, file mtime
+   records and index status. Schema migration part, tenant triggers, sync guard
+   compatibility, crash-safe rebuild, tests for rename/add/delete and stale
+   rows. No new process execution.
+3. **Language-server broker (node).** Design note first for the node service
+   protocol and lifecycle; then read-only definition/references/hover/
+   diagnostics tools. Requires the node executor's long-lived service support.
+   Never hub-side.
+4. **Semantic code search.** Feature-gated chunk embeddings over the local
+   embedding stack, with an evaluation fixture and honest unavailability.
+
+## Non-goals
+
+- An editor, terminal multiplexer, file explorer, layout engine or renderer.
+- Arbitrary command execution or build/test orchestration through these tools.
+  Those remain the governed workspace/run tools.
+- Automatic toolchain or language-server installation.
+- Cross-organization search or sharing derived indexes.
+- Storing inferred type information as if it were a compiler database.
+
+## Verification
+
+- Unit and integration tests call tools through `builtin_registry().call` with
+  a real temporary workspace, so profile, policy and read-only checks run.
+- Every new grammar is covered by a fixture query and a parse-failure case.
+- Symlink/FIFO swap tests remain part of the code family suite.
+- A benchmark records workspace size, files parsed, wall time and result size
+  for a fixed query set before a default-on rollout.
+- `scripts/vocab-check.sh` and the repository privacy rules apply to all docs,
+  tests and fixtures.
