@@ -543,6 +543,21 @@ Absorbs #3121 (4b), with the ordering that task settled:
    reasons. Imported rows carry `source_kind = 'import'` and may set historical
    `valid_from` (graph.md rule).
 3. Turtle stays a specialist edge, export only, if someone needs it.
+4. **OKF v0.3 bundles (`okf`)** — the human-readable Markdown + YAML twin of
+   JSON-LD behind versioned adapter `okf/0.3` (`ua_graph::okf`, task #3157).
+   `kg_export format=okf` emits one concept file per visible entity, visible
+   memory note, and visible indexed Wiki page (`type`, `resource`, `status`,
+   `generated`, `verified`, `stale_after`, `superseded_by`, `sources[]` with
+   `[^src-N]` footnotes, bundle-relative links in `## Relationships`, and
+   `x-ua-edges` / `x-ua-facts` extension keys), plus per-directory `index.md`
+   (root carries `okf_version: "0.3"` and `x-ua-ontology`) and newest-first
+   `log.md`. Obsidian `[[wikilinks]]` are rewritten to bundle-relative Markdown
+   links on export only; vault files on disk are never modified.
+   `kg_import format=okf` shares K9's savepoint dry-run, tier 1–2 resolution,
+   `source_kind = 'import'`, and `agent.kg.imported` ledger machinery, skipping
+   reserved/non-typed Markdown files and tolerating unknown types, unknown
+   extension keys, and broken links per OKF §11. Org and per-link (#3120)
+   visibility fences apply on every exported node, fact, note, and edge.
 
 The round trip is a test: export, import into an empty organization, export
 again, and compare.

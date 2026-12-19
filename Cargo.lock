@@ -5162,6 +5162,7 @@ dependencies = [
  "jiff 1.0.1",
  "rusqlite",
  "serde",
+ "serde-saphyr",
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
