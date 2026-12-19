@@ -20,6 +20,7 @@ pub mod merge;
 pub mod ontology;
 pub mod projection;
 pub mod query;
+pub mod retrieval;
 pub mod schema;
 pub mod types;
 pub mod write;

@@ -280,6 +280,10 @@ fn view(conn: &Connection, row: &EntityRow) -> UaResult<EntityView> {
     })
 }
 
+pub(crate) fn view_row(conn: &Connection, row: &EntityRow) -> UaResult<EntityView> {
+    view(conn, row)
+}
+
 fn names_payload(
     org_id: &str,
     node_id: &str,
