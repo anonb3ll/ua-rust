@@ -872,7 +872,9 @@ pub fn kg_search(
                         &req.scope,
                         MAX_LEG_CANDIDATES,
                     )? {
-                        if let Some(fv) = facts::visible_edge_fact(conn, org_id, &row, &req.scope)? {
+                        if let Some(fv) =
+                            facts::visible_edge_fact(conn, org_id, &row, as_of.as_deref(), &req.scope)?
+                        {
                             let sl = cache.label_of(&fv.subject_id)?;
                             let ol = cache.label_of(fv.object_id.as_deref().unwrap_or(""))?;
                             let sent = render_fact_sentence(&sl, &fv.predicate, &ol);
@@ -892,7 +894,9 @@ pub fn kg_search(
                         &req.scope,
                         MAX_LEG_CANDIDATES,
                     )? {
-                        if let Some(fv) = facts::visible_literal_fact(conn, org_id, &row, &req.scope)? {
+                        if let Some(fv) =
+                            facts::visible_literal_fact(conn, org_id, &row, as_of.as_deref(), &req.scope)?
+                        {
                             let sl = cache.label_of(&fv.subject_id)?;
                             let val = fv.value.as_ref().map(value_display).unwrap_or_default();
                             let sent = render_fact_sentence(&sl, &fv.predicate, &val);
@@ -946,7 +950,7 @@ pub fn kg_search(
             {
                 continue;
             }
-            if let Some(fv) = facts::visible_literal_fact(conn, org_id, &row, &req.scope)?
+            if let Some(fv) = facts::visible_literal_fact(conn, org_id, &row, as_of.as_deref(), &req.scope)?
                 && !candidate_facts.contains_key(&fv.id)
             {
                 let sl = cache.label_of(&fv.subject_id)?;
@@ -977,7 +981,7 @@ pub fn kg_search(
             {
                 continue;
             }
-            if let Some(fv) = facts::visible_literal_fact(conn, org_id, &row, &req.scope)? {
+            if let Some(fv) = facts::visible_literal_fact(conn, org_id, &row, as_of.as_deref(), &req.scope)? {
                 let sl = cache.label_of(&fv.subject_id)?;
                 let val = fv.value.as_ref().map(value_display).unwrap_or_default();
                 let sent = render_fact_sentence(&sl, &fv.predicate, &val);
@@ -1258,7 +1262,16 @@ pub fn kg_search(
         }
 
         let explain = if req.explain {
-            build_explain(conn, org_id, &entity_view, &seed_set, &ego, &req.scope, &mut cache)?
+            build_explain(
+                conn,
+                org_id,
+                &entity_view,
+                &seed_set,
+                &ego,
+                as_of.as_deref(),
+                &req.scope,
+                &mut cache,
+            )?
         } else {
             None
         };
@@ -1507,7 +1520,7 @@ fn collect_hit_facts(
         {
             continue;
         }
-        let evidence_count = count_visible_live_edge_sources(conn, org_id, &row.id, scope)?;
+        let evidence_count = count_visible_live_edge_sources(conn, org_id, &row.id, as_of, scope)?;
         let predicate =
             pred_names.get(&row.predicate_id).cloned().unwrap_or_else(|| row.predicate_id.clone());
         let ol = cache.label_of(&row.dst_id)?;
@@ -1545,7 +1558,7 @@ fn collect_hit_facts(
         {
             continue;
         }
-        let Some(fv) = facts::visible_literal_fact(conn, org_id, &row, scope)? else { continue };
+        let Some(fv) = facts::visible_literal_fact(conn, org_id, &row, as_of, scope)? else { continue };
         let val_str = fv.value.as_ref().map(value_display).unwrap_or_default();
         let sentence = render_fact_sentence(sub_label, &fv.predicate, &val_str);
         out.push(HitFactSummary {
@@ -1559,7 +1572,7 @@ fn collect_hit_facts(
             world_from: fv.world_from,
             world_to: fv.world_to,
             confidence: fv.confidence,
-            evidence_count: fv.sources.iter().filter(|s| s.closed_at.is_none()).count(),
+            evidence_count: count_live_source_views(&fv.sources, as_of),
             sentence,
         });
         if out.len() >= limit {
@@ -1581,7 +1594,7 @@ fn collect_hit_facts(
         {
             continue;
         }
-        let evidence_count = count_visible_live_edge_sources(conn, org_id, &row.id, scope)?;
+        let evidence_count = count_visible_live_edge_sources(conn, org_id, &row.id, as_of, scope)?;
         let predicate =
             pred_names.get(&row.predicate_id).cloned().unwrap_or_else(|| row.predicate_id.clone());
         let sl = cache.label_of(&row.src_id)?;
@@ -1607,27 +1620,45 @@ fn collect_hit_facts(
     Ok(out)
 }
 
+fn count_live_source_views(sources: &[crate::facts::SourceView], as_of: Option<&str>) -> usize {
+    sources
+        .iter()
+        .filter(|s| match as_of {
+            None => s.closed_at.is_none(),
+            Some(t) => s.closed_at.as_deref().is_none_or(|c| t < c),
+        })
+        .count()
+}
+
 fn count_visible_live_edge_sources(
     conn: &Connection,
     org_id: &str,
     edge_id: &str,
+    as_of: Option<&str>,
     scope: &VisibilityScope,
 ) -> UaResult<usize> {
     let mut n = 0usize;
     for s in kg::sources_for_edge(conn, org_id, edge_id)? {
-        if s.closed_at.is_none() && kg::episode_visible(conn, org_id, &s.episode_id, scope)? {
+        let relevant = as_of.is_none_or(|t| s.created_at.as_str() <= t);
+        let active = match as_of {
+            None => s.closed_at.is_none(),
+            Some(t) => s.closed_at.as_deref().is_none_or(|c| t < c),
+        };
+        if relevant && active && kg::episode_visible(conn, org_id, &s.episode_id, scope)? {
             n += 1;
         }
     }
     Ok(n)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_explain(
     conn: &Connection,
     org_id: &str,
     target: &EntityView,
     seed_set: &HashSet<String>,
     ego: &EgoGraph,
+    as_of: Option<&str>,
     scope: &VisibilityScope,
     cache: &mut EntityCache<'_>,
 ) -> UaResult<Option<SearchExplain>> {
@@ -1687,7 +1718,7 @@ fn build_explain(
     for (from_id, _to_id, eid) in steps {
         if let Some(edge) = ego.edges_by_id.get(&eid) {
             let dir = if edge.src_id == from_id { "out" } else { "in" };
-            hops.push(edge_to_path_hop(conn, org_id, edge, dir, scope, cache)?);
+            hops.push(edge_to_path_hop(conn, org_id, edge, dir, as_of, scope, cache)?);
         }
     }
     let marker = generate_kg_fence_marker();
@@ -1707,10 +1738,11 @@ fn edge_to_path_hop(
     org_id: &str,
     edge: &EligibleEdge,
     direction: &str,
+    as_of: Option<&str>,
     scope: &VisibilityScope,
     cache: &mut EntityCache<'_>,
 ) -> UaResult<PathHop> {
-    let view = facts::visible_edge_fact(conn, org_id, &edge.row, scope)?
+    let view = facts::visible_edge_fact(conn, org_id, &edge.row, as_of, scope)?
         .ok_or_else(|| UaError::not_found("path edge is no longer visible"))?;
     let sub = cache.get(&edge.src_id)?;
     let obj = cache.get(&edge.dst_id)?;
@@ -1873,12 +1905,12 @@ pub fn kg_path(conn: &Connection, req: PathRequest) -> UaResult<PathResult> {
     let mut hops = Vec::new();
     for (step_from, edge) in fwd_steps {
         let dir = if edge.src_id == step_from { "out" } else { "in" };
-        hops.push(edge_to_path_hop(conn, org_id, &edge, dir, &req.scope, &mut cache)?);
+        hops.push(edge_to_path_hop(conn, org_id, &edge, dir, as_of.as_deref(), &req.scope, &mut cache)?);
     }
     let mut cur_b = meet;
     while let Some((next_node, edge)) = bwd_parent.get(&cur_b) {
         let dir = if edge.src_id == cur_b { "out" } else { "in" };
-        hops.push(edge_to_path_hop(conn, org_id, edge, dir, &req.scope, &mut cache)?);
+        hops.push(edge_to_path_hop(conn, org_id, edge, dir, as_of.as_deref(), &req.scope, &mut cache)?);
         cur_b = next_node.clone();
     }
 
@@ -1932,7 +1964,9 @@ pub fn kg_entity_timeline(conn: &Connection, req: TimelineRequest) -> UaResult<T
         {
             continue;
         }
-        let Some(fv) = facts::visible_edge_fact(conn, org_id, &row, &req.scope)? else { continue };
+        let Some(fv) = facts::visible_edge_fact(conn, org_id, &row, as_of.as_deref(), &req.scope)? else {
+            continue;
+        };
         let cp = cache.get(&row.dst_id)?;
         let (cp_ext, cp_label) = match cp {
             Some(e) => (Some(e.external_id.clone()), Some(e.label.unwrap_or(e.external_id))),
@@ -1961,7 +1995,9 @@ pub fn kg_entity_timeline(conn: &Connection, req: TimelineRequest) -> UaResult<T
         {
             continue;
         }
-        let Some(fv) = facts::visible_edge_fact(conn, org_id, &row, &req.scope)? else { continue };
+        let Some(fv) = facts::visible_edge_fact(conn, org_id, &row, as_of.as_deref(), &req.scope)? else {
+            continue;
+        };
         let cp = cache.get(&row.src_id)?;
         let (cp_ext, cp_label) = match cp {
             Some(e) => (Some(e.external_id.clone()), Some(e.label.unwrap_or(e.external_id))),
@@ -1990,7 +2026,9 @@ pub fn kg_entity_timeline(conn: &Connection, req: TimelineRequest) -> UaResult<T
         {
             continue;
         }
-        let Some(fv) = facts::visible_literal_fact(conn, org_id, &row, &req.scope)? else { continue };
+        let Some(fv) = facts::visible_literal_fact(conn, org_id, &row, as_of.as_deref(), &req.scope)? else {
+            continue;
+        };
         entries.push(TimelineEntry {
             direction: "literal".into(),
             fact: fv,
@@ -2113,7 +2151,7 @@ pub fn context_pack_facts(
                 world_from: fv.world_from,
                 world_to: fv.world_to,
                 confidence: fv.confidence,
-                evidence_count: fv.sources.iter().filter(|s| s.closed_at.is_none()).count(),
+                evidence_count: count_live_source_views(&fv.sources, as_of.as_deref()),
                 sentence,
             });
             Ok(())
@@ -2121,18 +2159,18 @@ pub fn context_pack_facts(
 
         for row in kg::list_outgoing_fact_edges(conn, org_id, eid, as_of.as_deref(), None, false, scope, 10)?
         {
-            if let Some(fv) = facts::visible_edge_fact(conn, org_id, &row, scope)? {
+            if let Some(fv) = facts::visible_edge_fact(conn, org_id, &row, as_of.as_deref(), scope)? {
                 push_edge(row, fv, &mut cache)?;
             }
         }
         for row in kg::list_incoming_fact_edges(conn, org_id, eid, as_of.as_deref(), None, false, scope, 10)?
         {
-            if let Some(fv) = facts::visible_edge_fact(conn, org_id, &row, scope)? {
+            if let Some(fv) = facts::visible_edge_fact(conn, org_id, &row, as_of.as_deref(), scope)? {
                 push_edge(row, fv, &mut cache)?;
             }
         }
         for row in kg::list_node_literals(conn, org_id, eid, as_of.as_deref(), None, false, scope, 10)? {
-            if let Some(fv) = facts::visible_literal_fact(conn, org_id, &row, scope)?
+            if let Some(fv) = facts::visible_literal_fact(conn, org_id, &row, as_of.as_deref(), scope)?
                 && seen_facts.insert(fv.id.clone())
             {
                 let val_str = fv.value.as_ref().map(value_display).unwrap_or_default();
@@ -2151,7 +2189,7 @@ pub fn context_pack_facts(
                     world_from: fv.world_from,
                     world_to: fv.world_to,
                     confidence: fv.confidence,
-                    evidence_count: fv.sources.iter().filter(|s| s.closed_at.is_none()).count(),
+                    evidence_count: count_live_source_views(&fv.sources, as_of.as_deref()),
                     sentence,
                 });
             }

@@ -474,7 +474,9 @@ fn collect_snapshot(conn: &Connection, req: &ExportRequest, ontology_only: bool)
     for row in edge_rows {
         let Some(&(sub_ext, sub_label)) = entity_index.get(&row.src_id) else { continue };
         let Some(&(obj_ext, obj_label)) = entity_index.get(&row.dst_id) else { continue };
-        let Some(view) = facts::visible_edge_fact(conn, org_id, &row, &req.scope)? else { continue };
+        let Some(view) = facts::visible_edge_fact(conn, org_id, &row, as_of.as_deref(), &req.scope)? else {
+            continue;
+        };
         if facts_out.len() >= max_facts {
             truncated = true;
             break;
@@ -515,7 +517,10 @@ fn collect_snapshot(conn: &Connection, req: &ExportRequest, ontology_only: bool)
     )?;
     for row in literal_rows {
         let Some(&(sub_ext, sub_label)) = entity_index.get(&row.node_id) else { continue };
-        let Some(view) = facts::visible_literal_fact(conn, org_id, &row, &req.scope)? else { continue };
+        let Some(view) = facts::visible_literal_fact(conn, org_id, &row, as_of.as_deref(), &req.scope)?
+        else {
+            continue;
+        };
         if facts_out.len() >= max_facts {
             truncated = true;
             break;
