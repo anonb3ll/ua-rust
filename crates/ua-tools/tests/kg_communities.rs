@@ -262,6 +262,32 @@ async fn community_leak_fences_and_scheduled_pass() {
         })
         .unwrap();
 
+    // A fact whose only source is a closed private episode must also be
+    // excluded (closed sources decide visibility when no source is live).
+    let closed_a = upsert(&reg, &hub, &op, "Actor", "closed-actor-c").await;
+    let closed_b = upsert(&reg, &hub, &op, "Service", "closed-service-d").await;
+    let closed_fact = assert_fact(&reg, &hub, &op, &closed_a, "owns", &closed_b, 0.99).await;
+    hub.db()
+        .write(|tx| {
+            let now = ua_core::time::now();
+            tx.execute(
+                "INSERT INTO graph_nodes (id, org_id, kind, external_id, visibility, team_id, \
+                 owner_type, owner_id, asserted_by, asserted_by_kind, source_kind, source_ref, \
+                 meta_json, created_at, updated_at) \
+                 VALUES ('ep-priv-closed', ?1, 'episode', 'memory:hidden:2', 'private', NULL, \
+                 'agent', 'builder-1', 'builder-1', 'agent', 'tool', 'test', '{}', ?2, ?2)",
+                rusqlite::params![DEFAULT_ORG, now],
+            )?;
+            tx.execute(
+                "INSERT INTO graph_edge_sources (id, org_id, edge_id, episode_id, span_json, \
+                 extractor, extractor_version, confidence, closed_at, created_at) \
+                 VALUES ('src-priv-closed', ?1, ?2, 'ep-priv-closed', '{}', 'structural', '1', 0.99, ?3, ?3)",
+                rusqlite::params![DEFAULT_ORG, closed_fact, now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
     let rep = rebuild(&hub, &ua_core::time::now());
     assert!(rep.rebuilt, "{rep:?}");
     // Only alice+alpha have an org-visible, org-sourced fact: one two-member
@@ -313,6 +339,7 @@ async fn community_leak_fences_and_scheduled_pass() {
         .unwrap();
     assert!(!all_text.contains("secret-"), "private entity leaked into rebuilt summaries");
     assert!(!all_text.contains("hidden-"), "hidden-sourced fact leaked into rebuilt summaries");
+    assert!(!all_text.contains("closed-"), "closed-private-source fact leaked into rebuilt summaries");
     assert!(all_text.contains("alice") || all_text.contains("project-"), "{all_text}");
     // Hidden entities never receive a live member_of edge.
     let hidden_member: i64 = hub

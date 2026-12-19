@@ -90,9 +90,10 @@ pub fn org_visible_fact_graph(
            AND e.src_id != e.dst_id \
            AND NOT EXISTS ( \
                SELECT 1 FROM graph_edge_sources so \
-               JOIN graph_nodes ep ON ep.org_id = so.org_id AND ep.id = so.episode_id \
+               LEFT JOIN graph_nodes ep ON ep.org_id = so.org_id AND ep.id = so.episode_id \
                WHERE so.org_id = e.org_id AND so.edge_id = e.id AND so.closed_at IS NULL \
-                 AND ep.visibility != 'org' \
+                 AND (ep.id IS NULL OR ep.kind != 'episode' OR ep.visibility != 'org' \
+                      OR ep.archived_at IS NOT NULL) \
            ) \
            AND ( \
                NOT EXISTS ( \
@@ -103,7 +104,20 @@ pub fn org_visible_fact_graph(
                    SELECT 1 FROM graph_edge_sources sv \
                    JOIN graph_nodes ep ON ep.org_id = sv.org_id AND ep.id = sv.episode_id \
                    WHERE sv.org_id = e.org_id AND sv.edge_id = e.id AND sv.closed_at IS NULL \
-                     AND ep.visibility = 'org' AND ep.archived_at IS NULL \
+                     AND ep.kind = 'episode' AND ep.visibility = 'org' AND ep.archived_at IS NULL \
+               ) \
+           ) \
+           AND ( \
+               EXISTS ( \
+                   SELECT 1 FROM graph_edge_sources sl \
+                   WHERE sl.org_id = e.org_id AND sl.edge_id = e.id AND sl.closed_at IS NULL \
+               ) \
+               OR NOT EXISTS ( \
+                   SELECT 1 FROM graph_edge_sources sc \
+                   LEFT JOIN graph_nodes ep ON ep.org_id = sc.org_id AND ep.id = sc.episode_id \
+                   WHERE sc.org_id = e.org_id AND sc.edge_id = e.id \
+                     AND (ep.id IS NULL OR ep.kind != 'episode' OR ep.visibility != 'org' \
+                          OR ep.archived_at IS NOT NULL) \
                ) \
            ) \
          ORDER BY e.id ASC LIMIT ?2",

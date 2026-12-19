@@ -499,7 +499,9 @@ fingerprint and is a no-op (no writes, no event). The scheduled job runs when
 `mode = "global"` adds the community leg (`legs.community_leg`:
 `applied` | `no_communities` | `no_matching_seeds`; `skipped_local` in local
 mode and `skipped_as_of` for historical `as_of` reads), returns each seed community's summary fenced as untrusted data, and
-fuses its members into RRF.
+fuses its members into RRF. Summaries reflect the most recent rebuild: with
+`kg_communities_interval_s = 0` they stay as of that run until the job runs
+again.
 
 ## Governance and security
 
