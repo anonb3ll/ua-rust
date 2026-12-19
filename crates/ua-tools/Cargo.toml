@@ -20,7 +20,8 @@ embeddings = ["ua-memory/embeddings"]
 # Same local semantic search loading ONNX Runtime dynamically (`ort/load-dynamic`).
 embeddings-dynamic = ["ua-memory/embeddings-dynamic"]
 # Code intelligence with tree-sitter: `fs_index_symbols`, `fs_list_symbols`,
-# `fs_search_symbols`, `fs_repo_map`, `fs_query_ast`.
+# `fs_search_symbols`, `fs_repo_map`, `fs_query_ast`, `fs_index_status`,
+# `fs_reference_candidates`.
 code-intel = [
     "dep:tree-sitter",
     "dep:tree-sitter-rust",

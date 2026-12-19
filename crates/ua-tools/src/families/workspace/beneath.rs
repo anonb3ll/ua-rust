@@ -39,11 +39,14 @@ use std::fs::File;
 use std::io;
 use std::path::{Component, Path};
 
-/// The file type and size of an entry, read without following a symlink.
+/// The file type, size and modification time of an entry, read without
+/// following a symlink. `mtime_ns` is nanoseconds since the Unix epoch, or 0
+/// when the platform cannot report it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Entry {
     pub kind: Kind,
     pub len: u64,
+    pub mtime_ns: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,7 +287,11 @@ mod imp {
                 fs::statat(open_dir(root, parent, false)?, *leaf, AtFlags::SYMLINK_NOFOLLOW)?
             }
         };
-        Ok(Entry { kind: kind_of(st.st_mode), len: st.st_size as u64 })
+        Ok(Entry {
+            kind: kind_of(st.st_mode),
+            len: st.st_size as u64,
+            mtime_ns: st.st_mtime.saturating_mul(1_000_000_000).saturating_add(st.st_mtime_nsec as i64),
+        })
     }
 
     /// The names in the directory `dir` beneath `root` (not `.` or `..`).
@@ -334,7 +341,14 @@ mod imp {
         /// symlink, returning `None` when absent.
         pub(crate) fn stat_leaf(&self) -> io::Result<Option<Entry>> {
             match fs::statat(&self.fd, &self.leaf, AtFlags::SYMLINK_NOFOLLOW) {
-                Ok(st) => Ok(Some(Entry { kind: kind_of(st.st_mode), len: st.st_size as u64 })),
+                Ok(st) => Ok(Some(Entry {
+                    kind: kind_of(st.st_mode),
+                    len: st.st_size as u64,
+                    mtime_ns: st
+                        .st_mtime
+                        .saturating_mul(1_000_000_000)
+                        .saturating_add(st.st_mtime_nsec as i64),
+                })),
                 Err(Errno::NOENT) => Ok(None),
                 Err(e) => Err(e.into()),
             }
@@ -406,7 +420,15 @@ mod portable {
         } else {
             Kind::Other
         };
-        Ok(Entry { kind, len: m.len() })
+        Ok(Entry { kind, len: m.len(), mtime_ns: portable_mtime_ns(&m) })
+    }
+
+    fn portable_mtime_ns(m: &std::fs::Metadata) -> i64 {
+        m.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+            .unwrap_or(0)
     }
 
     pub(crate) fn read_dir(root: &Path, dir: &Path) -> io::Result<Vec<OsString>> {
@@ -451,7 +473,7 @@ mod portable {
                     } else {
                         Kind::Other
                     };
-                    Ok(Some(Entry { kind, len: m.len() }))
+                    Ok(Some(Entry { kind, len: m.len(), mtime_ns: portable_mtime_ns(&m) }))
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(e),
@@ -539,7 +561,9 @@ mod tests {
         assert_eq!(read_all(open_file(&t.root, &target).unwrap()), "one+two");
         Parent::open(&t.root, &target, false).unwrap().write(b"three", false).unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "three");
-        assert_eq!(stat(&t.root, &target).unwrap(), Entry { kind: Kind::File, len: 5 });
+        let entry = stat(&t.root, &target).unwrap();
+        assert_eq!((entry.kind, entry.len), (Kind::File, 5));
+        assert!(entry.mtime_ns > 0);
         assert_eq!(stat(&t.root, &t.root).unwrap().kind, Kind::Dir);
         let mut names = read_dir(&t.root, &t.root.join("x/y")).unwrap();
         names.sort();

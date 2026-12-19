@@ -1,9 +1,10 @@
 # Code intelligence
 
-Status: **design, with the first structural-query slice implemented**. This
-document is the contract for the code-intelligence tools an agent calls through
-the hub. It is not an editor design: the hub exposes read-only answers about
-code; a person's editor and terminal stay outside the hub.
+Status: **design, with the structural-query and qualified symbol-index slices
+implemented**. This document is the contract for the code-intelligence tools
+an agent calls through the hub. It is not an editor design: the hub exposes
+read-only answers about code; a person's editor and terminal stay outside the
+hub.
 
 ## Why this exists
 
@@ -54,7 +55,7 @@ from text search and presented as semantic truth.
 | Layer | Question it answers | Where it runs | Status |
 |---|---|---|---|
 | Syntax / structural | What is the syntax tree shaped like? | Hub or workspace host, in-process tree-sitter | `fs_query_ast` implemented; `fs_index_symbols` already existed |
-| Symbol index | Where are declarations, and later qualified names and reference candidates? | Hub SQLite today; moves to the node with the executor split | v1 exists (`code_symbols`); v2 planned |
+| Symbol index | Where are declarations, and later qualified names and reference candidates? | Hub SQLite today; moves to the node with the executor split | v2 implemented (`fs_index_status`, `fs_reference_candidates`); language-server answers remain planned |
 | Language server | What are the exact definitions, references, implementations, types and diagnostics? | Workspace host / node only | Planned, after the node executor supports long-lived workspace services |
 | Semantic search | Which code means something close to this query? | Hub with local embeddings (optional feature) | Planned; reuse the existing embedding stack |
 
@@ -81,28 +82,38 @@ A failed or partial file is reported, never silently treated as empty.
 
 ### 2. Symbol index
 
-The current index stores declarations (`symbol_name`, kind, parent, signature,
-docstring, line) per organization and workspace. It is rebuilt for a path with
-a sync fail-safe, and `fs_repo_map` ranks indexed files for a repository map.
+The index stores declarations (`symbol_name`, `qualified_name`, kind, parent,
+signature, docstring, line) per organization and workspace. It is built for a
+path with a sync fail-safe, and `fs_repo_map` ranks indexed files for a
+repository map.
 
-The next version adds:
+Version 2 adds:
 
-- **Qualified names.** Names resolved through the file's module, package, type
-  and imports (for example `server.Handler.ServeHTTP`) rather than only the
-  short declaration name. Search prefers an exact qualified match, then a
-  suffix match, then a substring match.
-- **Reference candidates.** The first occurrence of a symbol name per file and
-  kind, tied to its definition, so "where is this used?" has a starting set
-  before a language server answers exactly.
-- **File records.** Modification time and the files that contributed a name,
-  so a re-index replaces only changed files and reports unchanged files
-  counted, not reparsed.
-- **Index status.** A read tool reports the indexed paths, last index time,
-  language coverage, and files skipped or degraded.
+- **Qualified names.** Path-derived module or package qualifiers plus the
+  enclosing type (for example `app.inventory.Inventory.count`,
+  `main.Server.Start`, `web.shapes.Circle.area`), not only the short
+  declaration name. Search matches short or qualified names and prefers exact
+  short-name and qualified matches first, then prefix and substring matches.
+- **Reference candidates.** A bounded syntactic map of the first occurrence of
+  each identifier name per file and occurrence kind (`definition` or
+  `reference`), exposed by `fs_reference_candidates`. It is a starting set, not
+  a resolved reference list.
+- **File records.** Each indexed file stores its size, modification time,
+  content hash and counts, so a re-index parses and replaces only changed
+  files, leaves unchanged files untouched, removes rows for deleted files, and
+  reports all three counts. Parsing and deleting rows for one file is guarded
+  against mass removal across the indexed scope (the whole workspace or prefix),
+  so moving or deleting one large file does not trip the fail-safe; a file
+  with a syntax error keeps its last successfully indexed rows and is reported
+  as degraded instead of being treated as deleted.
+- **Index status.** `fs_index_status` reports indexed files, stored symbols
+  and reference candidates, files whose old rows lack a file record, files
+  with truncated reference maps and the latest index time. It reads the
+  database only and does not claim the filesystem is unchanged.
 
 The index is a navigation aid, not a compiler database. It never claims to
-know inferred types, visibility or build configuration; those answers require
-the language-server layer.
+know inferred types, visibility, import aliases or build configuration; those
+answers require the language-server layer.
 
 ### 3. Language server backend (node only)
 
@@ -151,8 +162,9 @@ workspace; deleting the index returns the tool to `unavailable` until rebuilt.
 | `fs_list_symbols` | read-only | index/syntax | existing |
 | `fs_search_symbols` | read-only | index | existing; semantic flag reports unavailability |
 | `fs_repo_map` | read-only (may build the index) | index | existing |
-| `fs_query_ast` | read-only | syntax | **this slice** |
-| `fs_index_status` | read-only | index | planned |
+| `fs_query_ast` | read-only | syntax | implemented |
+| `fs_index_status` | read-only | index | implemented (v2) |
+| `fs_reference_candidates` | read-only | index | implemented (v2; syntactic candidates) |
 | `fs_definition`, `fs_references`, `fs_implementations` | read-only | language server | planned |
 | `fs_symbol_info`, `fs_diagnostics` | read-only | language server | planned |
 | `fs_semantic_code_search` | read-only | embeddings | planned |
@@ -184,14 +196,16 @@ until it is registered and listed in this document as implemented.
 
 ## Slice plan
 
-1. **Structural query slice (implemented here).** `fs_query_ast` over the five
+1. **Structural query slice (implemented).** `fs_query_ast` over the five
    compiled grammars, sandboxed, bounded, read-only, with tests for query
    captures, language/path errors, truncation and symlink/FIFO safety. Profile
    and build-feature reporting updated.
-2. **Symbol index v2.** Qualified names, reference candidates, file mtime
-   records and index status. Schema migration part, tenant triggers, sync guard
-   compatibility, crash-safe rebuild, tests for rename/add/delete and stale
-   rows. No new process execution.
+2. **Symbol index v2 (implemented).** Qualified names, reference candidates,
+   per-file content-hash and mtime records, incremental re-index and index
+   status. Schema parts `code.v2.index`, `code.v2.qualified_names` and
+   `organization.v1.tools.code_v2`; tenant triggers, sync guard on affected
+   files, tests for qualification, references, unchanged/changed/deleted files
+   and stale rows. No new process execution.
 3. **Language-server broker (node).** Design note first for the node service
    protocol and lifecycle; then read-only definition/references/hover/
    diagnostics tools. Requires the node executor's long-lived service support.

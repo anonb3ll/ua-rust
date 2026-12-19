@@ -100,7 +100,7 @@ cargo build --release --features embeddings                          # add seman
 
 | Feature | Default | Enables | Without it |
 |---|---|---|---|
-| `code-intel` | on | tree-sitter code tools: `fs_index_symbols`, `fs_list_symbols`, `fs_search_symbols`, `fs_repo_map`, `fs_query_ast` | Those tools are not registered. |
+| `code-intel` | on | tree-sitter code tools: `fs_index_symbols`, `fs_list_symbols`, `fs_search_symbols`, `fs_repo_map`, `fs_query_ast`, `fs_index_status`, `fs_reference_candidates` | Those tools are not registered. |
 | `readability` | on | dom_smoothie article extraction in `web_fetch` and `dash_view` | The whole page is converted (`extraction: "full-page"`). |
 | `mcp-gateway` | on | `mcp_gateway`, the client for downstream MCP servers | `mcp_server_register` refuses. |
 | `mcp-server` | on | The hub's own MCP server: `/mcp` and `ua mcp` | `ua serve` serves the JSON API and UI only, and warns at startup. |
