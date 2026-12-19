@@ -580,3 +580,75 @@ pub fn sync_vault_for_hub(
     let max_live = cfg.graph_max_live_edges_per_node;
     hub.db().write(|tx| sync_vault_graph(tx, &v, force, max_nodes, max_edges, max_live))
 }
+
+/// Read Markdown notes from the configured vault for KG episode ingestion
+/// (`(rel_path, title, content)`), strictly confined beneath `vault_path`.
+/// When `only_paths` is `Some`, reads only those vault-relative paths; when
+/// `None`, scans up to `limit` notes under the vault root.
+pub(crate) fn read_vault_notes_for_kg(
+    cfg: &ua_core::Config,
+    only_paths: Option<&[String]>,
+    limit: usize,
+) -> UaResult<Vec<(String, String, String)>> {
+    let Some(path) = cfg.vault_path.as_ref().filter(|p| !p.as_os_str().is_empty()) else {
+        return Err(ua_core::UaError::denied(
+            "vault_not_configured",
+            "the vault is not configured; set vault_path (UA_VAULT_PATH) to a Markdown vault root",
+        ));
+    };
+    let root = path.canonicalize().map_err(|_| {
+        ua_core::UaError::not_found(
+            "the configured vault root does not exist on this host; create it or fix vault_path",
+        )
+    })?;
+    if !root.is_dir() {
+        return Err(ua_core::UaError::invalid("the configured vault root is not a directory"));
+    }
+    let mut out = Vec::new();
+    match only_paths {
+        Some(paths) => {
+            for raw in paths.iter().take(limit) {
+                let p = ua_core::safety::resolve_in_vault(raw, &root, &cfg.vault_write_dirs, false)?;
+                let Some(content) = read_text_lossy(&root, &p, SEARCH_FILE_MAX_BYTES) else {
+                    return Err(ua_core::UaError::not_found(format!("vault note not found: {raw}")));
+                };
+                let rel = p.strip_prefix(&root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                let title = note_title(&content, &stem(&p));
+                out.push((rel, title, content));
+            }
+        }
+        None => {
+            // Walk deterministically via ignore::WalkBuilder with hidden skipped,
+            // matching `Vault::notes_under`.
+            let mut files = Vec::new();
+            for entry in ignore::WalkBuilder::new(&root)
+                .hidden(true)
+                .git_ignore(false)
+                .git_global(false)
+                .git_exclude(false)
+                .build()
+                .flatten()
+            {
+                if entry.file_type().is_some_and(|t| t.is_file()) {
+                    let p = entry.into_path();
+                    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) {
+                        files.push(p);
+                    }
+                }
+            }
+            files.sort();
+            for p in files.into_iter().take(limit) {
+                let Some(content) = read_text_lossy(&root, &p, SEARCH_FILE_MAX_BYTES) else {
+                    continue;
+                };
+                let rel = p.strip_prefix(&root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                if rel.is_empty() || rel.len() > ua_graph::types::EXTERNAL_ID_MAX_BYTES {
+                    continue;
+                }
+                let title = note_title(&content, &stem(&p));
+                out.push((rel, title, content));
+            }
+        }
+    }
+    Ok(out)
+}

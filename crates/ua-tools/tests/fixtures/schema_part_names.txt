@@ -217,3 +217,5 @@ kg.v3.facts
 organization.v1.kg_facts
 kg.v4.merges
 organization.v1.kg_merges
+kg.v4.ingest
+organization.v1.kg_ingest

@@ -630,7 +630,12 @@ the C1 benchmark floor is re-run on the PR.
   `organization.v1.kg_facts` tenant triggers; K2b adds `kg_merge_moves`
   (`kg.v4.merges`, `organization.v1.kg_merges`); an entity fact uses
   `graph_edges(kind = 'fact')` with `assertion_scope = predicate_id` so
-  distinct predicates between the same endpoints coexist.
+  distinct predicates between the same endpoints coexist. K4 ships
+  `kg_ingest_log` in `kg.v4.ingest` with `organization.v1.kg_ingest`,
+  `episode` nodes (`<source_kind>:<source_id>:<hash>`) linked via domain-owned
+  `derived_from` edges, the `kg_ingest` tool, and the optional scheduled
+  structural ingester (`kg_ingest_interval_s`, default `0`; hourly cap
+  `kg_ingest_max_episodes_per_hour`, default `200`).
 - `GraphRepo` gains the matching primitives; `ua-graph` keeps the
   algorithms. A second backend (graph.md) maps the new columns one to one.
 

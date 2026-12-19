@@ -17,6 +17,7 @@ pub mod communities;
 pub mod entity;
 pub mod extract;
 pub mod facts;
+pub mod ingest;
 pub mod interchange;
 pub mod merge;
 pub mod ontology;
