@@ -75,6 +75,8 @@ pub fn people_parts() -> Vec<&'static str> {
     names.push(ua_store::kg::ALIASES_TENANT_PART.name);
     names.push(ua_store::kg::FACTS_SCHEMA.name);
     names.push(ua_store::kg::FACTS_TENANT_PART.name);
+    names.push(ua_store::kg::MERGES_SCHEMA.name);
+    names.push(ua_store::kg::MERGES_TENANT_PART.name);
     names.push(ua_store::kg::INGEST_SCHEMA.name);
     names.push(ua_store::kg::INGEST_TENANT_PART.name);
     names

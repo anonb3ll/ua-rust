@@ -17,6 +17,7 @@ pub mod entity;
 pub mod extract;
 pub mod facts;
 pub mod ingest;
+pub mod merge;
 pub mod ontology;
 pub mod projection;
 pub mod query;

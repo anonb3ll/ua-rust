@@ -14,6 +14,12 @@
 //! - `kg_entity_upsert`: resolve a described entity to an existing one (by
 //!   key, then by exact name within the class) or create it.
 //!
+//! Slice K2b, merges (reviewer authority, as for `kg_fact_review`):
+//!
+//! - `kg_entity_merge`: fold one entity into another (names, facts and a
+//!   `same_as` edge; reversible).
+//! - `kg_entity_unmerge`: undo a merge.
+//!
 //! Every call binds `org_id` from `ctx.caller.org_id`; no argument names an
 //! organization.
 
@@ -29,6 +35,7 @@ use ua_graph::facts::{
 use ua_graph::ingest::{
     self, EpisodeIngestReport, EpisodeSourceKind, IngestEpisodeRequest, MAX_EPISODES_PER_CALL,
 };
+use ua_graph::merge::{self, MergeRequest, UnmergeRequest};
 use ua_graph::ontology::{
     self, Cardinality, ClassDraft, DefinitionKind, Lifecycle, ListFilter, PredicateDraft, Writer,
 };
@@ -56,6 +63,8 @@ pub fn schema_parts() -> Vec<Part> {
         ua_store::kg::ALIASES_TENANT_PART.into(),
         ua_store::kg::FACTS_SCHEMA.into(),
         ua_store::kg::FACTS_TENANT_PART.into(),
+        ua_store::kg::MERGES_SCHEMA.into(),
+        ua_store::kg::MERGES_TENANT_PART.into(),
         ua_store::kg::INGEST_SCHEMA.into(),
         ua_store::kg::INGEST_TENANT_PART.into(),
     ]
@@ -322,6 +331,83 @@ async fn handle_entity_upsert(ctx: ToolCtx, a: EntityUpsertArgs) -> UaResult<Val
                 return Err(err);
             }
             Ok(json!(res))
+        })
+        .await
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EntityMergeArgs {
+    /// The entity that stays: node id or external id `<Class>:<ULID>`.
+    pub survivor: String,
+    /// The entity folded into it: node id or external id. Its id keeps resolving, to the survivor.
+    pub merged: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EntityUnmergeArgs {
+    /// The merged entity to restore: node id or external id.
+    pub entity: String,
+}
+
+/// Reviewer authority for a merge or unmerge: operator, or an organization
+/// owner/admin person session, re-read inside the transaction (as for
+/// `kg_fact_review`).
+fn require_curator(tx: &ua_store::WriteTx<'_>, ctx: &ToolCtx, org_id: &str) -> UaResult<()> {
+    ua_org::authz::require_org_operator(
+        tx,
+        ctx.hub.cfg(),
+        &ctx.caller,
+        ua_org::authz::OrgRole::OrgAdmin,
+        org_id,
+    )
+    .map(|_| ())
+}
+
+async fn handle_entity_merge(ctx: ToolCtx, a: EntityMergeArgs) -> UaResult<Value> {
+    let (principal, kind) = verified_writer(&ctx)?;
+    let req = MergeRequest {
+        org_id: ctx.caller.org_id.clone(),
+        survivor: a.survivor,
+        merged: a.merged,
+        writer: EntityWriter {
+            principal,
+            kind,
+            source_kind: SourceKind::Tool,
+            source_ref: "kg_entity_merge".into(),
+        },
+        scope: caller_scope(&ctx),
+    };
+    let ctx2 = ctx.clone();
+    ctx.hub
+        .db()
+        .write_async(move |tx| {
+            require_curator(tx, &ctx2, &req.org_id)?;
+            Ok(json!(merge::merge(tx, req)?))
+        })
+        .await
+}
+
+async fn handle_entity_unmerge(ctx: ToolCtx, a: EntityUnmergeArgs) -> UaResult<Value> {
+    let (principal, kind) = verified_writer(&ctx)?;
+    let req = UnmergeRequest {
+        org_id: ctx.caller.org_id.clone(),
+        entity: a.entity,
+        writer: EntityWriter {
+            principal,
+            kind,
+            source_kind: SourceKind::Tool,
+            source_ref: "kg_entity_unmerge".into(),
+        },
+        scope: caller_scope(&ctx),
+    };
+    let ctx2 = ctx.clone();
+    ctx.hub
+        .db()
+        .write_async(move |tx| {
+            require_curator(tx, &ctx2, &req.org_id)?;
+            Ok(json!(merge::unmerge(tx, req)?))
         })
         .await
 }
@@ -1018,6 +1104,22 @@ pub fn register(r: &mut Registry) {
             "kg_entity_upsert",
             "Resolve a described entity in the caller's organization, or create it. A live key names the entity outright; otherwise exactly one visible entity of the same class with the same normalised label or alias is a match. A match gains the names it lacked; otherwise a new entity is created, and same-class entities whose names matched are returned as `candidates` to merge. Returns {entity, tier, created, names_added, candidates}.",
             handle_entity_upsert,
+        )
+        .family(FAMILY),
+    );
+    r.add(
+        tool(
+            "kg_entity_merge",
+            "Merge one knowledge-graph entity of the caller's organization into another. Needs reviewer authority (operator, or an organization owner/admin). Both must be visible, of related classes, with the same visibility; every fact moved must be visible to the caller (`merge_scope_denied` otherwise). Writes a `same_as` edge, points the merged entity at the survivor (its ids keep resolving there), moves its names and its facts (closed and re-written with their sources). Reversible with `kg_entity_unmerge`. Returns {merge_id, survivor_id, merged_id, names_moved, facts_moved, literals_moved, facts_closed, collapsed}.",
+            handle_entity_merge,
+        )
+        .family(FAMILY),
+    );
+    r.add(
+        tool(
+            "kg_entity_unmerge",
+            "Undo the merge of a knowledge-graph entity in the caller's organization. Needs reviewer authority (operator, or an organization owner/admin). Closes the `same_as` edge and writes the entity's names and facts back on it as new rows; facts closed since the merge stay closed, and facts asserted on the survivor since stay there. Returns {merge_id, entity_id, survivor_id, names_restored, facts_restored, literals_restored, facts_kept_closed, redirects_restored}.",
+            handle_entity_unmerge,
         )
         .family(FAMILY),
     );
