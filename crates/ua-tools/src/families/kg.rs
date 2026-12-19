@@ -33,6 +33,7 @@ use ua_graph::entity::{self, EntityInput, EntityWriter, ResolveRequest};
 use ua_graph::facts::{
     self, AssertFactRequest, FactWriter, ReadFactsRequest, ReviewFactRequest, SourceInput,
 };
+use ua_graph::interchange::{self, ExportFormat, ExportRequest, ImportFormat, ImportPayload, ImportRequest};
 use ua_graph::merge::{self, MergeRequest, UnmergeRequest};
 use ua_graph::ontology::{
     self, Cardinality, ClassDraft, DefinitionKind, Lifecycle, ListFilter, PredicateDraft, Writer,
@@ -518,6 +519,7 @@ async fn handle_fact_assert(ctx: ToolCtx, a: FactAssertArgs) -> UaResult<Value> 
                     value: a.literal,
                     world_from: a.world_from,
                     world_to: a.world_to,
+                    valid_from: None,
                     confidence: a.confidence,
                     sources,
                     writer,
@@ -613,7 +615,7 @@ pub struct KgSearchArgs {
     pub world_at: Option<String>,
     /// Optional record-time view (RFC 3339): facts believed at that instant.
     pub as_of: Option<String>,
-    /// `"local"` (default) or `"global"` (reports community leg status until K8).
+    /// `"local"` (default) or `"global"` (adds live community summaries and their member entities).
     pub mode: Option<String>,
     /// Include proposed facts in addition to active ones (default `false`).
     #[serde(default)]
@@ -663,6 +665,44 @@ pub struct KgEntityTimelineArgs {
     pub include_proposed: bool,
     /// Maximum facts returned, 1-200 (default 100).
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KgExportArgs {
+    /// Output format: `jsonld` (default), `ossie_json`, `ossie_yaml` (Apache Ossie 0.1.1 vocabulary), or `turtle` (export-only).
+    pub format: Option<String>,
+    /// Optional published class name; scopes export to that class and its subclasses.
+    pub class: Option<String>,
+    /// Include proposed facts in addition to active facts (default `false`).
+    #[serde(default)]
+    pub include_proposed: bool,
+    /// Optional record-time view (RFC 3339).
+    pub as_of: Option<String>,
+    /// Optional world-time view (RFC 3339).
+    pub world_at: Option<String>,
+    /// Maximum entities to export, 1-5000 (default 1000).
+    pub max_entities: Option<usize>,
+    /// Maximum facts to export, 1-10000 (default 2000).
+    pub max_facts: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KgImportArgs {
+    /// Input format: `jsonld` (default) or `jsonl` (`class`, `predicate`, `entity`, `alias`, `fact` records).
+    pub format: Option<String>,
+    /// Payload to import: a JSON-LD object (or JSON string) for `jsonld`, or a newline-delimited JSON string for `jsonl`.
+    pub data: Value,
+    /// Dry-run first (default `true`): validate and report created/merged/dropped counts without writing anything.
+    pub dry_run: Option<bool>,
+    /// Publish custom ontology definitions carried by the import before importing entities/facts (default `false`; requires operator authority).
+    #[serde(default)]
+    pub publish_ontology: bool,
+    /// Optional batch reference recorded on `source_ref` (default `"kg_import"`).
+    pub source_ref: Option<String>,
+    /// Default visibility for imported entities without an explicit visibility: `org` (default) or `private`.
+    pub visibility: Option<String>,
 }
 
 struct MemoryEmbedderScorer {
@@ -784,6 +824,111 @@ async fn handle_entity_timeline(ctx: ToolCtx, a: KgEntityTimelineArgs) -> UaResu
         .await
 }
 
+async fn handle_export(ctx: ToolCtx, a: KgExportArgs) -> UaResult<Value> {
+    let format = match a.format.as_deref() {
+        None => ExportFormat::JsonLd,
+        Some(f) => ExportFormat::parse(f)?,
+    };
+    let org_id = ctx.caller.org_id.clone();
+    let scope = caller_scope(&ctx);
+    ctx.hub
+        .db()
+        .read_async(move |conn| {
+            let out = interchange::export_graph(
+                conn,
+                ExportRequest {
+                    org_id,
+                    format,
+                    class: a.class,
+                    include_proposed: a.include_proposed,
+                    as_of: a.as_of,
+                    world_at: a.world_at,
+                    scope,
+                    max_entities: a.max_entities,
+                    max_facts: a.max_facts,
+                },
+            )?;
+            Ok(json!(out))
+        })
+        .await
+}
+
+async fn handle_import(ctx: ToolCtx, a: KgImportArgs) -> UaResult<Value> {
+    let format = match a.format.as_deref() {
+        None => ImportFormat::JsonLd,
+        Some(f) => ImportFormat::parse(f)?,
+    };
+    let (principal, kind) = verified_writer(&ctx)?;
+    let default_visibility = match a.visibility.as_deref().map(str::trim) {
+        None | Some("") | Some("org") => Visibility::Org,
+        Some("private") => Visibility::Private,
+        Some(other) => {
+            return Err(UaError::invalid(format!(
+                "visibility must be \"org\" or \"private\", not {other:?}"
+            )));
+        }
+    };
+    let (owner_type, owner_id) = match verified_label(&ctx.caller) {
+        Some(label) => {
+            let owner = if person(&ctx.caller) { OwnerType::Human } else { OwnerType::Agent };
+            (Some(owner), Some(label.to_string()))
+        }
+        None => (None, None),
+    };
+    if default_visibility == Visibility::Private && owner_id.is_none() {
+        return Err(UaError::denied(
+            "unverified_identity",
+            "private imported entities need a verified caller",
+        ));
+    }
+    let payload = match a.data {
+        Value::String(s) => ImportPayload::Text(s),
+        other => ImportPayload::Json(other),
+    };
+    let dry_run = a.dry_run.unwrap_or(true);
+    let org_id = ctx.caller.org_id.clone();
+    let scope = caller_scope(&ctx);
+    let max_nodes_per_org = ctx.hub.cfg().graph_max_nodes_per_org;
+    let ctx2 = ctx.clone();
+    ctx.hub
+        .db()
+        .write_async(move |tx| {
+            let curator = ua_org::authz::require_org_operator(
+                tx,
+                ctx2.hub.cfg(),
+                &ctx2.caller,
+                ua_org::authz::OrgRole::OrgAdmin,
+                &org_id,
+            )
+            .is_ok();
+            let can_publish_ontology =
+                ua_org::authz::require_org_operator_authority(tx, ctx2.hub.cfg(), &ctx2.caller, &org_id)
+                    .is_ok();
+            let report = interchange::import_graph(
+                tx,
+                ImportRequest {
+                    org_id: org_id.clone(),
+                    format,
+                    payload,
+                    dry_run,
+                    publish_ontology: a.publish_ontology,
+                    source_ref: a.source_ref,
+                    default_visibility,
+                    owner_type,
+                    owner_id,
+                    writer_principal: principal,
+                    writer_kind: kind,
+                    scope,
+                    curator,
+                    can_publish_ontology,
+                    max_nodes_per_org,
+                },
+            )?;
+            Ok(json!(report))
+        })
+        .await
+}
+
 pub fn register(r: &mut Registry) {
     r.add(
         tool(
@@ -894,5 +1039,22 @@ pub fn register(r: &mut Registry) {
         )
         .family(FAMILY)
         .read_only(),
+    );
+    r.add(
+        tool(
+            "kg_export",
+            "Export the caller organization's (or a single class subtree's) published ontology, visible entities, live aliases/keys, visible bitemporal facts and visible evidence references as JSON-LD (with PROV-O provenance), Apache Ossie 0.1.1 vocabulary YAML/JSON (`ossie_yaml` / `ossie_json`), or RDF Turtle (`turtle`, export-only). Strictly honors entity and source visibility.",
+            handle_export,
+        )
+        .family(FAMILY)
+        .read_only(),
+    );
+    r.add(
+        tool(
+            "kg_import",
+            "Import knowledge-graph records from JSON-LD (`jsonld`) or newline-delimited JSON (`jsonl` with `class`, `predicate`, `entity`, `alias`, `fact` records) into the caller's organization. Defaults to `dry_run = true` and returns `{dry_run, format, created, merged, dropped, warnings}`. Resolves entities via tiers 1-2, stamps `source_kind = 'import'`, accepts historical `valid_from <= now`, and requires operator authority plus `publish_ontology = true` to publish custom ontology definitions.",
+            handle_import,
+        )
+        .family(FAMILY),
     );
 }

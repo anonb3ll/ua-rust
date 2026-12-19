@@ -24,15 +24,18 @@ touched; CI runs the whole workspace (`cargo nextest run --workspace`).
 | Crate | Holds | Rule |
 |---|---|---|
 | `ua-core` | Config, identity, session profiles (`profiles.rs`, `profiles.json`), errors, sandbox resolvers | No I/O beyond reading config. |
-| `ua-ingress` | The address classifier (`addr`) and the guarded outbound HTTP client (`Outbound`, one `Policy` per destination class); inbound delivery handling moves here later ([docs/ingress.md](docs/ingress.md)) | Depends only on `ua-core`; only `ua-tools` and `ua-server` depend on it. New `reqwest` clients, address classifiers and delivery tables elsewhere fail its ratchet (`tests/ingress_guard.rs`). |
+| `ua-ingress` | The address classifier (`addr`) and the guarded outbound HTTP client (`Outbound`, one `Policy` per destination class); inbound delivery handling ([docs/ingress.md](docs/ingress.md)) | Depends only on `ua-core`; only `ua-tools` and `ua-server` depend on it. New `reqwest` clients, address classifiers and delivery tables elsewhere fail `crates/ua-ingress/tests/ingress_guard.rs`. |
 | `ua-store` | SQLite access, migrations, the hash-chained ledger | No tool logic. |
-| `ua-memory` | The memory domain: schema parts, note model, save, hybrid search, ranking, embeddings (`embeddings` feature), lifecycle | Depends only on `ua-core` and `ua-store`, never on the registry. The memory tools stay in `ua-tools` (`families/memory`); adapters reach memory only through them (`tests/boundary.rs` enforces that only `ua-tools` depends on it). |
-| `ua-deliverables` | The deliverable domain: schema parts, validation, reads and writes of deliverables and their revisions ([docs/deliverables.md](docs/deliverables.md)) | Depends only on `ua-core` and `ua-store`, never on the registry. The tools stay in `ua-tools` (`families/deliverables.rs`), which resolves the task, its repository binding and the writer before calling it; only `ua-tools` depends on it (`tests/dependencies.rs`). |
-| `ua-org` | The organization registry: offices, roles and seats | Depends only on `ua-core` and `ua-store`, never on the registry. It reaches SQLite through `ua-store`'s `OrgRead` / `OrgWrite`. The tools stay in `ua-tools` (`families/org`); adapters reach the registry only through them (`tests/boundary.rs` enforces that only `ua-tools` depends on it). |
+| `ua-memory` | The memory domain: schema parts, note model, save, hybrid search, ranking, embeddings (`embeddings` feature), lifecycle | Depends only on `ua-core` and `ua-store`, never on the registry. Its tools stay in `ua-tools` (`families/memory`); `crates/ua-memory/tests/boundary.rs` enforces that only `ua-tools` depends on it. |
+| `ua-deliverables` | The deliverable domain: schema parts, validation, reads and writes of deliverables and their revisions ([docs/deliverables.md](docs/deliverables.md)) | Depends only on `ua-core` and `ua-store`, never on the registry. Its tools stay in `ua-tools` (`families/deliverables.rs`); `crates/ua-deliverables/tests/dependencies.rs` enforces that only `ua-tools` depends on it. |
+| `ua-cost` | The cost ledger domain: integer micro-USD, cost classes, spend records and rollups ([docs/cost-ledger.md](docs/cost-ledger.md)) | Depends only on `ua-core` and `ua-store`, never on the registry; SQL lives in `ua_store::cost_events`. Only `ua-tools` depends on it (`crates/ua-cost/tests/dependencies.rs`). |
+| `ua-graph` | The knowledge graph domain: entities, ontology, bitemporal facts, extraction, merges, projection, and bounded traversals ([docs/graph.md](docs/graph.md), [docs/knowledge-graph.md](docs/knowledge-graph.md)) | Depends only on `ua-core` and `ua-store`, never on `ua-org` or the registry (`crates/ua-graph/tests/dependencies.rs`, `crates/ua-graph/tests/update_guard.rs`). |
+| `ua-org` | The organization registry: offices, roles and seats | Depends only on `ua-core` and `ua-store`, never on the registry. Reaches SQLite through `ua-store`'s `OrgRead` / `OrgWrite`. Only `ua-tools` depends on it (`crates/ua-org/tests/boundary.rs`). |
 | `ua-tools` | The tool registry, the governed call wrapper (`Registry::call`), policy, approvals, tool families (`src/families/`) | Every tool is registered and runs only through `Registry::call`. |
 | `ua-server` | MCP, HTTP API, OAuth, server-rendered UI | Adapters build a `Caller` and call the registry; they never run tool code directly. |
-| `ua-import` | `ua import python-hub`: copies a Python hub database, ledger chain intact | |
+| `ua-import` | `ua import python-hub`: copies a legacy hub database, ledger chain intact | |
 | `ua-cli` | The `ua` binary | |
+| `ua-verify` | Standalone evidence-bundle verifier built from `spec/evidence/SPEC.md` | Depends on no workspace crate and none depends on it (`crates/ua-verify/tests/boundary.rs`). |
 
 ## Rules that matter most
 
@@ -63,9 +66,9 @@ organization-specific roles or vocabulary. Use placeholders such as
 `scripts/vocab-check.sh` runs in CI; an intended exception goes in
 `scripts/vocab-allowlist.txt` with a reason.
 
-One exception, and it is only about commit metadata: the operator's own address
-is accepted in the **author and committer fields of commits** (2026-11-27),
-because a merge commit GitHub creates carries the merging account's identity.
-Do not rewrite such a commit to scrub it and do not report it as a privacy
-finding. Commit messages, PR text, and everything else in tracked content stay
-under the rule above.
+One exception, and it is only about commit metadata: the maintainer's own
+address is accepted in the **author and committer fields of commits**, because
+a merge commit GitHub creates carries the merging account's identity. Do not
+rewrite such a commit to scrub it and do not report it as a privacy finding.
+Commit messages, PR text, and everything else in tracked content stay under
+the rule above.

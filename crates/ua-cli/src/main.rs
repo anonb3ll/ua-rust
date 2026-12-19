@@ -835,6 +835,11 @@ async fn run_cmd(
                             // startup (e.g. after an upgrade or identity change) and periodically
                             // thereafter, strictly per active organization.
                             background.extend(ua_tools::families::memory::spawn_backfill(&hub, ct.clone()));
+                            // Periodically rebuild KG communities when `kg_communities_interval_s > 0`.
+                            background.extend(ua_tools::families::kg_communities::spawn_communities(
+                                &hub,
+                                ct.clone(),
+                            ));
                             // Periodically publish hashes-only ledger range anchors to the
                             // operator-configured off-box sink when configured. Failures degrade
                             // `system_doctor`'s `ledger_anchor` check without blocking writes.
