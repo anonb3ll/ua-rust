@@ -507,6 +507,26 @@ fn fact_sources(
     Ok((visible, hidden))
 }
 
+pub(crate) fn visible_edge_fact(
+    conn: &Connection,
+    org_id: &str,
+    row: &KgFactEdgeRow,
+    scope: &VisibilityScope,
+) -> UaResult<Option<FactView>> {
+    let (view, hidden) = edge_view(conn, org_id, row, None, scope)?;
+    Ok((!hidden).then_some(view))
+}
+
+pub(crate) fn visible_literal_fact(
+    conn: &Connection,
+    org_id: &str,
+    row: &KgLiteralRow,
+    scope: &VisibilityScope,
+) -> UaResult<Option<FactView>> {
+    let (view, hidden) = literal_view(conn, org_id, row, None, scope)?;
+    Ok((!hidden).then_some(view))
+}
+
 fn edge_view(
     conn: &Connection,
     org_id: &str,

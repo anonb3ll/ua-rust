@@ -17,7 +17,9 @@ async fn fixture_bench_is_deterministic_and_meets_its_floor() {
     assert_eq!(a["floor"]["ok"], json!(true), "{ja}");
     assert_eq!(a["sections"]["leaks"]["failures"], json!(0), "{ja}");
     assert!(a["sections"]["leaks"]["checks"].as_u64().unwrap() >= 90, "{ja}");
-    for section in ["temporal_qa", "extraction", "multi_hop", "latency"] {
+    assert!(a["sections"]["multi_hop"]["recall_at_10"].as_f64().unwrap() >= 0.80, "{ja}");
+    assert!(a["sections"]["multi_hop"]["cited_path_rate"].as_f64().unwrap() >= 0.80, "{ja}");
+    for section in ["temporal_qa", "extraction", "latency"] {
         assert_eq!(a["sections"][section]["status"], json!("not_built"), "{section}");
     }
 }
@@ -40,7 +42,7 @@ fn fixtures_that_contradict_themselves_are_refused() {
     assert!(bad(&doc(vec![m("m1", "a", "t"), m("m2", "b", "t")])).contains("spans organizations"));
     assert!(bad(r#"{ "version": 2, "description": "", "actors": [], "mentions": [] }"#).contains("version"));
     assert!(
-        bad(r#"{ "version": 1, "description": "", "actors": [], "mentions": [], "facts": [] }"#)
-            .contains("facts")
+        bad(r#"{ "version": 1, "description": "", "actors": [], "mentions": [], "unknown_field": [] }"#)
+            .contains("unknown_field")
     );
 }

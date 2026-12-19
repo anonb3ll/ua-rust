@@ -56,5 +56,21 @@
     { "id": "m37", "actor": "builder-2", "category": "visibility", "class": "Project", "label": "Atlas", "aliases": ["atlas hiring plan"], "visibility": "private", "truth": "project:atlas@builder-2" },
     { "id": "m38", "actor": "builder-2", "category": "visibility", "class": "Project", "label": "Skunkworks", "visibility": "private", "truth": "project:skunkworks@builder-2" },
     { "id": "m39", "actor": "builder-1", "category": "exact", "class": "Project", "label": "nightjar", "truth": "project:nightjar" }
+  ],
+  "facts": [
+    { "id": "f01", "actor": "operator", "subject": "person:dana", "predicate": "works_on", "object": "project:atlas", "world_from": "2026-01-01T00:00:00Z" },
+    { "id": "f02", "actor": "operator", "subject": "project:atlas", "predicate": "depends_on_service", "object": "svc:billing", "world_from": "2026-02-01T00:00:00Z" },
+    { "id": "f03", "actor": "operator", "subject": "svc:billing", "predicate": "uses", "object": "tool:postgres", "world_from": "2026-02-15T00:00:00Z" },
+    { "id": "f04", "actor": "operator", "subject": "person:dana", "predicate": "owns", "object": "svc:atlas", "world_from": "2026-03-01T00:00:00Z" },
+    { "id": "f05", "actor": "operator", "subject": "svc:atlas", "predicate": "uses", "object": "tool:kubernetes", "world_from": "2026-03-05T00:00:00Z" },
+    { "id": "f06", "actor": "operator", "subject": "project:atlas", "predicate": "part_of", "object": "repo:ua-rust" },
+    { "id": "f07", "actor": "builder-2", "subject": "project:skunkworks@builder-2", "predicate": "depends_on_service", "object": "svc:billing" }
+  ],
+  "multi_hop_queries": [
+    { "id": "q01", "actor": "builder-1", "query": "Dana Reyes", "classes": ["Service"], "expected_truth": "svc:billing", "min_hops": 2 },
+    { "id": "q02", "actor": "builder-1", "query": "Dana Reyes", "classes": ["Tool"], "expected_truth": "tool:postgres", "min_hops": 3 },
+    { "id": "q03", "actor": "builder-1", "query": "Dana Reyes", "classes": ["Tool"], "expected_truth": "tool:kubernetes", "min_hops": 2 },
+    { "id": "q04", "actor": "builder-1", "query": "billing-api", "classes": ["Person"], "expected_truth": "person:dana", "min_hops": 2 },
+    { "id": "q05", "actor": "builder-1", "query": "PostgreSQL", "classes": ["Project"], "expected_truth": "project:atlas", "min_hops": 2 }
   ]
 }
