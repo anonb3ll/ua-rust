@@ -22,6 +22,7 @@ pub mod ontology;
 pub mod projection;
 pub mod query;
 pub mod resolution;
+pub mod retrieval;
 pub mod review_queue;
 pub mod schema;
 pub mod types;

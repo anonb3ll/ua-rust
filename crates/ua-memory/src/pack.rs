@@ -762,6 +762,30 @@ pub fn render_hook_block_with_marker(
         }
     }
 
+    // 3. Knowledge Graph facts about the entities in play (K6, #3148):
+    //    rendered inside the exact same 128-bit untrusted fence with every
+    //    label, predicate and literal value scrubbed of fence markers.
+    if let Some(kg_facts) = pack.get("kg_facts").and_then(Value::as_array)
+        && !kg_facts.is_empty()
+    {
+        let _ = push_section(&mut body, "\n## Knowledge Graph Facts\n", &mut truncated);
+        for fact in kg_facts {
+            let sentence = scrub_marker(fact.get("sentence").and_then(Value::as_str).unwrap_or(""), marker);
+            let wf = fact.get("world_from").and_then(Value::as_str).map(|s| scrub_marker(s, marker));
+            let wt = fact.get("world_to").and_then(Value::as_str).map(|s| scrub_marker(s, marker));
+            let conf = fact.get("confidence").and_then(Value::as_f64).unwrap_or(1.0);
+            let ev_count = fact.get("evidence_count").and_then(Value::as_u64).unwrap_or(0);
+            let chunk = format!(
+                "- {sentence} [confidence={conf:.2}, evidence={ev_count}, world={}..{}]\n",
+                wf.as_deref().unwrap_or("*"),
+                wt.as_deref().unwrap_or("*"),
+            );
+            if !push_section(&mut body, &chunk, &mut truncated) {
+                break;
+            }
+        }
+    }
+
     let mut text = String::with_capacity(begin.len() + header.len() + body.len() + end.len() + 2);
     text.push_str(&begin);
     text.push_str(header);
