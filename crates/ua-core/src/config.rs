@@ -179,6 +179,9 @@ pub struct Config {
     /// Maximum live (`valid_to IS NULL`) incident edges a single graph node
     /// may carry. Prevents unbounded parallel-edge fanout DoS on a single node.
     pub graph_max_live_edges_per_node: u64,
+    /// Interval in seconds for the scheduled background KG community rebuild
+    /// loop (`0` disables the background loop; docs/knowledge-graph.md K8).
+    pub kg_communities_interval_s: u64,
     /// Client evidence events (`evidence_append`) one identity may append per
     /// rolling hour. Past it the call is refused (`rate_limited`). Counted
     /// from the ledger, so it holds across restarts.
@@ -996,6 +999,7 @@ impl Default for Config {
             graph_max_nodes_per_org: 500_000,
             graph_max_edges_per_org: 2_000_000,
             graph_max_live_edges_per_node: 5_000,
+            kg_communities_interval_s: 0,
             evidence_append_max_per_hour: 120,
             evidence_append_max_bytes_per_hour: 2 * 1024 * 1024,
             shell_allowlist: Vec::new(),

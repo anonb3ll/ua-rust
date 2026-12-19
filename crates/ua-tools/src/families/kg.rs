@@ -613,7 +613,7 @@ pub struct KgSearchArgs {
     pub world_at: Option<String>,
     /// Optional record-time view (RFC 3339): facts believed at that instant.
     pub as_of: Option<String>,
-    /// `"local"` (default) or `"global"` (reports community leg status until K8).
+    /// `"local"` (default) or `"global"` (adds live community summaries and their member entities).
     pub mode: Option<String>,
     /// Include proposed facts in addition to active ones (default `false`).
     #[serde(default)]

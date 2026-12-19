@@ -23,6 +23,7 @@ pub mod graph;
 pub mod identity;
 pub mod inbox_owed;
 pub mod kg;
+pub mod kg_communities;
 pub mod ledger;
 pub mod ledger_anchor;
 pub mod lock;

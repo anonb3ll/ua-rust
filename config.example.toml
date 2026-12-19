@@ -274,6 +274,9 @@ autonomy_max_cost_cents = 1000.0
 # this file. Uses the same [[slack_identities]] below; both may be on at once.
 # slack_socket_mode = false          # UA_SLACK_SOCKET_MODE also sets it
 
+# Knowledge-graph scheduled community rebuilds (docs/knowledge-graph.md, K8):
+# interval in seconds (0 = disabled by default).
+# kg_communities_interval_s = 0
 # ---------------------------------------------------------------------------
 # Table sections (keep all top-level keys above the first [table] header)
 # ---------------------------------------------------------------------------

@@ -439,7 +439,7 @@ Shipped in K6 (`ua_graph::retrieval`, tools `kg_search`, `kg_path`,
   `world_at`, `as_of`, `include_proposed`, `predicates`, hub cutoff, and
   live-source evidence visibility before caps), fused with Reciprocal Rank
   Fusion. Caps: 200 candidates per leg, 50 results. `mode = "global"` reports
-  `community_leg = "not_built"` until K8. With `explain = true`, returns the
+  `community_leg` status (see "Communities", K8). With `explain = true`, returns the
   shortest visible path from a matched seed plus visible evidence per hop
   inside a fresh 128-bit OS-CSPRNG untrusted fence (`<<<UA_KG_EVIDENCE:...>>>`)
   with case-insensitive marker scrubbing.
@@ -483,6 +483,23 @@ writes `community` nodes with `member_of` edges and a summary.
   and carries the ids of the facts it was given, so it can be checked.
 - **Versioned.** Each run closes the previous run's `member_of` edges and
   writes new ones, so `as_of` shows the communities of the time.
+
+Shipped in K8 (`#3150`): `ua_graph::communities` runs a deterministic seeded
+Leiden partition (`leiden_partition`) over org-visible, org-sourced active
+entity-to-entity facts weighted by confidence, capped at 20,000 facts and
+2,000 entities per org (`facts_truncated` / `entities_truncated` reported).
+Each rebuild writes org-visible `community` nodes with
+`community:<run_id>:<n>` external ids, `member_of` edges (`entity -> community`),
+and a `meta_json` summary (`kind = "community_summary"`, `generated = false`,
+`summary`, `top_entities`, `top_predicates`, `date_range`, `fact_ids`,
+`run_id`, `run_fingerprint`). An unchanged graph produces the same
+fingerprint and is a no-op (no writes, no event). The scheduled job runs when
+`kg_communities_interval_s > 0` (default `0`), emits one
+`agent.kg.communities_rebuilt` event per rebuild, and `kg_search`
+`mode = "global"` adds the community leg (`legs.community_leg`:
+`applied` | `no_communities` | `no_matching_seeds`; `skipped_local` in local
+mode), returns each seed community's summary fenced as untrusted data, and
+fuses its members into RRF.
 
 ## Governance and security
 
