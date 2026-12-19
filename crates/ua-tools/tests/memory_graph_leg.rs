@@ -1381,3 +1381,146 @@ async fn mention_projection_retracts_and_archives_unbacked_keys_on_narrow_edit_d
     assert_eq!(live_exp, 0);
     assert_eq!(closed_exp, 1);
 }
+
+#[tokio::test]
+async fn memory_conflict_resolve_supersede_prunes_unbacked_mention_projections() {
+    let h = H::new("2026-06-01T12:00:00Z");
+    let dev = agent("dev-conflict", DEFAULT_ORG);
+
+    let count_live_auto_refers_to = |hub: &ua_tools::Hub, ext_id: &str| -> (Option<String>, i64, i64) {
+        hub.db()
+            .read(|c| {
+                let (node_id, archived_at): (String, Option<String>) = c.query_row(
+                    "SELECT id, archived_at FROM graph_nodes \
+                     WHERE org_id = 'default' AND kind = 'memory_entity' AND external_id = ?1",
+                    params![ext_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let live_edges: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM graph_edges \
+                     WHERE org_id = 'default' AND src_id = ?1 AND kind = 'refers_to' \
+                       AND assertion_scope = ?2 AND valid_to IS NULL",
+                    params![node_id, ua_graph::projection::AUTO_PROJECTION_SCOPE],
+                    |r| r.get(0),
+                )?;
+                let closed_edges: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM graph_edges \
+                     WHERE org_id = 'default' AND src_id = ?1 AND kind = 'refers_to' \
+                       AND assertion_scope = ?2 AND valid_to IS NOT NULL",
+                    params![node_id, ua_graph::projection::AUTO_PROJECTION_SCOPE],
+                    |r| r.get(0),
+                )?;
+                Ok((archived_at, live_edges, closed_edges))
+            })
+            .unwrap()
+    };
+
+    h.ok(&dev, "kg_entity_upsert", json!({ "class": "Concept", "label": "losing-codename" })).await;
+    h.ok(&dev, "kg_entity_upsert", json!({ "class": "Concept", "label": "winning-codename" })).await;
+
+    let note_a = h
+        .save(
+            &dev,
+            json!({
+                "title": "Winning decision",
+                "content": "We adopted [[winning-codename]] for routing.",
+                "visibility": "org"
+            }),
+        )
+        .await;
+    let note_b = h
+        .save(
+            &dev,
+            json!({
+                "title": "Losing decision",
+                "content": "We adopted [[losing-codename]] for routing.",
+                "contradicts": [note_a],
+                "visibility": "org"
+            }),
+        )
+        .await;
+
+    assert_eq!(count_live_auto_refers_to(&h.hub, "wikilink:losing-codename").1, 1);
+    assert_eq!(count_live_auto_refers_to(&h.hub, "wikilink:winning-codename").1, 1);
+
+    h.ok(
+        &dev,
+        "memory_conflict_resolve",
+        json!({ "a_id": note_a, "b_id": note_b, "resolution": "supersede_a" }),
+    )
+    .await;
+
+    let (arch_l, live_l, closed_l) = count_live_auto_refers_to(&h.hub, "wikilink:losing-codename");
+    assert!(arch_l.is_some(), "superseded conflict loser's mention key must be archived");
+    assert_eq!(live_l, 0, "auto refers_to edge for superseded loser must be retracted");
+    assert_eq!(closed_l, 1);
+
+    let (arch_w, live_w, _) = count_live_auto_refers_to(&h.hub, "wikilink:winning-codename");
+    assert!(arch_w.is_none());
+    assert_eq!(live_w, 1);
+}
+
+#[tokio::test]
+async fn kg_entity_merge_and_unmerge_reconcile_auto_refers_to_projections() {
+    let h = H::new("2026-06-01T12:00:00Z");
+    let op = human();
+    let dev = agent("dev-merge", DEFAULT_ORG);
+
+    let aurora = h
+        .ok(&dev, "kg_entity_upsert", json!({ "class": "Service", "label": "Aurora" }))
+        .await["entity"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let borealis = h
+        .ok(&dev, "kg_entity_upsert", json!({ "class": "Service", "label": "Borealis" }))
+        .await["entity"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    h.save(
+        &dev,
+        json!({
+            "title": "Borealis rollout",
+            "content": "Tracked deployment of [[Borealis]] in staging.",
+            "visibility": "org"
+        }),
+    )
+    .await;
+
+    let live_targets = |hub: &Hub| -> Vec<String> {
+        hub.db()
+            .read(|c| {
+                let mut st = c.prepare(
+                    "SELECT e.dst_id FROM graph_edges e \
+                     JOIN graph_nodes n ON n.id = e.src_id \
+                     WHERE n.org_id = 'default' AND n.kind = 'memory_entity' \
+                       AND n.external_id = 'wikilink:borealis' \
+                       AND e.kind = 'refers_to' AND e.assertion_scope = 'auto:mention_projection' \
+                       AND e.state = 'active' AND e.valid_to IS NULL",
+                )?;
+                let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap()
+    };
+
+    assert_eq!(live_targets(&h.hub), vec![borealis.clone()]);
+
+    // Merge Borealis into Aurora: auto refers_to must re-point to Aurora immediately.
+    h.ok(&op, "kg_entity_merge", json!({ "survivor": aurora, "merged": borealis })).await;
+    assert_eq!(
+        live_targets(&h.hub),
+        vec![aurora.clone()],
+        "kg_entity_merge must reconcile auto refers_to edges onto survivor"
+    );
+
+    // Unmerge Borealis: auto refers_to must re-point back to Borealis immediately.
+    h.ok(&op, "kg_entity_unmerge", json!({ "entity": borealis })).await;
+    assert_eq!(
+        live_targets(&h.hub),
+        vec![borealis.clone()],
+        "kg_entity_unmerge must reconcile auto refers_to edges back to restored entity"
+    );
+}

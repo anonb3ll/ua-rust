@@ -371,8 +371,9 @@ fn require_curator(tx: &ua_store::WriteTx<'_>, ctx: &ToolCtx, org_id: &str) -> U
 
 async fn handle_entity_merge(ctx: ToolCtx, a: EntityMergeArgs) -> UaResult<Value> {
     let (principal, kind) = verified_writer(&ctx)?;
+    let org_id = ctx.caller.org_id.clone();
     let req = MergeRequest {
-        org_id: ctx.caller.org_id.clone(),
+        org_id: org_id.clone(),
         survivor: a.survivor,
         merged: a.merged,
         writer: EntityWriter {
@@ -383,20 +384,45 @@ async fn handle_entity_merge(ctx: ToolCtx, a: EntityMergeArgs) -> UaResult<Value
         },
         scope: caller_scope(&ctx),
     };
+    let now = ctx.hub.cfg().clock.now();
+    let max_nodes = ctx.hub.cfg().graph_max_nodes_per_org;
+    let max_edges = ctx.hub.cfg().graph_max_edges_per_org;
+    let max_live = ctx.hub.cfg().graph_max_live_edges_per_node;
     let ctx2 = ctx.clone();
     ctx.hub
         .db()
         .write_async(move |tx| {
             require_curator(tx, &ctx2, &req.org_id)?;
-            Ok(json!(merge::merge(tx, req)?))
+            let out = merge::merge(tx, req)?;
+            if ua_store::kg::get_entity(
+                tx,
+                &org_id,
+                &out.survivor_id,
+                &ua_store::graph::VisibilityScope::org_only(),
+            )?
+            .is_some()
+                && let Err(err) = ua_graph::projection::reconcile_mentions_for_entity(
+                    tx,
+                    &org_id,
+                    &out.survivor_id,
+                    &now,
+                    max_nodes,
+                    max_edges,
+                    max_live,
+                )
+            {
+                tracing::warn!(error = %err, survivor = %out.survivor_id, "kg: mention projection after merge skipped");
+            }
+            Ok(json!(out))
         })
         .await
 }
 
 async fn handle_entity_unmerge(ctx: ToolCtx, a: EntityUnmergeArgs) -> UaResult<Value> {
     let (principal, kind) = verified_writer(&ctx)?;
+    let org_id = ctx.caller.org_id.clone();
     let req = UnmergeRequest {
-        org_id: ctx.caller.org_id.clone(),
+        org_id: org_id.clone(),
         entity: a.entity,
         writer: EntityWriter {
             principal,
@@ -406,12 +432,27 @@ async fn handle_entity_unmerge(ctx: ToolCtx, a: EntityUnmergeArgs) -> UaResult<V
         },
         scope: caller_scope(&ctx),
     };
+    let now = ctx.hub.cfg().clock.now();
+    let max_nodes = ctx.hub.cfg().graph_max_nodes_per_org;
+    let max_edges = ctx.hub.cfg().graph_max_edges_per_org;
+    let max_live = ctx.hub.cfg().graph_max_live_edges_per_node;
     let ctx2 = ctx.clone();
     ctx.hub
         .db()
         .write_async(move |tx| {
             require_curator(tx, &ctx2, &req.org_id)?;
-            Ok(json!(merge::unmerge(tx, req)?))
+            let out = merge::unmerge(tx, req)?;
+            let org_scope = ua_store::graph::VisibilityScope::org_only();
+            for ent_id in [&out.entity_id, &out.survivor_id] {
+                if ua_store::kg::get_entity(tx, &org_id, ent_id, &org_scope)?.is_some()
+                    && let Err(err) = ua_graph::projection::reconcile_mentions_for_entity(
+                        tx, &org_id, ent_id, &now, max_nodes, max_edges, max_live,
+                    )
+                {
+                    tracing::warn!(error = %err, entity = %ent_id, "kg: mention projection after unmerge skipped");
+                }
+            }
+            Ok(json!(out))
         })
         .await
 }

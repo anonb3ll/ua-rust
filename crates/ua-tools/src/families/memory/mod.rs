@@ -746,13 +746,23 @@ pub struct ConflictResolveArgs {
 
 async fn memory_conflict_resolve(ctx: ToolCtx, a: ConflictResolveArgs) -> UaResult<Value> {
     let resolution = Resolution::parse(&a.resolution)?;
-    ua_memory::workbench::resolve_conflict(
+    let a_id = a.a_id.clone();
+    let b_id = a.b_id.clone();
+    let res = ua_memory::workbench::resolve_conflict(
         ctx.hub.db(),
         ctx.hub.cfg(),
         &ctx.caller,
         ResolveRequest { a_id: a.a_id, b_id: a.b_id, resolution, split_at: a.split_at },
     )
-    .await
+    .await?;
+    // Superseded or split-expired org notes may leave unbacked `memory_entity`
+    // nodes and auto-projected `refers_to` edges; reconcile both notes
+    // best-effort just like `memory_save` / `memory_delete`.
+    if matches!(resolution, Resolution::SupersedeA | Resolution::SupersedeB | Resolution::BothValid) {
+        reconcile_note_mentions_best_effort(&ctx, a_id).await;
+        reconcile_note_mentions_best_effort(&ctx, b_id).await;
+    }
+    Ok(res)
 }
 
 fn register_workbench(r: &mut Registry) {
