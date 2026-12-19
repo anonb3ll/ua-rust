@@ -224,6 +224,11 @@ autonomy_max_cost_cents = 1000.0
 
 # Days an approved MCP server registration or review stays valid (1-365).
 # mcp_review_ttl_days = 90
+# Streamable HTTP /mcp session lifecycle: idle eviction timeout in seconds
+# (set to 0 to disable idle eviction) and caller-scoped resumption TTL in
+# seconds across idle evictions and hub restarts (set to 0 to disable).
+# mcp_session_idle_timeout_s = 1800
+# mcp_session_resume_ttl_s = 86400
 
 # Public relay (relay_manage): GitHub repositories it may comment on, and the
 # managed secret (consumer "relay:github") holding its token. See docs/relay.md.

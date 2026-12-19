@@ -31,6 +31,16 @@ pub const DEFAULT_GITHUB_API_URL: &str = "https://api.github.com";
 /// Vault directories agents may write to by default.
 pub const DEFAULT_VAULT_WRITE_DIRS: &[&str] = &["Inbox", "Logs", "Wiki"];
 
+/// Default idle eviction timeout (seconds) for Streamable HTTP MCP sessions
+/// (`mcp_session_idle_timeout_s` / `UA_MCP_SESSION_IDLE_TIMEOUT_S`): 30 minutes,
+/// matching the legacy hub. `0` disables idle eviction.
+pub const DEFAULT_MCP_SESSION_IDLE_TIMEOUT_S: u64 = 1800;
+
+/// Default retention window (seconds) for resumable Streamable HTTP MCP session
+/// state (`mcp_session_resume_ttl_s` / `UA_MCP_SESSION_RESUME_TTL_S`): 24 hours.
+/// `0` disables transparent session resumption across idle evictions and restarts.
+pub const DEFAULT_MCP_SESSION_RESUME_TTL_S: u64 = 86_400;
+
 /// Unix-socket listeners for the node channel (docs/executor.md, section 6.1).
 ///
 /// Every field is unset by default: the hub serves TCP only and binds no Unix
@@ -559,6 +569,15 @@ pub struct Config {
     /// Days an `mcp_server_register` or `mcp_server_review` approval keeps a
     /// downstream MCP server usable before it must be reviewed again (1-365).
     pub mcp_review_ttl_days: u32,
+    /// Seconds an idle Streamable HTTP `/mcp` session stays live in memory
+    /// before its session worker is evicted (`UA_MCP_SESSION_IDLE_TIMEOUT_S`).
+    /// Default 1800 (30 minutes). `0` disables idle eviction.
+    pub mcp_session_idle_timeout_s: u64,
+    /// Seconds resumable Streamable HTTP `/mcp` session state is retained for
+    /// transparent caller-scoped recovery across idle evictions and hub
+    /// restarts (`UA_MCP_SESSION_RESUME_TTL_S`). Default 86400 (24 hours).
+    /// `0` disables transparent session resumption.
+    pub mcp_session_resume_ttl_s: u64,
     /// GitHub repositories (`owner/repo`) the public relay (`relay_manage`)
     /// may comment on. Empty means the relay sends nowhere.
     #[serde(deserialize_with = "string_or_list")]
@@ -1101,6 +1120,8 @@ impl Default for Config {
             managed_secret_key: None,
             mcp_servers: BTreeMap::new(),
             mcp_review_ttl_days: 90,
+            mcp_session_idle_timeout_s: DEFAULT_MCP_SESSION_IDLE_TIMEOUT_S,
+            mcp_session_resume_ttl_s: DEFAULT_MCP_SESSION_RESUME_TTL_S,
             relay_github_repos: Vec::new(),
             relay_github_secret: None,
             relay_github_api_url: "https://api.github.com".into(),
@@ -1784,6 +1805,20 @@ impl Config {
     /// Where reviewed workflow definitions live.
     pub fn workflow_dir(&self) -> PathBuf {
         self.workflow_dir.clone().unwrap_or_else(|| self.home.join("workflows"))
+    }
+
+    /// Idle eviction timeout for in-memory Streamable HTTP `/mcp` sessions.
+    /// `None` when `mcp_session_idle_timeout_s == 0` (idle eviction disabled).
+    pub fn mcp_session_idle_timeout(&self) -> Option<std::time::Duration> {
+        (self.mcp_session_idle_timeout_s > 0)
+            .then(|| std::time::Duration::from_secs(self.mcp_session_idle_timeout_s))
+    }
+
+    /// Retention window for resumable Streamable HTTP `/mcp` session state.
+    /// `None` when `mcp_session_resume_ttl_s == 0` (resumption disabled).
+    pub fn mcp_session_resume_ttl(&self) -> Option<std::time::Duration> {
+        (self.mcp_session_resume_ttl_s > 0)
+            .then(|| std::time::Duration::from_secs(self.mcp_session_resume_ttl_s))
     }
 
     pub fn shell_allowlist(&self) -> Vec<String> {
@@ -2539,5 +2574,26 @@ provider_fallback = true
         )
         .unwrap();
         assert!(Config::load_inner(Some(&bad_file), false).is_err());
+    }
+
+    #[test]
+    fn mcp_session_timeout_and_resume_settings() {
+        let def = Config::default();
+        assert_eq!(def.mcp_session_idle_timeout_s, DEFAULT_MCP_SESSION_IDLE_TIMEOUT_S);
+        assert_eq!(def.mcp_session_idle_timeout(), Some(std::time::Duration::from_secs(1800)));
+        assert_eq!(def.mcp_session_resume_ttl_s, DEFAULT_MCP_SESSION_RESUME_TTL_S);
+        assert_eq!(def.mcp_session_resume_ttl(), Some(std::time::Duration::from_secs(86_400)));
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mcp-sessions.toml");
+        std::fs::write(&file, "mcp_session_idle_timeout_s = 0\nmcp_session_resume_ttl_s = 0\n").unwrap();
+        let disabled = Config::load_inner(Some(&file), false).unwrap();
+        assert_eq!(disabled.mcp_session_idle_timeout(), None);
+        assert_eq!(disabled.mcp_session_resume_ttl(), None);
+
+        std::fs::write(&file, "mcp_session_idle_timeout_s = 900\nmcp_session_resume_ttl_s = 3600\n").unwrap();
+        let custom = Config::load_inner(Some(&file), false).unwrap();
+        assert_eq!(custom.mcp_session_idle_timeout(), Some(std::time::Duration::from_secs(900)));
+        assert_eq!(custom.mcp_session_resume_ttl(), Some(std::time::Duration::from_secs(3600)));
     }
 }
