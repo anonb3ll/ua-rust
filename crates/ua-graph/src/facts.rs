@@ -1443,6 +1443,9 @@ pub enum EpisodeFactWrite {
     /// An identical live fact already existed; the new episode's source row(s)
     /// were attached idempotently without creating a duplicate fact.
     Attached { fact_id: String, kind: &'static str, source_added: bool },
+    /// An identical live fact already existed, but it is hidden from the caller's
+    /// visibility scope; never attach the new episode to it or expose its metadata.
+    SkippedHidden,
 }
 
 /// Assert a fact extracted from an episode, or — if an identical live
@@ -1512,6 +1515,9 @@ pub fn assert_or_attach_episode_fact(
         if let Some(existing) =
             kg::find_live_fact_edge(tx, org_id, &subject.node.id, &object.node.id, &predicate.id)?
         {
+            if !fact_visible(tx, org_id, Some(&existing), None, &req.scope)? {
+                return Ok(EpisodeFactWrite::SkippedHidden);
+            }
             let (prepared, _, _) = prepare_sources(&req.sources)?;
             let now = ua_core::time::now();
             let mut added = false;
@@ -1537,6 +1543,9 @@ pub fn assert_or_attach_episode_fact(
         validate_literal(datatype, val)?;
         let vj = serde_json::to_string(val)?;
         if let Some(existing) = kg::find_live_literal(tx, org_id, &subject.node.id, &predicate.id, &vj)? {
+            if !fact_visible(tx, org_id, None, Some(&existing), &req.scope)? {
+                return Ok(EpisodeFactWrite::SkippedHidden);
+            }
             let (prepared, _, _) = prepare_sources(&req.sources)?;
             let now = ua_core::time::now();
             let mut added = false;

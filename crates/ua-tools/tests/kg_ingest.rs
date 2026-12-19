@@ -523,3 +523,232 @@ async fn kg_ingest_private_isolation_visibility_narrowing_cross_org_rate_limit_a
     let rl_err = h_cap.err(&op2, "kg_ingest", json!({ "source": "memory", "source_ids": ids })).await;
     assert_eq!(rl_err.reason_code(), Some("kg_ingest_rate_limited"));
 }
+
+#[tokio::test]
+async fn kg_ingest_scopes_hash_gate_by_owner_preserves_team_visibility_and_skips_hidden_facts() {
+    use ua_graph::ingest::{EpisodeSourceKind, IngestEpisodeRequest, ingest_episode};
+    use ua_graph::{AssertedByKind, OwnerType, PrincipalId, Visibility};
+    use ua_store::graph::VisibilityScope;
+
+    let h = Harness::new(200);
+    let op = human();
+    let bob = agent("bob-agent", DEFAULT_ORG);
+    let now = ua_core::time::now();
+
+    // 1. Seed a team-owned episode directly via ingest_episode as team member A:
+    //    episode must get Visibility::Team + team_id, be visible to team member B,
+    //    hidden from non-members, and replaceable by member B after an edit.
+    let scope_a = VisibilityScope::for_principal("agent", "member-a", vec!["team-eng".into()]);
+    let scope_b = VisibilityScope::for_principal("agent", "member-b", vec!["team-eng".into()]);
+    let scope_out = VisibilityScope::for_principal("agent", "outsider", Vec::new());
+
+    let team_rep1 = h
+        .hub
+        .db()
+        .write(|tx| {
+            ingest_episode(
+                tx,
+                IngestEpisodeRequest {
+                    org_id: DEFAULT_ORG.into(),
+                    source_kind: EpisodeSourceKind::Import,
+                    source_id: "team-note-1".into(),
+                    title: Some("TeamSvc".into()),
+                    content: "---\nclass: Service\ntitle: TeamSvc\ndepends_on_service:\n  - TeamDb\n---\nTeam doc.\n".into(),
+                    visibility: Visibility::Team,
+                    team_id: Some("team-eng".into()),
+                    owner_type: None,
+                    owner_id: None,
+                    source_owner_type: None,
+                    source_owner_id: None,
+                    source_scope: Some(scope_a.clone()),
+                    writer_principal: PrincipalId::new("member-a").unwrap(),
+                    writer_kind: AssertedByKind::Agent,
+                    scope: scope_a.clone(),
+                    curator: true,
+                    force: false,
+                    known_agents: Vec::new(),
+                    known_members: Vec::new(),
+                    max_nodes_per_org: 10_000,
+                    max_edges_per_org: 10_000,
+                    max_live_edges_per_node: 500,
+                    max_episodes_per_hour: 200,
+                    now: now.clone(),
+                },
+            )
+        })
+        .unwrap();
+    assert!(!team_rep1.skipped_unchanged);
+    assert_eq!(team_rep1.facts_asserted, 1);
+
+    // Verify episode node carries visibility='team' and team_id='team-eng' (not Private owned by member-a).
+    let (ep_vis, ep_team, ep_owner): (String, Option<String>, Option<String>) = h
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT visibility, team_id, owner_id FROM graph_nodes WHERE id = ?1",
+                params![team_rep1.episode_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(ep_vis, "team");
+    assert_eq!(ep_team.as_deref(), Some("team-eng"));
+    assert_eq!(ep_owner, None);
+
+    // Member B sees the team episode and hits the hash gate on unchanged re-ingest; outsider sees nothing.
+    let vis_b = h
+        .hub
+        .db()
+        .read(|c| ua_store::kg::episode_visible(c, DEFAULT_ORG, &team_rep1.episode_id, &scope_b))
+        .unwrap();
+    let vis_out = h
+        .hub
+        .db()
+        .read(|c| ua_store::kg::episode_visible(c, DEFAULT_ORG, &team_rep1.episode_id, &scope_out))
+        .unwrap();
+    assert!(vis_b, "team member B must see team episode");
+    assert!(!vis_out, "non-member must not see team episode");
+
+    // 2. Owner-scoped hash gate: Member A ingests a private episode for source_id "shared-src".
+    //    Member B ingesting "shared-src" privately must NEVER receive A's hidden episode_id and
+    //    must NEVER close A's private episode sources.
+    let priv_a = h
+        .hub
+        .db()
+        .write(|tx| {
+            ingest_episode(
+                tx,
+                IngestEpisodeRequest {
+                    org_id: DEFAULT_ORG.into(),
+                    source_kind: EpisodeSourceKind::Import,
+                    source_id: "shared-src".into(),
+                    title: Some("AlphaPriv".into()),
+                    content: "---\nclass: Service\ntitle: AlphaPriv\ndepends_on_service:\n  - AlphaDb\n---\nA secret.\n".into(),
+                    visibility: Visibility::Private,
+                    team_id: None,
+                    owner_type: Some(OwnerType::Agent),
+                    owner_id: Some("member-a".into()),
+                    source_owner_type: None,
+                    source_owner_id: None,
+                    source_scope: None,
+                    writer_principal: PrincipalId::new("member-a").unwrap(),
+                    writer_kind: AssertedByKind::Agent,
+                    scope: scope_a.clone(),
+                    curator: true,
+                    force: false,
+                    known_agents: Vec::new(),
+                    known_members: Vec::new(),
+                    max_nodes_per_org: 10_000,
+                    max_edges_per_org: 10_000,
+                    max_live_edges_per_node: 500,
+                    max_episodes_per_hour: 200,
+                    now: now.clone(),
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(priv_a.facts_asserted, 1);
+
+    let priv_b = h
+        .hub
+        .db()
+        .write(|tx| {
+            ingest_episode(
+                tx,
+                IngestEpisodeRequest {
+                    org_id: DEFAULT_ORG.into(),
+                    source_kind: EpisodeSourceKind::Import,
+                    source_id: "shared-src".into(),
+                    title: Some("AlphaPriv".into()),
+                    content: "---\nclass: Service\ntitle: AlphaPriv\ndepends_on_service:\n  - AlphaDb\n---\nA secret.\n".into(),
+                    visibility: Visibility::Private,
+                    team_id: None,
+                    owner_type: Some(OwnerType::Agent),
+                    owner_id: Some("member-b".into()),
+                    source_owner_type: None,
+                    source_owner_id: None,
+                    source_scope: None,
+                    writer_principal: PrincipalId::new("member-b").unwrap(),
+                    writer_kind: AssertedByKind::Agent,
+                    scope: scope_b.clone(),
+                    curator: true,
+                    force: false,
+                    known_agents: Vec::new(),
+                    known_members: Vec::new(),
+                    max_nodes_per_org: 10_000,
+                    max_edges_per_org: 10_000,
+                    max_live_edges_per_node: 500,
+                    max_episodes_per_hour: 200,
+                    now: now.clone(),
+                },
+            )
+        })
+        .unwrap();
+    assert!(!priv_b.skipped_unchanged, "B must not hit A's private hash gate");
+    assert_ne!(priv_b.episode_id, priv_a.episode_id, "B must never receive A's hidden episode_id");
+    assert_eq!(priv_b.sources_closed, 0, "B must never close A's private episode sources");
+    let a_live_sources: i64 = h
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM graph_edge_sources WHERE episode_id = ?1 AND closed_at IS NULL",
+                params![priv_a.episode_id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(a_live_sources, 1, "A's private episode source must remain open");
+
+    // 3. Non-blocking visibility check: assert_or_attach_episode_fact must not attach Bob's org
+    //    episode to an identical live fact backed solely by op's private episode.
+    let s_pub1 =
+        h.ok(&op, "kg_entity_upsert", json!({ "class": "Service", "label": "SharedFrontend" })).await;
+    let s_pub2 = h.ok(&op, "kg_entity_upsert", json!({ "class": "Service", "label": "SharedBackend" })).await;
+    let _ = (&s_pub1, &s_pub2);
+    let op_priv_note = h
+        .ok(
+            &op,
+            "memory_save",
+            json!({
+                "title": "SharedFrontend",
+                "content": "---\nclass: Service\ntitle: SharedFrontend\ndepends_on_service:\n  - SharedBackend\n---\nPrivate note.\n",
+                "visibility": "private"
+            }),
+        )
+        .await;
+    let op_priv_id = op_priv_note["id"].as_str().unwrap().to_string();
+    let op_ing = h.ok(&op, "kg_ingest", json!({ "source": "memory", "source_ids": [op_priv_id] })).await;
+    assert_eq!(op_ing["facts_asserted"], 1, "{op_ing}");
+
+    // Bob cannot ingest op's private note directly.
+    let bob_denied =
+        h.err(&bob, "kg_ingest", json!({ "source": "memory", "source_ids": [op_priv_id] })).await;
+    assert_eq!(bob_denied.code(), "not_found");
+
+    // Bob ingests an org note mentioning the same (SharedFrontend, depends_on_service, SharedBackend) fact:
+    // it must be skipped rather than attaching Bob's org episode to op's private-backed fact.
+    let bob_org_note = h
+        .ok(
+            &bob,
+            "memory_save",
+            json!({
+                "title": "SharedFrontend",
+                "content": "---\nclass: Service\ntitle: SharedFrontend\ndepends_on_service:\n  - SharedBackend\n---\nPublic note.\n",
+                "visibility": "org"
+            }),
+        )
+        .await;
+    let bob_org_id = bob_org_note["id"].as_str().unwrap().to_string();
+    let bob_ing = h.ok(&bob, "kg_ingest", json!({ "source": "memory", "source_ids": [bob_org_id] })).await;
+    assert_eq!(bob_ing["facts_attached"], 0, "must not attach to hidden private fact: {bob_ing}");
+    assert_eq!(bob_ing["facts_skipped"], 1, "{bob_ing}");
+    let bob_sees = h
+        .ok(&bob, "kg_facts", json!({ "subject": s_pub1["entity"]["id"], "predicate": "depends_on_service" }))
+        .await;
+    assert!(
+        bob_sees["facts"].as_array().unwrap().is_empty(),
+        "Bob must not inherit op's private fact metadata: {bob_sees}"
+    );
+}

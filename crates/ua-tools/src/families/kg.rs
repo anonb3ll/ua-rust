@@ -629,6 +629,7 @@ struct PendingEpisode {
     title: Option<String>,
     content: String,
     visibility: Visibility,
+    team_id: Option<String>,
     owner_type: Option<OwnerType>,
     owner_id: Option<String>,
     source_owner_type: Option<OwnerType>,
@@ -746,22 +747,69 @@ async fn handle_ingest(ctx: ToolCtx, a: IngestArgs) -> UaResult<Value> {
                 }
             })
             .await?;
+        let explicit_ids = a.source_ids.is_some();
         for n in notes {
-            let (vis, ot, oid, sot, soid, sscope) = if n.visibility == "org" {
-                (Visibility::Org, None, None, None, None, None)
+            let (vis, tid, ot, oid, sot, soid, sscope) = if n.visibility == "org" {
+                (Visibility::Org, None, None, None, None, None, None)
+            } else if n.owner_type.as_deref() == Some("team") {
+                // Graph nodes carry team visibility via `Visibility::Team` + `team_id`
+                // (never a `team` owner_type) so every team member shares one episode.
+                let Some(team_id) = n.owner_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                    if explicit_ids {
+                        return Err(UaError::not_found(format!(
+                            "memory note not found or not eligible: {}",
+                            n.id
+                        )));
+                    }
+                    continue;
+                };
+                if !scope.team_ids.iter().any(|t| t == team_id)
+                    && !mem_vis.team_ids.iter().any(|t| t == team_id)
+                {
+                    if explicit_ids {
+                        return Err(UaError::not_found(format!(
+                            "memory note not found or not eligible: {}",
+                            n.id
+                        )));
+                    }
+                    continue;
+                }
+                (Visibility::Team, Some(team_id.to_string()), None, None, None, None, Some(mem_vis.clone()))
             } else {
-                let Some(ref lbl) = caller_label else { continue };
-                let src_ot = match n.owner_type.as_deref() {
+                // Private note: must be owned by this caller (never reassign another
+                // principal's or org-owned non-org note to the caller).
+                let note_ot = match n.owner_type.as_deref() {
                     Some("human") => Some(OwnerType::Human),
                     Some("agent") => Some(OwnerType::Agent),
-                    Some("org") => Some(OwnerType::Org),
-                    _ => Some(caller_owner_type),
+                    _ => None,
                 };
+                let owned_by_caller = note_ot == Some(caller_owner_type)
+                    && n.owner_id.is_some()
+                    && n.owner_id.as_deref() == mem_vis.owner_id.as_deref();
+                let (Some(note_ot), Some(ref lbl)) = (note_ot, caller_label.as_ref()) else {
+                    if explicit_ids {
+                        return Err(UaError::not_found(format!(
+                            "memory note not found or not eligible: {}",
+                            n.id
+                        )));
+                    }
+                    continue;
+                };
+                if !owned_by_caller {
+                    if explicit_ids {
+                        return Err(UaError::not_found(format!(
+                            "memory note not found or not eligible: {}",
+                            n.id
+                        )));
+                    }
+                    continue;
+                }
                 (
                     Visibility::Private,
-                    Some(caller_owner_type),
-                    Some(lbl.clone()),
-                    src_ot,
+                    None,
+                    Some(note_ot),
+                    Some(lbl.to_string()),
+                    Some(note_ot),
                     n.owner_id.clone(),
                     Some(mem_vis.clone()),
                 )
@@ -772,6 +820,7 @@ async fn handle_ingest(ctx: ToolCtx, a: IngestArgs) -> UaResult<Value> {
                 title: n.title,
                 content: n.content,
                 visibility: vis,
+                team_id: tid,
                 owner_type: ot,
                 owner_id: oid,
                 source_owner_type: sot,
@@ -809,6 +858,7 @@ async fn handle_ingest(ctx: ToolCtx, a: IngestArgs) -> UaResult<Value> {
                         title: Some(title),
                         content,
                         visibility: Visibility::Org,
+                        team_id: None,
                         owner_type: None,
                         owner_id: None,
                         source_owner_type: None,
@@ -846,7 +896,7 @@ async fn handle_ingest(ctx: ToolCtx, a: IngestArgs) -> UaResult<Value> {
             title: item.title,
             content: item.content,
             visibility: item.visibility,
-            team_id: None,
+            team_id: item.team_id,
             owner_type: item.owner_type,
             owner_id: item.owner_id,
             source_owner_type: item.source_owner_type,
@@ -946,6 +996,7 @@ pub async fn ingest_scheduled_pass(hub: &crate::Hub) -> UaResult<ScheduledIngest
                 title: n.title,
                 content: n.content,
                 visibility: Visibility::Org,
+                team_id: None,
                 owner_type: None,
                 owner_id: None,
                 source_owner_type: None,
@@ -967,6 +1018,7 @@ pub async fn ingest_scheduled_pass(hub: &crate::Hub) -> UaResult<ScheduledIngest
                         title: Some(title),
                         content,
                         visibility: Visibility::Org,
+                        team_id: None,
                         owner_type: None,
                         owner_id: None,
                         source_owner_type: None,

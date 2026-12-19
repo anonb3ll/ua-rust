@@ -2689,6 +2689,7 @@ CREATE TABLE IF NOT EXISTS kg_ingest_log (
     org_id            TEXT NOT NULL,
     source_kind       TEXT NOT NULL CHECK (source_kind IN ('memory_note','vault_note','task','run','import')),
     source_id         TEXT NOT NULL CHECK (length(source_id) BETWEEN 1 AND 256),
+    owner_scope       TEXT NOT NULL DEFAULT 'org' CHECK (length(owner_scope) BETWEEN 1 AND 256),
     content_hash      TEXT NOT NULL CHECK (length(content_hash) BETWEEN 1 AND 128),
     extractor         TEXT NOT NULL CHECK (length(extractor) BETWEEN 1 AND 64),
     extractor_version TEXT NOT NULL CHECK (length(extractor_version) BETWEEN 1 AND 64),
@@ -2711,7 +2712,7 @@ CREATE TABLE IF NOT EXISTS kg_ingest_log (
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_kg_ingest_log_active_source
-    ON kg_ingest_log (org_id, source_kind, source_id, extractor)
+    ON kg_ingest_log (org_id, source_kind, source_id, owner_scope, extractor)
     WHERE status = 'active';
 CREATE INDEX IF NOT EXISTS idx_kg_ingest_log_org_created
     ON kg_ingest_log (org_id, created_at);
@@ -2722,6 +2723,7 @@ CREATE TRIGGER IF NOT EXISTS kg_ingest_log_immutable
 BEFORE UPDATE ON kg_ingest_log
 WHEN NEW.id IS NOT OLD.id OR NEW.org_id IS NOT OLD.org_id
   OR NEW.source_kind IS NOT OLD.source_kind OR NEW.source_id IS NOT OLD.source_id
+  OR NEW.owner_scope IS NOT OLD.owner_scope
   OR NEW.content_hash IS NOT OLD.content_hash OR NEW.extractor IS NOT OLD.extractor
   OR NEW.extractor_version IS NOT OLD.extractor_version OR NEW.episode_id IS NOT OLD.episode_id
   OR NEW.entities_count IS NOT OLD.entities_count OR NEW.facts_count IS NOT OLD.facts_count
@@ -2755,6 +2757,7 @@ pub struct KgIngestLogRow {
     pub org_id: String,
     pub source_kind: String,
     pub source_id: String,
+    pub owner_scope: String,
     pub content_hash: String,
     pub extractor: String,
     pub extractor_version: String,
@@ -2771,9 +2774,14 @@ pub struct KgIngestLogRow {
     pub superseded_at: Option<String>,
 }
 
-const INGEST_LOG_COLS: &str = "id, org_id, source_kind, source_id, content_hash, extractor, \
+const INGEST_LOG_COLS: &str = "id, org_id, source_kind, source_id, owner_scope, content_hash, extractor, \
      extractor_version, episode_id, status, entities_count, facts_count, sources_closed, forced, \
      truncated_json, asserted_by, asserted_by_kind, created_at, superseded_at";
+
+const INGEST_LOG_COLS_L: &str = "l.id, l.org_id, l.source_kind, l.source_id, l.owner_scope, l.content_hash, \
+     l.extractor, l.extractor_version, l.episode_id, l.status, l.entities_count, l.facts_count, \
+     l.sources_closed, l.forced, l.truncated_json, l.asserted_by, l.asserted_by_kind, l.created_at, \
+     l.superseded_at";
 
 fn ingest_log_row(r: &Row<'_>) -> rusqlite::Result<KgIngestLogRow> {
     Ok(KgIngestLogRow {
@@ -2781,51 +2789,86 @@ fn ingest_log_row(r: &Row<'_>) -> rusqlite::Result<KgIngestLogRow> {
         org_id: r.get(1)?,
         source_kind: r.get(2)?,
         source_id: r.get(3)?,
-        content_hash: r.get(4)?,
-        extractor: r.get(5)?,
-        extractor_version: r.get(6)?,
-        episode_id: r.get(7)?,
-        status: r.get(8)?,
-        entities_count: r.get(9)?,
-        facts_count: r.get(10)?,
-        sources_closed: r.get(11)?,
-        forced: r.get::<_, i64>(12)? != 0,
-        truncated_json: r.get(13)?,
-        asserted_by: r.get(14)?,
-        asserted_by_kind: r.get(15)?,
-        created_at: r.get(16)?,
-        superseded_at: r.get(17)?,
+        owner_scope: r.get(4)?,
+        content_hash: r.get(5)?,
+        extractor: r.get(6)?,
+        extractor_version: r.get(7)?,
+        episode_id: r.get(8)?,
+        status: r.get(9)?,
+        entities_count: r.get(10)?,
+        facts_count: r.get(11)?,
+        sources_closed: r.get(12)?,
+        forced: r.get::<_, i64>(13)? != 0,
+        truncated_json: r.get(14)?,
+        asserted_by: r.get(15)?,
+        asserted_by_kind: r.get(16)?,
+        created_at: r.get(17)?,
+        superseded_at: r.get(18)?,
     })
 }
 
-/// Active `kg_ingest_log` entry for `(org_id, source_kind, source_id, extractor)`, if any.
+/// Active `kg_ingest_log` entry for `(org_id, source_kind, source_id, owner_scope, extractor)`, if any.
 pub fn active_ingest_log(
     conn: &Connection,
     org_id: &str,
     source_kind: &str,
     source_id: &str,
+    owner_scope: &str,
     extractor: &str,
 ) -> UaResult<Option<KgIngestLogRow>> {
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT {INGEST_LOG_COLS} FROM kg_ingest_log \
-         WHERE org_id = ?1 AND source_kind = ?2 AND source_id = ?3 AND extractor = ?4 AND status = 'active' \
+         WHERE org_id = ?1 AND source_kind = ?2 AND source_id = ?3 AND owner_scope = ?4 \
+           AND extractor = ?5 AND status = 'active' \
          LIMIT 1"
     ))?;
-    Ok(stmt.query_row(params![org_id, source_kind, source_id, extractor], ingest_log_row).optional()?)
+    Ok(stmt
+        .query_row(params![org_id, source_kind, source_id, owner_scope, extractor], ingest_log_row)
+        .optional()?)
+}
+
+/// Active `kg_ingest_log` entries for `(org_id, source_kind, source_id, extractor)` whose
+/// episode node is visible under `scope`. Used when a note's visibility tier narrows
+/// (e.g. `org` -> `private` or `team`) so prior visible episodes are superseded and closed
+/// without ever reading or closing another caller's hidden private episode.
+pub fn active_visible_ingest_logs(
+    conn: &Connection,
+    org_id: &str,
+    source_kind: &str,
+    source_id: &str,
+    extractor: &str,
+    scope: &crate::graph::VisibilityScope,
+) -> UaResult<Vec<KgIngestLogRow>> {
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {INGEST_LOG_COLS_L} FROM kg_ingest_log l \
+         JOIN graph_nodes n ON n.org_id = l.org_id AND n.id = l.episode_id AND n.kind = 'episode' \
+         WHERE l.org_id = ? AND l.source_kind = ? AND l.source_id = ? AND l.extractor = ? \
+           AND l.status = 'active' AND {ENTITY_SCOPE_N} \
+         ORDER BY l.created_at ASC, l.id ASC"
+    ))?;
+    let rows = stmt
+        .query_map(
+            params![org_id, source_kind, source_id, extractor, owner_type, owner_id, teams],
+            ingest_log_row,
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
 }
 
 /// Insert one `kg_ingest_log` row.
 pub fn insert_ingest_log(conn: &Connection, row: &KgIngestLogRow) -> UaResult<()> {
     conn.execute(
-        "INSERT INTO kg_ingest_log (id, org_id, source_kind, source_id, content_hash, extractor, \
+        "INSERT INTO kg_ingest_log (id, org_id, source_kind, source_id, owner_scope, content_hash, extractor, \
          extractor_version, episode_id, status, entities_count, facts_count, sources_closed, forced, \
          truncated_json, asserted_by, asserted_by_kind, created_at, superseded_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         params![
             row.id,
             row.org_id,
             row.source_kind,
             row.source_id,
+            row.owner_scope,
             row.content_hash,
             row.extractor,
             row.extractor_version,
@@ -2987,7 +3030,9 @@ const LIVE_MEMORY_NOTE_M: &str = "m.superseded_by IS NULL \
      AND (m.expires_at IS NULL OR m.expires_at > ?)";
 
 const MEMORY_NOTE_SCOPE_M: &str = "(m.visibility = 'org' \
-     OR (m.visibility = 'private' AND m.owner_type = ? AND m.owner_id = ?))";
+     OR (m.visibility = 'private' AND m.owner_type = ? AND m.owner_id = ?) \
+     OR (m.visibility = 'private' AND m.owner_type = 'team' \
+         AND m.owner_id IN (SELECT value FROM json_each(?))))";
 
 fn ingest_memory_row(r: &Row<'_>) -> rusqlite::Result<IngestMemoryNote> {
     Ok(IngestMemoryNote {
@@ -3003,7 +3048,7 @@ fn ingest_memory_row(r: &Row<'_>) -> rusqlite::Result<IngestMemoryNote> {
 
 /// Fetch one live, non-deleted, non-superseded, non-expired memory note in
 /// `org_id` visible under `memory_scope` (using `ReadScope::vis`'s principal
-/// owner key).
+/// owner key and optional team memberships).
 pub fn get_memory_note_for_ingest(
     conn: &Connection,
     org_id: &str,
@@ -3011,14 +3056,14 @@ pub fn get_memory_note_for_ingest(
     memory_scope: &crate::graph::VisibilityScope,
     now: &str,
 ) -> UaResult<Option<IngestMemoryNote>> {
-    let [ot, oid] = memory_scope.memory_owner_binds();
+    let (ot, oid, teams) = scope_binds(memory_scope);
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT m.id, m.title, m.content, m.visibility, m.owner_type, m.owner_id, m.updated_at \
          FROM memory m \
          WHERE m.org_id = ? AND m.id = ? AND {LIVE_MEMORY_NOTE_M} AND {MEMORY_NOTE_SCOPE_M} \
          LIMIT 1"
     ))?;
-    Ok(stmt.query_row(params![org_id, note_id, now, ot, oid], ingest_memory_row).optional()?)
+    Ok(stmt.query_row(params![org_id, note_id, now, ot, oid, teams], ingest_memory_row).optional()?)
 }
 
 /// Live, non-deleted, non-superseded, non-expired memory notes in `org_id`
@@ -3030,7 +3075,7 @@ pub fn live_memory_notes_for_ingest(
     now: &str,
     limit: usize,
 ) -> UaResult<Vec<IngestMemoryNote>> {
-    let [ot, oid] = memory_scope.memory_owner_binds();
+    let (ot, oid, teams) = scope_binds(memory_scope);
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT m.id, m.title, m.content, m.visibility, m.owner_type, m.owner_id, m.updated_at \
@@ -3038,7 +3083,7 @@ pub fn live_memory_notes_for_ingest(
          WHERE m.org_id = ? AND {LIVE_MEMORY_NOTE_M} AND {MEMORY_NOTE_SCOPE_M} \
          ORDER BY m.updated_at DESC, m.id ASC LIMIT ?"
     ))?;
-    let rows = stmt.query_map(params![org_id, now, ot, oid, limit], ingest_memory_row)?;
+    let rows = stmt.query_map(params![org_id, now, ot, oid, teams, limit], ingest_memory_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 

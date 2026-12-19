@@ -117,18 +117,67 @@ pub fn episode_content_hash(visibility: Visibility, title: Option<&str>, content
     hex::encode(h.finalize())
 }
 
+/// Canonical owner-scope key for `kg_ingest_log` and episode isolation:
+/// - `org`
+/// - `team:<team_id>`
+/// - `private:<owner_type>:<owner_id>`
+pub fn episode_owner_scope(
+    visibility: Visibility,
+    team_id: Option<&str>,
+    owner_type: Option<OwnerType>,
+    owner_id: Option<&str>,
+) -> UaResult<String> {
+    match visibility {
+        Visibility::Org => Ok("org".to_string()),
+        Visibility::Team => {
+            let tid = team_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| UaError::invalid("team-scoped episode requires team_id"))?;
+            Ok(format!("team:{tid}"))
+        }
+        Visibility::Private => {
+            let ot = owner_type.ok_or_else(|| UaError::invalid("private episode requires owner_type"))?;
+            let oid = owner_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| UaError::invalid("private episode requires owner_id"))?;
+            Ok(format!("private:{}:{oid}", ot.as_str()))
+        }
+    }
+}
+
 /// Canonical `graph_nodes.external_id` for an `episode` node:
-/// `<source_kind>:<source_id>:<hash_prefix>`, truncated safely to
+/// `<source_kind>:<source_id>:<hash_prefix>` for `org`, or with a short owner
+/// tag for `private`/`team` so distinct owners ingesting identical content
+/// never collide on one episode row. Truncated safely to
 /// [`EXTERNAL_ID_MAX_BYTES`] while keeping the `<source_kind>:` prefix and
 /// `:<hash>` suffix intact.
 pub fn episode_external_id(source_kind: EpisodeSourceKind, source_id: &str, content_hash: &str) -> String {
+    episode_external_id_for_scope(source_kind, source_id, "org", content_hash)
+}
+
+pub fn episode_external_id_for_scope(
+    source_kind: EpisodeSourceKind,
+    source_id: &str,
+    owner_scope: &str,
+    content_hash: &str,
+) -> String {
     let sk = source_kind.as_str();
-    let hash_short: String = content_hash.chars().take(16).collect();
-    let full = format!("{sk}:{source_id}:{hash_short}");
+    let suffix = if owner_scope == "org" {
+        content_hash.chars().take(16).collect::<String>()
+    } else {
+        let mut h = Sha256::new();
+        h.update(owner_scope.as_bytes());
+        h.update([0u8]);
+        h.update(content_hash.as_bytes());
+        hex::encode(h.finalize()).chars().take(16).collect::<String>()
+    };
+    let full = format!("{sk}:{source_id}:{suffix}");
     if full.len() <= EXTERNAL_ID_MAX_BYTES {
         return full;
     }
-    let overhead = sk.len() + 1 + 1 + hash_short.len();
+    let overhead = sk.len() + 1 + 1 + suffix.len();
     let budget = EXTERNAL_ID_MAX_BYTES.saturating_sub(overhead);
     let mut sid_trunc = String::new();
     for ch in source_id.chars() {
@@ -137,7 +186,7 @@ pub fn episode_external_id(source_kind: EpisodeSourceKind, source_id: &str, cont
         }
         sid_trunc.push(ch);
     }
-    format!("{sk}:{sid_trunc}:{hash_short}")
+    format!("{sk}:{sid_trunc}:{suffix}")
 }
 
 /// Inputs to [`ingest_episode`], executed inside one write transaction.
@@ -377,14 +426,20 @@ pub fn ingest_episode(tx: &mut WriteTx<'_>, req: IngestEpisodeRequest) -> UaResu
             "source_id must be 1-{EXTERNAL_ID_MAX_BYTES} bytes without control characters"
         )));
     }
+    let owner_scope =
+        episode_owner_scope(req.visibility, req.team_id.as_deref(), req.owner_type, req.owner_id.as_deref())?;
     let content_hash = episode_content_hash(req.visibility, req.title.as_deref(), &req.content);
 
-    // 1. Hash gate: unchanged content under same extractor version is a no-op.
-    let prior = kg::active_ingest_log(tx, org_id, sk, source_id, EXTRACTOR_STRUCTURAL)?;
-    if let Some(ref prev) = prior
+    // 1. Hash gate: scoped per `(org, source_kind, source_id, owner_scope, extractor)`
+    //    and verified against `req.scope` so an unchanged re-ingest never hands
+    //    out another caller's hidden `episode_id`.
+    let prior_same_scope =
+        kg::active_ingest_log(tx, org_id, sk, source_id, &owner_scope, EXTRACTOR_STRUCTURAL)?;
+    if let Some(ref prev) = prior_same_scope
         && prev.content_hash == content_hash
         && prev.extractor_version == EXTRACTOR_VERSION
         && !req.force
+        && kg::episode_visible(tx, org_id, &prev.episode_id, &req.scope)?
     {
         return Ok(EpisodeIngestReport {
             source_kind: sk.to_string(),
@@ -403,6 +458,12 @@ pub fn ingest_episode(tx: &mut WriteTx<'_>, req: IngestEpisodeRequest) -> UaResu
             truncated: ExtractionTruncation::default(),
         });
     }
+    // Collect prior active log rows whose episode is visible to `req.scope`
+    // (same owner_scope, or a broader tier such as `org` being narrowed to
+    // `private`/`team`). Hidden episodes owned by another caller are never
+    // read, superseded, or closed.
+    let prior_visible =
+        kg::active_visible_ingest_logs(tx, org_id, sk, source_id, EXTRACTOR_STRUCTURAL, &req.scope)?;
 
     // 2. Per-organization rolling hourly episode cap.
     if req.max_episodes_per_hour > 0 {
@@ -459,7 +520,7 @@ pub fn ingest_episode(tx: &mut WriteTx<'_>, req: IngestEpisodeRequest) -> UaResu
     //    mistaken for a direct `person` assertion in `close_episode_sources`),
     //    while `kg_ingest_log` and `agent.kg.episode_ingested` record the
     //    triggering caller's identity.
-    let ep_ext = episode_external_id(req.source_kind, source_id, &content_hash);
+    let ep_ext = episode_external_id_for_scope(req.source_kind, source_id, &owner_scope, &content_hash);
     let mirror_ref = bounded_source_ref(&format!("mirror:kg_ingest:{sk}:{source_id}"), "mirror:kg_ingest");
     let ep_prov = Provenance {
         asserted_by: PrincipalId::system(),
@@ -709,6 +770,7 @@ pub fn ingest_episode(tx: &mut WriteTx<'_>, req: IngestEpisodeRequest) -> UaResu
         match write_res {
             Ok(EpisodeFactWrite::Asserted(_)) => facts_asserted += 1,
             Ok(EpisodeFactWrite::Attached { .. }) => facts_attached += 1,
+            Ok(EpisodeFactWrite::SkippedHidden) => facts_skipped += 1,
             Err(UaError::InvalidArgument { .. } | UaError::NotFound(_)) => {
                 // Informal front-matter values that don't match the resolved
                 // subject/object class or datatype are skipped rather than
@@ -719,15 +781,26 @@ pub fn ingest_episode(tx: &mut WriteTx<'_>, req: IngestEpisodeRequest) -> UaResu
         }
     }
 
-    // 7. Replacement + `#3119` fail-safe check and prior source closure.
+    // 7. Replacement + `#3119` fail-safe check and prior source closure over
+    //    visible prior episodes only (never closing another caller's hidden
+    //    private episode).
     let mut sources_closed = 0usize;
     let mut failsafe_overridden = false;
-    if let Some(ref prev) = prior {
+    let mut superseded_ids = std::collections::BTreeSet::new();
+    for prev in &prior_visible {
         if prev.episode_id != episode_node.id {
             let (live_total, would_close) = count_prior_episode_closure_impact(tx, org_id, &prev.episode_id)?;
-            failsafe_overridden = check_replace_failsafe(live_total, would_close, req.force)?;
-            sources_closed = facts::close_episode_sources(tx, org_id, &prev.episode_id, &req.now)?;
+            if check_replace_failsafe(live_total, would_close, req.force)? {
+                failsafe_overridden = true;
+            }
+            sources_closed += facts::close_episode_sources(tx, org_id, &prev.episode_id, &req.now)?;
         }
+        kg::supersede_ingest_log(tx, org_id, &prev.id, &req.now)?;
+        superseded_ids.insert(prev.id.clone());
+    }
+    if let Some(ref prev) = prior_same_scope
+        && !superseded_ids.contains(&prev.id)
+    {
         kg::supersede_ingest_log(tx, org_id, &prev.id, &req.now)?;
     }
 
@@ -738,6 +811,7 @@ pub fn ingest_episode(tx: &mut WriteTx<'_>, req: IngestEpisodeRequest) -> UaResu
         org_id: org_id.to_string(),
         source_kind: sk.to_string(),
         source_id: source_id.to_string(),
+        owner_scope,
         content_hash: content_hash.clone(),
         extractor: EXTRACTOR_STRUCTURAL.to_string(),
         extractor_version: EXTRACTOR_VERSION.to_string(),
