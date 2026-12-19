@@ -373,6 +373,23 @@ async fn kg_search_global_mode_uses_communities_and_fences_summaries() {
     let local = reg.call(&hub, &op, "kg_search", json!({"query": "alice", "mode": "local"})).await.unwrap();
     assert_eq!(local["legs"]["community_leg"], "skipped_local", "{local}");
     assert!(local.get("communities").is_none(), "{local}");
+
+    // Historical as_of reads never use current-run community summaries.
+    let historical = reg
+        .call(
+            &hub,
+            &op,
+            "kg_search",
+            json!({
+                "query": "alice",
+                "mode": "global",
+                "as_of": "2026-12-19T04:30:00+00:00",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(historical["legs"]["community_leg"], "skipped_as_of", "{historical}");
+    assert!(historical.get("communities").is_none(), "{historical}");
 }
 
 #[test]

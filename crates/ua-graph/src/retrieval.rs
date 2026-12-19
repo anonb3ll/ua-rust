@@ -1102,9 +1102,18 @@ pub fn kg_search(
     // ---- Leg 4: Community summaries and seeded community members (global mode) ----
     let mut community_ranks: HashMap<String, usize> = HashMap::new();
     let mut community_views: Vec<CommunitySummaryView> = Vec::new();
-    let mut community_leg =
-        if mode == "global" { "no_communities".to_string() } else { "skipped_local".to_string() };
-    if mode == "global" {
+    // Community summaries are rebuilt from the current belief state and carry
+    // fact ids/labels as of the rebuild; never serve them to a historical
+    // `as_of` read (that would expose post-`as_of` knowledge).
+    let community_allowed = mode == "global" && as_of.is_none();
+    let mut community_leg = if mode != "global" {
+        "skipped_local".to_string()
+    } else if as_of.is_some() {
+        "skipped_as_of".to_string()
+    } else {
+        "no_communities".to_string()
+    };
+    if community_allowed {
         let memberships = kgc::live_community_memberships(conn, org_id)?;
         if !memberships.is_empty() {
             let mut groups: BTreeMap<String, (String, String, Vec<String>)> = BTreeMap::new();

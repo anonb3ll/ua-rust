@@ -498,7 +498,7 @@ fingerprint and is a no-op (no writes, no event). The scheduled job runs when
 `agent.kg.communities_rebuilt` event per rebuild, and `kg_search`
 `mode = "global"` adds the community leg (`legs.community_leg`:
 `applied` | `no_communities` | `no_matching_seeds`; `skipped_local` in local
-mode), returns each seed community's summary fenced as untrusted data, and
+mode and `skipped_as_of` for historical `as_of` reads), returns each seed community's summary fenced as untrusted data, and
 fuses its members into RRF.
 
 ## Governance and security
