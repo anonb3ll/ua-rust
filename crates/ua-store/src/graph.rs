@@ -962,10 +962,8 @@ const MEMORY_NOTE_KIND: &str = "memory_note";
 /// rename there fails a test rather than silently exposing deleted notes.
 const MEMORY_DELETED_TAG: &str = "meta:deleted";
 
-/// Append a parameterized visibility predicate on node alias `alias` (without
-/// the `memory_note` domain check — used for `entity` and `episode` nodes
-/// inside KG fact/contradiction subqueries).
-fn push_node_scope_only_sql(
+/// Append a parameterized visibility predicate on node alias `alias` (e.g. `"n"` or `""`).
+pub(crate) fn push_visibility_sql(
     sql: &mut String,
     bind: &mut Vec<SqlValue>,
     alias: &str,
@@ -991,17 +989,6 @@ fn push_node_scope_only_sql(
         sql.push_str(&format!(" OR ({p}visibility = 'team' AND {p}team_id IN ({}))", placeholders.join(",")));
     }
     sql.push(')');
-}
-
-/// Append a parameterized visibility predicate on node alias `alias` (e.g. `"n"` or `""`).
-pub(crate) fn push_visibility_sql(
-    sql: &mut String,
-    bind: &mut Vec<SqlValue>,
-    alias: &str,
-    scope: &VisibilityScope,
-) {
-    let p = if alias.is_empty() { String::new() } else { format!("{alias}.") };
-    push_node_scope_only_sql(sql, bind, alias, scope);
     push_memory_note_eligibility_sql(sql, bind, alias, p, scope);
 }
 
@@ -1106,7 +1093,7 @@ fn push_fact_source_visibility_sql(
          LEFT JOIN graph_nodes ep ON ep.org_id = src.org_id AND ep.id = src.episode_id \
            AND ep.kind = 'episode'"
     ));
-    push_node_scope_only_sql(sql, bind, "ep", scope);
+    push_visibility_sql(sql, bind, "ep", scope);
     sql.push_str(&format!(
         " WHERE src.org_id = {edge_alias}.org_id AND src.edge_id = {edge_alias}.id \
            AND src.created_at <= ?{as_of_idx}) = 1"
@@ -1150,7 +1137,7 @@ fn push_edge_visibility_sql(
                     WHERE subj.org_id = {edge_alias}.org_id \
                       AND subj.id = json_extract({edge_alias}.meta_json, '$.subject_id')"
     ));
-    push_node_scope_only_sql(sql, bind, "subj", scope);
+    push_visibility_sql(sql, bind, "subj", scope);
     sql.push_str("))");
     if has_sources {
         sql.push_str(&format!(
@@ -1162,9 +1149,9 @@ fn push_edge_visibility_sql(
                            SELECT 1 FROM graph_edges fe \
                            JOIN graph_nodes fs ON fs.org_id = fe.org_id AND fs.id = fe.src_id"
         ));
-        push_node_scope_only_sql(sql, bind, "fs", scope);
+        push_visibility_sql(sql, bind, "fs", scope);
         sql.push_str(" JOIN graph_nodes fo ON fo.org_id = fe.org_id AND fo.id = fe.dst_id");
-        push_node_scope_only_sql(sql, bind, "fo", scope);
+        push_visibility_sql(sql, bind, "fo", scope);
         sql.push_str(&format!(
             " WHERE fe.org_id = {edge_alias}.org_id AND fe.id = cf.value AND fe.kind = 'fact' AND "
         ));

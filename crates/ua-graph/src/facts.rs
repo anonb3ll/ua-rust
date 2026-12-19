@@ -511,9 +511,10 @@ pub(crate) fn visible_edge_fact(
     conn: &Connection,
     org_id: &str,
     row: &KgFactEdgeRow,
+    as_of: Option<&str>,
     scope: &VisibilityScope,
 ) -> UaResult<Option<FactView>> {
-    let (view, hidden) = edge_view(conn, org_id, row, None, scope)?;
+    let (view, hidden) = edge_view(conn, org_id, row, as_of, scope)?;
     Ok((!hidden).then_some(view))
 }
 
@@ -521,9 +522,10 @@ pub(crate) fn visible_literal_fact(
     conn: &Connection,
     org_id: &str,
     row: &KgLiteralRow,
+    as_of: Option<&str>,
     scope: &VisibilityScope,
 ) -> UaResult<Option<FactView>> {
-    let (view, hidden) = literal_view(conn, org_id, row, None, scope)?;
+    let (view, hidden) = literal_view(conn, org_id, row, as_of, scope)?;
     Ok((!hidden).then_some(view))
 }
 
