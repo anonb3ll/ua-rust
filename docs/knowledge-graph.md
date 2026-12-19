@@ -461,7 +461,7 @@ Shipped in K6 (`ua_graph::retrieval`, tools `kg_search`, `kg_path`,
   `world_at`, `as_of`, `include_proposed`, `predicates`, hub cutoff, and
   live-source evidence visibility before caps), fused with Reciprocal Rank
   Fusion. Caps: 200 candidates per leg, 50 results. `mode = "global"` reports
-  `community_leg = "not_built"` until K8. With `explain = true`, returns the
+  `community_leg` status (see "Communities", K8). With `explain = true`, returns the
   shortest visible path from a matched seed plus visible evidence per hop
   inside a fresh 128-bit OS-CSPRNG untrusted fence (`<<<UA_KG_EVIDENCE:...>>>`)
   with case-insensitive marker scrubbing.
@@ -506,6 +506,25 @@ writes `community` nodes with `member_of` edges and a summary.
 - **Versioned.** Each run closes the previous run's `member_of` edges and
   writes new ones, so `as_of` shows the communities of the time.
 
+Shipped in K8 (`#3150`): `ua_graph::communities` runs a deterministic seeded
+Leiden partition (`leiden_partition`) over org-visible, org-sourced active
+entity-to-entity facts weighted by confidence, capped at 20,000 facts and
+2,000 entities per org (`facts_truncated` / `entities_truncated` reported).
+Each rebuild writes org-visible `community` nodes with
+`community:<run_id>:<n>` external ids, `member_of` edges (`entity -> community`),
+and a `meta_json` summary (`kind = "community_summary"`, `generated = false`,
+`summary`, `top_entities`, `top_predicates`, `date_range`, `fact_ids`,
+`run_id`, `run_fingerprint`). An unchanged graph produces the same
+fingerprint and is a no-op (no writes, no event). The scheduled job runs when
+`kg_communities_interval_s > 0` (default `0`), emits one
+`agent.kg.communities_rebuilt` event per rebuild, and `kg_search`
+`mode = "global"` adds the community leg (`legs.community_leg`:
+`applied` | `no_communities` | `no_matching_seeds`; `skipped_local` in local
+mode and `skipped_as_of` for historical `as_of` reads), returns each seed community's summary fenced as untrusted data, and
+fuses its members into RRF. Summaries reflect the most recent rebuild: with
+`kg_communities_interval_s = 0` they stay as of that run until the job runs
+again.
+
 ## Governance and security
 
 Everything in graph.md's security model applies. In addition:
@@ -549,6 +568,23 @@ Absorbs #3121 (4b), with the ordering that task settled:
 
 The round trip is a test: export, import into an empty organization, export
 again, and compare.
+
+Shipped in K9 (`ua_graph::interchange`, tools `kg_export`, `kg_import`):
+
+- **`kg_export`** (`.read_only()`): exports published ontology, visible
+  entities, live aliases/keys, visible facts (both time axes) and visible
+  evidence refs in `jsonld` (PROV-O context, `ua.kg.jsonld.v1`), `ossie_json`
+  or `ossie_yaml` (versioned adapter `ossie/0.1.1` targeting Apache Ossie core
+  `0.1.1`), or `turtle` (export-only). Supports optional `class` subtree
+  scoping, `as_of`, `world_at`, `include_proposed`, and bounded caps.
+- **`kg_import`**: imports `jsonld` and `jsonl` (`class`, `predicate`,
+  `entity`, `alias`, `fact`) bounded by 2 MiB / 2,000 records. Defaults to
+  `dry_run = true` (simulated via rolled-back transaction savepoint), resolves
+  entities via K2a tiers 1–2, stamps `source_kind = 'import'`, permits
+  historical `valid_from <= now`, treats live duplicates as `merged` (zero
+  duplicates on re-import), keeps custom ontology definitions as drafts unless
+  an operator passes `publish_ontology = true`, and emits one
+  `agent.kg.imported` ledger event (`ORG-EVENT-DEFAULT`).
 
 ## Surfaces
 
@@ -616,7 +652,12 @@ the C1 benchmark floor is re-run on the PR.
   `organization.v1.kg_facts` tenant triggers; K2b adds `kg_merge_moves`
   (`kg.v4.merges`, `organization.v1.kg_merges`); an entity fact uses
   `graph_edges(kind = 'fact')` with `assertion_scope = predicate_id` so
-  distinct predicates between the same endpoints coexist.
+  distinct predicates between the same endpoints coexist. K4 ships
+  `kg_ingest_log` in `kg.v4.ingest` with `organization.v1.kg_ingest`,
+  `episode` nodes (`<source_kind>:<source_id>:<hash>`) linked via domain-owned
+  `derived_from` edges, the `kg_ingest` tool, and the optional scheduled
+  structural ingester (`kg_ingest_interval_s`, default `0`; hourly cap
+  `kg_ingest_max_episodes_per_hour`, default `200`).
 - `GraphRepo` gains the matching primitives; `ua-graph` keeps the
   algorithms. A second backend (graph.md) maps the new columns one to one.
 

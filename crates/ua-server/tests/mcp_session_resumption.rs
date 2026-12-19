@@ -1,0 +1,475 @@
+//! End-to-end Streamable HTTP `/mcp` session idle-timeout, caller-scoped
+//! resumption across idle evictions and hub restarts, and cross-caller /
+//! cross-org / cross-grant isolation tests (task #3169).
+
+#![cfg(feature = "mcp-server")]
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use common::{TestHub, json_body, post_json, text_body};
+use secrecy::SecretString;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+use ua_core::{ActorKind, Caller, Config, Profile, identity::Transport};
+use ua_server::AppState;
+use ua_server::mcp_sessions::SESSIONS_FILE_NAME;
+use ua_tools::{Hub, builtin_registry};
+
+const ORG_B: &str = "org-b";
+const TOKEN_A1: &str = "mcp-resume-a1-token-not-real-0123456789ab";
+const TOKEN_A2: &str = "mcp-resume-a2-token-not-real-0123456789ab";
+const TOKEN_B1: &str = "mcp-resume-b1-token-not-real-0123456789ab";
+
+fn digest(v: &str) -> String {
+    ua_tools::families::tokens::digest(v)
+}
+
+fn parse_mcp_body(body: &str) -> Value {
+    let trimmed = body.trim();
+    if trimmed.starts_with('{') {
+        return serde_json::from_str(trimmed).unwrap_or_else(|e| panic!("invalid JSON body ({e}): {body}"));
+    }
+    for line in trimmed.lines() {
+        if let Some(data) = line.strip_prefix("data:").map(str::trim)
+            && data.starts_with('{')
+        {
+            return serde_json::from_str(data).unwrap_or_else(|e| panic!("invalid SSE JSON ({e}): {body}"));
+        }
+    }
+    panic!("no JSON-RPC payload found in /mcp response: {body:?}");
+}
+
+async fn send_router(app: &Router, req: Request<Body>) -> axum::http::Response<Body> {
+    app.clone().oneshot(req).await.unwrap()
+}
+
+async fn mcp_open_on(app: &Router, token: &str) -> String {
+    let auth = format!("Bearer {token}");
+    let init = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "mcp-resume-test", "version": "0.1" }
+        }
+    });
+    let resp = send_router(
+        app,
+        post_json(
+            "/mcp",
+            &init,
+            &[
+                ("authorization", auth.as_str()),
+                ("accept", "application/json, text/event-stream"),
+                ("host", "localhost"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sid = resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("mcp-session-id header")
+        .to_string();
+    let init_json = parse_mcp_body(&text_body(resp).await);
+    assert!(init_json.get("error").is_none(), "initialize failed: {init_json}");
+
+    let initialized = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized",
+        "params": {}
+    });
+    let resp2 = send_router(
+        app,
+        post_json(
+            "/mcp",
+            &initialized,
+            &[
+                ("authorization", auth.as_str()),
+                ("accept", "application/json, text/event-stream"),
+                ("mcp-session-id", sid.as_str()),
+                ("host", "localhost"),
+            ],
+        ),
+    )
+    .await;
+    assert!(
+        resp2.status() == StatusCode::ACCEPTED || resp2.status() == StatusCode::OK,
+        "notifications/initialized status: {}",
+        resp2.status()
+    );
+    sid
+}
+
+async fn mcp_call_raw_on(
+    app: &Router,
+    token: &str,
+    sid: &str,
+    id: u64,
+    tool: &str,
+    arguments: Value,
+) -> (StatusCode, String) {
+    let auth = format!("Bearer {token}");
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": { "name": tool, "arguments": arguments },
+    });
+    let resp = send_router(
+        app,
+        post_json(
+            "/mcp",
+            &req,
+            &[
+                ("authorization", auth.as_str()),
+                ("accept", "application/json, text/event-stream"),
+                ("mcp-session-id", sid),
+                ("host", "localhost"),
+            ],
+        ),
+    )
+    .await;
+    let status = resp.status();
+    let body = text_body(resp).await;
+    (status, body)
+}
+
+async fn mcp_get_raw_on(app: &Router, token: &str, sid: &str) -> (StatusCode, String) {
+    let req = Request::get("/mcp")
+        .header("authorization", format!("Bearer {token}"))
+        .header("accept", "text/event-stream")
+        .header("mcp-session-id", sid)
+        .header("host", "localhost")
+        .body(Body::empty())
+        .unwrap();
+    let resp = send_router(app, req).await;
+    let status = resp.status();
+    let body = text_body(resp).await;
+    (status, body)
+}
+
+async fn mcp_delete_raw_on(app: &Router, token: &str, sid: &str) -> (StatusCode, String) {
+    let req = Request::delete("/mcp")
+        .header("authorization", format!("Bearer {token}"))
+        .header("mcp-session-id", sid)
+        .header("host", "localhost")
+        .body(Body::empty())
+        .unwrap();
+    let resp = send_router(app, req).await;
+    let status = resp.status();
+    let body = text_body(resp).await;
+    (status, body)
+}
+
+fn build_cfg(home: std::path::PathBuf, idle_s: u64, resume_ttl_s: u64) -> Config {
+    let mut cfg = common::config();
+    cfg.home = home;
+    cfg.oauth_enabled = false;
+    cfg.session_credentials_enabled = true;
+    cfg.mcp_session_idle_timeout_s = idle_s;
+    cfg.mcp_session_resume_ttl_s = resume_ttl_s;
+    cfg.profiles.insert("builder-1".into(), "developer".into());
+    cfg.profiles.insert("builder-2".into(), "developer".into());
+    cfg.agent_tokens = Some(SecretString::from(format!("builder-1:{TOKEN_A1},builder-2:{TOKEN_A2}")));
+    cfg
+}
+
+fn seed_org_b(hub: &Hub, agent_label: &str) {
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
+                 VALUES (?1, ?1, 'Org B', 'active', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                rusqlite::params![ORG_B],
+            )?;
+            tx.execute(
+                "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at) \
+                 VALUES (?1, ?2, ?3, '2026-01-01T00:00:00+00:00')",
+                rusqlite::params![ORG_B, agent_label, digest(TOKEN_B1)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn human_caller() -> Caller {
+    Caller {
+        label: "operator".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: false,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    }
+}
+
+async fn mint_session_credential(hub: &TestHub) -> String {
+    let post = |path: &str, token: &str, body: Value| {
+        let auth = format!("Bearer {token}");
+        let req = post_json(path, &body, &[("authorization", &auth)]);
+        async move {
+            let resp = hub.send(req).await;
+            let status = resp.status();
+            (status, json_body(resp).await)
+        }
+    };
+
+    let facts = json!({
+        "backends": ["acp:claude"],
+        "worktree_roots": [{ "path": "/srv/work", "realpath": "/srv/work" }],
+        "node_features": ["acp_session_mcp", "session_settings"],
+    });
+    let (status, v) = post("/api/node/register", TOKEN_A1, json!({ "node": "node-a", "facts": facts })).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+
+    let ask =
+        json!({ "node": "node-a", "backend": "acp:claude", "prompt": "check", "cwd": "/srv/work/repo" });
+    let (status, v) = post("/api/node/dispatch", TOKEN_A2, ask.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{v}");
+    hub.state
+        .registry
+        .call(
+            &hub.state.hub,
+            &human_caller(),
+            "approval_resolve",
+            json!({ "id": v["approval_id"], "decision": "approve" }),
+        )
+        .await
+        .unwrap();
+    let (status, v) = post("/api/node/dispatch", TOKEN_A2, ask).await;
+    assert_eq!(status, StatusCode::CREATED, "{v}");
+    let item_id = v["item_id"].as_str().unwrap().to_string();
+
+    let (status, v) = post("/api/node/claim", TOKEN_A1, json!({ "node": "node-a" })).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+
+    let (status, v) = post(
+        "/api/node/session_credential",
+        TOKEN_A1,
+        json!({ "node": "node-a", "item_id": item_id, "attempt": 1 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{v}");
+    v["credential"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn idle_eviction_resumes_transparently_for_same_caller_including_principal_upgrade() {
+    let cfg = build_cfg(std::env::temp_dir(), 1, 3600);
+    let hub = TestHub::new(cfg);
+
+    let sid = mcp_open_on(&hub.app, TOKEN_A1).await;
+
+    // Exercise mid-session creation of `agents` row (`principal: None -> Some(agent_id)`)
+    // so ownership binding stays stable for the same verified caller.
+    let (status, body) = mcp_call_raw_on(
+        &hub.app,
+        TOKEN_A1,
+        &sid,
+        2,
+        "session_start",
+        json!({ "agent": "builder-1", "kind": "interactive" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = mcp_call_raw_on(&hub.app, TOKEN_A1, &sid, 3, "profile_status", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed = parse_mcp_body(&body);
+    assert_eq!(parsed["result"]["structuredContent"]["identity"], "builder-1", "{parsed}");
+
+    // Wait past the 1-second idle timeout so LocalSessionManager evicts the worker.
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+
+    // The same caller transparently resumes the evicted session with no 404.
+    let (status, body) = mcp_call_raw_on(&hub.app, TOKEN_A1, &sid, 4, "profile_status", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "expected transparent resume after idle eviction, got: {body}");
+    let parsed = parse_mcp_body(&body);
+    assert_eq!(parsed["result"]["structuredContent"]["identity"], "builder-1", "{parsed}");
+}
+
+#[tokio::test]
+async fn hub_restart_resumes_persisted_session_and_explicit_delete_removes_it_permanently() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg1 = build_cfg(home.path().to_path_buf(), 1800, 3600);
+    let hub1 = Hub::open(cfg1).unwrap();
+    ua_tools::people::bootstrap(&hub1).unwrap();
+    seed_org_b(&hub1, "orgb-builder");
+
+    let ct1 = CancellationToken::new();
+    let app1 = ua_server::router(AppState::new(hub1, Arc::new(builtin_registry())), ct1.clone());
+
+    let sid = mcp_open_on(&app1, TOKEN_A1).await;
+    let (status, body) = mcp_call_raw_on(&app1, TOKEN_A1, &sid, 2, "profile_status", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Verify persisted file exists, has mode 0600, and contains no raw token or label.
+    let sessions_file = home.path().join(SESSIONS_FILE_NAME);
+    assert!(sessions_file.is_file(), "expected {}", sessions_file.display());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(&sessions_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let disk_raw = std::fs::read_to_string(&sessions_file).unwrap();
+    assert!(!disk_raw.contains(TOKEN_A1), "bearer token leaked to disk");
+    assert!(!disk_raw.contains("builder-1"), "cleartext agent label leaked to disk");
+
+    // Shut down hub 1 and start a fresh hub 2 against the same $UA_HOME.
+    ct1.cancel();
+    drop(app1);
+
+    let cfg2 = build_cfg(home.path().to_path_buf(), 1800, 3600);
+    let hub2 = Hub::open(cfg2).unwrap();
+    ua_tools::people::bootstrap(&hub2).unwrap();
+    let ct2 = CancellationToken::new();
+    let app2 = ua_server::router(AppState::new(hub2, Arc::new(builtin_registry())), ct2.clone());
+
+    // Different callers cannot resume or delete hub 1's persisted session.
+    for other_tok in [TOKEN_A2, TOKEN_B1] {
+        let (st_post, body_post) =
+            mcp_call_raw_on(&app2, other_tok, &sid, 3, "profile_status", json!({})).await;
+        assert_eq!(st_post, StatusCode::NOT_FOUND, "{body_post}");
+        assert_eq!(body_post, "Not Found: Session not found");
+
+        let (st_del, body_del) = mcp_delete_raw_on(&app2, other_tok, &sid).await;
+        assert_eq!(st_del, StatusCode::NOT_FOUND, "{body_del}");
+        assert_eq!(body_del, "Not Found: Session not found");
+    }
+
+    // Original owner transparently resumes across the hub restart.
+    let (status, body) = mcp_call_raw_on(&app2, TOKEN_A1, &sid, 4, "profile_status", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "expected resume across hub restart, got: {body}");
+    let parsed = parse_mcp_body(&body);
+    assert_eq!(parsed["result"]["structuredContent"]["identity"], "builder-1", "{parsed}");
+
+    // Explicit DELETE by the rightful owner ends the session in memory and on disk.
+    let (status, body) = mcp_delete_raw_on(&app2, TOKEN_A1, &sid).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    let (status, body) = mcp_call_raw_on(&app2, TOKEN_A1, &sid, 5, "profile_status", json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // Restart hub 3: deleted session stays gone.
+    ct2.cancel();
+    drop(app2);
+    let cfg3 = build_cfg(home.path().to_path_buf(), 1800, 3600);
+    let hub3 = Hub::open(cfg3).unwrap();
+    ua_tools::people::bootstrap(&hub3).unwrap();
+    let app3 = ua_server::router(AppState::new(hub3, Arc::new(builtin_registry())), CancellationToken::new());
+    let (status, body) = mcp_call_raw_on(&app3, TOKEN_A1, &sid, 6, "profile_status", json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
+async fn cross_caller_cross_org_and_cross_grant_isolation_on_post_get_and_delete() {
+    let cfg = build_cfg(std::env::temp_dir(), 1800, 3600);
+    let hub = TestHub::new(cfg);
+    seed_org_b(&hub.state.hub, "orgb-builder");
+
+    // 1. Same-org peer and cross-org caller cannot use, snoop (GET SSE), or
+    //    delete builder-1's MCP session; all receive opaque 404.
+    let sid_a1 = mcp_open_on(&hub.app, TOKEN_A1).await;
+    for (label, tok) in [("same-org peer", TOKEN_A2), ("cross-org caller", TOKEN_B1)] {
+        let (st, body) = mcp_call_raw_on(&hub.app, tok, &sid_a1, 2, "profile_status", json!({})).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{label} POST must 404: {body}");
+        assert_eq!(body, "Not Found: Session not found");
+
+        let (st, body) = mcp_get_raw_on(&hub.app, tok, &sid_a1).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{label} GET must 404: {body}");
+        assert_eq!(body, "Not Found: Session not found");
+
+        let (st, body) = mcp_delete_raw_on(&hub.app, tok, &sid_a1).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{label} DELETE must 404: {body}");
+        assert_eq!(body, "Not Found: Session not found");
+    }
+    // Rightful owner's session survived every hostile probe.
+    let (st, body) = mcp_call_raw_on(&hub.app, TOKEN_A1, &sid_a1, 3, "profile_status", json!({})).await;
+    assert_eq!(st, StatusCode::OK, "owner session must remain intact: {body}");
+
+    // 2. Conflicting duplicate `Mcp-Session-Id` headers fail closed with 400.
+    let dup_req = Request::post("/mcp")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {TOKEN_A1}"))
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-session-id", "other-sid")
+        .header("mcp-session-id", sid_a1.as_str())
+        .header("host", "localhost")
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": { "name": "profile_status", "arguments": {} }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let dup_resp = send_router(&hub.app, dup_req).await;
+    assert_eq!(dup_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Same agent label, different credential class (`hub_bearer` vs `uas_` SessionGrant):
+    //    neither may touch the other's MCP session.
+    let sid_bearer = mcp_open_on(&hub.app, TOKEN_A1).await;
+    let uas_token = mint_session_credential(&hub).await;
+    let sid_grant = mcp_open_on(&hub.app, &uas_token).await;
+
+    let (st, body) =
+        mcp_call_raw_on(&hub.app, &uas_token, &sid_bearer, 10, "profile_status", json!({})).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "session grant must not hijack bearer session: {body}");
+    let (st, body) = mcp_delete_raw_on(&hub.app, &uas_token, &sid_bearer).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "session grant must not delete bearer session: {body}");
+
+    let (st, body) = mcp_call_raw_on(&hub.app, TOKEN_A1, &sid_grant, 11, "profile_status", json!({})).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "bearer token must not hijack grant session: {body}");
+    let (st, body) = mcp_delete_raw_on(&hub.app, TOKEN_A1, &sid_grant).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "bearer token must not delete grant session: {body}");
+
+    // Both owners still work cleanly on their own sessions.
+    let (st, body) = mcp_call_raw_on(&hub.app, TOKEN_A1, &sid_bearer, 12, "profile_status", json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let (st, body) = mcp_call_raw_on(&hub.app, &uas_token, &sid_grant, 13, "profile_status", json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn resume_ttl_zero_disables_resumption_and_idle_timeout_zero_disables_eviction() {
+    // A. `mcp_session_resume_ttl_s = 0`: live cross-caller isolation still holds,
+    //    and once the 1s idle timeout evicts the session it returns 404.
+    let hub_no_resume = TestHub::new(build_cfg(std::env::temp_dir(), 1, 0));
+    let sid = mcp_open_on(&hub_no_resume.app, TOKEN_A1).await;
+
+    let (st, body) =
+        mcp_call_raw_on(&hub_no_resume.app, TOKEN_A2, &sid, 2, "profile_status", json!({})).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "live cross-caller isolation with resume=0: {body}");
+
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    let (st, body) =
+        mcp_call_raw_on(&hub_no_resume.app, TOKEN_A1, &sid, 3, "profile_status", json!({})).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "expected 404 after idle eviction with resume_ttl=0: {body}");
+
+    // B. `mcp_session_idle_timeout_s = 0` + `mcp_session_resume_ttl_s = 0`:
+    //    idle eviction is disabled so the live session remains active.
+    let hub_no_evict = TestHub::new(build_cfg(std::env::temp_dir(), 0, 0));
+    let sid2 = mcp_open_on(&hub_no_evict.app, TOKEN_A1).await;
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    let (st, body) =
+        mcp_call_raw_on(&hub_no_evict.app, TOKEN_A1, &sid2, 4, "profile_status", json!({})).await;
+    assert_eq!(st, StatusCode::OK, "expected live session to survive with idle_timeout=0: {body}");
+}

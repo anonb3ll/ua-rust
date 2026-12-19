@@ -36,10 +36,10 @@ use schemars::JsonSchema;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use ua_core::{Config, UaError, UaResult};
 use ua_graph::entity::{EntityInput, EntityWriter, ResolveRequest};
 use ua_graph::facts::{self, AssertFactRequest, FactWriter, SourceInput};
+use ua_graph::ingest::episode_content_hash;
 use ua_graph::model_extract::{
     BoxFuture, DroppedExtractionItem, Extractor, ModelExtractRequest, ModelExtractTruncation,
     OntologySnapshot, RawModelExtraction, build_extraction_prompt, parse_model_json,
@@ -478,20 +478,6 @@ fn resolve_entity_visibility(
     }
 }
 
-/// Canonical lowercase hex SHA-256 content hash matching K4 `ingest.rs`:
-/// `SHA-256(visibility || '\0' || title || '\0' || content)`.
-pub fn episode_content_hash(visibility: &str, title: Option<&str>, content: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(visibility.as_bytes());
-    h.update([0u8]);
-    if let Some(t) = title {
-        h.update(t.as_bytes());
-    }
-    h.update([0u8]);
-    h.update(content.as_bytes());
-    hex::encode(h.finalize())
-}
-
 fn verify_episode_content_hash(episode: &GraphNodeRow, title: Option<&str>, content: &str) -> UaResult<()> {
     let meta: Value = serde_json::from_str(&episode.meta_json).unwrap_or(Value::Null);
     let recorded = meta
@@ -505,7 +491,15 @@ fn verify_episode_content_hash(episode: &GraphNodeRow, title: Option<&str>, cont
                 "episode has no recorded content_hash; model extraction requires an episode whose source content hash can be verified",
             )
         })?;
-    let expected = episode_content_hash(&episode.visibility, title, content);
+    let vis = match episode.visibility.as_str() {
+        "private" => Visibility::Private,
+        "team" => Visibility::Team,
+        "org" => Visibility::Org,
+        other => {
+            return Err(UaError::invalid(format!("unsupported episode visibility {other:?}")));
+        }
+    };
+    let expected = episode_content_hash(vis, title, content);
     if expected != recorded {
         return Err(UaError::denied(
             "episode_content_mismatch",
@@ -714,6 +708,7 @@ pub async fn run_model_extraction(
                             value: f.literal.clone(),
                             world_from: f.world_from.clone(),
                             world_to: f.world_to.clone(),
+                            valid_from: None,
                             confidence: None,
                             sources: vec![SourceInput {
                                 episode_id: episode_id_w.clone(),

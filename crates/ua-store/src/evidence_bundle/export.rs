@@ -153,7 +153,9 @@ fn compute_org_window_checkpoint_inner(
         Some(s) => s.to_string(),
         None => all_rows
             .iter()
-            .find(|(_, _, eh, row_org)| row_org == org_id && eh.is_some())
+            .find(|(_, ts, eh, row_org)| {
+                row_org == org_id && eh.is_some() && cmp_ts(ts, window_end) != Ordering::Greater
+            })
             .map(|(_, ts, _, _)| ts.clone())
             .unwrap_or_else(|| window_end.to_string()),
     };
@@ -167,17 +169,24 @@ fn compute_org_window_checkpoint_inner(
         match from_org_seq {
             None | Some(0) => Some(GENESIS_HASH.to_string()),
             Some(n) => {
+                if n < 0 {
+                    return Err(UaError::invalid("from_org_seq must be >= 0"));
+                }
                 let nth = all_rows
                     .iter()
                     .filter(|(_, _, eh, row_org)| row_org == org_id && eh.is_some())
-                    .nth((n - 1) as usize)
-                    .and_then(|(_, _, eh, _)| eh.clone());
-                let Some(h) = nth else {
+                    .nth((n - 1) as usize);
+                let Some((_, nth_ts, Some(h), _)) = nth else {
                     return Err(UaError::invalid(format!(
                         "from_org_seq ({n}) exceeds hashed event count for organization {org_id:?}"
                     )));
                 };
-                Some(h)
+                if cmp_ts(nth_ts, window_end) == Ordering::Greater {
+                    return Err(UaError::invalid(format!(
+                        "from_org_seq ({n}) falls after window_to ({window_end})"
+                    )));
+                }
+                Some(h.clone())
             }
         }
     } else {
@@ -197,11 +206,16 @@ fn compute_org_window_checkpoint_inner(
             let found = all_rows
                 .iter()
                 .find(|(_, _, eh, _)| eh.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(prev_hash)));
-            let Some((seq, _, Some(h), _)) = found else {
+            let Some((seq, prev_ts, Some(h), _)) = found else {
                 return Err(UaError::not_found(format!(
                     "previous global_head_hash {prev_hash:?} not found in event_log"
                 )));
             };
+            if cmp_ts(prev_ts, window_end) == Ordering::Greater {
+                return Err(UaError::invalid(format!(
+                    "previous global_head_hash {prev_hash:?} falls after window_to ({window_end})"
+                )));
+            }
             start_seq_exclusive = *seq;
             global_from_hash = h.clone();
         }

@@ -22,6 +22,7 @@ use tokio::net::TcpListener;
 use ua_core::identity::Transport;
 use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, Profile};
 use ua_graph::entity::{EntityInput, EntityWriter, ResolveRequest};
+use ua_graph::ingest::episode_content_hash;
 use ua_graph::model_extract::{
     Extractor, ModelExtractRequest, OntologySnapshot, RawModelEntity, RawModelExtraction, RawModelFact,
     build_extraction_prompt, validate_model_extraction,
@@ -29,9 +30,7 @@ use ua_graph::model_extract::{
 use ua_graph::resolution::{ResolutionThresholds, Tier3Context, resolve_or_create_with_tier3};
 use ua_graph::{AssertedByKind, OwnerType, PrincipalId, SourceKind, Visibility};
 use ua_store::graph::VisibilityScope;
-use ua_tools::families::kg_model_extract::{
-    OpenAiCompatExtractor, episode_content_hash, reset_rate_limit_for_org,
-};
+use ua_tools::families::kg_model_extract::{OpenAiCompatExtractor, reset_rate_limit_for_org};
 use ua_tools::{Hub, Registry, builtin_registry};
 
 fn caller(label: &str, kind: ActorKind, profile: Profile, org_id: &str) -> Caller {
@@ -111,7 +110,13 @@ fn seed_episode_for_content(
     title: Option<&str>,
     content: &str,
 ) {
-    let hash = episode_content_hash(visibility, title, content);
+    let vis = match visibility {
+        "private" => Visibility::Private,
+        "team" => Visibility::Team,
+        "org" => Visibility::Org,
+        other => panic!("unexpected visibility {other:?}"),
+    };
+    let hash = episode_content_hash(vis, title, content);
     let meta = json!({ "content_hash": hash }).to_string();
     seed_episode_meta(hub, org, id, visibility, owner, &meta);
 }
@@ -252,6 +257,13 @@ async fn spawn_openai_stub(responses: Vec<String>) -> (String, Arc<Mutex<Vec<(St
                 }
                 let Some(end) = header_end else { return };
                 let headers_raw = String::from_utf8_lossy(&buf[..end]).to_string();
+                let request_line = headers_raw.lines().next().unwrap_or("");
+                if !request_line.starts_with("POST /v1/chat/completions ") {
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                    return;
+                }
                 let body_val: Value =
                     serde_json::from_slice(&buf[end..end + content_len]).unwrap_or(Value::Null);
                 recorded_bg.lock().unwrap().push((headers_raw, body_val));
@@ -497,7 +509,7 @@ async fn openai_compat_stub_precision_floor_auto_accept_and_rate_limit() {
     // Precision check: all 4 extracted facts are valid ground-truth facts -> 4/4 = 1.00 >= 0.90.
     let written = out1["facts_written"].as_u64().unwrap();
     let dropped = out1["dropped"].as_array().unwrap().len();
-    assert_eq!(written, 4, "out1={out1}");
+    assert_eq!(written, 4, "out1={out1}, recorded={:?}", *recorded.lock().unwrap());
     assert_eq!(dropped, 0);
     let precision = written as f64 / (written as f64 + dropped as f64);
     assert!(precision >= 0.90, "precision={precision}");
@@ -861,7 +873,11 @@ async fn prompt_injection_ontology_validation_and_egress_guards() {
         .await
         .unwrap_err();
     assert_eq!(title_err.reason_code(), Some("episode_content_mismatch"));
-    assert!(recorded_p.lock().unwrap().is_empty(), "refused calls must not hit LLM endpoint");
+    assert!(
+        recorded_p.lock().unwrap().is_empty(),
+        "refused calls must not hit LLM endpoint, got: {:?}",
+        *recorded_p.lock().unwrap()
+    );
 
     // Matching hash passes to the model, but facts whose span.quote is missing or not in content are dropped.
     let grounded_out = reg

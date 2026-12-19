@@ -134,14 +134,14 @@ pub fn read_review_queue(conn: &Connection, req: ReviewQueueRequest) -> UaResult
     if req.include_facts {
         let edges = kg::list_proposed_fact_edges(conn, org_id, &req.scope, limit)?;
         for row in edges {
-            let (view, hidden) = facts::edge_view(conn, org_id, &row, &req.scope)?;
+            let (view, hidden) = facts::edge_view(conn, org_id, &row, None, &req.scope)?;
             if !hidden {
                 proposed_facts.push(view);
             }
         }
         let literals = kg::list_proposed_literals(conn, org_id, &req.scope, limit)?;
         for row in literals {
-            let (view, hidden) = facts::literal_view(conn, org_id, &row, &req.scope)?;
+            let (view, hidden) = facts::literal_view(conn, org_id, &row, None, &req.scope)?;
             if !hidden {
                 proposed_facts.push(view);
             }

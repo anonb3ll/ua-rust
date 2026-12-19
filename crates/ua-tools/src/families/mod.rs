@@ -28,6 +28,7 @@ pub mod harness_config;
 pub mod idempotency;
 pub mod injection;
 pub mod kg;
+pub mod kg_communities;
 pub mod kg_model_extract;
 pub mod ledger_anchor;
 pub mod managed_secrets;

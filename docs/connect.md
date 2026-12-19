@@ -105,3 +105,26 @@ The live probe verifies four steps:
 
 Pass `--json` for machine-readable output suitable for CI or scripts. Exits `0`
 on pass and `1` on failure.
+
+## Streamable HTTP session lifecycle
+
+Long-lived MCP clients (such as interactive coding harnesses and daemon
+connectors) keep a Streamable HTTP session open across idle periods and hub
+restarts:
+
+- `mcp_session_idle_timeout_s` (`UA_MCP_SESSION_IDLE_TIMEOUT_S`, default `1800`
+  = 30 minutes; `0` disables idle eviction) controls how long an idle
+  in-memory session worker stays live in the hub.
+- `mcp_session_resume_ttl_s` (`UA_MCP_SESSION_RESUME_TTL_S`, default `86400` =
+  24 hours; `0` disables transparent resumption) retains the non-secret
+  `initialize` handshake state for caller-scoped recovery after idle eviction
+  or a hub restart (persisted atomically as mode `0600`
+  `$UA_HOME/mcp_sessions.json` on file-backed hubs).
+- Every live and resumable session is bound to a non-secret SHA-256 digest of
+  the caller's verified identity, organization, authentication class, and
+  session-credential grant. A different caller, different organization (even
+  under the same agent label), or different session grant presenting another
+  caller's `Mcp-Session-Id` receives HTTP `404 Not Found` on `GET`, `POST`,
+  and `DELETE`, and cannot inspect, hijack, or terminate the session. Explicit
+  `DELETE /mcp` by the rightful owner permanently removes the session from
+  memory and disk.

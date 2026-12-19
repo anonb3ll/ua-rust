@@ -224,6 +224,11 @@ autonomy_max_cost_cents = 1000.0
 
 # Days an approved MCP server registration or review stays valid (1-365).
 # mcp_review_ttl_days = 90
+# Streamable HTTP /mcp session lifecycle: idle eviction timeout in seconds
+# (set to 0 to disable idle eviction) and caller-scoped resumption TTL in
+# seconds across idle evictions and hub restarts (set to 0 to disable).
+# mcp_session_idle_timeout_s = 1800
+# mcp_session_resume_ttl_s = 86400
 
 # Public relay (relay_manage): GitHub repositories it may comment on, and the
 # managed secret (consumer "relay:github") holding its token. See docs/relay.md.
@@ -274,6 +279,15 @@ autonomy_max_cost_cents = 1000.0
 # this file. Uses the same [[slack_identities]] below; both may be on at once.
 # slack_socket_mode = false          # UA_SLACK_SOCKET_MODE also sets it
 
+# Knowledge-graph scheduled ingestion (docs/knowledge-graph.md, K4): periodic
+# pass interval in seconds (0 = disabled by default) and per-organization
+# hourly episode cap (0 = unlimited).
+# kg_ingest_interval_s = 0
+# kg_ingest_max_episodes_per_hour = 200
+
+# Knowledge-graph scheduled community rebuilds (docs/knowledge-graph.md, K8):
+# interval in seconds (0 = disabled by default).
+# kg_communities_interval_s = 0
 # ---------------------------------------------------------------------------
 # Table sections (keep all top-level keys above the first [table] header)
 # ---------------------------------------------------------------------------

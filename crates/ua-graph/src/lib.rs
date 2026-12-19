@@ -13,9 +13,12 @@
 //! registry (`tests/dependencies.rs`). Authority checks run in `ua-tools`
 //! (`families/graph_store.rs`) before calling here.
 
+pub mod communities;
 pub mod entity;
 pub mod extract;
 pub mod facts;
+pub mod ingest;
+pub mod interchange;
 pub mod merge;
 pub mod model_extract;
 pub mod ontology;

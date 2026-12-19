@@ -89,6 +89,7 @@ const READ_ONLY: &[&str] = &[
     "injection_triage",
     "kg_entity_get",
     "kg_entity_timeline",
+    "kg_export",
     "kg_facts",
     "kg_ontology_get",
     "kg_path",
