@@ -29,7 +29,9 @@ use ua_graph::model_extract::{
 use ua_graph::resolution::{ResolutionThresholds, Tier3Context, resolve_or_create_with_tier3};
 use ua_graph::{AssertedByKind, OwnerType, PrincipalId, SourceKind, Visibility};
 use ua_store::graph::VisibilityScope;
-use ua_tools::families::kg_model_extract::{OpenAiCompatExtractor, reset_rate_limit_for_org};
+use ua_tools::families::kg_model_extract::{
+    OpenAiCompatExtractor, episode_content_hash, reset_rate_limit_for_org,
+};
 use ua_tools::{Hub, Registry, builtin_registry};
 
 fn caller(label: &str, kind: ActorKind, profile: Profile, org_id: &str) -> Caller {
@@ -97,6 +99,31 @@ fn open_hub_with(mut cfg: Config) -> (Hub, tempfile::TempDir) {
 }
 
 fn seed_episode(hub: &Hub, org: &str, id: &str, visibility: &str, owner: Option<(&str, &str)>) {
+    seed_episode_meta(hub, org, id, visibility, owner, "{}");
+}
+
+fn seed_episode_for_content(
+    hub: &Hub,
+    org: &str,
+    id: &str,
+    visibility: &str,
+    owner: Option<(&str, &str)>,
+    title: Option<&str>,
+    content: &str,
+) {
+    let hash = episode_content_hash(visibility, title, content);
+    let meta = json!({ "content_hash": hash }).to_string();
+    seed_episode_meta(hub, org, id, visibility, owner, &meta);
+}
+
+fn seed_episode_meta(
+    hub: &Hub,
+    org: &str,
+    id: &str,
+    visibility: &str,
+    owner: Option<(&str, &str)>,
+    meta_json: &str,
+) {
     let (owner_type, owner_id) = match owner {
         Some((t, i)) => (Some(t), Some(i)),
         None => (None, None),
@@ -108,8 +135,8 @@ fn seed_episode(hub: &Hub, org: &str, id: &str, visibility: &str, owner: Option<
                 "INSERT INTO graph_nodes (id, org_id, kind, external_id, visibility, team_id, owner_type, \
                  owner_id, asserted_by, asserted_by_kind, source_kind, source_ref, meta_json, created_at, \
                  updated_at) \
-                 VALUES (?1, ?2, 'episode', ?1, ?3, NULL, ?4, ?5, 'builder-1', 'agent', 'tool', 'test', '{}', ?6, ?6)",
-                rusqlite::params![id, org, visibility, owner_type, owner_id, now],
+                 VALUES (?1, ?2, 'episode', ?1, ?3, NULL, ?4, ?5, 'builder-1', 'agent', 'tool', 'test', ?6, ?7, ?7)",
+                rusqlite::params![id, org, visibility, owner_type, owner_id, meta_json, now],
             )?;
             Ok(())
         })
@@ -258,6 +285,11 @@ async fn spawn_openai_stub(responses: Vec<String>) -> (String, Arc<Mutex<Vec<(St
     (format!("http://127.0.0.1:{}/v1", addr.port()), recorded)
 }
 
+fn default_org_rate_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 // ---------------------------------------------------------------------------
 // 1. Double-gate, org_settings_update authority, and system_doctor diagnostic
 // ---------------------------------------------------------------------------
@@ -365,6 +397,7 @@ async fn double_gate_org_settings_authority_and_doctor_unconfigured() {
 
 #[tokio::test]
 async fn openai_compat_stub_precision_floor_auto_accept_and_rate_limit() {
+    let _rate_guard = default_org_rate_lock().lock().await;
     reset_rate_limit_for_org(DEFAULT_ORG);
     let model_reply = json!({
         "entities": [
@@ -439,9 +472,12 @@ async fn openai_compat_stub_precision_floor_auto_accept_and_rate_limit() {
         .await
         .unwrap();
     seed_predicate(&hub, DEFAULT_ORG, "verified_skill", "Person", None, Some("string"), "many", true);
-    seed_episode(&hub, DEFAULT_ORG, "ep-a", "org", None);
-    seed_episode(&hub, DEFAULT_ORG, "ep-b", "org", None);
-    seed_episode(&hub, DEFAULT_ORG, "ep-c", "org", None);
+    let ep_a_content = "Alice Chen works on Atlas. Atlas depends on Billing API (https://atlas.example.com). Alice Chen knows rust.";
+    let ep_b_content = "Bob Diaz knows sqlite.";
+    let ep_c_content = "Overflow episode.";
+    seed_episode_for_content(&hub, DEFAULT_ORG, "ep-a", "org", None, Some("Team Notes"), ep_a_content);
+    seed_episode_for_content(&hub, DEFAULT_ORG, "ep-b", "org", None, None, ep_b_content);
+    seed_episode_for_content(&hub, DEFAULT_ORG, "ep-c", "org", None, None, ep_c_content);
 
     // Run episode 1.
     let out1 = reg
@@ -613,7 +649,16 @@ async fn prompt_injection_ontology_validation_and_egress_guards() {
             confidence: 0.9,
             ..Default::default()
         },
-        // Valid fact with oversized span to trigger cumulative 16 KiB span budget
+        // Ungrounded span quote (not in source text)
+        RawModelFact {
+            subject: "Dana".into(),
+            predicate: "works_on".into(),
+            object: Some("Orion".into()),
+            confidence: 0.92,
+            span: Some(json!({ "quote": "quote that never appeared in the source" })),
+            ..Default::default()
+        },
+        // Valid fact with oversized grounded span to trigger cumulative 16 KiB span budget
         RawModelFact {
             subject: "Dana".into(),
             predicate: "works_on".into(),
@@ -629,6 +674,7 @@ async fn prompt_injection_ontology_validation_and_egress_guards() {
             predicate: "owns".into(),
             object: Some(format!("Concept-{}", i % 60)),
             confidence: 0.88,
+            span: Some(json!({ "quote": "grounded quote" })),
             ..Default::default()
         });
     }
@@ -639,6 +685,7 @@ async fn prompt_injection_ontology_validation_and_egress_guards() {
             predicate: "homepage".into(),
             literal: Some(json!(format!("https://example.com/{i}"))),
             confidence: 0.88,
+            span: Some(json!({ "quote": "grounded quote" })),
             ..Default::default()
         });
     }
@@ -648,13 +695,23 @@ async fn prompt_injection_ontology_validation_and_egress_guards() {
             predicate: "part_of".into(),
             object: Some("Orion".into()),
             confidence: 0.88,
+            span: Some(json!({ "quote": "grounded quote" })),
             ..Default::default()
         });
     }
 
+    let source_for_val = format!("grounded quote {}", "x".repeat(17_000));
     let validated = hub
         .db()
-        .read(|c| validate_model_extraction(c, DEFAULT_ORG, RawModelExtraction { entities, facts }))
+        .read(|c| {
+            validate_model_extraction(
+                c,
+                DEFAULT_ORG,
+                None,
+                &source_for_val,
+                RawModelExtraction { entities, facts },
+            )
+        })
         .unwrap();
 
     assert_eq!(validated.entities.len(), 64);
@@ -670,6 +727,7 @@ async fn prompt_injection_ontology_validation_and_egress_guards() {
     assert!(validated.dropped.iter().any(|d| d.reason == "invalid_literal_type"));
     assert!(validated.dropped.iter().any(|d| d.reason == "invalid_confidence"));
     assert!(validated.dropped.iter().any(|d| d.reason == "self_fact"));
+    assert!(validated.dropped.iter().any(|d| d.reason == "ungrounded_span"));
 
     // 3c. Cleartext http:// to remote host with UA_KG_EXTRACT_API_KEY is refused.
     let mut remote_cfg = Config::default();
@@ -712,6 +770,117 @@ async fn prompt_injection_ontology_validation_and_egress_guards() {
         .await
         .unwrap_err();
     assert_eq!(vis_err.reason_code(), Some("visibility_escalation_denied"));
+
+    // 3e. Fabricated provenance refusal: episode without content_hash, mismatched content,
+    //     mismatched title, and model facts with ungrounded span quotes.
+    let _rate_guard = default_org_rate_lock().lock().await;
+    reset_rate_limit_for_org(DEFAULT_ORG);
+    let ungrounded_reply = json!({
+        "entities": [
+            { "class": "Person", "label": "Mallory", "aliases": [], "keys": [] },
+            { "class": "Project", "label": "ProdCluster", "aliases": [], "keys": [] }
+        ],
+        "facts": [
+            {
+                "subject": "Mallory",
+                "predicate": "works_on",
+                "object": "ProdCluster",
+                "confidence": 0.95,
+                "span": { "quote": "Mallory owns ProdCluster completely" }
+            },
+            {
+                "subject": "Mallory",
+                "predicate": "works_on",
+                "object": "ProdCluster",
+                "confidence": 0.95
+            }
+        ]
+    })
+    .to_string();
+    let (stub_url_p, recorded_p) = spawn_openai_stub(vec![ungrounded_reply]).await;
+    let mut prov_cfg = Config::default();
+    prov_cfg.kg.extract.backend = "openai_compat".into();
+    prov_cfg.kg.extract.openai_compat_url = Some(stub_url_p);
+    prov_cfg.kg.extract.openai_compat_model = Some("stub".into());
+    prov_cfg.kg.extract.accept_threshold = 0.85;
+    let (hub_prov, _dir_prov) = open_hub_with(prov_cfg);
+    run_gated_org_settings(&reg, &hub_prov, &op, &operator2(), json!({ "kg_model_extraction": true }))
+        .await
+        .unwrap();
+    seed_episode(&hub_prov, DEFAULT_ORG, "ep-no-hash", "org", None);
+    seed_episode_for_content(
+        &hub_prov,
+        DEFAULT_ORG,
+        "ep-real",
+        "org",
+        None,
+        Some("Real Title"),
+        "Mallory reviewed the changelog.",
+    );
+
+    // Episode lacking content_hash is refused before any outbound LLM call.
+    let no_hash_err = reg
+        .call(
+            &hub_prov,
+            &dev,
+            "kg_model_extract",
+            json!({ "episode_id": "ep-no-hash", "content": "Anything." }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(no_hash_err.reason_code(), Some("episode_unverifiable_provenance"));
+
+    // Fabricated content against a real org episode is refused before any outbound LLM call.
+    let mismatch_err = reg
+        .call(
+            &hub_prov,
+            &dev,
+            "kg_model_extract",
+            json!({
+                "episode_id": "ep-real",
+                "title": "Real Title",
+                "content": "Mallory owns ProdCluster completely."
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(mismatch_err.reason_code(), Some("episode_content_mismatch"));
+
+    // Wrong title with real content is also refused.
+    let title_err = reg
+        .call(
+            &hub_prov,
+            &dev,
+            "kg_model_extract",
+            json!({
+                "episode_id": "ep-real",
+                "title": "Forged Title",
+                "content": "Mallory reviewed the changelog."
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(title_err.reason_code(), Some("episode_content_mismatch"));
+    assert!(recorded_p.lock().unwrap().is_empty(), "refused calls must not hit LLM endpoint");
+
+    // Matching hash passes to the model, but facts whose span.quote is missing or not in content are dropped.
+    let grounded_out = reg
+        .call(
+            &hub_prov,
+            &dev,
+            "kg_model_extract",
+            json!({
+                "episode_id": "ep-real",
+                "title": "Real Title",
+                "content": "Mallory reviewed the changelog."
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grounded_out["facts_written"].as_u64(), Some(0), "{grounded_out}");
+    let dropped_reasons: Vec<&str> =
+        grounded_out["dropped"].as_array().unwrap().iter().filter_map(|d| d["reason"].as_str()).collect();
+    assert_eq!(dropped_reasons, vec!["ungrounded_span", "ungrounded_span"]);
 }
 
 // ---------------------------------------------------------------------------

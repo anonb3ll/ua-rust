@@ -376,14 +376,18 @@ fn clean_name(raw: &str) -> Option<(String, String)> {
 }
 
 /// Validate a [`RawModelExtraction`] strictly against `org_id`'s published
-/// ontology and per-episode caps (`64` entities, `128` facts, `32` aliases per
-/// entity, `16 KiB` cumulative `span_json`, confidence in `(0.0, 0.99]`).
+/// ontology, per-episode caps (`64` entities, `128` facts, `32` aliases per
+/// entity, `16 KiB` cumulative `span_json`, confidence in `(0.0, 0.99]`), and
+/// span-quote grounding (`span.quote` must be a non-empty substring of
+/// `source_text` or `title`).
 ///
-/// Invalid, hallucinated, or prompt-injected items are dropped with explicit
-/// reasons rather than poisoning the graph.
+/// Invalid, hallucinated, ungrounded, or prompt-injected items are dropped with
+/// explicit reasons rather than poisoning the graph.
 pub fn validate_model_extraction(
     conn: &Connection,
     org_id: &str,
+    title: Option<&str>,
+    source_text: &str,
     raw: RawModelExtraction,
 ) -> UaResult<ValidatedModelExtraction> {
     let mut entities = Vec::new();
@@ -624,6 +628,37 @@ pub fn validate_model_extraction(
             continue;
         }
 
+        let candidate_span = match f.span {
+            Some(v) if v.is_object() => v,
+            _ => {
+                dropped.push(DroppedExtractionItem {
+                    kind: "fact",
+                    reason: "ungrounded_span",
+                    detail: "fact span must be a JSON object carrying a non-empty quote".to_string(),
+                });
+                continue;
+            }
+        };
+        let quote =
+            candidate_span.get("quote").and_then(Value::as_str).map(str::trim).filter(|q| !q.is_empty());
+        let Some(quote) = quote else {
+            dropped.push(DroppedExtractionItem {
+                kind: "fact",
+                reason: "ungrounded_span",
+                detail: "fact span.quote must be a non-empty string grounded in source text".to_string(),
+            });
+            continue;
+        };
+        let grounded = source_text.contains(quote) || title.is_some_and(|t| t.contains(quote));
+        if !grounded {
+            dropped.push(DroppedExtractionItem {
+                kind: "fact",
+                reason: "ungrounded_span",
+                detail: "fact span.quote is not a substring of the episode content".to_string(),
+            });
+            continue;
+        }
+
         let dedup_key = format!(
             "{}|{}|{}|{}",
             entity::normalize(&subj_label),
@@ -644,11 +679,6 @@ pub fn validate_model_extraction(
             });
             continue;
         }
-
-        let candidate_span = match f.span {
-            Some(v) if v.is_object() => v,
-            _ => json!({}),
-        };
         let span_len = serde_json::to_string(&candidate_span).map(|s| s.len()).unwrap_or(2);
         let span = if span_bytes_used + span_len <= MAX_SPAN_JSON_BYTES {
             span_bytes_used += span_len;

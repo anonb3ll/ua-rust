@@ -36,6 +36,7 @@ use schemars::JsonSchema;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use ua_core::{Config, UaError, UaResult};
 use ua_graph::entity::{EntityInput, EntityWriter, ResolveRequest};
 use ua_graph::facts::{self, AssertFactRequest, FactWriter, SourceInput};
@@ -477,6 +478,43 @@ fn resolve_entity_visibility(
     }
 }
 
+/// Canonical lowercase hex SHA-256 content hash matching K4 `ingest.rs`:
+/// `SHA-256(visibility || '\0' || title || '\0' || content)`.
+pub fn episode_content_hash(visibility: &str, title: Option<&str>, content: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(visibility.as_bytes());
+    h.update([0u8]);
+    if let Some(t) = title {
+        h.update(t.as_bytes());
+    }
+    h.update([0u8]);
+    h.update(content.as_bytes());
+    hex::encode(h.finalize())
+}
+
+fn verify_episode_content_hash(episode: &GraphNodeRow, title: Option<&str>, content: &str) -> UaResult<()> {
+    let meta: Value = serde_json::from_str(&episode.meta_json).unwrap_or(Value::Null);
+    let recorded = meta
+        .get("content_hash")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            UaError::denied(
+                "episode_unverifiable_provenance",
+                "episode has no recorded content_hash; model extraction requires an episode whose source content hash can be verified",
+            )
+        })?;
+    let expected = episode_content_hash(&episode.visibility, title, content);
+    if expected != recorded {
+        return Err(UaError::denied(
+            "episode_content_mismatch",
+            "supplied title/content does not match the episode's recorded content_hash",
+        ));
+    }
+    Ok(())
+}
+
 /// Execute model extraction for one visible episode using `extractor`,
 /// enforcing the organization's double-gate, per-org hourly rate limit,
 /// ontology validation, Tier 3/4 resolution, and model-fact acceptance rules.
@@ -526,6 +564,7 @@ pub async fn run_model_extraction(
     let episode = episode.ok_or_else(|| UaError::not_found("episode not found"))?;
     let ResolvedVisibility { visibility, team_id, owner_type, owner_id } =
         resolve_entity_visibility(&episode, requested_visibility.as_deref(), &ctx.caller)?;
+    verify_episode_content_hash(&episode, title.as_deref(), &content)?;
     let effective_threshold = org_threshold.map_or(hub_threshold, |t| t.max(hub_threshold));
 
     check_and_record_episode_quota(&org_id, max_per_hour)?;
@@ -541,8 +580,15 @@ pub async fn run_model_extraction(
     let extractor_version = extractor.version().to_string();
 
     let org_id_v = org_id.clone();
-    let validated =
-        ctx.hub.db().read_async(move |conn| validate_model_extraction(conn, &org_id_v, raw)).await?;
+    let title_v = extract_req.title.clone();
+    let source_text_v = extract_req.source_text.clone();
+    let validated = ctx
+        .hub
+        .db()
+        .read_async(move |conn| {
+            validate_model_extraction(conn, &org_id_v, title_v.as_deref(), &source_text_v, raw)
+        })
+        .await?;
 
     if dry_run {
         return Ok(ModelExtractRunOutcome {
@@ -809,10 +855,14 @@ pub fn register(r: &mut Registry) {
         .family(FAMILY)
         .read_only(),
     );
+    // Deliberately omitted from `OPERATOR_ALLOWED_TOOLS` in `profiles.json`:
+    // Operator is a fleet-ops profile that asserts verified facts via
+    // `kg_fact_assert` and reviews proposals via `kg_review_queue`/`kg_fact_review`,
+    // rather than invoking outbound LLM extraction on untrusted text.
     r.add(
         tool(
             "kg_model_extract",
-            "Run the optional ontology-constrained model extractor on untrusted source text for a visible episode. Requires BOTH hub [kg.extract] configured and organization `kg_model_extraction = true`. Validates output against published classes and predicates, runs resolution tiers 1-3 (emitting proposed `same_as` edges in the review band), and writes proposed facts unless a predicate opts into `auto_accept` and meets the effective accept threshold.",
+            "Run the optional ontology-constrained model extractor on untrusted source text for a visible episode. Requires BOTH hub [kg.extract] configured and organization `kg_model_extraction = true`, verifies `(visibility, title, content)` against the episode's recorded `content_hash`, requires every extracted fact's `span.quote` to appear verbatim in the episode text, validates output against published classes and predicates, runs resolution tiers 1-3 (emitting proposed `same_as` edges in the review band), and writes proposed facts unless a predicate opts into `auto_accept` and meets the effective accept threshold.",
             handle_model_extract,
         )
         .family(FAMILY),
