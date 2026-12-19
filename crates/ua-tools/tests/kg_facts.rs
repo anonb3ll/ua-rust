@@ -1701,3 +1701,481 @@ async fn operator_profile_can_assert_review_and_read_facts() {
         read_facts(&reg, &hub, &op, json!({ "subject": proj, "predicate": "depends_on_service" })).await;
     assert_eq!(facts.len(), 2, "{facts:?}");
 }
+
+#[tokio::test]
+async fn generic_graph_tools_enforce_fact_episode_visibility() {
+    let (hub, _dir) = hub();
+    let reg = builtin_registry();
+    let op = operator();
+    let alice = agent("alice");
+    let bob = agent("bob");
+    seed_predicate(&hub, DEFAULT_ORG, "tracks_service", "Project", Some("Service"), None, "many", true);
+
+    let proj = id_of(&upsert(&reg, &hub, &op, "Project", "atlas").await);
+    let svc_priv = id_of(&upsert(&reg, &hub, &op, "Service", "secret-svc").await);
+    let svc_pub = id_of(&upsert(&reg, &hub, &op, "Service", "public-svc").await);
+    seed_episode(&hub, DEFAULT_ORG, "ep-priv-alice", "private", Some(("agent", "alice")));
+    seed_episode(&hub, DEFAULT_ORG, "ep-org", "org", None);
+
+    // Active fact between two org-visible entities, backed only by alice's private episode.
+    let priv_fact = assert_fact(
+        &reg,
+        &hub,
+        &alice,
+        json!({
+            "subject": proj,
+            "predicate": "tracks_service",
+            "object": svc_priv,
+            "sources": [{
+                "episode_id": "ep-priv-alice",
+                "extractor": "structural",
+                "extractor_version": "1",
+                "confidence": 0.9
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(priv_fact["fact"]["state"], "active", "{priv_fact}");
+    let priv_fact_id = priv_fact["fact"]["id"].as_str().unwrap().to_string();
+
+    // Active fact backed by an org-visible episode.
+    let pub_fact = assert_fact(
+        &reg,
+        &hub,
+        &alice,
+        json!({
+            "subject": proj,
+            "predicate": "tracks_service",
+            "object": svc_pub,
+            "sources": [{
+                "episode_id": "ep-org",
+                "extractor": "structural",
+                "extractor_version": "1",
+                "confidence": 0.9
+            }]
+        }),
+    )
+    .await;
+    let pub_fact_id = pub_fact["fact"]["id"].as_str().unwrap().to_string();
+
+    // Bob cannot see priv_fact through any generic graph tool, only pub_fact.
+    let bob_nbrs = reg.call(&hub, &bob, "graph_neighbors", json!({ "node_id": proj })).await.unwrap();
+    let bob_edge_ids: Vec<&str> =
+        bob_nbrs["neighbors"].as_array().unwrap().iter().map(|n| n["edge"]["id"].as_str().unwrap()).collect();
+    assert!(bob_edge_ids.contains(&pub_fact_id.as_str()), "{bob_nbrs}");
+    assert!(
+        !bob_edge_ids.contains(&priv_fact_id.as_str()),
+        "hidden fact leaked via graph_neighbors: {bob_nbrs}"
+    );
+
+    let bob_trav =
+        reg.call(&hub, &bob, "graph_traverse", json!({ "seed_ids": [proj], "max_hops": 2 })).await.unwrap();
+    let bob_trav_nodes: Vec<&str> =
+        bob_trav["nodes"].as_array().unwrap().iter().map(|n| n["id"].as_str().unwrap()).collect();
+    assert!(bob_trav_nodes.contains(&svc_pub.as_str()), "{bob_trav}");
+    assert!(!bob_trav_nodes.contains(&svc_priv.as_str()), "hidden fact traversed by bob: {bob_trav}");
+
+    let bob_sp = reg
+        .call(
+            &hub,
+            &bob,
+            "graph_shortest_path",
+            json!({ "from_id": proj, "to_id": svc_priv, "max_depth": 2 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bob_sp["found"], false, "hidden fact used in shortest path: {bob_sp}");
+
+    let bob_exp = reg
+        .call(&hub, &bob, "graph_expand", json!({ "seeds": [{ "node_id": proj, "weight": 1.0 }] }))
+        .await
+        .unwrap();
+    let bob_exp_nodes: Vec<&str> =
+        bob_exp["results"].as_array().unwrap().iter().map(|r| r["node_id"].as_str().unwrap()).collect();
+    assert!(bob_exp_nodes.contains(&svc_pub.as_str()), "{bob_exp}");
+    assert!(!bob_exp_nodes.contains(&svc_priv.as_str()), "hidden fact ranked by graph_expand: {bob_exp}");
+
+    // Alice (owner of ep-priv-alice) sees both facts across generic graph tools.
+    let alice_nbrs = reg.call(&hub, &alice, "graph_neighbors", json!({ "node_id": proj })).await.unwrap();
+    let alice_edge_ids: Vec<&str> = alice_nbrs["neighbors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["edge"]["id"].as_str().unwrap())
+        .collect();
+    assert!(alice_edge_ids.contains(&priv_fact_id.as_str()), "{alice_nbrs}");
+    assert!(alice_edge_ids.contains(&pub_fact_id.as_str()), "{alice_nbrs}");
+
+    let alice_sp = reg
+        .call(
+            &hub,
+            &alice,
+            "graph_shortest_path",
+            json!({ "from_id": proj, "to_id": svc_priv, "max_depth": 2 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alice_sp["found"], true, "{alice_sp}");
+}
+
+#[tokio::test]
+async fn generic_graph_tools_hide_kg_contradicts_referencing_hidden_subject_or_facts() {
+    let (hub, _dir) = hub();
+    let reg = builtin_registry();
+    let op = operator();
+    let alice = agent("alice");
+    let bob = agent("bob");
+    seed_predicate(&hub, DEFAULT_ORG, "primary_service", "Project", Some("Service"), None, "one", true);
+
+    // Case 1: private subject owned by alice, org-visible objects o1 and o2.
+    let priv_subj = id_of(
+        &upsert_with(
+            &reg,
+            &hub,
+            &alice,
+            json!({ "class": "Project", "label": "secret-proj", "visibility": "private" }),
+        )
+        .await,
+    );
+    let o1 = id_of(&upsert(&reg, &hub, &op, "Service", "svc-o1").await);
+    let o2 = id_of(&upsert(&reg, &hub, &op, "Service", "svc-o2").await);
+
+    let _ = assert_fact(
+        &reg,
+        &hub,
+        &alice,
+        json!({
+            "subject": priv_subj, "predicate": "primary_service", "object": o1,
+            "world_from": "2026-02-01T00:00:00Z"
+        }),
+    )
+    .await;
+    let c1 = assert_fact(
+        &reg,
+        &hub,
+        &alice,
+        json!({
+            "subject": priv_subj, "predicate": "primary_service", "object": o2,
+            "world_from": "2026-02-01T00:00:00Z"
+        }),
+    )
+    .await;
+    assert_eq!(c1["contradiction"], "proposed_contradicts_edge", "{c1}");
+    let c1_id = c1["contradiction_edge_id"].as_str().unwrap().to_string();
+
+    // Bob cannot see c1 through any generic graph tool (even with include_proposed=true).
+    let bob_nbrs = reg
+        .call(&hub, &bob, "graph_neighbors", json!({ "node_id": o2, "include_proposed": true }))
+        .await
+        .unwrap();
+    assert!(bob_nbrs["neighbors"].as_array().unwrap().is_empty(), "contradicts leaked priv_subj: {bob_nbrs}");
+
+    let bob_trav = reg
+        .call(
+            &hub,
+            &bob,
+            "graph_traverse",
+            json!({ "seed_ids": [o2], "include_proposed": true, "max_hops": 2 }),
+        )
+        .await
+        .unwrap();
+    let bob_trav_ids: Vec<&str> =
+        bob_trav["nodes"].as_array().unwrap().iter().map(|n| n["id"].as_str().unwrap()).collect();
+    assert!(!bob_trav_ids.contains(&o1.as_str()), "contradicts traversed by bob: {bob_trav}");
+
+    let bob_sp = reg
+        .call(
+            &hub,
+            &bob,
+            "graph_shortest_path",
+            json!({ "from_id": o2, "to_id": o1, "include_proposed": true, "max_depth": 2 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bob_sp["found"], false, "{bob_sp}");
+
+    let bob_exp = reg
+        .call(
+            &hub,
+            &bob,
+            "graph_expand",
+            json!({ "seeds": [{ "node_id": o2, "weight": 1.0 }], "include_proposed": true }),
+        )
+        .await
+        .unwrap();
+    let bob_exp_ids: Vec<&str> =
+        bob_exp["results"].as_array().unwrap().iter().map(|r| r["node_id"].as_str().unwrap()).collect();
+    assert!(!bob_exp_ids.contains(&o1.as_str()), "contradicts ranked by bob: {bob_exp}");
+
+    // Even an operator who cannot see alice's private subject cannot retract c1 via graph_edge_retract.
+    let err = refused(&reg, &hub, &op, "graph_edge_retract", json!({ "edge_id": c1_id })).await;
+    assert!(err.contains("not found"), "expected not_found on hidden contradicts retract, got: {err}");
+
+    // Alice (owner of priv_subj) CAN see c1.
+    let alice_nbrs = reg
+        .call(&hub, &alice, "graph_neighbors", json!({ "node_id": o2, "include_proposed": true }))
+        .await
+        .unwrap();
+    let alice_ids1: Vec<&str> = alice_nbrs["neighbors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["edge"]["id"].as_str().unwrap())
+        .collect();
+    assert!(alice_ids1.contains(&c1_id.as_str()), "{alice_nbrs}");
+
+    // Case 2: org-visible subject & objects, but conflicting facts backed by alice's private episode.
+    let org_subj = id_of(&upsert(&reg, &hub, &op, "Project", "org-proj").await);
+    let o3 = id_of(&upsert(&reg, &hub, &op, "Service", "svc-o3").await);
+    let o4 = id_of(&upsert(&reg, &hub, &op, "Service", "svc-o4").await);
+    seed_episode(&hub, DEFAULT_ORG, "ep-priv-c", "private", Some(("agent", "alice")));
+
+    let _ = assert_fact(
+        &reg,
+        &hub,
+        &alice,
+        json!({
+            "subject": org_subj, "predicate": "primary_service", "object": o3,
+            "world_from": "2026-02-01T00:00:00Z",
+            "sources": [{
+                "episode_id": "ep-priv-c", "extractor": "structural",
+                "extractor_version": "1", "confidence": 0.9
+            }]
+        }),
+    )
+    .await;
+    let c2 = assert_fact(
+        &reg,
+        &hub,
+        &alice,
+        json!({
+            "subject": org_subj, "predicate": "primary_service", "object": o4,
+            "world_from": "2026-02-01T00:00:00Z",
+            "sources": [{
+                "episode_id": "ep-priv-c", "extractor": "structural",
+                "extractor_version": "1", "confidence": 0.9
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(c2["contradiction"], "proposed_contradicts_edge", "{c2}");
+    let c2_id = c2["contradiction_edge_id"].as_str().unwrap().to_string();
+
+    let bob_nbrs2 = reg
+        .call(&hub, &bob, "graph_neighbors", json!({ "node_id": o4, "include_proposed": true }))
+        .await
+        .unwrap();
+    assert!(
+        bob_nbrs2["neighbors"].as_array().unwrap().is_empty(),
+        "hidden-source contradicts leaked: {bob_nbrs2}"
+    );
+
+    let alice_nbrs2 = reg
+        .call(&hub, &alice, "graph_neighbors", json!({ "node_id": o4, "include_proposed": true }))
+        .await
+        .unwrap();
+    let alice_ids2: Vec<&str> = alice_nbrs2["neighbors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["edge"]["id"].as_str().unwrap())
+        .collect();
+    assert!(alice_ids2.contains(&c2_id.as_str()), "{alice_nbrs2}");
+}
+
+#[tokio::test]
+async fn kg_facts_enforces_source_visibility_in_sql_before_limit() {
+    let (hub, _dir) = hub();
+    let reg = builtin_registry();
+    let op = operator();
+    let alice = agent("alice");
+    let bob = agent("bob");
+    seed_predicate(&hub, DEFAULT_ORG, "tracks_service", "Project", Some("Service"), None, "many", true);
+    seed_predicate(&hub, DEFAULT_ORG, "tag_label", "Project", None, Some("string"), "many", true);
+
+    let proj = id_of(&upsert(&reg, &hub, &op, "Project", "limit-proj").await);
+    let s1 = id_of(&upsert(&reg, &hub, &op, "Service", "lim-s1").await);
+    let s2 = id_of(&upsert(&reg, &hub, &op, "Service", "lim-s2").await);
+    let s3 = id_of(&upsert(&reg, &hub, &op, "Service", "lim-s3").await);
+    let s4 = id_of(&upsert(&reg, &hub, &op, "Service", "lim-s4").await);
+    seed_episode(&hub, DEFAULT_ORG, "ep-priv-lim", "private", Some(("agent", "alice")));
+    seed_episode(&hub, DEFAULT_ORG, "ep-org-lim", "org", None);
+
+    // 3 older hidden edge facts + 3 older hidden literal facts, then 1 newer visible of each.
+    for svc in [&s1, &s2, &s3] {
+        assert_fact(
+            &reg,
+            &hub,
+            &alice,
+            json!({
+                "subject": proj, "predicate": "tracks_service", "object": svc,
+                "sources": [{ "episode_id": "ep-priv-lim", "extractor": "structural",
+                              "extractor_version": "1", "confidence": 0.9 }]
+            }),
+        )
+        .await;
+    }
+    for val in ["priv-1", "priv-2", "priv-3"] {
+        assert_fact(
+            &reg,
+            &hub,
+            &alice,
+            json!({
+                "subject": proj, "predicate": "tag_label", "literal": val,
+                "sources": [{ "episode_id": "ep-priv-lim", "extractor": "structural",
+                              "extractor_version": "1", "confidence": 0.9 }]
+            }),
+        )
+        .await;
+    }
+
+    let vis_edge = assert_fact(
+        &reg,
+        &hub,
+        &alice,
+        json!({
+            "subject": proj, "predicate": "tracks_service", "object": s4,
+            "sources": [{ "episode_id": "ep-org-lim", "extractor": "structural",
+                          "extractor_version": "1", "confidence": 0.9 }]
+        }),
+    )
+    .await;
+    let vis_lit = assert_fact(
+        &reg,
+        &hub,
+        &alice,
+        json!({
+            "subject": proj, "predicate": "tag_label", "literal": "pub-visible",
+            "sources": [{ "episode_id": "ep-org-lim", "extractor": "structural",
+                          "extractor_version": "1", "confidence": 0.9 }]
+        }),
+    )
+    .await;
+
+    // With limit=2 (< 3 hidden rows), SQL must skip hidden rows before LIMIT so bob still gets vis_edge and vis_lit.
+    let bob_edges =
+        read_facts(&reg, &hub, &bob, json!({ "subject": proj, "predicate": "tracks_service", "limit": 2 }))
+            .await;
+    assert_eq!(bob_edges.len(), 1, "expected visible edge past hidden prefix: {bob_edges:?}");
+    assert_eq!(bob_edges[0]["id"], vis_edge["fact"]["id"]);
+
+    let bob_lits =
+        read_facts(&reg, &hub, &bob, json!({ "subject": proj, "predicate": "tag_label", "limit": 2 })).await;
+    assert_eq!(bob_lits.len(), 1, "expected visible literal past hidden prefix: {bob_lits:?}");
+    assert_eq!(bob_lits[0]["id"], vis_lit["fact"]["id"]);
+}
+
+#[tokio::test]
+async fn closed_visible_source_does_not_keep_hidden_sourced_fact_readable() {
+    let (hub, _dir) = hub();
+    let reg = builtin_registry();
+    let op = operator();
+    let alice = agent("alice");
+    let bob = agent("bob");
+    seed_predicate(&hub, DEFAULT_ORG, "tracks_service", "Project", Some("Service"), None, "many", true);
+    seed_predicate(&hub, DEFAULT_ORG, "tag_label", "Project", None, Some("string"), "many", true);
+
+    let proj = id_of(&upsert(&reg, &hub, &op, "Project", "close-proj").await);
+    let svc = id_of(&upsert(&reg, &hub, &op, "Service", "close-svc").await);
+    let svc_person = id_of(&upsert(&reg, &hub, &op, "Service", "person-priv-svc").await);
+    seed_episode(&hub, DEFAULT_ORG, "ep-org-c", "org", None);
+    seed_episode(&hub, DEFAULT_ORG, "ep-priv-c", "private", Some(("agent", "alice")));
+    seed_episode(&hub, DEFAULT_ORG, "ep-op-priv", "private", Some(("human", "operator")));
+
+    let edge_fact = assert_fact(
+        &reg,
+        &hub,
+        &alice,
+        json!({
+            "subject": proj, "predicate": "tracks_service", "object": svc,
+            "sources": [
+                { "episode_id": "ep-org-c", "extractor": "structural", "extractor_version": "1", "confidence": 0.7 },
+                { "episode_id": "ep-priv-c", "extractor": "structural", "extractor_version": "1", "confidence": 0.7 }
+            ]
+        }),
+    )
+    .await;
+    let edge_id = edge_fact["fact"]["id"].as_str().unwrap().to_string();
+
+    let lit_fact = assert_fact(
+        &reg,
+        &hub,
+        &alice,
+        json!({
+            "subject": proj, "predicate": "tag_label", "literal": "mixed-lit",
+            "sources": [
+                { "episode_id": "ep-org-c", "extractor": "structural", "extractor_version": "1", "confidence": 0.7 },
+                { "episode_id": "ep-priv-c", "extractor": "structural", "extractor_version": "1", "confidence": 0.7 }
+            ]
+        }),
+    )
+    .await;
+    let lit_id = lit_fact["fact"]["id"].as_str().unwrap().to_string();
+
+    // Person-asserted fact backed solely by operator's private episode: closing that episode
+    // leaves the fact live, and it must remain hidden from bob.
+    let person_priv = assert_fact(
+        &reg,
+        &hub,
+        &op,
+        json!({
+            "subject": proj, "predicate": "tracks_service", "object": svc_person,
+            "sources": [
+                { "episode_id": "ep-op-priv", "extractor": "structural", "extractor_version": "1", "confidence": 0.8 }
+            ]
+        }),
+    )
+    .await;
+    let person_priv_id = person_priv["fact"]["id"].as_str().unwrap().to_string();
+
+    let t_before = ua_core::time::now();
+    // Before closing ep-org-c, bob sees edge_fact and lit_fact (with only ep-org-c), not person_priv.
+    let before_bob = read_facts(&reg, &hub, &bob, json!({ "subject": proj })).await;
+    let before_ids: Vec<&str> = before_bob.iter().map(|f| f["id"].as_str().unwrap()).collect();
+    assert!(before_ids.contains(&edge_id.as_str()), "{before_bob:?}");
+    assert!(before_ids.contains(&lit_id.as_str()), "{before_bob:?}");
+    assert!(!before_ids.contains(&person_priv_id.as_str()), "{before_bob:?}");
+
+    // Close ep-org-c and ep-op-priv at a strictly later second (ua_core::time::now has 1s resolution).
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let t_close = ua_core::time::now();
+    hub.db()
+        .write(|tx| {
+            ua_graph::facts::close_episode_sources(tx, DEFAULT_ORG, "ep-org-c", &t_close)?;
+            ua_graph::facts::close_episode_sources(tx, DEFAULT_ORG, "ep-op-priv", &t_close)?;
+            Ok(())
+        })
+        .unwrap();
+
+    // After closing ep-org-c: only ep-priv-c remains live on edge_fact/lit_fact, so bob sees none of the 3.
+    let after_bob = read_facts(&reg, &hub, &bob, json!({ "subject": proj })).await;
+    assert!(after_bob.is_empty(), "closed org source kept private-backed facts readable: {after_bob:?}");
+
+    // Generic graph_neighbors must also hide edge_fact and person_priv from bob.
+    let bob_nbrs = reg.call(&hub, &bob, "graph_neighbors", json!({ "node_id": proj })).await.unwrap();
+    assert!(
+        bob_nbrs["neighbors"].as_array().unwrap().is_empty(),
+        "closed source leaked in graph_neighbors: {bob_nbrs}"
+    );
+
+    // Alice still sees edge_fact and lit_fact, with only her live source ep-priv-c.
+    let after_alice = read_facts(&reg, &hub, &alice, json!({ "subject": proj })).await;
+    assert_eq!(after_alice.len(), 2, "{after_alice:?}");
+    for f in &after_alice {
+        let srcs = f["sources"].as_array().unwrap();
+        assert_eq!(srcs.len(), 1, "closed source should not be listed alongside live source: {f}");
+        assert_eq!(srcs[0]["episode_id"], "ep-priv-c");
+    }
+
+    // Operator still sees person_priv (its historical source ep-op-priv belongs to operator).
+    let after_op = read_facts(&reg, &hub, &op, json!({ "subject": proj })).await;
+    assert!(after_op.iter().any(|f| f["id"] == person_priv_id), "{after_op:?}");
+
+    // Historical as_of before t_close: bob still sees edge_fact and lit_fact (ep-org-c was live then),
+    // and still never sees person_priv.
+    let hist_bob = read_facts(&reg, &hub, &bob, json!({ "subject": proj, "as_of": t_before })).await;
+    let hist_ids: Vec<&str> = hist_bob.iter().map(|f| f["id"].as_str().unwrap()).collect();
+    assert!(hist_ids.contains(&edge_id.as_str()), "{hist_bob:?}");
+    assert!(hist_ids.contains(&lit_id.as_str()), "{hist_bob:?}");
+    assert!(!hist_ids.contains(&person_priv_id.as_str()), "{hist_bob:?}");
+}

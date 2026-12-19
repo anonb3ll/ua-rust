@@ -563,6 +563,21 @@ async fn handle_edge_retract(ctx: ToolCtx, a: EdgeRetractArgs) -> UaResult<Value
                     ),
                 ));
             }
+            if kind == EdgeKind::Contradicts {
+                let meta: Value = serde_json::from_str(&edge.meta_json).unwrap_or(Value::Null);
+                let kg_scoped = meta.get("subject_id").is_some() || meta.get("contradicts_facts").is_some();
+                if kg_scoped
+                    && !ua_store::graph::is_edge_visible_in_scope(
+                        tx,
+                        &org_id,
+                        &edge_id,
+                        &ua_core::time::now(),
+                        &caller_scope(&ctx2),
+                    )?
+                {
+                    return Err(UaError::not_found("graph edge not found"));
+                }
+            }
             if edge.asserted_by != retractor.as_str() || edge.asserted_by_kind != retractor_kind.as_str() {
                 let hub_op = Authz::new(ctx2.hub.cfg()).holds(
                     &ctx2.caller,
