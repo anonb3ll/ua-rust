@@ -2338,22 +2338,6 @@ pub fn list_node_literals(
     Ok(rows)
 }
 
-/// The `external_id` of the visible episode node `episode_id` in `org_id`, if any.
-pub fn episode_external_id(
-    conn: &Connection,
-    org_id: &str,
-    episode_id: &str,
-    scope: &crate::graph::VisibilityScope,
-) -> UaResult<Option<String>> {
-    let sql = format!(
-        "SELECT n.external_id FROM graph_nodes n \
-         WHERE n.org_id = ? AND n.id = ? AND n.kind = 'episode' AND {ENTITY_SCOPE_N} LIMIT 1"
-    );
-    let (owner_type, owner_id, teams) = scope_binds(scope);
-    let mut stmt = conn.prepare_cached(&sql)?;
-    Ok(stmt.query_row(params![org_id, episode_id, owner_type, owner_id, teams], |r| r.get(0)).optional()?)
-}
-
 /// Whether the episode node `episode_id` of `org_id` is visible in `scope`.
 /// An episode that does not exist yet (before K4 ingestion writes episodes) is
 /// not visible, so a source whose episode node is missing is hidden.
@@ -2365,13 +2349,87 @@ pub fn episode_visible(
 ) -> UaResult<bool> {
     let sql = format!(
         "SELECT 1 FROM graph_nodes n \
-         WHERE n.org_id = ?1 AND n.id = ?2 AND n.kind = 'episode' AND {ENTITY_SCOPE_N} LIMIT 1"
+         WHERE n.org_id = ? AND n.id = ? AND n.kind = 'episode' AND {ENTITY_SCOPE_N} LIMIT 1"
     );
     let (owner_type, owner_id, teams) = scope_binds(scope);
     let mut stmt = conn.prepare_cached(&sql)?;
     let found =
         stmt.query_row(params![org_id, episode_id, owner_type, owner_id, teams], |_| Ok(())).optional()?;
     Ok(found.is_some())
+}
+
+/// The external reference of the visible episode node `episode_id` in `org_id`,
+/// preferring `meta_json.import_episode_ref` for imported episodes (whose
+/// `external_id` is always an opaque `import:<ULID>` so imports never reveal
+/// hidden episode existence) and falling back to `external_id`.
+pub fn episode_external_id(
+    conn: &Connection,
+    org_id: &str,
+    episode_id: &str,
+    scope: &crate::graph::VisibilityScope,
+) -> UaResult<Option<String>> {
+    let sql = format!(
+        "SELECT COALESCE(NULLIF(json_extract(n.meta_json, '$.import_episode_ref'), ''), n.external_id) \
+         FROM graph_nodes n \
+         WHERE n.org_id = ? AND n.id = ? AND n.kind = 'episode' AND {ENTITY_SCOPE_N} LIMIT 1"
+    );
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let mut stmt = conn.prepare_cached(&sql)?;
+    Ok(stmt.query_row(params![org_id, episode_id, owner_type, owner_id, teams], |r| r.get(0)).optional()?)
+}
+
+/// The node id of a visible episode node in `org_id` matching `id_or_external`
+/// by `id`, `external_id`, or `meta_json.import_episode_ref` (never probing
+/// hidden episodes).
+pub fn find_visible_episode_by_ref(
+    conn: &Connection,
+    org_id: &str,
+    id_or_external: &str,
+    scope: &crate::graph::VisibilityScope,
+) -> UaResult<Option<String>> {
+    let sql = format!(
+        "SELECT n.id FROM graph_nodes n \
+         WHERE n.org_id = ? AND n.kind = 'episode' \
+           AND (n.id = ? OR n.external_id = ? \
+                OR json_extract(n.meta_json, '$.import_episode_ref') = ?) \
+           AND {ENTITY_SCOPE_N} LIMIT 1"
+    );
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let mut stmt = conn.prepare_cached(&sql)?;
+    Ok(stmt
+        .query_row(
+            params![org_id, id_or_external, id_or_external, id_or_external, owner_type, owner_id, teams],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Insert a new `episode` node (for imported evidence provenance).
+pub fn insert_episode_node(conn: &Connection, node: &crate::graph::NewGraphNode) -> UaResult<()> {
+    conn.execute(
+        "INSERT INTO graph_nodes (id, org_id, kind, external_id, display_label, visibility, team_id, \
+         owner_type, owner_id, asserted_by, asserted_by_kind, source_kind, source_ref, meta_json, \
+         created_at, updated_at) \
+         VALUES (?1, ?2, 'episode', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        params![
+            node.id,
+            node.org_id,
+            node.external_id,
+            node.display_label,
+            node.visibility,
+            node.team_id,
+            node.owner_type,
+            node.owner_id,
+            node.asserted_by,
+            node.asserted_by_kind,
+            node.source_kind,
+            node.source_ref,
+            node.meta_json,
+            node.created_at,
+            node.updated_at,
+        ],
+    )?;
+    Ok(())
 }
 
 /// The kind of the first visible, non-archived node of `org_id` matching

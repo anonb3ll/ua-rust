@@ -528,6 +528,23 @@ Absorbs #3121 (4b), with the ordering that task settled:
 The round trip is a test: export, import into an empty organization, export
 again, and compare.
 
+Shipped in K9 (`ua_graph::interchange`, tools `kg_export`, `kg_import`):
+
+- **`kg_export`** (`.read_only()`): exports published ontology, visible
+  entities, live aliases/keys, visible facts (both time axes) and visible
+  evidence refs in `jsonld` (PROV-O context, `ua.kg.jsonld.v1`), `ossie_json`
+  or `ossie_yaml` (versioned adapter `ossie/0.1.1` targeting Apache Ossie core
+  `0.1.1`), or `turtle` (export-only). Supports optional `class` subtree
+  scoping, `as_of`, `world_at`, `include_proposed`, and bounded caps.
+- **`kg_import`**: imports `jsonld` and `jsonl` (`class`, `predicate`,
+  `entity`, `alias`, `fact`) bounded by 2 MiB / 2,000 records. Defaults to
+  `dry_run = true` (simulated via rolled-back transaction savepoint), resolves
+  entities via K2a tiers 1–2, stamps `source_kind = 'import'`, permits
+  historical `valid_from <= now`, treats live duplicates as `merged` (zero
+  duplicates on re-import), keeps custom ontology definitions as drafts unless
+  an operator passes `publish_ontology = true`, and emits one
+  `agent.kg.imported` ledger event (`ORG-EVENT-DEFAULT`).
+
 ## Surfaces
 
 - **MCP tools** (through `Registry::call`, names final in K-slice PRs):
