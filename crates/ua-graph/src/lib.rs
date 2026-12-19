@@ -16,6 +16,7 @@
 pub mod entity;
 pub mod extract;
 pub mod facts;
+pub mod merge;
 pub mod model_extract;
 pub mod ontology;
 pub mod projection;

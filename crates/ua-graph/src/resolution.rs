@@ -524,14 +524,15 @@ mod tests {
 
         let score_abbrev = compute_tier3_score(abbrev, 1.0, 0.0, 0.0, None);
         let score_unrelated = compute_tier3_score(unrelated, 1.0, 0.0, 0.0, None);
-        assert!(score_abbrev >= 0.80 && score_abbrev < 0.97, "score_abbrev={score_abbrev}");
+        assert!((0.80..0.97).contains(&score_abbrev), "score_abbrev={score_abbrev}");
         assert!(score_unrelated < 0.80, "score_unrelated={score_unrelated}");
     }
 
     #[test]
     fn scorer_is_capped_below_default_merge_auto_and_accepts_embedding_boost() {
         let exact_max = compute_tier3_score(1.0, 1.0, 1.0, 1.0, Some(1.0));
-        assert!(exact_max <= TIER3_MAX_SCORE && exact_max < 0.97);
+        assert!(exact_max <= TIER3_MAX_SCORE);
+        const { assert!(TIER3_MAX_SCORE < 0.97) };
 
         let semantic_boost = compute_tier3_score(0.15, 1.0, 0.0, 0.0, Some(0.95));
         assert!(semantic_boost >= 0.80, "semantic_boost={semantic_boost}");
