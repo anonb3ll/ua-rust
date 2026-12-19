@@ -114,7 +114,7 @@ the approval queue.
 |---|---|
 | `transport` | `stdio` (a child process) or `streamable_http`. |
 | `command`, `binary_sha256`, `args`, `cwd`, `env` | stdio only. `command` is an absolute path, run without a shell. `binary_sha256` is the 64-character hex SHA-256 of the executable file at `command`; `mcp_server_register` and `mcp_server_review` compute and pin it automatically when omitted, and reject a mismatched value. `env` holds non-secret settings; loader and interpreter hooks (`LD_*`, `DYLD_*`, `PATH`, `NODE_OPTIONS`, ...), the hub's `UA_*` names and anything that looks like a credential are refused. |
-| `url`, `address_scope` | streamable_http only. See [Address scope](#address-scope). |
+| `url`, `address_scope` | streamable_http only. See [Address scope](#security-boundaries). |
 | `secrets` | Managed secrets injected by name: `bearer` (HTTP `Authorization`), `header:<Name>` (another HTTP header) or `env:<NAME>` (a stdio child's environment). Each must be bound to consumer `mcp:<name>`. At most 8. |
 | `tools` | Every downstream tool the gateway may call, classified `read` or `write` by the reviewer. 1-256 entries. Nothing the server says about its own tools (annotations, its tool list) changes this. |
 | `tool_sha256` | Optional map of catalogued tool name to 64-character lowercase hex SHA-256 of its canonical JSON definition `{"description": ..., "input_schema": ..., "name": ...}` (object keys sorted recursively; a missing description hashes as `""`). Obtain digests from `mcp_gateway` with `action: "list", live: true` (`definition_sha256`). Because `tool_sha256` is part of the spec, `spec_sha256` and approvals commit to it; updating a pin requires a spec edit and a fresh human approval. |
