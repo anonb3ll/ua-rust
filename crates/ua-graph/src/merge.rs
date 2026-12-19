@@ -23,7 +23,11 @@
 //! rows (names, facts and sources are never reopened). A successor fact that
 //! was closed after the merge (invalidated, rejected) stays closed history
 //! and is not restored; facts asserted on the survivor after the merge stay
-//! on the survivor.
+//! on the survivor. If a restored edge's other endpoint has since merged into
+//! another entity, the restored edge points at that endpoint's canonical
+//! survivor (or stays closed if that endpoint was archived, collapsed into a
+//! self-loop, already has a live duplicate, or no longer satisfies the
+//! predicate's class).
 //!
 //! Rules:
 //!
@@ -31,14 +35,21 @@
 //!   same class or one a subclass of the other) and in the same visibility
 //!   partition (visibility, team, owner): a merge never publishes a private
 //!   entity's names or facts, nor hides shared ones (`merge_visibility_mismatch`).
-//! - Every fact a merge or unmerge moves must be visible to the caller, or the
-//!   call is refused before anything is written (`merge_scope_denied`, naming
-//!   no ids), so a merge cannot probe hidden facts.
+//! - When the survivor is a strict superclass of the merged entity, every
+//!   moved fact must also satisfy its predicate's domain and range on the
+//!   survivor's class (`invalid_endpoint_class`), or the merge is refused
+//!   before anything is written.
+//! - Every live fact on either entity in a merge, and every fact an unmerge
+//!   restores, must be visible to the caller, or the call is refused before
+//!   anything is written (`merge_scope_denied`, naming no ids), so a merge
+//!   cannot probe hidden facts or drop visible facts against hidden duplicates.
 //! - Reviewer authority is checked by the tool layer (`ua-tools`).
 //! - Cardinality-one conflict routing is not run on moved facts; reviewing
 //!   conflicts the merge brings together is slice K7.
 //! - Outside the default organization the ledger events carry ids and counts
 //!   only.
+
+use std::collections::HashMap;
 
 use rusqlite::Connection;
 use serde::Serialize;
@@ -54,6 +65,7 @@ use ulid::Ulid;
 
 use crate::entity::{self, EntityWriter};
 use crate::facts;
+use crate::ontology;
 
 /// Ledger channel for a merge.
 pub const EVENT_ENTITY_MERGED: &str = "agent.kg.entity_merged";
@@ -312,6 +324,131 @@ fn get_visible(conn: &Connection, org_id: &str, id: &str, scope: &VisibilityScop
     kg::get_entity(conn, org_id, id.trim(), scope)?.ok_or_else(|| UaError::not_found("entity not found"))
 }
 
+/// Resolve a stored `predicate_id` (core or organization-defined, including
+/// retired predicates) to its `(domain_class, range_class)`.
+fn predicate_endpoints(
+    conn: &Connection,
+    org_id: &str,
+    org_preds: &mut Option<HashMap<String, (String, Option<String>)>>,
+    predicate_id: &str,
+) -> UaResult<(String, Option<String>)> {
+    if let Some(name) = predicate_id.strip_prefix("core:") {
+        let Some(p) = ontology::CORE_PREDICATES.iter().find(|p| p.name == name) else {
+            return Err(UaError::invalid_code(
+                "unknown_predicate",
+                format!("unknown predicate {predicate_id:?}"),
+            ));
+        };
+        return Ok((p.domain.to_string(), p.range.ok().map(str::to_string)));
+    }
+    let map = match org_preds {
+        Some(m) => m,
+        None => {
+            let mut m = HashMap::new();
+            for p in kg::list_predicates(conn, org_id)? {
+                m.insert(p.id, (p.domain_class, p.range_class));
+            }
+            org_preds.insert(m)
+        }
+    };
+    map.get(predicate_id).cloned().ok_or_else(|| {
+        UaError::invalid_code("unknown_predicate", format!("unknown predicate {predicate_id:?}"))
+    })
+}
+
+/// Refuse a merge into a strict superclass when any moved fact requires a more
+/// specific subject or object class than `survivor_class`.
+#[allow(clippy::too_many_arguments)]
+fn check_moved_fact_classes(
+    conn: &Connection,
+    org_id: &str,
+    survivor_class: &str,
+    merged_class: &str,
+    m_id: &str,
+    s_id: &str,
+    edges: &[KgFactEdgeRow],
+    literals: &[KgLiteralRow],
+) -> UaResult<()> {
+    let survivor_ancestry = ontology::ancestry(conn, org_id, survivor_class)?;
+    if survivor_ancestry.iter().any(|c| c == merged_class) {
+        return Ok(());
+    }
+    let mut org_preds = None;
+    for e in edges {
+        let src = if e.src_id == m_id { s_id } else { e.src_id.as_str() };
+        let dst = if e.dst_id == m_id { s_id } else { e.dst_id.as_str() };
+        if src == dst {
+            continue;
+        }
+        let (domain, range_class) = predicate_endpoints(conn, org_id, &mut org_preds, &e.predicate_id)?;
+        if e.src_id == m_id && !survivor_ancestry.iter().any(|c| c == &domain) {
+            return Err(UaError::invalid_code(
+                "invalid_endpoint_class",
+                format!(
+                    "cannot merge {merged_class:?} into superclass {survivor_class:?}: a moved fact \
+                     requires subject class {domain:?}"
+                ),
+            ));
+        }
+        if e.dst_id == m_id {
+            let Some(range) = range_class else {
+                return Err(UaError::invalid_code(
+                    "invalid_endpoint_class",
+                    format!(
+                        "cannot merge {merged_class:?} into superclass {survivor_class:?}: a moved fact \
+                         has a non-entity predicate"
+                    ),
+                ));
+            };
+            if !survivor_ancestry.iter().any(|c| c == &range) {
+                return Err(UaError::invalid_code(
+                    "invalid_endpoint_class",
+                    format!(
+                        "cannot merge {merged_class:?} into superclass {survivor_class:?}: a moved fact \
+                         requires object class {range:?}"
+                    ),
+                ));
+            }
+        }
+    }
+    for l in literals {
+        let (domain, _) = predicate_endpoints(conn, org_id, &mut org_preds, &l.predicate_id)?;
+        if !survivor_ancestry.iter().any(|c| c == &domain) {
+            return Err(UaError::invalid_code(
+                "invalid_endpoint_class",
+                format!(
+                    "cannot merge {merged_class:?} into superclass {survivor_class:?}: a moved literal \
+                     fact requires subject class {domain:?}"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve an endpoint of an edge restored by [`unmerge`] to its live
+/// canonical `(node_id, class_id)` in `scope`, or `None` if the endpoint (or
+/// its survivor) is no longer live/visible.
+fn resolve_unmerge_endpoint(
+    conn: &Connection,
+    org_id: &str,
+    id: &str,
+    m_id: &str,
+    m_class: &str,
+    scope: &VisibilityScope,
+) -> UaResult<Option<(String, String)>> {
+    if id == m_id {
+        return Ok(Some((m_id.to_string(), m_class.to_string())));
+    }
+    let Some(row) = kg::get_entity(conn, org_id, id, scope)? else {
+        return Ok(None);
+    };
+    match row.merged_into.as_deref() {
+        None => Ok(Some((row.node.id, row.class_id))),
+        Some(survivor) => Ok(kg::get_entity(conn, org_id, survivor, scope)?.map(|s| (s.node.id, s.class_id))),
+    }
+}
+
 /// Fold `req.merged` into `req.survivor` (see the module documentation).
 pub fn merge(tx: &mut WriteTx<'_>, req: MergeRequest) -> UaResult<MergeOutcome> {
     let org_id = req.org_id.as_str();
@@ -362,6 +499,32 @@ pub fn merge(tx: &mut WriteTx<'_>, req: MergeRequest) -> UaResult<MergeOutcome> 
             return Err(scope_denied());
         }
     }
+    // Check survivor live facts symmetrically before writing: if the survivor
+    // carries any hidden fact, refuse without naming ids so a merge can
+    // neither silently drop a visible fact against a hidden duplicate nor act
+    // as a probing oracle for hidden relationships or literal values.
+    let survivor_edges = kg::live_fact_edges_touching(tx, org_id, &s_id, usize::MAX)?;
+    for e in &survivor_edges {
+        if !facts::fact_visible(tx, org_id, Some(e), None, &req.scope)? {
+            return Err(scope_denied());
+        }
+    }
+    let survivor_literals = kg::live_literals_of(tx, org_id, &s_id, usize::MAX)?;
+    for l in &survivor_literals {
+        if !facts::fact_visible(tx, org_id, None, Some(l), &req.scope)? {
+            return Err(scope_denied());
+        }
+    }
+    check_moved_fact_classes(
+        tx,
+        org_id,
+        &survivor.class_id,
+        &merged.class_id,
+        &m_id,
+        &s_id,
+        &edges,
+        &literals,
+    )?;
 
     let at = ua_core::time::now();
     let merge_id = Ulid::generate().to_string();
@@ -565,6 +728,7 @@ pub fn unmerge(tx: &mut WriteTx<'_>, req: UnmergeRequest) -> UaResult<UnmergeOut
     let (mut facts_restored, mut literals_restored, mut facts_kept_closed) = (0usize, 0usize, 0usize);
     let unmerge_meta =
         |raw: &str, from: &str| with_meta(raw, json!({ "restored_from": from, "unmerge": merge_id }));
+    let mut org_preds = None;
     for mv in moves.iter().filter(|m| m.row_kind == "edge") {
         let Some(old) = kg::fetch_fact_edge(tx, org_id, &mv.old_id)? else { continue };
         let (template, source_from) = match mv.new_id.as_deref() {
@@ -580,10 +744,35 @@ pub fn unmerge(tx: &mut WriteTx<'_>, req: UnmergeRequest) -> UaResult<UnmergeOut
             }
             None => (old.clone(), old.id.clone()),
         };
+        let (Some((src_id, src_class)), Some((dst_id, dst_class))) = (
+            resolve_unmerge_endpoint(tx, org_id, &old.src_id, &m_id, &merged.class_id, &req.scope)?,
+            resolve_unmerge_endpoint(tx, org_id, &old.dst_id, &m_id, &merged.class_id, &req.scope)?,
+        ) else {
+            facts_kept_closed += 1;
+            continue;
+        };
+        if src_id == dst_id
+            || kg::find_live_fact_edge(tx, org_id, &src_id, &dst_id, &template.predicate_id)?.is_some()
+        {
+            facts_kept_closed += 1;
+            continue;
+        }
+        if src_id != old.src_id || dst_id != old.dst_id {
+            let (domain, range_class) =
+                predicate_endpoints(tx, org_id, &mut org_preds, &template.predicate_id)?;
+            let src_ok = ontology::is_subclass_of(tx, org_id, &src_class, &domain)?;
+            let dst_ok = match range_class {
+                Some(ref range) => ontology::is_subclass_of(tx, org_id, &dst_class, range)?,
+                None => false,
+            };
+            if !src_ok || !dst_ok {
+                facts_kept_closed += 1;
+                continue;
+            }
+        }
         // The successor may have been accepted since the merge: take its
-        // state and content, with the original endpoints.
-        let next =
-            edge_successor(&template, &old.src_id, &old.dst_id, unmerge_meta(&old.meta_json, &old.id), &at);
+        // state and content, with the restored (canonicalized) endpoints.
+        let next = edge_successor(&template, &src_id, &dst_id, unmerge_meta(&old.meta_json, &old.id), &at);
         kg::insert_fact_edge(tx, &next)?;
         copy_live_sources(tx, org_id, (Some(&source_from), None), (Some(&next.id), None), &at)?;
         facts_restored += 1;
