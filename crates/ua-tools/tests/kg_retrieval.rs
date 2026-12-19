@@ -290,11 +290,12 @@ async fn kg_search_and_path_support_multi_hop_semantic_explain_fencing_and_filte
     );
     assert!(sem["legs"]["semantic_candidates"].as_u64().unwrap() >= 1);
 
-    // 3. `mode = "global"` reports community_leg = "not_built" cleanly until K8.
+    // 3. `mode = "global"` reports community_leg = "no_communities" when K8 has
+    //    no built communities yet.
     let global =
         reg.call(&hub, &dev, "kg_search", json!({ "query": "Ledger API", "mode": "global" })).await.unwrap();
     assert_eq!(global["mode"], "global");
-    assert_eq!(global["legs"]["community_leg"], "not_built");
+    assert_eq!(global["legs"]["community_leg"], "no_communities");
 
     // 4. `kg_path` 3-hop shortest path + `max_hops = 2` misses it + 0-hop self path.
     let path_res = reg

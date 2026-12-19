@@ -184,7 +184,9 @@ rebuilds both tables once to extend the closed lists. Node kinds add
 may carry `world_from`, `world_to` and `confidence`), `refers_to`, `same_as`,
 `derived_from` and `member_of`; `state = 'proposed'` is allowed for `fact` and
 `same_as` as well as `contradicts`. The Rust kind enums, the endpoint matrix
-and the writers for these kinds arrive with the slices that use them. The
+and the writers for these kinds arrive with the slices that use them (K8 adds
+`Community` / `MemberOf` to the enums with the `ua-graph::communities` writer
+and the org-visible `kg_communities` reads). The
 rebuild keeps every row, id, index and trigger, and checks
 `PRAGMA foreign_key_check` before it commits.
 
