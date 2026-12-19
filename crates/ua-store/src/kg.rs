@@ -2200,21 +2200,24 @@ pub fn list_outgoing_fact_edges(
          AND (?4 IS NULL OR ((e.world_from IS NULL OR e.world_from <= ?4) \
              AND (e.world_to IS NULL OR e.world_to > ?4))) \
          AND (?5 = 1 OR e.state = 'active') \
-         AND (NOT EXISTS (SELECT 1 FROM graph_edge_sources es WHERE es.org_id = e.org_id AND es.edge_id = e.id) \
-              OR EXISTS (SELECT 1 FROM graph_edge_sources es \
-                  JOIN graph_nodes ep ON ep.org_id = es.org_id AND ep.id = es.episode_id AND ep.kind = 'episode' \
-                  AND ep.archived_at IS NULL AND (ep.visibility = 'org' \
-                      OR (ep.visibility = 'private' AND ep.owner_type = ?7 AND ep.owner_id = ?8) \
-                      OR (ep.visibility = 'team' AND ep.team_id IN (SELECT value FROM json_each(?9)))) \
-                  WHERE es.org_id = e.org_id AND es.edge_id = e.id AND es.closed_at IS NULL) \
-              OR (NOT EXISTS (SELECT 1 FROM graph_edge_sources es \
-                      WHERE es.org_id = e.org_id AND es.edge_id = e.id AND es.closed_at IS NULL) \
-                  AND EXISTS (SELECT 1 FROM graph_edge_sources es \
-                      JOIN graph_nodes ep ON ep.org_id = es.org_id AND ep.id = es.episode_id AND ep.kind = 'episode' \
-                      AND ep.archived_at IS NULL AND (ep.visibility = 'org' \
-                          OR (ep.visibility = 'private' AND ep.owner_type = ?7 AND ep.owner_id = ?8) \
-                          OR (ep.visibility = 'team' AND ep.team_id IN (SELECT value FROM json_each(?9)))) \
-                      WHERE es.org_id = e.org_id AND es.edge_id = e.id))) \
+         AND (SELECT CASE \
+             WHEN COUNT(*) = 0 THEN 1 \
+             WHEN SUM(CASE WHEN (?3 IS NULL AND src.closed_at IS NULL) \
+                           OR (?3 IS NOT NULL AND (src.closed_at IS NULL OR ?3 < src.closed_at)) \
+                      THEN 1 ELSE 0 END) > 0 \
+                 THEN MAX(CASE WHEN ((?3 IS NULL AND src.closed_at IS NULL) \
+                                 OR (?3 IS NOT NULL AND (src.closed_at IS NULL OR ?3 < src.closed_at))) \
+                                AND ep.id IS NOT NULL THEN 1 ELSE 0 END) \
+             ELSE MAX(CASE WHEN ep.id IS NOT NULL THEN 1 ELSE 0 END) \
+         END \
+         FROM graph_edge_sources src \
+         LEFT JOIN graph_nodes ep ON ep.org_id = src.org_id AND ep.id = src.episode_id \
+           AND ep.kind = 'episode' AND ep.archived_at IS NULL \
+           AND (ep.visibility = 'org' \
+               OR (ep.visibility = 'private' AND ep.owner_type = ?7 AND ep.owner_id = ?8) \
+               OR (ep.visibility = 'team' AND ep.team_id IN (SELECT value FROM json_each(?9)))) \
+         WHERE src.org_id = e.org_id AND src.edge_id = e.id \
+           AND (?3 IS NULL OR src.created_at <= ?3)) = 1 \
          ORDER BY e.valid_from, e.id LIMIT ?6";
     let (owner_type, owner_id, teams) = scope_binds(scope);
     let mut stmt = conn.prepare_cached(sql)?;
@@ -2270,21 +2273,24 @@ pub fn list_incoming_fact_edges(
          AND (?4 IS NULL OR ((e.world_from IS NULL OR e.world_from <= ?4) \
              AND (e.world_to IS NULL OR e.world_to > ?4))) \
          AND (?5 = 1 OR e.state = 'active') \
-         AND (NOT EXISTS (SELECT 1 FROM graph_edge_sources es WHERE es.org_id = e.org_id AND es.edge_id = e.id) \
-              OR EXISTS (SELECT 1 FROM graph_edge_sources es \
-                  JOIN graph_nodes ep ON ep.org_id = es.org_id AND ep.id = es.episode_id AND ep.kind = 'episode' \
-                  AND ep.archived_at IS NULL AND (ep.visibility = 'org' \
-                      OR (ep.visibility = 'private' AND ep.owner_type = ?7 AND ep.owner_id = ?8) \
-                      OR (ep.visibility = 'team' AND ep.team_id IN (SELECT value FROM json_each(?9)))) \
-                  WHERE es.org_id = e.org_id AND es.edge_id = e.id AND es.closed_at IS NULL) \
-              OR (NOT EXISTS (SELECT 1 FROM graph_edge_sources es \
-                      WHERE es.org_id = e.org_id AND es.edge_id = e.id AND es.closed_at IS NULL) \
-                  AND EXISTS (SELECT 1 FROM graph_edge_sources es \
-                      JOIN graph_nodes ep ON ep.org_id = es.org_id AND ep.id = es.episode_id AND ep.kind = 'episode' \
-                      AND ep.archived_at IS NULL AND (ep.visibility = 'org' \
-                          OR (ep.visibility = 'private' AND ep.owner_type = ?7 AND ep.owner_id = ?8) \
-                          OR (ep.visibility = 'team' AND ep.team_id IN (SELECT value FROM json_each(?9)))) \
-                      WHERE es.org_id = e.org_id AND es.edge_id = e.id))) \
+         AND (SELECT CASE \
+             WHEN COUNT(*) = 0 THEN 1 \
+             WHEN SUM(CASE WHEN (?3 IS NULL AND src.closed_at IS NULL) \
+                           OR (?3 IS NOT NULL AND (src.closed_at IS NULL OR ?3 < src.closed_at)) \
+                      THEN 1 ELSE 0 END) > 0 \
+                 THEN MAX(CASE WHEN ((?3 IS NULL AND src.closed_at IS NULL) \
+                                 OR (?3 IS NOT NULL AND (src.closed_at IS NULL OR ?3 < src.closed_at))) \
+                                AND ep.id IS NOT NULL THEN 1 ELSE 0 END) \
+             ELSE MAX(CASE WHEN ep.id IS NOT NULL THEN 1 ELSE 0 END) \
+         END \
+         FROM graph_edge_sources src \
+         LEFT JOIN graph_nodes ep ON ep.org_id = src.org_id AND ep.id = src.episode_id \
+           AND ep.kind = 'episode' AND ep.archived_at IS NULL \
+           AND (ep.visibility = 'org' \
+               OR (ep.visibility = 'private' AND ep.owner_type = ?7 AND ep.owner_id = ?8) \
+               OR (ep.visibility = 'team' AND ep.team_id IN (SELECT value FROM json_each(?9)))) \
+         WHERE src.org_id = e.org_id AND src.edge_id = e.id \
+           AND (?3 IS NULL OR src.created_at <= ?3)) = 1 \
          ORDER BY e.valid_from, e.id LIMIT ?6";
     let (owner_type, owner_id, teams) = scope_binds(scope);
     let mut stmt = conn.prepare_cached(sql)?;
@@ -2336,21 +2342,24 @@ pub fn list_node_literals(
          AND (?4 IS NULL OR ((l.world_from IS NULL OR l.world_from <= ?4) \
              AND (l.world_to IS NULL OR l.world_to > ?4))) \
          AND (?5 = 1 OR l.state = 'active') \
-         AND (NOT EXISTS (SELECT 1 FROM graph_edge_sources es WHERE es.org_id = l.org_id AND es.literal_id = l.id) \
-              OR EXISTS (SELECT 1 FROM graph_edge_sources es \
-                  JOIN graph_nodes ep ON ep.org_id = es.org_id AND ep.id = es.episode_id AND ep.kind = 'episode' \
-                  AND ep.archived_at IS NULL AND (ep.visibility = 'org' \
-                      OR (ep.visibility = 'private' AND ep.owner_type = ?7 AND ep.owner_id = ?8) \
-                      OR (ep.visibility = 'team' AND ep.team_id IN (SELECT value FROM json_each(?9)))) \
-                  WHERE es.org_id = l.org_id AND es.literal_id = l.id AND es.closed_at IS NULL) \
-              OR (NOT EXISTS (SELECT 1 FROM graph_edge_sources es \
-                      WHERE es.org_id = l.org_id AND es.literal_id = l.id AND es.closed_at IS NULL) \
-                  AND EXISTS (SELECT 1 FROM graph_edge_sources es \
-                      JOIN graph_nodes ep ON ep.org_id = es.org_id AND ep.id = es.episode_id AND ep.kind = 'episode' \
-                      AND ep.archived_at IS NULL AND (ep.visibility = 'org' \
-                          OR (ep.visibility = 'private' AND ep.owner_type = ?7 AND ep.owner_id = ?8) \
-                          OR (ep.visibility = 'team' AND ep.team_id IN (SELECT value FROM json_each(?9)))) \
-                      WHERE es.org_id = l.org_id AND es.literal_id = l.id))) \
+         AND (SELECT CASE \
+             WHEN COUNT(*) = 0 THEN 1 \
+             WHEN SUM(CASE WHEN (?3 IS NULL AND src.closed_at IS NULL) \
+                           OR (?3 IS NOT NULL AND (src.closed_at IS NULL OR ?3 < src.closed_at)) \
+                      THEN 1 ELSE 0 END) > 0 \
+                 THEN MAX(CASE WHEN ((?3 IS NULL AND src.closed_at IS NULL) \
+                                 OR (?3 IS NOT NULL AND (src.closed_at IS NULL OR ?3 < src.closed_at))) \
+                                AND ep.id IS NOT NULL THEN 1 ELSE 0 END) \
+             ELSE MAX(CASE WHEN ep.id IS NOT NULL THEN 1 ELSE 0 END) \
+         END \
+         FROM graph_edge_sources src \
+         LEFT JOIN graph_nodes ep ON ep.org_id = src.org_id AND ep.id = src.episode_id \
+           AND ep.kind = 'episode' AND ep.archived_at IS NULL \
+           AND (ep.visibility = 'org' \
+               OR (ep.visibility = 'private' AND ep.owner_type = ?7 AND ep.owner_id = ?8) \
+               OR (ep.visibility = 'team' AND ep.team_id IN (SELECT value FROM json_each(?9)))) \
+         WHERE src.org_id = l.org_id AND src.literal_id = l.id \
+           AND (?3 IS NULL OR src.created_at <= ?3)) = 1 \
          ORDER BY l.valid_from, l.id LIMIT ?6";
     let (owner_type, owner_id, teams) = scope_binds(scope);
     let mut stmt = conn.prepare_cached(sql)?;

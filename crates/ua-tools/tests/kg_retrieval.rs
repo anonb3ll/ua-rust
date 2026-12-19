@@ -968,7 +968,7 @@ async fn kg_retrieval_historical_as_of_respects_source_visibility_at_as_of() {
             "kg_fact_assert",
             json!({
                 "subject": svc["id"],
-                "predicate": "endpoint_url",
+                "predicate": "homepage",
                 "literal": "https://hist-vis.example.com",
                 "world_from": "2026-01-01T00:00:00Z"
             }),
@@ -977,51 +977,32 @@ async fn kg_retrieval_historical_as_of_respects_source_visibility_at_as_of() {
         .unwrap()["fact"]
         .clone();
 
+    seed_episode(&hub, DEFAULT_ORG, "ep-org-hist", "org:hist", "org", None);
+    seed_episode(&hub, DEFAULT_ORG, "ep-priv-hist", "priv:op:hist", "private", Some(("human", "operator")));
+
     let edge_id = edge_fact["id"].as_str().unwrap().to_string();
     let lit_id = lit_fact["id"].as_str().unwrap().to_string();
     hub.db()
         .write_async(move |tx| {
-            // Backdate fact valid_from so historical as_of = 2026-01-15T00:00:00Z sees them.
-            tx.execute(
-                "UPDATE graph_edges SET valid_from = '2026-01-01T00:00:00Z' WHERE id = ?1",
-                rusqlite::params![edge_id],
-            )?;
-            tx.execute(
-                "UPDATE kg_literals SET valid_from = '2026-01-01T00:00:00Z' WHERE id = ?1",
-                rusqlite::params![lit_id],
-            )?;
-            // Seed an org-visible episode (T1..T2) and an operator-private episode (T3..live).
-            tx.execute(
-                "INSERT INTO graph_nodes (id, org_id, kind, external_id, title, visibility, created_at, updated_at) \
-                 VALUES ('ep-org-hist', 'default', 'episode', 'ep-org-hist', 'org ep', 'org', \
-                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
-                [],
-            )?;
-            tx.execute(
-                "INSERT INTO graph_nodes (id, org_id, kind, external_id, title, visibility, owner_type, owner_id, created_at, updated_at) \
-                 VALUES ('ep-priv-hist', 'default', 'episode', 'ep-priv-hist', 'priv ep', 'private', \
-                         'agent', 'operator', '2026-02-01T00:00:00Z', '2026-02-01T00:00:00Z')",
-                [],
-            )?;
-            // Attach closed org source (T1..T2) and live private source (T3..NULL) to both facts.
+            // Attach closed org source (2026-01-01..2027-01-20) and later live private source (2027-02-01..NULL).
             tx.execute(
                 "INSERT INTO graph_edge_sources (id, org_id, edge_id, episode_id, extractor, extractor_version, confidence, created_at, closed_at) \
-                 VALUES ('es-org', 'default', ?1, 'ep-org-hist', 'structural', '1.0', 0.9, '2026-01-01T00:00:00Z', '2026-01-20T00:00:00Z')",
+                 VALUES ('es-org', 'default', ?1, 'ep-org-hist', 'structural', '1.0', 0.9, '2026-01-01T00:00:00Z', '2027-01-20T00:00:00Z')",
                 rusqlite::params![edge_id],
             )?;
             tx.execute(
                 "INSERT INTO graph_edge_sources (id, org_id, edge_id, episode_id, extractor, extractor_version, confidence, created_at, closed_at) \
-                 VALUES ('es-priv', 'default', ?1, 'ep-priv-hist', 'structural', '1.0', 0.9, '2026-02-01T00:00:00Z', NULL)",
+                 VALUES ('es-priv', 'default', ?1, 'ep-priv-hist', 'structural', '1.0', 0.9, '2027-02-01T00:00:00Z', NULL)",
                 rusqlite::params![edge_id],
             )?;
             tx.execute(
-                "INSERT INTO kg_literal_sources (id, org_id, literal_id, episode_id, extractor, extractor_version, confidence, created_at, closed_at) \
-                 VALUES ('ls-org', 'default', ?1, 'ep-org-hist', 'structural', '1.0', 0.9, '2026-01-01T00:00:00Z', '2026-01-20T00:00:00Z')",
+                "INSERT INTO graph_edge_sources (id, org_id, literal_id, episode_id, extractor, extractor_version, confidence, created_at, closed_at) \
+                 VALUES ('ls-org', 'default', ?1, 'ep-org-hist', 'structural', '1.0', 0.9, '2026-01-01T00:00:00Z', '2027-01-20T00:00:00Z')",
                 rusqlite::params![lit_id],
             )?;
             tx.execute(
-                "INSERT INTO kg_literal_sources (id, org_id, literal_id, episode_id, extractor, extractor_version, confidence, created_at, closed_at) \
-                 VALUES ('ls-priv', 'default', ?1, 'ep-priv-hist', 'structural', '1.0', 0.9, '2026-02-01T00:00:00Z', NULL)",
+                "INSERT INTO graph_edge_sources (id, org_id, literal_id, episode_id, extractor, extractor_version, confidence, created_at, closed_at) \
+                 VALUES ('ls-priv', 'default', ?1, 'ep-priv-hist', 'structural', '1.0', 0.9, '2027-02-01T00:00:00Z', NULL)",
                 rusqlite::params![lit_id],
             )?;
             Ok(())
@@ -1029,14 +1010,16 @@ async fn kg_retrieval_historical_as_of_respects_source_visibility_at_as_of() {
         .await
         .unwrap();
 
-    // At historical as_of = 2026-01-15T00:00:00Z (when only the org source existed and was open),
+    // At as_of = 2027-01-15T00:00:00Z (when only the org source existed and was open),
     // Bob must see both the edge fact and the literal fact in timeline, search, and path.
+    // Without threading as_of into visible_*_fact, the post-filter would check closed_at IS NULL
+    // (seeing only the later private source) and drop both facts.
     let hist_tl = reg
         .call(
             &hub,
             &bob,
             "kg_entity_timeline",
-            json!({ "entity": svc["id"], "as_of": "2026-01-15T00:00:00Z" }),
+            json!({ "entity": svc["id"], "as_of": "2027-01-15T00:00:00Z" }),
         )
         .await
         .unwrap();
@@ -1052,7 +1035,7 @@ async fn kg_retrieval_historical_as_of_respects_source_visibility_at_as_of() {
     );
 
     let hist_search = reg
-        .call(&hub, &bob, "kg_search", json!({ "query": "HistVisSvc", "as_of": "2026-01-15T00:00:00Z" }))
+        .call(&hub, &bob, "kg_search", json!({ "query": "HistVisSvc", "as_of": "2027-01-15T00:00:00Z" }))
         .await
         .unwrap();
     assert!(
@@ -1065,26 +1048,41 @@ async fn kg_retrieval_historical_as_of_respects_source_visibility_at_as_of() {
             &hub,
             &bob,
             "kg_path",
-            json!({ "from": svc["id"], "to": db_tool["id"], "as_of": "2026-01-15T00:00:00Z" }),
+            json!({ "from": svc["id"], "to": db_tool["id"], "as_of": "2027-01-15T00:00:00Z" }),
         )
         .await
         .unwrap();
     assert_eq!(hist_path["found"], json!(true), "path dropped at historical as_of: {hist_path}");
 
-    // At current time (org source closed, only operator-private live source remains),
+    // At as_of = 2027-03-01T00:00:00Z (org source closed, only operator-private live source remains),
     // Bob must NOT see either fact.
-    let now_tl = reg.call(&hub, &bob, "kg_entity_timeline", json!({ "entity": svc["id"] })).await.unwrap();
+    let later_tl = reg
+        .call(
+            &hub,
+            &bob,
+            "kg_entity_timeline",
+            json!({ "entity": svc["id"], "as_of": "2027-03-01T00:00:00Z" }),
+        )
+        .await
+        .unwrap();
     assert_eq!(
-        now_tl["timeline"].as_array().unwrap().len(),
+        later_tl["timeline"].as_array().unwrap().len(),
         0,
-        "hidden live-sourced facts leaked at current time: {now_tl}"
+        "hidden live-sourced facts leaked after org source closed: {later_tl}"
     );
 
-    let now_path =
-        reg.call(&hub, &bob, "kg_path", json!({ "from": svc["id"], "to": db_tool["id"] })).await.unwrap();
+    let later_path = reg
+        .call(
+            &hub,
+            &bob,
+            "kg_path",
+            json!({ "from": svc["id"], "to": db_tool["id"], "as_of": "2027-03-01T00:00:00Z" }),
+        )
+        .await
+        .unwrap();
     assert_eq!(
-        now_path["found"],
+        later_path["found"],
         json!(false),
-        "hidden live-sourced path leaked at current time: {now_path}"
+        "hidden live-sourced path leaked after org source closed: {later_path}"
     );
 }

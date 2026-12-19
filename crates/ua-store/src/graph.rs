@@ -962,7 +962,18 @@ const MEMORY_NOTE_KIND: &str = "memory_note";
 /// rename there fails a test rather than silently exposing deleted notes.
 const MEMORY_DELETED_TAG: &str = "meta:deleted";
 
-/// Append a parameterized visibility predicate on node alias `alias` (e.g. `"n"` or `""`).
+/// Append a parameterized visibility predicate on node alias `alias` (e.g. `"n"` or `""`),
+/// including the C2c rule (`docs/graph.md`, "What the join enforces until #2799"):
+/// for a `memory_note` node, the note row decides in the same statement.
+///
+/// The graph columns stay a **pre-filter** — the memory-note clause is ANDed on, so
+/// every read is strictly narrower than before and nothing hidden becomes visible.
+/// Eligibility is the memory domain's own node-read rule: the note exists in this
+/// organization, is not superseded, carries no delete tag, has not expired, and is
+/// visible to the caller by [`MEMORY_SCOPE_M`]'s rule. Supersession and expiry are
+/// unconditional by owner ruling (2026-11-30: a graph traversal never returns a
+/// superseded or expired note), which is why no `include_superseded` / `include_expired`
+/// input exists. `memory.id` is UNIQUE, so the join is one index lookup per candidate row.
 pub(crate) fn push_visibility_sql(
     sql: &mut String,
     bind: &mut Vec<SqlValue>,
@@ -989,32 +1000,7 @@ pub(crate) fn push_visibility_sql(
         sql.push_str(&format!(" OR ({p}visibility = 'team' AND {p}team_id IN ({}))", placeholders.join(",")));
     }
     sql.push(')');
-    push_memory_note_eligibility_sql(sql, bind, alias, p, scope);
-}
 
-/// Append the C2c rule (`docs/graph.md`, "What the join enforces until #2799"):
-/// for a `memory_note` node, the note row decides in the same statement.
-///
-/// The graph columns above stay a **pre-filter** — this clause is ANDed on, so
-/// every read is strictly narrower than before and nothing hidden becomes
-/// visible. Eligibility is the memory domain's own node-read rule: the note
-/// exists in this organization, is not superseded, carries no delete tag, has
-/// not expired, and is visible to the caller by [`MEMORY_SCOPE_M`]'s rule.
-/// Supersession and expiry are unconditional by owner ruling
-/// (2026-11-30: a graph traversal never returns a superseded or expired note),
-/// which is why no `include_superseded` / `include_expired` input exists.
-///
-/// Validity is deliberately absent: a node-only read carries no `as_of`, so
-/// `valid_from` / `valid_to` cannot be bracketed here until a slice adds one.
-///
-/// `memory.id` is UNIQUE, so the join is one index lookup per candidate row.
-fn push_memory_note_eligibility_sql(
-    sql: &mut String,
-    bind: &mut Vec<SqlValue>,
-    alias: &str,
-    p: String,
-    scope: &VisibilityScope,
-) {
     // Inside the subquery an unqualified `org_id` would bind to `memory`, not to
     // the node row, because the empty alias leaves `graph_nodes` unqualified.
     // Name the outer table explicitly in that case.
@@ -1064,46 +1050,11 @@ fn has_fact_sources_table(conn: &Connection) -> UaResult<bool> {
     .map(|v| v.unwrap_or(false))
 }
 
-/// Append the single-scan half-open `[created_at, closed_at)` source-episode
-/// visibility predicate for fact edge alias `edge_alias` at bound `?as_of_idx`.
-///
-/// 1. Sourceless facts (`COUNT(*) = 0` with `created_at <= as_of`) stay visible.
-/// 2. Facts with at least one source active at `as_of` are visible iff at least
-///    one active source joins to a visible `episode` node.
-/// 3. Facts whose sources are all closed at `as_of` (e.g., person-asserted
-///    facts whose episode closed) are visible iff at least one historical source
-///    joins to a visible `episode` node, so closing a private episode never
-///    exposes a previously hidden fact.
-fn push_fact_source_visibility_sql(
-    sql: &mut String,
-    bind: &mut Vec<SqlValue>,
-    edge_alias: &str,
-    as_of_idx: usize,
-    scope: &VisibilityScope,
-) {
-    sql.push_str(&format!(
-        "(SELECT CASE \
-             WHEN COUNT(*) = 0 THEN 1 \
-             WHEN SUM(CASE WHEN src.closed_at IS NULL OR ?{as_of_idx} < src.closed_at THEN 1 ELSE 0 END) > 0 \
-                 THEN MAX(CASE WHEN (src.closed_at IS NULL OR ?{as_of_idx} < src.closed_at) \
-                                AND ep.id IS NOT NULL THEN 1 ELSE 0 END) \
-             ELSE MAX(CASE WHEN ep.id IS NOT NULL THEN 1 ELSE 0 END) \
-         END \
-         FROM graph_edge_sources src \
-         LEFT JOIN graph_nodes ep ON ep.org_id = src.org_id AND ep.id = src.episode_id \
-           AND ep.kind = 'episode'"
-    ));
-    push_visibility_sql(sql, bind, "ep", scope);
-    sql.push_str(&format!(
-        " WHERE src.org_id = {edge_alias}.org_id AND src.edge_id = {edge_alias}.id \
-           AND src.created_at <= ?{as_of_idx}) = 1"
-    ));
-}
-
-/// Append visibility enforcement on `kind = 'fact'` edges (live-source episode
-/// visibility) and KG-generated `kind = 'contradicts'` edges (visibility of the
-/// referenced `subject_id` and every fact in `contradicts_facts`), evaluated in
-/// SQL before any `LIMIT` or cap (#3172).
+/// Append visibility enforcement on `kind = 'fact'` edges (single-scan half-open
+/// `[created_at, closed_at)` live-source episode visibility at `?as_of_idx`) and
+/// KG-generated `kind = 'contradicts'` edges (visibility of the referenced
+/// `subject_id` and every fact in `contradicts_facts`), evaluated in SQL before
+/// any `LIMIT` or cap (#3172).
 fn push_edge_visibility_sql(
     sql: &mut String,
     bind: &mut Vec<SqlValue>,
@@ -1114,9 +1065,23 @@ fn push_edge_visibility_sql(
     include_proposed: bool,
 ) {
     if has_sources {
-        sql.push_str(&format!(" AND ({edge_alias}.kind <> 'fact' OR "));
-        push_fact_source_visibility_sql(sql, bind, edge_alias, as_of_idx, scope);
-        sql.push(')');
+        sql.push_str(&format!(
+            " AND ({edge_alias}.kind <> 'fact' OR (SELECT CASE \
+                 WHEN COUNT(*) = 0 THEN 1 \
+                 WHEN SUM(CASE WHEN src.closed_at IS NULL OR ?{as_of_idx} < src.closed_at THEN 1 ELSE 0 END) > 0 \
+                     THEN MAX(CASE WHEN (src.closed_at IS NULL OR ?{as_of_idx} < src.closed_at) \
+                                    AND ep.id IS NOT NULL THEN 1 ELSE 0 END) \
+                 ELSE MAX(CASE WHEN ep.id IS NOT NULL THEN 1 ELSE 0 END) \
+             END \
+             FROM graph_edge_sources src \
+             LEFT JOIN graph_nodes ep ON ep.org_id = src.org_id AND ep.id = src.episode_id \
+               AND ep.kind = 'episode'"
+        ));
+        push_visibility_sql(sql, bind, "ep", scope);
+        sql.push_str(&format!(
+            " WHERE src.org_id = {edge_alias}.org_id AND src.edge_id = {edge_alias}.id \
+               AND src.created_at <= ?{as_of_idx}) = 1)"
+        ));
     } else {
         sql.push_str(&format!(" AND {edge_alias}.kind <> 'fact'"));
     }
@@ -1153,10 +1118,23 @@ fn push_edge_visibility_sql(
         sql.push_str(" JOIN graph_nodes fo ON fo.org_id = fe.org_id AND fo.id = fe.dst_id");
         push_visibility_sql(sql, bind, "fo", scope);
         sql.push_str(&format!(
-            " WHERE fe.org_id = {edge_alias}.org_id AND fe.id = cf.value AND fe.kind = 'fact' AND "
+            " WHERE fe.org_id = {edge_alias}.org_id AND fe.id = cf.value AND fe.kind = 'fact' AND \
+             (SELECT CASE \
+                 WHEN COUNT(*) = 0 THEN 1 \
+                 WHEN SUM(CASE WHEN src.closed_at IS NULL OR ?{as_of_idx} < src.closed_at THEN 1 ELSE 0 END) > 0 \
+                     THEN MAX(CASE WHEN (src.closed_at IS NULL OR ?{as_of_idx} < src.closed_at) \
+                                    AND ep.id IS NOT NULL THEN 1 ELSE 0 END) \
+                 ELSE MAX(CASE WHEN ep.id IS NOT NULL THEN 1 ELSE 0 END) \
+             END \
+             FROM graph_edge_sources src \
+             LEFT JOIN graph_nodes ep ON ep.org_id = src.org_id AND ep.id = src.episode_id \
+               AND ep.kind = 'episode'"
         ));
-        push_fact_source_visibility_sql(sql, bind, "fe", as_of_idx, scope);
-        sql.push_str("))))))");
+        push_visibility_sql(sql, bind, "ep", scope);
+        sql.push_str(&format!(
+            " WHERE src.org_id = fe.org_id AND src.edge_id = fe.id \
+               AND src.created_at <= ?{as_of_idx}) = 1))))))"
+        ));
     } else {
         sql.push_str(&format!(" AND json_type({edge_alias}.meta_json, '$.contradicts_facts') IS NULL))"));
     }
