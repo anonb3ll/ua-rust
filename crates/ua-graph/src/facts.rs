@@ -283,7 +283,7 @@ fn valid_url(s: &str) -> bool {
         && !rest.is_empty()
 }
 
-fn validate_literal(datatype: &str, value: &Value) -> UaResult<()> {
+pub(crate) fn validate_literal(datatype: &str, value: &Value) -> UaResult<()> {
     let ok = match datatype {
         "string" => value.is_string(),
         "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
@@ -535,7 +535,7 @@ pub(crate) fn visible_literal_fact(
     Ok((!hidden).then_some(view))
 }
 
-fn edge_view(
+pub(crate) fn edge_view(
     conn: &Connection,
     org_id: &str,
     row: &KgFactEdgeRow,
@@ -565,7 +565,7 @@ fn edge_view(
     Ok((view, hidden))
 }
 
-fn literal_view(
+pub(crate) fn literal_view(
     conn: &Connection,
     org_id: &str,
     row: &KgLiteralRow,
@@ -737,6 +737,22 @@ fn review_event_payload(
 /// Assert a fact, its sources, and its invalidation or contradiction routes,
 /// inside the caller's write transaction.
 pub fn assert_fact(tx: &mut WriteTx<'_>, req: AssertFactRequest) -> UaResult<AssertOutcome> {
+    assert_fact_with_model_threshold(tx, req, None)
+}
+
+/// Assert a fact with an optional K7 model-extraction `accept_threshold`.
+///
+/// Direct assertions (`model_accept_threshold = None`) keep K3's rule: a
+/// model-extracted fact is never auto-accepted by `predicate.auto_accept`.
+/// The K7 model-extraction pipeline passes `curator = false` and
+/// `Some(effective_threshold)` so a model-extracted fact becomes `active`
+/// only when its predicate explicitly opted into `auto_accept = true` AND
+/// its confidence meets or exceeds `effective_threshold`.
+pub fn assert_fact_with_model_threshold(
+    tx: &mut WriteTx<'_>,
+    req: AssertFactRequest,
+    model_accept_threshold: Option<f64>,
+) -> UaResult<AssertOutcome> {
     let org_id = req.org_id.as_str();
     tx.require_org_exists(org_id)?;
     check_writer(tx, org_id, &req.writer)?;
@@ -848,8 +864,16 @@ pub fn assert_fact(tx: &mut WriteTx<'_>, req: AssertFactRequest) -> UaResult<Ass
         prepare_sources(&req.sources)?
     };
 
-    let state =
-        if req.curator || (predicate.auto_accept && !model_extracted) { "active" } else { "proposed" };
+    let state = if req.curator
+        || (predicate.auto_accept && !model_extracted)
+        || (model_extracted
+            && predicate.auto_accept
+            && model_accept_threshold.is_some_and(|threshold| computed_confidence >= threshold))
+    {
+        "active"
+    } else {
+        "proposed"
+    };
 
     let value_json = match &req.value {
         Some(v) => Some(serde_json::to_string(v)?),

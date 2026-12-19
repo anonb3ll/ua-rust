@@ -32,11 +32,12 @@ const M1: [&str; 5] = [
 /// `governance.v5.principal_ids`, `memory.episodes.v1`, `memory.links.v1`,
 /// `organization.v1.memory_links`, `tool_outputs.v1`,
 /// `organization.v1.tools.tool_outputs`, `cost.v1`, `organization.v1.cost`,
-/// `dispatch.v6.run_halt`, `organization.v1.dispatch_run_halt`, the KG
-/// through `kg.v4.ingest`/`organization.v1.kg_ingest`, then the code-intel v2
-/// parts `code.v2.index`, `organization.v1.tools.code_v2` and
+/// `dispatch.v6.run_halt`, `organization.v1.dispatch_run_halt`,
+/// `organization.v2.kg_extraction`, the KG through
+/// `kg.v4.ingest`/`organization.v1.kg_ingest`, then the code-intel v2 parts
+/// `code.v2.index`, `organization.v1.tools.code_v2` and
 /// `code.v2.qualified_names`).
-const POST_M1: [&str; 40] = [
+const POST_M1: [&str; 41] = [
     "oauth.v3.grant_approver_user_id",
     "memory.scope.v1",
     "memory.scope.v1.backfill",
@@ -61,6 +62,7 @@ const POST_M1: [&str; 40] = [
     ua_store::dispatch_halt::DISPATCH_RUN_HALT_PART.name,
     ua_store::dispatch_halt::DISPATCH_RUN_HALT_TENANT_PART.name,
     "organization.v2.org_approval_roles",
+    "organization.v2.kg_extraction",
     "memory.entities.v1.lookup",
     "memory.tier.v1",
     "graph.v4.knowledge_columns",

@@ -206,6 +206,7 @@ organization.v1.cost
 dispatch.v6.run_halt
 organization.v1.dispatch_run_halt
 organization.v2.org_approval_roles
+organization.v2.kg_extraction
 memory.entities.v1.lookup
 memory.tier.v1
 graph.v4.knowledge_columns

@@ -93,6 +93,7 @@ const READ_ONLY: &[&str] = &[
     "kg_facts",
     "kg_ontology_get",
     "kg_path",
+    "kg_review_queue",
     "kg_search",
     "langgraph_checkpoints",
     "lineage",

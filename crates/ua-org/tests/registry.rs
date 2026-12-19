@@ -32,6 +32,7 @@ fn db() -> Db {
         Part::from(ua_store::org::STORE_PART),
         Part::from(ua_org::SCHEMA),
         Part::from(ua_org::ORG_APPROVAL_ROLES_PART),
+        Part::from(ua_org::ORG_KG_EXTRACTION_PART),
         Part::from(PAIR_COLUMNS),
     ])
     .unwrap()
@@ -271,7 +272,11 @@ fn update_settings_scopes_changes_and_ledger_events_to_the_target_org() {
             update_settings(
                 tx,
                 "org-b",
-                UpdateOrgSettings { allow_remote_embedder: Some(true), approval_roles: None },
+                UpdateOrgSettings {
+                    allow_remote_embedder: Some(true),
+                    approval_roles: None,
+                    ..Default::default()
+                },
                 "op-b",
             )
         })
@@ -315,7 +320,11 @@ fn update_settings_scopes_changes_and_ledger_events_to_the_target_org() {
             update_settings(
                 tx,
                 "org-b",
-                UpdateOrgSettings { allow_remote_embedder: Some(false), approval_roles: None },
+                UpdateOrgSettings {
+                    allow_remote_embedder: Some(false),
+                    approval_roles: None,
+                    ..Default::default()
+                },
                 "op-b",
             )
         })
