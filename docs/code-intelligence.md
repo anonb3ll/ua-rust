@@ -102,7 +102,10 @@ Version 2 adds:
   content hash and counts, so a re-index parses and replaces only changed
   files, leaves unchanged files untouched, removes rows for deleted files, and
   reports all three counts. Parsing and deleting rows for one file is guarded
-  against mass removal in the affected files.
+  against mass removal across the indexed scope (the whole workspace or prefix),
+  so moving or deleting one large file does not trip the fail-safe; a file
+  with a syntax error keeps its last successfully indexed rows and is reported
+  as degraded instead of being treated as deleted.
 - **Index status.** `fs_index_status` reports indexed files, stored symbols
   and reference candidates, files whose old rows lack a file record, files
   with truncated reference maps and the latest index time. It reads the

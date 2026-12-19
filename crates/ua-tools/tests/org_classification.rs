@@ -981,6 +981,8 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         "graph_edge_sources",
         "kg_literals",
         "graph_node_aliases_fts",
+        "code_symbol_files",
+        "code_symbol_refs",
     ];
     let without_people = |l: Lists<'static>| -> Vec<String> {
         problems(&conn, &l)

@@ -234,6 +234,10 @@ fn scan(
         let parsed = match parse_indexed(lang, &text) {
             Ok(parsed) => parsed,
             Err(f) => {
+                // Keep the file in `seen`: a parse failure must not look like a
+                // deletion and wipe its last successfully indexed rows (or trip
+                // the sync failsafe when a large file is mid-edit).
+                seen.insert(rel.clone());
                 *scan.failures.entry(f.code()).or_default() += 1;
                 if scan.failed_files.len() < 20 {
                     scan.failed_files.push(rel);
@@ -841,7 +845,7 @@ pub fn register(r: &mut Registry) {
              Changed files are reparsed and replaced individually using per-file content hashes; \
              unchanged files and deleted-file cleanup are reported. Adds qualified names and bounded \
              syntactic reference candidates (guarded by the sync fail-safe: refuses if >10 symbols \
-             and >75% of the affected files' current symbols would be removed unless force=true). \
+             and >75% of the indexed scope's current symbols would be removed unless force=true). \
              Returns {workspace, path, files_indexed, symbols_indexed, references_indexed, \
              files_unchanged, files_removed, classes, functions, methods, languages, degraded, \
              [warning], [failsafe_overridden], [override_event_ulid]}.",

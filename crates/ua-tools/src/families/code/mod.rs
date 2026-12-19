@@ -56,8 +56,9 @@ pub const TENANT_PART: Procedure =
     ua_store::org::tenant_part("organization.v1.tools.code", &["code_symbols"]);
 
 /// `code.v2.index`: per-file records and the bounded reference candidate map
-/// for the qualified symbol index. Created before `organization.v1.tools.code`
-/// adds the tenant triggers; the tables carry `org_id NOT NULL` from birth.
+/// for the qualified symbol index. Registered at the post-M1 tail (see
+/// `ua_tools::schema_parts`); the tables carry `org_id NOT NULL` from birth
+/// and its tenant triggers follow it.
 pub const V2_SCHEMA: SchemaPart = SchemaPart {
     name: "code.v2.index",
     sql: "
@@ -104,7 +105,7 @@ pub const V2_TENANT_PART: Procedure =
     ua_store::org::tenant_part("organization.v1.tools.code_v2", &["code_symbol_files", "code_symbol_refs"]);
 
 pub fn schema_parts() -> Vec<SchemaPart> {
-    vec![SCHEMA, V2_SCHEMA]
+    vec![SCHEMA]
 }
 
 pub fn register(r: &mut Registry) {

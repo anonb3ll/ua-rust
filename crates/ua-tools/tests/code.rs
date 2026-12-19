@@ -549,6 +549,49 @@ async fn qualified_index_v2_qualifies_references_and_increments() {
 
 #[cfg(feature = "code-intel")]
 #[tokio::test]
+async fn index_failsafe_uses_whole_scope_and_preserves_unparsable_files() {
+    let env = setup();
+    let mut many = String::new();
+    for i in 0..12 {
+        many.push_str(&format!("def many_{i}():\n    pass\n"));
+    }
+    write(&env.ws, "many.py", &many);
+    let first = env.ok("fs_index_symbols", json!({ "path": "." })).await;
+    assert_eq!(first["files_indexed"], 6, "{first}");
+    assert!(first["symbols_indexed"].as_u64().unwrap() >= 12, "{first}");
+
+    // Removing one large file must not look like 100% removal: the denominator
+    // is the whole indexed scope, not just the affected file.
+    std::fs::remove_file(env.ws.join("many.py")).unwrap();
+    let deleted = env.ok("fs_index_symbols", json!({ "path": "." })).await;
+    assert_eq!(deleted["files_removed"], 1, "{deleted}");
+    assert!(deleted.get("failsafe_overridden").is_none(), "{deleted}");
+    let gone = env.ok("fs_search_symbols", json!({ "query": "many_0" })).await;
+    assert!(gone["results"].as_array().unwrap().is_empty(), "{gone}");
+
+    // The same holds for moving one large file.
+    write(&env.ws, "many.py", &many);
+    env.ok("fs_index_symbols", json!({ "path": "." })).await;
+    std::fs::rename(env.ws.join("many.py"), env.ws.join("moved.py")).unwrap();
+    let moved = env.ok("fs_index_symbols", json!({ "path": "." })).await;
+    assert_eq!(moved["files_removed"], 1, "{moved}");
+    assert_eq!(moved["files_indexed"], 1, "{moved}");
+    let found = env.ok("fs_search_symbols", json!({ "query": "many_0" })).await;
+    assert_eq!(found["results"][0]["file_path"], "moved.py", "{found}");
+
+    // A mid-edit syntax error keeps the last indexed rows and reports degraded,
+    // rather than treating the file as deleted and tripping the fail-safe.
+    write(&env.ws, "moved.py", "def broken(:\n    pass\n");
+    let broken = env.ok("fs_index_symbols", json!({ "path": "." })).await;
+    assert_eq!(broken["degraded"], true, "{broken}");
+    assert_eq!(broken["files_removed"], 0, "{broken}");
+    assert!(broken.get("failsafe_overridden").is_none(), "{broken}");
+    let kept = env.ok("fs_search_symbols", json!({ "query": "many_0" })).await;
+    assert_eq!(kept["results"][0]["file_path"], "moved.py", "{kept}");
+}
+
+#[cfg(feature = "code-intel")]
+#[tokio::test]
 async fn ast_query_returns_captures_and_bounds() {
     let env = setup();
 

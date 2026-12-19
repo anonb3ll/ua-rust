@@ -70,10 +70,6 @@ pub fn schema_parts() -> Vec<Part> {
     parts.push(families::org::TENANT_PART.into());
     // The organization column and triggers of the code family's table.
     parts.push(families::code::TENANT_PART.into());
-    // Qualified symbol index v2: tenant triggers for the new tables and the
-    // qualified-name column on the existing symbol table.
-    parts.push(families::code::V2_TENANT_PART.into());
-    parts.push(families::code::V2_QUALIFIED.into());
     parts.push(families::graph::TENANT_KEYS.into());
     parts.push(families::graph::TENANT_PART.into());
     // The organization key rebuild and triggers of the web search cache table.
@@ -436,6 +432,12 @@ pub fn schema_parts() -> Vec<Part> {
     // columns (standalone, after every graph writer above), then the ontology
     // registry and its organization triggers.
     parts.extend(families::kg::schema_parts());
+    // Qualified symbol index v2: additive post-M1 parts. Create the tenant
+    // tables, add their triggers, then add/backfill the qualified-name column
+    // on the existing symbol table.
+    parts.push(families::code::V2_SCHEMA.into());
+    parts.push(families::code::V2_TENANT_PART.into());
+    parts.push(families::code::V2_QUALIFIED.into());
     parts
 }
 

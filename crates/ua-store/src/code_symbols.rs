@@ -316,9 +316,10 @@ fn delete_for_files(
 ///
 /// Before any delete or insert runs:
 /// 1. Refuses an unknown organization (`orgs` check) with no mutation.
-/// 2. Counts live existing symbols in the affected files and computes how many
-///    distinct existing symbol keys `(file_path, symbol_type, symbol_name,
-///    parent_name)` would be removed.
+/// 2. Counts live existing symbols in the indexed scope (the whole workspace or
+///    prefix, not only the affected files) and computes how many distinct
+///    existing symbol keys `(file_path, symbol_type, symbol_name, parent_name)`
+///    in the affected files would be removed.
 /// 3. Runs [`crate::sync_guard::enforce_in_tx`] inside `tx`; a refusal returns
 ///    `sync_failsafe_refused` leaving existing rows untouched.
 ///
@@ -357,13 +358,13 @@ pub fn replace_scoped(
             stmt.query(params![p.org_id, p.workspace, p.prefix])?
         };
         while let Some(r) = rows.next()? {
+            current_count += 1;
             let file_path: String = r.get(0)?;
             if !affected_keys.contains(file_path.as_str()) {
                 continue;
             }
             let key: SymbolKey = (file_path, r.get(1)?, r.get(2)?, r.get(3)?);
             *existing.entry(key).or_default() += 1;
-            current_count += 1;
         }
     }
 
