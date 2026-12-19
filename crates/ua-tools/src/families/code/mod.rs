@@ -1,7 +1,8 @@
 //! Code family: symbol indexing and repository maps (`fs_*_symbols`,
-//! `fs_repo_map`), structural source queries (`fs_query_ast`), `read_image`,
-//! `format_render`, `detect_dev_servers`, `python_lint_and_format` and the
-//! offline docset tools (`dash_*`).
+//! `fs_repo_map`, `fs_index_status`, `fs_reference_candidates`), structural
+//! source queries (`fs_query_ast`), `read_image`, `format_render`,
+//! `detect_dev_servers`, `python_lint_and_format` and the offline docset tools
+//! (`dash_*`).
 //!
 //! Paths go through the workspace family's sandbox: indexing, symbol listing,
 //! structural queries and images stay inside the workspace root;
@@ -53,6 +54,55 @@ CREATE INDEX IF NOT EXISTS idx_code_symbols_name ON code_symbols(workspace, symb
 /// after `code.v1` and `organization.v1.store` (see `ua_tools::schema_parts`).
 pub const TENANT_PART: Procedure =
     ua_store::org::tenant_part("organization.v1.tools.code", &["code_symbols"]);
+
+/// `code.v2.index`: per-file records and the bounded reference candidate map
+/// for the qualified symbol index. Registered at the post-M1 tail (see
+/// `ua_tools::schema_parts`); the tables carry `org_id NOT NULL` from birth
+/// and its tenant triggers follow it.
+pub const V2_SCHEMA: SchemaPart = SchemaPart {
+    name: "code.v2.index",
+    sql: "
+CREATE TABLE IF NOT EXISTS code_symbol_files (
+    org_id TEXT NOT NULL,
+    workspace TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    language TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    content_sha256 TEXT NOT NULL,
+    symbols_count INTEGER NOT NULL,
+    refs_count INTEGER NOT NULL,
+    refs_truncated INTEGER NOT NULL DEFAULT 0,
+    indexed_at TEXT NOT NULL,
+    PRIMARY KEY (org_id, workspace, file_path)
+);
+CREATE INDEX IF NOT EXISTS idx_code_symbol_files_ws ON code_symbol_files(org_id, workspace, language);
+CREATE TABLE IF NOT EXISTS code_symbol_refs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    org_id TEXT NOT NULL,
+    workspace TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    language TEXT NOT NULL,
+    symbol_name TEXT NOT NULL,
+    occurrence TEXT NOT NULL CHECK (occurrence IN ('definition', 'reference')),
+    line_no INTEGER NOT NULL,
+    column_no INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_code_symbol_refs_name ON code_symbol_refs(org_id, workspace, symbol_name);
+CREATE INDEX IF NOT EXISTS idx_code_symbol_refs_file ON code_symbol_refs(org_id, workspace, file_path);
+",
+};
+
+/// `code.v2.qualified_names`: adds `code_symbols.qualified_name`, indexes it,
+/// and backfills old rows from parent and short name so an upgraded database
+/// stays searchable before its next index. Idempotent so a crashed start can
+/// re-run it.
+pub const V2_QUALIFIED: Procedure = ua_store::code_symbols::QUALIFIED_NAMES_PART;
+
+/// `organization.v1.tools.code_v2`: the generated tenant triggers for the
+/// per-file and reference candidate tables. Applied after `code.v2.index`.
+pub const V2_TENANT_PART: Procedure =
+    ua_store::org::tenant_part("organization.v1.tools.code_v2", &["code_symbol_files", "code_symbol_refs"]);
 
 pub fn schema_parts() -> Vec<SchemaPart> {
     vec![SCHEMA]

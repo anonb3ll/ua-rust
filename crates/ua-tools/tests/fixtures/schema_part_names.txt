@@ -14,6 +14,8 @@ core.v2
 core.v3
 core.v4
 code.v1
+code.v2.index
+code.v2.qualified_names
 continuity.v1
 continuity.parking.v1
 continuity.check_jobs.v1
@@ -69,6 +71,7 @@ github.inbound.v1.copy
 slack.inbound.v1.copy
 import.v1
 organization.v1.tools.code
+organization.v1.tools.code_v2
 deliverables.v1
 organization.v1.deliverables
 deliverables.v2.files

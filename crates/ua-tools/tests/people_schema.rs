@@ -180,6 +180,9 @@ fn the_legacy_store_through_i6_takes_m1_and_keeps_every_row() {
             ua_store::kg::FACTS_TENANT_PART.name,
             ua_store::kg::MERGES_SCHEMA.name,
             ua_store::kg::MERGES_TENANT_PART.name,
+            ua_tools::families::code::V2_SCHEMA.name,
+            ua_tools::families::code::V2_TENANT_PART.name,
+            ua_tools::families::code::V2_QUALIFIED.name,
         ])
         .collect();
     assert_eq!(applied, expected, "only the M1 and post-M1 parts were pending");
