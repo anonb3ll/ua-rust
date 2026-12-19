@@ -432,6 +432,12 @@ pub fn schema_parts() -> Vec<Part> {
     // columns (standalone, after every graph writer above), then the ontology
     // registry and its organization triggers.
     parts.extend(families::kg::schema_parts());
+    // Qualified symbol index v2: additive post-M1 parts. Create the tenant
+    // tables, add their triggers, then add/backfill the qualified-name column
+    // on the existing symbol table.
+    parts.push(families::code::V2_SCHEMA.into());
+    parts.push(families::code::V2_TENANT_PART.into());
+    parts.push(families::code::V2_QUALIFIED.into());
     parts
 }
 
@@ -511,9 +517,17 @@ pub const BUILD_FEATURES: &[BuildFeature] = &[
         feature: "code-intel",
         key: "code_intel",
         enabled: cfg!(feature = "code-intel"),
-        tools: &["fs_index_symbols", "fs_list_symbols", "fs_search_symbols", "fs_repo_map", "fs_query_ast"],
+        tools: &[
+            "fs_index_symbols",
+            "fs_list_symbols",
+            "fs_search_symbols",
+            "fs_repo_map",
+            "fs_query_ast",
+            "fs_index_status",
+            "fs_reference_candidates",
+        ],
         without: "no tree-sitter code tools (fs_index_symbols, fs_list_symbols, fs_search_symbols, \
-                  fs_repo_map, fs_query_ast)",
+                  fs_repo_map, fs_query_ast, fs_index_status, fs_reference_candidates)",
     },
     BuildFeature {
         feature: "readability",
