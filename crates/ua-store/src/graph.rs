@@ -779,6 +779,27 @@ fn check_provenance(
     Ok(())
 }
 
+/// Set or clear `merged_into` on the entity node `id` of `org_id` (an entity
+/// merge or unmerge, `docs/knowledge-graph.md`). The only write of that
+/// column; `merged_into` is not one of the generic mutable node columns
+/// [`GraphRepo::update_node_mutable`] patches, so no generic graph tool can
+/// reach it. The caller (`ua_graph::merge`) has checked the two entities,
+/// the caller's authority and scope. Returns whether a row changed.
+pub fn set_entity_merged_into(
+    conn: &Connection,
+    org_id: &str,
+    id: &str,
+    merged_into: Option<&str>,
+    at: &str,
+) -> UaResult<bool> {
+    let n = conn.execute(
+        "UPDATE graph_nodes SET merged_into = ?3, updated_at = ?4 \
+         WHERE org_id = ?1 AND id = ?2 AND kind = 'entity'",
+        params![org_id, id, merged_into, at],
+    )?;
+    Ok(n == 1)
+}
+
 /// Whether `id` is the id of a live `kind` principal of `org_id`:
 /// - `agent` or `node`: an open `principal_names` interval holds it (`false` on
 ///   a store without the timeline).

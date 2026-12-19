@@ -577,7 +577,7 @@ fn literal_view(
 /// `literal_view` and `read_facts` apply. Conflict routing, duplicate detection
 /// and review gating use this so hidden facts neither leak ids nor get
 /// rewritten.
-fn fact_visible(
+pub(crate) fn fact_visible(
     conn: &Connection,
     org_id: &str,
     edge: Option<&KgFactEdgeRow>,

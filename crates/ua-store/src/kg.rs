@@ -1142,6 +1142,97 @@ pub fn find_visible_aliases_exact(
 }
 
 // ---------------------------------------------------------------------------
+// Vault graph indexing helpers (graph.md C2 / K4 slice 1, task #3146)
+// ---------------------------------------------------------------------------
+
+/// One live (unarchived) `vault_note` row returned by [`live_vault_note_nodes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultNoteNodeRow {
+    pub id: String,
+    pub external_id: String,
+    pub display_label: Option<String>,
+    pub meta_json: String,
+}
+
+/// Live (unarchived) `vault_note` nodes of `org_id`, ordered deterministically
+/// by `external_id`.
+pub fn live_vault_note_nodes(conn: &Connection, org_id: &str) -> UaResult<Vec<VaultNoteNodeRow>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, external_id, display_label, meta_json FROM graph_nodes \
+         WHERE org_id = ?1 AND kind = 'vault_note' AND archived_at IS NULL \
+         ORDER BY external_id ASC",
+    )?;
+    let rows = stmt.query_map(params![org_id], |r| {
+        Ok(VaultNoteNodeRow {
+            id: r.get(0)?,
+            external_id: r.get(1)?,
+            display_label: r.get(2)?,
+            meta_json: r.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Live (`valid_to IS NULL`, `state = 'active'`) outgoing `links_to` edges
+/// `(edge_id, dst_id)` from `src_node_id` in `org_id` under `assertion_scope`.
+pub fn live_vault_links_from(
+    conn: &Connection,
+    org_id: &str,
+    src_node_id: &str,
+    assertion_scope: &str,
+) -> UaResult<Vec<(String, String)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, dst_id FROM graph_edges \
+         WHERE org_id = ?1 AND src_id = ?2 AND kind = 'links_to' \
+           AND assertion_scope = ?3 AND state = 'active' AND valid_to IS NULL \
+         ORDER BY asserted_at DESC, id ASC",
+    )?;
+    let rows = stmt.query_map(params![org_id, src_node_id, assertion_scope], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// All live `links_to` edges `(edge_id, src_id, dst_id)` of `org_id` in
+/// `assertion_scope` (used by full-vault sync to compute closing counts for
+/// the `#3119` fail-safe guard before mutating any row).
+pub fn live_vault_links_in_scope(
+    conn: &Connection,
+    org_id: &str,
+    assertion_scope: &str,
+) -> UaResult<Vec<(String, String, String)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, src_id, dst_id FROM graph_edges \
+         WHERE org_id = ?1 AND kind = 'links_to' \
+           AND assertion_scope = ?2 AND state = 'active' AND valid_to IS NULL \
+         ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map(params![org_id, assertion_scope], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// All live `links_to` edge ids touching `node_id` (outgoing or incoming) in
+/// `org_id` under `assertion_scope`.
+pub fn live_vault_links_touching(
+    conn: &Connection,
+    org_id: &str,
+    node_id: &str,
+    assertion_scope: &str,
+) -> UaResult<Vec<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id FROM graph_edges \
+         WHERE org_id = ?1 AND kind = 'links_to' AND assertion_scope = ?2 \
+           AND state = 'active' AND valid_to IS NULL \
+           AND (src_id = ?3 OR dst_id = ?3) \
+         ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map(params![org_id, assertion_scope, node_id], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+// ---------------------------------------------------------------------------
 // Mention-key projection & refers_to helpers (K5 slice 2, task #3147)
 // ---------------------------------------------------------------------------
 
@@ -2359,6 +2450,223 @@ pub fn record_kg_event(
 ) -> UaResult<()> {
     crate::ledger::append(tx, crate::EventInput::new(org_id, channel, payload).by(originator.to_string()))?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// kg.v4.merges
+// ---------------------------------------------------------------------------
+
+/// `kg.v4.merges`: what each entity merge moved (`docs/knowledge-graph.md`,
+/// "Entities and resolution"), so an unmerge restores exactly what that merge
+/// moved and nothing else.
+///
+/// A merge is identified by its `same_as` edge (`merge_id`). One row per row
+/// the merge closed or redirected: `row_kind` is `name` (a
+/// `graph_node_aliases` row of the merged entity), `edge` (an entity-valued
+/// fact touching it), `literal` (a literal fact on it) or `redirect` (an entity
+/// whose `merged_into` pointed at the merged entity and now points at the
+/// survivor). `new_id` is the successor row written on the survivor, or `NULL`
+/// when the merge closed the row without one (the survivor already carried
+/// it, or the fact joined the two entities). Rows are never edited or
+/// deleted.
+pub const MERGES_SCHEMA: SchemaPart = SchemaPart {
+    name: "kg.v4.merges",
+    sql: "
+CREATE UNIQUE INDEX IF NOT EXISTS idx_graph_edges_org_id_pk
+    ON graph_edges (org_id, id);
+
+CREATE TABLE IF NOT EXISTS kg_merge_moves (
+    seq        INTEGER PRIMARY KEY,
+    org_id     TEXT NOT NULL,
+    merge_id   TEXT NOT NULL CHECK (length(merge_id) BETWEEN 1 AND 128),
+    row_kind   TEXT NOT NULL CHECK (row_kind IN ('name','edge','literal','redirect')),
+    old_id     TEXT NOT NULL CHECK (length(old_id) BETWEEN 1 AND 128),
+    new_id     TEXT CHECK (new_id IS NULL OR length(new_id) BETWEEN 1 AND 128),
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (org_id, merge_id) REFERENCES graph_edges(org_id, id),
+    CHECK (row_kind != 'redirect' OR new_id IS NOT NULL)
+);
+
+CREATE INDEX IF NOT EXISTS idx_kg_merge_moves_merge ON kg_merge_moves (org_id, merge_id);
+
+CREATE TRIGGER IF NOT EXISTS kg_merge_moves_no_update
+BEFORE UPDATE ON kg_merge_moves
+BEGIN
+    SELECT RAISE(ABORT, 'merge records are never edited');
+END;
+
+CREATE TRIGGER IF NOT EXISTS kg_merge_moves_no_delete
+BEFORE DELETE ON kg_merge_moves
+BEGIN
+    SELECT RAISE(ABORT, 'merge records are never deleted');
+END;
+",
+};
+
+/// `organization.v1.kg_merges`: generated `*_org_exists` and
+/// `*_org_immutable` triggers for `kg_merge_moves`.
+pub const MERGES_TENANT_PART: Procedure =
+    crate::org::tenant_part("organization.v1.kg_merges", &["kg_merge_moves"]);
+
+/// One row of `kg_merge_moves`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KgMergeMoveRow {
+    pub merge_id: String,
+    pub row_kind: String,
+    pub old_id: String,
+    pub new_id: Option<String>,
+    pub created_at: String,
+}
+
+/// Record one row a merge moved.
+pub fn insert_merge_move(
+    conn: &Connection,
+    org_id: &str,
+    merge_id: &str,
+    row_kind: &str,
+    old_id: &str,
+    new_id: Option<&str>,
+    at: &str,
+) -> UaResult<()> {
+    conn.execute(
+        "INSERT INTO kg_merge_moves (org_id, merge_id, row_kind, old_id, new_id, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![org_id, merge_id, row_kind, old_id, new_id, at],
+    )?;
+    Ok(())
+}
+
+/// Every row the merge `merge_id` of `org_id` moved, in the order it moved them.
+pub fn merge_moves(conn: &Connection, org_id: &str, merge_id: &str) -> UaResult<Vec<KgMergeMoveRow>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT merge_id, row_kind, old_id, new_id, created_at FROM kg_merge_moves \
+         WHERE org_id = ?1 AND merge_id = ?2 ORDER BY seq",
+    )?;
+    let rows = stmt
+        .query_map(params![org_id, merge_id], |r| {
+            Ok(KgMergeMoveRow {
+                merge_id: r.get(0)?,
+                row_kind: r.get(1)?,
+                old_id: r.get(2)?,
+                new_id: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// One name row of `org_id` by id, live or retired.
+pub fn fetch_alias(conn: &Connection, org_id: &str, id: &str) -> UaResult<Option<KgAliasRow>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {ALIAS_COLS} FROM graph_node_aliases WHERE org_id = ?1 AND id = ?2"
+    ))?;
+    Ok(stmt.query_row(params![org_id, id], alias_row).optional()?)
+}
+
+/// Live (`valid_to IS NULL`) entity-valued facts of `org_id`, in any state,
+/// with `node_id` as either endpoint, oldest first, at most `limit`.
+pub fn live_fact_edges_touching(
+    conn: &Connection,
+    org_id: &str,
+    node_id: &str,
+    limit: usize,
+) -> UaResult<Vec<KgFactEdgeRow>> {
+    let sql = format!(
+        "SELECT {FACT_EDGE_COLS} FROM graph_edges \
+         WHERE org_id = ?1 AND kind = 'fact' AND (src_id = ?2 OR dst_id = ?2) AND valid_to IS NULL \
+         ORDER BY valid_from, id LIMIT ?3"
+    );
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows =
+        stmt.query_map(params![org_id, node_id, limit], fact_edge_row)?.collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// Live literal facts of `org_id` on `node_id`, in any state, oldest first,
+/// at most `limit`.
+pub fn live_literals_of(
+    conn: &Connection,
+    org_id: &str,
+    node_id: &str,
+    limit: usize,
+) -> UaResult<Vec<KgLiteralRow>> {
+    let sql = format!(
+        "SELECT {LITERAL_COLS} FROM kg_literals \
+         WHERE org_id = ?1 AND node_id = ?2 AND valid_to IS NULL ORDER BY valid_from, id LIMIT ?3"
+    );
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows =
+        stmt.query_map(params![org_id, node_id, limit], literal_row)?.collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// Ids of the entity nodes of `org_id` whose `merged_into` is `node_id`.
+pub fn entities_merged_into(conn: &Connection, org_id: &str, node_id: &str) -> UaResult<Vec<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id FROM graph_nodes WHERE org_id = ?1 AND kind = 'entity' AND merged_into = ?2 ORDER BY id",
+    )?;
+    let rows = stmt.query_map(params![org_id, node_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// A `same_as` edge between two entity nodes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewSameAsEdge {
+    pub id: String,
+    pub org_id: String,
+    /// The merged entity.
+    pub src_id: String,
+    /// The survivor.
+    pub dst_id: String,
+    pub asserted_by: String,
+    pub asserted_by_kind: String,
+    pub source_kind: String,
+    pub source_ref: String,
+    pub meta_json: String,
+    pub at: String,
+}
+
+/// Insert an active `same_as` edge (a merge).
+pub fn insert_same_as_edge(conn: &Connection, row: &NewSameAsEdge) -> UaResult<()> {
+    conn.execute(
+        "INSERT INTO graph_edges (id, org_id, src_id, dst_id, kind, assertion_scope, state, weight, \
+         asserted_by, asserted_by_kind, asserted_at, source_kind, source_ref, valid_from, valid_to, meta_json) \
+         VALUES (?1, ?2, ?3, ?4, 'same_as', '', 'active', 1.0, ?5, ?6, ?7, ?8, ?9, ?7, NULL, ?10)",
+        params![
+            row.id,
+            row.org_id,
+            row.src_id,
+            row.dst_id,
+            row.asserted_by,
+            row.asserted_by_kind,
+            row.at,
+            row.source_kind,
+            row.source_ref,
+            row.meta_json
+        ],
+    )?;
+    Ok(())
+}
+
+/// The live active `same_as` edge out of the entity `src_id` of `org_id` (its
+/// merge), as `(edge id, survivor id)`, if any.
+pub fn live_same_as_from(
+    conn: &Connection,
+    org_id: &str,
+    src_id: &str,
+) -> UaResult<Option<(String, String)>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, dst_id FROM graph_edges \
+             WHERE org_id = ?1 AND kind = 'same_as' AND state = 'active' AND src_id = ?2 \
+             AND valid_to IS NULL ORDER BY valid_from DESC, id LIMIT 1",
+            params![org_id, src_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
 }
 
 #[cfg(test)]

@@ -207,7 +207,7 @@ fn check_names(input: &EntityInput) -> UaResult<Names> {
     Ok(Names { label, aliases, keys })
 }
 
-fn check_writer(conn: &Connection, org_id: &str, w: &EntityWriter) -> UaResult<()> {
+pub(crate) fn check_writer(conn: &Connection, org_id: &str, w: &EntityWriter) -> UaResult<()> {
     let sr = w.source_ref.trim();
     if sr.is_empty() || sr.len() > 256 || sr.chars().any(char::is_control) {
         return Err(UaError::invalid("source_ref must be 1-256 bytes without control characters"));
@@ -307,7 +307,7 @@ fn names_payload(
     p
 }
 
-fn originator<'a>(org_id: &str, w: &'a EntityWriter) -> &'a str {
+pub(crate) fn originator<'a>(org_id: &str, w: &'a EntityWriter) -> &'a str {
     if org_id == DEFAULT_ORG { w.principal.as_str() } else { "system" }
 }
 
@@ -460,7 +460,7 @@ fn requested_partition(input: &EntityInput) -> kg::NodePartition<'_> {
 }
 
 /// Whether `a` and `b` are the same class or one inherits from the other.
-fn related_classes(conn: &Connection, org_id: &str, a: &str, b: &str) -> UaResult<bool> {
+pub(crate) fn related_classes(conn: &Connection, org_id: &str, a: &str, b: &str) -> UaResult<bool> {
     Ok(a == b
         || ontology::is_subclass_of(conn, org_id, a, b)?
         || ontology::is_subclass_of(conn, org_id, b, a)?)
