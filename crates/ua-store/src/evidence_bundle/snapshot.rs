@@ -686,20 +686,27 @@ pub fn snapshot_capture(conn: &Connection, cp: &Checkpoint) -> UaResult<ExportSn
     })
 }
 
-/// Checkpoint ids of `org`'s `org` checkpoints, plus every `hub` checkpoint
-/// for the default organization. Checkpoint rows are never deleted, so an id
-/// missing here is another organization's.
 /// Sorted list of principal labels that belong to `default` and are not
-/// claimed by any non-default organization. Used when exporting a `default`
-/// organization bundle to decide whether a legacy pre-I7e `sdk.*` row (written
-/// before `ledger::append` stamped `actor.org_id`) provably belongs to
-/// `default` rather than a pre-upgrade foreign organization.
+/// claimed by any non-default organization across `agents`, `org_memberships`,
+/// `agent_tokens`, `agent_sessions`, and `principal_names` (compared
+/// case-insensitively on ASCII against foreign claims so `COLLATE NOCASE`
+/// principal names cannot collide across organizations). Used when exporting a
+/// `default` organization bundle to decide whether a legacy pre-I7e `sdk.*`
+/// row (written when `sdk.*` events landed in the `default` ledger partition)
+/// provably belongs to `default` rather than a foreign organization.
 fn default_only_sdk_originators(conn: &Connection) -> UaResult<Vec<String>> {
     let mut def = BTreeSet::new();
     let mut foreign = BTreeSet::new();
     let queries: &[(&str, &str, &str)] = &[
         ("agents", "label", "SELECT org_id, label FROM agents WHERE label IS NOT NULL"),
         ("org_memberships", "name", "SELECT org_id, name FROM org_memberships WHERE name IS NOT NULL"),
+        (
+            "agent_tokens",
+            "agent_label",
+            "SELECT org_id, agent_label FROM agent_tokens WHERE agent_label IS NOT NULL",
+        ),
+        ("agent_sessions", "agent", "SELECT org_id, agent FROM agent_sessions WHERE agent IS NOT NULL"),
+        ("principal_names", "label", "SELECT org_id, label FROM principal_names WHERE label IS NOT NULL"),
     ];
     for &(table, col, sql) in queries {
         if !column_exists(conn, table, "org_id")? || !column_exists(conn, table, col)? {
@@ -712,13 +719,16 @@ fn default_only_sdk_originators(conn: &Connection) -> UaResult<Vec<String>> {
             if org_id == DEFAULT_ORG {
                 def.insert(label);
             } else {
-                foreign.insert(label);
+                foreign.insert(label.to_ascii_lowercase());
             }
         }
     }
-    Ok(def.into_iter().filter(|label| !foreign.contains(label)).collect())
+    Ok(def.into_iter().filter(|label| !foreign.contains(&label.to_ascii_lowercase())).collect())
 }
 
+/// Checkpoint ids of `org`'s `org` checkpoints, plus every `hub` checkpoint
+/// for the default organization. Checkpoint rows are never deleted, so an id
+/// missing here is another organization's.
 fn owned_checkpoints(conn: &Connection, org: &str) -> UaResult<Vec<String>> {
     if !table_exists(conn, "evidence_checkpoint")? {
         return Ok(Vec::new());
