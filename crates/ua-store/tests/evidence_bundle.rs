@@ -19,10 +19,10 @@ use ua_store::evidence_bundle::{
     CLASS_DELIVERABLES_IN_DEFAULT_LEDGER, CLASS_FREE_TEXT_PAYLOAD, CLASS_PRIVATE_MESSAGES,
     CLASS_PRIVATE_RECORDS, CLASS_SCANNER_WITHHELD, CLASS_UNLISTED_PAYLOAD, CLASS_UNPARSEABLE_PAYLOAD,
     ClaimStatus, EXPORT_SNAPSHOT_PART, EvidenceRow, ExportAnchor, ExportBundleOptions, LABEL_PLACEHOLDER,
-    PinnedHubHead, PinnedOrgHead, PolicyRevisionRecord, ProducerInfo, REDACTED_CHANNEL, WithheldReport,
-    compute_org_window_checkpoint, export_bundle, export_bundle_anchored, load_verified_hub_cross_check,
-    org_chain_fold, sha256_hex, snapshot_checkpoint, to_canonical_bytes, verify_bundle_dir,
-    verify_bundle_dir_with_limits,
+    OrgBundleExportOptions, PinnedHubHead, PinnedOrgHead, PolicyRevisionRecord, ProducerInfo,
+    REDACTED_CHANNEL, WithheldReport, compute_org_window_checkpoint, export_bundle, export_bundle_anchored,
+    export_org_bundle_in_memory, load_verified_hub_cross_check, org_chain_fold, sha256_hex,
+    snapshot_checkpoint, to_canonical_bytes, verify_bundle_dir, verify_bundle_dir_with_limits,
 };
 use ua_store::ledger::{
     self, EventInput, GENESIS_HASH, HASH_V1, HASH_V2, compute_entry_hash, compute_entry_hash_v2,
@@ -14762,4 +14762,228 @@ fn legacy_foreign_sdk_row_in_default_partition_stays_bare_stub_in_default_org_bu
     let stubs: Vec<&BundleLedgerEvent> = events.iter().filter(|e| e.redacted).collect();
     assert_eq!(stubs.len(), 3, "{stubs:?}");
     assert!(stubs.iter().all(|e| e.redacted_class.as_deref() == Some(CLASS_UNLISTED_PAYLOAD)));
+}
+
+/// `#3174` regression: `default_only_sdk_originators` must also inspect
+/// `agent_tokens`, `agent_sessions`, and `principal_names` (case-insensitively
+/// on foreign claims) so a foreign organization claiming a label only in one of
+/// those tables prevents legacy `default`-partition `sdk.*` rows with that
+/// originator from emitting `client_asserted` metadata rows into a `default`
+/// org bundle.
+#[test]
+fn default_only_sdk_originators_excludes_foreign_tokens_sessions_and_principal_names() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_dir, db) = open_test_db();
+    db.write(|tx| {
+        tx.execute_batch(
+            "INSERT OR IGNORE INTO orgs (id, slug, display_name, created_at)
+             VALUES ('org-b', 'org-b', 'Org B', '2026-11-20T00:00:00Z');
+             CREATE TABLE IF NOT EXISTS agents (org_id TEXT NOT NULL, label TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS principal_names (
+                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                 org_id TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 id TEXT NOT NULL,
+                 label TEXT NOT NULL COLLATE NOCASE
+             );
+             INSERT INTO agents (org_id, label) VALUES
+                 ('default', 'shared-tok'),
+                 ('default', 'shared-sess'),
+                 ('default', 'shared-pname'),
+                 ('default', 'def-only-builder');
+             INSERT INTO agent_tokens (org_id, agent_label, token_hash) VALUES
+                 ('org-b', 'shared-tok', 'hash-orgb-1');
+             INSERT INTO agent_sessions (id, org_id, agent, started_at) VALUES
+                 ('sess-orgb-1', 'org-b', 'shared-sess', '2026-11-20T00:00:00Z');
+             INSERT INTO principal_names (org_id, kind, id, label) VALUES
+                 ('org-b', 'agent', 'p-orgb-1', 'Shared-Pname');",
+        )?;
+        key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-25T00:00:00Z", None)?;
+        append_legacy_actor_row(tx, "default", "sdk.orgb_token_row", &json!({ "k": 1 }), "shared-tok");
+        append_legacy_actor_row(tx, "default", "sdk.orgb_session_row", &json!({ "k": 2 }), "shared-sess");
+        append_legacy_actor_row(tx, "default", "sdk.orgb_pname_row", &json!({ "k": 3 }), "shared-pname");
+        append_legacy_actor_row(tx, "default", "sdk.def_unique_row", &json!({ "k": 4 }), "def-only-builder");
+        Ok(())
+    })
+    .unwrap();
+
+    let cp_id = db
+        .write(|tx| {
+            let head: String = tx.query_row(
+                "SELECT entry_hash FROM event_log WHERE entry_hash IS NOT NULL ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?;
+            let mut chain = String::new();
+            let mut count = 0i64;
+            let mut stmt = tx.prepare(
+                "SELECT entry_hash FROM event_log WHERE org_id = 'default' AND entry_hash IS NOT NULL ORDER BY seq ASC",
+            )?;
+            for h in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                chain = org_chain_fold(&chain, &h?);
+                count += 1;
+            }
+            drop(stmt);
+            let cp = Checkpoint {
+                checkpoint_id: "cp-default-3174".into(),
+                class: CheckpointClass::Org,
+                org_id: Some("default".into()),
+                window: Some(Window {
+                    start: "2026-01-01T00:00:00Z".into(),
+                    end: "2027-01-01T00:00:00Z".into(),
+                }),
+                seq: None,
+                hash: None,
+                global_from_hash: Some(GENESIS_HASH.into()),
+                global_head_hash: Some(head),
+                org_row_count: Some(count),
+                org_chain_hash: Some(chain),
+                key_id: FIXTURE_KEY_ID.into(),
+                signed_at: "2026-11-25T12:00:00Z".into(),
+            };
+            let digest = checkpoint_write(tx, &cp, "2026-11-25T12:00:00Z")?;
+            checkpoint_attach(tx, &cp.checkpoint_id, &sign_hex_digest(&sk, &digest))?;
+            snapshot_checkpoint(tx, &cp.checkpoint_id, "2026-11-25T12:00:00Z")?;
+            Ok(cp.checkpoint_id)
+        })
+        .unwrap();
+
+    let out = tempdir().unwrap();
+    let def_dir = out.path().join("default_org");
+    export_signed(&db, &cp_id, &def_dir, &sk);
+    assert!(verify_bundle_dir(&def_dir, &trust).unwrap().ok);
+
+    let rows_raw = std::fs::read_to_string(def_dir.join("evidence/rows.jsonl")).unwrap();
+    for forbidden in [
+        "sdk.orgb_token_row",
+        "sdk.orgb_session_row",
+        "sdk.orgb_pname_row",
+        "shared-tok",
+        "shared-sess",
+        "shared-pname",
+    ] {
+        assert!(!rows_raw.contains(forbidden), "foreign label/channel {forbidden} leaked: {rows_raw}");
+    }
+    let rows: Vec<EvidenceRow> =
+        rows_raw.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect();
+    let sdk_kinds: Vec<&str> =
+        rows.iter().filter(|r| r.kind.starts_with("sdk.")).map(|r| r.kind.as_str()).collect();
+    assert_eq!(sdk_kinds, vec!["sdk.def_unique_row"], "only default-only sdk row should emit: {rows:?}");
+}
+
+/// `#3174` regression: ephemeral org exports must allow a `window_to` preceding
+/// the organization's first hashed event as an empty window (when `window_from`
+/// is omitted) and reject `from_org_seq` pointing past `window_to`.
+#[test]
+fn ephemeral_org_bundle_guards_from_org_seq_against_window_to_and_allows_empty_pre_history_window() {
+    let (_dir, db) = open_test_db();
+    db.write(|tx| {
+        tx.execute_batch(
+            "INSERT OR IGNORE INTO orgs (id, slug, display_name, created_at)
+             VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z');",
+        )?;
+        let mut prev = GENESIS_HASH.to_string();
+        for (ulid, channel, ts) in [
+            ("01TEST31740000000000000001", "agent.task.created", "2026-11-22T10:00:00Z"),
+            ("01TEST31740000000000000002", "agent.task.updated", "2026-11-24T10:00:00Z"),
+        ] {
+            let payload_str = ua_core::canonical::to_string(&json!({ "org_id": "acme", "task_id": 1 }));
+            let hash = compute_entry_hash_v2(
+                Some(&prev),
+                ulid,
+                channel,
+                &payload_str,
+                Some("builder-1"),
+                None,
+                None,
+                ts,
+                None,
+                "acme",
+            );
+            tx.execute(
+                "INSERT INTO event_log (ulid, channel, payload, originator, created_at, prev_hash, entry_hash, org_id, hash_v) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 2)",
+                params![ulid, channel, payload_str, "builder-1", ts, prev, hash, "acme"],
+            )?;
+            prev = hash;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // 1. window_from omitted + window_to before org's first hashed event -> empty window, not an error.
+    let empty_bundle = db
+        .read(|conn| {
+            export_org_bundle_in_memory(
+                conn,
+                &OrgBundleExportOptions {
+                    org_id: "acme".into(),
+                    window_from: None,
+                    window_to: Some("2026-11-21T00:00:00Z".into()),
+                    from_org_seq: None,
+                    checkpoint_id: None,
+                    exported_at: "2026-11-25T12:00:00Z".into(),
+                    host: "test-host".into(),
+                    tool_version: "0.1.0-test".into(),
+                    key_id: None,
+                },
+            )
+        })
+        .expect("pre-history window_to without window_from should succeed as empty window");
+    let cp_file: BundleCheckpointFile =
+        serde_json::from_str(&empty_bundle.files["ledger/checkpoint.json"]).unwrap();
+    assert_eq!(cp_file.checkpoint.org_row_count, Some(0));
+    assert_eq!(
+        cp_file.checkpoint.window,
+        Some(Window { start: "2026-11-21T00:00:00Z".into(), end: "2026-11-21T00:00:00Z".into() })
+    );
+    assert!(empty_bundle.files["ledger/events.jsonl"].trim().is_empty());
+
+    // 2. from_org_seq=2 points to e2 (2026-11-24) which is after window_to (2026-11-23) -> refused.
+    let err = db
+        .read(|conn| {
+            export_org_bundle_in_memory(
+                conn,
+                &OrgBundleExportOptions {
+                    org_id: "acme".into(),
+                    window_from: None,
+                    window_to: Some("2026-11-23T00:00:00Z".into()),
+                    from_org_seq: Some(2),
+                    checkpoint_id: None,
+                    exported_at: "2026-11-25T12:00:00Z".into(),
+                    host: "test-host".into(),
+                    tool_version: "0.1.0-test".into(),
+                    key_id: None,
+                },
+            )
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("falls after window_to"), "unexpected error: {err}");
+
+    // 3. from_org_seq=1 points to e1 (2026-11-22 <= window_to 2026-11-23) -> succeeds with 0 new rows.
+    let ok_bundle = db
+        .read(|conn| {
+            export_org_bundle_in_memory(
+                conn,
+                &OrgBundleExportOptions {
+                    org_id: "acme".into(),
+                    window_from: None,
+                    window_to: Some("2026-11-23T00:00:00Z".into()),
+                    from_org_seq: Some(1),
+                    checkpoint_id: None,
+                    exported_at: "2026-11-25T12:00:00Z".into(),
+                    host: "test-host".into(),
+                    tool_version: "0.1.0-test".into(),
+                    key_id: None,
+                },
+            )
+        })
+        .expect("from_org_seq at or before window_to should succeed");
+    let ok_cp: BundleCheckpointFile =
+        serde_json::from_str(&ok_bundle.files["ledger/checkpoint.json"]).unwrap();
+    assert_eq!(ok_cp.checkpoint.org_row_count, Some(1));
+    assert!(ok_bundle.files["ledger/events.jsonl"].trim().is_empty());
 }
