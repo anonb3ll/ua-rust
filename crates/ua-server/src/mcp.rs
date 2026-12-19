@@ -10,6 +10,11 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::{Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, GetPromptRequestParams, GetPromptResponse,
     GetPromptResult, Implementation, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
@@ -18,6 +23,7 @@ use rmcp::model::{
     ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
 use rmcp::service::RequestContext;
+use rmcp::transport::streamable_http_server::session::SessionStore;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
@@ -31,6 +37,7 @@ use ua_tools::grant::{self, SessionGrant};
 
 use crate::AppState;
 use crate::auth::{AuthIdentity, LOCAL_LABEL, caller_for, session_key};
+use crate::mcp_sessions::{CallerOwner, McpSessionRegistry, SESSIONS_FILE_NAME};
 
 const MIME_JSON: &str = "application/json";
 
@@ -639,18 +646,124 @@ impl ServerHandler for UaMcp {
     }
 }
 
+const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
+
+fn session_not_found_response() -> Response {
+    (StatusCode::NOT_FOUND, "Not Found: Session not found").into_response()
+}
+
+/// Caller-ownership guard for `/mcp`: enforces that any `Mcp-Session-Id`
+/// presented on `GET`, `POST`, or `DELETE` belongs to the authenticated caller
+/// (same organization, authentication class, identity, immutable principal, and
+/// session-credential grant) before forwarding to `rmcp`, and scopes the caller
+/// digest for [`McpSessionRegistry`]'s `SessionStore` callbacks.
+async fn guard_mcp_session(
+    State(registry): State<Arc<McpSessionRegistry>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let identity = req
+        .extensions()
+        .get::<AuthIdentity>()
+        .cloned()
+        .unwrap_or_else(|| AuthIdentity::in_default(LOCAL_LABEL, ua_core::ActorKind::Anonymous, false));
+    let owner = CallerOwner::from_identity(&identity);
+
+    let mut req_sid: Option<String> = None;
+    for val in req.headers().get_all(MCP_SESSION_ID_HEADER) {
+        let Ok(raw) = val.to_str() else {
+            return session_not_found_response();
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(prev) = &req_sid {
+            if prev != trimmed {
+                return (StatusCode::BAD_REQUEST, "Bad Request: conflicting Mcp-Session-Id headers")
+                    .into_response();
+            }
+        } else {
+            req_sid = Some(trimmed.to_string());
+        }
+    }
+
+    if let Some(sid) = req_sid.as_deref()
+        && !registry.check_access(sid, &owner).await
+    {
+        return session_not_found_response();
+    }
+
+    let method = req.method().clone();
+    let resp = registry.scope_caller(owner.clone(), next.run(req)).await;
+
+    if let Some(resp_sid) = resp
+        .headers()
+        .get(MCP_SESSION_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        registry.record_live_session(resp_sid, &owner).await;
+    } else if let Some(sid) = req_sid.as_deref() {
+        if (method == Method::DELETE && resp.status().is_success()) || resp.status() == StatusCode::NOT_FOUND
+        {
+            registry.forget_live_session(sid).await;
+        } else if resp.status().is_success() {
+            registry.touch_session(sid, &owner).await;
+        }
+    }
+
+    resp
+}
+
 /// The Streamable HTTP service mounted at `/mcp`.
-pub fn http_service(
+pub fn http_service(state: AppState, ct: CancellationToken) -> Router {
+    http_service_with_session_cap(state, ct, None)
+}
+
+fn http_service_with_session_cap(
     state: AppState,
     ct: CancellationToken,
-) -> StreamableHttpService<UaMcp, LocalSessionManager> {
+    max_sessions_override: Option<usize>,
+) -> Router {
+    let cfg = state.hub.cfg();
     // Same list as the `/api` and `/ui` guard: `allowed_hosts` plus the host of `public_url`.
-    let hosts = crate::guard::effective_allowed_hosts(state.hub.cfg());
-    let config = StreamableHttpServerConfig::default()
+    let hosts = crate::guard::effective_allowed_hosts(cfg);
+
+    let mut session_manager = LocalSessionManager::default();
+    session_manager.session_config.keep_alive = cfg.mcp_session_idle_timeout();
+    let session_manager = Arc::new(session_manager);
+
+    let persist_path = state.hub.db().path().map(|_| cfg.home.join(SESSIONS_FILE_NAME));
+    let registry = Arc::new(match max_sessions_override {
+        Some(cap) => McpSessionRegistry::with_max_sessions(
+            cfg.mcp_session_resume_ttl(),
+            persist_path,
+            cfg.clock,
+            Some(session_manager.clone()),
+            cap,
+        ),
+        None => McpSessionRegistry::new(
+            cfg.mcp_session_resume_ttl(),
+            persist_path,
+            cfg.clock,
+            Some(session_manager.clone()),
+        ),
+    });
+
+    let mut config = StreamableHttpServerConfig::default()
         .with_allowed_hosts(hosts)
         .with_legacy_session_mode(true)
         .with_cancellation_token(ct);
-    StreamableHttpService::new(move || Ok(UaMcp::new(state.clone())), Default::default(), config)
+    if registry.resumption_enabled() {
+        config.session_store = Some(registry.clone() as Arc<dyn SessionStore>);
+    }
+
+    let service = StreamableHttpService::new(move || Ok(UaMcp::new(state.clone())), session_manager, config);
+    Router::new()
+        .fallback_service(service)
+        .layer(axum::middleware::from_fn_with_state(registry, guard_mcp_session))
 }
 
 /// Serve MCP over stdin/stdout until the client disconnects.
@@ -815,6 +928,101 @@ mod tests {
             "ua://org/unknown",
         ] {
             assert!(parse_resource_uri(bad).is_err(), "expected refusal for {bad:?}");
+        }
+    }
+
+    /// Regression test (CTO review on ua-rust#462): once a live session's
+    /// ownership entry is LRU-evicted past the cap, its `LocalSessionManager`
+    /// worker is closed and `guard_mcp_session` fails closed with HTTP `404`
+    /// for foreign callers (and the evicted owner) on `POST`, `GET`, and `DELETE`.
+    #[tokio::test]
+    async fn evicted_live_session_closes_worker_and_fails_closed_for_foreign_caller() {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use secrecy::SecretString;
+        use tower::ServiceExt;
+
+        let tok_a = "evict-test-a-token-not-real-0123456789ab";
+        let tok_b = "evict-test-b-token-not-real-0123456789ab";
+        let mut cfg = ua_core::Config::for_home(std::env::temp_dir());
+        cfg.oauth_enabled = false;
+        cfg.enforce_auth = true;
+        cfg.mcp_session_idle_timeout_s = 1800;
+        cfg.mcp_session_resume_ttl_s = 0;
+        cfg.agent_tokens = Some(SecretString::from(format!("builder-1:{tok_a},builder-2:{tok_b}")));
+
+        let hub = ua_tools::Hub::in_memory(cfg).unwrap();
+        let state = AppState::new(hub, Arc::new(ua_tools::builtin_registry()));
+        let app = Router::new()
+            .nest_service(
+                "/mcp",
+                http_service_with_session_cap(state.clone(), CancellationToken::new(), Some(2)),
+            )
+            .layer(axum::middleware::from_fn_with_state(state.clone(), crate::auth::authenticate))
+            .layer(axum::middleware::from_fn_with_state(state.clone(), crate::guard::protect))
+            .with_state(state);
+
+        let open_session = |app: Router, tok: &'static str| async move {
+            let init = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": { "name": "evict-test", "version": "0.1" }
+                }
+            });
+            let req = Request::post("/mcp")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {tok}"))
+                .header("accept", "application/json, text/event-stream")
+                .header("host", "localhost")
+                .body(Body::from(init.to_string()))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            resp.headers().get(MCP_SESSION_ID_HEADER).unwrap().to_str().unwrap().to_string()
+        };
+
+        // Open victim session (slot 1/2), then fill and exceed cap (2/2 -> evicts victim).
+        let sid_victim = open_session(app.clone(), tok_a).await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let _sid_b1 = open_session(app.clone(), tok_b).await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let _sid_b2 = open_session(app.clone(), tok_b).await;
+
+        // Foreign caller presenting evicted victim sid MUST get opaque 404 on POST, GET, DELETE.
+        let rpc = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "profile_status", "arguments": {} }
+        });
+        for (method, body) in [
+            (Method::POST, Body::from(rpc.to_string())),
+            (Method::GET, Body::empty()),
+            (Method::DELETE, Body::empty()),
+        ] {
+            let mut b = Request::builder()
+                .method(method.clone())
+                .uri("/mcp")
+                .header("authorization", format!("Bearer {tok_b}"))
+                .header("mcp-session-id", sid_victim.as_str())
+                .header("host", "localhost");
+            if method == Method::POST {
+                b = b
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream");
+            } else if method == Method::GET {
+                b = b.header("accept", "text/event-stream");
+            }
+            let resp = app.clone().oneshot(b.body(body).unwrap()).await.unwrap();
+            let status = resp.status();
+            let text =
+                String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+            assert_eq!(status, StatusCode::NOT_FOUND, "foreign {method} on evicted sid must 404: {text}");
+            assert_eq!(text, "Not Found: Session not found");
         }
     }
 }

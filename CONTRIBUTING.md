@@ -7,19 +7,9 @@ requirements.
 
 ## Layout
 
-| Crate | Rule |
-|---|---|
-| `ua-core` | No I/O beyond reading config. Types, profiles, sandbox resolvers. |
-| `ua-ingress` | The address classifier and the guarded outbound HTTP client (`Outbound` with a named `Policy`). Depends only on `ua-core`; only `ua-tools` and `ua-server` depend on it. Call other systems through it: `tests/ingress_guard.rs` fails on a new `reqwest` client builder, address classifier or inbound delivery table outside it (see [docs/ingress.md](docs/ingress.md)). |
-| `ua-store` | SQLite access and the ledger. No tool logic. |
-| `ua-memory` | The memory domain: schema parts, note model, save, search, ranking, embeddings, lifecycle. Depends only on `ua-core` and `ua-store`, never on the `Registry`. Its tools are registered in `ua-tools` (`families/memory`), and adapters reach memory only through them; `ua-memory/tests/boundary.rs` fails if any other crate depends on it. |
-| `ua-deliverables` | The deliverable domain: schema parts, validation, reads and writes of deliverables and their revisions. Depends only on `ua-core` and `ua-store`, never on the `Registry`. Its tools are registered in `ua-tools` (`families/deliverables.rs`); `ua-deliverables/tests/dependencies.rs` fails if it gains another workspace dependency or any crate other than `ua-tools` depends on it. |
-| `ua-cost` | The cost ledger domain: integer micro-USD, cost classes, spend records and rollups ([docs/cost-ledger.md](docs/cost-ledger.md)). Depends only on `ua-core` and `ua-store`, never on the `Registry`; its SQL lives in `ua_store::cost_events`. Its tools are registered in `ua-tools` (`families/cost.rs`); `ua-cost/tests/dependencies.rs` fails if it gains another workspace dependency or any crate other than `ua-tools` depends on it. |
-| `ua-org` | The organization registry: offices, roles and seats. Depends only on `ua-core` and `ua-store`, never on the `Registry`. It reaches SQLite through `ua-store`'s `OrgRead` and `OrgWrite`. Its tools are registered in `ua-tools` (`families/org`), and adapters reach the registry only through them; `ua-org/tests/boundary.rs` fails if any other crate depends on it. |
-| `ua-tools` | Tools. Every tool is registered in the `Registry` and runs only through `Registry::call`. |
-| `ua-server` | Adapters (MCP, HTTP, UI). Adapters build a `Caller` and call the registry; they never run tool code directly. |
-| `ua-cli` | The `ua` binary. |
-| `ua-verify` | The standalone evidence-bundle verifier. Built from `spec/evidence/SPEC.md` alone: it depends on no workspace crate and none depends on it (`ua-verify/tests/boundary.rs`). A change to the bundle format changes the spec, the vectors in `spec/evidence/vectors/`, the reference verifier and this crate together. |
+The authoritative crate map and boundary rules live in
+[AGENTS.md](AGENTS.md#crate-map) (13 crates under `crates/`). Do not duplicate
+the crate table here.
 
 ## Adding a tool family
 
@@ -170,20 +160,7 @@ the denylist is the only secret within its reach.
 
 ## Privacy
 
-This repository is public. No personal names, e-mail addresses, home
-directory paths, host names or real tokens in tracked files (code, tests,
-docs) or in commit messages. Use placeholders such as `builder-1`, `operator`,
-`~/projects`, `example.com`. `scripts/vocab-check.sh` (run in CI) enforces the
-tracked-file part of this and never reads commit messages; list an intended
-exception in `scripts/vocab-allowlist.txt`. An allowlist
-entry can be scoped to one pattern class — `vocab` for the legacy role names,
-`private` for addresses, home paths and tailnet names — and a scoped entry never
-silences the other class on the same line. `scripts/vocab-check-selftest.sh`
-(also run in CI) pins that behaviour.
-
-One exception, and it is only about commit metadata: the operator's own address
-is accepted in the author and committer fields of commits (2026-11-27), because
-a merge commit GitHub creates carries the merging account's identity. Do not
-rewrite such a commit to scrub it and do not report it as a privacy finding.
-Commit messages, PR text, and everything else in tracked content stay under the
-rule above.
+Follow the privacy and vocabulary rules in [AGENTS.md](AGENTS.md#privacy).
+`scripts/vocab-check.sh` and `scripts/vocab-check-selftest.sh` run in CI; list
+intended exceptions in `scripts/vocab-allowlist.txt` scoped to one pattern
+class (`vocab` or `private`).

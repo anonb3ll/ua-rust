@@ -19,7 +19,15 @@ async fn fixture_bench_is_deterministic_and_meets_its_floor() {
     assert!(a["sections"]["leaks"]["checks"].as_u64().unwrap() >= 90, "{ja}");
     assert!(a["sections"]["multi_hop"]["recall_at_10"].as_f64().unwrap() >= 0.80, "{ja}");
     assert!(a["sections"]["multi_hop"]["cited_path_rate"].as_f64().unwrap() >= 0.80, "{ja}");
-    for section in ["temporal_qa", "extraction", "latency"] {
+    let tq = &a["sections"]["temporal_qa"];
+    assert_eq!(tq["status"], json!("ok"), "{ja}");
+    assert_eq!(tq["failed"], json!([]), "{ja}");
+    assert_eq!(tq["total"], a["fixture"]["questions"], "{ja}");
+    assert_eq!(tq["correct"], tq["total"], "{ja}");
+    assert_eq!(tq["accuracy"], json!(1.0), "{ja}");
+    assert_eq!(tq["by_kind"]["world_at"]["accuracy"], json!(1.0), "{ja}");
+    assert_eq!(tq["by_kind"]["as_of"]["accuracy"], json!(1.0), "{ja}");
+    for section in ["extraction", "latency"] {
         assert_eq!(a["sections"][section]["status"], json!("not_built"), "{section}");
     }
 }
@@ -29,6 +37,7 @@ fn fixtures_that_contradict_themselves_are_refused() {
     Fixture::builtin().unwrap();
     let bad = |text: &str| Fixture::parse(text).unwrap_err().to_string();
     let actors = r#""actors": [{ "label": "a", "org": "default" }, { "label": "b", "org": "org-b" }]"#;
+    let mentions = r#"[{ "id": "m1", "actor": "a", "category": "c", "class": "Project", "label": "x", "truth": "t1" }, { "id": "m2", "actor": "a", "category": "c", "class": "Project", "label": "y", "truth": "t2" }]"#;
     let m = |id: &str, actor: &str, truth: &str| {
         format!(
             r#"{{ "id": "{id}", "actor": "{actor}", "category": "c", "class": "Thing", "label": "x", "truth": "{truth}" }}"#
@@ -42,7 +51,58 @@ fn fixtures_that_contradict_themselves_are_refused() {
     assert!(bad(&doc(vec![m("m1", "a", "t"), m("m2", "b", "t")])).contains("spans organizations"));
     assert!(bad(r#"{ "version": 2, "description": "", "actors": [], "mentions": [] }"#).contains("version"));
     assert!(
-        bad(r#"{ "version": 1, "description": "", "actors": [], "mentions": [], "unknown_field": [] }"#)
-            .contains("unknown_field")
+        bad(&format!(r#"{{ "version": 1, "description": "", {actors}, "mentions": [], "extra": [] }}"#))
+            .contains("extra")
+    );
+
+    let facts_doc = |facts: &str, questions: &str| {
+        format!(
+            r#"{{ "version": 1, "description": "", {actors}, "mentions": {mentions}, "temporal_facts": [{facts}], "questions": [{questions}] }}"#
+        )
+    };
+    let fact = |id: &str, actor: &str, subject: &str, predicate: &str, tail: &str| {
+        format!(
+            r#"{{ "id": "{id}", "actor": "{actor}", "subject": "{subject}", "predicate": "{predicate}"{tail} }}"#
+        )
+    };
+    let lit = |id: &str, tail: &str| {
+        fact(id, "operator", "m1", "started_on", &format!(r#", "literal": "2026-01-01"{tail}"#))
+    };
+    assert!(bad(&facts_doc(&format!("{},{}", lit("f1", ""), lit("f1", "")), "")).contains("twice"));
+    assert!(
+        bad(&facts_doc(&fact("f1", "nobody", "m1", "started_on", r#", "literal": "2026-01-01""#), ""))
+            .contains("unknown actor")
+    );
+    assert!(
+        bad(&facts_doc(&fact("f1", "operator", "missing", "started_on", r#", "literal": "2026-01-01""#), ""))
+            .contains("unknown subject")
+    );
+    assert!(
+        bad(&facts_doc(&fact("f1", "operator", "m1", "no_such", r#", "literal": "2026-01-01""#), ""))
+            .contains("unknown predicate")
+    );
+    assert!(
+        bad(&facts_doc(&fact("f1", "operator", "m1", "works_on", r#", "object": "missing""#), ""))
+            .contains("unknown object")
+    );
+    assert!(
+        bad(&facts_doc(&fact("f1", "operator", "m1", "started_on", r#", "object": "m2""#), ""))
+            .contains("literal predicate")
+    );
+
+    let question = |kind: &str, expect: &str| {
+        format!(
+            r#"{{ "id": "q1", "kind": "{kind}", "reader": "a", "at": "2026-01-01T00:00:00Z", "subject": "m1", "predicate": "started_on", "expect": [{expect}] }}"#
+        )
+    };
+    let valid_fact = lit("f1", "");
+    assert!(bad(&facts_doc(&valid_fact, &question("world_at", r#""missing""#))).contains("unknown fact"));
+    assert!(bad(&facts_doc(&valid_fact, &question("other", r#""f1""#))).contains("kind"));
+    assert!(
+        bad(&facts_doc(
+            &valid_fact,
+            r#"{ "id": "q1", "kind": "as_of", "reader": "a", "subject": "m1", "predicate": "started_on", "expect": ["f1"] }"#
+        ))
+        .contains("as_of")
     );
 }

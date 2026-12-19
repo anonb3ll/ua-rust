@@ -482,3 +482,294 @@ async fn another_organizations_merge_events_carry_ids_and_counts_only() {
         }
     }
 }
+
+#[tokio::test]
+async fn survivor_hidden_facts_block_merge_without_oracle_or_visible_fact_loss() {
+    let (hub, _dir) = hub();
+    let reg = builtin_registry();
+    let op = operator();
+    let other = agent("builder-2");
+
+    let svc = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Service", "label": "billing" })).await);
+    let s_edge =
+        id_of(&upsert(&reg, &hub, &op, json!({ "class": "Project", "label": "SurvivorEdge" })).await);
+    let m_edge = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Project", "label": "MergedEdge" })).await);
+    let probe = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Project", "label": "Probe" })).await);
+
+    // Survivor holds an edge backed solely by another agent's private episode.
+    seed_episode(&hub, DEFAULT_ORG, "ep-priv-edge", "private", Some(("agent", "builder-2")));
+    let hidden_edge = ok(
+        &reg,
+        &hub,
+        &other,
+        "kg_fact_assert",
+        json!({
+            "subject": s_edge, "predicate": "depends_on_service", "object": svc,
+            "sources": [{ "episode_id": "ep-priv-edge", "extractor": "structural", "extractor_version": "1",
+                          "confidence": 0.9 }]
+        }),
+    )
+    .await;
+    let hidden_edge_id = hidden_edge["fact"]["id"].as_str().unwrap().to_string();
+
+    // Curator asserts the same visible fact on M.
+    ok(
+        &reg,
+        &hub,
+        &op,
+        "kg_fact_assert",
+        json!({ "subject": m_edge, "predicate": "depends_on_service", "object": svc }),
+    )
+    .await;
+
+    // Both the matching merge and an unrelated probe are refused identically
+    // before any write, naming neither fact nor episode ids.
+    let e_match =
+        refused(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": s_edge, "merged": m_edge })).await;
+    assert!(e_match.contains("merge_scope_denied"), "{e_match}");
+    assert!(!e_match.contains(&hidden_edge_id) && !e_match.contains("ep-priv-edge"), "{e_match}");
+
+    let e_probe =
+        refused(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": s_edge, "merged": probe })).await;
+    assert!(e_probe.contains("merge_scope_denied"), "{e_probe}");
+    assert_eq!(e_match, e_probe, "error must not distinguish matching vs unrelated probe");
+
+    assert_eq!(live_same_as(&hub), 0, "nothing was written");
+    let visible_m = facts_of(&reg, &hub, &op, &m_edge).await;
+    assert_eq!(visible_m.len(), 1, "curator's visible edge fact must not be lost");
+    assert_eq!(visible_m[0]["object_id"], svc.as_str());
+
+    // Same invariant for a hidden literal on the survivor.
+    let s_lit = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Project", "label": "SurvivorLit" })).await);
+    let m_lit = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Project", "label": "MergedLit" })).await);
+    seed_episode(&hub, DEFAULT_ORG, "ep-priv-lit", "private", Some(("agent", "builder-2")));
+    let hidden_lit = ok(
+        &reg,
+        &hub,
+        &other,
+        "kg_fact_assert",
+        json!({
+            "subject": s_lit, "predicate": "homepage", "literal": "https://secret.example.test",
+            "sources": [{ "episode_id": "ep-priv-lit", "extractor": "structural", "extractor_version": "1",
+                          "confidence": 0.9 }]
+        }),
+    )
+    .await;
+    let hidden_lit_id = hidden_lit["fact"]["id"].as_str().unwrap().to_string();
+    ok(
+        &reg,
+        &hub,
+        &op,
+        "kg_fact_assert",
+        json!({ "subject": m_lit, "predicate": "homepage", "literal": "https://secret.example.test" }),
+    )
+    .await;
+
+    let e_lit =
+        refused(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": s_lit, "merged": m_lit })).await;
+    assert!(e_lit.contains("merge_scope_denied"), "{e_lit}");
+    assert!(!e_lit.contains(&hidden_lit_id) && !e_lit.contains("ep-priv-lit"), "{e_lit}");
+    let e_lit_probe =
+        refused(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": s_lit, "merged": probe })).await;
+    assert_eq!(e_lit, e_lit_probe, "error must not act as a literal-value probing oracle");
+
+    assert_eq!(live_same_as(&hub), 0, "nothing was written");
+    let visible_lit = facts_of(&reg, &hub, &op, &m_lit).await;
+    assert_eq!(visible_lit.len(), 1, "curator's visible literal fact must not be lost");
+    assert_eq!(visible_lit[0]["value"], "https://secret.example.test");
+}
+
+#[tokio::test]
+async fn subclass_to_superclass_merge_enforces_predicate_domain_and_range() {
+    let (hub, _dir) = hub();
+    let reg = builtin_registry();
+    let op = operator();
+    seed_predicate(&hub, DEFAULT_ORG, "maintains_svc", "Person", "Service");
+
+    let thing = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Thing", "label": "GenericThing" })).await);
+    let actor = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Actor", "label": "GenericActor" })).await);
+    let proj = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Project", "label": "Atlas" })).await);
+    let svc = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Service", "label": "billing" })).await);
+    let alice = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Person", "label": "Alice" })).await);
+    let bob = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Person", "label": "Bob" })).await);
+
+    // 1) Object range violation: depends_on_service has range Service; merging
+    //    Service into superclass Thing would leave a Thing as object.
+    ok(
+        &reg,
+        &hub,
+        &op,
+        "kg_fact_assert",
+        json!({ "subject": proj, "predicate": "depends_on_service", "object": svc }),
+    )
+    .await;
+    let e = refused(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": thing, "merged": svc })).await;
+    assert!(e.contains("invalid_endpoint_class"), "{e}");
+    assert_eq!(live_same_as(&hub), 0, "nothing was written");
+
+    // 2) Subject domain violation on a core edge: reports_to requires Person.
+    ok(
+        &reg,
+        &hub,
+        &op,
+        "kg_fact_assert",
+        json!({ "subject": alice, "predicate": "reports_to", "object": bob }),
+    )
+    .await;
+    let e = refused(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": actor, "merged": alice })).await;
+    assert!(e.contains("invalid_endpoint_class"), "{e}");
+    assert_eq!(live_same_as(&hub), 0);
+
+    // 3) Subject domain violation on a literal: started_on requires Work.
+    ok(
+        &reg,
+        &hub,
+        &op,
+        "kg_fact_assert",
+        json!({ "subject": proj, "predicate": "started_on", "literal": "2026-01-01" }),
+    )
+    .await;
+    let e = refused(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": thing, "merged": proj })).await;
+    assert!(e.contains("invalid_endpoint_class"), "{e}");
+    assert_eq!(live_same_as(&hub), 0);
+
+    // 4) Org-defined predicate domain check: maintains_svc requires Person.
+    let carol = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Person", "label": "Carol" })).await);
+    ok(
+        &reg,
+        &hub,
+        &op,
+        "kg_fact_assert",
+        json!({ "subject": carol, "predicate": "maintains_svc", "object": svc }),
+    )
+    .await;
+    let e = refused(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": actor, "merged": carol })).await;
+    assert!(e.contains("invalid_endpoint_class"), "{e}");
+    assert_eq!(live_same_as(&hub), 0);
+
+    // 5) Subclass into superclass succeeds when all moved facts are valid on
+    //    the superclass (homepage and depends_on_service subject have domain Thing).
+    let proj_ok = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Project", "label": "CleanProj" })).await);
+    ok(
+        &reg,
+        &hub,
+        &op,
+        "kg_fact_assert",
+        json!({ "subject": proj_ok, "predicate": "homepage", "literal": "https://clean.example.test" }),
+    )
+    .await;
+    ok(
+        &reg,
+        &hub,
+        &op,
+        "kg_fact_assert",
+        json!({ "subject": proj_ok, "predicate": "depends_on_service", "object": svc }),
+    )
+    .await;
+    let out = ok(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": thing, "merged": proj_ok })).await;
+    assert_eq!(out["facts_moved"], 1, "{out}");
+    assert_eq!(out["literals_moved"], 1, "{out}");
+
+    // 6) Superclass into subclass (Thing -> Service) always preserves invariants.
+    let thing2 = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Thing", "label": "SuperThing" })).await);
+    ok(
+        &reg,
+        &hub,
+        &op,
+        "kg_fact_assert",
+        json!({ "subject": thing2, "predicate": "homepage", "literal": "https://super.example.test" }),
+    )
+    .await;
+    let out = ok(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": svc, "merged": thing2 })).await;
+    assert_eq!(out["literals_moved"], 1, "{out}");
+}
+
+#[tokio::test]
+async fn unmerge_canonicalizes_deduped_fact_endpoints_merged_since() {
+    let (hub, _dir) = hub();
+    let reg = builtin_registry();
+    let op = operator();
+
+    let s = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Project", "label": "SurvivorProj" })).await);
+    let m = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Project", "label": "MergedProj" })).await);
+    let x = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Service", "label": "OldSvc" })).await);
+    let y = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Service", "label": "NewSvc" })).await);
+    let a1 = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Actor", "label": "OldOwner" })).await);
+    let a2 = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Actor", "label": "NewOwner" })).await);
+
+    // Both S and M share (depends_on_service -> X) and (A1 -> owns -> S/M), so
+    // both of M's edges close on merge with new_id = None (deduped against S).
+    for proj in [&s, &m] {
+        ok(
+            &reg,
+            &hub,
+            &op,
+            "kg_fact_assert",
+            json!({ "subject": proj, "predicate": "depends_on_service", "object": x }),
+        )
+        .await;
+        ok(&reg, &hub, &op, "kg_fact_assert", json!({ "subject": a1, "predicate": "owns", "object": proj }))
+            .await;
+    }
+    // Also give M a fact to Y that dedupes with S -> Y so when X later merges
+    // into Y, unmerging M must not crash on duplicate (M, depends_on_service, Y).
+    for proj in [&s, &m] {
+        ok(
+            &reg,
+            &hub,
+            &op,
+            "kg_fact_assert",
+            json!({ "subject": proj, "predicate": "depends_on_service", "object": y }),
+        )
+        .await;
+    }
+
+    let merged = ok(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": s, "merged": m })).await;
+    assert_eq!(merged["facts_moved"], 0, "{merged}");
+    assert_eq!(merged["facts_closed"], 3, "{merged}");
+
+    // Merge X -> Y and A1 -> A2 while M is merged.
+    ok(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": y, "merged": x })).await;
+    ok(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": a2, "merged": a1 })).await;
+
+    // Unmerge M: deduped edges must restore against canonical Y and A2, and the
+    // duplicate (M -> X and M -> Y both becoming M -> Y) collapses cleanly.
+    let back = ok(&reg, &hub, &op, "kg_entity_unmerge", json!({ "entity": m })).await;
+    assert_eq!(back["facts_restored"], 2, "{back}");
+    assert_eq!(back["facts_kept_closed"], 1, "{back}");
+
+    // Querying by either the merged id (X / A1) or canonical survivor (Y / A2)
+    // finds the restored facts with canonical endpoints.
+    for obj_filter in [&x, &y] {
+        let rows = ok(
+            &reg,
+            &hub,
+            &op,
+            "kg_facts",
+            json!({ "subject": m, "predicate": "depends_on_service", "object": obj_filter }),
+        )
+        .await["facts"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(rows.len(), 1, "filter object={obj_filter}: {rows:?}");
+        assert_eq!(rows[0]["subject_id"], m.as_str());
+        assert_eq!(rows[0]["object_id"], y.as_str());
+    }
+    for subj_filter in [&a1, &a2] {
+        let rows = ok(
+            &reg,
+            &hub,
+            &op,
+            "kg_facts",
+            json!({ "subject": subj_filter, "predicate": "owns", "object": m }),
+        )
+        .await["facts"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(rows.len(), 1, "filter subject={subj_filter}: {rows:?}");
+        assert_eq!(rows[0]["subject_id"], a2.as_str());
+        assert_eq!(rows[0]["object_id"], m.as_str());
+    }
+}

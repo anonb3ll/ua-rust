@@ -754,6 +754,7 @@ pub fn ingest_episode(tx: &mut WriteTx<'_>, req: IngestEpisodeRequest) -> UaResu
                 value: literal_val,
                 world_from: None,
                 world_to: None,
+                valid_from: None,
                 confidence: None,
                 sources: vec![SourceInput {
                     episode_id: episode_node.id.clone(),
