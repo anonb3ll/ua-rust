@@ -6,6 +6,7 @@
 //! traits, impls, interfaces, namespaces and modules; it does not descend into
 //! function bodies.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use serde::Serialize;
@@ -18,6 +19,8 @@ pub const SUPPORTED_LANGUAGES: &[&str] = &["go", "javascript", "python", "rust",
 const MAX_DEPTH: usize = 32;
 const MAX_SIGNATURE_CHARS: usize = 300;
 const MAX_DOC_CHARS: usize = 300;
+/// Most distinct name/occurrence candidates kept per file in the reference map.
+pub(super) const MAX_REFERENCES_PER_FILE: usize = 2000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
@@ -125,15 +128,213 @@ impl ParseFailure {
     }
 }
 
+/// One identifier candidate found in a file: the first occurrence of a name
+/// for each occurrence kind (`definition` or `reference`). This is a syntactic
+/// map from names to places, not a resolved reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferenceCand {
+    pub name: String,
+    pub occurrence: &'static str,
+    /// 1-based line.
+    pub line_no: usize,
+    /// 1-based character column.
+    pub column: usize,
+}
+
+/// Everything the index stores for one parsed file.
+#[derive(Debug, Clone)]
+pub struct ParsedFile {
+    pub symbols: Vec<Symbol>,
+    pub references: Vec<ReferenceCand>,
+    pub references_truncated: bool,
+}
+
 /// Parse `src` and list its declarations in source order.
 pub fn parse_symbols(lang: Lang, src: &str) -> Result<Vec<Symbol>, ParseFailure> {
+    Ok(parse_indexed(lang, src)?.symbols)
+}
+
+/// Parse `src` once for both the declaration table and the reference
+/// candidates.
+pub fn parse_indexed(lang: Lang, src: &str) -> Result<ParsedFile, ParseFailure> {
     let mut parser = Parser::new();
     parser.set_language(&lang.grammar()).map_err(|_| ParseFailure::GrammarUnavailable)?;
     let tree = parser.parse(src, None).ok_or(ParseFailure::ParseFailed)?;
+    if tree.root_node().has_error() {
+        return Err(ParseFailure::ParseFailed);
+    }
     let mut ex = Extractor { src: src.as_bytes(), lang, out: Vec::new() };
     ex.walk_container(tree.root_node(), None, 0);
     ex.out.sort_by_key(|s| s.line_no);
-    Ok(ex.out)
+    let (references, references_truncated) = collect_references(tree.root_node(), src, &ex.out);
+    Ok(ParsedFile { symbols: ex.out, references, references_truncated })
+}
+
+fn is_reference_node(kind: &str) -> bool {
+    matches!(
+        kind,
+        "identifier"
+            | "type_identifier"
+            | "field_identifier"
+            | "shorthand_field_identifier"
+            | "property_identifier"
+            | "private_property_identifier"
+            | "shorthand_property_identifier"
+            | "shorthand_property_identifier_pattern"
+            | "package_identifier"
+            | "namespace_identifier"
+    )
+}
+
+fn collect_references(root: Node, src: &str, symbols: &[Symbol]) -> (Vec<ReferenceCand>, bool) {
+    let definitions: HashSet<(usize, &str)> = symbols.iter().map(|s| (s.line_no, s.name.as_str())).collect();
+    let mut seen: HashSet<(String, &'static str)> = HashSet::new();
+    let mut out = Vec::new();
+    let mut truncated = false;
+    walk_references(root, src, &definitions, &mut seen, &mut out, &mut truncated, 0);
+    (out, truncated)
+}
+
+fn walk_references(
+    node: Node,
+    src: &str,
+    definitions: &HashSet<(usize, &str)>,
+    seen: &mut HashSet<(String, &'static str)>,
+    out: &mut Vec<ReferenceCand>,
+    truncated: &mut bool,
+    depth: usize,
+) {
+    if *truncated || depth > 512 {
+        return;
+    }
+    let kind = node.kind();
+    if is_reference_node(kind)
+        && let Ok(text) = node.utf8_text(src.as_bytes())
+    {
+        let chars = text.chars().count();
+        if (2..=128).contains(&chars) && text.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
+            let pos = node.start_position();
+            let line_no = pos.row + 1;
+            let occurrence = if definitions.contains(&(line_no, text)) { "definition" } else { "reference" };
+            let key = (text.to_string(), occurrence);
+            if !seen.contains(&key) {
+                let line_start = node.start_byte().saturating_sub(pos.column);
+                let column = src
+                    .get(line_start..node.start_byte())
+                    .map(|s| s.chars().count() + 1)
+                    .unwrap_or(pos.column + 1);
+                if out.len() >= MAX_REFERENCES_PER_FILE {
+                    *truncated = true;
+                    return;
+                }
+                seen.insert(key);
+                out.push(ReferenceCand { name: text.to_string(), occurrence, line_no, column });
+            }
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        walk_references(child, src, definitions, seen, out, truncated, depth + 1);
+        if *truncated {
+            return;
+        }
+    }
+}
+
+/// The module/package prefix for a file, using path components for Rust,
+/// Python and JavaScript/TypeScript and the `package` clause for Go.
+pub fn module_prefix(lang: Lang, rel_path: &str, src: &str) -> Option<String> {
+    let parts: Vec<&str> = rel_path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let with_ext = parts[parts.len() - 1];
+    let (stem, _) = with_ext.rsplit_once('.').unwrap_or((with_ext, ""));
+    match lang {
+        Lang::Go => go_package(src),
+        Lang::Rust => {
+            let start = parts.iter().rposition(|p| *p == "src").map(|i| i + 1).unwrap_or(0);
+            let mut dirs: Vec<&str> = parts[start..parts.len() - 1].to_vec();
+            if !matches!(stem, "lib" | "main" | "mod") {
+                dirs.push(stem);
+            }
+            join_prefix(&dirs, ".")
+        }
+        Lang::Python | Lang::JavaScript | Lang::TypeScript | Lang::Tsx => {
+            let mut dirs: Vec<&str> = parts[..parts.len() - 1].to_vec();
+            let drop_stem = matches!(lang, Lang::Python) && stem == "__init__"
+                || matches!(lang, Lang::JavaScript | Lang::TypeScript | Lang::Tsx) && stem == "index";
+            if !drop_stem {
+                dirs.push(stem);
+            }
+            if dirs.first() == Some(&"src") {
+                dirs.remove(0);
+            }
+            join_prefix(&dirs, ".")
+        }
+    }
+}
+
+fn join_prefix(parts: &[&str], sep: &str) -> Option<String> {
+    let cleaned: Vec<&str> = parts.iter().copied().filter(|p| !p.is_empty()).collect();
+    if cleaned.is_empty() { None } else { Some(cleaned.join(sep)) }
+}
+
+/// The package name from a Go file's `package` clause, skipping comments.
+fn go_package(src: &str) -> Option<String> {
+    let mut in_block = false;
+    for line in src.lines() {
+        let mut rest = line.trim();
+        if in_block {
+            if let Some(end) = rest.find("*/") {
+                in_block = false;
+                rest = rest[end + 2..].trim();
+            } else {
+                continue;
+            }
+        }
+        while rest.starts_with("/*") {
+            if let Some(end) = rest.find("*/") {
+                rest = rest[end + 2..].trim();
+            } else {
+                in_block = true;
+                break;
+            }
+        }
+        if in_block || rest.is_empty() || rest.starts_with("//") {
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("package")
+            && after.starts_with(char::is_whitespace)
+        {
+            let name = after.trim_start().split(|c: char| c.is_whitespace() || c == ';').next()?;
+            if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// The qualified name: `module.Parent.name`, with a missing module or parent
+/// omitted. The `?` placeholder for an unresolved Go receiver is omitted.
+pub fn qualified_symbol_name(prefix: Option<&str>, sym: &Symbol) -> String {
+    let mut out = String::new();
+    if let Some(p) = prefix
+        && !p.is_empty()
+    {
+        out.push_str(p);
+        out.push('.');
+    }
+    if let Some(parent) = sym.parent.as_deref()
+        && !parent.is_empty()
+        && parent != "?"
+    {
+        out.push_str(parent);
+        out.push('.');
+    }
+    out.push_str(&sym.name);
+    out
 }
 
 struct Extractor<'a> {
@@ -509,5 +710,17 @@ mod tests {
         assert_eq!(s[0].docstring, "A point.");
         assert_eq!(s[1].docstring, "Make one.");
         assert_eq!(s[1].signature, "(x: i32) -> Self");
+    }
+
+    #[test]
+    fn syntax_errors_are_parse_failures_not_partial_symbol_tables() {
+        assert_eq!(parse_symbols(Lang::Rust, "fn broken( {\n").unwrap_err(), ParseFailure::ParseFailed);
+        let src = "pub fn good() {}\n";
+        let ok = parse_indexed(Lang::Rust, src).unwrap();
+        assert_eq!(ok.symbols.len(), 1);
+        assert!(ok.references.iter().any(|r| r.name == "good" && r.occurrence == "definition"));
+        assert_eq!(module_prefix(Lang::Rust, "src/nested/mod.rs", ""), Some("nested".into()));
+        assert_eq!(module_prefix(Lang::Python, "src/app/inventory.py", ""), Some("app.inventory".into()));
+        assert_eq!(module_prefix(Lang::Go, "cmd/main.go", "package main\n"), Some("main".into()));
     }
 }
