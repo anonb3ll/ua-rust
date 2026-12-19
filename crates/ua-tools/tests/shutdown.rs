@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use ua_core::Config;
 use ua_tools::Hub;
-use ua_tools::families::{dispatch, github, kg, node_queue, routines};
+use ua_tools::families::{dispatch, github, kg, kg_communities, node_queue, routines};
 
 fn hub() -> Hub {
     let mut cfg = Config::for_home(std::env::temp_dir());
@@ -15,6 +15,7 @@ fn hub() -> Hub {
     cfg.dispatch_reaper_interval_s = Some(3600);
     cfg.github_poll_interval_s = 3600;
     cfg.kg_ingest_interval_s = 3600;
+    cfg.kg_communities_interval_s = 3600;
     Hub::in_memory(cfg).unwrap()
 }
 
@@ -24,7 +25,8 @@ fn spawn_all(hub: &Hub, ct: &CancellationToken) -> Vec<tokio::task::JoinHandle<(
     tasks.extend(node_queue::spawn_sweeper(hub, ct.clone()));
     tasks.extend(github::spawn_poller(hub, ct.clone()));
     tasks.extend(kg::spawn_ingester(hub, ct.clone()));
-    assert_eq!(tasks.len(), 5, "every loop is enabled in this config");
+    tasks.extend(kg_communities::spawn_communities(hub, ct.clone()));
+    assert_eq!(tasks.len(), 6, "every loop is enabled in this config");
     tasks
 }
 

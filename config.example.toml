@@ -280,6 +280,9 @@ autonomy_max_cost_cents = 1000.0
 # kg_ingest_interval_s = 0
 # kg_ingest_max_episodes_per_hour = 200
 
+# Knowledge-graph scheduled community rebuilds (docs/knowledge-graph.md, K8):
+# interval in seconds (0 = disabled by default).
+# kg_communities_interval_s = 0
 # ---------------------------------------------------------------------------
 # Table sections (keep all top-level keys above the first [table] header)
 # ---------------------------------------------------------------------------

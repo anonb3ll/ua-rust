@@ -45,10 +45,11 @@ pub enum NodeKind {
     PolicyRevision,
     Entity,
     Episode,
+    Community,
 }
 
 impl NodeKind {
-    pub const ALL: [NodeKind; 15] = [
+    pub const ALL: [NodeKind; 16] = [
         NodeKind::Agent,
         NodeKind::Person,
         NodeKind::Skill,
@@ -64,6 +65,7 @@ impl NodeKind {
         NodeKind::PolicyRevision,
         NodeKind::Entity,
         NodeKind::Episode,
+        NodeKind::Community,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -83,6 +85,7 @@ impl NodeKind {
             NodeKind::PolicyRevision => "policy_revision",
             NodeKind::Entity => "entity",
             NodeKind::Episode => "episode",
+            NodeKind::Community => "community",
         }
     }
 
@@ -103,6 +106,7 @@ impl NodeKind {
             "policy_revision" => Ok(Self::PolicyRevision),
             "entity" => Ok(Self::Entity),
             "episode" => Ok(Self::Episode),
+            "community" => Ok(Self::Community),
             other => Err(UaError::invalid(format!("unknown graph node kind {other:?}"))),
         }
     }
@@ -145,10 +149,11 @@ pub enum EdgeKind {
     Derives,
     RefersTo,
     DerivedFrom,
+    MemberOf,
 }
 
 impl EdgeKind {
-    pub const ALL: [EdgeKind; 27] = [
+    pub const ALL: [EdgeKind; 28] = [
         EdgeKind::DependsOn,
         EdgeKind::SubtaskOf,
         EdgeKind::ServesGoal,
@@ -176,6 +181,7 @@ impl EdgeKind {
         EdgeKind::Derives,
         EdgeKind::RefersTo,
         EdgeKind::DerivedFrom,
+        EdgeKind::MemberOf,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -207,6 +213,7 @@ impl EdgeKind {
             EdgeKind::Derives => "derives",
             EdgeKind::RefersTo => "refers_to",
             EdgeKind::DerivedFrom => "derived_from",
+            EdgeKind::MemberOf => "member_of",
         }
     }
 
@@ -239,6 +246,7 @@ impl EdgeKind {
             "derives" => Ok(Self::Derives),
             "refers_to" => Ok(Self::RefersTo),
             "derived_from" => Ok(Self::DerivedFrom),
+            "member_of" => Ok(Self::MemberOf),
             other => Err(UaError::invalid(format!("unknown graph edge kind {other:?}"))),
         }
     }
@@ -281,6 +289,7 @@ impl EdgeKind {
             EdgeKind::DerivedFrom => {
                 matches!((src, dst), (Episode, MemoryNote | VaultNote | Task | Run))
             }
+            EdgeKind::MemberOf => matches!((src, dst), (Entity, Community)),
         }
     }
 
@@ -306,6 +315,7 @@ impl EdgeKind {
                 | EdgeKind::Executes
                 | EdgeKind::ExecutedBy
                 | EdgeKind::GovernedBy
+                | EdgeKind::MemberOf
         )
     }
 
