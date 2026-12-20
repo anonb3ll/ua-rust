@@ -649,6 +649,22 @@ Shipped in K10 slice 1 (`#3152`):
   `kgSearch`, `kgPath`, `kgEntityTimeline`, `kgExport`, `kgImport`,
   `kgReviewQueue`, `kgModelExtract`), plus unit and live conformance tests.
 
+Shipped in K10 slice 2 (`#3152`):
+- **Control Center (`/ui/kg`)** (`crates/ua-server/src/ui/kg.rs`):
+  - `/ui/kg`: hybrid `kg_search` (local and global modes, class/predicate/temporal
+    filters, optional `explain` path) plus vocabulary and review-queue summary.
+  - `/ui/kg/entities/{id}`: entity identity (label, aliases, keys, class
+    ancestry, merged-entity redirect notice), facts grouped by predicate,
+    world-time timeline, evidence with resolved source links (`/ui/memory/{id}`,
+    `/ui/tasks/{id}`, `/ui/runs/{id}`), and 1-hop neighbours.
+  - `/ui/kg/review`: review queue surfacing proposed facts, proposed `same_as`
+    merges, proposed contradictions, and draft ontology classes/predicates, with
+    CSRF-protected actions (`kg_fact_review`, `kg_entity_merge`,
+    `kg_ontology_publish`).
+  - `/ui/kg/graph`: bounded graph view rendering `kg_path` and `k_hop`
+    (`graph_traverse`) results with server-rendered inline SVG and node/edge
+    tables. Every read and write runs through `Registry::call`.
+
 ## Evaluation
 
 `ua kg bench`, built like `ua memory bench` (fixtures in the bench harness,

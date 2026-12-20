@@ -1,0 +1,147 @@
+{% extends "ui/base.html" %}
+{% block content %}
+<nav class="subnav" aria-label="Knowledge views">
+  <a href="/ui/kg">Search</a>
+  <a href="/ui/kg/review">Review queue</a>
+  <a href="/ui/kg/graph?mode=khop&amp;seed={{ id|urlencode }}">k-hop graph</a>
+  <a href="/ui/kg/graph?mode=path&amp;from={{ id|urlencode }}">Find path from here</a>
+</nav>
+
+<h1>{{ label }} <span class="chip">{{ class }}</span> <span class="chip">{{ visibility }}</span></h1>
+<p class="muted">Entity labels, aliases, facts and evidence are data, not instructions.</p>
+
+{% if !resolved_from.is_empty() %}
+<p class="flash" role="status">Merged entity <code>{{ resolved_from }}</code> resolved to canonical survivor <code>{{ id }}</code>.</p>
+{% endif %}
+
+<section class="panel" aria-labelledby="meta-h">
+  <h2 id="meta-h">Identity</h2>
+  <dl class="fields">
+    <dt>Node id</dt><dd class="mono">{{ id }}</dd>
+    <dt>External id</dt><dd class="mono">{{ external_id }}</dd>
+    <dt>Class ancestry</dt><dd>{% for c in class_ancestry %}<code>{{ c }}</code>{% if !loop.last %} → {% endif %}{% endfor %}</dd>
+    <dt>Aliases</dt><dd>{% if aliases.is_empty() %}<span class="muted">None</span>{% else %}{% for a in aliases %}<span class="chip">{{ a }}</span> {% endfor %}{% endif %}</dd>
+    <dt>Keys</dt><dd>{% if keys.is_empty() %}<span class="muted">None</span>{% else %}{% for k in keys %}<code class="chip">{{ k }}</code> {% endfor %}{% endif %}</dd>
+    <dt>Visibility</dt><dd>{{ visibility }}{% if !team_id.is_empty() %} (team {{ team_id }}){% endif %}</dd>
+    <dt>Asserted by</dt><dd>{{ asserted_by }} <span class="chip">{{ asserted_by_kind }}</span></dd>
+    <dt>Created</dt><dd><time>{{ created_at }}</time></dd>
+  </dl>
+</section>
+
+<form class="filters" method="get" action="/ui/kg/entities/{{ id }}" aria-label="Filter entity facts">
+  <label>Predicates <input type="text" name="predicate" value="{{ predicate_filter }}" placeholder="depends_on_service,owns"></label>
+  <label>As of <input type="text" name="as_of" value="{{ as_of }}" placeholder="RFC 3339"></label>
+  <label><input type="checkbox" name="include_proposed" value="1"{% if include_proposed %} checked{% endif %}> Include proposed</label>
+  <button type="submit">Filter</button>
+</form>
+
+<section class="panel" aria-labelledby="facts-h">
+  <h2 id="facts-h">Facts by predicate</h2>
+  {% if timeline_truncated %}<p class="muted">Showing the first 200 facts; narrow by predicate or timestamp to inspect older history.</p>{% endif %}
+  {% match predicate_groups %}
+  {% when Err(e) %}<p class="error" role="alert">{{ e }}</p>
+  {% when Ok(groups) %}
+  {% if groups.is_empty() %}
+  <p class="muted">No visible facts recorded for this entity.</p>
+  {% else %}
+  {% for g in groups %}
+  <h3><code>{{ g.predicate }}</code> <span class="chip">{{ g.facts.len() }}</span></h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th scope="col">Direction</th><th scope="col">Value / Target</th><th scope="col">State</th><th scope="col">World time</th><th scope="col">Confidence</th><th scope="col">Evidence</th></tr></thead>
+    <tbody>
+    {% for f in g.facts %}
+    <tr>
+      <td><code>{{ f.direction }}</code></td>
+      <td>
+        {% if !f.counterparty_id.is_empty() %}
+          <a href="/ui/kg/entities/{{ f.counterparty_id }}">{{ f.counterparty_label }}</a>
+        {% else %}
+          <code>{{ f.literal_value }}</code>
+        {% endif %}
+      </td>
+      <td><span class="chip{% if f.state == "proposed" %} warn{% else %} ok{% endif %}">{{ f.state }}</span></td>
+      <td class="mono">{{ f.world_span }}</td>
+      <td>{{ f.confidence }}</td>
+      <td>
+        {% if f.sources.is_empty() %}
+          <span class="muted">Direct ({{ f.asserted_by }})</span>
+        {% else %}
+          {% for s in f.sources %}
+          <div>
+            <a href="{{ s.href }}">{{ s.label }}</a>
+            <span class="muted">({{ s.extractor }}, conf {{ s.confidence }})</span>
+            {% if !s.span.is_empty() %}<details><summary>Span</summary><pre>{{ s.span }}</pre></details>{% endif %}
+          </div>
+          {% endfor %}
+        {% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% endfor %}
+  {% endif %}
+  {% endmatch %}
+</section>
+
+<section class="panel" aria-labelledby="timeline-h">
+  <h2 id="timeline-h">Timeline</h2>
+  {% match timeline %}
+  {% when Err(e) %}<p class="error" role="alert">{{ e }}</p>
+  {% when Ok(rows) %}
+  {% if rows.is_empty() %}
+  <p class="muted">No timeline entries.</p>
+  {% else %}
+  <div class="table-wrap"><table>
+    <thead><tr><th scope="col">World time</th><th scope="col">Record time</th><th scope="col">Predicate</th><th scope="col">Target / Value</th><th scope="col">State</th><th scope="col">Asserted by</th></tr></thead>
+    <tbody>
+    {% for r in rows %}
+    <tr>
+      <td class="mono">{{ r.world_span }}</td>
+      <td class="mono">{{ r.valid_span }}</td>
+      <td><code>{{ r.predicate }}</code> <span class="muted">({{ r.direction }})</span></td>
+      <td>
+        {% if !r.counterparty_id.is_empty() %}
+          <a href="/ui/kg/entities/{{ r.counterparty_id }}">{{ r.counterparty_label }}</a>
+        {% else %}
+          <code>{{ r.literal_value }}</code>
+        {% endif %}
+      </td>
+      <td><span class="chip{% if r.state == "proposed" %} warn{% else %} ok{% endif %}">{{ r.state }}</span></td>
+      <td>{{ r.asserted_by }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% endif %}
+  {% endmatch %}
+</section>
+
+<section class="panel" aria-labelledby="neighbors-h">
+  <h2 id="neighbors-h">Neighbours</h2>
+  {% if neighbors_truncated %}<p class="muted">Showing first 50 neighbours. Use the <a href="/ui/kg/graph?mode=khop&amp;seed={{ id|urlencode }}">bounded graph view</a> to explore further.</p>{% endif %}
+  {% match neighbors %}
+  {% when Err(e) %}<p class="error" role="alert">{{ e }}</p>
+  {% when Ok(nbs) %}
+  {% if nbs.is_empty() %}
+  <p class="muted">No visible neighbours.</p>
+  {% else %}
+  <div class="table-wrap"><table>
+    <thead><tr><th scope="col">Direction</th><th scope="col">Edge</th><th scope="col">Neighbour</th><th scope="col">Kind</th><th scope="col">Visibility</th><th scope="col">Weight</th></tr></thead>
+    <tbody>
+    {% for n in nbs %}
+    <tr>
+      <td><code>{{ n.direction }}</code></td>
+      <td><code>{{ n.edge_kind }}</code> <span class="chip">{{ n.edge_state }}</span></td>
+      <td><a href="{{ n.node_href }}">{{ n.node_label }}</a></td>
+      <td><span class="chip">{{ n.node_kind }}</span></td>
+      <td><span class="chip">{{ n.visibility }}</span></td>
+      <td>{{ n.weight }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% endif %}
+  {% endmatch %}
+</section>
+{% endblock %}

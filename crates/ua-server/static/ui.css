@@ -206,3 +206,26 @@ summary { cursor: pointer; }
 .handoff textarea { font: inherit; line-height: 1.5; user-select: all; }
 .handoff button { margin-top: 6px; }
 .handoff [role="status"] { font-size: 0.9em; }
+
+nav.subnav { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+nav.subnav a {
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  text-decoration: none;
+  color: var(--ink);
+  background: var(--panel);
+}
+nav.subnav a[aria-current="page"] {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: var(--accent);
+}
+.kg-svg-wrap { overflow-x: auto; padding: 6px 0; }
+svg.kg-svg { display: block; max-width: 100%; height: auto; }
+svg.kg-svg line.kg-edge { stroke: var(--line); stroke-width: 1.8; }
+svg.kg-svg text.kg-edge-label { fill: var(--muted); font-size: 11px; text-anchor: middle; }
+svg.kg-svg rect.kg-node { fill: var(--panel); stroke: var(--line); stroke-width: 1.5; rx: 6; }
+svg.kg-svg rect.kg-node.hi { stroke: var(--accent); stroke-width: 2.2; }
+svg.kg-svg text.kg-node-label { fill: var(--ink); font-size: 12px; font-weight: 600; text-anchor: middle; }
+svg.kg-svg text.kg-node-kind { fill: var(--muted); font-size: 10px; text-anchor: middle; }

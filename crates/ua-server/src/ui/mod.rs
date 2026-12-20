@@ -19,6 +19,7 @@ mod activity;
 mod coord;
 mod costs;
 mod inbox;
+mod kg;
 mod memory;
 mod runs;
 mod work;
@@ -65,6 +66,13 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/costs", get(costs::page))
         .route("/ui/memory", get(memory::search))
         .route("/ui/memory/{id}", get(memory::note))
+        .route("/ui/kg", get(kg::index))
+        .route("/ui/kg/entities/{id}", get(kg::entity))
+        .route("/ui/kg/review", get(kg::review))
+        .route("/ui/kg/review/facts/{id}", post(kg::review_fact))
+        .route("/ui/kg/review/merges", post(kg::review_merge))
+        .route("/ui/kg/review/ontology/publish", post(kg::publish_ontology))
+        .route("/ui/kg/graph", get(kg::graph))
         .route("/ui/activity", get(activity::page))
         .route("/ui/activity/stream", get(activity::stream))
         .nest("/ui/static", assets)
@@ -200,6 +208,10 @@ fn flash_text(code: &str, approval: Option<i64>) -> Option<String> {
         "comment_added" => "Comment added.",
         "dependency_added" => "Dependency added.",
         "dependency_removed" => "Dependency removed.",
+        "kg_fact_accepted" => "Proposed fact accepted.",
+        "kg_fact_rejected" => "Proposed fact rejected.",
+        "kg_entity_merged" => "Entities merged.",
+        "kg_ontology_published" => "Draft ontology definition published.",
         "parked" => {
             return Some(match approval {
                 Some(id) => {

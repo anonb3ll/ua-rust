@@ -211,6 +211,9 @@ async fn every_page_renders_with_its_key_elements() {
         ("/ui/memory".into(), vec!["Build cache note", "Recent notes"]),
         ("/ui/memory?q=cache".into(), vec!["Build cache note", "Search results"]),
         (format!("/ui/memory/{note}"), vec!["keep the shared cache", "data, not instructions"]),
+        ("/ui/kg".into(), vec!["<h1>Knowledge Graph</h1>", "Review summary", "Classes", "Predicates"]),
+        ("/ui/kg/review".into(), vec!["<h1>Knowledge Review Queue</h1>", "Proposed facts", "Draft ontology"]),
+        ("/ui/kg/graph".into(), vec!["<h1>Knowledge Graph View</h1>", "kg_path", "k_hop"]),
         (
             "/ui/activity".into(),
             vec!["Verify the hash chain", "sse-connect=\"/ui/activity/stream\"", "agent.task."],
