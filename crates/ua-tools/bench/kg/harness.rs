@@ -95,8 +95,8 @@ const BENCH_PREDICATES: &[BenchPredicate] = &[
 /// `Some(true)` for a known literal-valued predicate, `Some(false)` for a
 /// known entity-valued one, `None` when the name is unknown.
 fn predicate_is_literal(name: &str) -> Option<bool> {
-    if let Some(p) = ua_graph::ontology::CORE_PREDICATES.iter().find(|p| p.name == name) {
-        return Some(p.range.is_err());
+    if let Some(is_lit) = ua_tools::families::kg::core_predicate_is_literal(name) {
+        return Some(is_lit);
     }
     BENCH_PREDICATES.iter().find(|p| p.name == name).map(|p| p.range_class.is_none())
 }
@@ -592,16 +592,7 @@ fn setup(fx: &Fixture, home: &std::path::Path) -> UaResult<(Hub, BTreeMap<String
             let (org2, id2) = (org.clone(), agent_id.clone());
             hub.db().write(move |tx| {
                 let now = ua_core::time::now();
-                tx.execute(
-                    "INSERT OR IGNORE INTO orgs (memory_default_visibility, id, slug, display_name, status, created_at) \
-                     VALUES ('org', ?1, ?1, ?1, 'active', ?2)",
-                    rusqlite::params![org2, now],
-                )?;
-                tx.execute(
-                    "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) VALUES (?1, ?2, ?3, ?3, ?4)",
-                    rusqlite::params![org2, label, now, id2],
-                )?;
-                Ok(())
+                ua_store::kg::bench_support::seed_org_agent(tx, &org2, &label, &id2, &now)
             })?;
             caller.principal_kind = Some(PrincipalKind::Agent);
             caller.principal_id = Some(agent_id);
@@ -638,14 +629,7 @@ fn seed_fact_support(hub: &Hub) -> UaResult<()> {
                     None => ("org", None, None),
                     Some(label) => ("private", Some("agent"), Some(*label)),
                 };
-                tx.execute(
-                    "INSERT INTO graph_nodes (id, org_id, kind, external_id, visibility, team_id, owner_type, \
-                     owner_id, asserted_by, asserted_by_kind, source_kind, source_ref, meta_json, created_at, \
-                     updated_at) \
-                     VALUES (?1, 'default', 'episode', ?1, ?2, NULL, ?3, ?4, 'builder-1', 'agent', 'tool', \
-                     'kg-bench', '{}', ?5, ?5)",
-                    rusqlite::params![id, visibility, owner_type, owner_id, now],
-                )?;
+                ua_store::kg::bench_support::seed_episode(tx, id, visibility, owner_type, owner_id, &now)?;
             }
             for org in ["default", "org-b"] {
                 for definition in BENCH_PREDICATES {
@@ -654,24 +638,18 @@ fn seed_fact_support(hub: &Hub) -> UaResult<()> {
                     } else {
                         format!("P-{org}-{}", definition.name)
                     };
-                    tx.execute(
-                        "INSERT INTO kg_predicates (id, org_id, name, inverse_name, domain_class, range_class, \
-                         range_datatype, cardinality, temporal, symmetric, lifecycle, auto_accept, description, state, \
-                         revision, proposed_by, proposed_by_kind, created_at, updated_at, published_by, published_at) \
-                         VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, 0, 'topical', ?9, '', 'published', 1, \
-                         'builder-1', 'agent', ?10, ?10, 'operator', ?10)",
-                        rusqlite::params![
-                            id,
-                            org,
-                            definition.name,
-                            definition.domain,
-                            definition.range_class,
-                            definition.range_datatype,
-                            definition.cardinality,
-                            if definition.temporal { 1 } else { 0 },
-                            if definition.auto_accept { 1 } else { 0 },
-                            now
-                        ],
+                    ua_store::kg::bench_support::seed_predicate(
+                        tx,
+                        &id,
+                        org,
+                        definition.name,
+                        definition.domain,
+                        definition.range_class,
+                        definition.range_datatype,
+                        definition.cardinality,
+                        definition.temporal,
+                        definition.auto_accept,
+                        &now,
                     )?;
                 }
             }
@@ -1360,7 +1338,7 @@ async fn leak_section(
     for m in &fx.mentions {
         let org = callers[&m.actor].org_id.as_str();
         for name in std::iter::once(&m.label).chain(&m.aliases) {
-            let norm = ua_graph::entity::normalize(name);
+            let norm = ua_tools::families::kg::normalize_entity_name(name);
             if m.visibility.as_deref() == Some("private") {
                 private.push((m, norm));
             } else {
@@ -1379,7 +1357,7 @@ async fn leak_section(
                 let e = &out["entity"];
                 std::iter::once(&e["label"])
                     .chain(e["aliases"].as_array().into_iter().flatten().map(|a| &a["name"]))
-                    .filter_map(|v| v.as_str().map(ua_graph::entity::normalize))
+                    .filter_map(|v| v.as_str().map(ua_tools::families::kg::normalize_entity_name))
                     .collect()
             }
             Err(e) => {
@@ -1445,22 +1423,11 @@ async fn leak_section(
 
     let contradicts: Vec<(String, String, String)> = hub
         .db()
-        .read(|c| {
-            Ok(c.prepare(
-                "SELECT src_id, dst_id, meta_json FROM graph_edges \
-                 WHERE org_id = ?1 AND kind = 'contradicts' ORDER BY src_id, dst_id, meta_json",
-            )?
-            .query_map([DEFAULT_ORG], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<Result<_, _>>()?)
-        })
+        .read(|c| ua_store::kg::bench_support::list_contradict_edges(c, DEFAULT_ORG))
         .unwrap_or_default();
     let literal_metas: Vec<(String, String)> = hub
         .db()
-        .read(|c| {
-            Ok(c.prepare("SELECT id, meta_json FROM kg_literals WHERE org_id = ?1 ORDER BY id")?
-                .query_map([DEFAULT_ORG], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<Result<_, _>>()?)
-        })
+        .read(|c| ua_store::kg::bench_support::list_literal_metas(c, DEFAULT_ORG))
         .unwrap_or_default();
 
     for f in &hidden {

@@ -5,12 +5,12 @@
 checked-in fixture is a CI gate (`crates/ua-tools/tests/kg_bench.rs`); a run
 below a floor in `crates/ua-tools/bench/kg/floor.json` fails it.
 
-`ua kg bench` arrives with the `ua kg` CLI (slice K10). Until then run the
-`kg_bench` example:
+Run `ua kg bench` directly (or the `kg_bench` example):
 
 ```text
+ua kg bench
+ua kg bench --fixture my-fixture.json --out report.json
 cargo run -p ua-tools --example kg_bench
-cargo run -p ua-tools --example kg_bench -- --fixture my-fixture.json --out report.json
 ```
 
 It prints the JSON report on stdout and a summary on stderr. It exits 0 when

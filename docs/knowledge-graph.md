@@ -417,7 +417,11 @@ Visibility is the source's, read through the same choke point graph.md uses for
      source-episode visibility enforced in SQL before `LIMIT`.
 4. **Resolution** for every extracted entity, then fact writes, then source
    rows, all in one write transaction per episode with one
-   `agent.kg.episode_ingested` event that lists counts.
+   `agent.kg.episode_ingested` event that lists counts. When structural
+   extraction emits a fact whose object entity is not yet resolved and its
+   extracted class does not fit the predicate's `range_class`, ingestion
+   creates or resolves the object under the predicate's `range_class` instead
+   of skipping the fact.
 5. **Fail-safe** (#3119). Replacing a source that would close more than 10 of
    its facts and more than 75% of them is refused unless forced, and a forced
    run is ledgered.
@@ -630,6 +634,20 @@ Shipped in K9 (`ua_graph::interchange`, tools `kg_export`, `kg_import`):
   facts, proposed merges, draft ontology), and a bounded graph view of a
   `kg_path` or `k_hop` result.
 - **CLI:** `ua kg ingest|search|export|import|bench`.
+
+Shipped in K10 slice 1 (`#3152`):
+- **`ua kg` CLI** (`crates/ua-cli/src/ops/kg.rs`): `ua kg ingest`, `ua kg search`,
+  `ua kg export` (including `--out` and OKF `--out-dir` with path-traversal and
+  symlink refusal), `ua kg import` (dry-run by default, `--apply` to commit,
+  file/stdin/OKF-directory input), and `ua kg bench` (throwaway scratch hub,
+  exit codes 0/1/2). Every hub-backed subcommand calls through `Registry::call`
+  and enforces the same multi-org local auth policy as `ua call`.
+- **TypeScript SDK (`@unified-agent/client`)**: typed methods and Zod response
+  schemas covering all 18 `kg_*` tools (`kgOntologyGet`, `kgOntologyPropose`,
+  `kgOntologyPublish`, `kgEntityGet`, `kgEntityUpsert`, `kgEntityMerge`,
+  `kgEntityUnmerge`, `kgFactAssert`, `kgFactReview`, `kgFacts`, `kgIngest`,
+  `kgSearch`, `kgPath`, `kgEntityTimeline`, `kgExport`, `kgImport`,
+  `kgReviewQueue`, `kgModelExtract`), plus unit and live conformance tests.
 
 ## Evaluation
 

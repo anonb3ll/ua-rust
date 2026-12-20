@@ -55,6 +55,20 @@ use crate::registry::{Registry, ToolCtx, blocking, tool};
 
 const FAMILY: &str = "kg";
 
+/// Return `Some(true)` if `name` is a literal-valued core predicate,
+/// `Some(false)` if it is an entity-valued core predicate, or `None` if it is
+/// not a core predicate. Pure read-only helper for the `ua kg bench` harness
+/// so `ua-cli` never depends directly on `ua-graph`.
+pub fn core_predicate_is_literal(name: &str) -> Option<bool> {
+    ua_graph::ontology::CORE_PREDICATES.iter().find(|p| p.name == name).map(|p| p.range.is_err())
+}
+
+/// Normalize an entity label or alias using the knowledge graph's canonical
+/// NFKC/case-folded normalization. Pure helper for `ua kg bench`.
+pub fn normalize_entity_name(raw: &str) -> String {
+    ua_graph::entity::normalize(raw)
+}
+
 /// Schema parts of the knowledge layer, registered after every part before
 /// them on `main`: the graph rebuild, the ontology registry and its
 /// organization triggers (K1), then entity names and their organization

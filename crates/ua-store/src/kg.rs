@@ -3762,6 +3762,108 @@ pub fn list_active_org_ids(conn: &Connection) -> UaResult<Vec<String>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Low-level seeding and leak-audit queries for the `ua kg bench` harness
+/// (runs only on throwaway scratch databases). Keeping these queries here
+/// preserves the workspace raw-SQL boundary (`docs/store.md`).
+pub mod bench_support {
+    use rusqlite::{Connection, params};
+    use ua_core::UaResult;
+
+    /// Seed an active organization and one live agent row for a bench fixture actor.
+    pub fn seed_org_agent(
+        conn: &Connection,
+        org_id: &str,
+        label: &str,
+        agent_id: &str,
+        now: &str,
+    ) -> UaResult<()> {
+        conn.execute(
+            "INSERT OR IGNORE INTO orgs (memory_default_visibility, id, slug, display_name, status, created_at) \
+             VALUES ('org', ?1, ?1, ?1, 'active', ?2)",
+            params![org_id, now],
+        )?;
+        conn.execute(
+            "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) VALUES (?1, ?2, ?3, ?3, ?4)",
+            params![org_id, label, now, agent_id],
+        )?;
+        Ok(())
+    }
+
+    /// Seed a bench `episode` node in the default organization.
+    pub fn seed_episode(
+        conn: &Connection,
+        id: &str,
+        visibility: &str,
+        owner_type: Option<&str>,
+        owner_id: Option<&str>,
+        now: &str,
+    ) -> UaResult<()> {
+        conn.execute(
+            "INSERT INTO graph_nodes (id, org_id, kind, external_id, visibility, team_id, owner_type, \
+             owner_id, asserted_by, asserted_by_kind, source_kind, source_ref, meta_json, created_at, \
+             updated_at) \
+             VALUES (?1, 'default', 'episode', ?1, ?2, NULL, ?3, ?4, 'builder-1', 'agent', 'tool', \
+             'kg-bench', '{}', ?5, ?5)",
+            params![id, visibility, owner_type, owner_id, now],
+        )?;
+        Ok(())
+    }
+
+    /// Seed a published custom bench predicate (including `auto_accept`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn seed_predicate(
+        conn: &Connection,
+        id: &str,
+        org_id: &str,
+        name: &str,
+        domain_class: &str,
+        range_class: Option<&str>,
+        range_datatype: Option<&str>,
+        cardinality: &str,
+        temporal: bool,
+        auto_accept: bool,
+        now: &str,
+    ) -> UaResult<()> {
+        conn.execute(
+            "INSERT INTO kg_predicates (id, org_id, name, inverse_name, domain_class, range_class, \
+             range_datatype, cardinality, temporal, symmetric, lifecycle, auto_accept, description, state, \
+             revision, proposed_by, proposed_by_kind, created_at, updated_at, published_by, published_at) \
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, 0, 'topical', ?9, '', 'published', 1, \
+             'builder-1', 'agent', ?10, ?10, 'operator', ?10)",
+            params![
+                id,
+                org_id,
+                name,
+                domain_class,
+                range_class,
+                range_datatype,
+                cardinality,
+                if temporal { 1 } else { 0 },
+                if auto_accept { 1 } else { 0 },
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Read `(src_id, dst_id, meta_json)` for all `contradicts` edges in `org_id`.
+    pub fn list_contradict_edges(conn: &Connection, org_id: &str) -> UaResult<Vec<(String, String, String)>> {
+        let mut stmt = conn.prepare(
+            "SELECT src_id, dst_id, meta_json FROM graph_edges \
+             WHERE org_id = ?1 AND kind = 'contradicts' ORDER BY src_id, dst_id, meta_json",
+        )?;
+        let rows = stmt.query_map([org_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Read `(id, meta_json)` for all `kg_literals` rows in `org_id`.
+    pub fn list_literal_metas(conn: &Connection, org_id: &str) -> UaResult<Vec<(String, String)>> {
+        let mut stmt = conn.prepare("SELECT id, meta_json FROM kg_literals WHERE org_id = ?1 ORDER BY id")?;
+        let rows = stmt.query_map([org_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rusqlite::types::Value as SqlValue;

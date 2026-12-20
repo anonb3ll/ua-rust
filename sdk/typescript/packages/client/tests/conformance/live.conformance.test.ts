@@ -176,6 +176,28 @@ describe("SDK conformance — live hub (gated)", { skip: !LIVE }, () => {
     assert.equal(custom.stale_days, 7);
   });
 
+  it("kg read surfaces: ontology, search, facts, review_queue, export validate live", async () => {
+    const ont = await client.kgOntologyGet({ include_drafts: false });
+    assert.ok(ont.classes.some((c) => c.name === "Thing" && c.source === "core"));
+    assert.ok(ont.predicates.some((p) => p.name === "owns" && p.source === "core"));
+
+    const search = await client.kgSearch({ query: "sdk-conformance", max_results: 5 });
+    assert.equal(search.mode, "local");
+    assert.ok(Array.isArray(search.results));
+
+    const facts = await client.kgFacts({ limit: 5 });
+    assert.ok(Array.isArray(facts.facts));
+
+    const queue = await client.kgReviewQueue({ limit: 5 });
+    assert.ok(Array.isArray(queue.proposed_facts));
+    assert.ok(Array.isArray(queue.proposed_merges));
+    assert.ok(Array.isArray(queue.proposed_contradictions));
+
+    const exported = await client.kgExport({ format: "jsonld", max_entities: 10, max_facts: 10 });
+    assert.equal(exported.format, "jsonld");
+    assert.equal(exported.content_type, "application/ld+json");
+  });
+
   it(`agent label is configured for identification (${AGENT_LABEL})`, () => {
     assert.ok(AGENT_LABEL.length > 0);
   });

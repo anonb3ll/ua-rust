@@ -17,6 +17,60 @@ import { z } from "zod";
 
 import { HubValidationError } from "./errors.js";
 import { HubTransport, type CallToolOptions, type HubTransportOptions } from "./hub.js";
+import {
+  KgEntityGetResultSchema,
+  KgEntityMergeResultSchema,
+  KgEntityResolutionSchema,
+  KgEntityTimelineResultSchema,
+  KgEntityUnmergeResultSchema,
+  KgExportResultSchema,
+  KgFactAssertResultSchema,
+  KgFactReviewResultSchema,
+  KgFactsResultSchema,
+  KgImportResultSchema,
+  KgIngestResultSchema,
+  KgModelExtractResultSchema,
+  KgOntologyDefinitionResultSchema,
+  KgOntologyListingSchema,
+  KgPathResultSchema,
+  KgReviewQueueResultSchema,
+  KgSearchResultSchema,
+  type KgEntityGetParams,
+  type KgEntityGetResult,
+  type KgEntityMergeParams,
+  type KgEntityMergeResult,
+  type KgEntityResolution,
+  type KgEntityTimelineParams,
+  type KgEntityTimelineResult,
+  type KgEntityUnmergeParams,
+  type KgEntityUnmergeResult,
+  type KgEntityUpsertParams,
+  type KgExportParams,
+  type KgExportResult,
+  type KgFactAssertParams,
+  type KgFactAssertResult,
+  type KgFactReviewParams,
+  type KgFactReviewResult,
+  type KgFactsParams,
+  type KgFactsResult,
+  type KgImportParams,
+  type KgImportResult,
+  type KgIngestParams,
+  type KgIngestResult,
+  type KgModelExtractParams,
+  type KgModelExtractResult,
+  type KgOntologyDefinitionResult,
+  type KgOntologyGetParams,
+  type KgOntologyListing,
+  type KgOntologyProposeParams,
+  type KgOntologyPublishParams,
+  type KgPathParams,
+  type KgPathResult,
+  type KgReviewQueueParams,
+  type KgReviewQueueResult,
+  type KgSearchParams,
+  type KgSearchResult,
+} from "./kg.js";
 
 const TaskListResult = z.object({
   tasks: z.array(Task).default([]),
@@ -876,6 +930,172 @@ export class UnifiedAgentClient {
       return raw as EvidenceReportResult;
     }
     return parseOrThrow(EvidenceReportResult, raw, "evidence_report");
+  }
+
+  // -------------------------------------------------------------------------
+  // Knowledge graph (`kg_*`) — every call stays governed by the hub registry.
+  // -------------------------------------------------------------------------
+
+  async kgOntologyGet(
+    params: KgOntologyGetParams = {},
+    options: CallToolOptions = {},
+  ): Promise<KgOntologyListing> {
+    const raw = await this.transport.callTool("kg_ontology_get", compact(params), options);
+    if (!this.validate) return raw as KgOntologyListing;
+    return parseOrThrow(KgOntologyListingSchema, raw, "kg_ontology_get");
+  }
+
+  async kgOntologyPropose(
+    params: KgOntologyProposeParams,
+    options: CallToolOptions = {},
+  ): Promise<KgOntologyDefinitionResult> {
+    const raw = await this.transport.callTool("kg_ontology_propose", compact(params), options);
+    if (!this.validate) return raw as KgOntologyDefinitionResult;
+    return parseOrThrow(KgOntologyDefinitionResultSchema, raw, "kg_ontology_propose");
+  }
+
+  async kgOntologyPublish(
+    params: KgOntologyPublishParams,
+    options: CallToolOptions = {},
+  ): Promise<KgOntologyDefinitionResult> {
+    const raw = await this.transport.callTool("kg_ontology_publish", compact(params), options);
+    if (!this.validate) return raw as KgOntologyDefinitionResult;
+    return parseOrThrow(KgOntologyDefinitionResultSchema, raw, "kg_ontology_publish");
+  }
+
+  async kgEntityGet(
+    params: KgEntityGetParams,
+    options: CallToolOptions = {},
+  ): Promise<KgEntityGetResult> {
+    const raw = await this.transport.callTool("kg_entity_get", compact(params), options);
+    if (!this.validate) return raw as KgEntityGetResult;
+    return parseOrThrow(KgEntityGetResultSchema, raw, "kg_entity_get");
+  }
+
+  async kgEntityUpsert(
+    params: KgEntityUpsertParams,
+    options: CallToolOptions = {},
+  ): Promise<KgEntityResolution> {
+    const raw = await this.transport.callTool("kg_entity_upsert", compact(params), options);
+    if (!this.validate) return raw as KgEntityResolution;
+    return parseOrThrow(KgEntityResolutionSchema, raw, "kg_entity_upsert");
+  }
+
+  async kgEntityMerge(
+    params: KgEntityMergeParams,
+    options: CallToolOptions = {},
+  ): Promise<KgEntityMergeResult> {
+    const raw = await this.transport.callTool("kg_entity_merge", compact(params), options);
+    if (!this.validate) return raw as KgEntityMergeResult;
+    return parseOrThrow(KgEntityMergeResultSchema, raw, "kg_entity_merge");
+  }
+
+  async kgEntityUnmerge(
+    params: KgEntityUnmergeParams,
+    options: CallToolOptions = {},
+  ): Promise<KgEntityUnmergeResult> {
+    const raw = await this.transport.callTool("kg_entity_unmerge", compact(params), options);
+    if (!this.validate) return raw as KgEntityUnmergeResult;
+    return parseOrThrow(KgEntityUnmergeResultSchema, raw, "kg_entity_unmerge");
+  }
+
+  async kgFactAssert(
+    params: KgFactAssertParams,
+    options: CallToolOptions = {},
+  ): Promise<KgFactAssertResult> {
+    const raw = await this.transport.callTool("kg_fact_assert", compact(params), options);
+    if (!this.validate) return raw as KgFactAssertResult;
+    return parseOrThrow(KgFactAssertResultSchema, raw, "kg_fact_assert");
+  }
+
+  async kgFactReview(
+    params: KgFactReviewParams,
+    options: CallToolOptions = {},
+  ): Promise<KgFactReviewResult> {
+    const raw = await this.transport.callTool("kg_fact_review", compact(params), options);
+    if (!this.validate) return raw as KgFactReviewResult;
+    return parseOrThrow(KgFactReviewResultSchema, raw, "kg_fact_review");
+  }
+
+  async kgFacts(
+    params: KgFactsParams = {},
+    options: CallToolOptions = {},
+  ): Promise<KgFactsResult> {
+    const raw = await this.transport.callTool("kg_facts", compact(params), options);
+    if (!this.validate) return raw as KgFactsResult;
+    return parseOrThrow(KgFactsResultSchema, raw, "kg_facts");
+  }
+
+  async kgIngest(
+    params: KgIngestParams = {},
+    options: CallToolOptions = {},
+  ): Promise<KgIngestResult> {
+    const raw = await this.transport.callTool("kg_ingest", compact(params), options);
+    if (!this.validate) return raw as KgIngestResult;
+    return parseOrThrow(KgIngestResultSchema, raw, "kg_ingest");
+  }
+
+  async kgSearch(
+    params: KgSearchParams,
+    options: CallToolOptions = {},
+  ): Promise<KgSearchResult> {
+    const raw = await this.transport.callTool("kg_search", compact(params), options);
+    if (!this.validate) return raw as KgSearchResult;
+    return parseOrThrow(KgSearchResultSchema, raw, "kg_search");
+  }
+
+  async kgPath(
+    params: KgPathParams,
+    options: CallToolOptions = {},
+  ): Promise<KgPathResult> {
+    const raw = await this.transport.callTool("kg_path", compact(params), options);
+    if (!this.validate) return raw as KgPathResult;
+    return parseOrThrow(KgPathResultSchema, raw, "kg_path");
+  }
+
+  async kgEntityTimeline(
+    params: KgEntityTimelineParams,
+    options: CallToolOptions = {},
+  ): Promise<KgEntityTimelineResult> {
+    const raw = await this.transport.callTool("kg_entity_timeline", compact(params), options);
+    if (!this.validate) return raw as KgEntityTimelineResult;
+    return parseOrThrow(KgEntityTimelineResultSchema, raw, "kg_entity_timeline");
+  }
+
+  async kgExport(
+    params: KgExportParams = {},
+    options: CallToolOptions = {},
+  ): Promise<KgExportResult> {
+    const raw = await this.transport.callTool("kg_export", compact(params), options);
+    if (!this.validate) return raw as KgExportResult;
+    return parseOrThrow(KgExportResultSchema, raw, "kg_export");
+  }
+
+  async kgImport(
+    params: KgImportParams,
+    options: CallToolOptions = {},
+  ): Promise<KgImportResult> {
+    const raw = await this.transport.callTool("kg_import", compact(params), options);
+    if (!this.validate) return raw as KgImportResult;
+    return parseOrThrow(KgImportResultSchema, raw, "kg_import");
+  }
+
+  async kgReviewQueue(
+    params: KgReviewQueueParams = {},
+    options: CallToolOptions = {},
+  ): Promise<KgReviewQueueResult> {
+    const raw = await this.transport.callTool("kg_review_queue", compact(params), options);
+    if (!this.validate) return raw as KgReviewQueueResult;
+    return parseOrThrow(KgReviewQueueResultSchema, raw, "kg_review_queue");
+  }
+
+  async kgModelExtract(
+    params: KgModelExtractParams,
+    options: CallToolOptions = {},
+  ): Promise<KgModelExtractResult> {
+    const raw = await this.transport.callTool("kg_model_extract", compact(params), options);
+    if (!this.validate) return raw as KgModelExtractResult;
+    return parseOrThrow(KgModelExtractResultSchema, raw, "kg_model_extract");
   }
 }
 

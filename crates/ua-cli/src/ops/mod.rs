@@ -4,6 +4,7 @@ pub mod backup;
 pub mod doctor;
 pub mod evidence;
 pub mod init;
+pub mod kg;
 pub mod memory_models;
 pub mod org;
 pub mod posture;
