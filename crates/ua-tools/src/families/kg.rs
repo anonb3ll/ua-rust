@@ -330,7 +330,7 @@ async fn handle_entity_upsert(ctx: ToolCtx, a: EntityUpsertArgs) -> UaResult<Val
                     max_edges,
                     max_live,
                 )
-                && !matches!(err.reason_code(), Some("graph_quota_exceeded" | "node_edge_limit_exceeded"))
+                && !is_quota_reconcile_error(&err)
             {
                 return Err(err);
             }
@@ -353,6 +353,13 @@ pub struct EntityMergeArgs {
 pub struct EntityUnmergeArgs {
     /// The merged entity to restore: node id or external id.
     pub entity: String,
+}
+
+/// Only graph quota / per-node edge-cap refusals are non-fatal when
+/// reconciling derived mention projections inside an entity write transaction;
+/// unexpected storage or integrity errors must propagate and roll back.
+fn is_quota_reconcile_error(err: &UaError) -> bool {
+    matches!(err.reason_code(), Some("graph_quota_exceeded" | "node_edge_limit_exceeded"))
 }
 
 /// Reviewer authority for a merge or unmerge: operator, or an organization
@@ -411,6 +418,9 @@ async fn handle_entity_merge(ctx: ToolCtx, a: EntityMergeArgs) -> UaResult<Value
                     max_live,
                 )
             {
+                if !is_quota_reconcile_error(&err) {
+                    return Err(err);
+                }
                 tracing::warn!(error = %err, survivor = %out.survivor_id, "kg: mention projection after merge skipped");
             }
             Ok(json!(out))
@@ -449,6 +459,9 @@ async fn handle_entity_unmerge(ctx: ToolCtx, a: EntityUnmergeArgs) -> UaResult<V
                         tx, &org_id, ent_id, &now, max_nodes, max_edges, max_live,
                     )
                 {
+                    if !is_quota_reconcile_error(&err) {
+                        return Err(err);
+                    }
                     tracing::warn!(error = %err, entity = %ent_id, "kg: mention projection after unmerge skipped");
                 }
             }
