@@ -773,3 +773,119 @@ async fn unmerge_canonicalizes_deduped_fact_endpoints_merged_since() {
         assert_eq!(rows[0]["object_id"], m.as_str());
     }
 }
+
+#[tokio::test]
+async fn merge_and_unmerge_propagate_non_quota_reconcile_errors_and_tolerate_quota_limits() {
+    let (hub, _dir) = hub();
+    let reg = builtin_registry();
+    let op = operator();
+
+    // Seed two org entities and an org memory note mentioning `BetaProj` (so
+    // `reconcile_mentions_for_entity` attempts to assert a `refers_to` edge on
+    // merge/unmerge).
+    let a = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Project", "label": "AlphaProj" })).await);
+    let b = id_of(&upsert(&reg, &hub, &op, json!({ "class": "Project", "label": "BetaProj" })).await);
+    ok(
+        &reg,
+        &hub,
+        &op,
+        "memory_save",
+        json!({
+            "title": "Architecture note",
+            "content": "Tracking project:BetaProj rollout.",
+            "visibility": "org"
+        }),
+    )
+    .await;
+
+    // 1. Inject a non-quota SQL failure when `reconcile_mentions_for_entity`
+    //    inserts a `refers_to` edge. `kg_entity_merge` must propagate the error
+    //    and roll back the entire merge transaction atomically.
+    hub.db()
+        .write(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER test_fail_refers_to_insert \
+                 BEFORE INSERT ON graph_edges \
+                 WHEN NEW.kind = 'refers_to' \
+                 BEGIN \
+                     SELECT RAISE(ABORT, 'injected_reconcile_failure'); \
+                 END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let err = refused(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": a, "merged": b })).await;
+    assert!(err.contains("injected_reconcile_failure"), "merge must propagate SQL reconcile error: {err}");
+    assert_eq!(live_same_as(&hub), 0, "failed reconcile must roll back merge same_as edge");
+    assert!(events(&hub, "agent.kg.entity_merged").is_empty(), "failed reconcile must roll back merge event");
+    let got_b = ok(&reg, &hub, &op, "kg_entity_get", json!({ "id": b })).await;
+    assert!(got_b.get("resolved_from").is_none(), "rolled-back merge must leave entity unmerged: {got_b}");
+
+    // Drop trigger, merge cleanly, then re-install trigger to verify
+    // `kg_entity_unmerge` also propagates non-quota reconcile errors and rolls back.
+    hub.db()
+        .write(|tx| {
+            tx.execute_batch("DROP TRIGGER test_fail_refers_to_insert;")?;
+            Ok(())
+        })
+        .unwrap();
+    ok(&reg, &hub, &op, "kg_entity_merge", json!({ "survivor": a, "merged": b })).await;
+    assert_eq!(live_same_as(&hub), 1);
+
+    hub.db()
+        .write(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER test_fail_refers_to_insert \
+                 BEFORE INSERT ON graph_edges \
+                 WHEN NEW.kind = 'refers_to' \
+                 BEGIN \
+                     SELECT RAISE(ABORT, 'injected_unmerge_reconcile_failure'); \
+                 END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let unmerge_err = refused(&reg, &hub, &op, "kg_entity_unmerge", json!({ "entity": b })).await;
+    assert!(
+        unmerge_err.contains("injected_unmerge_reconcile_failure"),
+        "unmerge must propagate SQL reconcile error: {unmerge_err}"
+    );
+    assert_eq!(live_same_as(&hub), 1, "failed reconcile must roll back unmerge");
+    assert!(
+        events(&hub, "agent.kg.entity_unmerged").is_empty(),
+        "failed reconcile must roll back unmerge event"
+    );
+
+    // 2. Quota tolerance: when `graph_max_edges_per_org` is already reached by
+    //    the merge's own `same_as` edge, `reconcile_mentions_for_entity` hits
+    //    `graph_quota_exceeded` and is tolerated so merge and unmerge still commit.
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut cfg2 = Config { human_identities: vec!["operator".into()], ..Config::default() };
+    cfg2.home = dir2.path().to_path_buf();
+    cfg2.db_path = Some(dir2.path().join("ua.db"));
+    cfg2.graph_max_edges_per_org = 1;
+    let hub2 = Hub::open(cfg2).unwrap();
+
+    let a2 = id_of(&upsert(&reg, &hub2, &op, json!({ "class": "Project", "label": "QuotaAlpha" })).await);
+    let b2 = id_of(&upsert(&reg, &hub2, &op, json!({ "class": "Project", "label": "QuotaBeta" })).await);
+    ok(
+        &reg,
+        &hub2,
+        &op,
+        "memory_save",
+        json!({
+            "title": "Quota note",
+            "content": "Tracking project:QuotaBeta under tight edge cap.",
+            "visibility": "org"
+        }),
+    )
+    .await;
+    // Merge inserts the 1 allowed `same_as` edge, so subsequent mention reconcile
+    // hits `graph_quota_exceeded` and must be skipped without aborting merge/unmerge.
+    ok(&reg, &hub2, &op, "kg_entity_merge", json!({ "survivor": a2, "merged": b2 })).await;
+    assert_eq!(live_same_as(&hub2), 1);
+    ok(&reg, &hub2, &op, "kg_entity_unmerge", json!({ "entity": b2 })).await;
+    assert_eq!(live_same_as(&hub2), 0);
+}
