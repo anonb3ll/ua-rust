@@ -105,15 +105,21 @@ fn is_claim_live(row: &BoardEntryRow, now: Timestamp) -> bool {
 }
 
 /// One folded finding or suggestion in the live board view.
+///
+/// `entry_seq`, `agent_label`, `content`, and `created_at` always correspond
+/// to the representative (first) row; `latest_entry_seq` and
+/// `latest_created_at` record the newest row folded into it.
 #[derive(Debug, Clone)]
 pub struct FoldedItem {
     pub entry_seq: i64,
+    pub latest_entry_seq: i64,
     pub entry_type: String,
     pub content: String,
     pub agent_label: String,
     pub authors: Vec<String>,
     pub work_label: Option<String>,
     pub created_at: String,
+    pub latest_created_at: String,
     pub count: usize,
     pub handles: Vec<String>,
 }
@@ -122,12 +128,14 @@ impl FoldedItem {
     pub fn to_json(&self) -> Value {
         json!({
             "entry_seq": self.entry_seq,
+            "latest_entry_seq": self.latest_entry_seq,
             "entry_type": self.entry_type,
             "content": self.content,
             "agent_label": self.agent_label,
             "authors": self.authors,
             "work_label": self.work_label,
             "created_at": self.created_at,
+            "latest_created_at": self.latest_created_at,
             "count": self.count,
             "handles": self.handles,
         })
@@ -213,8 +221,8 @@ fn fold_durable(rows: &[&BoardEntryRow]) -> Vec<FoldedItem> {
         if let Some(idx) = existing {
             let item = &mut items[idx];
             item.count += 1;
-            item.entry_seq = row.entry_seq;
-            item.created_at = row.created_at.clone();
+            item.latest_entry_seq = row.entry_seq;
+            item.latest_created_at = row.created_at.clone();
             if !item.authors.contains(&row.agent_label) {
                 item.authors.push(row.agent_label.clone());
             }
@@ -230,12 +238,14 @@ fn fold_durable(rows: &[&BoardEntryRow]) -> Vec<FoldedItem> {
             let handles = if row.detail.is_some() { vec![handle_for(row.entry_seq)] } else { Vec::new() };
             items.push(FoldedItem {
                 entry_seq: row.entry_seq,
+                latest_entry_seq: row.entry_seq,
                 entry_type: row.entry_type.clone(),
                 content: row.content.clone(),
                 agent_label: row.agent_label.clone(),
                 authors: vec![row.agent_label.clone()],
                 work_label: row.work_label.clone(),
                 created_at: row.created_at.clone(),
+                latest_created_at: row.created_at.clone(),
                 count: 1,
                 handles,
             });

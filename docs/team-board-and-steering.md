@@ -144,6 +144,12 @@ folding) are computed deterministically over the board's recent window (up to
   `to be verified`, `will verify`, `n/a`).
 - Verification is strictly deterministic text checking; the hub never executes
   commands named in `evidence=`.
+- Secret hygiene: `board_id` and `work_label` refuse credential-shaped inputs;
+  `content` and `detail` are scrubbed with `ua_core::redact::redact_secrets`
+  before storage (and defensively on read/packet projection), and every
+  agent-authored board entry returned by `board_read`, `board_grep`,
+  `board_unfold`, and `session_packet` carries the `mark_untrusted` trust
+  envelope.
 
 ### 3.3 Live View Projection, Folding, and Unfold
 
@@ -178,7 +184,8 @@ and superseded patch summaries) within `org_id` + `board_id`:
 - Supports `&` (AND, higher precedence), `|` (OR), parentheses `(...)` up to
   nesting depth 32, and backslash escapes (`\&`, `\|`, `\(`, `\)`, `\\`).
 - Streams rows newest-first from the indexed static query on
-  `(org_id, board_id, entry_seq)` in `ua_store::board` and evaluates the parsed
+  `(org_id, board_id, entry_seq)` in `ua_store::board` (capped at 5,000 scanned
+  rows per call, returning `scanned` and `truncated`) and evaluates the parsed
   boolean AST case-insensitively without assembling dynamic SQL (keeping
   `sql_guard` clean).
 - Optional `types` filter accepts a flat separator list (`FAIL|FACT`,

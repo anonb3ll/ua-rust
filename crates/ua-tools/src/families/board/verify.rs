@@ -134,7 +134,8 @@ impl EntryType {
     }
 }
 
-/// Validate a board identifier (ASCII `[A-Za-z0-9._:-]`, 1..=128 chars).
+/// Validate a board identifier (ASCII `[A-Za-z0-9._:-]`, 1..=128 chars) and
+/// refuse credential-shaped identifiers.
 pub fn validate_board_id(raw: &str) -> UaResult<String> {
     let id = raw.trim();
     if id.is_empty() || id.len() > MAX_ID_CHARS {
@@ -142,6 +143,9 @@ pub fn validate_board_id(raw: &str) -> UaResult<String> {
     }
     if !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-')) {
         return Err(UaError::invalid("board_id may only contain ASCII letters, digits, '.', '_', ':', '-'"));
+    }
+    if !crate::families::audit::rules::secret_spans(id).is_empty() {
+        return Err(UaError::invalid("board_id must not contain credential-shaped values"));
     }
     Ok(id.to_string())
 }
@@ -170,6 +174,9 @@ pub fn validate_work_label(raw: Option<&str>) -> UaResult<Option<String>> {
     }
     if s.chars().any(char::is_control) {
         return Err(UaError::invalid("work_label must not contain control characters"));
+    }
+    if !crate::families::audit::rules::secret_spans(s).is_empty() {
+        return Err(UaError::invalid("work_label must not contain credential-shaped values"));
     }
     Ok(Some(s.to_string()))
 }
@@ -239,9 +246,12 @@ pub struct ValidatedEntry {
     pub detail: Option<String>,
     pub work_label: Option<String>,
     pub ttl_seconds: Option<i64>,
+    pub redacted_secrets: usize,
 }
 
-/// Validate `content`, `detail`, `work_label`, and `ttl_seconds` for `entry_type`.
+/// Validate and redact `content`, `detail`, `work_label`, and `ttl_seconds`
+/// for `entry_type`. Credential shapes (`uas_...`, API keys, bearer headers,
+/// PEM blocks) are redacted before storage; `work_label` refuses them outright.
 pub fn validate_entry(
     entry_type: EntryType,
     content: &str,
@@ -249,14 +259,25 @@ pub fn validate_entry(
     work_label: Option<&str>,
     ttl_seconds: Option<i64>,
 ) -> UaResult<ValidatedEntry> {
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
+    let raw_trimmed = content.trim();
+    if raw_trimmed.is_empty() {
         return Err(UaError::invalid("content must not be empty"));
     }
-    if NONE_TOKENS.contains(&trimmed.to_ascii_lowercase().as_str()) {
+    if NONE_TOKENS.contains(&raw_trimmed.to_ascii_lowercase().as_str()) {
         return Err(UaError::invalid("content must carry a concrete finding, not a placeholder"));
     }
+    // Check raw length against a generous pre-redaction bound (prevent regex work on huge payloads),
+    // redact secrets, then enforce the exact per-type cap on the stored text.
     let cap = entry_type.content_cap();
+    if raw_trimmed.chars().count() > cap * 4 {
+        return Err(UaError::invalid(format!(
+            "content too long for {}: {} > {cap} chars (put longer trace in detail)",
+            entry_type.as_str(),
+            raw_trimmed.chars().count()
+        )));
+    }
+    let (redacted_content, content_redactions) = ua_core::redact::redact_secrets(raw_trimmed);
+    let trimmed = redacted_content.trim();
     let char_len = trimmed.chars().count();
     if char_len > cap {
         return Err(UaError::invalid(format!(
@@ -271,6 +292,7 @@ pub fn validate_entry(
         )));
     }
 
+    let mut total_redactions = content_redactions;
     let clean_detail = match detail {
         Some(d) => {
             if d.len() > MAX_DETAIL_BYTES {
@@ -279,7 +301,19 @@ pub fn validate_entry(
                     d.len()
                 )));
             }
-            if d.trim().is_empty() { None } else { Some(d.to_string()) }
+            if d.trim().is_empty() {
+                None
+            } else {
+                let (redacted_detail, n) = ua_core::redact::redact_secrets(d);
+                total_redactions += n;
+                if redacted_detail.len() > MAX_DETAIL_BYTES {
+                    return Err(UaError::invalid(format!(
+                        "detail exceeds {MAX_DETAIL_BYTES} bytes after redaction ({} bytes)",
+                        redacted_detail.len()
+                    )));
+                }
+                Some(redacted_detail)
+            }
         }
         None => None,
     };
@@ -310,6 +344,7 @@ pub fn validate_entry(
         detail: clean_detail,
         work_label: clean_label,
         ttl_seconds: resolved_ttl,
+        redacted_secrets: total_redactions,
     })
 }
 

@@ -221,11 +221,17 @@ async fn board_lifecycle_folding_invalidation_grep_and_unfold() {
     assert_eq!(snap1["patches"][0]["local_failures"], 1);
     assert!(snap1["patches"][0]["patch_status"].as_str().unwrap().contains("invalidated"));
 
-    // Folded finding has count=2 and both G2 and G3 handles.
+    // Folded finding has count=2, keeps entry_seq on representative row (2), tracks latest_entry_seq (3),
+    // and carries both G2 and G3 handles plus untrusted trust metadata.
     let findings = snap1["findings"].as_array().unwrap();
     let folded = findings.iter().find(|f| f["count"] == 2).expect("folded code-anchor finding");
+    assert_eq!(folded["entry_seq"], 2);
+    assert_eq!(folded["latest_entry_seq"], 3);
+    assert_eq!(folded["agent_label"], "builder-1");
     assert_eq!(folded["authors"], json!(["builder-1", "builder-2"]));
     assert_eq!(folded["handles"], json!(["G2", "G3"]));
+    assert_eq!(folded["trust"]["level"], "untrusted");
+    assert_eq!(folded["trust"]["source"], "board");
 
     // Posting v2 on the same work_label supersedes v1 and clears invalidated_by_fail,
     // while retaining local_failures=1 history.
@@ -370,6 +376,101 @@ async fn session_packet_projects_task_board_and_omits_when_empty() {
     assert_eq!(pkt["board"]["board_id"], format!("task:{tid1}"));
     assert_eq!(pkt["board"]["findings"].as_array().unwrap().len(), 1);
     assert_eq!(pkt["board"]["findings"][0]["content"], "auth middleware runs before router dispatch");
+    assert_eq!(pkt["board"]["findings"][0]["trust"]["level"], "untrusted");
+    assert_eq!(pkt["board"]["findings"][0]["trust"]["source"], "board");
+}
+
+#[tokio::test]
+async fn secrets_redacted_credentials_refused_and_grep_scan_bounded() {
+    let h = H::new();
+    let b1 = agent("builder-1", "ag-1", Profile::Developer);
+    let fake_uas = format!("uas_{}", "A".repeat(43));
+
+    // Credential-shaped board_id and work_label are refused outright.
+    let err_bid = h
+        .call(&b1, "board_post", json!({ "board_id": fake_uas, "entry_type": "FACT", "content": "ok" }))
+        .await
+        .unwrap_err();
+    assert_eq!(err_bid.code(), "invalid_argument");
+
+    let err_wl = h
+        .call(
+            &b1,
+            "board_post",
+            json!({
+                "board_id": "mission:sec",
+                "entry_type": "FACT",
+                "content": "ok",
+                "work_label": fake_uas,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_wl.code(), "invalid_argument");
+
+    // Secrets in content and detail are redacted before storage.
+    let posted = h
+        .call(
+            &b1,
+            "board_post",
+            json!({
+                "board_id": "mission:sec",
+                "entry_type": "OBSERVED",
+                "content": format!("saw token {fake_uas} in stderr"),
+                "detail": format!("Authorization: Bearer {fake_uas}"),
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(posted["redacted_secrets"].as_u64().unwrap() >= 2);
+    assert!(!posted["content"].as_str().unwrap().contains(&fake_uas));
+    assert!(posted["content"].as_str().unwrap().contains("[REDACTED_SECRET]"));
+
+    // Confirm raw token was never persisted in SQLite.
+    h.hub
+        .db()
+        .read(|conn| {
+            let row = ua_store::board::get_by_seq(conn, DEFAULT_ORG, "mission:sec", 1)?.unwrap();
+            assert!(!row.content.contains(&fake_uas));
+            assert!(!row.detail.as_deref().unwrap_or("").contains(&fake_uas));
+            Ok(())
+        })
+        .unwrap();
+
+    // Unfold and grep return redacted content + untrusted trust envelope + scan stats.
+    let unfolded =
+        h.call(&b1, "board_unfold", json!({ "board_id": "mission:sec", "handle": "G1" })).await.unwrap();
+    assert!(!unfolded["detail"].as_str().unwrap().contains(&fake_uas));
+    assert_eq!(unfolded["trust"]["level"], "untrusted");
+    assert_eq!(unfolded["trust"]["source"], "board");
+
+    for i in 2..=5 {
+        h.call(
+            &b1,
+            "board_post",
+            json!({ "board_id": "mission:sec", "entry_type": "FACT", "content": format!("entry #{i}") }),
+        )
+        .await
+        .unwrap();
+    }
+    let grep =
+        h.call(&b1, "board_grep", json!({ "board_id": "mission:sec", "query": "entry" })).await.unwrap();
+    assert_eq!(grep["truncated"], false);
+    assert!(grep["scanned"].as_u64().unwrap() >= 4);
+    assert_eq!(grep["matches"][0]["trust"]["level"], "untrusted");
+
+    // Direct store scan-cap enforcement reports truncated=true when rows exceed max_scan.
+    h.hub
+        .db()
+        .read(|conn| {
+            let res =
+                ua_store::board::grep_entries(conn, DEFAULT_ORG, "mission:sec", None, &[], false, 50, 2)?;
+            assert_eq!(res.scanned, 2);
+            assert!(res.truncated);
+            assert_eq!(res.rows.len(), 2);
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[tokio::test]

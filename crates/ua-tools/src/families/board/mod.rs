@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use ua_core::{Caller, UaError, UaResult};
 use ua_store::board::{self, NewBoardEntry};
 
+use crate::families::injection::mark_untrusted;
 use crate::registry::{Registry, ToolCtx, tool};
 
 pub use ua_store::board::{SCHEMA, TENANT_PART};
@@ -150,6 +151,7 @@ async fn board_post(ctx: ToolCtx, a: PostArgs) -> UaResult<Value> {
     });
     let task_id = a.task_id;
 
+    let redacted_secrets = validated.redacted_secrets;
     let row = ctx
         .hub
         .db()
@@ -194,6 +196,7 @@ async fn board_post(ctx: ToolCtx, a: PostArgs) -> UaResult<Value> {
         "created_at": row.created_at,
         "ledger_ulid": row.ledger_ulid,
         "verified_checkpoint": verified_checkpoint,
+        "redacted_secrets": redacted_secrets,
     }))
 }
 
@@ -228,14 +231,14 @@ async fn board_read(ctx: ToolCtx, a: ReadArgs) -> UaResult<Value> {
         "board_id": snap.board_id,
         "total_in_window": snap.total_in_window,
         "expired_claims_hidden": snap.expired_claims_hidden,
-        "active_claims": snap.active_claims,
-        "patches": snap.patches.iter().map(view::PatchView::to_json).collect::<Vec<_>>(),
-        "suggestions": snap.suggestions.iter().map(view::FoldedItem::to_json).collect::<Vec<_>>(),
-        "findings": snap.findings.iter().map(view::FoldedItem::to_json).collect::<Vec<_>>(),
-        "rendered": snap.rendered,
+        "active_claims": tag_untrusted_board_items(snap.active_claims),
+        "patches": tag_untrusted_board_items(snap.patches.iter().map(view::PatchView::to_json).collect()),
+        "suggestions": tag_untrusted_board_items(snap.suggestions.iter().map(view::FoldedItem::to_json).collect()),
+        "findings": tag_untrusted_board_items(snap.findings.iter().map(view::FoldedItem::to_json).collect()),
+        "rendered": ua_core::redact::redact_secrets(&snap.rendered).0,
     });
     if include_lifecycle {
-        out["lifecycle"] = json!(snap.lifecycle);
+        out["lifecycle"] = json!(tag_untrusted_board_items(snap.lifecycle));
     }
     Ok(out)
 }
@@ -262,7 +265,7 @@ async fn board_grep(ctx: ToolCtx, a: GrepArgs) -> UaResult<Value> {
     let task_id = a.task_id;
     let bid_query = board_id.clone();
 
-    let rows = ctx
+    let grep = ctx
         .hub
         .db()
         .read_async(move |conn| {
@@ -272,31 +275,45 @@ async fn board_grep(ctx: ToolCtx, a: GrepArgs) -> UaResult<Value> {
                 return Err(UaError::not_found("task_id does not name a task in this organization"));
             }
             let type_strs: Vec<&str> = types.iter().map(|t| t.as_str()).collect();
-            board::grep_entries(conn, &org, &bid_query, expr.as_ref(), &type_strs, include_detail, limit)
+            board::grep_entries(
+                conn,
+                &org,
+                &bid_query,
+                expr.as_ref(),
+                &type_strs,
+                include_detail,
+                limit,
+                board::DEFAULT_MAX_GREP_SCAN,
+            )
         })
         .await?;
 
-    let matches: Vec<Value> = rows
+    let matches: Vec<Value> = grep
+        .rows
         .into_iter()
         .map(|r| {
-            json!({
+            let mut item = json!({
                 "id": r.id,
                 "entry_seq": r.entry_seq,
                 "handle": r.detail.as_ref().map(|_| view::handle_for(r.entry_seq)),
                 "entry_type": r.entry_type,
                 "agent_label": r.agent_label,
-                "content": r.content,
+                "content": ua_core::redact::redact_secrets(&r.content).0,
                 "work_label": r.work_label,
                 "expires_at": r.expires_at,
                 "created_at": r.created_at,
                 "has_detail": r.detail.is_some(),
-            })
+            });
+            mark_untrusted(&mut item, "board", Some(&r.agent_label));
+            item
         })
         .collect();
 
     Ok(json!({
         "board_id": board_id,
         "count": matches.len(),
+        "scanned": grep.scanned,
+        "truncated": grep.truncated,
         "matches": matches,
     }))
 }
@@ -339,24 +356,41 @@ async fn board_unfold(ctx: ToolCtx, a: UnfoldArgs) -> UaResult<Value> {
         .await?
         .ok_or_else(|| UaError::not_found("board entry not found in this organization"))?;
 
-    Ok(json!({
+    let mut out = json!({
         "board_id": row.board_id,
         "entry_seq": row.entry_seq,
         "handle": view::handle_for(row.entry_seq),
         "entry_type": row.entry_type,
         "agent_label": row.agent_label,
-        "content": row.content,
-        "detail": row.detail,
+        "content": ua_core::redact::redact_secrets(&row.content).0,
+        "detail": row.detail.as_deref().map(|d| ua_core::redact::redact_secrets(d).0),
         "work_label": row.work_label,
         "created_at": row.created_at,
         "ledger_ulid": row.ledger_ulid,
-    }))
+    });
+    mark_untrusted(&mut out, "board", Some(&row.agent_label));
+    Ok(out)
+}
+
+fn tag_untrusted_board_items(items: Vec<Value>) -> Vec<Value> {
+    items
+        .into_iter()
+        .map(|mut item| {
+            if let Some(content) = item["content"].as_str().map(str::to_string) {
+                item["content"] = json!(ua_core::redact::redact_secrets(&content).0);
+            }
+            let author = item["agent_label"].as_str().map(str::to_string);
+            mark_untrusted(&mut item, "board", author.as_deref());
+            item
+        })
+        .collect()
 }
 
 /// Compact board projection for `session_packet` (`docs/team-board-and-steering.md` §3.5).
 ///
 /// Returns `None` when `task_id` is absent or `task:<id>` has no board entries
-/// in `org`, so tasks without boards incur zero packet bloat.
+/// in `org`, so tasks without boards incur zero packet bloat. Every entry is
+/// defensively secret-redacted and marked untrusted before entering the packet.
 pub(crate) fn packet_section(conn: &Connection, org: &str, task_id: Option<i64>) -> Option<Value> {
     let tid = task_id?;
     let board_id = format!("task:{tid}");
@@ -366,12 +400,16 @@ pub(crate) fn packet_section(conn: &Connection, org: &str, task_id: Option<i64>)
     }
     let now = jiff::Timestamp::now();
     let snap = view::build_snapshot(&board_id, &rows, now);
-    let claims: Vec<Value> = snap.active_claims.into_iter().rev().take(PACKET_MAX_CLAIMS).rev().collect();
-    let patches: Vec<Value> =
-        snap.patches.iter().rev().take(PACKET_MAX_PATCHES).rev().map(view::PatchView::to_json).collect();
+    let claims = tag_untrusted_board_items(
+        snap.active_claims.into_iter().rev().take(PACKET_MAX_CLAIMS).rev().collect(),
+    );
+    let patches = tag_untrusted_board_items(
+        snap.patches.iter().rev().take(PACKET_MAX_PATCHES).rev().map(view::PatchView::to_json).collect(),
+    );
     let mut combined: Vec<&view::FoldedItem> = snap.findings.iter().chain(snap.suggestions.iter()).collect();
     let keep_from = combined.len().saturating_sub(PACKET_MAX_FINDINGS);
-    let findings: Vec<Value> = combined.drain(keep_from..).map(view::FoldedItem::to_json).collect();
+    let findings =
+        tag_untrusted_board_items(combined.drain(keep_from..).map(view::FoldedItem::to_json).collect());
     Some(json!({
         "board_id": snap.board_id,
         "total_in_window": snap.total_in_window,

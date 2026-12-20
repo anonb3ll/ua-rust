@@ -258,6 +258,18 @@ pub fn get_by_seq(
     Ok(conn.query_row(&sql, params![org, board_id, entry_seq], row_of).optional()?)
 }
 
+/// Default upper bound on rows scanned by one [`grep_entries`] call so a
+/// long-lived board with large `detail` payloads cannot stall a reader.
+pub const DEFAULT_MAX_GREP_SCAN: usize = 5_000;
+
+/// Result of [`grep_entries`], including scan accounting for bounded reads.
+#[derive(Debug, Clone)]
+pub struct GrepResult {
+    pub rows: Vec<BoardEntryRow>,
+    pub scanned: usize,
+    pub truncated: bool,
+}
+
 /// Evaluate a parsed boolean [`GrepExpr`] case-insensitively against `text`.
 fn eval_expr(expr: &GrepExpr, haystack_lower: &str) -> bool {
     match expr {
@@ -272,7 +284,8 @@ fn eval_expr(expr: &GrepExpr, haystack_lower: &str) -> bool {
 /// Streams rows newest-first (`entry_seq DESC`) from the indexed static query
 /// on `(org_id, board_id, entry_seq)` and evaluates the parsed boolean AST and
 /// type filter without assembling dynamic SQL. Stops once `limit` matches are
-/// collected.
+/// collected or `max_scan` rows have been inspected.
+#[allow(clippy::too_many_arguments)]
 pub fn grep_entries(
     conn: &Connection,
     org: &str,
@@ -281,14 +294,22 @@ pub fn grep_entries(
     types: &[&str],
     include_detail: bool,
     limit: usize,
-) -> UaResult<Vec<BoardEntryRow>> {
+    max_scan: usize,
+) -> UaResult<GrepResult> {
     let sql = format!(
         "SELECT {COLUMNS} FROM board_entries WHERE org_id = ?1 AND board_id = ?2 ORDER BY entry_seq DESC"
     );
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(params![org, board_id])?;
     let mut out = Vec::new();
+    let mut scanned = 0usize;
+    let mut truncated = false;
     while let Some(r) = rows.next()? {
+        if scanned >= max_scan {
+            truncated = true;
+            break;
+        }
+        scanned += 1;
         let row = row_of(r)?;
         if !types.is_empty() && !types.iter().any(|t| *t == row.entry_type) {
             continue;
@@ -307,5 +328,5 @@ pub fn grep_entries(
             break;
         }
     }
-    Ok(out)
+    Ok(GrepResult { rows: out, scanned, truncated })
 }
