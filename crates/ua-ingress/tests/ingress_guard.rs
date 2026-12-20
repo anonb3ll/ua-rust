@@ -542,6 +542,7 @@ const EXCEPTION_POLICIES: &[(&str, &str)] = &[
     ("EMBEDDER_REMOTE", "ua-tools/src/families/memory/remote.rs"),
     ("LEDGER_ANCHOR", "ua-tools/src/families/ledger_anchor.rs"),
     ("CONNECT_CHECK", "ua-tools/src/connect_probe.rs"),
+    ("KG_EXTRACTOR_REMOTE", "ua-tools/src/families/kg_model_extract.rs"),
 ];
 
 /// Relaxations that only `ua-ingress` itself may write.

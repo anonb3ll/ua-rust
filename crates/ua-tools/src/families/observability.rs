@@ -1026,6 +1026,8 @@ struct DbFacts {
     stale_embedded: i64,
     embedder_availability: super::memory::doctor::DoctorEmbedderAvailability,
     allow_remote_embedder: bool,
+    kg_model_extraction: bool,
+    kg_accept_threshold: Option<f64>,
     active_tokens: i64,
     /// The default organization's only.
     last_delivery: Option<(String, Option<String>)>,
@@ -1101,6 +1103,8 @@ fn db_facts(c: &Connection, cfg: &Config, org: &str, deep: bool) -> UaResult<DbF
     let quick_check =
         if deep { Some(c.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))?) } else { None };
     let allow_remote_embedder = ua_memory::org_allows_remote_embedder(c, org);
+    let kg_model_extraction = ua_store::org::kg_model_extraction_enabled(c, org);
+    let kg_accept_threshold = ua_store::org::kg_accept_threshold_for(c, org);
     let embedder_state = super::memory::doctor::inspect_embedder_for_doctor(cfg, allow_remote_embedder);
     let mem_counts = ua_memory::embedding_freshness_counts(c, org, embedder_state.active_identity.as_deref())
         .unwrap_or_default();
@@ -1118,6 +1122,8 @@ fn db_facts(c: &Connection, cfg: &Config, org: &str, deep: bool) -> UaResult<DbF
         stale_embedded: mem_counts.stale_embedded,
         embedder_availability: embedder_state.availability,
         allow_remote_embedder,
+        kg_model_extraction,
+        kg_accept_threshold,
         active_tokens: c
             .query_row(
                 "SELECT COUNT(*) FROM agent_tokens WHERE org_id = ?1 AND status = 'active'",
@@ -1713,6 +1719,21 @@ fn embeddings_check(cfg: &Config, facts: &DbFacts) -> Value {
             }
         }
     }
+}
+
+/// Zero-network diagnostic for `[kg.extract]` and per-organization
+/// `orgs.kg_model_extraction`.
+fn kg_model_extractor_check(cfg: &Config, facts: &DbFacts) -> Value {
+    let gate = "[kg.extract], UA_KG_EXTRACT_API_KEY, org_settings_update(kg_model_extraction)";
+    let (raw_status, detail) =
+        super::kg_model_extract::doctor_check(cfg, facts.kg_model_extraction, facts.kg_accept_threshold);
+    let status = match raw_status {
+        "live" => LIVE,
+        "degraded" => DEGRADED,
+        "misconfigured" => MISCONFIGURED,
+        _ => DORMANT,
+    };
+    finding("kg_model_extractor", status, detail, gate)
 }
 
 /// The full ledger line, the default organization's; another organization
@@ -2387,6 +2408,7 @@ async fn system_doctor(ctx: ToolCtx, a: DoctorArgs) -> UaResult<Value> {
         hub_resource_check(&ctx.caller, "search_provider", SEARCH_GATE, || search_check(reg)),
         build_features_check(),
         embeddings_check(cfg, &facts),
+        kg_model_extractor_check(cfg, &facts),
         hub_resource_check(&ctx.caller, "telemetry", TELEMETRY_GATE, || telemetry_check(cfg)),
         ledger_row,
         hub_resource_check(&ctx.caller, "ledger_anchor", super::ledger_anchor::DOCTOR_GATE, || match &facts

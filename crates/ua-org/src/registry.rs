@@ -555,19 +555,28 @@ pub fn register_service(
 }
 
 /// Organization settings returned by [`update_settings`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OrgSettings {
     pub allow_remote_embedder: bool,
     /// Roles whose membership in this organization may resolve approvals
     /// there (task #3102). Default `["org_owner"]`.
     pub approval_roles: Vec<String>,
+    /// Whether this organization permits model-assisted KG extraction (task #3149).
+    /// Off by default; requires `org_owner` authority to toggle.
+    pub kg_model_extraction: bool,
+    /// Optional organization-specific confidence threshold for auto-accepting
+    /// model-extracted facts on `auto_accept` predicates. `None` inherits the
+    /// hub default; when set, must be `>=` the hub default.
+    pub kg_accept_threshold: Option<f64>,
 }
 
 /// Input for [`update_settings`]. A `None` field leaves that setting as it is.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct UpdateOrgSettings {
     pub allow_remote_embedder: Option<bool>,
     pub approval_roles: Option<Vec<String>>,
+    pub kg_model_extraction: Option<bool>,
+    pub kg_accept_threshold: Option<f64>,
 }
 
 /// Validate and canonicalize an organization's approver roles: at least one,
@@ -601,20 +610,44 @@ pub fn update_settings(
     input: UpdateOrgSettings,
     actor: &str,
 ) -> UaResult<Outcome<OrgSettings>> {
-    if input.allow_remote_embedder.is_none() && input.approval_roles.is_none() {
-        return Err(UaError::invalid("nothing to update: pass allow_remote_embedder or approval_roles"));
+    if input.allow_remote_embedder.is_none()
+        && input.approval_roles.is_none()
+        && input.kg_model_extraction.is_none()
+        && input.kg_accept_threshold.is_none()
+    {
+        return Err(UaError::invalid(
+            "nothing to update: pass allow_remote_embedder, approval_roles, kg_model_extraction, or kg_accept_threshold",
+        ));
+    }
+    if let Some(t) = input.kg_accept_threshold
+        && (!t.is_finite() || !(0.0..=1.0).contains(&t))
+    {
+        return Err(UaError::invalid("kg_accept_threshold must be a finite number between 0.0 and 1.0"));
     }
     let old_embedder = repo.allow_remote_embedder(org_id)?;
     let old_roles = repo.approval_roles(org_id)?;
+    let old_kg_extract = repo.kg_model_extraction(org_id)?;
+    let old_kg_threshold = repo.kg_accept_threshold(org_id)?;
     let new_embedder = input.allow_remote_embedder.unwrap_or(old_embedder);
     let new_roles = match input.approval_roles {
         Some(roles) => validate_approver_roles(&roles)?,
         None => old_roles.clone(),
     };
-    if old_embedder == new_embedder && old_roles == new_roles {
+    let new_kg_extract = input.kg_model_extraction.unwrap_or(old_kg_extract);
+    let new_kg_threshold = input.kg_accept_threshold.or(old_kg_threshold);
+    if old_embedder == new_embedder
+        && old_roles == new_roles
+        && old_kg_extract == new_kg_extract
+        && old_kg_threshold == new_kg_threshold
+    {
         return Ok(Outcome {
             changed: false,
-            value: OrgSettings { allow_remote_embedder: old_embedder, approval_roles: old_roles },
+            value: OrgSettings {
+                allow_remote_embedder: old_embedder,
+                approval_roles: old_roles,
+                kg_model_extraction: old_kg_extract,
+                kg_accept_threshold: old_kg_threshold,
+            },
         });
     }
     if old_embedder != new_embedder {
@@ -623,6 +656,12 @@ pub fn update_settings(
     if old_roles != new_roles {
         repo.set_approval_roles(org_id, &new_roles)?;
     }
+    if old_kg_extract != new_kg_extract {
+        repo.set_kg_model_extraction(org_id, new_kg_extract)?;
+    }
+    if old_kg_threshold != new_kg_threshold {
+        repo.set_kg_accept_threshold(org_id, new_kg_threshold)?;
+    }
     repo.record(
         org_id,
         SETTINGS_CHANNEL,
@@ -630,12 +669,19 @@ pub fn update_settings(
             "org_id": org_id,
             "allow_remote_embedder": { "old": old_embedder, "new": new_embedder },
             "approval_roles": { "old": old_roles, "new": new_roles },
+            "kg_model_extraction": { "old": old_kg_extract, "new": new_kg_extract },
+            "kg_accept_threshold": { "old": old_kg_threshold, "new": new_kg_threshold },
         }),
         actor,
     )?;
     Ok(Outcome {
         changed: true,
-        value: OrgSettings { allow_remote_embedder: new_embedder, approval_roles: new_roles },
+        value: OrgSettings {
+            allow_remote_embedder: new_embedder,
+            approval_roles: new_roles,
+            kg_model_extraction: new_kg_extract,
+            kg_accept_threshold: new_kg_threshold,
+        },
     })
 }
 
