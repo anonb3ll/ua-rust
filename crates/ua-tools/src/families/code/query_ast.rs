@@ -32,6 +32,9 @@ const AST_QUERY_MAX_LIMIT: usize = 500;
 const AST_MATCH_TEXT_MAX: usize = 400;
 /// Wall-clock budget for one query over a workspace, in milliseconds.
 const AST_QUERY_BUDGET_MS: u64 = 5_000;
+/// Maximum filesystem entries walked (including non-matching or oversized
+/// files) before stopping with `truncated: true`.
+const AST_QUERY_MAX_WALKED_ENTRIES: usize = 50_000;
 /// In-progress match limit for one file; reaching it marks the answer truncated.
 const AST_QUERY_MATCH_LIMIT: u32 = 2_048;
 
@@ -72,6 +75,26 @@ fn char_column(text: &str, byte: usize, byte_column: usize) -> usize {
 }
 
 fn run_query(sb: &Sandbox, lang: Lang, path: &str, query_src: &str, limit: usize) -> UaResult<Value> {
+    run_query_with_bounds(
+        sb,
+        lang,
+        path,
+        query_src,
+        limit,
+        Duration::from_millis(AST_QUERY_BUDGET_MS),
+        AST_QUERY_MAX_WALKED_ENTRIES,
+    )
+}
+
+fn run_query_with_bounds(
+    sb: &Sandbox,
+    lang: Lang,
+    path: &str,
+    query_src: &str,
+    limit: usize,
+    budget: Duration,
+    max_walked_entries: usize,
+) -> UaResult<Value> {
     let query_src = query_src.trim();
     if query_src.is_empty() {
         return Err(ua_core::UaError::invalid("query must not be empty"));
@@ -103,7 +126,7 @@ fn run_query(sb: &Sandbox, lang: Lang, path: &str, query_src: &str, limit: usize
     }
 
     let shown_path = if prefix.is_empty() { ".".to_string() } else { prefix.clone() };
-    let deadline = Instant::now() + Duration::from_millis(AST_QUERY_BUDGET_MS);
+    let deadline = Instant::now() + budget;
     let candidates: Box<dyn Iterator<Item = PathBuf>> = if kind == Kind::File {
         Box::new(std::iter::once(target.clone()))
     } else {
@@ -129,7 +152,16 @@ fn run_query(sb: &Sandbox, lang: Lang, path: &str, query_src: &str, limit: usize
     let mut budget_exhausted = false;
     let mut match_limit_exceeded = false;
 
-    'files: for p in candidates {
+    'files: for (entries_walked, p) in candidates.enumerate() {
+        if Instant::now() >= deadline {
+            budget_exhausted = true;
+            truncated = true;
+            break;
+        }
+        if entries_walked >= max_walked_entries {
+            truncated = true;
+            break;
+        }
         if Lang::from_path(&p) != Some(lang) {
             continue;
         }
@@ -149,11 +181,6 @@ fn run_query(sb: &Sandbox, lang: Lang, path: &str, query_src: &str, limit: usize
         if meta.len > INDEX_FILE_MAX_BYTES {
             skipped_large += 1;
             continue;
-        }
-        if Instant::now() >= deadline {
-            budget_exhausted = true;
-            truncated = true;
-            break;
         }
         let bytes = match read_regular(&root, &real, INDEX_FILE_MAX_BYTES) {
             Ok(bytes) => bytes,
@@ -182,9 +209,11 @@ fn run_query(sb: &Sandbox, lang: Lang, path: &str, query_src: &str, limit: usize
         files_parsed += 1;
 
         let mut ticks = 0u32;
+        let mut timed_out_in_file = false;
         let mut progress = |_: &tree_sitter::QueryCursorState| {
             ticks = ticks.wrapping_add(1);
             if ticks.is_multiple_of(256) && Instant::now() >= deadline {
+                timed_out_in_file = true;
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())
@@ -197,7 +226,7 @@ fn run_query(sb: &Sandbox, lang: Lang, path: &str, query_src: &str, limit: usize
                 for capture in m.captures() {
                     if results.len() >= limit {
                         truncated = true;
-                        break;
+                        break 'files;
                     }
                     let node = capture.node;
                     let name = query.capture_names().get(capture.index as usize).copied().unwrap_or("?");
@@ -224,23 +253,15 @@ fn run_query(sb: &Sandbox, lang: Lang, path: &str, query_src: &str, limit: usize
                         "text_truncated": snippet_truncated,
                     }));
                 }
-                if results.len() >= limit {
-                    truncated = true;
-                    break;
-                }
             }
-            if Instant::now() >= deadline {
-                budget_exhausted = true;
-                truncated = true;
-                break 'files;
-            }
+        }
+        if timed_out_in_file {
+            budget_exhausted = true;
+            truncated = true;
+            break 'files;
         }
         if cursor.did_exceed_match_limit() {
             match_limit_exceeded = true;
-            truncated = true;
-            break;
-        }
-        if results.len() >= limit {
             truncated = true;
             break;
         }
@@ -311,4 +332,58 @@ pub fn register(r: &mut Registry) {
         .family("code")
         .read_only(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_sandbox(dir: &tempfile::TempDir) -> Sandbox {
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        Sandbox { root, read_roots: Vec::new() }
+    }
+
+    #[test]
+    fn walked_entry_cap_stops_non_matching_file_walks() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..10 {
+            std::fs::write(dir.path().join(format!("note_{i}.txt")), "plain text").unwrap();
+        }
+        let sb = test_sandbox(&dir);
+        let out = run_query_with_bounds(
+            &sb,
+            Lang::Rust,
+            ".",
+            "(function_item name: (identifier) @name)",
+            100,
+            Duration::from_secs(5),
+            4,
+        )
+        .unwrap();
+        assert_eq!(out["files_scanned"], 0, "{out}");
+        assert_eq!(out["truncated"], true, "{out}");
+        assert_eq!(out["budget_exhausted"], false, "{out}");
+    }
+
+    #[test]
+    fn deadline_stops_non_matching_file_walks() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..5 {
+            std::fs::write(dir.path().join(format!("note_{i}.txt")), "plain text").unwrap();
+        }
+        let sb = test_sandbox(&dir);
+        let out = run_query_with_bounds(
+            &sb,
+            Lang::Rust,
+            ".",
+            "(function_item name: (identifier) @name)",
+            100,
+            Duration::ZERO,
+            100,
+        )
+        .unwrap();
+        assert_eq!(out["files_scanned"], 0, "{out}");
+        assert_eq!(out["truncated"], true, "{out}");
+        assert_eq!(out["budget_exhausted"], true, "{out}");
+    }
 }

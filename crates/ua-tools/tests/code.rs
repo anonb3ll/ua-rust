@@ -765,6 +765,52 @@ async fn ast_query_reports_partial_parse_and_stops_at_limit() {
     assert_eq!(one["truncated"], true, "{one}");
     assert_eq!(one["matches"].as_array().unwrap().len(), 1, "{one}");
     assert_eq!(one["files_scanned"], 1, "{one}");
+
+    // Exact match count equal to `limit` must NOT report `truncated: true`.
+    write(&env.ws, "exact/one.rs", "pub fn alpha() {}\n");
+    write(&env.ws, "exact/two.rs", "pub fn beta() {}\n");
+    write(&env.ws, "exact/empty.rs", "const X: i32 = 1;\n");
+    let single_exact = env
+        .ok(
+            "fs_query_ast",
+            json!({
+                "language": "rust",
+                "query": "(function_item name: (identifier) @name)",
+                "path": "exact/one.rs",
+                "limit": 1
+            }),
+        )
+        .await;
+    assert_eq!(single_exact["matches"].as_array().unwrap().len(), 1, "{single_exact}");
+    assert_eq!(single_exact["truncated"], false, "{single_exact}");
+
+    let dir_exact = env
+        .ok(
+            "fs_query_ast",
+            json!({
+                "language": "rust",
+                "query": "(function_item name: (identifier) @name)",
+                "path": "exact",
+                "limit": 2
+            }),
+        )
+        .await;
+    assert_eq!(dir_exact["matches"].as_array().unwrap().len(), 2, "{dir_exact}");
+    assert_eq!(dir_exact["truncated"], false, "{dir_exact}");
+
+    let dir_over = env
+        .ok(
+            "fs_query_ast",
+            json!({
+                "language": "rust",
+                "query": "(function_item name: (identifier) @name)",
+                "path": "exact",
+                "limit": 1
+            }),
+        )
+        .await;
+    assert_eq!(dir_over["matches"].as_array().unwrap().len(), 1, "{dir_over}");
+    assert_eq!(dir_over["truncated"], true, "{dir_over}");
 }
 
 #[cfg(feature = "code-intel")]
