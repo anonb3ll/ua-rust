@@ -83,7 +83,15 @@ pub(crate) fn content_sha256(content: &str) -> String {
 fn note_title(content: &str, fallback_stem: &str) -> String {
     let raw =
         H1.captures(content).map(|c| c[1].trim().to_string()).unwrap_or_else(|| fallback_stem.to_string());
-    if raw.len() <= ua_graph::types::DISPLAY_LABEL_MAX_BYTES { raw } else { raw.chars().take(200).collect() }
+    if raw.len() <= ua_graph::types::DISPLAY_LABEL_MAX_BYTES {
+        raw
+    } else {
+        let mut end = ua_graph::types::DISPLAY_LABEL_MAX_BYTES;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        raw[..end].trim_end().to_string()
+    }
 }
 
 struct VaultCatalog {
@@ -651,4 +659,24 @@ pub(crate) fn read_vault_notes_for_kg(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::note_title;
+
+    #[test]
+    fn note_title_truncates_multibyte_utf8_within_display_label_byte_limit() {
+        // 100 four-byte emoji = 400 bytes (> DISPLAY_LABEL_MAX_BYTES = 256).
+        let long_h1 = format!("# {}\n\nbody\n", "🚀".repeat(100));
+        let title = note_title(&long_h1, "fallback");
+        assert!(title.len() <= ua_graph::types::DISPLAY_LABEL_MAX_BYTES, "len={}", title.len());
+        assert_eq!(title.chars().count(), ua_graph::types::DISPLAY_LABEL_MAX_BYTES / 4);
+
+        // 3-byte CJK characters where byte 256 falls mid-character.
+        let cjk_h1 = format!("# {}\n", "漢".repeat(100));
+        let cjk_title = note_title(&cjk_h1, "fallback");
+        assert!(cjk_title.len() <= ua_graph::types::DISPLAY_LABEL_MAX_BYTES, "len={}", cjk_title.len());
+        assert_eq!(cjk_title.len(), 255);
+    }
 }
