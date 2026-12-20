@@ -55,6 +55,7 @@
  "REVIEWER_DENIED_TOOLS": [
   "approval_resolve",
   "autonomous_cycle_manage",
+  "board_post",
   "budget_override_request",
   "budget_override_revoke",
   "cleanup_stale_worktrees",
@@ -134,6 +135,9 @@
   "zulip_send_message"
  ],
  "RESEARCH_ALLOWED_TOOLS": [
+  "board_grep",
+  "board_read",
+  "board_unfold",
   "budget_status",
   "capability_catalog",
   "check_agent_capability",
@@ -212,6 +216,10 @@
   "agent_token_rotate",
   "approval_pending",
   "approval_resolve",
+  "board_grep",
+  "board_post",
+  "board_read",
+  "board_unfold",
   "budget_override_request",
   "budget_override_revoke",
   "budget_status",

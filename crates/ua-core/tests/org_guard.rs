@@ -144,6 +144,9 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // `record_decision_routed` (task #3100): a gateway denial is written to
     // the denied caller's own organization, never the default organization.
     ("ua-tools/src/registry.rs", "&org_id", 1),
+    // `ua_store::board::insert_with_event` (task #3192): `agent.board.posted`
+    // carries the organization of the `board_entries` row it pairs with.
+    ("ua-store/src/board.rs", "org", 1),
     // `ua_cost::record` (task #3077): `agent.cost.recorded` carries the
     // organization of the `cost_events` row it pairs with.
     ("ua-cost/src/record.rs", "org", 1),
