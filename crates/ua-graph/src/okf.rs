@@ -29,6 +29,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use ua_core::{UaError, UaResult};
 
@@ -42,6 +43,56 @@ pub const OKF_ADAPTER_VERSION: &str = "okf/0.3";
 
 /// Target Open Knowledge Format specification version.
 pub const OKF_SPEC_VERSION: &str = "0.3";
+
+/// Default maximum visible memory notes exported into `notes/` (199 so a
+/// `limit + 1 = 200` probe fits inside `ua_memory::search::list`'s 200 cap
+/// and detects overflow accurately).
+pub const DEFAULT_OKF_MAX_NOTES: usize = 199;
+/// Default maximum visible indexed vault Wiki pages exported into `wiki/`.
+pub const DEFAULT_OKF_MAX_WIKI_PAGES: usize = 200;
+/// Default maximum visible organization KG ledger entries exported into `log.md`.
+pub const DEFAULT_OKF_MAX_LOG_ENTRIES: usize = 200;
+/// Maximum outgoing typed edges exported per node into `x-ua-edges`.
+pub const DEFAULT_OKF_MAX_EDGES_PER_NODE: usize = 100;
+/// Default maximum entities scanned for non-fact outgoing typed edges.
+pub const DEFAULT_OKF_MAX_ENTITY_EDGES_SCAN: usize = 5_000;
+
+/// Explicit per-section truncation indicators surfaced in `ExportResult.truncated`,
+/// the OKF bundle JSON document (`truncated` / `truncation`), and root
+/// `index.md` (`x-ua-truncated`) whenever any bounded export cap is reached.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct OkfTruncation {
+    /// Entity or fact count hit `max_entities` / `max_facts`.
+    pub graph: bool,
+    /// Visible memory notes exceeded the note export cap.
+    pub notes: bool,
+    /// Visible indexed vault Wiki pages exceeded the Wiki export cap.
+    pub wiki_pages: bool,
+    /// Entity scan or per-entity outgoing typed edges exceeded cap.
+    pub entity_edges: bool,
+    /// Per-note outgoing typed edges exceeded cap.
+    pub note_edges: bool,
+    /// Per-Wiki-page outgoing typed edges exceeded cap.
+    pub wiki_edges: bool,
+    /// Visible `agent.kg.*` ledger entries exceeded the `log.md` cap.
+    pub log_entries: bool,
+    /// Historical `as_of` export hit the live note listing cap before `as_of`
+    /// filtering, so newer notes may have crowded older historical ones out.
+    pub as_of_note_window: bool,
+}
+
+impl OkfTruncation {
+    pub fn any(&self) -> bool {
+        self.graph
+            || self.notes
+            || self.wiki_pages
+            || self.entity_edges
+            || self.note_edges
+            || self.wiki_edges
+            || self.log_entries
+            || self.as_of_note_window
+    }
+}
 
 /// A typed edge exported alongside plain Markdown links in `x-ua-edges`
 /// (strictly per-link visibility filtered before reaching this adapter).
@@ -109,6 +160,8 @@ pub struct OkfBundleSupplement {
     pub log_entries: Vec<OkfLogEntry>,
     /// Non-fact visible typed edges keyed by entity `external_id`.
     pub entity_edges: BTreeMap<String, Vec<OkfTypedEdgeInput>>,
+    /// Explicit truncation flags detected while collecting supplement data.
+    pub truncation: OkfTruncation,
 }
 
 /// Versioned OKF v0.3 adapter.
@@ -217,14 +270,21 @@ impl OkfAdapterV03 {
         // 6. Render `log.md` newest-first from visible org ledger entries.
         files.insert("log.md".into(), render_log_md(&sup.log_entries));
 
-        // 7. Render root `index.md` with `okf_version: "0.3"` and `x-ua-ontology`.
-        files.insert("index.md".into(), render_root_index(snap, &top_sections));
+        // 7. Combine graph + supplement truncation flags and render root
+        //    `index.md` (`okf_version: "0.3"`, `x-ua-ontology`, and optional
+        //    `x-ua-truncated` when any export bound was reached).
+        let mut truncation = sup.truncation.clone();
+        truncation.graph = snap.truncated;
+        let truncated = truncation.any();
+        files.insert("index.md".into(), render_root_index(snap, &top_sections, &truncation));
 
         let files_obj: Map<String, Value> = files.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
 
         json!({
             "okf_version": OKF_SPEC_VERSION,
             "adapter": OKF_ADAPTER_VERSION,
+            "truncated": truncated,
+            "truncation": truncation,
             "files": Value::Object(files_obj),
         })
     }
@@ -279,9 +339,17 @@ fn assign_wiki_paths(pages: &[OkfWikiInput]) -> BTreeMap<String, String> {
 }
 
 fn unique_md_path(base: &str, used: &mut HashSet<String>) -> String {
-    let candidate = format!("{base}.md");
-    if used.insert(candidate.clone()) {
-        return candidate;
+    // Reserve `<dir>/index.md` (and root `log.md`) for generated navigation/log
+    // files so a concept titled "Index" or a vault page `Wiki/Index.md` is
+    // never overwritten by Step 5 or skipped as reserved on import.
+    let leaf = base.rsplit('/').next().unwrap_or(base);
+    let reserved =
+        leaf.eq_ignore_ascii_case("index") || (!base.contains('/') && leaf.eq_ignore_ascii_case("log"));
+    if !reserved {
+        let candidate = format!("{base}.md");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
     }
     for n in 2usize.. {
         let next = format!("{base}-{n}.md");
@@ -312,30 +380,17 @@ fn slugify(raw: &str) -> String {
 }
 
 fn record_dir_entry(dir_entries: &mut BTreeMap<String, Vec<(String, String)>>, rel_path: &str, label: &str) {
-    let mut current = rel_path.to_string();
-    let mut child_label = label.to_string();
-    while let Some((parent, _)) = current.rsplit_once('/') {
-        let parent_owned = parent.to_string();
-        dir_entries.entry(parent_owned.clone()).or_default().push((child_label.clone(), current.clone()));
-        if parent_owned.contains('/') {
-            child_label = capitalize_dir(parent_owned.rsplit('/').next().unwrap_or(&parent_owned));
-            current = format!("{parent_owned}/index.md");
-            // Step up to the parent directory's own parent on the next iteration.
-            if let Some((grandparent, _)) = parent_owned.rsplit_once('/') {
-                dir_entries
-                    .entry(grandparent.to_string())
-                    .or_default()
-                    .push((child_label.clone(), current.clone()));
-                current = grandparent.to_string();
-                if !current.contains('/') {
-                    break;
-                }
-            } else {
-                break;
-            }
-        } else {
-            break;
-        }
+    let Some((dir, _)) = rel_path.rsplit_once('/') else {
+        return;
+    };
+    dir_entries.entry(dir.to_string()).or_default().push((label.to_string(), rel_path.to_string()));
+    let mut child_dir = dir;
+    while let Some((parent_dir, child_name)) = child_dir.rsplit_once('/') {
+        dir_entries
+            .entry(parent_dir.to_string())
+            .or_default()
+            .push((capitalize_dir(child_name), format!("{child_dir}/index.md")));
+        child_dir = parent_dir;
     }
 }
 
@@ -370,7 +425,11 @@ pub fn format_okf_actor(kind: &str, label: &str) -> String {
     }
 }
 
-fn render_root_index(snap: &ExportSnapshot, sections: &[(String, String)]) -> String {
+fn render_root_index(
+    snap: &ExportSnapshot,
+    sections: &[(String, String)],
+    truncation: &OkfTruncation,
+) -> String {
     let mut fm = Map::new();
     fm.insert("okf_version".into(), json!(OKF_SPEC_VERSION));
     fm.insert("type".into(), json!("index"));
@@ -381,6 +440,9 @@ fn render_root_index(snap: &ExportSnapshot, sections: &[(String, String)]) -> St
     );
     fm.insert("license".into(), json!("Apache-2.0"));
     fm.insert("x-ua-adapter".into(), json!(OKF_ADAPTER_VERSION));
+    if truncation.any() {
+        fm.insert("x-ua-truncated".into(), json!(truncation));
+    }
 
     let classes: Vec<Value> = snap
         .classes
@@ -843,28 +905,44 @@ fn convert_wikilinks_in_line(line: &str, wiki_lookup: &HashMap<String, String>) 
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0usize;
-    let mut in_code = false;
+    let mut code_ticks = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'`' {
-            in_code = !in_code;
-            out.push('`');
-            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let run = i - start;
+            if code_ticks == 0 {
+                code_ticks = run;
+            } else if run == code_ticks {
+                code_ticks = 0;
+            }
+            out.push_str(&line[start..i]);
             continue;
         }
-        if !in_code && i + 1 < bytes.len() && bytes[i] == b'[' && bytes[i + 1] == b'[' {
-            // Do not rewrite image embeds `![[...]]` as links to non-markdown assets
-            // unless they resolve to a wiki page; strip leading `[[` safely.
-            if let Some(rel_end) = line[i + 2..].find("]]") {
-                let inner = &line[i + 2..i + 2 + rel_end];
-                if !inner.contains('\n') && !inner.is_empty() {
-                    let (target_part, alias_part) = match inner.split_once('|') {
-                        Some((t, a)) => (t.trim(), a.trim()),
-                        None => (inner.trim(), ""),
-                    };
-                    let (page_key, heading) = match target_part.split_once('#') {
-                        Some((p, h)) => (p.trim(), Some(h.trim())),
-                        None => (target_part, None),
-                    };
+        // Handle Obsidian embeds `![[...]]`: convert visible Wiki-page embeds
+        // to plain Markdown links (never an image tag targeting `.md`), and
+        // leave non-wiki asset embeds (e.g. `![[diagram.png]]`) intact.
+        if code_ticks == 0
+            && i + 2 < bytes.len()
+            && bytes[i] == b'!'
+            && bytes[i + 1] == b'['
+            && bytes[i + 2] == b'['
+            && let Some(rel_end) = line[i + 3..].find("]]")
+        {
+            let inner = &line[i + 3..i + 3 + rel_end];
+            if !inner.contains('\n') && !inner.is_empty() {
+                let (target_part, alias_part) = match inner.split_once('|') {
+                    Some((t, a)) => (t.trim(), a.trim()),
+                    None => (inner.trim(), ""),
+                };
+                let (page_key, heading) = match target_part.split_once('#') {
+                    Some((p, h)) => (p.trim(), Some(h.trim())),
+                    None => (target_part, None),
+                };
+                let lookup_key = page_key.trim_end_matches(".md").to_ascii_lowercase();
+                if let Some(dest) = wiki_lookup.get(&lookup_key) {
                     let display = if !alias_part.is_empty() {
                         alias_part
                     } else if !page_key.is_empty() {
@@ -872,16 +950,47 @@ fn convert_wikilinks_in_line(line: &str, wiki_lookup: &HashMap<String, String>) 
                     } else {
                         target_part
                     };
-                    let lookup_key = page_key.trim_end_matches(".md").to_ascii_lowercase();
-                    if let Some(dest) = wiki_lookup.get(&lookup_key) {
-                        let frag = heading.map(|h| format!("#{}", slugify(h))).unwrap_or_default();
-                        let _ = write!(out, "[{}]({dest}{frag})", escape_md_label(display));
-                    } else {
-                        out.push_str(display);
-                    }
-                    i = i + 2 + rel_end + 2;
-                    continue;
+                    let frag = heading.map(|h| format!("#{}", slugify(h))).unwrap_or_default();
+                    let _ = write!(out, "[{}]({dest}{frag})", escape_md_label(display));
+                } else {
+                    out.push_str(&line[i..i + 3 + rel_end + 2]);
                 }
+                i = i + 3 + rel_end + 2;
+                continue;
+            }
+        }
+        if code_ticks == 0
+            && i + 1 < bytes.len()
+            && bytes[i] == b'['
+            && bytes[i + 1] == b'['
+            && let Some(rel_end) = line[i + 2..].find("]]")
+        {
+            let inner = &line[i + 2..i + 2 + rel_end];
+            if !inner.contains('\n') && !inner.is_empty() {
+                let (target_part, alias_part) = match inner.split_once('|') {
+                    Some((t, a)) => (t.trim(), a.trim()),
+                    None => (inner.trim(), ""),
+                };
+                let (page_key, heading) = match target_part.split_once('#') {
+                    Some((p, h)) => (p.trim(), Some(h.trim())),
+                    None => (target_part, None),
+                };
+                let display = if !alias_part.is_empty() {
+                    alias_part
+                } else if !page_key.is_empty() {
+                    page_key.rsplit('/').next().unwrap_or(page_key)
+                } else {
+                    target_part
+                };
+                let lookup_key = page_key.trim_end_matches(".md").to_ascii_lowercase();
+                if let Some(dest) = wiki_lookup.get(&lookup_key) {
+                    let frag = heading.map(|h| format!("#{}", slugify(h))).unwrap_or_default();
+                    let _ = write!(out, "[{}]({dest}{frag})", escape_md_label(display));
+                } else {
+                    out.push_str(display);
+                }
+                i = i + 2 + rel_end + 2;
+                continue;
             }
         }
         let ch = line[i..].chars().next().unwrap();
@@ -1404,14 +1513,33 @@ mod tests {
         lookup.insert("wiki/architecture".into(), "/wiki/architecture.md".into());
 
         let md = "See [[Architecture]] and [[Wiki/Architecture|the arch doc]] and [[SecretNote]].\n\
-                  Inline `[[Architecture]]` stays raw.\n\
+                  Embed ![[Architecture]] and asset ![[diagram.png]].\n\
+                  Inline `[[Architecture]]` and ``[[Architecture]]`` stay raw.\n\
                   ```\n[[Architecture]]\n```\n";
         let out = convert_wikilinks_for_export(md, &lookup);
         assert!(out.contains("[Architecture](/wiki/architecture.md)"), "{out}");
         assert!(out.contains("[the arch doc](/wiki/architecture.md)"), "{out}");
         assert!(!out.contains("[[SecretNote]]"), "{out}");
         assert!(out.contains("and SecretNote."), "{out}");
-        assert!(out.contains("Inline `[[Architecture]]` stays raw."), "{out}");
+        assert!(
+            out.contains("Embed [Architecture](/wiki/architecture.md) and asset ![[diagram.png]]."),
+            "{out}"
+        );
+        assert!(out.contains("Inline `[[Architecture]]` and ``[[Architecture]]`` stay raw."), "{out}");
         assert!(out.contains("```\n[[Architecture]]\n```"), "{out}");
+    }
+
+    #[test]
+    fn unique_md_path_reserves_index_and_record_dir_entry_walks_nested_ancestors() {
+        let mut used = HashSet::new();
+        assert_eq!(unique_md_path("notes/index", &mut used), "notes/index-2.md");
+        assert_eq!(unique_md_path("notes/index", &mut used), "notes/index-3.md");
+        assert_eq!(unique_md_path("wiki/a/b/index", &mut used), "wiki/a/b/index-2.md");
+
+        let mut dirs: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        record_dir_entry(&mut dirs, "wiki/a/b/c.md", "Leaf C");
+        assert_eq!(dirs["wiki/a/b"], vec![("Leaf C".to_string(), "wiki/a/b/c.md".to_string())]);
+        assert_eq!(dirs["wiki/a"], vec![("B".to_string(), "wiki/a/b/index.md".to_string())]);
+        assert_eq!(dirs["wiki"], vec![("A".to_string(), "wiki/a/index.md".to_string())]);
     }
 }

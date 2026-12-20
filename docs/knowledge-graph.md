@@ -550,9 +550,19 @@ Absorbs #3121 (4b), with the ordering that task settled:
    `generated`, `verified`, `stale_after`, `superseded_by`, `sources[]` with
    `[^src-N]` footnotes, bundle-relative links in `## Relationships`, and
    `x-ua-edges` / `x-ua-facts` extension keys), plus per-directory `index.md`
-   (root carries `okf_version: "0.3"` and `x-ua-ontology`) and newest-first
-   `log.md`. Obsidian `[[wikilinks]]` are rewritten to bundle-relative Markdown
-   links on export only; vault files on disk are never modified.
+   (root carries `okf_version: "0.3"` and `x-ua-ontology`, reserving the
+   `index.md` leaf so concepts titled `Index` suffix `-2` instead of colliding)
+   and newest-first `log.md`. Obsidian `[[wikilinks]]` are rewritten to
+   bundle-relative Markdown links on export only; vault files on disk are never
+   modified. Exports are bounded by `max_entities` (default 1,000 / max 5,000),
+   `max_facts` (default 2,000 / max 10,000), `max_notes` (default/max 199),
+   `max_wiki_pages` (default/max 200), `max_log_entries` (default/max 200), and
+   100 outgoing non-fact edges per node; whenever any bound is reached,
+   `ExportResult.truncated`, `document.truncated`, `document.truncation`, and
+   root `index.md` `x-ua-truncated` report the exact truncated section(s)
+   (including `as_of_note_window` if historical `as_of` hits the live note
+   listing cap). Within those bounds, `kg_export` → `kg_import` → `kg_export`
+   round-trips ontology, entities, aliases, keys, and facts losslessly.
    `kg_import format=okf` shares K9's savepoint dry-run, tier 1–2 resolution,
    `source_kind = 'import'`, and `agent.kg.imported` ledger machinery, skipping
    reserved/non-typed Markdown files and tolerating unknown types, unknown

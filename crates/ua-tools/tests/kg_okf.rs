@@ -771,3 +771,196 @@ async fn okf_export_enforces_org_visibility_and_per_link_fences() {
     assert!(!dump_b.contains("Secret Vault"), "private entity leaked into org-b: {dump_b}");
     assert!(!dump_b.contains("secret_note"), "default org ontology/log leaked into org-b: {dump_b}");
 }
+
+/// Regression test for B1: concepts titled `Index` (`notes/index.md`,
+/// `Wiki/Index.md`, `Wiki/Sub/Index.md`) must never be overwritten by the
+/// generated directory `index.md` navigation files.
+#[tokio::test]
+async fn okf_reserves_index_paths_so_notes_and_wiki_titled_index_survive() {
+    let (hub, _vault, _dir) = hub_with_vault();
+    let reg = builtin_registry();
+    let op = operator();
+    let dev = agent("builder-1");
+
+    reg.call(
+        &hub,
+        &dev,
+        "memory_save",
+        json!({
+            "title": "Index",
+            "content": "NOTE_INDEX_BODY_SURVIVED",
+            "visibility": "org"
+        }),
+    )
+    .await
+    .unwrap();
+    reg.call(
+        &hub,
+        &op,
+        "vault_write",
+        json!({ "path": "Wiki/Index.md", "content": "# Index\n\nWIKI_ROOT_INDEX_BODY_SURVIVED\n" }),
+    )
+    .await
+    .unwrap();
+    reg.call(
+        &hub,
+        &op,
+        "vault_write",
+        json!({ "path": "Wiki/Sub/Index.md", "content": "# Index\n\nWIKI_SUB_INDEX_BODY_SURVIVED\n" }),
+    )
+    .await
+    .unwrap();
+
+    let exp = reg.call(&hub, &dev, "kg_export", json!({ "format": "okf" })).await.unwrap();
+    let files = bundle_files(&exp);
+    let errs = ua_graph::okf::validate_okf_bundle(&files);
+    assert!(errs.is_empty(), "bundle validation failed: {errs:?}");
+
+    // Directory indexes exist AND are navigation files (`type: index`).
+    assert!(files.contains_key("notes/index.md"));
+    assert!(files.contains_key("wiki/index.md"));
+    assert!(files.contains_key("wiki/sub/index.md"));
+
+    // All three `Index` concepts got suffixed `-2.md` and preserved their bodies.
+    let note_body = files.get("notes/index-2.md").expect("notes/index-2.md must exist");
+    assert!(note_body.contains("NOTE_INDEX_BODY_SURVIVED"), "{note_body}");
+    assert_eq!(ua_memory::okf::parse(note_body).expect("valid OKF note").kind, "memory_note");
+    assert!(files["notes/index.md"].contains("(/notes/index-2.md)"), "{}", files["notes/index.md"]);
+
+    let wiki_root_body = files.get("wiki/index-2.md").expect("wiki/index-2.md must exist");
+    assert!(wiki_root_body.contains("WIKI_ROOT_INDEX_BODY_SURVIVED"), "{wiki_root_body}");
+    assert!(files["wiki/index.md"].contains("(/wiki/index-2.md)"), "{}", files["wiki/index.md"]);
+
+    let wiki_sub_body = files.get("wiki/sub/index-2.md").expect("wiki/sub/index-2.md must exist");
+    assert!(wiki_sub_body.contains("WIKI_SUB_INDEX_BODY_SURVIVED"), "{wiki_sub_body}");
+    assert!(files["wiki/sub/index.md"].contains("(/wiki/sub/index-2.md)"), "{}", files["wiki/sub/index.md"]);
+}
+
+/// Regression test for B2: a 3-level nested wiki page (`Wiki/A/B/C.md`) must
+/// generate a clean ancestor chain of `index.md` files whose every Markdown
+/// link resolves to an existing key in `files`.
+#[tokio::test]
+async fn okf_nested_three_level_wiki_directory_indexes_resolve_every_link() {
+    let (hub, _vault, _dir) = hub_with_vault();
+    let reg = builtin_registry();
+    let op = operator();
+    let dev = agent("builder-1");
+
+    reg.call(
+        &hub,
+        &op,
+        "vault_write",
+        json!({ "path": "Wiki/A/B/C.md", "content": "# Leaf C\n\nDeeply nested wiki page.\n" }),
+    )
+    .await
+    .unwrap();
+
+    let exp = reg.call(&hub, &dev, "kg_export", json!({ "format": "okf" })).await.unwrap();
+    let files = bundle_files(&exp);
+    let errs = ua_graph::okf::validate_okf_bundle(&files);
+    assert!(errs.is_empty(), "nested 3-level OKF bundle failed validation: {errs:?}");
+
+    assert!(files.contains_key("wiki/a/b/c.md"), "keys: {:?}", files.keys().collect::<Vec<_>>());
+    assert!(files["wiki/index.md"].contains("[A](/wiki/a/index.md)"), "{}", files["wiki/index.md"]);
+    assert!(files["wiki/a/index.md"].contains("[B](/wiki/a/b/index.md)"), "{}", files["wiki/a/index.md"]);
+    assert!(
+        files["wiki/a/b/index.md"].contains("[Leaf C](/wiki/a/b/c.md)"),
+        "{}",
+        files["wiki/a/b/index.md"]
+    );
+
+    // Assert every Markdown link target `(/...)` in every `index.md` resolves to a real `files` key.
+    for (path, body) in &files {
+        if path == "index.md" || path.ends_with("/index.md") {
+            let mut rest = body.as_str();
+            while let Some(idx) = rest.find("](/") {
+                let after = &rest[idx + 2..];
+                let end = after.find(')').expect("closing paren on markdown link");
+                let target = after[..end].trim_start_matches('/');
+                assert!(
+                    files.contains_key(target),
+                    "{path} contains broken index link /{target} (keys={:?})",
+                    files.keys().collect::<Vec<_>>()
+                );
+                rest = &after[end + 1..];
+            }
+        }
+    }
+}
+
+/// Regression test for B3: bounded OKF export caps must never omit data
+/// silently; every hit cap surfaces in `ExportResult.truncated`,
+/// `document.truncated`, `document.truncation`, and root `index.md`
+/// (`x-ua-truncated`).
+#[tokio::test]
+async fn okf_export_reports_explicit_truncation_markers_when_caps_hit() {
+    let (hub, _vault, _dir) = hub_with_vault();
+    let reg = builtin_registry();
+    let op = operator();
+    let dev = agent("builder-1");
+
+    // Seed 2 entities, 2 org memory notes, 2 wiki pages, and >= 2 KG ledger events.
+    reg.call(&hub, &dev, "kg_entity_upsert", json!({ "class": "Service", "label": "Alpha" })).await.unwrap();
+    reg.call(&hub, &dev, "kg_entity_upsert", json!({ "class": "Service", "label": "Beta" })).await.unwrap();
+    reg.call(
+        &hub,
+        &dev,
+        "memory_save",
+        json!({ "title": "Note One", "content": "First note", "visibility": "org" }),
+    )
+    .await
+    .unwrap();
+    reg.call(
+        &hub,
+        &dev,
+        "memory_save",
+        json!({ "title": "Note Two", "content": "Second note", "visibility": "org" }),
+    )
+    .await
+    .unwrap();
+    reg.call(&hub, &op, "vault_write", json!({ "path": "Wiki/One.md", "content": "# One\n\nBody 1\n" }))
+        .await
+        .unwrap();
+    reg.call(&hub, &op, "vault_write", json!({ "path": "Wiki/Two.md", "content": "# Two\n\nBody 2\n" }))
+        .await
+        .unwrap();
+
+    // Uncapped export reports `truncated = false` and omits `x-ua-truncated` in root `index.md`.
+    let full = reg.call(&hub, &dev, "kg_export", json!({ "format": "okf" })).await.unwrap();
+    assert_eq!(full["truncated"], false, "full={full}");
+    assert_eq!(full["document"]["truncated"], false);
+    assert!(!full["document"]["files"]["index.md"].as_str().unwrap().contains("x-ua-truncated"));
+
+    // Capped export (`max_entities = 1`, `max_notes = 1`, `max_wiki_pages = 1`, `max_log_entries = 1`,
+    // plus `as_of`) reports every truncated section explicitly and marks root `index.md`.
+    let capped = reg
+        .call(
+            &hub,
+            &dev,
+            "kg_export",
+            json!({
+                "format": "okf",
+                "max_entities": 1,
+                "max_notes": 1,
+                "max_wiki_pages": 1,
+                "max_log_entries": 1,
+                "as_of": "2099-01-01T00:00:00Z"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(capped["truncated"], true, "capped={capped}");
+    assert_eq!(capped["document"]["truncated"], true);
+    let tr = &capped["document"]["truncation"];
+    assert_eq!(tr["graph"], true, "tr={tr}");
+    assert_eq!(tr["notes"], true, "tr={tr}");
+    assert_eq!(tr["wiki_pages"], true, "tr={tr}");
+    assert_eq!(tr["log_entries"], true, "tr={tr}");
+    assert_eq!(tr["as_of_note_window"], true, "tr={tr}");
+    let root_idx = capped["document"]["files"]["index.md"].as_str().unwrap();
+    assert!(root_idx.contains("x-ua-truncated:"), "root index.md must carry x-ua-truncated: {root_idx}");
+
+    // Bundle still validates cleanly even when truncated.
+    let errs = ua_graph::okf::validate_okf_bundle(&bundle_files(&capped));
+    assert!(errs.is_empty(), "truncated OKF bundle failed validation: {errs:?}");
+}

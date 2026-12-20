@@ -686,6 +686,12 @@ pub struct KgExportArgs {
     pub max_entities: Option<usize>,
     /// Maximum facts to export, 1-10000 (default 2000).
     pub max_facts: Option<usize>,
+    /// OKF only: maximum visible memory notes to export into `notes/`, 1-199 (default 199).
+    pub max_notes: Option<usize>,
+    /// OKF only: maximum visible indexed Wiki pages to export into `wiki/`, 1-200 (default 200).
+    pub max_wiki_pages: Option<usize>,
+    /// OKF only: maximum visible KG ledger entries to export into `log.md`, 1-200 (default 200).
+    pub max_log_entries: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -841,6 +847,10 @@ async fn handle_export(ctx: ToolCtx, a: KgExportArgs) -> UaResult<Value> {
                 a.class.is_none(),
                 a.as_of.as_deref(),
                 a.include_proposed,
+                a.max_entities,
+                a.max_notes,
+                a.max_wiki_pages,
+                a.max_log_entries,
             )
             .await?,
         )
@@ -870,6 +880,7 @@ async fn handle_export(ctx: ToolCtx, a: KgExportArgs) -> UaResult<Value> {
         .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn collect_okf_supplement(
     ctx: &ToolCtx,
     org_id: &str,
@@ -877,10 +888,28 @@ async fn collect_okf_supplement(
     include_docs: bool,
     as_of: Option<&str>,
     include_proposed: bool,
+    max_entities: Option<usize>,
+    max_notes: Option<usize>,
+    max_wiki_pages: Option<usize>,
+    max_log_entries: Option<usize>,
 ) -> UaResult<OkfBundleSupplement> {
+    use ua_graph::okf::{
+        DEFAULT_OKF_MAX_EDGES_PER_NODE, DEFAULT_OKF_MAX_ENTITY_EDGES_SCAN, DEFAULT_OKF_MAX_LOG_ENTRIES,
+        DEFAULT_OKF_MAX_NOTES, DEFAULT_OKF_MAX_WIKI_PAGES,
+    };
+
     let mut supplement = OkfBundleSupplement::default();
+    let note_cap = max_notes.unwrap_or(DEFAULT_OKF_MAX_NOTES).clamp(1, DEFAULT_OKF_MAX_NOTES);
+    let wiki_cap = max_wiki_pages.unwrap_or(DEFAULT_OKF_MAX_WIKI_PAGES).clamp(1, DEFAULT_OKF_MAX_WIKI_PAGES);
+    let log_cap =
+        max_log_entries.unwrap_or(DEFAULT_OKF_MAX_LOG_ENTRIES).clamp(1, DEFAULT_OKF_MAX_LOG_ENTRIES);
+    let entity_scan_cap =
+        max_entities.unwrap_or(DEFAULT_OKF_MAX_ENTITY_EDGES_SCAN).clamp(1, DEFAULT_OKF_MAX_ENTITY_EDGES_SCAN);
+    let has_as_of = as_of.map(str::trim).is_some_and(|s| !s.is_empty());
 
     // 1. Collect visible memory notes (strictly scoped via ReadScope, count_access = false).
+    //    Probe with `note_cap + 1` (at most 200, within `search::list`'s 1..=200 clamp)
+    //    so overflow is detected explicitly rather than silently dropped.
     if include_docs {
         let mem_scope = ua_memory::scope::ReadScope::resolve(ctx.hub.db(), &ctx.caller).await?;
         let listed = ua_memory::search::list(
@@ -889,7 +918,7 @@ async fn collect_okf_supplement(
             &mem_scope,
             ua_memory::search::ListRequest {
                 tag: None,
-                limit: Some(200),
+                limit: Some((note_cap + 1) as i64),
                 include_expired: false,
                 author: None,
                 tags: None,
@@ -898,7 +927,13 @@ async fn collect_okf_supplement(
         )
         .await?;
         if let Some(items) = listed.get("items").and_then(Value::as_array) {
-            for item in items {
+            if items.len() > note_cap {
+                supplement.truncation.notes = true;
+                if has_as_of {
+                    supplement.truncation.as_of_note_window = true;
+                }
+            }
+            for item in items.iter().take(note_cap) {
                 let Some(id) = item.get("id").and_then(Value::as_str) else { continue };
                 let full = match ua_memory::search::get(
                     ctx.hub.db(),
@@ -989,12 +1024,13 @@ async fn collect_okf_supplement(
     let note_ids: Vec<String> = supplement.notes.iter().map(|n| n.id.clone()).collect();
     let event_reader = crate::families::events::EventReader::new(ctx.hub.cfg(), &ctx.caller);
 
-    let (entity_edges, note_edges_map, wiki_nodes, log_entries) = ctx
+    let (entity_edges, note_edges_map, wiki_nodes, log_entries, db_trunc) = ctx
         .hub
         .db()
         .read_mut_async(move |conn| {
             use ua_store::graph::{AdjacencyQuery, EdgeDirection, EdgeFilter, GraphRead, SqliteGraph};
 
+            let mut trunc = ua_graph::okf::OkfTruncation::default();
             let edge_kinds = vec![
                 "supersedes".to_string(),
                 "contradicts".to_string(),
@@ -1008,7 +1044,12 @@ async fn collect_okf_supplement(
             // Visible entity non-fact edges (strictly per-link filtered by VisibilityScope).
             let mut entity_edges: std::collections::BTreeMap<String, Vec<OkfTypedEdgeInput>> =
                 std::collections::BTreeMap::new();
-            let entities = ua_store::kg::list_visible_entities(conn, &org, &scope_owned, 5_000)?;
+            let mut entities =
+                ua_store::kg::list_visible_entities(conn, &org, &scope_owned, entity_scan_cap + 1)?;
+            if entities.len() > entity_scan_cap {
+                entities.truncate(entity_scan_cap);
+                trunc.entity_edges = true;
+            }
             let mut visible_node_ids: std::collections::HashSet<String> =
                 std::collections::HashSet::with_capacity(entities.len());
             let mut visible_ext_ids: std::collections::HashSet<String> =
@@ -1018,7 +1059,7 @@ async fn collect_okf_supplement(
                 for ent in &entities {
                     visible_node_ids.insert(ent.node.id.clone());
                     visible_ext_ids.insert(ent.node.external_id.clone());
-                    let adj = repo.adjacent_edges(&AdjacencyQuery {
+                    let mut adj = repo.adjacent_edges(&AdjacencyQuery {
                         org_id: org.clone(),
                         node_id: ent.node.id.clone(),
                         direction: EdgeDirection::Out,
@@ -1029,9 +1070,13 @@ async fn collect_okf_supplement(
                             include_proposed,
                         },
                         scope: scope_owned.clone(),
-                        limit: 100,
+                        limit: DEFAULT_OKF_MAX_EDGES_PER_NODE + 1,
                         cursor: None,
                     })?;
+                    if adj.len() > DEFAULT_OKF_MAX_EDGES_PER_NODE {
+                        adj.truncate(DEFAULT_OKF_MAX_EDGES_PER_NODE);
+                        trunc.entity_edges = true;
+                    }
                     if !adj.is_empty() {
                         let list = adj
                             .into_iter()
@@ -1054,7 +1099,7 @@ async fn collect_okf_supplement(
                 let mut repo = SqliteGraph::new(conn);
                 for nid in &note_ids {
                     if let Some(node) = repo.get_node_by_external(&org, "memory_note", nid, &scope_owned)? {
-                        let adj = repo.adjacent_edges(&AdjacencyQuery {
+                        let mut adj = repo.adjacent_edges(&AdjacencyQuery {
                             org_id: org.clone(),
                             node_id: node.id,
                             direction: EdgeDirection::Out,
@@ -1065,9 +1110,13 @@ async fn collect_okf_supplement(
                                 include_proposed,
                             },
                             scope: scope_owned.clone(),
-                            limit: 100,
+                            limit: DEFAULT_OKF_MAX_EDGES_PER_NODE + 1,
                             cursor: None,
                         })?;
+                        if adj.len() > DEFAULT_OKF_MAX_EDGES_PER_NODE {
+                            adj.truncate(DEFAULT_OKF_MAX_EDGES_PER_NODE);
+                            trunc.note_edges = true;
+                        }
                         if !adj.is_empty() {
                             let list = adj
                                 .into_iter()
@@ -1089,7 +1138,7 @@ async fn collect_okf_supplement(
             if include_docs && org == ua_core::DEFAULT_ORG {
                 let raw_vault_nodes = ua_store::kg::live_vault_note_nodes(conn, ua_core::DEFAULT_ORG)?;
                 let mut repo = SqliteGraph::new(conn);
-                for vn in raw_vault_nodes.into_iter().take(200) {
+                for vn in raw_vault_nodes {
                     let Some(node) = repo.get_node_by_external(
                         ua_core::DEFAULT_ORG,
                         "vault_note",
@@ -1099,7 +1148,11 @@ async fn collect_okf_supplement(
                     else {
                         continue;
                     };
-                    let adj = repo.adjacent_edges(&AdjacencyQuery {
+                    if wiki_nodes.len() >= wiki_cap {
+                        trunc.wiki_pages = true;
+                        break;
+                    }
+                    let mut adj = repo.adjacent_edges(&AdjacencyQuery {
                         org_id: ua_core::DEFAULT_ORG.to_string(),
                         node_id: node.id.clone(),
                         direction: EdgeDirection::Out,
@@ -1110,9 +1163,13 @@ async fn collect_okf_supplement(
                             include_proposed,
                         },
                         scope: scope_owned.clone(),
-                        limit: 100,
+                        limit: DEFAULT_OKF_MAX_EDGES_PER_NODE + 1,
                         cursor: None,
                     })?;
+                    if adj.len() > DEFAULT_OKF_MAX_EDGES_PER_NODE {
+                        adj.truncate(DEFAULT_OKF_MAX_EDGES_PER_NODE);
+                        trunc.wiki_edges = true;
+                    }
                     let edges = adj
                         .into_iter()
                         .map(|a| OkfTypedEdgeInput {
@@ -1130,6 +1187,7 @@ async fn collect_okf_supplement(
             // Org-scoped KG ledger events for `log.md` via EventReader, strictly
             // scoped to `org` and hiding any event touching a node/entity outside
             // the caller's visibility.
+            let raw_log_limit = (log_cap + 1).clamp(201, 1000);
             let page = event_reader.query(
                 conn,
                 &ua_store::ledger::EventQuery {
@@ -1140,10 +1198,11 @@ async fn collect_okf_supplement(
                     after_seq: None,
                     originator: None,
                     item_id: None,
-                    limit: Some(200),
+                    limit: Some(raw_log_limit),
                     with_liveness: false,
                 },
             )?;
+            let raw_hit_cap = page.events.len() >= raw_log_limit;
             let mut log_entries: Vec<OkfLogEntry> = Vec::new();
             let mut repo = SqliteGraph::new(conn);
             for ev in page.events {
@@ -1174,7 +1233,9 @@ async fn collect_okf_supplement(
                     }
                     if all_visible && let Some(ext) = ev.payload.get("external_id").and_then(Value::as_str) {
                         checked_any = true;
-                        if !visible_ext_ids.contains(ext) {
+                        if !visible_ext_ids.contains(ext)
+                            && repo.get_node_by_external(&org, "entity", ext, &scope_owned)?.is_none()
+                        {
                             all_visible = false;
                         }
                     }
@@ -1184,6 +1245,10 @@ async fn collect_okf_supplement(
                     {
                         continue;
                     }
+                }
+                if log_entries.len() >= log_cap {
+                    trunc.log_entries = true;
+                    break;
                 }
                 let summary = ev
                     .payload
@@ -1201,13 +1266,21 @@ async fn collect_okf_supplement(
                     actor: ev.originator,
                 });
             }
+            if raw_hit_cap {
+                trunc.log_entries = true;
+            }
 
-            Ok((entity_edges, note_edges_map, wiki_nodes, log_entries))
+            Ok((entity_edges, note_edges_map, wiki_nodes, log_entries, trunc))
         })
         .await?;
 
     supplement.entity_edges = entity_edges;
     supplement.log_entries = log_entries;
+    supplement.truncation.entity_edges |= db_trunc.entity_edges;
+    supplement.truncation.note_edges |= db_trunc.note_edges;
+    supplement.truncation.wiki_pages |= db_trunc.wiki_pages;
+    supplement.truncation.wiki_edges |= db_trunc.wiki_edges;
+    supplement.truncation.log_entries |= db_trunc.log_entries;
     for note in &mut supplement.notes {
         if let Some(edges) = note_edges_map.get(&note.id) {
             note.edges = edges.clone();

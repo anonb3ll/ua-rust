@@ -659,15 +659,18 @@ pub fn export_graph(conn: &Connection, req: ExportRequest) -> UaResult<ExportRes
             counts,
             truncated: snap.truncated,
         }),
-        ExportFormat::Okf => Ok(ExportResult {
-            format: req.format.as_str().to_string(),
-            content_type: req.format.content_type().to_string(),
-            adapter_version: Some(OKF_ADAPTER_VERSION.to_string()),
-            document: Some(OkfAdapterV03::render(&snap, req.okf_supplement.as_ref())),
-            text: None,
-            counts,
-            truncated: snap.truncated,
-        }),
+        ExportFormat::Okf => {
+            let sup_truncated = req.okf_supplement.as_ref().is_some_and(|s| s.truncation.any());
+            Ok(ExportResult {
+                format: req.format.as_str().to_string(),
+                content_type: req.format.content_type().to_string(),
+                adapter_version: Some(OKF_ADAPTER_VERSION.to_string()),
+                document: Some(OkfAdapterV03::render(&snap, req.okf_supplement.as_ref())),
+                text: None,
+                counts,
+                truncated: snap.truncated || sup_truncated,
+            })
+        }
     }
 }
 
