@@ -1581,12 +1581,14 @@ pub fn assert_or_attach_episode_fact(
         if object.node.id == subject.node.id {
             return Err(invalid_endpoint("a fact cannot relate an entity to itself"));
         }
-        if let Some(existing) =
-            kg::find_live_fact_edge(tx, org_id, &subject.node.id, &object.node.id, &predicate.id)?
-        {
-            if !fact_visible(tx, org_id, Some(&existing), None, &req.scope)? {
-                return Ok(EpisodeFactWrite::SkippedHidden);
-            }
+        if let Some(existing) = kg::find_visible_live_fact_edge(
+            tx,
+            org_id,
+            &subject.node.id,
+            &object.node.id,
+            &predicate.id,
+            &req.scope,
+        )? {
             let (prepared, _, _) = prepare_sources(&req.sources)?;
             let now = ua_core::time::now();
             let mut added = false;
@@ -1601,6 +1603,9 @@ pub fn assert_or_attach_episode_fact(
                 source_added: added,
             });
         }
+        if kg::find_live_fact_edge(tx, org_id, &subject.node.id, &object.node.id, &predicate.id)?.is_some() {
+            return Ok(EpisodeFactWrite::SkippedHidden);
+        }
     } else if let Some(val) = &req.value {
         if req.object.is_some() {
             return Err(invalid_endpoint(format!(
@@ -1611,10 +1616,9 @@ pub fn assert_or_attach_episode_fact(
         let datatype = predicate.range_datatype.as_deref().unwrap_or("string");
         validate_literal(datatype, val)?;
         let vj = serde_json::to_string(val)?;
-        if let Some(existing) = kg::find_live_literal(tx, org_id, &subject.node.id, &predicate.id, &vj)? {
-            if !fact_visible(tx, org_id, None, Some(&existing), &req.scope)? {
-                return Ok(EpisodeFactWrite::SkippedHidden);
-            }
+        if let Some(existing) =
+            kg::find_visible_live_literal(tx, org_id, &subject.node.id, &predicate.id, &vj, &req.scope)?
+        {
             let (prepared, _, _) = prepare_sources(&req.sources)?;
             let now = ua_core::time::now();
             let mut added = false;
@@ -1628,6 +1632,9 @@ pub fn assert_or_attach_episode_fact(
                 kind: "literal",
                 source_added: added,
             });
+        }
+        if kg::find_live_literal(tx, org_id, &subject.node.id, &predicate.id, &vj)?.is_some() {
+            return Ok(EpisodeFactWrite::SkippedHidden);
         }
     }
 

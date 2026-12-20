@@ -290,7 +290,7 @@ fn resolve_entity_for_episode(
     aliases: &[String],
     keys: &[String],
     writer: &EntityWriter,
-) -> UaResult<(String, bool)> {
+) -> UaResult<(String, String, bool)> {
     let is_org = req.visibility == Visibility::Org;
     let (use_aliases, use_keys) = if is_org {
         (aliases.to_vec(), keys.to_vec())
@@ -316,7 +316,7 @@ fn resolve_entity_for_episode(
         if org_matches.len() == 1 {
             // Exact match to one org-visible entity: reference it read-only
             // without mutating its aliases or keys.
-            return Ok((org_matches[0].clone(), false));
+            return Ok((org_matches[0].clone(), class.to_string(), false));
         }
         let mut combined = aliases.to_vec();
         for k in keys {
@@ -347,7 +347,73 @@ fn resolve_entity_for_episode(
             max_nodes_per_org: req.max_nodes_per_org,
         },
     )?;
-    Ok((res.entity.id, res.created))
+    Ok((res.entity.id, res.entity.class, res.created))
+}
+
+struct PredicateMeta {
+    domain: String,
+    range_class: Option<String>,
+    range_datatype: Option<String>,
+}
+
+fn push_by_name(
+    by_name: &mut HashMap<String, Vec<(String, String)>>,
+    norm_name: String,
+    class: &str,
+    entity_id: &str,
+) {
+    let entries = by_name.entry(norm_name).or_default();
+    if !entries.iter().any(|(c, id)| c == class && id == entity_id) {
+        entries.push((class.to_string(), entity_id.to_string()));
+    }
+}
+
+/// Resolve an entity candidate for `norm_name` taking predicate domain/range
+/// class compatibility into account so same-label entities in different classes
+/// resolve to the matching class instead of skipping facts (#3180).
+fn resolve_candidate_for_class(
+    tx: &WriteTx<'_>,
+    org_id: &str,
+    norm_name: &str,
+    preferred_class: Option<&str>,
+    expected_class: Option<&str>,
+    by_class_name: &HashMap<(String, String), String>,
+    by_name: &HashMap<String, Vec<(String, String)>>,
+) -> UaResult<Option<String>> {
+    if let Some(pref) = preferred_class
+        && let Some(id) = by_class_name.get(&(pref.to_string(), norm_name.to_string()))
+        && match expected_class {
+            Some(exp) => ontology::is_subclass_of(tx, org_id, pref, exp)?,
+            None => true,
+        }
+    {
+        return Ok(Some(id.clone()));
+    }
+    let Some(candidates) = by_name.get(norm_name) else {
+        return Ok(None);
+    };
+    let mut exact_pref: Option<&str> = None;
+    let mut exact_exp: Option<&str> = None;
+    let mut first_compat: Option<&str> = None;
+    for (cand_class, cand_id) in candidates {
+        let compat = match expected_class {
+            Some(exp) => ontology::is_subclass_of(tx, org_id, cand_class, exp)?,
+            None => true,
+        };
+        if !compat {
+            continue;
+        }
+        if exact_pref.is_none() && preferred_class.is_some_and(|p| cand_class == p) {
+            exact_pref = Some(cand_id.as_str());
+        }
+        if exact_exp.is_none() && expected_class.is_some_and(|e| cand_class == e) {
+            exact_exp = Some(cand_id.as_str());
+        }
+        if first_compat.is_none() {
+            first_compat = Some(cand_id.as_str());
+        }
+    }
+    Ok(exact_pref.or(exact_exp).or(first_compat).map(str::to_string))
 }
 
 /// Count `(live_facts_total, would_close_count)` for facts currently backed by
@@ -493,9 +559,16 @@ pub fn ingest_episode(tx: &mut WriteTx<'_>, req: IngestEpisodeRequest) -> UaResu
         },
     )?;
     let mut extra_predicates: Vec<PredicateHint> = Vec::new();
-    let mut pred_datatypes: HashMap<String, Option<String>> = HashMap::new();
+    let mut pred_meta: HashMap<String, PredicateMeta> = HashMap::new();
     for p in &ont.predicates {
-        pred_datatypes.insert(p.name.clone(), p.range_datatype.clone());
+        pred_meta.insert(
+            p.name.trim().to_ascii_lowercase(),
+            PredicateMeta {
+                domain: p.domain.clone(),
+                range_class: p.range_class.clone(),
+                range_datatype: p.range_datatype.clone(),
+            },
+        );
         if p.source != "core" {
             extra_predicates.push(PredicateHint {
                 name: p.name.clone(),
@@ -649,10 +722,10 @@ pub fn ingest_episode(tx: &mut WriteTx<'_>, req: IngestEpisodeRequest) -> UaResu
     let mut entities_resolved = 0usize;
     let mut entities_created = 0usize;
     let mut by_class_name: HashMap<(String, String), String> = HashMap::new();
-    let mut by_name: HashMap<String, String> = HashMap::new();
+    let mut by_name: HashMap<String, Vec<(String, String)>> = HashMap::new();
 
     for ent in &extracted.entities {
-        let (eid, created) = resolve_entity_for_episode(
+        let (eid, resolved_class, created) = resolve_entity_for_episode(
             tx,
             &req,
             &ent.class,
@@ -666,16 +739,16 @@ pub fn ingest_episode(tx: &mut WriteTx<'_>, req: IngestEpisodeRequest) -> UaResu
             entities_created += 1;
         }
         let norm_label = entity::normalize(&ent.label);
-        by_class_name.insert((ent.class.clone(), norm_label.clone()), eid.clone());
-        by_name.entry(norm_label).or_insert_with(|| eid.clone());
+        by_class_name.insert((resolved_class.clone(), norm_label.clone()), eid.clone());
+        push_by_name(&mut by_name, norm_label, &resolved_class, &eid);
         for a in &ent.aliases {
             let na = entity::normalize(a);
-            by_class_name.entry((ent.class.clone(), na.clone())).or_insert_with(|| eid.clone());
-            by_name.entry(na).or_insert_with(|| eid.clone());
+            by_class_name.entry((resolved_class.clone(), na.clone())).or_insert_with(|| eid.clone());
+            push_by_name(&mut by_name, na, &resolved_class, &eid);
         }
         for k in &ent.keys {
             let nk = entity::normalize(k);
-            by_name.entry(nk).or_insert_with(|| eid.clone());
+            push_by_name(&mut by_name, nk, &resolved_class, &eid);
         }
     }
 
@@ -691,38 +764,60 @@ pub fn ingest_episode(tx: &mut WriteTx<'_>, req: IngestEpisodeRequest) -> UaResu
     let mut facts_skipped = 0usize;
 
     for f in &extracted.facts {
+        let pred_key = f.predicate.trim().to_ascii_lowercase();
+        let pred = pred_meta.get(&pred_key);
+        let expected_domain = pred.map(|p| p.domain.as_str());
         let norm_subj = entity::normalize(&f.subject_label);
-        let Some(subject_id) = by_name.get(&norm_subj).cloned() else {
+        let Some(subject_id) = resolve_candidate_for_class(
+            tx,
+            org_id,
+            &norm_subj,
+            Some(f.subject_class.as_str()),
+            expected_domain,
+            &by_class_name,
+            &by_name,
+        )?
+        else {
             facts_skipped += 1;
             continue;
         };
         let (object_id, literal_val) = match &f.object {
             FactObject::Entity { class, label, key } => {
                 let norm_obj = entity::normalize(label);
-                let existing = by_class_name
-                    .get(&(class.clone(), norm_obj.clone()))
-                    .or_else(|| by_name.get(&norm_obj))
-                    .cloned();
+                let expected_range = pred.and_then(|p| p.range_class.as_deref());
+                let existing = resolve_candidate_for_class(
+                    tx,
+                    org_id,
+                    &norm_obj,
+                    Some(class.as_str()),
+                    expected_range,
+                    &by_class_name,
+                    &by_name,
+                )?;
                 let oid = match existing {
                     Some(id) => id,
                     None => {
+                        let target_class = match expected_range {
+                            Some(exp) if !ontology::is_subclass_of(tx, org_id, class, exp)? => exp,
+                            _ => class.as_str(),
+                        };
                         let keys_slice: Vec<String> = key.iter().cloned().collect();
                         match resolve_entity_for_episode(
                             tx,
                             &req,
-                            class,
+                            target_class,
                             label,
                             &[],
                             &keys_slice,
                             &ent_writer,
                         ) {
-                            Ok((id, created)) => {
+                            Ok((id, resolved_class, created)) => {
                                 entities_resolved += 1;
                                 if created {
                                     entities_created += 1;
                                 }
-                                by_class_name.insert((class.clone(), norm_obj.clone()), id.clone());
-                                by_name.entry(norm_obj).or_insert_with(|| id.clone());
+                                by_class_name.insert((resolved_class.clone(), norm_obj.clone()), id.clone());
+                                push_by_name(&mut by_name, norm_obj, &resolved_class, &id);
                                 id
                             }
                             Err(_) => {
@@ -739,7 +834,7 @@ pub fn ingest_episode(tx: &mut WriteTx<'_>, req: IngestEpisodeRequest) -> UaResu
                 (Some(oid), None)
             }
             FactObject::Literal { value } => {
-                let dt = pred_datatypes.get(&f.predicate).and_then(|d| d.as_deref()).unwrap_or("string");
+                let dt = pred.and_then(|p| p.range_datatype.as_deref()).unwrap_or("string");
                 (None, Some(coerce_literal_value(dt, value)))
             }
         };

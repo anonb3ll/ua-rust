@@ -1821,6 +1821,52 @@ pub fn find_live_fact_edge(
     Ok(stmt.query_row(params![org_id, src_id, dst_id, predicate_id], fact_edge_row).optional()?)
 }
 
+/// The live (`valid_to IS NULL`) entity-valued fact between `src`, `dst` and
+/// `predicate` in `org_id` whose endpoints and live-source episodes are
+/// visible under `scope` (#3180).
+pub fn find_visible_live_fact_edge(
+    conn: &Connection,
+    org_id: &str,
+    src_id: &str,
+    dst_id: &str,
+    predicate_id: &str,
+    scope: &crate::graph::VisibilityScope,
+) -> UaResult<Option<KgFactEdgeRow>> {
+    let sql = "SELECT e.id, e.org_id, e.src_id, e.dst_id, e.state, e.predicate_id, e.world_from, e.world_to, \
+         e.valid_from, e.valid_to, e.confidence, e.asserted_by, e.asserted_by_kind, e.source_kind, \
+         e.source_ref, e.meta_json, e.asserted_at \
+         FROM graph_edges e \
+         JOIN graph_nodes s ON s.org_id = e.org_id AND s.id = e.src_id AND s.kind = 'entity' \
+         AND s.archived_at IS NULL AND (s.visibility = 'org' \
+             OR (s.visibility = 'private' AND s.owner_type = ?5 AND s.owner_id = ?6) \
+             OR (s.visibility = 'team' AND s.team_id IN (SELECT value FROM json_each(?7)))) \
+         JOIN graph_nodes o ON o.org_id = e.org_id AND o.id = e.dst_id AND o.kind = 'entity' \
+         AND o.archived_at IS NULL AND (o.visibility = 'org' \
+             OR (o.visibility = 'private' AND o.owner_type = ?5 AND o.owner_id = ?6) \
+             OR (o.visibility = 'team' AND o.team_id IN (SELECT value FROM json_each(?7)))) \
+         WHERE e.org_id = ?1 AND e.kind = 'fact' AND e.src_id = ?2 AND e.dst_id = ?3 AND e.predicate_id = ?4 \
+         AND e.valid_to IS NULL \
+         AND (SELECT CASE \
+             WHEN COUNT(*) = 0 THEN 1 \
+             WHEN SUM(CASE WHEN src.closed_at IS NULL THEN 1 ELSE 0 END) > 0 \
+                 THEN MAX(CASE WHEN src.closed_at IS NULL AND ep.id IS NOT NULL THEN 1 ELSE 0 END) \
+             ELSE MAX(CASE WHEN ep.id IS NOT NULL THEN 1 ELSE 0 END) \
+         END \
+         FROM graph_edge_sources src \
+         LEFT JOIN graph_nodes ep ON ep.org_id = src.org_id AND ep.id = src.episode_id \
+           AND ep.kind = 'episode' AND ep.archived_at IS NULL \
+           AND (ep.visibility = 'org' \
+               OR (ep.visibility = 'private' AND ep.owner_type = ?5 AND ep.owner_id = ?6) \
+               OR (ep.visibility = 'team' AND ep.team_id IN (SELECT value FROM json_each(?7)))) \
+         WHERE src.org_id = e.org_id AND src.edge_id = e.id) = 1 \
+         ORDER BY e.valid_from, e.id LIMIT 1";
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let mut stmt = conn.prepare_cached(sql)?;
+    Ok(stmt
+        .query_row(params![org_id, src_id, dst_id, predicate_id, owner_type, owner_id, teams], fact_edge_row)
+        .optional()?)
+}
+
 /// Live active entity-valued facts of `src` and `predicate` in `org_id`, by
 /// record time.
 pub fn live_active_fact_edges(
@@ -1975,6 +2021,51 @@ pub fn find_live_literal(
     );
     let mut stmt = conn.prepare_cached(&sql)?;
     Ok(stmt.query_row(params![org_id, node_id, predicate_id, value_json], literal_row).optional()?)
+}
+
+/// The live (`valid_to IS NULL`) literal fact of `node`, `predicate` and
+/// `value_json` in `org_id` whose subject and live-source episodes are visible
+/// under `scope` (#3180).
+pub fn find_visible_live_literal(
+    conn: &Connection,
+    org_id: &str,
+    node_id: &str,
+    predicate_id: &str,
+    value_json: &str,
+    scope: &crate::graph::VisibilityScope,
+) -> UaResult<Option<KgLiteralRow>> {
+    let sql = "SELECT l.id, l.org_id, l.node_id, l.predicate_id, l.value_json, l.world_from, l.world_to, \
+         l.valid_from, l.valid_to, l.confidence, l.state, l.asserted_by, l.asserted_by_kind, l.source_kind, \
+         l.source_ref, l.meta_json, l.created_at, l.updated_at \
+         FROM kg_literals l \
+         JOIN graph_nodes n ON n.org_id = l.org_id AND n.id = l.node_id AND n.kind = 'entity' \
+         AND n.archived_at IS NULL AND (n.visibility = 'org' \
+             OR (n.visibility = 'private' AND n.owner_type = ?5 AND n.owner_id = ?6) \
+             OR (n.visibility = 'team' AND n.team_id IN (SELECT value FROM json_each(?7)))) \
+         WHERE l.org_id = ?1 AND l.node_id = ?2 AND l.predicate_id = ?3 AND l.value_json = ?4 \
+         AND l.valid_to IS NULL \
+         AND (SELECT CASE \
+             WHEN COUNT(*) = 0 THEN 1 \
+             WHEN SUM(CASE WHEN src.closed_at IS NULL THEN 1 ELSE 0 END) > 0 \
+                 THEN MAX(CASE WHEN src.closed_at IS NULL AND ep.id IS NOT NULL THEN 1 ELSE 0 END) \
+             ELSE MAX(CASE WHEN ep.id IS NOT NULL THEN 1 ELSE 0 END) \
+         END \
+         FROM graph_edge_sources src \
+         LEFT JOIN graph_nodes ep ON ep.org_id = src.org_id AND ep.id = src.episode_id \
+           AND ep.kind = 'episode' AND ep.archived_at IS NULL \
+           AND (ep.visibility = 'org' \
+               OR (ep.visibility = 'private' AND ep.owner_type = ?5 AND ep.owner_id = ?6) \
+               OR (ep.visibility = 'team' AND ep.team_id IN (SELECT value FROM json_each(?7)))) \
+         WHERE src.org_id = l.org_id AND src.literal_id = l.id) = 1 \
+         ORDER BY l.valid_from, l.id LIMIT 1";
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let mut stmt = conn.prepare_cached(sql)?;
+    Ok(stmt
+        .query_row(
+            params![org_id, node_id, predicate_id, value_json, owner_type, owner_id, teams],
+            literal_row,
+        )
+        .optional()?)
 }
 
 /// Live active literal facts of `node` and `predicate` in `org_id`.
