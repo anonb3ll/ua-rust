@@ -122,6 +122,8 @@ enum Cmd {
     Evidence(ops::evidence::EvidenceArgs),
     /// Manage memory subsystem assets (pinned local embedding models).
     Memory(ops::memory_models::MemoryArgs),
+    /// Knowledge-graph operations (`ingest`, `search`, `export`, `import`, `bench`).
+    Kg(ops::kg::KgArgs),
     /// Take a verified, consistent SQLite snapshot of the hub database (safe while serving).
     Backup(ops::backup::BackupArgs),
     /// Verify and atomically restore a hub database snapshot (requires hub to be stopped).
@@ -657,6 +659,10 @@ async fn run_cmd(
         // Local transcript measurement and Stop/SessionEnd usage hook: reads
         // local session stores and posts over HTTP MCP; never locks hub DB.
         Cmd::Usage(args) => ops::usage::run(args).await,
+        // `ua kg bench` runs on a throwaway scratch hub: no hub lock, no open.
+        Cmd::Kg(ops::kg::KgArgs { cmd: ops::kg::KgCmd::Bench { fixture, out, force }, .. }) => {
+            Ok(ops::kg::run_bench(fixture, out, force).await)
+        }
         // Offline evidence commands never touch the hub database: no lock, no
         // open, no migration. A signing key must not require a hub to exist.
         Cmd::Evidence(ops::evidence::EvidenceArgs {
@@ -1036,6 +1042,7 @@ async fn run_cmd(
                             }
                         }
                         Cmd::Memory(args) => ops::memory_models::run_with_hub(&hub, args)?,
+                        Cmd::Kg(args) => return ops::kg::run_with_hub(&state, args).await,
                         Cmd::Init(_)
                         | Cmd::Doctor(_)
                         | Cmd::Org(_)
