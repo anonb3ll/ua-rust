@@ -734,6 +734,30 @@ fn review_event_payload(
     }
 }
 
+/// Whether the fact with `fact_id` (an edge or literal fact) is visible to
+/// `scope`: both endpoints (or the literal's subject) must be visible, and a
+/// fact with source rows must have at least one visible source. Unknown ids
+/// are hidden. Used by adapters that must not leak ledger events about facts
+/// the caller cannot read.
+pub fn fact_visible_by_id(
+    conn: &Connection,
+    org_id: &str,
+    fact_id: &str,
+    scope: &VisibilityScope,
+) -> UaResult<bool> {
+    let fact_id = fact_id.trim();
+    if fact_id.is_empty() {
+        return Ok(false);
+    }
+    if let Some(edge) = kg::fetch_fact_edge(conn, org_id, fact_id)? {
+        return fact_visible(conn, org_id, Some(&edge), None, scope);
+    }
+    if let Some(literal) = kg::fetch_literal(conn, org_id, fact_id)? {
+        return fact_visible(conn, org_id, None, Some(&literal), scope);
+    }
+    Ok(false)
+}
+
 /// Assert a fact, its sources, and its invalidation or contradiction routes,
 /// inside the caller's write transaction.
 pub fn assert_fact(tx: &mut WriteTx<'_>, req: AssertFactRequest) -> UaResult<AssertOutcome> {

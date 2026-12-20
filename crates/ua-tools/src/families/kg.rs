@@ -39,6 +39,7 @@ use ua_graph::ingest::{
 };
 use ua_graph::interchange::{self, ExportFormat, ExportRequest, ImportFormat, ImportPayload, ImportRequest};
 use ua_graph::merge::{self, MergeRequest, UnmergeRequest};
+use ua_graph::okf::{OkfBundleSupplement, OkfLogEntry, OkfNoteInput, OkfTypedEdgeInput, OkfWikiInput};
 use ua_graph::ontology::{
     self, Cardinality, ClassDraft, DefinitionKind, Lifecycle, ListFilter, PredicateDraft, Writer,
 };
@@ -1230,7 +1231,7 @@ pub struct KgEntityTimelineArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct KgExportArgs {
-    /// Output format: `jsonld` (default), `ossie_json`, `ossie_yaml` (Apache Ossie 0.1.1 vocabulary), or `turtle` (export-only).
+    /// Output format: `jsonld` (default), `ossie_json`, `ossie_yaml` (Apache Ossie 0.1.1 vocabulary), `turtle` (export-only), or `okf` (Open Knowledge Format v0.3 bundle).
     pub format: Option<String>,
     /// Optional published class name; scopes export to that class and its subclasses.
     pub class: Option<String>,
@@ -1245,14 +1246,20 @@ pub struct KgExportArgs {
     pub max_entities: Option<usize>,
     /// Maximum facts to export, 1-10000 (default 2000).
     pub max_facts: Option<usize>,
+    /// OKF only: maximum visible memory notes to export into `notes/`, 1-199 (default 199).
+    pub max_notes: Option<usize>,
+    /// OKF only: maximum visible indexed Wiki pages to export into `wiki/`, 1-200 (default 200).
+    pub max_wiki_pages: Option<usize>,
+    /// OKF only: maximum visible KG ledger entries to export into `log.md`, 1-200 (default 200).
+    pub max_log_entries: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct KgImportArgs {
-    /// Input format: `jsonld` (default) or `jsonl` (`class`, `predicate`, `entity`, `alias`, `fact` records).
+    /// Input format: `jsonld` (default), `jsonl` (`class`, `predicate`, `entity`, `alias`, `fact` records), or `okf` (Open Knowledge Format v0.3 bundle `{files: {path: markdown}}`).
     pub format: Option<String>,
-    /// Payload to import: a JSON-LD object (or JSON string) for `jsonld`, or a newline-delimited JSON string for `jsonl`.
+    /// Payload to import: a JSON-LD object (or JSON string) for `jsonld`, a newline-delimited JSON string for `jsonl`, or an OKF bundle object/JSON string (`{files: {path: markdown}}`) for `okf`.
     pub data: Value,
     /// Dry-run first (default `true`): validate and report created/merged/dropped counts without writing anything.
     pub dry_run: Option<bool>,
@@ -1391,6 +1398,25 @@ async fn handle_export(ctx: ToolCtx, a: KgExportArgs) -> UaResult<Value> {
     };
     let org_id = ctx.caller.org_id.clone();
     let scope = caller_scope(&ctx);
+    let okf_supplement = if format == ExportFormat::Okf {
+        Some(
+            collect_okf_supplement(
+                &ctx,
+                &org_id,
+                &scope,
+                a.class.is_none(),
+                a.as_of.as_deref(),
+                a.include_proposed,
+                a.max_entities,
+                a.max_notes,
+                a.max_wiki_pages,
+                a.max_log_entries,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     ctx.hub
         .db()
         .read_async(move |conn| {
@@ -1406,11 +1432,457 @@ async fn handle_export(ctx: ToolCtx, a: KgExportArgs) -> UaResult<Value> {
                     scope,
                     max_entities: a.max_entities,
                     max_facts: a.max_facts,
+                    okf_supplement,
                 },
             )?;
             Ok(json!(out))
         })
         .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn collect_okf_supplement(
+    ctx: &ToolCtx,
+    org_id: &str,
+    scope: &ua_store::graph::VisibilityScope,
+    include_docs: bool,
+    as_of: Option<&str>,
+    include_proposed: bool,
+    max_entities: Option<usize>,
+    max_notes: Option<usize>,
+    max_wiki_pages: Option<usize>,
+    max_log_entries: Option<usize>,
+) -> UaResult<OkfBundleSupplement> {
+    use ua_graph::okf::{
+        DEFAULT_OKF_MAX_EDGES_PER_NODE, DEFAULT_OKF_MAX_ENTITY_EDGES_SCAN, DEFAULT_OKF_MAX_LOG_ENTRIES,
+        DEFAULT_OKF_MAX_NOTES, DEFAULT_OKF_MAX_WIKI_PAGES,
+    };
+
+    let mut supplement = OkfBundleSupplement::default();
+    let note_cap = max_notes.unwrap_or(DEFAULT_OKF_MAX_NOTES).clamp(1, DEFAULT_OKF_MAX_NOTES);
+    let wiki_cap = max_wiki_pages.unwrap_or(DEFAULT_OKF_MAX_WIKI_PAGES).clamp(1, DEFAULT_OKF_MAX_WIKI_PAGES);
+    let log_cap =
+        max_log_entries.unwrap_or(DEFAULT_OKF_MAX_LOG_ENTRIES).clamp(1, DEFAULT_OKF_MAX_LOG_ENTRIES);
+    let entity_scan_cap =
+        max_entities.unwrap_or(DEFAULT_OKF_MAX_ENTITY_EDGES_SCAN).clamp(1, DEFAULT_OKF_MAX_ENTITY_EDGES_SCAN);
+    let has_as_of = as_of.map(str::trim).is_some_and(|s| !s.is_empty());
+
+    // 1. Collect visible memory notes (strictly scoped via ReadScope, count_access = false).
+    //    Probe with `note_cap + 1` (at most 200, within `search::list`'s 1..=200 clamp)
+    //    so overflow is detected explicitly rather than silently dropped.
+    if include_docs {
+        let mem_scope = ua_memory::scope::ReadScope::resolve(ctx.hub.db(), &ctx.caller).await?;
+        let listed = ua_memory::search::list(
+            ctx.hub.db(),
+            ctx.hub.cfg(),
+            &mem_scope,
+            ua_memory::search::ListRequest {
+                tag: None,
+                limit: Some((note_cap + 1) as i64),
+                include_expired: false,
+                author: None,
+                tags: None,
+                knowledge_tier: None,
+            },
+        )
+        .await?;
+        if let Some(items) = listed.get("items").and_then(Value::as_array) {
+            if items.len() > note_cap {
+                supplement.truncation.notes = true;
+                if has_as_of {
+                    supplement.truncation.as_of_note_window = true;
+                }
+            }
+            for item in items.iter().take(note_cap) {
+                let Some(id) = item.get("id").and_then(Value::as_str) else { continue };
+                let full = match ua_memory::search::get(
+                    ctx.hub.db(),
+                    ctx.hub.cfg(),
+                    &mem_scope,
+                    ua_memory::search::GetRequest {
+                        id: id.to_string(),
+                        as_of: as_of.map(str::to_string),
+                        include_versions: false,
+                        count_access: false,
+                    },
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let title = full
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(id)
+                    .to_string();
+                let content = full.get("content").and_then(Value::as_str).unwrap_or("").to_string();
+                let tags = full
+                    .get("tags")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+                let created_at = full
+                    .get("created_at")
+                    .and_then(Value::as_str)
+                    .unwrap_or("1970-01-01T00:00:00Z")
+                    .to_string();
+                let updated_at =
+                    full.get("updated_at").and_then(Value::as_str).unwrap_or(&created_at).to_string();
+                let valid_to = full.get("valid_to").and_then(Value::as_str).map(str::to_string);
+                let author = full
+                    .get("author")
+                    .and_then(Value::as_str)
+                    .or_else(|| full.get("owner_id").and_then(Value::as_str))
+                    .map(str::to_string);
+                let author_kind =
+                    full.get("owner_type").and_then(Value::as_str).unwrap_or("agent").to_string();
+                let evidence_refs = full
+                    .get("evidence_refs")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+                let superseded_by_id = full.get("superseded_by").and_then(Value::as_str).map(str::to_string);
+                let mut verifications = Vec::new();
+                if full.get("knowledge_tier").and_then(Value::as_str) == Some("canonical")
+                    && full.get("owner_verified").and_then(Value::as_bool) == Some(true)
+                    && let Some(a) = &author
+                {
+                    let actor =
+                        if author_kind == "human" { format!("human:{a}") } else { format!("process:{a}") };
+                    verifications.push((actor, updated_at.clone()));
+                }
+                supplement.notes.push(OkfNoteInput {
+                    id: id.to_string(),
+                    title,
+                    content,
+                    tags,
+                    created_at,
+                    updated_at,
+                    valid_to,
+                    author,
+                    author_kind,
+                    verifications,
+                    evidence_refs,
+                    superseded_by_id,
+                    edges: Vec::new(),
+                });
+            }
+        }
+    }
+
+    // 2. Collect visible non-fact typed edges (#3120 per-link filtered),
+    //    indexed vault Wiki nodes, and org-scoped KG ledger events.
+    //    Vault bodies are readable through `kg_export format=okf` only for a
+    //    caller whose profile also allows `vault_read`; otherwise omit `wiki/`
+    //    and report it explicitly (same gate as messaging/grounding doc checks).
+    let can_read_vault = !ctx.caller.enforce_profile || ctx.caller.profile.allows_tool("vault_read");
+    if include_docs && org_id == ua_core::DEFAULT_ORG && !can_read_vault {
+        supplement.truncation.wiki_vault_read_denied = true;
+    }
+    let vault_opt =
+        if include_docs && can_read_vault { crate::families::vault::vault(ctx).ok() } else { None };
+    let org = org_id.to_string();
+    let scope_owned = scope.clone();
+    let as_of_norm = match as_of.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ts) => ua_graph::normalize_timestamp(ts, "as_of")?,
+        None => ua_core::time::now(),
+    };
+    let note_ids: Vec<String> = supplement.notes.iter().map(|n| n.id.clone()).collect();
+    let event_reader = crate::families::events::EventReader::new(ctx.hub.cfg(), &ctx.caller);
+
+    let (entity_edges, note_edges_map, wiki_nodes, log_entries, db_trunc) = ctx
+        .hub
+        .db()
+        .read_mut_async(move |conn| {
+            use ua_store::graph::{AdjacencyQuery, EdgeDirection, EdgeFilter, GraphRead, SqliteGraph};
+
+            let mut trunc = ua_graph::okf::OkfTruncation::default();
+            let edge_kinds = vec![
+                "supersedes".to_string(),
+                "contradicts".to_string(),
+                "derives".to_string(),
+                "refers_to".to_string(),
+                "links_to".to_string(),
+                "about".to_string(),
+                "evidence".to_string(),
+            ];
+
+            // Visible entity non-fact edges (strictly per-link filtered by VisibilityScope).
+            let mut entity_edges: std::collections::BTreeMap<String, Vec<OkfTypedEdgeInput>> =
+                std::collections::BTreeMap::new();
+            let mut entities =
+                ua_store::kg::list_visible_entities(conn, &org, &scope_owned, entity_scan_cap + 1)?;
+            if entities.len() > entity_scan_cap {
+                entities.truncate(entity_scan_cap);
+                trunc.entity_edges = true;
+            }
+            let mut visible_node_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::with_capacity(entities.len());
+            let mut visible_ext_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::with_capacity(entities.len());
+            {
+                let mut repo = SqliteGraph::new(conn);
+                for ent in &entities {
+                    visible_node_ids.insert(ent.node.id.clone());
+                    visible_ext_ids.insert(ent.node.external_id.clone());
+                    let mut adj = repo.adjacent_edges(&AdjacencyQuery {
+                        org_id: org.clone(),
+                        node_id: ent.node.id.clone(),
+                        direction: EdgeDirection::Out,
+                        filter: EdgeFilter {
+                            as_of: as_of_norm.clone(),
+                            edge_kinds: edge_kinds.clone(),
+                            node_kinds: Vec::new(),
+                            include_proposed,
+                        },
+                        scope: scope_owned.clone(),
+                        limit: DEFAULT_OKF_MAX_EDGES_PER_NODE + 1,
+                        cursor: None,
+                    })?;
+                    if adj.len() > DEFAULT_OKF_MAX_EDGES_PER_NODE {
+                        adj.truncate(DEFAULT_OKF_MAX_EDGES_PER_NODE);
+                        trunc.entity_edges = true;
+                    }
+                    if !adj.is_empty() {
+                        let list = adj
+                            .into_iter()
+                            .map(|a| OkfTypedEdgeInput {
+                                kind: a.edge.kind,
+                                target_kind: a.neighbor.kind,
+                                target_external_id: a.neighbor.external_id.clone(),
+                                target_label: a.neighbor.display_label.unwrap_or(a.neighbor.external_id),
+                            })
+                            .collect();
+                        entity_edges.insert(ent.node.external_id.clone(), list);
+                    }
+                }
+            }
+
+            // Visible outgoing edges on exported memory notes.
+            let mut note_edges_map: std::collections::HashMap<String, Vec<OkfTypedEdgeInput>> =
+                std::collections::HashMap::new();
+            {
+                let mut repo = SqliteGraph::new(conn);
+                for nid in &note_ids {
+                    if let Some(node) = repo.get_node_by_external(&org, "memory_note", nid, &scope_owned)? {
+                        let mut adj = repo.adjacent_edges(&AdjacencyQuery {
+                            org_id: org.clone(),
+                            node_id: node.id,
+                            direction: EdgeDirection::Out,
+                            filter: EdgeFilter {
+                                as_of: as_of_norm.clone(),
+                                edge_kinds: edge_kinds.clone(),
+                                node_kinds: Vec::new(),
+                                include_proposed,
+                            },
+                            scope: scope_owned.clone(),
+                            limit: DEFAULT_OKF_MAX_EDGES_PER_NODE + 1,
+                            cursor: None,
+                        })?;
+                        if adj.len() > DEFAULT_OKF_MAX_EDGES_PER_NODE {
+                            adj.truncate(DEFAULT_OKF_MAX_EDGES_PER_NODE);
+                            trunc.note_edges = true;
+                        }
+                        if !adj.is_empty() {
+                            let list = adj
+                                .into_iter()
+                                .map(|a| OkfTypedEdgeInput {
+                                    kind: a.edge.kind,
+                                    target_kind: a.neighbor.kind,
+                                    target_external_id: a.neighbor.external_id.clone(),
+                                    target_label: a.neighbor.display_label.unwrap_or(a.neighbor.external_id),
+                                })
+                                .collect();
+                            note_edges_map.insert(nid.clone(), list);
+                        }
+                    }
+                }
+            }
+
+            // Indexed vault_note nodes (default org only, when vault is configured
+            // and the caller's profile allows vault_read).
+            let mut wiki_nodes: Vec<(String, String, Option<String>, Vec<OkfTypedEdgeInput>)> = Vec::new();
+            if include_docs && can_read_vault && org == ua_core::DEFAULT_ORG {
+                let raw_vault_nodes = ua_store::kg::live_vault_note_nodes(conn, ua_core::DEFAULT_ORG)?;
+                let mut repo = SqliteGraph::new(conn);
+                for vn in raw_vault_nodes {
+                    let Some(node) = repo.get_node_by_external(
+                        ua_core::DEFAULT_ORG,
+                        "vault_note",
+                        &vn.external_id,
+                        &scope_owned,
+                    )?
+                    else {
+                        continue;
+                    };
+                    if wiki_nodes.len() >= wiki_cap {
+                        trunc.wiki_pages = true;
+                        break;
+                    }
+                    let mut adj = repo.adjacent_edges(&AdjacencyQuery {
+                        org_id: ua_core::DEFAULT_ORG.to_string(),
+                        node_id: node.id.clone(),
+                        direction: EdgeDirection::Out,
+                        filter: EdgeFilter {
+                            as_of: as_of_norm.clone(),
+                            edge_kinds: edge_kinds.clone(),
+                            node_kinds: Vec::new(),
+                            include_proposed,
+                        },
+                        scope: scope_owned.clone(),
+                        limit: DEFAULT_OKF_MAX_EDGES_PER_NODE + 1,
+                        cursor: None,
+                    })?;
+                    if adj.len() > DEFAULT_OKF_MAX_EDGES_PER_NODE {
+                        adj.truncate(DEFAULT_OKF_MAX_EDGES_PER_NODE);
+                        trunc.wiki_edges = true;
+                    }
+                    let edges = adj
+                        .into_iter()
+                        .map(|a| OkfTypedEdgeInput {
+                            kind: a.edge.kind,
+                            target_kind: a.neighbor.kind,
+                            target_external_id: a.neighbor.external_id.clone(),
+                            target_label: a.neighbor.display_label.unwrap_or(a.neighbor.external_id),
+                        })
+                        .collect();
+                    let title = node.display_label.unwrap_or_else(|| vn.external_id.clone());
+                    wiki_nodes.push((vn.external_id, title, Some(node.updated_at), edges));
+                }
+            }
+
+            // Org-scoped KG ledger events for `log.md` via EventReader, strictly
+            // scoped to `org` and hiding any event touching a node/entity outside
+            // the caller's visibility.
+            let raw_log_limit = (log_cap + 1).clamp(201, 1000);
+            let page = event_reader.query(
+                conn,
+                &ua_store::ledger::EventQuery {
+                    channels: None,
+                    channel_prefix: Some("agent.kg.".to_string()),
+                    since: None,
+                    after_ulid: None,
+                    after_seq: None,
+                    originator: None,
+                    item_id: None,
+                    limit: Some(raw_log_limit),
+                    with_liveness: false,
+                },
+            )?;
+            let raw_hit_cap = page.events.len() >= raw_log_limit;
+            let mut log_entries: Vec<OkfLogEntry> = Vec::new();
+            for ev in page.events {
+                if ev.org_id != org || ev.created_at.as_str() > as_of_norm.as_str() {
+                    continue;
+                }
+                let is_org_level = matches!(
+                    ev.channel.as_str(),
+                    "agent.kg.ontology_proposed"
+                        | "agent.kg.ontology_published"
+                        | "agent.kg.imported"
+                        | "agent.kg.communities_rebuilt"
+                );
+                if !is_org_level {
+                    let mut all_visible = true;
+                    let mut checked_any = false;
+                    for key in ["node_id", "entity_id", "subject_id", "object_id", "survivor_id", "merged_id"]
+                    {
+                        if let Some(id) = ev.payload.get(key).and_then(Value::as_str) {
+                            checked_any = true;
+                            if !visible_node_ids.contains(id) {
+                                let mut repo = SqliteGraph::new(conn);
+                                if repo.get_node_by_id(&org, id, &scope_owned)?.is_none() {
+                                    all_visible = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if all_visible && let Some(ext) = ev.payload.get("external_id").and_then(Value::as_str) {
+                        checked_any = true;
+                        if !visible_ext_ids.contains(ext) {
+                            let mut repo = SqliteGraph::new(conn);
+                            if repo.get_node_by_external(&org, "entity", ext, &scope_owned)?.is_none() {
+                                all_visible = false;
+                            }
+                        }
+                    }
+                    for key in ["fact_id", "previous_id", "replacement_id", "new_fact_id"] {
+                        if all_visible && let Some(fid) = ev.payload.get(key).and_then(Value::as_str) {
+                            checked_any = true;
+                            if !ua_graph::facts::fact_visible_by_id(conn, &org, fid, &scope_owned)? {
+                                all_visible = false;
+                            }
+                        }
+                    }
+                    // Fail closed: drop any non-org-level event that carries no
+                    // checkable id or references something outside the caller's scope.
+                    if !all_visible || !checked_any {
+                        continue;
+                    }
+                }
+                if log_entries.len() >= log_cap {
+                    trunc.log_entries = true;
+                    break;
+                }
+                let summary = ev
+                    .payload
+                    .get("predicate")
+                    .or_else(|| ev.payload.get("name"))
+                    .or_else(|| ev.payload.get("class"))
+                    .or_else(|| ev.payload.get("format"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("recorded")
+                    .to_string();
+                log_entries.push(OkfLogEntry {
+                    at: ev.created_at,
+                    channel: ev.channel,
+                    summary,
+                    actor: ev.originator,
+                });
+            }
+            if raw_hit_cap {
+                trunc.log_entries = true;
+            }
+
+            Ok((entity_edges, note_edges_map, wiki_nodes, log_entries, trunc))
+        })
+        .await?;
+
+    supplement.entity_edges = entity_edges;
+    supplement.log_entries = log_entries;
+    supplement.truncation.entity_edges |= db_trunc.entity_edges;
+    supplement.truncation.note_edges |= db_trunc.note_edges;
+    supplement.truncation.wiki_pages |= db_trunc.wiki_pages;
+    supplement.truncation.wiki_edges |= db_trunc.wiki_edges;
+    supplement.truncation.log_entries |= db_trunc.log_entries;
+    for note in &mut supplement.notes {
+        if let Some(edges) = note_edges_map.get(&note.id) {
+            note.edges = edges.clone();
+        }
+    }
+
+    // 3. Read vault Wiki files read-only (never mutating the vault on disk).
+    if let Some(v) = vault_opt {
+        for (rel, title, updated_at, edges) in wiki_nodes {
+            let Ok(path) = v.resolve(&rel) else { continue };
+            let Some(body) = crate::families::vault::read_text_lossy(&v.root, &path, 256 * 1024) else {
+                continue;
+            };
+            supplement.wiki_pages.push(OkfWikiInput {
+                path: rel,
+                title,
+                body,
+                updated_at,
+                tags: Vec::new(),
+                edges,
+            });
+        }
+    }
+
+    Ok(supplement)
 }
 
 async fn handle_import(ctx: ToolCtx, a: KgImportArgs) -> UaResult<Value> {
@@ -1611,7 +2083,7 @@ pub fn register(r: &mut Registry) {
     r.add(
         tool(
             "kg_export",
-            "Export the caller organization's (or a single class subtree's) published ontology, visible entities, live aliases/keys, visible bitemporal facts and visible evidence references as JSON-LD (with PROV-O provenance), Apache Ossie 0.1.1 vocabulary YAML/JSON (`ossie_yaml` / `ossie_json`), or RDF Turtle (`turtle`, export-only). Strictly honors entity and source visibility.",
+            "Export the caller organization's (or a single class subtree's) published ontology, visible entities, live aliases/keys, visible bitemporal facts and visible evidence references as JSON-LD (with PROV-O provenance), Apache Ossie 0.1.1 vocabulary YAML/JSON (`ossie_yaml` / `ossie_json`), RDF Turtle (`turtle`, export-only), or Open Knowledge Format v0.3 bundle (`okf`, Markdown+YAML files including visible memory notes, Wiki pages with export-only wikilink conversion, `x-ua-edges`, per-directory `index.md`, and `log.md`). Strictly honors entity, note, source, and per-link visibility.",
             handle_export,
         )
         .family(FAMILY)
@@ -1620,7 +2092,7 @@ pub fn register(r: &mut Registry) {
     r.add(
         tool(
             "kg_import",
-            "Import knowledge-graph records from JSON-LD (`jsonld`) or newline-delimited JSON (`jsonl` with `class`, `predicate`, `entity`, `alias`, `fact` records) into the caller's organization. Defaults to `dry_run = true` and returns `{dry_run, format, created, merged, dropped, warnings}`. Resolves entities via tiers 1-2, stamps `source_kind = 'import'`, accepts historical `valid_from <= now`, and requires operator authority plus `publish_ontology = true` to publish custom ontology definitions.",
+            "Import knowledge-graph records from JSON-LD (`jsonld`), newline-delimited JSON (`jsonl` with `class`, `predicate`, `entity`, `alias`, `fact` records), or Open Knowledge Format v0.3 bundle (`okf`, `{files: {path: markdown}}`) into the caller's organization. Defaults to `dry_run = true` and returns `{dry_run, format, created, merged, dropped, warnings}`. Resolves entities via tiers 1-2, stamps `source_kind = 'import'`, accepts historical `valid_from <= now`, tolerates unknown OKF types/keys/broken links per OKF §11, and requires operator authority plus `publish_ontology = true` to publish custom ontology definitions.",
             handle_import,
         )
         .family(FAMILY),

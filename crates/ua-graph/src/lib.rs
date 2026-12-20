@@ -21,6 +21,7 @@ pub mod ingest;
 pub mod interchange;
 pub mod merge;
 pub mod model_extract;
+pub mod okf;
 pub mod ontology;
 pub mod projection;
 pub mod query;

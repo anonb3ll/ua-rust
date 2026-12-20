@@ -565,6 +565,36 @@ Absorbs #3121 (4b), with the ordering that task settled:
    reasons. Imported rows carry `source_kind = 'import'` and may set historical
    `valid_from` (graph.md rule).
 3. Turtle stays a specialist edge, export only, if someone needs it.
+4. **OKF v0.3 bundles (`okf`)** — the human-readable Markdown + YAML twin of
+   JSON-LD behind versioned adapter `okf/0.3` (`ua_graph::okf`, task #3157).
+   `kg_export format=okf` emits one concept file per visible entity, visible
+   memory note, and visible indexed Wiki page (`type`, `resource`, `status`,
+   `generated`, `verified`, `stale_after`, `superseded_by`, `sources[]` with
+   `[^src-N]` footnotes, bundle-relative links in `## Relationships`, and
+   `x-ua-edges` / `x-ua-facts` extension keys), plus per-directory `index.md`
+   (root carries `okf_version: "0.3"` and `x-ua-ontology`, reserving the
+   `index.md` leaf so concepts titled `Index` suffix `-2` instead of colliding)
+   and newest-first `log.md`. Obsidian `[[wikilinks]]` are rewritten to
+   bundle-relative Markdown links on export only; vault files on disk are never
+   modified. Exports are bounded by `max_entities` (default 1,000 / max 5,000),
+   `max_facts` (default 2,000 / max 10,000), `max_notes` (default/max 199),
+   `max_wiki_pages` (default/max 200), `max_log_entries` (default/max 200), and
+   100 outgoing non-fact edges per node; whenever any bound is reached,
+   `ExportResult.truncated`, `document.truncated`, `document.truncation`, and
+   root `index.md` `x-ua-truncated` report the exact truncated section(s)
+   (including `as_of_note_window` if historical `as_of` hits the live note
+   listing cap). The `wiki/` section reads vault file bodies only when the
+   caller's profile allows `vault_read`; otherwise it is omitted and
+   `wiki_vault_read_denied` is reported in `x-ua-truncated`. `log.md` checks
+   every referenced node/entity/fact against the caller's visibility and fails
+   closed (dropping non-org-level events with no checkable id). Within those
+   bounds, `kg_export` → `kg_import` → `kg_export` round-trips ontology,
+   entities, aliases, keys, and facts losslessly.
+   `kg_import format=okf` shares K9's savepoint dry-run, tier 1–2 resolution,
+   `source_kind = 'import'`, and `agent.kg.imported` ledger machinery, skipping
+   reserved/non-typed Markdown files and tolerating unknown types, unknown
+   extension keys, and broken links per OKF §11. Org and per-link (#3120)
+   visibility fences apply on every exported node, fact, note, and edge.
 
 The round trip is a test: export, import into an empty organization, export
 again, and compare.
