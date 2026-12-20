@@ -270,12 +270,31 @@ pub struct GrepResult {
     pub truncated: bool,
 }
 
-/// Evaluate a parsed boolean [`GrepExpr`] case-insensitively against `text`.
-fn eval_expr(expr: &GrepExpr, haystack_lower: &str) -> bool {
-    match expr {
-        GrepExpr::Term(t) => haystack_lower.contains(&t.to_lowercase()),
-        GrepExpr::And(parts) => parts.iter().all(|p| eval_expr(p, haystack_lower)),
-        GrepExpr::Or(parts) => parts.iter().any(|p| eval_expr(p, haystack_lower)),
+/// Pre-lowercased [`GrepExpr`] evaluated across `content` (and `detail` when
+/// `include_detail` is enabled) so `&` matches terms spanning both fields.
+enum LowerExpr {
+    Term(String),
+    And(Vec<LowerExpr>),
+    Or(Vec<LowerExpr>),
+}
+
+impl LowerExpr {
+    fn from_grep(expr: &GrepExpr) -> Self {
+        match expr {
+            GrepExpr::Term(t) => Self::Term(t.to_lowercase()),
+            GrepExpr::And(parts) => Self::And(parts.iter().map(Self::from_grep).collect()),
+            GrepExpr::Or(parts) => Self::Or(parts.iter().map(Self::from_grep).collect()),
+        }
+    }
+
+    fn matches(&self, content_lower: &str, detail_lower: Option<&str>) -> bool {
+        match self {
+            Self::Term(needle) => {
+                content_lower.contains(needle) || detail_lower.is_some_and(|d| d.contains(needle))
+            }
+            Self::And(parts) => parts.iter().all(|p| p.matches(content_lower, detail_lower)),
+            Self::Or(parts) => parts.iter().any(|p| p.matches(content_lower, detail_lower)),
+        }
     }
 }
 
@@ -283,8 +302,10 @@ fn eval_expr(expr: &GrepExpr, haystack_lower: &str) -> bool {
 ///
 /// Streams rows newest-first (`entry_seq DESC`) from the indexed static query
 /// on `(org_id, board_id, entry_seq)` and evaluates the parsed boolean AST and
-/// type filter without assembling dynamic SQL. Stops once `limit` matches are
-/// collected or `max_scan` rows have been inspected.
+/// type filter without assembling dynamic SQL. When `include_detail` is true,
+/// each leaf term matches against either `content` or `detail`, so `a & b`
+/// matches across both fields. Stops once `limit` matches are collected or
+/// `max_scan` rows have been inspected.
 #[allow(clippy::too_many_arguments)]
 pub fn grep_entries(
     conn: &Connection,
@@ -301,6 +322,7 @@ pub fn grep_entries(
     );
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(params![org, board_id])?;
+    let lowered = expr.map(LowerExpr::from_grep);
     let mut out = Vec::new();
     let mut scanned = 0usize;
     let mut truncated = false;
@@ -314,12 +336,11 @@ pub fn grep_entries(
         if !types.is_empty() && !types.iter().any(|t| *t == row.entry_type) {
             continue;
         }
-        if let Some(tree) = expr {
+        if let Some(tree) = lowered.as_ref() {
             let content_lower = row.content.to_lowercase();
-            let matched = eval_expr(tree, &content_lower)
-                || (include_detail
-                    && row.detail.as_deref().is_some_and(|d| eval_expr(tree, &d.to_lowercase())));
-            if !matched {
+            let detail_lower =
+                if include_detail { row.detail.as_deref().map(str::to_lowercase) } else { None };
+            if !tree.matches(&content_lower, detail_lower.as_deref()) {
                 continue;
             }
         }

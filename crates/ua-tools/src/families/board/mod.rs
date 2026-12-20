@@ -240,6 +240,7 @@ async fn board_read(ctx: ToolCtx, a: ReadArgs) -> UaResult<Value> {
     if include_lifecycle {
         out["lifecycle"] = json!(tag_untrusted_board_items(snap.lifecycle));
     }
+    mark_untrusted(&mut out, "board", None);
     Ok(out)
 }
 

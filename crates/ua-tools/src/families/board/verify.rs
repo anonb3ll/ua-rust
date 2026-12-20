@@ -151,9 +151,25 @@ pub fn validate_board_id(raw: &str) -> UaResult<String> {
 }
 
 /// Resolve `board_id` from optional explicit `board_id` and `task_id`.
+///
+/// When both are supplied, `board_id` must equal `task:<task_id>` so entries
+/// bound to a task cannot land on an unrelated board.
 pub fn resolve_board_id(board_id: Option<&str>, task_id: Option<i64>) -> UaResult<String> {
     match (board_id.map(str::trim).filter(|s| !s.is_empty()), task_id) {
-        (Some(bid), _) => validate_board_id(bid),
+        (Some(bid), Some(tid)) => {
+            if tid <= 0 {
+                return Err(UaError::invalid("task_id must be a positive integer"));
+            }
+            let bid = validate_board_id(bid)?;
+            let expected = format!("task:{tid}");
+            if bid != expected {
+                return Err(UaError::invalid(format!(
+                    "board_id '{bid}' does not match task_id {tid} (expected '{expected}')"
+                )));
+            }
+            Ok(bid)
+        }
+        (Some(bid), None) => validate_board_id(bid),
         (None, Some(tid)) => {
             if tid <= 0 {
                 return Err(UaError::invalid("task_id must be a positive integer"));
@@ -383,5 +399,15 @@ mod tests {
         assert!(validate_entry(EntryType::PatchSummary, &ok_patch, None, None, None).is_ok());
         assert!(validate_entry(EntryType::Fact, "fact", None, None, Some(60)).is_err());
         assert!(validate_entry(EntryType::Claim, "claiming parser", None, None, Some(0)).is_err());
+    }
+
+    #[test]
+    fn resolve_board_id_refuses_mismatched_task_pair() {
+        assert_eq!(resolve_board_id(Some("task:7"), Some(7)).unwrap(), "task:7");
+        assert_eq!(resolve_board_id(None, Some(7)).unwrap(), "task:7");
+        assert_eq!(resolve_board_id(Some("mission:alpha"), None).unwrap(), "mission:alpha");
+        assert!(resolve_board_id(Some("task:5"), Some(7)).is_err());
+        assert!(resolve_board_id(Some("mission:alpha"), Some(7)).is_err());
+        assert!(resolve_board_id(Some("task:0"), Some(0)).is_err());
     }
 }

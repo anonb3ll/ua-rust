@@ -213,7 +213,12 @@ async fn board_lifecycle_folding_invalidation_grep_and_unfold() {
     .unwrap();
 
     // Read snapshot right after FAIL: patch is invalidated with local_failures=1.
+    // The top-level board_read response carries an untrusted trust envelope because
+    // `rendered` contains agent-written text.
     let snap1 = h.call(&b2, "board_read", json!({ "board_id": "mission:beta" })).await.unwrap();
+    assert_eq!(snap1["trust"]["level"], "untrusted");
+    assert_eq!(snap1["trust"]["source"], "board");
+    assert!(snap1["rendered"].is_string());
     assert_eq!(snap1["active_claims"].as_array().unwrap().len(), 1);
     assert_eq!(snap1["patches"].as_array().unwrap().len(), 1);
     assert_eq!(snap1["patches"][0]["verified_checkpoint"], true);
@@ -277,7 +282,7 @@ async fn board_lifecycle_folding_invalidation_grep_and_unfold() {
         .unwrap();
     assert_eq!(g1["count"], 2);
 
-    // Search detail when include_detail=true.
+    // Search detail when include_detail=true, including AND spanning content + detail.
     let g2 = h
         .call(
             &b2,
@@ -292,6 +297,34 @@ async fn board_lifecycle_folding_invalidation_grep_and_unfold() {
         .unwrap();
     assert_eq!(g2["count"], 1);
     assert_eq!(g2["matches"][0]["entry_seq"], 3);
+
+    let g3_no_detail = h
+        .call(
+            &b2,
+            "board_grep",
+            json!({
+                "board_id": "mission:beta",
+                "query": "parser.rs:42 & stack trace #2",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(g3_no_detail["count"], 0);
+
+    let g3_with_detail = h
+        .call(
+            &b2,
+            "board_grep",
+            json!({
+                "board_id": "mission:beta",
+                "query": "parser.rs:42 & stack trace #2",
+                "include_detail": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(g3_with_detail["count"], 1);
+    assert_eq!(g3_with_detail["matches"][0]["entry_seq"], 3);
 }
 
 #[tokio::test]
@@ -357,6 +390,24 @@ async fn session_packet_projects_task_board_and_omits_when_empty() {
     let pkt_empty = h.call(&b1, "session_packet", json!({ "task_id": tid2 })).await.unwrap();
     assert!(pkt_empty["board"].is_null());
 
+    // Mismatched (board_id, task_id) pairs are refused; matching task:<tid> succeeds.
+    for bad_board in [format!("task:{tid2}"), "mission:other".to_string()] {
+        let err = h
+            .call(
+                &b1,
+                "board_post",
+                json!({
+                    "board_id": bad_board,
+                    "task_id": tid1,
+                    "entry_type": "FACT",
+                    "content": "should not cross-bind",
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid_argument");
+    }
+
     // Post to task:<tid1> by passing task_id only.
     let posted = h
         .call(
@@ -371,6 +422,14 @@ async fn session_packet_projects_task_board_and_omits_when_empty() {
         .await
         .unwrap();
     assert_eq!(posted["board_id"], format!("task:{tid1}"));
+
+    // Passing matching board_id + task_id is accepted on read and post.
+    let matched_read = h
+        .call(&b1, "board_read", json!({ "board_id": format!("task:{tid1}"), "task_id": tid1 }))
+        .await
+        .unwrap();
+    assert_eq!(matched_read["trust"]["level"], "untrusted");
+    assert_eq!(matched_read["findings"].as_array().unwrap().len(), 1);
 
     let pkt = h.call(&b1, "session_packet", json!({ "task_id": tid1 })).await.unwrap();
     assert_eq!(pkt["board"]["board_id"], format!("task:{tid1}"));
