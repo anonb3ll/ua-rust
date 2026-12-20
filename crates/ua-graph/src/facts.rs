@@ -239,7 +239,10 @@ fn check_writer(conn: &Connection, org_id: &str, w: &FactWriter) -> UaResult<()>
         return Err(UaError::invalid("source_ref must be 1-256 bytes without control characters"));
     }
     if w.kind == AssertedByKind::System {
-        return Err(UaError::invalid("fact writes are written by an agent, person or node"));
+        if !w.principal.is_system() || !matches!(w.source_kind, SourceKind::Mirror | SourceKind::Import) {
+            return Err(UaError::invalid("system fact writes are mirrors or imports"));
+        }
+        return Ok(());
     }
     if org_id != DEFAULT_ORG
         && !ua_store::graph::holds_principal_id(conn, org_id, w.kind.as_str(), w.principal.as_str())?
@@ -280,7 +283,7 @@ fn valid_url(s: &str) -> bool {
         && !rest.is_empty()
 }
 
-fn validate_literal(datatype: &str, value: &Value) -> UaResult<()> {
+pub(crate) fn validate_literal(datatype: &str, value: &Value) -> UaResult<()> {
     let ok = match datatype {
         "string" => value.is_string(),
         "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
@@ -532,7 +535,7 @@ pub(crate) fn visible_literal_fact(
     Ok((!hidden).then_some(view))
 }
 
-fn edge_view(
+pub(crate) fn edge_view(
     conn: &Connection,
     org_id: &str,
     row: &KgFactEdgeRow,
@@ -562,7 +565,7 @@ fn edge_view(
     Ok((view, hidden))
 }
 
-fn literal_view(
+pub(crate) fn literal_view(
     conn: &Connection,
     org_id: &str,
     row: &KgLiteralRow,
@@ -734,6 +737,22 @@ fn review_event_payload(
 /// Assert a fact, its sources, and its invalidation or contradiction routes,
 /// inside the caller's write transaction.
 pub fn assert_fact(tx: &mut WriteTx<'_>, req: AssertFactRequest) -> UaResult<AssertOutcome> {
+    assert_fact_with_model_threshold(tx, req, None)
+}
+
+/// Assert a fact with an optional K7 model-extraction `accept_threshold`.
+///
+/// Direct assertions (`model_accept_threshold = None`) keep K3's rule: a
+/// model-extracted fact is never auto-accepted by `predicate.auto_accept`.
+/// The K7 model-extraction pipeline passes `curator = false` and
+/// `Some(effective_threshold)` so a model-extracted fact becomes `active`
+/// only when its predicate explicitly opted into `auto_accept = true` AND
+/// its confidence meets or exceeds `effective_threshold`.
+pub fn assert_fact_with_model_threshold(
+    tx: &mut WriteTx<'_>,
+    req: AssertFactRequest,
+    model_accept_threshold: Option<f64>,
+) -> UaResult<AssertOutcome> {
     let org_id = req.org_id.as_str();
     tx.require_org_exists(org_id)?;
     check_writer(tx, org_id, &req.writer)?;
@@ -845,8 +864,16 @@ pub fn assert_fact(tx: &mut WriteTx<'_>, req: AssertFactRequest) -> UaResult<Ass
         prepare_sources(&req.sources)?
     };
 
-    let state =
-        if req.curator || (predicate.auto_accept && !model_extracted) { "active" } else { "proposed" };
+    let state = if req.curator
+        || (predicate.auto_accept && !model_extracted)
+        || (model_extracted
+            && predicate.auto_accept
+            && model_accept_threshold.is_some_and(|threshold| computed_confidence >= threshold))
+    {
+        "active"
+    } else {
+        "proposed"
+    };
 
     let value_json = match &req.value {
         Some(v) => Some(serde_json::to_string(v)?),
@@ -1475,6 +1502,136 @@ pub fn close_episode_sources(
         }
     }
     Ok(closed_count)
+}
+
+/// Outcome of [`assert_or_attach_episode_fact`] (K4 ingestion).
+#[derive(Debug, Clone)]
+pub enum EpisodeFactWrite {
+    /// A new fact row was inserted and its episode sources attached.
+    Asserted(Box<AssertOutcome>),
+    /// An identical live fact already existed; the new episode's source row(s)
+    /// were attached idempotently without creating a duplicate fact.
+    Attached { fact_id: String, kind: &'static str, source_added: bool },
+    /// An identical live fact already existed, but it is hidden from the caller's
+    /// visibility scope; never attach the new episode to it or expose its metadata.
+    SkippedHidden,
+}
+
+/// Assert a fact extracted from an episode, or — if an identical live
+/// `(subject, predicate, object|value)` fact already exists in `org_id` —
+/// attach the episode's source row(s) idempotently to that live fact so
+/// episode replacement preserves unchanged facts without churn.
+pub fn assert_or_attach_episode_fact(
+    tx: &mut WriteTx<'_>,
+    req: AssertFactRequest,
+) -> UaResult<EpisodeFactWrite> {
+    let org_id = req.org_id.as_str();
+    tx.require_org_exists(org_id)?;
+    check_writer(tx, org_id, &req.writer)?;
+
+    let subject = match kg::get_entity(tx, org_id, req.subject.trim(), &req.scope)? {
+        Some(row) => entity::canonical(tx, org_id, row, &req.scope)?,
+        None => {
+            if kg::visible_node_kind(tx, org_id, req.subject.trim(), &req.scope)?.is_some() {
+                return Err(invalid_endpoint(
+                    "facts can only connect entity nodes; subject is not an entity",
+                ));
+            }
+            return Err(UaError::not_found("subject entity not found"));
+        }
+    };
+    let predicate = ontology::published_predicate(tx, org_id, req.predicate.trim())?;
+    if !ontology::is_subclass_of(tx, org_id, &subject.class_id, &predicate.domain)? {
+        return Err(invalid_endpoint(format!(
+            "subject class {:?} is not a {:?} (predicate {:?} domain)",
+            subject.class_id, predicate.domain, predicate.name
+        )));
+    }
+
+    if let Some(range_class) = &predicate.range_class {
+        let Some(key) = req.object.as_deref() else {
+            return Err(invalid_endpoint(format!(
+                "predicate {:?} is entity-valued; give object",
+                predicate.name
+            )));
+        };
+        if req.value.is_some() {
+            return Err(invalid_endpoint(format!(
+                "predicate {:?} is entity-valued; give object, not value",
+                predicate.name
+            )));
+        }
+        let object = match kg::get_entity(tx, org_id, key.trim(), &req.scope)? {
+            Some(row) => entity::canonical(tx, org_id, row, &req.scope)?,
+            None => {
+                if kg::visible_node_kind(tx, org_id, key.trim(), &req.scope)?.is_some() {
+                    return Err(invalid_endpoint(
+                        "facts can only connect entity nodes; object is not an entity",
+                    ));
+                }
+                return Err(UaError::not_found("object entity not found"));
+            }
+        };
+        if !ontology::is_subclass_of(tx, org_id, &object.class_id, range_class)? {
+            return Err(invalid_endpoint(format!(
+                "object class {:?} is not a {range_class:?} (predicate {:?} range)",
+                object.class_id, predicate.name
+            )));
+        }
+        if object.node.id == subject.node.id {
+            return Err(invalid_endpoint("a fact cannot relate an entity to itself"));
+        }
+        if let Some(existing) =
+            kg::find_live_fact_edge(tx, org_id, &subject.node.id, &object.node.id, &predicate.id)?
+        {
+            if !fact_visible(tx, org_id, Some(&existing), None, &req.scope)? {
+                return Ok(EpisodeFactWrite::SkippedHidden);
+            }
+            let (prepared, _, _) = prepare_sources(&req.sources)?;
+            let now = ua_core::time::now();
+            let mut added = false;
+            for row in source_rows(org_id, &prepared, Some(&existing.id), None, &now) {
+                if kg::insert_source_if_absent(tx, &row)? {
+                    added = true;
+                }
+            }
+            return Ok(EpisodeFactWrite::Attached {
+                fact_id: existing.id,
+                kind: "edge",
+                source_added: added,
+            });
+        }
+    } else if let Some(val) = &req.value {
+        if req.object.is_some() {
+            return Err(invalid_endpoint(format!(
+                "predicate {:?} is literal-valued; give value, not object",
+                predicate.name
+            )));
+        }
+        let datatype = predicate.range_datatype.as_deref().unwrap_or("string");
+        validate_literal(datatype, val)?;
+        let vj = serde_json::to_string(val)?;
+        if let Some(existing) = kg::find_live_literal(tx, org_id, &subject.node.id, &predicate.id, &vj)? {
+            if !fact_visible(tx, org_id, None, Some(&existing), &req.scope)? {
+                return Ok(EpisodeFactWrite::SkippedHidden);
+            }
+            let (prepared, _, _) = prepare_sources(&req.sources)?;
+            let now = ua_core::time::now();
+            let mut added = false;
+            for row in source_rows(org_id, &prepared, None, Some(&existing.id), &now) {
+                if kg::insert_source_if_absent(tx, &row)? {
+                    added = true;
+                }
+            }
+            return Ok(EpisodeFactWrite::Attached {
+                fact_id: existing.id,
+                kind: "literal",
+                source_added: added,
+            });
+        }
+    }
+
+    assert_fact(tx, req).map(|out| EpisodeFactWrite::Asserted(Box::new(out)))
 }
 
 /// Read the visible facts matching `req`, with per-link filtering and

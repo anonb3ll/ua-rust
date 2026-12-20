@@ -415,6 +415,41 @@ pub const EMBEDDER_REMOTE: Policy = Policy {
     total_timeout: Duration::from_secs(30),
 };
 
+/// Loopback-only OpenAI-compatible KG model-extraction endpoint: http or https,
+/// loopback addresses only, no redirects, 2 MiB body cap, 60 seconds total.
+pub const KG_EXTRACTOR_LOCAL: Policy = Policy {
+    name: "kg.extractor_local",
+    schemes: Schemes::HttpOrHttps,
+    hosts: Hosts::Any,
+    default_port_only: false,
+    addresses: Addresses::LoopbackOnly,
+    max_redirects: 0,
+    allow_scheme_downgrade: false,
+    accept_invalid_certs: false,
+    max_body_bytes: 2 * 1024 * 1024,
+    connect_timeout: Duration::from_secs(5),
+    request_timeout: Duration::from_secs(60),
+    total_timeout: Duration::from_secs(60),
+};
+
+/// Remote OpenAI-compatible KG model-extraction endpoint: operator-configured
+/// destination, no redirects, 2 MiB body cap, 60 seconds total. Used only when
+/// both `[kg.extract].backend = "openai_compat"` and `orgs.kg_model_extraction = 1`.
+pub const KG_EXTRACTOR_REMOTE: Policy = Policy {
+    name: "kg.extractor_remote",
+    schemes: Schemes::HttpOrHttps,
+    hosts: Hosts::Any,
+    default_port_only: false,
+    addresses: Addresses::OperatorConfigured,
+    max_redirects: 0,
+    allow_scheme_downgrade: false,
+    accept_invalid_certs: false,
+    max_body_bytes: 2 * 1024 * 1024,
+    connect_timeout: Duration::from_secs(10),
+    request_timeout: Duration::from_secs(60),
+    total_timeout: Duration::from_secs(60),
+};
+
 /// Offline model preparation (`ua memory models fetch`): HTTPS only, public
 /// addresses only, follows up to 5 HTTPS redirects (Hugging Face LFS blob CDN),
 /// never downgrades to HTTP, 200 MiB body cap, 300s total timeout.
@@ -470,6 +505,7 @@ pub const POLICIES: &[&Policy] = &[
     &RELAY_GITHUB,
     &GITHUB_REST,
     &EMBEDDER_LOCAL,
+    &KG_EXTRACTOR_LOCAL,
     &MODEL_DOWNLOAD,
     &OAUTH_CIMD,
 ];
@@ -498,6 +534,7 @@ pub(crate) const RELAXED: &[&Policy] = &[
     &OBSIDIAN_LOCAL,
     &NOTIFY_WEBHOOK,
     &EMBEDDER_REMOTE,
+    &KG_EXTRACTOR_REMOTE,
     &LEDGER_ANCHOR,
     &CONNECT_CHECK,
     &OTLP_EXPORTER,
@@ -842,6 +879,7 @@ mod tests {
                 "github.enterprise",
                 "notify.webhook",
                 "memory.embedder_remote",
+                "kg.extractor_remote",
                 "ledger.anchor",
                 "cli.connect_check",
                 "telemetry.otlp_exporter"

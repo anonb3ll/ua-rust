@@ -2403,6 +2403,27 @@ pub fn episode_visible(
     Ok(found.is_some())
 }
 
+/// The visible, unarchived `episode` node `episode_id` of `org_id`, if any.
+pub fn get_visible_episode(
+    conn: &Connection,
+    org_id: &str,
+    episode_id: &str,
+    scope: &crate::graph::VisibilityScope,
+) -> UaResult<Option<crate::graph::GraphNodeRow>> {
+    let sql = format!(
+        "SELECT {} FROM graph_nodes n \
+         WHERE n.org_id = ? AND n.id = ? AND n.kind = 'episode' AND {ENTITY_SCOPE_N} LIMIT 1",
+        crate::graph::NODE_COLS_N
+    );
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let mut stmt = conn.prepare_cached(&sql)?;
+    Ok(stmt
+        .query_row(params![org_id, episode_id, owner_type, owner_id, teams], |r| {
+            crate::graph::decode_node(r, 0)
+        })
+        .optional()?)
+}
+
 /// The external reference of the visible episode node `episode_id` in `org_id`,
 /// preferring `meta_json.import_episode_ref` for imported episodes (whose
 /// `external_id` is always an opaque `import:<ULID>` so imports never reveal
@@ -2476,7 +2497,6 @@ pub fn insert_episode_node(conn: &Connection, node: &crate::graph::NewGraphNode)
     )?;
     Ok(())
 }
-
 /// The kind of the first visible, non-archived node of `org_id` matching
 /// `id_or_external` by node id or `external_id`, if any. Used to tell a
 /// non-entity endpoint (`invalid_endpoint_class`) from a missing or hidden
@@ -2772,6 +2792,883 @@ pub fn live_same_as_from(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?)
+}
+
+// ---------------------------------------------------------------------------
+// Resolution tier 3 & review queue queries (slice K7, task #3149)
+// ---------------------------------------------------------------------------
+
+/// Format a free-text alias query into an FTS5 trigram `OR` expression over
+/// alphanumeric tokens of at least 3 Unicode scalar values (the minimum
+/// trigram width). Returns `None` when no token can match a trigram.
+fn trigram_fts_query(raw: &str) -> Option<String> {
+    let mut terms: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for token in raw.split(|c: char| !c.is_alphanumeric()) {
+        if token.chars().count() < 3 {
+            continue;
+        }
+        let lower = token.to_lowercase();
+        if seen.insert(lower) {
+            let escaped = token.replace('"', "\"\"");
+            terms.push(format!("\"{escaped}\""));
+            if terms.len() >= 8 {
+                break;
+            }
+        }
+    }
+    if terms.is_empty() {
+        let trimmed = raw.trim();
+        if trimmed.chars().count() >= 3 {
+            let escaped = trimmed.replace('"', "\"\"");
+            return Some(format!("\"{escaped}\""));
+        }
+        return None;
+    }
+    Some(terms.join(" OR "))
+}
+
+/// Fuzzy entity candidates for resolution tier 3 from `graph_node_aliases_fts`
+/// (trigram FTS5), joined strictly on `graph_node_aliases.retired_at IS NULL`
+/// (retired aliases stay in the FTS table by design and must be filtered out),
+/// live unmerged `entity` nodes whose `class_id` is in `compatible_classes`,
+/// visible in `scope`, and in the exact `partition`.
+#[allow(clippy::too_many_arguments)]
+pub fn find_trigram_alias_candidates(
+    conn: &Connection,
+    org_id: &str,
+    compatible_classes: &[String],
+    query_alias: &str,
+    exclude_node_id: Option<&str>,
+    scope: &crate::graph::VisibilityScope,
+    partition: NodePartition<'_>,
+    limit: usize,
+) -> UaResult<Vec<EntityRow>> {
+    if compatible_classes.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let Some(fts_query) = trigram_fts_query(query_alias) else {
+        return Ok(Vec::new());
+    };
+    let classes_json = json_ids(compatible_classes);
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let fetch_limit = i64::try_from(limit.saturating_mul(4).max(limit)).unwrap_or(i64::MAX);
+    let sql = format!(
+        "SELECT {}, n.class_id, n.merged_into \
+         FROM graph_node_aliases_fts \
+         JOIN graph_node_aliases a ON a.seq = graph_node_aliases_fts.rowid \
+         JOIN graph_nodes n ON n.org_id = a.org_id AND n.id = a.node_id \
+         WHERE graph_node_aliases_fts MATCH ? \
+           AND a.org_id = ? AND a.kind IN ('label','alias') AND a.retired_at IS NULL \
+           AND n.kind = 'entity' AND n.merged_into IS NULL \
+           AND n.class_id IN (SELECT value FROM json_each(?)) \
+           AND (? IS NULL OR n.id != ?) \
+           AND {ENTITY_SCOPE_N} \
+           AND n.visibility = ? AND n.team_id IS ? AND n.owner_type IS ? AND n.owner_id IS ? \
+         ORDER BY bm25(graph_node_aliases_fts) ASC, n.created_at ASC, n.id ASC \
+         LIMIT ?",
+        crate::graph::NODE_COLS_N
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map(
+        params![
+            fts_query,
+            org_id,
+            classes_json,
+            exclude_node_id,
+            exclude_node_id,
+            owner_type,
+            owner_id,
+            teams,
+            partition.visibility,
+            partition.team_id,
+            partition.owner_type,
+            partition.owner_id,
+            fetch_limit,
+        ],
+        |r| {
+            Ok(EntityRow {
+                node: crate::graph::decode_node(r, 0)?,
+                class_id: r.get(17)?,
+                merged_into: r.get(18)?,
+            })
+        },
+    )?;
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for row in rows {
+        let row = row?;
+        if seen.insert(row.node.id.clone()) {
+            out.push(row);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Distinct visible, unarchived `entity` node ids connected to `node_id` by a
+/// live active `fact` edge in either direction where the edge has either no
+/// sources or at least one visible episode source.
+pub fn list_visible_entity_neighbours(
+    conn: &Connection,
+    org_id: &str,
+    node_id: &str,
+    scope: &crate::graph::VisibilityScope,
+    limit: usize,
+) -> UaResult<Vec<String>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let sql = "SELECT DISTINCT n.id \
+         FROM graph_edges e \
+         JOIN graph_nodes n ON n.org_id = e.org_id \
+           AND n.id = CASE WHEN e.src_id = ?2 THEN e.dst_id ELSE e.src_id END \
+           AND n.kind = 'entity' AND n.archived_at IS NULL \
+           AND (n.visibility = 'org' \
+                OR (n.visibility = 'private' AND n.owner_type = ?3 AND n.owner_id = ?4) \
+                OR (n.visibility = 'team' AND n.team_id IN (SELECT value FROM json_each(?5)))) \
+         WHERE e.org_id = ?1 AND e.kind = 'fact' AND e.state = 'active' AND e.valid_to IS NULL \
+           AND (e.src_id = ?2 OR e.dst_id = ?2) \
+           AND (NOT EXISTS (SELECT 1 FROM graph_edge_sources s0 WHERE s0.org_id = e.org_id AND s0.edge_id = e.id) \
+                OR EXISTS ( \
+                    SELECT 1 FROM graph_edge_sources s1 \
+                    JOIN graph_nodes ep ON ep.org_id = s1.org_id AND ep.id = s1.episode_id AND ep.kind = 'episode' \
+                    WHERE s1.org_id = e.org_id AND s1.edge_id = e.id \
+                      AND ep.archived_at IS NULL \
+                      AND (ep.visibility = 'org' \
+                           OR (ep.visibility = 'private' AND ep.owner_type = ?6 AND ep.owner_id = ?7) \
+                           OR (ep.visibility = 'team' AND ep.team_id IN (SELECT value FROM json_each(?8)))) \
+                )) \
+         ORDER BY n.id ASC LIMIT ?9";
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt
+        .query_map(
+            params![org_id, node_id, owner_type, owner_id, teams, owner_type, owner_id, teams, limit],
+            |r| r.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// Distinct visible `episode` node ids citing live facts (entity edges or
+/// literals) attached to `node_id`.
+pub fn list_visible_entity_episodes(
+    conn: &Connection,
+    org_id: &str,
+    node_id: &str,
+    scope: &crate::graph::VisibilityScope,
+    limit: usize,
+) -> UaResult<Vec<String>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let sql = "SELECT ep_id FROM ( \
+             SELECT s.episode_id AS ep_id \
+             FROM graph_edges e \
+             JOIN graph_edge_sources s ON s.org_id = e.org_id AND s.edge_id = e.id AND s.closed_at IS NULL \
+             JOIN graph_nodes ep ON ep.org_id = s.org_id AND ep.id = s.episode_id AND ep.kind = 'episode' \
+             WHERE e.org_id = ?1 AND e.kind = 'fact' AND e.valid_to IS NULL \
+               AND (e.src_id = ?2 OR e.dst_id = ?2) \
+               AND ep.archived_at IS NULL \
+               AND (ep.visibility = 'org' \
+                    OR (ep.visibility = 'private' AND ep.owner_type = ?3 AND ep.owner_id = ?4) \
+                    OR (ep.visibility = 'team' AND ep.team_id IN (SELECT value FROM json_each(?5)))) \
+             UNION \
+             SELECT s.episode_id AS ep_id \
+             FROM kg_literals l \
+             JOIN graph_edge_sources s ON s.org_id = l.org_id AND s.literal_id = l.id AND s.closed_at IS NULL \
+             JOIN graph_nodes ep ON ep.org_id = s.org_id AND ep.id = s.episode_id AND ep.kind = 'episode' \
+             WHERE l.org_id = ?1 AND l.node_id = ?2 AND l.valid_to IS NULL \
+               AND ep.archived_at IS NULL \
+               AND (ep.visibility = 'org' \
+                    OR (ep.visibility = 'private' AND ep.owner_type = ?6 AND ep.owner_id = ?7) \
+                    OR (ep.visibility = 'team' AND ep.team_id IN (SELECT value FROM json_each(?8)))) \
+         ) ORDER BY ep_id ASC LIMIT ?9";
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt
+        .query_map(
+            params![org_id, node_id, owner_type, owner_id, teams, owner_type, owner_id, teams, limit],
+            |r| r.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// Parameters for inserting a proposed `same_as` edge (resolution tier 4).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewProposedSameAsEdge {
+    pub id: String,
+    pub org_id: String,
+    pub src_id: String,
+    pub dst_id: String,
+    pub asserted_by: String,
+    pub asserted_by_kind: String,
+    pub source_kind: String,
+    pub source_ref: String,
+    pub meta_json: String,
+    pub at: String,
+}
+
+/// Live (`valid_to IS NULL`) `same_as` edge (proposed or active) between
+/// `a_id` and `b_id` in either direction.
+pub fn live_same_as_between(
+    conn: &Connection,
+    org_id: &str,
+    a_id: &str,
+    b_id: &str,
+) -> UaResult<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM graph_edges \
+             WHERE org_id = ?1 AND kind = 'same_as' AND valid_to IS NULL \
+               AND ((src_id = ?2 AND dst_id = ?3) OR (src_id = ?3 AND dst_id = ?2)) \
+             LIMIT 1",
+            params![org_id, a_id, b_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Insert a proposed `same_as` edge between two entity nodes.
+pub fn insert_proposed_same_as_edge(conn: &Connection, row: &NewProposedSameAsEdge) -> UaResult<()> {
+    conn.execute(
+        "INSERT INTO graph_edges (id, org_id, src_id, dst_id, kind, assertion_scope, state, weight, \
+         asserted_by, asserted_by_kind, asserted_at, source_kind, source_ref, valid_from, valid_to, meta_json) \
+         VALUES (?1, ?2, ?3, ?4, 'same_as', '', 'proposed', 1.0, ?5, ?6, ?7, ?8, ?9, ?7, NULL, ?10)",
+        params![
+            row.id,
+            row.org_id,
+            row.src_id,
+            row.dst_id,
+            row.asserted_by,
+            row.asserted_by_kind,
+            row.at,
+            row.source_kind,
+            row.source_ref,
+            row.meta_json
+        ],
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// kg.v4.ingest (slice K4): episodes and ingestion log
+// ---------------------------------------------------------------------------
+
+/// `kg.v4.ingest`: per-source episode ingestion history (`kg_ingest_log`) for
+/// hash gating, episode replacement (`#3119` fail-safe), and per-organization
+/// hourly ingest rate caps (`docs/knowledge-graph.md`, "Episodes and
+/// ingestion", task #3146).
+///
+/// Rows are never deleted or edited except transitioning `status` from
+/// `'active'` to `'superseded'` (with `superseded_at` stamped once) when a
+/// newer episode replaces the source.
+pub const INGEST_SCHEMA: SchemaPart = SchemaPart {
+    name: "kg.v4.ingest",
+    sql: "
+CREATE TABLE IF NOT EXISTS kg_ingest_log (
+    id                TEXT PRIMARY KEY,
+    org_id            TEXT NOT NULL,
+    source_kind       TEXT NOT NULL CHECK (source_kind IN ('memory_note','vault_note','task','run','import')),
+    source_id         TEXT NOT NULL CHECK (length(source_id) BETWEEN 1 AND 256),
+    owner_scope       TEXT NOT NULL DEFAULT 'org' CHECK (length(owner_scope) BETWEEN 1 AND 256),
+    content_hash      TEXT NOT NULL CHECK (length(content_hash) BETWEEN 1 AND 128),
+    extractor         TEXT NOT NULL CHECK (length(extractor) BETWEEN 1 AND 64),
+    extractor_version TEXT NOT NULL CHECK (length(extractor_version) BETWEEN 1 AND 64),
+    episode_id        TEXT NOT NULL CHECK (length(episode_id) BETWEEN 1 AND 128),
+    status            TEXT NOT NULL CHECK (status IN ('active','superseded','failed')),
+    entities_count    INTEGER NOT NULL DEFAULT 0 CHECK (entities_count >= 0),
+    facts_count       INTEGER NOT NULL DEFAULT 0 CHECK (facts_count >= 0),
+    sources_closed    INTEGER NOT NULL DEFAULT 0 CHECK (sources_closed >= 0),
+    forced            INTEGER NOT NULL DEFAULT 0 CHECK (forced IN (0, 1)),
+    truncated_json    TEXT NOT NULL DEFAULT '{}'
+                      CHECK (json_valid(truncated_json) AND length(truncated_json) <= 1024),
+    asserted_by       TEXT NOT NULL CHECK (length(asserted_by) BETWEEN 1 AND 128),
+    asserted_by_kind  TEXT NOT NULL CHECK (asserted_by_kind IN ('agent','person','node','system')),
+    created_at        TEXT NOT NULL,
+    superseded_at     TEXT,
+    UNIQUE (org_id, id),
+    CHECK ((asserted_by = 'system') = (asserted_by_kind = 'system')),
+    CHECK (superseded_at IS NULL OR superseded_at >= created_at),
+    FOREIGN KEY (org_id, episode_id) REFERENCES graph_nodes(org_id, id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_kg_ingest_log_active_source
+    ON kg_ingest_log (org_id, source_kind, source_id, owner_scope, extractor)
+    WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_kg_ingest_log_org_created
+    ON kg_ingest_log (org_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_kg_ingest_log_episode
+    ON kg_ingest_log (org_id, episode_id);
+
+CREATE TRIGGER IF NOT EXISTS kg_ingest_log_immutable
+BEFORE UPDATE ON kg_ingest_log
+WHEN NEW.id IS NOT OLD.id OR NEW.org_id IS NOT OLD.org_id
+  OR NEW.source_kind IS NOT OLD.source_kind OR NEW.source_id IS NOT OLD.source_id
+  OR NEW.owner_scope IS NOT OLD.owner_scope
+  OR NEW.content_hash IS NOT OLD.content_hash OR NEW.extractor IS NOT OLD.extractor
+  OR NEW.extractor_version IS NOT OLD.extractor_version OR NEW.episode_id IS NOT OLD.episode_id
+  OR NEW.entities_count IS NOT OLD.entities_count OR NEW.facts_count IS NOT OLD.facts_count
+  OR NEW.sources_closed IS NOT OLD.sources_closed OR NEW.forced IS NOT OLD.forced
+  OR NEW.truncated_json IS NOT OLD.truncated_json
+  OR NEW.asserted_by IS NOT OLD.asserted_by OR NEW.asserted_by_kind IS NOT OLD.asserted_by_kind
+  OR NEW.created_at IS NOT OLD.created_at
+  OR (OLD.status != 'active' AND NEW.status IS NOT OLD.status)
+  OR (OLD.superseded_at IS NOT NULL AND NEW.superseded_at IS NOT OLD.superseded_at)
+BEGIN
+    SELECT RAISE(ABORT, 'kg_ingest_log rows are superseded once, never edited');
+END;
+
+CREATE TRIGGER IF NOT EXISTS kg_ingest_log_no_delete
+BEFORE DELETE ON kg_ingest_log
+BEGIN
+    SELECT RAISE(ABORT, 'kg_ingest_log rows are superseded, never deleted');
+END;
+",
+};
+
+/// `organization.v1.kg_ingest`: generated `*_org_exists` and `*_org_immutable`
+/// triggers for `kg_ingest_log`.
+pub const INGEST_TENANT_PART: Procedure =
+    crate::org::tenant_part("organization.v1.kg_ingest", &["kg_ingest_log"]);
+
+/// One row of `kg_ingest_log`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KgIngestLogRow {
+    pub id: String,
+    pub org_id: String,
+    pub source_kind: String,
+    pub source_id: String,
+    pub owner_scope: String,
+    pub content_hash: String,
+    pub extractor: String,
+    pub extractor_version: String,
+    pub episode_id: String,
+    pub status: String,
+    pub entities_count: i64,
+    pub facts_count: i64,
+    pub sources_closed: i64,
+    pub forced: bool,
+    pub truncated_json: String,
+    pub asserted_by: String,
+    pub asserted_by_kind: String,
+    pub created_at: String,
+    pub superseded_at: Option<String>,
+}
+
+const INGEST_LOG_COLS: &str = "id, org_id, source_kind, source_id, owner_scope, content_hash, extractor, \
+     extractor_version, episode_id, status, entities_count, facts_count, sources_closed, forced, \
+     truncated_json, asserted_by, asserted_by_kind, created_at, superseded_at";
+
+const INGEST_LOG_COLS_L: &str = "l.id, l.org_id, l.source_kind, l.source_id, l.owner_scope, l.content_hash, \
+     l.extractor, l.extractor_version, l.episode_id, l.status, l.entities_count, l.facts_count, \
+     l.sources_closed, l.forced, l.truncated_json, l.asserted_by, l.asserted_by_kind, l.created_at, \
+     l.superseded_at";
+
+fn ingest_log_row(r: &Row<'_>) -> rusqlite::Result<KgIngestLogRow> {
+    Ok(KgIngestLogRow {
+        id: r.get(0)?,
+        org_id: r.get(1)?,
+        source_kind: r.get(2)?,
+        source_id: r.get(3)?,
+        owner_scope: r.get(4)?,
+        content_hash: r.get(5)?,
+        extractor: r.get(6)?,
+        extractor_version: r.get(7)?,
+        episode_id: r.get(8)?,
+        status: r.get(9)?,
+        entities_count: r.get(10)?,
+        facts_count: r.get(11)?,
+        sources_closed: r.get(12)?,
+        forced: r.get::<_, i64>(13)? != 0,
+        truncated_json: r.get(14)?,
+        asserted_by: r.get(15)?,
+        asserted_by_kind: r.get(16)?,
+        created_at: r.get(17)?,
+        superseded_at: r.get(18)?,
+    })
+}
+
+/// Active `kg_ingest_log` entry for `(org_id, source_kind, source_id, owner_scope, extractor)`, if any.
+pub fn active_ingest_log(
+    conn: &Connection,
+    org_id: &str,
+    source_kind: &str,
+    source_id: &str,
+    owner_scope: &str,
+    extractor: &str,
+) -> UaResult<Option<KgIngestLogRow>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {INGEST_LOG_COLS} FROM kg_ingest_log \
+         WHERE org_id = ?1 AND source_kind = ?2 AND source_id = ?3 AND owner_scope = ?4 \
+           AND extractor = ?5 AND status = 'active' \
+         LIMIT 1"
+    ))?;
+    Ok(stmt
+        .query_row(params![org_id, source_kind, source_id, owner_scope, extractor], ingest_log_row)
+        .optional()?)
+}
+
+/// Active `kg_ingest_log` entries for `(org_id, source_kind, source_id, extractor)` whose
+/// episode node is visible under `scope`. Used when a note's visibility tier narrows
+/// (e.g. `org` -> `private` or `team`) so prior visible episodes are superseded and closed
+/// without ever reading or closing another caller's hidden private episode.
+pub fn active_visible_ingest_logs(
+    conn: &Connection,
+    org_id: &str,
+    source_kind: &str,
+    source_id: &str,
+    extractor: &str,
+    scope: &crate::graph::VisibilityScope,
+) -> UaResult<Vec<KgIngestLogRow>> {
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {INGEST_LOG_COLS_L} FROM kg_ingest_log l \
+         JOIN graph_nodes n ON n.org_id = l.org_id AND n.id = l.episode_id AND n.kind = 'episode' \
+         WHERE l.org_id = ? AND l.source_kind = ? AND l.source_id = ? AND l.extractor = ? \
+           AND l.status = 'active' AND {ENTITY_SCOPE_N} \
+         ORDER BY l.created_at ASC, l.id ASC"
+    ))?;
+    let rows = stmt
+        .query_map(
+            params![org_id, source_kind, source_id, extractor, owner_type, owner_id, teams],
+            ingest_log_row,
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// Insert one `kg_ingest_log` row.
+pub fn insert_ingest_log(conn: &Connection, row: &KgIngestLogRow) -> UaResult<()> {
+    conn.execute(
+        "INSERT INTO kg_ingest_log (id, org_id, source_kind, source_id, owner_scope, content_hash, extractor, \
+         extractor_version, episode_id, status, entities_count, facts_count, sources_closed, forced, \
+         truncated_json, asserted_by, asserted_by_kind, created_at, superseded_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+        params![
+            row.id,
+            row.org_id,
+            row.source_kind,
+            row.source_id,
+            row.owner_scope,
+            row.content_hash,
+            row.extractor,
+            row.extractor_version,
+            row.episode_id,
+            row.status,
+            row.entities_count,
+            row.facts_count,
+            row.sources_closed,
+            i64::from(row.forced),
+            row.truncated_json,
+            row.asserted_by,
+            row.asserted_by_kind,
+            row.created_at,
+            row.superseded_at,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Live proposed entity-valued facts in `org_id` visible to `scope`, with both
+/// endpoint visibility and source-episode visibility enforced in SQL before
+/// `LIMIT` so hidden rows never crowd out visible rows.
+pub fn list_proposed_fact_edges(
+    conn: &Connection,
+    org_id: &str,
+    scope: &crate::graph::VisibilityScope,
+    limit: usize,
+) -> UaResult<Vec<KgFactEdgeRow>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let sql = "SELECT e.id, e.org_id, e.src_id, e.dst_id, e.state, e.predicate_id, e.world_from, e.world_to, \
+         e.valid_from, e.valid_to, e.confidence, e.asserted_by, e.asserted_by_kind, e.source_kind, \
+         e.source_ref, e.meta_json, e.asserted_at \
+         FROM graph_edges e \
+         JOIN graph_nodes s ON s.org_id = e.org_id AND s.id = e.src_id AND s.kind = 'entity' \
+           AND s.archived_at IS NULL AND (s.visibility = 'org' \
+               OR (s.visibility = 'private' AND s.owner_type = ?2 AND s.owner_id = ?3) \
+               OR (s.visibility = 'team' AND s.team_id IN (SELECT value FROM json_each(?4)))) \
+         JOIN graph_nodes o ON o.org_id = e.org_id AND o.id = e.dst_id AND o.kind = 'entity' \
+           AND o.archived_at IS NULL AND (o.visibility = 'org' \
+               OR (o.visibility = 'private' AND o.owner_type = ?5 AND o.owner_id = ?6) \
+               OR (o.visibility = 'team' AND o.team_id IN (SELECT value FROM json_each(?7)))) \
+         WHERE e.org_id = ?1 AND e.kind = 'fact' AND e.state = 'proposed' AND e.valid_to IS NULL \
+           AND (NOT EXISTS (SELECT 1 FROM graph_edge_sources s0 WHERE s0.org_id = e.org_id AND s0.edge_id = e.id) \
+                OR EXISTS ( \
+                    SELECT 1 FROM graph_edge_sources s1 \
+                    JOIN graph_nodes ep ON ep.org_id = s1.org_id AND ep.id = s1.episode_id AND ep.kind = 'episode' \
+                    WHERE s1.org_id = e.org_id AND s1.edge_id = e.id \
+                      AND ep.archived_at IS NULL \
+                      AND (ep.visibility = 'org' \
+                           OR (ep.visibility = 'private' AND ep.owner_type = ?8 AND ep.owner_id = ?9) \
+                           OR (ep.visibility = 'team' AND ep.team_id IN (SELECT value FROM json_each(?10)))) \
+                )) \
+         ORDER BY e.valid_from DESC, e.id DESC LIMIT ?11";
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt
+        .query_map(
+            params![
+                org_id, owner_type, owner_id, teams, owner_type, owner_id, teams, owner_type, owner_id,
+                teams, limit
+            ],
+            fact_edge_row,
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// Live proposed literal facts in `org_id` visible to `scope`, with subject
+/// visibility and source-episode visibility enforced in SQL before `LIMIT`.
+pub fn list_proposed_literals(
+    conn: &Connection,
+    org_id: &str,
+    scope: &crate::graph::VisibilityScope,
+    limit: usize,
+) -> UaResult<Vec<KgLiteralRow>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let sql = "SELECT l.id, l.org_id, l.node_id, l.predicate_id, l.value_json, l.world_from, l.world_to, \
+         l.valid_from, l.valid_to, l.confidence, l.state, l.asserted_by, l.asserted_by_kind, l.source_kind, \
+         l.source_ref, l.meta_json, l.created_at, l.updated_at \
+         FROM kg_literals l \
+         JOIN graph_nodes n ON n.org_id = l.org_id AND n.id = l.node_id AND n.kind = 'entity' \
+           AND n.archived_at IS NULL AND (n.visibility = 'org' \
+               OR (n.visibility = 'private' AND n.owner_type = ?2 AND n.owner_id = ?3) \
+               OR (n.visibility = 'team' AND n.team_id IN (SELECT value FROM json_each(?4)))) \
+         WHERE l.org_id = ?1 AND l.state = 'proposed' AND l.valid_to IS NULL \
+           AND (NOT EXISTS (SELECT 1 FROM graph_edge_sources s0 WHERE s0.org_id = l.org_id AND s0.literal_id = l.id) \
+                OR EXISTS ( \
+                    SELECT 1 FROM graph_edge_sources s1 \
+                    JOIN graph_nodes ep ON ep.org_id = s1.org_id AND ep.id = s1.episode_id AND ep.kind = 'episode' \
+                    WHERE s1.org_id = l.org_id AND s1.literal_id = l.id \
+                      AND ep.archived_at IS NULL \
+                      AND (ep.visibility = 'org' \
+                           OR (ep.visibility = 'private' AND ep.owner_type = ?5 AND ep.owner_id = ?6) \
+                           OR (ep.visibility = 'team' AND ep.team_id IN (SELECT value FROM json_each(?7)))) \
+                )) \
+         ORDER BY l.valid_from DESC, l.id DESC LIMIT ?8";
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt
+        .query_map(
+            params![org_id, owner_type, owner_id, teams, owner_type, owner_id, teams, limit],
+            literal_row,
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// One live proposed `same_as` or `contradicts` edge surfaced by the review
+/// queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KgProposedEdgeRow {
+    pub id: String,
+    pub org_id: String,
+    pub src_id: String,
+    pub dst_id: String,
+    pub kind: String,
+    pub asserted_by: String,
+    pub asserted_by_kind: String,
+    pub source_kind: String,
+    pub source_ref: String,
+    pub valid_from: String,
+    pub meta_json: String,
+}
+
+/// Live proposed edges of `kind` (`"same_as"` or `"contradicts"`) in `org_id`
+/// where both endpoints are visible, unarchived entity nodes in `scope`
+/// before `LIMIT`.
+pub fn list_proposed_review_edges(
+    conn: &Connection,
+    org_id: &str,
+    kind: &str,
+    scope: &crate::graph::VisibilityScope,
+    limit: usize,
+) -> UaResult<Vec<KgProposedEdgeRow>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let sql = "SELECT e.id, e.org_id, e.src_id, e.dst_id, e.kind, e.asserted_by, e.asserted_by_kind, \
+         e.source_kind, e.source_ref, e.valid_from, e.meta_json \
+         FROM graph_edges e \
+         JOIN graph_nodes s ON s.org_id = e.org_id AND s.id = e.src_id AND s.kind = 'entity' \
+           AND s.archived_at IS NULL AND (s.visibility = 'org' \
+               OR (s.visibility = 'private' AND s.owner_type = ?3 AND s.owner_id = ?4) \
+               OR (s.visibility = 'team' AND s.team_id IN (SELECT value FROM json_each(?5)))) \
+         JOIN graph_nodes o ON o.org_id = e.org_id AND o.id = e.dst_id AND o.kind = 'entity' \
+           AND o.archived_at IS NULL AND (o.visibility = 'org' \
+               OR (o.visibility = 'private' AND o.owner_type = ?6 AND o.owner_id = ?7) \
+               OR (o.visibility = 'team' AND o.team_id IN (SELECT value FROM json_each(?8)))) \
+         WHERE e.org_id = ?1 AND e.kind = ?2 AND e.state = 'proposed' AND e.valid_to IS NULL \
+         ORDER BY e.valid_from DESC, e.id DESC LIMIT ?9";
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt
+        .query_map(
+            params![org_id, kind, owner_type, owner_id, teams, owner_type, owner_id, teams, limit],
+            |r| {
+                Ok(KgProposedEdgeRow {
+                    id: r.get(0)?,
+                    org_id: r.get(1)?,
+                    src_id: r.get(2)?,
+                    dst_id: r.get(3)?,
+                    kind: r.get(4)?,
+                    asserted_by: r.get(5)?,
+                    asserted_by_kind: r.get(6)?,
+                    source_kind: r.get(7)?,
+                    source_ref: r.get(8)?,
+                    valid_from: r.get(9)?,
+                    meta_json: r.get(10)?,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// Transition an `active` `kg_ingest_log` row to `superseded` with `superseded_at = at`.
+pub fn supersede_ingest_log(conn: &Connection, org_id: &str, log_id: &str, at: &str) -> UaResult<bool> {
+    let n = conn.execute(
+        "UPDATE kg_ingest_log SET status = 'superseded', superseded_at = ?3 \
+         WHERE org_id = ?1 AND id = ?2 AND status = 'active'",
+        params![org_id, log_id, at],
+    )?;
+    Ok(n == 1)
+}
+
+/// Count episodes ingested in `org_id` at or after `since` (RFC 3339 UTC).
+pub fn count_ingests_since(conn: &Connection, org_id: &str, since: &str) -> UaResult<i64> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM kg_ingest_log WHERE org_id = ?1 AND created_at >= ?2",
+        params![org_id, since],
+        |r| r.get(0),
+    )?)
+}
+
+/// Live (`closed_at IS NULL`) `graph_edge_sources` rows citing `episode_id` in `org_id`.
+pub fn live_sources_for_episode(
+    conn: &Connection,
+    org_id: &str,
+    episode_id: &str,
+) -> UaResult<Vec<KgSourceRow>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {SOURCE_COLS} FROM graph_edge_sources \
+         WHERE org_id = ?1 AND episode_id = ?2 AND closed_at IS NULL \
+         ORDER BY created_at ASC, id ASC"
+    ))?;
+    let rows = stmt.query_map(params![org_id, episode_id], source_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Insert a `graph_edge_sources` row if no live row already exists for
+/// `(org_id, edge_id/literal_id, episode_id, extractor)`. Returns `true` if
+/// a new row was inserted.
+pub fn insert_source_if_absent(conn: &Connection, row: &KgSourceRow) -> UaResult<bool> {
+    let exists: bool = if let Some(edge_id) = &row.edge_id {
+        conn.query_row(
+            "SELECT 1 FROM graph_edge_sources \
+             WHERE org_id = ?1 AND edge_id = ?2 AND episode_id = ?3 AND extractor = ?4 AND closed_at IS NULL \
+             LIMIT 1",
+            params![row.org_id, edge_id, row.episode_id, row.extractor],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false)
+    } else if let Some(literal_id) = &row.literal_id {
+        conn.query_row(
+            "SELECT 1 FROM graph_edge_sources \
+             WHERE org_id = ?1 AND literal_id = ?2 AND episode_id = ?3 AND extractor = ?4 AND closed_at IS NULL \
+             LIMIT 1",
+            params![row.org_id, literal_id, row.episode_id, row.extractor],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false)
+    } else {
+        false
+    };
+    if exists {
+        return Ok(false);
+    }
+    insert_source(conn, row)?;
+    Ok(true)
+}
+
+/// Insert an active `derived_from` lineage edge from an `episode` node to its
+/// source node (`memory_note`, `vault_note`, `task`, or `run`). Caller has
+/// verified both endpoint scopes, quotas, and provenance.
+#[allow(clippy::too_many_arguments)]
+pub fn insert_derived_from_edge(
+    conn: &Connection,
+    id: &str,
+    org_id: &str,
+    episode_id: &str,
+    source_node_id: &str,
+    asserted_by: &str,
+    asserted_by_kind: &str,
+    source_kind: &str,
+    source_ref: &str,
+    at: &str,
+) -> UaResult<()> {
+    conn.execute(
+        "INSERT INTO graph_edges (id, org_id, src_id, dst_id, kind, assertion_scope, state, weight, \
+         asserted_by, asserted_by_kind, asserted_at, source_kind, source_ref, valid_from, valid_to, meta_json) \
+         VALUES (?1, ?2, ?3, ?4, 'derived_from', '', 'active', 1.0, ?5, ?6, ?7, ?8, ?9, ?7, NULL, '{}')",
+        params![
+            id,
+            org_id,
+            episode_id,
+            source_node_id,
+            asserted_by,
+            asserted_by_kind,
+            at,
+            source_kind,
+            source_ref,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Whether `episode_id` already has a live `derived_from` edge to `source_node_id`.
+pub fn has_live_derived_from(
+    conn: &Connection,
+    org_id: &str,
+    episode_id: &str,
+    source_node_id: &str,
+) -> UaResult<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM graph_edges \
+             WHERE org_id = ?1 AND src_id = ?2 AND dst_id = ?3 AND kind = 'derived_from' \
+               AND state = 'active' AND valid_to IS NULL LIMIT 1",
+            params![org_id, episode_id, source_node_id],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// Memory note projection returned for KG episode ingestion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestMemoryNote {
+    pub id: String,
+    pub title: Option<String>,
+    pub content: String,
+    pub visibility: String,
+    pub owner_type: Option<String>,
+    pub owner_id: Option<String>,
+    pub updated_at: String,
+}
+
+const LIVE_MEMORY_NOTE_M: &str = "m.superseded_by IS NULL \
+     AND (CASE WHEN instr(m.tags, 'meta:deleted') = 0 AND instr(m.tags, '\\') = 0 THEN 0 \
+          WHEN json_valid(m.tags, 3) \
+          THEN EXISTS (SELECT 1 FROM json_each(m.tags) WHERE json_each.value = 'meta:deleted') \
+          ELSE 1 END) = 0 \
+     AND (m.expires_at IS NULL OR m.expires_at > ?)";
+
+const MEMORY_NOTE_SCOPE_M: &str = "(m.visibility = 'org' \
+     OR (m.visibility = 'private' AND m.owner_type = ? AND m.owner_id = ?) \
+     OR (m.visibility = 'private' AND m.owner_type = 'team' \
+         AND m.owner_id IN (SELECT value FROM json_each(?))))";
+
+fn ingest_memory_row(r: &Row<'_>) -> rusqlite::Result<IngestMemoryNote> {
+    Ok(IngestMemoryNote {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        content: r.get(2)?,
+        visibility: r.get(3)?,
+        owner_type: r.get(4)?,
+        owner_id: r.get(5)?,
+        updated_at: r.get(6)?,
+    })
+}
+
+/// Fetch one live, non-deleted, non-superseded, non-expired memory note in
+/// `org_id` visible under `memory_scope` (using `ReadScope::vis`'s principal
+/// owner key and optional team memberships).
+pub fn get_memory_note_for_ingest(
+    conn: &Connection,
+    org_id: &str,
+    note_id: &str,
+    memory_scope: &crate::graph::VisibilityScope,
+    now: &str,
+) -> UaResult<Option<IngestMemoryNote>> {
+    let (ot, oid, teams) = scope_binds(memory_scope);
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT m.id, m.title, m.content, m.visibility, m.owner_type, m.owner_id, m.updated_at \
+         FROM memory m \
+         WHERE m.org_id = ? AND m.id = ? AND {LIVE_MEMORY_NOTE_M} AND {MEMORY_NOTE_SCOPE_M} \
+         LIMIT 1"
+    ))?;
+    Ok(stmt.query_row(params![org_id, note_id, now, ot, oid, teams], ingest_memory_row).optional()?)
+}
+
+/// Live, non-deleted, non-superseded, non-expired memory notes in `org_id`
+/// visible under `memory_scope`, ordered newest-updated first, capped at `limit`.
+pub fn live_memory_notes_for_ingest(
+    conn: &Connection,
+    org_id: &str,
+    memory_scope: &crate::graph::VisibilityScope,
+    now: &str,
+    limit: usize,
+) -> UaResult<Vec<IngestMemoryNote>> {
+    let (ot, oid, teams) = scope_binds(memory_scope);
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT m.id, m.title, m.content, m.visibility, m.owner_type, m.owner_id, m.updated_at \
+         FROM memory m \
+         WHERE m.org_id = ? AND {LIVE_MEMORY_NOTE_M} AND {MEMORY_NOTE_SCOPE_M} \
+         ORDER BY m.updated_at DESC, m.id ASC LIMIT ?"
+    ))?;
+    let rows = stmt.query_map(params![org_id, now, ot, oid, teams, limit], ingest_memory_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Known `((agent_id, label), (user_id, name))` actors in `org_id` for
+/// deterministic structural actor extraction (capped at 256 each).
+#[allow(clippy::type_complexity)]
+pub fn known_org_actors(
+    conn: &Connection,
+    org_id: &str,
+) -> UaResult<(Vec<(String, String)>, Vec<(String, String)>)> {
+    let mut a_stmt = conn.prepare_cached(
+        "SELECT COALESCE(agent_id, label), label FROM agents WHERE org_id = ?1 ORDER BY label ASC LIMIT 256",
+    )?;
+    let agents: Vec<(String, String)> = a_stmt
+        .query_map([org_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut m_stmt = conn.prepare_cached(
+        "SELECT m.user_id, m.name FROM org_memberships m \
+         JOIN users u ON u.id = m.user_id \
+         WHERE m.org_id = ?1 AND u.status = 'active' \
+         ORDER BY m.name ASC LIMIT 256",
+    )?;
+    let members: Vec<(String, String)> = m_stmt
+        .query_map([org_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok((agents, members))
+}
+
+/// Active organization ids in `orgs`, ordered deterministically (never
+/// suspended organizations), used by the scheduled KG ingest job.
+pub fn list_active_org_ids(conn: &Connection) -> UaResult<Vec<String>> {
+    let mut stmt = conn.prepare_cached("SELECT id FROM orgs WHERE status = 'active' ORDER BY id ASC")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 #[cfg(test)]

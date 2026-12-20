@@ -28,10 +28,14 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use ua_core::{UaError, UaResult};
+use ua_core::{DEFAULT_ORG, UaError, UaResult};
 use ua_graph::entity::{self, EntityInput, EntityWriter, ResolveRequest};
+use ua_graph::extract::{AgentHint, MemberHint};
 use ua_graph::facts::{
     self, AssertFactRequest, FactWriter, ReadFactsRequest, ReviewFactRequest, SourceInput,
+};
+use ua_graph::ingest::{
+    self, EpisodeIngestReport, EpisodeSourceKind, IngestEpisodeRequest, MAX_EPISODES_PER_CALL,
 };
 use ua_graph::interchange::{self, ExportFormat, ExportRequest, ImportFormat, ImportPayload, ImportRequest};
 use ua_graph::merge::{self, MergeRequest, UnmergeRequest};
@@ -40,12 +44,14 @@ use ua_graph::ontology::{
     self, Cardinality, ClassDraft, DefinitionKind, Lifecycle, ListFilter, PredicateDraft, Writer,
 };
 use ua_graph::retrieval::{self, PathRequest, SearchRequest, SemanticScorer, TimelineRequest};
-use ua_graph::{OwnerType, SourceKind, Visibility};
+use ua_graph::{AssertedByKind, OwnerType, PrincipalId, SourceKind, Visibility};
+use ua_memory::scope::ReadScope;
 use ua_org::authz::{person, verified_label};
-use ua_store::Part;
+use ua_store::graph::VisibilityScope;
+use ua_store::{Part, kg as kg_store};
 
 use super::graph_store::{caller_scope, verified_writer};
-use crate::registry::{Registry, ToolCtx, tool};
+use crate::registry::{Registry, ToolCtx, blocking, tool};
 
 const FAMILY: &str = "kg";
 
@@ -64,6 +70,8 @@ pub fn schema_parts() -> Vec<Part> {
         ua_store::kg::FACTS_TENANT_PART.into(),
         ua_store::kg::MERGES_SCHEMA.into(),
         ua_store::kg::MERGES_TENANT_PART.into(),
+        ua_store::kg::INGEST_SCHEMA.into(),
+        ua_store::kg::INGEST_TENANT_PART.into(),
     ]
 }
 
@@ -364,8 +372,9 @@ fn require_curator(tx: &ua_store::WriteTx<'_>, ctx: &ToolCtx, org_id: &str) -> U
 
 async fn handle_entity_merge(ctx: ToolCtx, a: EntityMergeArgs) -> UaResult<Value> {
     let (principal, kind) = verified_writer(&ctx)?;
+    let org_id = ctx.caller.org_id.clone();
     let req = MergeRequest {
-        org_id: ctx.caller.org_id.clone(),
+        org_id: org_id.clone(),
         survivor: a.survivor,
         merged: a.merged,
         writer: EntityWriter {
@@ -376,20 +385,45 @@ async fn handle_entity_merge(ctx: ToolCtx, a: EntityMergeArgs) -> UaResult<Value
         },
         scope: caller_scope(&ctx),
     };
+    let now = ctx.hub.cfg().clock.now();
+    let max_nodes = ctx.hub.cfg().graph_max_nodes_per_org;
+    let max_edges = ctx.hub.cfg().graph_max_edges_per_org;
+    let max_live = ctx.hub.cfg().graph_max_live_edges_per_node;
     let ctx2 = ctx.clone();
     ctx.hub
         .db()
         .write_async(move |tx| {
             require_curator(tx, &ctx2, &req.org_id)?;
-            Ok(json!(merge::merge(tx, req)?))
+            let out = merge::merge(tx, req)?;
+            if ua_store::kg::get_entity(
+                tx,
+                &org_id,
+                &out.survivor_id,
+                &ua_store::graph::VisibilityScope::org_only(),
+            )?
+            .is_some()
+                && let Err(err) = ua_graph::projection::reconcile_mentions_for_entity(
+                    tx,
+                    &org_id,
+                    &out.survivor_id,
+                    &now,
+                    max_nodes,
+                    max_edges,
+                    max_live,
+                )
+            {
+                tracing::warn!(error = %err, survivor = %out.survivor_id, "kg: mention projection after merge skipped");
+            }
+            Ok(json!(out))
         })
         .await
 }
 
 async fn handle_entity_unmerge(ctx: ToolCtx, a: EntityUnmergeArgs) -> UaResult<Value> {
     let (principal, kind) = verified_writer(&ctx)?;
+    let org_id = ctx.caller.org_id.clone();
     let req = UnmergeRequest {
-        org_id: ctx.caller.org_id.clone(),
+        org_id: org_id.clone(),
         entity: a.entity,
         writer: EntityWriter {
             principal,
@@ -399,12 +433,27 @@ async fn handle_entity_unmerge(ctx: ToolCtx, a: EntityUnmergeArgs) -> UaResult<V
         },
         scope: caller_scope(&ctx),
     };
+    let now = ctx.hub.cfg().clock.now();
+    let max_nodes = ctx.hub.cfg().graph_max_nodes_per_org;
+    let max_edges = ctx.hub.cfg().graph_max_edges_per_org;
+    let max_live = ctx.hub.cfg().graph_max_live_edges_per_node;
     let ctx2 = ctx.clone();
     ctx.hub
         .db()
         .write_async(move |tx| {
             require_curator(tx, &ctx2, &req.org_id)?;
-            Ok(json!(merge::unmerge(tx, req)?))
+            let out = merge::unmerge(tx, req)?;
+            let org_scope = ua_store::graph::VisibilityScope::org_only();
+            for ent_id in [&out.entity_id, &out.survivor_id] {
+                if ua_store::kg::get_entity(tx, &org_id, ent_id, &org_scope)?.is_some()
+                    && let Err(err) = ua_graph::projection::reconcile_mentions_for_entity(
+                        tx, &org_id, ent_id, &now, max_nodes, max_edges, max_live,
+                    )
+                {
+                    tracing::warn!(error = %err, entity = %ent_id, "kg: mention projection after unmerge skipped");
+                }
+            }
+            Ok(json!(out))
         })
         .await
 }
@@ -601,6 +650,517 @@ async fn handle_facts(ctx: ToolCtx, a: FactsReadArgs) -> UaResult<Value> {
             Ok(json!({ "facts": facts }))
         })
         .await
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IngestArgs {
+    /// Source kind to ingest: `memory`, `vault` (default organization only), or `all` (default).
+    pub source: Option<String>,
+    /// Specific memory note ids (for `source = "memory"`) or vault-relative paths (for `source = "vault"`). At most 16 per call.
+    pub source_ids: Option<Vec<String>>,
+    /// Maximum episodes to process in this call, 1-16 (default 16).
+    pub limit: Option<usize>,
+    /// Override the `#3119` fail-safe guard (closing >10 and >75% of a source's live facts) and force re-ingest of unchanged content. Needs reviewer/operator authority.
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PendingEpisode {
+    source_kind: EpisodeSourceKind,
+    source_id: String,
+    title: Option<String>,
+    content: String,
+    visibility: Visibility,
+    team_id: Option<String>,
+    owner_type: Option<OwnerType>,
+    owner_id: Option<String>,
+    source_owner_type: Option<OwnerType>,
+    source_owner_id: Option<String>,
+    source_scope: Option<VisibilityScope>,
+}
+
+async fn handle_ingest(ctx: ToolCtx, a: IngestArgs) -> UaResult<Value> {
+    let (principal, kind) = verified_writer(&ctx)?;
+    let org_id = ctx.caller.org_id.clone();
+    let source_mode = a.source.as_deref().map(str::trim).unwrap_or("all");
+    let (want_memory, want_vault, explicit_vault) = match source_mode {
+        "memory" => (true, false, false),
+        "vault" => (false, true, true),
+        "all" => (true, org_id == DEFAULT_ORG, false),
+        other => {
+            return Err(UaError::invalid(format!(
+                "source must be \"memory\", \"vault\", or \"all\", not {other:?}"
+            )));
+        }
+    };
+    if explicit_vault && org_id != DEFAULT_ORG {
+        return Err(UaError::denied(
+            "org_unsupported",
+            "the vault belongs to the default organization, and this organization has no vault configured",
+        ));
+    }
+    if let Some(ref ids) = a.source_ids {
+        if ids.is_empty() {
+            return Err(UaError::invalid("source_ids must not be empty when provided"));
+        }
+        if ids.len() > MAX_EPISODES_PER_CALL {
+            return Err(UaError::invalid(format!(
+                "at most {MAX_EPISODES_PER_CALL} source_ids per kg_ingest call"
+            )));
+        }
+        if want_memory && want_vault {
+            return Err(UaError::invalid(
+                "pass source = \"memory\" or source = \"vault\" when supplying source_ids",
+            ));
+        }
+    }
+    let limit = a.limit.unwrap_or(MAX_EPISODES_PER_CALL).clamp(1, MAX_EPISODES_PER_CALL);
+    let force = a.force;
+
+    // Check reviewer/operator authority inside a read before mutating anything;
+    // forced re-ingest requires reviewer/operator authority (docs/knowledge-graph.md).
+    let ctx_auth = ctx.clone();
+    let org_auth = org_id.clone();
+    let (curator, known_agents, known_members) = ctx
+        .hub
+        .db()
+        .read_async(move |conn| {
+            let is_curator = ua_org::authz::require_org_operator(
+                conn,
+                ctx_auth.hub.cfg(),
+                &ctx_auth.caller,
+                ua_org::authz::OrgRole::OrgAdmin,
+                &org_auth,
+            )
+            .is_ok();
+            if force && !is_curator {
+                return Err(UaError::denied(
+                    "kg_curate_required",
+                    "forced kg_ingest requires operator or organization owner/admin authority",
+                ));
+            }
+            let (raw_agents, raw_members) = kg_store::known_org_actors(conn, &org_auth)?;
+            let agents: Vec<AgentHint> =
+                raw_agents.into_iter().map(|(agent_id, label)| AgentHint { agent_id, label }).collect();
+            let members: Vec<MemberHint> =
+                raw_members.into_iter().map(|(user_id, name)| MemberHint { user_id, name }).collect();
+            Ok((is_curator, agents, members))
+        })
+        .await?;
+
+    let scope = caller_scope(&ctx);
+    let caller_label = verified_label(&ctx.caller).map(str::to_string);
+    let caller_owner_type = if person(&ctx.caller) { OwnerType::Human } else { OwnerType::Agent };
+    let now = ctx.hub.cfg().clock.now();
+
+    let mut pending: Vec<PendingEpisode> = Vec::new();
+    let mut remaining = limit;
+
+    if want_memory && remaining > 0 {
+        let mem_scope = ReadScope::resolve(ctx.hub.db(), &ctx.caller).await?;
+        let mem_vis = mem_scope.vis.clone();
+        let org_mem = org_id.clone();
+        let now_mem = now.clone();
+        let ids_opt = a.source_ids.clone();
+        let take = remaining;
+        let notes = ctx
+            .hub
+            .db()
+            .read_async(move |conn| match ids_opt {
+                Some(ids) => {
+                    let mut out = Vec::with_capacity(ids.len());
+                    for id in ids.into_iter().take(take) {
+                        let note = kg_store::get_memory_note_for_ingest(
+                            conn,
+                            &org_mem,
+                            id.trim(),
+                            &mem_scope.vis,
+                            &now_mem,
+                        )?
+                        .ok_or_else(|| {
+                            UaError::not_found(format!("memory note not found or not eligible: {id}"))
+                        })?;
+                        out.push(note);
+                    }
+                    Ok(out)
+                }
+                None => {
+                    kg_store::live_memory_notes_for_ingest(conn, &org_mem, &mem_scope.vis, &now_mem, take)
+                }
+            })
+            .await?;
+        let explicit_ids = a.source_ids.is_some();
+        for n in notes {
+            let (vis, tid, ot, oid, sot, soid, sscope) = if n.visibility == "org" {
+                (Visibility::Org, None, None, None, None, None, None)
+            } else if n.owner_type.as_deref() == Some("team") {
+                // Graph nodes carry team visibility via `Visibility::Team` + `team_id`
+                // (never a `team` owner_type) so every team member shares one episode.
+                let Some(team_id) = n.owner_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                    if explicit_ids {
+                        return Err(UaError::not_found(format!(
+                            "memory note not found or not eligible: {}",
+                            n.id
+                        )));
+                    }
+                    continue;
+                };
+                if !scope.team_ids.iter().any(|t| t == team_id)
+                    && !mem_vis.team_ids.iter().any(|t| t == team_id)
+                {
+                    if explicit_ids {
+                        return Err(UaError::not_found(format!(
+                            "memory note not found or not eligible: {}",
+                            n.id
+                        )));
+                    }
+                    continue;
+                }
+                (Visibility::Team, Some(team_id.to_string()), None, None, None, None, Some(mem_vis.clone()))
+            } else {
+                // Private note: must be owned by this caller (never reassign another
+                // principal's or org-owned non-org note to the caller).
+                let note_ot = match n.owner_type.as_deref() {
+                    Some("human") => Some(OwnerType::Human),
+                    Some("agent") => Some(OwnerType::Agent),
+                    _ => None,
+                };
+                let owned_by_caller = note_ot == Some(caller_owner_type)
+                    && n.owner_id.is_some()
+                    && n.owner_id.as_deref() == mem_vis.owner_id.as_deref();
+                let (Some(note_ot), Some(ref lbl)) = (note_ot, caller_label.as_ref()) else {
+                    if explicit_ids {
+                        return Err(UaError::not_found(format!(
+                            "memory note not found or not eligible: {}",
+                            n.id
+                        )));
+                    }
+                    continue;
+                };
+                if !owned_by_caller {
+                    if explicit_ids {
+                        return Err(UaError::not_found(format!(
+                            "memory note not found or not eligible: {}",
+                            n.id
+                        )));
+                    }
+                    continue;
+                }
+                (
+                    Visibility::Private,
+                    None,
+                    Some(note_ot),
+                    Some(lbl.to_string()),
+                    Some(note_ot),
+                    n.owner_id.clone(),
+                    Some(mem_vis.clone()),
+                )
+            };
+            pending.push(PendingEpisode {
+                source_kind: EpisodeSourceKind::MemoryNote,
+                source_id: n.id,
+                title: n.title,
+                content: n.content,
+                visibility: vis,
+                team_id: tid,
+                owner_type: ot,
+                owner_id: oid,
+                source_owner_type: sot,
+                source_owner_id: soid,
+                source_scope: sscope,
+            });
+            remaining = remaining.saturating_sub(1);
+        }
+    }
+
+    let mut vault_sync_ran = false;
+    if want_vault && remaining > 0 {
+        let cfg_v = ctx.hub.cfg().clone();
+        let only_paths = a.source_ids.clone();
+        let take = remaining;
+        let vault_res = blocking(move || {
+            super::vault::graph_index::read_vault_notes_for_kg(&cfg_v, only_paths.as_deref(), take)
+        })
+        .await;
+        match vault_res {
+            Ok(vnotes) => {
+                // Keep vault_note / links_to index fresh when vault is ingested.
+                let hub_s = ctx.hub.clone();
+                let caller_s = ctx.caller.clone();
+                if blocking(move || super::vault::graph_index::sync_vault_for_hub(&hub_s, &caller_s, force))
+                    .await
+                    .is_ok()
+                {
+                    vault_sync_ran = true;
+                }
+                for (rel, title, content) in vnotes {
+                    pending.push(PendingEpisode {
+                        source_kind: EpisodeSourceKind::VaultNote,
+                        source_id: rel,
+                        title: Some(title),
+                        content,
+                        visibility: Visibility::Org,
+                        team_id: None,
+                        owner_type: None,
+                        owner_id: None,
+                        source_owner_type: None,
+                        source_owner_id: None,
+                        source_scope: None,
+                    });
+                }
+            }
+            Err(err) if !explicit_vault && err.reason_code() == Some("vault_not_configured") => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    let max_nodes = ctx.hub.cfg().graph_max_nodes_per_org;
+    let max_edges = ctx.hub.cfg().graph_max_edges_per_org;
+    let max_live = ctx.hub.cfg().graph_max_live_edges_per_node;
+    let max_per_hour = ctx.hub.cfg().kg_ingest_max_episodes_per_hour;
+
+    let mut results: Vec<EpisodeIngestReport> = Vec::with_capacity(pending.len());
+    let mut episodes_processed = 0usize;
+    let mut episodes_skipped_unchanged = 0usize;
+    let mut entities_resolved = 0usize;
+    let mut entities_created = 0usize;
+    let mut facts_asserted = 0usize;
+    let mut facts_attached = 0usize;
+    let mut facts_skipped = 0usize;
+    let mut sources_closed = 0usize;
+
+    // One write transaction per episode (docs/knowledge-graph.md).
+    for item in pending {
+        let ep_req = IngestEpisodeRequest {
+            org_id: org_id.clone(),
+            source_kind: item.source_kind,
+            source_id: item.source_id,
+            title: item.title,
+            content: item.content,
+            visibility: item.visibility,
+            team_id: item.team_id,
+            owner_type: item.owner_type,
+            owner_id: item.owner_id,
+            source_owner_type: item.source_owner_type,
+            source_owner_id: item.source_owner_id,
+            source_scope: item.source_scope,
+            writer_principal: principal.clone(),
+            writer_kind: kind,
+            scope: scope.clone(),
+            curator,
+            force,
+            known_agents: known_agents.clone(),
+            known_members: known_members.clone(),
+            max_nodes_per_org: max_nodes,
+            max_edges_per_org: max_edges,
+            max_live_edges_per_node: max_live,
+            max_episodes_per_hour: max_per_hour,
+            now: now.clone(),
+        };
+        let rep = ctx.hub.db().write_async(move |tx| ingest::ingest_episode(tx, ep_req)).await?;
+        if rep.skipped_unchanged {
+            episodes_skipped_unchanged += 1;
+        } else {
+            episodes_processed += 1;
+        }
+        entities_resolved += rep.entities_resolved;
+        entities_created += rep.entities_created;
+        facts_asserted += rep.facts_asserted;
+        facts_attached += rep.facts_attached;
+        facts_skipped += rep.facts_skipped;
+        sources_closed += rep.sources_closed;
+        results.push(rep);
+    }
+
+    Ok(json!({
+        "episodes_processed": episodes_processed,
+        "episodes_skipped_unchanged": episodes_skipped_unchanged,
+        "entities_resolved": entities_resolved,
+        "entities_created": entities_created,
+        "facts_asserted": facts_asserted,
+        "facts_attached": facts_attached,
+        "facts_skipped": facts_skipped,
+        "sources_closed": sources_closed,
+        "vault_sync_ran": vault_sync_ran,
+        "results": results,
+    }))
+}
+
+/// Summary returned by one pass of the scheduled KG structural ingest job.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ScheduledIngestSummary {
+    pub orgs_scanned: usize,
+    pub episodes_processed: usize,
+    pub episodes_skipped_unchanged: usize,
+    pub facts_asserted: usize,
+    pub sources_closed: usize,
+}
+
+/// Run one bounded scheduled structural ingest pass across every active
+/// organization (never suspended orgs), ingesting `org`-visible memory notes
+/// (and configured vault notes in the default organization) under `system` /
+/// `mirror` provenance.
+pub async fn ingest_scheduled_pass(hub: &crate::Hub) -> UaResult<ScheduledIngestSummary> {
+    let org_ids = hub.db().read_async(kg_store::list_active_org_ids).await?;
+    let cfg = hub.cfg().clone();
+    let now = cfg.clock.now();
+    let mut summary = ScheduledIngestSummary::default();
+
+    for org_id in org_ids {
+        summary.orgs_scanned += 1;
+        let org_read = org_id.clone();
+        let now_read = now.clone();
+        let (notes, agents, members) = hub
+            .db()
+            .read_async(move |conn| {
+                let notes = kg_store::live_memory_notes_for_ingest(
+                    conn,
+                    &org_read,
+                    &VisibilityScope::org_only(),
+                    &now_read,
+                    MAX_EPISODES_PER_CALL,
+                )?;
+                let (raw_agents, raw_members) = kg_store::known_org_actors(conn, &org_read)?;
+                let agents: Vec<AgentHint> =
+                    raw_agents.into_iter().map(|(agent_id, label)| AgentHint { agent_id, label }).collect();
+                let members: Vec<MemberHint> =
+                    raw_members.into_iter().map(|(user_id, name)| MemberHint { user_id, name }).collect();
+                Ok((notes, agents, members))
+            })
+            .await?;
+
+        let mut pending: Vec<PendingEpisode> = notes
+            .into_iter()
+            .filter(|n| n.visibility == "org")
+            .map(|n| PendingEpisode {
+                source_kind: EpisodeSourceKind::MemoryNote,
+                source_id: n.id,
+                title: n.title,
+                content: n.content,
+                visibility: Visibility::Org,
+                team_id: None,
+                owner_type: None,
+                owner_id: None,
+                source_owner_type: None,
+                source_owner_id: None,
+                source_scope: None,
+            })
+            .collect();
+
+        if org_id == DEFAULT_ORG && pending.len() < MAX_EPISODES_PER_CALL {
+            let take = MAX_EPISODES_PER_CALL - pending.len();
+            let cfg_v = cfg.clone();
+            if let Ok(vnotes) =
+                blocking(move || super::vault::graph_index::read_vault_notes_for_kg(&cfg_v, None, take)).await
+            {
+                for (rel, title, content) in vnotes {
+                    pending.push(PendingEpisode {
+                        source_kind: EpisodeSourceKind::VaultNote,
+                        source_id: rel,
+                        title: Some(title),
+                        content,
+                        visibility: Visibility::Org,
+                        team_id: None,
+                        owner_type: None,
+                        owner_id: None,
+                        source_owner_type: None,
+                        source_owner_id: None,
+                        source_scope: None,
+                    });
+                }
+            }
+        }
+
+        for item in pending {
+            let ep_req = IngestEpisodeRequest {
+                org_id: org_id.clone(),
+                source_kind: item.source_kind,
+                source_id: item.source_id,
+                title: item.title,
+                content: item.content,
+                visibility: Visibility::Org,
+                team_id: None,
+                owner_type: None,
+                owner_id: None,
+                source_owner_type: None,
+                source_owner_id: None,
+                source_scope: None,
+                writer_principal: PrincipalId::system(),
+                writer_kind: AssertedByKind::System,
+                scope: VisibilityScope::org_only(),
+                curator: false,
+                force: false,
+                known_agents: agents.clone(),
+                known_members: members.clone(),
+                max_nodes_per_org: cfg.graph_max_nodes_per_org,
+                max_edges_per_org: cfg.graph_max_edges_per_org,
+                max_live_edges_per_node: cfg.graph_max_live_edges_per_node,
+                max_episodes_per_hour: cfg.kg_ingest_max_episodes_per_hour,
+                now: now.clone(),
+            };
+            match hub.db().write_async(move |tx| ingest::ingest_episode(tx, ep_req)).await {
+                Ok(rep) => {
+                    if rep.skipped_unchanged {
+                        summary.episodes_skipped_unchanged += 1;
+                    } else {
+                        summary.episodes_processed += 1;
+                    }
+                    summary.facts_asserted += rep.facts_asserted;
+                    summary.sources_closed += rep.sources_closed;
+                }
+                Err(err) if err.reason_code() == Some("kg_ingest_rate_limited") => {
+                    tracing::debug!(org = %org_id, "scheduled kg_ingest hit org hourly rate cap");
+                    break;
+                }
+                Err(err) => {
+                    tracing::debug!(org = %org_id, error = %err, "scheduled kg_ingest skipped episode");
+                }
+            }
+        }
+    }
+    Ok(summary)
+}
+
+/// Spawn the scheduled background KG structural ingest loop when
+/// `cfg.kg_ingest_interval_s > 0`. Stops promptly when `ct` is cancelled.
+pub fn spawn_ingester(
+    hub: &crate::Hub,
+    ct: tokio_util::sync::CancellationToken,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let every = hub.cfg().kg_ingest_interval_s;
+    if every == 0 {
+        return None;
+    }
+    let hub = hub.clone();
+    Some(tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(every.max(10)));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                _ = ct.cancelled() => return,
+                _ = tick.tick() => {}
+            }
+            if ct.is_cancelled() {
+                return;
+            }
+            match ingest_scheduled_pass(&hub).await {
+                Ok(s) if s.episodes_processed > 0 => {
+                    tracing::info!(
+                        orgs = s.orgs_scanned,
+                        episodes = s.episodes_processed,
+                        facts = s.facts_asserted,
+                        sources_closed = s.sources_closed,
+                        "scheduled kg_ingest pass completed"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => tracing::warn!(error = %err, "scheduled kg_ingest pass failed"),
+            }
+        }
+    }))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1467,6 +2027,14 @@ pub fn register(r: &mut Registry) {
         )
         .family(FAMILY)
         .read_only(),
+    );
+    r.add(
+        tool(
+            "kg_ingest",
+            "Run deterministic structural knowledge-graph ingestion over memory notes and (in the default organization) vault notes: content-hash gated episodes (`episode` nodes + `derived_from` edges), entity resolution, fact assertion/evidence attachment, `#3119` fail-safe on replacement (>10 and >75% live fact closures refused unless forced by an operator/org_admin), per-call cap (16 episodes) and per-organization hourly cap. One write transaction and one `agent.kg.episode_ingested` event per episode. Returns counts and per-episode results.",
+            handle_ingest,
+        )
+        .family(FAMILY),
     );
     r.add(
         tool(

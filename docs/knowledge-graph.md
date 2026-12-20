@@ -393,6 +393,28 @@ Visibility is the source's, read through the same choke point graph.md uses for
      `org_admin`; may only raise it). An organization with the setting on and
      a hub with no endpoint reports the extractor as `unconfigured` in
      `system_doctor` and ingests with the structural extractor alone.
+
+   Shipped in K7 slice 1 (`organization.v2.kg_extraction`, tools
+   `kg_model_extract` and `kg_review_queue`, `[kg.extract]` / `[kg.resolution]`):
+   - `ua_graph::model_extract::Extractor` trait and `OpenAiCompatExtractor`
+     over `ua-ingress` (`KG_EXTRACTOR_LOCAL` / `KG_EXTRACTOR_REMOTE`, 2 MiB
+     response cap, zero redirects, `UA_KG_EXTRACT_API_KEY` only, refusing
+     cleartext `http://` with a bearer key to non-loopback hosts).
+   - Fresh CSPRNG-nonce untrusted-source fencing with marker scrubbing,
+     strict validation against the organization's published ontology,
+     per-episode caps (64 entities, 128 facts, 32 aliases per entity, 16 KiB
+     cumulative `span_json`), confidence capped at `0.99`, and per-org hourly
+     budget (`max_episodes_per_hour`).
+   - Resolution tier 3 (`ua_graph::resolution`): trigram FTS5 over
+     `graph_node_aliases_fts` joined strictly on `retired_at IS NULL`,
+     visibility-partition isolation, deterministic multi-signal scoring
+     (alias similarity, class compatibility, shared visible neighbours and
+     episodes, optional embedding cosine), and tier 4 proposed `same_as`
+     edges in `[merge_review, merge_auto)` (capped below the default `0.97`
+     auto-merge threshold).
+   - `kg_review_queue` (read-only): surfaces proposed facts, proposed
+     `same_as` merges, and proposed `contradicts` edges with endpoint and
+     source-episode visibility enforced in SQL before `LIMIT`.
 4. **Resolution** for every extracted entity, then fact writes, then source
    rows, all in one write transaction per episode with one
    `agent.kg.episode_ingested` event that lists counts.
@@ -655,7 +677,12 @@ the C1 benchmark floor is re-run on the PR.
   `organization.v1.kg_facts` tenant triggers; K2b adds `kg_merge_moves`
   (`kg.v4.merges`, `organization.v1.kg_merges`); an entity fact uses
   `graph_edges(kind = 'fact')` with `assertion_scope = predicate_id` so
-  distinct predicates between the same endpoints coexist.
+  distinct predicates between the same endpoints coexist. K4 ships
+  `kg_ingest_log` in `kg.v4.ingest` with `organization.v1.kg_ingest`,
+  `episode` nodes (`<source_kind>:<source_id>:<hash>`) linked via domain-owned
+  `derived_from` edges, the `kg_ingest` tool, and the optional scheduled
+  structural ingester (`kg_ingest_interval_s`, default `0`; hourly cap
+  `kg_ingest_max_episodes_per_hour`, default `200`).
 - `GraphRepo` gains the matching primitives; `ua-graph` keeps the
   algorithms. A second backend (graph.md) maps the new columns one to one.
 

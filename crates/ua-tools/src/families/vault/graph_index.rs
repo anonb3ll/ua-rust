@@ -83,7 +83,15 @@ pub(crate) fn content_sha256(content: &str) -> String {
 fn note_title(content: &str, fallback_stem: &str) -> String {
     let raw =
         H1.captures(content).map(|c| c[1].trim().to_string()).unwrap_or_else(|| fallback_stem.to_string());
-    if raw.len() <= ua_graph::types::DISPLAY_LABEL_MAX_BYTES { raw } else { raw.chars().take(200).collect() }
+    if raw.len() <= ua_graph::types::DISPLAY_LABEL_MAX_BYTES {
+        raw
+    } else {
+        let mut end = ua_graph::types::DISPLAY_LABEL_MAX_BYTES;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        raw[..end].trim_end().to_string()
+    }
 }
 
 struct VaultCatalog {
@@ -579,4 +587,96 @@ pub fn sync_vault_for_hub(
     let max_edges = cfg.graph_max_edges_per_org;
     let max_live = cfg.graph_max_live_edges_per_node;
     hub.db().write(|tx| sync_vault_graph(tx, &v, force, max_nodes, max_edges, max_live))
+}
+
+/// Read Markdown notes from the configured vault for KG episode ingestion
+/// (`(rel_path, title, content)`), strictly confined beneath `vault_path`.
+/// When `only_paths` is `Some`, reads only those vault-relative paths; when
+/// `None`, scans up to `limit` notes under the vault root.
+pub(crate) fn read_vault_notes_for_kg(
+    cfg: &ua_core::Config,
+    only_paths: Option<&[String]>,
+    limit: usize,
+) -> UaResult<Vec<(String, String, String)>> {
+    let Some(path) = cfg.vault_path.as_ref().filter(|p| !p.as_os_str().is_empty()) else {
+        return Err(ua_core::UaError::denied(
+            "vault_not_configured",
+            "the vault is not configured; set vault_path (UA_VAULT_PATH) to a Markdown vault root",
+        ));
+    };
+    let root = path.canonicalize().map_err(|_| {
+        ua_core::UaError::not_found(
+            "the configured vault root does not exist on this host; create it or fix vault_path",
+        )
+    })?;
+    if !root.is_dir() {
+        return Err(ua_core::UaError::invalid("the configured vault root is not a directory"));
+    }
+    let mut out = Vec::new();
+    match only_paths {
+        Some(paths) => {
+            for raw in paths.iter().take(limit) {
+                let p = ua_core::safety::resolve_in_vault(raw, &root, &cfg.vault_write_dirs, false)?;
+                let Some(content) = read_text_lossy(&root, &p, SEARCH_FILE_MAX_BYTES) else {
+                    return Err(ua_core::UaError::not_found(format!("vault note not found: {raw}")));
+                };
+                let rel = p.strip_prefix(&root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                let title = note_title(&content, &stem(&p));
+                out.push((rel, title, content));
+            }
+        }
+        None => {
+            // Walk deterministically via ignore::WalkBuilder with hidden skipped,
+            // matching `Vault::notes_under`.
+            let mut files = Vec::new();
+            for entry in ignore::WalkBuilder::new(&root)
+                .hidden(true)
+                .git_ignore(false)
+                .git_global(false)
+                .git_exclude(false)
+                .build()
+                .flatten()
+            {
+                if entry.file_type().is_some_and(|t| t.is_file()) {
+                    let p = entry.into_path();
+                    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) {
+                        files.push(p);
+                    }
+                }
+            }
+            files.sort();
+            for p in files.into_iter().take(limit) {
+                let Some(content) = read_text_lossy(&root, &p, SEARCH_FILE_MAX_BYTES) else {
+                    continue;
+                };
+                let rel = p.strip_prefix(&root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                if rel.is_empty() || rel.len() > ua_graph::types::EXTERNAL_ID_MAX_BYTES {
+                    continue;
+                }
+                let title = note_title(&content, &stem(&p));
+                out.push((rel, title, content));
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::note_title;
+
+    #[test]
+    fn note_title_truncates_multibyte_utf8_within_display_label_byte_limit() {
+        // 100 four-byte emoji = 400 bytes (> DISPLAY_LABEL_MAX_BYTES = 256).
+        let long_h1 = format!("# {}\n\nbody\n", "🚀".repeat(100));
+        let title = note_title(&long_h1, "fallback");
+        assert!(title.len() <= ua_graph::types::DISPLAY_LABEL_MAX_BYTES, "len={}", title.len());
+        assert_eq!(title.chars().count(), ua_graph::types::DISPLAY_LABEL_MAX_BYTES / 4);
+
+        // 3-byte CJK characters where byte 256 falls mid-character.
+        let cjk_h1 = format!("# {}\n", "漢".repeat(100));
+        let cjk_title = note_title(&cjk_h1, "fallback");
+        assert!(cjk_title.len() <= ua_graph::types::DISPLAY_LABEL_MAX_BYTES, "len={}", cjk_title.len());
+        assert_eq!(cjk_title.len(), 255);
+    }
 }

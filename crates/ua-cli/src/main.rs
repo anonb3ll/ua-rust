@@ -835,6 +835,9 @@ async fn run_cmd(
                             // startup (e.g. after an upgrade or identity change) and periodically
                             // thereafter, strictly per active organization.
                             background.extend(ua_tools::families::memory::spawn_backfill(&hub, ct.clone()));
+                            // Periodically run structural KG episode ingestion across active
+                            // organizations when `kg_ingest_interval_s > 0`.
+                            background.extend(ua_tools::families::kg::spawn_ingester(&hub, ct.clone()));
                             // Periodically rebuild KG communities when `kg_communities_interval_s > 0`.
                             background.extend(ua_tools::families::kg_communities::spawn_communities(
                                 &hub,

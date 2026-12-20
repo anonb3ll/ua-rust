@@ -193,6 +193,7 @@ const TENANT: &[&str] = &[
     "graph_edge_sources",
     "kg_literals",
     "kg_merge_moves",
+    "kg_ingest_log",
     // the principal name timeline (`identity.v1.store`): org_id and both
     // triggers from birth
     "principal_names",
@@ -982,6 +983,7 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         "graph_edge_sources",
         "kg_literals",
         "kg_merge_moves",
+        "kg_ingest_log",
         "graph_node_aliases_fts",
         "code_symbol_files",
         "code_symbol_refs",

@@ -153,7 +153,7 @@ const M1_PARTS: [&str; 5] = [
 ];
 
 /// Additive schema parts registered after M1.
-const POST_M1_PARTS: [&str; 38] = [
+const POST_M1_PARTS: [&str; 41] = [
     "oauth.v3.grant_approver_user_id",
     "memory.scope.v1",
     "memory.scope.v1.backfill",
@@ -178,6 +178,7 @@ const POST_M1_PARTS: [&str; 38] = [
     ua_store::dispatch_halt::DISPATCH_RUN_HALT_PART.name,
     ua_store::dispatch_halt::DISPATCH_RUN_HALT_TENANT_PART.name,
     ua_org::ORG_APPROVAL_ROLES_PART.name,
+    ua_org::ORG_KG_EXTRACTION_PART.name,
     ua_tools::families::memory::ENTITY_INDEX_PART.name,
     ua_tools::families::memory::TIER_PART.name,
     ua_store::kg::KNOWLEDGE_COLUMNS.name,
@@ -189,6 +190,8 @@ const POST_M1_PARTS: [&str; 38] = [
     ua_store::kg::FACTS_TENANT_PART.name,
     ua_store::kg::MERGES_SCHEMA.name,
     ua_store::kg::MERGES_TENANT_PART.name,
+    ua_store::kg::INGEST_SCHEMA.name,
+    ua_store::kg::INGEST_TENANT_PART.name,
     ua_tools::families::code::V2_SCHEMA.name,
     ua_tools::families::code::V2_TENANT_PART.name,
     ua_tools::families::code::V2_QUALIFIED.name,

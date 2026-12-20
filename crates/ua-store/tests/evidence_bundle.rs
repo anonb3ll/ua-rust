@@ -14987,3 +14987,68 @@ fn ephemeral_org_bundle_guards_from_org_seq_against_window_to_and_allows_empty_p
     assert_eq!(ok_cp.checkpoint.org_row_count, Some(1));
     assert!(ok_bundle.files["ledger/events.jsonl"].trim().is_empty());
 }
+
+/// `#3164` regression: oversized inline org exports fail closed with
+/// `bundle_too_large` once the running byte cap exceeds `INLINE_BUNDLE_MAX_BYTES`.
+#[test]
+fn inline_org_bundle_exceeding_max_bytes_fails_with_bundle_too_large() {
+    let (_dir, db) = open_test_db();
+    db.write(|tx| {
+        tx.execute_batch(
+            "INSERT OR IGNORE INTO orgs (id, slug, display_name, created_at)
+             VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z');",
+        )?;
+        // ~6,500 redacted org rows (~370 bytes each in ledger/events.jsonl) > 2 MiB.
+        let mut prev = GENESIS_HASH.to_string();
+        for i in 1..=6_500u32 {
+            let ulid = format!("01BIG316400000000000{:06}", i);
+            let channel = "agent.task.updated";
+            let payload_str = ua_core::canonical::to_string(&json!({
+                "org_id": "acme",
+                "task_id": i,
+                "status": "doing",
+            }));
+            let ts = "2026-11-22T10:00:00Z";
+            let hash = compute_entry_hash_v2(
+                Some(&prev),
+                &ulid,
+                channel,
+                &payload_str,
+                Some("builder-1"),
+                None,
+                None,
+                ts,
+                None,
+                "acme",
+            );
+            tx.execute(
+                "INSERT INTO event_log (ulid, channel, payload, originator, created_at, prev_hash, entry_hash, org_id, hash_v) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 2)",
+                params![ulid, channel, payload_str, "builder-1", ts, prev, hash, "acme"],
+            )?;
+            prev = hash;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let err = db
+        .read(|conn| {
+            export_org_bundle_in_memory(
+                conn,
+                &OrgBundleExportOptions {
+                    org_id: "acme".into(),
+                    window_from: None,
+                    window_to: None,
+                    from_org_seq: None,
+                    checkpoint_id: None,
+                    exported_at: "2026-11-25T12:00:00Z".into(),
+                    host: "test-host".into(),
+                    tool_version: "0.1.0-test".into(),
+                    key_id: None,
+                },
+            )
+        })
+        .unwrap_err();
+    assert_eq!(err.reason_code(), Some("bundle_too_large"), "unexpected error: {err}");
+}

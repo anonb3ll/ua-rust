@@ -1079,7 +1079,8 @@ fn contains_word_ci(haystack_lower: &str, needle_lower: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        start = pos + 1;
+        let step = haystack_lower[pos..].chars().next().map_or(1, char::len_utf8);
+        start = pos + step;
     }
     false
 }
@@ -1362,5 +1363,21 @@ Inline decoy `[[FakeInline]] #777 PR #666 https://decoy.example/x` stays ignored
             ..Default::default()
         });
         assert_eq!(multiline.wikilink_targets, vec!["AfterNewline"]);
+    }
+
+    #[test]
+    fn contains_word_ci_advances_across_multibyte_utf8_without_panicking() {
+        // Multi-byte needle immediately after an ASCII word char previously
+        // panicked on `start = pos + 1` (mid-codepoint slice).
+        assert!(!contains_word_ci("fooélodie", "élodie"));
+        assert!(contains_word_ci("fooélodie met élodie today", "élodie"));
+
+        let res = extract_structural(&ExtractInput {
+            title: None,
+            content: "prefixÉlodie did not match, then Élodie shipped the fix.",
+            members: &[MemberHint { user_id: "usr-elodie".into(), name: "Élodie".into() }],
+            ..Default::default()
+        });
+        assert!(res.entities.iter().any(|e| e.class == "Person" && e.label == "Élodie"));
     }
 }
