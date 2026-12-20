@@ -583,8 +583,13 @@ Absorbs #3121 (4b), with the ordering that task settled:
    `ExportResult.truncated`, `document.truncated`, `document.truncation`, and
    root `index.md` `x-ua-truncated` report the exact truncated section(s)
    (including `as_of_note_window` if historical `as_of` hits the live note
-   listing cap). Within those bounds, `kg_export` → `kg_import` → `kg_export`
-   round-trips ontology, entities, aliases, keys, and facts losslessly.
+   listing cap). The `wiki/` section reads vault file bodies only when the
+   caller's profile allows `vault_read`; otherwise it is omitted and
+   `wiki_vault_read_denied` is reported in `x-ua-truncated`. `log.md` checks
+   every referenced node/entity/fact against the caller's visibility and fails
+   closed (dropping non-org-level events with no checkable id). Within those
+   bounds, `kg_export` → `kg_import` → `kg_export` round-trips ontology,
+   entities, aliases, keys, and facts losslessly.
    `kg_import format=okf` shares K9's savepoint dry-run, tier 1–2 resolution,
    `source_kind = 'import'`, and `agent.kg.imported` ledger machinery, skipping
    reserved/non-typed Markdown files and tolerating unknown types, unknown

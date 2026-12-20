@@ -964,3 +964,157 @@ async fn okf_export_reports_explicit_truncation_markers_when_caps_hit() {
     let errs = ua_graph::okf::validate_okf_bundle(&bundle_files(&capped));
     assert!(errs.is_empty(), "truncated OKF bundle failed validation: {errs:?}");
 }
+
+/// Security regression: `kg_export format=okf` must not expose vault file bodies
+/// to a profile that is not allowed `vault_read` (Operator has kg_export but
+/// not vault_read). The wiki section is omitted and the denial is explicit.
+#[tokio::test]
+async fn okf_wiki_export_requires_vault_read_profile() {
+    let (hub, _vault, _dir) = hub_with_vault();
+    let reg = builtin_registry();
+    let op = operator();
+    let dev = agent("builder-1");
+    let operator_profile = caller("operator", ActorKind::Human, Profile::Operator, DEFAULT_ORG);
+
+    reg.call(
+        &hub,
+        &op,
+        "vault_write",
+        json!({ "path": "Wiki/VaultGate.md", "content": "# Vault Gate\n\nVAULT_BODY_CANARY_888\n" }),
+    )
+    .await
+    .unwrap();
+
+    // Developer (has vault_read): sees the indexed wiki page body.
+    let dev_exp = reg.call(&hub, &dev, "kg_export", json!({ "format": "okf" })).await.unwrap();
+    let dev_dump = serde_json::to_string(&dev_exp).unwrap();
+    assert!(dev_dump.contains("VAULT_BODY_CANARY_888"), "developer should get wiki body");
+    assert!(bundle_files(&dev_exp).keys().any(|k| k.starts_with("wiki/")));
+
+    // Operator profile (no vault_read): no wiki/ files and no body in any field.
+    let op_exp = reg.call(&hub, &operator_profile, "kg_export", json!({ "format": "okf" })).await.unwrap();
+    let op_dump = serde_json::to_string(&op_exp).unwrap();
+    assert_eq!(
+        op_exp["document"]["truncation"]["wiki_vault_read_denied"], true,
+        "denial must be explicit: {op_exp}"
+    );
+    assert_eq!(op_exp["truncated"], true);
+    let op_files = bundle_files(&op_exp);
+    assert!(
+        !op_files.keys().any(|k| k.starts_with("wiki/")),
+        "operator export must omit wiki/: {:?}",
+        op_files.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !op_dump.contains("VAULT_BODY_CANARY_888") && !op_dump.contains("Vault Gate"),
+        "vault body/title leaked to profile without vault_read: {op_dump}"
+    );
+    let root_index = op_exp["document"]["files"]["index.md"].as_str().unwrap();
+    assert!(root_index.contains("wiki_vault_read_denied: true"), "{root_index}");
+    let errs = ua_graph::okf::validate_okf_bundle(&op_files);
+    assert!(errs.is_empty(), "operator bundle should still validate: {errs:?}");
+}
+
+/// Security regression: `log.md` must not expose fact assertion/review events
+/// for facts the caller cannot see (private source episode or private endpoint),
+/// and must fail closed for non-org-level events with no checkable id.
+#[tokio::test]
+async fn okf_log_hides_fact_events_for_hidden_facts() {
+    let (hub, _vault, _dir) = hub_with_vault();
+    let reg = builtin_registry();
+    let op = operator();
+    let dev = agent("builder-1");
+    let peer = agent("builder-2");
+
+    let gw = reg
+        .call(
+            &hub,
+            &dev,
+            "kg_entity_upsert",
+            json!({ "class": "Service", "label": "Public Gateway", "visibility": "org" }),
+        )
+        .await
+        .unwrap();
+    let gw_id = gw["entity"]["id"].as_str().unwrap().to_string();
+
+    // Fact backed only by operator's private episode: visible to operator, hidden from peer.
+    seed_episode(
+        &hub,
+        DEFAULT_ORG,
+        "ep-priv-op-review",
+        "episode:priv-op-review",
+        "private",
+        Some(("human", "operator")),
+    );
+    reg.call(
+        &hub,
+        &op,
+        "kg_ontology_propose",
+        json!({
+            "predicate": {
+                "name": "secret_review",
+                "domain": "Service",
+                "range_datatype": "string",
+                "cardinality": "many"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    reg.call(&hub, &op, "kg_ontology_publish", json!({ "kind": "predicate", "name": "secret_review" }))
+        .await
+        .unwrap();
+
+    let proposed = reg
+        .call(
+            &hub,
+            &dev,
+            "kg_fact_assert",
+            json!({
+                "subject": gw_id,
+                "predicate": "secret_review",
+                "literal": "HIDDEN_REVIEW_VALUE_123",
+                "sources": [{
+                    "episode_id": "ep-priv-op-review",
+                    "extractor": "structural",
+                    "extractor_version": "1.0",
+                    "confidence": 0.9
+                }]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proposed["fact"]["state"], "proposed", "{proposed}");
+    let fact_id = proposed["fact"]["id"].as_str().unwrap().to_string();
+
+    // Operator (who can see the private episode) accepts the proposed fact:
+    // this emits agent.kg.fact_accepted carrying fact_id + predicate "secret_review".
+    let reviewed = reg
+        .call(&hub, &op, "kg_fact_review", json!({ "fact_id": fact_id, "decision": "accept" }))
+        .await
+        .unwrap();
+    assert_eq!(reviewed["decision"], "accepted", "{reviewed}");
+
+    // Operator's own export includes the fact assertion + review log entries.
+    let op_exp = reg.call(&hub, &op, "kg_export", json!({ "format": "okf" })).await.unwrap();
+    let op_log = op_exp["document"]["files"]["log.md"].as_str().unwrap();
+    assert!(
+        op_log.contains("agent.kg.fact_accepted") && !op_log.contains("HIDDEN_REVIEW_VALUE_123"),
+        "operator should see fact review event (summary only): {op_log}"
+    );
+
+    // Peer must not learn the hidden fact's value, id, or assertion/review events.
+    let peer_exp = reg.call(&hub, &peer, "kg_export", json!({ "format": "okf" })).await.unwrap();
+    let peer_dump = serde_json::to_string(&peer_exp).unwrap();
+    assert!(
+        !peer_dump.contains("HIDDEN_REVIEW_VALUE_123"),
+        "hidden fact value leaked through export: {peer_dump}"
+    );
+    let peer_log = peer_exp["document"]["files"]["log.md"].as_str().unwrap();
+    assert!(
+        !peer_log.contains(&fact_id)
+            && !peer_log.contains("fact_accepted")
+            && !peer_log.contains("fact_asserted"),
+        "hidden fact events leaked in peer log.md: {peer_log}"
+    );
+}

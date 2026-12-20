@@ -79,6 +79,9 @@ pub struct OkfTruncation {
     /// Historical `as_of` export hit the live note listing cap before `as_of`
     /// filtering, so newer notes may have crowded older historical ones out.
     pub as_of_note_window: bool,
+    /// The caller's profile is not allowed `vault_read`, so the `wiki/` section
+    /// was omitted (vault bodies are never read without that tool grant).
+    pub wiki_vault_read_denied: bool,
 }
 
 impl OkfTruncation {
@@ -91,6 +94,7 @@ impl OkfTruncation {
             || self.wiki_edges
             || self.log_entries
             || self.as_of_note_window
+            || self.wiki_vault_read_denied
     }
 }
 

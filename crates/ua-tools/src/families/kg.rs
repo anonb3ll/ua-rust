@@ -1574,7 +1574,15 @@ async fn collect_okf_supplement(
 
     // 2. Collect visible non-fact typed edges (#3120 per-link filtered),
     //    indexed vault Wiki nodes, and org-scoped KG ledger events.
-    let vault_opt = if include_docs { crate::families::vault::vault(ctx).ok() } else { None };
+    //    Vault bodies are readable through `kg_export format=okf` only for a
+    //    caller whose profile also allows `vault_read`; otherwise omit `wiki/`
+    //    and report it explicitly (same gate as messaging/grounding doc checks).
+    let can_read_vault = !ctx.caller.enforce_profile || ctx.caller.profile.allows_tool("vault_read");
+    if include_docs && org_id == ua_core::DEFAULT_ORG && !can_read_vault {
+        supplement.truncation.wiki_vault_read_denied = true;
+    }
+    let vault_opt =
+        if include_docs && can_read_vault { crate::families::vault::vault(ctx).ok() } else { None };
     let org = org_id.to_string();
     let scope_owned = scope.clone();
     let as_of_norm = match as_of.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1693,9 +1701,10 @@ async fn collect_okf_supplement(
                 }
             }
 
-            // Indexed vault_note nodes (default org only, when vault is configured).
+            // Indexed vault_note nodes (default org only, when vault is configured
+            // and the caller's profile allows vault_read).
             let mut wiki_nodes: Vec<(String, String, Option<String>, Vec<OkfTypedEdgeInput>)> = Vec::new();
-            if include_docs && org == ua_core::DEFAULT_ORG {
+            if include_docs && can_read_vault && org == ua_core::DEFAULT_ORG {
                 let raw_vault_nodes = ua_store::kg::live_vault_note_nodes(conn, ua_core::DEFAULT_ORG)?;
                 let mut repo = SqliteGraph::new(conn);
                 for vn in raw_vault_nodes {
@@ -1764,7 +1773,6 @@ async fn collect_okf_supplement(
             )?;
             let raw_hit_cap = page.events.len() >= raw_log_limit;
             let mut log_entries: Vec<OkfLogEntry> = Vec::new();
-            let mut repo = SqliteGraph::new(conn);
             for ev in page.events {
                 if ev.org_id != org || ev.created_at.as_str() > as_of_norm.as_str() {
                     continue;
@@ -1783,26 +1791,35 @@ async fn collect_okf_supplement(
                     {
                         if let Some(id) = ev.payload.get(key).and_then(Value::as_str) {
                             checked_any = true;
-                            if !visible_node_ids.contains(id)
-                                && repo.get_node_by_id(&org, id, &scope_owned)?.is_none()
-                            {
-                                all_visible = false;
-                                break;
+                            if !visible_node_ids.contains(id) {
+                                let mut repo = SqliteGraph::new(conn);
+                                if repo.get_node_by_id(&org, id, &scope_owned)?.is_none() {
+                                    all_visible = false;
+                                    break;
+                                }
                             }
                         }
                     }
                     if all_visible && let Some(ext) = ev.payload.get("external_id").and_then(Value::as_str) {
                         checked_any = true;
-                        if !visible_ext_ids.contains(ext)
-                            && repo.get_node_by_external(&org, "entity", ext, &scope_owned)?.is_none()
-                        {
-                            all_visible = false;
+                        if !visible_ext_ids.contains(ext) {
+                            let mut repo = SqliteGraph::new(conn);
+                            if repo.get_node_by_external(&org, "entity", ext, &scope_owned)?.is_none() {
+                                all_visible = false;
+                            }
                         }
                     }
-                    if !all_visible
-                        || (!checked_any
-                            && ev.payload.get("visibility").and_then(Value::as_str) == Some("private"))
-                    {
+                    for key in ["fact_id", "previous_id", "replacement_id", "new_fact_id"] {
+                        if all_visible && let Some(fid) = ev.payload.get(key).and_then(Value::as_str) {
+                            checked_any = true;
+                            if !ua_graph::facts::fact_visible_by_id(conn, &org, fid, &scope_owned)? {
+                                all_visible = false;
+                            }
+                        }
+                    }
+                    // Fail closed: drop any non-org-level event that carries no
+                    // checkable id or references something outside the caller's scope.
+                    if !all_visible || !checked_any {
                         continue;
                     }
                 }
