@@ -752,3 +752,275 @@ async fn kg_ingest_scopes_hash_gate_by_owner_preserves_team_visibility_and_skips
         "Bob must not inherit op's private fact metadata: {bob_sees}"
     );
 }
+
+#[tokio::test]
+async fn kg_ingest_visibility_scoped_literal_attach_and_hidden_shadowing() {
+    use ua_graph::facts::{AssertFactRequest, EpisodeFactWrite, FactWriter, SourceInput};
+    use ua_graph::types::{AssertedByKind, PrincipalId, SourceKind, Visibility};
+    use ua_store::graph::{NewGraphNode, VisibilityScope};
+    use ua_store::kg::{self, KgSourceRow, NewKgLiteral};
+
+    let h = Harness::new(200);
+    let op = human();
+    let bob = agent("bob-agent", DEFAULT_ORG);
+
+    // 1. Seed an org-visible Service entity `AtlasLit`.
+    let svc = h.ok(&op, "kg_entity_upsert", json!({ "class": "Service", "label": "AtlasLit" })).await;
+    let svc_id = svc["entity"]["id"].as_str().unwrap().to_string();
+
+    // Operator's private note asserts literal `homepage` on org-visible `AtlasLit`.
+    let op_priv = h
+        .ok(
+            &op,
+            "memory_save",
+            json!({
+                "title": "AtlasLit",
+                "content": "---\nclass: Service\ntitle: AtlasLit\nhomepage: https://atlas.example.com\n---\nPrivate doc.\n",
+                "visibility": "private"
+            }),
+        )
+        .await;
+    let op_priv_id = op_priv["id"].as_str().unwrap().to_string();
+    let op_ing = h.ok(&op, "kg_ingest", json!({ "source": "memory", "source_ids": [op_priv_id] })).await;
+    assert_eq!(op_ing["facts_asserted"], 1, "{op_ing}");
+
+    // Bob's org note with the identical literal must NOT attach to op's hidden private literal.
+    let bob_org = h
+        .ok(
+            &bob,
+            "memory_save",
+            json!({
+                "title": "AtlasLit",
+                "content": "---\nclass: Service\ntitle: AtlasLit\nhomepage: https://atlas.example.com\n---\nPublic doc.\n",
+                "visibility": "org"
+            }),
+        )
+        .await;
+    let bob_org_id = bob_org["id"].as_str().unwrap().to_string();
+    let bob_ing = h.ok(&bob, "kg_ingest", json!({ "source": "memory", "source_ids": [bob_org_id] })).await;
+    assert_eq!(bob_ing["facts_attached"], 0, "must not attach to hidden private literal: {bob_ing}");
+    assert_eq!(bob_ing["facts_skipped"], 1, "{bob_ing}");
+    let bob_lits = h.ok(&bob, "kg_facts", json!({ "subject": svc_id, "predicate": "homepage" })).await;
+    assert!(
+        bob_lits["facts"].as_array().unwrap().is_empty(),
+        "Bob must not see op's private literal: {bob_lits}"
+    );
+
+    // 2. Shadowing regression: when a hidden live literal row predates a visible live literal row
+    //    for the same `(node_id, predicate_id, value_json)`, `assert_or_attach_episode_fact` must
+    //    locate and attach to the visible row rather than being shadowed by the earlier hidden row.
+    let now = ua_core::time::now();
+    let (visible_lit_id, bob_ep_id) = h
+        .hub
+        .db()
+        .write(|tx| {
+            let org_ep = "ep-org-visible-lit".to_string();
+            let bob_ep = "ep-bob-attach-lit".to_string();
+            for (id, ext) in [(&org_ep, "import:org-vis-lit"), (&bob_ep, "import:bob-attach-lit")] {
+                ua_store::graph::GraphRepo::ensure_node(
+                    tx,
+                    &NewGraphNode {
+                        id: id.clone(),
+                        org_id: DEFAULT_ORG.into(),
+                        kind: "episode".into(),
+                        external_id: ext.into(),
+                        display_label: None,
+                        visibility: Visibility::Org.as_str().into(),
+                        team_id: None,
+                        owner_type: None,
+                        owner_id: None,
+                        asserted_by: "system".into(),
+                        asserted_by_kind: "system".into(),
+                        source_kind: "mirror".into(),
+                        source_ref: "mirror:test".into(),
+                        meta_json: "{}".into(),
+                        created_at: now.clone(),
+                        updated_at: now.clone(),
+                    },
+                )?;
+            }
+            let vis_lit = "lit-org-visible-row".to_string();
+            kg::insert_literal(
+                tx,
+                &NewKgLiteral {
+                    id: vis_lit.clone(),
+                    org_id: DEFAULT_ORG.into(),
+                    node_id: svc_id.clone(),
+                    predicate_id: "core:homepage".into(),
+                    value_json: "\"https://atlas.example.com\"".into(),
+                    world_from: None,
+                    world_to: None,
+                    valid_from: now.clone(),
+                    valid_to: None,
+                    confidence: 1.0,
+                    state: "active".into(),
+                    asserted_by: "system".into(),
+                    asserted_by_kind: "system".into(),
+                    source_kind: "mirror".into(),
+                    source_ref: "mirror:test".into(),
+                    meta_json: "{}".into(),
+                    created_at: now.clone(),
+                },
+            )?;
+            kg::insert_source(
+                tx,
+                &KgSourceRow {
+                    id: "src-org-visible-lit".into(),
+                    org_id: DEFAULT_ORG.into(),
+                    edge_id: None,
+                    literal_id: Some(vis_lit.clone()),
+                    episode_id: org_ep,
+                    span_json: "{}".into(),
+                    extractor: "structural".into(),
+                    extractor_version: "1".into(),
+                    confidence: 1.0,
+                    closed_at: None,
+                    created_at: now.clone(),
+                },
+            )?;
+            Ok((vis_lit, bob_ep))
+        })
+        .unwrap();
+
+    let bob_scope = VisibilityScope::for_principal("agent", "bob-agent", Vec::new());
+    let outcome = h
+        .hub
+        .db()
+        .write(|tx| {
+            ua_graph::facts::assert_or_attach_episode_fact(
+                tx,
+                AssertFactRequest {
+                    org_id: DEFAULT_ORG.into(),
+                    subject: svc_id.clone(),
+                    predicate: "homepage".into(),
+                    object: None,
+                    value: Some(json!("https://atlas.example.com")),
+                    world_from: None,
+                    world_to: None,
+                    valid_from: None,
+                    confidence: None,
+                    sources: vec![SourceInput {
+                        episode_id: bob_ep_id.clone(),
+                        span: None,
+                        extractor: "structural".into(),
+                        extractor_version: "1".into(),
+                        confidence: 1.0,
+                    }],
+                    writer: FactWriter {
+                        principal: PrincipalId::system(),
+                        kind: AssertedByKind::System,
+                        source_kind: SourceKind::Mirror,
+                        source_ref: "mirror:test".into(),
+                    },
+                    scope: bob_scope.clone(),
+                    curator: true,
+                },
+            )
+        })
+        .unwrap();
+
+    match outcome {
+        EpisodeFactWrite::Attached { fact_id, kind, source_added } => {
+            assert_eq!(fact_id, visible_lit_id, "must attach to the visible literal row, not skip on hidden");
+            assert_eq!(kind, "literal");
+            assert!(source_added);
+        }
+        other => panic!("expected Attached to visible literal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn kg_ingest_class_aware_by_name_resolves_same_label_entities_by_predicate_domain_range() {
+    let h = Harness::new(200);
+    let op = human();
+
+    // 1. Same-label entities in two classes (`Thing "Alex"` inserted BEFORE `Person "Alex"`):
+    //    Front matter has no `class:` header (`subject_class = "Document"`), `about: [Alex]`
+    //    extracts `Thing "Alex"` first (alphabetical key order), and `reports_to` (domain `Person`,
+    //    range `Person`) extracts `Person "Alex"` + `Person "Lead"`. Class-aware `by_name` must
+    //    resolve `"Alex"` by predicate domain (`Person`) to `Person "Alex"` instead of picking
+    //    `Thing "Alex"` and skipping the fact.
+    let note = h
+        .ok(
+            &op,
+            "memory_save",
+            json!({
+                "title": "Alex",
+                "content": "---\ntitle: Alex\nabout:\n  - Alex\nreports_to:\n  - Alex\n  - Lead\n---\nOrg chart note.\n",
+                "visibility": "org"
+            }),
+        )
+        .await;
+    let note_id = note["id"].as_str().unwrap().to_string();
+    let ing = h.ok(&op, "kg_ingest", json!({ "source": "memory", "source_ids": [note_id] })).await;
+    assert_eq!(ing["episodes_processed"], 1, "{ing}");
+
+    let rep_facts = h.ok(&op, "kg_facts", json!({ "predicate": "reports_to" })).await;
+    let rows = rep_facts["facts"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "expected Person Alex -> Person Lead fact: {rep_facts}");
+    let subj = h.ok(&op, "kg_entity_get", json!({ "id": rows[0]["subject_id"] })).await;
+    let obj = h.ok(&op, "kg_entity_get", json!({ "id": rows[0]["object_id"] })).await;
+    assert_eq!(subj["entity"]["class"], "Person", "{subj}");
+    assert_eq!(subj["entity"]["label"], "Alex", "{subj}");
+    assert_eq!(obj["entity"]["class"], "Person", "{obj}");
+    assert_eq!(obj["entity"]["label"], "Lead", "{obj}");
+
+    // 2. Custom subclass + same-label collision on an org predicate: define `Microservice <: Service`
+    //    and a `routes_to` predicate (`domain: Service`, `range_class: Service`). A note with
+    //    `class: Microservice`, `title: Relay` plus `about: [Relay]` (`Thing "Relay"`) and
+    //    `routes_to: [TargetSvc]` resolves `Microservice "Relay"` via `is_subclass_of` and
+    //    asserts `routes_to` cleanly without skipping.
+    h.ok(
+        &op,
+        "kg_ontology_propose",
+        json!({
+            "class": {
+                "name": "Microservice",
+                "parent": "Service",
+                "description": "A focused microservice"
+            }
+        }),
+    )
+    .await;
+    h.ok(&op, "kg_ontology_publish", json!({ "kind": "class", "name": "Microservice" })).await;
+    h.ok(
+        &op,
+        "kg_ontology_propose",
+        json!({
+            "predicate": {
+                "name": "routes_to",
+                "domain": "Service",
+                "range_class": "Service",
+                "cardinality": "many",
+                "description": "Service traffic routing edge"
+            }
+        }),
+    )
+    .await;
+    h.ok(&op, "kg_ontology_publish", json!({ "kind": "predicate", "name": "routes_to" })).await;
+
+    let sub_note = h
+        .ok(
+            &op,
+            "memory_save",
+            json!({
+                "title": "Relay",
+                "content": "---\nclass: Microservice\ntitle: Relay\nabout:\n  - Relay\nroutes_to:\n  - TargetSvc\n---\nRouting doc.\n",
+                "visibility": "org"
+            }),
+        )
+        .await;
+    let sub_id = sub_note["id"].as_str().unwrap().to_string();
+    let sub_ing = h.ok(&op, "kg_ingest", json!({ "source": "memory", "source_ids": [sub_id] })).await;
+    assert_eq!(sub_ing["episodes_processed"], 1, "{sub_ing}");
+
+    let route_facts = h.ok(&op, "kg_facts", json!({ "predicate": "routes_to" })).await;
+    let route_rows = route_facts["facts"].as_array().unwrap();
+    assert_eq!(route_rows.len(), 1, "expected Microservice Relay -> Service TargetSvc: {route_facts}");
+    let r_subj = h.ok(&op, "kg_entity_get", json!({ "id": route_rows[0]["subject_id"] })).await;
+    let r_obj = h.ok(&op, "kg_entity_get", json!({ "id": route_rows[0]["object_id"] })).await;
+    assert_eq!(r_subj["entity"]["class"], "Microservice", "{r_subj}");
+    assert_eq!(r_subj["entity"]["label"], "Relay", "{r_subj}");
+    assert_eq!(r_obj["entity"]["class"], "Service", "{r_obj}");
+    assert_eq!(r_obj["entity"]["label"], "TargetSvc", "{r_obj}");
+}

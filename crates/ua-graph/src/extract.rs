@@ -54,7 +54,7 @@ const CORE_FM_PREDICATES: &[(&str, bool, &str)] = &[
     ("decided", false, "Decision"),
     ("about", false, "Thing"),
     ("uses", false, "Tool"),
-    ("reports_to", false, "Actor"),
+    ("reports_to", false, "Person"),
     ("homepage", true, "Document"),
     ("started_on", true, "Thing"),
 ];
