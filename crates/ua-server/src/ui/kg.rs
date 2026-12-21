@@ -32,6 +32,8 @@ use super::work::MissingPage;
 use super::{Outcome, PageCtx, Ui, clip, int, list, non_empty, outcome, pretty, redirect, render, text};
 
 const MAX_ENTITY_EPISODE_LOOKUPS: usize = 32;
+const MAX_REVIEW_NODE_LOOKUPS: usize = 64;
+const REVIEW_QUEUE_LIMIT: usize = 50;
 const MAX_SVG_NODES: usize = 36;
 const MAX_SVG_EDGES: usize = 72;
 
@@ -147,6 +149,28 @@ fn bool_param(raw: &Option<String>) -> bool {
     )
 }
 
+fn parse_opt_usize(raw: &Option<String>, default: usize, min: usize, max: usize) -> usize {
+    non_empty(raw).and_then(|s| s.parse::<usize>().ok()).unwrap_or(default).clamp(min, max)
+}
+
+fn bounded_count(len: usize, limit: usize) -> String {
+    if len >= limit { format!("{limit}+") } else { len.to_string() }
+}
+
+fn node_display_label(id: &str, nodes: &HashMap<String, Value>) -> String {
+    if let Some(n) = nodes.get(id) {
+        let disp = text(n, "display_label");
+        if !disp.is_empty() {
+            return disp;
+        }
+        let ext = text(n, "external_id");
+        if !ext.is_empty() {
+            return ext;
+        }
+    }
+    id.to_string()
+}
+
 fn display_entity_label(v: &Value) -> String {
     let lbl = text(v, "label");
     if !lbl.is_empty() {
@@ -258,10 +282,18 @@ pub struct PredicateRow {
 }
 
 #[derive(Debug, Clone)]
-pub struct OverviewView {
+pub struct ReviewCountsView {
     pub proposed_facts_count: usize,
+    pub proposed_facts_label: String,
     pub proposed_merges_count: usize,
+    pub proposed_merges_label: String,
     pub proposed_contradictions_count: usize,
+    pub proposed_contradictions_label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct OverviewView {
+    pub review_counts: Result<ReviewCountsView, String>,
     pub draft_ontology_count: usize,
     pub classes: Vec<ClassRow>,
     pub predicates: Vec<PredicateRow>,
@@ -361,7 +393,7 @@ fn parse_path_hop(h: &Value, episodes: &HashMap<String, Value>) -> PathHopView {
     }
 }
 
-async fn resolve_episodes(ui: &Ui, ids: impl IntoIterator<Item = String>) -> HashMap<String, Value> {
+async fn resolve_nodes(ui: &Ui, ids: impl IntoIterator<Item = String>, cap: usize) -> HashMap<String, Value> {
     let mut unique = Vec::new();
     let mut seen = HashSet::new();
     for id in ids {
@@ -370,7 +402,7 @@ async fn resolve_episodes(ui: &Ui, ids: impl IntoIterator<Item = String>) -> Has
         }
         if seen.insert(id.clone()) {
             unique.push(id);
-            if unique.len() >= MAX_ENTITY_EPISODE_LOOKUPS {
+            if unique.len() >= cap {
                 break;
             }
         }
@@ -385,6 +417,10 @@ async fn resolve_episodes(ui: &Ui, ids: impl IntoIterator<Item = String>) -> Has
         }
     }
     out
+}
+
+async fn resolve_episodes(ui: &Ui, ids: impl IntoIterator<Item = String>) -> HashMap<String, Value> {
+    resolve_nodes(ui, ids, MAX_ENTITY_EPISODE_LOOKUPS).await
 }
 
 pub async fn index(ui: Ui, Query(sq): Query<KgSearchQuery>) -> KgIndexPage {
@@ -505,28 +541,26 @@ pub async fn index(ui: Ui, Query(sq): Query<KgSearchQuery>) -> KgIndexPage {
     } else {
         let ont =
             ui.read("kg_ontology_get", json!({ "include_drafts": true, "include_retired": false })).await;
-        let rq = ui.read("kg_review_queue", json!({ "limit": 50 })).await;
+        let rq = ui.read("kg_review_queue", json!({ "limit": REVIEW_QUEUE_LIMIT })).await;
         let ov = ont.map(|o| {
             let classes = parse_classes(&o);
             let predicates = parse_predicates(&o);
             let draft_ontology_count = classes.iter().filter(|c| c.state == "draft").count()
                 + predicates.iter().filter(|p| p.state == "draft").count();
-            let (pf, pm, pc) = match rq {
-                Ok(ref qv) => (
-                    list(qv, "proposed_facts").len(),
-                    list(qv, "proposed_merges").len(),
-                    list(qv, "proposed_contradictions").len(),
-                ),
-                Err(_) => (0, 0, 0),
-            };
-            OverviewView {
-                proposed_facts_count: pf,
-                proposed_merges_count: pm,
-                proposed_contradictions_count: pc,
-                draft_ontology_count,
-                classes,
-                predicates,
-            }
+            let review_counts = rq.map(|qv| {
+                let pf = list(&qv, "proposed_facts").len();
+                let pm = list(&qv, "proposed_merges").len();
+                let pc = list(&qv, "proposed_contradictions").len();
+                ReviewCountsView {
+                    proposed_facts_count: pf,
+                    proposed_facts_label: bounded_count(pf, REVIEW_QUEUE_LIMIT),
+                    proposed_merges_count: pm,
+                    proposed_merges_label: bounded_count(pm, REVIEW_QUEUE_LIMIT),
+                    proposed_contradictions_count: pc,
+                    proposed_contradictions_label: bounded_count(pc, REVIEW_QUEUE_LIMIT),
+                }
+            });
+            OverviewView { review_counts, draft_ontology_count, classes, predicates }
         });
         (None, Some(ov))
     };
@@ -811,8 +845,10 @@ pub struct ProposedFactRow {
     pub id: String,
     pub kind: String,
     pub subject_id: String,
+    pub subject_label: String,
     pub predicate: String,
     pub object_id: String,
+    pub object_label: String,
     pub literal_value: String,
     pub confidence: String,
     pub world_span: String,
@@ -848,8 +884,11 @@ pub struct ProposedContradictionRow {
 #[derive(Debug, Clone)]
 pub struct ReviewData {
     pub proposed_facts: Vec<ProposedFactRow>,
+    pub proposed_facts_label: String,
     pub proposed_merges: Vec<ProposedMergeRow>,
+    pub proposed_merges_label: String,
     pub proposed_contradictions: Vec<ProposedContradictionRow>,
+    pub proposed_contradictions_label: String,
 }
 
 #[derive(Debug, Clone)]
@@ -867,14 +906,21 @@ pub struct ReviewPage {
 }
 
 async fn build_review(ui: &Ui, error: Option<String>) -> ReviewPage {
-    let queue = match ui.read("kg_review_queue", json!({ "limit": 50 })).await {
+    let queue = match ui.read("kg_review_queue", json!({ "limit": REVIEW_QUEUE_LIMIT })).await {
         Ok(v) => {
-            let ep_ids: Vec<String> = list(&v, "proposed_facts")
+            let raw_facts = list(&v, "proposed_facts");
+            let ep_ids: Vec<String> = raw_facts
                 .iter()
                 .flat_map(|f| list(f, "sources").iter().map(|s| text(s, "episode_id")).collect::<Vec<_>>())
                 .collect();
             let episodes = resolve_episodes(ui, ep_ids).await;
-            let proposed_facts = list(&v, "proposed_facts")
+            let fact_node_ids: Vec<String> = raw_facts
+                .iter()
+                .flat_map(|f| [text(f, "subject_id"), text(f, "object_id")])
+                .filter(|id| !id.is_empty())
+                .collect();
+            let fact_nodes = resolve_nodes(ui, fact_node_ids, MAX_REVIEW_NODE_LOOKUPS).await;
+            let proposed_facts: Vec<ProposedFactRow> = raw_facts
                 .iter()
                 .map(|f| {
                     let sources = list(f, "sources")
@@ -896,12 +942,22 @@ async fn build_review(ui: &Ui, error: Option<String>) -> ReviewPage {
                             }
                         })
                         .collect();
+                    let subject_id = text(f, "subject_id");
+                    let object_id = text(f, "object_id");
+                    let subject_label = node_display_label(&subject_id, &fact_nodes);
+                    let object_label = if object_id.is_empty() {
+                        String::new()
+                    } else {
+                        node_display_label(&object_id, &fact_nodes)
+                    };
                     ProposedFactRow {
                         id: text(f, "id"),
                         kind: text(f, "kind"),
-                        subject_id: text(f, "subject_id"),
+                        subject_id,
+                        subject_label,
                         predicate: text(f, "predicate"),
-                        object_id: text(f, "object_id"),
+                        object_id,
+                        object_label,
                         literal_value: format_literal(f.get("value")),
                         confidence: format_confidence(f, "confidence"),
                         world_span: format_world_span(&text(f, "world_from"), &text(f, "world_to")),
@@ -910,7 +966,7 @@ async fn build_review(ui: &Ui, error: Option<String>) -> ReviewPage {
                     }
                 })
                 .collect();
-            let proposed_merges = list(&v, "proposed_merges")
+            let proposed_merges: Vec<ProposedMergeRow> = list(&v, "proposed_merges")
                 .iter()
                 .map(|m| {
                     let src_l = text(m, "src_label");
@@ -930,7 +986,7 @@ async fn build_review(ui: &Ui, error: Option<String>) -> ReviewPage {
                     }
                 })
                 .collect();
-            let proposed_contradictions = list(&v, "proposed_contradictions")
+            let proposed_contradictions: Vec<ProposedContradictionRow> = list(&v, "proposed_contradictions")
                 .iter()
                 .map(|c| ProposedContradictionRow {
                     edge_id: text(c, "edge_id"),
@@ -943,7 +999,18 @@ async fn build_review(ui: &Ui, error: Option<String>) -> ReviewPage {
                     details: clip(&pretty(c.get("details").unwrap_or(&Value::Null)), 240),
                 })
                 .collect();
-            Ok(ReviewData { proposed_facts, proposed_merges, proposed_contradictions })
+            let proposed_facts_label = bounded_count(proposed_facts.len(), REVIEW_QUEUE_LIMIT);
+            let proposed_merges_label = bounded_count(proposed_merges.len(), REVIEW_QUEUE_LIMIT);
+            let proposed_contradictions_label =
+                bounded_count(proposed_contradictions.len(), REVIEW_QUEUE_LIMIT);
+            Ok(ReviewData {
+                proposed_facts,
+                proposed_facts_label,
+                proposed_merges,
+                proposed_merges_label,
+                proposed_contradictions,
+                proposed_contradictions_label,
+            })
         }
         Err(e) => Err(e),
     };
@@ -1046,9 +1113,9 @@ pub struct GraphQuery {
     pub direction: Option<String>,
     pub edge_kind: Option<String>,
     pub node_kind: Option<String>,
-    pub max_hops: Option<usize>,
-    pub max_nodes: Option<usize>,
-    pub max_edges: Option<usize>,
+    pub max_hops: Option<String>,
+    pub max_nodes: Option<String>,
+    pub max_edges: Option<String>,
     pub world_at: Option<String>,
     pub as_of: Option<String>,
     pub include_proposed: Option<String>,
@@ -1307,12 +1374,12 @@ pub async fn graph(ui: Ui, Query(gq): Query<GraphQuery>) -> GraphPage {
     let edge_kind = non_empty(&gq.edge_kind);
     let node_kind = non_empty(&gq.node_kind);
     let max_hops = if mode == "path" {
-        gq.max_hops.unwrap_or(4).clamp(1, 6)
+        parse_opt_usize(&gq.max_hops, 4, 1, 6)
     } else {
-        gq.max_hops.unwrap_or(2).clamp(1, 4)
+        parse_opt_usize(&gq.max_hops, 2, 1, 4)
     };
-    let max_nodes = gq.max_nodes.unwrap_or(50).clamp(1, 200);
-    let max_edges = gq.max_edges.unwrap_or(120).clamp(1, 500);
+    let max_nodes = parse_opt_usize(&gq.max_nodes, 50, 1, 200);
+    let max_edges = parse_opt_usize(&gq.max_edges, 120, 1, 500);
     let world_at = non_empty(&gq.world_at);
     let as_of = non_empty(&gq.as_of);
     let include_proposed = bool_param(&gq.include_proposed);

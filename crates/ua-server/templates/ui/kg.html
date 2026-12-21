@@ -120,13 +120,23 @@
 {% when Ok(ov) %}
 <section class="panel" aria-labelledby="review-summary-h">
   <h2 id="review-summary-h">Review summary</h2>
+  {% match ov.review_counts %}
+  {% when Ok(rc) %}
   <p>
     <a href="/ui/kg/review">Open review queue</a>:
-    <span class="chip{% if ov.proposed_facts_count > 0 %} warn{% endif %}">{{ ov.proposed_facts_count }} proposed facts</span>
-    <span class="chip{% if ov.proposed_merges_count > 0 %} warn{% endif %}">{{ ov.proposed_merges_count }} proposed merges</span>
-    <span class="chip{% if ov.proposed_contradictions_count > 0 %} warn{% endif %}">{{ ov.proposed_contradictions_count }} contradictions</span>
+    <span class="chip{% if rc.proposed_facts_count > 0 %} warn{% endif %}">{{ rc.proposed_facts_label }} proposed facts</span>
+    <span class="chip{% if rc.proposed_merges_count > 0 %} warn{% endif %}">{{ rc.proposed_merges_label }} proposed merges</span>
+    <span class="chip{% if rc.proposed_contradictions_count > 0 %} warn{% endif %}">{{ rc.proposed_contradictions_label }} contradictions</span>
     <span class="chip{% if ov.draft_ontology_count > 0 %} warn{% endif %}">{{ ov.draft_ontology_count }} ontology drafts</span>
   </p>
+  {% when Err(e) %}
+  <p>
+    <a href="/ui/kg/review">Open review queue</a>:
+    <span class="chip bad">review queue unavailable</span>
+    <span class="chip{% if ov.draft_ontology_count > 0 %} warn{% endif %}">{{ ov.draft_ontology_count }} ontology drafts</span>
+  </p>
+  <p class="error" role="alert">{{ e }}</p>
+  {% endmatch %}
 </section>
 
 <div class="grid2">

@@ -14,17 +14,17 @@
 {% when Ok(q) %}
 
 <section class="panel" aria-labelledby="pf-h">
-  <h2 id="pf-h">Proposed facts <span class="chip">{{ q.proposed_facts.len() }}</span></h2>
+  <h2 id="pf-h">Proposed facts <span class="chip">{{ q.proposed_facts_label }}</span></h2>
   {% if q.proposed_facts.is_empty() %}
   <p class="muted">No proposed facts waiting for review.</p>
   {% else %}
   {% for f in q.proposed_facts %}
   <article class="panel" id="fact-{{ f.id }}">
     <h3>
-      <a href="/ui/kg/entities/{{ f.subject_id }}">{{ f.subject_id }}</a>
+      <a href="/ui/kg/entities/{{ f.subject_id }}">{{ f.subject_label }}</a>
       <code>{{ f.predicate }}</code>
       {% if !f.object_id.is_empty() %}
-        <a href="/ui/kg/entities/{{ f.object_id }}">{{ f.object_id }}</a>
+        <a href="/ui/kg/entities/{{ f.object_id }}">{{ f.object_label }}</a>
       {% else %}
         <code>{{ f.literal_value }}</code>
       {% endif %}
@@ -37,9 +37,13 @@
       Asserted by <strong>{{ f.asserted_by }}</strong>
     </p>
     {% if !f.sources.is_empty() %}
-    <div class="muted">Evidence:
+    <div>
       {% for s in f.sources %}
-      <a href="{{ s.href }}">{{ s.label }}</a> ({{ s.extractor }}, conf {{ s.confidence }}){% if !loop.last %}; {% endif %}
+      <div>
+        <a href="{{ s.href }}">{{ s.label }}</a>
+        <span class="muted">({{ s.extractor }}, conf {{ s.confidence }})</span>
+        {% if !s.span.is_empty() %}<details><summary>Span</summary><pre>{{ s.span }}</pre></details>{% endif %}
+      </div>
       {% endfor %}
     </div>
     {% endif %}
@@ -55,7 +59,7 @@
 </section>
 
 <section class="panel" aria-labelledby="pm-h">
-  <h2 id="pm-h">Proposed merges <span class="chip">{{ q.proposed_merges.len() }}</span></h2>
+  <h2 id="pm-h">Proposed merges <span class="chip">{{ q.proposed_merges_label }}</span></h2>
   {% if q.proposed_merges.is_empty() %}
   <p class="muted">No proposed entity merges waiting for review.</p>
   {% else %}
@@ -87,7 +91,7 @@
 </section>
 
 <section class="panel" aria-labelledby="pc-h">
-  <h2 id="pc-h">Proposed contradictions <span class="chip">{{ q.proposed_contradictions.len() }}</span></h2>
+  <h2 id="pc-h">Proposed contradictions <span class="chip">{{ q.proposed_contradictions_label }}</span></h2>
   {% if q.proposed_contradictions.is_empty() %}
   <p class="muted">No open contradictions.</p>
   {% else %}

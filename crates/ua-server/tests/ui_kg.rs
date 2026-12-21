@@ -268,12 +268,41 @@ async fn kg_review_queue_handles_facts_merges_and_draft_ontology_with_csrf_and_a
             .unwrap()
             .to_string();
 
+    // Save & ingest a memory note so the proposed fact carries an evidence source with a span.
+    let note = call(
+        &state,
+        &op,
+        "memory_save",
+        json!({
+            "title": "Auth dependencies",
+            "content": "Auth Service calls Cache Service on token miss.",
+            "tags": ["arch"]
+        }),
+    )
+    .await
+    .unwrap();
+    let note_id = note["id"].as_str().unwrap().to_string();
+    let ingest =
+        call(&state, &op, "kg_ingest", json!({ "source": "memory", "source_ids": [note_id] })).await.unwrap();
+    let episode_id = ingest["results"][0]["episode_id"].as_str().unwrap().to_string();
+
     // Non-curator (developer) asserts two proposed facts.
     let f_accept = call(
         &state,
         &dev,
         "kg_fact_assert",
-        json!({ "subject": s1, "predicate": "depends_on_service", "object": s2 }),
+        json!({
+            "subject": s1,
+            "predicate": "depends_on_service",
+            "object": s2,
+            "sources": [{
+                "episode_id": episode_id,
+                "extractor": "structural",
+                "extractor_version": "1",
+                "confidence": 0.9,
+                "span": { "quote": "Auth Service calls Cache Service on token miss" }
+            }]
+        }),
     )
     .await
     .unwrap()["fact"]["id"]
@@ -318,12 +347,23 @@ async fn kg_review_queue_handles_facts_merges_and_draft_ontology_with_csrf_and_a
     .await
     .unwrap();
 
-    // Review queue lists proposed facts and draft ontology items.
+    // Review queue lists proposed facts with resolved labels and evidence spans, plus draft ontology items.
     let resp = send(&app, get("/ui/kg/review", Some(OPERATOR_TOKEN))).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let html = body_text(resp).await;
-    for needle in [&f_accept, &f_reject, "WorkerPool", "dispatches_to", "Publish class", "Publish predicate"]
-    {
+    for needle in [
+        &f_accept,
+        &f_reject,
+        "Auth Service",
+        "Cache Service",
+        "Auth Service calls Cache Service on token miss",
+        "<summary>Span</summary>",
+        &format!("/ui/memory/{note_id}"),
+        "WorkerPool",
+        "dispatches_to",
+        "Publish class",
+        "Publish predicate",
+    ] {
         assert!(html.contains(needle), "review page missing {needle:?}");
     }
 
@@ -491,6 +531,18 @@ async fn kg_graph_view_renders_path_and_khop_and_enforces_private_visibility() {
         assert!(html.contains(needle), "khop graph view missing {needle:?}");
     }
 
+    // 2b. Empty numeric query params fall back to defaults instead of returning 400.
+    let resp_empty = send(
+        &app,
+        get(
+            &format!("/ui/kg/graph?mode=khop&seed={a}&max_hops=&max_nodes=&max_edges="),
+            Some(OPERATOR_TOKEN),
+        ),
+    )
+    .await;
+    assert_eq!(resp_empty.status(), StatusCode::OK);
+    assert!(body_text(resp_empty).await.contains("k-hop subgraph"));
+
     // 3. Private entity is visible to its owner (`operator`) and hidden (404 / zero leak) from `builder-1`.
     let resp_op = send(&app, get(&format!("/ui/kg/entities/{secret}"), Some(OPERATOR_TOKEN))).await;
     assert_eq!(resp_op.status(), StatusCode::OK);
@@ -513,4 +565,18 @@ async fn kg_graph_view_renders_path_and_khop_and_enforces_private_visibility() {
     )
     .await;
     assert!(!khop_dev.contains("Private Strategy"));
+}
+
+#[tokio::test]
+async fn kg_overview_reports_unavailable_when_review_queue_read_fails() {
+    let mut cfg = config();
+    cfg.approval_tools = vec!["kg_review_queue".into()];
+    let (app, _state) = app(cfg);
+
+    let resp = send(&app, get("/ui/kg", Some(BUILDER_TOKEN))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_text(resp).await;
+    assert!(html.contains("review queue unavailable"), "expected unavailable chip: {html}");
+    assert!(html.contains("class=\"error\""), "expected error banner: {html}");
+    assert!(!html.contains("0 proposed facts"), "failed review queue read must not show zero counts");
 }
