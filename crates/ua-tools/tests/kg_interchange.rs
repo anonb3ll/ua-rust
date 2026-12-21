@@ -1326,3 +1326,114 @@ async fn import_caps_new_episode_inserts_per_call() {
         .unwrap();
     assert_eq!(ep_count, ua_graph::interchange::MAX_IMPORT_EPISODE_INSERTS as i64);
 }
+
+/// Regression (#3171 review): attempted episode inserts are charged against
+/// `MAX_IMPORT_EPISODE_INSERTS` even when a fact merges as `duplicate_fact` or
+/// rolls back near the cap, and `{"validTo": null, "valid_to": "..."}` still
+/// drops as `closed_fact_not_importable`.
+#[tokio::test]
+async fn import_charges_attempted_episodes_on_duplicate_facts_and_checks_both_valid_to_keys() {
+    let (hub, _dir) = hub();
+    let reg = builtin_registry();
+    let op = operator();
+
+    // 1. Seed one existing fact (svc-dup -> uses -> tool-dup).
+    let seed = [
+        json!({ "type": "entity", "id": "svc-dup", "class": "Service", "label": "Dup Service" }).to_string(),
+        json!({ "type": "entity", "id": "tool-dup", "class": "Tool", "label": "Dup Tool" }).to_string(),
+        json!({
+            "type": "fact",
+            "subject": "svc-dup",
+            "predicate": "uses",
+            "object": "tool-dup",
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    let seeded = reg
+        .call(&hub, &op, "kg_import", json!({ "format": "jsonl", "data": seed, "dry_run": false }))
+        .await
+        .unwrap();
+    assert_eq!(seeded["created"]["facts"], 1, "{seeded}");
+
+    // 2. Import 42 duplicate copies of that same fact, each carrying 50 fresh
+    //    episode refs (42 * 50 = 2,100 > 2,000 cap), plus one closed fact with
+    //    `validTo: null` AND a real `valid_to`.
+    let mut lines = Vec::new();
+    lines.push(
+        json!({ "type": "entity", "id": "svc-dup", "class": "Service", "label": "Dup Service" }).to_string(),
+    );
+    lines.push(
+        json!({ "type": "entity", "id": "tool-dup", "class": "Tool", "label": "Dup Tool" }).to_string(),
+    );
+    lines.push(
+        json!({
+            "type": "fact",
+            "subject": "svc-dup",
+            "predicate": "uses",
+            "object": "tool-dup",
+            "validTo": null,
+            "valid_to": "2026-01-01T00:00:00Z",
+        })
+        .to_string(),
+    );
+    for i in 0..42 {
+        let evidence: Vec<Value> = (0..50)
+            .map(
+                |j| json!({ "episode": format!("dup-ep-{i}-{j}"), "extractor": "import", "confidence": 0.8 }),
+            )
+            .collect();
+        lines.push(
+            json!({
+                "type": "fact",
+                "subject": "svc-dup",
+                "predicate": "uses",
+                "object": "tool-dup",
+                "evidence": evidence,
+            })
+            .to_string(),
+        );
+    }
+
+    let imp = reg
+        .call(
+            &hub,
+            &op,
+            "kg_import",
+            json!({ "format": "jsonl", "data": lines.join("\n"), "dry_run": false }),
+        )
+        .await
+        .unwrap();
+
+    // First 40 duplicate facts attempt 2,000 episode inserts (all rolled back on
+    // duplicate_fact -> merged), and the remaining 2 hit the attempted-episode cap.
+    assert_eq!(imp["created"]["facts"], 0, "{imp}");
+    assert_eq!(imp["merged"]["facts"], 40, "expected 40 merged duplicates before attempted cap: {imp}");
+    let cap_drops: Vec<&Value> = imp["dropped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["reason"] == "import_episode_limit_exceeded")
+        .collect();
+    assert_eq!(cap_drops.len(), 2, "duplicate facts must still hit attempted episode cap: {imp}");
+    let closed_drops: Vec<&Value> = imp["dropped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["reason"] == "closed_fact_not_importable")
+        .collect();
+    assert_eq!(closed_drops.len(), 1, "validTo:null + valid_to:<ts> must drop as closed: {imp}");
+
+    // All duplicate fact savepoints rolled back cleanly -> 0 episode rows persisted.
+    let ep_count: i64 = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM graph_nodes WHERE org_id = ?1 AND kind = 'episode'",
+                rusqlite::params![DEFAULT_ORG],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(ep_count, 0);
+}

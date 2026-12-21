@@ -613,7 +613,9 @@ Shipped in K9 (`ua_graph::interchange`, tools `kg_export`, `kg_import`):
   scoping, `as_of`, `world_at`, `include_proposed`, and bounded caps.
 - **`kg_import`**: imports `jsonld` and `jsonl` (`class`, `predicate`,
   `entity`, `alias`, `fact`) bounded by 2 MiB / 2,000 records and at most 2,000
-  new episode inserts per call (`import_episode_limit_exceeded`). Defaults to
+  attempted new episode inserts per call (counting attempts even when a fact
+  merges as a duplicate or rolls back; excess facts drop with
+  `import_episode_limit_exceeded`). Defaults to
   `dry_run = true` (simulated via rolled-back transaction savepoint, preserving
   inner errors), resolves entities via K2a tiers 1–2, stamps
   `source_kind = 'import'`, permits historical `valid_from <= now`, drops

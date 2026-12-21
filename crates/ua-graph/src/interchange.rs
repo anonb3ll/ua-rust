@@ -2084,7 +2084,7 @@ fn execute_import(
     }
 
     // 5. Facts (entity edges + literals, with historical valid_from and evidence).
-    let mut episodes_inserted: usize = 0;
+    let mut episodes_attempted: usize = 0;
     for f in batch.facts {
         let sub_ref = resolve_entity_ref(tx, org_id, &f.subject, &ref_map);
         let obj_ref = f.object.as_deref().map(|o| resolve_entity_ref(tx, org_id, o, &ref_map));
@@ -2102,7 +2102,7 @@ fn execute_import(
                     ep_private,
                     req,
                     source_ref,
-                    episodes_inserted,
+                    episodes_attempted,
                     &mut inserted_in_fact,
                 )?
             };
@@ -2126,9 +2126,13 @@ fn execute_import(
                 },
             )
         });
+        // Charge every attempted episode insert whether or not the fact's
+        // savepoint commits, so duplicate facts or repeated rollbacks near the
+        // cap cannot perform unbounded insert-and-rollback work under one write
+        // lock.
+        episodes_attempted = episodes_attempted.saturating_add(inserted_in_fact);
         match res {
             Ok(_) => {
-                episodes_inserted += inserted_in_fact;
                 created.facts += 1;
             }
             Err(err) if err.reason_code() == Some("duplicate_fact") => {
@@ -2228,14 +2232,15 @@ fn endpoints_are_org_visible(
     Ok(sub_org && obj_org)
 }
 
-/// True when a fact record carries a non-null, non-empty `validTo` / `valid_to`
-/// marker indicating a closed/invalidated record-time fact.
+/// True when a fact record carries a non-null, non-empty `validTo` or `valid_to`
+/// marker indicating a closed/invalidated record-time fact. Checks both keys so
+/// `{"validTo": null, "valid_to": "..."}` cannot bypass the drop.
 pub(crate) fn has_non_null_valid_to(obj: &Map<String, Value>) -> bool {
-    match obj.get("validTo").or_else(|| obj.get("valid_to")) {
+    ["validTo", "valid_to"].into_iter().any(|key| match obj.get(key) {
         None | Some(Value::Null) => false,
         Some(Value::String(s)) => !s.trim().is_empty(),
         Some(_) => true,
-    }
+    })
 }
 
 fn unwrap_dry_run_savepoint(simulated: Option<ImportReport>, sp_res: UaResult<()>) -> UaResult<ImportReport> {
