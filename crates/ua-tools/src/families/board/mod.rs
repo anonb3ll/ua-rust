@@ -387,6 +387,40 @@ fn tag_untrusted_board_items(items: Vec<Value>) -> Vec<Value> {
         .collect()
 }
 
+/// Append a `RETIRE` lifecycle gist inside an existing `BEGIN IMMEDIATE`
+/// transaction (used by atomic `session_rotate`).
+pub(crate) fn post_retire_in_tx(
+    tx: &mut ua_store::WriteTx<'_>,
+    caller: &Caller,
+    board_id: &str,
+    task_id: Option<i64>,
+    content: &str,
+    created_at: &str,
+) -> UaResult<board::BoardEntryRow> {
+    let resolved_board_id = verify::resolve_board_id(Some(board_id), task_id)?;
+    let validated = verify::validate_entry(verify::EntryType::Retire, content, None, None, None)?;
+    if let Some(tid) = task_id
+        && !board::task_exists(tx, &caller.org_id, tid)?
+    {
+        return Err(UaError::not_found("task_id does not name a task in this organization"));
+    }
+    let (principal_kind, principal_id, agent_label) = caller_principal(caller);
+    let input = NewBoardEntry {
+        board_id: &resolved_board_id,
+        task_id,
+        principal_kind: &principal_kind,
+        principal_id: &principal_id,
+        agent_label: &agent_label,
+        entry_type: validated.entry_type.as_str(),
+        content: &validated.content,
+        detail: None,
+        work_label: None,
+        expires_at: None,
+        created_at,
+    };
+    board::insert_with_event(tx, &caller.org_id, &caller.label, &input)
+}
+
 /// Compact board projection for `session_packet` (`docs/team-board-and-steering.md` §3.5).
 ///
 /// Returns `None` when `task_id` is absent or `task:<id>` has no board entries

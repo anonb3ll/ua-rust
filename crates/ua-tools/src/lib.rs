@@ -446,6 +446,11 @@ pub fn schema_parts() -> Vec<Part> {
     // generated organization triggers and no-move guards.
     parts.push(families::board::SCHEMA.into());
     parts.push(families::board::TENANT_PART.into());
+    // Atomic worker generation lineage (`sessions.v2.lineage`,
+    // `docs/team-board-and-steering.md` §5, task #3194): additive
+    // `parent_session_id` and `generation` columns plus org-parent triggers on
+    // `agent_sessions`.
+    parts.push(ua_store::sessions::LINEAGE_SCHEMA.into());
     parts
 }
 

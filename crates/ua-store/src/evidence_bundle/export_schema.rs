@@ -133,6 +133,26 @@ const DELIVERABLE_RELEASE_FIELDS: &[(&str, FieldType)] = &[
     ("actor", Actor),
 ];
 
+/// `agent.session.rotated` (`ua-store/src/sessions.rs`,
+/// `docs/team-board-and-steering.md` §5): structured ids, generations, counts,
+/// and commit hex digests only; never free text or credentials.
+const SESSION_ROTATED_FIELDS: &[(&str, FieldType)] = &[
+    ("org_id", Label),
+    ("old_session_id", Id),
+    ("new_session_id", Id),
+    ("old_generation", Int),
+    ("new_generation", Int),
+    ("task_id", Int),
+    ("handoff_note_id", Int),
+    ("board_retire_seq", Int),
+    ("workflow_head_sha", Hex),
+    ("deliverable_revision_id", Int),
+    ("revoked_credential_count", Int),
+    ("terminated_item_id", Id),
+    ("terminated_run_id", Id),
+    ("actor", Actor),
+];
+
 /// `agent.board.posted` (`docs/team-board-and-steering.md` §3.6): structured
 /// metadata only. Board `content` and `detail` are never placed on the ledger.
 const BOARD_POSTED_FIELDS: &[(&str, FieldType)] = &[
@@ -503,6 +523,10 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
         ],
     ),
     export("agent.session.reaped", &[("session_ids", IdArray), ("count", Int), ("actor", Actor)]),
+    // Atomic worker generation rotation (`ua-store/src/sessions.rs`,
+    // `docs/team-board-and-steering.md` §5): ids, generations, counts, and hex
+    // digests only; never free text or credentials.
+    export("agent.session.rotated", SESSION_ROTATED_FIELDS),
     // Mission gist board (`ua-store/src/board.rs`, `docs/team-board-and-steering.md` §3.6):
     // ids, enums, sequence numbers, and booleans only; never content or detail.
     export("agent.board.posted", BOARD_POSTED_FIELDS),

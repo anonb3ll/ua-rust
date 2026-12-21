@@ -65,8 +65,9 @@ pub(crate) use acceptance::{
 };
 pub(crate) use claim::on_heartbeat;
 pub(crate) use command::{node_command_adopt, node_command_start, node_command_status};
-pub(crate) use credentials::{revoke_for_agent, session_credential_revoke};
+pub(crate) use credentials::{revoke_for_agent, revoke_for_item, session_credential_revoke};
 pub(crate) use receipt::cancel_for_run;
+pub(crate) use relay::drop_open_followups;
 pub use tenant_keys::{DISPATCH_ORG_SCOPE, DISPATCH_TENANT_PART, ORG_SCOPE, TENANT_KEYS, TENANT_PART};
 
 pub const CHANNEL: &str = "agent.node";

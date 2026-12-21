@@ -243,6 +243,7 @@ pub const MANAGERS: &[Manager] = &[
             ("session_handoff_seal", Own),
             ("session_handoff_update", Own),
             ("session_owed_check", Own),
+            ("session_rotate", Own),
             ("session_wake_decline", Own),
             ("session_wake_grant", Own),
             ("session_wake_opt_in", Own),

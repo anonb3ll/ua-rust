@@ -1246,6 +1246,50 @@ pub(crate) async fn stop_runs_of_suspended_org(
     Ok(out)
 }
 
+/// Record cancellation intent (`termination_outcome = 'requested'`) for a live
+/// run inside `tx`, append the `cancel_requested`/`halt_requested` transition
+/// event, and immediately revoke active run credentials for `revoke_reason`.
+/// Returns `Ok(Ok(()))` on success, or `Ok(Err(why))` if the CAS edge failed.
+pub(crate) fn request_cancellation_in_tx(
+    tx: &mut ua_store::WriteTx<'_>,
+    org: &str,
+    run: &super::Run,
+    actor: &str,
+    reason: &str,
+    is_halt: bool,
+    revoke_reason: &str,
+) -> UaResult<Result<Vec<String>, &'static str>> {
+    let mut sets = vec![
+        ("termination_outcome", "requested".to_string().into()),
+        ("cancelled_by", actor.to_string().into()),
+    ];
+    if is_halt {
+        sets.push(("failure_reason", halt::REASON_HALTED.to_string().into()));
+        sets.push(("failure_class", halt::CLASS_HALT.to_string().into()));
+    }
+    let edge = Edge { to: None, sets, require_unlocked: true };
+    if let Err(why) = transition(tx, run, edge)? {
+        return Ok(Err(why));
+    }
+    let label = if is_halt { "halt_requested" } else { "cancel_requested" };
+    record_transition(
+        tx,
+        org,
+        &run.run_id,
+        label,
+        actor,
+        json!({
+            "reason": reason,
+            "cancelled_by": actor,
+            "on_behalf": actor != run.agent_label,
+            "halt": is_halt,
+        }),
+    )?;
+    // The intent alone ends the run credential's access, before any stop is attempted.
+    let ids = super::credential::revoke_for_run(tx, org, &run.run_id, revoke_reason, Some(actor))?;
+    Ok(Ok(ids))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cancel_run_in(
     hub: &Hub,
@@ -1289,36 +1333,12 @@ async fn cancel_run_in(
                     json!({ "state": run.state, "termination_outcome": run.termination_outcome }),
                 )));
             }
-            let mut sets = vec![
-                ("termination_outcome", "requested".to_string().into()),
-                ("cancelled_by", actor2.clone().into()),
-            ];
-            if is_halt {
-                sets.push(("failure_reason", halt::REASON_HALTED.to_string().into()));
-                sets.push(("failure_class", halt::CLASS_HALT.to_string().into()));
-            }
-            let edge = Edge { to: None, sets, require_unlocked: true };
-            if let Err(why) = transition(tx, &run, edge)? {
+            let revoke_reason = if is_halt { halt::REASON_HALTED } else { "cancelled" };
+            if let Err(why) =
+                request_cancellation_in_tx(tx, &org2, &run, &actor2, &reason2, is_halt, revoke_reason)?
+            {
                 return Ok(Err(refusal(why, &rid2, json!({ "state": run.state }))));
             }
-            let label = if is_halt { "halt_requested" } else { "cancel_requested" };
-            record_transition(
-                tx,
-                &org2,
-                &rid2,
-                label,
-                &actor2,
-                json!({
-                    "reason": reason2,
-                    "cancelled_by": actor2,
-                    "on_behalf": actor2 != run.agent_label,
-                    "halt": is_halt,
-                }),
-            )?;
-            // The intent alone ends the run credential's access, before any
-            // stop is attempted.
-            let revoke_reason = if is_halt { halt::REASON_HALTED } else { "cancelled" };
-            super::credential::revoke_for_run(tx, &org2, &rid2, revoke_reason, Some(&actor2))?;
             Ok(Ok(run.fence))
         })
         .await?;
