@@ -341,6 +341,7 @@ fn build_packet_base(conn: &Connection, a: &PacketArgs, ctx: &ToolCtx) -> UaResu
     };
     let workflow =
         super::continuity::packet_section(conn, &ctx.caller.org_id, task_id).unwrap_or(Value::Null);
+    let board = super::board::packet_section(conn, &ctx.caller.org_id, task_id).unwrap_or(Value::Null);
 
     let session_section = session.as_ref().map(|s| {
         json!({
@@ -367,7 +368,7 @@ fn build_packet_base(conn: &Connection, a: &PacketArgs, ctx: &ToolCtx) -> UaResu
                 "session": "T1", "task": "T1", "worktree": "T1", "delegations": "T1",
                 "approvals": "T0", "recent_events": "T1", "lifecycle": "T1",
                 "memory": "T2", "superseded_decisions": "T2", "experience": "T2", "prior_handoff": "T2",
-                "handoff_note": "T2", "workflow": "T2",
+                "handoff_note": "T2", "workflow": "T2", "board": "T2",
             },
         },
         "generated_at": ua_core::time::now(),
@@ -390,6 +391,7 @@ fn build_packet_base(conn: &Connection, a: &PacketArgs, ctx: &ToolCtx) -> UaResu
         "handoff_note": handoff_note,
         "context_epoch": Value::Null,
         "workflow": workflow,
+        "board": board,
     });
     Ok(PacketBase { packet, task_id })
 }
@@ -483,6 +485,21 @@ fn bound_packet(mut packet: Value) -> Value {
         }
         if let Some(list) = packet["handoff_note"][key].as_array_mut() {
             list.truncate(1);
+        }
+    }
+    if size(&packet) > PACKET_BYTE_LIMIT && packet["board"].is_object() {
+        for sub in ["findings", "patches", "active_claims"] {
+            while size(&packet) > PACKET_BYTE_LIMIT {
+                match packet["board"][sub].as_array_mut() {
+                    Some(list) if !list.is_empty() => {
+                        list.pop();
+                    }
+                    _ => break,
+                }
+            }
+        }
+        if size(&packet) > PACKET_BYTE_LIMIT {
+            packet["board"] = Value::Null;
         }
     }
     if size(&packet) > PACKET_BYTE_LIMIT && packet["workflow"].is_object() {

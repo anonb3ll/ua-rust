@@ -441,6 +441,11 @@ pub fn schema_parts() -> Vec<Part> {
     parts.push(families::code::V2_SCHEMA.into());
     parts.push(families::code::V2_TENANT_PART.into());
     parts.push(families::code::V2_QUALIFIED.into());
+    // Mission Gist Board (`board.v1`, `docs/team-board-and-steering.md` §3,
+    // task #3192): append-only tenant-scoped working-memory gists, then its
+    // generated organization triggers and no-move guards.
+    parts.push(families::board::SCHEMA.into());
+    parts.push(families::board::TENANT_PART.into());
     parts
 }
 

@@ -220,3 +220,5 @@ kg.v4.merges
 organization.v1.kg_merges
 kg.v4.ingest
 organization.v1.kg_ingest
+board.v1
+organization.v1.board

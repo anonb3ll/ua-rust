@@ -6,6 +6,7 @@
 
 pub mod agents;
 pub mod audit;
+pub mod board;
 pub mod capability;
 pub mod code;
 pub mod compliance_packs;
@@ -111,6 +112,7 @@ pub fn register(r: &mut Registry) {
     // family registrations (alphabetical)
     agents::register(r);
     audit::register(r);
+    board::register(r);
     capability::register(r);
     code::register(r);
     cost::register(r);

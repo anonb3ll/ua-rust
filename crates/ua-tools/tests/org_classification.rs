@@ -212,6 +212,9 @@ const TENANT: &[&str] = &[
     // run-scoped dispatch halts (`dispatch.v6.run_halt`, task #3079): org_id
     // from birth, the generated triggers from `organization.v1.dispatch_run_halt`
     "dispatch_run_halts",
+    // Mission Gist Board (`board.v1`, task #3192): org_id from birth, the
+    // generated triggers from `organization.v1.board`
+    "board_entries",
 ];
 
 /// Tenant tables that do not yet pass the tenant check. May only shrink.
@@ -987,6 +990,7 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         "graph_node_aliases_fts",
         "code_symbol_files",
         "code_symbol_refs",
+        "board_entries",
     ];
     let without_people = |l: Lists<'static>| -> Vec<String> {
         problems(&conn, &l)

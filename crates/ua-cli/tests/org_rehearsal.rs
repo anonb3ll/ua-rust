@@ -36,8 +36,8 @@ const M1: [&str; 5] = [
 /// `organization.v2.kg_extraction`, the KG through
 /// `kg.v4.ingest`/`organization.v1.kg_ingest`, then the code-intel v2 parts
 /// `code.v2.index`, `organization.v1.tools.code_v2` and
-/// `code.v2.qualified_names`).
-const POST_M1: [&str; 41] = [
+/// `code.v2.qualified_names`, then `board.v1` and `organization.v1.board`).
+const POST_M1: [&str; 43] = [
     "oauth.v3.grant_approver_user_id",
     "memory.scope.v1",
     "memory.scope.v1.backfill",
@@ -79,6 +79,8 @@ const POST_M1: [&str; 41] = [
     "code.v2.index",
     "organization.v1.tools.code_v2",
     "code.v2.qualified_names",
+    "board.v1",
+    "organization.v1.board",
 ];
 
 use std::os::unix::fs::PermissionsExt;

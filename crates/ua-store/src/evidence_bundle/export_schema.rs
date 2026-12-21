@@ -133,6 +133,22 @@ const DELIVERABLE_RELEASE_FIELDS: &[(&str, FieldType)] = &[
     ("actor", Actor),
 ];
 
+/// `agent.board.posted` (`docs/team-board-and-steering.md` §3.6): structured
+/// metadata only. Board `content` and `detail` are never placed on the ledger.
+const BOARD_POSTED_FIELDS: &[(&str, FieldType)] = &[
+    ("org_id", Label),
+    ("board_id", Id),
+    ("entry_id", FieldType::Ulid),
+    ("entry_seq", Int),
+    (
+        "entry_type",
+        Enum(&["FACT", "OBSERVED", "FAIL", "CLAIM", "PATCH_SUMMARY", "SUGGESTION", "ONBOARD", "RETIRE"]),
+    ),
+    ("task_id", Int),
+    ("has_detail", Bool),
+    ("actor", Actor),
+];
+
 /// `agent.cost.recorded` (`docs/cost-ledger.md` §5): the explicit
 /// allow-list. No field carries free text.
 const COST_RECORDED_FIELDS: &[(&str, FieldType)] = &[
@@ -481,6 +497,9 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
         ],
     ),
     export("agent.session.reaped", &[("session_ids", IdArray), ("count", Int), ("actor", Actor)]),
+    // Mission gist board (`ua-store/src/board.rs`, `docs/team-board-and-steering.md` §3.6):
+    // ids, enums, sequence numbers, and booleans only; never content or detail.
+    export("agent.board.posted", BOARD_POSTED_FIELDS),
     // Cost ledger (`ua-cost/src/record.rs`, `docs/cost-ledger.md` §5): ids,
     // enums, counts and integer micro-USD only. `cost_record` refuses a run
     // or session id that is not an `Id`, and a provider or model that is not
