@@ -80,6 +80,10 @@ pub const MAX_EXPORT_FACTS: usize = 10_000;
 pub const MAX_IMPORT_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum number of records accepted in one [`import_graph`] call.
 pub const MAX_IMPORT_RECORDS: usize = 2_000;
+/// Maximum new episode nodes inserted across one [`import_graph`] call so a
+/// single batch cannot hold the write lock for tens of thousands of episode
+/// writes (worst-case `MAX_IMPORT_RECORDS * MAX_SOURCES`).
+pub const MAX_IMPORT_EPISODE_INSERTS: usize = 2_000;
 
 /// Supported export formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -469,20 +473,38 @@ fn collect_snapshot(conn: &Connection, req: &ExportRequest, ontology_only: bool)
         entities.iter().map(|e| (e.id.clone(), (e.external_id.as_str(), e.label.as_str()))).collect();
 
     let mut facts_out = Vec::new();
-    let fetch_cap = max_facts.saturating_add(1).min(MAX_EXPORT_FACTS + 1);
+    let scoped_entities = class_filter.is_some() || truncated;
+    let entity_ids: Vec<&str> = entities.iter().map(|e| e.id.as_str()).collect();
+    let edge_fetch_cap = max_facts.saturating_add(1).min(MAX_EXPORT_FACTS + 1);
 
-    let edge_rows = kg::list_fact_edges(
-        conn,
-        org_id,
-        None,
-        None,
-        None,
-        as_of.as_deref(),
-        world_at.as_deref(),
-        req.include_proposed,
-        &req.scope,
-        fetch_cap,
-    )?;
+    let edge_rows = if entities.is_empty() {
+        Vec::new()
+    } else if scoped_entities {
+        kg::list_fact_edges_for_entities(
+            conn,
+            org_id,
+            &entity_ids,
+            as_of.as_deref(),
+            world_at.as_deref(),
+            req.include_proposed,
+            &req.scope,
+            edge_fetch_cap,
+        )?
+    } else {
+        kg::list_fact_edges(
+            conn,
+            org_id,
+            None,
+            None,
+            None,
+            as_of.as_deref(),
+            world_at.as_deref(),
+            req.include_proposed,
+            &req.scope,
+            edge_fetch_cap,
+        )?
+    };
+    let mut facts_truncated = false;
     for row in edge_rows {
         let Some(&(sub_ext, sub_label)) = entity_index.get(&row.src_id) else { continue };
         let Some(&(obj_ext, obj_label)) = entity_index.get(&row.dst_id) else { continue };
@@ -490,6 +512,7 @@ fn collect_snapshot(conn: &Connection, req: &ExportRequest, ontology_only: bool)
             continue;
         };
         if facts_out.len() >= max_facts {
+            facts_truncated = true;
             truncated = true;
             break;
         }
@@ -515,18 +538,38 @@ fn collect_snapshot(conn: &Connection, req: &ExportRequest, ontology_only: bool)
         });
     }
 
-    let literal_rows = kg::list_literals(
-        conn,
-        org_id,
-        None,
-        None,
-        None,
-        as_of.as_deref(),
-        world_at.as_deref(),
-        req.include_proposed,
-        &req.scope,
-        fetch_cap,
-    )?;
+    let lit_fetch_cap = if facts_truncated || entities.is_empty() {
+        0
+    } else {
+        max_facts.saturating_sub(facts_out.len()).saturating_add(1).min(MAX_EXPORT_FACTS + 1)
+    };
+    let literal_rows = if lit_fetch_cap == 0 {
+        Vec::new()
+    } else if scoped_entities {
+        kg::list_literals_for_entities(
+            conn,
+            org_id,
+            &entity_ids,
+            as_of.as_deref(),
+            world_at.as_deref(),
+            req.include_proposed,
+            &req.scope,
+            lit_fetch_cap,
+        )?
+    } else {
+        kg::list_literals(
+            conn,
+            org_id,
+            None,
+            None,
+            None,
+            as_of.as_deref(),
+            world_at.as_deref(),
+            req.include_proposed,
+            &req.scope,
+            lit_fetch_cap,
+        )?
+    };
     for row in literal_rows {
         let Some(&(sub_ext, sub_label)) = entity_index.get(&row.node_id) else { continue };
         let Some(view) = facts::visible_literal_fact(conn, org_id, &row, as_of.as_deref(), &req.scope)?
@@ -1592,6 +1635,15 @@ fn parse_record_object(batch: &mut ParsedBatch, index: usize, kind: Option<&str>
             });
         }
         Some("fact") => {
+            if has_non_null_valid_to(obj) {
+                batch.dropped.push(DroppedRecord {
+                    index,
+                    record_type: "fact".into(),
+                    reason: "closed_fact_not_importable".into(),
+                    detail: "fact carries a non-null validTo (closed/invalidated record-time facts cannot be imported as live)".into(),
+                });
+                return;
+            }
             let Some(subject) = str_field(obj, &["subject", "subject_id"]) else {
                 batch.dropped.push(DroppedRecord {
                     index,
@@ -1779,13 +1831,13 @@ pub fn import_graph(tx: &mut WriteTx<'_>, req: ImportRequest) -> UaResult<Import
 
     if req.dry_run {
         let mut simulated: Option<ImportReport> = None;
-        let _ = tx.savepoint(|sp| {
+        let sp_res = tx.savepoint(|sp| {
             let report = execute_import(sp, &req, &source_ref, batch)?;
             simulated = Some(report);
             // Roll back all simulated writes and buffered ledger events.
             Err::<(), UaError>(UaError::internal("kg_import_dry_run_rollback"))
         });
-        return simulated.ok_or_else(|| UaError::internal("dry-run simulation produced no report"));
+        return unwrap_dry_run_savepoint(simulated, sp_res);
     }
 
     let report = execute_import(tx, &req, &source_ref, batch)?;
@@ -2032,16 +2084,27 @@ fn execute_import(
     }
 
     // 5. Facts (entity edges + literals, with historical valid_from and evidence).
+    let mut episodes_inserted: usize = 0;
     for f in batch.facts {
         let sub_ref = resolve_entity_ref(tx, org_id, &f.subject, &ref_map);
         let obj_ref = f.object.as_deref().map(|o| resolve_entity_ref(tx, org_id, o, &ref_map));
+        let mut inserted_in_fact: usize = 0;
         let res = tx.savepoint(|sp| {
             let sources = if f.evidence.is_empty() {
                 Vec::new()
             } else {
                 let ep_private =
                     !endpoints_are_org_visible(sp, org_id, &sub_ref, obj_ref.as_deref(), &req.scope)?;
-                build_import_sources(sp, org_id, &f.evidence, ep_private, req, source_ref)?
+                build_import_sources(
+                    sp,
+                    org_id,
+                    &f.evidence,
+                    ep_private,
+                    req,
+                    source_ref,
+                    episodes_inserted,
+                    &mut inserted_in_fact,
+                )?
             };
             let confidence = if sources.is_empty() { f.confidence } else { None };
             facts::assert_fact(
@@ -2064,7 +2127,10 @@ fn execute_import(
             )
         });
         match res {
-            Ok(_) => created.facts += 1,
+            Ok(_) => {
+                episodes_inserted += inserted_in_fact;
+                created.facts += 1;
+            }
             Err(err) if err.reason_code() == Some("duplicate_fact") => {
                 merged.facts += 1;
             }
@@ -2162,6 +2228,26 @@ fn endpoints_are_org_visible(
     Ok(sub_org && obj_org)
 }
 
+/// True when a fact record carries a non-null, non-empty `validTo` / `valid_to`
+/// marker indicating a closed/invalidated record-time fact.
+pub(crate) fn has_non_null_valid_to(obj: &Map<String, Value>) -> bool {
+    match obj.get("validTo").or_else(|| obj.get("valid_to")) {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
+    }
+}
+
+fn unwrap_dry_run_savepoint(simulated: Option<ImportReport>, sp_res: UaResult<()>) -> UaResult<ImportReport> {
+    match (simulated, sp_res) {
+        (Some(report), Err(UaError::Internal(msg))) if msg == "kg_import_dry_run_rollback" => Ok(report),
+        (_, Err(err)) => Err(err),
+        (Some(report), Ok(())) => Ok(report),
+        (None, Ok(())) => Err(UaError::internal("dry-run simulation produced no report")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_import_sources(
     tx: &mut WriteTx<'_>,
     org_id: &str,
@@ -2169,6 +2255,8 @@ fn build_import_sources(
     private_episode: bool,
     req: &ImportRequest,
     source_ref: &str,
+    episodes_inserted_so_far: usize,
+    inserted_in_fact: &mut usize,
 ) -> UaResult<Vec<SourceInput>> {
     let mut out = Vec::with_capacity(evidence.len());
     for ev in evidence {
@@ -2178,66 +2266,76 @@ fn build_import_sources(
                 "evidence episode ref must be 1-256 bytes without control characters",
             ));
         }
-        let episode_id =
-            if let Some(existing_id) = kg::find_visible_episode_by_ref(tx, org_id, ep_ref, &req.scope)? {
-                existing_id
-            } else {
-                if req.max_nodes_per_org > 0 && tx.count_org_nodes(org_id)? >= req.max_nodes_per_org {
+        let episode_id = if let Some(existing_id) =
+            kg::find_visible_episode_by_ref(tx, org_id, ep_ref, &req.scope)?
+        {
+            existing_id
+        } else {
+            if episodes_inserted_so_far.saturating_add(*inserted_in_fact) >= MAX_IMPORT_EPISODE_INSERTS {
+                return Err(UaError::invalid_code(
+                    "import_episode_limit_exceeded",
+                    format!(
+                        "import exceeded the limit of {MAX_IMPORT_EPISODE_INSERTS} new episode nodes per call"
+                    ),
+                ));
+            }
+            if req.max_nodes_per_org > 0 && tx.count_org_nodes(org_id)? >= req.max_nodes_per_org {
+                return Err(UaError::denied(
+                    "graph_quota_exceeded",
+                    format!(
+                        "organization {org_id:?} has reached graph_max_nodes_per_org ({})",
+                        req.max_nodes_per_org
+                    ),
+                ));
+            }
+            let (vis, owner_type, owner_id) = if private_episode {
+                if req.owner_type.is_none()
+                    || req.owner_id.as_deref().map(str::trim).is_none_or(str::is_empty)
+                {
                     return Err(UaError::denied(
-                        "graph_quota_exceeded",
-                        format!(
-                            "organization {org_id:?} has reached graph_max_nodes_per_org ({})",
-                            req.max_nodes_per_org
-                        ),
+                        "unverified_identity",
+                        "private fact evidence requires a verified caller",
                     ));
                 }
-                let (vis, owner_type, owner_id) = if private_episode {
-                    if req.owner_type.is_none()
-                        || req.owner_id.as_deref().map(str::trim).is_none_or(str::is_empty)
-                    {
-                        return Err(UaError::denied(
-                            "unverified_identity",
-                            "private fact evidence requires a verified caller",
-                        ));
-                    }
-                    (
-                        Visibility::Private.as_str().to_string(),
-                        req.owner_type.map(|o| o.as_str().to_string()),
-                        req.owner_id.clone(),
-                    )
-                } else {
-                    (Visibility::Org.as_str().to_string(), None, None)
-                };
-                // Always mint an opaque `import:<ULID>` external_id and store
-                // the requested ref in `meta_json.import_episode_ref` so new
-                // imported episodes never probe or reveal hidden episodes.
-                let ep_id = Ulid::generate().to_string();
-                let external_id = format!("import:{ep_id}");
-                let meta_json = json!({ "import_episode_ref": ep_ref }).to_string();
-                let now = ua_core::time::now();
-                kg::insert_episode_node(
-                    tx,
-                    &NewGraphNode {
-                        id: ep_id.clone(),
-                        org_id: org_id.to_string(),
-                        kind: "episode".to_string(),
-                        external_id,
-                        display_label: None,
-                        visibility: vis,
-                        team_id: None,
-                        owner_type,
-                        owner_id,
-                        asserted_by: req.writer_principal.as_str().to_string(),
-                        asserted_by_kind: req.writer_kind.as_str().to_string(),
-                        source_kind: SourceKind::Import.as_str().to_string(),
-                        source_ref: source_ref.to_string(),
-                        meta_json,
-                        created_at: now.clone(),
-                        updated_at: now,
-                    },
-                )?;
-                ep_id
+                (
+                    Visibility::Private.as_str().to_string(),
+                    req.owner_type.map(|o| o.as_str().to_string()),
+                    req.owner_id.clone(),
+                )
+            } else {
+                (Visibility::Org.as_str().to_string(), None, None)
             };
+            // Always mint an opaque `import:<ULID>` external_id and store
+            // the requested ref in `meta_json.import_episode_ref` so new
+            // imported episodes never probe or reveal hidden episodes.
+            let ep_id = Ulid::generate().to_string();
+            let external_id = format!("import:{ep_id}");
+            let meta_json = json!({ "import_episode_ref": ep_ref }).to_string();
+            let now = ua_core::time::now();
+            kg::insert_episode_node(
+                tx,
+                &NewGraphNode {
+                    id: ep_id.clone(),
+                    org_id: org_id.to_string(),
+                    kind: "episode".to_string(),
+                    external_id,
+                    display_label: None,
+                    visibility: vis,
+                    team_id: None,
+                    owner_type,
+                    owner_id,
+                    asserted_by: req.writer_principal.as_str().to_string(),
+                    asserted_by_kind: req.writer_kind.as_str().to_string(),
+                    source_kind: SourceKind::Import.as_str().to_string(),
+                    source_ref: source_ref.to_string(),
+                    meta_json,
+                    created_at: now.clone(),
+                    updated_at: now,
+                },
+            )?;
+            *inserted_in_fact += 1;
+            ep_id
+        };
         out.push(SourceInput {
             episode_id,
             span: ev.span.clone(),
@@ -2299,5 +2397,45 @@ mod tests {
         let ordered = order_classes(input);
         let names: Vec<&str> = ordered.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["Mid", "Leaf"]);
+    }
+
+    #[test]
+    fn unwrap_dry_run_savepoint_preserves_inner_error() {
+        let err = unwrap_dry_run_savepoint(None, Err(UaError::invalid("inner failure"))).unwrap_err();
+        assert_eq!(err.code(), "invalid_argument");
+        assert!(err.to_string().contains("inner failure"));
+
+        let report = ImportReport {
+            dry_run: true,
+            format: "jsonld".into(),
+            created: ImportCounts::default(),
+            merged: ImportCounts::default(),
+            dropped: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let ok = unwrap_dry_run_savepoint(
+            Some(report.clone()),
+            Err(UaError::internal("kg_import_dry_run_rollback")),
+        )
+        .unwrap();
+        assert_eq!(ok, report);
+
+        let rollback_err =
+            unwrap_dry_run_savepoint(Some(report), Err(UaError::internal("disk full"))).unwrap_err();
+        assert!(rollback_err.to_string().contains("disk full"));
+    }
+
+    #[test]
+    fn has_non_null_valid_to_detects_closed_facts() {
+        let live: Map<String, Value> = serde_json::from_value(json!({ "validTo": null })).unwrap();
+        assert!(!has_non_null_valid_to(&live));
+        let blank: Map<String, Value> = serde_json::from_value(json!({ "valid_to": "   " })).unwrap();
+        assert!(!has_non_null_valid_to(&blank));
+        let closed_camel: Map<String, Value> =
+            serde_json::from_value(json!({ "validTo": "2026-01-02T00:00:00Z" })).unwrap();
+        assert!(has_non_null_valid_to(&closed_camel));
+        let closed_snake: Map<String, Value> =
+            serde_json::from_value(json!({ "valid_to": "2026-01-02T00:00:00Z" })).unwrap();
+        assert!(has_non_null_valid_to(&closed_snake));
     }
 }

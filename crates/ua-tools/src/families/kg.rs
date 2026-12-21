@@ -2119,7 +2119,7 @@ pub fn register(r: &mut Registry) {
     r.add(
         tool(
             "kg_import",
-            "Import knowledge-graph records from JSON-LD (`jsonld`), newline-delimited JSON (`jsonl` with `class`, `predicate`, `entity`, `alias`, `fact` records), or Open Knowledge Format v0.3 bundle (`okf`, `{files: {path: markdown}}`) into the caller's organization. Defaults to `dry_run = true` and returns `{dry_run, format, created, merged, dropped, warnings}`. Resolves entities via tiers 1-2, stamps `source_kind = 'import'`, accepts historical `valid_from <= now`, tolerates unknown OKF types/keys/broken links per OKF §11, and requires operator authority plus `publish_ontology = true` to publish custom ontology definitions.",
+            "Import knowledge-graph records from JSON-LD (`jsonld`), newline-delimited JSON (`jsonl` with `class`, `predicate`, `entity`, `alias`, `fact` records), or Open Knowledge Format v0.3 bundle (`okf`, `{files: {path: markdown}}`) into the caller's organization. Defaults to `dry_run = true` and returns `{dry_run, format, created, merged, dropped, warnings}`. Resolves entities via tiers 1-2, stamps `source_kind = 'import'`, accepts historical `valid_from <= now`, drops closed facts carrying a non-null `validTo` (`closed_fact_not_importable`), bounds new episode inserts per call (2,000), tolerates unknown OKF types/keys/broken links per OKF §11, and requires operator authority plus `publish_ontology = true` to publish custom ontology definitions. Note: re-importing facts exported with `include_proposed = true` under curator/operator authority asserts them as active (promoting proposed facts to active).",
             handle_import,
         )
         .family(FAMILY),

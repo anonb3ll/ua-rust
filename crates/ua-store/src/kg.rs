@@ -1969,6 +1969,85 @@ pub fn list_fact_edges(
     Ok(rows)
 }
 
+/// Read visible entity-valued fact rows whose subject AND object both lie in
+/// `entity_ids`, applying the set filter in SQL before `LIMIT` so class-scoped
+/// exports never drop matching facts behind unrelated classes.
+#[allow(clippy::too_many_arguments)]
+pub fn list_fact_edges_for_entities(
+    conn: &Connection,
+    org_id: &str,
+    entity_ids: &[&str],
+    as_of: Option<&str>,
+    world_at: Option<&str>,
+    include_proposed: bool,
+    scope: &crate::graph::VisibilityScope,
+    limit: usize,
+) -> UaResult<Vec<KgFactEdgeRow>> {
+    if entity_ids.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let entity_ids_json = serde_json::to_string(entity_ids)?;
+    let sql = "SELECT e.id, e.org_id, e.src_id, e.dst_id, e.state, e.predicate_id, e.world_from, e.world_to, \
+         e.valid_from, e.valid_to, e.confidence, e.asserted_by, e.asserted_by_kind, e.source_kind, \
+         e.source_ref, e.meta_json, e.asserted_at \
+         FROM graph_edges e \
+         JOIN graph_nodes s ON s.org_id = e.org_id AND s.id = e.src_id AND s.kind = 'entity' \
+         AND s.archived_at IS NULL AND (s.visibility = 'org' \
+             OR (s.visibility = 'private' AND s.owner_type = ?7 AND s.owner_id = ?8) \
+             OR (s.visibility = 'team' AND s.team_id IN (SELECT value FROM json_each(?9)))) \
+         JOIN graph_nodes o ON o.org_id = e.org_id AND o.id = e.dst_id AND o.kind = 'entity' \
+         AND o.archived_at IS NULL AND (o.visibility = 'org' \
+             OR (o.visibility = 'private' AND o.owner_type = ?7 AND o.owner_id = ?8) \
+             OR (o.visibility = 'team' AND o.team_id IN (SELECT value FROM json_each(?9)))) \
+         WHERE e.org_id = ?1 AND e.kind = 'fact' \
+         AND e.src_id IN (SELECT value FROM json_each(?2)) \
+         AND e.dst_id IN (SELECT value FROM json_each(?2)) \
+         AND (?3 IS NULL OR (e.valid_from <= ?3 AND (e.valid_to IS NULL OR ?3 < e.valid_to))) \
+         AND ((?3 IS NOT NULL) OR e.valid_to IS NULL) \
+         AND (?4 IS NULL OR ((e.world_from IS NULL OR e.world_from <= ?4) \
+             AND (e.world_to IS NULL OR e.world_to > ?4))) \
+         AND (?5 = 1 OR e.state = 'active') \
+         AND (SELECT CASE \
+             WHEN COUNT(*) = 0 THEN 1 \
+             WHEN SUM(CASE WHEN (?3 IS NULL AND src.closed_at IS NULL) \
+                           OR (?3 IS NOT NULL AND (src.closed_at IS NULL OR ?3 < src.closed_at)) \
+                      THEN 1 ELSE 0 END) > 0 \
+                 THEN MAX(CASE WHEN ((?3 IS NULL AND src.closed_at IS NULL) \
+                                 OR (?3 IS NOT NULL AND (src.closed_at IS NULL OR ?3 < src.closed_at))) \
+                                AND ep.id IS NOT NULL THEN 1 ELSE 0 END) \
+             ELSE MAX(CASE WHEN ep.id IS NOT NULL THEN 1 ELSE 0 END) \
+         END \
+         FROM graph_edge_sources src \
+         LEFT JOIN graph_nodes ep ON ep.org_id = src.org_id AND ep.id = src.episode_id \
+           AND ep.kind = 'episode' AND ep.archived_at IS NULL \
+           AND (ep.visibility = 'org' \
+               OR (ep.visibility = 'private' AND ep.owner_type = ?7 AND ep.owner_id = ?8) \
+               OR (ep.visibility = 'team' AND ep.team_id IN (SELECT value FROM json_each(?9)))) \
+         WHERE src.org_id = e.org_id AND src.edge_id = e.id \
+           AND (?3 IS NULL OR src.created_at <= ?3)) = 1 \
+         ORDER BY e.valid_from, e.id LIMIT ?6";
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let mut stmt = conn.prepare_cached(sql)?;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let rows = stmt
+        .query_map(
+            params![
+                org_id,
+                entity_ids_json,
+                as_of,
+                world_at,
+                i64::from(include_proposed),
+                limit,
+                owner_type,
+                owner_id,
+                teams
+            ],
+            fact_edge_row,
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
 /// Insert one literal-valued fact row.
 pub fn insert_literal(conn: &Connection, row: &NewKgLiteral) -> UaResult<()> {
     conn.execute(
@@ -2148,6 +2227,80 @@ pub fn list_literals(
                 subject,
                 predicate,
                 value_json,
+                as_of,
+                world_at,
+                i64::from(include_proposed),
+                limit,
+                owner_type,
+                owner_id,
+                teams
+            ],
+            literal_row,
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// Read visible literal-valued fact rows whose subject lies in `entity_ids`,
+/// applying the set filter in SQL before `LIMIT` so class-scoped exports never
+/// drop matching facts behind unrelated classes.
+#[allow(clippy::too_many_arguments)]
+pub fn list_literals_for_entities(
+    conn: &Connection,
+    org_id: &str,
+    entity_ids: &[&str],
+    as_of: Option<&str>,
+    world_at: Option<&str>,
+    include_proposed: bool,
+    scope: &crate::graph::VisibilityScope,
+    limit: usize,
+) -> UaResult<Vec<KgLiteralRow>> {
+    if entity_ids.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let entity_ids_json = serde_json::to_string(entity_ids)?;
+    let sql = "SELECT l.id, l.org_id, l.node_id, l.predicate_id, l.value_json, l.world_from, l.world_to, \
+         l.valid_from, l.valid_to, l.confidence, l.state, l.asserted_by, l.asserted_by_kind, l.source_kind, \
+         l.source_ref, l.meta_json, l.created_at, l.updated_at \
+         FROM kg_literals l \
+         JOIN graph_nodes n ON n.org_id = l.org_id AND n.id = l.node_id AND n.kind = 'entity' \
+         AND n.archived_at IS NULL AND (n.visibility = 'org' \
+             OR (n.visibility = 'private' AND n.owner_type = ?7 AND n.owner_id = ?8) \
+             OR (n.visibility = 'team' AND n.team_id IN (SELECT value FROM json_each(?9)))) \
+         WHERE l.org_id = ?1 \
+         AND l.node_id IN (SELECT value FROM json_each(?2)) \
+         AND (?3 IS NULL OR (l.valid_from <= ?3 AND (l.valid_to IS NULL OR ?3 < l.valid_to))) \
+         AND ((?3 IS NOT NULL) OR l.valid_to IS NULL) \
+         AND (?4 IS NULL OR ((l.world_from IS NULL OR l.world_from <= ?4) \
+             AND (l.world_to IS NULL OR l.world_to > ?4))) \
+         AND (?5 = 1 OR l.state = 'active') \
+         AND (SELECT CASE \
+             WHEN COUNT(*) = 0 THEN 1 \
+             WHEN SUM(CASE WHEN (?3 IS NULL AND src.closed_at IS NULL) \
+                           OR (?3 IS NOT NULL AND (src.closed_at IS NULL OR ?3 < src.closed_at)) \
+                      THEN 1 ELSE 0 END) > 0 \
+                 THEN MAX(CASE WHEN ((?3 IS NULL AND src.closed_at IS NULL) \
+                                 OR (?3 IS NOT NULL AND (src.closed_at IS NULL OR ?3 < src.closed_at))) \
+                                AND ep.id IS NOT NULL THEN 1 ELSE 0 END) \
+             ELSE MAX(CASE WHEN ep.id IS NOT NULL THEN 1 ELSE 0 END) \
+         END \
+         FROM graph_edge_sources src \
+         LEFT JOIN graph_nodes ep ON ep.org_id = src.org_id AND ep.id = src.episode_id \
+           AND ep.kind = 'episode' AND ep.archived_at IS NULL \
+           AND (ep.visibility = 'org' \
+               OR (ep.visibility = 'private' AND ep.owner_type = ?7 AND ep.owner_id = ?8) \
+               OR (ep.visibility = 'team' AND ep.team_id IN (SELECT value FROM json_each(?9)))) \
+         WHERE src.org_id = l.org_id AND src.literal_id = l.id \
+           AND (?3 IS NULL OR src.created_at <= ?3)) = 1 \
+         ORDER BY l.valid_from, l.id LIMIT ?6";
+    let (owner_type, owner_id, teams) = scope_binds(scope);
+    let mut stmt = conn.prepare_cached(sql)?;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let rows = stmt
+        .query_map(
+            params![
+                org_id,
+                entity_ids_json,
                 as_of,
                 world_at,
                 i64::from(include_proposed),

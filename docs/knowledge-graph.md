@@ -612,13 +612,22 @@ Shipped in K9 (`ua_graph::interchange`, tools `kg_export`, `kg_import`):
   `0.1.1`), or `turtle` (export-only). Supports optional `class` subtree
   scoping, `as_of`, `world_at`, `include_proposed`, and bounded caps.
 - **`kg_import`**: imports `jsonld` and `jsonl` (`class`, `predicate`,
-  `entity`, `alias`, `fact`) bounded by 2 MiB / 2,000 records. Defaults to
-  `dry_run = true` (simulated via rolled-back transaction savepoint), resolves
-  entities via K2a tiers 1–2, stamps `source_kind = 'import'`, permits
-  historical `valid_from <= now`, treats live duplicates as `merged` (zero
-  duplicates on re-import), keeps custom ontology definitions as drafts unless
-  an operator passes `publish_ontology = true`, and emits one
-  `agent.kg.imported` ledger event (`ORG-EVENT-DEFAULT`).
+  `entity`, `alias`, `fact`) bounded by 2 MiB / 2,000 records and at most 2,000
+  new episode inserts per call (`import_episode_limit_exceeded`). Defaults to
+  `dry_run = true` (simulated via rolled-back transaction savepoint, preserving
+  inner errors), resolves entities via K2a tiers 1–2, stamps
+  `source_kind = 'import'`, permits historical `valid_from <= now`, drops
+  closed/invalidated facts carrying a non-null `validTo`
+  (`closed_fact_not_importable`) so re-importing an `as_of` export never revives
+  closed facts as live, treats live duplicates as `merged` (zero duplicates on
+  re-import), keeps custom ontology definitions as drafts unless an operator
+  passes `publish_ontology = true`, and emits one `agent.kg.imported` ledger
+  event (`ORG-EVENT-DEFAULT`). **Curator promotion note:** re-importing facts
+  exported with `include_proposed = true` under reviewer/curator authority
+  (operator or organization owner/admin) runs `assert_fact` with `curator = true`
+  and writes those facts as `active`, promoting proposed facts to active; omit
+  `include_proposed` on export or import under a non-curator identity when
+  unreviewed facts should remain `proposed`.
 
 ## Surfaces
 
