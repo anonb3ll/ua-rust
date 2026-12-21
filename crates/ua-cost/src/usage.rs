@@ -212,13 +212,42 @@ impl ParsedUsage {
     }
 
     /// Parse a bounded usage object submitted in a node receipt or CLI input.
-    /// Accepts snake_case hub fields, ACP camelCase fields (`inputTokens`,
-    /// `outputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`,
-    /// `cost: { amount, currency: "USD" }`), and Pi fields (`input`, `output`,
-    /// `cacheRead`, `cacheWrite`, `cost: { total }`).
+    /// Accepts snake_case hub fields (cache-inclusive), ACP camelCase fields
+    /// (`inputTokens`, `outputTokens`, `cachedReadTokens`, `cachedWriteTokens`,
+    /// `thoughtTokens`, `totalTokens`, `cost: { amount, currency: "USD" }`),
+    /// and Pi fields (`input`, `output`, `cacheRead`, `cacheWrite`,
+    /// `reasoning`, `thinking`, `totalTokens`, `cost: { total }`).
+    ///
+    /// Raw Pi and ACP receipt objects apply the same cache/thought token
+    /// normalization as [`parse_pi_jsonl`] and [`parse_acp_jsonl`], while hub
+    /// snake_case fields preserve their cache-inclusive meaning.
     /// Returns `None` if `v` is not a JSON object or carries no valid usage fields.
     pub fn from_receipt_json(v: &Value) -> Option<Self> {
         let obj = v.as_object()?;
+        let has_hub_snake = obj.contains_key("input_tokens")
+            || obj.contains_key("output_tokens")
+            || obj.contains_key("cache_read_tokens")
+            || obj.contains_key("cache_write_tokens")
+            || obj.contains_key("cached_input_tokens")
+            || obj.contains_key("cache_creation_input_tokens")
+            || obj.contains_key("reasoning_tokens")
+            || obj.contains_key("reasoning_output_tokens")
+            || obj.contains_key("thinking_tokens");
+        let has_acp_camel = obj.contains_key("inputTokens")
+            || obj.contains_key("outputTokens")
+            || obj.contains_key("cachedReadTokens")
+            || obj.contains_key("cacheReadTokens")
+            || obj.contains_key("cachedWriteTokens")
+            || obj.contains_key("cacheWriteTokens")
+            || obj.contains_key("thoughtTokens")
+            || obj.contains_key("reasoningTokens");
+        let has_pi_short = obj.contains_key("input")
+            || obj.contains_key("output")
+            || obj.contains_key("cacheRead")
+            || obj.contains_key("cacheWrite")
+            || obj.contains_key("reasoning")
+            || obj.contains_key("thinking");
+
         let input = opt_nonneg_i64(obj.get("input_tokens"))
             .or_else(|| opt_nonneg_i64(obj.get("inputTokens")))
             .or_else(|| opt_nonneg_i64(obj.get("input")));
@@ -228,16 +257,22 @@ impl ParsedUsage {
         let cache_read = opt_nonneg_i64(obj.get("cache_read_tokens"))
             .or_else(|| opt_nonneg_i64(obj.get("cached_input_tokens")))
             .or_else(|| opt_nonneg_i64(obj.get("cachedReadTokens")))
+            .or_else(|| opt_nonneg_i64(obj.get("cacheReadTokens")))
             .or_else(|| opt_nonneg_i64(obj.get("cacheRead")));
         let cache_write = opt_nonneg_i64(obj.get("cache_write_tokens"))
             .or_else(|| opt_nonneg_i64(obj.get("cache_creation_input_tokens")))
             .or_else(|| opt_nonneg_i64(obj.get("cachedWriteTokens")))
+            .or_else(|| opt_nonneg_i64(obj.get("cacheWriteTokens")))
             .or_else(|| opt_nonneg_i64(obj.get("cacheWrite")));
         let reasoning = opt_nonneg_i64(obj.get("reasoning_tokens"))
             .or_else(|| opt_nonneg_i64(obj.get("reasoning_output_tokens")))
             .or_else(|| opt_nonneg_i64(obj.get("thoughtTokens")))
             .or_else(|| opt_nonneg_i64(obj.get("reasoningTokens")))
-            .or_else(|| opt_nonneg_i64(obj.get("thinking_tokens")));
+            .or_else(|| opt_nonneg_i64(obj.get("thinking_tokens")))
+            .or_else(|| opt_nonneg_i64(obj.get("reasoning")))
+            .or_else(|| opt_nonneg_i64(obj.get("thinking")));
+        let total_tokens =
+            opt_nonneg_i64(obj.get("totalTokens")).or_else(|| opt_nonneg_i64(obj.get("total_tokens")));
         let cost_microusd = obj
             .get("cost_microusd")
             .and_then(Value::as_i64)
@@ -270,18 +305,28 @@ impl ParsedUsage {
         if !any_field {
             return None;
         }
+        let raw_tokens = Tokens {
+            input: input.unwrap_or(0),
+            output: output.unwrap_or(0),
+            cache_read: cache_read.unwrap_or(0),
+            cache_write: cache_write.unwrap_or(0),
+            reasoning: reasoning.unwrap_or(0),
+        };
+        let tokens = if has_hub_snake {
+            raw_tokens
+        } else if has_acp_camel {
+            normalize_acp_tokens(raw_tokens, total_tokens)
+        } else if has_pi_short {
+            normalize_pi_tokens(raw_tokens, total_tokens)
+        } else {
+            raw_tokens
+        };
         let default_complete = cost_microusd.is_some() || !billing.needs_dollars();
         let cost_complete = reported_complete.unwrap_or(default_complete);
         Some(Self {
             provider,
             model,
-            tokens: Tokens {
-                input: input.unwrap_or(0),
-                output: output.unwrap_or(0),
-                cache_read: cache_read.unwrap_or(0),
-                cache_write: cache_write.unwrap_or(0),
-                reasoning: reasoning.unwrap_or(0),
-            },
+            tokens,
             cost_microusd,
             cost_complete,
             billing,
@@ -1231,6 +1276,39 @@ fn is_pi_error_stop(msg: &Map<String, Value>) -> bool {
 /// equals `input + output + reasoning` with `cacheRead > 0`, `input` already
 /// includes cached prompt tokens (OpenAI convention); otherwise `cacheRead` and
 /// `cacheWrite` are added into total prompt `input` (Anthropic/pi-ai convention).
+fn normalize_pi_tokens(raw: Tokens, total_tokens: Option<i64>) -> Tokens {
+    let input_already_includes_cache = total_tokens.is_some_and(|tot| {
+        (raw.cache_read > 0 || raw.cache_write > 0)
+            && tot == raw.input.saturating_add(raw.output).saturating_add(raw.reasoning)
+    });
+    let total_input = if input_already_includes_cache {
+        raw.input
+    } else {
+        raw.input.saturating_add(raw.cache_read).saturating_add(raw.cache_write)
+    };
+    Tokens { input: total_input, ..raw }
+}
+
+fn normalize_acp_tokens(mut t: Tokens, total_tokens: Option<i64>) -> Tokens {
+    if let Some(tot) = total_tokens
+        && tot > t.input.saturating_add(t.output)
+    {
+        let diff = tot - t.input.saturating_add(t.output);
+        let cache_sum = t.cache_read.saturating_add(t.cache_write);
+        if cache_sum > 0 && diff == cache_sum {
+            t.input = t.input.saturating_add(cache_sum);
+        } else if t.cache_read > 0 && diff == t.cache_read {
+            t.input = t.input.saturating_add(t.cache_read);
+        } else if t.reasoning > 0 && diff == t.reasoning {
+            t.output = t.output.saturating_add(t.reasoning);
+        } else if cache_sum > 0 && t.reasoning > 0 && diff == cache_sum.saturating_add(t.reasoning) {
+            t.input = t.input.saturating_add(cache_sum);
+            t.output = t.output.saturating_add(t.reasoning);
+        }
+    }
+    t
+}
+
 fn extract_pi_message_usage(
     msg: &Map<String, Value>,
     event: &Map<String, Value>,
@@ -1263,18 +1341,19 @@ fn extract_pi_message_usage(
     {
         return None;
     }
-    let inp = input.unwrap_or(0);
-    let out = output.unwrap_or(0);
-    let cr = cache_read.unwrap_or(0);
-    let cw = cache_write.unwrap_or(0);
-    let reas = reasoning.unwrap_or(0);
     let total_tokens =
         opt_nonneg_i64(raw.get("totalTokens")).or_else(|| opt_nonneg_i64(raw.get("total_tokens")));
-    let input_already_includes_cache = total_tokens
-        .is_some_and(|tot| (cr > 0 || cw > 0) && tot == inp.saturating_add(out).saturating_add(reas));
-    let total_input =
-        if input_already_includes_cache { inp } else { inp.saturating_add(cr).saturating_add(cw) };
-    Some((Tokens { input: total_input, output: out, cache_read: cr, cache_write: cw, reasoning: reas }, cost))
+    let tokens = normalize_pi_tokens(
+        Tokens {
+            input: input.unwrap_or(0),
+            output: output.unwrap_or(0),
+            cache_read: cache_read.unwrap_or(0),
+            cache_write: cache_write.unwrap_or(0),
+            reasoning: reasoning.unwrap_or(0),
+        },
+        total_tokens,
+    );
+    Some((tokens, cost))
 }
 
 /// Extract token counts from an ACP usage object (camelCase `inputTokens`,
@@ -1311,30 +1390,18 @@ fn extract_acp_tokens(v: &Value) -> Option<Tokens> {
     {
         return None;
     }
-    let mut inp = input.unwrap_or(0);
-    let mut out = output.unwrap_or(0);
-    let cr = cache_read.unwrap_or(0);
-    let cw = cache_write.unwrap_or(0);
-    let reas = reasoning.unwrap_or(0);
     let total_tokens =
         opt_nonneg_i64(obj.get("totalTokens")).or_else(|| opt_nonneg_i64(obj.get("total_tokens")));
-    if let Some(tot) = total_tokens
-        && tot > inp.saturating_add(out)
-    {
-        let diff = tot - inp.saturating_add(out);
-        let cache_sum = cr.saturating_add(cw);
-        if cache_sum > 0 && diff == cache_sum {
-            inp = inp.saturating_add(cache_sum);
-        } else if cr > 0 && diff == cr {
-            inp = inp.saturating_add(cr);
-        } else if reas > 0 && diff == reas {
-            out = out.saturating_add(reas);
-        } else if cache_sum > 0 && reas > 0 && diff == cache_sum.saturating_add(reas) {
-            inp = inp.saturating_add(cache_sum);
-            out = out.saturating_add(reas);
-        }
-    }
-    Some(Tokens { input: inp, output: out, cache_read: cr, cache_write: cw, reasoning: reas })
+    Some(normalize_acp_tokens(
+        Tokens {
+            input: input.unwrap_or(0),
+            output: output.unwrap_or(0),
+            cache_read: cache_read.unwrap_or(0),
+            cache_write: cache_write.unwrap_or(0),
+            reasoning: reasoning.unwrap_or(0),
+        },
+        total_tokens,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1976,6 +2043,88 @@ preamble line
         assert_eq!(from_rec.tokens.cache_read, 100);
         assert_eq!(from_rec.tokens.reasoning, 30);
         assert_eq!(from_rec.cost_microusd, Some(5_000));
+    }
+
+    #[test]
+    fn from_receipt_json_normalizes_pi_and_acp_while_preserving_hub_snake_case() {
+        // 1. Raw Pi receipt (Anthropic/pi-ai convention: cache outside input) matches parse_pi_jsonl.
+        let pi_raw = json!({
+            "input": 1000,
+            "output": 250,
+            "cacheRead": 400,
+            "cacheWrite": 50,
+            "reasoning": 40,
+            "cost": { "total": 0.012 }
+        });
+        let pi_rec = ParsedUsage::from_receipt_json(&pi_raw).expect("pi receipt");
+        let pi_stream_line = json!({
+            "type": "message_end",
+            "message": { "role": "assistant", "usage": pi_raw }
+        })
+        .to_string();
+        let pi_stream = parse_pi_jsonl(&pi_stream_line, true).expect("pi stream");
+        assert_eq!(pi_rec.tokens, pi_stream.tokens);
+        assert_eq!(pi_rec.tokens.input, 1450);
+        assert_eq!(pi_rec.tokens.output, 250);
+        assert_eq!(pi_rec.tokens.cache_read, 400);
+        assert_eq!(pi_rec.tokens.cache_write, 50);
+        assert_eq!(pi_rec.tokens.reasoning, 40);
+
+        // Pi OpenAI convention (totalTokens == input + output + reasoning): input already includes cache.
+        let pi_openai_raw = json!({
+            "input": 1000,
+            "output": 250,
+            "cacheRead": 400,
+            "totalTokens": 1250
+        });
+        let pi_openai_rec = ParsedUsage::from_receipt_json(&pi_openai_raw).expect("pi openai receipt");
+        let pi_openai_line = json!({
+            "type": "message_end",
+            "message": { "role": "assistant", "usage": pi_openai_raw }
+        })
+        .to_string();
+        let pi_openai_stream = parse_pi_jsonl(&pi_openai_line, true).expect("pi openai stream");
+        assert_eq!(pi_openai_rec.tokens, pi_openai_stream.tokens);
+        assert_eq!(pi_openai_rec.tokens.input, 1000);
+
+        // 2. Raw ACP receipt with totalTokens > inputTokens + outputTokens matches parse_acp_jsonl.
+        let acp_raw = json!({
+            "inputTokens": 1000,
+            "outputTokens": 250,
+            "cachedReadTokens": 400,
+            "cachedWriteTokens": 50,
+            "thoughtTokens": 30,
+            "totalTokens": 1730
+        });
+        let acp_rec = ParsedUsage::from_receipt_json(&acp_raw).expect("acp receipt");
+        let acp_stream_line = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "stopReason": "end_turn", "usage": acp_raw }
+        })
+        .to_string();
+        let acp_stream = parse_acp_jsonl(&acp_stream_line, true).expect("acp stream");
+        assert_eq!(acp_rec.tokens, acp_stream.tokens);
+        assert_eq!(acp_rec.tokens.input, 1450);
+        assert_eq!(acp_rec.tokens.output, 280);
+        assert_eq!(acp_rec.tokens.cache_read, 400);
+        assert_eq!(acp_rec.tokens.cache_write, 50);
+        assert_eq!(acp_rec.tokens.reasoning, 30);
+
+        // 3. Hub snake_case fields keep their cache-inclusive meaning (no folding).
+        let hub_rec = ParsedUsage::from_receipt_json(&json!({
+            "input_tokens": 1000,
+            "output_tokens": 250,
+            "cache_read_tokens": 400,
+            "cache_write_tokens": 50,
+            "reasoning_tokens": 30
+        }))
+        .expect("hub snake_case receipt");
+        assert_eq!(hub_rec.tokens.input, 1000);
+        assert_eq!(hub_rec.tokens.output, 250);
+        assert_eq!(hub_rec.tokens.cache_read, 400);
+        assert_eq!(hub_rec.tokens.cache_write, 50);
+        assert_eq!(hub_rec.tokens.reasoning, 30);
     }
 
     #[test]
