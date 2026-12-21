@@ -1,9 +1,10 @@
 # Team Gist Board, Generation Rotation, and Event-Driven Steering (Design)
 
 > **Status.** Design for epic #3191 (four ordered slices: #3192, #3193, #3194,
-> #3195). Slice 1 (#3192, Mission Gist Board) and Slice 3 (#3194, Atomic Worker
-> Generation Rotation) are implemented; remaining slices are tracked as
-> independent follow-up tasks.
+> #3195). Slices 1 (#3192, Mission Gist Board), 2 (#3193, Token-Count Budgets,
+> Mission Rollups, and Pi/ACP Usage Parsers), and 3 (#3194, Atomic Worker
+> Generation Rotation) are implemented. Slice 4 (#3195) is queued as an
+> independent follow-up task.
 
 ## 1. Purpose
 
@@ -229,19 +230,38 @@ latest patch statuses, and most recent folded findings, capped and trimmed by
 
 `ua-cost` ([cost-ledger.md](cost-ledger.md)) already provides append-only
 `cost_events`, `policy.yaml` `budgets:`, `budget_status`, operator overrides,
-`dispatch_run_halts`, and Claude/Codex/Antigravity usage parsers. Slice 2 adds
-three targeted extensions without adding a new metering daemon:
+`dispatch_run_halts`, and Claude/Codex/Antigravity usage parsers. Slice 2
+implements three targeted extensions without adding a new metering daemon:
 
-1. **Optional `limit_tokens` on `budgets:` rules:** Evaluated over
-   `input_tokens + output_tokens + reasoning_tokens` across all billing classes
-   (including `subscription` runs that report `0` micro-USD), reusing the exact
-   same warning/block/override/`active_run_halt` path.
-2. **Mission/subtree rollups:** Allow `cost_rollup` and `budget_status` to
-   aggregate across a root task and its descendant tasks (`include_descendants`)
-   in the caller's organization.
-3. **Pi and ACP usage parsers:** Extend `ua-cost::usage` with parsers for Pi
-   JSON event streams and ACP usage receipts so all supported harnesses feed
-   one ledger.
+1. **Optional `limit_tokens` on `budgets:` rules:** Each budget rule in
+   `policy.yaml` may specify `limit_usd`, `limit_tokens`, or both (fail-closed
+   if neither is set; `run_reserve_usd` requires `limit_usd`). `limit_tokens`
+   evaluates `input_tokens + output_tokens` across all billing classes
+   (including `subscription` and `local` runs carrying `0` micro-USD) —
+   `cache_read_tokens`, `cache_write_tokens`, and `reasoning_tokens` are stored
+   as breakdown columns already accounted for in `input_tokens` / `output_tokens`
+   (normalized at parse time when a harness reports them outside `input`/`output`)
+   so they are never double-counted — reusing the exact same deduplicated
+   `agent.budget.warning`, `agent.budget.blocked`, `agent.budget.run_stop`, and
+   `dispatch_run_halts` enforcement across `task_claim`,
+   `task_update(status="doing")`, `dispatch_task`, `dispatch_resume`,
+   `node_dispatch`, and `cost_record`. Token-blocked refusals return
+   `override_tool: null` and direct operators to raise `limit_tokens` in
+   `policy.yaml` (since `budget_override_request` grants USD headroom only).
+2. **Mission/subtree rollups and budgets:** `cost_rollup` (and `GET /api/costs`)
+   and `budget_status` accept `task_id` plus `include_descendants: true` to
+   aggregate across a root task and all of its `parent_id` descendants in the
+   caller's organization (`ua_store::cost_events::task_subtree_ids`). `scope: task`
+   budget rules may also set `include_descendants: true` so every child task in
+   a mission resolves to its organization-local mission root and shares one
+   deduplicated budget ceiling.
+3. **Pi and ACP usage parsers:** `ua-cost::usage` (`HarnessKind::Pi`,
+   `HarnessKind::Acp`, `parse_pi_jsonl`, `parse_acp_jsonl`, `StreamUsageParser`,
+   and `ParsedUsage::from_receipt_json`) ingests Pi (`--mode json`) event
+   streams (`session`, `message_end`, `turn_end`, `agent_end` without double
+   counting) and ACP JSON-RPC 2.0 / relay usage events (`session/update`
+   `usage_update` and `session/prompt` `result.usage` / USD `cost`), failing
+   closed on non-USD currencies or aborted/cancelled turns.
 
 ---
 
@@ -262,47 +282,66 @@ backed by schema part `sessions.v2.lineage` (`ua_store::sessions`):
      immutable `agent_id` when present) or hold organization `Operator` /
      `LifecycleOperator` authority, in the session's own organization (foreign
      sessions answer `not_found`).
-   - `Profile::Research` is explicitly refused (`profile_denied`), and
-     `uas_...` session credentials are refused in v1
-     (`session_credential_forbidden`) so `SessionGrant` is never widened.
+   - `Profile::Research` is refused by the registry's profile action gate
+     (`action_denied`, as `session_rotate` is not in `RESEARCH_ALLOWED_ACTIONS`),
+     and `uas_...` session credentials are refused in v1
+     (`session_tool_unscoped` / `session_credential_forbidden`) so
+     `SessionGrant` is never widened.
    - Any explicitly named `item_id` or `run_id` is verified to exist in the
-     caller's organization and match the rotating session's agent and task.
+     caller's organization and match the rotating session's agent and task, and
+     rotation acts only on that named target. When neither is named on a
+     task-bound session, live `node_dispatch` and `dispatch_runs` rows for the
+     organization, task, and agent are resolved directly: a single unambiguous
+     target is acted on, while multiple live targets are refused with the
+     conflicting ids listed.
 3. **Atomic commit (`BEGIN IMMEDIATE`):**
    - Append a `RETIRE` gist to the task/mission board (when `board_id` is given
      or `task:<task_id>` already has entries).
    - Seal a session handoff note (either sealing an existing draft `note_id` on
      that session or creating and sealing a new handoff note anchored to the
      task's `task_workflow.head_sha` and latest `deliverable_revisions` row,
-     superseding any prior sealed/assigned note).
+     discarding/superseding prior pending notes through the existing
+     `agent.lifecycle.handoff` path).
    - Close generation `N` (`status = 'completed'`, `exit_status = 'rotated'`)
      and insert generation `N + 1` (`status = 'starting'`,
      `parent_session_id = gen_n`, `generation = N + 1`) while preserving task
      claim ownership (`tasks.claimed_by` / `claimed_by_id`, `status = 'doing'`).
-   - Transition generation `N`'s bound `node_dispatch` item to terminal
-     `cancelled` (`cancel_requested = 1`, `lease_expires_at = NULL`, dropping
-     open follow-ups) and/or transition generation `N`'s bound `dispatch_runs`
-     row to terminal `cancelled` (`termination_outcome = 'confirmed'`,
-     `failure_reason = 'session_rotated'`) with a `dispatch_run_halts` row so
-     neither `node_session_credential` nor `mint_for_run` can re-mint for
-     generation `N`, and immediately revoke all active generation-`N` `uas_...`
-     credentials with `revoke_reason = "session_rotated"`.
+   - For a bound `node_dispatch` item: a `queued` item transitions straight to
+     `cancelled` (`cancel_requested = 1`, `completed_at = now`, dropping open
+     follow-ups), while a `claimed` item sets `cancel_requested = 1` and stays
+     `claimed` so the node's next heartbeat receives the cancel signal and stops
+     generation `N` (while `mint_tx` refuses any re-mint); all active
+     generation-`N` `kind = 'node'` credentials are revoked immediately with
+     `revoke_reason = "session_rotated"`.
+   - For a bound live `dispatch_runs` row: record cancellation intent
+     (`termination_outcome = 'requested'`) through `dispatch::transition` and
+     `record_transition`, raise a run-scoped halt in `dispatch_run_halts`
+     (`reason = "session_rotated"`), and revoke all active generation-`N`
+     `kind = 'dispatch'` credentials immediately (`revoke_reason = "session_rotated"`),
+     blocking `mint_for_run` re-minting without prematurely claiming cessation.
    - Append `agent.session.rotated` to the organization's ledger partition with
      strictly structured ids, generation integers, counts, and hex digests
      (clear export allow-list in `ua-store::evidence_bundle::export_schema`,
      zero free text or credentials).
 4. **Post-commit and generation `N + 1` resume:**
-   - Any live local dispatch supervisor for a terminated run receives a
-     best-effort process-group kill signal after commit (failures are logged
-     with `run_id` and outcome only, never reverting the rotation or logging
-     credentials).
+   - For any live dispatch run recorded as `requested`, stop the process via
+     `dispatch::executor::terminate` (or `node_queue::cancel_for_run` for a
+     node-routed run), classify the stop result through
+     `dispatch::classify_termination`, and finalize through
+     `dispatch::finalize_cancellation_with_class` (recording the receipt,
+     settling `tasks.current_run_id`, and keeping the task's live slot held if
+     cessation is `unknown`). Best-effort error handling logs only `run_id` and
+     outcome/error without credentials and never reverts the committed rotation.
    - `session_rotate` never mints, stores, logs, or returns a plaintext
      `uas_...` token; generation `N + 1`'s runner mints its fresh credential
      through the existing `node_session_credential` or `mint_for_run` paths.
    - Because `SessionGrant::narrow` forbids `session_id` on `session_packet`
      for `uas_...` credentials, `session_packet` (when `session_id` is omitted
-     on a rotated task) resolves the latest rotated parent session's sealed
-     handoff note through `recover_note`'s visibility rules (inaccessible to
-     other same-org agents; omitted for unrotated tasks; kept inside
+     on a rotated task) walks rotated lineage newest-first by rotation time and
+     returns the first sealed handoff note the caller is authorized to read
+     under `recover_note` (preserving each agent's own handoff after task
+     handoffs, hiding inaccessible notes from other same-org agents, omitting
+     the `rotation` section for unrotated tasks, and staying inside
      `PACKET_BYTE_LIMIT`).
 
 ---

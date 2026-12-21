@@ -449,6 +449,94 @@ pub(crate) async fn session_handoff_update(ctx: ToolCtx, a: UpdateArgs) -> UaRes
         .await
 }
 
+fn discard_draft_in_tx(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    id: i64,
+    actor: &str,
+    stamp: &str,
+    extra: Value,
+) -> UaResult<Value> {
+    tx.execute(
+        "UPDATE session_handoff_notes SET state = 'discarded', updated_at = ?1 WHERE id = ?2 AND org_id = ?3",
+        params![stamp, id, org],
+    )?;
+    let note = load_note(tx, org, id)?;
+    emit(tx, org, &note, "discarded", actor, extra)?;
+    Ok(note)
+}
+
+fn supersede_pending_in_tx(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    sid: &str,
+    actor: &str,
+    stamp: &str,
+    superseded_by: Option<i64>,
+    rotation: bool,
+) -> UaResult<Vec<i64>> {
+    let superseded: Vec<i64> = {
+        let mut stmt = tx.prepare(
+            "SELECT id FROM session_handoff_notes WHERE org_id = ?2 AND session_id = ?1 \
+             AND state IN ('sealed','assigned') ORDER BY id",
+        )?;
+        stmt.query_map([sid, org], |r| r.get(0))?.collect::<Result<_, _>>()?
+    };
+    for old in &superseded {
+        tx.execute(
+            "UPDATE session_handoff_notes SET state = 'superseded', updated_at = ?1 WHERE id = ?2 AND org_id = ?3",
+            params![stamp, old, org],
+        )?;
+        let old_note = load_note(tx, org, *old)?;
+        let extra = match (superseded_by, rotation) {
+            (Some(by), false) => json!({ "superseded_by": by }),
+            (Some(by), true) => json!({ "superseded_by": by, "rotation": true }),
+            (None, true) => json!({ "rotation": true }),
+            (None, false) => json!({}),
+        };
+        emit(tx, org, &old_note, "superseded", actor, extra)?;
+    }
+    Ok(superseded)
+}
+
+fn emit_sealed_in_tx(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    id: i64,
+    actor: &str,
+    superseded: &[i64],
+    rotation: bool,
+) -> UaResult<Value> {
+    let note = load_note(tx, org, id)?;
+    let extra = if rotation {
+        json!({ "superseded": superseded, "rotation": true })
+    } else {
+        json!({ "superseded": superseded })
+    };
+    emit(tx, org, &note, "sealed", actor, extra)?;
+    Ok(note)
+}
+
+fn seal_existing_draft_in_tx(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    note: &Value,
+    actor: &str,
+    stamp: &str,
+    rotation: bool,
+) -> UaResult<Value> {
+    require_draft(note, "sealed")?;
+    let id = note["id"].as_i64().ok_or_else(|| UaError::internal("handoff note missing id"))?;
+    let sid = note["session_id"].as_str().unwrap_or_default().to_string();
+    let superseded = supersede_pending_in_tx(tx, org, &sid, actor, stamp, Some(id), rotation)?;
+    tx.execute(
+        "UPDATE session_handoff_notes SET state = 'sealed', sealed_at = ?1, updated_at = ?1 \
+         WHERE id = ?2 AND org_id = ?3",
+        params![stamp, id, org],
+    )?;
+    emit_sealed_in_tx(tx, org, id, actor, &superseded, rotation)
+}
+
 /// `coordination_manage(action="session_handoff_discard")`.
 pub(crate) async fn session_handoff_discard(ctx: ToolCtx, a: NoteArgs) -> UaResult<Value> {
     super::super::messaging::require_mailbox(&ctx.caller)?;
@@ -461,13 +549,7 @@ pub(crate) async fn session_handoff_discard(ctx: ToolCtx, a: NoteArgs) -> UaResu
             crate::families::agents::require_org(tx, &org)?;
             let note = owned_note(tx, &org, id, &agent)?;
             require_draft(&note, "discarded")?;
-            tx.execute(
-                "UPDATE session_handoff_notes SET state = 'discarded', updated_at = ?1 WHERE id = ?2 AND org_id = ?3",
-                params![ua_core::time::now(), id, org],
-            )?;
-            let note = load_note(tx, &org, id)?;
-            emit(tx, &org, &note, "discarded", &agent, json!({}))?;
-            Ok(note)
+            discard_draft_in_tx(tx, &org, id, &agent, &ua_core::time::now(), json!({}))
         })
         .await
 }
@@ -485,32 +567,7 @@ pub(crate) async fn session_handoff_seal(ctx: ToolCtx, a: NoteArgs) -> UaResult<
         .write_async(move |tx| {
             crate::families::agents::require_org(tx, &org)?;
             let note = owned_note(tx, &org, id, &agent)?;
-            require_draft(&note, "sealed")?;
-            let stamp = ua_core::time::now();
-            let sid = note["session_id"].as_str().unwrap_or_default().to_string();
-            let superseded: Vec<i64> = {
-                let mut stmt = tx.prepare(
-                    "SELECT id FROM session_handoff_notes WHERE org_id = ?2 AND session_id = ?1 \
-                     AND state IN ('sealed','assigned') ORDER BY id",
-                )?;
-                stmt.query_map([&sid, &org], |r| r.get(0))?.collect::<Result<_, _>>()?
-            };
-            for old in &superseded {
-                tx.execute(
-                    "UPDATE session_handoff_notes SET state = 'superseded', updated_at = ?1 WHERE id = ?2 AND org_id = ?3",
-                    params![stamp, old, org],
-                )?;
-                let old_note = load_note(tx, &org, *old)?;
-                emit(tx, &org, &old_note, "superseded", &agent, json!({ "superseded_by": id }))?;
-            }
-            tx.execute(
-                "UPDATE session_handoff_notes SET state = 'sealed', sealed_at = ?1, updated_at = ?1 \
-                 WHERE id = ?2 AND org_id = ?3",
-                params![stamp, id, org],
-            )?;
-            let note = load_note(tx, &org, id)?;
-            emit(tx, &org, &note, "sealed", &agent, json!({ "superseded": superseded }))?;
-            Ok(note)
+            seal_existing_draft_in_tx(tx, &org, &note, &agent, &ua_core::time::now(), false)
         })
         .await
 }
@@ -574,34 +631,10 @@ pub(crate) async fn session_handoff_ack(ctx: ToolCtx, a: NoteArgs) -> UaResult<V
         .await
 }
 
-fn rotation_handoff_payload(note: &Value, state: &str, extra: Value) -> Value {
-    let mut payload = json!({
-        "kind": "handoff",
-        "state": state,
-        "note_id": note["id"],
-        "session_id": note["session_id"],
-        "task_id": note["task_id"],
-        "agent": note["agent"],
-        "epoch": note["epoch"],
-    });
-    if let (Value::Object(p), Value::Object(e)) = (&mut payload, extra) {
-        p.extend(e);
-    }
-    payload
-}
-
 /// Seal a handoff note inside an atomic `session_rotate` transaction.
 ///
-/// - When `note_id` is `Some(id)`, the existing draft note must belong to
-///   `session.id` in `org` and is sealed in place (superseding any prior
-///   sealed/assigned note on `session.id`).
-/// - When `note_id` is `None`, a new sealed handoff note is created directly
-///   from `done` / `next_steps` / `open_questions` (or deterministic rotation
-///   defaults), anchored with `workflow_head_sha` and `deliverable_rev` when
-///   present, discarding any pending draft and superseding any prior
-///   sealed/assigned note on `session.id`.
-///
-/// All new SQL runs in `ua_store::sessions` so `sql_guard` stays at baseline.
+/// Reuses [`emit`] so every `agent.lifecycle.handoff` row follows the channel's
+/// single ledger partition and cross-organization redaction rule.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn seal_for_rotation(
     tx: &mut WriteTx<'_>,
@@ -625,36 +658,7 @@ pub(crate) fn seal_for_rotation(
                 session.id
             )));
         }
-        require_draft(&note, "sealed")?;
-        let superseded = ua_store::sessions::pending_sealed_note_ids(tx, org, &session.id)?;
-        for old in &superseded {
-            if ua_store::sessions::supersede_note(tx, org, *old, now)? {
-                let old_note = load_note(tx, org, *old)?;
-                ua_store::sessions::append_rotation_handoff_event(
-                    tx,
-                    org,
-                    &session.id,
-                    actor,
-                    rotation_handoff_payload(&old_note, "superseded", json!({ "superseded_by": id })),
-                )?;
-            }
-        }
-        if !ua_store::sessions::seal_draft_note(tx, org, id, now)? {
-            return Err(UaError::conflict(format!("handoff note {id} could not be sealed")));
-        }
-        let sealed = load_note(tx, org, id)?;
-        ua_store::sessions::append_rotation_handoff_event(
-            tx,
-            org,
-            &session.id,
-            actor,
-            rotation_handoff_payload(
-                &sealed,
-                "sealed",
-                json!({ "superseded": superseded, "rotation": true }),
-            ),
-        )?;
-        return Ok(sealed);
+        return seal_existing_draft_in_tx(tx, org, &note, actor, now, true);
     }
 
     let mut done_items = match done {
@@ -687,30 +691,9 @@ pub(crate) fn seal_for_rotation(
 
     let drafts = ua_store::sessions::pending_draft_note_ids(tx, org, &session.id)?;
     for draft_id in drafts {
-        if ua_store::sessions::discard_draft_note(tx, org, draft_id, now)? {
-            let old_draft = load_note(tx, org, draft_id)?;
-            ua_store::sessions::append_rotation_handoff_event(
-                tx,
-                org,
-                &session.id,
-                actor,
-                rotation_handoff_payload(&old_draft, "discarded", json!({ "rotation": true })),
-            )?;
-        }
+        discard_draft_in_tx(tx, org, draft_id, actor, now, json!({ "rotation": true }))?;
     }
-    let superseded = ua_store::sessions::pending_sealed_note_ids(tx, org, &session.id)?;
-    for old in &superseded {
-        if ua_store::sessions::supersede_note(tx, org, *old, now)? {
-            let old_note = load_note(tx, org, *old)?;
-            ua_store::sessions::append_rotation_handoff_event(
-                tx,
-                org,
-                &session.id,
-                actor,
-                rotation_handoff_payload(&old_note, "superseded", json!({ "rotation": true })),
-            )?;
-        }
-    }
+    let superseded = supersede_pending_in_tx(tx, org, &session.id, actor, now, None, true)?;
 
     let new_id = ua_store::sessions::insert_sealed_rotation_note(
         tx,
@@ -725,13 +708,5 @@ pub(crate) fn seal_for_rotation(
         superseded.last().copied(),
         now,
     )?;
-    let sealed = load_note(tx, org, new_id)?;
-    ua_store::sessions::append_rotation_handoff_event(
-        tx,
-        org,
-        &session.id,
-        actor,
-        rotation_handoff_payload(&sealed, "sealed", json!({ "superseded": superseded, "rotation": true })),
-    )?;
-    Ok(sealed)
+    emit_sealed_in_tx(tx, org, new_id, actor, &superseded, true)
 }

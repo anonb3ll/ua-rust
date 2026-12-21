@@ -97,12 +97,28 @@ fn extract_receipt_usage(
     let mut parsed = if let Some(raw) = receipt.get("usage") {
         crate::families::cost::ParsedUsage::from_receipt_json(raw)?
     } else {
-        let kind = crate::families::cost::HarnessKind::parse(backend)?;
         let stream = receipt
             .get("usage_output")
             .and_then(Value::as_str)
             .or_else(|| receipt.get("text").and_then(Value::as_str))?;
-        crate::families::cost::usage::parse_harness_output(kind, stream, clean)?
+        let kind = crate::families::cost::HarnessKind::parse(backend)?;
+        // Try the backend's native parser first (preserving cache tokens,
+        // provider, and apiKeySource for `acp:claude`, `acp:codex`, `acp:pi`),
+        // and fall back to the generic ACP JSON-RPC parser for `acp:*` backends.
+        let native = crate::families::cost::usage::parse_harness_output(kind, stream, clean);
+        if let Some(u) = native {
+            u
+        } else if kind != crate::families::cost::HarnessKind::Acp
+            && backend.trim().to_ascii_lowercase().starts_with("acp:")
+        {
+            crate::families::cost::usage::parse_harness_output(
+                crate::families::cost::HarnessKind::Acp,
+                stream,
+                clean,
+            )?
+        } else {
+            return None;
+        }
     };
     if !clean {
         parsed.cost_complete = false;

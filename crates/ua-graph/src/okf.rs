@@ -35,7 +35,8 @@ use ua_core::{UaError, UaResult};
 
 use super::interchange::{
     DroppedRecord, ExportSnapshot, ExportedEntity, ExportedFact, ImportPayload, MAX_IMPORT_RECORDS,
-    ParsedBatch, ParsedClass, ParsedEntity, ParsedEvidence, ParsedFact, ParsedPredicate, render_yaml,
+    ParsedBatch, ParsedClass, ParsedEntity, ParsedEvidence, ParsedFact, ParsedPredicate,
+    has_non_null_valid_to, render_yaml,
 };
 
 /// Versioned OKF adapter identifier.
@@ -1249,6 +1250,17 @@ pub(crate) fn parse_okf_batch(payload: &ImportPayload) -> UaResult<ParsedBatch> 
                 let f_idx = rec_index;
                 rec_index += 1;
                 let Some(f_obj) = f.as_object() else { continue };
+                if has_non_null_valid_to(f_obj) {
+                    batch.dropped.push(DroppedRecord {
+                        index: f_idx,
+                        record_type: "fact".into(),
+                        reason: "closed_fact_not_importable".into(),
+                        detail: format!(
+                            "{rel_path}: x-ua-facts entry carries a non-null validTo (closed facts cannot be imported as live)"
+                        ),
+                    });
+                    continue;
+                }
                 let Some(predicate) = f_obj.get("predicate").and_then(Value::as_str) else {
                     batch.dropped.push(DroppedRecord {
                         index: f_idx,

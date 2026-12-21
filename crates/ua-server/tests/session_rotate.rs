@@ -195,7 +195,9 @@ async fn team_rotation_revokes_prior_credential_and_gen2_reads_handoff() {
     let (status, _) = post(&hub, "/api/tools/session_packet", &cred1, json!({})).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    // Re-minting on Gen 1's item is refused.
+    // Re-minting on Gen 1's item is refused (`cancel_requested`), and the
+    // node's next heartbeat receives `item1` in its cancel list so the node
+    // stops Gen 1's process.
     let (status, remint) = post(
         &hub,
         "/api/node/session_credential",
@@ -204,7 +206,15 @@ async fn team_rotation_revokes_prior_credential_and_gen2_reads_handoff() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{remint}");
-    assert_eq!(remint["reason"], "item_not_claimed");
+    assert_eq!(remint["reason"], "cancel_requested");
+
+    let (status, hb) =
+        post(&hub, "/api/node/heartbeat", BUILDER, json!({ "node": "node-a", "running": item1 })).await;
+    assert_eq!(status, StatusCode::OK, "{hb}");
+    assert!(
+        hb["cancel"].as_array().unwrap().iter().any(|v| v.as_str() == Some(item1.as_str())),
+        "node heartbeat must deliver cancel for rotated claimed item: {hb}"
+    );
 
     // Gen 2 claims a fresh node item on the same task and mints a fresh uas_ credential.
     let item2 = dispatch_and_claim_acp(&hub, task_id, "gen 2 resume via session_packet").await;

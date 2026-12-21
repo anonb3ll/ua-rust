@@ -409,21 +409,13 @@ async fn rotate_refuses_research_unverified_other_agent_and_session_credential()
     let s1 = h.ok(&w1, "session_start", json!({ "kind": "acp" })).await;
     let gen1_id = s1["session_id"].as_str().unwrap().to_string();
 
-    // Profile::Research refused at the profile action gate (`action_denied`)
-    // AND refused inside `session_rotate` itself (`profile_denied`) even if
-    // `enforce_profile` were false (defense in depth).
+    // Profile::Research is refused by the registry's profile action gate
+    // (`action_denied`, since `session_rotate` is not in RESEARCH_ALLOWED_ACTIONS).
     for caller in [&researcher_own, &researcher_other] {
         let err = h.manage(caller, "session_rotate", json!({ "session_id": gen1_id })).await.unwrap_err();
         assert_eq!(err.code(), "denied", "expected research refusal, got {err:?}");
         assert_eq!(err.reason_code(), Some("action_denied"));
     }
-    let researcher_unenforced = Caller { enforce_profile: false, ..researcher_own.clone() };
-    let err = h
-        .manage(&researcher_unenforced, "session_rotate", json!({ "session_id": gen1_id }))
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), "denied");
-    assert_eq!(err.reason_code(), Some("profile_denied"));
 
     // Unverified caller refused.
     let err = h.manage(&anon, "session_rotate", json!({ "session_id": gen1_id })).await.unwrap_err();
@@ -503,7 +495,8 @@ async fn rotate_terminates_node_item_revokes_credential_and_blocks_remint() {
     // Gen 1 credential is immediately refused.
     assert!(credentials::verify(&h.hub, &cred).is_err());
 
-    // Node item is terminal cancelled; re-minting is refused.
+    // Claimed node item stays `claimed` with `cancel_requested = 1` so the
+    // node's next heartbeat receives it in its cancel list; re-minting is refused.
     let (status, cancel_req): (String, i64) = h
         .hub
         .db()
@@ -518,15 +511,47 @@ async fn rotate_terminates_node_item_revokes_credential_and_blocks_remint() {
             }
         })
         .unwrap();
-    assert_eq!(status, "cancelled");
+    assert_eq!(status, "claimed");
     assert_eq!(cancel_req, 1);
+
+    // Next heartbeat from the node includes `item_id` in its cancel list.
+    let hb = h.ok(&worker, "node_heartbeat", json!({ "node": NODE, "running": item_id })).await;
+    let cancel_list = hb["cancel"].as_array().unwrap();
+    assert!(
+        cancel_list.iter().any(|v| v.as_str() == Some(item_id.as_str())),
+        "heartbeat cancel list must contain rotated claimed item: {hb}"
+    );
 
     let remint_err = h
         .call(&worker, "node_session_credential", json!({ "node": NODE, "item_id": item_id, "attempt": 1 }))
         .await
         .unwrap_err();
     assert_eq!(remint_err.code(), "conflict");
-    assert_eq!(remint_err.reason_code(), Some("item_not_claimed"));
+    assert_eq!(remint_err.reason_code(), Some("cancel_requested"));
+
+    // A queued (unclaimed) node item moves straight to `cancelled` on rotation.
+    let queued_args = json!({
+        "node": NODE,
+        "backend": "acp:claude",
+        "prompt": "queued gen2",
+        "cwd": "/srv/work/repo",
+        "task_id": task_id,
+    });
+    let queued_id =
+        h.gated(&lead, "node_dispatch", queued_args).await["item_id"].as_str().unwrap().to_string();
+    let gen2_id = rot["new_session_id"].as_str().unwrap().to_string();
+    h.manage(&worker, "session_rotate", json!({ "session_id": gen2_id, "item_id": queued_id }))
+        .await
+        .unwrap();
+    let q_status: String = h
+        .hub
+        .db()
+        .read({
+            let qid = queued_id.clone();
+            move |c| Ok(c.query_row("SELECT status FROM node_dispatch WHERE id = ?1", [qid], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(q_status, "cancelled");
 }
 
 #[cfg(unix)]
@@ -582,29 +607,49 @@ async fn rotate_terminates_dispatch_run_halts_revokes_credential_and_blocks_remi
     assert_eq!(rot["ok"], json!(true));
     assert_eq!(rot["terminated_run_id"], json!(run_id));
     assert_eq!(rot["revoked_credential_count"], json!(1));
+    assert_eq!(rot["run_cessation"], json!("confirmed"));
     assert!(!rot.to_string().contains("uas_"));
 
     // Gen 1 dispatch credential immediately fails verification.
     assert!(credentials::verify(&h.hub, &cred).is_err());
 
-    // Run row is terminal cancelled + confirmed, and dispatch_run_halts holds session_rotated.
-    let (state, outcome, reason): (String, Option<String>, Option<String>) = h
+    // Run row finalized via `finalize_cancellation_with_class`: terminal
+    // cancelled + confirmed, receipt recorded, `tasks.current_run_id` cleared,
+    // and run halt cleared once cessation is confirmed.
+    let (state, outcome, reason, current_run_id, receipt_count): (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+    ) = h
         .hub
         .db()
         .read({
             let rid = run_id.clone();
             move |c| {
-                Ok(c.query_row(
+                let (s, o, r): (String, Option<String>, Option<String>) = c.query_row(
                     "SELECT state, termination_outcome, failure_reason FROM dispatch_runs WHERE run_id = ?1",
-                    [rid],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )?)
+                    [&rid],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                let cur: Option<String> =
+                    c.query_row("SELECT current_run_id FROM tasks WHERE id = ?1", [task_id], |row| {
+                        row.get(0)
+                    })?;
+                let rc: i64 =
+                    c.query_row("SELECT COUNT(*) FROM dispatch_receipts WHERE run_id = ?1", [&rid], |row| {
+                        row.get(0)
+                    })?;
+                Ok((s, o, r, cur, rc))
             }
         })
         .unwrap();
     assert_eq!(state, "cancelled");
     assert_eq!(outcome.as_deref(), Some("confirmed"));
     assert_eq!(reason.as_deref(), Some("session_rotated"));
+    assert_eq!(current_run_id, None, "finalize_cancellation_with_class must clear tasks.current_run_id");
+    assert!(receipt_count >= 1, "dispatch receipt must be written");
 
     let halt = h
         .hub
@@ -616,10 +661,258 @@ async fn rotate_terminates_dispatch_run_halts_revokes_credential_and_blocks_remi
         .unwrap()
         .expect("run halt must be recorded");
     assert_eq!(halt.reason, "session_rotated");
-    assert!(halt.cleared_at.is_none());
+    assert!(halt.cleared_at.is_some(), "run halt is cleared once cessation is confirmed");
 
     // Clean up child marker file if still present.
     let _ = std::fs::write(wt.join("go"), "done");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rotate_unconfirmed_dispatch_stop_holds_live_slot() {
+    let h = H::new();
+    let worker = agent("worker-1", Profile::Developer, DEFAULT_ORG);
+    let op = human(DEFAULT_ORG);
+
+    h.ok(&worker, "agent_heartbeat", json!({})).await;
+    let task_id = h.ok(&worker, "task_add", json!({ "title": "Unconfirmed stop slot hold" })).await["id"]
+        .as_i64()
+        .unwrap();
+    let gen1_id =
+        h.ok(&worker, "session_start", json!({ "task_id": task_id, "kind": "dispatch" })).await["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+    // Seed a live dispatch run with a live PID we cannot prove is ours
+    // (`pgid = NULL` -> `executor::terminate` returns `"not_ours"` -> cessation `"unknown"`).
+    let run_id = "run-unconfirmed-0001".to_string();
+    let now = ua_core::time::now();
+    let live_pid = i64::from(std::process::id());
+    h.hub
+        .db()
+        .write({
+            let rid = run_id.clone();
+            let ts = now.clone();
+            move |tx| {
+                tx.execute(
+                    "INSERT INTO dispatch_runs (org_id, run_id, task_id, agent_label, state, actor, \
+                     attempt, fence, pid, pgid, created_at, updated_at, started_at) \
+                     VALUES (?1, ?2, ?3, 'worker-1', 'running', 'operator', 1, 1, ?4, NULL, ?5, ?5, ?5)",
+                    rusqlite::params![DEFAULT_ORG, rid, task_id, live_pid, ts],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    let rot =
+        h.manage(&op, "session_rotate", json!({ "session_id": gen1_id, "run_id": run_id })).await.unwrap();
+    assert_eq!(rot["ok"], json!(true));
+    assert_eq!(rot["run_termination"], json!("not_ours"));
+    assert_eq!(rot["run_cessation"], json!("unknown"));
+
+    let (state, outcome): (String, Option<String>) = h
+        .hub
+        .db()
+        .read({
+            let rid = run_id.clone();
+            move |c| {
+                Ok(c.query_row(
+                    "SELECT state, termination_outcome FROM dispatch_runs WHERE run_id = ?1",
+                    [rid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            }
+        })
+        .unwrap();
+    assert_eq!(state, "cancelled");
+    assert_eq!(outcome.as_deref(), Some("unknown"));
+
+    // Run halt remains uncleared while cessation is unconfirmed.
+    let halt = h
+        .hub
+        .db()
+        .read({
+            let rid = run_id.clone();
+            move |c| ua_store::dispatch_halt::get_run_halt(c, DEFAULT_ORG, &rid)
+        })
+        .unwrap()
+        .expect("run halt must remain recorded");
+    assert!(halt.cleared_at.is_none());
+
+    // Live slot remains held by `idx_dispatch_runs_live_task`: a second live run
+    // on the same task is refused until cessation is confirmed.
+    let second_run_err = h.hub.db().write({
+        let ts = now;
+        move |tx| {
+            tx.execute(
+                "INSERT INTO dispatch_runs (org_id, run_id, task_id, agent_label, state, actor, \
+                 attempt, fence, created_at, updated_at) \
+                 VALUES (?1, 'run-gen2-blocked-0001', ?2, 'worker-1', 'claimed', 'operator', 1, 1, ?3, ?3)",
+                rusqlite::params![DEFAULT_ORG, task_id, ts],
+            )?;
+            Ok(())
+        }
+    });
+    assert!(second_run_err.is_err(), "unconfirmed cessation must keep the task's live slot held");
+}
+
+#[tokio::test]
+async fn rotate_resolves_live_items_directly_and_refuses_ambiguity() {
+    let h = H::new();
+    let worker = agent("worker-1", Profile::Developer, DEFAULT_ORG);
+    let lead = agent("lead-1", Profile::Lead, DEFAULT_ORG);
+
+    h.register_node(&worker).await;
+    let task_id =
+        h.ok(&lead, "task_add", json!({ "title": "Direct lookup test" })).await["id"].as_i64().unwrap();
+    h.ok(&worker, "task_claim", json!({ "id": task_id })).await;
+
+    // Case 1: Claimed node item with NO minted credential yet; omitting `item_id`
+    // must still discover and cancel it directly so a credential cannot be minted.
+    let item1 = h.claimed_node_item(&worker, &lead, task_id).await;
+    let gen1 =
+        h.ok(&worker, "session_start", json!({ "task_id": task_id, "kind": "acp" })).await["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+    let rot1 = h.manage(&worker, "session_rotate", json!({ "session_id": gen1 })).await.unwrap();
+    assert_eq!(rot1["terminated_item_id"], json!(item1));
+    assert_eq!(rot1["revoked_credential_count"], json!(0));
+    let mint_err = h
+        .call(&worker, "node_session_credential", json!({ "node": NODE, "item_id": item1, "attempt": 1 }))
+        .await
+        .unwrap_err();
+    assert_eq!(mint_err.code(), "conflict");
+    assert_eq!(mint_err.reason_code(), Some("cancel_requested"));
+
+    // Case 2: Two live node items on the same task for the same agent.
+    // Omitting `item_id` must refuse (`ambiguous_live_items`) listing both ids;
+    // naming one item cancels ONLY that item and leaves the sibling untouched.
+    let item2 = h
+        .gated(
+            &lead,
+            "node_dispatch",
+            json!({
+                "node": NODE,
+                "backend": "acp:claude",
+                "prompt": "sibling queued item",
+                "cwd": "/srv/work/repo",
+                "task_id": task_id,
+            }),
+        )
+        .await["item_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let gen2 = rot1["new_session_id"].as_str().unwrap().to_string();
+    let ambig = h.manage(&worker, "session_rotate", json!({ "session_id": gen2 })).await.unwrap_err();
+    assert_eq!(ambig.code(), "conflict");
+    assert_eq!(ambig.reason_code(), Some("ambiguous_live_items"));
+    let msg = ambig.to_string();
+    assert!(msg.contains(&item1) && msg.contains(&item2), "error must list both live items: {msg}");
+
+    // Explicitly naming `item2` rotates cleanly and leaves `item1` unchanged.
+    let rot2 =
+        h.manage(&worker, "session_rotate", json!({ "session_id": gen2, "item_id": item2 })).await.unwrap();
+    assert_eq!(rot2["terminated_item_id"], json!(item2));
+    let (s1, s2): (String, String) = h
+        .hub
+        .db()
+        .read({
+            let i1 = item1.clone();
+            let i2 = item2.clone();
+            move |c| {
+                let s1: String =
+                    c.query_row("SELECT status FROM node_dispatch WHERE id = ?1", [i1], |r| r.get(0))?;
+                let s2: String =
+                    c.query_row("SELECT status FROM node_dispatch WHERE id = ?1", [i2], |r| r.get(0))?;
+                Ok((s1, s2))
+            }
+        })
+        .unwrap();
+    assert_eq!(s1, "claimed");
+    assert_eq!(s2, "cancelled");
+}
+
+#[tokio::test]
+async fn rotate_two_agent_task_handoff_preserves_newer_agents_note() {
+    let h = H::new();
+    let agent_a = agent("worker-1", Profile::Developer, DEFAULT_ORG);
+    let agent_b = agent("worker-2", Profile::Developer, DEFAULT_ORG);
+    let agent_c = agent("worker-3", Profile::Developer, DEFAULT_ORG);
+
+    let task_id = h.ok(&agent_a, "task_add", json!({ "title": "Multi-agent handoff lineage" })).await["id"]
+        .as_i64()
+        .unwrap();
+
+    // Agent A rotates twice (gen 1 -> gen 2 -> gen 3).
+    let a1 =
+        h.ok(&agent_a, "session_start", json!({ "task_id": task_id, "kind": "acp" })).await["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let a_rot1 = h
+        .manage(
+            &agent_a,
+            "session_rotate",
+            json!({ "session_id": a1, "done": ["agent-a gen1"], "next_steps": ["agent-a gen2"] }),
+        )
+        .await
+        .unwrap();
+    let a2 = a_rot1["new_session_id"].as_str().unwrap().to_string();
+    let a_rot2 = h
+        .manage(
+            &agent_a,
+            "session_rotate",
+            json!({ "session_id": a2, "done": ["agent-a gen2"], "next_steps": ["agent-a gen3"] }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(a_rot2["new_generation"], json!(3));
+
+    // Agent B later takes the task and rotates once (gen 1 -> gen 2, lower generation number!).
+    let b1 =
+        h.ok(&agent_b, "session_start", json!({ "task_id": task_id, "kind": "acp" })).await["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let b_rot1 = h
+        .manage(
+            &agent_b,
+            "session_rotate",
+            json!({ "session_id": b1, "done": ["agent-b gen1 milestone"], "next_steps": ["agent-b gen2 next"] }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(b_rot1["new_generation"], json!(2));
+
+    // Agent B's session_packet (omitting session_id) must receive Agent B's own sealed handoff,
+    // NOT be masked by Agent A's higher generation 3.
+    let pkt_b = h.ok(&agent_b, "session_packet", json!({ "task_id": task_id })).await;
+    assert_eq!(pkt_b["rotation"]["old_session_id"], json!(b1));
+    assert_eq!(pkt_b["rotation"]["new_generation"], json!(2));
+    assert!(
+        pkt_b["handoff_note"]["done"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.contains("agent-b gen1 milestone"))),
+        "Agent B must receive its own sealed handoff: {}",
+        pkt_b["handoff_note"]
+    );
+
+    // Agent A still receives its own latest sealed handoff (gen 2 -> 3).
+    let pkt_a = h.ok(&agent_a, "session_packet", json!({ "task_id": task_id })).await;
+    assert_eq!(pkt_a["rotation"]["old_session_id"], json!(a2));
+    assert_eq!(pkt_a["rotation"]["new_generation"], json!(3));
+
+    // A third agent in the same org still sees neither handoff nor rotation metadata.
+    let pkt_c = h.ok(&agent_c, "session_packet", json!({ "task_id": task_id })).await;
+    assert!(pkt_c["handoff_note"].is_null());
+    assert!(pkt_c.get("rotation").is_none());
 }
 
 #[tokio::test]

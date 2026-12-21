@@ -1033,3 +1033,407 @@ async fn import_never_reveals_hidden_episode_existence_via_external_id_or_readba
     assert_eq!(alice_ep_ext, secret_ref);
     let _ = alice;
 }
+
+/// Regression (#3171 item 1): re-importing an `as_of` export containing closed
+/// (`validTo != null`) facts must drop them (`closed_fact_not_importable`) rather
+/// than reviving them as live active facts.
+#[tokio::test]
+async fn import_drops_closed_facts_with_valid_to_instead_of_reviving() {
+    let (hub, _dir) = hub();
+    let reg = builtin_registry();
+    let op = operator();
+    let (owner_b, _agent_b) = provision_org_b(&hub);
+
+    // Import an initial historical fact (valid_from in 2025), then supersede it
+    // now with a later world_from so the first row gets a non-null `valid_to`
+    // strictly after `2025-07-01T00:00:00Z` with zero wall-clock sleeps.
+    let seed_jsonl = [
+        json!({
+            "type": "entity",
+            "id": "svc-billing",
+            "class": "Service",
+            "label": "Billing API",
+            "keys": ["svc:billing"]
+        }),
+        json!({
+            "type": "fact",
+            "subject": "svc-billing",
+            "predicate": "homepage",
+            "value": "https://old.example.com",
+            "world_from": "2025-01-01T00:00:00Z",
+            "valid_from": "2025-06-01T00:00:00Z"
+        }),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    reg.call(&hub, &op, "kg_import", json!({ "format": "jsonl", "data": seed_jsonl, "dry_run": false }))
+        .await
+        .unwrap();
+
+    let svc = reg
+        .call(
+            &hub,
+            &op,
+            "kg_entity_upsert",
+            json!({ "class": "Service", "label": "Billing API", "keys": ["svc:billing"] }),
+        )
+        .await
+        .unwrap()["entity"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    reg.call(
+        &hub,
+        &op,
+        "kg_fact_assert",
+        json!({
+            "subject": svc,
+            "predicate": "homepage",
+            "literal": "https://new.example.com",
+            "world_from": "2026-01-01T00:00:00Z"
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Historical `as_of` export returns the now-closed record carrying `validTo`.
+    let hist = reg
+        .call(&hub, &op, "kg_export", json!({ "format": "jsonld", "as_of": "2025-07-01T00:00:00Z" }))
+        .await
+        .unwrap();
+    let doc = hist["document"].clone();
+    let fact_node = doc["@graph"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n.get("@type").and_then(Value::as_str) == Some("Fact"))
+        .expect("exported historical fact");
+    assert!(fact_node.get("validTo").and_then(Value::as_str).is_some(), "expected closed validTo: {doc}");
+
+    // Importing into org-b under curator authority drops the closed fact rather than reviving it.
+    let imp = reg
+        .call(&hub, &owner_b, "kg_import", json!({ "format": "jsonld", "data": doc, "dry_run": false }))
+        .await
+        .unwrap();
+    assert_eq!(imp["created"]["facts"], 0, "closed fact must not be imported: {imp}");
+    assert!(
+        imp["dropped"].as_array().unwrap().iter().any(|d| d["reason"] == "closed_fact_not_importable"),
+        "expected closed_fact_not_importable drop: {imp}"
+    );
+
+    // JSONL with one live fact and one closed (`valid_to`) fact imports only the live one.
+    let jsonl = [
+        json!({ "type": "entity", "id": "s1", "class": "Service", "label": "Auth API" }),
+        json!({
+            "type": "fact",
+            "subject": "s1",
+            "predicate": "homepage",
+            "value": "https://revived.example.com",
+            "valid_to": "2026-02-01T00:00:00Z"
+        }),
+        json!({
+            "type": "fact",
+            "subject": "s1",
+            "predicate": "homepage",
+            "value": "https://live.example.com"
+        }),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let imp2 = reg
+        .call(&hub, &owner_b, "kg_import", json!({ "format": "jsonl", "data": jsonl, "dry_run": false }))
+        .await
+        .unwrap();
+    assert_eq!(imp2["created"]["facts"], 1, "{imp2}");
+    assert_eq!(imp2["dropped"].as_array().unwrap().len(), 1, "{imp2}");
+    assert_eq!(imp2["dropped"][0]["reason"], "closed_fact_not_importable");
+
+    let live_facts = reg.call(&hub, &owner_b, "kg_facts", json!({ "predicate": "homepage" })).await.unwrap();
+    let vals: Vec<&str> =
+        live_facts["facts"].as_array().unwrap().iter().filter_map(|f| f["value"].as_str()).collect();
+    assert_eq!(vals, vec!["https://live.example.com"]);
+}
+
+/// Regression (#3171 item 2): class-filtered `kg_export` filters facts in SQL
+/// before `LIMIT`, so unrelated classes cannot crowd out matching facts or cause
+/// `truncated` to read `false` when matching facts were omitted.
+#[tokio::test]
+async fn class_filtered_export_fetches_matching_facts_and_reports_truncation_accurately() {
+    let (hub, _dir) = hub();
+    let reg = builtin_registry();
+    let op = operator();
+
+    // Seed 8 unrelated Person entities + 8 facts first (earlier valid_from).
+    let mut people = Vec::new();
+    for i in 0..8 {
+        let id = reg
+            .call(&hub, &op, "kg_entity_upsert", json!({ "class": "Person", "label": format!("Person {i}") }))
+            .await
+            .unwrap()["entity"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        people.push(id);
+    }
+    for i in 0..7 {
+        reg.call(
+            &hub,
+            &op,
+            "kg_fact_assert",
+            json!({ "subject": people[i], "predicate": "reports_to", "object": people[i + 1] }),
+        )
+        .await
+        .unwrap();
+    }
+    for (i, p) in people.iter().enumerate() {
+        reg.call(
+            &hub,
+            &op,
+            "kg_fact_assert",
+            json!({ "subject": p, "predicate": "homepage", "literal": format!("https://p{i}.example.com") }),
+        )
+        .await
+        .unwrap();
+    }
+
+    // Now seed 5 Service entities with 4 edge facts + 2 literal facts (6 matching facts total).
+    let mut svcs = Vec::new();
+    for i in 0..5 {
+        let id = reg
+            .call(
+                &hub,
+                &op,
+                "kg_entity_upsert",
+                json!({ "class": "Service", "label": format!("Service {i}") }),
+            )
+            .await
+            .unwrap()["entity"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        svcs.push(id);
+    }
+    for i in 0..4 {
+        reg.call(
+            &hub,
+            &op,
+            "kg_fact_assert",
+            json!({ "subject": svcs[i], "predicate": "depends_on_service", "object": svcs[i + 1] }),
+        )
+        .await
+        .unwrap();
+    }
+    for (i, svc) in svcs.iter().enumerate().take(2) {
+        reg.call(
+            &hub,
+            &op,
+            "kg_fact_assert",
+            json!({ "subject": svc, "predicate": "homepage", "literal": format!("https://s{i}.example.com") }),
+        )
+        .await
+        .unwrap();
+    }
+
+    // Cap below matching total (3 < 6): must return 3 Service facts AND truncated=true.
+    let exp3 = reg
+        .call(&hub, &op, "kg_export", json!({ "format": "jsonld", "class": "Service", "max_facts": 3 }))
+        .await
+        .unwrap();
+    assert_eq!(exp3["counts"]["facts"], 3, "{exp3}");
+    assert_eq!(exp3["truncated"], true, "{exp3}");
+
+    // Cap equal to edge-fact count (4) while 2 literal facts remain: must report truncated=true.
+    let exp4 = reg
+        .call(&hub, &op, "kg_export", json!({ "format": "jsonld", "class": "Service", "max_facts": 4 }))
+        .await
+        .unwrap();
+    assert_eq!(exp4["counts"]["facts"], 4, "{exp4}");
+    assert_eq!(exp4["truncated"], true, "{exp4}");
+
+    // Cap above matching total (10 >= 6): must return all 6 Service facts AND truncated=false.
+    let exp10 = reg
+        .call(&hub, &op, "kg_export", json!({ "format": "jsonld", "class": "Service", "max_facts": 10 }))
+        .await
+        .unwrap();
+    assert_eq!(exp10["counts"]["facts"], 6, "{exp10}");
+    assert_eq!(exp10["truncated"], false, "{exp10}");
+}
+
+/// Regression (#3171 item 4): one `kg_import` call caps total new episode node
+/// inserts at `MAX_IMPORT_EPISODE_INSERTS` (2,000) so a batch cannot create tens
+/// of thousands of episodes under one write lock.
+#[tokio::test]
+async fn import_caps_new_episode_inserts_per_call() {
+    let (hub, _dir) = hub();
+    let reg = builtin_registry();
+    let op = operator();
+
+    // 1 Service + 42 distinct Tool entities + 42 facts * 50 unique episodes = 2,100 (> 2,000 cap).
+    let mut lines = Vec::new();
+    lines.push(
+        json!({ "type": "entity", "id": "svc-cap", "class": "Service", "label": "Cap Service" }).to_string(),
+    );
+    for i in 0..42 {
+        lines.push(
+            json!({ "type": "entity", "id": format!("tool-{i}"), "class": "Tool", "label": format!("Tool {i}") })
+                .to_string(),
+        );
+        let evidence: Vec<Value> = (0..50)
+            .map(
+                |j| json!({ "episode": format!("cap-ep-{i}-{j}"), "extractor": "import", "confidence": 0.8 }),
+            )
+            .collect();
+        lines.push(
+            json!({
+                "type": "fact",
+                "subject": "svc-cap",
+                "predicate": "uses",
+                "object": format!("tool-{i}"),
+                "evidence": evidence,
+            })
+            .to_string(),
+        );
+    }
+    let jsonl = lines.join("\n");
+
+    let imp = reg
+        .call(&hub, &op, "kg_import", json!({ "format": "jsonl", "data": jsonl, "dry_run": false }))
+        .await
+        .unwrap();
+    assert_eq!(imp["created"]["facts"], 40, "expected 40 facts (2,000 episodes) before cap: {imp}");
+    let cap_drops: Vec<&Value> = imp["dropped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["reason"] == "import_episode_limit_exceeded")
+        .collect();
+    assert_eq!(cap_drops.len(), 2, "expected remaining 2 facts dropped at episode cap: {imp}");
+
+    let ep_count: i64 = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM graph_nodes WHERE org_id = ?1 AND kind = 'episode'",
+                rusqlite::params![DEFAULT_ORG],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(ep_count, ua_graph::interchange::MAX_IMPORT_EPISODE_INSERTS as i64);
+}
+
+/// Regression (#3171 review): attempted episode inserts are charged against
+/// `MAX_IMPORT_EPISODE_INSERTS` even when a fact merges as `duplicate_fact` or
+/// rolls back near the cap, and `{"validTo": null, "valid_to": "..."}` still
+/// drops as `closed_fact_not_importable`.
+#[tokio::test]
+async fn import_charges_attempted_episodes_on_duplicate_facts_and_checks_both_valid_to_keys() {
+    let (hub, _dir) = hub();
+    let reg = builtin_registry();
+    let op = operator();
+
+    // 1. Seed one existing fact (svc-dup -> uses -> tool-dup).
+    let seed = [
+        json!({ "type": "entity", "id": "svc-dup", "class": "Service", "label": "Dup Service" }).to_string(),
+        json!({ "type": "entity", "id": "tool-dup", "class": "Tool", "label": "Dup Tool" }).to_string(),
+        json!({
+            "type": "fact",
+            "subject": "svc-dup",
+            "predicate": "uses",
+            "object": "tool-dup",
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    let seeded = reg
+        .call(&hub, &op, "kg_import", json!({ "format": "jsonl", "data": seed, "dry_run": false }))
+        .await
+        .unwrap();
+    assert_eq!(seeded["created"]["facts"], 1, "{seeded}");
+
+    // 2. Import 42 duplicate copies of that same fact, each carrying 50 fresh
+    //    episode refs (42 * 50 = 2,100 > 2,000 cap), plus one closed fact with
+    //    `validTo: null` AND a real `valid_to`.
+    let mut lines = Vec::new();
+    lines.push(
+        json!({ "type": "entity", "id": "svc-dup", "class": "Service", "label": "Dup Service" }).to_string(),
+    );
+    lines.push(
+        json!({ "type": "entity", "id": "tool-dup", "class": "Tool", "label": "Dup Tool" }).to_string(),
+    );
+    lines.push(
+        json!({
+            "type": "fact",
+            "subject": "svc-dup",
+            "predicate": "uses",
+            "object": "tool-dup",
+            "validTo": null,
+            "valid_to": "2026-01-01T00:00:00Z",
+        })
+        .to_string(),
+    );
+    for i in 0..42 {
+        let evidence: Vec<Value> = (0..50)
+            .map(
+                |j| json!({ "episode": format!("dup-ep-{i}-{j}"), "extractor": "import", "confidence": 0.8 }),
+            )
+            .collect();
+        lines.push(
+            json!({
+                "type": "fact",
+                "subject": "svc-dup",
+                "predicate": "uses",
+                "object": "tool-dup",
+                "evidence": evidence,
+            })
+            .to_string(),
+        );
+    }
+
+    let imp = reg
+        .call(
+            &hub,
+            &op,
+            "kg_import",
+            json!({ "format": "jsonl", "data": lines.join("\n"), "dry_run": false }),
+        )
+        .await
+        .unwrap();
+
+    // First 40 duplicate facts attempt 2,000 episode inserts (all rolled back on
+    // duplicate_fact -> merged), and the remaining 2 hit the attempted-episode cap.
+    assert_eq!(imp["created"]["facts"], 0, "{imp}");
+    assert_eq!(imp["merged"]["facts"], 40, "expected 40 merged duplicates before attempted cap: {imp}");
+    let cap_drops: Vec<&Value> = imp["dropped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["reason"] == "import_episode_limit_exceeded")
+        .collect();
+    assert_eq!(cap_drops.len(), 2, "duplicate facts must still hit attempted episode cap: {imp}");
+    let closed_drops: Vec<&Value> = imp["dropped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["reason"] == "closed_fact_not_importable")
+        .collect();
+    assert_eq!(closed_drops.len(), 1, "validTo:null + valid_to:<ts> must drop as closed: {imp}");
+
+    // All duplicate fact savepoints rolled back cleanly -> 0 episode rows persisted.
+    let ep_count: i64 = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM graph_nodes WHERE org_id = ?1 AND kind = 'episode'",
+                rusqlite::params![DEFAULT_ORG],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(ep_count, 0);
+}

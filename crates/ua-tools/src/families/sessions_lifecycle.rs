@@ -365,8 +365,14 @@ fn build_packet_base(conn: &Connection, a: &PacketArgs, ctx: &ToolCtx) -> UaResu
         }
         None => match task_id {
             Some(tid) => {
-                match ua_store::sessions::latest_rotated_session_for_task(conn, &ctx.caller.org_id, tid)? {
-                    Some(rot) => match super::continuity::recover_note(conn, &rot.old_session_id, ctx) {
+                // Walk rotated sessions newest-first by rotation time and pick
+                // the first sealed handoff note the caller is authorized to
+                // read under `recover_note`. This prevents an earlier agent's
+                // higher generation count from masking a newer agent's handoff
+                // after a task changes hands.
+                let mut found = Value::Null;
+                for rot in ua_store::sessions::rotated_sessions_for_task(conn, &ctx.caller.org_id, tid, 32)? {
+                    match super::continuity::recover_note(conn, &rot.old_session_id, ctx) {
                         Ok(Some(note)) => {
                             rotation_section = Some(json!({
                                 "old_session_id": rot.old_session_id,
@@ -375,13 +381,14 @@ fn build_packet_base(conn: &Connection, a: &PacketArgs, ctx: &ToolCtx) -> UaResu
                                 "new_generation": rot.new_generation,
                                 "rotated_at": rot.rotated_at,
                             }));
-                            note
+                            found = note;
+                            break;
                         }
-                        Ok(None) | Err(UaError::NotFound(_)) => Value::Null,
+                        Ok(None) | Err(UaError::NotFound(_)) => continue,
                         Err(e) => return Err(e),
-                    },
-                    None => Value::Null,
+                    }
                 }
+                found
             }
             None => Value::Null,
         },
@@ -1968,21 +1975,22 @@ fn caller_owns_session(session: &ua_store::sessions::SessionRow, caller: &ua_cor
 /// generation-N session, post a board `RETIRE` gist (when a board applies),
 /// seal a handoff note anchored to the task's workflow head and latest
 /// deliverable revision, close generation N, create generation `N + 1` linked
-/// via `parent_session_id`, terminate any bound node item or local dispatch run
-/// so its credential cannot be re-minted, revoke all generation-N `uas_...`
-/// credentials immediately, and append `agent.session.rotated` in one
-/// `BEGIN IMMEDIATE` transaction.
+/// via `parent_session_id`, cancel any bound node item or record cancellation
+/// intent (`requested`) + halt on any bound live dispatch run, revoke
+/// generation-N `uas_...` credentials immediately, and append
+/// `agent.session.rotated` in one `BEGIN IMMEDIATE` transaction.
+///
+/// Post-commit, any live dispatch run recorded as `requested` is stopped via
+/// `dispatch::executor::terminate` (or `node_queue::cancel_for_run` for a
+/// node-routed run), classified via `dispatch::classify_termination`, and
+/// finalized via `dispatch::finalize_cancellation_with_class` so cessation is
+/// never claimed before the process is actually stopped.
 ///
 /// Requires a full verified session owner or org operator/lifecycle operator;
-/// explicitly refuses `Profile::Research` and `uas_...` session credentials in
-/// v1. Never mints, returns, or logs any plaintext `uas_...` credential.
+/// `Profile::Research` is refused by the registry's profile action gate
+/// (`action_denied`) and `uas_...` session credentials are refused in v1.
+/// Never mints, returns, or logs any plaintext `uas_...` credential.
 pub(crate) async fn session_rotate(ctx: ToolCtx, a: RotateArgs) -> UaResult<Value> {
-    if ctx.caller.profile == ua_core::Profile::Research {
-        return Err(UaError::denied(
-            "profile_denied",
-            "session_rotate is not allowed for the research profile",
-        ));
-    }
     if crate::grant::current().is_some() {
         return Err(UaError::denied(
             "session_credential_forbidden",
@@ -2028,12 +2036,13 @@ pub(crate) async fn session_rotate(ctx: ToolCtx, a: RotateArgs) -> UaResult<Valu
     let done = a.done;
     let next_steps = a.next_steps;
     let open_questions = a.open_questions;
+    let org_for_post = org.clone();
+    let who_for_post = who.clone();
 
-    let (reply, runs_to_kill) = ctx
+    let (mut reply, runs_to_finalize) = ctx
         .hub
         .db()
         .write_async(move |tx| {
-            use std::collections::BTreeSet;
             use ua_org::authz::{Authority, Authz};
             use ua_store::sessions::{self, NewRotatedSession, RotatedEvent};
 
@@ -2065,7 +2074,16 @@ pub(crate) async fn session_rotate(ctx: ToolCtx, a: RotateArgs) -> UaResult<Valu
                 ));
             }
 
-            // Validate explicitly named item_id and run_id up front (org, agent, and task binding).
+            // Resolve the target node item and/or dispatch run directly from
+            // `node_dispatch` / `dispatch_runs`:
+            // - If caller named `item_id` and/or `run_id`, act ONLY on the
+            //   named target(s) after verifying org, agent, and task binding.
+            // - If caller named neither on a task-bound session, look up live
+            //   rows directly: act on a single unambiguous target, or refuse
+            //   when several exist and list them.
+            let mut target_item_id: Option<String> = None;
+            let mut target_run_id: Option<String> = None;
+
             if let Some(ref iid) = item_id {
                 let Some(item) = sessions::load_node_item_binding(tx, &org, iid)? else {
                     return Err(UaError::not_found(format!("node item {iid} not found")));
@@ -2088,6 +2106,7 @@ pub(crate) async fn session_rotate(ctx: ToolCtx, a: RotateArgs) -> UaResult<Valu
                         "node item {iid} is bound to task_id={it}, not session task_id={st}"
                     )));
                 }
+                target_item_id = Some(iid.clone());
             }
             if let Some(ref rid) = run_id {
                 let Some(run) = super::dispatch::load_run(tx, &org, rid)? else {
@@ -2111,6 +2130,64 @@ pub(crate) async fn session_rotate(ctx: ToolCtx, a: RotateArgs) -> UaResult<Valu
                         "dispatch run {rid} is bound to task_id={}, not session task_id={st}",
                         run.task_id
                     )));
+                }
+                target_run_id = Some(rid.clone());
+            }
+
+            if target_item_id.is_none()
+                && target_run_id.is_none()
+                && let Some(tid) = session.task_id
+            {
+                let resolved_agent_id = match session.agent_id.as_deref() {
+                    Some(id) => Some(id.to_string()),
+                    None => super::agents::holder_id(tx, &org, &session.agent)?,
+                };
+                if let Some(ref aid) = resolved_agent_id {
+                    let live_items = sessions::live_node_items_for_task_agent(tx, &org, tid, aid)?;
+                    let live_runs = sessions::live_dispatch_runs_for_task_agent(tx, &org, tid, aid)?;
+                    if live_items.len() > 1 {
+                        let ids: Vec<&str> = live_items.iter().map(|(id, _)| id.as_str()).collect();
+                        return Err(UaError::conflict_code(
+                            "ambiguous_live_items",
+                            format!(
+                                "multiple live node items for task {tid}: {}; pass item_id to select one",
+                                ids.join(", ")
+                            ),
+                        ));
+                    }
+                    if live_runs.len() > 1 {
+                        return Err(UaError::conflict_code(
+                            "ambiguous_live_runs",
+                            format!(
+                                "multiple live dispatch runs for task {tid}: {}; pass run_id to select one",
+                                live_runs.join(", ")
+                            ),
+                        ));
+                    }
+                    match (live_items.first(), live_runs.first()) {
+                        (Some((iid, linked_rid)), Some(rid))
+                            if linked_rid.as_deref() != Some(rid.as_str()) =>
+                        {
+                            return Err(UaError::conflict_code(
+                                "ambiguous_live_work",
+                                format!(
+                                    "multiple live targets for task {tid} (item {iid} and run {rid}); \
+                                     pass item_id or run_id to select one"
+                                ),
+                            ));
+                        }
+                        (Some((iid, _)), Some(rid)) => {
+                            target_item_id = Some(iid.clone());
+                            target_run_id = Some(rid.clone());
+                        }
+                        (Some((iid, _)), None) => {
+                            target_item_id = Some(iid.clone());
+                        }
+                        (None, Some(rid)) => {
+                            target_run_id = Some(rid.clone());
+                        }
+                        (None, None) => {}
+                    }
                 }
             }
 
@@ -2205,67 +2282,67 @@ pub(crate) async fn session_rotate(ctx: ToolCtx, a: RotateArgs) -> UaResult<Valu
                 },
             )?;
 
-            // 4. Terminate Gen N's node item / dispatch run so credentials cannot
-            //    be re-minted, and revoke every active Gen N session credential.
-            let mut item_ids: BTreeSet<String> = BTreeSet::new();
-            let mut run_ids: BTreeSet<String> = BTreeSet::new();
-            let mut discovered_creds = Vec::new();
-            if let Some(ref iid) = item_id {
-                item_ids.insert(iid.clone());
-            }
-            if let Some(ref rid) = run_id {
-                run_ids.insert(rid.clone());
-            }
-            if let (Some(tid), Some(aid)) = (session.task_id, session.agent_id.as_deref()) {
-                for cred in ua_store::session_credentials::active_credentials_for_task_agent(
-                    tx, &org, tid, aid,
-                )? {
-                    if cred.kind == "node" && !cred.item_id.is_empty() {
-                        item_ids.insert(cred.item_id.clone());
-                    }
-                    if let Some(ref rid) = cred.run_id
-                        && !rid.is_empty()
-                    {
-                        run_ids.insert(rid.clone());
-                    }
-                    discovered_creds.push(cred);
-                }
-            }
-
+            // 4. Cancel Gen N's resolved node item / record cancellation intent
+            //    on Gen N's live dispatch run, and revoke Gen N credentials.
             let mut revoked_ids: Vec<String> = Vec::new();
             let mut terminated_item_id: Option<String> = None;
             let mut terminated_run_id: Option<String> = None;
-            let mut runs_to_kill: Vec<super::dispatch::Run> = Vec::new();
+            let mut runs_to_finalize: Vec<(String, i64)> = Vec::new();
 
-            for iid in &item_ids {
-                if let Some(term) = sessions::terminate_node_item_for_rotation(tx, &org, iid, &now)? {
-                    if terminated_item_id.is_none() {
-                        terminated_item_id = Some(term.item_id.clone());
-                    }
-                    if let Some(ref linked_rid) = term.run_id
-                        && !linked_rid.is_empty()
-                    {
-                        run_ids.insert(linked_rid.clone());
-                    }
+            if let Some(ref iid) = target_item_id
+                && let Some(cancelled) = sessions::cancel_node_item_for_rotation(tx, &org, iid, &now)?
+            {
+                terminated_item_id = Some(cancelled.item_id.clone());
+                if cancelled.was_queued {
                     super::node_queue::drop_open_followups(tx, &org, iid, "session_rotated")?;
-                    let ids = super::node_queue::revoke_for_item(tx, &org, iid, "session_rotated", &who)?;
-                    revoked_ids.extend(ids);
                 }
+                let ids = super::node_queue::revoke_for_item(tx, &org, iid, "session_rotated", &who)?;
+                revoked_ids.extend(ids);
             }
 
-            for rid in &run_ids {
-                let live_run = super::dispatch::load_run(tx, &org, rid)?;
-                if let Some(term) =
-                    sessions::terminate_dispatch_run_for_rotation(tx, &org, rid, &who, &now)?
-                {
-                    if terminated_run_id.is_none() {
-                        terminated_run_id = Some(term.run_id.clone());
+            if let Some(ref rid) = target_run_id
+                && let Some(run) = super::dispatch::load_run(tx, &org, rid)?
+            {
+                terminated_run_id = Some(run.run_id.clone());
+                if super::dispatch::states::is_live(&run.state) {
+                    if run.termination_outcome.is_none() {
+                        match super::dispatch::request_cancellation_in_tx(
+                            tx,
+                            &org,
+                            &run,
+                            &who,
+                            "session_rotated",
+                            false,
+                            "session_rotated",
+                        )? {
+                            Ok(ids) => revoked_ids.extend(ids),
+                            Err(why) => {
+                                return Err(UaError::conflict_code(
+                                    why,
+                                    format!("could not request cancellation of dispatch run {rid}: {why}"),
+                                ));
+                            }
+                        }
+                    } else {
+                        let ids = super::dispatch::credential::revoke_for_run(
+                            tx,
+                            &org,
+                            rid,
+                            "session_rotated",
+                            Some(&who),
+                        )?;
+                        revoked_ids.extend(ids);
                     }
-                    if let Some(run) = live_run
-                        && term.changed
-                    {
-                        runs_to_kill.push(run);
-                    }
+                    let _ = ua_store::dispatch_halt::raise_run_halt(
+                        tx,
+                        &org,
+                        rid,
+                        "session_rotated",
+                        &who,
+                        &now,
+                    )?;
+                    runs_to_finalize.push((run.run_id.clone(), run.fence));
+                } else {
                     let ids = super::dispatch::credential::revoke_for_run(
                         tx,
                         &org,
@@ -2274,27 +2351,6 @@ pub(crate) async fn session_rotate(ctx: ToolCtx, a: RotateArgs) -> UaResult<Valu
                         Some(&who),
                     )?;
                     revoked_ids.extend(ids);
-                }
-            }
-
-            // Defensive sweep for any active task/agent credential not attached to a live item/run row.
-            for cred in discovered_creds {
-                if ua_store::session_credentials::revoke_credential(
-                    tx,
-                    &org,
-                    &cred.credential_id,
-                    &now,
-                    "session_rotated",
-                )? {
-                    sessions::append_rotation_credential_revoked_event(
-                        tx,
-                        &org,
-                        &who,
-                        &cred.credential_id,
-                        &cred.kind,
-                        "session_rotated",
-                    )?;
-                    revoked_ids.push(cred.credential_id);
                 }
             }
 
@@ -2346,29 +2402,109 @@ pub(crate) async fn session_rotate(ctx: ToolCtx, a: RotateArgs) -> UaResult<Valu
                 "ledger_ulid": ledger_ulid,
                 "next_resume_call": next_resume_call,
             });
-            Ok((reply, runs_to_kill))
+            Ok((reply, runs_to_finalize))
         })
         .await?;
 
-    // Post-commit: best-effort kill signal for any local dispatch supervisor.
-    // Failure to confirm process cessation never reverts the committed rotation
-    // and is logged with run_id and outcome only (never credentials).
-    for run in runs_to_kill {
-        let rid = run.run_id.clone();
-        match tokio::task::spawn_blocking(move || super::dispatch::executor::terminate(&run)).await {
-            Ok("killed" | "killed_orphan" | "already_gone") => {}
-            Ok(outcome) => {
-                tracing::warn!(
-                    run_id = %rid,
-                    outcome = outcome,
-                    "post-rotation supervisor kill signal did not confirm cessation"
-                );
+    // Post-commit: stop any dispatch run recorded as `requested`, classify the
+    // actual stop outcome, and finalize through `finalize_cancellation_with_class`.
+    // Failures never revert the committed rotation and are logged with run_id
+    // and outcome/error only (never credentials).
+    for (rid, expected_fence) in runs_to_finalize {
+        let fresh = match ctx
+            .hub
+            .db()
+            .read_async({
+                let o = org_for_post.clone();
+                let r = rid.clone();
+                move |c| super::dispatch::load_run(c, &o, &r)
+            })
+            .await
+        {
+            Ok(Some(run)) if run.fence == expected_fence => run,
+            Ok(Some(_)) => {
+                tracing::warn!(run_id = %rid, "post-rotation run fence changed before stop attempt");
+                continue;
+            }
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(run_id = %rid, error = %e, "post-rotation run reload failed");
+                continue;
+            }
+        };
+
+        let termination_res: UaResult<&'static str> =
+            match fresh.evidence_ref.clone().filter(|e| e.starts_with("node:")) {
+                Some(ev) => {
+                    let o = org_for_post.clone();
+                    let by = who_for_post.clone();
+                    ctx.hub
+                        .db()
+                        .write_async(move |tx| {
+                            Ok(super::node_queue::cancel_for_run(tx, &o, &ev, &by)?.unwrap_or("unknown"))
+                        })
+                        .await
+                }
+                None => blocking(move || Ok(super::dispatch::executor::terminate(&fresh))).await,
+            };
+
+        let termination = match termination_res {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!(run_id = %rid, error = %e, "post-rotation stop attempt failed");
+                "unknown"
+            }
+        };
+        let cessation = super::dispatch::classify_termination(termination);
+        if cessation != "confirmed" {
+            tracing::warn!(
+                run_id = %rid,
+                termination = termination,
+                cessation = cessation,
+                "post-rotation stop did not confirm cessation; live slot remains held"
+            );
+        }
+
+        let finalize_res = ctx
+            .hub
+            .db()
+            .write_async({
+                let o = org_for_post.clone();
+                let r = rid.clone();
+                let by = who_for_post.clone();
+                move |tx| {
+                    super::dispatch::finalize_cancellation_with_class(
+                        tx,
+                        &o,
+                        &r,
+                        expected_fence,
+                        &by,
+                        "rotation",
+                        "session_rotated",
+                        Some("rotation"),
+                        termination,
+                        cessation,
+                    )
+                }
+            })
+            .await;
+
+        match finalize_res {
+            Ok(out) => {
+                if let Some(obj) = reply.as_object_mut() {
+                    obj.insert("run_termination".into(), json!(termination));
+                    obj.insert(
+                        "run_cessation".into(),
+                        out.get("cessation").cloned().unwrap_or_else(|| json!(cessation)),
+                    );
+                }
             }
             Err(e) => {
                 tracing::warn!(
                     run_id = %rid,
+                    termination = termination,
                     error = %e,
-                    "post-rotation supervisor kill task failed"
+                    "post-rotation cancellation finalization failed"
                 );
             }
         }

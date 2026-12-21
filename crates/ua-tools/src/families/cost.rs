@@ -231,6 +231,14 @@ pub struct RollupArgs {
     /// instant of the next UTC month.
     #[serde(default)]
     pub until: Option<String>,
+    /// Optional task id in your organization to restrict the rollup to that
+    /// task (or its mission/epic subtree when `include_descendants` is true).
+    #[serde(default)]
+    pub task_id: Option<i64>,
+    /// When true with `task_id`, include `task_id` and all of its descendant
+    /// tasks in your organization (`parent_id` subtree).
+    #[serde(default)]
+    pub include_descendants: bool,
 }
 
 /// Whether `caller` is an operator of its own organization: the hub
@@ -388,10 +396,7 @@ async fn record(ctx: ToolCtx, a: RecordArgs) -> UaResult<Value> {
                 if let Some(ref run_id) = ev.run_id {
                     let crossed: Vec<&ua_cost::BudgetEvaluation> = evals
                         .iter()
-                        .filter(|e| {
-                            e.action == ua_cost::BudgetAction::Block
-                                && e.committed_microusd >= e.effective_limit_microusd
-                        })
+                        .filter(|e| e.action == ua_cost::BudgetAction::Block && e.is_exhausted())
                         .collect();
                     if !crossed.is_empty() {
                         stopped = halt_run_for_budget(tx, &ev.org_id, run_id, &crossed, now, &originator)?;
@@ -420,6 +425,10 @@ pub struct BudgetStatusArgs {
     /// Optional task id in your organization (evaluates matching `task` budgets).
     #[serde(default)]
     pub task_id: Option<i64>,
+    /// When true with `task_id`, evaluate `task` budgets across `task_id` and
+    /// all of its descendant tasks in your organization (`parent_id` subtree).
+    #[serde(default)]
+    pub include_descendants: bool,
     /// Operator only: inspect `agent` budgets for another principal id.
     #[serde(default)]
     pub principal_id: Option<String>,
@@ -473,6 +482,9 @@ pub struct OverrideRevokeArgs {
 }
 
 async fn budget_status(ctx: ToolCtx, a: BudgetStatusArgs) -> UaResult<Value> {
+    if a.include_descendants && a.task_id.is_none() {
+        return Err(UaError::invalid("include_descendants requires task_id"));
+    }
     let budgets = crate::policy::loaded_budgets(ctx.hub.cfg())?;
     let is_op = operator(&ctx)?;
     let own = own_principal(&ctx.caller);
@@ -486,6 +498,7 @@ async fn budget_status(ctx: ToolCtx, a: BudgetStatusArgs) -> UaResult<Value> {
     let budget_filter = trimmed(a.budget_name);
     let org = ctx.caller.org_id.clone();
     let task_id = a.task_id;
+    let include_descendants = a.include_descendants;
     let now = jiff::Timestamp::now();
 
     let filtered: Vec<ua_cost::BudgetRule> = match budget_filter.as_deref() {
@@ -503,18 +516,31 @@ async fn budget_status(ctx: ToolCtx, a: BudgetStatusArgs) -> UaResult<Value> {
             {
                 return Err(UaError::not_found(format!("no task with id {tid}")));
             }
-            ua_cost::evaluate_matching_budgets(c, &filtered, &org_clone, &pid_clone, &lbl_clone, task_id, now)
+            ua_cost::evaluate_matching_budgets_with_descendants(
+                c,
+                &filtered,
+                &org_clone,
+                &pid_clone,
+                &lbl_clone,
+                task_id,
+                include_descendants,
+                now,
+            )
         })
         .await?;
 
     let items: Vec<Value> = evals.iter().map(ua_cost::BudgetEvaluation::to_status_json).collect();
-    Ok(json!({
+    let mut out = json!({
         "ok": true,
         "org_id": org,
         "principal_id": principal_id,
         "task_id": task_id,
         "budgets": items,
-    }))
+    });
+    if task_id.is_some() {
+        out["include_descendants"] = json!(include_descendants);
+    }
+    Ok(out)
 }
 
 async fn budget_override_request(ctx: ToolCtx, a: OverrideRequestArgs) -> UaResult<Value> {
@@ -537,6 +563,11 @@ async fn budget_override_request(ctx: ToolCtx, a: OverrideRequestArgs) -> UaResu
             "budget {budget_name:?} has scope '{}', not '{}'",
             rule.scope.as_str(),
             scope_kind.as_str()
+        )));
+    }
+    if rule.limit_microusd.is_none() {
+        return Err(UaError::invalid(format!(
+            "budget {budget_name:?} has no limit_usd; USD overrides apply only to budgets with limit_usd"
         )));
     }
 
@@ -678,6 +709,9 @@ fn window_bound(name: &str, v: Option<&str>) -> UaResult<Option<String>> {
 }
 
 async fn rollup(ctx: ToolCtx, a: RollupArgs) -> UaResult<Value> {
+    if a.include_descendants && a.task_id.is_none() {
+        return Err(UaError::invalid("include_descendants requires task_id"));
+    }
     let group_by: GroupBy = a.group_by.map_or(GroupBy::Org, Into::into);
     let (month_start, month_end) = ua_cost::month_window(jiff::Timestamp::now());
     let since = window_bound("since", a.since.as_deref())?.unwrap_or(month_start);
@@ -688,15 +722,31 @@ async fn rollup(ctx: ToolCtx, a: RollupArgs) -> UaResult<Value> {
     let org = ctx.caller.org_id.clone();
     let own = (!operator(&ctx)?).then(|| own_principal(&ctx.caller));
     let scope = if own.is_some() { "own" } else { "org" };
+    let task_id = a.task_id;
+    let include_descendants = a.include_descendants;
     let (s, u, o) = (since.clone(), until.clone(), org.clone());
-    let mut out = ctx
+    let (mut out, subtree_ids) = ctx
         .hub
         .db()
         .read_async(move |c| {
+            let task_ids = match task_id {
+                Some(tid) => {
+                    if !cost_events::task_exists(c, &o, tid)? {
+                        return Err(UaError::not_found(format!("no task with id {tid}")));
+                    }
+                    if include_descendants {
+                        Some(cost_events::task_subtree_ids(c, &o, tid)?)
+                    } else {
+                        Some(vec![tid])
+                    }
+                }
+                None => None,
+            };
             let who = own.as_ref().map(|p| (p.kind.as_str(), p.id.as_str()));
-            let rows = cost_events::window_rows(c, &o, &s, &u, who)?;
-            let facts = cost_events::run_facts(c, &o, &s, &u, who)?;
-            ua_cost::rollup(group_by, &rows, &facts)
+            let rows = cost_events::window_rows_for_tasks(c, &o, &s, &u, who, task_ids.as_deref())?;
+            let facts = cost_events::run_facts_for_tasks(c, &o, &s, &u, who, task_ids.as_deref())?;
+            let rolled = ua_cost::rollup(group_by, &rows, &facts)?;
+            Ok((rolled, task_ids))
         })
         .await?;
     out["ok"] = json!(true);
@@ -705,6 +755,13 @@ async fn rollup(ctx: ToolCtx, a: RollupArgs) -> UaResult<Value> {
     out["since"] = json!(since);
     out["until"] = json!(until);
     out["scope"] = json!(scope);
+    if let Some(tid) = task_id {
+        out["task_id"] = json!(tid);
+        out["include_descendants"] = json!(include_descendants);
+        if include_descendants && let Some(ids) = subtree_ids {
+            out["subtree_task_ids"] = json!(ids);
+        }
+    }
     Ok(out)
 }
 
@@ -773,13 +830,15 @@ pub fn register(r: &mut Registry) {
         tool(
             "cost_rollup",
             "Total recorded spend in the caller's organization over [since, until) (default: the current UTC \
-             month), grouped by org, agent, task, session, run, provider, model or billing. A caller that is \
-             not an operator sees only its own spend. Each group (and the totals) has events, runs, token \
-             counts, priced_microusd (integer micro-USD of api-billed runs), unknown_cost_runs, \
-             incomplete_runs, cost_complete (false when any run is unpriced or has an event recorded \
-             incomplete, whatever its billing) and run counts per class (priced, unknown_cost, \
-             subscription, local). A run is its principal and run_id together; classes are decided per run over \
-             its whole history.",
+             month), grouped by org, agent, task, session, run, provider, model or billing. Optional task_id \
+             restricts the rollup to one task (or its mission/epic parent_id subtree when include_descendants \
+             is true). A caller that is not an operator sees only its own spend. Each group (and the totals) \
+             has events, runs, token counts (including total_tokens = input_tokens + output_tokens; cache \
+             and reasoning counts are breakdowns already included in input/output), \
+             priced_microusd (integer micro-USD of api-billed runs), unknown_cost_runs, incomplete_runs, \
+             cost_complete (false when any run is unpriced or has an event recorded incomplete, whatever its \
+             billing) and run counts per class (priced, unknown_cost, subscription, local). A run is its \
+             principal and run_id together; classes are decided per run over its whole history.",
             rollup,
         )
         .family("cost")
@@ -788,12 +847,13 @@ pub fn register(r: &mut Registry) {
     r.add(
         tool(
             "budget_status",
-            "Evaluate configured policy.yaml budgets matching the caller's organization (and optional task_id \
-             or budget_name; operators may pass principal_id/agent_label). Returns committed_microusd, \
-             limit_microusd, effective_limit_microusd, remaining_microusd, open_run_reserve_microusd, \
-             active_override_microusd, uncovered_unknown_runs, uncovered_unknown_microusd, and state \
-             (ok | warning | exhausted) per matching budget. Fails closed (policy_unavailable) when \
-             policy_file is configured and malformed.",
+            "Evaluate configured policy.yaml budgets matching the caller's organization (and optional task_id, \
+             include_descendants for mission/epic subtrees, or budget_name; operators may pass \
+             principal_id/agent_label). Returns committed_microusd, limit_microusd, effective_limit_microusd, \
+             remaining_microusd, committed_tokens, limit_tokens, remaining_tokens, include_descendants, \
+             open_run_reserve_microusd, active_override_microusd, uncovered_unknown_runs, \
+             uncovered_unknown_microusd, and state (ok | warning | exhausted) per matching budget. Fails \
+             closed (policy_unavailable) when policy_file is configured and malformed.",
             budget_status,
         )
         .family("cost")

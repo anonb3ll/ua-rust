@@ -5,8 +5,9 @@
 //! All new SQL for worker generation rotation lives here (`sql_guard`), keys
 //! strictly on immutable ids and `org_id` (`label_key_guard`), and runs inside
 //! the caller's `BEGIN IMMEDIATE` [`WriteTx`] so board retirement, handoff
-//! sealing, generation lineage, item/run termination, credential revocation,
-//! and the `agent.session.rotated` ledger row commit or roll back atomically.
+//! sealing, generation lineage, item/run cancellation intent, credential
+//! revocation, and the `agent.session.rotated` ledger row commit or roll back
+//! atomically.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
@@ -109,7 +110,7 @@ pub struct DeliverableRef {
     pub identity: String,
 }
 
-/// Latest committed rotation pair for a task in an organization.
+/// One committed rotation pair for a task in an organization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RotatedLineage {
     pub old_session_id: String,
@@ -119,25 +120,29 @@ pub struct RotatedLineage {
     pub rotated_at: Option<String>,
 }
 
-/// Outcome of terminating a `node_dispatch` item inside a rotation transaction.
+/// Node item binding loaded to validate rotation ownership before mutating.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TerminatedNodeItem {
+pub struct NodeItemBinding {
+    pub agent: String,
+    pub agent_id: Option<String>,
+    pub task_id: Option<i64>,
+    pub run_id: Option<String>,
+}
+
+/// Outcome of cancelling a `node_dispatch` item inside a rotation transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelledNodeItem {
     pub item_id: String,
     pub node: String,
     pub agent: String,
     pub agent_id: Option<String>,
     pub task_id: Option<i64>,
     pub run_id: Option<String>,
-    pub changed: bool,
-}
-
-/// Outcome of terminating a `dispatch_runs` row inside a rotation transaction.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TerminatedDispatchRun {
-    pub run_id: String,
-    pub task_id: i64,
-    pub agent_label: String,
-    pub agent_id: Option<String>,
+    /// `"cancelled"` when a queued item moved straight to terminal, or the
+    /// preserved status (`"claimed"` when `cancel_requested = 1` was set so
+    /// the node's next heartbeat stops it).
+    pub status: String,
+    pub was_queued: bool,
     pub changed: bool,
 }
 
@@ -289,32 +294,37 @@ pub fn board_has_entries(conn: &Connection, org: &str, board_id: &str) -> UaResu
     Ok(exists != 0)
 }
 
-/// Return the latest rotated `(old_session, new_session)` pair for `task_id` in
-/// `org`. Returns `None` when the task has no rotation lineage.
-pub fn latest_rotated_session_for_task(
+/// Return recent rotated `(old_session, new_session)` pairs for `task_id` in
+/// `org`, ordered newest-first by rotation time (`p.ended_at DESC`,
+/// `c.started_at DESC`, `c.id DESC`). Callers filter through `recover_note`
+/// so a task changing hands across agents never hides the newer agent's
+/// handoff behind an earlier agent's higher generation count.
+pub fn rotated_sessions_for_task(
     conn: &Connection,
     org: &str,
     task_id: i64,
-) -> UaResult<Option<RotatedLineage>> {
-    Ok(conn
-        .query_row(
-            "SELECT p.id, c.id, p.generation, c.generation, p.ended_at \
-             FROM agent_sessions p \
-             JOIN agent_sessions c ON c.parent_session_id = p.id AND c.org_id = p.org_id \
-             WHERE p.org_id = ?1 AND p.task_id = ?2 \
-             ORDER BY c.generation DESC, c.started_at DESC, c.id DESC LIMIT 1",
-            params![org, task_id],
-            |r| {
-                Ok(RotatedLineage {
-                    old_session_id: r.get(0)?,
-                    new_session_id: r.get(1)?,
-                    old_generation: r.get(2)?,
-                    new_generation: r.get(3)?,
-                    rotated_at: r.get(4)?,
-                })
-            },
-        )
-        .optional()?)
+    limit: usize,
+) -> UaResult<Vec<RotatedLineage>> {
+    let mut stmt = conn.prepare(
+        "SELECT p.id, c.id, p.generation, c.generation, p.ended_at \
+         FROM agent_sessions p \
+         JOIN agent_sessions c ON c.parent_session_id = p.id AND c.org_id = p.org_id \
+         WHERE p.org_id = ?1 AND p.task_id = ?2 \
+         ORDER BY p.ended_at DESC, c.started_at DESC, c.id DESC \
+         LIMIT ?3",
+    )?;
+    let rows = stmt
+        .query_map(params![org, task_id, limit as i64], |r| {
+            Ok(RotatedLineage {
+                old_session_id: r.get(0)?,
+                new_session_id: r.get(1)?,
+                old_generation: r.get(2)?,
+                new_generation: r.get(3)?,
+                rotated_at: r.get(4)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 /// Return the ids of any pending `draft` handoff notes on `session_id` in `org`.
@@ -325,47 +335,6 @@ pub fn pending_draft_note_ids(conn: &Connection, org: &str, session_id: &str) ->
     )?;
     let ids = stmt.query_map(params![org, session_id], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
     Ok(ids)
-}
-
-/// Return the ids of any pending `sealed` or `assigned` handoff notes on
-/// `session_id` in `org`.
-pub fn pending_sealed_note_ids(conn: &Connection, org: &str, session_id: &str) -> UaResult<Vec<i64>> {
-    let mut stmt = conn.prepare(
-        "SELECT id FROM session_handoff_notes \
-         WHERE org_id = ?1 AND session_id = ?2 AND state IN ('sealed','assigned') ORDER BY id",
-    )?;
-    let ids = stmt.query_map(params![org, session_id], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
-    Ok(ids)
-}
-
-/// Discard a draft handoff note inside a rotation transaction.
-pub fn discard_draft_note(tx: &WriteTx<'_>, org: &str, note_id: i64, now: &str) -> UaResult<bool> {
-    let n = tx.execute(
-        "UPDATE session_handoff_notes SET state = 'discarded', updated_at = ?3 \
-         WHERE id = ?1 AND org_id = ?2 AND state = 'draft'",
-        params![note_id, org, now],
-    )?;
-    Ok(n == 1)
-}
-
-/// Supersede a sealed or assigned handoff note inside a rotation transaction.
-pub fn supersede_note(tx: &WriteTx<'_>, org: &str, note_id: i64, now: &str) -> UaResult<bool> {
-    let n = tx.execute(
-        "UPDATE session_handoff_notes SET state = 'superseded', updated_at = ?3 \
-         WHERE id = ?1 AND org_id = ?2 AND state IN ('sealed','assigned')",
-        params![note_id, org, now],
-    )?;
-    Ok(n == 1)
-}
-
-/// Seal an existing draft handoff note inside a rotation transaction.
-pub fn seal_draft_note(tx: &WriteTx<'_>, org: &str, note_id: i64, now: &str) -> UaResult<bool> {
-    let n = tx.execute(
-        "UPDATE session_handoff_notes SET state = 'sealed', sealed_at = ?3, updated_at = ?3 \
-         WHERE id = ?1 AND org_id = ?2 AND state = 'draft'",
-        params![note_id, org, now],
-    )?;
-    Ok(n == 1)
 }
 
 /// Insert a new handoff note directly in `sealed` state for a rotation commit.
@@ -404,15 +373,7 @@ pub fn insert_sealed_rotation_note(
     Ok(tx.last_insert_rowid())
 }
 
-/// Node item binding loaded to validate rotation ownership before mutating.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NodeItemBinding {
-    pub agent: String,
-    pub agent_id: Option<String>,
-    pub task_id: Option<i64>,
-}
-
-/// Load a `node_dispatch` item's `(agent, agent_id, task_id)` binding in `org`.
+/// Load a `node_dispatch` item's `(agent, agent_id, task_id, run_id)` binding in `org`.
 pub fn load_node_item_binding(
     conn: &Connection,
     org: &str,
@@ -420,24 +381,74 @@ pub fn load_node_item_binding(
 ) -> UaResult<Option<NodeItemBinding>> {
     Ok(conn
         .query_row(
-            "SELECT agent, agent_id, task_id FROM node_dispatch WHERE id = ?1 AND org_id = ?2",
+            "SELECT agent, agent_id, task_id, run_id FROM node_dispatch WHERE id = ?1 AND org_id = ?2",
             params![item_id, org],
-            |r| Ok(NodeItemBinding { agent: r.get(0)?, agent_id: r.get(1)?, task_id: r.get(2)? }),
+            |r| {
+                Ok(NodeItemBinding {
+                    agent: r.get(0)?,
+                    agent_id: r.get(1)?,
+                    task_id: r.get(2)?,
+                    run_id: r.get(3)?,
+                })
+            },
         )
         .optional()?)
 }
 
-/// Load a `node_dispatch` item in `org` and transition it to terminal
-/// `cancelled` (`cancel_requested = 1`, `completed_at = now`,
-/// `lease_expires_at = NULL`) so `node_session_credential` can never re-mint
-/// a credential for Gen N's item. Returns `None` if `item_id` does not exist
-/// in `org`.
-pub fn terminate_node_item_for_rotation(
+/// Return all live (`queued` or `claimed`) `node_dispatch` items in `org` bound
+/// to `task_id` and `agent_id`, oldest first. Keys strictly on immutable ids.
+pub fn live_node_items_for_task_agent(
+    conn: &Connection,
+    org: &str,
+    task_id: i64,
+    agent_id: &str,
+) -> UaResult<Vec<(String, Option<String>)>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, run_id FROM node_dispatch \
+         WHERE org_id = ?1 AND task_id = ?2 AND agent_id = ?3 AND status IN ('queued','claimed') \
+         ORDER BY created_at, id",
+    )?;
+    let rows = stmt
+        .query_map(params![org, task_id, agent_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Return all live (`claimed`, `launched`, `running`) `dispatch_runs` rows in
+/// `org` bound to `task_id` and `agent_id`, oldest first. Keys strictly on
+/// immutable ids.
+pub fn live_dispatch_runs_for_task_agent(
+    conn: &Connection,
+    org: &str,
+    task_id: i64,
+    agent_id: &str,
+) -> UaResult<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT run_id FROM dispatch_runs \
+         WHERE org_id = ?1 AND task_id = ?2 AND agent_id = ?3 \
+           AND state IN ('claimed','launched','running') \
+         ORDER BY created_at, run_id",
+    )?;
+    let rows =
+        stmt.query_map(params![org, task_id, agent_id], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Cancel a `node_dispatch` item in `org` for session rotation:
+/// - `queued`: transitions immediately to `status = 'cancelled'`,
+///   `cancel_requested = 1`, `completed_at = now`, `lease_expires_at = NULL`.
+/// - `claimed`: sets `cancel_requested = 1` and keeps `status = 'claimed'` so
+///   the node's next heartbeat sees the item in its cancel list and stops the
+///   running process (while `node_session_credential` already refuses to mint
+///   for any item with `cancel_requested = 1`).
+///
+/// Returns `None` if `item_id` does not exist in `org`.
+pub fn cancel_node_item_for_rotation(
     tx: &WriteTx<'_>,
     org: &str,
     item_id: &str,
     now: &str,
-) -> UaResult<Option<TerminatedNodeItem>> {
+) -> UaResult<Option<CancelledNodeItem>> {
     struct NodeItemRow {
         node: String,
         agent: String,
@@ -445,10 +456,11 @@ pub fn terminate_node_item_for_rotation(
         task_id: Option<i64>,
         run_id: Option<String>,
         status: String,
+        cancel_requested: bool,
     }
     let row: Option<NodeItemRow> = tx
         .query_row(
-            "SELECT node, agent, agent_id, task_id, run_id, status \
+            "SELECT node, agent, agent_id, task_id, run_id, status, cancel_requested \
              FROM node_dispatch WHERE id = ?1 AND org_id = ?2",
             params![item_id, org],
             |r| {
@@ -459,6 +471,7 @@ pub fn terminate_node_item_for_rotation(
                     task_id: r.get(3)?,
                     run_id: r.get(4)?,
                     status: r.get(5)?,
+                    cancel_requested: r.get::<_, i64>(6)? != 0,
                 })
             },
         )
@@ -466,114 +479,44 @@ pub fn terminate_node_item_for_rotation(
     let Some(row) = row else {
         return Ok(None);
     };
-    let changed = if matches!(row.status.as_str(), "queued" | "claimed") {
-        let n = tx.execute(
-            "UPDATE node_dispatch \
-             SET status = 'cancelled', cancel_requested = 1, completed_at = ?3, \
-                 lease_expires_at = NULL, updated_at = ?3 \
-             WHERE id = ?1 AND org_id = ?2 AND status IN ('queued','claimed')",
-            params![item_id, org, now],
-        )?;
-        n == 1
-    } else {
-        false
+    let (new_status, was_queued, changed) = match row.status.as_str() {
+        "queued" => {
+            let n = tx.execute(
+                "UPDATE node_dispatch \
+                 SET status = 'cancelled', cancel_requested = 1, completed_at = ?3, \
+                     lease_expires_at = NULL, updated_at = ?3 \
+                 WHERE id = ?1 AND org_id = ?2 AND status = 'queued'",
+                params![item_id, org, now],
+            )?;
+            ("cancelled".to_string(), true, n == 1)
+        }
+        "claimed" => {
+            let changed = if !row.cancel_requested {
+                let n = tx.execute(
+                    "UPDATE node_dispatch \
+                     SET cancel_requested = 1, updated_at = ?3 \
+                     WHERE id = ?1 AND org_id = ?2 AND status = 'claimed'",
+                    params![item_id, org, now],
+                )?;
+                n == 1
+            } else {
+                false
+            };
+            ("claimed".to_string(), false, changed)
+        }
+        other => (other.to_string(), false, false),
     };
-    Ok(Some(TerminatedNodeItem {
+    Ok(Some(CancelledNodeItem {
         item_id: item_id.to_string(),
         node: row.node,
         agent: row.agent,
         agent_id: row.agent_id,
         task_id: row.task_id,
         run_id: row.run_id,
+        status: new_status,
+        was_queued,
         changed,
     }))
-}
-
-/// Load a `dispatch_runs` row in `org`, transition any live state to terminal
-/// `cancelled` (`termination_outcome = 'confirmed'`,
-/// `failure_reason = 'session_rotated'`), and raise a run-scoped halt in
-/// `dispatch_run_halts` so `dispatch::credential::mint_for_run` can never
-/// re-mint a credential for Gen N's run and the task's live slot is freed for
-/// Gen N+1. Returns `None` if `run_id` does not exist in `org`.
-pub fn terminate_dispatch_run_for_rotation(
-    tx: &WriteTx<'_>,
-    org: &str,
-    run_id: &str,
-    actor: &str,
-    now: &str,
-) -> UaResult<Option<TerminatedDispatchRun>> {
-    let row: Option<(i64, String, Option<String>, String)> = tx
-        .query_row(
-            "SELECT task_id, agent_label, agent_id, state \
-             FROM dispatch_runs WHERE run_id = ?1 AND org_id = ?2",
-            params![run_id, org],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
-    let Some((task_id, agent_label, agent_id, state)) = row else {
-        return Ok(None);
-    };
-    let changed = if matches!(state.as_str(), "claimed" | "launched" | "running") {
-        let n = tx.execute(
-            "UPDATE dispatch_runs \
-             SET state = 'cancelled', termination_outcome = 'confirmed', \
-                 failure_reason = 'session_rotated', failure_class = 'rotation', \
-                 cancelled_by = ?4, lease_expires_at = NULL, ended_at = ?3, updated_at = ?3 \
-             WHERE run_id = ?1 AND org_id = ?2 AND state IN ('claimed','launched','running')",
-            params![run_id, org, now, actor],
-        )?;
-        n == 1
-    } else {
-        false
-    };
-    let _ = crate::dispatch_halt::raise_run_halt(tx, org, run_id, "session_rotated", actor, now)?;
-    Ok(Some(TerminatedDispatchRun { run_id: run_id.to_string(), task_id, agent_label, agent_id, changed }))
-}
-
-/// Append a rotation-triggered `agent.lifecycle.handoff` event in the affected
-/// session's organization partition.
-pub fn append_rotation_handoff_event(
-    tx: &mut WriteTx<'_>,
-    org: &str,
-    session_id: &str,
-    originator: &str,
-    payload: Value,
-) -> UaResult<()> {
-    ledger::append(
-        tx,
-        EventInput {
-            episode_id: Some(session_id.to_string()),
-            ..EventInput::new(org, "agent.lifecycle.handoff", payload).by(originator)
-        },
-    )?;
-    Ok(())
-}
-
-/// Append a `hub.session_credential.revoked` event in the affected credential's
-/// organization partition during a rotation sweep.
-pub fn append_rotation_credential_revoked_event(
-    tx: &mut WriteTx<'_>,
-    org: &str,
-    originator: &str,
-    credential_id: &str,
-    kind: &str,
-    reason: &str,
-) -> UaResult<()> {
-    ledger::append(
-        tx,
-        EventInput::new(
-            org,
-            "hub.session_credential.revoked",
-            json!({
-                "org_id": org,
-                "credential_id": credential_id,
-                "kind": kind,
-                "reason": reason,
-            }),
-        )
-        .by(originator),
-    )?;
-    Ok(())
 }
 
 /// Append the structured `agent.session.rotated` ledger row inside `tx` in
