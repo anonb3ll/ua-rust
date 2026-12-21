@@ -114,8 +114,8 @@ jobs:
 
   # Workspace test gate (#2879, promoted by #3182): the nextest passes are
   # split four ways (`--partition count:K/4`) for both feature modes in every
-  # shard, with doc tests in shard 4. `check-shards` is the gate name the
-  # landing gate requires; `check` runs only lint, fmt, feature builds and doc tests
+  # shard. `check-shards` is the gate name the landing gate requires; `check`
+  # runs only lint, fmt, feature builds and the workspace doc tests,
   # so a landing no longer waits on two serial full nextest runs (~3h) while
   # the shards finish in ~25 minutes. Coverage is identical to the old serial
   # runs, and `check-shard-coverage` proves the partition is exact.
@@ -130,7 +130,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       # Free ~25+ GB of unused preinstalled toolchains before building two
-      # nextest profiles plus shard 4's workspace doc tests (os error 28, #3093).
+      # nextest profiles (os error 28, #3093). Doc tests run only in `check`:
+      # a third build here overflowed the disk again (#3199).
       - name: Free runner disk
         run: |
           df -h /
@@ -173,8 +174,6 @@ jobs:
           path: shard-lists/
       - run: cargo nextest run --workspace --no-tests=pass --partition count:${{ matrix.shard }}/4
       - run: cargo nextest run --workspace --no-tests=pass --no-default-features --partition count:${{ matrix.shard }}/4
-      - if: matrix.shard == 4
-        run: cargo test --workspace --doc
       # What the pilot is for: whether four shards, cold or warm, beat one
       # warm `check`. Per-step times are also in the job API.
       - name: Record wall time and cache state
@@ -190,7 +189,7 @@ jobs:
   # The four partitions select exactly the whole workspace test list in each
   # mode: each mode's shard lists are disjoint and their union is the full
   # list. Doc tests are outside this comparison (`nextest list` does not see
-  # them); shard 4 runs them whole, as `check` also does.
+  # them); the required `check` job runs them whole.
   check-shard-coverage:
     needs: check-shard
     if: ${{ !cancelled() }}
