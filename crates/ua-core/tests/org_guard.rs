@@ -147,6 +147,10 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // `ua_store::board::insert_with_event` (task #3192): `agent.board.posted`
     // carries the organization of the `board_entries` row it pairs with.
     ("ua-store/src/board.rs", "org", 1),
+    // `ua_store::sessions` (task #3194): rotation ledger events
+    // (`agent.session.rotated`, `agent.lifecycle.handoff`,
+    // `hub.session_credential.revoked`) carry the affected session's org.
+    ("ua-store/src/sessions.rs", "org", 3),
     // `ua_cost::record` (task #3077): `agent.cost.recorded` carries the
     // organization of the `cost_events` row it pairs with.
     ("ua-cost/src/record.rs", "org", 1),

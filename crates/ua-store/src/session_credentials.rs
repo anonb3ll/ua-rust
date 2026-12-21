@@ -101,3 +101,54 @@ pub fn revoke_dispatch_credential(
     )?;
     Ok(n == 1)
 }
+
+/// Active session credential metadata bound to a `(org_id, task_id, agent_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveTaskCredential {
+    pub credential_id: String,
+    pub kind: String,
+    pub item_id: String,
+    pub run_id: Option<String>,
+}
+
+/// Return all active (not revoked) session credentials in `org` bound to
+/// `task_id` and `agent_id`, oldest first. Keys strictly on immutable ids.
+pub fn active_credentials_for_task_agent(
+    c: &Connection,
+    org: &str,
+    task_id: i64,
+    agent_id: &str,
+) -> UaResult<Vec<ActiveTaskCredential>> {
+    let mut stmt = c.prepare(
+        "SELECT credential_id, kind, item_id, run_id \
+         FROM session_credentials \
+         WHERE org_id = ?1 AND task_id = ?2 AND agent_id = ?3 AND revoked_at IS NULL \
+         ORDER BY issued_at, credential_id",
+    )?;
+    let rows = stmt.query_map(params![org, task_id, agent_id], |r| {
+        Ok(ActiveTaskCredential {
+            credential_id: r.get(0)?,
+            kind: r.get(1)?,
+            item_id: r.get(2)?,
+            run_id: r.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Revoke any active session credential (node or dispatch) `credential_id` in
+/// `org` at `ts` for `reason`. Returns `true` if a row was revoked.
+pub fn revoke_credential(
+    c: &Connection,
+    org: &str,
+    credential_id: &str,
+    ts: &str,
+    reason: &str,
+) -> UaResult<bool> {
+    let n = c.execute(
+        "UPDATE session_credentials SET revoked_at = ?3, revoke_reason = ?4 \
+         WHERE org_id = ?1 AND credential_id = ?2 AND revoked_at IS NULL",
+        params![org, credential_id, ts, reason],
+    )?;
+    Ok(n == 1)
+}

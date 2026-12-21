@@ -1,8 +1,9 @@
 # Team Gist Board, Generation Rotation, and Event-Driven Steering (Design)
 
 > **Status.** Design for epic #3191 (four ordered slices: #3192, #3193, #3194,
-> #3195). Slice 1 (#3192, Mission Gist Board) is implemented alongside this
-> document. Slices 2–4 are queued as independent follow-up tasks.
+> #3195). Slice 1 (#3192, Mission Gist Board) and Slice 3 (#3194, Atomic Worker
+> Generation Rotation) are implemented; remaining slices are tracked as
+> independent follow-up tasks.
 
 ## 1. Purpose
 
@@ -246,21 +247,63 @@ three targeted extensions without adding a new metering daemon:
 
 ## 5. Slice 3: Atomic Worker Generation Rotation (#3194)
 
-Compose existing continuity and credential primitives into a single governed
-`session_rotate` transition (or `coordination_manage` action):
+Compose existing continuity, mission board, lineage, and credential primitives
+into a single governed `coordination_manage(action="session_rotate")` transition
+backed by schema part `sessions.v2.lineage` (`ua_store::sessions`):
 
-1. **Preconditions:** Caller owns the active session (or holds org operator /
-   lifecycle authority), and the session belongs to the caller's organization.
-2. **Atomic commit (`BEGIN IMMEDIATE`):**
-   - Append a `RETIRE` entry to the task/mission board (if one exists).
-   - Seal a session handoff referencing the current workflow head and latest
-     deliverable revision.
-   - Revoke the retiring generation's `uas_...` session credential immediately.
-   - Record generation lineage (`parent_session_id`, `generation = N + 1`) and
-     append `agent.session.rotated` to `event_log`.
-3. **Replacement wake:** Mint a fresh `uas_...` credential scoped to the same
-   task/org and queue a clean dispatch or `/api/node/wake` preloaded with
-   `session_packet` (workflow capsule + compressed mission board).
+1. **Schema (`sessions.v2.lineage`):** Additive `parent_session_id TEXT
+   REFERENCES agent_sessions(id)` and `generation INTEGER NOT NULL DEFAULT 1
+   CHECK (generation >= 1)` columns on `agent_sessions`, an org-scoped
+   `idx_agent_sessions_parent` index, self-parenting refusal triggers
+   (`agent_sessions_parent_not_self_insert` / `_update`), and cross-organization
+   parent refusal triggers (`agent_sessions_org_parent_session` / `_update`).
+2. **Preconditions and authorization:**
+   - Caller must be a full verified agent owning the active session (matched by
+     immutable `agent_id` when present) or hold organization `Operator` /
+     `LifecycleOperator` authority, in the session's own organization (foreign
+     sessions answer `not_found`).
+   - `Profile::Research` is explicitly refused (`profile_denied`), and
+     `uas_...` session credentials are refused in v1
+     (`session_credential_forbidden`) so `SessionGrant` is never widened.
+   - Any explicitly named `item_id` or `run_id` is verified to exist in the
+     caller's organization and match the rotating session's agent and task.
+3. **Atomic commit (`BEGIN IMMEDIATE`):**
+   - Append a `RETIRE` gist to the task/mission board (when `board_id` is given
+     or `task:<task_id>` already has entries).
+   - Seal a session handoff note (either sealing an existing draft `note_id` on
+     that session or creating and sealing a new handoff note anchored to the
+     task's `task_workflow.head_sha` and latest `deliverable_revisions` row,
+     superseding any prior sealed/assigned note).
+   - Close generation `N` (`status = 'completed'`, `exit_status = 'rotated'`)
+     and insert generation `N + 1` (`status = 'starting'`,
+     `parent_session_id = gen_n`, `generation = N + 1`) while preserving task
+     claim ownership (`tasks.claimed_by` / `claimed_by_id`, `status = 'doing'`).
+   - Transition generation `N`'s bound `node_dispatch` item to terminal
+     `cancelled` (`cancel_requested = 1`, `lease_expires_at = NULL`, dropping
+     open follow-ups) and/or transition generation `N`'s bound `dispatch_runs`
+     row to terminal `cancelled` (`termination_outcome = 'confirmed'`,
+     `failure_reason = 'session_rotated'`) with a `dispatch_run_halts` row so
+     neither `node_session_credential` nor `mint_for_run` can re-mint for
+     generation `N`, and immediately revoke all active generation-`N` `uas_...`
+     credentials with `revoke_reason = "session_rotated"`.
+   - Append `agent.session.rotated` to the organization's ledger partition with
+     strictly structured ids, generation integers, counts, and hex digests
+     (clear export allow-list in `ua-store::evidence_bundle::export_schema`,
+     zero free text or credentials).
+4. **Post-commit and generation `N + 1` resume:**
+   - Any live local dispatch supervisor for a terminated run receives a
+     best-effort process-group kill signal after commit (failures are logged
+     with `run_id` and outcome only, never reverting the rotation or logging
+     credentials).
+   - `session_rotate` never mints, stores, logs, or returns a plaintext
+     `uas_...` token; generation `N + 1`'s runner mints its fresh credential
+     through the existing `node_session_credential` or `mint_for_run` paths.
+   - Because `SessionGrant::narrow` forbids `session_id` on `session_packet`
+     for `uas_...` credentials, `session_packet` (when `session_id` is omitted
+     on a rotated task) resolves the latest rotated parent session's sealed
+     handoff note through `recover_note`'s visibility rules (inaccessible to
+     other same-org agents; omitted for unrotated tasks; kept inside
+     `PACKET_BYTE_LIMIT`).
 
 ---
 
