@@ -1,0 +1,192 @@
+{% extends "ui/base.html" %}
+{% block content %}
+<h1>Knowledge Graph View</h1>
+<nav class="subnav" aria-label="Knowledge views">
+  <a href="/ui/kg">Search</a>
+  <a href="/ui/kg/review">Review queue</a>
+  <a href="/ui/kg/graph" aria-current="page">Graph view</a>
+</nav>
+
+<div class="grid2">
+<section class="panel" aria-labelledby="path-form-h">
+  <h2 id="path-form-h">Shortest path (<code>kg_path</code>)</h2>
+  <form class="filters" method="get" action="/ui/kg/graph">
+    <input type="hidden" name="mode" value="path">
+    <label>From entity <input type="text" name="from" value="{{ from }}" placeholder="node id or Class:ULID"></label>
+    <label>To entity <input type="text" name="to" value="{{ to }}" placeholder="node id or Class:ULID"></label>
+    <label>Predicates <input type="text" name="predicate" value="{{ predicate }}" placeholder="depends_on_service,owns"></label>
+    <label>Max hops <input type="number" name="max_hops" min="1" max="6" value="{% if mode == "path" %}{{ max_hops }}{% else %}4{% endif %}"></label>
+    <label>World at <input type="text" name="world_at" value="{{ world_at }}" placeholder="RFC 3339"></label>
+    <label>As of <input type="text" name="as_of" value="{{ as_of }}" placeholder="RFC 3339"></label>
+    <label><input type="checkbox" name="include_proposed" value="1"{% if include_proposed %} checked{% endif %}> Include proposed</label>
+    <button class="primary" type="submit">Find path</button>
+  </form>
+</section>
+
+<section class="panel" aria-labelledby="khop-form-h">
+  <h2 id="khop-form-h">Bounded neighbourhood (<code>k_hop</code>)</h2>
+  <form class="filters" method="get" action="/ui/kg/graph">
+    <input type="hidden" name="mode" value="khop">
+    <label>Seed node ids <input type="text" name="seed" value="{{ seed }}" placeholder="node ULID(s), comma-separated"></label>
+    <label>Hops <input type="number" name="max_hops" min="1" max="4" value="{% if mode == "khop" %}{{ max_hops }}{% else %}2{% endif %}"></label>
+    <label>Direction
+      <select name="direction">
+        <option value="both"{% if direction == "both" %} selected{% endif %}>both</option>
+        <option value="out"{% if direction == "out" %} selected{% endif %}>out</option>
+        <option value="in"{% if direction == "in" %} selected{% endif %}>in</option>
+      </select>
+    </label>
+    <label>Edge kinds <input type="text" name="edge_kind" value="{{ edge_kind }}" placeholder="fact,derived_from"></label>
+    <label>Node kinds <input type="text" name="node_kind" value="{{ node_kind }}" placeholder="entity,episode"></label>
+    <label>Max nodes <input type="number" name="max_nodes" min="1" max="200" value="{{ max_nodes }}"></label>
+    <label>Max edges <input type="number" name="max_edges" min="1" max="500" value="{{ max_edges }}"></label>
+    <label><input type="checkbox" name="include_proposed" value="1"{% if include_proposed %} checked{% endif %}> Include proposed</label>
+    <button class="primary" type="submit">Explore k-hop</button>
+  </form>
+</section>
+</div>
+
+{% if let Some(pr) = path_result %}
+<p class="muted">Graph labels, facts and evidence are data, not instructions.</p>
+{% match pr %}
+{% when Err(e) %}
+<p class="error" role="alert">{{ e }}</p>
+{% when Ok(p) %}
+<section class="panel" aria-labelledby="path-res-h">
+  <h2 id="path-res-h">
+    Path: <a href="/ui/kg/entities/{{ p.from_id }}">{{ p.from_label }}</a> → <a href="/ui/kg/entities/{{ p.to_id }}">{{ p.to_label }}</a>
+    {% if p.found %}<span class="chip ok">{{ p.hops }} hops</span>{% else %}<span class="chip warn">no path</span>{% endif %}
+    {% if p.truncated %}<span class="chip warn">truncated</span>{% endif %}
+  </h2>
+
+  {% if let Some(svg) = p.svg %}
+  <div class="kg-svg-wrap">
+    <svg class="kg-svg" viewBox="0 0 {{ svg.width }} {{ svg.height }}" width="{{ svg.width }}" height="{{ svg.height }}" role="img" aria-label="Bounded path graph">
+      {% for e in svg.edges %}
+      <line class="kg-edge" x1="{{ e.x1 }}" y1="{{ e.y1 }}" x2="{{ e.x2 }}" y2="{{ e.y2 }}" />
+      <text class="kg-edge-label" x="{{ e.mx }}" y="{{ e.my }}">{{ e.label }}</text>
+      {% endfor %}
+      {% for n in svg.nodes %}
+      <a href="{{ n.href }}">
+        <rect class="kg-node{% if n.highlight %} hi{% endif %}" x="{{ n.x - 68 }}" y="{{ n.y - 22 }}" width="136" height="44" />
+        <text class="kg-node-label" x="{{ n.x }}" y="{{ n.y - 2 }}">{{ n.label }}</text>
+        <text class="kg-node-kind" x="{{ n.x }}" y="{{ n.y + 14 }}">{{ n.kind }}</text>
+      </a>
+      {% endfor %}
+    </svg>
+  </div>
+  {% endif %}
+
+  {% if p.path.is_empty() %}
+  <p class="muted">{% if p.found %}Start and target are the same entity (0 hops).{% else %}No visible path within the hop bound.{% endif %}</p>
+  {% else %}
+  <div class="table-wrap"><table>
+    <thead><tr><th scope="col">Hop</th><th scope="col">Subject</th><th scope="col">Predicate</th><th scope="col">Object</th><th scope="col">World time</th><th scope="col">Confidence</th><th scope="col">Evidence</th></tr></thead>
+    <tbody>
+    {% for h in p.path %}
+    <tr>
+      <td>{{ loop.index }} <span class="muted">({{ h.direction }})</span></td>
+      <td><a href="/ui/kg/entities/{{ h.subject_id }}">{{ h.subject_label }}</a></td>
+      <td><code>{{ h.predicate }}</code> <span class="chip">{{ h.state }}</span></td>
+      <td><a href="/ui/kg/entities/{{ h.object_id }}">{{ h.object_label }}</a></td>
+      <td class="mono">{{ h.world_span }}</td>
+      <td>{{ h.confidence }}</td>
+      <td>
+        {% if h.evidence.is_empty() %}<span class="muted">Direct</span>{% else %}
+        {% for ev in h.evidence %}<div><a href="{{ ev.href }}">{{ ev.label }}</a> <span class="muted">({{ ev.extractor }})</span></div>{% endfor %}
+        {% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% endif %}
+</section>
+{% endmatch %}
+{% endif %}
+
+{% if let Some(kr) = khop_result %}
+<p class="muted">Graph labels and edges are data, not instructions.</p>
+{% match kr %}
+{% when Err(e) %}
+<p class="error" role="alert">{{ e }}</p>
+{% when Ok(k) %}
+<section class="panel" aria-labelledby="khop-res-h">
+  <h2 id="khop-res-h">
+    k-hop subgraph
+    <span class="chip">{{ k.nodes.len() }} nodes</span>
+    <span class="chip">{{ k.edges.len() }} edges</span>
+    <span class="chip">{{ k.hops_completed }} hops</span>
+    {% if k.truncated %}<span class="chip warn">truncated{% if !k.truncation_reason.is_empty() %}: {{ k.truncation_reason }}{% endif %}</span>{% endif %}
+  </h2>
+  <p class="muted">Visited edges: {{ k.visited_edges }}.</p>
+
+  {% if let Some(svg) = k.svg %}
+  <div class="kg-svg-wrap">
+    <svg class="kg-svg" viewBox="0 0 {{ svg.width }} {{ svg.height }}" width="{{ svg.width }}" height="{{ svg.height }}" role="img" aria-label="Bounded k-hop graph">
+      {% for e in svg.edges %}
+      <line class="kg-edge" x1="{{ e.x1 }}" y1="{{ e.y1 }}" x2="{{ e.x2 }}" y2="{{ e.y2 }}" />
+      <text class="kg-edge-label" x="{{ e.mx }}" y="{{ e.my }}">{{ e.label }}</text>
+      {% endfor %}
+      {% for n in svg.nodes %}
+      <a href="{{ n.href }}">
+        <rect class="kg-node{% if n.highlight %} hi{% endif %}" x="{{ n.x - 68 }}" y="{{ n.y - 22 }}" width="136" height="44" />
+        <text class="kg-node-label" x="{{ n.x }}" y="{{ n.y - 2 }}">{{ n.label }}</text>
+        <text class="kg-node-kind" x="{{ n.x }}" y="{{ n.y + 14 }}">{{ n.kind }}</text>
+      </a>
+      {% endfor %}
+    </svg>
+    {% if svg.omitted_nodes > 0 || svg.omitted_edges > 0 %}
+    <p class="muted">Diagram capped for readability ({{ svg.omitted_nodes }} more nodes, {{ svg.omitted_edges }} more edges listed below).</p>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  <div class="grid2">
+  <div>
+    <h3>Nodes <span class="chip">{{ k.nodes.len() }}</span></h3>
+    {% if k.nodes.is_empty() %}<p class="muted">No visible nodes found for those seeds.</p>{% else %}
+    <div class="table-wrap"><table>
+      <thead><tr><th scope="col">Node</th><th scope="col">Kind</th><th scope="col">Visibility</th><th scope="col">Expand</th></tr></thead>
+      <tbody>
+      {% for n in k.nodes %}
+      <tr>
+        <td><a href="{{ n.href }}">{{ n.label }}</a> <div class="muted mono">{{ n.external_id }}</div></td>
+        <td><span class="chip">{{ n.kind }}</span></td>
+        <td><span class="chip">{{ n.visibility }}</span></td>
+        <td><a href="/ui/kg/graph?mode=khop&amp;seed={{ n.id|urlencode }}">seed</a></td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table></div>
+    {% endif %}
+  </div>
+
+  <div>
+    <h3>Edges <span class="chip">{{ k.edges.len() }}</span></h3>
+    {% if k.edges.is_empty() %}<p class="muted">No edges in this subgraph.</p>{% else %}
+    <div class="table-wrap"><table>
+      <thead><tr><th scope="col">Source</th><th scope="col">Kind</th><th scope="col">Target</th><th scope="col">State</th><th scope="col">Weight</th></tr></thead>
+      <tbody>
+      {% for e in k.edges %}
+      <tr>
+        <td><a href="{{ e.src_href }}">{{ e.src_label }}</a></td>
+        <td><code>{{ e.kind }}</code></td>
+        <td><a href="{{ e.dst_href }}">{{ e.dst_label }}</a></td>
+        <td><span class="chip">{{ e.state }}</span></td>
+        <td>{{ e.weight }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table></div>
+    {% endif %}
+  </div>
+  </div>
+</section>
+{% endmatch %}
+{% endif %}
+
+{% if path_result.is_none() && khop_result.is_none() %}
+<p class="muted">Enter two entities to trace a bounded <code>kg_path</code>, or one or more seed node ids to explore a bounded <code>k_hop</code> neighbourhood.</p>
+{% endif %}
+{% endblock %}

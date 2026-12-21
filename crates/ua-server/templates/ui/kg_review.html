@@ -1,0 +1,176 @@
+{% extends "ui/base.html" %}
+{% block content %}
+<h1>Knowledge Review Queue</h1>
+<nav class="subnav" aria-label="Knowledge views">
+  <a href="/ui/kg">Search</a>
+  <a href="/ui/kg/review" aria-current="page">Review queue</a>
+  <a href="/ui/kg/graph">Graph view</a>
+</nav>
+<p class="muted">Proposed facts, merge candidates, contradictions and draft definitions are untrusted data until reviewed.</p>
+
+{% match queue %}
+{% when Err(e) %}
+<p class="error" role="alert">{{ e }}</p>
+{% when Ok(q) %}
+
+<section class="panel" aria-labelledby="pf-h">
+  <h2 id="pf-h">Proposed facts <span class="chip">{{ q.proposed_facts_label }}</span></h2>
+  {% if q.proposed_facts.is_empty() %}
+  <p class="muted">No proposed facts waiting for review.</p>
+  {% else %}
+  {% for f in q.proposed_facts %}
+  <article class="panel" id="fact-{{ f.id }}">
+    <h3>
+      <a href="/ui/kg/entities/{{ f.subject_id }}">{{ f.subject_label }}</a>
+      <code>{{ f.predicate }}</code>
+      {% if !f.object_id.is_empty() %}
+        <a href="/ui/kg/entities/{{ f.object_id }}">{{ f.object_label }}</a>
+      {% else %}
+        <code>{{ f.literal_value }}</code>
+      {% endif %}
+      <span class="chip warn">{{ f.kind }}</span>
+    </h3>
+    <p class="muted">
+      Fact <code class="mono">{{ f.id }}</code> ·
+      Confidence {{ f.confidence }} ·
+      World time <span class="mono">{{ f.world_span }}</span> ·
+      Asserted by <strong>{{ f.asserted_by }}</strong>
+    </p>
+    {% if !f.sources.is_empty() %}
+    <div>
+      {% for s in f.sources %}
+      <div>
+        <a href="{{ s.href }}">{{ s.label }}</a>
+        <span class="muted">({{ s.extractor }}, conf {{ s.confidence }})</span>
+        {% if !s.span.is_empty() %}<details><summary>Span</summary><pre>{{ s.span }}</pre></details>{% endif %}
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+    <form class="inline" method="post" action="/ui/kg/review/facts/{{ f.id }}">
+      <input type="hidden" name="_csrf" value="{{ page.csrf }}">
+      <label>Reason <input type="text" name="reason" maxlength="500" autocomplete="off"></label>
+      <button class="primary" type="submit" name="decision" value="accept">Accept</button>
+      <button class="danger" type="submit" name="decision" value="reject">Reject</button>
+    </form>
+  </article>
+  {% endfor %}
+  {% endif %}
+</section>
+
+<section class="panel" aria-labelledby="pm-h">
+  <h2 id="pm-h">Proposed merges <span class="chip">{{ q.proposed_merges_label }}</span></h2>
+  {% if q.proposed_merges.is_empty() %}
+  <p class="muted">No proposed entity merges waiting for review.</p>
+  {% else %}
+  {% for m in q.proposed_merges %}
+  <article class="panel" id="merge-{{ m.edge_id }}">
+    <h3>
+      <a href="/ui/kg/entities/{{ m.src_id }}">{{ m.src_label }}</a>
+      <code>same_as</code>
+      <a href="/ui/kg/entities/{{ m.dst_id }}">{{ m.dst_label }}</a>
+      {% if !m.score.is_empty() %}<span class="chip">score {{ m.score }}</span>{% endif %}
+    </h3>
+    <p class="muted">Edge <code class="mono">{{ m.edge_id }}</code> · Proposed by {{ m.asserted_by }} at <time>{{ m.valid_from }}</time></p>
+    {% if !m.details.is_empty() %}<details><summary>Details</summary><pre>{{ m.details }}</pre></details>{% endif %}
+    <form class="inline" method="post" action="/ui/kg/review/merges">
+      <input type="hidden" name="_csrf" value="{{ page.csrf }}">
+      <input type="hidden" name="survivor" value="{{ m.src_id }}">
+      <input type="hidden" name="merged" value="{{ m.dst_id }}">
+      <button class="primary" type="submit">Merge into {{ m.src_label }}</button>
+    </form>
+    <form class="inline" method="post" action="/ui/kg/review/merges">
+      <input type="hidden" name="_csrf" value="{{ page.csrf }}">
+      <input type="hidden" name="survivor" value="{{ m.dst_id }}">
+      <input type="hidden" name="merged" value="{{ m.src_id }}">
+      <button type="submit">Merge into {{ m.dst_label }}</button>
+    </form>
+  </article>
+  {% endfor %}
+  {% endif %}
+</section>
+
+<section class="panel" aria-labelledby="pc-h">
+  <h2 id="pc-h">Proposed contradictions <span class="chip">{{ q.proposed_contradictions_label }}</span></h2>
+  {% if q.proposed_contradictions.is_empty() %}
+  <p class="muted">No open contradictions.</p>
+  {% else %}
+  <div class="table-wrap"><table>
+    <thead><tr><th scope="col">Edge</th><th scope="col">Source entity</th><th scope="col">Target entity</th><th scope="col">Asserted by</th><th scope="col">Details</th></tr></thead>
+    <tbody>
+    {% for c in q.proposed_contradictions %}
+    <tr>
+      <td class="mono">{{ c.edge_id }}</td>
+      <td><a href="/ui/kg/entities/{{ c.src_id }}">{{ c.src_external_id }}</a></td>
+      <td><a href="/ui/kg/entities/{{ c.dst_id }}">{{ c.dst_external_id }}</a></td>
+      <td>{{ c.asserted_by }} <span class="muted">({{ c.valid_from }})</span></td>
+      <td><pre>{{ c.details }}</pre></td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% endif %}
+</section>
+
+{% endmatch %}
+
+<section class="panel" aria-labelledby="draft-ont-h">
+  <h2 id="draft-ont-h">Draft ontology</h2>
+  {% match drafts %}
+  {% when Err(e) %}
+  <p class="error" role="alert">{{ e }}</p>
+  {% when Ok(d) %}
+  {% if d.classes.is_empty() && d.predicates.is_empty() %}
+  <p class="muted">No draft classes or predicates waiting to be published.</p>
+  {% else %}
+  {% if !d.classes.is_empty() %}
+  <h3>Draft classes <span class="chip">{{ d.classes.len() }}</span></h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th scope="col">Name</th><th scope="col">Parent</th><th scope="col">Description</th><th scope="col">Action</th></tr></thead>
+    <tbody>
+    {% for c in d.classes %}
+    <tr id="draft-class-{{ c.name }}">
+      <td><code>{{ c.name }}</code> <span class="muted">r{{ c.revision }}</span></td>
+      <td><code>{{ c.parent }}</code></td>
+      <td>{{ c.description }}</td>
+      <td>
+        <form class="inline" method="post" action="/ui/kg/review/ontology/publish">
+          <input type="hidden" name="_csrf" value="{{ page.csrf }}">
+          <input type="hidden" name="kind" value="class">
+          <input type="hidden" name="name" value="{{ c.name }}">
+          <button class="primary" type="submit">Publish class</button>
+        </form>
+      </td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% endif %}
+
+  {% if !d.predicates.is_empty() %}
+  <h3>Draft predicates <span class="chip">{{ d.predicates.len() }}</span></h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th scope="col">Name</th><th scope="col">Domain → Range</th><th scope="col">Description</th><th scope="col">Action</th></tr></thead>
+    <tbody>
+    {% for p in d.predicates %}
+    <tr id="draft-predicate-{{ p.name }}">
+      <td><code>{{ p.name }}</code> <span class="muted">r{{ p.revision }}</span></td>
+      <td class="mono">{{ p.domain }} → {{ p.range }} ({{ p.cardinality }})</td>
+      <td>{{ p.description }}</td>
+      <td>
+        <form class="inline" method="post" action="/ui/kg/review/ontology/publish">
+          <input type="hidden" name="_csrf" value="{{ page.csrf }}">
+          <input type="hidden" name="kind" value="predicate">
+          <input type="hidden" name="name" value="{{ p.name }}">
+          <button class="primary" type="submit">Publish predicate</button>
+        </form>
+      </td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% endif %}
+  {% endif %}
+  {% endmatch %}
+</section>
+{% endblock %}

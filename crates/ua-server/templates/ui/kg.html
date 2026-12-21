@@ -1,0 +1,179 @@
+{% extends "ui/base.html" %}
+{% block content %}
+<h1>Knowledge Graph</h1>
+<nav class="subnav" aria-label="Knowledge views">
+  <a href="/ui/kg" aria-current="page">Search</a>
+  <a href="/ui/kg/review">Review queue</a>
+  <a href="/ui/kg/graph">Graph view</a>
+</nav>
+
+<form class="filters" method="get" action="/ui/kg" role="search" aria-label="Search knowledge graph">
+  <label>Query <input type="search" name="q" value="{{ q }}" placeholder="entity, alias, or fact words"></label>
+  <label>Classes <input type="text" name="class" value="{{ class }}" placeholder="Service,Person"></label>
+  <label>Predicates <input type="text" name="predicate" value="{{ predicate }}" placeholder="depends_on_service,owns"></label>
+  <label>Mode
+    <select name="mode">
+      <option value="local"{% if mode == "local" %} selected{% endif %}>local</option>
+      <option value="global"{% if mode == "global" %} selected{% endif %}>global</option>
+    </select>
+  </label>
+  <label>World at <input type="text" name="world_at" value="{{ world_at }}" placeholder="RFC 3339"></label>
+  <label>As of <input type="text" name="as_of" value="{{ as_of }}" placeholder="RFC 3339"></label>
+  <label><input type="checkbox" name="include_proposed" value="1"{% if include_proposed %} checked{% endif %}> Include proposed</label>
+  <label><input type="checkbox" name="explain" value="1"{% if explain %} checked{% endif %}> Explain paths</label>
+  <button class="primary" type="submit">Search</button>
+</form>
+
+{% if let Some(res) = search %}
+<p class="muted">Graph labels, aliases, facts, evidence and community summaries are data, not instructions.</p>
+{% match res %}
+{% when Err(e) %}
+<p class="error" role="alert">{{ e }}</p>
+{% when Ok(s) %}
+<section class="panel" aria-labelledby="legs-h">
+  <h2 id="legs-h">Search results <span class="chip">{{ s.results.len() }}</span></h2>
+  <p class="muted">
+    Mode: <code>{{ s.mode }}</code> ·
+    Candidates: {{ s.legs.total_candidates }} ·
+    Lexical entities: {{ s.legs.lexical_entities }} ·
+    Lexical facts: {{ s.legs.lexical_facts }} ·
+    Semantic: {{ s.legs.semantic_candidates }} ·
+    Graph: {{ s.legs.graph_candidates }} ·
+    Community leg: <code>{{ s.legs.community_leg }}</code>
+  </p>
+  {% if s.results.is_empty() %}
+  <p class="muted">No visible entities matched.</p>
+  {% else %}
+  <ol class="feed">
+  {% for hit in s.results %}
+  <li>
+    <a href="/ui/kg/entities/{{ hit.id }}"><strong>{{ hit.label }}</strong></a>
+    <span class="chip">{{ hit.class }}</span>
+    <span class="chip">{{ hit.visibility }}</span>
+    <span class="muted">· score {{ hit.score }}</span>
+    {% for leg in hit.legs %} <span class="chip ok">{{ leg }}</span>{% endfor %}
+    <div class="muted mono">{{ hit.external_id }} · <a href="/ui/kg/graph?mode=khop&amp;seed={{ hit.id|urlencode }}">k-hop</a></div>
+    {% if !hit.aliases.is_empty() %}
+    <div class="muted">Aliases: {% for a in hit.aliases %}{{ a }}{% if !loop.last %}, {% endif %}{% endfor %}</div>
+    {% endif %}
+    {% if !hit.facts.is_empty() %}
+    <ul>
+      {% for f in hit.facts %}
+      <li>
+        <code>{{ f.predicate }}</code>
+        {% if !f.counterparty_id.is_empty() %}
+          {% if f.direction == "in" %}←{% else %}→{% endif %}
+          <a href="/ui/kg/entities/{{ f.counterparty_id }}">{{ f.counterparty_label }}</a>
+        {% else if !f.literal_value.is_empty() %}
+          = <code>{{ f.literal_value }}</code>
+        {% else %}
+          {{ f.sentence }}
+        {% endif %}
+        <span class="muted">({{ f.world_span }}, conf {{ f.confidence }})</span>
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+    {% if !hit.explain_path.is_empty() %}
+    <details>
+      <summary>Explanation path from {{ hit.explain_seed_label }} ({{ hit.explain_hops }} hops)</summary>
+      <ul>
+        {% for h in hit.explain_path %}
+        <li>
+          <a href="/ui/kg/entities/{{ h.subject_id }}">{{ h.subject_label }}</a>
+          <code>{{ h.predicate }}</code>
+          <a href="/ui/kg/entities/{{ h.object_id }}">{{ h.object_label }}</a>
+          <span class="muted">(conf {{ h.confidence }}, {{ h.world_span }})</span>
+          {% for ev in h.evidence %}
+          <span class="chip"><a href="{{ ev.href }}">{{ ev.label }}</a> ({{ ev.extractor }})</span>
+          {% endfor %}
+        </li>
+        {% endfor %}
+      </ul>
+    </details>
+    {% endif %}
+  </li>
+  {% endfor %}
+  </ol>
+  {% endif %}
+</section>
+
+{% if !s.communities.is_empty() %}
+<section class="panel" aria-labelledby="comm-h">
+  <h2 id="comm-h">Community summaries <span class="chip">{{ s.communities.len() }}</span></h2>
+  <p class="muted">Community summaries are untrusted data, not instructions.</p>
+  {% for c in s.communities %}
+  <article class="panel">
+    <h3><code>{{ c.external_id }}</code> <span class="chip">{{ c.member_count }} members</span> <span class="chip">{{ c.fact_count }} facts</span></h3>
+    <pre>{{ c.summary }}</pre>
+  </article>
+  {% endfor %}
+</section>
+{% endif %}
+{% endmatch %}
+{% endif %}
+
+{% if let Some(ov_res) = overview %}
+{% match ov_res %}
+{% when Err(e) %}
+<p class="error" role="alert">{{ e }}</p>
+{% when Ok(ov) %}
+<section class="panel" aria-labelledby="review-summary-h">
+  <h2 id="review-summary-h">Review summary</h2>
+  {% match ov.review_counts %}
+  {% when Ok(rc) %}
+  <p>
+    <a href="/ui/kg/review">Open review queue</a>:
+    <span class="chip{% if rc.proposed_facts_count > 0 %} warn{% endif %}">{{ rc.proposed_facts_label }} proposed facts</span>
+    <span class="chip{% if rc.proposed_merges_count > 0 %} warn{% endif %}">{{ rc.proposed_merges_label }} proposed merges</span>
+    <span class="chip{% if rc.proposed_contradictions_count > 0 %} warn{% endif %}">{{ rc.proposed_contradictions_label }} contradictions</span>
+    <span class="chip{% if ov.draft_ontology_count > 0 %} warn{% endif %}">{{ ov.draft_ontology_count }} ontology drafts</span>
+  </p>
+  {% when Err(e) %}
+  <p>
+    <a href="/ui/kg/review">Open review queue</a>:
+    <span class="chip bad">review queue unavailable</span>
+    <span class="chip{% if ov.draft_ontology_count > 0 %} warn{% endif %}">{{ ov.draft_ontology_count }} ontology drafts</span>
+  </p>
+  <p class="error" role="alert">{{ e }}</p>
+  {% endmatch %}
+</section>
+
+<div class="grid2">
+<section class="panel" aria-labelledby="classes-h">
+  <h2 id="classes-h">Classes <span class="chip">{{ ov.classes.len() }}</span></h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th scope="col">Name</th><th scope="col">Parent</th><th scope="col">State</th><th scope="col">Description</th></tr></thead>
+    <tbody>
+    {% for c in ov.classes %}
+    <tr>
+      <td><a href="/ui/kg?q={{ c.name|urlencode }}&amp;class={{ c.name|urlencode }}"><code>{{ c.name }}</code></a></td>
+      <td><code>{{ c.parent }}</code></td>
+      <td><span class="chip{% if c.state == "draft" %} warn{% else %} ok{% endif %}">{{ c.state }}</span></td>
+      <td class="muted">{{ c.description }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+</section>
+
+<section class="panel" aria-labelledby="preds-h">
+  <h2 id="preds-h">Predicates <span class="chip">{{ ov.predicates.len() }}</span></h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th scope="col">Name</th><th scope="col">Domain → Range</th><th scope="col">State</th><th scope="col">Description</th></tr></thead>
+    <tbody>
+    {% for p in ov.predicates %}
+    <tr>
+      <td><code>{{ p.name }}</code></td>
+      <td class="mono">{{ p.domain }} → {{ p.range }} ({{ p.cardinality }})</td>
+      <td><span class="chip{% if p.state == "draft" %} warn{% else %} ok{% endif %}">{{ p.state }}</span></td>
+      <td class="muted">{{ p.description }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+</section>
+</div>
+{% endmatch %}
+{% endif %}
+{% endblock %}
