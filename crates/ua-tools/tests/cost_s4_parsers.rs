@@ -578,3 +578,230 @@ async fn node_receipt_savepoint_rolls_back_cost_ledger_event_when_cost_insert_fa
         })
         .unwrap();
 }
+
+/// Slice 2 (#3193): Supervised dispatch executor and node_receipt parse Pi
+/// (`--mode json`) and ACP (JSON-RPC 2.0 `usage_update` + `session/prompt`
+/// `result`) usage streams into `cost_events` without double-counting.
+#[tokio::test]
+async fn executor_and_node_receipt_parse_pi_and_acp_usage_streams() {
+    let pi_sub_script = r#"
+printf '%s\n' '{"type":"session","id":"pi-sess-9","cwd":"/tmp"}'
+printf '%s\n' '{"type":"message_end","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-4-5","stopReason":"stop","usage":{"input":700,"output":150,"cacheRead":200,"cacheWrite":50,"totalTokens":1100}}}'
+printf '%s\n' '{"type":"turn_end","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-4-5","stopReason":"stop","usage":{"input":700,"output":150,"cacheRead":200,"cacheWrite":50,"totalTokens":1100}}}'
+printf '%s\n' '{"type":"agent_end","messages":[{"role":"assistant","usage":{"input":700,"output":150,"cacheRead":200,"cacheWrite":50}}]}'
+"#;
+    let acp_api_script = r#"
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-sess-9","update":{"sessionUpdate":"usage_update","cost":{"amount":0.01,"currency":"USD"},"usage":{"inputTokens":400,"outputTokens":100}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn","usage":{"inputTokens":600,"outputTokens":140,"cachedReadTokens":120,"thoughtTokens":60},"cost":{"amount":0.015,"currency":"USD"}}}'
+"#;
+
+    let (_dir, hub, reg) = setup(vec![
+        (
+            "pi-sub",
+            harness(
+                pi_sub_script,
+                Some("pi-seat"),
+                &[],
+                &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENROUTER_API_KEY"],
+            ),
+        ),
+        ("acp-worker", harness(acp_api_script, Some("acp-api"), &[], &[])),
+    ]);
+    let op = operator();
+
+    reg.call(
+        &hub,
+        &op,
+        "provider_account_register",
+        json!({ "label": "pi-seat", "provider": "anthropic", "billing": "subscription" }),
+    )
+    .await
+    .unwrap();
+    reg.call(
+        &hub,
+        &op,
+        "provider_account_register",
+        json!({ "label": "acp-api", "provider": "anthropic", "billing": "api" }),
+    )
+    .await
+    .unwrap();
+
+    // 1. Supervised Pi subscription run.
+    let t_pi =
+        reg.call(&hub, &op, "task_add", json!({ "title": "pi sub" })).await.unwrap()["id"].as_i64().unwrap();
+    let r_pi = approve_and_dispatch(&hub, &reg, &op, t_pi, "builder-pi", "pi-sub").await;
+    assert_eq!(wait_terminal(&hub, &reg, &op, &r_pi).await["run"]["status"], "finished");
+
+    // 2. Supervised ACP API run.
+    let t_acp =
+        reg.call(&hub, &op, "task_add", json!({ "title": "acp api" })).await.unwrap()["id"].as_i64().unwrap();
+    let r_acp = approve_and_dispatch(&hub, &reg, &op, t_acp, "builder-acp", "acp-worker").await;
+    assert_eq!(wait_terminal(&hub, &reg, &op, &r_acp).await["run"]["status"], "finished");
+
+    // 3. Node receipts for `acp:claude` (both native Claude stream-json with
+    //    large cache tokens AND ACP JSON-RPC in `usage_output`) plus `acp:gemini`
+    //    with structured ACP camelCase `receipt.usage`.
+    let node_agent = builder("node-acp");
+    reg.call(
+        &hub,
+        &node_agent,
+        "node_register",
+        json!({ "node": "n-acp", "facts": { "backends": ["acp:claude", "acp:gemini"] } }),
+    )
+    .await
+    .unwrap();
+    let req_by = builder("dispatcher");
+    for (backend, prompt) in [("acp:claude", "step 1"), ("acp:gemini", "step 2"), ("acp:claude", "step 3")] {
+        let args = json!({
+            "node": "n-acp",
+            "backend": backend,
+            "prompt": prompt,
+            "cwd": "/tmp",
+            "timeout_s": 120,
+        });
+        let approval_id = match reg.call(&hub, &req_by, "node_dispatch", args.clone()).await.unwrap_err() {
+            ua_core::UaError::ApprovalRequired { approval_id, .. } => approval_id,
+            other => panic!("expected approval, got {other:?}"),
+        };
+        reg.call(&hub, &op, "approval_resolve", json!({ "id": approval_id, "decision": "approve" }))
+            .await
+            .unwrap();
+        reg.call(&hub, &req_by, "node_dispatch", args).await.unwrap();
+    }
+
+    let c1 = reg.call(&hub, &node_agent, "node_claim", json!({ "node": "n-acp" })).await.unwrap();
+    let id1 = c1["item"]["item_id"].as_str().unwrap().to_string();
+    let rec1 = reg
+        .call(
+            &hub,
+            &node_agent,
+            "node_receipt",
+            json!({
+                "node": "n-acp",
+                "item_id": id1,
+                "receipt": {
+                    "status": "finished",
+                    "attempt": 1,
+                    "session_id": "acp-node-sess",
+                    "usage_output": r#"{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn","usage":{"inputTokens":300,"outputTokens":75,"thoughtTokens":25},"cost":{"amount":0.004,"currency":"USD"}}}"#
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(rec1["cost_event_id"].as_str().is_some(), "{rec1}");
+    assert_eq!(rec1["receipt"]["usage"]["cost_microusd"], 4_000);
+
+    let c2 = reg.call(&hub, &node_agent, "node_claim", json!({ "node": "n-acp" })).await.unwrap();
+    let id2 = c2["item"]["item_id"].as_str().unwrap().to_string();
+    let rec2 = reg
+        .call(
+            &hub,
+            &node_agent,
+            "node_receipt",
+            json!({
+                "node": "n-acp",
+                "item_id": id2,
+                "receipt": {
+                    "status": "finished",
+                    "attempt": 1,
+                    "session_id": "acp-node-sess",
+                    "usage": {
+                        "billing": "subscription",
+                        "inputTokens": 200,
+                        "outputTokens": 50,
+                        "thoughtTokens": 10
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(rec2["cost_event_id"].as_str().is_some(), "{rec2}");
+
+    // Regression (#482 review item 1): `acp:claude` carrying native Claude
+    // `stream-json` must route to the Claude parser (preserving cache tokens,
+    // provider, and apiKeySource) rather than being swallowed by ACP.
+    let c3 = reg.call(&hub, &node_agent, "node_claim", json!({ "node": "n-acp" })).await.unwrap();
+    let id3 = c3["item"]["item_id"].as_str().unwrap().to_string();
+    let claude_stream = concat!(
+        r#"{"type":"system","subtype":"init","apiKeySource":"env","session_id":"acp-claude-native","model":"claude-sonnet-4-5"}"#,
+        "\n",
+        r#"{"type":"result","is_error":false,"total_cost_usd":0.05,"usage":{"input_tokens":10,"cache_read_input_tokens":90000,"cache_creation_input_tokens":5000,"output_tokens":300}}"#,
+        "\n"
+    );
+    let rec3 = reg
+        .call(
+            &hub,
+            &node_agent,
+            "node_receipt",
+            json!({
+                "node": "n-acp",
+                "item_id": id3,
+                "receipt": {
+                    "status": "finished",
+                    "attempt": 1,
+                    "session_id": "acp-claude-native",
+                    "usage_output": claude_stream
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(rec3["cost_event_id"].as_str().is_some(), "{rec3}");
+    assert_eq!(rec3["receipt"]["usage"]["provider"], "anthropic", "{rec3}");
+    assert_eq!(rec3["receipt"]["usage"]["input_tokens"], 95_010, "{rec3}");
+    assert_eq!(rec3["receipt"]["usage"]["output_tokens"], 300, "{rec3}");
+    assert_eq!(rec3["receipt"]["usage"]["cache_read_tokens"], 90_000, "{rec3}");
+    assert_eq!(rec3["receipt"]["usage"]["cache_write_tokens"], 5_000, "{rec3}");
+
+    let rollup = reg.call(&hub, &op, "cost_rollup", json!({ "group_by": "run" })).await.unwrap();
+    let by_run = |rid: &str| {
+        rollup["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["key"] == rid)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing run {rid} in {rollup}"))
+    };
+    let g_pi = by_run(&r_pi);
+    assert_eq!(g_pi["input_tokens"], 950); // 700 + 200 + 50
+    assert_eq!(g_pi["output_tokens"], 150);
+    assert_eq!(g_pi["total_tokens"], 1100);
+    assert_eq!(g_pi["classes"]["subscription"], 1);
+    assert_eq!(g_pi["cost_complete"], true);
+
+    let g_acp = by_run(&r_acp);
+    assert_eq!(g_acp["input_tokens"], 600);
+    assert_eq!(g_acp["output_tokens"], 140);
+    assert_eq!(g_acp["cache_read_tokens"], 120);
+    assert_eq!(g_acp["reasoning_tokens"], 60);
+    // thoughtTokens is already part of outputTokens in ACP -> 600 + 140 = 740 (not 800).
+    assert_eq!(g_acp["total_tokens"], 740);
+    assert_eq!(g_acp["priced_microusd"], 15_000);
+    assert_eq!(g_acp["cost_complete"], true);
+
+    let by_sess = reg.call(&hub, &op, "cost_rollup", json!({ "group_by": "session" })).await.unwrap();
+    let gs = by_sess["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["key"] == "acp-node-sess")
+        .expect("acp-node-sess group");
+    assert_eq!(gs["events"], 2);
+    assert_eq!(gs["input_tokens"], 500);
+    assert_eq!(gs["output_tokens"], 125);
+    assert_eq!(gs["reasoning_tokens"], 35);
+    assert_eq!(gs["total_tokens"], 625); // 500 + 125 (thoughtTokens not double-counted)
+
+    let gc = by_sess["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["key"] == "acp-claude-native")
+        .expect("acp-claude-native group");
+    assert_eq!(gc["input_tokens"], 95_010);
+    assert_eq!(gc["output_tokens"], 300);
+    assert_eq!(gc["total_tokens"], 95_310);
+}

@@ -22,6 +22,13 @@
 > and Antigravity stream/receipt usage parsers with billing detection and
 > sticky `cost_complete`, the `ua usage measure` / `ua usage hook` interactive
 > transcript reporter, and read-only `GET /api/costs` + `/ui/costs`.
+> Slice 2 of epic #3191 (task #3193, [team-board-and-steering.md](team-board-and-steering.md))
+> extends `policy.yaml` `budgets:` with optional `limit_tokens`
+> (`input_tokens + output_tokens` across all billing classes, with cache and
+> reasoning stored as non-double-counted breakdown columns) and task-scope
+> `include_descendants`, adds `task_id` + `include_descendants` mission/subtree
+> filtering to `cost_rollup`, `GET /api/costs`, and `budget_status`, and adds
+> Pi (`--mode json`) and ACP usage parsers to `ua-cost::usage`.
 
 ## 1. Purpose
 

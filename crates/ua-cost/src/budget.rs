@@ -45,8 +45,19 @@ pub const MAX_OVERRIDE_REASON_CHARS: usize = 500;
 /// Maximum length of a `scope_id` identifier (`Id` allow-list in export_schema).
 pub const MAX_SCOPE_ID_CHARS: usize = 128;
 
-const ALLOWED_BUDGET_KEYS: &[&str] =
-    &["name", "scope", "org_id", "agents", "period", "limit_usd", "warn_pct", "run_reserve_usd", "action"];
+const ALLOWED_BUDGET_KEYS: &[&str] = &[
+    "name",
+    "scope",
+    "org_id",
+    "agents",
+    "period",
+    "limit_usd",
+    "limit_tokens",
+    "warn_pct",
+    "run_reserve_usd",
+    "include_descendants",
+    "action",
+];
 
 /// What dimension a budget caps (`docs/cost-ledger.md` §6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,7 +155,8 @@ impl BudgetState {
     }
 }
 
-/// One validated budget rule parsed from `policy.yaml` (`docs/cost-ledger.md` §6).
+/// One validated budget rule parsed from `policy.yaml` (`docs/cost-ledger.md` §6,
+/// `docs/team-board-and-steering.md` §4).
 #[derive(Debug, Clone)]
 pub struct BudgetRule {
     pub name: String,
@@ -155,9 +167,18 @@ pub struct BudgetRule {
     pub agents: Vec<String>,
     agent_matchers: Vec<GlobMatcher>,
     pub period: BudgetPeriod,
-    pub limit_microusd: i64,
+    /// Optional dollar ceiling in integer microdollars (`> 0` when set).
+    pub limit_microusd: Option<i64>,
+    /// Optional token ceiling over `input_tokens + output_tokens` across all
+    /// billing classes (`> 0` when set). `cache_read_tokens`,
+    /// `cache_write_tokens`, and `reasoning_tokens` are breakdown columns
+    /// already accounted for in `input_tokens` / `output_tokens` and are not
+    /// double-counted.
+    pub limit_tokens: Option<i64>,
     pub warn_pct: u8,
     pub run_reserve_microusd: i64,
+    /// For `scope: task`, aggregate across the mission root and all descendant tasks.
+    pub include_descendants: bool,
     pub action: BudgetAction,
 }
 
@@ -304,21 +325,70 @@ pub fn parse_budgets_value(raw: Option<&Value>) -> Result<Vec<BudgetRule>, Strin
             ));
         }
 
-        let limit_val = map
-            .get("limit_usd")
-            .filter(|v| !v.is_null())
-            .ok_or_else(|| format!("budget {name:?}: missing required field 'limit_usd'"))?;
-        let limit_microusd = parse_policy_usd(limit_val, "limit_usd", name)?;
-        if limit_microusd <= 0 {
-            return Err(format!("budget {name:?}: 'limit_usd' must be strictly positive"));
+        let limit_microusd = match map.get("limit_usd") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let parsed = parse_policy_usd(v, "limit_usd", name)?;
+                if parsed <= 0 {
+                    return Err(format!("budget {name:?}: 'limit_usd' must be strictly positive"));
+                }
+                Some(parsed)
+            }
+        };
+
+        let limit_tokens = match map.get("limit_tokens") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                if v.is_boolean() {
+                    return Err(format!(
+                        "budget {name:?}: 'limit_tokens' must be a positive integer, got {v}"
+                    ));
+                }
+                let n = v.as_i64().ok_or_else(|| {
+                    format!("budget {name:?}: 'limit_tokens' must be a positive integer, got {v}")
+                })?;
+                if n <= 0 {
+                    return Err(format!("budget {name:?}: 'limit_tokens' must be strictly positive"));
+                }
+                Some(n)
+            }
+        };
+
+        if limit_microusd.is_none() && limit_tokens.is_none() {
+            return Err(format!(
+                "budget {name:?}: must specify at least one of 'limit_usd' or 'limit_tokens'"
+            ));
         }
 
         let run_reserve_microusd = match map.get("run_reserve_usd") {
             None | Some(Value::Null) => 0,
             Some(v) => parse_policy_usd(v, "run_reserve_usd", name)?,
         };
-        if run_reserve_microusd < 0 || run_reserve_microusd > limit_microusd {
-            return Err(format!("budget {name:?}: 'run_reserve_usd' must be >= 0 and <= limit_usd"));
+        if run_reserve_microusd < 0 {
+            return Err(format!("budget {name:?}: 'run_reserve_usd' must be >= 0"));
+        }
+        match limit_microusd {
+            Some(lim) if run_reserve_microusd > lim => {
+                return Err(format!("budget {name:?}: 'run_reserve_usd' must be >= 0 and <= limit_usd"));
+            }
+            None if run_reserve_microusd > 0 => {
+                return Err(format!("budget {name:?}: 'run_reserve_usd' requires 'limit_usd'"));
+            }
+            _ => {}
+        }
+
+        let include_descendants = match map.get("include_descendants") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(other) => {
+                return Err(format!("budget {name:?}: 'include_descendants' must be a boolean, got {other}"));
+            }
+        };
+        if include_descendants && scope != BudgetScope::Task {
+            return Err(format!(
+                "budget {name:?}: 'include_descendants' is valid only for scope 'task', not '{}'",
+                scope.as_str()
+            ));
         }
 
         let warn_pct = match map.get("warn_pct") {
@@ -352,8 +422,10 @@ pub fn parse_budgets_value(raw: Option<&Value>) -> Result<Vec<BudgetRule>, Strin
             agent_matchers,
             period,
             limit_microusd,
+            limit_tokens,
             warn_pct,
             run_reserve_microusd,
+            include_descendants,
             action,
         });
     }
@@ -384,7 +456,7 @@ pub fn period_window(period: BudgetPeriod, now: Timestamp) -> (String, Option<(S
 }
 
 /// Result of evaluating one budget rule against live spend, open runs, and
-/// active overrides (`docs/cost-ledger.md` §§6.2, 8).
+/// active overrides (`docs/cost-ledger.md` §§6.2, 8; `docs/team-board-and-steering.md` §4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetEvaluation {
     pub org_id: String,
@@ -394,14 +466,18 @@ pub struct BudgetEvaluation {
     pub period: BudgetPeriod,
     pub period_key: String,
     pub action: BudgetAction,
-    pub limit_microusd: i64,
+    pub limit_microusd: Option<i64>,
     pub active_override_microusd: i64,
-    pub effective_limit_microusd: i64,
+    pub effective_limit_microusd: Option<i64>,
     pub recorded_known_microusd: i64,
     pub unknown_finished_runs: i64,
     pub open_run_reserve_microusd: i64,
     pub committed_microusd: i64,
-    pub remaining_microusd: i64,
+    pub remaining_microusd: Option<i64>,
+    pub limit_tokens: Option<i64>,
+    pub committed_tokens: i64,
+    pub remaining_tokens: Option<i64>,
+    pub include_descendants: bool,
     pub run_reserve_microusd: i64,
     pub warn_pct: u8,
     pub uncovered_unknown_runs: i64,
@@ -410,6 +486,21 @@ pub struct BudgetEvaluation {
 }
 
 impl BudgetEvaluation {
+    /// Whether this budget has reached or exceeded its USD or token ceiling.
+    pub fn is_exhausted(&self) -> bool {
+        self.state == BudgetState::Exhausted
+    }
+
+    /// Whether the USD limit (when configured) is exhausted.
+    pub fn is_usd_exhausted(&self) -> bool {
+        self.effective_limit_microusd.is_some_and(|lim| self.committed_microusd >= lim)
+    }
+
+    /// Whether the token limit (when configured) is exhausted.
+    pub fn is_tokens_exhausted(&self) -> bool {
+        self.limit_tokens.is_some_and(|lim| self.committed_tokens >= lim)
+    }
+
     /// Wire JSON representation for `budget_status` (`docs/cost-ledger.md` §8).
     pub fn to_status_json(&self) -> Value {
         json!({
@@ -423,6 +514,10 @@ impl BudgetEvaluation {
             "limit_microusd": self.limit_microusd,
             "effective_limit_microusd": self.effective_limit_microusd,
             "remaining_microusd": self.remaining_microusd,
+            "committed_tokens": self.committed_tokens,
+            "limit_tokens": self.limit_tokens,
+            "remaining_tokens": self.remaining_tokens,
+            "include_descendants": self.include_descendants,
             "open_run_reserve_microusd": self.open_run_reserve_microusd,
             "active_override_microusd": self.active_override_microusd,
             "run_reserve_microusd": self.run_reserve_microusd,
@@ -443,6 +538,8 @@ impl BudgetEvaluation {
             "committed_microusd": self.committed_microusd,
             "limit_microusd": self.limit_microusd,
             "effective_limit_microusd": self.effective_limit_microusd,
+            "committed_tokens": self.committed_tokens,
+            "limit_tokens": self.limit_tokens,
             "warn_pct": self.warn_pct,
             "uncovered_unknown_runs": self.uncovered_unknown_runs,
             "uncovered_unknown_microusd": self.uncovered_unknown_microusd,
@@ -463,6 +560,8 @@ impl BudgetEvaluation {
             "committed_microusd": self.committed_microusd,
             "limit_microusd": self.limit_microusd,
             "effective_limit_microusd": self.effective_limit_microusd,
+            "committed_tokens": self.committed_tokens,
+            "limit_tokens": self.limit_tokens,
             "warn_pct": self.warn_pct,
             "uncovered_unknown_runs": self.uncovered_unknown_runs,
             "uncovered_unknown_microusd": self.uncovered_unknown_microusd,
@@ -481,6 +580,8 @@ impl BudgetEvaluation {
             "limit_microusd": self.limit_microusd,
             "effective_limit_microusd": self.effective_limit_microusd,
             "reserve_microusd": self.run_reserve_microusd,
+            "committed_tokens": self.committed_tokens,
+            "limit_tokens": self.limit_tokens,
             "gate": gate,
         })
     }
@@ -496,6 +597,8 @@ impl BudgetEvaluation {
             "committed_microusd": self.committed_microusd,
             "limit_microusd": self.limit_microusd,
             "effective_limit_microusd": self.effective_limit_microusd,
+            "committed_tokens": self.committed_tokens,
+            "limit_tokens": self.limit_tokens,
             "halt_scope": halt_scope,
         })
     }
@@ -515,7 +618,12 @@ fn format_usd(microusd: i64) -> String {
 }
 
 /// Structured machine-readable refusal details (`docs/cost-ledger.md` §7.2).
+/// Sets `override_tool` to `null` when a token ceiling blocks the action,
+/// because `budget_override_request` grants USD headroom only and cannot clear
+/// a token block.
 pub fn budget_exceeded_details(eval: &BudgetEvaluation) -> Value {
+    let override_tool =
+        if eval.is_tokens_exhausted() { Value::Null } else { json!("budget_override_request") };
     json!({
         "budget": eval.budget_name,
         "scope": eval.scope_kind.as_str(),
@@ -524,25 +632,56 @@ pub fn budget_exceeded_details(eval: &BudgetEvaluation) -> Value {
         "limit_microusd": eval.limit_microusd,
         "effective_limit_microusd": eval.effective_limit_microusd,
         "reserve_microusd": eval.run_reserve_microusd,
-        "override_tool": "budget_override_request",
+        "committed_tokens": eval.committed_tokens,
+        "limit_tokens": eval.limit_tokens,
+        "override_tool": override_tool,
     })
 }
 
 /// Refusal error for an exhausted `block` budget (`docs/cost-ledger.md` §7.2).
 pub fn budget_exceeded_error(eval: &BudgetEvaluation) -> UaError {
-    UaError::denied_with_details(
-        "budget_exceeded",
-        format!(
+    let usd_blocked = eval.effective_limit_microusd.is_some_and(|eff| {
+        eval.committed_microusd >= eff
+            || eval.committed_microusd.saturating_add(eval.run_reserve_microusd) > eff
+    });
+    let tokens_blocked = eval.is_tokens_exhausted();
+    let msg = match (usd_blocked, eval.effective_limit_microusd, tokens_blocked, eval.limit_tokens) {
+        (true, Some(eff), true, Some(tok_lim)) => format!(
+            "budget {:?} ({} scope, period {}) exhausted: {} / {} committed (reserve {}); {} / {} tokens committed; raise limit_tokens in policy.yaml",
+            eval.budget_name,
+            eval.scope_kind.as_str(),
+            eval.period_key,
+            format_usd(eval.committed_microusd),
+            format_usd(eff),
+            format_usd(eval.run_reserve_microusd),
+            eval.committed_tokens,
+            tok_lim,
+        ),
+        (true, Some(eff), _, _) => format!(
             "budget {:?} ({} scope, period {}) exhausted: {} / {} committed (reserve {})",
             eval.budget_name,
             eval.scope_kind.as_str(),
             eval.period_key,
             format_usd(eval.committed_microusd),
-            format_usd(eval.effective_limit_microusd),
+            format_usd(eff),
             format_usd(eval.run_reserve_microusd),
         ),
-        budget_exceeded_details(eval),
-    )
+        (_, _, true, Some(tok_lim)) => format!(
+            "budget {:?} ({} scope, period {}) exhausted: {} / {} tokens committed; raise limit_tokens in policy.yaml",
+            eval.budget_name,
+            eval.scope_kind.as_str(),
+            eval.period_key,
+            eval.committed_tokens,
+            tok_lim,
+        ),
+        _ => format!(
+            "budget {:?} ({} scope, period {}) exhausted",
+            eval.budget_name,
+            eval.scope_kind.as_str(),
+            eval.period_key,
+        ),
+    };
+    UaError::denied_with_details("budget_exceeded", msg, budget_exceeded_details(eval))
 }
 
 /// Run identity key matching `rollup.rs`: `(principal_kind, principal_id, run_id)`
@@ -581,11 +720,16 @@ fn build_run_states(rows: &[CostEventRow], facts: &[RunEventFacts]) -> HashMap<R
     states
 }
 
-fn row_matches_scope(rule: &BudgetRule, scope_id: &str, row: &CostEventRow, task_id: Option<i64>) -> bool {
+fn row_matches_scope(
+    rule: &BudgetRule,
+    scope_id: &str,
+    row: &CostEventRow,
+    task_ids: Option<&BTreeSet<i64>>,
+) -> bool {
     match rule.scope {
         BudgetScope::Org => true,
         BudgetScope::Agent => row.principal_kind == "agent" && row.principal_id == scope_id,
-        BudgetScope::Task => row.task_id == task_id,
+        BudgetScope::Task => row.task_id.is_some_and(|tid| task_ids.is_some_and(|set| set.contains(&tid))),
     }
 }
 
@@ -593,7 +737,7 @@ fn open_run_matches_scope(
     rule: &BudgetRule,
     scope_id: &str,
     open: &OpenRunRow,
-    task_id: Option<i64>,
+    task_ids: Option<&BTreeSet<i64>>,
 ) -> bool {
     match rule.scope {
         BudgetScope::Org => true,
@@ -601,7 +745,7 @@ fn open_run_matches_scope(
             Some(aid) => aid == scope_id,
             None => open.agent_label == scope_id,
         },
-        BudgetScope::Task => open.task_id.is_some() && open.task_id == task_id,
+        BudgetScope::Task => open.task_id.is_some_and(|tid| task_ids.is_some_and(|set| set.contains(&tid))),
     }
 }
 
@@ -617,21 +761,42 @@ pub fn evaluate_budget(
     scope_id: &str,
     now: Timestamp,
 ) -> UaResult<BudgetEvaluation> {
-    let task_id = if rule.scope == BudgetScope::Task {
-        Some(scope_id.parse::<i64>().map_err(|_| {
+    evaluate_budget_with_descendants(conn, rule, org_id, scope_id, rule.include_descendants, now)
+}
+
+/// Like [`evaluate_budget`], optionally aggregating across `scope_id` and all
+/// of its descendant tasks in `org_id` when `rule.scope == BudgetScope::Task`
+/// and `include_descendants` is `true`.
+pub fn evaluate_budget_with_descendants(
+    conn: &Connection,
+    rule: &BudgetRule,
+    org_id: &str,
+    scope_id: &str,
+    include_descendants: bool,
+    now: Timestamp,
+) -> UaResult<BudgetEvaluation> {
+    let use_descendants = rule.scope == BudgetScope::Task && include_descendants;
+    let task_ids_vec: Option<Vec<i64>> = if rule.scope == BudgetScope::Task {
+        let tid = scope_id.parse::<i64>().map_err(|_| {
             UaError::invalid(format!("task budget scope_id must be a positive integer; got {scope_id:?}"))
-        })?)
+        })?;
+        if use_descendants {
+            Some(cost_events::task_subtree_ids(conn, org_id, tid)?)
+        } else {
+            Some(vec![tid])
+        }
     } else {
         None
     };
+    let task_id_set: Option<BTreeSet<i64>> = task_ids_vec.as_ref().map(|ids| ids.iter().copied().collect());
 
     let now_str = ua_core::time::format_ts(now);
     let (period_key, window_owned) = period_window(rule.period, now);
     let window = window_owned.as_ref().map(|(s, u)| (s.as_str(), u.as_str()));
 
-    let rows = cost_events::budget_window_rows(conn, org_id, window, task_id)?;
-    let facts = cost_events::budget_run_facts(conn, org_id, window, task_id)?;
-    let open_runs = cost_events::open_active_runs(conn, org_id, task_id, &now_str)?;
+    let rows = cost_events::budget_window_rows_for_tasks(conn, org_id, window, task_ids_vec.as_deref())?;
+    let facts = cost_events::budget_run_facts_for_tasks(conn, org_id, window, task_ids_vec.as_deref())?;
+    let open_runs = cost_events::open_active_runs_for_tasks(conn, org_id, task_ids_vec.as_deref(), &now_str)?;
     let overrides =
         cost_events::active_overrides(conn, org_id, &rule.name, rule.scope.as_str(), scope_id, &now_str)?;
 
@@ -639,7 +804,10 @@ pub fn evaluate_budget(
     for ov in &overrides {
         active_override_microusd = checked_sum(active_override_microusd, ov.extra_microusd)?;
     }
-    let effective_limit_microusd = checked_sum(rule.limit_microusd, active_override_microusd)?;
+    let effective_limit_microusd = match rule.limit_microusd {
+        Some(lim) => Some(checked_sum(lim, active_override_microusd)?),
+        None => None,
+    };
 
     let states = build_run_states(&rows, &facts);
 
@@ -647,18 +815,25 @@ pub fn evaluate_budget(
     // partitioned cleanly into `open_run_exposure` without double-counting.
     let mut matching_open_run_ids: BTreeSet<String> = BTreeSet::new();
     for open in &open_runs {
-        if open_run_matches_scope(rule, scope_id, open, task_id) {
+        if open_run_matches_scope(rule, scope_id, open, task_id_set.as_ref()) {
             matching_open_run_ids.insert(open.run_id.clone());
         }
     }
 
-    // Aggregate per-run known spend across matching window rows.
+    // Aggregate per-run known USD spend and total token spend
+    // (`input_tokens + output_tokens`, across ALL billing classes) over
+    // matching window rows. `reasoning_tokens` is a breakdown subset of
+    // `output_tokens` (matching Codex and ACP conventions) and is not
+    // double-counted.
     let mut per_run_known: HashMap<RunKey, i64> = HashMap::new();
     let mut open_run_keys: HashMap<String, Vec<RunKey>> = HashMap::new();
+    let mut committed_tokens: i64 = 0;
     for row in &rows {
-        if !row_matches_scope(rule, scope_id, row, task_id) {
+        if !row_matches_scope(rule, scope_id, row, task_id_set.as_ref()) {
             continue;
         }
+        let row_tokens = checked_sum(row.input_tokens, row.output_tokens)?;
+        committed_tokens = checked_sum(committed_tokens, row_tokens)?;
         let rk = run_key_of(row);
         let state = states.get(&rk).copied().unwrap_or_default();
         let entry = per_run_known.entry(rk.clone()).or_insert(0);
@@ -749,16 +924,28 @@ pub fn evaluate_budget(
     })?;
     let committed_microusd =
         checked_sum(checked_sum(recorded_known_microusd, unknown_reserve)?, open_run_exposure)?;
-    let remaining_microusd = effective_limit_microusd.saturating_sub(committed_microusd).max(0);
+    let remaining_microusd =
+        effective_limit_microusd.map(|eff| eff.saturating_sub(committed_microusd).max(0));
+    let remaining_tokens = rule.limit_tokens.map(|lim| lim.saturating_sub(committed_tokens).max(0));
 
-    let state = if committed_microusd >= effective_limit_microusd {
-        BudgetState::Exhausted
-    } else if i128::from(committed_microusd) * 100
-        >= i128::from(effective_limit_microusd) * i128::from(rule.warn_pct)
-    {
-        BudgetState::Warning
-    } else {
-        BudgetState::Ok
+    let usd_state = match effective_limit_microusd {
+        Some(eff) if committed_microusd >= eff => BudgetState::Exhausted,
+        Some(eff) if i128::from(committed_microusd) * 100 >= i128::from(eff) * i128::from(rule.warn_pct) => {
+            BudgetState::Warning
+        }
+        _ => BudgetState::Ok,
+    };
+    let token_state = match rule.limit_tokens {
+        Some(lim) if committed_tokens >= lim => BudgetState::Exhausted,
+        Some(lim) if i128::from(committed_tokens) * 100 >= i128::from(lim) * i128::from(rule.warn_pct) => {
+            BudgetState::Warning
+        }
+        _ => BudgetState::Ok,
+    };
+    let state = match (usd_state, token_state) {
+        (BudgetState::Exhausted, _) | (_, BudgetState::Exhausted) => BudgetState::Exhausted,
+        (BudgetState::Warning, _) | (_, BudgetState::Warning) => BudgetState::Warning,
+        _ => BudgetState::Ok,
     };
 
     Ok(BudgetEvaluation {
@@ -777,6 +964,10 @@ pub fn evaluate_budget(
         open_run_reserve_microusd,
         committed_microusd,
         remaining_microusd,
+        limit_tokens: rule.limit_tokens,
+        committed_tokens,
+        remaining_tokens,
+        include_descendants: use_descendants,
         run_reserve_microusd: rule.run_reserve_microusd,
         warn_pct: rule.warn_pct,
         uncovered_unknown_runs,
@@ -796,25 +987,60 @@ pub fn evaluate_matching_budgets(
     task_id: Option<i64>,
     now: Timestamp,
 ) -> UaResult<Vec<BudgetEvaluation>> {
+    evaluate_matching_budgets_with_descendants(
+        conn,
+        rules,
+        org_id,
+        principal_id,
+        agent_label,
+        task_id,
+        false,
+        now,
+    )
+}
+
+/// Like [`evaluate_matching_budgets`], allowing the caller (`budget_status`) to
+/// evaluate `task`-scoped budgets across `task_id` and its descendants even
+/// when the rule itself does not set `include_descendants: true`. When a rule
+/// DOES set `include_descendants: true`, `task_id` resolves to its mission root
+/// in `org_id` so every child task shares the mission budget ceiling.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_matching_budgets_with_descendants(
+    conn: &Connection,
+    rules: &[BudgetRule],
+    org_id: &str,
+    principal_id: &str,
+    agent_label: &str,
+    task_id: Option<i64>,
+    include_descendants: bool,
+    now: Timestamp,
+) -> UaResult<Vec<BudgetEvaluation>> {
     let mut out = Vec::new();
     for rule in rules {
         if !rule.matches_org(org_id) {
             continue;
         }
-        let scope_id = match rule.scope {
-            BudgetScope::Org => org_id.to_string(),
+        let (scope_id, use_descendants) = match rule.scope {
+            BudgetScope::Org => (org_id.to_string(), false),
             BudgetScope::Agent => {
                 if !rule.matches_agent(principal_id, agent_label) {
                     continue;
                 }
-                principal_id.to_string()
+                (principal_id.to_string(), false)
             }
             BudgetScope::Task => match task_id {
-                Some(tid) => tid.to_string(),
+                Some(tid) => {
+                    if rule.include_descendants {
+                        let root = cost_events::task_root_id(conn, org_id, tid)?.unwrap_or(tid);
+                        (root.to_string(), true)
+                    } else {
+                        (tid.to_string(), include_descendants)
+                    }
+                }
                 None => continue,
             },
         };
-        out.push(evaluate_budget(conn, rule, org_id, &scope_id, now)?);
+        out.push(evaluate_budget_with_descendants(conn, rule, org_id, &scope_id, use_descendants, now)?);
     }
     Ok(out)
 }
@@ -940,15 +1166,16 @@ pub fn check_budget_gate(
         if eval.action != BudgetAction::Block {
             continue;
         }
-        let exceeded = match mode {
-            GateMode::Admission => {
-                eval.committed_microusd >= eval.effective_limit_microusd
-                    || checked_sum(eval.committed_microusd, eval.run_reserve_microusd)?
-                        > eval.effective_limit_microusd
+        let usd_exceeded = match (eval.effective_limit_microusd, mode) {
+            (Some(eff), GateMode::Admission) => {
+                eval.committed_microusd >= eff
+                    || checked_sum(eval.committed_microusd, eval.run_reserve_microusd)? > eff
             }
-            GateMode::Renewal => eval.committed_microusd >= eval.effective_limit_microusd,
+            (Some(eff), GateMode::Renewal) => eval.committed_microusd >= eff,
+            (None, _) => false,
         };
-        if exceeded {
+        let tokens_exceeded = eval.is_tokens_exhausted();
+        if usd_exceeded || tokens_exceeded {
             emit_blocked_if_needed(tx, eval, gate, originator)?;
             return Ok(GateDecision::Blocked {
                 error: budget_exceeded_error(eval),
@@ -1176,7 +1403,9 @@ mod tests {
         ]);
         let rules = parse_budgets_value(Some(&raw)).unwrap();
         assert_eq!(rules.len(), 3);
-        assert_eq!(rules[0].limit_microusd, 500_000_000);
+        assert_eq!(rules[0].limit_microusd, Some(500_000_000));
+        assert_eq!(rules[0].limit_tokens, None);
+        assert!(!rules[0].include_descendants);
         assert_eq!(rules[0].run_reserve_microusd, 0);
         assert_eq!(rules[0].warn_pct, 80);
         assert_eq!(rules[0].action, BudgetAction::Block);
@@ -1192,6 +1421,34 @@ mod tests {
 
         assert_eq!(rules[2].org_id, None);
         assert_eq!(rules[2].period, BudgetPeriod::Lifetime);
+    }
+
+    #[test]
+    fn parser_accepts_token_only_and_dual_budgets_with_descendants() {
+        let raw = json!([
+            {
+                "name": "sub-tokens",
+                "scope": "agent",
+                "agents": ["builder-*"],
+                "period": "day",
+                "limit_tokens": 250000,
+                "warn_pct": 80
+            },
+            {
+                "name": "mission-dual",
+                "scope": "task",
+                "period": "lifetime",
+                "limit_usd": "10.00",
+                "limit_tokens": 500000,
+                "include_descendants": true
+            }
+        ]);
+        let rules = parse_budgets_value(Some(&raw)).unwrap();
+        assert_eq!(rules[0].limit_microusd, None);
+        assert_eq!(rules[0].limit_tokens, Some(250_000));
+        assert_eq!(rules[1].limit_microusd, Some(10_000_000));
+        assert_eq!(rules[1].limit_tokens, Some(500_000));
+        assert!(rules[1].include_descendants);
     }
 
     #[test]
@@ -1226,6 +1483,18 @@ mod tests {
             json!([{ "name": "a", "scope": "org", "period": "day", "limit_usd": "10", "warn_pct": 101 }]),
             // Unknown action
             json!([{ "name": "a", "scope": "org", "period": "day", "limit_usd": "10", "action": "allow" }]),
+            // Missing both limit_usd and limit_tokens
+            json!([{ "name": "a", "scope": "org", "period": "day" }]),
+            // Non-positive or non-integer limit_tokens
+            json!([{ "name": "a", "scope": "org", "period": "day", "limit_tokens": 0 }]),
+            json!([{ "name": "a", "scope": "org", "period": "day", "limit_tokens": -100 }]),
+            json!([{ "name": "a", "scope": "org", "period": "day", "limit_tokens": 12.5 }]),
+            json!([{ "name": "a", "scope": "org", "period": "day", "limit_tokens": true }]),
+            // run_reserve_usd without limit_usd
+            json!([{ "name": "a", "scope": "org", "period": "day", "limit_tokens": 1000, "run_reserve_usd": "1.00" }]),
+            // include_descendants on non-task scope
+            json!([{ "name": "a", "scope": "org", "period": "day", "limit_tokens": 1000, "include_descendants": true }]),
+            json!([{ "name": "a", "scope": "agent", "agents": ["b*"], "period": "day", "limit_tokens": 1000, "include_descendants": true }]),
         ];
         for (i, bad) in bad_cases.iter().enumerate() {
             assert!(parse_budgets_value(Some(bad)).is_err(), "case {i} must fail closed: {bad}");
@@ -1258,14 +1527,18 @@ mod tests {
             period: BudgetPeriod::Day,
             period_key: "2026-12-12".into(),
             action: BudgetAction::Block,
-            limit_microusd: 50_000_000,
+            limit_microusd: Some(50_000_000),
             active_override_microusd: 0,
-            effective_limit_microusd: 50_000_000,
+            effective_limit_microusd: Some(50_000_000),
             recorded_known_microusd: 50_000_000,
             unknown_finished_runs: 0,
             open_run_reserve_microusd: 0,
             committed_microusd: 50_000_000,
-            remaining_microusd: 0,
+            remaining_microusd: Some(0),
+            limit_tokens: None,
+            committed_tokens: 0,
+            remaining_tokens: None,
+            include_descendants: false,
             run_reserve_microusd: 2_000_000,
             warn_pct: 80,
             uncovered_unknown_runs: 0,
@@ -1286,5 +1559,26 @@ mod tests {
         assert_eq!(wire["error"], "denied");
         assert_eq!(wire["reason_code"], "budget_exceeded");
         assert_eq!(wire["details"], d);
+
+        // Token-blocked refusal sets override_tool to null and directs operator to policy.yaml.
+        let mut tok_eval = eval.clone();
+        tok_eval.limit_microusd = None;
+        tok_eval.effective_limit_microusd = None;
+        tok_eval.remaining_microusd = None;
+        tok_eval.limit_tokens = Some(100_000);
+        tok_eval.committed_tokens = 120_000;
+        tok_eval.remaining_tokens = Some(0);
+        let td = budget_exceeded_details(&tok_eval);
+        assert_eq!(td["override_tool"], Value::Null);
+        let terr = budget_exceeded_error(&tok_eval);
+        assert!(terr.to_string().contains("raise limit_tokens in policy.yaml"), "{terr}");
+
+        // Dual budget blocked by tokens also sets override_tool to null.
+        let mut dual_eval = eval;
+        dual_eval.limit_tokens = Some(100_000);
+        dual_eval.committed_tokens = 100_000;
+        dual_eval.remaining_tokens = Some(0);
+        assert_eq!(budget_exceeded_details(&dual_eval)["override_tool"], Value::Null);
+        assert!(budget_exceeded_error(&dual_eval).to_string().contains("raise limit_tokens in policy.yaml"));
     }
 }

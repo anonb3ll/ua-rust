@@ -46,6 +46,8 @@ pub enum HarnessKind {
     Claude,
     Codex,
     Antigravity,
+    Pi,
+    Acp,
 }
 
 impl HarnessKind {
@@ -55,6 +57,8 @@ impl HarnessKind {
             HarnessKind::Claude => "claude",
             HarnessKind::Codex => "codex",
             HarnessKind::Antigravity => "agy",
+            HarnessKind::Pi => "pi",
+            HarnessKind::Acp => "acp",
         }
     }
 
@@ -65,6 +69,9 @@ impl HarnessKind {
             "claude" | "claude-code" | "claude_code" | "acp:claude" => Some(Self::Claude),
             "codex" | "codex-cli" | "acp:codex" => Some(Self::Codex),
             "agy" | "antigravity" | "agy-interactive" => Some(Self::Antigravity),
+            "pi" | "pi-coding-agent" | "pi-cli" | "pi_cli" | "acp:pi" => Some(Self::Pi),
+            "acp" | "acp-agent" => Some(Self::Acp),
+            other if other.starts_with("acp:") => Some(Self::Acp),
             _ => None,
         }
     }
@@ -86,6 +93,12 @@ impl HarnessKind {
             || lower_name.starts_with("antigravity")
         {
             return Some(Self::Antigravity);
+        }
+        if lower_name.starts_with("pi-") || lower_name.starts_with("pi_") {
+            return Some(Self::Pi);
+        }
+        if lower_name.starts_with("acp-") || lower_name.starts_with("acp_") {
+            return Some(Self::Acp);
         }
         let prog = argv.first()?.trim();
         let base = Path::new(prog).file_name()?.to_str()?.to_ascii_lowercase();
@@ -199,23 +212,39 @@ impl ParsedUsage {
     }
 
     /// Parse a bounded usage object submitted in a node receipt or CLI input.
+    /// Accepts snake_case hub fields, ACP camelCase fields (`inputTokens`,
+    /// `outputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`,
+    /// `cost: { amount, currency: "USD" }`), and Pi fields (`input`, `output`,
+    /// `cacheRead`, `cacheWrite`, `cost: { total }`).
     /// Returns `None` if `v` is not a JSON object or carries no valid usage fields.
     pub fn from_receipt_json(v: &Value) -> Option<Self> {
         let obj = v.as_object()?;
-        let input = opt_nonneg_i64(obj.get("input_tokens"));
-        let output = opt_nonneg_i64(obj.get("output_tokens"));
+        let input = opt_nonneg_i64(obj.get("input_tokens"))
+            .or_else(|| opt_nonneg_i64(obj.get("inputTokens")))
+            .or_else(|| opt_nonneg_i64(obj.get("input")));
+        let output = opt_nonneg_i64(obj.get("output_tokens"))
+            .or_else(|| opt_nonneg_i64(obj.get("outputTokens")))
+            .or_else(|| opt_nonneg_i64(obj.get("output")));
         let cache_read = opt_nonneg_i64(obj.get("cache_read_tokens"))
-            .or_else(|| opt_nonneg_i64(obj.get("cached_input_tokens")));
+            .or_else(|| opt_nonneg_i64(obj.get("cached_input_tokens")))
+            .or_else(|| opt_nonneg_i64(obj.get("cachedReadTokens")))
+            .or_else(|| opt_nonneg_i64(obj.get("cacheRead")));
         let cache_write = opt_nonneg_i64(obj.get("cache_write_tokens"))
-            .or_else(|| opt_nonneg_i64(obj.get("cache_creation_input_tokens")));
+            .or_else(|| opt_nonneg_i64(obj.get("cache_creation_input_tokens")))
+            .or_else(|| opt_nonneg_i64(obj.get("cachedWriteTokens")))
+            .or_else(|| opt_nonneg_i64(obj.get("cacheWrite")));
         let reasoning = opt_nonneg_i64(obj.get("reasoning_tokens"))
-            .or_else(|| opt_nonneg_i64(obj.get("reasoning_output_tokens")));
+            .or_else(|| opt_nonneg_i64(obj.get("reasoning_output_tokens")))
+            .or_else(|| opt_nonneg_i64(obj.get("thoughtTokens")))
+            .or_else(|| opt_nonneg_i64(obj.get("reasoningTokens")))
+            .or_else(|| opt_nonneg_i64(obj.get("thinking_tokens")));
         let cost_microusd = obj
             .get("cost_microusd")
             .and_then(Value::as_i64)
             .filter(|&c| c >= 0)
             .or_else(|| parse_opt_usd(obj.get("cost_usd")))
-            .or_else(|| parse_opt_usd(obj.get("total_cost_usd")));
+            .or_else(|| parse_opt_usd(obj.get("total_cost_usd")))
+            .or_else(|| parse_acp_or_pi_cost(obj.get("cost")));
         let billing = obj
             .get("billing")
             .and_then(Value::as_str)
@@ -223,7 +252,11 @@ impl ParsedUsage {
             .unwrap_or(Billing::Unknown);
         let provider = obj.get("provider").and_then(Value::as_str).and_then(sanitize_label);
         let model = obj.get("model").and_then(Value::as_str).and_then(sanitize_label);
-        let session_id = obj.get("session_id").and_then(Value::as_str).and_then(sanitize_id);
+        let session_id = obj
+            .get("session_id")
+            .or_else(|| obj.get("sessionId"))
+            .and_then(Value::as_str)
+            .and_then(sanitize_id);
         let reported_complete = obj.get("cost_complete").and_then(Value::as_bool);
 
         let any_field = input.is_some()
@@ -397,6 +430,40 @@ pub struct StreamUsageParser {
     agy_provider: Option<String>,
     agy_session_id: Option<String>,
     agy_result: Option<(Tokens, Option<i64>, bool)>, // (tokens, cost_microusd, ok)
+    // Pi (--mode json) state
+    pi_provider: Option<String>,
+    pi_model: Option<String>,
+    pi_session_id: Option<String>,
+    pi_tokens: Tokens,
+    pi_cost_microusd: i64,
+    pi_cost_seen: bool,
+    pi_all_priced: bool,
+    pi_message_end_count: usize,
+    pi_turn_end_tokens: Tokens,
+    pi_turn_end_cost_microusd: i64,
+    pi_turn_end_cost_seen: bool,
+    pi_turn_end_all_priced: bool,
+    pi_turn_end_count: usize,
+    pi_agent_end_tokens: Tokens,
+    pi_agent_end_cost_microusd: i64,
+    pi_agent_end_cost_seen: bool,
+    pi_agent_end_all_priced: bool,
+    pi_agent_end_count: usize,
+    pi_agent_ended: bool,
+    pi_failed: bool,
+    // ACP (JSON-RPC / relay) state
+    acp_provider: Option<String>,
+    acp_model: Option<String>,
+    acp_session_id: Option<String>,
+    acp_turn_tokens: Tokens,
+    acp_turn_cost_microusd: i64,
+    acp_turn_cost_seen: bool,
+    acp_turn_all_priced: bool,
+    acp_turn_count: usize,
+    acp_update_tokens: Option<Tokens>,
+    acp_update_cost_microusd: Option<i64>,
+    acp_saw_terminal: bool,
+    acp_failed: bool,
     // Remainder of an incomplete stdout line across chunks
     pending: String,
     drop_current_line: bool,
@@ -420,6 +487,38 @@ impl StreamUsageParser {
             agy_provider: None,
             agy_session_id: None,
             agy_result: None,
+            pi_provider: None,
+            pi_model: None,
+            pi_session_id: None,
+            pi_tokens: Tokens::default(),
+            pi_cost_microusd: 0,
+            pi_cost_seen: false,
+            pi_all_priced: true,
+            pi_message_end_count: 0,
+            pi_turn_end_tokens: Tokens::default(),
+            pi_turn_end_cost_microusd: 0,
+            pi_turn_end_cost_seen: false,
+            pi_turn_end_all_priced: true,
+            pi_turn_end_count: 0,
+            pi_agent_end_tokens: Tokens::default(),
+            pi_agent_end_cost_microusd: 0,
+            pi_agent_end_cost_seen: false,
+            pi_agent_end_all_priced: true,
+            pi_agent_end_count: 0,
+            pi_agent_ended: false,
+            pi_failed: false,
+            acp_provider: None,
+            acp_model: None,
+            acp_session_id: None,
+            acp_turn_tokens: Tokens::default(),
+            acp_turn_cost_microusd: 0,
+            acp_turn_cost_seen: false,
+            acp_turn_all_priced: true,
+            acp_turn_count: 0,
+            acp_update_tokens: None,
+            acp_update_cost_microusd: None,
+            acp_saw_terminal: false,
+            acp_failed: false,
             pending: String::new(),
             drop_current_line: false,
         }
@@ -471,6 +570,8 @@ impl StreamUsageParser {
             HarnessKind::Claude => self.push_claude(&event),
             HarnessKind::Codex => self.push_codex(&event),
             HarnessKind::Antigravity => self.push_agy(&event),
+            HarnessKind::Pi => self.push_pi(&event),
+            HarnessKind::Acp => self.push_acp(&event),
         }
     }
 
@@ -605,6 +706,243 @@ impl StreamUsageParser {
         }
     }
 
+    fn push_pi(&mut self, event: &Map<String, Value>) {
+        let etype = event.get("type").and_then(Value::as_str).unwrap_or("");
+        match etype {
+            "session" => {
+                if self.pi_session_id.is_none() {
+                    self.pi_session_id = event
+                        .get("id")
+                        .or_else(|| event.get("session_id"))
+                        .or_else(|| event.get("sessionId"))
+                        .and_then(Value::as_str)
+                        .and_then(sanitize_id);
+                }
+            }
+            "message_end" => {
+                if let Some(msg) = event.get("message").and_then(Value::as_object) {
+                    if is_pi_error_stop(msg) {
+                        self.pi_failed = true;
+                    }
+                    if is_pi_assistant_msg(msg) {
+                        self.capture_pi_meta(msg);
+                        if let Some((tokens, cost)) = extract_pi_message_usage(msg, event) {
+                            self.pi_message_end_count += 1;
+                            self.pi_tokens = saturating_add_tokens(self.pi_tokens, tokens);
+                            match cost {
+                                Some(c) => {
+                                    self.pi_cost_seen = true;
+                                    self.pi_cost_microusd = self.pi_cost_microusd.saturating_add(c);
+                                }
+                                None => self.pi_all_priced = false,
+                            }
+                        }
+                    }
+                }
+            }
+            "turn_end" => {
+                if let Some(msg) = event.get("message").and_then(Value::as_object) {
+                    if is_pi_error_stop(msg) {
+                        self.pi_failed = true;
+                    }
+                    if is_pi_assistant_msg(msg) {
+                        self.capture_pi_meta(msg);
+                        if let Some((tokens, cost)) = extract_pi_message_usage(msg, event) {
+                            self.pi_turn_end_count += 1;
+                            self.pi_turn_end_tokens = saturating_add_tokens(self.pi_turn_end_tokens, tokens);
+                            match cost {
+                                Some(c) => {
+                                    self.pi_turn_end_cost_seen = true;
+                                    self.pi_turn_end_cost_microusd =
+                                        self.pi_turn_end_cost_microusd.saturating_add(c);
+                                }
+                                None => self.pi_turn_end_all_priced = false,
+                            }
+                        }
+                    }
+                }
+            }
+            "agent_end" => {
+                self.pi_agent_ended = true;
+                if let Some(msgs) = event.get("messages").and_then(Value::as_array) {
+                    for raw_msg in msgs {
+                        let Some(msg) = raw_msg.as_object() else { continue };
+                        if is_pi_error_stop(msg) {
+                            self.pi_failed = true;
+                        }
+                        if is_pi_assistant_msg(msg) {
+                            self.capture_pi_meta(msg);
+                            if let Some((tokens, cost)) = extract_pi_message_usage(msg, event) {
+                                self.pi_agent_end_count += 1;
+                                self.pi_agent_end_tokens =
+                                    saturating_add_tokens(self.pi_agent_end_tokens, tokens);
+                                match cost {
+                                    Some(c) => {
+                                        self.pi_agent_end_cost_seen = true;
+                                        self.pi_agent_end_cost_microusd =
+                                            self.pi_agent_end_cost_microusd.saturating_add(c);
+                                    }
+                                    None => self.pi_agent_end_all_priced = false,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "error" => {
+                self.pi_failed = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn capture_pi_meta(&mut self, msg: &Map<String, Value>) {
+        if self.pi_provider.is_none() {
+            self.pi_provider = msg.get("provider").and_then(Value::as_str).and_then(sanitize_label);
+        }
+        if let Some(m) = msg.get("model").and_then(Value::as_str).and_then(sanitize_label) {
+            self.pi_model = Some(m);
+        }
+    }
+
+    fn capture_acp_meta(&mut self, obj: &Map<String, Value>) {
+        if self.acp_session_id.is_none() {
+            self.acp_session_id = obj
+                .get("sessionId")
+                .or_else(|| obj.get("session_id"))
+                .or_else(|| obj.get("acp_session_id"))
+                .and_then(Value::as_str)
+                .and_then(sanitize_id);
+        }
+        if self.acp_provider.is_none() {
+            self.acp_provider = obj.get("provider").and_then(Value::as_str).and_then(sanitize_label);
+        }
+        if let Some(m) = obj.get("model").and_then(Value::as_str).and_then(sanitize_label) {
+            self.acp_model = Some(m);
+        }
+    }
+
+    fn push_acp(&mut self, event: &Map<String, Value>) {
+        self.capture_acp_meta(event);
+        if event.get("error").is_some_and(|e| !e.is_null()) {
+            self.acp_failed = true;
+            return;
+        }
+
+        // 1. JSON-RPC 2.0 `session/update` notification with `sessionUpdate == "usage_update"`.
+        if event.get("method").and_then(Value::as_str) == Some("session/update")
+            && let Some(params) = event.get("params").and_then(Value::as_object)
+        {
+            self.capture_acp_meta(params);
+            if let Some(update) = params.get("update").and_then(Value::as_object) {
+                self.capture_acp_meta(update);
+                if update.get("sessionUpdate").and_then(Value::as_str) == Some("usage_update") {
+                    let usage_val = update
+                        .get("cumulativeUsage")
+                        .or_else(|| update.get("cumulative_usage"))
+                        .or_else(|| update.get("usage"));
+                    if let Some(tokens) = usage_val
+                        .and_then(extract_acp_tokens)
+                        .or_else(|| extract_acp_tokens(&Value::Object(update.clone())))
+                    {
+                        self.acp_update_tokens = Some(tokens);
+                    }
+                    if let Some(cost) = parse_acp_or_pi_cost(update.get("cost"))
+                        .or_else(|| parse_opt_usd(update.get("cost_usd")))
+                        .or_else(|| parse_opt_usd(update.get("total_cost_usd")))
+                    {
+                        self.acp_update_cost_microusd = Some(cost);
+                    }
+                }
+            }
+            return;
+        }
+
+        // 2. JSON-RPC 2.0 `session/prompt` response (`result` object).
+        if let Some(result) = event.get("result").and_then(Value::as_object) {
+            self.capture_acp_meta(result);
+            self.record_acp_turn_object(result);
+            return;
+        }
+
+        // 3. Flat / relay ACP JSONL events (`acp_kind` / `kind` / `type`).
+        //    Do not match bare `type: "result"` without ACP markers so a native
+        //    Claude Code `stream-json` result line is never hijacked here.
+        let explicit_acp_kind = event.get("acp_kind").or_else(|| event.get("kind")).and_then(Value::as_str);
+        let kind = explicit_acp_kind.or_else(|| {
+            let t = event.get("type").and_then(Value::as_str)?;
+            if t == "result" {
+                let looks_acp = event.get("stopReason").is_some()
+                    || event.get("usage").and_then(|u| u.get("inputTokens")).is_some();
+                looks_acp.then_some(t)
+            } else {
+                Some(t)
+            }
+        });
+        match kind.unwrap_or("") {
+            "usage_update" => {
+                let container = event.get("data").and_then(Value::as_object).unwrap_or(event);
+                self.capture_acp_meta(container);
+                let usage_val = container
+                    .get("cumulativeUsage")
+                    .or_else(|| container.get("cumulative_usage"))
+                    .or_else(|| container.get("usage"));
+                if let Some(tokens) = usage_val
+                    .and_then(extract_acp_tokens)
+                    .or_else(|| extract_acp_tokens(&Value::Object(container.clone())))
+                {
+                    self.acp_update_tokens = Some(tokens);
+                }
+                if let Some(cost) = parse_acp_or_pi_cost(container.get("cost"))
+                    .or_else(|| parse_opt_usd(container.get("cost_usd")))
+                    .or_else(|| parse_opt_usd(container.get("total_cost_usd")))
+                {
+                    self.acp_update_cost_microusd = Some(cost);
+                }
+            }
+            "turn_end" | "prompt_response" | "result" => {
+                let container = event.get("data").and_then(Value::as_object).unwrap_or(event);
+                self.capture_acp_meta(container);
+                self.record_acp_turn_object(container);
+            }
+            "error" | "turn_failed" => {
+                self.acp_failed = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn record_acp_turn_object(&mut self, obj: &Map<String, Value>) {
+        if let Some(stop) = obj.get("stopReason").or_else(|| obj.get("stop_reason")).and_then(Value::as_str) {
+            match stop {
+                "cancelled" | "canceled" | "error" | "failed" => self.acp_failed = true,
+                _ => self.acp_saw_terminal = true,
+            }
+        }
+        let usage_obj = obj.get("usage");
+        let tokens = usage_obj.and_then(extract_acp_tokens);
+        let cost = parse_acp_or_pi_cost(obj.get("cost"))
+            .or_else(|| parse_opt_usd(obj.get("cost_usd")))
+            .or_else(|| parse_opt_usd(obj.get("total_cost_usd")))
+            .or_else(|| usage_obj.and_then(|u| parse_acp_or_pi_cost(u.get("cost"))))
+            .or_else(|| usage_obj.and_then(|u| parse_opt_usd(u.get("cost_usd"))))
+            .or_else(|| usage_obj.and_then(|u| parse_opt_usd(u.get("total_cost_usd"))));
+        if let Some(t) = tokens {
+            self.acp_turn_count += 1;
+            self.acp_turn_tokens = saturating_add_tokens(self.acp_turn_tokens, t);
+            match cost {
+                Some(c) => {
+                    self.acp_turn_cost_seen = true;
+                    self.acp_turn_cost_microusd = self.acp_turn_cost_microusd.saturating_add(c);
+                }
+                None => self.acp_turn_all_priced = false,
+            }
+        } else if let Some(c) = cost {
+            self.acp_turn_cost_seen = true;
+            self.acp_turn_cost_microusd = self.acp_turn_cost_microusd.saturating_add(c);
+        }
+    }
+
     /// Flush any remaining trailing line and emit the final [`ParsedUsage`].
     /// `clean_exit` should be `true` only when the process exited 0 without
     /// timeout, shutdown, or kill-switch interruption.
@@ -681,6 +1019,87 @@ impl StreamUsageParser {
                     session_id: self.agy_session_id,
                 })
             }
+            HarnessKind::Pi => {
+                let (tokens, cost_seen, all_priced, cost_sum, count) = if self.pi_message_end_count > 0 {
+                    (
+                        self.pi_tokens,
+                        self.pi_cost_seen,
+                        self.pi_all_priced,
+                        self.pi_cost_microusd,
+                        self.pi_message_end_count,
+                    )
+                } else if self.pi_turn_end_count > 0 {
+                    (
+                        self.pi_turn_end_tokens,
+                        self.pi_turn_end_cost_seen,
+                        self.pi_turn_end_all_priced,
+                        self.pi_turn_end_cost_microusd,
+                        self.pi_turn_end_count,
+                    )
+                } else {
+                    (
+                        self.pi_agent_end_tokens,
+                        self.pi_agent_end_cost_seen,
+                        self.pi_agent_end_all_priced,
+                        self.pi_agent_end_cost_microusd,
+                        self.pi_agent_end_count,
+                    )
+                };
+                if count == 0 || (!tokens_any(tokens) && !cost_seen) {
+                    return None;
+                }
+                let mixed_partial_pricing = cost_seen && !all_priced;
+                let cost_microusd = if cost_seen && all_priced { Some(cost_sum) } else { None };
+                Some(ParsedUsage {
+                    provider: self.pi_provider,
+                    model: self.pi_model,
+                    tokens,
+                    cost_microusd,
+                    cost_complete: clean_exit
+                        && !self.pi_failed
+                        && self.pi_agent_ended
+                        && !mixed_partial_pricing,
+                    billing: Billing::Unknown,
+                    api_key_source: None,
+                    thread_id: None,
+                    session_id: self.pi_session_id,
+                })
+            }
+            HarnessKind::Acp => {
+                let (tokens, cost_microusd, mixed_partial_pricing) = if self.acp_turn_count > 0 {
+                    let mixed = self.acp_turn_cost_seen && !self.acp_turn_all_priced;
+                    let cost = if self.acp_turn_cost_seen && self.acp_turn_all_priced {
+                        Some(self.acp_turn_cost_microusd)
+                    } else if mixed {
+                        None
+                    } else {
+                        self.acp_update_cost_microusd
+                    };
+                    (self.acp_turn_tokens, cost, mixed)
+                } else if let Some(t) = self.acp_update_tokens {
+                    (t, self.acp_update_cost_microusd, false)
+                } else {
+                    let c = self.acp_update_cost_microusd?;
+                    (Tokens::default(), Some(c), false)
+                };
+                if !tokens_any(tokens) && cost_microusd.is_none() {
+                    return None;
+                }
+                Some(ParsedUsage {
+                    provider: self.acp_provider,
+                    model: self.acp_model,
+                    tokens,
+                    cost_microusd,
+                    cost_complete: clean_exit
+                        && !self.acp_failed
+                        && (self.acp_saw_terminal || self.acp_turn_count > 0)
+                        && !mixed_partial_pricing,
+                    billing: Billing::Unknown,
+                    api_key_source: None,
+                    thread_id: None,
+                    session_id: self.acp_session_id,
+                })
+            }
         }
     }
 }
@@ -698,6 +1117,17 @@ pub fn parse_codex_jsonl(stdout: &str, clean_exit: bool) -> Option<ParsedUsage> 
 /// Parse `agy -p --output-format stream-json` stdout.
 pub fn parse_agy_stream_json(stdout: &str, clean_exit: bool) -> Option<ParsedUsage> {
     parse_harness_output(HarnessKind::Antigravity, stdout, clean_exit)
+}
+
+/// Parse `pi --mode json` stdout JSONL event streams.
+pub fn parse_pi_jsonl(stdout: &str, clean_exit: bool) -> Option<ParsedUsage> {
+    parse_harness_output(HarnessKind::Pi, stdout, clean_exit)
+}
+
+/// Parse ACP JSON-RPC 2.0 / relay usage streams (`session/update` `usage_update`
+/// notifications and `session/prompt` results).
+pub fn parse_acp_jsonl(stdout: &str, clean_exit: bool) -> Option<ParsedUsage> {
+    parse_harness_output(HarnessKind::Acp, stdout, clean_exit)
 }
 
 /// Parse stdout for any supported harness kind.
@@ -767,6 +1197,146 @@ fn extract_codex_tokens(v: &Value) -> Option<Tokens> {
     })
 }
 
+/// Parse an ACP (`{ "amount": 0.012, "currency": "USD" }`) or Pi
+/// (`{ "total": 0.007 }`) cost object into integer microdollars. Fails closed
+/// to `None` when an explicit `currency` is anything other than `"USD"`.
+fn parse_acp_or_pi_cost(v: Option<&Value>) -> Option<i64> {
+    let obj = v?.as_object()?;
+    if let Some(currency) = obj.get("currency").and_then(Value::as_str)
+        && !currency.trim().eq_ignore_ascii_case("USD")
+    {
+        return None;
+    }
+    parse_opt_usd(obj.get("amount")).or_else(|| parse_opt_usd(obj.get("total")))
+}
+
+fn is_pi_assistant_msg(msg: &Map<String, Value>) -> bool {
+    match msg.get("role").and_then(Value::as_str) {
+        Some("assistant") => true,
+        None => msg.get("usage").is_some(),
+        Some(_) => false,
+    }
+}
+
+fn is_pi_error_stop(msg: &Map<String, Value>) -> bool {
+    matches!(
+        msg.get("stopReason").or_else(|| msg.get("stop_reason")).and_then(Value::as_str),
+        Some("error" | "aborted")
+    )
+}
+
+/// Extract token counts and optional USD cost from a Pi `--mode json` message.
+/// Pi (`pi-ai`) uses `input`, `output`, `cacheRead`, `cacheWrite`, optional
+/// `reasoning`/`thinking`, `totalTokens`, and `cost.total`. When `totalTokens`
+/// equals `input + output + reasoning` with `cacheRead > 0`, `input` already
+/// includes cached prompt tokens (OpenAI convention); otherwise `cacheRead` and
+/// `cacheWrite` are added into total prompt `input` (Anthropic/pi-ai convention).
+fn extract_pi_message_usage(
+    msg: &Map<String, Value>,
+    event: &Map<String, Value>,
+) -> Option<(Tokens, Option<i64>)> {
+    let raw = msg.get("usage")?.as_object()?;
+    let input = opt_nonneg_i64(raw.get("input")).or_else(|| opt_nonneg_i64(raw.get("input_tokens")));
+    let output = opt_nonneg_i64(raw.get("output")).or_else(|| opt_nonneg_i64(raw.get("output_tokens")));
+    let cache_read = opt_nonneg_i64(raw.get("cacheRead"))
+        .or_else(|| opt_nonneg_i64(raw.get("cache_read_tokens")))
+        .or_else(|| opt_nonneg_i64(raw.get("cache_read_input_tokens")))
+        .or_else(|| opt_nonneg_i64(raw.get("cached_input_tokens")));
+    let cache_write = opt_nonneg_i64(raw.get("cacheWrite"))
+        .or_else(|| opt_nonneg_i64(raw.get("cache_write_tokens")))
+        .or_else(|| opt_nonneg_i64(raw.get("cache_creation_input_tokens")));
+    let reasoning = opt_nonneg_i64(raw.get("reasoning"))
+        .or_else(|| opt_nonneg_i64(raw.get("reasoning_tokens")))
+        .or_else(|| opt_nonneg_i64(raw.get("thinking")))
+        .or_else(|| opt_nonneg_i64(raw.get("thinking_tokens")));
+    let cost = parse_acp_or_pi_cost(raw.get("cost"))
+        .or_else(|| parse_opt_usd(raw.get("total_cost_usd")))
+        .or_else(|| parse_opt_usd(raw.get("cost_usd")))
+        .or_else(|| parse_opt_usd(msg.get("cost_usd")))
+        .or_else(|| parse_opt_usd(event.get("cost_usd")));
+    if input.is_none()
+        && output.is_none()
+        && cache_read.is_none()
+        && cache_write.is_none()
+        && reasoning.is_none()
+        && cost.is_none()
+    {
+        return None;
+    }
+    let inp = input.unwrap_or(0);
+    let out = output.unwrap_or(0);
+    let cr = cache_read.unwrap_or(0);
+    let cw = cache_write.unwrap_or(0);
+    let reas = reasoning.unwrap_or(0);
+    let total_tokens =
+        opt_nonneg_i64(raw.get("totalTokens")).or_else(|| opt_nonneg_i64(raw.get("total_tokens")));
+    let input_already_includes_cache = total_tokens
+        .is_some_and(|tot| (cr > 0 || cw > 0) && tot == inp.saturating_add(out).saturating_add(reas));
+    let total_input =
+        if input_already_includes_cache { inp } else { inp.saturating_add(cr).saturating_add(cw) };
+    Some((Tokens { input: total_input, output: out, cache_read: cr, cache_write: cw, reasoning: reas }, cost))
+}
+
+/// Extract token counts from an ACP usage object (camelCase `inputTokens`,
+/// `outputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`,
+/// `reasoningTokens` or snake_case equivalents).
+///
+/// Per the ACP token-usage convention, `thoughtTokens` is part of `outputTokens`
+/// and `cachedReadTokens` / `cachedWriteTokens` are normally included in
+/// `inputTokens` (`totalTokens == inputTokens + outputTokens`). When
+/// `totalTokens` is present and exceeds `inputTokens + outputTokens` by the
+/// reported cache tokens (or by `thoughtTokens`), the excluded breakdown is
+/// folded into `input` (or `output`) so `input + output` stays accurate without
+/// double-counting.
+fn extract_acp_tokens(v: &Value) -> Option<Tokens> {
+    let obj = v.as_object()?;
+    let input = opt_nonneg_i64(obj.get("inputTokens")).or_else(|| opt_nonneg_i64(obj.get("input_tokens")));
+    let output = opt_nonneg_i64(obj.get("outputTokens")).or_else(|| opt_nonneg_i64(obj.get("output_tokens")));
+    let cache_read = opt_nonneg_i64(obj.get("cachedReadTokens"))
+        .or_else(|| opt_nonneg_i64(obj.get("cacheReadTokens")))
+        .or_else(|| opt_nonneg_i64(obj.get("cache_read_tokens")))
+        .or_else(|| opt_nonneg_i64(obj.get("cached_input_tokens")));
+    let cache_write = opt_nonneg_i64(obj.get("cachedWriteTokens"))
+        .or_else(|| opt_nonneg_i64(obj.get("cacheWriteTokens")))
+        .or_else(|| opt_nonneg_i64(obj.get("cache_write_tokens")));
+    let reasoning = opt_nonneg_i64(obj.get("thoughtTokens"))
+        .or_else(|| opt_nonneg_i64(obj.get("reasoningTokens")))
+        .or_else(|| opt_nonneg_i64(obj.get("reasoning_tokens")))
+        .or_else(|| opt_nonneg_i64(obj.get("thinking_tokens")));
+    if input.is_none()
+        && output.is_none()
+        && cache_read.is_none()
+        && cache_write.is_none()
+        && reasoning.is_none()
+    {
+        return None;
+    }
+    let mut inp = input.unwrap_or(0);
+    let mut out = output.unwrap_or(0);
+    let cr = cache_read.unwrap_or(0);
+    let cw = cache_write.unwrap_or(0);
+    let reas = reasoning.unwrap_or(0);
+    let total_tokens =
+        opt_nonneg_i64(obj.get("totalTokens")).or_else(|| opt_nonneg_i64(obj.get("total_tokens")));
+    if let Some(tot) = total_tokens
+        && tot > inp.saturating_add(out)
+    {
+        let diff = tot - inp.saturating_add(out);
+        let cache_sum = cr.saturating_add(cw);
+        if cache_sum > 0 && diff == cache_sum {
+            inp = inp.saturating_add(cache_sum);
+        } else if cr > 0 && diff == cr {
+            inp = inp.saturating_add(cr);
+        } else if reas > 0 && diff == reas {
+            out = out.saturating_add(reas);
+        } else if cache_sum > 0 && reas > 0 && diff == cache_sum.saturating_add(reas) {
+            inp = inp.saturating_add(cache_sum);
+            out = out.saturating_add(reas);
+        }
+    }
+    Some(Tokens { input: inp, output: out, cache_read: cr, cache_write: cw, reasoning: reas })
+}
+
 // ---------------------------------------------------------------------------
 // Billing detection
 // ---------------------------------------------------------------------------
@@ -830,14 +1400,16 @@ pub fn resolve_executor_billing(
                 .and_then(|p| p.api_key_source.as_deref())
                 .is_some_and(|src| !src.is_empty() && src != "none"));
     let codex_api_evidence = kind == HarnessKind::Codex && has_codex_key;
+    let generic_api_evidence =
+        matches!(kind, HarnessKind::Pi | HarnessKind::Acp) && (has_claude_key || has_codex_key);
 
     if let Some(acct) = account_billing.and_then(|s| Billing::parse(s).ok()) {
-        if acct != Billing::Api && (claude_api_evidence || codex_api_evidence) {
+        if acct != Billing::Api && (claude_api_evidence || codex_api_evidence || generic_api_evidence) {
             return Billing::Api;
         }
         return acct;
     }
-    if claude_api_evidence || codex_api_evidence {
+    if claude_api_evidence || codex_api_evidence || generic_api_evidence {
         return Billing::Api;
     }
     parsed.map_or(Billing::Unknown, |p| p.billing)
@@ -1292,6 +1864,118 @@ preamble line
         assert_eq!(parsed.tokens.reasoning, 120);
         assert_eq!(parsed.cost_microusd, None);
         assert!(!parsed.cost_complete);
+    }
+
+    #[test]
+    fn pi_jsonl_parses_message_end_without_double_counting_turn_or_agent_end() {
+        let out = r#"
+{"type":"session","id":"pi-sess-1","cwd":"/tmp"}
+{"type":"message_end","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-4-5","stopReason":"stop","usage":{"input":1000,"output":250,"cacheRead":400,"cacheWrite":50,"totalTokens":1700,"cost":{"total":0.0075}}}}
+{"type":"turn_end","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-4-5","stopReason":"stop","usage":{"input":1000,"output":250,"cacheRead":400,"cacheWrite":50,"totalTokens":1700,"cost":{"total":0.0075}}}}
+{"type":"message_end","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-4-5","stopReason":"stop","usage":{"input":500,"output":100,"reasoning":40,"cost":{"total":0.0025}}}}
+{"type":"agent_end","messages":[{"role":"assistant","usage":{"input":1000,"output":250,"cacheRead":400,"cacheWrite":50,"cost":{"total":0.0075}}},{"role":"assistant","usage":{"input":500,"output":100,"reasoning":40,"cost":{"total":0.0025}}}]}
+"#;
+        let parsed = parse_pi_jsonl(out, true).expect("parsed pi");
+        assert_eq!(parsed.provider.as_deref(), Some("anthropic"));
+        assert_eq!(parsed.model.as_deref(), Some("claude-sonnet-4-5"));
+        assert_eq!(parsed.session_id.as_deref(), Some("pi-sess-1"));
+        assert_eq!(parsed.tokens.input, 1950); // (1000+400+50) + 500
+        assert_eq!(parsed.tokens.output, 350);
+        assert_eq!(parsed.tokens.cache_read, 400);
+        assert_eq!(parsed.tokens.cache_write, 50);
+        assert_eq!(parsed.tokens.reasoning, 40);
+        assert_eq!(parsed.cost_microusd, Some(10_000));
+        assert!(parsed.cost_complete);
+
+        // Cut-short stream (no agent_end) or error stopReason marks incomplete.
+        let cut = r#"
+{"type":"message_end","message":{"role":"assistant","stopReason":"error","usage":{"input":100,"output":20}}}
+"#;
+        let p_cut = parse_pi_jsonl(cut, true).expect("parsed cut pi");
+        assert!(!p_cut.cost_complete);
+    }
+
+    #[test]
+    fn pi_jsonl_falls_back_to_agent_end_messages_and_handles_openai_inclusive_cache() {
+        let out = r#"
+{"type":"agent_end","messages":[{"role":"user","content":"hi"},{"role":"assistant","provider":"openai","model":"gpt-5","stopReason":"stop","usage":{"input":1000,"output":200,"cacheRead":400,"totalTokens":1200}}]}
+"#;
+        let parsed = parse_pi_jsonl(out, true).expect("parsed fallback");
+        assert_eq!(parsed.provider.as_deref(), Some("openai"));
+        assert_eq!(parsed.model.as_deref(), Some("gpt-5"));
+        // totalTokens == input + output -> input already includes cacheRead.
+        assert_eq!(parsed.tokens.input, 1000);
+        assert_eq!(parsed.tokens.cache_read, 400);
+        assert_eq!(parsed.tokens.output, 200);
+        assert_eq!(parsed.cost_microusd, None);
+        assert!(parsed.cost_complete);
+    }
+
+    #[test]
+    fn acp_jsonl_parses_prompt_results_and_usage_updates_and_rejects_non_usd() {
+        let out = r#"
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-sess-1","update":{"sessionUpdate":"usage_update","used":1200,"size":200000,"cost":{"amount":0.015,"currency":"USD"},"usage":{"inputTokens":900,"outputTokens":300}}}}
+{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn","usage":{"inputTokens":1000,"outputTokens":250,"cachedReadTokens":300,"cachedWriteTokens":50,"thoughtTokens":100},"cost":{"amount":0.012,"currency":"USD"}}}
+{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn","usage":{"inputTokens":500,"outputTokens":150,"thoughtTokens":50},"cost":{"amount":0.008,"currency":"USD"}}}
+"#;
+        let parsed = parse_acp_jsonl(out, true).expect("parsed acp");
+        assert_eq!(parsed.session_id.as_deref(), Some("acp-sess-1"));
+        // Result turns win over intermediate usage_update without double-counting.
+        assert_eq!(parsed.tokens.input, 1500);
+        assert_eq!(parsed.tokens.output, 400);
+        assert_eq!(parsed.tokens.cache_read, 300);
+        assert_eq!(parsed.tokens.cache_write, 50);
+        assert_eq!(parsed.tokens.reasoning, 150);
+        assert_eq!(parsed.cost_microusd, Some(20_000));
+        assert!(parsed.cost_complete);
+
+        // Cumulative usage_update-only stream using ACP RFD `cumulativeUsage` takes latest
+        // snapshot and rejects non-USD cost.
+        let updates_only = r#"
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-sess-2","update":{"sessionUpdate":"usage_update","cost":{"amount":1.50,"currency":"EUR"},"cumulativeUsage":{"inputTokens":400,"outputTokens":100}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-sess-2","update":{"sessionUpdate":"usage_update","cost":{"amount":2.50,"currency":"EUR"},"cumulativeUsage":{"inputTokens":800,"outputTokens":200}}}}
+"#;
+        let p_upd = parse_acp_jsonl(updates_only, true).expect("parsed acp updates");
+        assert_eq!(p_upd.tokens.input, 800);
+        assert_eq!(p_upd.tokens.output, 200);
+        assert_eq!(p_upd.cost_microusd, None, "non-USD currency must fail closed to None");
+        assert!(!p_upd.cost_complete, "no terminal prompt result means incomplete");
+
+        // When totalTokens > inputTokens + outputTokens by cache tokens, fold cache into input.
+        let cache_outside = r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","usage":{"inputTokens":100,"outputTokens":50,"cachedReadTokens":400,"cachedWriteTokens":50,"totalTokens":600}}}"#;
+        let p_co = parse_acp_jsonl(cache_outside, true).expect("parsed cache outside");
+        assert_eq!(p_co.tokens.input, 550); // 100 + 400 + 50
+        assert_eq!(p_co.tokens.output, 50);
+        assert_eq!(p_co.tokens.cache_read, 400);
+        assert_eq!(p_co.tokens.cache_write, 50);
+
+        // Native Claude stream-json result line must NOT be hijacked by the ACP parser.
+        let claude_line = r#"{"type":"result","is_error":false,"total_cost_usd":0.05,"usage":{"input_tokens":10,"cache_read_input_tokens":90000,"cache_creation_input_tokens":5000,"output_tokens":300}}"#;
+        assert!(
+            parse_acp_jsonl(claude_line, true).is_none(),
+            "ACP parser must not swallow native Claude stream-json result lines"
+        );
+
+        // Cancelled ACP turn marks incomplete.
+        let cancelled = r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled","usage":{"inputTokens":100,"outputTokens":10}}}"#;
+        let p_can = parse_acp_jsonl(cancelled, true).expect("parsed cancelled acp");
+        assert!(!p_can.cost_complete);
+
+        // Receipt JSON accepts ACP camelCase directly.
+        let from_rec = ParsedUsage::from_receipt_json(&json!({
+            "inputTokens": 600,
+            "outputTokens": 120,
+            "cachedReadTokens": 100,
+            "thoughtTokens": 30,
+            "cost": { "amount": 0.005, "currency": "USD" },
+            "billing": "api"
+        }))
+        .expect("acp receipt json");
+        assert_eq!(from_rec.tokens.input, 600);
+        assert_eq!(from_rec.tokens.output, 120);
+        assert_eq!(from_rec.tokens.cache_read, 100);
+        assert_eq!(from_rec.tokens.reasoning, 30);
+        assert_eq!(from_rec.cost_microusd, Some(5_000));
     }
 
     #[test]

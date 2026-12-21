@@ -184,6 +184,8 @@ const BUDGET_WARNING_FIELDS: &[(&str, FieldType)] = &[
     ("committed_microusd", Int),
     ("limit_microusd", Int),
     ("effective_limit_microusd", Int),
+    ("committed_tokens", Int),
+    ("limit_tokens", Int),
     ("warn_pct", Int),
     ("uncovered_unknown_runs", Int),
     ("uncovered_unknown_microusd", Int),
@@ -200,6 +202,8 @@ const BUDGET_BLOCKED_FIELDS: &[(&str, FieldType)] = &[
     ("limit_microusd", Int),
     ("effective_limit_microusd", Int),
     ("reserve_microusd", Int),
+    ("committed_tokens", Int),
+    ("limit_tokens", Int),
     ("gate", Label),
     ("actor", Actor),
 ];
@@ -212,6 +216,8 @@ const BUDGET_RUN_STOP_FIELDS: &[(&str, FieldType)] = &[
     ("committed_microusd", Int),
     ("limit_microusd", Int),
     ("effective_limit_microusd", Int),
+    ("committed_tokens", Int),
+    ("limit_tokens", Int),
     ("halt_scope", Label),
     ("actor", Actor),
 ];
@@ -810,9 +816,39 @@ mod tests {
             "committed_microusd": 400_000_000,
             "limit_microusd": 500_000_000,
             "effective_limit_microusd": 500_000_000,
+            "committed_tokens": 80_000,
+            "limit_tokens": 100_000,
             "warn_pct": 80,
             "uncovered_unknown_runs": 2,
             "uncovered_unknown_microusd": 500_000,
+            "actor": {"org_id": "default", "kind": "agent", "id": "agent-1"},
+        });
+        let token_only_blocked = json!({
+            "org_id": "default",
+            "budget_name": "sub-token-cap",
+            "scope_kind": "task",
+            "scope_id": "42",
+            "period_key": "total",
+            "committed_microusd": 0,
+            "limit_microusd": null,
+            "effective_limit_microusd": null,
+            "reserve_microusd": 0,
+            "committed_tokens": 100_000,
+            "limit_tokens": 100_000,
+            "gate": "task_claim",
+            "actor": {"org_id": "default", "kind": "agent", "id": "agent-1"},
+        });
+        let token_only_run_stop = json!({
+            "org_id": "default",
+            "budget_name": "sub-token-cap",
+            "run_id": "run-1",
+            "period_key": "total",
+            "committed_microusd": 0,
+            "limit_microusd": null,
+            "effective_limit_microusd": null,
+            "committed_tokens": 100_000,
+            "limit_tokens": 100_000,
+            "halt_scope": "run",
             "actor": {"org_id": "default", "kind": "agent", "id": "agent-1"},
         });
         let granted = json!({
@@ -837,6 +873,8 @@ mod tests {
         });
         for (ch, row) in [
             ("agent.budget.warning", &warn),
+            ("agent.budget.blocked", &token_only_blocked),
+            ("agent.budget.run_stop", &token_only_run_stop),
             ("agent.budget.override_granted", &granted),
             ("agent.budget.override_revoked", &revoked),
         ] {

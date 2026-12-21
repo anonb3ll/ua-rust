@@ -27,7 +27,8 @@ pub use budget::{
     CHANNEL_OVERRIDE_GRANTED, CHANNEL_OVERRIDE_REVOKED, CHANNEL_RUN_STOP, CHANNEL_WARNING, GateDecision,
     GateMode, MAX_OVERRIDE_EXPIRES_SECONDS, NewOverride, budget_exceeded_details, budget_exceeded_error,
     check_budget_gate, emit_blocked_if_needed, emit_run_stop_if_needed, emit_warning_if_needed,
-    evaluate_budget, evaluate_matching_budgets, grant_override, parse_budgets_value, period_window,
+    evaluate_budget, evaluate_budget_with_descendants, evaluate_matching_budgets,
+    evaluate_matching_budgets_with_descendants, grant_override, parse_budgets_value, period_window,
     revoke_override,
 };
 pub use class::{Billing, CostClass, RunState, Source};
@@ -37,4 +38,5 @@ pub use rollup::{GroupBy, month_window, rollup};
 pub use schema::{SCHEMA, SCHEMA_PART_NAME, TENANT_PART, TENANT_PART_NAME};
 pub use usage::{
     HarnessKind, ParsedUsage, StreamUsageParser, Window, format_microusd, microusd_decimal_string,
+    parse_acp_jsonl, parse_pi_jsonl,
 };
