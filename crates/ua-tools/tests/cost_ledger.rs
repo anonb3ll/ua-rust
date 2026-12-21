@@ -1919,3 +1919,349 @@ budgets:
         "user spend must not charge scope:agent budget: {st_ag}"
     );
 }
+
+/// Slice 2 (#3193): Token-count (`limit_tokens`) budgets enforce proactive
+/// warning, active run-halt (`dispatch_run_halts`), and hard-stop gates
+/// (`task_claim` admission + renewal, `task_update`, `dispatch_task`,
+/// `node_dispatch`, `cost_record`) even for subscription-billed runs carrying
+/// 0 micro-USD.
+#[tokio::test]
+async fn token_budget_enforces_subscription_runs_across_gates_and_halts_active_run() {
+    let policy_yaml = r#"
+version: 1
+rules:
+  - { name: allow_all, type: tool, tool: "*", action: allow }
+budgets:
+  - name: sub-token-cap
+    scope: agent
+    org_id: default
+    agents: ["sub-worker"]
+    period: day
+    limit_tokens: 1000
+    warn_pct: 80
+    action: block
+"#;
+    let ph = PolicyHub::new(policy_yaml);
+    let a = ph.bound("sub-worker", DEFAULT_ORG).await;
+    let aid = a.principal_id.clone().unwrap();
+    let tid = ph.h.task(&a, "token-capped task").await;
+    let tid2 = ph.h.task(&a, "second task").await;
+
+    ph.h.ok(
+        &a,
+        "node_register",
+        json!({
+            "node": "node-tok",
+            "facts": {
+                "backends": ["codex"],
+                "worktree_roots": [{ "path": "/tmp", "exists": true }]
+            }
+        }),
+    )
+    .await;
+
+    // 1. Initial claim succeeds while under token ceiling.
+    let c1 = ph.h.ok(&a, "task_claim", json!({ "id": tid })).await;
+    assert_eq!(c1["claimed"], true);
+
+    // 2. Record a subscription run at 800 tokens (500 input + 200 output + 100 reasoning;
+    //    cache_read_tokens=900 must NOT be double-counted into input+output+reasoning).
+    let w1 =
+        ph.h.record(
+            &a,
+            json!({
+                "idempotency_key": "tok-warn-1",
+                "source": "harness_reported",
+                "billing": "subscription",
+                "input_tokens": 500,
+                "output_tokens": 200,
+                "cache_read_tokens": 900,
+                "reasoning_tokens": 100,
+                "task_id": tid
+            }),
+        )
+        .await;
+    assert_eq!(w1["budget_warnings"][0]["budget_name"], "sub-token-cap", "{w1}");
+    assert_eq!(w1["budget_warnings"][0]["committed_tokens"], 800);
+    assert_eq!(w1["budget_warnings"][0]["limit_tokens"], 1000);
+    assert_eq!(w1["budget_warnings"][0]["state"], "warning");
+    assert_eq!(w1["budget_stop"], Value::Null);
+    assert_eq!(ph.h.count("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.budget.warning'"), 1);
+
+    // Inspect budget_status: token fields populated, USD limit is null.
+    let st = ph.h.ok(&a, "budget_status", json!({ "budget_name": "sub-token-cap" })).await;
+    let entry = budget_entry(&st, "sub-token-cap");
+    assert_eq!(entry["committed_tokens"], 800, "{st}");
+    assert_eq!(entry["limit_tokens"], 1000);
+    assert_eq!(entry["remaining_tokens"], 200);
+    assert_eq!(entry["limit_microusd"], Value::Null);
+    assert_eq!(entry["effective_limit_microusd"], Value::Null);
+    assert_eq!(entry["committed_microusd"], 0);
+    assert_eq!(entry["state"], "warning");
+
+    // 3. Second warning-band record does not emit a duplicate agent.budget.warning.
+    ph.h.record(
+        &a,
+        json!({
+            "idempotency_key": "tok-warn-2",
+            "source": "harness_reported",
+            "billing": "subscription",
+            "input_tokens": 50,
+            "output_tokens": 50,
+            "task_id": tid
+        }),
+    )
+    .await;
+    assert_eq!(
+        ph.h.count("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.budget.warning'"),
+        1,
+        "agent.budget.warning must deduplicate per window for token budgets"
+    );
+
+    // 4. Seed an active run + queued node item, then cross 1,000 tokens via cost_record.
+    let ts = "2026-12-15T00:00:00+00:00";
+    ph.h.sql(&format!(
+        "INSERT INTO dispatch_runs (run_id, task_id, agent_label, state, actor, created_at, updated_at, org_id, agent_id)
+         VALUES ('run-tok-stop', {tid}, 'sub-worker', 'running', 'sub-worker', '{ts}', '{ts}', 'default', '{aid}');
+         UPDATE tasks SET current_run_id = 'run-tok-stop', current_run_agent = 'sub-worker' WHERE id = {tid};
+         INSERT INTO node_dispatch (id, node, agent, backend, prompt, cwd, settings_source, timeout_s, run_id, task_id, status, created_by, created_at, updated_at, org_id)
+         VALUES ('nd-0000000000000099', 'node-tok', 'sub-worker', 'codex', 'p', '/tmp', 'supervised_default', 60, 'run-tok-stop', {tid}, 'queued', 'sub-worker', '{ts}', '{ts}', 'default');"
+    ));
+    let stop =
+        ph.h.record(
+            &a,
+            json!({
+                "idempotency_key": "tok-stop-1",
+                "source": "harness_reported",
+                "billing": "subscription",
+                "run_id": "run-tok-stop",
+                "task_id": tid,
+                "input_tokens": 100,
+                "output_tokens": 50
+            }),
+        )
+        .await;
+    assert_eq!(stop["budget_stop"], json!(true), "crossing token cap must halt run: {stop}");
+    assert_eq!(
+        ph.h.count(
+            "SELECT COUNT(*) FROM dispatch_run_halts WHERE org_id = 'default' AND run_id = 'run-tok-stop' AND cleared_at IS NULL"
+        ),
+        1
+    );
+    assert_eq!(
+        ph.h.count(
+            "SELECT COUNT(*) FROM node_dispatch WHERE id = 'nd-0000000000000099' AND status = 'cancelled'"
+        ),
+        1
+    );
+    assert_eq!(ph.h.count("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.budget.run_stop'"), 1);
+    ph.h.hub
+        .db()
+        .read(|c| {
+            assert!(ua_store::dispatch_halt::active_halt(c, DEFAULT_ORG)?.is_none());
+            assert!(ua_store::dispatch_halt::active_run_halt(c, DEFAULT_ORG, "run-tok-stop")?.is_some());
+            Ok(())
+        })
+        .unwrap();
+
+    // 5. All gates refuse with `budget_exceeded` carrying committed_tokens/limit_tokens:
+    //    task_claim (renewal), task_claim (admission), task_update(doing), dispatch_task, node_dispatch.
+    let e_renew = ph.h.err(&a, "task_claim", json!({ "id": tid })).await;
+    assert_eq!(reason(&e_renew), "budget_exceeded", "{e_renew:?}");
+    let wire = e_renew.to_json();
+    assert_eq!(wire["details"]["committed_tokens"], 1050, "{wire}");
+    assert_eq!(wire["details"]["limit_tokens"], 1000, "{wire}");
+
+    let e_admit = ph.h.err(&a, "task_claim", json!({ "id": tid2 })).await;
+    assert_eq!(reason(&e_admit), "budget_exceeded", "{e_admit:?}");
+
+    let e_upd = ph.h.err(&a, "task_update", json!({ "id": tid2, "status": "doing" })).await;
+    assert_eq!(reason(&e_upd), "budget_exceeded", "{e_upd:?}");
+
+    let e_disp = ph.h.err(&a, "dispatch_task", json!({ "task_id": tid2, "agent": "sub-worker" })).await;
+    assert_eq!(reason(&e_disp), "budget_exceeded", "{e_disp:?}");
+
+    let e_node =
+        ph.h.err(
+            &a,
+            "node_dispatch",
+            json!({
+                "node": "node-tok",
+                "backend": "codex",
+                "prompt": "work",
+                "cwd": "/tmp",
+                "task_id": tid2
+            }),
+        )
+        .await;
+    assert_eq!(reason(&e_node), "budget_exceeded", "{e_node:?}");
+    assert_eq!(ph.h.count("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.budget.blocked'"), 1);
+
+    // 6. USD budget_override_request refuses a token-only budget cleanly.
+    let e_ov =
+        ph.h.err(
+            &a,
+            "budget_override_request",
+            json!({
+                "budget_name": "sub-token-cap",
+                "scope_kind": "agent",
+                "scope_id": aid,
+                "extra_usd": "5.00",
+                "expires_in_seconds": 3600,
+                "reason": "token-only budget should refuse USD override"
+            }),
+        )
+        .await;
+    assert_eq!(e_ov.code(), "invalid_argument", "{e_ov:?}");
+    ph.h.verify_ledger();
+}
+
+/// Slice 2 (#3193): Mission/epic subtree rollups (`cost_rollup` and
+/// `budget_status` with `include_descendants`) plus mission-scoped
+/// `include_descendants: true` token budget enforcement and two-org isolation.
+#[tokio::test]
+async fn mission_subtree_rollup_and_token_budget_with_two_org_isolation() {
+    let policy_yaml = r#"
+version: 1
+rules:
+  - { name: allow_all, type: tool, tool: "*", action: allow }
+budgets:
+  - name: mission-token-cap
+    scope: task
+    period: lifetime
+    limit_tokens: 1000
+    include_descendants: true
+    warn_pct: 80
+    action: block
+"#;
+    let ph = PolicyHub::new(policy_yaml);
+    let a_org1 = ph.bound("worker-a", DEFAULT_ORG).await;
+    let b_org2 = ph.bound("worker-b", "org-b").await;
+
+    // Org 1: Mission M -> Child C1 -> Grandchild C2, plus Child C3, plus unrelated task U.
+    let m = ph.h.task(&a_org1, "mission root").await;
+    let c1 = ph.h.ok(&a_org1, "task_add", json!({ "title": "child 1", "parent_id": m })).await["id"]
+        .as_i64()
+        .unwrap();
+    let c2 = ph.h.ok(&a_org1, "task_add", json!({ "title": "grandchild 2", "parent_id": c1 })).await["id"]
+        .as_i64()
+        .unwrap();
+    let c3 = ph.h.ok(&a_org1, "task_add", json!({ "title": "child 3", "parent_id": m })).await["id"]
+        .as_i64()
+        .unwrap();
+    let unrelated = ph.h.task(&a_org1, "unrelated mission").await;
+
+    // Org 2: Mission Mb -> Child C1b.
+    let mb = ph.h.task(&b_org2, "org-b mission").await;
+    let c1b = ph.h.ok(&b_org2, "task_add", json!({ "title": "org-b child", "parent_id": mb })).await["id"]
+        .as_i64()
+        .unwrap();
+
+    // Validation: include_descendants without task_id fails closed.
+    let e_r = ph.h.err(&a_org1, "cost_rollup", json!({ "include_descendants": true })).await;
+    assert_eq!(e_r.code(), "invalid_argument", "{e_r:?}");
+    let e_b = ph.h.err(&a_org1, "budget_status", json!({ "include_descendants": true })).await;
+    assert_eq!(e_b.code(), "invalid_argument", "{e_b:?}");
+
+    // Spend 600 tokens on C1 and 400 tokens on C2 (grandchild), plus 500 on unrelated, plus 700 on org-b.
+    ph.h.record(
+        &a_org1,
+        json!({
+            "idempotency_key": "m-c1",
+            "source": "harness_reported",
+            "billing": "subscription",
+            "task_id": c1,
+            "input_tokens": 500,
+            "output_tokens": 100
+        }),
+    )
+    .await;
+    ph.h.record(
+        &a_org1,
+        json!({
+            "idempotency_key": "m-c2",
+            "source": "harness_reported",
+            "billing": "subscription",
+            "task_id": c2,
+            "input_tokens": 250,
+            "output_tokens": 100,
+            "reasoning_tokens": 50
+        }),
+    )
+    .await;
+    ph.h.record(
+        &a_org1,
+        json!({
+            "idempotency_key": "m-unrel",
+            "source": "harness_reported",
+            "billing": "subscription",
+            "task_id": unrelated,
+            "input_tokens": 500,
+            "output_tokens": 0
+        }),
+    )
+    .await;
+    ph.h.record(
+        &b_org2,
+        json!({
+            "idempotency_key": "m-orgb",
+            "source": "harness_reported",
+            "billing": "subscription",
+            "task_id": c1b,
+            "input_tokens": 700,
+            "output_tokens": 0
+        }),
+    )
+    .await;
+
+    // 1. Single-task rollup on M sees 0 events; subtree rollup on M sees C1+C2 = 1000 tokens
+    //    and excludes unrelated and org-b.
+    let single = ph.h.ok(&a_org1, "cost_rollup", json!({ "group_by": "task", "task_id": m })).await;
+    assert_eq!(single["totals"]["events"], 0, "{single}");
+    assert_eq!(single["totals"]["total_tokens"], 0);
+
+    let subtree = ph
+        .h
+        .ok(&a_org1, "cost_rollup", json!({ "group_by": "task", "task_id": m, "include_descendants": true }))
+        .await;
+    assert_eq!(subtree["totals"]["events"], 2, "{subtree}");
+    assert_eq!(subtree["totals"]["total_tokens"], 1000);
+    assert_eq!(subtree["include_descendants"], true);
+    let ids: Vec<i64> =
+        subtree["subtree_task_ids"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect();
+    assert_eq!(ids, vec![m, c1, c2, c3]);
+
+    // 2. budget_status on mission root M and child C3 both report mission root M exhausted (1000/1000).
+    let st_m = ph.h.ok(&a_org1, "budget_status", json!({ "task_id": m, "include_descendants": true })).await;
+    let bm = budget_entry(&st_m, "mission-token-cap");
+    assert_eq!(bm["scope_id"], m.to_string(), "{st_m}");
+    assert_eq!(bm["include_descendants"], true);
+    assert_eq!(bm["committed_tokens"], 1000);
+    assert_eq!(bm["state"], "exhausted");
+
+    let st_c3 = ph.h.ok(&a_org1, "budget_status", json!({ "task_id": c3 })).await;
+    let bc3 = budget_entry(&st_c3, "mission-token-cap");
+    assert_eq!(bc3["scope_id"], m.to_string(), "{st_c3}");
+    assert_eq!(bc3["committed_tokens"], 1000);
+    assert_eq!(bc3["state"], "exhausted");
+
+    // 3. Claiming sibling C3 under exhausted mission M is REFUSED, while unrelated task U and
+    //    org-b's task C1b are ADMITTED.
+    let e_c3 = ph.h.err(&a_org1, "task_claim", json!({ "id": c3 })).await;
+    assert_eq!(reason(&e_c3), "budget_exceeded", "{e_c3:?}");
+
+    let ok_u = ph.h.ok(&a_org1, "task_claim", json!({ "id": unrelated })).await;
+    assert_eq!(ok_u["claimed"], true);
+
+    let ok_b = ph.h.ok(&b_org2, "task_claim", json!({ "id": c1b })).await;
+    assert_eq!(ok_b["claimed"], true);
+
+    // 4. Two-org isolation: org-b querying org-a's mission task returns `not_found`.
+    let x_roll = ph.h.err(&b_org2, "cost_rollup", json!({ "task_id": m, "include_descendants": true })).await;
+    assert_eq!(x_roll.code(), "not_found", "{x_roll:?}");
+
+    let x_bud =
+        ph.h.err(&b_org2, "budget_status", json!({ "task_id": m, "include_descendants": true })).await;
+    assert_eq!(x_bud.code(), "not_found", "{x_bud:?}");
+    ph.h.verify_ledger();
+}

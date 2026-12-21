@@ -1,8 +1,9 @@
 # Team Gist Board, Generation Rotation, and Event-Driven Steering (Design)
 
 > **Status.** Design for epic #3191 (four ordered slices: #3192, #3193, #3194,
-> #3195). Slice 1 (#3192, Mission Gist Board) is implemented alongside this
-> document. Slices 2–4 are queued as independent follow-up tasks.
+> #3195). Slice 1 (#3192, Mission Gist Board) and Slice 2 (#3193, Token-Count
+> Budgets, Mission Rollups, and Pi/ACP Usage Parsers) are implemented.
+> Slices 3–4 are queued as independent follow-up tasks.
 
 ## 1. Purpose
 
@@ -228,19 +229,32 @@ latest patch statuses, and most recent folded findings, capped and trimmed by
 
 `ua-cost` ([cost-ledger.md](cost-ledger.md)) already provides append-only
 `cost_events`, `policy.yaml` `budgets:`, `budget_status`, operator overrides,
-`dispatch_run_halts`, and Claude/Codex/Antigravity usage parsers. Slice 2 adds
-three targeted extensions without adding a new metering daemon:
+`dispatch_run_halts`, and Claude/Codex/Antigravity usage parsers. Slice 2
+implements three targeted extensions without adding a new metering daemon:
 
-1. **Optional `limit_tokens` on `budgets:` rules:** Evaluated over
-   `input_tokens + output_tokens + reasoning_tokens` across all billing classes
-   (including `subscription` runs that report `0` micro-USD), reusing the exact
-   same warning/block/override/`active_run_halt` path.
-2. **Mission/subtree rollups:** Allow `cost_rollup` and `budget_status` to
-   aggregate across a root task and its descendant tasks (`include_descendants`)
-   in the caller's organization.
-3. **Pi and ACP usage parsers:** Extend `ua-cost::usage` with parsers for Pi
-   JSON event streams and ACP usage receipts so all supported harnesses feed
-   one ledger.
+1. **Optional `limit_tokens` on `budgets:` rules:** Each budget rule in
+   `policy.yaml` may specify `limit_usd`, `limit_tokens`, or both (fail-closed
+   if neither is set; `run_reserve_usd` requires `limit_usd`). `limit_tokens`
+   evaluates `input_tokens + output_tokens + reasoning_tokens` across all
+   billing classes (including `subscription` and `local` runs carrying `0`
+   micro-USD), reusing the exact same deduplicated `agent.budget.warning`,
+   `agent.budget.blocked`, `agent.budget.run_stop`, and `dispatch_run_halts`
+   enforcement across `task_claim`, `task_update(status="doing")`,
+   `dispatch_task`, `dispatch_resume`, `node_dispatch`, and `cost_record`.
+2. **Mission/subtree rollups and budgets:** `cost_rollup` (and `GET /api/costs`)
+   and `budget_status` accept `task_id` plus `include_descendants: true` to
+   aggregate across a root task and all of its `parent_id` descendants in the
+   caller's organization (`ua_store::cost_events::task_subtree_ids`). `scope: task`
+   budget rules may also set `include_descendants: true` so every child task in
+   a mission resolves to its organization-local mission root and shares one
+   deduplicated budget ceiling.
+3. **Pi and ACP usage parsers:** `ua-cost::usage` (`HarnessKind::Pi`,
+   `HarnessKind::Acp`, `parse_pi_jsonl`, `parse_acp_jsonl`, `StreamUsageParser`,
+   and `ParsedUsage::from_receipt_json`) ingests Pi (`--mode json`) event
+   streams (`session`, `message_end`, `turn_end`, `agent_end` without double
+   counting) and ACP JSON-RPC 2.0 / relay usage events (`session/update`
+   `usage_update` and `session/prompt` `result.usage` / USD `cost`), failing
+   closed on non-USD currencies or aborted/cancelled turns.
 
 ---
 

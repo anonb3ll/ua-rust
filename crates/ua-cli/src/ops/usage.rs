@@ -265,7 +265,9 @@ fn measure_local(
             };
             cost_usage::measure_codex_transcript(&path, windows).map_err(|e| anyhow::anyhow!("{e}"))
         }
-        HarnessKind::Antigravity => bail!("local transcript measurement is supported for claude and codex"),
+        HarnessKind::Antigravity | HarnessKind::Pi | HarnessKind::Acp => {
+            bail!("local transcript measurement is supported for claude and codex")
+        }
     }
 }
 

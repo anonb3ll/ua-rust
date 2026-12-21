@@ -123,6 +123,7 @@ struct Acc {
     cache_read_tokens: i64,
     cache_write_tokens: i64,
     reasoning_tokens: i64,
+    total_tokens: i64,
     priced_microusd: i64,
     runs: BTreeSet<RunKey>,
     /// For `agent` groups: the label of the newest row.
@@ -137,6 +138,9 @@ impl Acc {
         self.cache_read_tokens = checked_sum(self.cache_read_tokens, row.cache_read_tokens)?;
         self.cache_write_tokens = checked_sum(self.cache_write_tokens, row.cache_write_tokens)?;
         self.reasoning_tokens = checked_sum(self.reasoning_tokens, row.reasoning_tokens)?;
+        let row_tokens =
+            checked_sum(checked_sum(row.input_tokens, row.output_tokens)?, row.reasoning_tokens)?;
+        self.total_tokens = checked_sum(self.total_tokens, row_tokens)?;
         if billing == Billing::Api
             && let Some(c) = row.cost_microusd
         {
@@ -177,6 +181,7 @@ impl Acc {
             "cache_read_tokens": self.cache_read_tokens,
             "cache_write_tokens": self.cache_write_tokens,
             "reasoning_tokens": self.reasoning_tokens,
+            "total_tokens": self.total_tokens,
             "priced_microusd": self.priced_microusd,
             "unknown_cost_runs": unknown,
             "incomplete_runs": incomplete,

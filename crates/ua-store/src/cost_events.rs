@@ -120,6 +120,63 @@ pub fn task_exists(conn: &Connection, org: &str, task_id: i64) -> UaResult<bool>
         .is_some())
 }
 
+/// Maximum `parent_id` recursion depth matching `tasks::MAX_DEPTH` safety bound.
+const MAX_TASK_SUBTREE_DEPTH: i64 = 64;
+
+/// `root_task_id` plus every descendant reachable via `tasks.parent_id` in
+/// `org`, sorted ascending. Returns an empty `Vec` if `root_task_id` does not
+/// exist in `org` (another organization's task answers identically to a missing
+/// one). In minimal unit-test databases without a `tasks` table, returns
+/// `vec![root_task_id]`.
+pub fn task_subtree_ids(conn: &Connection, org: &str, root_task_id: i64) -> UaResult<Vec<i64>> {
+    if !table_exists(conn, "tasks")? {
+        return Ok(vec![root_task_id]);
+    }
+    let mut stmt = conn.prepare(
+        "WITH RECURSIVE subtree(id, depth) AS ( \
+             SELECT id, 0 FROM tasks WHERE org_id = ?1 AND id = ?2 \
+             UNION ALL \
+             SELECT t.id, s.depth + 1 FROM tasks t \
+             JOIN subtree s ON t.parent_id = s.id \
+             WHERE t.org_id = ?1 AND s.depth < ?3 \
+         ) \
+         SELECT DISTINCT id FROM subtree ORDER BY id",
+    )?;
+    let ids = stmt
+        .query_map(params![org, root_task_id, MAX_TASK_SUBTREE_DEPTH], |r| r.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ids)
+}
+
+/// Topmost ancestor task id of `task_id` in `org` (following `tasks.parent_id`
+/// upward within `org`), or `Some(task_id)` when it has no parent in `org`, or
+/// `None` when `task_id` does not exist in `org`. In minimal unit-test
+/// databases without a `tasks` table, returns `Ok(Some(task_id))`.
+pub fn task_root_id(conn: &Connection, org: &str, task_id: i64) -> UaResult<Option<i64>> {
+    if !table_exists(conn, "tasks")? {
+        return Ok(Some(task_id));
+    }
+    let root = conn
+        .query_row(
+            "WITH RECURSIVE up(id, parent_id, depth) AS ( \
+                 SELECT id, parent_id, 0 FROM tasks WHERE org_id = ?1 AND id = ?2 \
+                 UNION ALL \
+                 SELECT t.id, t.parent_id, u.depth + 1 FROM tasks t \
+                 JOIN up u ON t.id = u.parent_id \
+                 WHERE t.org_id = ?1 AND u.depth < ?3 \
+             ) \
+             SELECT id FROM up ORDER BY depth DESC LIMIT 1",
+            params![org, task_id, MAX_TASK_SUBTREE_DEPTH],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?;
+    Ok(root)
+}
+
+fn encode_task_ids(task_ids: Option<&[i64]>) -> UaResult<Option<String>> {
+    task_ids.map(|ids| serde_json::to_string(ids).map_err(Into::into)).transpose()
+}
+
 /// Whether `run_id` already has a row in `org` attributed to a principal
 /// other than `(kind, id)`: the run fence of `cost_record`
 /// (`docs/cost-ledger.md` §8.1). Read inside the recording write
@@ -305,17 +362,30 @@ pub fn budget_window_rows(
     window: Option<(&str, &str)>,
     task_id: Option<i64>,
 ) -> UaResult<Vec<CostEventRow>> {
+    budget_window_rows_for_tasks(conn, org, window, task_id.as_ref().map(std::slice::from_ref))
+}
+
+/// Like [`budget_window_rows`], filtering to any task in `task_ids` when
+/// supplied (used for mission/epic subtree budgets).
+pub fn budget_window_rows_for_tasks(
+    conn: &Connection,
+    org: &str,
+    window: Option<(&str, &str)>,
+    task_ids: Option<&[i64]>,
+) -> UaResult<Vec<CostEventRow>> {
     let (since, until) = window.unzip();
+    let task_ids_json = encode_task_ids(task_ids)?;
     let sql = format!(
         "SELECT {COLUMNS} FROM cost_events \
          WHERE org_id = ?1 \
            AND (?2 IS NULL OR recorded_at >= ?2) \
            AND (?3 IS NULL OR recorded_at < ?3) \
-           AND (?4 IS NULL OR task_id = ?4) \
+           AND (?4 IS NULL OR task_id IN (SELECT value FROM json_each(?4))) \
          ORDER BY recorded_at, id"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![org, since, until, task_id], row_of)?.collect::<Result<_, _>>()?;
+    let rows =
+        stmt.query_map(params![org, since, until, task_ids_json], row_of)?.collect::<Result<_, _>>()?;
     Ok(rows)
 }
 
@@ -328,7 +398,18 @@ pub fn budget_run_facts(
     window: Option<(&str, &str)>,
     task_id: Option<i64>,
 ) -> UaResult<Vec<RunEventFacts>> {
+    budget_run_facts_for_tasks(conn, org, window, task_id.as_ref().map(std::slice::from_ref))
+}
+
+/// Like [`budget_run_facts`], filtering to any task in `task_ids` when supplied.
+pub fn budget_run_facts_for_tasks(
+    conn: &Connection,
+    org: &str,
+    window: Option<(&str, &str)>,
+    task_ids: Option<&[i64]>,
+) -> UaResult<Vec<RunEventFacts>> {
     let (since, until) = window.unzip();
+    let task_ids_json = encode_task_ids(task_ids)?;
     let mut stmt = conn.prepare(
         "SELECT principal_kind, principal_id, run_id, billing, cost_microusd IS NOT NULL, cost_complete \
          FROM cost_events \
@@ -338,11 +419,11 @@ pub fn budget_run_facts(
                WHERE org_id = ?1 AND run_id IS NOT NULL \
                  AND (?2 IS NULL OR recorded_at >= ?2) \
                  AND (?3 IS NULL OR recorded_at < ?3) \
-                 AND (?4 IS NULL OR task_id = ?4)) \
+                 AND (?4 IS NULL OR task_id IN (SELECT value FROM json_each(?4)))) \
          ORDER BY principal_kind, principal_id, run_id, recorded_at, id",
     )?;
     let rows = stmt
-        .query_map(params![org, since, until, task_id], |r| {
+        .query_map(params![org, since, until, task_ids_json], |r| {
             Ok(RunEventFacts {
                 principal_kind: r.get(0)?,
                 principal_id: r.get(1)?,
@@ -387,16 +468,27 @@ pub fn open_active_runs(
     task_id: Option<i64>,
     now: &str,
 ) -> UaResult<Vec<OpenRunRow>> {
+    open_active_runs_for_tasks(conn, org, task_id.as_ref().map(std::slice::from_ref), now)
+}
+
+/// Like [`open_active_runs`], filtering to any task in `task_ids` when supplied.
+pub fn open_active_runs_for_tasks(
+    conn: &Connection,
+    org: &str,
+    task_ids: Option<&[i64]>,
+    now: &str,
+) -> UaResult<Vec<OpenRunRow>> {
+    let task_ids_json = encode_task_ids(task_ids)?;
     let mut out = Vec::new();
     let has_dispatch = table_exists(conn, "dispatch_runs")?;
     if has_dispatch {
         let mut stmt = conn.prepare(
             "SELECT run_id, task_id, agent_id, agent_label FROM dispatch_runs \
              WHERE org_id = ?1 AND state IN ('claimed', 'launched', 'running') \
-               AND (?2 IS NULL OR task_id = ?2) \
+               AND (?2 IS NULL OR task_id IN (SELECT value FROM json_each(?2))) \
              ORDER BY run_id",
         )?;
-        for row in stmt.query_map(params![org, task_id], |r| {
+        for row in stmt.query_map(params![org, task_ids_json], |r| {
             Ok(OpenRunRow {
                 run_id: r.get(0)?,
                 task_id: r.get(1)?,
@@ -420,11 +512,11 @@ pub fn open_active_runs(
             "SELECT t.id, {id_expr}, t.claimed_by FROM tasks t \
              WHERE t.org_id = ?1 AND t.status = 'doing' AND t.claimed_by IS NOT NULL \
                AND (t.lock_expires_at IS NULL OR t.lock_expires_at > ?3) \
-               AND (?2 IS NULL OR t.id = ?2){not_in_dispatch} \
+               AND (?2 IS NULL OR t.id IN (SELECT value FROM json_each(?2))){not_in_dispatch} \
              ORDER BY t.id"
         );
         let mut stmt = conn.prepare(&sql)?;
-        for row in stmt.query_map(params![org, task_id, now], |r| {
+        for row in stmt.query_map(params![org, task_ids_json, now], |r| {
             let tid: i64 = r.get(0)?;
             Ok(OpenRunRow {
                 run_id: format!("task-lease:{tid}"),
@@ -443,11 +535,11 @@ pub fn open_active_runs(
             "SELECT id, task_id, {id_expr}, agent FROM node_dispatch \
              WHERE org_id = ?1 AND status IN ('queued', 'claimed') \
                AND run_id IS NULL AND backend != 'acceptance' \
-               AND (?2 IS NULL OR task_id = ?2) \
+               AND (?2 IS NULL OR task_id IN (SELECT value FROM json_each(?2))) \
              ORDER BY created_at, rowid"
         );
         let mut stmt = conn.prepare(&sql)?;
-        for row in stmt.query_map(params![org, task_id], |r| {
+        for row in stmt.query_map(params![org, task_ids_json], |r| {
             let id: String = r.get(0)?;
             Ok(OpenRunRow {
                 run_id: format!("node-item:{id}"),
@@ -472,13 +564,31 @@ pub fn window_rows(
     until: &str,
     principal: Option<(&str, &str)>,
 ) -> UaResult<Vec<CostEventRow>> {
+    window_rows_for_tasks(conn, org, since, until, principal, None)
+}
+
+/// Like [`window_rows`], optionally restricting to rows whose `task_id` is in
+/// `task_ids` (used for task and mission/subtree rollups).
+pub fn window_rows_for_tasks(
+    conn: &Connection,
+    org: &str,
+    since: &str,
+    until: &str,
+    principal: Option<(&str, &str)>,
+    task_ids: Option<&[i64]>,
+) -> UaResult<Vec<CostEventRow>> {
     let (kind, id) = principal.unzip();
+    let task_ids_json = encode_task_ids(task_ids)?;
     let sql = format!(
         "SELECT {COLUMNS} FROM cost_events WHERE org_id = ?1 AND recorded_at >= ?2 AND recorded_at < ?3 \
-         AND (?4 IS NULL OR (principal_kind = ?4 AND principal_id = ?5)) ORDER BY recorded_at, id"
+         AND (?4 IS NULL OR (principal_kind = ?4 AND principal_id = ?5)) \
+         AND (?6 IS NULL OR task_id IN (SELECT value FROM json_each(?6))) \
+         ORDER BY recorded_at, id"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![org, since, until, kind, id], row_of)?.collect::<Result<_, _>>()?;
+    let rows = stmt
+        .query_map(params![org, since, until, kind, id, task_ids_json], row_of)?
+        .collect::<Result<_, _>>()?;
     Ok(rows)
 }
 
@@ -495,7 +605,21 @@ pub fn run_facts(
     until: &str,
     principal: Option<(&str, &str)>,
 ) -> UaResult<Vec<RunEventFacts>> {
+    run_facts_for_tasks(conn, org, since, until, principal, None)
+}
+
+/// Like [`run_facts`], optionally restricting to runs with a row whose
+/// `task_id` is in `task_ids`.
+pub fn run_facts_for_tasks(
+    conn: &Connection,
+    org: &str,
+    since: &str,
+    until: &str,
+    principal: Option<(&str, &str)>,
+    task_ids: Option<&[i64]>,
+) -> UaResult<Vec<RunEventFacts>> {
     let (kind, id) = principal.unzip();
+    let task_ids_json = encode_task_ids(task_ids)?;
     let mut stmt = conn.prepare(
         "SELECT principal_kind, principal_id, run_id, billing, cost_microusd IS NOT NULL, cost_complete \
          FROM cost_events \
@@ -505,11 +629,12 @@ pub fn run_facts(
              SELECT principal_kind, principal_id, run_id FROM cost_events \
              WHERE org_id = ?1 AND run_id IS NOT NULL \
              AND recorded_at >= ?2 AND recorded_at < ?3 \
-             AND (?4 IS NULL OR (principal_kind = ?4 AND principal_id = ?5))) \
+             AND (?4 IS NULL OR (principal_kind = ?4 AND principal_id = ?5)) \
+             AND (?6 IS NULL OR task_id IN (SELECT value FROM json_each(?6)))) \
          ORDER BY principal_kind, principal_id, run_id, recorded_at, id",
     )?;
     let rows = stmt
-        .query_map(params![org, since, until, kind, id], |r| {
+        .query_map(params![org, since, until, kind, id, task_ids_json], |r| {
             Ok(RunEventFacts {
                 principal_kind: r.get(0)?,
                 principal_id: r.get(1)?,

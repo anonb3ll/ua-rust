@@ -244,7 +244,8 @@ const REPORT_TEXT: [&str; 6] = ["since", "until", "agent", "project", "pr", "ite
 
 /// `GET /api/costs`: read-only cost rollup via the governed `cost_rollup` tool.
 /// Accepts optional `group_by` (`org`, `agent`, `task`, `session`, `run`,
-/// `provider`, `model`, `billing`), `since`, and `until` (RFC 3339).
+/// `provider`, `model`, `billing`), `since`, `until` (RFC 3339), `task_id`, and
+/// `include_descendants` (`true`/`false`).
 async fn costs(
     State(state): State<AppState>,
     Extension(id): Extension<AuthIdentity>,
@@ -256,6 +257,25 @@ async fn costs(
         if let Some(v) = text_param(&q, k) {
             args.insert(k.into(), json!(v));
         }
+    }
+    if let Some(raw) = text_param(&q, "task_id") {
+        let Ok(tid) = raw.parse::<i64>() else {
+            return err(StatusCode::BAD_REQUEST, format!("task_id must be an integer; got {raw:?}"));
+        };
+        args.insert("task_id".into(), json!(tid));
+    }
+    if let Some(raw) = text_param(&q, "include_descendants") {
+        let parsed = match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" => true,
+            "false" | "0" => false,
+            _ => {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    format!("include_descendants must be true or false; got {raw:?}"),
+                );
+            }
+        };
+        args.insert("include_descendants".into(), json!(parsed));
     }
     let caller = caller(&state, &id, &headers);
     let res =
