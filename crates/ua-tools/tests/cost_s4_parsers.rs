@@ -638,7 +638,9 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn","usage"
     let r_acp = approve_and_dispatch(&hub, &reg, &op, t_acp, "builder-acp", "acp-worker").await;
     assert_eq!(wait_terminal(&hub, &reg, &op, &r_acp).await["run"]["status"], "finished");
 
-    // 3. Node receipt for `acp:claude` carrying ACP JSON-RPC in `usage_output`.
+    // 3. Node receipts for `acp:claude` (both native Claude stream-json with
+    //    large cache tokens AND ACP JSON-RPC in `usage_output`) plus `acp:gemini`
+    //    with structured ACP camelCase `receipt.usage`.
     let node_agent = builder("node-acp");
     reg.call(
         &hub,
@@ -649,7 +651,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn","usage"
     .await
     .unwrap();
     let req_by = builder("dispatcher");
-    for (backend, prompt) in [("acp:claude", "step 1"), ("acp:gemini", "step 2")] {
+    for (backend, prompt) in [("acp:claude", "step 1"), ("acp:gemini", "step 2"), ("acp:claude", "step 3")] {
         let args = json!({
             "node": "n-acp",
             "backend": backend,
@@ -717,6 +719,42 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn","usage"
         .unwrap();
     assert!(rec2["cost_event_id"].as_str().is_some(), "{rec2}");
 
+    // Regression (#482 review item 1): `acp:claude` carrying native Claude
+    // `stream-json` must route to the Claude parser (preserving cache tokens,
+    // provider, and apiKeySource) rather than being swallowed by ACP.
+    let c3 = reg.call(&hub, &node_agent, "node_claim", json!({ "node": "n-acp" })).await.unwrap();
+    let id3 = c3["item"]["item_id"].as_str().unwrap().to_string();
+    let claude_stream = concat!(
+        r#"{"type":"system","subtype":"init","apiKeySource":"env","session_id":"acp-claude-native","model":"claude-sonnet-4-5"}"#,
+        "\n",
+        r#"{"type":"result","is_error":false,"total_cost_usd":0.05,"usage":{"input_tokens":10,"cache_read_input_tokens":90000,"cache_creation_input_tokens":5000,"output_tokens":300}}"#,
+        "\n"
+    );
+    let rec3 = reg
+        .call(
+            &hub,
+            &node_agent,
+            "node_receipt",
+            json!({
+                "node": "n-acp",
+                "item_id": id3,
+                "receipt": {
+                    "status": "finished",
+                    "attempt": 1,
+                    "session_id": "acp-claude-native",
+                    "usage_output": claude_stream
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(rec3["cost_event_id"].as_str().is_some(), "{rec3}");
+    assert_eq!(rec3["receipt"]["usage"]["provider"], "anthropic", "{rec3}");
+    assert_eq!(rec3["receipt"]["usage"]["input_tokens"], 95_010, "{rec3}");
+    assert_eq!(rec3["receipt"]["usage"]["output_tokens"], 300, "{rec3}");
+    assert_eq!(rec3["receipt"]["usage"]["cache_read_tokens"], 90_000, "{rec3}");
+    assert_eq!(rec3["receipt"]["usage"]["cache_write_tokens"], 5_000, "{rec3}");
+
     let rollup = reg.call(&hub, &op, "cost_rollup", json!({ "group_by": "run" })).await.unwrap();
     let by_run = |rid: &str| {
         rollup["groups"]
@@ -739,7 +777,8 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn","usage"
     assert_eq!(g_acp["output_tokens"], 140);
     assert_eq!(g_acp["cache_read_tokens"], 120);
     assert_eq!(g_acp["reasoning_tokens"], 60);
-    assert_eq!(g_acp["total_tokens"], 800);
+    // thoughtTokens is already part of outputTokens in ACP -> 600 + 140 = 740 (not 800).
+    assert_eq!(g_acp["total_tokens"], 740);
     assert_eq!(g_acp["priced_microusd"], 15_000);
     assert_eq!(g_acp["cost_complete"], true);
 
@@ -754,5 +793,15 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn","usage"
     assert_eq!(gs["input_tokens"], 500);
     assert_eq!(gs["output_tokens"], 125);
     assert_eq!(gs["reasoning_tokens"], 35);
-    assert_eq!(gs["total_tokens"], 660);
+    assert_eq!(gs["total_tokens"], 625); // 500 + 125 (thoughtTokens not double-counted)
+
+    let gc = by_sess["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["key"] == "acp-claude-native")
+        .expect("acp-claude-native group");
+    assert_eq!(gc["input_tokens"], 95_010);
+    assert_eq!(gc["output_tokens"], 300);
+    assert_eq!(gc["total_tokens"], 95_310);
 }

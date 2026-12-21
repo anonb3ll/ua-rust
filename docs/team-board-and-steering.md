@@ -235,12 +235,18 @@ implements three targeted extensions without adding a new metering daemon:
 1. **Optional `limit_tokens` on `budgets:` rules:** Each budget rule in
    `policy.yaml` may specify `limit_usd`, `limit_tokens`, or both (fail-closed
    if neither is set; `run_reserve_usd` requires `limit_usd`). `limit_tokens`
-   evaluates `input_tokens + output_tokens + reasoning_tokens` across all
-   billing classes (including `subscription` and `local` runs carrying `0`
-   micro-USD), reusing the exact same deduplicated `agent.budget.warning`,
-   `agent.budget.blocked`, `agent.budget.run_stop`, and `dispatch_run_halts`
-   enforcement across `task_claim`, `task_update(status="doing")`,
-   `dispatch_task`, `dispatch_resume`, `node_dispatch`, and `cost_record`.
+   evaluates `input_tokens + output_tokens` across all billing classes
+   (including `subscription` and `local` runs carrying `0` micro-USD) —
+   `cache_read_tokens`, `cache_write_tokens`, and `reasoning_tokens` are stored
+   as breakdown columns already accounted for in `input_tokens` / `output_tokens`
+   (normalized at parse time when a harness reports them outside `input`/`output`)
+   so they are never double-counted — reusing the exact same deduplicated
+   `agent.budget.warning`, `agent.budget.blocked`, `agent.budget.run_stop`, and
+   `dispatch_run_halts` enforcement across `task_claim`,
+   `task_update(status="doing")`, `dispatch_task`, `dispatch_resume`,
+   `node_dispatch`, and `cost_record`. Token-blocked refusals return
+   `override_tool: null` and direct operators to raise `limit_tokens` in
+   `policy.yaml` (since `budget_override_request` grants USD headroom only).
 2. **Mission/subtree rollups and budgets:** `cost_rollup` (and `GET /api/costs`)
    and `budget_status` accept `task_id` plus `include_descendants: true` to
    aggregate across a root task and all of its `parent_id` descendants in the

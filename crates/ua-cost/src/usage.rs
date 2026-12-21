@@ -837,8 +837,11 @@ impl StreamUsageParser {
             if let Some(update) = params.get("update").and_then(Value::as_object) {
                 self.capture_acp_meta(update);
                 if update.get("sessionUpdate").and_then(Value::as_str) == Some("usage_update") {
-                    if let Some(tokens) = update
-                        .get("usage")
+                    let usage_val = update
+                        .get("cumulativeUsage")
+                        .or_else(|| update.get("cumulative_usage"))
+                        .or_else(|| update.get("usage"));
+                    if let Some(tokens) = usage_val
                         .and_then(extract_acp_tokens)
                         .or_else(|| extract_acp_tokens(&Value::Object(update.clone())))
                     {
@@ -862,19 +865,29 @@ impl StreamUsageParser {
             return;
         }
 
-        // 3. Flat / relay ACP JSONL events (`kind` / `acp_kind` / `type`).
-        let kind = event
-            .get("acp_kind")
-            .or_else(|| event.get("kind"))
-            .or_else(|| event.get("type"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        match kind {
+        // 3. Flat / relay ACP JSONL events (`acp_kind` / `kind` / `type`).
+        //    Do not match bare `type: "result"` without ACP markers so a native
+        //    Claude Code `stream-json` result line is never hijacked here.
+        let explicit_acp_kind = event.get("acp_kind").or_else(|| event.get("kind")).and_then(Value::as_str);
+        let kind = explicit_acp_kind.or_else(|| {
+            let t = event.get("type").and_then(Value::as_str)?;
+            if t == "result" {
+                let looks_acp = event.get("stopReason").is_some()
+                    || event.get("usage").and_then(|u| u.get("inputTokens")).is_some();
+                looks_acp.then_some(t)
+            } else {
+                Some(t)
+            }
+        });
+        match kind.unwrap_or("") {
             "usage_update" => {
                 let container = event.get("data").and_then(Value::as_object).unwrap_or(event);
                 self.capture_acp_meta(container);
-                if let Some(tokens) = container
-                    .get("usage")
+                let usage_val = container
+                    .get("cumulativeUsage")
+                    .or_else(|| container.get("cumulative_usage"))
+                    .or_else(|| container.get("usage"));
+                if let Some(tokens) = usage_val
                     .and_then(extract_acp_tokens)
                     .or_else(|| extract_acp_tokens(&Value::Object(container.clone())))
                 {
@@ -1267,6 +1280,14 @@ fn extract_pi_message_usage(
 /// Extract token counts from an ACP usage object (camelCase `inputTokens`,
 /// `outputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`,
 /// `reasoningTokens` or snake_case equivalents).
+///
+/// Per the ACP token-usage convention, `thoughtTokens` is part of `outputTokens`
+/// and `cachedReadTokens` / `cachedWriteTokens` are normally included in
+/// `inputTokens` (`totalTokens == inputTokens + outputTokens`). When
+/// `totalTokens` is present and exceeds `inputTokens + outputTokens` by the
+/// reported cache tokens (or by `thoughtTokens`), the excluded breakdown is
+/// folded into `input` (or `output`) so `input + output` stays accurate without
+/// double-counting.
 fn extract_acp_tokens(v: &Value) -> Option<Tokens> {
     let obj = v.as_object()?;
     let input = opt_nonneg_i64(obj.get("inputTokens")).or_else(|| opt_nonneg_i64(obj.get("input_tokens")));
@@ -1290,13 +1311,30 @@ fn extract_acp_tokens(v: &Value) -> Option<Tokens> {
     {
         return None;
     }
-    Some(Tokens {
-        input: input.unwrap_or(0),
-        output: output.unwrap_or(0),
-        cache_read: cache_read.unwrap_or(0),
-        cache_write: cache_write.unwrap_or(0),
-        reasoning: reasoning.unwrap_or(0),
-    })
+    let mut inp = input.unwrap_or(0);
+    let mut out = output.unwrap_or(0);
+    let cr = cache_read.unwrap_or(0);
+    let cw = cache_write.unwrap_or(0);
+    let reas = reasoning.unwrap_or(0);
+    let total_tokens =
+        opt_nonneg_i64(obj.get("totalTokens")).or_else(|| opt_nonneg_i64(obj.get("total_tokens")));
+    if let Some(tot) = total_tokens
+        && tot > inp.saturating_add(out)
+    {
+        let diff = tot - inp.saturating_add(out);
+        let cache_sum = cr.saturating_add(cw);
+        if cache_sum > 0 && diff == cache_sum {
+            inp = inp.saturating_add(cache_sum);
+        } else if cr > 0 && diff == cr {
+            inp = inp.saturating_add(cr);
+        } else if reas > 0 && diff == reas {
+            out = out.saturating_add(reas);
+        } else if cache_sum > 0 && reas > 0 && diff == cache_sum.saturating_add(reas) {
+            inp = inp.saturating_add(cache_sum);
+            out = out.saturating_add(reas);
+        }
+    }
+    Some(Tokens { input: inp, output: out, cache_read: cr, cache_write: cw, reasoning: reas })
 }
 
 // ---------------------------------------------------------------------------
@@ -1891,16 +1929,32 @@ preamble line
         assert_eq!(parsed.cost_microusd, Some(20_000));
         assert!(parsed.cost_complete);
 
-        // Cumulative usage_update-only stream takes latest snapshot and rejects non-USD cost.
+        // Cumulative usage_update-only stream using ACP RFD `cumulativeUsage` takes latest
+        // snapshot and rejects non-USD cost.
         let updates_only = r#"
-{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-sess-2","update":{"sessionUpdate":"usage_update","cost":{"amount":1.50,"currency":"EUR"},"usage":{"inputTokens":400,"outputTokens":100}}}}
-{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-sess-2","update":{"sessionUpdate":"usage_update","cost":{"amount":2.50,"currency":"EUR"},"usage":{"inputTokens":800,"outputTokens":200}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-sess-2","update":{"sessionUpdate":"usage_update","cost":{"amount":1.50,"currency":"EUR"},"cumulativeUsage":{"inputTokens":400,"outputTokens":100}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-sess-2","update":{"sessionUpdate":"usage_update","cost":{"amount":2.50,"currency":"EUR"},"cumulativeUsage":{"inputTokens":800,"outputTokens":200}}}}
 "#;
         let p_upd = parse_acp_jsonl(updates_only, true).expect("parsed acp updates");
         assert_eq!(p_upd.tokens.input, 800);
         assert_eq!(p_upd.tokens.output, 200);
         assert_eq!(p_upd.cost_microusd, None, "non-USD currency must fail closed to None");
         assert!(!p_upd.cost_complete, "no terminal prompt result means incomplete");
+
+        // When totalTokens > inputTokens + outputTokens by cache tokens, fold cache into input.
+        let cache_outside = r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","usage":{"inputTokens":100,"outputTokens":50,"cachedReadTokens":400,"cachedWriteTokens":50,"totalTokens":600}}}"#;
+        let p_co = parse_acp_jsonl(cache_outside, true).expect("parsed cache outside");
+        assert_eq!(p_co.tokens.input, 550); // 100 + 400 + 50
+        assert_eq!(p_co.tokens.output, 50);
+        assert_eq!(p_co.tokens.cache_read, 400);
+        assert_eq!(p_co.tokens.cache_write, 50);
+
+        // Native Claude stream-json result line must NOT be hijacked by the ACP parser.
+        let claude_line = r#"{"type":"result","is_error":false,"total_cost_usd":0.05,"usage":{"input_tokens":10,"cache_read_input_tokens":90000,"cache_creation_input_tokens":5000,"output_tokens":300}}"#;
+        assert!(
+            parse_acp_jsonl(claude_line, true).is_none(),
+            "ACP parser must not swallow native Claude stream-json result lines"
+        );
 
         // Cancelled ACP turn marks incomplete.
         let cancelled = r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled","usage":{"inputTokens":100,"outputTokens":10}}}"#;

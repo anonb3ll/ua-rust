@@ -1964,8 +1964,9 @@ budgets:
     let c1 = ph.h.ok(&a, "task_claim", json!({ "id": tid })).await;
     assert_eq!(c1["claimed"], true);
 
-    // 2. Record a subscription run at 800 tokens (500 input + 200 output + 100 reasoning;
-    //    cache_read_tokens=900 must NOT be double-counted into input+output+reasoning).
+    // 2. Record a subscription run at 800 tokens (500 input + 300 output;
+    //    cache_read_tokens=900 and reasoning_tokens=100 are breakdowns already
+    //    included in input/output and must NOT be double-counted).
     let w1 =
         ph.h.record(
             &a,
@@ -1974,7 +1975,7 @@ budgets:
                 "source": "harness_reported",
                 "billing": "subscription",
                 "input_tokens": 500,
-                "output_tokens": 200,
+                "output_tokens": 300,
                 "cache_read_tokens": 900,
                 "reasoning_tokens": 100,
                 "task_id": tid
@@ -2071,6 +2072,15 @@ budgets:
     let wire = e_renew.to_json();
     assert_eq!(wire["details"]["committed_tokens"], 1050, "{wire}");
     assert_eq!(wire["details"]["limit_tokens"], 1000, "{wire}");
+    assert_eq!(
+        wire["details"]["override_tool"],
+        Value::Null,
+        "token refusal must not point to USD override tool: {wire}"
+    );
+    assert!(
+        e_renew.to_string().contains("raise limit_tokens in policy.yaml"),
+        "token refusal must direct operator to policy.yaml: {e_renew}"
+    );
 
     let e_admit = ph.h.err(&a, "task_claim", json!({ "id": tid2 })).await;
     assert_eq!(reason(&e_admit), "budget_exceeded", "{e_admit:?}");
@@ -2184,7 +2194,7 @@ budgets:
             "billing": "subscription",
             "task_id": c2,
             "input_tokens": 250,
-            "output_tokens": 100,
+            "output_tokens": 150,
             "reasoning_tokens": 50
         }),
     )

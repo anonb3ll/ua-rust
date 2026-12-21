@@ -833,7 +833,8 @@ pub fn register(r: &mut Registry) {
              month), grouped by org, agent, task, session, run, provider, model or billing. Optional task_id \
              restricts the rollup to one task (or its mission/epic parent_id subtree when include_descendants \
              is true). A caller that is not an operator sees only its own spend. Each group (and the totals) \
-             has events, runs, token counts (including total_tokens = input + output + reasoning), \
+             has events, runs, token counts (including total_tokens = input_tokens + output_tokens; cache \
+             and reasoning counts are breakdowns already included in input/output), \
              priced_microusd (integer micro-USD of api-billed runs), unknown_cost_runs, incomplete_runs, \
              cost_complete (false when any run is unpriced or has an event recorded incomplete, whatever its \
              billing) and run counts per class (priced, unknown_cost, subscription, local). A run is its \

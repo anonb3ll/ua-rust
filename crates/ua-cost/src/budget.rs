@@ -169,8 +169,11 @@ pub struct BudgetRule {
     pub period: BudgetPeriod,
     /// Optional dollar ceiling in integer microdollars (`> 0` when set).
     pub limit_microusd: Option<i64>,
-    /// Optional token ceiling over `input_tokens + output_tokens + reasoning_tokens`
-    /// across all billing classes (`> 0` when set).
+    /// Optional token ceiling over `input_tokens + output_tokens` across all
+    /// billing classes (`> 0` when set). `cache_read_tokens`,
+    /// `cache_write_tokens`, and `reasoning_tokens` are breakdown columns
+    /// already accounted for in `input_tokens` / `output_tokens` and are not
+    /// double-counted.
     pub limit_tokens: Option<i64>,
     pub warn_pct: u8,
     pub run_reserve_microusd: i64,
@@ -615,7 +618,12 @@ fn format_usd(microusd: i64) -> String {
 }
 
 /// Structured machine-readable refusal details (`docs/cost-ledger.md` §7.2).
+/// Sets `override_tool` to `null` when a token ceiling blocks the action,
+/// because `budget_override_request` grants USD headroom only and cannot clear
+/// a token block.
 pub fn budget_exceeded_details(eval: &BudgetEvaluation) -> Value {
+    let override_tool =
+        if eval.is_tokens_exhausted() { Value::Null } else { json!("budget_override_request") };
     json!({
         "budget": eval.budget_name,
         "scope": eval.scope_kind.as_str(),
@@ -626,7 +634,7 @@ pub fn budget_exceeded_details(eval: &BudgetEvaluation) -> Value {
         "reserve_microusd": eval.run_reserve_microusd,
         "committed_tokens": eval.committed_tokens,
         "limit_tokens": eval.limit_tokens,
-        "override_tool": "budget_override_request",
+        "override_tool": override_tool,
     })
 }
 
@@ -639,7 +647,7 @@ pub fn budget_exceeded_error(eval: &BudgetEvaluation) -> UaError {
     let tokens_blocked = eval.is_tokens_exhausted();
     let msg = match (usd_blocked, eval.effective_limit_microusd, tokens_blocked, eval.limit_tokens) {
         (true, Some(eff), true, Some(tok_lim)) => format!(
-            "budget {:?} ({} scope, period {}) exhausted: {} / {} committed (reserve {}); {} / {} tokens committed",
+            "budget {:?} ({} scope, period {}) exhausted: {} / {} committed (reserve {}); {} / {} tokens committed; raise limit_tokens in policy.yaml",
             eval.budget_name,
             eval.scope_kind.as_str(),
             eval.period_key,
@@ -659,7 +667,7 @@ pub fn budget_exceeded_error(eval: &BudgetEvaluation) -> UaError {
             format_usd(eval.run_reserve_microusd),
         ),
         (_, _, true, Some(tok_lim)) => format!(
-            "budget {:?} ({} scope, period {}) exhausted: {} / {} tokens committed",
+            "budget {:?} ({} scope, period {}) exhausted: {} / {} tokens committed; raise limit_tokens in policy.yaml",
             eval.budget_name,
             eval.scope_kind.as_str(),
             eval.period_key,
@@ -813,8 +821,10 @@ pub fn evaluate_budget_with_descendants(
     }
 
     // Aggregate per-run known USD spend and total token spend
-    // (`input_tokens + output_tokens + reasoning_tokens`, across ALL billing
-    // classes) over matching window rows.
+    // (`input_tokens + output_tokens`, across ALL billing classes) over
+    // matching window rows. `reasoning_tokens` is a breakdown subset of
+    // `output_tokens` (matching Codex and ACP conventions) and is not
+    // double-counted.
     let mut per_run_known: HashMap<RunKey, i64> = HashMap::new();
     let mut open_run_keys: HashMap<String, Vec<RunKey>> = HashMap::new();
     let mut committed_tokens: i64 = 0;
@@ -822,8 +832,7 @@ pub fn evaluate_budget_with_descendants(
         if !row_matches_scope(rule, scope_id, row, task_id_set.as_ref()) {
             continue;
         }
-        let row_tokens =
-            checked_sum(checked_sum(row.input_tokens, row.output_tokens)?, row.reasoning_tokens)?;
+        let row_tokens = checked_sum(row.input_tokens, row.output_tokens)?;
         committed_tokens = checked_sum(committed_tokens, row_tokens)?;
         let rk = run_key_of(row);
         let state = states.get(&rk).copied().unwrap_or_default();
@@ -1550,5 +1559,26 @@ mod tests {
         assert_eq!(wire["error"], "denied");
         assert_eq!(wire["reason_code"], "budget_exceeded");
         assert_eq!(wire["details"], d);
+
+        // Token-blocked refusal sets override_tool to null and directs operator to policy.yaml.
+        let mut tok_eval = eval.clone();
+        tok_eval.limit_microusd = None;
+        tok_eval.effective_limit_microusd = None;
+        tok_eval.remaining_microusd = None;
+        tok_eval.limit_tokens = Some(100_000);
+        tok_eval.committed_tokens = 120_000;
+        tok_eval.remaining_tokens = Some(0);
+        let td = budget_exceeded_details(&tok_eval);
+        assert_eq!(td["override_tool"], Value::Null);
+        let terr = budget_exceeded_error(&tok_eval);
+        assert!(terr.to_string().contains("raise limit_tokens in policy.yaml"), "{terr}");
+
+        // Dual budget blocked by tokens also sets override_tool to null.
+        let mut dual_eval = eval;
+        dual_eval.limit_tokens = Some(100_000);
+        dual_eval.committed_tokens = 100_000;
+        dual_eval.remaining_tokens = Some(0);
+        assert_eq!(budget_exceeded_details(&dual_eval)["override_tool"], Value::Null);
+        assert!(budget_exceeded_error(&dual_eval).to_string().contains("raise limit_tokens in policy.yaml"));
     }
 }

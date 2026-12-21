@@ -138,8 +138,7 @@ impl Acc {
         self.cache_read_tokens = checked_sum(self.cache_read_tokens, row.cache_read_tokens)?;
         self.cache_write_tokens = checked_sum(self.cache_write_tokens, row.cache_write_tokens)?;
         self.reasoning_tokens = checked_sum(self.reasoning_tokens, row.reasoning_tokens)?;
-        let row_tokens =
-            checked_sum(checked_sum(row.input_tokens, row.output_tokens)?, row.reasoning_tokens)?;
+        let row_tokens = checked_sum(row.input_tokens, row.output_tokens)?;
         self.total_tokens = checked_sum(self.total_tokens, row_tokens)?;
         if billing == Billing::Api
             && let Some(c) = row.cost_microusd

@@ -101,21 +101,23 @@ fn extract_receipt_usage(
             .get("usage_output")
             .and_then(Value::as_str)
             .or_else(|| receipt.get("text").and_then(Value::as_str))?;
-        let lower = backend.trim().to_ascii_lowercase();
-        let acp_parsed = if lower == "acp" || lower.starts_with("acp:") {
+        let kind = crate::families::cost::HarnessKind::parse(backend)?;
+        // Try the backend's native parser first (preserving cache tokens,
+        // provider, and apiKeySource for `acp:claude`, `acp:codex`, `acp:pi`),
+        // and fall back to the generic ACP JSON-RPC parser for `acp:*` backends.
+        let native = crate::families::cost::usage::parse_harness_output(kind, stream, clean);
+        if let Some(u) = native {
+            u
+        } else if kind != crate::families::cost::HarnessKind::Acp
+            && backend.trim().to_ascii_lowercase().starts_with("acp:")
+        {
             crate::families::cost::usage::parse_harness_output(
                 crate::families::cost::HarnessKind::Acp,
                 stream,
                 clean,
-            )
+            )?
         } else {
-            None
-        };
-        if let Some(u) = acp_parsed {
-            u
-        } else {
-            let kind = crate::families::cost::HarnessKind::parse(backend)?;
-            crate::families::cost::usage::parse_harness_output(kind, stream, clean)?
+            return None;
         }
     };
     if !clean {
