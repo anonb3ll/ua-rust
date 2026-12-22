@@ -36,6 +36,7 @@ pub mod managed_secrets;
 pub mod mcp;
 pub mod memory;
 pub mod messaging;
+pub mod metrics;
 pub mod node_queue;
 pub mod nodes;
 pub mod notify;
@@ -135,6 +136,7 @@ pub fn register(r: &mut Registry) {
     mcp::register(r);
     memory::register(r);
     messaging::register(r);
+    metrics::register(r);
     node_queue::register(r);
     nodes::register(r);
     notify::register(r);
