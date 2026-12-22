@@ -415,6 +415,18 @@ Visibility is the source's, read through the same choke point graph.md uses for
    - `kg_review_queue` (read-only): surfaces proposed facts, proposed
      `same_as` merges, and proposed `contradicts` edges with endpoint and
      source-episode visibility enforced in SQL before `LIMIT`.
+
+   Shipped in K7 slice 2 (`#3181`):
+   - `kg_ingest` (both the MCP tool and scheduled job) wires
+     `OpenAiCompatExtractor` into step 3 so newly ingested or changed episodes
+     automatically run model extraction over server-loaded source content when
+     both hub `[kg.extract]` and organization `kg_model_extraction` are enabled
+     (staying structural-only when `disabled` or `unconfigured`, and keeping
+     structural commits if the model endpoint hits quota or errors).
+   - **Hourly limiter semantics:** `kg.extract.max_episodes_per_hour` is
+     enforced by an in-process per-organization sliding window (resets on hub
+     restart) and is charged on every outbound extractor call, including
+     `kg_model_extract` with `dry_run = true`.
 4. **Resolution** for every extracted entity, then fact writes, then source
    rows, all in one write transaction per episode with one
    `agent.kg.episode_ingested` event that lists counts. When structural

@@ -49,14 +49,14 @@ use ua_graph::resolution::{
     ProposedMergeEdge, ResolutionThresholds, Tier3Context, resolve_or_create_with_tier3,
 };
 use ua_graph::review_queue::{self, ReviewQueueRequest};
-use ua_graph::{OwnerType, SourceKind, Visibility};
+use ua_graph::{AssertedByKind, OwnerType, PrincipalId, SourceKind, Visibility};
 use ua_ingress::addr::{is_cloud_metadata, is_loopback, is_private_network, is_public};
 use ua_ingress::policy::{KG_EXTRACTOR_LOCAL, KG_EXTRACTOR_REMOTE};
 use ua_ingress::{
     Lookup, Outbound, Request, ResolvedEndpoint, Url, resolve_endpoint, resolve_endpoint_with_lookup,
 };
 use ua_org::authz::{person, verified_label};
-use ua_store::graph::GraphNodeRow;
+use ua_store::graph::{GraphNodeRow, VisibilityScope};
 use ua_store::kg;
 use url::Host;
 
@@ -71,6 +71,10 @@ const MAX_TRACKED_ORGS: usize = 1024;
 
 // ---------------------------------------------------------------------------
 // Per-organization hourly rate limiter (max_episodes_per_hour)
+//
+// Held in process memory (resets on hub restart). Charged before every
+// outbound extractor call — including `dry_run = true`, because dry-run still
+// invokes the configured LLM endpoint and incurs outbound cost.
 // ---------------------------------------------------------------------------
 
 fn hourly_tracker() -> &'static Mutex<HashMap<String, VecDeque<Instant>>> {
@@ -410,7 +414,7 @@ struct ResolvedVisibility {
 fn resolve_entity_visibility(
     episode: &GraphNodeRow,
     requested: Option<&str>,
-    caller: &ua_core::Caller,
+    caller: Option<&ua_core::Caller>,
 ) -> UaResult<ResolvedVisibility> {
     let ep_vis = episode.visibility.as_str();
     match (ep_vis, requested.map(str::trim)) {
@@ -437,10 +441,13 @@ fn resolve_entity_visibility(
             "cannot create organization-visible entities from a team-scoped episode",
         )),
         ("team", Some("private")) => {
-            let label = verified_label(caller).ok_or_else(|| {
+            let c = caller.ok_or_else(|| {
                 UaError::denied("unverified_identity", "private entities need a verified caller")
             })?;
-            let owner = if person(caller) { OwnerType::Human } else { OwnerType::Agent };
+            let label = verified_label(c).ok_or_else(|| {
+                UaError::denied("unverified_identity", "private entities need a verified caller")
+            })?;
+            let owner = if person(c) { OwnerType::Human } else { OwnerType::Agent };
             Ok(ResolvedVisibility {
                 visibility: Visibility::Private,
                 team_id: None,
@@ -461,10 +468,13 @@ fn resolve_entity_visibility(
             owner_id: None,
         }),
         (_, Some("private")) => {
-            let label = verified_label(caller).ok_or_else(|| {
+            let c = caller.ok_or_else(|| {
                 UaError::denied("unverified_identity", "private entities need a verified caller")
             })?;
-            let owner = if person(caller) { OwnerType::Human } else { OwnerType::Agent };
+            let label = verified_label(c).ok_or_else(|| {
+                UaError::denied("unverified_identity", "private entities need a verified caller")
+            })?;
+            let owner = if person(c) { OwnerType::Human } else { OwnerType::Agent };
             Ok(ResolvedVisibility {
                 visibility: Visibility::Private,
                 team_id: None,
@@ -524,21 +534,64 @@ pub async fn run_model_extraction(
     embedding_cosines: BTreeMap<String, BTreeMap<String, f64>>,
 ) -> UaResult<ModelExtractRunOutcome> {
     let (principal, writer_kind) = verified_writer(ctx)?;
-    let org_id = ctx.caller.org_id.clone();
-    let scope = caller_scope(ctx);
-    let hub_threshold = ctx.hub.cfg().kg.extract.accept_threshold;
-    let max_per_hour = ctx.hub.cfg().kg.extract.max_episodes_per_hour;
+    run_model_extraction_with_writer(
+        &ctx.hub,
+        &ctx.caller.org_id,
+        principal,
+        writer_kind,
+        caller_scope(ctx),
+        SourceKind::Tool,
+        "kg_model_extract",
+        Some(&ctx.caller),
+        extractor,
+        episode_id,
+        title,
+        content,
+        requested_visibility,
+        dry_run,
+        embedding_cosines,
+    )
+    .await
+}
+
+/// Shared execution path used by both `kg_model_extract` and `kg_ingest` step 3
+/// (tool and scheduled job). Always verifies the episode's recorded
+/// `content_hash`, checks the organization's `kg_model_extraction` gate before
+/// and inside the write transaction, charges the in-process hourly episode
+/// limiter (including on `dry_run = true`), and enforces `curator = false` so
+/// model facts stay `proposed` unless the predicate opts into `auto_accept`
+/// and meets the effective threshold.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_model_extraction_with_writer(
+    hub: &crate::Hub,
+    org_id: &str,
+    principal: PrincipalId,
+    writer_kind: AssertedByKind,
+    scope: VisibilityScope,
+    source_kind: SourceKind,
+    source_ref: &str,
+    caller: Option<&ua_core::Caller>,
+    extractor: &dyn Extractor,
+    episode_id: String,
+    title: Option<String>,
+    content: String,
+    requested_visibility: Option<String>,
+    dry_run: bool,
+    embedding_cosines: BTreeMap<String, BTreeMap<String, f64>>,
+) -> UaResult<ModelExtractRunOutcome> {
+    let org_id = org_id.to_string();
+    let hub_threshold = hub.cfg().kg.extract.accept_threshold;
+    let max_per_hour = hub.cfg().kg.extract.max_episodes_per_hour;
     let resolution_thresholds = ResolutionThresholds {
-        merge_review: ctx.hub.cfg().kg.resolution.merge_review,
-        merge_auto: ctx.hub.cfg().kg.resolution.merge_auto,
+        merge_review: hub.cfg().kg.resolution.merge_review,
+        merge_auto: hub.cfg().kg.resolution.merge_auto,
     };
-    let max_nodes_per_org = ctx.hub.cfg().graph_max_nodes_per_org;
+    let max_nodes_per_org = hub.cfg().graph_max_nodes_per_org;
 
     let org_id_r = org_id.clone();
     let ep_id_r = episode_id.clone();
     let scope_r = scope.clone();
-    let (org_enabled, org_threshold, episode, ontology_snapshot) = ctx
-        .hub
+    let (org_enabled, org_threshold, episode, ontology_snapshot) = hub
         .db()
         .read_async(move |conn| {
             let enabled = ua_store::org::kg_model_extraction_enabled(conn, &org_id_r);
@@ -557,7 +610,7 @@ pub async fn run_model_extraction(
     }
     let episode = episode.ok_or_else(|| UaError::not_found("episode not found"))?;
     let ResolvedVisibility { visibility, team_id, owner_type, owner_id } =
-        resolve_entity_visibility(&episode, requested_visibility.as_deref(), &ctx.caller)?;
+        resolve_entity_visibility(&episode, requested_visibility.as_deref(), caller)?;
     verify_episode_content_hash(&episode, title.as_deref(), &content)?;
     let effective_threshold = org_threshold.map_or(hub_threshold, |t| t.max(hub_threshold));
 
@@ -576,8 +629,7 @@ pub async fn run_model_extraction(
     let org_id_v = org_id.clone();
     let title_v = extract_req.title.clone();
     let source_text_v = extract_req.source_text.clone();
-    let validated = ctx
-        .hub
+    let validated = hub
         .db()
         .read_async(move |conn| {
             validate_model_extraction(conn, &org_id_v, title_v.as_deref(), &source_text_v, raw)
@@ -613,10 +665,10 @@ pub async fn run_model_extraction(
     let extractor_version_w = extractor_version.clone();
     let org_id_w = org_id.clone();
     let scope_w = scope.clone();
+    let source_ref_w = source_ref.to_string();
 
     let (entities_created, proposed_merges, facts_written, facts_active, facts_proposed, facts_duplicate) =
-        ctx.hub
-            .db()
+        hub.db()
             .write_async(move |tx| {
                 // Re-verify the org gate inside the write transaction.
                 if !ua_store::org::kg_model_extraction_enabled(tx, &org_id_w) {
@@ -628,14 +680,14 @@ pub async fn run_model_extraction(
                 let entity_writer = EntityWriter {
                     principal: principal.clone(),
                     kind: writer_kind,
-                    source_kind: SourceKind::Tool,
-                    source_ref: "kg_model_extract".into(),
+                    source_kind,
+                    source_ref: source_ref_w.clone(),
                 };
                 let fact_writer = FactWriter {
                     principal: principal.clone(),
                     kind: writer_kind,
-                    source_kind: SourceKind::Tool,
-                    source_ref: "kg_model_extract".into(),
+                    source_kind,
+                    source_ref: source_ref_w,
                 };
 
                 let mut label_to_id: BTreeMap<String, String> = BTreeMap::new();
@@ -820,6 +872,8 @@ pub struct ModelExtractArgs {
     /// Entity visibility (`org` or `private`). Cannot widen beyond the episode's visibility.
     pub visibility: Option<String>,
     /// Validate and report extraction output without writing entities or facts (default `false`).
+    /// Still invokes the configured outbound model endpoint and therefore consumes the
+    /// organization's in-process `kg.extract.max_episodes_per_hour` quota (which resets on hub restart).
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -857,7 +911,7 @@ pub fn register(r: &mut Registry) {
     r.add(
         tool(
             "kg_model_extract",
-            "Run the optional ontology-constrained model extractor on untrusted source text for a visible episode. Requires BOTH hub [kg.extract] configured and organization `kg_model_extraction = true`, verifies `(visibility, title, content)` against the episode's recorded `content_hash`, requires every extracted fact's `span.quote` to appear verbatim in the episode text, validates output against published classes and predicates, runs resolution tiers 1-3 (emitting proposed `same_as` edges in the review band), and writes proposed facts unless a predicate opts into `auto_accept` and meets the effective accept threshold.",
+            "Run the optional ontology-constrained model extractor on untrusted source text for a visible episode. Requires BOTH hub [kg.extract] configured and organization `kg_model_extraction = true`, verifies `(visibility, title, content)` against the episode's recorded `content_hash`, requires every extracted fact's `span.quote` to appear verbatim in the episode text, validates output against published classes and predicates, runs resolution tiers 1-3 (emitting proposed `same_as` edges in the review band), and writes proposed facts unless a predicate opts into `auto_accept` and meets the effective accept threshold. Charges the per-organization in-process hourly `max_episodes_per_hour` limiter on every call including `dry_run = true` (resets on hub restart).",
             handle_model_extract,
         )
         .family(FAMILY),

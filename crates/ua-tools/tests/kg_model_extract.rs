@@ -1271,3 +1271,261 @@ async fn review_queue_filters_visibility_before_limit_and_isolates_orgs() {
             .all(|f| f["id"].as_str() != Some(vis_fact_id.as_str()))
     );
 }
+
+// ---------------------------------------------------------------------------
+// 6. K7 Slice 2 (#3181): kg_ingest step-3 model extraction & dry_run limiter
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn kg_ingest_step3_wires_openai_compat_extractor_and_respects_double_gate() {
+    let _rate_guard = default_org_rate_lock().lock().await;
+    reset_rate_limit_for_org(DEFAULT_ORG);
+    let extracted = json!({
+        "entities": [
+            { "class": "Service", "label": "CheckoutApi" },
+            { "class": "Service", "label": "LedgerDb" }
+        ],
+        "facts": [
+            {
+                "subject": "CheckoutApi",
+                "predicate": "depends_on_service",
+                "object": "LedgerDb",
+                "confidence": 0.91,
+                "span": { "quote": "CheckoutApi relies on LedgerDb for settlement." }
+            }
+        ]
+    })
+    .to_string();
+    let (stub_url, recorded) = spawn_openai_stub(vec![extracted.clone(), extracted]).await;
+
+    // 1) Hub configured, org gate OFF -> kg_ingest runs structural only ("disabled"), 0 HTTP calls.
+    let mut cfg = Config::default();
+    cfg.kg.extract.backend = "openai_compat".into();
+    cfg.kg.extract.openai_compat_url = Some(stub_url);
+    cfg.kg.extract.openai_compat_model = Some("local-test".into());
+    cfg.kg.extract.max_episodes_per_hour = 20;
+    let (hub, _dir) = open_hub_with(cfg);
+    let reg = builtin_registry();
+    let op = operator();
+    let dev = agent("builder-k7-s2");
+
+    let note1 = reg
+        .call(
+            &hub,
+            &dev,
+            "memory_save",
+            json!({
+                "title": "Settlement architecture",
+                "content": "CheckoutApi relies on LedgerDb for settlement.",
+                "tags": ["arch"],
+                "visibility": "org"
+            }),
+        )
+        .await
+        .unwrap();
+    let note1_id = note1["id"].as_str().unwrap().to_string();
+
+    let off_res = reg
+        .call(&hub, &dev, "kg_ingest", json!({ "source": "memory", "source_ids": [&note1_id] }))
+        .await
+        .unwrap();
+    assert_eq!(off_res["episodes_processed"], 1);
+    assert_eq!(off_res["model_extraction"]["status"], "disabled");
+    assert_eq!(recorded.lock().unwrap().len(), 0);
+
+    // 2) Enable org gate -> ingest a new memory note through real kg_ingest tool (step 3 runs!).
+    run_gated_org_settings(&reg, &hub, &op, &operator2(), json!({ "kg_model_extraction": true }))
+        .await
+        .unwrap();
+    let note2 = reg
+        .call(
+            &hub,
+            &dev,
+            "memory_save",
+            json!({
+                "title": "Settlement architecture v2",
+                "content": "CheckoutApi relies on LedgerDb for settlement.",
+                "tags": ["arch"],
+                "visibility": "org"
+            }),
+        )
+        .await
+        .unwrap();
+    let note2_id = note2["id"].as_str().unwrap().to_string();
+
+    let on_res = reg
+        .call(&hub, &dev, "kg_ingest", json!({ "source": "memory", "source_ids": [&note2_id] }))
+        .await
+        .unwrap();
+    assert_eq!(on_res["episodes_processed"], 1);
+    assert_eq!(on_res["model_extraction"]["status"], "applied", "{on_res}");
+    assert_eq!(on_res["model_extraction"]["episodes_extracted"], 1);
+    assert_eq!(on_res["model_extraction"]["facts_written"], 1);
+    assert_eq!(on_res["model_extraction"]["facts_proposed"], 1);
+    assert_eq!(on_res["model_extraction"]["facts_active"], 0);
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+
+    // Model fact landed in review queue as proposed (never auto-accepted for depends_on_service).
+    let rq = reg.call(&hub, &dev, "kg_review_queue", json!({ "limit": 10 })).await.unwrap();
+    let pfacts = rq["proposed_facts"].as_array().unwrap();
+    assert!(
+        pfacts.iter().any(|f| f["predicate"] == "depends_on_service"),
+        "expected model-extracted depends_on_service in review queue: {pfacts:?}"
+    );
+
+    // 3) Re-ingesting unchanged note skips both structural and model extraction (0 new HTTP calls).
+    let rerun = reg
+        .call(&hub, &dev, "kg_ingest", json!({ "source": "memory", "source_ids": [&note2_id] }))
+        .await
+        .unwrap();
+    assert_eq!(rerun["episodes_skipped_unchanged"], 1);
+    assert_eq!(rerun["model_extraction"]["status"], "skipped_unchanged");
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+
+    // 4) Org gate ON, hub [kg.extract] OFF -> reports "unconfigured", structural ingest still succeeds.
+    let (hub_unconf, _dir2) = open_hub_with(Config::default());
+    run_gated_org_settings(&reg, &hub_unconf, &op, &operator2(), json!({ "kg_model_extraction": true }))
+        .await
+        .unwrap();
+    let note3 = reg
+        .call(
+            &hub_unconf,
+            &dev,
+            "memory_save",
+            json!({
+                "title": "Unconfigured hub test",
+                "content": "CheckoutApi relies on LedgerDb for settlement.",
+                "tags": ["arch"],
+                "visibility": "org"
+            }),
+        )
+        .await
+        .unwrap();
+    let note3_id = note3["id"].as_str().unwrap().to_string();
+    let unconf_res = reg
+        .call(&hub_unconf, &dev, "kg_ingest", json!({ "source": "memory", "source_ids": [&note3_id] }))
+        .await
+        .unwrap();
+    assert_eq!(unconf_res["episodes_processed"], 1);
+    assert_eq!(unconf_res["model_extraction"]["status"], "unconfigured");
+
+    // 5) Scheduled pass also runs step 3 for enabled orgs using server-loaded notes.
+    let note4 = reg
+        .call(
+            &hub,
+            &dev,
+            "memory_save",
+            json!({
+                "title": "Scheduled pass note",
+                "content": "CheckoutApi relies on LedgerDb for settlement.",
+                "tags": ["arch"],
+                "visibility": "org"
+            }),
+        )
+        .await
+        .unwrap();
+    let _ = note4;
+    let sched = ua_tools::families::kg::ingest_scheduled_pass(&hub).await.unwrap();
+    assert!(sched.episodes_processed >= 1);
+    assert_eq!(sched.model_episodes_extracted, 1);
+    assert_eq!(recorded.lock().unwrap().len(), 2);
+
+    reset_rate_limit_for_org(DEFAULT_ORG);
+}
+
+#[tokio::test]
+async fn dry_run_model_extract_consumes_in_process_hourly_quota() {
+    struct StaticExtractor {
+        out: RawModelExtraction,
+    }
+    impl Extractor for StaticExtractor {
+        fn name(&self) -> &str {
+            "model"
+        }
+        fn version(&self) -> &str {
+            "static-test"
+        }
+        fn extract<'a>(
+            &'a self,
+            _req: &'a ModelExtractRequest,
+        ) -> ua_graph::model_extract::BoxFuture<'a, ua_core::UaResult<RawModelExtraction>> {
+            let out = self.out.clone();
+            Box::pin(async move { Ok(out) })
+        }
+    }
+
+    let _rate_guard = default_org_rate_lock().lock().await;
+    reset_rate_limit_for_org(DEFAULT_ORG);
+    let mut cfg = Config::default();
+    cfg.kg.extract.max_episodes_per_hour = 1;
+    let (hub, _dir) = open_hub_with(cfg);
+    let reg = builtin_registry();
+    let op = operator();
+    let dev = agent("builder-dryrun-quota");
+
+    run_gated_org_settings(&reg, &hub, &op, &operator2(), json!({ "kg_model_extraction": true }))
+        .await
+        .unwrap();
+    let content = "Billing uses Postgres for invoicing.";
+    seed_episode_for_content(&hub, DEFAULT_ORG, "ep-dryrun-1", "org", None, Some("Dry run"), content);
+
+    let ctx = ua_tools::ToolCtx { hub: hub.clone(), caller: dev.clone() };
+    let stub = StaticExtractor {
+        out: RawModelExtraction {
+            entities: vec![
+                RawModelEntity {
+                    class: "Service".into(),
+                    label: "Billing".into(),
+                    aliases: vec![],
+                    keys: vec![],
+                },
+                RawModelEntity {
+                    class: "Tool".into(),
+                    label: "Postgres".into(),
+                    aliases: vec![],
+                    keys: vec![],
+                },
+            ],
+            facts: vec![RawModelFact {
+                subject: "Billing".into(),
+                predicate: "uses".into(),
+                object: Some("Postgres".into()),
+                literal: None,
+                world_from: None,
+                world_to: None,
+                confidence: 0.9,
+                span: Some(json!({ "quote": content })),
+            }],
+        },
+    };
+    let first = ua_tools::families::kg_model_extract::run_model_extraction(
+        &ctx,
+        &stub,
+        "ep-dryrun-1".into(),
+        Some("Dry run".into()),
+        content.into(),
+        None,
+        true,
+        BTreeMap::new(),
+    )
+    .await
+    .unwrap();
+    assert!(first.dry_run);
+    assert_eq!(first.facts_written, 0);
+
+    // Second call within the same hour must be rate-limited because dry_run charged the 1/hr quota.
+    let second = ua_tools::families::kg_model_extract::run_model_extraction(
+        &ctx,
+        &stub,
+        "ep-dryrun-1".into(),
+        Some("Dry run".into()),
+        content.into(),
+        None,
+        true,
+        BTreeMap::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(second.reason_code(), Some("kg_model_extract_rate_limited"));
+    reset_rate_limit_for_org(DEFAULT_ORG);
+}
