@@ -616,6 +616,71 @@ async fn move_list_search_custodian_and_memory_ingest() {
     assert!(hits["results"].to_string().contains("Alpha"));
 }
 
+fn set_tags(t: &T, id: &str, tags: &str) {
+    t.hub.db().write(|tx| Ok(tx.execute("UPDATE memory SET tags = ?2 WHERE id = ?1", [id, tags])?)).unwrap();
+}
+
+const BROKEN_PLAIN: &str = "not json";
+const BROKEN_MARKED: &str = "not json \"meta:deleted\"";
+
+/// Task #2882: tags that are not JSON never make the read raise. They count
+/// as deleted only when their text carries the delete tag, as in the graph.
+#[tokio::test]
+async fn memory_promote_reads_a_note_whose_tags_do_not_parse() {
+    let t = T::new();
+    let a = agent("builder-1");
+    let note = json!({"content": "Prefer small PRs.", "title": "Small PRs win", "confidence": 0.9});
+    let id = t.ok(&a, "memory_save", note).await["id"].as_str().unwrap().to_string();
+    let args = json!({"id": id, "dry_run": true});
+
+    set_tags(&t, &id, BROKEN_PLAIN);
+    let dry = t.ok(&a, "memory_promote", args.clone()).await;
+    assert_eq!(dry["path"], "Wiki/Learnings/small-prs-win.md");
+    for deleted in [BROKEN_MARKED, r#"["meta:deleted"]"#] {
+        set_tags(&t, &id, deleted);
+        assert_eq!(t.err(&a, "memory_promote", args.clone()).await.code(), "not_found", "{deleted}");
+    }
+    set_tags(&t, &id, r#"["meta:deleted-by-human"]"#);
+    t.ok(&a, "memory_promote", args).await;
+}
+
+/// Tags that do not parse prove no vault tag either, so the damaged note is
+/// never matched to the page: the read does not raise, and the page goes to
+/// `memory_save` as a new note.
+#[tokio::test]
+async fn vault_ingest_passes_over_a_note_whose_tags_do_not_parse() {
+    for broken in [BROKEN_PLAIN, BROKEN_MARKED] {
+        let t = T::new();
+        let a = agent("builder-1");
+        let args = json!({"subdirs": ["Wiki"]});
+        t.put("Wiki/Alpha.md", "# Alpha\n");
+        assert_eq!(t.ok(&a, "vault_to_memory_ingest", args.clone()).await["ingested_count"], 1);
+        let notes = || -> Vec<(String, String)> {
+            t.hub
+                .db()
+                .read(|c| {
+                    Ok(c.prepare("SELECT id, tags FROM memory WHERE title = 'Alpha' ORDER BY seq")?
+                        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .collect::<Result<_, _>>()?)
+                })
+                .unwrap()
+        };
+        let old = notes()[0].0.clone();
+        set_tags(&t, &old, broken);
+
+        let r = t.ok(&a, "vault_to_memory_ingest", args.clone()).await;
+        assert_eq!(r["unchanged_count"], 0, "{r}");
+        let after = notes();
+        assert_eq!(after[0], (old, broken.to_string()));
+        // With the delete tag in the damaged text, `memory_save`'s own
+        // similar-note check decides whether the page is saved or skipped.
+        if broken == BROKEN_PLAIN {
+            assert_eq!((&r["ingested_count"], after.len()), (&json!(1), 2), "{r}");
+            assert_eq!(t.ok(&a, "vault_to_memory_ingest", args).await["unchanged_count"], 1);
+        }
+    }
+}
+
 #[tokio::test]
 async fn obsidian_url_must_be_loopback() {
     let dir = tempfile::tempdir().unwrap();

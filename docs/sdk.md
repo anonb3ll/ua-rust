@@ -182,8 +182,8 @@ out-of-range parameters fail closed with `400`). It returns the neutral
 queue-health counts (`as_of`,
 `stale_days`, `open`, `active`, `by_status`, `parked`, `parked_folded`,
 `stale`, `stale_actionable`, `milestones_review_ready_unjudged`, `milestones`,
-`ready_unowned`) scoped to the caller's organization, rather than the legacy
-hub's deployment-specific machine-layout buckets.
+`ready_unowned`, `ready_unowned_blocked`) scoped to the caller's organization,
+rather than the legacy hub's deployment-specific machine-layout buckets.
 
 `POST /api/action/node-session` maps `action: "start"` to `node_dispatch`,
 `action: "cancel"` to `coordination_manage(action="node_item_cancel")`, and

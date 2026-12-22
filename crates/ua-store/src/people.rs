@@ -444,6 +444,18 @@ pub fn insert_login_link(
     Ok(())
 }
 
+/// The user of the live (unused, unexpired) login link stored under
+/// `token_hash`, read without consuming it: `None` when there is no such
+/// link, `Some(None)` for one minted before M2, which names no user.
+pub fn login_link_user(c: &Connection, token_hash: &str) -> UaResult<Option<Option<String>>> {
+    Ok(c.query_row(
+        "SELECT user_id FROM login_links WHERE token_hash = ?1 AND used_at IS NULL AND expires_at > ?2",
+        params![token_hash, ua_core::time::now()],
+        |r| r.get(0),
+    )
+    .optional()?)
+}
+
 /// One registered passkey of a user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PasskeyRow {

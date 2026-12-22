@@ -4,7 +4,7 @@ use rusqlite::types::Value as Sql;
 use rusqlite::{OptionalExtension, params, params_from_iter};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use ua_core::{Profile, UaError, UaResult};
 
 use super::*;
@@ -229,6 +229,8 @@ async fn add(ctx: ToolCtx, a: AddArgs) -> UaResult<Value> {
                     due_at: opt_trim(a.due_at),
                     evidence_ref,
                     lane,
+                    status: "open",
+                    event_fields: Map::new(),
                 },
                 &by,
             )?;
@@ -257,6 +259,12 @@ pub(crate) struct NewTask {
     pub due_at: Option<String>,
     pub evidence_ref: Option<String>,
     pub lane: Option<String>,
+    /// Initial status: `open`, or `blocked` for work queued behind other work.
+    pub status: &'static str,
+    /// Fields the creating path adds to the `agent.task.created` payload. They
+    /// never replace the ones [`insert_task`] writes itself, and they are not
+    /// redacted: pass ids, slugs and labels, not free text.
+    pub event_fields: Map<String, Value>,
 }
 
 impl NewTask {
@@ -273,8 +281,24 @@ impl NewTask {
             due_at: None,
             evidence_ref: None,
             lane: None,
+            status: "open",
+            event_fields: Map::new(),
         }
     }
+}
+
+/// `raw` as a title [`insert_task`] accepts. A title the hub derived or stored
+/// earlier (a delegation spec's first line, a routine's title) is not the
+/// caller's to correct now, so it is made to fit instead of refused: line
+/// breaks become spaces and leading `#` marks are dropped, or `fallback` when
+/// nothing is left. A title that already passes is returned unchanged.
+pub(crate) fn fit_title(raw: &str, fallback: &str) -> String {
+    if check_title(raw).is_ok() {
+        return raw.to_string();
+    }
+    let line = raw.replace('\n', " ");
+    let fitted = line.trim_start_matches(|c: char| c == '#' || c.is_whitespace()).trim_end();
+    if fitted.is_empty() { fallback.to_string() } else { fitted.to_string() }
 }
 
 /// Insert one task of organization `org` and its `agent.task.created` event
@@ -299,8 +323,8 @@ pub(crate) fn insert_task(tx: &mut WriteTx<'_>, org: &str, mut t: NewTask, by: &
     let ts = now();
     tx.execute(
         "INSERT INTO tasks (title, notes, priority, parent_id, created_at, updated_at, untrusted, \
-         project, domain, due_at, evidence_ref, lane, org_id) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+         project, domain, due_at, evidence_ref, lane, org_id, status) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             t.title,
             t.notes,
@@ -314,16 +338,16 @@ pub(crate) fn insert_task(tx: &mut WriteTx<'_>, org: &str, mut t: NewTask, by: &
             t.evidence_ref,
             lane.unwrap_or_else(|| "default".into()),
             org,
+            t.status,
         ],
     )?;
     let id = tx.last_insert_rowid();
-    emit_for_org(
-        tx,
-        org,
-        "agent.task.created",
-        json!({ "task_id": id, "title": t.title, "priority": t.priority, "parent_id": t.parent_id }),
-        by,
-    )?;
+    let mut payload = t.event_fields;
+    payload.insert("task_id".into(), json!(id));
+    payload.insert("title".into(), json!(t.title));
+    payload.insert("priority".into(), json!(t.priority));
+    payload.insert("parent_id".into(), json!(t.parent_id));
+    emit_for_org(tx, org, "agent.task.created", Value::Object(payload), by)?;
     Ok(id)
 }
 

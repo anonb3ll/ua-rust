@@ -164,6 +164,92 @@ async fn untrusted_parent_makes_an_untrusted_child() {
     assert_eq!(untrusted, 1);
 }
 
+/// The payloads of the `agent.task.created` events of task `id`.
+fn created_events(hub: &Hub, id: i64) -> Vec<Value> {
+    hub.db()
+        .read(|c| {
+            Ok(c.prepare(
+                "SELECT payload FROM event_log WHERE channel = 'agent.task.created' \
+                 AND json_extract(payload, '$.task_id') = ?1",
+            )?
+            .query_map([id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap()
+        .iter()
+        .map(|p| serde_json::from_str(p).unwrap())
+        .collect()
+}
+
+/// Task #3225: a delegated task is created by the same helper as every other
+/// task, so a credential in its spec is redacted wherever the spec lands.
+#[tokio::test]
+async fn a_secret_in_the_spec_is_redacted_in_everything_stored() {
+    let (hub, reg, from) = (hub(), builtin_registry(), agent("lead-1"));
+    // The title is cut at 120 characters, in the middle of the secret.
+    let secret = format!("ghp_{}", "A1b2".repeat(9));
+    let objective = format!("{} {secret} to the report page.", "Add a CSV export ".repeat(6).trim_end());
+    assert!(objective.find("ghp_").is_some_and(|at| at < 115) && objective.len() > 140);
+    let spec = SPEC.replace("Add a CSV export to the report page.", &objective);
+    let args = json!({ "task_spec": spec, "to_agent": "builder-1", "idempotency_key": "k-1" });
+    let out = reg.call(&hub, &from, "delegate", args.clone()).await.unwrap();
+    let id = out["task_id"].as_i64().unwrap();
+
+    let (title, notes, ..) = task_row(&hub, id);
+    let stored: String = hub
+        .db()
+        .read(
+            |c| Ok(c.query_row("SELECT task_spec FROM delegations WHERE task_id = ?1", [id], |r| r.get(0))?),
+        )
+        .unwrap();
+    let events = created_events(&hub, id);
+    assert_eq!(events.len(), 1, "{events:?}");
+    for text in [&title, &notes, &stored, &events[0].to_string()] {
+        assert!(!text.contains("ghp_"), "{text}");
+    }
+    assert!(notes.contains("[REDACTED_SECRET]") && stored.contains("[REDACTED_SECRET]"), "{notes}");
+
+    // The receipt is over the request as sent, so the same request replays.
+    assert_eq!(reg.call(&hub, &from, "delegate", args).await.unwrap(), out);
+}
+
+#[tokio::test]
+async fn a_delegated_task_follows_the_parent_rules_and_keeps_its_event_fields() {
+    let (hub, reg, from) = (hub(), builtin_registry(), agent("lead-1"));
+    let add = |args: Value| reg.call(&hub, &from, "task_add", args);
+    let root = add(json!({ "title": "root", "project": "web", "domain": "ops", "lane": "tracking" }));
+    let root = root.await.unwrap()["id"].as_i64().unwrap();
+    // A first line that starts with `#` is no reason to refuse the delegation.
+    let spec = SPEC.replace("Add a CSV export", "#12: add a CSV export");
+    let to = |spec: &str, parent: i64| json!({ "task_spec": spec, "to_agent": "builder-1", "parent_task_id": parent, "priority": "high" });
+    let out = reg.call(&hub, &from, "delegate", to(&spec, root)).await.unwrap();
+    let id = out["task_id"].as_i64().unwrap();
+    let row: (String, String, String, String) = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row("SELECT project, domain, lane, priority FROM tasks WHERE id = ?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?)
+        })
+        .unwrap();
+    assert_eq!(row, ("web".into(), "ops".into(), "builder-1".into(), "high".into()));
+    assert_eq!(
+        created_events(&hub, id),
+        [json!({
+            "task_id": id, "title": "12: add a CSV export to the report page.", "priority": "high",
+            "parent_id": root, "project": "web", "lane": "builder-1", "via": "delegate",
+        })]
+    );
+
+    // The nesting cap holds for a delegated child too.
+    let mut deepest = root;
+    while let Ok(v) = add(json!({ "title": "deeper", "parent_id": deepest })).await {
+        deepest = v["id"].as_i64().unwrap();
+    }
+    let err = reg.call(&hub, &from, "delegate", to(SPEC, deepest)).await.unwrap_err();
+    assert!(err.to_string().contains("nesting depth cap"), "{err}");
+}
+
 #[tokio::test]
 async fn spec_standard_is_enforced_and_exposed() {
     let (hub, reg, from) = (hub(), builtin_registry(), agent("lead-1"));

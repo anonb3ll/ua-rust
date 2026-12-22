@@ -8,6 +8,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use ua_core::{UaError, UaResult};
+use ua_store::graph::MEMORY_NOT_DELETED_M;
 
 use super::notes::write_note;
 use super::{READ_MAX_BYTES, Vault, attributed_agent, note_revision, read_note, record, vault};
@@ -124,9 +125,11 @@ async fn promote(ctx: ToolCtx, a: PromoteArgs) -> UaResult<Value> {
                 .query_row(
                     // Only an `org`-visible note is copied into the shared
                     // vault; a private one answers like a missing one.
-                    "SELECT title, content, author, confidence FROM memory WHERE id = ?1 AND org_id = ?2 \
-                     AND visibility = 'org' \
-                     AND NOT EXISTS (SELECT 1 FROM json_each(memory.tags) WHERE value = 'meta:deleted')",
+                    &format!(
+                        "SELECT m.title, m.content, m.author, m.confidence FROM memory m \
+                         WHERE m.id = ?1 AND m.org_id = ?2 AND m.visibility = 'org' \
+                         AND {MEMORY_NOT_DELETED_M}"
+                    ),
                     params![id2, org],
                     |r| {
                         Ok(MemoryRow {
