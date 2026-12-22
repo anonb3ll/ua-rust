@@ -276,7 +276,8 @@ fn post(
 /// A cancel of a dispatch run that was routed to a node. A queued item is
 /// cancelled at once (`already_gone`: nothing ran); a claimed one is flagged
 /// for the node (`node_cancel_requested`): cessation stays unconfirmed until
-/// its receipt. `None` when the run is not node-routed.
+/// its receipt. A missing item fails closed (`unknown`), and `None` is
+/// returned when the run is not node-routed.
 pub(crate) fn cancel_for_run(
     tx: &mut WriteTx<'_>,
     org: &str,
@@ -285,7 +286,7 @@ pub(crate) fn cancel_for_run(
 ) -> UaResult<Option<&'static str>> {
     let Some(rest) = evidence.strip_prefix("node:") else { return Ok(None) };
     let Some((_, id)) = rest.rsplit_once(':') else { return Ok(None) };
-    let Some(item) = load_item(tx, org, id)? else { return Ok(Some("already_gone")) };
+    let Some(item) = load_item(tx, org, id)? else { return Ok(Some("unknown")) };
     if item.is_terminal() {
         // A lapsed lease ended the item, not the node: nothing proves it stopped.
         return Ok(Some(if item.outcome_unknown() { "outcome_unknown" } else { "already_gone" }));
