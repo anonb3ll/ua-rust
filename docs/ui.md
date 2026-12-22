@@ -109,6 +109,36 @@ Values under secret-shaped keys (`token`, `secret`, `password`, `api_key`,
 `authorization`, `cookie` and similar) are shown as `[redacted]` wherever the
 UI prints JSON.
 
+## The React app
+
+`/ui/app` is the start of a React Control Center. It has one page so far, Work
+(`/ui/app/work`): a sortable list or a board, filters and the open task kept
+in the URL, notes, comments, dependencies and status changes, and live
+updates. Every other page, and creating or fully editing a task, is still in
+the pages above.
+
+The source is in [`web/`](../web): React, Vite, Tailwind, and TanStack Router,
+Query and Table. The build is committed in `crates/ua-server/static/app`, so
+building the hub needs no Node. After a change in `web/`:
+
+```sh
+cd web
+npm ci --ignore-scripts
+npm test
+npm run build      # commit the changed files in crates/ua-server/static/app
+```
+
+CI fails when the committed build is not what `web/` builds. For development,
+run a local hub with `enforce_auth = false` and then `npm run dev`, which
+serves the app at `/ui/app/` and proxies `/api` to `http://127.0.0.1:8765`
+(set `UA_HUB` for another address).
+
+The app reads and writes through `/api/tools/{name}` and listens on
+`/api/events/stream`, so profiles, policy, the approval gate and the ledger
+apply as for any caller. Unlike the server-rendered pages, its reads are
+ordinary API calls and each leaves a `tool_calls` row, also for a person's
+browser session. Live updates refetch at most once every two seconds.
+
 ## Signing in
 
 The header links to `/login`; signing out is a small form that posts to

@@ -249,6 +249,40 @@ async fn every_page_renders_with_its_key_elements() {
     assert!(resp.headers()[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/event-stream"));
 }
 
+/// The React page answers at every path its router owns, and each file it
+/// names is one the hub serves.
+#[tokio::test]
+async fn the_react_page_and_its_assets_are_served() {
+    let (app, _) = app(local_config());
+    let mut html = String::new();
+    for uri in ["/ui/app", "/ui/app/work", "/ui/app/work?task=1"] {
+        let resp = send(&app, get(uri, None)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-cache", "{uri}");
+        assert!(resp.headers().contains_key(header::CONTENT_SECURITY_POLICY), "{uri}");
+        html = body_text(resp).await;
+        assert!(html.contains("id=\"root\""), "{uri}");
+    }
+    let assets: Vec<&str> = html.split('"').filter(|s| s.starts_with("/ui/static/app/")).collect();
+    assert!(
+        assets.iter().any(|a| a.ends_with(".js")) && assets.iter().any(|a| a.ends_with(".css")),
+        "{html}"
+    );
+    for uri in assets {
+        assert_eq!(send(&app, get(uri, None)).await.status(), StatusCode::OK, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn the_react_page_needs_a_sign_in_when_auth_is_enforced() {
+    let mut cfg = config();
+    cfg.enforce_auth = true;
+    let (app, _) = app(cfg);
+    let resp = send(&app, get("/ui/app/work", None)).await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(resp.headers()[header::LOCATION], "/login?next=%2Fui%2Fapp%2Fwork");
+}
+
 #[tokio::test]
 async fn approving_through_the_inbox_form_lets_the_retry_through() {
     let (app, state) = app(gated_config());
