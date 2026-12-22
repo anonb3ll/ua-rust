@@ -39,9 +39,10 @@ Do not build a registry nothing reads. Slice 1 ships only metrics backed by conf
 | `tool_call_error_rate` | `ratio` (`errors / calls`) | `tool_calls` | `metrics_snapshot`, `perf_summary` | `org_id = ?` + `EventReader` `CALL_SCOPE` |
 | `delegation_completion_rate` | `ratio` (`completed / terminal`) | `delegations` | `delegation_stats` | `org_id = ?` |
 | `approval_queue_pending` | `simple` (`COUNT`) | `approvals` | `check_anomalies`, `/ui/inbox` | `org_id = ?` |
-| `cost_spend_microusd` | `simple` (`SUM(cost_microusd)`) | `cost_events` | `cost_rollup`, `/ui/costs`, `ua usage` | `org_id = ?` + principal/operator scope (`recorded_at`) |
 
-Cumulative and multi-hop derived metrics are deferred until a concrete consumer requires them.
+**Deferred cost metric (`cost_spend_microusd`):** Intentionally excluded from Slice 1's first wave. `cost_rollup`'s money total (`priced_microusd`) counts only rows whose run is effectively billed `Billing::Api`, determined across the run's full event history (`crates/ua-cost/src/rollup.rs:134-147`). A per-row `SUM(cost_microusd)` over `cost_events` would also sum `subscription` and `local` runs and would disagree with `cost_rollup`, `/ui/costs`, and `ua usage`. `cost_spend_microusd` therefore waits for Slice 3 (or a dedicated run-effective-billing projection over `cost_events`, backed by a parity test spanning `api`, `subscription`, and `local` runs).
+
+Cumulative and multi-hop derived metrics are also deferred until a concrete consumer requires them.
 
 ## 4. Definition Format (Ossie `0.1.1` + OKF Stage-1/Stage-2 Keys)
 
@@ -114,9 +115,10 @@ The structured AST (`UA_METRICS` / Rust dataset & measure structs) is the **sing
 1. **Closed dataset catalog:** Only registered hub tables (`tasks`, `tool_calls`, `approvals`, `delegations`, `dispatch_runs`, `cost_events`, `event_log`) with typed column catalogs in Rust can be compiled. Unknown table or column names fail validation at load time.
 2. **Structured measure AST:**
    - `simple`: `{ agg: count | count_distinct | sum | avg | min | max, column?, filter? }`
-   - `ratio`: `{ numerator: SimpleMeasure, denominator: SimpleMeasure }` compiled as `CAST(<num> AS REAL) / NULLIF(<den>, 0)` (returning `NULL` when denominator is 0, never divide-by-zero).
+   - `ratio`: `{ numerator: SimpleMeasure, denominator: SimpleMeasure }` compiled as `CAST(<num> AS REAL) / NULLIF(<den>, 0)` (returning `NULL` when denominator is 0, never divide-by-zero). Both numerator and denominator always evaluate over the **same** fenced base relation (shared `WHERE` clause carrying org, dataset, reader, and caller filters), so neither side can ever escape a fence or observe a wider row set.
 3. **Structured filter AST:** Optional definition `base_filters` accept `{ column, op: eq | in | gte | lt | is_null, value }` over any catalog column on the dataset (for metric-specific predicates beyond the mandatory dataset fences in §5). Caller `filters` accept `{ dimension, op: eq | in | gte | lt | is_null, value }`, where every `dimension` must appear in the metric's `dimensions` allow-list. Every filter value is bound strictly as a SQLite parameter (`?1`, `?2`, ...).
-4. **Canonical time bucketing:** `time_grain` (`hour`, `day`, `week`, `month`) compiles via fixed `strftime(...)` templates over the metric's declared time dimension (ISO-8601 UTC text columns).
+4. **Canonical time bucketing:** `time_grain` (`hour`, `day`, `week`, `month`) requires `default_time_dimension` to appear in the metric's `dimensions` allow-list, operates strictly in UTC with Monday ISO week starts via fixed `strftime(...)` / `date(..., 'weekday 0', '-6 days')` templates over ISO-8601 UTC text columns, and emits the time bucket in `SELECT`, `GROUP BY`, and `ORDER BY`.
+5. **Deterministic ordering and `LIMIT`:** Every grouped query emits a deterministic `ORDER BY` over the requested dimensions (and time bucket when `time_grain` is set) before `LIMIT`, fetching `limit + 1` rows so `truncated: true` unambiguously signals a partial group set. A no-dimension scalar metric always returns **exactly one row**, and `limit` must never truncate or alter it.
 
 ## 5. Tenant Fence, Row Visibility, and `as_of` Determinism
 
@@ -128,15 +130,15 @@ Hidden rows must never leak through counts, sums, or averages, so **every datase
 - **Dataset & restricted-reader fences:**
   - `tool_calls`: unconditionally injects **both** `page = 0` (excluding `page = 1` rows written inside page compositions whose successful siblings are unrecorded, matching `metrics_snapshot` and `perf_summary`) **and** `EventReader`'s `CALL_SCOPE` predicate (`(org_id = ? AND (? OR caller = ?))`) bound via `EventReader::call_bindings()` so restricted callers aggregate only their own calls (`scope_mode = "own_calls"` vs `"all"`).
   - `event_log`: unconditionally injects `VISIBLE_EVENT` bound strictly with `EventReader::bindings()` (preserving its `active_message_index` liveness joins, handoff/session ownership checks, org isolation, and restricted-channel hiding) and obeys the same contract enforced by `crates/ua-core/tests/event_log_reader_guard.rs`.
-  - `cost_events`: unconditionally injects the exact organization + principal/operator visibility fence used by `cost_rollup` (`ua_org::authz::holds_org_operator`; non-operators aggregate only rows matching their own `principal_id`).
+  - `cost_events` (deferred until Slice 3 effective-billing projection): unconditionally injects the exact organization + `(principal_kind, principal_id)` / operator visibility fence used by `cost_rollup` (`ua_org::authz::holds_org_operator`; non-operators aggregate only rows matching their own `(principal_kind, principal_id)`).
   - Any future dataset over `memory` or `graph_nodes` must inject `ReadScope` / `VisibilityScope` inside the compiled SQL.
 
 ### `as_of` Reproducibility
 
-- Every `metric_query` resolves an explicit `as_of` timestamp (caller-supplied RFC 3339 UTC, or `ctx.hub.cfg().clock.now()` when omitted).
+- Every `metric_query` resolves an explicit `as_of` timestamp (caller-supplied RFC 3339 UTC, or `ctx.hub.cfg().clock.now()` when omitted), and formats both `since` and `as_of` to canonical storage-form UTC via `ua_core::time::format_ts` before binding so lexicographic SQLite text comparisons stay exact.
 - The compiler appends `<time_col> <= ?` (bound to `as_of`) to the `WHERE` clause so the query never observes rows timestamped after `as_of`, and executes inside a single SQLite read transaction (`hub.db().read_async(...)`).
 - **Deterministic compilation:** The same `(metric, semantic_model_version, dimensions, filters, time_grain, since, as_of, caller_scope)` always compiles to byte-identical SQL and bound parameter structure.
-- **Execution reproducibility boundary:** Over the same database state (snapshot/transaction), execution produces identical numeric results. Across separate runs on a live hub, concurrent inserts with timestamps `<= as_of` (e.g., in-flight writes or backfilled `cost_events`) can still change results even on append-only tables (`tool_calls`, `event_log`, `cost_events`). Strict cross-run replay in `#3158` therefore pins either an append-only monotonic watermark (`max_id` / `max_seq` captured in the receipt) or an offline evidence/backup snapshot.
+- **Execution reproducibility boundary:** Over the same database state (snapshot/transaction), execution produces identical numeric results. Across separate runs on a live hub, concurrent inserts with timestamps `<= as_of` (e.g., in-flight writes or backfilled `cost_events`) can still change results even on append-only tables (`tool_calls`, `event_log`, `cost_events`). Strict cross-run replay in `#3158` therefore pins either an append-only monotonic integer watermark (`tool_calls.id`, `event_log.seq`, `cost_events.rowid` captured in the receipt) or an offline evidence/backup snapshot.
 - **Mutable-state datasets:** For mutable tables (`tasks`, `approvals`, `delegations`), Slice 1 reads the current table bounded by `created_at <= as_of`; `metric_list` advertises this explicitly per dataset (`point_in_time: "append_only" | "created_at_snapshot"`), leaving ledger-backed historical state replay for a future slice if needed.
 
 ## 6. Governed Tool Contract (`metric_list` and `metric_query`)
@@ -162,12 +164,12 @@ Compiles and optionally executes one registered metric.
   - `metric`: required metric name
   - `semantic_model_version`: optional `"sha256:<hex>"` — **OKF stage-1 guard**: if provided and unequal to the resolved published model hash, **refuse with `metric_version_mismatch`** (do not compute)
   - `dimensions`: optional `Vec<String>` — **OKF stage-2 guard**: every entry must be in the metric's `dimensions` allow-list; unlisted dimensions **refuse up front with `dimension_not_allowed`**
-  - `time_grain`: optional `"hour" | "day" | "week" | "month"` (requires a time dimension in `dimensions` or uses `default_time_dimension`)
+  - `time_grain`: optional `"hour" | "day" | "week" | "month"` (requires `default_time_dimension` in the metric's `dimensions` allow-list; UTC with Monday ISO week start; emitted in `SELECT`, `GROUP BY`, and `ORDER BY`)
   - `filters`: optional `Vec<{ dimension, op, value }>` (each `dimension` must be in the allow-list)
-  - `since`: optional RFC 3339 UTC lower bound on `default_time_dimension`
-  - `as_of`: optional RFC 3339 UTC upper bound (defaults to hub clock `now()`)
+  - `since`: optional RFC 3339 UTC lower bound on `default_time_dimension` (canonicalized via `ua_core::time::format_ts`)
+  - `as_of`: optional RFC 3339 UTC upper bound (defaults to hub clock `now()`, canonicalized via `ua_core::time::format_ts`)
   - `explain`: optional `bool` (default `false`); when `true`, compiles SQL and returns `{ metric, semantic_model, semantic_model_version, compiled_sql, bound_param_count, scope_mode }` without executing
-  - `limit`: optional `usize` (default `100`, clamped to `1..=1000`)
+  - `limit`: optional `usize` (default `100`, clamped to `1..=1000`; applies only to grouped queries after deterministic `ORDER BY`, never altering a no-dimension scalar single-row result)
 - **Output (`explain = false`):**
   - `metric`, `semantic_model`, `semantic_model_version`, `as_of`, `scope_mode`
   - `compiled_sql`: exact deterministic SQLite SQL string executed (with positional `?` placeholders, never raw secret values)
@@ -185,7 +187,7 @@ Compiles and optionally executes one registered metric.
 - **Not added to deny lists:** `DEVELOPER_DENIED_TOOLS` (`developer`) and `REVIEWER_DENIED_TOOLS` (`reviewer`), so `coordinator`, `lead`, `developer`, and `reviewer` profiles retain access through the existing default-allow rules.
 - **Omitted from restricted allow-lists:** `PUBLIC_ALLOWED_TOOLS` (`public`), `REMOTE_ASSISTANT_ALLOWED_TOOLS` (`remote-assistant`), `REMOTE_VAULT_CURATOR_ALLOWED_TOOLS` (`remote-vault-curator`), and `ACP_SESSION_ALLOWED_TOOLS` (`acp-session`).
 
-Registering these tools in `crates/ua-core/src/profiles.json` is red-tier and requires explicit approval when Slice 1 opens.
+Registering these tools in `crates/ua-core/src/profiles.json` is red-tier and requires its own explicit approval when Slice 1 opens.
 
 ## 7. Boundary With Attested Computations (`#3158`)
 
@@ -202,6 +204,6 @@ Task `#3158` builds directly on `#3123` without modifying the compiler:
 | Slice | Scope | Tier | Acceptance |
 |---|---|---|---|
 | **Slice 0** (this doc) | `docs/metrics.md` design note settling consumers, Ossie `0.1.1` + OKF stage-1/stage-2 format, scope injection, `as_of` semantics, and `#3158` boundary | Green (docs-only) | Design review PASS; unblocks Slice 1 and `#3158` design |
-| **Slice 1** | Core compiler + built-in definitions for the 7 confirmed consumers + `metric_list` / `metric_query` MCP tools | Red (`profiles.json`) | Tests verify: identical `(definition, as_of)` yields byte-identical SQL and results; restricted-reader & cross-org rows cannot leak; unlisted dimension refused (`dimension_not_allowed`); version hash mismatch refused (`metric_version_mismatch`); `explain: true` compiles without executing; `ossie_yaml` round-trips cleanly |
+| **Slice 1** | Core compiler + built-in definitions for the 6 confirmed consumers + `metric_list` / `metric_query` MCP tools | Red (`profiles.json`, requires its own explicit approval) | Tests verify: identical `(definition, as_of)` yields byte-identical SQL and results; restricted-reader & cross-org rows cannot leak (including both sides of ratio metrics); unlisted dimension refused (`dimension_not_allowed`); version hash mismatch refused (`metric_version_mismatch`); deterministic `ORDER BY` + `truncated` on grouped queries and untouched single-row scalar queries; `time_grain` UTC Monday weeks; `explain: true` compiles without executing; `ossie_yaml` round-trips cleanly |
 | **Slice 2** | Cut over `metrics_snapshot`, `perf_summary` totals, `delegation_stats` rates, and Control Center summary cards to call the same built-in definitions | Green | Existing `observability` and UI tests pass with identical numbers sourced from the registry |
-| **Slice 3** | Optional org-governed `metric_definitions` table (draft -> verified-human published versioning, immutable history so old versions stay explainable) + OKF stage-2 concept import | Red (schema + `profiles.json`) | Definition edit creates a new `semantic_model_version`; old version remains queryable/explainable; non-curator cannot publish |
+| **Slice 3** | Optional org-governed `metric_definitions` table (draft -> verified-human published versioning, immutable history so old versions stay explainable) + OKF stage-2 concept import + `cost_spend_microusd` over a run-effective-billing `cost_events` projection | Red (schema + `profiles.json`) | Definition edit creates a new `semantic_model_version`; old version remains queryable/explainable; non-curator cannot publish; `cost_spend_microusd` passes parity test with `cost_rollup` (`priced_microusd`) across `api`, `subscription`, and `local` runs |
