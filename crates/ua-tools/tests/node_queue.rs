@@ -1153,6 +1153,77 @@ async fn node_dispatch_refuses_a_task_with_a_live_or_unresolved_run() {
     }
 }
 
+/// Supervised commands (`backend == "command"`) are helper work for a task,
+/// not a second worker on it: while a live run holds `task_id`, `node_dispatch`
+/// is refused, whereas `node_command_start` and `node_item_restart` of a
+/// finished command still park approval and queue.
+#[tokio::test]
+async fn supervised_commands_still_queue_and_restart_while_a_live_run_holds_the_task() {
+    let h = H::new();
+    h.register_default().await;
+    let tid = routed_task(&h).await;
+    let stub = h.gated(&device(), "dispatch_task", json!({ "task_id": tid, "agent": "builder-1" })).await;
+    let rid = stub["run_id"].as_str().unwrap().to_string();
+
+    // Agent backend (`node_dispatch`) is still refused before approval.
+    let e = h
+        .err(
+            &lead(),
+            "node_dispatch",
+            json!({
+                "node": NODE,
+                "backend": "codex",
+                "prompt": "second worker",
+                "cwd": "/srv/work/repo",
+                "task_id": tid,
+            }),
+        )
+        .await;
+    assert!(matches!(e, UaError::Conflict(_)), "{e:?}");
+    for part in ["already_claimed", rid.as_str()] {
+        assert!(e.to_string().contains(part), "refusal must mention {part}: {e}");
+    }
+    assert_eq!(h.scalar("SELECT COUNT(*) FROM approvals WHERE tool = 'node_dispatch'"), json!(0));
+
+    // Supervised command (`node_command_start`) for the same task parks approval and queues.
+    let cmd_params = json!({
+        "node": NODE,
+        "argv": ["cargo", "test"],
+        "cwd": "/srv/work/repo",
+        "task_id": tid,
+    });
+    let parked = h.manage(&lead(), "node_command_start", cmd_params.clone()).await.unwrap_err();
+    let UaError::ApprovalRequired { approval_id, .. } = parked else {
+        panic!("expected ApprovalRequired for node_command_start, got {parked:?}");
+    };
+    h.ok(&human(), "approval_resolve", json!({ "id": approval_id, "decision": "approve" })).await;
+    let queued = h.manage(&lead(), "node_command_start", cmd_params).await.unwrap();
+    assert_eq!(queued["status"], "queued");
+    let item_id = queued["item_id"].as_str().unwrap().to_string();
+
+    // Finish the command and restart it while the live run still holds `tid`.
+    let token = h.claim().await["item"]["command"]["fence_token"].as_str().unwrap().to_string();
+    h.ok(
+        &device(),
+        "node_receipt",
+        json!({
+            "node": NODE,
+            "item_id": item_id,
+            "receipt": { "status": "finished", "attempt": 1, "exit_code": 0, "fence_token": token },
+        }),
+    )
+    .await;
+    let restart_args = json!({ "item_id": item_id });
+    let parked = h.manage(&lead(), "node_item_restart", restart_args.clone()).await.unwrap_err();
+    let UaError::ApprovalRequired { approval_id, .. } = parked else {
+        panic!("expected ApprovalRequired for node_item_restart of command, got {parked:?}");
+    };
+    h.ok(&human(), "approval_resolve", json!({ "id": approval_id, "decision": "approve" })).await;
+    let restarted = h.manage(&lead(), "node_item_restart", restart_args).await.unwrap();
+    assert_eq!(restarted["status"], "queued");
+    assert_ne!(restarted["item_id"], json!(item_id));
+}
+
 #[tokio::test]
 async fn an_interrupted_cancel_of_a_routed_run_is_finished_by_the_queue() {
     // The cancel recorded its intent and was cut off; the item's wait then ran out.

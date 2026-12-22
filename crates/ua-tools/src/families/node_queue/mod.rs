@@ -1159,7 +1159,12 @@ pub(crate) fn insert_item(
         // Node work bound to a proposal-spawned task (node_dispatch, a
         // command, node-routed dispatch) fails closed on a drifted contract.
         governance::task_contract(tx, org, t)?;
-        super::dispatch::check_task_runs_clear(tx, org, t, n.run_id.as_deref())?;
+        // Supervised commands (`backend == "command"`) are helper work for a
+        // task rather than a second worker on it, so only agent backends are
+        // gated on the task having no live or unresolved dispatch run.
+        if n.backend != "command" {
+            super::dispatch::check_task_runs_clear(tx, org, t, n.run_id.as_deref())?;
+        }
     }
     let id = new_item_id();
     let ts = now();
@@ -1311,7 +1316,9 @@ pub(crate) async fn request_dispatch(hub: &Hub, caller: &Caller, n: NewItem) -> 
             )?;
             if let Some(t) = n.task_id {
                 governance::task_contract(tx, &caller.org_id, t)?;
-                super::dispatch::check_task_runs_clear(tx, &caller.org_id, t, n.run_id.as_deref())?;
+                if n.backend != "command" {
+                    super::dispatch::check_task_runs_clear(tx, &caller.org_id, t, n.run_id.as_deref())?;
+                }
             }
             let budget_warnings = if n.backend != "acceptance" && !budgets.is_empty() {
                 let pid = node.agent_id.as_deref().unwrap_or(node.agent.as_str());
