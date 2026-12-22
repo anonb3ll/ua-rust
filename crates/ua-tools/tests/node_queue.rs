@@ -955,6 +955,275 @@ async fn a_lapsed_routed_run_blocks_its_task_until_it_is_resolved() {
     }
 }
 
+/// `dispatch_retry_cancellation` on a node-routed run must consult its node
+/// queue item rather than treating `pid == None` as a local `already_gone`
+/// process: still-claimed items keep cessation unknown, lapsed-lease items
+/// refuse with `outcome_unknown` until reconciled, and interrupted cancels of
+/// still-queued items cancel the item before confirming cessation.
+#[tokio::test]
+async fn retrying_cancellation_of_a_routed_run_consults_its_node_item() {
+    // Case A & B: claimed routed run cancelled -> still claimed on node, then
+    // lease lapses into `outcome_unknown`, then reconciled.
+    let h = H::new();
+    h.register_default().await;
+    let (run, item) = routed(&h).await;
+    let tid = h.scalar(&format!("SELECT task_id FROM dispatch_runs WHERE run_id = '{run}'"));
+    h.claim().await;
+
+    let c = h.ok(&device(), "dispatch_cancel", json!({ "run_id": run })).await;
+    assert_eq!(c["state"], "cancelled");
+    assert_eq!(c["termination"], "node_cancel_requested");
+    assert_eq!(c["cessation"], "unknown");
+
+    // Case A: still claimed on node -> retry must NOT falsely confirm cessation.
+    let retry = h.ok(&human(), "dispatch_retry_cancellation", json!({ "run_id": run })).await;
+    assert_eq!(retry["termination"], "node_cancel_requested", "{retry}");
+    assert_eq!(retry["cessation"], "unknown", "{retry}");
+    assert_eq!(
+        h.scalar(&format!("SELECT termination_outcome FROM dispatch_runs WHERE run_id = '{run}'")),
+        "unknown"
+    );
+    let again = json!({ "task_id": tid, "agent": "builder-1", "node": NODE });
+    let e = h.err(&device(), "dispatch_task", again.clone()).await;
+    assert!(matches!(e, UaError::Conflict(_)) && e.to_string().contains("already_claimed"), "{e:?}");
+
+    // Case B: node lease lapses while cancelled -> item is `outcome_unknown`.
+    h.sql(&format!(
+        "UPDATE node_dispatch SET lease_expires_at = '2000-01-01T00:00:00+00:00' WHERE id = '{item}'"
+    ));
+    ua_tools::families::node_queue::sweep(&h.hub, None).unwrap();
+    let e = h.err(&human(), "dispatch_retry_cancellation", json!({ "run_id": run })).await;
+    assert!(matches!(e, UaError::Conflict(_)), "{e:?}");
+    for part in ["outcome_unknown", "node_item_reconcile", item.as_str()] {
+        assert!(e.to_string().contains(part), "refusal must mention {part}: {e}");
+    }
+    assert_eq!(
+        h.scalar(&format!("SELECT termination_outcome FROM dispatch_runs WHERE run_id = '{run}'")),
+        "unknown"
+    );
+    let e = h.err(&device(), "dispatch_task", again.clone()).await;
+    assert!(matches!(e, UaError::Conflict(_)) && e.to_string().contains("already_claimed"), "{e:?}");
+
+    // Reconcile the node item -> retry confirms cessation and frees the task.
+    h.manage(
+        &device(),
+        "node_item_reconcile",
+        json!({ "item_id": item, "status": "killed", "note": "node spool shows it stopped" }),
+    )
+    .await
+    .unwrap();
+    let confirmed = h.ok(&human(), "dispatch_retry_cancellation", json!({ "run_id": run })).await;
+    assert_eq!(confirmed["termination"], "already_gone", "{confirmed}");
+    assert_eq!(confirmed["cessation"], "confirmed", "{confirmed}");
+    assert_eq!(
+        h.scalar(&format!("SELECT termination_outcome FROM dispatch_runs WHERE run_id = '{run}'")),
+        "confirmed"
+    );
+    let next = h.gated(&device(), "dispatch_task", again).await;
+    assert_ne!(next["run_id"], json!(run), "{next}");
+
+    // Case C: interrupted cancel of a still-queued routed item cancels the
+    // node_dispatch row and confirms cessation.
+    let h = H::new();
+    h.register_default().await;
+    let (run, item) = routed(&h).await;
+    h.sql(&format!(
+        "UPDATE dispatch_runs SET state = 'cancelled', termination_outcome = 'unknown' WHERE run_id = '{run}'"
+    ));
+    let retry = h.ok(&human(), "dispatch_retry_cancellation", json!({ "run_id": run })).await;
+    assert_eq!(retry["termination"], "already_gone", "{retry}");
+    assert_eq!(retry["cessation"], "confirmed", "{retry}");
+    assert_eq!(h.scalar(&format!("SELECT status FROM node_dispatch WHERE id = '{item}'")), "cancelled");
+    assert_eq!(
+        h.scalar(&format!("SELECT termination_outcome FROM dispatch_runs WHERE run_id = '{run}'")),
+        "confirmed"
+    );
+}
+
+/// `node_dispatch` bound to a `task_id` must refuse before parking an approval
+/// when that task already has a live run, an unconfirmed cancelled run, an
+/// unresolved `lease_expired_outcome_unknown` run, or an ended run whose
+/// recorded process still runs.
+#[tokio::test]
+async fn node_dispatch_refuses_a_task_with_a_live_or_unresolved_run() {
+    let nd_args = |tid: Option<i64>| {
+        let mut v = json!({
+            "node": NODE,
+            "backend": "codex",
+            "prompt": "fix the build",
+            "cwd": "/srv/work/repo",
+        });
+        if let Some(t) = tid {
+            v["task_id"] = json!(t);
+        }
+        v
+    };
+
+    // 1a. Live stub/local run blocks node_dispatch(task_id) before approval;
+    // task_id: None still parks approval normally.
+    let h = H::new();
+    h.register_default().await;
+    let tid = routed_task(&h).await;
+    let stub = h.gated(&device(), "dispatch_task", json!({ "task_id": tid, "agent": "builder-1" })).await;
+    let rid = stub["run_id"].as_str().unwrap().to_string();
+    let e = h.err(&lead(), "node_dispatch", nd_args(Some(tid))).await;
+    assert!(matches!(e, UaError::Conflict(_)), "{e:?}");
+    for part in ["already_claimed", rid.as_str()] {
+        assert!(e.to_string().contains(part), "refusal must mention {part}: {e}");
+    }
+    assert_eq!(h.scalar("SELECT COUNT(*) FROM approvals WHERE tool = 'node_dispatch'"), json!(0));
+    let parked = h.err(&lead(), "node_dispatch", nd_args(None)).await;
+    assert!(
+        matches!(&parked, UaError::ApprovalRequired { tool, .. } if tool == "node_dispatch"),
+        "{parked:?}"
+    );
+
+    // 1b & 2. Live routed run, then unconfirmed cancelled routed run.
+    let h = H::new();
+    h.register_default().await;
+    let (run, _item) = routed(&h).await;
+    let tid =
+        h.scalar(&format!("SELECT task_id FROM dispatch_runs WHERE run_id = '{run}'")).as_i64().unwrap();
+    let e = h.err(&lead(), "node_dispatch", nd_args(Some(tid))).await;
+    assert!(matches!(e, UaError::Conflict(_)), "{e:?}");
+    for part in ["already_claimed", run.as_str()] {
+        assert!(e.to_string().contains(part), "refusal must mention {part}: {e}");
+    }
+    assert_eq!(h.scalar("SELECT COUNT(*) FROM approvals WHERE tool = 'node_dispatch'"), json!(0));
+
+    h.claim().await;
+    let c = h.ok(&device(), "dispatch_cancel", json!({ "run_id": run })).await;
+    assert_eq!(c["state"], "cancelled");
+    assert_eq!(c["cessation"], "unknown");
+    let e = h.err(&lead(), "node_dispatch", nd_args(Some(tid))).await;
+    assert!(matches!(e, UaError::Conflict(_)), "{e:?}");
+    for part in ["already_claimed", run.as_str()] {
+        assert!(e.to_string().contains(part), "refusal must mention {part}: {e}");
+    }
+    assert_eq!(h.scalar("SELECT COUNT(*) FROM approvals WHERE tool = 'node_dispatch'"), json!(0));
+
+    // 3. Unresolved lease_expired_outcome_unknown routed run blocks until reconciled.
+    let h = H::new();
+    h.register_default().await;
+    let (run, item) = routed(&h).await;
+    let tid =
+        h.scalar(&format!("SELECT task_id FROM dispatch_runs WHERE run_id = '{run}'")).as_i64().unwrap();
+    h.claim().await;
+    h.sql(&format!(
+        "UPDATE node_dispatch SET lease_expires_at = '2000-01-01T00:00:00+00:00' WHERE id = '{item}'"
+    ));
+    ua_tools::families::node_queue::sweep(&h.hub, None).unwrap();
+    let e = h.err(&lead(), "node_dispatch", nd_args(Some(tid))).await;
+    assert!(matches!(e, UaError::Conflict(_)), "{e:?}");
+    for part in ["outcome_unknown", "node_item_reconcile", item.as_str()] {
+        assert!(e.to_string().contains(part), "refusal must mention {part}: {e}");
+    }
+    assert_eq!(h.scalar("SELECT COUNT(*) FROM approvals WHERE tool = 'node_dispatch'"), json!(0));
+
+    h.manage(
+        &device(),
+        "node_item_reconcile",
+        json!({ "item_id": item, "status": "killed", "note": "node was rebuilt" }),
+    )
+    .await
+    .unwrap();
+    let parked = h.err(&lead(), "node_dispatch", nd_args(Some(tid))).await;
+    assert!(
+        matches!(&parked, UaError::ApprovalRequired { tool, .. } if tool == "node_dispatch"),
+        "{parked:?}"
+    );
+
+    // 4. Ended run whose recorded process still runs (`process_alive`).
+    let h = H::new();
+    h.register_default().await;
+    let tid = routed_task(&h).await;
+    let stub = h.gated(&device(), "dispatch_task", json!({ "task_id": tid, "agent": "builder-1" })).await;
+    let rid = stub["run_id"].as_str().unwrap().to_string();
+    h.ok(&device(), "dispatch_report_self", json!({ "run_id": rid, "state": "failed" })).await;
+    if let Some((pid, start)) = ua_tools::families::dispatch::executor::own_identity() {
+        h.sql(&format!(
+            "UPDATE dispatch_runs SET pid = {pid}, pid_start_time = {start} WHERE run_id = '{rid}'"
+        ));
+        let e = h.err(&lead(), "node_dispatch", nd_args(Some(tid))).await;
+        assert!(matches!(e, UaError::Conflict(_)), "{e:?}");
+        for part in ["process_alive", rid.as_str()] {
+            assert!(e.to_string().contains(part), "refusal must mention {part}: {e}");
+        }
+        assert_eq!(h.scalar("SELECT COUNT(*) FROM approvals WHERE tool = 'node_dispatch'"), json!(0));
+    }
+}
+
+/// Supervised commands (`backend == "command"`) are helper work for a task,
+/// not a second worker on it: while a live run holds `task_id`, `node_dispatch`
+/// is refused, whereas `node_command_start` and `node_item_restart` of a
+/// finished command still park approval and queue.
+#[tokio::test]
+async fn supervised_commands_still_queue_and_restart_while_a_live_run_holds_the_task() {
+    let h = H::new();
+    h.register_default().await;
+    let tid = routed_task(&h).await;
+    let stub = h.gated(&device(), "dispatch_task", json!({ "task_id": tid, "agent": "builder-1" })).await;
+    let rid = stub["run_id"].as_str().unwrap().to_string();
+
+    // Agent backend (`node_dispatch`) is still refused before approval.
+    let e = h
+        .err(
+            &lead(),
+            "node_dispatch",
+            json!({
+                "node": NODE,
+                "backend": "codex",
+                "prompt": "second worker",
+                "cwd": "/srv/work/repo",
+                "task_id": tid,
+            }),
+        )
+        .await;
+    assert!(matches!(e, UaError::Conflict(_)), "{e:?}");
+    for part in ["already_claimed", rid.as_str()] {
+        assert!(e.to_string().contains(part), "refusal must mention {part}: {e}");
+    }
+    assert_eq!(h.scalar("SELECT COUNT(*) FROM approvals WHERE tool = 'node_dispatch'"), json!(0));
+
+    // Supervised command (`node_command_start`) for the same task parks approval and queues.
+    let cmd_params = json!({
+        "node": NODE,
+        "argv": ["cargo", "test"],
+        "cwd": "/srv/work/repo",
+        "task_id": tid,
+    });
+    let parked = h.manage(&lead(), "node_command_start", cmd_params.clone()).await.unwrap_err();
+    let UaError::ApprovalRequired { approval_id, .. } = parked else {
+        panic!("expected ApprovalRequired for node_command_start, got {parked:?}");
+    };
+    h.ok(&human(), "approval_resolve", json!({ "id": approval_id, "decision": "approve" })).await;
+    let queued = h.manage(&lead(), "node_command_start", cmd_params).await.unwrap();
+    assert_eq!(queued["status"], "queued");
+    let item_id = queued["item_id"].as_str().unwrap().to_string();
+
+    // Finish the command and restart it while the live run still holds `tid`.
+    let token = h.claim().await["item"]["command"]["fence_token"].as_str().unwrap().to_string();
+    h.ok(
+        &device(),
+        "node_receipt",
+        json!({
+            "node": NODE,
+            "item_id": item_id,
+            "receipt": { "status": "finished", "attempt": 1, "exit_code": 0, "fence_token": token },
+        }),
+    )
+    .await;
+    let restart_args = json!({ "item_id": item_id });
+    let parked = h.manage(&lead(), "node_item_restart", restart_args.clone()).await.unwrap_err();
+    let UaError::ApprovalRequired { approval_id, .. } = parked else {
+        panic!("expected ApprovalRequired for node_item_restart of command, got {parked:?}");
+    };
+    h.ok(&human(), "approval_resolve", json!({ "id": approval_id, "decision": "approve" })).await;
+    let restarted = h.manage(&lead(), "node_item_restart", restart_args).await.unwrap();
+    assert_eq!(restarted["status"], "queued");
+    assert_ne!(restarted["item_id"], json!(item_id));
+}
+
 #[tokio::test]
 async fn an_interrupted_cancel_of_a_routed_run_is_finished_by_the_queue() {
     // The cancel recorded its intent and was cut off; the item's wait then ran out.

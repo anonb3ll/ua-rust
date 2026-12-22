@@ -537,7 +537,8 @@ fn wait_group_gone(pgid: i64) -> bool {
 /// `kill_unconfirmed` (a proven orphan group, signalled, a member still
 /// present), `already_gone` (no process recorded, or the recorded child and
 /// its whole group no longer exist) or `not_ours` (something may still run
-/// that this process cannot vouch for; nothing is signalled).
+/// that this process cannot vouch for — including any node-routed run, whose
+/// stop goes through `node_queue::cancel_for_run` — nothing is signalled).
 pub(crate) fn terminate(run: &Run) -> &'static str {
     enum LiveMatch {
         SameFence(Option<u32>, Arc<tokio::sync::Notify>),
@@ -565,6 +566,11 @@ pub(crate) fn terminate(run: &Run) -> &'static str {
         }
         LiveMatch::OtherFence => return "stale_fence",
         LiveMatch::None => {}
+    }
+    if super::routed_item(run).is_some()
+        || run.evidence_ref.as_deref().is_some_and(|e| e.starts_with("node:"))
+    {
+        return "not_ours";
     }
     let Some(pid) = run.pid else { return "already_gone" };
     if run.pgid.is_none() {

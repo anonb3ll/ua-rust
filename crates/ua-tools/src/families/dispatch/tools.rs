@@ -11,8 +11,8 @@ use ua_core::{ActorKind, Caller, UaError, UaResult};
 use super::executor::{self, LaunchSpec};
 use super::{
     Edge, Outcome, after_seconds, check_agent_or_operator, check_run_owner, classify_termination,
-    finalize_cancellation_with_class, halt, live_run_for_task, load_run, now, record_outcome,
-    record_transition, refusal, run_object, states, transition,
+    finalize_cancellation_with_class, halt, load_run, now, record_outcome, record_transition, refusal,
+    run_object, states, transition,
 };
 use crate::approvals::{self, GateOutcome, Refusal, RefusalReason};
 use crate::families::node_queue::require_org;
@@ -345,15 +345,7 @@ fn check_task_free(
     {
         return Err(UaError::conflict(format!("task_claimed: task {task_id} is claimed by {holder:?}")));
     }
-    if let Some(live) = live_run_for_task(conn, org, task_id)?
-        && Some(live.as_str()) != run_id
-    {
-        return Err(UaError::conflict(format!("already_claimed: run {live} holds task {task_id}")));
-    }
-    // An earlier run that ended, but whose work may still be going on.
-    if let Some(why) = super::unresolved_run_for_task(conn, org, task_id, run_id)? {
-        return Err(UaError::conflict(why));
-    }
+    super::check_task_runs_clear(conn, org, task_id, run_id)?;
     Ok(())
 }
 
@@ -1466,8 +1458,9 @@ async fn retry_cancellation(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
         )));
     }
     let expected_fence = run.fence;
-    let termination = blocking(move || Ok(executor::terminate(&run))).await?;
-    let cessation = classify_termination(termination);
+    let is_routed = run.evidence_ref.as_deref().is_some_and(|e| e.starts_with("node:"));
+    let local_termination =
+        if is_routed { None } else { Some(blocking(move || Ok(executor::terminate(&run))).await?) };
     let (actor, org, cfg, caller) =
         (ctx.caller.label.clone(), ctx.caller.org_id.clone(), ctx.hub.cfg().clone(), ctx.caller.clone());
     let res = ctx
@@ -1495,6 +1488,23 @@ async fn retry_cancellation(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
                     json!({ "state": current.state, "termination_outcome": current.termination_outcome }),
                 ));
             }
+            let termination = if current.state == "cancelled"
+                && current.termination_outcome.as_deref() == Some("confirmed")
+            {
+                local_termination.unwrap_or("already_gone")
+            } else if let Some(ev) = current.evidence_ref.as_deref().filter(|e| e.starts_with("node:")) {
+                let term = node_queue::cancel_for_run(tx, &org, ev, &actor)?.unwrap_or("unknown");
+                if term == "outcome_unknown" {
+                    return Err(UaError::conflict(format!(
+                        "dispatch cancellation retry failed: {}",
+                        super::outcome_unknown_advice(&current)
+                    )));
+                }
+                term
+            } else {
+                local_termination.unwrap_or("unknown")
+            };
+            let cessation = classify_termination(termination);
             let is_halt = halt::is_halted_run(&current);
             finalize_cancellation_with_class(
                 tx,
