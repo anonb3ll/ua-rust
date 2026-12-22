@@ -793,6 +793,8 @@ struct Ctx {
     worktree: String,
     branch: String,
     builder_session: String,
+    /// The id the builder's bound seal returned, for the reviewer to cite.
+    handoff_binding: Option<String>,
     decision_old: String,
     decision_new: String,
     constraint: String,
@@ -950,6 +952,40 @@ async fn plan_and_delegate(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
         })(),
     );
 
+    // The builder works in its own session. The change is a deliverable of the
+    // task, and its commit a recorded revision in the project's bound
+    // repository, before anything is handed over.
+    let session = s
+        .must(
+            &s.builder(),
+            "session_start",
+            json!({ "kind": "interactive", "task_id": cx.task, "meta": { "harness": "harness-a" } }),
+        )
+        .await;
+    cx.builder_session = session["session_id"].as_str().unwrap().to_string();
+    s.must_act(&s.human(), "project_repo_bind", json!({ "project": "default", "repo": REPO })).await;
+    let recorded = async {
+        let made = s
+            .ok(
+                &s.builder(),
+                "deliverable_create",
+                json!({ "task_id": cx.task, "title": "changelog generator" }),
+            )
+            .await?;
+        let id = made["deliverable"]["id"].clone();
+        let rev = s
+            .ok(
+                &s.builder(),
+                "deliverable_revise",
+                json!({ "deliverable_id": id, "commit": cx.head, "summary": "first version" }),
+            )
+            .await?;
+        let wf = s.act_ok(&s.builder(), "task_workflow_get", json!({ "task_id": cx.task })).await?;
+        Ok::<_, String>((made, rev, wf))
+    }
+    .await;
+    let revision_id = recorded.as_ref().map(|(_, rev, _)| rev["revision"]["id"].clone()).unwrap_or_default();
+
     // Tests pass at the head; the builder hands off to the reviewer.
     s.must_act(
         &s.builder(),
@@ -966,6 +1002,7 @@ async fn plan_and_delegate(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
                                  "reviewed_head_sha": cx.head, "repo": REPO } }),
         )
         .await;
+    let message_id = sent.as_ref().map(|m| m["message_id"].clone()).unwrap_or_default();
     card.check(
         1,
         "delegate.handoff-tied-to-revision",
@@ -990,15 +1027,8 @@ async fn plan_and_delegate(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
         })(),
     );
 
-    // The builder's own session closes with a sealed handoff note.
-    let session = s
-        .must(
-            &s.builder(),
-            "session_start",
-            json!({ "kind": "interactive", "task_id": cx.task, "meta": { "harness": "harness-a" } }),
-        )
-        .await;
-    cx.builder_session = session["session_id"].as_str().unwrap().to_string();
+    // The builder's own session closes with a sealed handoff note, bound to the
+    // message it sent and the revision it handed over.
     let sealed = async {
         let note = s
             .act_ok(
@@ -1007,9 +1037,15 @@ async fn plan_and_delegate(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
                 json!({ "session_id": cx.builder_session, "done": ["changelog generator"], "next_steps": ["review"] }),
             )
             .await?;
-        s.act_ok(&s.builder(), "session_handoff_seal", json!({ "note_id": note["id"] })).await
+        s.act_ok(
+            &s.builder(),
+            "session_handoff_seal",
+            json!({ "note_id": note["id"], "message_id": message_id, "revision_id": revision_id }),
+        )
+        .await
     }
     .await;
+    cx.handoff_binding = sealed.as_ref().ok().and_then(|n| n["handoff_binding"].as_str()).map(str::to_string);
     card.check(
         1,
         "delegate.session-handoff-sealed",
@@ -1032,29 +1068,6 @@ async fn plan_and_delegate(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
         })(),
     );
 
-    // The change is a deliverable of the task, and its commit a recorded
-    // revision in the project's bound repository.
-    s.must_act(&s.human(), "project_repo_bind", json!({ "project": "default", "repo": REPO })).await;
-    let recorded = async {
-        let made = s
-            .ok(
-                &s.builder(),
-                "deliverable_create",
-                json!({ "task_id": cx.task, "title": "changelog generator" }),
-            )
-            .await?;
-        let id = made["deliverable"]["id"].clone();
-        let rev = s
-            .ok(
-                &s.builder(),
-                "deliverable_revise",
-                json!({ "deliverable_id": id, "commit": cx.head, "summary": "first version" }),
-            )
-            .await?;
-        let wf = s.act_ok(&s.builder(), "task_workflow_get", json!({ "task_id": cx.task })).await?;
-        Ok::<_, String>((made, rev, wf))
-    }
-    .await;
     card.check(
         1,
         "delegate.deliverable-revision-object",
@@ -1242,7 +1255,8 @@ async fn resume_and_review(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
         .act_ok(
             &s.reviewer(),
             "task_check_record",
-            json!({ "task_id": cx.task, "name": "review", "outcome": "pass", "head_sha": cx.head }),
+            json!({ "task_id": cx.task, "name": "review", "outcome": "pass", "head_sha": cx.head,
+                    "handoff_binding": cx.handoff_binding }),
         )
         .await;
     card.check(
@@ -2531,6 +2545,182 @@ fn remanifest_bundle_offline(dir: &Path, resign_manifest_with: Option<&SigningKe
     }
 }
 
+/// The standalone verifier, built once. No workspace crate may depend on it
+/// (`crates/ua-verify/tests/boundary.rs`), so the scenario runs its binary.
+fn ua_verify_bin() -> &'static Path {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        let out = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+            .args(["build", "--offline", "--locked", "-p", "ua-verify", "--bin", "ua-verify"])
+            .arg("--message-format=json")
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .expect("cargo builds ua-verify");
+        assert!(out.status.success(), "building ua-verify: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|m| m["target"]["name"] == "ua-verify")
+            .find_map(|m| m["executable"].as_str().map(PathBuf::from))
+            .expect("cargo names the ua-verify executable")
+    })
+}
+
+/// Run the offline verifier over nothing but files: its exit code and verdict.
+fn verify_handoff_offline(
+    bundle: &Path,
+    target: &Value,
+    receipt: &Value,
+    key: (&str, &SigningKey),
+) -> Result<(i32, Value), String> {
+    let dir = Scratch::new("auditor-handoff");
+    let (t, r) = (dir.0.join("target.json"), dir.0.join("receipt.json"));
+    std::fs::write(&t, target.to_string()).unwrap();
+    std::fs::write(&r, receipt.to_string()).unwrap();
+    let out = Command::new(ua_verify_bin())
+        .arg(bundle)
+        .arg("--handoff-target")
+        .arg(&t)
+        .arg("--handoff-receipt")
+        .arg(&r)
+        .args(["--anchor-key-id", key.0, "--anchor-key", &hex::encode(key.1.verifying_key().to_bytes())])
+        .arg("--json")
+        .output()
+        .map_err(|e| format!("running ua-verify: {e}"))?;
+    let verdict = serde_json::from_slice(&out.stdout).map_err(|e| {
+        format!("ua-verify printed no verdict ({e}): {}", String::from_utf8_lossy(&out.stderr))
+    })?;
+    Ok((out.status.code().unwrap_or(-1), verdict))
+}
+
+/// The per-release handoff receipt (task #3103), from the grant to the offline
+/// verdict: what the trace shows, and who may obtain it.
+async fn trace_handoff(
+    s: &Scenario,
+    cx: &Ctx,
+    bundle: &Path,
+    sk: &SigningKey,
+    key_id: &'static str,
+) -> Result<(Verified, Verified), String> {
+    let manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(bundle.join("manifest.json")).unwrap()).unwrap();
+    let digest = manifest["digest"].as_str().unwrap().to_string();
+    // The hub learns the operator's public key, never the seed.
+    let public = hex::encode(sk.verifying_key().to_bytes());
+    s.hub()
+        .db()
+        .write(move |tx| ua_store::evidence::key_add(tx, key_id, &public, &ua_core::time::now(), None))
+        .map_err(|e| e.to_string())?;
+
+    let ask = |commit: &str| json!({ "merge_commit": commit, "manifest_digest": digest });
+    let refusal = |r: Result<Value, UaError>| match r {
+        Ok(v) => Err(format!("a handoff receipt was handed out: {v}")),
+        Err(e) => Ok(e.to_string()),
+    };
+    let release = ask(&cx.release_commit);
+    let absent = refusal(s.call(&s.auditor(), "handoff_receipt", ask(OTHER_HEAD)).await)?;
+    let before = refusal(s.call(&s.auditor(), "handoff_receipt", release.clone()).await)?;
+
+    let grant_args = json!({ "task_id": cx.task, "merge_commit": cx.release_commit, "auditor": "auditor-1",
+                             "manifest_digest": digest, "key_id": key_id });
+    let by_agent = s.act(&s.coordinator_agent(), "handoff_receipt_grant", grant_args.clone()).await;
+    let granted = s.act_ok(&s.human(), "handoff_receipt_grant", grant_args).await?;
+    let unsigned = refusal(s.call(&s.auditor(), "handoff_receipt", release.clone()).await)?;
+    let signature = sign_hex_digest_offline(sk, granted["digest"].as_str().unwrap_or_default());
+    let grant_id = granted["grant_id"].clone();
+    s.act_ok(&s.human(), "handoff_receipt_sign", json!({ "grant_id": grant_id, "signature": signature }))
+        .await?;
+
+    let answer = s.ok(&s.auditor(), "handoff_receipt", release.clone()).await?;
+    let (target, receipt) = (&granted["target"], &answer["receipt"]);
+    let offline = |t: &Value, r: &Value| verify_handoff_offline(bundle, t, r, (key_id, sk));
+    let trace = (|| {
+        ensure(
+            target["reviewed_head"] == cx.head.as_str()
+                && target["merge_commit"] == cx.release_commit.as_str()
+                && target["repository"] == REPO,
+            format!("the target is another release: {target}"),
+        )?;
+        let (code, v) = offline(target, receipt)?;
+        ensure(code == 0 && v["reason"] == "hub_attested", format!("exit {code}: {v}"))?;
+        ensure(
+            v["hub_attestation"] == "verified"
+                && v["artifact_index"] == "verified"
+                && v["merge_record"] == "verified"
+                && v["independently_verified"] == false
+                && answer["independently_verified"] == false,
+            format!("the hub's claim must stay labelled as one: {v} / {answer}"),
+        )?;
+        for (field, value) in [
+            ("binding_id", json!("4".repeat(32))),
+            ("reviewed_head", json!(OTHER_HEAD)),
+            ("merge_commit", json!(OTHER_HEAD)),
+        ] {
+            let mut other = target.clone();
+            other[field] = value;
+            let (code, v) = offline(&other, receipt)?;
+            ensure(
+                code == 1 && v["reason"] == "handoff_mismatch",
+                format!("altered {field} gave {code}: {v}"),
+            )?;
+        }
+        let mut forged = receipt.clone();
+        forged["signature"] = json!("1".repeat(128));
+        let (code, v) = offline(target, &forged)?;
+        ensure(
+            code == 1 && v["reason"] == "invalid_signature",
+            format!("a forged receipt gave {code}: {v}"),
+        )?;
+        Ok(format!(
+            "ua-verify, offline over the signed bundle, reports hub_attested (hub-asserted, not independently \
+             verified): release {} had a sealed handoff at reviewed head {}; another binding, head or release and \
+             a forged signature are refused",
+            &cx.release_commit[..12],
+            &cx.head[..12]
+        ))
+    })();
+
+    // Who gets it: the named auditor of this organization, until revoked.
+    let (other_org, other_uid) = if s.org == ua_core::DEFAULT_ORG {
+        (OTHER_ORG, B_AUDITOR_ID)
+    } else {
+        (ua_core::DEFAULT_ORG, A_AUDITOR_ID)
+    };
+    let foreign_auditor =
+        Caller { org_id: other_org.into(), principal_id: Some(other_uid.into()), ..s.auditor() };
+    let mut refused = vec![("before the grant", before), ("before signing", unsigned)];
+    for (who, caller) in [
+        ("a developer of the organization", s.outsider()),
+        ("a coordinator agent", s.coordinator_agent()),
+        ("the reviewer", s.reviewer()),
+        ("the other organization's auditor", foreign_auditor),
+    ] {
+        refused.push((who, refusal(s.call(&caller, "handoff_receipt", release.clone()).await)?));
+    }
+    s.act_ok(&s.human(), "handoff_receipt_revoke", json!({ "grant_id": grant_id })).await?;
+    refused.push(("after revocation", refusal(s.call(&s.auditor(), "handoff_receipt", release).await)?));
+    let access = (|| {
+        ensure(by_agent.is_err(), "an agent granted a handoff receipt")?;
+        for (who, text) in &refused {
+            ensure(*text == absent, format!("{who} is told more than an unknown release: {text}"))?;
+        }
+        let shown = answer.to_string();
+        let binding = target["binding_id"].as_str().unwrap_or("?");
+        for private in ["builder-1", "builder-2", "changelog generator", binding, cx.builder_session.as_str()]
+        {
+            ensure(!shown.contains(private), format!("the receipt names {private:?}: {shown}"))?;
+        }
+        ensure(!MARKERS.iter().any(|m| shown.contains(m)), "a private marker is in the receipt")?;
+        Ok(format!(
+            "an owner's per-release grant lets auditor-1 read one signed receipt with no participant or content; \
+             {} other reads (no grant, unsigned, other roles, other organization, revoked) answer exactly as an \
+             unknown release",
+            refused.len()
+        ))
+    })();
+    Ok((trace, access))
+}
+
 async fn verify_independently(s: &Scenario, card: &mut Card, cx: &Ctx) {
     // Client-asserted evidence, so the export has some to label.
     let sdk_ev = s
@@ -2618,26 +2808,12 @@ async fn verify_independently(s: &Scenario, card: &mut Card, cx: &Ctx) {
             ))
         })(),
     );
-    card.check(
-        5,
-        "verify.trace-artifact-to-handoff",
-        (|| {
-            let h = find_ev("agent.message.handoff", &|p| {
-                p["task_id"] == task && p["handoff"]["reviewed_head_sha"] == head
-            })
-            .ok_or(
-                "private handoff/seal events remain withheld in org bundles until #3103 write-time binding \
-                 and detached ua.handoff.v1 receipts",
-            )?;
-            let sealed =
-                find_ev("agent.lifecycle.handoff", &|p| p["task_id"] == task && p["state"] == "sealed");
-            ensure(sealed.is_some(), "the bundle carries no sealed handoff note for the task")?;
-            Ok(format!(
-                "the bundle carries the handoff from {:?} at the reviewed head and the sealed note",
-                h.originator
-            ))
-        })(),
-    );
+    let handoff = trace_handoff(s, cx, &clean_dir.0, &sk, TEST_KEY_ID).await;
+    let (handoff_trace, handoff_access) = match handoff {
+        Ok((trace, access)) => (trace, access),
+        Err(e) => (Err(e.clone()), Err(e)),
+    };
+    card.check(5, "verify.trace-artifact-to-handoff", handoff_trace);
     card.check(
         5,
         "verify.trace-artifact-to-approval",
@@ -2947,12 +3123,7 @@ async fn verify_independently(s: &Scenario, card: &mut Card, cx: &Ctx) {
             }
         },
     );
-    card.not_built(
-        5,
-        "verify.auditor-authorization",
-        "org-wide OrgRole::Auditor now gates organization evidence bundle export (#3155); per-release narrow \
-         auditor grants belong to #3103",
-    );
+    card.check(5, "verify.auditor-authorization", handoff_access);
 }
 
 // --- the test ---------------------------------------------------------------------------

@@ -200,13 +200,25 @@ pub(crate) fn sandbox(ctx: &ToolCtx) -> UaResult<Sandbox> {
 /// Append one ledger event attributed to the caller on the caller's own
 /// organization ledger.
 pub(crate) async fn record(ctx: &ToolCtx, channel: &'static str, payload: Value) -> UaResult<()> {
+    record_with(ctx, channel, payload, |_, _| Ok(())).await
+}
+
+/// [`record`], then `then` in the same write transaction with the event's
+/// organization.
+pub(crate) async fn record_with(
+    ctx: &ToolCtx,
+    channel: &'static str,
+    payload: Value,
+    then: impl FnOnce(&mut ua_store::WriteTx<'_>, &str) -> UaResult<()> + Send + 'static,
+) -> UaResult<()> {
     let by = ctx.caller.label.clone();
     let org = ctx.caller.org_id.clone();
+    let row_org = org.clone();
     ctx.hub
         .db()
         .write_async(move |tx| {
             ledger::append(tx, EventInput::new(org, channel, payload).by(by))?;
-            Ok(())
+            then(tx, &row_org)
         })
         .await
 }

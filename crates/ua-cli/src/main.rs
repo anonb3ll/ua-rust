@@ -672,12 +672,21 @@ async fn run_cmd(
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Evidence(ops::evidence::EvidenceArgs {
-            cmd: ops::evidence::EvidenceCmd::Sign { key_file, checkpoint_file, bundle, prev_checkpoint, out },
+            cmd:
+                ops::evidence::EvidenceCmd::Sign {
+                    key_file,
+                    checkpoint_file,
+                    bundle,
+                    prev_checkpoint,
+                    handoff_grant,
+                    out,
+                },
         }) => {
             ops::evidence::run_sign_cmd(
                 &key_file,
                 checkpoint_file.as_deref(),
                 bundle.as_deref(),
+                handoff_grant.as_deref(),
                 prev_checkpoint.as_deref(),
                 out.as_deref(),
             )?;

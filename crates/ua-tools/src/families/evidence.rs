@@ -1264,6 +1264,20 @@ pub fn register(r: &mut Registry) {
     );
     r.add(
         tool(
+            "handoff_receipt",
+            "Read-only: the detached ua.handoff.v1 receipt an organization owner or admin granted you, as an \
+             auditor, for one release (merge_commit) and one evidence bundle (manifest_digest). It says only \
+             that the hub asserts the release had a sealed, reviewed handoff: no participant, message or note. \
+             Check it offline with ua-verify against the release target and key you got separately. Without a \
+             live grant the answer is not_found, whatever the reason. Returns {receipt: {statement, signature}, \
+             hub_attestation, independently_verified: false, trust_limit}.",
+            super::continuity::handoff_receipt,
+        )
+        .family("evidence")
+        .read_only(),
+    );
+    r.add(
+        tool(
             "compliance_pack_report",
             "Read-only operator tool that verifies an exported ua.evidence.bundle directory offline and \
              evaluates a compliance evidence mapping pack (soc2 / soc2-cc6-cc7-cc8, eu-ai-act / \
