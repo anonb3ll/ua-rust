@@ -708,7 +708,78 @@ struct PendingEpisode {
     source_scope: Option<VisibilityScope>,
 }
 
+/// Summary of optional step-3 model extraction executed inside `kg_ingest`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct IngestModelExtractionSummary {
+    /// `"disabled"` (org gate off), `"unconfigured"` (org gate on, hub `[kg.extract]` off/unconfigured),
+    /// `"applied"` (extracted >= 1 episode), `"skipped_unchanged"` (enabled & configured, no new episodes),
+    /// `"rate_limited"`, or `"partial_error"`.
+    pub status: String,
+    pub episodes_extracted: usize,
+    pub entities_created: usize,
+    pub facts_written: usize,
+    pub facts_active: usize,
+    pub facts_proposed: usize,
+    pub facts_duplicate: usize,
+    pub errors: usize,
+}
+
+/// Returns `true` when `kg_ingest_log` already has an active row for this
+/// `(org_id, source_kind, source_id, owner_scope, extractor)` matching the
+/// current `content_hash`, `extractor_version`, and `episode_id`.
+#[allow(clippy::too_many_arguments)]
+async fn model_ingest_is_current(
+    hub: &crate::Hub,
+    org_id: &str,
+    source_kind: &str,
+    source_id: &str,
+    owner_scope: &str,
+    extractor_name: &str,
+    extractor_version: &str,
+    content_hash: &str,
+    episode_id: &str,
+) -> UaResult<bool> {
+    let org_id = org_id.to_string();
+    let source_kind = source_kind.to_string();
+    let source_id = source_id.to_string();
+    let owner_scope = owner_scope.to_string();
+    let extractor_name = extractor_name.to_string();
+    let extractor_version = extractor_version.to_string();
+    let content_hash = content_hash.to_string();
+    let episode_id = episode_id.to_string();
+    hub.db()
+        .read_async(move |conn| {
+            let active = kg_store::active_ingest_log(
+                conn,
+                &org_id,
+                &source_kind,
+                &source_id,
+                &owner_scope,
+                &extractor_name,
+            )?;
+            Ok(active.is_some_and(|row| {
+                row.content_hash == content_hash
+                    && row.extractor_version == extractor_version
+                    && row.episode_id == episode_id
+            }))
+        })
+        .await
+}
+
 async fn handle_ingest(ctx: ToolCtx, a: IngestArgs) -> UaResult<Value> {
+    let extractor = super::kg_model_extract::OpenAiCompatExtractor::from_config(ctx.hub.cfg()).ok();
+    ingest_with_extractor(ctx, a, extractor.as_ref().map(|e| e as &dyn ua_graph::model_extract::Extractor))
+        .await
+}
+
+/// Execute `kg_ingest` with an explicit optional step-3 [`ua_graph::model_extract::Extractor`].
+/// Used by `handle_ingest` (wiring `OpenAiCompatExtractor::from_config`) and by
+/// integration tests supplying deterministic extractors.
+pub async fn ingest_with_extractor(
+    ctx: ToolCtx,
+    a: IngestArgs,
+    extractor: Option<&dyn ua_graph::model_extract::Extractor>,
+) -> UaResult<Value> {
     let (principal, kind) = verified_writer(&ctx)?;
     let org_id = ctx.caller.org_id.clone();
     let source_mode = a.source.as_deref().map(str::trim).unwrap_or("all");
@@ -750,7 +821,7 @@ async fn handle_ingest(ctx: ToolCtx, a: IngestArgs) -> UaResult<Value> {
     // forced re-ingest requires reviewer/operator authority (docs/knowledge-graph.md).
     let ctx_auth = ctx.clone();
     let org_auth = org_id.clone();
-    let (curator, known_agents, known_members) = ctx
+    let (curator, org_model_extract_enabled, known_agents, known_members) = ctx
         .hub
         .db()
         .read_async(move |conn| {
@@ -768,12 +839,13 @@ async fn handle_ingest(ctx: ToolCtx, a: IngestArgs) -> UaResult<Value> {
                     "forced kg_ingest requires operator or organization owner/admin authority",
                 ));
             }
+            let model_enabled = ua_store::org::kg_model_extraction_enabled(conn, &org_auth);
             let (raw_agents, raw_members) = kg_store::known_org_actors(conn, &org_auth)?;
             let agents: Vec<AgentHint> =
                 raw_agents.into_iter().map(|(agent_id, label)| AgentHint { agent_id, label }).collect();
             let members: Vec<MemberHint> =
                 raw_members.into_iter().map(|(user_id, name)| MemberHint { user_id, name }).collect();
-            Ok((is_curator, agents, members))
+            Ok((is_curator, model_enabled, agents, members))
         })
         .await?;
 
@@ -958,8 +1030,27 @@ async fn handle_ingest(ctx: ToolCtx, a: IngestArgs) -> UaResult<Value> {
     let mut facts_skipped = 0usize;
     let mut sources_closed = 0usize;
 
-    // One write transaction per episode (docs/knowledge-graph.md).
+    let mut model_summary = IngestModelExtractionSummary::default();
+    let mut hit_model_rate_limit = false;
+
+    // One write transaction per episode (docs/knowledge-graph.md), followed by
+    // optional step-3 model extraction over the server-loaded source content
+    // whenever BOTH hub `[kg.extract]` and org `kg_model_extraction` are on.
+    // Step 3 tracks its own `kg_ingest_log` row (`extractor = ext.name()`) so
+    // quota hits, transient endpoint errors, or notes ingested before the org
+    // enabled model extraction are retried even when the structural step is
+    // unchanged, while completed unchanged notes make zero outbound calls.
     for item in pending {
+        let model_source_kind = item.source_kind.as_str().to_string();
+        let model_source_id = item.source_id.clone();
+        let model_owner_scope = ingest::episode_owner_scope(
+            item.visibility,
+            item.team_id.as_deref(),
+            item.owner_type,
+            item.owner_id.as_deref(),
+        )?;
+        let model_title = item.title.clone();
+        let model_content = item.content.clone();
         let ep_req = IngestEpisodeRequest {
             org_id: org_id.clone(),
             source_kind: item.source_kind,
@@ -992,6 +1083,77 @@ async fn handle_ingest(ctx: ToolCtx, a: IngestArgs) -> UaResult<Value> {
         } else {
             episodes_processed += 1;
         }
+        if org_model_extract_enabled
+            && !hit_model_rate_limit
+            && let Some(ext) = extractor
+        {
+            let already_done = !force
+                && model_ingest_is_current(
+                    &ctx.hub,
+                    &org_id,
+                    &model_source_kind,
+                    &model_source_id,
+                    &model_owner_scope,
+                    ext.name(),
+                    ext.version(),
+                    &rep.content_hash,
+                    &rep.episode_id,
+                )
+                .await?;
+            if !already_done {
+                let log_target = super::kg_model_extract::ModelIngestLogTarget {
+                    source_kind: model_source_kind,
+                    source_id: model_source_id,
+                    owner_scope: model_owner_scope,
+                    content_hash: rep.content_hash.clone(),
+                    forced: force,
+                    now: now.clone(),
+                };
+                match super::kg_model_extract::run_model_extraction_with_writer(
+                    &ctx.hub,
+                    &org_id,
+                    principal.clone(),
+                    kind,
+                    scope.clone(),
+                    SourceKind::Tool,
+                    "kg_ingest",
+                    Some(&ctx.caller),
+                    ext,
+                    rep.episode_id.clone(),
+                    model_title,
+                    model_content,
+                    None,
+                    false,
+                    std::collections::BTreeMap::new(),
+                    Some(log_target),
+                )
+                .await
+                {
+                    Ok(outcome) => {
+                        model_summary.episodes_extracted += 1;
+                        model_summary.entities_created += outcome.entities_created;
+                        model_summary.facts_written += outcome.facts_written;
+                        model_summary.facts_active += outcome.facts_active;
+                        model_summary.facts_proposed += outcome.facts_proposed;
+                        model_summary.facts_duplicate += outcome.facts_duplicate;
+                    }
+                    Err(err) if err.reason_code() == Some("kg_model_extract_rate_limited") => {
+                        hit_model_rate_limit = true;
+                        model_summary.errors += 1;
+                        tracing::debug!(org = %org_id, "kg_ingest: model extraction hit org hourly rate cap");
+                    }
+                    Err(err) => {
+                        model_summary.errors += 1;
+                        tracing::warn!(
+                            org = %org_id,
+                            episode_id = %rep.episode_id,
+                            error = %err,
+                            "kg_ingest: model extraction failed; structural ingest kept"
+                        );
+                    }
+                }
+            }
+        }
         entities_resolved += rep.entities_resolved;
         entities_created += rep.entities_created;
         facts_asserted += rep.facts_asserted;
@@ -1000,6 +1162,20 @@ async fn handle_ingest(ctx: ToolCtx, a: IngestArgs) -> UaResult<Value> {
         sources_closed += rep.sources_closed;
         results.push(rep);
     }
+
+    model_summary.status = if !org_model_extract_enabled {
+        "disabled".to_string()
+    } else if extractor.is_none() {
+        "unconfigured".to_string()
+    } else if hit_model_rate_limit {
+        "rate_limited".to_string()
+    } else if model_summary.errors > 0 {
+        "partial_error".to_string()
+    } else if model_summary.episodes_extracted > 0 {
+        "applied".to_string()
+    } else {
+        "skipped_unchanged".to_string()
+    };
 
     Ok(json!({
         "episodes_processed": episodes_processed,
@@ -1011,11 +1187,12 @@ async fn handle_ingest(ctx: ToolCtx, a: IngestArgs) -> UaResult<Value> {
         "facts_skipped": facts_skipped,
         "sources_closed": sources_closed,
         "vault_sync_ran": vault_sync_ran,
+        "model_extraction": model_summary,
         "results": results,
     }))
 }
 
-/// Summary returned by one pass of the scheduled KG structural ingest job.
+/// Summary returned by one pass of the scheduled KG ingest job.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ScheduledIngestSummary {
     pub orgs_scanned: usize,
@@ -1023,25 +1200,62 @@ pub struct ScheduledIngestSummary {
     pub episodes_skipped_unchanged: usize,
     pub facts_asserted: usize,
     pub sources_closed: usize,
+    pub model_episodes_extracted: usize,
+    pub model_facts_written: usize,
 }
 
-/// Run one bounded scheduled structural ingest pass across every active
-/// organization (never suspended orgs), ingesting `org`-visible memory notes
-/// (and configured vault notes in the default organization) under `system` /
-/// `mirror` provenance.
+/// Run one bounded scheduled ingest pass across every active organization
+/// (never suspended orgs), ingesting `org`-visible memory notes (and
+/// configured vault notes in the default organization) under `system` /
+/// `mirror` provenance, plus optional step-3 model extraction when both hub
+/// `[kg.extract]` and the organization's `kg_model_extraction` gate are on.
 pub async fn ingest_scheduled_pass(hub: &crate::Hub) -> UaResult<ScheduledIngestSummary> {
+    ingest_scheduled_pass_cancellable(hub, None).await
+}
+
+async fn ingest_scheduled_pass_cancellable(
+    hub: &crate::Hub,
+    ct: Option<&tokio_util::sync::CancellationToken>,
+) -> UaResult<ScheduledIngestSummary> {
+    let extractor = super::kg_model_extract::OpenAiCompatExtractor::from_config(hub.cfg()).ok();
+    ingest_scheduled_pass_inner(
+        hub,
+        extractor.as_ref().map(|e| e as &dyn ua_graph::model_extract::Extractor),
+        ct,
+    )
+    .await
+}
+
+/// Same as [`ingest_scheduled_pass`] with an explicit optional step-3
+/// [`ua_graph::model_extract::Extractor`] (for tests).
+pub async fn ingest_scheduled_pass_with_extractor(
+    hub: &crate::Hub,
+    extractor: Option<&dyn ua_graph::model_extract::Extractor>,
+) -> UaResult<ScheduledIngestSummary> {
+    ingest_scheduled_pass_inner(hub, extractor, None).await
+}
+
+async fn ingest_scheduled_pass_inner(
+    hub: &crate::Hub,
+    extractor: Option<&dyn ua_graph::model_extract::Extractor>,
+    ct: Option<&tokio_util::sync::CancellationToken>,
+) -> UaResult<ScheduledIngestSummary> {
     let org_ids = hub.db().read_async(kg_store::list_active_org_ids).await?;
     let cfg = hub.cfg().clone();
     let now = cfg.clock.now();
     let mut summary = ScheduledIngestSummary::default();
 
     for org_id in org_ids {
+        if ct.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+            return Ok(summary);
+        }
         summary.orgs_scanned += 1;
         let org_read = org_id.clone();
         let now_read = now.clone();
-        let (notes, agents, members) = hub
+        let (org_model_enabled, notes, agents, members) = hub
             .db()
             .read_async(move |conn| {
+                let model_enabled = ua_store::org::kg_model_extraction_enabled(conn, &org_read);
                 let notes = kg_store::live_memory_notes_for_ingest(
                     conn,
                     &org_read,
@@ -1054,7 +1268,7 @@ pub async fn ingest_scheduled_pass(hub: &crate::Hub) -> UaResult<ScheduledIngest
                     raw_agents.into_iter().map(|(agent_id, label)| AgentHint { agent_id, label }).collect();
                 let members: Vec<MemberHint> =
                     raw_members.into_iter().map(|(user_id, name)| MemberHint { user_id, name }).collect();
-                Ok((notes, agents, members))
+                Ok((model_enabled, notes, agents, members))
             })
             .await?;
 
@@ -1100,7 +1314,15 @@ pub async fn ingest_scheduled_pass(hub: &crate::Hub) -> UaResult<ScheduledIngest
             }
         }
 
+        let mut hit_model_rate_limit = false;
         for item in pending {
+            if ct.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+                return Ok(summary);
+            }
+            let model_source_kind = item.source_kind.as_str().to_string();
+            let model_source_id = item.source_id.clone();
+            let model_title = item.title.clone();
+            let model_content = item.content.clone();
             let ep_req = IngestEpisodeRequest {
                 org_id: org_id.clone(),
                 source_kind: item.source_kind,
@@ -1136,6 +1358,75 @@ pub async fn ingest_scheduled_pass(hub: &crate::Hub) -> UaResult<ScheduledIngest
                     }
                     summary.facts_asserted += rep.facts_asserted;
                     summary.sources_closed += rep.sources_closed;
+                    if org_model_enabled
+                        && !hit_model_rate_limit
+                        && !ct.is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+                        && let Some(ext) = extractor
+                    {
+                        let already_done = model_ingest_is_current(
+                            hub,
+                            &org_id,
+                            &model_source_kind,
+                            &model_source_id,
+                            "org",
+                            ext.name(),
+                            ext.version(),
+                            &rep.content_hash,
+                            &rep.episode_id,
+                        )
+                        .await
+                        .unwrap_or(false);
+                        if !already_done {
+                            let log_target = super::kg_model_extract::ModelIngestLogTarget {
+                                source_kind: model_source_kind,
+                                source_id: model_source_id,
+                                owner_scope: "org".to_string(),
+                                content_hash: rep.content_hash.clone(),
+                                forced: false,
+                                now: now.clone(),
+                            };
+                            match super::kg_model_extract::run_model_extraction_with_writer(
+                                hub,
+                                &org_id,
+                                PrincipalId::system(),
+                                AssertedByKind::System,
+                                VisibilityScope::org_only(),
+                                SourceKind::Mirror,
+                                "kg_ingest",
+                                None,
+                                ext,
+                                rep.episode_id.clone(),
+                                model_title,
+                                model_content,
+                                None,
+                                false,
+                                std::collections::BTreeMap::new(),
+                                Some(log_target),
+                            )
+                            .await
+                            {
+                                Ok(outcome) => {
+                                    summary.model_episodes_extracted += 1;
+                                    summary.model_facts_written += outcome.facts_written;
+                                }
+                                Err(err) if err.reason_code() == Some("kg_model_extract_rate_limited") => {
+                                    hit_model_rate_limit = true;
+                                    tracing::debug!(
+                                        org = %org_id,
+                                        "scheduled kg_ingest: model extraction hit org hourly rate cap"
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        org = %org_id,
+                                        episode_id = %rep.episode_id,
+                                        error = %err,
+                                        "scheduled kg_ingest: model extraction failed; structural ingest kept"
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
                 Err(err) if err.reason_code() == Some("kg_ingest_rate_limited") => {
                     tracing::debug!(org = %org_id, "scheduled kg_ingest hit org hourly rate cap");
@@ -1173,13 +1464,15 @@ pub fn spawn_ingester(
             if ct.is_cancelled() {
                 return;
             }
-            match ingest_scheduled_pass(&hub).await {
-                Ok(s) if s.episodes_processed > 0 => {
+            match ingest_scheduled_pass_cancellable(&hub, Some(&ct)).await {
+                Ok(s) if s.episodes_processed > 0 || s.model_episodes_extracted > 0 => {
                     tracing::info!(
                         orgs = s.orgs_scanned,
                         episodes = s.episodes_processed,
                         facts = s.facts_asserted,
                         sources_closed = s.sources_closed,
+                        model_episodes = s.model_episodes_extracted,
+                        model_facts = s.model_facts_written,
                         "scheduled kg_ingest pass completed"
                     );
                 }
@@ -2111,7 +2404,7 @@ pub fn register(r: &mut Registry) {
     r.add(
         tool(
             "kg_ingest",
-            "Run deterministic structural knowledge-graph ingestion over memory notes and (in the default organization) vault notes: content-hash gated episodes (`episode` nodes + `derived_from` edges), entity resolution, fact assertion/evidence attachment, `#3119` fail-safe on replacement (>10 and >75% live fact closures refused unless forced by an operator/org_admin), per-call cap (16 episodes) and per-organization hourly cap. One write transaction and one `agent.kg.episode_ingested` event per episode. Returns counts and per-episode results.",
+            "Run deterministic structural knowledge-graph ingestion over memory notes and (in the default organization) vault notes, plus optional step-3 model extraction when BOTH hub `[kg.extract]` and organization `kg_model_extraction` are enabled: content-hash gated episodes (`episode` nodes + `derived_from` edges), entity resolution, fact assertion/evidence attachment, `#3119` fail-safe on replacement (>10 and >75% live fact closures refused unless forced by an operator/org_admin), per-call cap (16 episodes) and per-organization hourly cap. One write transaction and one `agent.kg.episode_ingested` event per episode; step-3 model extraction supplies the server-loaded source note text and never aborts structural ingestion if the model endpoint is unconfigured, rate-limited, or errors. Returns counts, `model_extraction` summary, and per-episode results.",
             handle_ingest,
         )
         .family(FAMILY),
