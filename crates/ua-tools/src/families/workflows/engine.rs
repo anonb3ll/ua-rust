@@ -1179,6 +1179,36 @@ fn next_ready(def: &Definition, terminals: &BTreeMap<String, StepTerminal>) -> O
         .map(|(i, _)| i)
 }
 
+/// Pure fixed-point projection of `workflow_runs.next_step` after `step_name`
+/// settles to `terminal`: drains newly decidable skips in memory before
+/// selecting the lowest-index ready step, so `next_step` does not report
+/// `def.steps.len()` while a `when: { is: skipped }` dependent is still due.
+fn next_step_after(
+    def: &Definition,
+    terminals: &BTreeMap<String, StepTerminal>,
+    step_name: &str,
+    terminal: StepTerminal,
+) -> i64 {
+    let mut after = terminals.clone();
+    after.insert(step_name.to_string(), terminal);
+    loop {
+        let mut progressed = false;
+        for (i, step) in def.steps.iter().enumerate() {
+            if after.contains_key(&step.name) {
+                continue;
+            }
+            if matches!(decide_step(def, i, &after), StepDecision::Skip(_)) {
+                after.insert(step.name.clone(), StepTerminal::Skipped);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    next_ready(def, &after).map_or(def.steps.len() as i64, |i| i as i64)
+}
+
 /// Persist all decidable skips in definition order to a fixed point before
 /// selecting the next runnable step (`docs/workflow-graph.md` §4).
 /// Returns `Ok(false)` when the lease was lost without recording the skip.
@@ -2055,11 +2085,7 @@ async fn run_steps(
             let Some(idx) = next_ready(def, &terminals) else { break };
             let step = &def.steps[idx];
 
-            let next_step_on_done = {
-                let mut after = terminals.clone();
-                after.insert(step.name.clone(), StepTerminal::Done);
-                next_ready(def, &after).map_or(def.steps.len() as i64, |i| i as i64)
-            };
+            let next_step_on_done = next_step_after(def, &terminals, &step.name, StepTerminal::Done);
 
             let Some(repeat) = &step.repeat else {
                 // Non-repeated step (`iteration = 0`, no iteration field on approval payload).
@@ -2771,6 +2797,21 @@ steps:
         // If the OTHER direct need (`a != when.step`) failed, propagation wins before `when`.
         t.insert("a".into(), StepTerminal::Failed);
         assert_eq!(decide_step(&def, 6, &t), StepDecision::Skip("need_failed"));
+    }
+
+    #[test]
+    fn next_step_after_accounts_for_newly_decidable_skips() {
+        let yaml = r#"
+steps:
+  - { name: check, tool: task_list, on_failure: continue }
+  - { name: on_fail, tool: task_list, needs: [check], when: { step: check, is: failed } }
+  - { name: after_skip, tool: task_list, needs: [on_fail], when: { step: on_fail, is: skipped } }
+"#;
+        let def = parse_definition("ns", yaml).unwrap();
+        let terminals = BTreeMap::new();
+        // When `check` finishes `done`, `on_fail` becomes decidably skipped (`condition`),
+        // which unlocks `after_skip` (index 2) — so `next_step` must be 2, not 3 (done).
+        assert_eq!(next_step_after(&def, &terminals, "check", StepTerminal::Done), 2);
     }
 
     #[test]
