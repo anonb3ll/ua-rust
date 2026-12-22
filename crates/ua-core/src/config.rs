@@ -258,6 +258,11 @@ pub struct Config {
     /// OAuth issuer, the passkey origin and the base of login links. Defaults
     /// to `http://<bind>`.
     pub public_url: Option<String>,
+    /// When true, parking an approval enqueues a notify-only notice: the tool
+    /// name and a link to its page, nothing else. Off by default, so a hub
+    /// does not send until an operator turns it on. It creates no credential.
+    #[serde(default)]
+    pub approval_notify: bool,
     /// Run the OAuth 2.1 authorization server for remote MCP clients.
     pub oauth_enabled: bool,
     /// Accept RFC 7591 dynamic client registration at `/oauth/register`.
@@ -1158,6 +1163,7 @@ impl Default for Config {
             kg_extract_api_key_value: None,
             edition: "full".into(),
             public_url: None,
+            approval_notify: false,
             oauth_enabled: false,
             oauth_dcr_enabled: true,
             oauth_dcr_unused_ttl_hours: 24.0,

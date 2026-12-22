@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use ua_core::{Caller, Config, UaError, UaResult};
 use ua_store::{EventInput, Procedure, SchemaPart, WriteTx, ledger};
 
+use crate::hub::Hub;
 use crate::registry::{Registry, ToolCtx, blocking, tool};
 
 pub const SCHEMA: SchemaPart = SchemaPart {
@@ -673,6 +674,36 @@ fn park(
     put_pair(&mut event, "requested_by", (kind, id.as_deref()));
     ledger::append(tx, EventInput::new(org, "agent.approval.requested", event).by(&caller.label))?;
     Ok(approval_id)
+}
+
+/// The chat text for one parked approval: the tool name and a link to its
+/// page, and nothing else. `None` when there is no public URL, or the tool
+/// name is not a single token. The caller then records the attempt without
+/// a link.
+pub fn notice_text(tool: &str, id: i64, public_url: Option<&str>) -> Option<String> {
+    if tool.is_empty() || tool.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let url = public_url.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(format!("{tool}\n{}/ui/approvals/{id}", url.trim_end_matches('/')))
+}
+
+/// After the approval row has committed, enqueue its notice. A failure here
+/// is recorded and swallowed: the approval stays pending either way. Does
+/// nothing while `approval_notify` is off.
+pub async fn notify_pending(hub: &Hub, org: &str, tool: &str, id: i64) {
+    if !hub.cfg().approval_notify {
+        return;
+    }
+    let url = hub.cfg().public_url.clone();
+    let org = org.to_string();
+    let tool = tool.to_string();
+    if let Err(e) = hub
+        .db()
+        .write(move |tx| crate::families::notify::queue_approval_notice(tx, &org, &tool, id, url.as_deref()))
+    {
+        tracing::warn!(approval_id = id, code = e.code(), "approval notice was not queued");
+    }
 }
 
 /// Where an approval for one exact call stands, without consuming a pass.

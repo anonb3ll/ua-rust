@@ -571,6 +571,8 @@ impl Registry {
                     span.record("ua.approval.id", approval_id);
                     // A parked call has not run; it does not count against limits.
                     release_reservation(&mut reservation).await;
+                    crate::approvals::notify_pending(hub, caller.org_id.as_str(), &gate_tool, approval_id)
+                        .await;
                     return Err(UaError::ApprovalRequired { tool: gate_tool, approval_id });
                 }
                 GateOutcome::Denied { approval_id, reason } => {
@@ -612,11 +614,20 @@ impl Registry {
             let handler_fut = (def.handler)(ctx, args);
             let work = async move {
                 let result = REGISTRY_GATED.scope(gated, handler_fut).await;
-                if matches!(result, Err(UaError::ApprovalRequired { .. })) {
+                if let Err(UaError::ApprovalRequired { tool, approval_id }) = &result {
                     // Any handler returning ApprovalRequired has parked before
                     // side effects (matching pre-handler GateOutcome::Pending):
                     // release the reservation without writing a tool_calls row
                     // so cooldowns and rate limits do not block the approved retry.
+                    // The notice is a second write; its failure does not change
+                    // this result.
+                    crate::approvals::notify_pending(
+                        &hub_owned,
+                        caller_owned.org_id.as_str(),
+                        tool,
+                        *approval_id,
+                    )
+                    .await;
                     release_reservation(&mut reservation).await;
                     return result;
                 }
