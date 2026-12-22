@@ -197,14 +197,16 @@ ran the merge.
 
 ### Proposal
 
-**D1 — Pick by the binding, not by the pull-request link.** A merged pull
-request links the one unreleased binding for (organization, bound repository,
-full head commit) whose passing `review` check at that head cites it and whose
-seal still stands: the predicate `releasable` already carries
+**D1 — Pick by the binding, not by the pull-request link.** For the task D4
+resolves, a merged pull request links the one unreleased binding for
+(organization, that task, bound repository, full head commit) whose passing
+`review` check at that head cites it and whose seal still stands: the
+predicate `releasable` already carries
 (`crates/ua-store/src/handoff_bindings.rs:372`), keyed by repository and head
-instead of task. Zero matches, or more than one, stays unlinked. Never match
-by time, branch, pull-request link or task alone. The task's project must
-still be bound to the binding's repository.
+instead of task, then required to name the same task. Zero matches, or more
+than one, stays unlinked. Never match by time, branch, pull-request link or
+task alone. The task's project must still be bound to the binding's
+repository.
 
 **D2 — The head commit on all three paths.** `MergedPr` gains `head_sha`
 from `pull_request.head.sha` (webhook) and `head.sha` (`pulls/{n}`). A missing
@@ -216,10 +218,16 @@ binding's `head_sha` exactly.
 configured merge branch or the repository default branch. Anything else stays
 unlinked.
 
-**D4 — Linking does not depend on the task.** It runs for every merged pull
-request on all three paths, whether or not a task links it and whatever the
-task's state (claimed, `waiting_review`, red tier, open). It is its own write
-beside closing: a link never changes a close and a close never hides a link.
+**D4 — The task comes from the pull-request link, never from the binding.**
+A merged pull request resolves to the one task in a bound project of the
+organization whose `evidence_ref` or `closes:` marker links that pull request
+— close-on-merge's own link rule (`merged.rs:179-197`, `:211-214`) — but
+ignoring task state and protection: claimed, `waiting_review`, red tier, open
+children, branch and timing do not stop it. No such task, or more than one,
+leaves the merge unlinked and without a merge row (D7), so the row can never
+name a task that only a binding supplied. For the one resolved task, linking
+runs on all three paths whatever the task's state. It is its own write beside
+closing: a link never changes a close and a close never hides a link.
 `dry_run` reports whether a merge would link and writes nothing.
 
 **D5 — Squash and rebase count, as the forge reports them.** GitHub names a
@@ -241,19 +249,25 @@ field changes: the binding fixes the class and `target_sha256` commits to the
 scope. `handoff_receipt_grant` (`binding.rs:338`, `:394-406`) chooses the
 format from the binding's `merge_evidence`.
 
-**D7 — One new event, on a new channel.** When a link is frozen, the same
-write emits `agent.github.pr_merged` in the organization's ledger with typed
-payload only: `task_id`, `repo`, `pr`, `head`, `merge_commit`, `base_ref`,
-`merge_source` (`webhook`, `poll` or `queue`). The egress allow-list
-(`crates/ua-store/src/evidence_bundle/export_schema.rs:504`) exports it in
+**D7 — One new event, on a new channel, written for every merge.** For every
+merged pull request that D3 and D4 resolve to one task, the merge's write
+emits `agent.github.pr_merged` in the organization's ledger with typed payload
+only: `task_id`, `repo`, `pr`, `head`, `merge_commit`, `base_ref`,
+`merge_source` (`webhook`, `poll` or `queue`) — whether or not a handoff links.
+The row depends only on the task's pull-request link and the merge branch,
+never on a binding: linked and unlinked merges produce the same row shape and
+presence, and a test pins that. The frozen link stays on the withheld
+`agent.lifecycle.handoff` channel, as `git_merge_task` records it ("merging
+alone gives no view of the handoff"). The egress allow-list
+(`crates/ua-store/src/evidence_bundle/export_schema.rs:504`) exports the row in
 clear with those typed fields, and the ownership table
 (`crates/ua-store/src/evidence_bundle/mod.rs:446`, `:539`) gains its arm by
-`task_id`, as `agent.git.merged` has. Only a frozen link emits the row, so an
-unlinked release has no merge row for the offline check to see. Binding and
-grant events stay on the withheld `agent.lifecycle.handoff` channel. A new
-additive schema part `handoff.bindings.v2` adds `merge_evidence` to
-`handoff_bindings`: `"forge"` for a forge merge, `"git"` from `git_merge_task`;
-existing rows are NULL and read as `"git"` (v1). No table rebuild.
+`task_id`, as `agent.git.merged` has. A forge release's offline check
+therefore rests on the signed receipt plus this row, never on whether a row is
+absent. Binding and grant events stay withheld. A new additive schema part
+`handoff.bindings.v2` adds `merge_evidence` to `handoff_bindings`: `"forge"`
+for a forge merge, `"git"` from `git_merge_task`; existing rows are NULL and
+read as `"git"` (v1). No table rebuild.
 
 **D8 — Repeated and late delivery.** A repeated webhook or poll over the same
 merge is idempotent: an already released binding for (task, merge commit)
@@ -272,11 +286,14 @@ cause, so it reveals nothing — goes to:
 - the poller and webhook reports: the same bool, no ids;
 - the task's claimant and `next_owner`, once, the way they hear the pull
   request merged (`notice_merged`, `merged.rs:483`), with the same constant on
-  every unlinked release, so nobody learns whether a binding existed;
+  every unlinked release. That discloses whether this release linked: silence
+  means it did. The merger already learns the same from `git_merge_task`, and
+  the notice names no handoff, partner or reason; question 3 asks whether to
+  accept that disclosure or send a neutral notice on every release instead;
 - an organization owner or admin on the withheld `agent.lifecycle.handoff`
   channel, a row noting `unlinked` only when a cited binding existed for that
-  head and the merge branch matched — the actionable case, invisible to
-  everyone else and withheld from bundles.
+  head, the resolved task and the merge branch — the actionable case,
+  invisible to everyone else and withheld from bundles.
 
 ### Slices
 
@@ -286,22 +303,29 @@ cause, so it reveals nothing — goes to:
 
 Tests through governed calls cover webhook, poller and `queue_close_merged`:
 linked, no citation, wrong head, wrong repo, wrong branch, two organizations
-bound to one repo, redelivery, `git_merge_task` followed by the webhook, and a
-task held open still linking. Offline, `ua-verify` refuses a forge receipt
-carrying only `agent.git.merged`, and a v1 receipt backed by a forge row.
-Neither slice reveals a handoff to a reader who could not already read it.
+bound to one repo, redelivery, `git_merge_task` followed by the webhook, a task
+held open still linking, an unlinked pull request, and the pin that linked and
+unlinked merges give the same `agent.github.pr_merged` row shape. Offline,
+`ua-verify` refuses a forge receipt carrying only `agent.git.merged`, and a v1
+receipt backed by a forge row. Neither slice reveals a handoff to a reader who
+could not already read it.
 
 ### Owner questions (recommendation first)
 
-1. Approve the policy changes: linking by the binding rule (D1), the
-   exportable `agent.github.pr_merged` row (D7), and `ua.handoff.v2` with
-   `merge_evidence` (D6)? Yes — no existing grant or disclosure widens; an
-   auditor still needs an explicit grant, and the receipt states its trust
-   limit more plainly than v1 does.
+1. Approve the policy changes: linking by the binding rule for the one task
+   the pull-request link resolves (D1, D4), the exportable
+   `agent.github.pr_merged` row written for every such merge whether or not it
+   links (D7), and `ua.handoff.v2` with `merge_evidence` (D6)? Yes — the merge
+   row reveals nothing about a handoff, an auditor still needs an explicit
+   grant for a receipt, and the receipt states its trust limit more plainly
+   than v1 does.
 2. Treat squash and rebase as linkable on the forge's report (D5)? Yes — the
    alternative excludes most merges this repository makes.
-3. Tell the task's claimant and `next_owner` of an unlinked release (D9)? Yes,
-   with the identical constant text on every unlinked release.
+3. Tell the task's claimant and `next_owner` when a release is unlinked (D9)?
+   Yes — with the identical constant text on every unlinked release. It does
+   disclose that this release linked when no notice arrives (the same fact the
+   merger gets) and nothing about who handed off or why; the alternative is a
+   neutral line on every release.
 
 Not in scope: merges processed before this ships, re-linking a superseded
 seal, pull requests merged into another branch, and #3223.
