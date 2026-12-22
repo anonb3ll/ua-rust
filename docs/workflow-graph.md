@@ -164,13 +164,23 @@ and checkpoints agree with `(definition, checkpoints)`. Therefore, in C3c:
   dependent execution — and whose latest `workflow_step_attempts` row was
   **not** reconciled as `failed` (§5c) — remains retryable on resume
   (preserving linear and C3b `on_failure: stop` resume semantics).
-- Once a failed step with `on_failure: continue` has caused any downstream step
-  to persist a skip row (`need_failed` / `need_skipped`) or execute via
-  `when: { step: x, is: failed }` — or once an operator/owner reconciles a G4
-  attempt with `outcome = 'failed'` (§5c) — that failure is **terminal for that
-  run**. On resume, the engine initializes `final_status` and `error` from the
-  earliest pre-existing terminal failure so finishing remaining independent
-  branches or compensating steps never flips the run back to `done`.
+- Once a failed or `indeterminate` step with `on_failure: continue` has caused
+  any downstream step to persist a skip row (`need_failed` / `need_skipped`) or
+  execute via `when: { step: x, is: failed }` — or once an operator/owner
+  reconciles a G4 attempt with `outcome = 'failed'` (§5c) — that failure is
+  **terminal for that run** and takes precedence over §5c replay and
+  reconciliation:
+  - There is no Case A replay for that step on resume (even if the tool
+    declares `idempotency_arg`).
+  - `workflow_step_reconcile` accepts **only** `outcome = 'failed'` for that
+    step (refusing `'done'` and `'not_run'` with `conflict`, so a step can
+    never become `done` after its compensating step already ran).
+  - An open `indeterminate` attempt on such a terminally-failed step does not
+    stop remaining independent branches from finishing on resume; the engine
+    initializes `final_status` (preserving `indeterminate` or `failed`) and
+    `error` from the earliest pre-existing terminal failure so finishing
+    remaining branches or compensating steps never flips the run back to
+    `done`.
 - Skip rows are persisted deterministically inside the tick loop as soon as a
   step becomes decidable (all direct `needs` have terminal states in
   `{done, failed, indeterminate, skipped}`), before selecting the next runnable
@@ -379,16 +389,15 @@ iterations — waiting for external state is out of scope and belongs to
 scheduled routines or wakes, not a busy-polling loop):
 
 ```yaml
-- name: drain_batch
+- name: drain_triage
   tool: audit_triage_tasks
   needs: [prepare]
   repeat:
     max_iterations: 5
-    until: { field: "remaining", equals: 0 }
+    until: { field: "created", equals: 0 }
     on_exhausted: fail              # fail (default, omitted from digest) | done
   args:
-    limit: 10
-    cursor: "{{ loop.prev }}"
+    min_severity: "high"
 ```
 
 ### Schema & Validation Rules (`Definition::validate`)
@@ -565,7 +574,14 @@ For every state-changing step (`def.read_only == false`, `state_changing = 1`):
 When a resuming executor acquires a valid lease and inspects `(step_name,
 iteration)` with no terminal `done` checkpoint:
 
-- **Case A — Open `'started'` or `'indeterminate'` attempt on an idempotent tool:**
+- **Terminal-failure precedence (C3c interaction):** If the step has already
+  become terminal for the run because a downstream skip row (`need_failed` /
+  `need_skipped`) or compensating step (`when: { step: x, is: failed }`) was
+  recorded after it settled `indeterminate` under `on_failure: continue`, the
+  terminal rule wins: skip Case A replay, do **not** block remaining
+  independent branches from finishing on resume, and keep the run's terminal
+  status as `indeterminate`.
+- **Case A — Open `'started'` or `'indeterminate'` attempt on an idempotent tool (not already terminal):**
   If `tool.idempotency_arg.is_some()`, `attempt.idempotency_key.is_some()`, and
   the freshly substituted post-injection `args_digest` equals
   `attempt.args_digest`:
@@ -639,9 +655,11 @@ included in `STEP_TOOLS` so a workflow cannot self-reconcile):
     `owner_id`/`names_agent`, preventing label-reuse hijacking) OR an
     organization operator (`ua_org::authz::holds_org_operator`).
   - Refuses with `conflict` (`resume_in_flight`) if the run currently holds a
-    live lease (`lease_expires_at > now`), and refuses with `conflict`
+    live lease (`lease_expires_at > now`), refuses with `conflict`
     (`not_reconcilable`) if the target `(step_name, iteration)` has no
-    `started`, `outcome_unknown`, or `indeterminate` attempt.
+    `started`, `outcome_unknown`, or `indeterminate` attempt, and refuses with
+    `conflict` if the step is already terminal for the run (a downstream skip
+    or compensating step was recorded) and `outcome != "failed"`.
 - **Atomic effect (one `WriteTx`):**
   - Clears any expired `lease_token` / `lease_expires_at` on `workflow_runs`.
   - Updates the open attempt row to `status = 'reconciled'`,
@@ -774,14 +792,18 @@ additive schema with zero further migrations.
     resume with `step_outcome_unknown` and never auto-replays.
   - **L41:** `workflow_step_reconcile` (`done` / `failed` / `not_run`) accepts
     `started`, `outcome_unknown`, and `indeterminate` attempts, enforces
-    owner/org-operator authority, refuses live leases and foreign orgs, and
-    unblocks resume cleanly for all three outcomes.
+    owner/org-operator authority, refuses live leases and foreign orgs, refuses
+    `done` / `not_run` with `conflict` once a downstream skip or compensating
+    step has made the step terminal (accepting only `failed`), and unblocks
+    resume cleanly for all three outcomes.
   - **L42:** An idempotent state-changing tool (`task_add`, `task_update`,
     `delegate`, `memory_save`) interrupted before checkpointing or settled
     `indeterminate` auto-replays with the identical deterministic
     `wf:{run_id}:{step_name}:{iteration}` key (superseding the prior attempt
-    and producing one effect, never two) and falls back to `outcome_unknown` if
-    `args_digest` changed.
+    and producing one effect, never two), falls back to `outcome_unknown` if
+    `args_digest` changed, and skips Case A replay once a downstream skip or
+    compensating step has made the step terminal (allowing remaining
+    independent branches to finish while the run still ends `indeterminate`).
   - **L43:** Existing **L30** stays green (`workflow_checkpoints` count remains
     `0` for a lease-losing executor), while the taking-over executor observes
     the unsettled `started` attempt in `workflow_step_attempts`.
