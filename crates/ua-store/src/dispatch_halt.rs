@@ -404,6 +404,43 @@ pub fn live_run_ids_in_scope(conn: &Connection, org_id: Option<&str>) -> UaResul
     Ok(rows)
 }
 
+/// Runs of `task_id`, newest first, that ended without a confirmed stop: their
+/// process may still be working. `except` leaves out one run (a resume of it).
+pub fn ended_unconfirmed_run_ids(
+    conn: &Connection,
+    org: &str,
+    task_id: i64,
+    except: Option<&str>,
+) -> UaResult<Vec<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT run_id FROM dispatch_runs WHERE org_id = ?1 AND task_id = ?2 AND run_id IS NOT ?3 \
+         AND state IN ('finished','failed','blocked') AND termination_outcome IS NOT 'confirmed' \
+         ORDER BY created_at DESC",
+    )?;
+    let rows = stmt.query_map(params![org, task_id, except], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Record that an ended run's process has stopped (`termination_outcome =
+/// 'confirmed'`), leaving its state and failure reason alone. A compare-and-swap
+/// on the state, fence and outcome the caller saw; `false` when the run moved on.
+pub fn confirm_run_stopped(
+    tx: &WriteTx<'_>,
+    org: &str,
+    run_id: &str,
+    state: &str,
+    fence: i64,
+    seen_outcome: Option<&str>,
+    at: &str,
+) -> UaResult<bool> {
+    let n = tx.execute(
+        "UPDATE dispatch_runs SET termination_outcome = 'confirmed', updated_at = ?6 \
+         WHERE run_id = ?1 AND org_id = ?2 AND state = ?3 AND fence = ?4 AND termination_outcome IS ?5",
+        params![run_id, org, state, fence, seen_outcome, at],
+    )?;
+    Ok(n == 1)
+}
+
 /// Return `(org_id, item_id)` for every open (`queued` or `claimed`) standalone
 /// node queue item (`run_id IS NULL`) in scope (`None` = every organization;
 /// `Some(org)` = only that organization), excluding hub device acceptance

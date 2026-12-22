@@ -138,7 +138,7 @@ can be better than at-most-once or at-least-once.
 | Run outcome, node receipt | the first one wins | `record_outcome`; `node_queue/receipt.rs` |
 | Command-finished notice | sent once, retried until sent | `node_queue/command.rs` `deliver_pending` |
 | Wake text typed into a session | at most once per offer | `wake.rs` `reserve_attempt` |
-| Routine workflow | at most once per fire, see gap G5 | `routines.rs` `run_fire_workflow`, `reconcile_fires` |
+| Routine workflow | at most once per fire | `routines.rs` `run_fire_workflow`, `reconcile_fires` |
 | Workflow step, read-only | at least once | up to 3 retries |
 | Workflow step, state-changing | once per pass; **at least once across a crash**, see gap G4 | `workflows/engine.rs` `run_one` |
 | GitHub delivery | at least once; its effects are idempotent | `Stale::Redeliver` |
@@ -159,13 +159,14 @@ means "a resume is allowed", not "a resume will happen".
 | `retryable` (`lease_expired`, `lease_expired_orphan_killed`, `hub_shutdown`, spawn failure) | The recorded process has stopped. Partial work may exist. | `dispatch_resume` |
 | `cancelled`, cessation `confirmed` | The same | `dispatch_resume` |
 | `cancelled`, cessation `unknown` | Nothing: it may still be running | An operator uses `dispatch_retry_cancellation` or `dispatch_confirm_cancellation` |
-| `failed`, `lease_expired_outcome_unknown` | Nothing: it may still be running, or may have finished | Check first. Resume is refused; a new dispatch is not (gap G1) |
+| `failed`, `lease_expired_outcome_unknown` | Nothing: it may still be running, or may have finished | Check first. Resume and a new dispatch are both refused until the run is [resolved](dispatch.md#runs-that-block-their-task) |
 | `failed` for another reason | It ended; the effects are whatever it left | `dispatch_resume` |
 | `finished`, `blocked` | Do not retry | New work, or an operator |
 | Node item, outcome unknown | Nothing | `node_item_reconcile`, then `node_item_restart` |
 
 "Stopped" is the hub's process check, except after `dispatch_report_self`,
-which records what the agent says without checking (gap G2). A run with no
+which records what the agent says without checking. Its task takes no resume or
+new dispatch while the recorded process is seen running. A run with no
 harness has no process to check either: its lapsed lease becomes `retryable`.
 
 - `dispatch_resume` keeps the run id and needs a fresh one-time approval that
@@ -294,34 +295,21 @@ Each is proved by the named test, which CI runs.
 | L33 | Dispatch past a `block` budget is refused before an approval is parked | `cost_ledger::dispatch_task_and_node_dispatch_hard_stop_refuse_and_warn_admits` |
 | L34 | A run past its budget is halted and its queued items cancelled; sibling runs go on | `cost_ledger::run_halt_cancels_queued_items_and_blocks_claim_without_blocking_sibling_runs` |
 | L35 | A task claim past its budget cannot be renewed, and its run is halted | `cost_ledger::task_claim_lease_renewal_refused_and_halts_active_run_past_block_cap` |
+| **One live process per task** | | |
+| L36 | An unknown outcome, routed runs included, blocks a new dispatch until it is resolved | `dispatch::an_unknown_outcome_blocks_a_new_dispatch_until_an_operator_resolves_it`, `node_queue::a_lapsed_routed_run_blocks_its_task_until_it_is_resolved` |
+| L37 | A supervisor whose run is over, or at a newer fence, stops its child | `dispatch::a_run_that_reported_itself_over_has_its_process_stopped`, `dispatch::a_supervisor_that_lost_its_run_stops_the_child` |
+| L38 | A lease renewed during a sweep wins | `dispatch::a_lease_renewed_during_the_sweep_wins` |
+| L39 | A fire whose start was not recorded runs once, at the next start | `workflows::a_fire_whose_start_was_not_recorded_runs_once_at_the_next_start` |
 
 ## 11. Known gaps
 
-Behaviour a scheduler must allow for until it is fixed. None has a test here,
+Behaviour a scheduler must allow for until it is fixed. It has no test here,
 because a test would either fail or fix the wrong behaviour in place.
 
-- **G1. A new dispatch ignores an unknown outcome.** After
-  `lease_expired_outcome_unknown`, `dispatch_resume` refuses, but
-  `dispatch_task` on the same task succeeds, because `live_run_for_task`
-  does not count that run. Two processes may then work on one task. The same
-  holds for a node-routed run whose item is not reconciled yet.
-- **G2. A self-report does not stop the child.** `dispatch_report_self`
-  closes the run while its process may still be running. `supervise` ignores
-  that its renewal then matches no row, so the child runs on until it exits
-  or times out. A `failed` report can be resumed meanwhile, which leaves two
-  children in one worktree.
-- **G3. The sweep can act on a stale lease.** `reap_expired_leases` reads the
-  lease, then records the outcome in a later transaction that does not check
-  the lease again. A renewal by another process in between is lost, and its
-  live run fails. Found by reading; not reproduced.
 - **G4. A state-changing workflow step can run twice.** The engine
   checkpoints a step after it ran, with no record that it started. If the
   executor stops in between, or one step outlasts the 600 s lease and the
   owner resumes, the step runs again.
-- **G5. A routine workflow can run twice.** `run_fire_workflow` ignores a
-  failure to mark the fire `running`. The workflow runs, and if its final
-  status is not written either, the next start sees a fire that never started
-  and runs it again.
 
 Limits that are not defects, but that a scheduler must know: a run with no
 harness has no renewal call; a delegation has no lease; a task claim belongs
@@ -340,7 +328,7 @@ All **proposed**. It needs no new kind of lease:
 3. A run it starts is an ordinary dispatch run: sections 3 to 9 apply
    unchanged.
 4. It never dispatches a task whose latest run has an unknown outcome or
-   unconfirmed cessation, whatever `dispatch_task` would allow (gap G1).
+   unconfirmed cessation, as `dispatch_task` also refuses.
 5. It keeps its own state (next-attempt times, the event cursor) in the
    database and can lose its memory at any point.
 6. A cloud executor is a node: it claims, heartbeats and sends receipts

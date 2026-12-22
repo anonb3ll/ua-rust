@@ -500,6 +500,55 @@ async fn lease_expiry_hands_a_run_back() {
     assert_eq!(h.scalar(&format!("SELECT state FROM dispatch_runs WHERE run_id = '{rid3}'")), "cancelled");
 }
 
+/// While a run's outcome is unknown its task takes no new dispatch. An
+/// operator's recorded confirmation is the way out; the run stays failed.
+#[tokio::test]
+async fn an_unknown_outcome_blocks_a_new_dispatch_until_an_operator_resolves_it() {
+    let h = H::new();
+    let me = agent("agent-1");
+    let tid = h.task().await;
+    let rid = h.dispatch(tid, None).await["run_id"].as_str().unwrap().to_string();
+    // The recorded pid is alive and cannot be identified: nobody can tell.
+    h.sql(&format!(
+        "UPDATE dispatch_runs SET pid = {}, lease_expires_at = '2000-01-01T00:00:00+00:00' WHERE run_id = '{rid}'",
+        std::process::id()
+    ));
+    let swept = reap_expired_leases(&h.hub).unwrap();
+    assert_eq!(swept["failed"][0]["run_id"], json!(rid), "{swept}");
+
+    let args = json!({ "task_id": tid, "agent": "agent-1" });
+    let e = h.err(&me, "dispatch_task", args.clone()).await;
+    assert_eq!(e.code(), "conflict", "{e}");
+    for part in ["outcome_unknown", rid.as_str(), "dispatch_confirm_cancellation"] {
+        assert!(e.to_string().contains(part), "the refusal names {part}: {e}");
+    }
+
+    // A retry cannot prove anything here, so it changes nothing.
+    let r = h.ok(&human(), "dispatch_retry_cancellation", json!({ "run_id": rid })).await;
+    assert_eq!(r["cessation"], "unknown", "{r}");
+    h.err(&me, "dispatch_task", args.clone()).await;
+
+    // Only an operator resolves it, with a note that is recorded.
+    let confirm = json!({ "run_id": rid, "note": "checked the host, nothing runs" });
+    h.err(&me, "dispatch_confirm_cancellation", confirm.clone()).await;
+    let c = h.ok(&human(), "dispatch_confirm_cancellation", confirm.clone()).await;
+    assert_eq!(c["cessation"], "confirmed", "{c}");
+    assert_eq!(c["state"], "failed", "the run keeps its outcome: {c}");
+    assert_eq!(
+        h.scalar(&format!("SELECT failure_reason FROM dispatch_runs WHERE run_id = '{rid}'")),
+        "lease_expired_outcome_unknown"
+    );
+    assert_eq!(
+        h.scalar("SELECT COUNT(*) FROM event_log WHERE payload LIKE '%checked the host, nothing runs%'"),
+        json!(1)
+    );
+    h.err(&human(), "dispatch_confirm_cancellation", confirm).await;
+
+    let next = h.dispatch(tid, None).await;
+    assert_eq!(next["ok"], true, "{next}");
+    assert_ne!(next["run_id"], json!(rid));
+}
+
 fn operator_agent(label: &str) -> Caller {
     // An operator-profile agent session that does not enforce profiles (the
     // shipped operator allowlist hides dispatch_task and dispatch_cancel).
@@ -1135,6 +1184,116 @@ mod spawn {
         // Cessation is proven, so the run can be resumed.
         let resumed = h.gated(&agent("agent-1"), "dispatch_resume", json!({ "run_id": rid })).await.unwrap();
         assert_eq!(resumed["fence"], 2, "{resumed}");
+    }
+
+    /// The sweep reads its list once, then judges the runs one by one. A
+    /// lease renewed in between wins: that run is neither killed nor ended.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_lease_renewed_during_the_sweep_wins() {
+        let h = H::new();
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            let tid = h.task().await;
+            let rid = h.dispatch(tid, None).await["run_id"].as_str().unwrap().to_string();
+            let (pid, start, stdin, out) = spawn_group("exec sleep 30");
+            record_child(&h, &rid, pid, start, gone_supervisor());
+            runs.push((rid, pid, stdin, out));
+        }
+        // Ending the first run renews the other one, which is still on the
+        // sweep's list as lapsed.
+        h.sql(
+            "CREATE TRIGGER renew_others AFTER UPDATE OF state ON dispatch_runs WHEN NEW.state = 'retryable' \
+             BEGIN UPDATE dispatch_runs SET lease_expires_at = '2099-01-01T00:00:00+00:00' \
+             WHERE run_id <> NEW.run_id; END",
+        );
+        let swept = reap_expired_leases(&h.hub).unwrap();
+        let reclaimed = swept["reclaimed"].as_array().unwrap();
+        assert_eq!(reclaimed.len(), 1, "only one lease was still lapsed: {swept}");
+        let (rid, pid, ..) = runs.iter().find(|r| reclaimed[0]["run_id"] != json!(r.0)).unwrap();
+        assert_eq!(h.scalar(&format!("SELECT state FROM dispatch_runs WHERE run_id = '{rid}'")), "launched");
+        assert!(executor::pid_is_alive(Some(*pid)), "the renewed run's process was killed");
+
+        h.sql("DROP TRIGGER renew_others");
+        let c = h.ok(&agent("agent-1"), "dispatch_cancel", json!({ "run_id": rid })).await;
+        assert_eq!(c["cessation"], "confirmed", "{c}");
+    }
+
+    /// A run that reported its own failure is over, but its process is not:
+    /// the task takes no second one, and the supervisor stops the first.
+    #[tokio::test]
+    async fn a_run_that_reported_itself_over_has_its_process_stopped() {
+        let h = H::with(|c| c.dispatch_lease_seconds = 6);
+        let me = agent("agent-1");
+        let tid = h.task().await;
+        let run = h.dispatch(tid, Some("sleep")).await;
+        let rid = run["run_id"].as_str().unwrap().to_string();
+        let pid = run["pid"].as_i64();
+        h.ok(&me, "dispatch_report_self", json!({ "state": "failed", "run_id": rid })).await;
+        assert!(executor::pid_is_alive(pid), "the child outlives its report");
+
+        let e = h.err(&me, "dispatch_resume", json!({ "run_id": rid })).await;
+        assert!(e.to_string().contains("process_alive"), "{e}");
+        let e = h.err(&me, "dispatch_task", json!({ "task_id": tid, "agent": "agent-1" })).await;
+        assert!(e.to_string().contains("process_alive"), "{e}");
+
+        let r = h.wait_for(&rid, |r| r["exit"]["signal"].is_i64()).await;
+        assert_eq!(r["run_state"], "failed", "the report stands: {r}");
+        assert!(!executor::pid_is_alive(pid));
+        let resumed = h.gated(&me, "dispatch_resume", json!({ "run_id": rid })).await.unwrap();
+        assert_eq!(resumed["fence"], 2, "{resumed}");
+        h.ok(&me, "dispatch_cancel", json!({ "run_id": rid })).await;
+    }
+
+    /// An operator need not wait for the supervisor's next renewals.
+    #[tokio::test]
+    async fn an_operator_stops_a_process_that_outlived_its_report() {
+        for state in ["failed", "blocked"] {
+            let h = H::new();
+            let me = agent("agent-1");
+            let tid = h.task().await;
+            let run = h.dispatch(tid, Some("sleep")).await;
+            let rid = run["run_id"].as_str().unwrap().to_string();
+            h.ok(&me, "dispatch_report_self", json!({ "state": state, "run_id": rid })).await;
+            let reason =
+                format!("SELECT COALESCE(failure_reason, '') FROM dispatch_runs WHERE run_id = '{rid}'");
+            let reported = h.scalar(&reason);
+            let r = h.ok(&human(), "dispatch_retry_cancellation", json!({ "run_id": rid })).await;
+            assert_eq!((&r["termination"], &r["cessation"]), (&json!("killed"), &json!("confirmed")), "{r}");
+            let r = h.wait_for(&rid, |r| r["exit"]["signal"].is_i64()).await;
+            assert_eq!(r["run_state"], state, "the report stands: {r}");
+            assert_eq!(h.scalar(&reason), reported, "{state}: the reported reason was overwritten");
+            assert_eq!(h.dispatch(tid, None).await["ok"], true);
+        }
+    }
+
+    /// A supervisor whose run moved on without it (a newer fence, or handed
+    /// back) stops its child at the next renewal and records no outcome.
+    #[tokio::test]
+    async fn a_supervisor_that_lost_its_run_stops_the_child() {
+        for (change, state) in [("fence = fence + 1", "running"), ("state = 'retryable'", "retryable")] {
+            let h = H::with(|c| c.dispatch_lease_seconds = 3);
+            let tid = h.task().await;
+            let run = h.dispatch(tid, Some("sleep")).await;
+            let rid = run["run_id"].as_str().unwrap().to_string();
+            let pid = run["pid"].as_i64().unwrap();
+            h.sql(&format!("UPDATE dispatch_runs SET {change} WHERE run_id = '{rid}'"));
+            let mut dead = false;
+            for _ in 0..100 {
+                if !executor::pid_is_alive(Some(pid)) && !executor::supervises(&rid, 1) {
+                    dead = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(dead, "{change}: the child of a lost run still runs");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(
+                h.scalar(&format!("SELECT state FROM dispatch_runs WHERE run_id = '{rid}'")),
+                state,
+                "{change}: the old supervisor recorded an outcome"
+            );
+        }
     }
 
     /// The recorded leader exited but a child it forked still holds the

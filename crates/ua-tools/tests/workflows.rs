@@ -894,6 +894,37 @@ async fn routine_fires_left_by_a_stopped_hub_are_reconciled_at_startup() {
     assert_eq!(again["interrupted"], json!([]), "{again}");
 }
 
+/// A fire whose start could not be recorded does not run its workflow; the
+/// next start runs it, once.
+#[tokio::test]
+async fn a_fire_whose_start_was_not_recorded_runs_once_at_the_next_start() {
+    let h = H::with(|c| c.routines_enabled = true);
+    h.def("list-tasks", "steps:\n  - name: list\n    tool: task_list\n    args: {}\n");
+    let l = lead("lead-1");
+    let id = h
+        .ok(&l, "routine_add", json!({ "title": "On event", "trigger": "api", "workflow": "list-tasks" }))
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    let sql = |stmt: &'static str| h.hub.db().write(move |tx| Ok(tx.execute_batch(stmt)?)).unwrap();
+    let runs = || -> i64 {
+        h.hub.db().read(|c| Ok(c.query_row("SELECT COUNT(*) FROM workflow_runs", [], |r| r.get(0))?)).unwrap()
+    };
+    sql("CREATE TRIGGER no_start BEFORE UPDATE OF workflow_status ON routine_runs \
+         WHEN NEW.workflow_status = 'running' BEGIN SELECT RAISE(ABORT, 'disk trouble'); END");
+    let fired = h.ok(&l, "routine_fire", json!({ "routine_id": id, "idempotency_key": "evt-1" })).await;
+    assert_eq!(fired["workflow"]["status"], "not_started", "{fired}");
+    assert_eq!(runs(), 0, "nothing ran without the mark");
+
+    sql("DROP TRIGGER no_start");
+    let out = routines::reconcile_fires(&h.hub).await.unwrap();
+    assert_eq!(out["workflows"][0]["status"], "done", "{out}");
+    assert_eq!(runs(), 1);
+    let again = routines::reconcile_fires(&h.hub).await.unwrap();
+    assert_eq!(again["rerun"], json!([]), "{again}");
+    assert_eq!(runs(), 1);
+}
+
 /// Regression tests for task #2952:
 /// 1. Non-default org workflow ledger writes redact `originator`,
 ///    `inputs_sha256`, and `output_digest` in `DEFAULT_ORG`'s `event_log`.

@@ -177,7 +177,8 @@ pub fn register(r: &mut Registry) {
     r.add(
         tool(
             "dispatch_retry_cancellation",
-            "Operator only: retry the stop of a cancellation whose cessation is not confirmed. Returns {ok, \
+            "Operator only: retry the stop of a cancellation whose cessation is not confirmed, of a run that failed \
+             with lease_expired_outcome_unknown, or of a run that ended while its process still runs. Returns {ok, \
              run_id, state, termination, cessation}.",
             |ctx: ToolCtx, a: RunArgs| async move { retry_cancellation(ctx, a).await },
         )
@@ -187,7 +188,9 @@ pub fn register(r: &mut Registry) {
         tool(
             "dispatch_confirm_cancellation",
             "Operator only: confirm a cancellation after verifying the target is gone, releasing the task's live \
-             slot. Records the operator and the note. Returns {ok, run_id, state, cessation}.",
+             slot. Also resolves a run that failed with lease_expired_outcome_unknown, so its task can be \
+             dispatched again; the run stays failed. Records the operator and the note. Returns {ok, run_id, \
+             state, cessation}.",
             |ctx: ToolCtx, a: ConfirmArgs| async move { confirm_cancellation(ctx, a).await },
         )
         .family("dispatch"),
@@ -346,6 +349,10 @@ fn check_task_free(
         && Some(live.as_str()) != run_id
     {
         return Err(UaError::conflict(format!("already_claimed: run {live} holds task {task_id}")));
+    }
+    // An earlier run that ended, but whose work may still be going on.
+    if let Some(why) = super::unresolved_run_for_task(conn, org, task_id, run_id)? {
+        return Err(UaError::conflict(why));
     }
     Ok(())
 }
@@ -1408,10 +1415,50 @@ fn reconcilable_for_retry(run: &super::Run) -> bool {
         && matches!(run.termination_outcome.as_deref(), None | Some("requested") | Some("unknown"))
 }
 
+/// Stop what an ended run left behind (an unknown outcome, or a process that
+/// outlived its own report) and, once it is proven gone, record that.
+async fn stop_ended_run(ctx: &ToolCtx, run: super::Run) -> UaResult<Value> {
+    if super::routed_item(&run).is_some() {
+        return Err(UaError::conflict(format!(
+            "dispatch cancellation retry failed: {}",
+            super::outcome_unknown_advice(&run)
+        )));
+    }
+    let seen = run.clone();
+    let termination = blocking(move || Ok(executor::terminate(&run))).await?;
+    if classify_termination(termination) != "confirmed" {
+        return Ok(json!({
+            "ok": true, "run_id": seen.run_id, "state": seen.state, "termination": termination,
+            "cessation": "unknown",
+        }));
+    }
+    let (cfg, caller) = (ctx.hub.cfg().clone(), ctx.caller.clone());
+    let res = ctx
+        .hub
+        .db()
+        .write_async(move |tx| {
+            require_org(tx, &caller.org_id)?;
+            require_operator_in_tx(tx, &cfg, &caller, "dispatch_retry_cancellation")?;
+            // Compare-and-swap on the state and fence that were stopped.
+            super::confirm_stopped(tx, &seen, &caller.label, "operator", termination, None)
+        })
+        .await?;
+    if res["ok"] != json!(true) {
+        return Err(UaError::conflict(format!("dispatch cancellation retry failed: {}", res["reason"])));
+    }
+    Ok(res)
+}
+
 async fn retry_cancellation(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
     operator(&ctx, "dispatch_retry_cancellation").await?;
     let rid = trimmed("run_id", &a.run_id)?;
     let run = require_run(&ctx, &rid).await?;
+    // A blocked run with a recorded cancellation is reconciled below instead.
+    let reported_over = matches!(run.state.as_str(), "failed" | "finished")
+        || (run.state == "blocked" && run.termination_outcome.is_none());
+    if super::outcome_unknown(&run) || (reported_over && executor::recorded_process_alive(&run)) {
+        return stop_ended_run(&ctx, run).await;
+    }
     if !reconcilable_for_retry(&run) {
         return Err(UaError::conflict(format!(
             "dispatch cancellation retry failed: not_reconcilable (state {}, termination_outcome {:?})",
@@ -1473,8 +1520,9 @@ async fn confirm_cancellation(ctx: ToolCtx, a: ConfirmArgs) -> UaResult<Value> {
     operator(&ctx, "dispatch_confirm_cancellation").await?;
     let rid = trimmed("run_id", &a.run_id)?;
     let run = require_run(&ctx, &rid).await?;
-    if !matches!(run.state.as_str(), "cancelled" | "blocked")
-        || run.termination_outcome.as_deref() == Some("confirmed")
+    if !super::outcome_unknown(&run)
+        && (!matches!(run.state.as_str(), "cancelled" | "blocked")
+            || run.termination_outcome.as_deref() == Some("confirmed"))
     {
         return Err(UaError::conflict(format!(
             "dispatch cancellation confirmation failed: not_reconcilable (state {}, termination_outcome {:?})",
@@ -1501,6 +1549,23 @@ async fn confirm_cancellation(ctx: ToolCtx, a: ConfirmArgs) -> UaResult<Value> {
                     &rid,
                     json!({ "expected_fence": expected_fence, "fence": current.fence, "state": current.state }),
                 ));
+            }
+            if super::outcome_unknown(&current) {
+                if executor::recorded_process_alive(&current) {
+                    return Ok(refusal(
+                        "process_alive",
+                        &rid,
+                        json!({ "state": current.state, "pid": current.pid }),
+                    ));
+                }
+                return super::confirm_stopped(
+                    tx,
+                    &current,
+                    &actor,
+                    "operator",
+                    "operator_confirmed",
+                    Some(&note),
+                );
             }
             if !matches!(current.state.as_str(), "cancelled" | "blocked")
                 || current.termination_outcome.as_deref() == Some("confirmed")
@@ -1559,8 +1624,15 @@ fn resume_refusal(run: &super::Run) -> Option<String> {
     if s == "cancelled" && run.termination_outcome.as_deref() != Some("confirmed") {
         return Some("cessation_unconfirmed".into());
     }
-    if s == "failed" && run.failure_reason.as_deref() == Some("lease_expired_outcome_unknown") {
-        return Some("outcome_unknown".into());
+    if super::outcome_unknown(run) {
+        return Some(super::outcome_unknown_advice(run));
+    }
+    // A self-reported failure ends the run, not its process.
+    if s == "failed"
+        && run.termination_outcome.as_deref() != Some("confirmed")
+        && executor::recorded_process_alive(run)
+    {
+        return Some(super::process_alive_advice(run));
     }
     None
 }

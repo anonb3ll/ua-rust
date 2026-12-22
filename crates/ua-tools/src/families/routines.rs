@@ -661,17 +661,37 @@ async fn run_fire_workflow(hub: &Hub, run_row: i64, attended: Attended) -> Optio
     // Mark the fire before its workflow starts, so a hub that stops midway
     // leaves `running` (reconciled as interrupted at the next start), never
     // a fire that looks unstarted and would run twice.
+    // Without that mark the workflow does not start: the fire still looks
+    // unstarted, and the next start runs it once. The mark is also a claim:
+    // the ticker and the startup reconciliation cannot both take one fire.
     let o = org.clone();
-    let _ = hub
+    let marked = hub
         .db()
         .write_async(move |tx| {
-            tx.execute(
-                "UPDATE routine_runs SET workflow_status = 'running' WHERE id = ?1 AND org_id = ?2",
+            Ok(tx.execute(
+                "UPDATE routine_runs SET workflow_status = 'running' \
+                 WHERE id = ?1 AND org_id = ?2 AND workflow_status IS NULL",
                 params![run_row, o],
-            )?;
-            Ok(())
+            )?)
         })
         .await;
+    let not_started = match marked {
+        Ok(1) => None,
+        Ok(_) => Some("this fire's workflow was already started".to_string()),
+        Err(e) => {
+            tracing::warn!(error = %e, routine_run_id = run_row, "could not start a routine workflow");
+            Some(format!("could not record the start of the workflow; the next hub start runs it: {e}"))
+        }
+    };
+    if let Some(why) = not_started {
+        return Some(json!({
+            "routine_id": loaded.get("id"),
+            "workflow": workflow,
+            "run_id": null,
+            "status": "not_started",
+            "error": why,
+        }));
+    }
     let (status, run_id, error) = match workflows::run_as(hub, &caller, &org, &workflow, inputs).await {
         Ok(report) => (report.status.clone(), Some(report.run_id.clone()), report.error.clone()),
         Err(e) => ("error".to_string(), None, Some(e.to_string())),

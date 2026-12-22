@@ -401,6 +401,18 @@ pub fn supervises(run_id: &str, fence: i64) -> bool {
     LIVE.lock().map(|m| m.get(run_id).is_some_and(|c| c.fence == fence)).unwrap_or(false)
 }
 
+/// Whether the run's recorded process is known to be still running: this
+/// process supervises it, or its pid names a live process with the recorded
+/// start time. A reused pid, an exited child and a process this platform
+/// cannot identify all answer `false`.
+pub(crate) fn recorded_process_alive(run: &Run) -> bool {
+    if supervises(&run.run_id, run.fence) {
+        return true;
+    }
+    let (Some(pid), Some(start)) = (run.pid, run.pid_start_time) else { return false };
+    matches!(look(pid), Seen::Is(p) if p.start_time == start && !p.exited())
+}
+
 /// Whether a recorded pid names a live process (any owner).
 pub fn pid_is_alive(pid: Option<i64>) -> bool {
     pid.is_some_and(pid_alive)
@@ -1295,6 +1307,48 @@ async fn drain<R: AsyncRead + Unpin>(
     }
 }
 
+/// What a supervisor's lease renewal found.
+enum Renewal {
+    Renewed,
+    /// Nothing renewed, and nothing to do yet: a cancellation is under way
+    /// and stops the child itself.
+    Cancelling,
+    Halted,
+    /// The run ended by its own report while the child still runs.
+    Reported,
+    /// The run was cancelled or handed back elsewhere, moved to a newer
+    /// fence, or no longer exists.
+    Lost,
+}
+
+/// Renew the lease of `run_id` at `fence`, or say why no row matched.
+fn renew_lease(
+    tx: &mut ua_store::WriteTx<'_>,
+    org: &str,
+    run_id: &str,
+    fence: i64,
+    lease: u64,
+) -> UaResult<Renewal> {
+    if ua_store::dispatch_halt::active_run_halt(tx, org, run_id)?.is_some() {
+        return Ok(Renewal::Halted);
+    }
+    let n = tx.execute(
+        "UPDATE dispatch_runs SET lease_expires_at = ?3, updated_at = ?4 WHERE run_id = ?1 \
+         AND org_id = ?5 AND fence = ?2 AND state IN ('claimed','launched','running') \
+         AND termination_outcome IS NULL",
+        rusqlite::params![run_id, fence, after_seconds(lease), now(), org],
+    )?;
+    if n == 1 {
+        return Ok(Renewal::Renewed);
+    }
+    Ok(match load_run(tx, org, run_id)? {
+        Some(r) if r.fence != fence => Renewal::Lost,
+        Some(r) if super::states::is_live(&r.state) => Renewal::Cancelling,
+        Some(r) if matches!(r.state.as_str(), "finished" | "failed" | "blocked") => Renewal::Reported,
+        _ => Renewal::Lost,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn supervise(
     hub: Hub,
@@ -1341,6 +1395,9 @@ async fn supervise(
     let mut timed_out = false;
     let mut hub_shutdown = false;
     let mut kill_switch_halted = false;
+    // The run ended without this supervisor, which then only stops the child.
+    let mut run_over = false;
+    let mut reported = false;
     let status = loop {
         tokio::select! {
             st = child.wait() => break st.ok(),
@@ -1361,26 +1418,25 @@ async fn supervise(
             }
             _ = tokio::time::sleep(renew_every) => {
                 let (rid, fence, org) = (spec.run_id.clone(), spec.fence, spec.org.clone());
-                let res = hub.db().write_async(move |tx| {
-                    if ua_store::dispatch_halt::active_run_halt(tx, &org, &rid)?.is_some() {
-                        return Ok(true);
-                    }
-                    tx.execute(
-                        "UPDATE dispatch_runs SET lease_expires_at = ?3, updated_at = ?4 WHERE run_id = ?1 \
-                         AND org_id = ?5 AND fence = ?2 AND state IN ('claimed','launched','running') \
-                         AND termination_outcome IS NULL",
-                        rusqlite::params![rid, fence, after_seconds(lease), now(), org],
-                    )?;
-                    Ok(false)
-                }).await;
+                let res = hub.db().write_async(move |tx| renew_lease(tx, &org, &rid, fence, lease)).await;
                 match res {
-                    Ok(true) => {
+                    Ok(Renewal::Halted) => {
                         kill_switch_halted = true;
                         kill_group(pid);
                         let _ = child.start_kill();
                         break child.wait().await.ok();
                     }
-                    Ok(false) => {}
+                    Ok(Renewal::Renewed | Renewal::Cancelling) => {}
+                    // A child that reported its own outcome gets until the
+                    // next renewal to write its last output and exit.
+                    Ok(Renewal::Reported) if !reported => reported = true,
+                    Ok(Renewal::Reported | Renewal::Lost) => {
+                        tracing::info!(run_id = %spec.run_id, fence, "stopping the child of a run that is over");
+                        run_over = true;
+                        kill_group(pid);
+                        let _ = child.start_kill();
+                        break child.wait().await.ok();
+                    }
                     Err(e) => {
                         tracing::warn!(error = %e, "could not renew a dispatch lease");
                     }
@@ -1514,6 +1570,10 @@ async fn supervise(
             }
             if !still_ours {
                 return Ok(json!({ "ok": false, "reason": "not_supervised" }));
+            }
+            // Being stopped because the run is over is not an outcome.
+            if run_over {
+                return Ok(json!({ "ok": false, "reason": "run_over" }));
             }
             if kill_switch_halted {
                 return super::finalize_cancellation_with_class(
