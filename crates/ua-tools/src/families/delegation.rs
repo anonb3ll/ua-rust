@@ -1397,7 +1397,8 @@ pub fn register(r: &mut Registry) {
              tools. Returns {delegation_id, task_id, memory_id}.",
             |ctx: ToolCtx, a: DelegateArgs| blocking(move || create(&ctx, a)),
         )
-        .family("delegation"),
+        .family("delegation")
+        .idempotency_arg("idempotency_key"),
     );
     r.add(
         tool(

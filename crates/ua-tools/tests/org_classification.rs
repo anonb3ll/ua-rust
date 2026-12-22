@@ -223,6 +223,11 @@ const TENANT: &[&str] = &[
     // Built-in nudge-only steering reactor (`steering.v1`, task #3195):
     // org_id from birth, the generated triggers from `organization.v1.steering`
     "steering_nudges",
+    // Workflow graph skips and state-changing step-attempt journal
+    // (`workflows.v4.graph_and_attempts`, task #3224): org_id from birth,
+    // generated triggers from `organization.v1.workflows_v4`
+    "workflow_node_skips",
+    "workflow_step_attempts",
 ];
 
 /// Tenant tables that do not yet pass the tenant check. May only shrink.
@@ -1012,6 +1017,8 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         "handoff_bindings",
         "handoff_receipt_grants",
         "steering_nudges",
+        "workflow_node_skips",
+        "workflow_step_attempts",
     ];
     let without_people = |l: Lists<'static>| -> Vec<String> {
         problems(&conn, &l)

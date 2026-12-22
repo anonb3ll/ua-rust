@@ -96,5 +96,7 @@ pub fn people_parts() -> Vec<&'static str> {
     names.push(ua_org::schema::ORG_STEERING_PART.name);
     names.push(ua_store::steering::SCHEMA.name);
     names.push(ua_store::steering::TENANT_PART.name);
+    names.push(ua_store::workflows::V4_SCHEMA.name);
+    names.push(ua_store::workflows::V4_TENANT_PART.name);
     names
 }

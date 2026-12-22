@@ -128,7 +128,8 @@
   "vault_archive_plan",
   "vault_move",
   "vault_to_memory_ingest",
-  "workflow_run"
+  "workflow_run",
+  "workflow_step_reconcile"
  ],
  "RESEARCH_ALLOWED_TOOLS": [
   "board_grep",
@@ -286,7 +287,8 @@
   "run_get",
   "run_list",
   "session_list",
-  "task_list"
+  "task_list",
+  "workflow_step_reconcile"
  ],
  "PUBLIC_ALLOWED_TOOLS": [
   "dash_list",
