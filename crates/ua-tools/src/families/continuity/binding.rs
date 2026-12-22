@@ -242,7 +242,9 @@ pub(super) fn cite_in_tx(
 // --- freeze at merge ----------------------------------------------------------------
 
 /// Freeze the binding the merged head's review cites, in the merge event's
-/// transaction. No valid citation leaves the release unlinked.
+/// transaction, and return whether the release is linked. No valid citation
+/// leaves it unlinked. So does a failure: the Git merge has already happened,
+/// so only the freeze is rolled back and the merge event stays.
 pub(crate) fn freeze_in_tx(
     tx: &mut WriteTx<'_>,
     org: &str,
@@ -250,18 +252,42 @@ pub(crate) fn freeze_in_tx(
     head: &str,
     repo: Option<&str>,
     merge_commit: &str,
-) -> UaResult<()> {
-    let Some(repo) = repo else { return Ok(()) };
+) -> bool {
+    let Some(repo) = repo else { return false };
     if !is_full_sha(merge_commit) {
-        return Ok(());
+        return false;
     }
     let now = ua_core::time::now();
-    if let Some(id) = store::freeze_release(tx, org, task_id, head, repo, merge_commit, &now)? {
+    let frozen = tx.savepoint(|tx| {
+        let Some(id) = store::freeze_release(tx, org, task_id, head, repo, merge_commit, &now)? else {
+            return Ok(false);
+        };
         // By the hub, not the merger: a row's writer can read it back, and
         // merging alone gives no view of the handoff.
         record(tx, org, "system", "handoff_binding", "released", &id)?;
-    }
-    Ok(())
+        Ok(true)
+    });
+    frozen.unwrap_or_else(|e| {
+        tracing::warn!(task_id, error = %e, "could not link a merged release to its handoff");
+        false
+    })
+}
+
+/// What `git_merge_task` tells the merger about an unlinked release. One text
+/// for every cause, so it says nothing about a handoff the merger cannot read.
+pub(crate) const UNLINKED_WARNING: &str = "no sealed handoff is linked to this release, so no handoff receipt \
+    can be granted for it; a merge links one only when the review at the merged head cites a valid handoff_binding";
+
+/// Whether a merge of `head` now would link a handoff.
+pub(crate) fn would_link(
+    conn: &Connection,
+    org: &str,
+    task_id: i64,
+    head: &str,
+    repo: Option<&str>,
+) -> UaResult<bool> {
+    let Some(repo) = repo else { return Ok(false) };
+    Ok(store::releasable(conn, org, task_id, head, repo)?.is_some())
 }
 
 // --- grants -------------------------------------------------------------------------

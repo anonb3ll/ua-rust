@@ -357,8 +357,27 @@ pub fn freeze_release(
     merge_commit: &str,
     now: &str,
 ) -> UaResult<Option<String>> {
+    let Some(binding_id) = releasable(tx, org, task_id, head, repo)? else { return Ok(None) };
+    if released_binding(tx, org, task_id, merge_commit)?.is_some() {
+        return Ok(None);
+    }
+    tx.execute(
+        "UPDATE handoff_bindings SET merge_commit = ?3, released_at = ?4 WHERE org_id = ?1 AND binding_id = ?2",
+        params![org, binding_id, merge_commit, now],
+    )?;
+    Ok(Some(binding_id))
+}
+
+/// The binding a merge of `head` into `repo` would freeze now.
+pub fn releasable(
+    c: &Connection,
+    org: &str,
+    task_id: i64,
+    head: &str,
+    repo: &str,
+) -> UaResult<Option<String>> {
     let cited: Vec<(String, String)> = {
-        let mut stmt = tx.prepare(
+        let mut stmt = c.prepare(
             "SELECT b.binding_id, b.repo FROM handoff_bindings b \
              JOIN task_checks k ON k.org_id = b.org_id AND k.task_id = b.task_id AND k.name = 'review' \
                AND k.head_sha = b.head_sha AND k.recorded_at = b.review_recorded_at \
@@ -372,14 +391,7 @@ pub fn freeze_release(
             .collect::<Result<_, _>>()?
     };
     let [(binding_id, bound_repo)] = cited.as_slice() else { return Ok(None) };
-    if !bound_repo.eq_ignore_ascii_case(repo) || released_binding(tx, org, task_id, merge_commit)?.is_some() {
-        return Ok(None);
-    }
-    tx.execute(
-        "UPDATE handoff_bindings SET merge_commit = ?3, released_at = ?4 WHERE org_id = ?1 AND binding_id = ?2",
-        params![org, binding_id, merge_commit, now],
-    )?;
-    Ok(Some(binding_id.clone()))
+    Ok(bound_repo.eq_ignore_ascii_case(repo).then(|| binding_id.clone()))
 }
 
 /// The task's and deliverable's 1-based positions among the organization's

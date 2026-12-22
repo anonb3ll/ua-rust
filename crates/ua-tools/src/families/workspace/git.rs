@@ -623,6 +623,15 @@ async fn git_merge_task(ctx: ToolCtx, a: MergeArgs) -> UaResult<Value> {
     }
     if a.dry_run {
         report["dry_run"] = json!(true);
+        let (org, repo) = (org.clone(), row.repo.clone());
+        let linked = ctx
+            .hub
+            .db()
+            .read_async(move |c| continuity::would_link(c, &org, id, &head, repo.as_deref()))
+            .await?;
+        if !linked {
+            report["handoff_warning"] = json!(continuity::UNLINKED_WARNING);
+        }
         return Ok(report);
     }
 
@@ -685,12 +694,15 @@ async fn git_merge_task(ctx: ToolCtx, a: MergeArgs) -> UaResult<Value> {
         "branch_retained": branch_retained,
     });
     let repo = row.repo.clone();
-    record_with(&ctx, "agent.git.merged", merged, move |tx, org| {
-        continuity::freeze_in_tx(tx, org, id, &head, repo.as_deref(), &commit_hash)
+    let linked = record_with(&ctx, "agent.git.merged", merged, move |tx, org| {
+        Ok(continuity::freeze_in_tx(tx, org, id, &head, repo.as_deref(), &commit_hash))
     })
     .await?;
 
     let mut out = json!({ "success": true, "commit_hash": short, "task_id": id, "branch": branch });
+    if !linked {
+        out["handoff_warning"] = json!(continuity::UNLINKED_WARNING);
+    }
     if let Some(s) = cleanup_skipped {
         out["cleanup_skipped"] = json!(s);
     }
@@ -758,7 +770,8 @@ pub fn register(r: &mut Registry) {
              policy_authorization_id: a human's policy authorization for exactly this task, its project's bound \
              repository and the head being merged (spent only by a successful merge; force is refused on that \
              path). Returns {success, commit_hash, task_id, branch} plus cleanup_skipped / branch_retained when \
-             the source was kept.",
+             the source was kept, and handoff_warning (dry_run too) when no sealed handoff is linked to the \
+             release; the merge still succeeds.",
             git_merge_task,
         )
         .family("workspace")
