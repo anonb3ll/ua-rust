@@ -60,7 +60,7 @@ const SQL_BASELINE: &[(&str, &str, usize)] = &[
     ("ua-memory", "src/search.rs", 6),
     ("ua-server", "src/compat_api.rs", 1),
     ("ua-server", "src/events.rs", 1),
-    ("ua-server", "src/login.rs", 11),
+    ("ua-server", "src/login.rs", 10),
     ("ua-server", "src/oauth/authorize.rs", 5),
     ("ua-server", "src/oauth/register.rs", 5),
     ("ua-server", "src/oauth/store.rs", 5),

@@ -84,8 +84,74 @@ async fn a_cross_site_login_link_post_is_refused_and_leaves_the_link_usable() {
     }
 
     // The page's policy makes its own form send a real `Origin`.
-    let page = hub.send(get("/login/link?token=x", None, None)).await;
+    let page = hub.send(get(&format!("/login/link?token={}", new_token()), None, None)).await;
+    assert_eq!(page.status(), 200);
     assert_eq!(page.headers().get_all(header::REFERRER_POLICY).iter().collect::<Vec<_>>(), ["strict-origin"]);
+}
+
+/// The link page names the account the link opens, under the name it holds
+/// now and HTML-escaped, and does not consume the link (#3209).
+#[tokio::test]
+async fn the_login_link_page_names_the_account_without_consuming_the_link() {
+    let hub = TestHub::new(config());
+    let url = ua_server::login::create_login_link(&hub.state.hub, "operator", "test").unwrap();
+    let token = query_param(&url, "token").unwrap();
+    let path = format!("/login/link?token={token}");
+
+    let page = hub.send(get(&path, None, None)).await;
+    assert_eq!(page.status(), 200);
+    let html = text_body(page).await;
+    let named = html.find("<strong>operator</strong>").expect("the account name");
+    assert!(named < html.find("<button").unwrap(), "the name comes before the button: {html}");
+
+    exec(&hub, "UPDATE org_memberships SET name = '<b>\"x\"&' WHERE org_id = 'default'");
+    let page = hub.send(get(&path, None, None)).await;
+    assert_eq!(page.status(), 200);
+    assert!(set_cookie_header(&page).is_none());
+    let html = text_body(page).await;
+    assert!(html.contains("<strong>&lt;b&gt;&quot;x&quot;&amp;</strong>"), "{html}");
+    assert!(!html.contains("<b>"), "{html}");
+
+    assert_eq!(one::<i64>(&hub, "SELECT COUNT(*) FROM login_links WHERE used_at IS NULL"), 1);
+    let resp = hub.send(form("/login/link", &[("token", &token)], None)).await;
+    assert_eq!(location(&resp), "/login/passkeys", "the page left the link usable");
+}
+
+/// A link that signs nobody in gets one answer, naming nobody and never
+/// saying why (#3209).
+#[tokio::test]
+async fn the_login_link_page_answers_every_dead_link_alike() {
+    let hub = TestHub::new(config());
+    let new_token = || {
+        let url = ua_server::login::create_login_link(&hub.state.hub, "operator", "test").unwrap();
+        query_param(&url, "token").unwrap()
+    };
+    let used = new_token();
+    let resp = hub.send(form("/login/link", &[("token", &used)], None)).await;
+    assert!(resp.status().is_redirection());
+    let expired = new_token();
+    exec(&hub, "UPDATE login_links SET expires_at = '2000-01-01T00:00:00Z' WHERE used_at IS NULL");
+    let ineligible = new_token();
+    let page = hub.send(get(&format!("/login/link?token={ineligible}"), None, None)).await;
+    assert_eq!(page.status(), 200, "eligible until suspended");
+    exec(&hub, "UPDATE users SET status = 'suspended'");
+
+    let mut answers = Vec::new();
+    for query in [
+        "?token=ual_not-a-real-link".to_string(),
+        format!("?token={used}"),
+        format!("?token={expired}"),
+        format!("?token={ineligible}"),
+        "?token=".to_string(),
+        String::new(),
+    ] {
+        let resp = hub.send(get(&format!("/login/link{query}"), None, None)).await;
+        assert_eq!(resp.status(), 400);
+        let headers = resp.headers().clone();
+        answers.push((headers, text_body(resp).await));
+    }
+    assert!(!answers[0].1.contains("operator"), "{}", answers[0].1);
+    assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
 }
 
 #[tokio::test]
@@ -172,6 +238,114 @@ async fn logout_ends_the_session() {
 
     let after = hub.send(get("/api/whoami", Some(&cookie), None)).await;
     assert_eq!(after.status(), 401);
+}
+
+fn logout_from(
+    csrf: Option<&str>,
+    cookie: Option<&str>,
+    host: &str,
+    headers: &[(&'static str, &str)],
+) -> axum::http::Request<axum::body::Body> {
+    let pairs: Vec<_> = csrf.iter().map(|t| ("csrf", *t)).collect();
+    let mut req = form("/logout", &pairs, cookie);
+    req.headers_mut().insert(header::HOST, host.parse().unwrap());
+    for (k, v) in headers {
+        req.headers_mut().insert(*k, v.parse().unwrap());
+    }
+    req
+}
+
+/// Another site's POST carries no `SameSite=Lax` cookie, so it finds no
+/// session. It must not clear the browser's cookie either (#3209).
+#[tokio::test]
+async fn a_cross_site_logout_does_not_sign_the_browser_out() {
+    let hub = TestHub::new(config());
+    let cookie = hub.sign_in("operator").await;
+    let (site, other) = ("sec-fetch-site", "https://other.example.net");
+    let refused: &[&[(&str, &str)]] = &[
+        &[(site, "cross-site"), ("origin", other)],
+        &[(site, "cross-site"), ("origin", "null")],
+        &[(site, "same-site"), ("origin", "https://sub.example.com")],
+        &[("origin", other)],
+        &[("origin", "null")],
+    ];
+    for headers in refused {
+        let resp = hub.send(logout_from(None, None, "hub.example.com", headers)).await;
+        assert_eq!(resp.status(), 403, "{headers:?}");
+        assert!(resp.headers().get(header::SET_COOKIE).is_none(), "{headers:?}");
+    }
+    assert_eq!(session_json(&hub, &cookie).await.0, 200);
+}
+
+/// Signing out from the hub's own page works with a live session and without
+/// one (the stale cookie is cleared). A live session's CSRF token is enough
+/// whatever the origin headers say, as before (#3209).
+#[tokio::test]
+async fn a_same_origin_logout_works_with_and_without_a_session() {
+    let hub = TestHub::new(config());
+    let own: &[&[(&str, &str)]] = &[
+        &[("sec-fetch-site", "same-origin"), ("origin", BASE)],
+        &[("sec-fetch-site", "same-origin"), ("origin", "null")],
+        &[("origin", BASE)],
+        &[],
+    ];
+    let signed_out = |resp: axum::http::Response<axum::body::Body>, what: &str| {
+        assert!(resp.status().is_redirection(), "{what}: {}", resp.status());
+        assert_eq!(location(&resp), "/login", "{what}");
+        assert!(set_cookie_header(&resp).unwrap().contains("Max-Age=0"), "{what}");
+    };
+    for headers in own {
+        let cookie = hub.sign_in("operator").await;
+        let csrf = hub.csrf(&cookie).await;
+        let req = || logout_from(Some(&csrf), Some(&cookie), "hub.example.com", headers);
+        signed_out(hub.send(req()).await, &format!("live, {headers:?}"));
+        assert_eq!(session_json(&hub, &cookie).await.0, 401);
+        signed_out(hub.send(req()).await, &format!("ended, {headers:?}"));
+        signed_out(
+            hub.send(logout_from(None, None, "hub.example.com", headers)).await,
+            &format!("no cookie, {headers:?}"),
+        );
+    }
+
+    // The CSRF header alone, from a client whose `Origin` names no hub.
+    let cookie = hub.sign_in("operator").await;
+    let csrf = hub.csrf(&cookie).await;
+    let headers = [("x-csrf-token", csrf.as_str()), ("origin", "null")];
+    signed_out(hub.send(logout_from(None, Some(&cookie), "hub.example.com", &headers)).await, "CSRF header");
+}
+
+/// Over plain HTTP to another name a browser sends no `Sec-Fetch-Site`, so
+/// the page's referrer policy decides whether its form names its origin. Every
+/// page with a sign-out form must let it, so a sign-out still clears the
+/// cookie of a session that expired while the page was open (#3209).
+#[tokio::test]
+async fn sign_out_works_from_every_page_over_plain_http() {
+    let mut cfg = config();
+    cfg.public_url = Some("http://hub.example.com:8765".into());
+    cfg.ui_cookie_secure = false;
+    let hub = TestHub::new(cfg);
+    for path in ["/login/passkeys", "/ui/inbox"] {
+        let cookie = hub.sign_in("operator").await;
+        let page = hub.send(get(path, Some(&cookie), None)).await;
+        assert_eq!(page.status(), 200, "{path}");
+        let policy = page.headers()[header::REFERRER_POLICY].to_str().unwrap().to_string();
+        let html = text_body(page).await;
+        assert!(html.contains("action=\"/logout\""), "{path} has a sign-out form");
+        // What a browser sends for this form's same-origin POST.
+        let origin = if policy == "no-referrer" { "null" } else { "http://hub.example.com:8765" };
+
+        let csrf = hub.csrf(&cookie).await;
+        let post = || logout_from(Some(&csrf), Some(&cookie), "hub.example.com:8765", &[("origin", origin)]);
+        exec(&hub, "UPDATE ui_sessions SET expires_at = '2000-01-01T00:00:00Z'");
+        let out = hub.send(post()).await;
+        assert!(out.status().is_redirection(), "{path}, expired session: {}", out.status());
+        assert!(set_cookie_header(&out).unwrap().contains("Max-Age=0"), "{path}");
+
+        exec(&hub, "UPDATE ui_sessions SET expires_at = '2999-01-01T00:00:00Z' WHERE revoked_at IS NULL");
+        let out = hub.send(post()).await;
+        assert!(out.status().is_redirection(), "{path}, live session: {}", out.status());
+        assert_eq!(session_json(&hub, &cookie).await.0, 401, "{path}");
+    }
 }
 
 #[cfg(feature = "mcp-server")]
