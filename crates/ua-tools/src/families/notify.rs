@@ -318,23 +318,6 @@ async fn post(hook: &Webhook, body: &Value, timeout: Duration) -> Delivery {
 /// recorded) for a hub-originated notification or a caller with none.
 type ActorPair = (Option<&'static str>, Option<String>);
 
-/// Queue the notify-only text for one parked approval. The webhook, when
-/// configured, is the operator's destination, not a group chat. Without a
-/// public URL the row is `not_configured` and stores the tool name only.
-pub(crate) fn queue_approval_notice(
-    tx: &mut WriteTx<'_>,
-    org: &str,
-    tool: &str,
-    approval_id: i64,
-    public_url: Option<&str>,
-) -> UaResult<i64> {
-    let (message, configured) = match crate::approvals::notice_text(tool, approval_id, public_url) {
-        Some(text) => (text, true),
-        None => (tool.to_string(), false),
-    };
-    enqueue(tx, org, "notify", Some("approval"), "approval-notice", &(None, None), &message, configured)
-}
-
 /// A new outbox row plus its ledger event, in one transaction.
 #[allow(clippy::too_many_arguments)]
 fn enqueue(

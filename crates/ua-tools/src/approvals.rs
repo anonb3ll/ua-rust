@@ -94,6 +94,17 @@ WHERE requested_by_id IS NULL AND EXISTS (
 ",
 };
 
+/// `approvals.v5.notice_queued`: when the hub queued the notify-only chat
+/// notice for this pending approval. One mark per approval row is what keeps
+/// an identical retry (which reuses the pending row) and every handler path
+/// that returns the same `approval_id` to one notice.
+pub const NOTICE_SCHEMA: SchemaPart = SchemaPart {
+    name: "approvals.v5.notice_queued",
+    sql: "
+ALTER TABLE approvals ADD COLUMN notice_queued_at TEXT;
+",
+};
+
 /// `approvals.v3.org_indexes`: indexes led by `org_id` for the gate's match
 /// and the per-organization queue (`approval_pending`). Applied after
 /// [`TENANT_PART`].
@@ -688,22 +699,54 @@ pub fn notice_text(tool: &str, id: i64, public_url: Option<&str>) -> Option<Stri
     Some(format!("{tool}\n{}/ui/approvals/{id}", url.trim_end_matches('/')))
 }
 
-/// After the approval row has committed, enqueue its notice. A failure here
-/// is recorded and swallowed: the approval stays pending either way. Does
-/// nothing while `approval_notify` is off.
+/// The attribution a hub-originated approval notice is sent under, like
+/// `review_ready`'s.
+const APPROVAL_NOTICE_AGENT: &str = "hub";
+
+/// After the approval row has committed, try to send its notice once.
+///
+/// The `notice_queued_at` mark is claimed in one write transaction, so an
+/// identical retry that reuses the pending row, and every handler path that
+/// returns the same `approval_id`, sends nothing more. The delivery itself
+/// runs in a spawned task through the ordinary notification outbox and
+/// webhook: `send_event` waits up to 20 s per attempt and the caller gets
+/// `ApprovalRequired` at once. A failure is recorded and swallowed: the
+/// approval stays pending either way. Does nothing while `approval_notify`
+/// is off, or without a public URL for the link.
 pub async fn notify_pending(hub: &Hub, org: &str, tool: &str, id: i64) {
     if !hub.cfg().approval_notify {
         return;
     }
-    let url = hub.cfg().public_url.clone();
-    let org = org.to_string();
-    let tool = tool.to_string();
-    if let Err(e) = hub
+    let Some(text) = notice_text(tool, id, hub.cfg().public_url.as_deref()) else {
+        return;
+    };
+    let (o, now) = (org.to_string(), ua_core::time::now());
+    let claimed = hub
         .db()
-        .write(move |tx| crate::families::notify::queue_approval_notice(tx, &org, &tool, id, url.as_deref()))
-    {
-        tracing::warn!(approval_id = id, code = e.code(), "approval notice was not queued");
+        .write_async(move |tx| {
+            let n = tx.execute(
+                "UPDATE approvals SET notice_queued_at = ?1 WHERE org_id = ?2 AND id = ?3 AND notice_queued_at IS NULL",
+                params![now, o, id],
+            )?;
+            Ok(n == 1)
+        })
+        .await;
+    match claimed {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(e) => {
+            tracing::warn!(approval_id = id, code = e.code(), "approval notice was not queued");
+            return;
+        }
     }
+    let (hub, org) = (hub.clone(), org.to_string());
+    tokio::spawn(async move {
+        if let Err(e) =
+            crate::families::notify::send_event(&hub, &org, "approval", APPROVAL_NOTICE_AGENT, &text).await
+        {
+            tracing::warn!(approval_id = id, code = e.code(), "approval notice was not delivered");
+        }
+    });
 }
 
 /// Where an approval for one exact call stands, without consuming a pass.
