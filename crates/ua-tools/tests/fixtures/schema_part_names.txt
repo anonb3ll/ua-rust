@@ -223,3 +223,6 @@ organization.v1.kg_ingest
 board.v1
 organization.v1.board
 sessions.v2.lineage
+organization.v2.steering
+steering.v1
+organization.v1.steering

@@ -109,6 +109,21 @@ pub const ORG_KG_EXTRACTION_PART: SchemaPart = SchemaPart {
           CHECK (kg_accept_threshold IS NULL OR (kg_accept_threshold >= 0.0 AND kg_accept_threshold <= 1.0));",
 };
 
+/// `organization.v2.steering` (task #3195, slice 4): per-organization opt-in
+/// settings for the built-in nudge-only steering reactor (off by default,
+/// `org_owner`-only and human-approval-gated via `org_settings_update`).
+pub const ORG_STEERING_PART: SchemaPart = SchemaPart {
+    name: "organization.v2.steering",
+    sql: "ALTER TABLE orgs ADD COLUMN steering_idle_watchdog INTEGER NOT NULL DEFAULT 0 \
+          CHECK (steering_idle_watchdog IN (0,1));\n\
+          ALTER TABLE orgs ADD COLUMN steering_idle_window_secs INTEGER NOT NULL DEFAULT 900 \
+          CHECK (steering_idle_window_secs >= 60 AND steering_idle_window_secs <= 86400);\n\
+          ALTER TABLE orgs ADD COLUMN steering_publish_nudge INTEGER NOT NULL DEFAULT 0 \
+          CHECK (steering_publish_nudge IN (0,1));\n\
+          ALTER TABLE orgs ADD COLUMN steering_max_nudges_per_claim INTEGER NOT NULL DEFAULT 3 \
+          CHECK (steering_max_nudges_per_claim >= 1 AND steering_max_nudges_per_claim <= 20);",
+};
+
 /// The name of [`PEOPLE_PART`].
 pub const PEOPLE_PART_NAME: &str = "organization.v2.people";
 

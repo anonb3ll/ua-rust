@@ -451,6 +451,12 @@ pub fn schema_parts() -> Vec<Part> {
     // `parent_session_id` and `generation` columns plus org-parent triggers on
     // `agent_sessions`.
     parts.push(ua_store::sessions::LINEAGE_SCHEMA.into());
+    // Built-in nudge-only steering reactor (`organization.v2.steering`,
+    // `steering.v1`, `organization.v1.steering`,
+    // `docs/team-board-and-steering.md` §6, task #3195).
+    parts.push(ua_org::schema::ORG_STEERING_PART.into());
+    parts.push(ua_store::steering::SCHEMA.into());
+    parts.push(ua_store::steering::TENANT_PART.into());
     parts
 }
 

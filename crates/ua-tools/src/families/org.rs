@@ -128,6 +128,22 @@ struct SettingsUpdateArgs {
     /// may only raise above the hub default `[kg.extract].accept_threshold`).
     #[serde(default)]
     kg_accept_threshold: Option<f64>,
+    /// Opt in to built-in `idle_watchdog` nudge steering for this organization
+    /// (default false; `org_owner` authority, human-approval gated).
+    #[serde(default)]
+    steering_idle_watchdog: Option<bool>,
+    /// Idle window in seconds before `idle_watchdog` nudges a claimed worker
+    /// (60..=86400; default 900; `org_owner` authority).
+    #[serde(default)]
+    steering_idle_window_secs: Option<i64>,
+    /// Opt in to built-in `publish_nudge` steering for this organization
+    /// (default false; `org_owner` authority, human-approval gated).
+    #[serde(default)]
+    steering_publish_nudge: Option<bool>,
+    /// Maximum nudges per worker per rule while the same claim is held
+    /// (1..=20; default 3; `org_owner` authority).
+    #[serde(default)]
+    steering_max_nudges_per_claim: Option<i64>,
 }
 
 /// The organization's agents, with their ids, for the registry findings.
@@ -262,11 +278,15 @@ async fn settings_update(ctx: ToolCtx, args: SettingsUpdateArgs) -> UaResult<Val
         }
     }
     // `kg_accept_threshold` alone needs `org_admin`; toggling remote egress
-    // (`allow_remote_embedder`, `kg_model_extraction`) or `approval_roles`
-    // requires `org_owner`.
+    // (`allow_remote_embedder`, `kg_model_extraction`), `approval_roles`, or
+    // any steering rule requires `org_owner`.
     let required_role = if args.allow_remote_embedder.is_some()
         || args.approval_roles.is_some()
         || args.kg_model_extraction.is_some()
+        || args.steering_idle_watchdog.is_some()
+        || args.steering_idle_window_secs.is_some()
+        || args.steering_publish_nudge.is_some()
+        || args.steering_max_nudges_per_claim.is_some()
         || args.kg_accept_threshold.is_none()
     {
         OrgRole::OrgOwner
@@ -278,6 +298,10 @@ async fn settings_update(ctx: ToolCtx, args: SettingsUpdateArgs) -> UaResult<Val
         approval_roles: args.approval_roles,
         kg_model_extraction: args.kg_model_extraction,
         kg_accept_threshold: args.kg_accept_threshold,
+        steering_idle_watchdog: args.steering_idle_watchdog,
+        steering_idle_window_secs: args.steering_idle_window_secs,
+        steering_publish_nudge: args.steering_publish_nudge,
+        steering_max_nudges_per_claim: args.steering_max_nudges_per_claim,
     };
     let outcome = ctx
         .hub
@@ -347,14 +371,15 @@ pub fn register(r: &mut Registry) {
     r.add(
         tool(
             "org_settings_update",
-            "Update organization settings for the caller's organization: currently \
-             allow_remote_embedder (whether remote embedding endpoints are permitted) and \
-             approval_roles (the membership roles that may resolve this organization's \
-             approvals; default [\"org_owner\"]). Requires a verified owner of the \
-             organization (hub owner in default, or an org_owner person session) and always \
-             needs a one-time human approval. Appends an agent.org.settings ledger event with \
-             old and new values. The organization is the caller's, never an argument. Returns \
-             {changed, settings}.",
+            "Update organization settings for the caller's organization: allow_remote_embedder, \
+             approval_roles (default [\"org_owner\"]), kg_model_extraction, kg_accept_threshold, \
+             and built-in nudge-only steering rules (steering_idle_watchdog, \
+             steering_idle_window_secs, steering_publish_nudge, steering_max_nudges_per_claim; \
+             all rules off by default, max nudges default 3 per worker per held claim). Requires \
+             a verified owner of the organization (hub owner in default, or an org_owner person \
+             session; org_admin suffices for kg_accept_threshold alone) and always needs a \
+             one-time human approval. Appends an agent.org.settings ledger event with old and new \
+             values. The organization is the caller's, never an argument. Returns {changed, settings}.",
             settings_update,
         )
         .family("org")

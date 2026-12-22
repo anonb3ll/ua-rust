@@ -2,9 +2,11 @@
 
 > **Status.** Design for epic #3191 (four ordered slices: #3192, #3193, #3194,
 > #3195). Slices 1 (#3192, Mission Gist Board), 2 (#3193, Token-Count Budgets,
-> Mission Rollups, and Pi/ACP Usage Parsers), and 3 (#3194, Atomic Worker
-> Generation Rotation) are implemented. Slice 4 (#3195) is queued as an
-> independent follow-up task.
+> Mission Rollups, and Pi/ACP Usage Parsers), 3 (#3194, Atomic Worker
+> Generation Rotation), and 4 v1 (#3195, Nudge-Only Event-Driven Steering
+> Reactor) are implemented. Cancel/halt steering rules (`silence_watchdog`,
+> `duplicate_claim_guard` halt) are deferred to a later slice with their own
+> owner approval.
 
 ## 1. Purpose
 
@@ -349,24 +351,57 @@ backed by schema part `sessions.v2.lineage` (`ua_store::sessions`):
 ## 6. Slice 4: Built-In Event-Driven Steering Reactor (#3195)
 
 Preserve [skills.md](skills.md)'s no-arbitrary-code-execution trust rule by
-implementing steering rules as compiled Rust handlers in `ua-server` rather
-than user-supplied scripts:
+implementing steering rules as compiled Rust handlers in `ua-server`
+(`ua_server::steering`) backed by SQLite state in `ua-store`
+(`ua_store::steering`), rather than user-supplied scripts.
 
-- **Opt-in per organization** (off by default); config mutations require human
-  approval just like `policy.yaml` / `harness_config_publish`.
-- **Handlers (initial set):**
-  - `silence_watchdog`: cancels or flags an active run when no ACP/tool event
-    arrives within a configured window, using `dispatch_cancel` /
-    `node_item_cancel`.
-  - `idle_watchdog`: wakes a claimed worker whose task has no activity within
-    its idle window, using `/api/node/wake` within existing wake budgets.
-  - `publish_nudge`: sends a structured hub notice when a worker session ends
-    without updating `task_workflow` or posting to the mission board.
-  - `duplicate_claim_guard`: inspects live `CLAIM` gists on a mission board
-    for identical code anchors across distinct principals and records an
-    advisory/halt signal on the newer redundant slot.
-- **Auditability:** Every reactor intervention routes through `Registry::call`
-  with system principal attribution and appends a hash-chained ledger event.
+### 6.1 v1 Scope (Nudge-Only)
+
+Slice 4 v1 ships strictly nudge-only steering with zero new tool names and no
+`profiles.json` changes:
+
+- **Opt-in per organization (`organization.v2.steering`):** All rules are off
+  by default on `orgs` (`steering_idle_watchdog = false`,
+  `steering_idle_window_secs = 900`, `steering_publish_nudge = false`,
+  `steering_max_nudges_per_claim = 3`). Mutations go through existing
+  `org_settings_update` (`org_owner`-only, always human-approval-gated,
+  appending `agent.org.settings`).
+- **Handlers shipped in v1:**
+  - `idle_watchdog`: sends a `message_send(act="request", expects_reply=true)`
+    nudge via `Registry::call` to a claimed `doing` worker whose task has had
+    no `tasks.claimed_at` / `tasks.updated_at` / `task_workflow.updated_at` /
+    non-system `board_entries` activity within `steering_idle_window_secs`.
+    Trigger mail flows naturally through `wake.rs`'s existing idle-session wake
+    gates (opt-in, human grant, decline, floor, hourly cap, breaker).
+  - `publish_nudge`: sends a `message_send(act="inform", expects_reply=false)`
+    notice via `Registry::call` when a task-bound session ends (`completed`,
+    `failed`, or `abandoned`, excluding `exit_status = 'rotated'`) without a
+    `task_workflow` update or non-system mission board entry during that
+    session.
+- **Deferred (not in v1):** `silence_watchdog` and `duplicate_claim_guard`
+  halt/cancel paths are explicitly excluded from v1 and require a separate
+  owner decision (using #3194's stop-confirmation sequence). v1 never calls
+  `node_item_cancel` or `dispatch_cancel`.
+- **Org-bound system caller & narrow grant:** Each enabled organization runs
+  under `ua_tools::families::steering::reactor_caller(org_id)`
+  (`ActorKind::System`, `label = "steering-reactor"`), restricted inside
+  `Registry::admit` by `steering::grant_refusal` to only `message_send`
+  (`request`/`inform`, no role addressing or sender spoofing) and `board_post`
+  (`OBSERVED`). It cannot read or touch another organization, cancel work, or
+  widen its own settings.
+- **Restart deduplication, per-claim cap, and no self-trigger:**
+  - `steering_nudges` (`steering.v1` + `organization.v1.steering`) persists
+    `UNIQUE (org_id, rule, subject, window_start)` in SQLite so replaying the
+    same window across a hub restart never sends a second nudge.
+  - Per-worker-per-claim cap (`steering_max_nudges_per_claim`, `1..=20`,
+    default `3`) counts nudges per `(org_id, rule, worker_key, claim_key)`
+    keyed on `(task_id, ownership_generation, claimed_at)` so an idle worker
+    stays quiet after the cap until the claim changes.
+  - Every recorded nudge appends `agent.steering.nudge` (clear export schema
+    in `ua-store::evidence_bundle::export_schema`, zero free text) carrying
+    `steering_reactor: true` and `reactor_marker: "steering_reactor"`;
+    `steering::is_reactor_event` ignores all reactor-authored events so the
+    reactor never self-triggers.
 
 ---
 

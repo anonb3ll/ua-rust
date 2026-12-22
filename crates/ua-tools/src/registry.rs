@@ -982,7 +982,9 @@ impl Registry {
 
         // A hub-internal identity with a narrow grant may make only the calls
         // the grant names, whatever its profile or enforce_profile say.
-        if let Some(why) = crate::families::github::grant_refusal(caller, name, &args) {
+        if let Some(why) = crate::families::github::grant_refusal(caller, name, &args)
+            .or_else(|| crate::families::steering::grant_refusal(caller, name, &args))
+        {
             let err = UaError::denied("grant_denied", why);
             record_decision(hub, caller, name, &err).await;
             return Err(err);

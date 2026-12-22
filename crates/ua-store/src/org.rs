@@ -889,6 +889,26 @@ pub struct NewSeat {
 /// recorded). See `docs/identity-migration.md`, open question 14.
 pub type ActorPair<'a> = (Option<&'a str>, Option<&'a str>);
 
+/// Per-organization nudge-only steering reactor settings stored on `orgs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SteeringOrgSettings {
+    pub idle_watchdog: bool,
+    pub idle_window_secs: i64,
+    pub publish_nudge: bool,
+    pub max_nudges_per_claim: i64,
+}
+
+impl Default for SteeringOrgSettings {
+    fn default() -> Self {
+        Self {
+            idle_watchdog: false,
+            idle_window_secs: crate::steering::DEFAULT_IDLE_WINDOW_SECS,
+            publish_nudge: false,
+            max_nudges_per_claim: crate::steering::DEFAULT_MAX_NUDGES_PER_CLAIM,
+        }
+    }
+}
+
 /// Reads of the registry. Implemented for a borrowed connection and for a
 /// write transaction.
 pub trait OrgRead {
@@ -900,6 +920,8 @@ pub trait OrgRead {
     fn kg_model_extraction(&mut self, org_id: &str) -> UaResult<bool>;
     /// Optional organization-specific KG auto-accept confidence floor.
     fn kg_accept_threshold(&mut self, org_id: &str) -> UaResult<Option<f64>>;
+    /// Per-organization nudge-only steering reactor settings (`organization.v2.steering`).
+    fn steering_settings(&mut self, org_id: &str) -> UaResult<SteeringOrgSettings>;
     fn offices(&mut self, org_id: &str) -> UaResult<Vec<OfficeRow>>;
     fn roles(&mut self, org_id: &str) -> UaResult<Vec<RoleRow>>;
     fn seats(&mut self, org_id: &str) -> UaResult<Vec<SeatRow>>;
@@ -931,6 +953,7 @@ pub trait OrgWrite: OrgRead {
     fn set_approval_roles(&mut self, org_id: &str, roles: &[String]) -> UaResult<()>;
     fn set_kg_model_extraction(&mut self, org_id: &str, enabled: bool) -> UaResult<()>;
     fn set_kg_accept_threshold(&mut self, org_id: &str, threshold: Option<f64>) -> UaResult<()>;
+    fn set_steering_settings(&mut self, org_id: &str, settings: SteeringOrgSettings) -> UaResult<()>;
     fn record(&mut self, org_id: &str, channel: &str, payload: Value, originator: &str) -> UaResult<()>;
 }
 
@@ -1009,6 +1032,29 @@ fn kg_model_extraction_sql(c: &Connection, org_id: &str) -> UaResult<bool> {
 fn kg_accept_threshold_sql(c: &Connection, org_id: &str) -> UaResult<Option<f64>> {
     let raw: Option<Option<f64>> = c
         .query_row("SELECT kg_accept_threshold FROM orgs WHERE id = ?1", [org_id], |r| r.get(0))
+        .optional()?;
+    let Some(raw) = raw else {
+        return Err(UaError::not_found(format!("unknown organization {org_id}")));
+    };
+    Ok(raw)
+}
+
+fn steering_settings_sql(c: &Connection, org_id: &str) -> UaResult<SteeringOrgSettings> {
+    let raw: Option<SteeringOrgSettings> = c
+        .query_row(
+            "SELECT steering_idle_watchdog, steering_idle_window_secs, \
+                    steering_publish_nudge, steering_max_nudges_per_claim \
+             FROM orgs WHERE id = ?1",
+            [org_id],
+            |r| {
+                Ok(SteeringOrgSettings {
+                    idle_watchdog: r.get::<_, i64>(0)? != 0,
+                    idle_window_secs: r.get(1)?,
+                    publish_nudge: r.get::<_, i64>(2)? != 0,
+                    max_nudges_per_claim: r.get(3)?,
+                })
+            },
+        )
         .optional()?;
     let Some(raw) = raw else {
         return Err(UaError::not_found(format!("unknown organization {org_id}")));
@@ -1110,6 +1156,9 @@ impl OrgRead for SqliteOrg<'_> {
     fn kg_accept_threshold(&mut self, org_id: &str) -> UaResult<Option<f64>> {
         kg_accept_threshold_sql(self.conn, org_id)
     }
+    fn steering_settings(&mut self, org_id: &str) -> UaResult<SteeringOrgSettings> {
+        steering_settings_sql(self.conn, org_id)
+    }
     fn offices(&mut self, org_id: &str) -> UaResult<Vec<OfficeRow>> {
         offices_sql(self.conn, org_id)
     }
@@ -1139,6 +1188,9 @@ impl OrgRead for WriteTx<'_> {
     }
     fn kg_accept_threshold(&mut self, org_id: &str) -> UaResult<Option<f64>> {
         kg_accept_threshold_sql(self, org_id)
+    }
+    fn steering_settings(&mut self, org_id: &str) -> UaResult<SteeringOrgSettings> {
+        steering_settings_sql(self, org_id)
     }
     fn offices(&mut self, org_id: &str) -> UaResult<Vec<OfficeRow>> {
         offices_sql(self, org_id)
@@ -1294,6 +1346,28 @@ impl OrgWrite for WriteTx<'_> {
     fn set_kg_accept_threshold(&mut self, org_id: &str, threshold: Option<f64>) -> UaResult<()> {
         let n = self
             .execute("UPDATE orgs SET kg_accept_threshold = ?1 WHERE id = ?2", params![threshold, org_id])?;
+        if n == 0 {
+            return Err(UaError::not_found(format!("unknown organization {org_id}")));
+        }
+        Ok(())
+    }
+
+    fn set_steering_settings(&mut self, org_id: &str, settings: SteeringOrgSettings) -> UaResult<()> {
+        let n = self.execute(
+            "UPDATE orgs \
+             SET steering_idle_watchdog = ?1, \
+                 steering_idle_window_secs = ?2, \
+                 steering_publish_nudge = ?3, \
+                 steering_max_nudges_per_claim = ?4 \
+             WHERE id = ?5",
+            params![
+                i64::from(settings.idle_watchdog),
+                settings.idle_window_secs,
+                i64::from(settings.publish_nudge),
+                settings.max_nudges_per_claim,
+                org_id,
+            ],
+        )?;
         if n == 0 {
             return Err(UaError::not_found(format!("unknown organization {org_id}")));
         }

@@ -53,6 +53,7 @@ pub mod skill_registry;
 pub mod skill_sources;
 pub mod skills;
 pub mod slack;
+pub mod steering;
 pub mod tasks;
 pub mod tokens;
 pub mod vault;

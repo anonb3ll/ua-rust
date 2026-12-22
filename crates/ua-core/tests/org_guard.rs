@@ -106,9 +106,10 @@ fn org_field(body: &str) -> Option<&str> {
 
 /// The only places `Caller::system_for` may be called outside tests, as
 /// (path suffix, calls allowed there): the GitHub family's
-/// `github_caller_for`, the hub identity acting for the organization a
-/// delivery or a poll belongs to.
-const SYSTEM_FOR_ALLOWED: &[(&str, usize)] = &[("ua-tools/src/families/github/mod.rs", 1)];
+/// `github_caller_for`, and the steering reactor's `reactor_caller`, each a
+/// narrow-grant hub identity acting strictly for its own organization.
+const SYSTEM_FOR_ALLOWED: &[(&str, usize)] =
+    &[("ua-tools/src/families/github/mod.rs", 1), ("ua-tools/src/families/steering.rs", 1)];
 
 /// The only places a `Caller { .. }` literal may set `org_id` from anything
 /// but `DEFAULT_ORG`, as (path suffix, literals allowed there): the HTTP
@@ -147,6 +148,9 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // `ua_store::board::insert_with_event` (task #3192): `agent.board.posted`
     // carries the organization of the `board_entries` row it pairs with.
     ("ua-store/src/board.rs", "org", 1),
+    // `ua_store::steering::record_nudge` (task #3195): `agent.steering.nudge`
+    // carries the organization of the `steering_nudges` row it pairs with.
+    ("ua-store/src/steering.rs", "org_id", 1),
     // `ua_store::sessions::append_rotated_event` (task #3194): `agent.session.rotated`
     // carries the affected session's organization.
     ("ua-store/src/sessions.rs", "org", 1),

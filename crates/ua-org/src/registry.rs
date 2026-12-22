@@ -568,6 +568,14 @@ pub struct OrgSettings {
     /// model-extracted facts on `auto_accept` predicates. `None` inherits the
     /// hub default; when set, must be `>=` the hub default.
     pub kg_accept_threshold: Option<f64>,
+    /// Whether `idle_watchdog` nudge steering is enabled for this organization (default false).
+    pub steering_idle_watchdog: bool,
+    /// Idle window in seconds before `idle_watchdog` nudges a claimed worker (60..=86400; default 900).
+    pub steering_idle_window_secs: i64,
+    /// Whether `publish_nudge` steering is enabled for this organization (default false).
+    pub steering_publish_nudge: bool,
+    /// Maximum nudges per worker per rule while the same claim is held (1..=20; default 3).
+    pub steering_max_nudges_per_claim: i64,
 }
 
 /// Input for [`update_settings`]. A `None` field leaves that setting as it is.
@@ -577,6 +585,10 @@ pub struct UpdateOrgSettings {
     pub approval_roles: Option<Vec<String>>,
     pub kg_model_extraction: Option<bool>,
     pub kg_accept_threshold: Option<f64>,
+    pub steering_idle_watchdog: Option<bool>,
+    pub steering_idle_window_secs: Option<i64>,
+    pub steering_publish_nudge: Option<bool>,
+    pub steering_max_nudges_per_claim: Option<i64>,
 }
 
 /// Validate and canonicalize an organization's approver roles: at least one,
@@ -614,9 +626,14 @@ pub fn update_settings(
         && input.approval_roles.is_none()
         && input.kg_model_extraction.is_none()
         && input.kg_accept_threshold.is_none()
+        && input.steering_idle_watchdog.is_none()
+        && input.steering_idle_window_secs.is_none()
+        && input.steering_publish_nudge.is_none()
+        && input.steering_max_nudges_per_claim.is_none()
     {
         return Err(UaError::invalid(
-            "nothing to update: pass allow_remote_embedder, approval_roles, kg_model_extraction, or kg_accept_threshold",
+            "nothing to update: pass allow_remote_embedder, approval_roles, kg_model_extraction, \
+             kg_accept_threshold, or a steering_* setting",
         ));
     }
     if let Some(t) = input.kg_accept_threshold
@@ -624,10 +641,31 @@ pub fn update_settings(
     {
         return Err(UaError::invalid("kg_accept_threshold must be a finite number between 0.0 and 1.0"));
     }
+    if let Some(secs) = input.steering_idle_window_secs
+        && !(ua_store::steering::MIN_IDLE_WINDOW_SECS..=ua_store::steering::MAX_IDLE_WINDOW_SECS)
+            .contains(&secs)
+    {
+        return Err(UaError::invalid(format!(
+            "steering_idle_window_secs must be between {} and {}",
+            ua_store::steering::MIN_IDLE_WINDOW_SECS,
+            ua_store::steering::MAX_IDLE_WINDOW_SECS
+        )));
+    }
+    if let Some(cap) = input.steering_max_nudges_per_claim
+        && !(ua_store::steering::MIN_MAX_NUDGES_PER_CLAIM..=ua_store::steering::MAX_MAX_NUDGES_PER_CLAIM)
+            .contains(&cap)
+    {
+        return Err(UaError::invalid(format!(
+            "steering_max_nudges_per_claim must be between {} and {}",
+            ua_store::steering::MIN_MAX_NUDGES_PER_CLAIM,
+            ua_store::steering::MAX_MAX_NUDGES_PER_CLAIM
+        )));
+    }
     let old_embedder = repo.allow_remote_embedder(org_id)?;
     let old_roles = repo.approval_roles(org_id)?;
     let old_kg_extract = repo.kg_model_extraction(org_id)?;
     let old_kg_threshold = repo.kg_accept_threshold(org_id)?;
+    let old_steering = repo.steering_settings(org_id)?;
     let new_embedder = input.allow_remote_embedder.unwrap_or(old_embedder);
     let new_roles = match input.approval_roles {
         Some(roles) => validate_approver_roles(&roles)?,
@@ -635,10 +673,19 @@ pub fn update_settings(
     };
     let new_kg_extract = input.kg_model_extraction.unwrap_or(old_kg_extract);
     let new_kg_threshold = input.kg_accept_threshold.or(old_kg_threshold);
+    let new_steering = ua_store::org::SteeringOrgSettings {
+        idle_watchdog: input.steering_idle_watchdog.unwrap_or(old_steering.idle_watchdog),
+        idle_window_secs: input.steering_idle_window_secs.unwrap_or(old_steering.idle_window_secs),
+        publish_nudge: input.steering_publish_nudge.unwrap_or(old_steering.publish_nudge),
+        max_nudges_per_claim: input
+            .steering_max_nudges_per_claim
+            .unwrap_or(old_steering.max_nudges_per_claim),
+    };
     if old_embedder == new_embedder
         && old_roles == new_roles
         && old_kg_extract == new_kg_extract
         && old_kg_threshold == new_kg_threshold
+        && old_steering == new_steering
     {
         return Ok(Outcome {
             changed: false,
@@ -647,6 +694,10 @@ pub fn update_settings(
                 approval_roles: old_roles,
                 kg_model_extraction: old_kg_extract,
                 kg_accept_threshold: old_kg_threshold,
+                steering_idle_watchdog: old_steering.idle_watchdog,
+                steering_idle_window_secs: old_steering.idle_window_secs,
+                steering_publish_nudge: old_steering.publish_nudge,
+                steering_max_nudges_per_claim: old_steering.max_nudges_per_claim,
             },
         });
     }
@@ -662,6 +713,9 @@ pub fn update_settings(
     if old_kg_threshold != new_kg_threshold {
         repo.set_kg_accept_threshold(org_id, new_kg_threshold)?;
     }
+    if old_steering != new_steering {
+        repo.set_steering_settings(org_id, new_steering)?;
+    }
     repo.record(
         org_id,
         SETTINGS_CHANNEL,
@@ -671,6 +725,10 @@ pub fn update_settings(
             "approval_roles": { "old": old_roles, "new": new_roles },
             "kg_model_extraction": { "old": old_kg_extract, "new": new_kg_extract },
             "kg_accept_threshold": { "old": old_kg_threshold, "new": new_kg_threshold },
+            "steering_idle_watchdog": { "old": old_steering.idle_watchdog, "new": new_steering.idle_watchdog },
+            "steering_idle_window_secs": { "old": old_steering.idle_window_secs, "new": new_steering.idle_window_secs },
+            "steering_publish_nudge": { "old": old_steering.publish_nudge, "new": new_steering.publish_nudge },
+            "steering_max_nudges_per_claim": { "old": old_steering.max_nudges_per_claim, "new": new_steering.max_nudges_per_claim },
         }),
         actor,
     )?;
@@ -681,6 +739,10 @@ pub fn update_settings(
             approval_roles: new_roles,
             kg_model_extraction: new_kg_extract,
             kg_accept_threshold: new_kg_threshold,
+            steering_idle_watchdog: new_steering.idle_watchdog,
+            steering_idle_window_secs: new_steering.idle_window_secs,
+            steering_publish_nudge: new_steering.publish_nudge,
+            steering_max_nudges_per_claim: new_steering.max_nudges_per_claim,
         },
     })
 }

@@ -46,6 +46,7 @@ pub mod schema;
 pub mod session_credentials;
 pub mod session_profiles;
 pub mod sessions;
+pub mod steering;
 pub mod sync_guard;
 pub mod task_comments;
 pub mod task_dependencies;

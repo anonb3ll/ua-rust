@@ -215,6 +215,9 @@ const TENANT: &[&str] = &[
     // Mission Gist Board (`board.v1`, task #3192): org_id from birth, the
     // generated triggers from `organization.v1.board`
     "board_entries",
+    // Built-in nudge-only steering reactor (`steering.v1`, task #3195):
+    // org_id from birth, the generated triggers from `organization.v1.steering`
+    "steering_nudges",
 ];
 
 /// Tenant tables that do not yet pass the tenant check. May only shrink.
@@ -991,6 +994,7 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         "code_symbol_files",
         "code_symbol_refs",
         "board_entries",
+        "steering_nudges",
     ];
     let without_people = |l: Lists<'static>| -> Vec<String> {
         problems(&conn, &l)
