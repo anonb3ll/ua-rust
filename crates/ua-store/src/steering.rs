@@ -33,6 +33,11 @@ pub const DEFAULT_MAX_NUDGES_PER_CLAIM: i64 = 3;
 pub const MIN_MAX_NUDGES_PER_CLAIM: i64 = 1;
 pub const MAX_MAX_NUDGES_PER_CLAIM: i64 = 20;
 
+/// Maximum age (seconds) of an ended session eligible for `publish_nudge`.
+/// Keeps `publish_candidates` bounded to recent sessions and prevents turning
+/// the rule on from nudging about historical sessions.
+pub const PUBLISH_LOOKBACK_SECS: i64 = 3_600;
+
 /// `steering.v1`: durable deduplication and per-claim nudge cap table for
 /// the nudge-only steering reactor (`docs/team-board-and-steering.md` §6).
 pub const SCHEMA: SchemaPart = SchemaPart {
@@ -128,6 +133,7 @@ pub struct NewSteeringNudge<'a> {
     pub rule: SteeringRule,
     pub subject: &'a str,
     pub window_start: i64,
+    pub min_gap_secs: i64,
     pub worker_key: &'a str,
     pub claim_key: &'a str,
     pub task_id: Option<i64>,
@@ -322,12 +328,18 @@ fn active_session_for_worker(
     Ok(rows.into_iter().find(|(_, label)| label == worker_label).map(|(id, _)| id))
 }
 
-/// Ended task-bound sessions in `org_id` that produced neither a `task_workflow`
-/// update nor a non-system `board_entries` post during their run.
+/// Recently ended task-bound sessions in `org_id` (`ended_at >= ended_after`)
+/// on still-active tasks (`status NOT IN ('done', 'cancelled')`) that produced
+/// neither a `task_workflow` update nor a non-system `board_entries` post
+/// during their run.
 ///
 /// Sessions closed via `session_rotate` (`exit_status = 'rotated'`) are
 /// skipped because rotation already seals a handoff and posts a board `RETIRE`.
-pub fn publish_candidates(conn: &Connection, org_id: &str) -> UaResult<Vec<PublishCandidate>> {
+pub fn publish_candidates(
+    conn: &Connection,
+    org_id: &str,
+    ended_after: &str,
+) -> UaResult<Vec<PublishCandidate>> {
     let mut stmt = conn.prepare(
         "SELECT s.id, s.task_id, s.agent, s.agent_id, s.started_at, s.ended_at, \
                 t.ownership_generation, t.claimed_at \
@@ -337,8 +349,10 @@ pub fn publish_candidates(conn: &Connection, org_id: &str) -> UaResult<Vec<Publi
            AND s.task_id IS NOT NULL \
            AND s.status IN ('completed', 'failed', 'abandoned') \
            AND s.ended_at IS NOT NULL \
+           AND s.ended_at >= ?2 \
            AND COALESCE(s.exit_status, '') != 'rotated' \
            AND t.archived_at IS NULL \
+           AND t.status NOT IN ('done', 'cancelled') \
            AND NOT EXISTS ( \
                SELECT 1 FROM task_workflow tw \
                WHERE tw.task_id = s.task_id AND tw.org_id = s.org_id \
@@ -354,7 +368,7 @@ pub fn publish_candidates(conn: &Connection, org_id: &str) -> UaResult<Vec<Publi
          ORDER BY s.ended_at ASC, s.id ASC",
     )?;
     let rows = stmt
-        .query_map(params![org_id], |r| {
+        .query_map(params![org_id, ended_after], |r| {
             let session_id: String = r.get(0)?;
             let task_id: i64 = r.get(1)?;
             let worker_label: String = r.get(2)?;
@@ -379,8 +393,8 @@ pub fn publish_candidates(conn: &Connection, org_id: &str) -> UaResult<Vec<Publi
     Ok(rows.into_iter().filter(|c| !c.worker_label.eq_ignore_ascii_case(STEERING_ACTOR)).collect())
 }
 
-/// Check durable SQLite dedupe and per-worker-per-claim cap before dispatching
-/// a nudge through `Registry::call`.
+/// Check durable SQLite dedupe, minimum inter-nudge gap, and per-worker-per-claim
+/// cap before dispatching a nudge through `Registry::call`.
 #[allow(clippy::too_many_arguments)]
 pub fn check_nudge_eligible(
     conn: &Connection,
@@ -388,6 +402,7 @@ pub fn check_nudge_eligible(
     rule: SteeringRule,
     subject: &str,
     window_start: i64,
+    min_gap_secs: i64,
     worker_key: &str,
     claim_key: &str,
     max_nudges_per_claim: i64,
@@ -403,6 +418,22 @@ pub fn check_nudge_eligible(
     if dup.is_some() {
         return Ok(NudgeEligibility::DuplicateWindow);
     }
+    if min_gap_secs > 0 {
+        let last_window: Option<i64> = conn
+            .query_row(
+                "SELECT MAX(window_start) FROM steering_nudges \
+                 WHERE org_id = ?1 AND rule = ?2 AND target_key = ?3 AND claim_key = ?4",
+                params![org_id, rule.as_str(), subject, claim_key],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(last) = last_window
+            && window_start.saturating_sub(last) < min_gap_secs
+        {
+            return Ok(NudgeEligibility::DuplicateWindow);
+        }
+    }
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM steering_nudges \
          WHERE org_id = ?1 AND rule = ?2 AND worker_key = ?3 AND claim_key = ?4",
@@ -417,8 +448,8 @@ pub fn check_nudge_eligible(
 
 /// Record a steering nudge and append its paired `agent.steering.nudge` ledger
 /// row in the same `BEGIN IMMEDIATE` write transaction. Returns `Ok(None)` if
-/// the `(org_id, rule, subject, window_start)` dedupe key or per-claim cap was
-/// already reached.
+/// the `(org_id, rule, subject, window_start)` dedupe key, minimum inter-nudge
+/// gap, or per-claim cap was already reached.
 pub fn record_nudge(
     tx: &mut WriteTx<'_>,
     org_id: &str,
@@ -430,6 +461,7 @@ pub fn record_nudge(
         input.rule,
         input.subject,
         input.window_start,
+        input.min_gap_secs,
         input.worker_key,
         input.claim_key,
         input.max_nudges_per_claim,

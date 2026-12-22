@@ -599,3 +599,225 @@ async fn reactor_ignores_its_own_events_and_clear_export_schema_matches() {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[tokio::test]
+async fn publish_nudge_skips_old_sessions_and_done_or_cancelled_tasks() {
+    let home = temp_home("publish-bounds");
+    let (hub, reg) = open_hub(&home);
+
+    // Seed history BEFORE enabling publish_nudge:
+    // 1. Old ended session (2 hours ago) on an active task.
+    // 2. Recently ended session on a `done` task.
+    // 3. Recently ended session on a `cancelled` task.
+    let w = agent("worker-hist", DEFAULT_ORG);
+    let task_old =
+        create_claimed_task(&hub, &reg, DEFAULT_ORG, "worker-hist", "old active", "2026-01-01T00:00:00Z")
+            .await;
+    let task_done =
+        create_claimed_task(&hub, &reg, DEFAULT_ORG, "worker-hist", "already done", "2026-01-01T00:00:00Z")
+            .await;
+    let task_cancelled =
+        create_claimed_task(&hub, &reg, DEFAULT_ORG, "worker-hist", "cancelled task", "2026-01-01T00:00:00Z")
+            .await;
+
+    let s_old = reg
+        .call(
+            &hub,
+            &w,
+            "session_start",
+            json!({ "agent": "worker-hist", "kind": "cli", "task_id": task_old }),
+        )
+        .await
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    reg.call(&hub, &w, "session_end", json!({ "session_id": s_old, "status": "completed" })).await.unwrap();
+    let s_old_clone = s_old.clone();
+    hub.db()
+        .write_async(move |tx| {
+            tx.execute(
+                "UPDATE agent_sessions \
+                 SET started_at = '2026-01-01T00:00:00Z', ended_at = '2026-01-01T00:10:00Z' \
+                 WHERE id = ?1",
+                [s_old_clone],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let s_done = reg
+        .call(
+            &hub,
+            &w,
+            "session_start",
+            json!({ "agent": "worker-hist", "kind": "cli", "task_id": task_done }),
+        )
+        .await
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    reg.call(&hub, &w, "session_end", json!({ "session_id": s_done, "status": "completed" })).await.unwrap();
+    reg.call(&hub, &w, "task_update", json!({ "id": task_done, "status": "done" })).await.unwrap();
+
+    let s_cancel = reg
+        .call(
+            &hub,
+            &w,
+            "session_start",
+            json!({ "agent": "worker-hist", "kind": "cli", "task_id": task_cancelled }),
+        )
+        .await
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    reg.call(&hub, &w, "session_end", json!({ "session_id": s_cancel, "status": "completed" }))
+        .await
+        .unwrap();
+    reg.call(&hub, &w, "task_update", json!({ "id": task_cancelled, "status": "cancelled" })).await.unwrap();
+
+    let now_ts = "2026-01-01T03:00:00Z".parse::<Timestamp>().unwrap();
+    let now = now_ts.as_second();
+    // Place the done & cancelled session end times just 5 minutes before `now`.
+    let s_done_c = s_done.clone();
+    let s_cancel_c = s_cancel.clone();
+    hub.db()
+        .write_async(move |tx| {
+            for sid in [s_done_c, s_cancel_c] {
+                tx.execute(
+                    "UPDATE agent_sessions \
+                     SET started_at = '2026-01-01T02:50:00Z', ended_at = '2026-01-01T02:55:00Z' \
+                     WHERE id = ?1",
+                    [sid],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Enable publish_nudge now: NONE of the old, done, or cancelled sessions may trigger a nudge.
+    enable_steering_direct(&hub, DEFAULT_ORG, false, 900, true, 3).await;
+    let r_hist = tick_once(&hub, &reg, now).await.unwrap();
+    assert_eq!(r_hist.publish_nudges_sent, 0, "old/done/cancelled sessions must not be nudged: {r_hist:?}");
+    assert_eq!(count_steering_messages(&hub, DEFAULT_ORG, "worker-hist").await, 0);
+
+    // A newly ended session on an active task within the lookback window DOES get nudged.
+    let s_recent = reg
+        .call(
+            &hub,
+            &w,
+            "session_start",
+            json!({ "agent": "worker-hist", "kind": "cli", "task_id": task_old }),
+        )
+        .await
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    reg.call(&hub, &w, "session_end", json!({ "session_id": s_recent, "status": "completed" }))
+        .await
+        .unwrap();
+    let s_recent_c = s_recent.clone();
+    hub.db()
+        .write_async(move |tx| {
+            tx.execute(
+                "UPDATE agent_sessions \
+                 SET started_at = '2026-01-01T02:58:00Z', ended_at = '2026-01-01T02:59:30Z' \
+                 WHERE id = ?1",
+                [s_recent_c],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let r_new = tick_once(&hub, &reg, now).await.unwrap();
+    assert_eq!(r_new.publish_nudges_sent, 1, "recent active-task session must be nudged: {r_new:?}");
+    assert_eq!(count_steering_messages(&hub, DEFAULT_ORG, "worker-hist").await, 1);
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn idle_watchdog_enforces_full_window_gap_across_bucket_boundary() {
+    let home = temp_home("bucket-edge");
+    let (hub, reg) = open_hub(&home);
+    enable_steering_direct(&hub, DEFAULT_ORG, true, 300, false, 3).await;
+    let _task_id =
+        create_claimed_task(&hub, &reg, DEFAULT_ORG, "worker-edge", "edge task", "2026-01-01T00:00:00Z")
+            .await;
+
+    // Tick 1 at 00:09:50Z (10s before the 00:10:00Z 300s boundary): sends nudge #1.
+    let t1 = "2026-01-01T00:09:50Z".parse::<Timestamp>().unwrap().as_second();
+    let r1 = tick_once(&hub, &reg, t1).await.unwrap();
+    assert_eq!(r1.idle_nudges_sent, 1);
+
+    // Tick 2 at 00:10:20Z (only 30s later, on the other side of the 00:10:00Z boundary):
+    // must NOT fire a second nudge.
+    let t2 = "2026-01-01T00:10:20Z".parse::<Timestamp>().unwrap().as_second();
+    let r2 = tick_once(&hub, &reg, t2).await.unwrap();
+    assert_eq!(r2.idle_nudges_sent, 0, "must wait a full window across bucket boundary: {r2:?}");
+    assert_eq!(r2.skipped_duplicate, 1);
+
+    // Tick 3 at 00:14:49Z (299s after nudge #1): still within the 300s gap.
+    let t3 = "2026-01-01T00:14:49Z".parse::<Timestamp>().unwrap().as_second();
+    let r3 = tick_once(&hub, &reg, t3).await.unwrap();
+    assert_eq!(r3.idle_nudges_sent, 0);
+    assert_eq!(r3.skipped_duplicate, 1);
+
+    // Tick 4 at 00:14:50Z (full 300s after nudge #1): sends nudge #2.
+    let t4 = "2026-01-01T00:14:50Z".parse::<Timestamp>().unwrap().as_second();
+    let r4 = tick_once(&hub, &reg, t4).await.unwrap();
+    assert_eq!(r4.idle_nudges_sent, 1);
+    assert_eq!(count_steering_messages(&hub, DEFAULT_ORG, "worker-edge").await, 2);
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn refused_message_send_backs_off_for_window_and_respects_claim_cap() {
+    let home = temp_home("refused-backoff");
+    let (hub, reg) = open_hub(&home);
+    enable_steering_direct(&hub, DEFAULT_ORG, true, 300, true, 3).await;
+
+    // Seed an idle claimed task whose worker label is rejected by `message_send`
+    // (whitespace fails recipient validation), forcing a deterministic refusal.
+    let task_id =
+        create_claimed_task(&hub, &reg, DEFAULT_ORG, "worker-refuse", "refuse task", "2026-01-01T00:00:00Z")
+            .await;
+    hub.db()
+        .write_async(move |tx| {
+            tx.execute("UPDATE tasks SET claimed_by = 'invalid worker' WHERE id = ?1", [task_id])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Tick 1 at 00:06:00Z: message_send is refused once and recorded for backoff.
+    let t1 = "2026-01-01T00:06:00Z".parse::<Timestamp>().unwrap().as_second();
+    let r1 = tick_once(&hub, &reg, t1).await.unwrap();
+    assert_eq!(r1.errors, 1);
+    assert_eq!(r1.idle_nudges_sent, 0);
+
+    // Tick 2 30s later (00:06:30Z): backed off for the window — zero new errors or retries.
+    let t2 = "2026-01-01T00:06:30Z".parse::<Timestamp>().unwrap().as_second();
+    let r2 = tick_once(&hub, &reg, t2).await.unwrap();
+    assert_eq!(r2.errors, 0, "refused send must back off instead of retrying every 30s: {r2:?}");
+    assert_eq!(r2.skipped_duplicate, 1);
+
+    // Two more full windows reach the per-claim cap of 3; window 4 stops retrying altogether.
+    let t3 = "2026-01-01T00:11:00Z".parse::<Timestamp>().unwrap().as_second();
+    let t4 = "2026-01-01T00:16:00Z".parse::<Timestamp>().unwrap().as_second();
+    let t5 = "2026-01-01T00:21:00Z".parse::<Timestamp>().unwrap().as_second();
+    assert_eq!(tick_once(&hub, &reg, t3).await.unwrap().errors, 1);
+    assert_eq!(tick_once(&hub, &reg, t4).await.unwrap().errors, 1);
+    let r5 = tick_once(&hub, &reg, t5).await.unwrap();
+    assert_eq!(r5.errors, 0, "claim cap must bound refused attempts too: {r5:?}");
+    assert_eq!(r5.skipped_cap, 1);
+
+    let _ = std::fs::remove_dir_all(&home);
+}

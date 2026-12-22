@@ -116,7 +116,7 @@ pub async fn tick_once(hub: &Hub, registry: &Registry, now_unix: i64) -> UaResul
             eval_idle_watchdog(hub, registry, &cfg, now_unix, &mut report).await?;
         }
         if cfg.publish_nudge {
-            eval_publish_nudge(hub, registry, &cfg, &mut report).await?;
+            eval_publish_nudge(hub, registry, &cfg, now_unix, &mut report).await?;
         }
     }
     Ok(report)
@@ -132,7 +132,6 @@ async fn eval_idle_watchdog(
     let org_id = cfg.org_id.clone();
     let candidates = hub.db().read_async(move |c| steering::idle_candidates(c, &org_id)).await?;
     let window_secs = cfg.idle_window_secs.max(steering::MIN_IDLE_WINDOW_SECS);
-    let window_start = (now_unix / window_secs) * window_secs;
 
     for cand in candidates {
         let Some(last_unix) = parse_unix(&cand.last_activity_at) else {
@@ -144,11 +143,12 @@ async fn eval_idle_watchdog(
             continue;
         }
         let subject = format!("task:{}:worker:{}", cand.task_id, cand.worker_key);
-        dispatch_idle_nudge(hub, registry, cfg, &cand, &subject, window_start, report).await?;
+        dispatch_idle_nudge(hub, registry, cfg, &cand, &subject, now_unix, window_secs, report).await?;
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_idle_nudge(
     hub: &Hub,
     registry: &Registry,
@@ -156,6 +156,7 @@ async fn dispatch_idle_nudge(
     cand: &IdleCandidate,
     subject: &str,
     window_start: i64,
+    min_gap_secs: i64,
     report: &mut TickReport,
 ) -> UaResult<()> {
     let elig = check_eligible(
@@ -164,6 +165,7 @@ async fn dispatch_idle_nudge(
         SteeringRule::IdleWatchdog,
         subject,
         window_start,
+        min_gap_secs,
         &cand.worker_key,
         &cand.claim_key,
         cfg.max_nudges_per_claim,
@@ -208,6 +210,7 @@ async fn dispatch_idle_nudge(
                 SteeringRule::IdleWatchdog,
                 subject,
                 window_start,
+                min_gap_secs,
                 &cand.worker_key,
                 &cand.claim_key,
                 Some(cand.task_id),
@@ -226,8 +229,24 @@ async fn dispatch_idle_nudge(
                 org = %cfg.org_id,
                 task_id = cand.task_id,
                 code = err.code(),
-                "steering idle_watchdog message_send refused"
+                "steering idle_watchdog message_send refused; backing off for window"
             );
+            // Record the refused attempt for this window so subsequent 30s ticks
+            // back off for a full idle window and respect the per-claim cap.
+            let _ = persist_nudge(
+                hub,
+                &cfg.org_id,
+                SteeringRule::IdleWatchdog,
+                subject,
+                window_start,
+                min_gap_secs,
+                &cand.worker_key,
+                &cand.claim_key,
+                Some(cand.task_id),
+                cand.session_id.as_deref(),
+                cfg.max_nudges_per_claim,
+            )
+            .await?;
             report.errors += 1;
         }
     }
@@ -238,10 +257,15 @@ async fn eval_publish_nudge(
     hub: &Hub,
     registry: &Registry,
     cfg: &OrgSteeringConfig,
+    now_unix: i64,
     report: &mut TickReport,
 ) -> UaResult<()> {
     let org_id = cfg.org_id.clone();
-    let candidates = hub.db().read_async(move |c| steering::publish_candidates(c, &org_id)).await?;
+    let ended_after = Timestamp::from_second(now_unix.saturating_sub(steering::PUBLISH_LOOKBACK_SECS))
+        .map(|ts| ts.to_string())
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
+    let candidates =
+        hub.db().read_async(move |c| steering::publish_candidates(c, &org_id, &ended_after)).await?;
 
     for cand in candidates {
         let Some(window_start) = parse_unix(&cand.ended_at) else {
@@ -268,6 +292,7 @@ async fn dispatch_publish_nudge(
         SteeringRule::PublishNudge,
         subject,
         window_start,
+        0,
         &cand.worker_key,
         &cand.claim_key,
         cfg.max_nudges_per_claim,
@@ -309,6 +334,7 @@ async fn dispatch_publish_nudge(
                 SteeringRule::PublishNudge,
                 subject,
                 window_start,
+                0,
                 &cand.worker_key,
                 &cand.claim_key,
                 Some(cand.task_id),
@@ -328,8 +354,24 @@ async fn dispatch_publish_nudge(
                 task_id = cand.task_id,
                 session_id = %cand.session_id,
                 code = err.code(),
-                "steering publish_nudge message_send refused"
+                "steering publish_nudge message_send refused; backing off for session"
             );
+            // Record the refused attempt for this session so subsequent 30s ticks
+            // do not retry it forever.
+            let _ = persist_nudge(
+                hub,
+                &cfg.org_id,
+                SteeringRule::PublishNudge,
+                subject,
+                window_start,
+                0,
+                &cand.worker_key,
+                &cand.claim_key,
+                Some(cand.task_id),
+                Some(cand.session_id.as_str()),
+                cfg.max_nudges_per_claim,
+            )
+            .await?;
             report.errors += 1;
         }
     }
@@ -343,6 +385,7 @@ async fn check_eligible(
     rule: SteeringRule,
     subject: &str,
     window_start: i64,
+    min_gap_secs: i64,
     worker_key: &str,
     claim_key: &str,
     max_nudges_per_claim: i64,
@@ -359,6 +402,7 @@ async fn check_eligible(
                 rule,
                 &subject,
                 window_start,
+                min_gap_secs,
                 &worker_key,
                 &claim_key,
                 max_nudges_per_claim,
@@ -374,6 +418,7 @@ async fn persist_nudge(
     rule: SteeringRule,
     subject: &str,
     window_start: i64,
+    min_gap_secs: i64,
     worker_key: &str,
     claim_key: &str,
     task_id: Option<i64>,
@@ -395,6 +440,7 @@ async fn persist_nudge(
                     rule,
                     subject: &subject,
                     window_start,
+                    min_gap_secs,
                     worker_key: &worker_key,
                     claim_key: &claim_key,
                     task_id,
