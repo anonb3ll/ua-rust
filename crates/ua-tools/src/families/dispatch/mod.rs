@@ -345,25 +345,36 @@ pub(crate) fn unresolved_run_for_task(
     Ok(None)
 }
 
-/// Refuse a task that has a live run (or unconfirmed cancellation) holding its
-/// live slot, or an earlier ended run whose outcome is unknown or whose
-/// recorded process still runs. `except_run` skips that run id (for
-/// `dispatch_resume` and node-routed `dispatch_task` inserting its own item).
+/// Why the runs of `task_id` keep it from being dispatched: a live run (or
+/// unconfirmed cancellation) holding its live slot, or an earlier ended run
+/// whose outcome is unknown or whose recorded process still runs. `except_run`
+/// skips that run id (for `dispatch_resume` and node-routed `dispatch_task`
+/// inserting its own item).
+pub(crate) fn task_runs_block(
+    conn: &Connection,
+    org: &str,
+    task_id: i64,
+    except_run: Option<&str>,
+) -> UaResult<Option<String>> {
+    if let Some(live) = live_run_for_task(conn, org, task_id)?
+        && Some(live.as_str()) != except_run
+    {
+        return Ok(Some(format!("already_claimed: run {live} holds task {task_id}")));
+    }
+    unresolved_run_for_task(conn, org, task_id, except_run)
+}
+
+/// Refuse a task whose runs block it ([`task_runs_block`]).
 pub(crate) fn check_task_runs_clear(
     conn: &Connection,
     org: &str,
     task_id: i64,
     except_run: Option<&str>,
 ) -> UaResult<()> {
-    if let Some(live) = live_run_for_task(conn, org, task_id)?
-        && Some(live.as_str()) != except_run
-    {
-        return Err(UaError::conflict(format!("already_claimed: run {live} holds task {task_id}")));
+    match task_runs_block(conn, org, task_id, except_run)? {
+        Some(why) => Err(UaError::conflict(why)),
+        None => Ok(()),
     }
-    if let Some(why) = unresolved_run_for_task(conn, org, task_id, except_run)? {
-        return Err(UaError::conflict(why));
-    }
-    Ok(())
 }
 
 /// Record that the work of an ended run has stopped, without changing its

@@ -21,6 +21,13 @@
 //! an open or live dispatch run, a pending or in-flight delegation, queued or
 //! claimed node work) is never stale and is never parked or folded.
 //!
+//! **Unresolved runs.** A task whose earlier run ended with an unknown outcome,
+//! or whose ended run still has a live process, is refused by dispatch until
+//! someone resolves that run. Nobody is known to be working on it, so it can go
+//! stale and stays listed, but with dispatch's own refusal as its protection:
+//! the sweep skips it, park and fold refuse it, and `queue_health` lists it
+//! under `ready_unowned_blocked` instead of counting it as ready.
+//!
 //! **Protected** rows are never proposed for parking: the human-only lanes
 //! (`operator-only`, `interactive-only`), `waiting_review`, a
 //! `[waiting-for: ...]` marker, a red-tier row and the `tracking` lane.
@@ -52,7 +59,7 @@ use ua_core::{Profile, UaError, UaResult};
 use ua_store::WriteTx;
 
 use super::same_label;
-use crate::families::dispatch::live_run_for_task;
+use crate::families::dispatch::{live_run_for_task, task_runs_block, unresolved_run_for_task};
 use crate::families::governance;
 use crate::families::tasks::{
     acting_identity, ancestors, emit, has_marker, int_field, next_revision, require_org, require_task,
@@ -330,6 +337,15 @@ fn live_reasons(conn: &Connection, org: &str, row: &Row, now: jiff::Timestamp) -
     Ok(out)
 }
 
+/// Why task `row` may not be parked or folded, whoever asks: live work, or an
+/// ended run that dispatch still refuses the task for. Parking would hide the
+/// task while its process may still be running.
+fn hold_reasons(conn: &Connection, org: &str, row: &Row, now: jiff::Timestamp) -> UaResult<Vec<String>> {
+    let mut out = live_reasons(conn, org, row, now)?;
+    out.extend(unresolved_run_for_task(conn, org, int_field(row, "id").unwrap_or_default(), None)?);
+    Ok(out)
+}
+
 /// `[waiting-for: X]` markers in `notes`, X trimmed.
 fn waiting_for(notes: &str) -> Vec<String> {
     let lower = notes.to_ascii_lowercase();
@@ -379,7 +395,7 @@ pub(super) fn protection(
     if s(row, "lane") == Some("tracking") {
         out.push("tracking lane".into());
     }
-    out.extend(live_reasons(conn, org, row, now)?);
+    out.extend(hold_reasons(conn, org, row, now)?);
     Ok(out)
 }
 
@@ -566,7 +582,7 @@ pub(crate) async fn queue_park(ctx: ToolCtx, a: ParkArgs) -> UaResult<Value> {
                 )));
             }
             let now = jiff::Timestamp::now();
-            let live = live_reasons(tx, &org, &row, now)?;
+            let live = hold_reasons(tx, &org, &row, now)?;
             if !live.is_empty() {
                 return Err(UaError::conflict_code(
                     "task_live",
@@ -586,7 +602,7 @@ pub(crate) async fn queue_park(ctx: ToolCtx, a: ParkArgs) -> UaResult<Value> {
             require_holder(&writer, &row, "park")?;
             let open: Vec<Row> = descendants(tx, &org, id)?.into_iter().filter(is_active).collect();
             for child in &open {
-                let child_live = live_reasons(tx, &org, child, now)?;
+                let child_live = hold_reasons(tx, &org, child, now)?;
                 if !child_live.is_empty() {
                     return Err(UaError::conflict_code(
                         "task_live",
@@ -685,7 +701,7 @@ pub(crate) async fn queue_fold(ctx: ToolCtx, a: FoldArgs) -> UaResult<Value> {
                     if is_parked(&row) { "parked" } else { "not open" }
                 )));
             }
-            let live = live_reasons(tx, &org, &row, jiff::Timestamp::now())?;
+            let live = hold_reasons(tx, &org, &row, jiff::Timestamp::now())?;
             if !live.is_empty() {
                 return Err(UaError::conflict_code(
                     "task_live",
@@ -834,7 +850,7 @@ fn sweep(c: &Connection, org: &str, days: i64) -> UaResult<Value> {
             if !is_active(&child) || proposed.contains(&cid) {
                 continue;
             }
-            let live = live_reasons(c, org, &child, now)?;
+            let live = hold_reasons(c, org, &child, now)?;
             if !live.is_empty() {
                 let mut entry = short(&child);
                 entry["would_be"] = json!("fold");
@@ -884,7 +900,7 @@ fn sweep(c: &Connection, org: &str, days: i64) -> UaResult<Value> {
         let open: Vec<Row> = descendants(c, org, id)?.into_iter().filter(is_active).collect();
         let mut blocking = None;
         for child in &open {
-            let live = live_reasons(c, org, child, now)?;
+            let live = hold_reasons(c, org, child, now)?;
             if !live.is_empty() {
                 blocking = Some((int_field(child, "id").unwrap_or_default(), live));
                 break;
@@ -974,7 +990,7 @@ fn health(c: &Connection, org: &str, days: i64) -> UaResult<Value> {
         }
     }
     let milestones = milestone_readiness(c, org)?;
-    let ready_unowned = ready_unowned(c, org)?;
+    let (ready_unowned, ready_unowned_blocked) = ready_unowned(c, org)?;
     Ok(json!({
         "as_of": iso(now),
         "stale_days": days,
@@ -988,12 +1004,14 @@ fn health(c: &Connection, org: &str, days: i64) -> UaResult<Value> {
         "milestones_review_ready_unjudged": milestones["review_ready_unjudged"],
         "milestones": milestones,
         "ready_unowned": ready_unowned,
+        "ready_unowned_blocked": ready_unowned_blocked,
     }))
 }
 
 /// Unparked active tasks with prerequisites, all closed, and nobody to move
-/// them: no next owner, no claimant, and a lane that names no agent.
-fn ready_unowned(c: &Connection, org: &str) -> UaResult<i64> {
+/// them: no next owner, no claimant, and a lane that names no agent. Counts
+/// those dispatch would take, and lists the rest with what blocks them.
+fn ready_unowned(c: &Connection, org: &str) -> UaResult<(i64, Vec<Value>)> {
     let sql = if org == ua_core::DEFAULT_ORG {
         "SELECT * FROM tasks WHERE org_id = ?1 AND archived_at IS NULL AND parked_at IS NULL \
          AND status NOT IN ('done','cancelled') \
@@ -1027,7 +1045,18 @@ fn ready_unowned(c: &Connection, org: &str) -> UaResult<i64> {
          AND COALESCE(TRIM(next_owner), '') = '' AND COALESCE(TRIM(claimed_by), '') = ''"
     };
     let rows = task_rows(c, sql, [org])?;
-    Ok(rows.iter().filter(|r| POOL_LANES.contains(&s(r, "lane").unwrap_or("default"))).count() as i64)
+    let (mut ready, mut blocked) = (0, Vec::new());
+    for row in rows.iter().filter(|r| POOL_LANES.contains(&s(r, "lane").unwrap_or("default"))) {
+        match task_runs_block(c, org, int_field(row, "id").unwrap_or_default(), None)? {
+            None => ready += 1,
+            Some(why) => {
+                let mut entry = short(row);
+                entry["reason"] = json!(why);
+                blocked.push(entry);
+            }
+        }
+    }
+    Ok((ready, blocked))
 }
 
 /// Task ids on a milestone's `Gate:` line. The list ends at a newline or a

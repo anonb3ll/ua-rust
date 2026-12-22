@@ -221,6 +221,15 @@ thread, else `created_at`. Live work is never stale and is never parked or
 folded (`task_live`): a live claim, an open or live dispatch run, a pending
 or in-flight delegation, queued or claimed node work.
 
+**Unresolved runs.** Dispatch refuses a task while an earlier run on it may
+still be working ([the runs that block their
+task](dispatch.md#runs-that-block-their-task)). The queue asks the same check
+and shows its answer, which names the run and the way out. Such a task is not
+live, so it still goes stale and `queue_stale` lists it, with the refusal under
+`protected`. `queue_sweep` puts it under `skipped`, and `queue_park` and
+`queue_fold` refuse it (`task_live`), for an operator too: parking would hide
+a task whose process may still run. Resolving the run lifts all of this.
+
 **Who may park.** Park, fold and unpark need a verified caller. A task
 someone holds (a non-empty `claimed_by` or `next_owner`) is parked, folded or
 unparked only by that holder, a lifecycle operator or a human
@@ -243,7 +252,9 @@ approval.
 open task marked `[milestone-review]` whose `Gate:` tasks and prerequisites
 are all done, judged once its notes carry a `VERDICT:` line) and
 `ready_unowned` (tasks whose prerequisites are all closed and that have no
-next owner, claimant or agent lane).
+next owner, claimant or agent lane). A task that would count there but that
+dispatch refuses because of one of its runs is listed under
+`ready_unowned_blocked` instead (`task_id`, `title`, `status`, `reason`).
 
 **Close-on-merge.** A task whose `evidence_ref` names a pull request
 (`https://<host>/<owner>/<name>/pull/<n>` on the configured GitHub host, or
