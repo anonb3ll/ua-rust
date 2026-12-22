@@ -11,16 +11,26 @@
 //! more than 10 live `vault:wikilink` edges AND more than 75% of them, it is
 //! refused (`ingest_failsafe_triggered`) unless `force == true` (in which
 //! case the override is ledgered on `agent.vault.graph_sync_forced`).
+//!
+//! Every sync has two steps (task #3167). *Plan* reads the index, then walks
+//! the vault and reads and hashes notes, with no write transaction open.
+//! *Apply* opens the transaction, checks that the plan still holds, and writes
+//! rows. A plan no longer holds when a note it would index changed on disk
+//! (compared by file metadata, [`FileStamp`]) or when another sync changed the
+//! index ([`IndexSnapshot`]). Apply then writes nothing and the sync plans
+//! again, up to [`SYNC_ATTEMPTS`] times.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
-use std::sync::LazyLock;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 
 use regex::Regex;
+use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use ua_core::{DEFAULT_ORG, UaResult};
+use ua_core::{DEFAULT_ORG, UaError, UaResult};
 use ua_graph::{
     AssertEdgeRequest, AssertedByKind, CycleCheckPolicy, EdgeKind, EdgeState, EnsureNodeRequest, FieldPatch,
     NodeKind, PrincipalId, Provenance, RetractEdgeRequest, SourceKind, UpdateNodeRequest, Visibility,
@@ -31,6 +41,8 @@ use ua_store::graph::{GraphRepo, VisibilityScope};
 use ua_store::kg;
 
 use super::{SEARCH_FILE_MAX_BYTES, Vault, links, read_text_lossy, stem};
+use crate::Hub;
+use crate::families::workspace::beneath;
 
 /// `assertion_scope` stamped on hub-mirrored vault wikilink edges so sync
 /// never clobbers generic caller-asserted `links_to` edges.
@@ -42,7 +54,17 @@ pub const EVENT_VAULT_GRAPH_SYNC_FORCED: &str = "agent.vault.graph_sync_forced";
 
 static H1: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^#\s+(.+?)\s*$").expect("static regex"));
 
-/// Summary returned by [`sync_vault_graph`] and [`sync_vault_note`].
+/// How often a sync plans before it gives up on a vault or index that keeps
+/// changing. Giving up writes nothing, and `vault_query` walks the disk for any
+/// note whose indexed digest is not the one on disk.
+const SYNC_ATTEMPTS: usize = 4;
+
+/// Runs this process's vault syncs one at a time, so they do not invalidate
+/// each other's plans. Correctness does not rest on it: [`IndexSnapshot`]
+/// catches a sync in another process.
+static SYNC_LOCK: Mutex<()> = Mutex::new(());
+
+/// Summary returned by the vault graph syncs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct VaultSyncReport {
     pub notes_seen: usize,
@@ -102,6 +124,7 @@ struct VaultCatalog {
 
 impl VaultCatalog {
     fn scan(v: &Vault) -> Self {
+        probe::hit(&v.root, probe::Stage::DiskRead);
         let mut files = Vec::new();
         let mut by_path_key = HashMap::new();
         let mut by_stem = HashMap::new();
@@ -146,14 +169,116 @@ impl VaultCatalog {
     }
 }
 
+/// Read one note for indexing.
+fn read_for_index(v: &Vault, path: &Path) -> Option<String> {
+    probe::hit(&v.root, probe::Stage::DiskRead);
+    read_text_lossy(&v.root, path, SEARCH_FILE_MAX_BYTES)
+}
+
+/// File metadata that changes when a note is edited or replaced. Taken before
+/// the note is read and compared inside the write transaction, where reading
+/// and hashing the note again would hold the writer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    /// `(inode, ctime seconds, ctime nanoseconds)`: catches an edit that keeps
+    /// the size and restores the modification time.
+    #[cfg(unix)]
+    change: (u64, i64, i64),
+}
+
+impl FileStamp {
+    fn of(v: &Vault, path: &Path) -> Option<Self> {
+        let meta = beneath::open_file(&v.root, path).ok()?.metadata().ok()?;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            change: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.ino(), meta.ctime(), meta.ctime_nsec())
+            },
+        })
+    }
+}
+
+/// The live `vault_note` rows a plan was made against: path to node id and
+/// indexed content digest. Any sync that could make a plan wrong (a note
+/// added, archived or indexed with other content) changes it.
+type IndexSnapshot = BTreeMap<String, (String, Option<String>)>;
+
+/// The content digest stored in a `vault_note` row's `meta_json`.
+pub(crate) fn stored_digest(meta_json: &str) -> Option<String> {
+    serde_json::from_str::<Value>(meta_json)
+        .ok()
+        .and_then(|m| m.get(META_CONTENT_SHA256).and_then(Value::as_str).map(str::to_string))
+}
+
+fn index_snapshot(conn: &Connection) -> UaResult<IndexSnapshot> {
+    Ok(kg::live_vault_note_nodes(conn, DEFAULT_ORG)?
+        .into_iter()
+        .map(|n| (n.external_id, (n.id, stored_digest(&n.meta_json))))
+        .collect())
+}
+
+/// Graph quotas applied to every synced row.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    max_nodes: u64,
+    max_edges: u64,
+    max_live_edges: u64,
+}
+
+impl Limits {
+    fn of(hub: &Hub) -> Self {
+        let cfg = hub.cfg();
+        Self {
+            max_nodes: cfg.graph_max_nodes_per_org,
+            max_edges: cfg.graph_max_edges_per_org,
+            max_live_edges: cfg.graph_max_live_edges_per_node,
+        }
+    }
+}
+
+/// Plan against a fresh [`IndexSnapshot`] and apply in one write transaction,
+/// again while `apply` answers `None` (the plan no longer holds).
+fn plan_and_apply<P>(
+    hub: &Hub,
+    v: &Vault,
+    plan: impl Fn(&IndexSnapshot) -> P,
+    apply: impl Fn(&mut WriteTx<'_>, &P) -> UaResult<Option<VaultSyncReport>>,
+) -> UaResult<VaultSyncReport> {
+    for _ in 0..SYNC_ATTEMPTS {
+        // The index first, the disk second: a sync that commits in between
+        // leaves the snapshot stale, and apply refuses the plan.
+        let seen = hub.db().read(index_snapshot)?;
+        let planned = plan(&seen);
+        probe::hit(&v.root, probe::Stage::Planned);
+        let applied = hub.db().write(|tx| {
+            if index_snapshot(tx)? != seen {
+                return Ok(None);
+            }
+            apply(tx, &planned)
+        })?;
+        if let Some(report) = applied {
+            return Ok(report);
+        }
+    }
+    Err(UaError::conflict("the vault kept changing while it was being indexed; nothing was indexed"))
+}
+
+/// Ensure the live `vault_note` row of `rel_path`. `title: None` means the
+/// title is unknown: an existing label is kept, and a new row is labelled with
+/// its path.
 fn ensure_vault_node(
     tx: &mut WriteTx<'_>,
     rel_path: &str,
-    title: &str,
+    title: Option<&str>,
     content_hash: Option<&str>,
     max_nodes: u64,
     report: &mut VaultSyncReport,
-) -> UaResult<(String, bool)> {
+) -> UaResult<String> {
     let prov = mirror_provenance(rel_path);
     let initial_meta = content_hash.map(|h| json!({ META_CONTENT_SHA256: h }));
     let (node, created) = graph_node_ensure(
@@ -162,7 +287,7 @@ fn ensure_vault_node(
             org_id: DEFAULT_ORG.to_string(),
             kind: NodeKind::VaultNote,
             external_id: rel_path.to_string(),
-            display_label: Some(title.to_string()),
+            display_label: Some(title.unwrap_or(rel_path).to_string()),
             visibility: Visibility::Org,
             team_id: None,
             owner_type: None,
@@ -174,9 +299,9 @@ fn ensure_vault_node(
     )?;
     if created {
         report.nodes_created += 1;
-        return Ok((node.id, true));
+        return Ok(node.id);
     }
-    let label_changed = node.display_label.as_deref() != Some(title);
+    let new_label = title.filter(|t| node.display_label.as_deref() != Some(*t));
     let was_archived = node.archived_at.is_some();
     let updated_meta = match content_hash {
         Some(h) => {
@@ -194,7 +319,7 @@ fn ensure_vault_node(
         }
         None => None,
     };
-    if label_changed || was_archived || updated_meta.is_some() {
+    if new_label.is_some() || was_archived || updated_meta.is_some() {
         graph_node_update(
             tx,
             UpdateNodeRequest {
@@ -206,18 +331,14 @@ fn ensure_vault_node(
                 team_id: FieldPatch::Unchanged,
                 owner_type: FieldPatch::Unchanged,
                 owner_id: FieldPatch::Unchanged,
-                display_label: if label_changed {
-                    FieldPatch::Set(title.to_string())
-                } else {
-                    FieldPatch::Unchanged
-                },
+                display_label: new_label.map_or(FieldPatch::Unchanged, |t| FieldPatch::Set(t.to_string())),
                 meta_json: updated_meta,
                 archived_at: if was_archived { FieldPatch::Clear } else { FieldPatch::Unchanged },
             },
         )?;
         report.nodes_updated += 1;
     }
-    Ok((node.id, false))
+    Ok(node.id)
 }
 
 fn reconcile_outgoing_links(
@@ -225,8 +346,7 @@ fn reconcile_outgoing_links(
     src_rel: &str,
     src_id: &str,
     desired_dst_ids: &BTreeSet<String>,
-    max_edges: u64,
-    max_live_edges: u64,
+    limits: Limits,
     report: &mut VaultSyncReport,
 ) -> UaResult<()> {
     let existing = kg::live_vault_links_from(tx, DEFAULT_ORG, src_id, VAULT_LINK_SCOPE)?;
@@ -248,35 +368,116 @@ fn reconcile_outgoing_links(
         )?;
         report.edges_retracted += 1;
     }
-    let prov = mirror_provenance(src_rel);
     for dst_id in desired_dst_ids {
-        if kept.contains(dst_id) {
-            continue;
+        if !kept.contains(dst_id) {
+            assert_vault_link(tx, src_rel, src_id, dst_id, limits, report)?;
         }
-        assert_edge(
-            tx,
-            AssertEdgeRequest {
-                org_id: DEFAULT_ORG.to_string(),
-                src_id: src_id.to_string(),
-                dst_id: dst_id.clone(),
-                kind: EdgeKind::LinksTo,
-                assertion_scope: VAULT_LINK_SCOPE.to_string(),
-                state: EdgeState::Active,
-                weight: 1.0,
-                provenance: prov.clone(),
-                valid_from: None,
-                valid_to: None,
-                meta_json: None,
-                scope: VisibilityScope::org_only(),
-                generic: false,
-                max_edges_per_org: max_edges,
-                max_live_edges_per_node: max_live_edges,
-                cycle_bounds: CycleCheckPolicy::default(),
-            },
-        )?;
-        report.edges_created += 1;
     }
     Ok(())
+}
+
+fn assert_vault_link(
+    tx: &mut WriteTx<'_>,
+    src_rel: &str,
+    src_id: &str,
+    dst_id: &str,
+    limits: Limits,
+    report: &mut VaultSyncReport,
+) -> UaResult<()> {
+    assert_edge(
+        tx,
+        AssertEdgeRequest {
+            org_id: DEFAULT_ORG.to_string(),
+            src_id: src_id.to_string(),
+            dst_id: dst_id.to_string(),
+            kind: EdgeKind::LinksTo,
+            assertion_scope: VAULT_LINK_SCOPE.to_string(),
+            state: EdgeState::Active,
+            weight: 1.0,
+            provenance: mirror_provenance(src_rel),
+            valid_from: None,
+            valid_to: None,
+            meta_json: None,
+            scope: VisibilityScope::org_only(),
+            generic: false,
+            max_edges_per_org: limits.max_edges,
+            max_live_edges_per_node: limits.max_live_edges,
+            cycle_bounds: CycleCheckPolicy::default(),
+        },
+    )?;
+    report.edges_created += 1;
+    Ok(())
+}
+
+/// Archive a `vault_note` row whose file is gone and retract its
+/// `vault:wikilink` edges.
+fn archive_vault_node(
+    tx: &mut WriteTx<'_>,
+    node_id: &str,
+    now: &str,
+    report: &mut VaultSyncReport,
+) -> UaResult<()> {
+    for edge_id in kg::live_vault_links_touching(tx, DEFAULT_ORG, node_id, VAULT_LINK_SCOPE)? {
+        retract_edge(
+            tx,
+            RetractEdgeRequest {
+                org_id: DEFAULT_ORG.to_string(),
+                edge_id,
+                retractor: PrincipalId::system(),
+                retractor_kind: AssertedByKind::System,
+                valid_to: None,
+                generic: false,
+            },
+        )?;
+        report.edges_retracted += 1;
+    }
+    graph_node_update(
+        tx,
+        UpdateNodeRequest {
+            org_id: DEFAULT_ORG.to_string(),
+            node_id: node_id.to_string(),
+            actor: PrincipalId::system(),
+            actor_kind: AssertedByKind::System,
+            visibility: None,
+            team_id: FieldPatch::Unchanged,
+            owner_type: FieldPatch::Unchanged,
+            owner_id: FieldPatch::Unchanged,
+            display_label: FieldPatch::Unchanged,
+            meta_json: None,
+            archived_at: FieldPatch::Set(now.to_string()),
+        },
+    )?;
+    report.nodes_archived += 1;
+    Ok(())
+}
+
+/// One note as read from disk by a full sync.
+struct ScannedNote {
+    path: PathBuf,
+    stamp: Option<FileStamp>,
+    title: String,
+    digest: String,
+    targets: BTreeSet<String>,
+}
+
+fn scan_vault(v: &Vault) -> BTreeMap<String, ScannedNote> {
+    let catalog = VaultCatalog::scan(v);
+    let mut notes = BTreeMap::new();
+    for (rel, path) in &catalog.files {
+        let stamp = FileStamp::of(v, path);
+        let Some(content) = read_for_index(v, path) else { continue };
+        notes.insert(
+            rel.clone(),
+            ScannedNote {
+                path: path.clone(),
+                stamp,
+                title: note_title(&content, &stem(path)),
+                digest: content_sha256(&content),
+                targets: catalog.resolved_links(rel, &content),
+            },
+        );
+    }
+    notes
 }
 
 /// Full-vault projection of all Markdown notes under `v.root` into
@@ -286,30 +487,22 @@ fn reconcile_outgoing_links(
 /// Runs the `#3119` fail-safe check BEFORE mutating any row: closing more than
 /// 10 and more than 75% of currently live `vault:wikilink` edges is refused
 /// with `ingest_failsafe_triggered` unless `force == true`.
-pub(crate) fn sync_vault_graph(
+///
+/// `Ok(None)`, with nothing written, when a scanned note changed since the scan.
+fn apply_vault_graph(
     tx: &mut WriteTx<'_>,
     v: &Vault,
+    notes_data: &BTreeMap<String, ScannedNote>,
     force: bool,
-    max_nodes: u64,
-    max_edges: u64,
-    max_live_edges: u64,
-) -> UaResult<VaultSyncReport> {
-    let catalog = VaultCatalog::scan(v);
-    let mut notes_data: BTreeMap<String, (String, String, BTreeSet<String>)> = BTreeMap::new();
-    let mut desired_pairs: BTreeSet<(String, String)> = BTreeSet::new();
-
-    for (rel, path) in &catalog.files {
-        let Some(content) = read_text_lossy(&v.root, path, SEARCH_FILE_MAX_BYTES) else {
-            continue;
-        };
-        let title = note_title(&content, &stem(path));
-        let digest = content_sha256(&content);
-        let targets = catalog.resolved_links(rel, &content);
-        for dst in &targets {
-            desired_pairs.insert((rel.clone(), dst.clone()));
-        }
-        notes_data.insert(rel.clone(), (title, digest, targets));
+    limits: Limits,
+) -> UaResult<Option<VaultSyncReport>> {
+    if notes_data.values().any(|n| FileStamp::of(v, &n.path) != n.stamp) {
+        return Ok(None);
     }
+    let desired_pairs: BTreeSet<(&str, &str)> = notes_data
+        .iter()
+        .flat_map(|(rel, n)| n.targets.iter().map(move |dst| (rel.as_str(), dst.as_str())))
+        .collect();
 
     // Read existing live nodes & edges to evaluate `#3119` fail-safe BEFORE any write.
     let existing_nodes = kg::live_vault_note_nodes(tx, DEFAULT_ORG)?;
@@ -319,7 +512,7 @@ pub(crate) fn sync_vault_graph(
     let closing_count = live_edges
         .iter()
         .filter(|(_, src_id, dst_id)| match (path_by_id.get(src_id), path_by_id.get(dst_id)) {
-            (Some(s), Some(d)) => !desired_pairs.contains(&(s.clone(), d.clone())),
+            (Some(s), Some(d)) => !desired_pairs.contains(&(s.as_str(), d.as_str())),
             _ => true,
         })
         .count();
@@ -342,8 +535,9 @@ pub(crate) fn sync_vault_graph(
 
     // 1. Ensure/update every live vault note node.
     let mut id_by_path: HashMap<String, String> = HashMap::with_capacity(notes_data.len());
-    for (rel, (title, digest, _)) in &notes_data {
-        let (node_id, _) = ensure_vault_node(tx, rel, title, Some(digest.as_str()), max_nodes, &mut report)?;
+    for (rel, note) in notes_data {
+        let node_id =
+            ensure_vault_node(tx, rel, Some(&note.title), Some(&note.digest), limits.max_nodes, &mut report)?;
         id_by_path.insert(rel.clone(), node_id);
     }
 
@@ -354,195 +548,158 @@ pub(crate) fn sync_vault_graph(
         if notes_data.contains_key(ext) {
             continue;
         }
-        for edge_id in kg::live_vault_links_touching(tx, DEFAULT_ORG, node_id, VAULT_LINK_SCOPE)? {
-            retract_edge(
-                tx,
-                RetractEdgeRequest {
-                    org_id: DEFAULT_ORG.to_string(),
-                    edge_id,
-                    retractor: PrincipalId::system(),
-                    retractor_kind: AssertedByKind::System,
-                    valid_to: None,
-                    generic: false,
-                },
-            )?;
-            report.edges_retracted += 1;
-        }
-        graph_node_update(
-            tx,
-            UpdateNodeRequest {
-                org_id: DEFAULT_ORG.to_string(),
-                node_id: node_id.clone(),
-                actor: PrincipalId::system(),
-                actor_kind: AssertedByKind::System,
-                visibility: None,
-                team_id: FieldPatch::Unchanged,
-                owner_type: FieldPatch::Unchanged,
-                owner_id: FieldPatch::Unchanged,
-                display_label: FieldPatch::Unchanged,
-                meta_json: None,
-                archived_at: FieldPatch::Set(now.clone()),
-            },
-        )?;
-        report.nodes_archived += 1;
+        archive_vault_node(tx, node_id, &now, &mut report)?;
     }
 
     // 3. Reconcile outgoing `links_to` edges for every live note.
-    for (rel, (_, _, targets)) in &notes_data {
+    for (rel, note) in notes_data {
         let Some(src_id) = id_by_path.get(rel) else { continue };
-        let dst_ids: BTreeSet<String> = targets.iter().filter_map(|t| id_by_path.get(t).cloned()).collect();
-        reconcile_outgoing_links(tx, rel, src_id, &dst_ids, max_edges, max_live_edges, &mut report)?;
+        let dst_ids: BTreeSet<String> =
+            note.targets.iter().filter_map(|t| id_by_path.get(t).cloned()).collect();
+        reconcile_outgoing_links(tx, rel, src_id, &dst_ids, limits, &mut report)?;
     }
 
-    Ok(report)
+    Ok(Some(report))
+}
+
+/// What one written note needs in the index, read from disk before the write
+/// transaction opens.
+struct NotePlan {
+    path: PathBuf,
+    stamp: Option<FileStamp>,
+    title: String,
+    digest: String,
+    /// Resolved link targets with their titles; `None` when this caller may
+    /// not read the target or it cannot be read.
+    targets: Vec<(String, Option<String>)>,
+    /// `(path, node id)` of indexed notes that link here, collected when this
+    /// note's incoming links have not been indexed yet.
+    backlinks: Vec<(String, String)>,
+}
+
+fn plan_note(v: &Vault, rel_path: &str, seen: &IndexSnapshot) -> Option<NotePlan> {
+    let path = v.resolve(rel_path).ok()?;
+    let stamp = FileStamp::of(v, &path);
+    let content = read_for_index(v, &path)?;
+    let catalog = VaultCatalog::scan(v);
+    let targets = catalog
+        .resolved_links(rel_path, &content)
+        .into_iter()
+        .map(|dst| {
+            let title =
+                v.resolve(&dst).ok().and_then(|p| read_for_index(v, &p).map(|c| note_title(&c, &stem(&p))));
+            (dst, title)
+        })
+        .collect();
+    // A live row without a digest is a stub made by a note that links here:
+    // the other notes that link here were never wired to it.
+    let is_new = seen.get(rel_path).is_none_or(|(_, digest)| digest.is_none());
+    let mut backlinks = Vec::new();
+    if is_new {
+        for (other_rel, (other_id, _)) in seen {
+            if other_rel == rel_path {
+                continue;
+            }
+            let Ok(other_path) = v.resolve(other_rel) else { continue };
+            let Some(other) = read_for_index(v, &other_path) else { continue };
+            if catalog.resolved_links(other_rel, &other).contains(rel_path) {
+                backlinks.push((other_rel.clone(), other_id.clone()));
+            }
+        }
+    }
+    Some(NotePlan {
+        title: note_title(&content, &stem(&path)),
+        digest: content_sha256(&content),
+        path,
+        stamp,
+        targets,
+        backlinks,
+    })
+}
+
+/// `Ok(false)`, with nothing written, when the note changed since the plan.
+fn apply_note(
+    tx: &mut WriteTx<'_>,
+    v: &Vault,
+    rel_path: &str,
+    plan: &NotePlan,
+    limits: Limits,
+    report: &mut VaultSyncReport,
+) -> UaResult<bool> {
+    if FileStamp::of(v, &plan.path) != plan.stamp {
+        return Ok(false);
+    }
+    report.notes_seen = 1;
+    let src_id =
+        ensure_vault_node(tx, rel_path, Some(&plan.title), Some(&plan.digest), limits.max_nodes, report)?;
+    let mut dst_ids = BTreeSet::new();
+    for (dst_rel, dst_title) in &plan.targets {
+        // Pass `None` for `content_hash`: only stamp a target's digest when its
+        // own outgoing links have been reconciled, so an externally created
+        // target stub never tricks `vault_query` into trusting an incomplete index.
+        dst_ids.insert(ensure_vault_node(tx, dst_rel, dst_title.as_deref(), None, limits.max_nodes, report)?);
+    }
+    reconcile_outgoing_links(tx, rel_path, &src_id, &dst_ids, limits, report)?;
+    for (other_rel, other_id) in &plan.backlinks {
+        let wired = kg::live_vault_links_from(tx, DEFAULT_ORG, other_id, VAULT_LINK_SCOPE)?
+            .iter()
+            .any(|(_, dst)| dst == &src_id);
+        if !wired {
+            assert_vault_link(tx, other_rel, other_id, &src_id, limits, report)?;
+        }
+    }
+    Ok(true)
+}
+
+/// Sync `rel_path`, first archiving the row of `moved_from`, in one write
+/// transaction. The caller holds [`SYNC_LOCK`].
+fn sync_note(hub: &Hub, v: &Vault, rel_path: &str, moved_from: Option<&str>) -> UaResult<VaultSyncReport> {
+    let limits = Limits::of(hub);
+    plan_and_apply(
+        hub,
+        v,
+        |seen| {
+            let old_id = moved_from.and_then(|src| seen.get(src)).map(|(id, _)| id.clone());
+            (old_id, plan_note(v, rel_path, seen))
+        },
+        |tx, (old_id, note)| {
+            let mut report = VaultSyncReport::default();
+            // The note goes first: it may find the plan stale, and nothing
+            // may be written by then.
+            if let Some(note) = note
+                && !apply_note(tx, v, rel_path, note, limits, &mut report)?
+            {
+                return Ok(None);
+            }
+            if let Some(id) = old_id {
+                archive_vault_node(tx, id, &ua_core::time::now(), &mut report)?;
+            }
+            Ok(Some(report))
+        },
+    )
 }
 
 /// Incremental graph sync for one written vault note (`vault_write` /
 /// `vault_journal`): ensures the note's `vault_note` node and its resolved
 /// outgoing `links_to` targets, reconciles its outgoing `vault:wikilink`
-/// edges, and when a brand-new note is created, wires any already-indexed
-/// notes on disk that link to it.
-pub(crate) fn sync_vault_note(
-    tx: &mut WriteTx<'_>,
-    v: &Vault,
-    rel_path: &str,
-    max_nodes: u64,
-    max_edges: u64,
-    max_live_edges: u64,
-) -> UaResult<VaultSyncReport> {
-    let mut report = VaultSyncReport::default();
-    let Ok(full) = v.resolve(rel_path) else { return Ok(report) };
-    let Some(content) = read_text_lossy(&v.root, &full, SEARCH_FILE_MAX_BYTES) else {
-        return Ok(report);
-    };
-    let catalog = VaultCatalog::scan(v);
-    let title = note_title(&content, &stem(&full));
-    let digest = content_sha256(&content);
-    report.notes_seen = 1;
-
-    let (src_id, created) =
-        ensure_vault_node(tx, rel_path, &title, Some(digest.as_str()), max_nodes, &mut report)?;
-    let targets = catalog.resolved_links(rel_path, &content);
-    let mut dst_ids = BTreeSet::new();
-    for dst_rel in &targets {
-        let dst_title = v
-            .resolve(dst_rel)
-            .ok()
-            .and_then(|p| {
-                read_text_lossy(&v.root, &p, SEARCH_FILE_MAX_BYTES).map(|c| note_title(&c, &stem(&p)))
-            })
-            .unwrap_or_else(|| dst_rel.clone());
-        // Pass `None` for `content_hash`: only stamp a target's digest when its
-        // own outgoing links have been reconciled, so an externally created
-        // target stub never tricks `vault_query` into trusting an incomplete index.
-        let (dst_id, _) = ensure_vault_node(tx, dst_rel, &dst_title, None, max_nodes, &mut report)?;
-        dst_ids.insert(dst_id);
-    }
-    reconcile_outgoing_links(tx, rel_path, &src_id, &dst_ids, max_edges, max_live_edges, &mut report)?;
-
-    // When a brand-new vault note appears, wire any already-indexed vault notes
-    // on disk that already carried a `[[wikilink]]` pointing to it.
-    if created {
-        let existing_nodes = kg::live_vault_note_nodes(tx, DEFAULT_ORG)?;
-        for other in existing_nodes {
-            let (other_id, other_rel) = (other.id, other.external_id);
-            if other_rel == rel_path {
-                continue;
-            }
-            let Ok(other_path) = v.resolve(&other_rel) else { continue };
-            let Some(other_content) = read_text_lossy(&v.root, &other_path, SEARCH_FILE_MAX_BYTES) else {
-                continue;
-            };
-            let other_targets = catalog.resolved_links(&other_rel, &other_content);
-            if other_targets.contains(rel_path) {
-                let existing_out = kg::live_vault_links_from(tx, DEFAULT_ORG, &other_id, VAULT_LINK_SCOPE)?;
-                if !existing_out.iter().any(|(_, dst)| dst == &src_id) {
-                    assert_edge(
-                        tx,
-                        AssertEdgeRequest {
-                            org_id: DEFAULT_ORG.to_string(),
-                            src_id: other_id,
-                            dst_id: src_id.clone(),
-                            kind: EdgeKind::LinksTo,
-                            assertion_scope: VAULT_LINK_SCOPE.to_string(),
-                            state: EdgeState::Active,
-                            weight: 1.0,
-                            provenance: mirror_provenance(&other_rel),
-                            valid_from: None,
-                            valid_to: None,
-                            meta_json: None,
-                            scope: VisibilityScope::org_only(),
-                            generic: false,
-                            max_edges_per_org: max_edges,
-                            max_live_edges_per_node: max_live_edges,
-                            cycle_bounds: CycleCheckPolicy::default(),
-                        },
-                    )?;
-                    report.edges_created += 1;
-                }
-            }
-        }
-    }
-
-    Ok(report)
+/// edges, and when the note is new to the index, wires any already-indexed
+/// notes on disk that link to it. Blocking.
+pub(crate) fn sync_vault_note(hub: &Hub, v: &Vault, rel_path: &str) -> UaResult<VaultSyncReport> {
+    let _guard = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    sync_note(hub, v, rel_path, None)
 }
 
 /// Incremental graph sync after `vault_move(source -> destination)`: archives
 /// the old `vault_note` node, retracts its `vault:wikilink` edges, and syncs
-/// `destination`.
+/// `destination`. Blocking.
 pub(crate) fn sync_vault_move(
-    tx: &mut WriteTx<'_>,
+    hub: &Hub,
     v: &Vault,
     source_rel: &str,
     dest_rel: &str,
-    max_nodes: u64,
-    max_edges: u64,
-    max_live_edges: u64,
 ) -> UaResult<VaultSyncReport> {
-    let mut report = VaultSyncReport::default();
-    if let Some(old) =
-        kg::live_vault_note_nodes(tx, DEFAULT_ORG)?.into_iter().find(|n| n.external_id == source_rel)
-    {
-        let old_id = old.id;
-        for edge_id in kg::live_vault_links_touching(tx, DEFAULT_ORG, &old_id, VAULT_LINK_SCOPE)? {
-            retract_edge(
-                tx,
-                RetractEdgeRequest {
-                    org_id: DEFAULT_ORG.to_string(),
-                    edge_id,
-                    retractor: PrincipalId::system(),
-                    retractor_kind: AssertedByKind::System,
-                    valid_to: None,
-                    generic: false,
-                },
-            )?;
-            report.edges_retracted += 1;
-        }
-        graph_node_update(
-            tx,
-            UpdateNodeRequest {
-                org_id: DEFAULT_ORG.to_string(),
-                node_id: old_id,
-                actor: PrincipalId::system(),
-                actor_kind: AssertedByKind::System,
-                visibility: None,
-                team_id: FieldPatch::Unchanged,
-                owner_type: FieldPatch::Unchanged,
-                owner_id: FieldPatch::Unchanged,
-                display_label: FieldPatch::Unchanged,
-                meta_json: None,
-                archived_at: FieldPatch::Set(ua_core::time::now()),
-            },
-        )?;
-        report.nodes_archived += 1;
-    }
-    let sub = sync_vault_note(tx, v, dest_rel, max_nodes, max_edges, max_live_edges)?;
-    report.notes_seen += sub.notes_seen;
-    report.nodes_created += sub.nodes_created;
-    report.nodes_updated += sub.nodes_updated;
-    report.edges_created += sub.edges_created;
-    report.edges_retracted += sub.edges_retracted;
-    Ok(report)
+    let _guard = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    sync_note(hub, v, dest_rel, Some(source_rel))
 }
 
 /// Public entry point for full-vault graph sync against `hub`'s configured
@@ -583,10 +740,9 @@ pub fn sync_vault_for_hub(
             DEFAULT_ORG,
         ),
     };
-    let max_nodes = cfg.graph_max_nodes_per_org;
-    let max_edges = cfg.graph_max_edges_per_org;
-    let max_live = cfg.graph_max_live_edges_per_node;
-    hub.db().write(|tx| sync_vault_graph(tx, &v, force, max_nodes, max_edges, max_live))
+    let limits = Limits::of(hub);
+    let _guard = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    plan_and_apply(hub, &v, |_| scan_vault(&v), |tx, notes| apply_vault_graph(tx, &v, notes, force, limits))
 }
 
 /// Read Markdown notes from the configured vault for KG episode ingestion
@@ -661,9 +817,287 @@ pub(crate) fn read_vault_notes_for_kg(
     Ok(out)
 }
 
+/// Test-only hook at the points where a sync reads the vault and where its
+/// plan is ready; compiled to nothing outside tests.
+mod probe {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Stage {
+        /// About to walk the vault or read a note.
+        DiskRead,
+        /// The plan is made and the write transaction is not open yet.
+        Planned,
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(super) fn hit(_root: &std::path::Path, _stage: Stage) {}
+
+    #[cfg(test)]
+    pub(super) use hooks::{hit, on};
+
+    #[cfg(test)]
+    mod hooks {
+        use std::collections::HashMap;
+        use std::path::{Path, PathBuf};
+        use std::sync::{Arc, LazyLock, Mutex};
+
+        use super::Stage;
+
+        type Hook = Arc<dyn Fn(Stage) + Send + Sync>;
+        /// Keyed by vault root: syncs run on blocking threads and tests in parallel.
+        static HOOKS: LazyLock<Mutex<HashMap<PathBuf, Hook>>> = LazyLock::new(Default::default);
+
+        pub(in super::super) fn on(root: &Path, hook: impl Fn(Stage) + Send + Sync + 'static) {
+            HOOKS.lock().unwrap().insert(root.to_path_buf(), Arc::new(hook));
+        }
+
+        pub(in super::super) fn hit(root: &Path, stage: Stage) {
+            let hook = HOOKS.lock().unwrap().get(root).cloned();
+            if let Some(hook) = hook {
+                hook(stage);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::note_title;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use serde_json::{Value, json};
+    use ua_core::{ActorKind, Caller, Config, Profile, identity::Transport};
+
+    use super::probe::{self, Stage};
+    use super::*;
+
+    fn caller(kind: ActorKind, profile: Profile, label: &str) -> Caller {
+        Caller {
+            label: label.into(),
+            kind,
+            profile,
+            enforce_profile: true,
+            session_key: Some("s1".into()),
+            transport: Transport::Mcp,
+            org_id: DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
+        }
+    }
+
+    fn builder() -> Caller {
+        caller(ActorKind::Agent, Profile::Developer, "builder-1")
+    }
+
+    fn operator() -> Caller {
+        caller(ActorKind::Human, Profile::Coordinator, "operator")
+    }
+
+    struct T {
+        hub: Hub,
+        reg: crate::Registry,
+        root: PathBuf,
+        _dirs: (tempfile::TempDir, tempfile::TempDir),
+    }
+
+    impl T {
+        fn new() -> Self {
+            Self::with_db(|_| ua_store::Db::open_in_memory(&crate::schema_parts()).unwrap())
+        }
+
+        fn with_db(open: impl FnOnce(&Path) -> ua_store::Db) -> Self {
+            let (vault, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let root = vault.path().canonicalize().unwrap();
+            let mut cfg = Config::for_home(home.path().to_path_buf());
+            cfg.human_identities = vec!["operator".into()];
+            cfg.vault_path = Some(root.clone());
+            let hub = Hub::new(cfg, open(home.path()));
+            Self { hub, reg: crate::builtin_registry(), root, _dirs: (vault, home) }
+        }
+
+        fn put(&self, rel: &str, text: &str) {
+            let p = self.root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+
+        async fn ok(&self, who: &Caller, tool: &str, args: Value) -> Value {
+            self.reg.call(&self.hub, who, tool, args).await.unwrap_or_else(|e| panic!("{tool}: {e}"))
+        }
+
+        async fn write(&self, rel: &str, text: &str) {
+            self.ok(&builder(), "vault_write", json!({"path": rel, "content": text})).await;
+        }
+
+        fn snapshot(&self) -> IndexSnapshot {
+            self.hub.db().read(index_snapshot).unwrap()
+        }
+
+        /// Paths `rel` links to in the index.
+        fn links_from(&self, rel: &str) -> Vec<String> {
+            let seen = self.snapshot();
+            let edges = self
+                .hub
+                .db()
+                .read(|c| kg::live_vault_links_from(c, DEFAULT_ORG, &seen[rel].0, VAULT_LINK_SCOPE))
+                .unwrap();
+            let mut out: Vec<String> = edges
+                .iter()
+                .map(|(_, dst)| seen.iter().find(|(_, (id, _))| id == dst).unwrap().0.clone())
+                .collect();
+            out.sort();
+            out
+        }
+
+        fn vault(&self) -> Vault {
+            Vault {
+                root: self.root.clone(),
+                write_dirs: self.hub.cfg().vault_write_dirs.clone(),
+                inbox: String::new(),
+                caller: builder(),
+                operator: false,
+            }
+        }
+    }
+
+    /// Run `f` the first time a sync of `t`'s vault has its plan ready.
+    fn once_planned(t: &T, f: impl Fn() + Send + Sync + 'static) {
+        let calls = AtomicUsize::new(0);
+        probe::on(&t.root, move |stage| {
+            if stage == Stage::Planned && calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                f();
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn no_sync_reads_the_vault_while_a_write_transaction_is_open() {
+        // On a database file, so a second connection can ask SQLite whether a
+        // write transaction is open.
+        let mut db = PathBuf::new();
+        let t = T::with_db(|home| {
+            db = home.join("hub.sqlite");
+            ua_store::Db::open(&db, &crate::schema_parts()).unwrap()
+        });
+        let reads = Arc::new(AtomicUsize::new(0));
+        let blocked = Arc::new(AtomicUsize::new(0));
+        let (r, b) = (reads.clone(), blocked.clone());
+        probe::on(&t.root, move |stage| {
+            if stage == Stage::DiskRead {
+                r.fetch_add(1, Ordering::SeqCst);
+                // SQLite grants the write lock at once, or some transaction holds it.
+                let c = Connection::open(&db).unwrap();
+                c.busy_timeout(std::time::Duration::ZERO).unwrap();
+                if c.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").is_err() {
+                    b.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        let check = |what: &str| {
+            assert!(reads.swap(0, Ordering::SeqCst) > 0, "{what} read no note: the hook is not wired");
+            assert_eq!(blocked.load(Ordering::SeqCst), 0, "{what} read the vault inside a write transaction");
+        };
+
+        t.write("Wiki/A.md", "# A\nSee [[B]].\n").await;
+        check("vault_write");
+        // B is new and A links to it: every indexed note is read.
+        t.write("Wiki/B.md", "# B\n").await;
+        check("vault_write of a new note");
+        assert_eq!(t.links_from("Wiki/A.md"), ["Wiki/B.md"]);
+        t.ok(&builder(), "vault_journal", json!({"entry": "noted", "agent": "builder-1"})).await;
+        check("vault_journal");
+        t.ok(&operator(), "vault_move", json!({"source": "Wiki/B.md", "destination": "Wiki/C.md"})).await;
+        check("vault_move");
+        sync_vault_for_hub(&t.hub, &operator(), false).unwrap();
+        check("full sync");
+    }
+
+    #[tokio::test]
+    async fn a_note_changed_between_scan_and_write_is_indexed_as_it_is_on_disk() {
+        let t = T::new();
+        t.write("Wiki/Old.md", "# Old\n").await;
+        t.write("Wiki/New.md", "# New\n").await;
+
+        // Same length, so the size alone does not give the edit away.
+        let after = "# B\nSee [[New]].\n";
+        let note = t.root.join("Wiki/Note.md");
+        once_planned(&t, move || std::fs::write(&note, after).unwrap());
+        t.write("Wiki/Note.md", "# A\nSee [[Old]].\n").await;
+        assert_eq!(t.snapshot()["Wiki/Note.md"].1.as_deref(), Some(content_sha256(after).as_str()));
+        assert_eq!(t.links_from("Wiki/Note.md"), ["Wiki/New.md"]);
+
+        // The full sync too.
+        let last = "# C\nSee [[Old]].\n";
+        let note = t.root.join("Wiki/Note.md");
+        once_planned(&t, move || std::fs::write(&note, last).unwrap());
+        sync_vault_for_hub(&t.hub, &operator(), false).unwrap();
+        assert_eq!(t.snapshot()["Wiki/Note.md"].1.as_deref(), Some(content_sha256(last).as_str()));
+        assert_eq!(t.links_from("Wiki/Note.md"), ["Wiki/Old.md"]);
+    }
+
+    #[tokio::test]
+    async fn a_note_that_never_settles_is_not_indexed() {
+        let t = T::new();
+        let (note, n) = (t.root.join("Wiki/Note.md"), AtomicUsize::new(0));
+        probe::on(&t.root, move |stage| {
+            if stage == Stage::Planned {
+                let i = n.fetch_add(1, Ordering::SeqCst);
+                std::fs::write(&note, format!("# Edit {i}\n{}\n", "x".repeat(i))).unwrap();
+            }
+        });
+        t.put("Wiki/Note.md", "# Note\n");
+        let err = sync_vault_note(&t.hub, &t.vault(), "Wiki/Note.md").unwrap_err();
+        assert_eq!(err.code(), "conflict");
+        assert!(t.snapshot().is_empty());
+    }
+
+    /// Another process may sync between this one's scan and its write. Here it
+    /// indexes `B`, which did not exist when the scan of `A` ran, so `A`'s
+    /// link to it would be lost under a digest that says `A` is current.
+    #[tokio::test]
+    async fn a_sync_committed_between_scan_and_write_is_not_overwritten() {
+        let t = T::new();
+        t.put("Wiki/A.md", "# A\nSee [[B]].\n");
+        let (hub, v, b) = (t.hub.clone(), t.vault(), t.root.join("Wiki/B.md"));
+        once_planned(&t, move || {
+            std::fs::write(&b, "# B\n").unwrap();
+            // Without SYNC_LOCK, which another process would not share.
+            sync_note(&hub, &v, "Wiki/B.md", None).unwrap();
+        });
+        sync_vault_note(&t.hub, &t.vault(), "Wiki/A.md").unwrap();
+        assert_eq!(t.links_from("Wiki/A.md"), ["Wiki/B.md"]);
+    }
+
+    /// `B` is first indexed as the target of `C`'s link, without its own
+    /// content. `A` was indexed before `B` existed and links to it too.
+    #[tokio::test]
+    async fn syncing_a_note_first_indexed_as_a_link_target_wires_its_other_backlinks() {
+        let t = T::new();
+        t.write("Wiki/A.md", "# A\nSee [[B]].\n").await;
+        t.put("Wiki/B.md", "# B\n");
+        t.write("Wiki/C.md", "# C\nSee [[B]].\n").await;
+        t.write("Wiki/B.md", "# B\nNow written.\n").await;
+        assert_eq!(t.links_from("Wiki/A.md"), ["Wiki/B.md"]);
+    }
+
+    #[tokio::test]
+    async fn a_curator_write_keeps_the_label_of_a_target_it_cannot_read() {
+        let t = T::new();
+        let curator = caller(ActorKind::Agent, Profile::RemoteVaultCurator, "curator-1");
+        t.put("Projects/Plan.md", "# Launch plan\n");
+        t.write("Wiki/Seed.md", "# Seed\nSee [[Plan]].\n").await;
+        let label = || -> Option<String> {
+            let rows = t.hub.db().read(|c| kg::live_vault_note_nodes(c, DEFAULT_ORG)).unwrap();
+            rows.into_iter().find(|n| n.external_id == "Projects/Plan.md").unwrap().display_label
+        };
+        assert_eq!(label().as_deref(), Some("Launch plan"));
+
+        t.ok(&curator, "vault_write", json!({"path": "Wiki/Page.md", "content": "# Page\nSee [[Plan]].\n"}))
+            .await;
+        assert_eq!(t.links_from("Wiki/Page.md"), ["Projects/Plan.md"]);
+        assert_eq!(label().as_deref(), Some("Launch plan"));
+    }
 
     #[test]
     fn note_title_truncates_multibyte_utf8_within_display_label_byte_limit() {
