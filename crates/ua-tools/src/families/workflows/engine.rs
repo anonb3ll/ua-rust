@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 use ua_core::{Caller, Config, UaError, UaResult};
 use ua_store::workflows::{
     self as store, AcquireLease, BeginAttempt, CheckpointRow, FinishRun, MarkOutcomeUnknown, NewRun,
-    SettleStep,
+    RecordSkip, SettleStep, SkipRow,
 };
 
 use crate::approvals::{self, GateOutcome};
@@ -131,6 +131,19 @@ pub(crate) fn is_ulid(s: &str) -> bool {
 // ---------------------------------------------------------------------------
 // Definitions
 
+/// Structured condition on a direct dependency (`docs/workflow-graph.md` §5).
+///
+/// The only override of failed-need / skipped-need propagation: when `step`
+/// reaches `is` (`done | failed | skipped`) and all other direct needs are
+/// `done`, the step runs; otherwise it is persisted as skipped with
+/// `reason = 'condition'`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WhenDef {
+    pub step: String,
+    pub is: String,
+}
+
 /// One step of a definition.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StepDef {
@@ -153,6 +166,10 @@ pub(crate) struct StepDef {
     /// stable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_failure: Option<String>,
+    /// Optional structured condition on one direct dependency. Omitted when
+    /// absent so linear and C3a/C3b resume digests stay stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<WhenDef>,
 }
 
 impl StepDef {
@@ -165,11 +182,21 @@ impl StepDef {
             gate: None,
             needs: vec![],
             on_failure: None,
+            when: None,
         }
     }
 
     pub(crate) fn local(name: &str, args: Value) -> Self {
-        Self { name: name.into(), tool: None, args, retries: 0, gate: None, needs: vec![], on_failure: None }
+        Self {
+            name: name.into(),
+            tool: None,
+            args,
+            retries: 0,
+            gate: None,
+            needs: vec![],
+            on_failure: None,
+            when: None,
+        }
     }
 
     pub(crate) fn gated(mut self, gate: &str) -> Self {
@@ -247,6 +274,7 @@ impl Definition {
         }
         // Earlier-only edges give us the transitive closure in one pass.
         let mut ancestors: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let mut continues: BTreeMap<&str, bool> = BTreeMap::new();
         for (i, step) in self.steps.iter().enumerate() {
             if !NAME_RE.is_match(&step.name) {
                 return Err(UaError::invalid(format!("workflow {name:?} step {i} needs a valid `name`")));
@@ -312,6 +340,27 @@ impl Definition {
                 reachable.insert(need.as_str());
                 reachable.extend(prior.iter().copied());
             }
+            if let Some(when) = &step.when {
+                if !matches!(when.is.as_str(), "done" | "failed" | "skipped") {
+                    return Err(UaError::invalid(format!(
+                        "workflow {name:?} step {:?}: when.is must be \"done\", \"failed\", or \"skipped\", got {:?}",
+                        step.name, when.is
+                    )));
+                }
+                if !direct.contains(when.step.as_str()) {
+                    return Err(UaError::invalid(format!(
+                        "workflow {name:?} step {:?}: when.step {:?} must name a direct dependency of this step",
+                        step.name, when.step
+                    )));
+                }
+                if when.is == "failed" && !continues.get(when.step.as_str()).copied().unwrap_or(false) {
+                    return Err(UaError::invalid(format!(
+                        "workflow {name:?} step {:?}: when {{ step: {:?}, is: \"failed\" }} requires step {:?} \
+                         to declare on_failure: continue",
+                        step.name, when.step, when.step
+                    )));
+                }
+            }
             for path in placeholders(&step.args) {
                 let mut parts = path.split('.');
                 match (parts.next(), parts.next()) {
@@ -332,6 +381,7 @@ impl Definition {
                     step.name
                 )));
             }
+            continues.insert(step.name.as_str(), step.continues_on_failure());
         }
         Ok(())
     }
@@ -374,6 +424,8 @@ struct RawStep {
     needs: Vec<String>,
     #[serde(default)]
     on_failure: Option<String>,
+    #[serde(default)]
+    when: Option<WhenDef>,
 }
 
 pub(crate) fn check_name(name: &str) -> UaResult<()> {
@@ -438,6 +490,7 @@ fn parse_definition(name: &str, text: &str) -> UaResult<Definition> {
                     Some("stop") | None => None,
                     _ => s.on_failure,
                 },
+                when: s.when,
             })
             .collect(),
     };
@@ -647,6 +700,9 @@ pub(crate) struct Report {
     pub error: Option<String>,
     /// One entry per step that has a checkpoint, in definition order.
     pub steps: Vec<Value>,
+    /// One entry per persisted skipped step, in definition order (omitted from
+    /// JSON reports when empty for linear parity).
+    pub skips: Vec<Value>,
     /// Outputs of `done` steps by step name.
     pub outputs: Map<String, Value>,
     pub approval_id: Option<i64>,
@@ -702,6 +758,20 @@ fn step_reports_from(
         steps.push(entry);
     }
     (steps, outputs)
+}
+
+fn skip_reports_from(skips: &BTreeMap<(String, i64), SkipRow>, def: &Definition) -> Vec<Value> {
+    let mut out = Vec::new();
+    for step in &def.steps {
+        if let Some(sk) = skips.get(&(step.name.clone(), 0)) {
+            out.push(json!({
+                "name": sk.step_name,
+                "reason": sk.reason,
+                "created_at": sk.created_at,
+            }));
+        }
+    }
+    out
 }
 
 fn lease_deadline() -> String {
@@ -792,23 +862,135 @@ pub(crate) async fn execute(hub: &Hub, caller: &Caller, run: &RunRow, def: &Defi
     }
 }
 
-/// The lowest definition index whose needs are all `done` and which has not
-/// already completed or failed in this pass. Deterministic ready-set
-/// scheduling: one executor, definition order (docs/workflow-graph.md §4).
-fn next_ready(
-    def: &Definition,
-    done: &BTreeSet<String>,
-    failed_this_pass: &BTreeSet<String>,
-) -> Option<usize> {
+/// Terminal outcome of a step within the current pass or restored from durable
+/// state (`workflow_checkpoints` / `workflow_node_skips` / reconciled failed
+/// attempts). `indeterminate` counts as `Failed` for propagation and `when`
+/// evaluation (`docs/workflow-graph.md` §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepTerminal {
+    Done,
+    Failed,
+    Skipped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepDecision {
+    Waiting,
+    Ready,
+    Skip(&'static str),
+}
+
+/// Decide whether step `idx` (not yet in `terminals`) is waiting on an
+/// undecided direct need, ready to execute, or decidably skipped
+/// (`docs/workflow-graph.md` §§4-5).
+fn decide_step(def: &Definition, idx: usize, terminals: &BTreeMap<String, StepTerminal>) -> StepDecision {
+    let step = &def.steps[idx];
+    let needs = def.needs(idx);
+    if !needs.iter().all(|n| terminals.contains_key(n)) {
+        return StepDecision::Waiting;
+    }
+    match &step.when {
+        None => {
+            if needs.iter().any(|n| terminals.get(n) == Some(&StepTerminal::Failed)) {
+                StepDecision::Skip("need_failed")
+            } else if needs.iter().any(|n| terminals.get(n) == Some(&StepTerminal::Skipped)) {
+                StepDecision::Skip("need_skipped")
+            } else {
+                StepDecision::Ready
+            }
+        }
+        Some(when) => {
+            // Any *other* direct need (`!= when.step`) that failed or was
+            // skipped propagates before `when` is evaluated (§5).
+            if needs
+                .iter()
+                .filter(|n| n.as_str() != when.step.as_str())
+                .any(|n| terminals.get(n) == Some(&StepTerminal::Failed))
+            {
+                return StepDecision::Skip("need_failed");
+            }
+            if needs
+                .iter()
+                .filter(|n| n.as_str() != when.step.as_str())
+                .any(|n| terminals.get(n) == Some(&StepTerminal::Skipped))
+            {
+                return StepDecision::Skip("need_skipped");
+            }
+            let target = terminals.get(&when.step).copied();
+            let matched = matches!(
+                (when.is.as_str(), target),
+                ("done", Some(StepTerminal::Done))
+                    | ("failed", Some(StepTerminal::Failed))
+                    | ("skipped", Some(StepTerminal::Skipped))
+            );
+            if matched { StepDecision::Ready } else { StepDecision::Skip("condition") }
+        }
+    }
+}
+
+/// The lowest definition index that is decidably ready to execute and has not
+/// yet reached a terminal state. Deterministic ready-set scheduling: one
+/// executor, definition order (`docs/workflow-graph.md` §4).
+fn next_ready(def: &Definition, terminals: &BTreeMap<String, StepTerminal>) -> Option<usize> {
     def.steps
         .iter()
         .enumerate()
         .find(|(i, step)| {
-            !done.contains(&step.name)
-                && !failed_this_pass.contains(&step.name)
-                && def.needs(*i).iter().all(|need| done.contains(need))
+            !terminals.contains_key(&step.name) && decide_step(def, *i, terminals) == StepDecision::Ready
         })
         .map(|(i, _)| i)
+}
+
+/// Persist all decidable skips in definition order to a fixed point before
+/// selecting the next runnable step (`docs/workflow-graph.md` §4).
+/// Returns `Ok(false)` when the lease was lost without recording the skip.
+async fn drain_skips(
+    hub: &Hub,
+    caller: &Caller,
+    run: &RunRow,
+    def: &Definition,
+    token: &str,
+    terminals: &mut BTreeMap<String, StepTerminal>,
+) -> UaResult<bool> {
+    loop {
+        let mut progressed = false;
+        for (i, step) in def.steps.iter().enumerate() {
+            if terminals.contains_key(&step.name) {
+                continue;
+            }
+            if let StepDecision::Skip(reason) = decide_step(def, i, terminals) {
+                let (org, rid, tok, deadline) =
+                    (run.org_id.clone(), run.run_id.clone(), token.to_string(), lease_deadline());
+                let (sname, label) = (step.name.clone(), caller.label.clone());
+                let recorded = hub
+                    .db()
+                    .write_async(move |tx| {
+                        store::record_skip(
+                            tx,
+                            &RecordSkip {
+                                org_id: &org,
+                                run_id: &rid,
+                                lease_token: &tok,
+                                lease_expires_at: &deadline,
+                                step_name: &sname,
+                                iteration: 0,
+                                reason,
+                                originator: &label,
+                            },
+                        )
+                    })
+                    .await?;
+                if !recorded {
+                    return Ok(false);
+                }
+                terminals.insert(step.name.clone(), StepTerminal::Skipped);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            return Ok(true);
+        }
+    }
 }
 
 async fn finished_report(
@@ -820,11 +1002,14 @@ async fn finished_report(
     duplicate: bool,
 ) -> UaResult<Report> {
     let (rid, d, org) = (run.run_id.clone(), def.clone(), run.org_id.clone());
-    let (steps, outputs) = hub
+    let (steps, skips, outputs) = hub
         .db()
         .read_async(move |c| {
             let latest = store::latest_checkpoints(c, &org, &rid)?;
-            Ok(step_reports_from(&latest, &d))
+            let skip_rows = store::list_skips(c, &org, &rid)?;
+            let (steps, outputs) = step_reports_from(&latest, &d);
+            let skips = skip_reports_from(&skip_rows, &d);
+            Ok((steps, skips, outputs))
         })
         .await?;
     Ok(Report {
@@ -832,6 +1017,7 @@ async fn finished_report(
         status: status.into(),
         error,
         steps,
+        skips,
         outputs,
         duplicate,
         ..Report::default()
@@ -1038,6 +1224,8 @@ struct ResumeState {
     latest: BTreeMap<String, CheckpointRow>,
     done: BTreeSet<String>,
     done_outputs: Map<String, Value>,
+    /// Persisted skips (`workflow_node_skips` for `iteration = 0`).
+    skips: BTreeSet<String>,
     /// Pre-existing terminal failures (`reconciled_outcome = 'failed'`, or an
     /// `on_failure: continue` failure/indeterminate step that already has a
     /// downstream skip or compensating step recorded).
@@ -1051,11 +1239,14 @@ async fn load_resume_state(hub: &Hub, run: &RunRow, def: &Definition) -> UaResul
             let latest = store::latest_checkpoints(c, &org, &rid)?;
             let (_, done_outputs) = step_reports_from(&latest, &def_clone);
             let done: BTreeSet<String> = done_outputs.keys().cloned().collect();
+            let skip_rows = store::list_skips(c, &org, &rid)?;
+            let skips: BTreeSet<String> =
+                skip_rows.into_keys().filter(|(_, iter)| *iter == 0).map(|(name, _)| name).collect();
             let reconciled_failed = store::reconciled_failed_steps(c, &org, &rid)?;
 
             let mut terminal_failed: BTreeMap<String, (&'static str, String)> = BTreeMap::new();
             for step in &def_clone.steps {
-                if done.contains(&step.name) {
+                if done.contains(&step.name) || skips.contains(&step.name) {
                     continue;
                 }
                 if let Some(note) = reconciled_failed.get(&step.name) {
@@ -1093,7 +1284,7 @@ async fn load_resume_state(hub: &Hub, run: &RunRow, def: &Definition) -> UaResul
                 }
             }
 
-            Ok(ResumeState { latest, done, done_outputs, terminal_failed })
+            Ok(ResumeState { latest, done, done_outputs, skips, terminal_failed })
         })
         .await
 }
@@ -1106,7 +1297,13 @@ async fn run_steps(
     token: &str,
 ) -> UaResult<Report> {
     let resume = load_resume_state(hub, run, def).await?;
-    let mut done = resume.done;
+    let mut terminals: BTreeMap<String, StepTerminal> = BTreeMap::new();
+    for name in &resume.done {
+        terminals.insert(name.clone(), StepTerminal::Done);
+    }
+    for name in &resume.skips {
+        terminals.entry(name.clone()).or_insert(StepTerminal::Skipped);
+    }
     let mut steps_scope = Map::new();
     for (name, out) in &resume.done_outputs {
         steps_scope.insert(name.clone(), as_scope_value(out));
@@ -1119,17 +1316,16 @@ async fn run_steps(
     let mut error = None;
     let mut approval_id = None;
     let mut pending_step = None;
-    let mut failed_this_pass: BTreeSet<String> = BTreeSet::new();
 
     // Terminal-failure precedence (§4 & §5c): initialize final_status/error
     // from the earliest pre-existing terminal failure so finishing independent
-    // branches can never flip the run back to `done`. If any pre-existing
-    // terminal failure has `on_failure: stop`, halt immediately without
-    // running further steps.
+    // branches or compensating steps can never flip the run back to `done`. If
+    // any pre-existing terminal failure has `on_failure: stop`, halt
+    // immediately without running further steps.
     let mut stop_immediately = false;
     for step in &def.steps {
         if let Some((st, err)) = resume.terminal_failed.get(&step.name) {
-            failed_this_pass.insert(step.name.clone());
+            terminals.insert(step.name.clone(), StepTerminal::Failed);
             if final_status == "done" {
                 final_status = *st;
                 error = Some(err.clone());
@@ -1140,140 +1336,17 @@ async fn run_steps(
         }
     }
 
-    while !stop_immediately && let Some(idx) = next_ready(def, &done, &failed_this_pass) {
-        let step = &def.steps[idx];
-        let args = match substitute(&step.args, &scope) {
-            Ok(a) => a,
-            Err(e) => {
-                let result = (Outcome::Failed(e.to_string()), 0);
-                let cp = StepCheckpoint {
-                    token,
-                    idx,
-                    step,
-                    result: &result,
-                    next_step: idx as i64,
-                    attempt_id: None,
-                };
-                if !checkpoint(hub, caller, run, &cp).await? {
-                    return lease_lost_report(hub, run, def).await;
-                }
-                if step.continues_on_failure() {
-                    failed_this_pass.insert(step.name.clone());
-                    if final_status == "done" {
-                        final_status = "failed";
-                        error = Some(e.to_string());
-                    }
-                    continue;
-                }
-                final_status = "failed";
-                error = Some(e.to_string());
-                break;
+    if !stop_immediately {
+        loop {
+            if !drain_skips(hub, caller, run, def, token, &mut terminals).await? {
+                return lease_lost_report(hub, run, def).await;
             }
-        };
-
-        let tool_meta = step.tool.as_deref().map(|t| {
-            let def = registry().get(t);
-            let read_only = def.is_some_and(|d| d.read_only);
-            let idempotency_arg = def.and_then(|d| d.idempotency_arg);
-            (t, read_only, idempotency_arg)
-        });
-
-        let (result, attempt_id) = match tool_meta {
-            // Local step or read-only tool: no write-ahead attempt row.
-            None | Some((_, true, _)) => (run_non_mutating(hub, caller, run, step, args).await, None),
-            // State-changing tool: two-transaction lease-fenced G4 protocol.
-            Some((tool_name, false, idempotency_arg)) => {
-                let (final_args, idem_key) =
-                    prepare_step_args(args.clone(), idempotency_arg, &run.run_id, &step.name, 0);
-                let args_digest = sha256_hex(&ua_core::canonical::to_string(&final_args));
-                let (org, rid, sname) = (run.org_id.clone(), run.run_id.clone(), step.name.clone());
-                let open =
-                    hub.db().read_async(move |c| store::open_attempt(c, &org, &rid, &sname, 0)).await?;
-
-                let supersede_id = match open {
-                    None => None,
-                    Some(att)
-                        if idempotency_arg.is_some()
-                            && att.status != "outcome_unknown"
-                            && idem_key.is_some()
-                            && att.idempotency_key == idem_key
-                            && att.args_digest == args_digest =>
-                    {
-                        // Case A: deterministic replay with identical key & args.
-                        Some(att.id)
-                    }
-                    Some(att) => {
-                        // Case B: non-idempotent tool, mismatched args_digest,
-                        // or already `outcome_unknown` — fail closed until
-                        // explicitly reconciled via `workflow_step_reconcile`.
-                        let reason = if att.status == "started" {
-                            let msg = if idempotency_arg.is_some() && att.args_digest != args_digest {
-                                format!(
-                                    "step_outcome_unknown: prior attempt of {tool_name} did not settle and \
-                                     its arguments changed before resume; verify its effects and call \
-                                     workflow_step_reconcile before resuming"
-                                )
-                            } else {
-                                format!(
-                                    "step_outcome_unknown: prior attempt of {tool_name} did not settle \
-                                     before crash or lease expiry; verify its effects and call \
-                                     workflow_step_reconcile before resuming"
-                                )
-                            };
-                            let (org, rid, tok, deadline) =
-                                (run.org_id.clone(), run.run_id.clone(), token.to_string(), lease_deadline());
-                            let (sname, tname, label, err_copy) =
-                                (step.name.clone(), tool_name.to_string(), caller.label.clone(), msg.clone());
-                            let marked = hub
-                                .db()
-                                .write_async(move |tx| {
-                                    store::mark_attempt_outcome_unknown(
-                                        tx,
-                                        &MarkOutcomeUnknown {
-                                            org_id: &org,
-                                            run_id: &rid,
-                                            lease_token: &tok,
-                                            lease_expires_at: &deadline,
-                                            next_step: idx as i64,
-                                            step_index: idx as i64,
-                                            step_name: &sname,
-                                            iteration: 0,
-                                            tool: &tname,
-                                            attempts: att.attempt,
-                                            attempt_id: att.id,
-                                            error: &err_copy,
-                                            originator: &label,
-                                        },
-                                    )
-                                })
-                                .await?;
-                            if !marked {
-                                return lease_lost_report(hub, run, def).await;
-                            }
-                            msg
-                        } else {
-                            resume.latest.get(&step.name).and_then(|cp| cp.error.clone()).unwrap_or_else(
-                                || {
-                                    format!(
-                                        "step_outcome_unknown: step {:?} ({tool_name}) has an unresolved \
-                                         {:?} attempt; call workflow_step_reconcile before resuming",
-                                        step.name, att.status
-                                    )
-                                },
-                            )
-                        };
-                        final_status = "indeterminate";
-                        code = Some("step_outcome_unknown".into());
-                        error = Some(reason);
-                        break;
-                    }
-                };
-
-                // Approval gate runs BEFORE Tx 1 so pending/denied gates never
-                // create an `outcome_unknown` blocker, and Case A replay after
-                // a consumed one-time pass parks a fresh approval.
-                if let Some(stopped) = evaluate_step_gate(hub, caller, run, step, &args).await {
-                    let result = (stopped, 0);
+            let Some(idx) = next_ready(def, &terminals) else { break };
+            let step = &def.steps[idx];
+            let args = match substitute(&step.args, &scope) {
+                Ok(a) => a,
+                Err(e) => {
+                    let result = (Outcome::Failed(e.to_string()), 0);
                     let cp = StepCheckpoint {
                         token,
                         idx,
@@ -1285,116 +1358,253 @@ async fn run_steps(
                     if !checkpoint(hub, caller, run, &cp).await? {
                         return lease_lost_report(hub, run, def).await;
                     }
-                    match result.0 {
-                        Outcome::Pending { approval_id: id, error: e } => {
-                            final_status = "pending-approval";
-                            approval_id = Some(id);
-                            pending_step = Some(step.name.clone());
-                            error = Some(e);
+                    if step.continues_on_failure() {
+                        terminals.insert(step.name.clone(), StepTerminal::Failed);
+                        if final_status == "done" {
+                            final_status = "failed";
+                            error = Some(e.to_string());
                         }
-                        Outcome::Denied { code: c, error: e } => {
-                            final_status = "denied";
-                            code = Some(c);
-                            error = Some(e);
+                        continue;
+                    }
+                    final_status = "failed";
+                    error = Some(e.to_string());
+                    break;
+                }
+            };
+
+            let tool_meta = step.tool.as_deref().map(|t| {
+                let def = registry().get(t);
+                let read_only = def.is_some_and(|d| d.read_only);
+                let idempotency_arg = def.and_then(|d| d.idempotency_arg);
+                (t, read_only, idempotency_arg)
+            });
+
+            let (result, attempt_id) = match tool_meta {
+                // Local step or read-only tool: no write-ahead attempt row.
+                None | Some((_, true, _)) => (run_non_mutating(hub, caller, run, step, args).await, None),
+                // State-changing tool: two-transaction lease-fenced G4 protocol.
+                Some((tool_name, false, idempotency_arg)) => {
+                    let (final_args, idem_key) =
+                        prepare_step_args(args.clone(), idempotency_arg, &run.run_id, &step.name, 0);
+                    let args_digest = sha256_hex(&ua_core::canonical::to_string(&final_args));
+                    let (org, rid, sname) = (run.org_id.clone(), run.run_id.clone(), step.name.clone());
+                    let open =
+                        hub.db().read_async(move |c| store::open_attempt(c, &org, &rid, &sname, 0)).await?;
+
+                    let supersede_id = match open {
+                        None => None,
+                        Some(att)
+                            if idempotency_arg.is_some()
+                                && att.status != "outcome_unknown"
+                                && idem_key.is_some()
+                                && att.idempotency_key == idem_key
+                                && att.args_digest == args_digest =>
+                        {
+                            // Case A: deterministic replay with identical key & args.
+                            Some(att.id)
                         }
-                        Outcome::Failed(e) | Outcome::Indeterminate(e) => {
+                        Some(att) => {
+                            // Case B: non-idempotent tool, mismatched args_digest,
+                            // or already `outcome_unknown` — fail closed until
+                            // explicitly reconciled via `workflow_step_reconcile`.
+                            let reason = if att.status == "started" {
+                                let msg = if idempotency_arg.is_some() && att.args_digest != args_digest {
+                                    format!(
+                                        "step_outcome_unknown: prior attempt of {tool_name} did not settle and \
+                                     its arguments changed before resume; verify its effects and call \
+                                     workflow_step_reconcile before resuming"
+                                    )
+                                } else {
+                                    format!(
+                                        "step_outcome_unknown: prior attempt of {tool_name} did not settle \
+                                     before crash or lease expiry; verify its effects and call \
+                                     workflow_step_reconcile before resuming"
+                                    )
+                                };
+                                let (org, rid, tok, deadline) = (
+                                    run.org_id.clone(),
+                                    run.run_id.clone(),
+                                    token.to_string(),
+                                    lease_deadline(),
+                                );
+                                let (sname, tname, label, err_copy) = (
+                                    step.name.clone(),
+                                    tool_name.to_string(),
+                                    caller.label.clone(),
+                                    msg.clone(),
+                                );
+                                let marked = hub
+                                    .db()
+                                    .write_async(move |tx| {
+                                        store::mark_attempt_outcome_unknown(
+                                            tx,
+                                            &MarkOutcomeUnknown {
+                                                org_id: &org,
+                                                run_id: &rid,
+                                                lease_token: &tok,
+                                                lease_expires_at: &deadline,
+                                                next_step: idx as i64,
+                                                step_index: idx as i64,
+                                                step_name: &sname,
+                                                iteration: 0,
+                                                tool: &tname,
+                                                attempts: att.attempt,
+                                                attempt_id: att.id,
+                                                error: &err_copy,
+                                                originator: &label,
+                                            },
+                                        )
+                                    })
+                                    .await?;
+                                if !marked {
+                                    return lease_lost_report(hub, run, def).await;
+                                }
+                                msg
+                            } else {
+                                resume.latest.get(&step.name).and_then(|cp| cp.error.clone()).unwrap_or_else(
+                                    || {
+                                        format!(
+                                            "step_outcome_unknown: step {:?} ({tool_name}) has an unresolved \
+                                         {:?} attempt; call workflow_step_reconcile before resuming",
+                                            step.name, att.status
+                                        )
+                                    },
+                                )
+                            };
+                            final_status = "indeterminate";
+                            code = Some("step_outcome_unknown".into());
+                            error = Some(reason);
+                            break;
+                        }
+                    };
+
+                    // Approval gate runs BEFORE Tx 1 so pending/denied gates never
+                    // create an `outcome_unknown` blocker, and Case A replay after
+                    // a consumed one-time pass parks a fresh approval.
+                    if let Some(stopped) = evaluate_step_gate(hub, caller, run, step, &args).await {
+                        let result = (stopped, 0);
+                        let cp = StepCheckpoint {
+                            token,
+                            idx,
+                            step,
+                            result: &result,
+                            next_step: idx as i64,
+                            attempt_id: None,
+                        };
+                        if !checkpoint(hub, caller, run, &cp).await? {
+                            return lease_lost_report(hub, run, def).await;
+                        }
+                        match result.0 {
+                            Outcome::Pending { approval_id: id, error: e } => {
+                                final_status = "pending-approval";
+                                approval_id = Some(id);
+                                pending_step = Some(step.name.clone());
+                                error = Some(e);
+                            }
+                            Outcome::Denied { code: c, error: e } => {
+                                final_status = "denied";
+                                code = Some(c);
+                                error = Some(e);
+                            }
+                            Outcome::Failed(e) | Outcome::Indeterminate(e) => {
+                                final_status = "failed";
+                                error = Some(e);
+                            }
+                            Outcome::Done(_) => {}
+                        }
+                        break;
+                    }
+
+                    // Tx 1: write-ahead attempt row (lease-fenced, superseding any
+                    // prior Case A attempt atomically).
+                    let (org, rid, tok, deadline) =
+                        (run.org_id.clone(), run.run_id.clone(), token.to_string(), lease_deadline());
+                    let (sname, tname, key_copy, digest_copy) =
+                        (step.name.clone(), tool_name.to_string(), idem_key.clone(), args_digest.clone());
+                    let began = hub
+                        .db()
+                        .write_async(move |tx| {
+                            store::begin_step_attempt(
+                                tx,
+                                &BeginAttempt {
+                                    org_id: &org,
+                                    run_id: &rid,
+                                    lease_token: &tok,
+                                    lease_expires_at: &deadline,
+                                    step_name: &sname,
+                                    iteration: 0,
+                                    tool: &tname,
+                                    idempotency_key: key_copy.as_deref(),
+                                    args_digest: &digest_copy,
+                                    supersede_attempt_id: supersede_id,
+                                },
+                            )
+                        })
+                        .await?;
+                    let Some(aid) = began else {
+                        return lease_lost_report(hub, run, def).await;
+                    };
+
+                    // Execute the tool call, then settle in Tx 2 below.
+                    let res = run_mutating_call(hub, caller, tool_name, final_args).await;
+                    (res, Some(aid))
+                }
+            };
+
+            let next_step = if matches!(result.0, Outcome::Done(_)) {
+                let mut after = terminals.clone();
+                after.insert(step.name.clone(), StepTerminal::Done);
+                next_ready(def, &after).map_or(def.steps.len() as i64, |i| i as i64)
+            } else {
+                idx as i64
+            };
+            let cp = StepCheckpoint { token, idx, step, result: &result, next_step, attempt_id };
+            if !checkpoint(hub, caller, run, &cp).await? {
+                return lease_lost_report(hub, run, def).await;
+            }
+            match result.0 {
+                Outcome::Done(v) => {
+                    scope["steps"][&step.name] = as_scope_value(&v);
+                    terminals.insert(step.name.clone(), StepTerminal::Done);
+                }
+                Outcome::Pending { approval_id: id, error: e } => {
+                    final_status = "pending-approval";
+                    approval_id = Some(id);
+                    pending_step = Some(step.name.clone());
+                    error = Some(e);
+                    break;
+                }
+                Outcome::Denied { code: c, error: e } => {
+                    final_status = "denied";
+                    code = Some(c);
+                    error = Some(e);
+                    break;
+                }
+                Outcome::Failed(e) => {
+                    if step.continues_on_failure() {
+                        terminals.insert(step.name.clone(), StepTerminal::Failed);
+                        if final_status == "done" {
                             final_status = "failed";
                             error = Some(e);
                         }
-                        Outcome::Done(_) => {}
-                    }
-                    break;
-                }
-
-                // Tx 1: write-ahead attempt row (lease-fenced, superseding any
-                // prior Case A attempt atomically).
-                let (org, rid, tok, deadline) =
-                    (run.org_id.clone(), run.run_id.clone(), token.to_string(), lease_deadline());
-                let (sname, tname, key_copy, digest_copy) =
-                    (step.name.clone(), tool_name.to_string(), idem_key.clone(), args_digest.clone());
-                let began = hub
-                    .db()
-                    .write_async(move |tx| {
-                        store::begin_step_attempt(
-                            tx,
-                            &BeginAttempt {
-                                org_id: &org,
-                                run_id: &rid,
-                                lease_token: &tok,
-                                lease_expires_at: &deadline,
-                                step_name: &sname,
-                                iteration: 0,
-                                tool: &tname,
-                                idempotency_key: key_copy.as_deref(),
-                                args_digest: &digest_copy,
-                                supersede_attempt_id: supersede_id,
-                            },
-                        )
-                    })
-                    .await?;
-                let Some(aid) = began else {
-                    return lease_lost_report(hub, run, def).await;
-                };
-
-                // Execute the tool call, then settle in Tx 2 below.
-                let res = run_mutating_call(hub, caller, tool_name, final_args).await;
-                (res, Some(aid))
-            }
-        };
-
-        let next_step = if matches!(result.0, Outcome::Done(_)) {
-            let mut done_after = done.clone();
-            done_after.insert(step.name.clone());
-            next_ready(def, &done_after, &failed_this_pass).map_or(def.steps.len() as i64, |i| i as i64)
-        } else {
-            idx as i64
-        };
-        let cp = StepCheckpoint { token, idx, step, result: &result, next_step, attempt_id };
-        if !checkpoint(hub, caller, run, &cp).await? {
-            return lease_lost_report(hub, run, def).await;
-        }
-        match result.0 {
-            Outcome::Done(v) => {
-                scope["steps"][&step.name] = as_scope_value(&v);
-                done.insert(step.name.clone());
-            }
-            Outcome::Pending { approval_id: id, error: e } => {
-                final_status = "pending-approval";
-                approval_id = Some(id);
-                pending_step = Some(step.name.clone());
-                error = Some(e);
-                break;
-            }
-            Outcome::Denied { code: c, error: e } => {
-                final_status = "denied";
-                code = Some(c);
-                error = Some(e);
-                break;
-            }
-            Outcome::Failed(e) => {
-                if step.continues_on_failure() {
-                    failed_this_pass.insert(step.name.clone());
-                    if final_status == "done" {
+                    } else {
                         final_status = "failed";
                         error = Some(e);
+                        break;
                     }
-                } else {
-                    final_status = "failed";
-                    error = Some(e);
-                    break;
                 }
-            }
-            Outcome::Indeterminate(e) => {
-                if step.continues_on_failure() {
-                    failed_this_pass.insert(step.name.clone());
-                    if final_status == "done" {
+                Outcome::Indeterminate(e) => {
+                    if step.continues_on_failure() {
+                        terminals.insert(step.name.clone(), StepTerminal::Failed);
+                        if final_status == "done" {
+                            final_status = "indeterminate";
+                            error = Some(e);
+                        }
+                    } else {
                         final_status = "indeterminate";
                         error = Some(e);
+                        break;
                     }
-                } else {
-                    final_status = "indeterminate";
-                    error = Some(e);
-                    break;
                 }
             }
         }
@@ -1659,5 +1869,83 @@ steps:
         let e = super::super::run_as(&hub, &caller, "org-b", "vet", Map::new()).await.unwrap_err();
         assert!(e.to_string().contains("refusing to run it"), "{e}");
         assert_eq!(count("SELECT COUNT(*) FROM workflow_runs").unwrap(), 1);
+    }
+
+    #[test]
+    fn when_validation_and_digest_stability() {
+        let base = r#"
+steps:
+  - { name: root, tool: task_list }
+  - { name: check, tool: task_list, needs: [root], on_failure: continue }
+  - { name: recover, tool: task_list, needs: [check] }
+"#;
+        let with_when = base.replace(
+            "name: recover, tool: task_list, needs: [check]",
+            "name: recover, tool: task_list, needs: [check], when: { step: check, is: failed }",
+        );
+        let d_base = parse_definition("w", base).unwrap();
+        let d_when = parse_definition("w", &with_when).unwrap();
+        assert_ne!(d_base.digest(), d_when.digest(), "non-absent when must alter the digest");
+        assert_eq!(d_when.steps[2].when, Some(WhenDef { step: "check".into(), is: "failed".into() }));
+
+        // `when.is == "done"` and `"skipped"` do not require `on_failure: continue`.
+        let done_ok = r#"
+steps:
+  - { name: check, tool: task_list }
+  - { name: post, tool: task_list, needs: [check], when: { step: check, is: done } }
+  - { name: on_skip, tool: task_list, needs: [post], when: { step: post, is: skipped } }
+"#;
+        parse_definition("w", done_ok).unwrap();
+
+        // Invalid `when.is` refused.
+        let bad_is = with_when.replace("is: failed", "is: indeterminate");
+        assert!(parse_definition("w", &bad_is).unwrap_err().to_string().contains("when.is"));
+
+        // Transitive-only `when.step` refused (must be a direct dependency).
+        let transitive = with_when.replace("step: check, is: failed", "step: root, is: done");
+        assert!(parse_definition("w", &transitive).unwrap_err().to_string().contains("direct dependency"));
+
+        // `is: failed` without `on_failure: continue` on `when.step` refused.
+        let no_continue = with_when.replace(", on_failure: continue", "");
+        assert!(
+            parse_definition("w", &no_continue).unwrap_err().to_string().contains("on_failure: continue")
+        );
+
+        // Unknown field inside `when` refused (`deny_unknown_fields`).
+        let extra = with_when.replace("is: failed", "is: failed, extra: 1");
+        assert!(parse_definition("w", &extra).is_err());
+    }
+
+    #[test]
+    fn decide_step_propagates_and_evaluates_when() {
+        let yaml = r#"
+steps:
+  - { name: a, tool: task_list, on_failure: continue }
+  - { name: b, tool: task_list, needs: [a], on_failure: continue }
+  - { name: plain, tool: task_list, needs: [b] }
+  - { name: on_fail, tool: task_list, needs: [b], when: { step: b, is: failed } }
+  - { name: on_done, tool: task_list, needs: [b], when: { step: b, is: done } }
+  - { name: on_skip, tool: task_list, needs: [plain], when: { step: plain, is: skipped } }
+  - { name: multi, tool: task_list, needs: [a, plain], when: { step: plain, is: skipped } }
+"#;
+        let def = parse_definition("dec", yaml).unwrap();
+        let mut t: BTreeMap<String, StepTerminal> = BTreeMap::new();
+        assert_eq!(decide_step(&def, 0, &t), StepDecision::Ready);
+        assert_eq!(decide_step(&def, 1, &t), StepDecision::Waiting);
+
+        t.insert("a".into(), StepTerminal::Done);
+        t.insert("b".into(), StepTerminal::Failed);
+        assert_eq!(decide_step(&def, 2, &t), StepDecision::Skip("need_failed"));
+        assert_eq!(decide_step(&def, 3, &t), StepDecision::Ready);
+        assert_eq!(decide_step(&def, 4, &t), StepDecision::Skip("condition"));
+        assert_eq!(decide_step(&def, 5, &t), StepDecision::Waiting);
+
+        t.insert("plain".into(), StepTerminal::Skipped);
+        assert_eq!(decide_step(&def, 5, &t), StepDecision::Ready);
+        assert_eq!(decide_step(&def, 6, &t), StepDecision::Ready);
+
+        // If the OTHER direct need (`a != when.step`) failed, propagation wins before `when`.
+        t.insert("a".into(), StepTerminal::Failed);
+        assert_eq!(decide_step(&def, 6, &t), StepDecision::Skip("need_failed"));
     }
 }

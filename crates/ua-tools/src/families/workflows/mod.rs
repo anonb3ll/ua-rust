@@ -208,6 +208,9 @@ pub(crate) fn report_json(workflow: &str, report: &engine::Report, resumed: bool
         "resumed": resumed,
         "duplicate": report.duplicate,
     });
+    if !report.skips.is_empty() {
+        out["skips"] = json!(report.skips);
+    }
     if let Some(e) = &report.error {
         out["error"] = json!(e);
     }

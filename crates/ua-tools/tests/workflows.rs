@@ -1275,3 +1275,299 @@ async fn langgraph_authority_binds_principal_id_on_start_and_resume_refuses_unve
         "expected owner-changed lapse, got {r_lapse}"
     );
 }
+
+/// C3c Slice 2: persisted `workflow_node_skips` (`need_failed`, `need_skipped`,
+/// `condition`), `when` override (`is: failed`, `is: skipped`, `is: done`),
+/// report `skips` in definition order (omitted when empty for linear parity),
+/// and stored-vs-derived consistency check (`docs/workflow-graph.md` §§4-5, 9).
+#[tokio::test]
+async fn c3c_when_override_persisted_skips_and_consistency_check() {
+    let h = H::new();
+    let b = agent("builder-1");
+
+    // 1. Linear workflow with no skips omits `skips` from JSON report (byte-for-byte parity).
+    h.def("linear-no-skips", "steps:\n  - { name: list, tool: task_list }\n");
+    let lin = h.ok(&b, "workflow_run", json!({ "name": "linear-no-skips" })).await;
+    assert_eq!(lin["status"], "done", "{lin}");
+    assert!(lin.get("skips").is_none(), "linear report with no skips must omit `skips`: {lin}");
+
+    // 2. Branching graph exercising `need_failed`, `need_skipped`, `condition`,
+    //    `when: { is: failed }` compensating step, and `when: { is: skipped }` override.
+    h.def(
+        "c3c-when-graph",
+        r#"
+steps:
+  - { name: start, tool: task_add, args: { title: start } }
+  - name: bad
+    tool: task_list
+    needs: [start]
+    on_failure: continue
+    args: { not_a_field: true }
+  - { name: indep, tool: task_add, needs: [start], args: { title: indep } }
+  - { name: dep, tool: task_add, needs: [bad], args: { title: dep-never } }
+  - { name: dep_chain, tool: task_add, needs: [dep], args: { title: chain-never } }
+  - name: cond_done
+    tool: task_add
+    needs: [bad]
+    when: { step: bad, is: done }
+    args: { title: cond-done-never }
+  - name: rollback
+    tool: task_add
+    needs: [bad]
+    on_failure: continue
+    when: { step: bad, is: failed }
+    args: { title: rollback-ran }
+  - name: after_skip
+    tool: task_add
+    needs: [dep]
+    when: { step: dep, is: skipped }
+    args: { title: after-skip-ran }
+  - name: after_rollback_fail
+    tool: task_add
+    needs: [rollback]
+    when: { step: rollback, is: failed }
+    args: { title: after-rollback-fail-never }
+"#,
+    );
+
+    let out = h.ok(&b, "workflow_run", json!({ "name": "c3c-when-graph" })).await;
+    assert_eq!(out["status"], "failed", "{out}");
+    let run_id = out["run_id"].as_str().unwrap().to_string();
+
+    let steps: Vec<(&str, &str)> = out["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["name"].as_str().unwrap(), s["status"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        steps,
+        vec![
+            ("start", "done"),
+            ("bad", "failed"),
+            ("indep", "done"),
+            ("rollback", "done"),
+            ("after_skip", "done"),
+        ],
+        "{out}"
+    );
+    assert_eq!(h.task_count().await, 4, "start, indep, rollback, and after_skip must run");
+
+    let skips: Vec<(&str, &str)> = out["skips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["name"].as_str().unwrap(), s["reason"].as_str().unwrap()))
+        .collect();
+    let expected_skips = vec![
+        ("dep", "need_failed"),
+        ("dep_chain", "need_skipped"),
+        ("cond_done", "condition"),
+        ("after_rollback_fail", "condition"),
+    ];
+    assert_eq!(skips, expected_skips, "{out}");
+
+    // Stored `workflow_node_skips` agrees with expected derivation from `(definition, checkpoints)`.
+    let stored: Vec<(String, String)> = h
+        .hub
+        .db()
+        .read({
+            let rid = run_id.clone();
+            move |c| {
+                let mut stmt = c.prepare(
+                    "SELECT step_name, reason FROM workflow_node_skips \
+                     WHERE org_id = 'default' AND run_id = ?1 ORDER BY step_name",
+                )?;
+                let rows =
+                    stmt.query_map([&rid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            }
+        })
+        .unwrap();
+    let mut expected_sorted: Vec<(String, String)> =
+        expected_skips.iter().map(|(s, r)| ((*s).to_string(), (*r).to_string())).collect();
+    expected_sorted.sort();
+    assert_eq!(stored, expected_sorted);
+
+    // Exactly 4 `agent.workflow.step_skipped` ledger events, one per skip.
+    let skip_events = || -> i64 {
+        h.hub
+            .db()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM event_log WHERE org_id = 'default' AND channel = 'agent.workflow.step_skipped'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+    };
+    assert_eq!(skip_events(), 4);
+
+    // Resuming the already-settled failed run does NOT retry `bad` (terminal due
+    // to downstream skips/compensating steps) and emits zero duplicate skip events.
+    let resumed =
+        h.ok(&b, "workflow_run", json!({ "name": "c3c-when-graph", "run_id": run_id, "resume": true })).await;
+    assert_eq!(resumed["status"], "failed", "{resumed}");
+    assert_eq!(h.task_count().await, 4);
+    assert_eq!(skip_events(), 4, "resume must not duplicate agent.workflow.step_skipped events");
+    let bad_checkpoints: i64 = h
+        .hub
+        .db()
+        .read({
+            let rid = run_id.clone();
+            move |c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM workflow_checkpoints WHERE run_id = ?1 AND step_name = 'bad'",
+                    [&rid],
+                    |r| r.get(0),
+                )?)
+            }
+        })
+        .unwrap();
+    assert_eq!(bad_checkpoints, 1, "terminally failed step must never be retried on resume");
+}
+
+/// C3c Slice 2 resume-after-failure consistency: an `on_failure: continue`
+/// step fails and causes a downstream skip before an independent branch parks
+/// on approval. After approval and resume, the failed step is NOT retried, the
+/// independent branch completes, and the run still ends `failed` (never `done`).
+#[tokio::test]
+async fn c3c_resume_after_continue_failure_with_persisted_skip_preserves_failed_status() {
+    let h = H::with(|c| c.approval_tools = vec!["task_add".into()]);
+    let b = agent("builder-1");
+    let op = human();
+    h.def(
+        "c3c-resume-consistency",
+        r#"
+steps:
+  - { name: start, tool: task_list }
+  - name: bad
+    tool: task_list
+    needs: [start]
+    on_failure: continue
+    args: { not_a_field: true }
+  - { name: dep, tool: task_list, needs: [bad] }
+  - { name: gated_indep, tool: task_add, needs: [start], args: { title: indep-after-approval } }
+"#,
+    );
+
+    let first = h.ok(&b, "workflow_run", json!({ "name": "c3c-resume-consistency" })).await;
+    assert_eq!(first["status"], "pending-approval", "{first}");
+    let run_id = first["run_id"].as_str().unwrap().to_string();
+    let approval_id = first["approval_id"].as_i64().unwrap();
+    assert_eq!(
+        first["skips"].as_array().unwrap().len(),
+        1,
+        "dep skip must be persisted before gated_indep parks: {first}"
+    );
+    assert_eq!(first["skips"][0]["name"], "dep");
+    assert_eq!(first["skips"][0]["reason"], "need_failed");
+
+    h.ok(&op, "approval_resolve", json!({ "id": approval_id, "decision": "approve" })).await;
+    let second = h
+        .ok(&b, "workflow_run", json!({ "name": "c3c-resume-consistency", "run_id": run_id, "resume": true }))
+        .await;
+    assert_eq!(
+        second["status"], "failed",
+        "finishing independent branch must not flip run to done: {second}"
+    );
+    assert_eq!(h.task_count().await, 1, "gated_indep must complete on resume");
+    let bad_cps: i64 = h
+        .hub
+        .db()
+        .read({
+            let rid = run_id.clone();
+            move |c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM workflow_checkpoints WHERE run_id = ?1 AND step_name = 'bad'",
+                    [&rid],
+                    |r| r.get(0),
+                )?)
+            }
+        })
+        .unwrap();
+    assert_eq!(bad_cps, 1, "bad must not be retried once dep persisted a skip");
+}
+
+/// C3c Slice 2: when another direct need (`!= when.step`) fails, propagation
+/// skips the step with `need_failed` before `when` is evaluated; and in a
+/// non-default organization, `workflow_node_skips` and
+/// `agent.workflow.step_skipped` stay isolated inside that organization.
+#[tokio::test]
+async fn c3c_other_need_propagation_and_two_org_skip_isolation() {
+    let h = H::new();
+    h.hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
+                 VALUES ('org-b', 'org-b', 'Org B', '[\"developer\",\"operator\"]', '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let org_b = Caller { org_id: "org-b".into(), ..agent("builder-b") };
+
+    h.def(
+        "c3c-multi-need-org-b",
+        r#"
+steps:
+  - { name: start, tool: task_list }
+  - name: bad_a
+    tool: task_list
+    needs: [start]
+    on_failure: continue
+    args: { not_a_field: true }
+  - { name: skipped_b, tool: task_list, needs: [bad_a] }
+  - name: join_override_blocked
+    tool: task_list
+    needs: [bad_a, skipped_b]
+    when: { step: skipped_b, is: skipped }
+"#,
+    );
+
+    let out = h.ok(&org_b, "workflow_run", json!({ "name": "c3c-multi-need-org-b" })).await;
+    assert_eq!(out["status"], "failed", "{out}");
+    let skips: Vec<(&str, &str)> = out["skips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["name"].as_str().unwrap(), s["reason"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        skips,
+        vec![("skipped_b", "need_failed"), ("join_override_blocked", "need_failed")],
+        "failed other direct need `bad_a` must propagate `need_failed` before `when` evaluates: {out}"
+    );
+
+    let (org_b_skips, default_skips, org_b_events, default_events): (i64, i64, i64, i64) = h
+        .hub
+        .db()
+        .read(|c| {
+            Ok((
+                c.query_row("SELECT COUNT(*) FROM workflow_node_skips WHERE org_id = 'org-b'", [], |r| {
+                    r.get(0)
+                })?,
+                c.query_row("SELECT COUNT(*) FROM workflow_node_skips WHERE org_id = 'default'", [], |r| {
+                    r.get(0)
+                })?,
+                c.query_row(
+                    "SELECT COUNT(*) FROM event_log WHERE org_id = 'org-b' AND channel = 'agent.workflow.step_skipped'",
+                    [],
+                    |r| r.get(0),
+                )?,
+                c.query_row(
+                    "SELECT COUNT(*) FROM event_log WHERE org_id = 'default' AND channel LIKE 'agent.workflow.%'",
+                    [],
+                    |r| r.get(0),
+                )?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(org_b_skips, 2);
+    assert_eq!(default_skips, 0);
+    assert_eq!(org_b_events, 2);
+    assert_eq!(default_events, 0, "zero org-b workflow events may leak into default org");
+}

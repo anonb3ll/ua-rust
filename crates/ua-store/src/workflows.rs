@@ -144,6 +144,15 @@ pub struct CheckpointRow {
     pub approval_id: Option<i64>,
 }
 
+/// One persisted skip record (`workflow_node_skips`, C3c).
+#[derive(Debug, Clone)]
+pub struct SkipRow {
+    pub step_name: String,
+    pub iteration: i64,
+    pub reason: String,
+    pub created_at: String,
+}
+
 /// One stored write-ahead step execution attempt (G4).
 #[derive(Debug, Clone)]
 pub struct AttemptRow {
@@ -243,6 +252,18 @@ pub struct MarkOutcomeUnknown<'a> {
     pub attempts: i64,
     pub attempt_id: i64,
     pub error: &'a str,
+    pub originator: &'a str,
+}
+
+/// Input to [`record_skip`] (lease-fenced C3c skip persistence).
+pub struct RecordSkip<'a> {
+    pub org_id: &'a str,
+    pub run_id: &'a str,
+    pub lease_token: &'a str,
+    pub lease_expires_at: &'a str,
+    pub step_name: &'a str,
+    pub iteration: i64,
+    pub reason: &'a str,
     pub originator: &'a str,
 }
 
@@ -549,9 +570,70 @@ pub fn reconciled_failed_steps(
     Ok(out)
 }
 
+/// All persisted skips for `(org_id, run_id)`, keyed by `(step_name, iteration)`.
+pub fn list_skips(
+    conn: &Connection,
+    org_id: &str,
+    run_id: &str,
+) -> UaResult<BTreeMap<(String, i64), SkipRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT step_name, iteration, reason, created_at \
+         FROM workflow_node_skips WHERE org_id = ?1 AND run_id = ?2 \
+         ORDER BY step_name, iteration",
+    )?;
+    let rows = stmt.query_map(params![org_id, run_id], |r| {
+        Ok(SkipRow { step_name: r.get(0)?, iteration: r.get(1)?, reason: r.get(2)?, created_at: r.get(3)? })
+    })?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let sk = row?;
+        out.insert((sk.step_name.clone(), sk.iteration), sk);
+    }
+    Ok(out)
+}
+
+/// Lease-fenced skip persistence: renew the lease, insert into
+/// `workflow_node_skips` (`OR IGNORE` for idempotency), and emit
+/// `agent.workflow.step_skipped` in the run's organization ledger partition
+/// when a new row is inserted. Returns `Ok(false)` when the lease was lost
+/// without writing any skip row (L30).
+pub fn record_skip(tx: &mut WriteTx<'_>, s: &RecordSkip<'_>) -> UaResult<bool> {
+    let now = ua_core::time::now();
+    let held = tx.execute(
+        "UPDATE workflow_runs SET updated_at = ?3, lease_expires_at = ?4 \
+         WHERE run_id = ?1 AND lease_token = ?2 AND org_id = ?5",
+        params![s.run_id, s.lease_token, now, s.lease_expires_at, s.org_id],
+    )?;
+    if held == 0 {
+        return Ok(false);
+    }
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO workflow_node_skips \
+         (run_id, org_id, step_name, iteration, reason, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![s.run_id, s.org_id, s.step_name, s.iteration, s.reason, now],
+    )?;
+    if inserted > 0 {
+        append_workflow_event(
+            tx,
+            s.org_id,
+            "agent.workflow.step_skipped",
+            json!({
+                "run_id": s.run_id,
+                "step": s.step_name,
+                "iteration": s.iteration,
+                "reason": s.reason,
+            }),
+            s.originator,
+        )?;
+    }
+    Ok(true)
+}
+
 /// Whether any direct dependent in `dependents` already has a persisted
-/// `need_failed`/`need_skipped` skip row or a checkpoint in this run (making
-/// the upstream step's failure terminal for the run per §4 & §5c).
+/// `need_failed`/`need_skipped`/`condition` skip row, a checkpoint, or an
+/// attempt row in this run (making the upstream step's failure terminal for
+/// the run per §4 & §5c).
 pub fn has_downstream_skip_or_compensating(
     conn: &Connection,
     org_id: &str,
@@ -563,7 +645,7 @@ pub fn has_downstream_skip_or_compensating(
             .query_row(
                 "SELECT 1 FROM workflow_node_skips \
                  WHERE org_id = ?1 AND run_id = ?2 AND step_name = ?3 \
-                   AND reason IN ('need_failed', 'need_skipped') LIMIT 1",
+                   AND reason IN ('need_failed', 'need_skipped', 'condition') LIMIT 1",
                 params![org_id, run_id, dep],
                 |r| r.get(0),
             )
@@ -580,6 +662,17 @@ pub fn has_downstream_skip_or_compensating(
             )
             .optional()?;
         if ran.is_some() {
+            return Ok(true);
+        }
+        let attempted: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM workflow_step_attempts \
+                 WHERE org_id = ?1 AND run_id = ?2 AND step_name = ?3 LIMIT 1",
+                params![org_id, run_id, dep],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if attempted.is_some() {
             return Ok(true);
         }
     }

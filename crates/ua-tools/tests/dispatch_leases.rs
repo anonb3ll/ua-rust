@@ -598,11 +598,13 @@ steps:
     let r_d = h.ok(&owner, "workflow_run", json!({ "name": "terminal-prec" })).await;
     assert_eq!(r_d["status"], "indeterminate", "{r_d}");
     let rid_d = r_d["run_id"].as_str().unwrap().to_string();
-    // Seed a downstream skip row (what Slice 2 writes automatically).
-    h.sql(&format!(
-        "INSERT INTO workflow_node_skips (run_id, org_id, step_name, iteration, reason, created_at) \
-         VALUES ('{rid_d}', 'default', 'dep', 0, 'need_failed', '2026-01-01T00:00:00+00:00')"
-    ));
+    // Slice 2 persists the downstream skip row automatically.
+    assert_eq!(
+        h.text(&format!(
+            "SELECT reason FROM workflow_node_skips WHERE run_id = '{rid_d}' AND step_name = 'dep'"
+        )),
+        "need_failed"
+    );
     for bad_outcome in ["done", "not_run"] {
         let e = h
             .reg
@@ -759,11 +761,15 @@ steps:
     let tp1 = h.ok(&b, "workflow_run", json!({ "name": "idem-terminal" })).await;
     assert_eq!(tp1["status"], "indeterminate", "{tp1}");
     let tp_rid = tp1["run_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        h.text(&format!(
+            "SELECT reason FROM workflow_node_skips WHERE run_id = '{tp_rid}' AND step_name = 'dep'"
+        )),
+        "need_failed"
+    );
     h.sql(&format!(
         "DELETE FROM workflow_checkpoints WHERE run_id = '{tp_rid}' AND step_name = 'indep'; \
-         DELETE FROM workflow_step_attempts WHERE run_id = '{tp_rid}' AND step_name = 'indep'; \
-         INSERT INTO workflow_node_skips (run_id, org_id, step_name, iteration, reason, created_at) \
-         VALUES ('{tp_rid}', 'default', 'dep', 0, 'need_failed', '2026-01-01T00:00:00+00:00')"
+         DELETE FROM workflow_step_attempts WHERE run_id = '{tp_rid}' AND step_name = 'indep'"
     ));
     let tp2 =
         h.ok(&b, "workflow_run", json!({ "name": "idem-terminal", "run_id": tp_rid, "resume": true })).await;
@@ -781,6 +787,180 @@ steps:
         )),
         "done",
         "independent branch must still finish"
+    );
+}
+
+/// Natural (non-seeded) C3c Slice 2 + G4 L41 & L42 end-to-end tests:
+/// 1. L41: `bad_mut` (`on_failure: continue`) settles `indeterminate`, naturally
+///    persisting `dep`'s `need_failed` skip and running `rollback` (`when: failed`)
+///    without any manual SQL seeding. Reconciling `bad_mut` as `done` or `not_run`
+///    is refused with `conflict`, while `failed` succeeds. Also verifies that a
+///    crashed mid-attempt compensating step (row in `workflow_step_attempts`, 0
+///    rows in `workflow_checkpoints`) locks `bad_mut` to `outcome = 'failed'` only.
+/// 2. L42: `bad_idem` (`task_update` on missing task, `on_failure: continue`)
+///    settles `indeterminate`, naturally persisting `dep`'s `need_failed` skip
+///    before `gated_indep` parks on approval. After approval and resume,
+///    `bad_idem` skips Case A replay (still 1 attempt), `gated_indep` completes,
+///    and the run ends `indeterminate`.
+#[tokio::test]
+async fn c3c_slice2_natural_l41_and_l42_terminal_precedence() {
+    // --- Part 1: Natural L41 with compensating `when: failed` + persisted skip ---
+    let h = H::new();
+    let b = agent("builder-1");
+    write_def(
+        &h,
+        "natural-l41",
+        r#"
+steps:
+  - { name: start, tool: task_list }
+  - name: bad_mut
+    tool: plan_create
+    needs: [start]
+    on_failure: continue
+    args: { goal: "", steps: [] }
+  - { name: dep, tool: task_add, needs: [bad_mut], args: { title: dep-never } }
+  - name: rollback
+    tool: task_add
+    needs: [bad_mut]
+    when: { step: bad_mut, is: failed }
+    args: { title: rollback-ran }
+"#,
+    );
+    let r1 = h.ok(&b, "workflow_run", json!({ "name": "natural-l41" })).await;
+    assert_eq!(r1["status"], "indeterminate", "{r1}");
+    let rid1 = r1["run_id"].as_str().unwrap().to_string();
+    assert_eq!(r1["skips"][0]["name"], "dep", "{r1}");
+    assert_eq!(r1["skips"][0]["reason"], "need_failed", "{r1}");
+    assert_eq!(
+        h.text(&format!(
+            "SELECT status FROM workflow_checkpoints WHERE run_id = '{rid1}' AND step_name = 'rollback'"
+        )),
+        "done",
+        "compensating rollback step must run naturally on indeterminate upstream"
+    );
+    for bad_outcome in ["done", "not_run"] {
+        let e = h
+            .reg
+            .call(
+                &h.hub,
+                &b,
+                "workflow_step_reconcile",
+                json!({ "run_id": rid1, "step_name": "bad_mut", "outcome": bad_outcome, "note": "should fail" }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "conflict", "expected conflict for {bad_outcome}: {e:?}");
+    }
+    let rec_fail = h
+        .ok(
+            &b,
+            "workflow_step_reconcile",
+            json!({ "run_id": rid1, "step_name": "bad_mut", "outcome": "failed", "note": "confirmed failed" }),
+        )
+        .await;
+    assert_eq!(rec_fail["outcome"], "failed", "{rec_fail}");
+
+    // --- Part 1b: Crashed mid-attempt compensating step (attempt row only, 0 checkpoints) ---
+    write_def(
+        &h,
+        "natural-l41-crashed-comp",
+        r#"
+steps:
+  - { name: start, tool: task_list }
+  - name: bad_mut
+    tool: plan_create
+    needs: [start]
+    on_failure: continue
+    args: { goal: "", steps: [] }
+  - name: rollback
+    tool: plan_create
+    needs: [bad_mut]
+    when: { step: bad_mut, is: failed }
+    args: { goal: "Rollback", steps: ["undo"] }
+"#,
+    );
+    h.sql(&format!(
+        "CREATE TRIGGER crash_rollback AFTER INSERT ON plans BEGIN \
+         UPDATE workflow_runs SET lease_token = 'other', lease_expires_at = '{PAST}'; END"
+    ));
+    let rc = h.ok(&b, "workflow_run", json!({ "name": "natural-l41-crashed-comp" })).await;
+    assert_eq!(rc["code"], "lease_lost", "{rc}");
+    h.sql("DROP TRIGGER crash_rollback");
+    let ridc = rc["run_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        h.text(&format!(
+            "SELECT COUNT(*) FROM workflow_checkpoints WHERE run_id = '{ridc}' AND step_name = 'rollback'"
+        )),
+        "0",
+        "L30: crashed compensating step wrote 0 checkpoints"
+    );
+    assert_eq!(
+        h.text(&format!(
+            "SELECT status FROM workflow_step_attempts WHERE run_id = '{ridc}' AND step_name = 'rollback'"
+        )),
+        "started",
+        "crashed compensating step left an open started attempt"
+    );
+    // Because `rollback` has an attempt row, `bad_mut` is already locked to `outcome = "failed"`.
+    let e = h
+        .reg
+        .call(
+            &h.hub,
+            &b,
+            "workflow_step_reconcile",
+            json!({ "run_id": ridc, "step_name": "bad_mut", "outcome": "done", "note": "must refuse" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), "conflict", "mid-attempt compensating step must lock upstream reconcile: {e:?}");
+
+    // --- Part 2: Natural L42 (zero SQL seeding) ---
+    let h2 = H::with(|cfg| cfg.approval_tools = vec!["task_add".into()]);
+    let b2 = agent("builder-1");
+    let op2 = human();
+    write_def(
+        &h2,
+        "natural-l42",
+        r#"
+steps:
+  - { name: start, tool: task_list }
+  - name: bad_idem
+    tool: task_update
+    needs: [start]
+    on_failure: continue
+    args: { id: 99999, append_note: "never-replay" }
+  - { name: dep, tool: task_list, needs: [bad_idem] }
+  - { name: gated_indep, tool: task_add, needs: [start], args: { title: indep-natural } }
+"#,
+    );
+    let p1 = h2.ok(&b2, "workflow_run", json!({ "name": "natural-l42" })).await;
+    assert_eq!(p1["status"], "pending-approval", "{p1}");
+    let rid2 = p1["run_id"].as_str().unwrap().to_string();
+    let aid2 = p1["approval_id"].as_i64().unwrap();
+    assert_eq!(
+        p1["skips"][0]["name"], "dep",
+        "dep must naturally persist need_failed before gate parks: {p1}"
+    );
+    assert_eq!(p1["skips"][0]["reason"], "need_failed", "{p1}");
+
+    h2.ok(&op2, "approval_resolve", json!({ "id": aid2, "decision": "approve" })).await;
+    let p2 =
+        h2.ok(&b2, "workflow_run", json!({ "name": "natural-l42", "run_id": rid2, "resume": true })).await;
+    assert_eq!(p2["status"], "indeterminate", "{p2}");
+    assert_eq!(
+        h2.text(&format!(
+            "SELECT COUNT(*) FROM workflow_step_attempts WHERE run_id = '{rid2}' AND step_name = 'bad_idem'"
+        )),
+        "1",
+        "natural terminal failure must skip Case A replay on bad_idem"
+    );
+    assert_eq!(
+        h2.text(&format!(
+            "SELECT status FROM workflow_checkpoints WHERE run_id = '{rid2}' AND step_name = 'gated_indep' \
+             ORDER BY seq DESC LIMIT 1"
+        )),
+        "done",
+        "independent branch must complete on resume"
     );
 }
 
