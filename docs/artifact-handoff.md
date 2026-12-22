@@ -5,14 +5,14 @@ uses a minimal disclosure model (task #3103). A scoped auditor may learn
 that a release had a sealed handoff. The hub attests to this fact. The
 [offline verifier](../spec/evidence/HANDOFF.md) checks a detached assertion
 against independent pins and any separately authorized supporting evidence.
-It grants no access. The hub does not yet bind or issue these receipts.
+It grants no access. [How to use it](#how-the-hub-does-it) describes the calls.
 
 An auditor starts with a repository and release commit obtained independently.
 They should be able to verify offline which task and reviewed revision led to
 that commit, and that the builder sealed the **same** handoff the reviewer
 used. They should learn neither the participants nor what they said.
 
-## What the scenario proves today
+## What the scenario proved before the binding
 
 At `7f735c30a2453e91e64172e7d082cdc40173b584`, run:
 
@@ -37,6 +37,51 @@ The trace still fails and auditor authorization remains unbuilt.
   just the ULID and stored hash of each with `redacted: true`. Preserve
   this behavior. The [evidence bundle](evidence-export.md#hash-only-stubs)
   has its own stub format and also withholds both payloads.
+
+## How the hub does it
+
+Everything runs through governed calls. Each step is refused, never guessed,
+when a fact does not match.
+
+1. **Bind.** The builder records the commit as a deliverable revision, sends
+   the typed `handoff` message with the full `reviewed_head_sha`, then calls
+   `session_handoff_seal` with `note_id`, `message_id` and `revision_id`. The
+   reply carries `handoff_binding`, a random id. The builder passes it on.
+2. **Cite.** The message's recipient records the passing `review` check with
+   `handoff_binding`. A later review record without it drops the citation.
+3. **Freeze.** `git_merge_task` stores the merge commit on the binding that
+   review cites, in the merge event's transaction. If the seal was superseded
+   meanwhile, the merge still happens and the release stays unlinked.
+4. **Grant.** An organization owner or admin calls `handoff_receipt_grant`
+   for one auditor, one merge commit and one bundle's `manifest_digest`, for
+   1-90 days. The reply is the claim to sign.
+   `ua evidence sign --handoff-grant` signs it offline and
+   `handoff_receipt_sign` stores the signature after checking it.
+   `handoff_receipt_revoke` ends the grant.
+5. **Read.** The auditor calls `handoff_receipt` and checks the answer with
+   `ua-verify` against the target, which the owner sends separately.
+
+The auditor learns that the hub asserts the release had a sealed, reviewed
+handoff. The answer always says `independently_verified: false`. Every
+refusal is the same `not_found`: no grant, an unsigned, expired or revoked
+one, a revoked key, another role, another organization, or no such release.
+
+A **rotated session** supersedes its sealed notes, so a binding made before
+the rotation can no longer be reviewed or released. The successor session
+seals again (the same message and revision will do), and the reviewer cites
+the new id. A release frozen before the rotation keeps its binding.
+
+Limits to know about:
+
+- Only `git_merge_task` freezes a binding. A pull request merged on the forge
+  has none, and neither has any release from before this change.
+- The hub never holds the signing key or the signed bundle, so it cannot
+  check that `manifest_digest` is right. A wrong one fails in `ua-verify`.
+- The target holds the task and deliverable positions of the moment of the
+  grant. Deleting an older task after the export makes the check fail closed.
+- Binding and receipt events go to the organization's own ledger on
+  `agent.lifecycle.handoff`, which bundles withhold. They name no note,
+  message or participant beyond their writer.
 
 ## Bind the events when they happen
 

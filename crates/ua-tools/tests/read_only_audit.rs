@@ -82,6 +82,7 @@ const READ_ONLY: &[&str] = &[
     "graph_shortest_path",
     "graph_traverse",
     "handoff_list",
+    "handoff_receipt",
     "harness_config_status",
     "horizon2_connector_authorize",
     "horizon2_package_list",

@@ -2,6 +2,11 @@
 //! graded checks, session handoff notes, conversation handoff, queue closure
 //! (park, fold, unpark, sweep, health) and delegation stats.
 
+// A module, not its own test binary: CI links every binary twice per shard and
+// runs close to its disk limit.
+#[path = "continuity/handoff_binding.rs"]
+mod handoff_binding;
+
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};

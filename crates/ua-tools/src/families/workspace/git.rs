@@ -22,7 +22,7 @@ use crate::approvals::{self, GateOutcome, Refusal, RefusalReason};
 use crate::families::continuity;
 use crate::families::github::authz;
 
-use super::{RunOutput, Sandbox, git_env, record, run_program, sandbox};
+use super::{RunOutput, Sandbox, git_env, record, record_with, run_program, sandbox};
 use crate::registry::{Registry, ToolCtx, tool};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -675,19 +675,19 @@ async fn git_merge_task(ctx: ToolCtx, a: MergeArgs) -> UaResult<Value> {
         }
     }
 
-    record(
-        &ctx,
-        "agent.git.merged",
-        json!({
-            "task_id": id,
-            "branch": branch,
-            "head": head,
-            "target": target,
-            "commit_hash": commit_hash,
-            "cleanup_skipped": cleanup_skipped,
-            "branch_retained": branch_retained,
-        }),
-    )
+    let merged = json!({
+        "task_id": id,
+        "branch": branch,
+        "head": head,
+        "target": target,
+        "commit_hash": commit_hash,
+        "cleanup_skipped": cleanup_skipped,
+        "branch_retained": branch_retained,
+    });
+    let repo = row.repo.clone();
+    record_with(&ctx, "agent.git.merged", merged, move |tx, org| {
+        continuity::freeze_in_tx(tx, org, id, &head, repo.as_deref(), &commit_hash)
+    })
     .await?;
 
     let mut out = json!({ "success": true, "commit_hash": short, "task_id": id, "branch": branch });

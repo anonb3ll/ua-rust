@@ -215,6 +215,11 @@ const TENANT: &[&str] = &[
     // Mission Gist Board (`board.v1`, task #3192): org_id from birth, the
     // generated triggers from `organization.v1.board`
     "board_entries",
+    // release-to-handoff bindings and receipt grants (`handoff.bindings.v1`,
+    // task #3103): org_id from birth, the generated triggers from
+    // `organization.v1.handoff_bindings`
+    "handoff_bindings",
+    "handoff_receipt_grants",
 ];
 
 /// Tenant tables that do not yet pass the tenant check. May only shrink.
@@ -991,6 +996,8 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         "code_symbol_files",
         "code_symbol_refs",
         "board_entries",
+        "handoff_bindings",
+        "handoff_receipt_grants",
     ];
     let without_people = |l: Lists<'static>| -> Vec<String> {
         problems(&conn, &l)

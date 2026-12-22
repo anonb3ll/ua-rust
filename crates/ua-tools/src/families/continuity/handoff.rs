@@ -47,6 +47,7 @@ use serde_json::{Map, Value, json};
 use ua_core::{UaError, UaResult};
 use ua_store::{EventInput, WriteTx, ledger};
 
+use super::binding;
 use crate::families::agents::verified;
 use crate::families::audit::rules::redact_secrets;
 use crate::families::injection::mark_untrusted;
@@ -102,6 +103,19 @@ pub struct UpdateArgs {
 pub struct NoteArgs {
     /// The note.
     pub note_id: i64,
+    /// Acting identity for an unverified caller; a verified caller acts as itself.
+    pub agent: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SealArgs {
+    /// Your draft note.
+    pub note_id: i64,
+    /// The typed handoff message you sent, to bind it to this seal. Needs `revision_id`.
+    pub message_id: Option<String>,
+    /// The commit deliverable revision (its id) handed over. Needs `message_id`.
+    pub revision_id: Option<i64>,
     /// Acting identity for an unverified caller; a verified caller acts as itself.
     pub agent: Option<String>,
 }
@@ -556,18 +570,35 @@ pub(crate) async fn session_handoff_discard(ctx: ToolCtx, a: NoteArgs) -> UaResu
 
 /// `coordination_manage(action="session_handoff_seal")`: the commit point.
 /// A sealed or assigned note already pending for the session becomes
-/// `superseded` in the same transaction.
-pub(crate) async fn session_handoff_seal(ctx: ToolCtx, a: NoteArgs) -> UaResult<Value> {
+/// `superseded` in the same transaction. With `message_id` and `revision_id`
+/// the seal is also bound to them ([`super::binding`]); the reply then carries
+/// `handoff_binding`, the id the reviewer cites. Repeating a bound seal
+/// returns the same binding.
+pub(crate) async fn session_handoff_seal(ctx: ToolCtx, a: SealArgs) -> UaResult<Value> {
     super::super::messaging::require_mailbox(&ctx.caller)?;
     let agent = acting_identity(&ctx.caller, a.agent.as_deref())?;
+    let link = binding::SealLink::from_args(a.message_id.as_deref(), a.revision_id)?;
     let id = a.note_id;
     let org = ctx.caller.org_id.clone();
-    ctx.hub
-        .db()
+    let hub = ctx.hub.clone();
+    hub.db()
         .write_async(move |tx| {
             crate::families::agents::require_org(tx, &org)?;
-            let note = owned_note(tx, &org, id, &agent)?;
-            seal_existing_draft_in_tx(tx, &org, &note, &agent, &ua_core::time::now(), false)
+            let mut note = owned_note(tx, &org, id, &agent)?;
+            let bound = match &link {
+                Some(link) => binding::repeated(tx, &org, id, link)?,
+                None => None,
+            };
+            if bound.is_none() {
+                note = seal_existing_draft_in_tx(tx, &org, &note, &agent, &ua_core::time::now(), false)?;
+            }
+            if let Some(link) = &link {
+                note["handoff_binding"] = json!(match bound {
+                    Some(id) => id,
+                    None => binding::bind_in_tx(tx, &ctx, &note, &agent, link)?,
+                });
+            }
+            Ok(note)
         })
         .await
 }

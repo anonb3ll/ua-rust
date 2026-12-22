@@ -15,7 +15,7 @@ event in the same transaction.
 | `task_check_verify` | Anyone | Look a stored check's CI run up again |
 | `session_handoff_propose` | The session's owner | Write a draft handoff note |
 | `session_handoff_update` | The note's author | Edit the draft |
-| `session_handoff_seal` | The note's author | Commit the note |
+| `session_handoff_seal` | The note's author | Commit the note, optionally bound to a handoff message and revision |
 | `session_handoff_discard` | The note's author | Drop the draft |
 | `session_handoff_recover` | The session's owner, the note's receiver, lifecycle operator, human | The session's latest sealed note |
 | `session_handoff_ack` | The agent the note was handed to | Acknowledge it |
@@ -148,6 +148,10 @@ draft --seal--> sealed --> assigned --> delivered
   `supersede: true`, and its seal supersedes the old one), a 5-minute
   cooldown between proposals (`handoff_cooldown`) and at most 5 proposals in
   any hour (`handoff_rate_limited`). Edits to a draft are not proposals.
+- `message_id` and `revision_id` (together) bind the seal to the typed handoff
+  message its author sent and the commit revision it hands over; the reply's
+  `handoff_binding` is what the reviewer passes to `task_check_record`. See
+  [proving which handoff reached release](artifact-handoff.md#how-the-hub-does-it).
 - `session_handoff_ack` is the receiver of an `assigned` note saying it has
   it; the note becomes `delivered`.
 

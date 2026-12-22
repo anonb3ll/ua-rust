@@ -10,6 +10,9 @@
 //!   `session_handoff_discard`, `session_handoff_recover`,
 //!   `session_handoff_ack`. An agent's own note for its session, with `seal`
 //!   as the commit point.
+//! - Release-to-handoff bindings and receipts ([`binding`]): a bound seal, the
+//!   review that cites it, the merge that freezes it, and
+//!   `handoff_receipt_grant`, `handoff_receipt_sign`, `handoff_receipt_revoke`.
 //! - Conversation handoff ([`conversation`]): `conversation_handoff`,
 //!   `conversation_handoffs`. A task that points at a mailbox conversation
 //!   without copying it.
@@ -23,6 +26,7 @@
 //! All of these are `coordination_manage` actions. Every write appends a
 //! ledger event in its own write transaction. See `docs/continuity.md`.
 
+mod binding;
 mod conversation;
 mod handoff;
 pub(crate) mod merged;
@@ -31,6 +35,9 @@ mod workflow;
 
 use ua_store::{Procedure, SchemaPart};
 
+pub(crate) use binding::{
+    freeze_in_tx, handoff_receipt, handoff_receipt_grant, handoff_receipt_revoke, handoff_receipt_sign,
+};
 pub(crate) use conversation::{HANDOFF_KEY_PREFIX, conversation_handoff, conversation_handoffs};
 pub(crate) use handoff::{
     recover_note, seal_for_rotation, session_handoff_ack, session_handoff_discard, session_handoff_propose,
