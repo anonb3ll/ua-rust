@@ -665,7 +665,11 @@ impl Registry {
                 .unwrap_or_else(|e| Err(UaError::internal(format!("tool call task failed: {e}"))))
         } else {
             let result = REGISTRY_GATED.scope(plan.gated, (def.handler)(ctx, args)).await;
-            if matches!(result, Err(UaError::ApprovalRequired { .. })) {
+            if let Err(UaError::ApprovalRequired { tool, approval_id }) = &result {
+                // Same notice as the reserved path. This branch has no
+                // reservation to release; a failed enqueue still leaves the
+                // parked approval as it is.
+                crate::approvals::notify_pending(hub, caller.org_id.as_str(), tool, *approval_id).await;
                 return result;
             }
             let rec = Recorded { tool: name, action_tool: routed.as_deref() };
