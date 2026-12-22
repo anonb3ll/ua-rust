@@ -3458,7 +3458,9 @@ ALTER TABLE event_log ADD COLUMN hash_v  INTEGER NOT NULL DEFAULT 1;
 
 - `hash_v = 1`: the existing nine-field form. Every row written before the
   migration, and every imported row, keeps it. Their `org_id` is not covered by
-  their hash, which is honest: those rows predate tenancy.
+  their hash, because those rows predate tenancy. They all belong to
+  `'default'`, so `verify()` refuses a `hash_v = 1` or unhashed row that names
+  any other organization.
 - `hash_v = 2`: the nine fields plus `org_id`, in sorted key position. Every
   row appended after the migration uses it.
 - `verify()` chooses the form per row by `hash_v`, **refuses any other value**,
@@ -3471,9 +3473,15 @@ reveal each tenant's event volume. It is available to callers in `'default'`
 agent may call `event_log_verify`) and to hub owners, and refused to callers in
 any other organization. An organization's audit export carries each of its
 rows with `prev_hash` and `entry_hash` but **without `seq`**, whose gaps would
-reveal hub-wide volume; every row's own hash is checkable, but the export is not
-chain-continuous on its own, because the chain links through other
-organizations' rows.
+reveal hub-wide volume. The global chain links through other organizations'
+rows, so the export carries its own: a dense `org_seq`, and a signed checkpoint
+over the organization's row count and running hash (`org_row_count`,
+`org_chain_hash`). A bundle that starts at genesis and drops any row, the last
+included, no longer matches the checkpoint; an incremental one needs the
+previous checkpoint pinned to refold the running hash. What the export cannot
+show alone is that the hub counted every row when it signed; a verified hub
+bundle (`--hub-bundle`) checks that
+([evidence-export.md](evidence-export.md)).
 
 **Chain metadata is the accepted integrity exception to event visibility.**
 Rows a caller may not see — private mailbox messages and their inbox
@@ -3752,10 +3760,12 @@ CREATE TABLE IF NOT EXISTS import_finalized (
 `verify()` therefore always sees the order it requires. The migration manifest
 compare records the mapping in its fingerprint.
 
-Imported ledger rows keep `hash_v = 1`, so the `org_id` the mapping assigns to
-them is **not** covered by their hash. Imported boundaries are as trustworthy as
-the import run that set them, which is recorded on `import_runs` and in the
-completion event.
+Imported ledger rows keep `hash_v = 1`, so their `org_id` is **not** covered by
+their hash. Today every imported row lands in `'default'` and `verify()` refuses
+any other value on one, so an in-place edit is caught. The mapping above would
+assign other organizations. The slice that adds it must therefore also put a
+digest over `(seq, org_id)` of every `hash_v = 1` row in the completion event
+and have `verify()` recompute it, in place of the default-only rule.
 
 ## What this is not
 

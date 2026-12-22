@@ -1140,6 +1140,56 @@ fn a_source_ledger_org_id_is_refused_and_never_copied() {
     assert!(n(&db, "SELECT COUNT(*) FROM event_log") > 0);
 }
 
+/// An imported row's hash does not cover its `org_id`, so `verify()` itself
+/// refuses a row moved to another organization after the import, whether the
+/// row is hashed (`hash_v = 1`) or part of the unhashed legacy prefix.
+#[test]
+fn moving_an_imported_row_to_another_organization_breaks_verify() {
+    let f = fixture();
+    let db = target();
+    ua_import::import(&db, &f.path, &opts()).unwrap();
+    db.write(|tx| {
+        ua_store::ledger::append(
+            tx,
+            ua_store::EventInput::new(ua_core::DEFAULT_ORG, "hub.after_import", json!({ "ok": true })),
+        )
+    })
+    .unwrap();
+    assert!(db.read(ua_store::ledger::verify).unwrap().ok);
+    db.write(|tx| {
+        tx.execute_batch("DROP TRIGGER event_log_no_update;")?;
+        Ok(())
+    })
+    .unwrap();
+
+    let seqs: Vec<i64> = db
+        .read(|c| {
+            let mut stmt = c.prepare("SELECT seq FROM event_log WHERE hash_v = 1 ORDER BY seq")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    assert!(!seqs.is_empty());
+    let set_org = |seq: i64, org: &'static str| {
+        db.write(move |tx| {
+            Ok(tx.execute("UPDATE event_log SET org_id = ?1 WHERE seq = ?2", rusqlite::params![org, seq])?)
+        })
+        .unwrap();
+    };
+    for seq in seqs {
+        set_org(seq, "org-b");
+        let report = db.read(ua_store::ledger::verify).unwrap();
+        assert!(!report.ok, "seq {seq}: {report:?}");
+        assert_eq!(report.first_bad_seq, Some(seq));
+        assert!(
+            report.reason.as_deref().unwrap().ends_with("names an organization other than the default"),
+            "{report:?}"
+        );
+        set_org(seq, ua_core::DEFAULT_ORG);
+        assert!(db.read(ua_store::ledger::verify).unwrap().ok, "seq {seq} restored");
+    }
+}
+
 /// Imported ledger rows stay `hash_v = 1`. Once the Rust hub appends a
 /// `hash_v = 2` row, the mixed `v1 -> v2` chain verifies cleanly, and a
 /// subsequent catch-up import is refused so `hash_v = 1` rows cannot be
