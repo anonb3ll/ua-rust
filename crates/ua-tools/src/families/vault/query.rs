@@ -1,9 +1,9 @@
 //! `vault_query`: embedding-free graph retrieval. Lexical seeds are walked
 //! through Personalized PageRank (Haveliwala 2002) over the `[[wikilink]]`
-//! graph — using indexed `vault_note` / `links_to` rows in the shared graph
-//! store via [`ua_graph::seed_expand`] when available (`docs/graph.md` C2,
-//! `docs/knowledge-graph.md` K4), with the disk walk kept as a seamless
-//! fallback for unindexed notes.
+//! graph. The links come from the `links_to` rows the vault sync mirrors into
+//! the shared graph store when they match the disk (`docs/graph.md` C2,
+//! `docs/knowledge-graph.md` K4), and from the notes themselves otherwise. Both
+//! go through the same walk, so the source of the links never changes a score.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
@@ -14,9 +14,6 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use ua_core::{DEFAULT_ORG, UaError, UaResult};
-use ua_graph::query::{PPR_MAX_RESULTS, PPR_MAX_SEEDS};
-use ua_graph::{EdgeKind, NodeKind, SeedExpandRequest, SeedInput, WalkDirection, seed_expand};
-use ua_store::graph::{SqliteGraph, VisibilityScope};
 use ua_store::kg;
 
 use super::{SEARCH_FILE_MAX_BYTES, Vault, graph_index, links, read_text_lossy, stem, vault};
@@ -139,160 +136,98 @@ fn scan_corpus(v: &Vault, a: &QueryArgs) -> UaResult<ScannedCorpus> {
     Ok(ScannedCorpus { notes, index, terms, lexical, seeds, cap, is_vault_root })
 }
 
-/// Run Personalized PageRank through [`ua_graph::seed_expand`] when querying
-/// the vault root and the live `vault_note` index matches the scanned disk
-/// corpus 1-to-1 in both path set and per-note `content_sha256`.
+/// Directed links between notes, as indices into `ScannedCorpus::notes`.
+struct LinkGraph {
+    out_adj: Vec<BTreeSet<usize>>,
+    in_adj: Vec<BTreeSet<usize>>,
+}
+
+impl LinkGraph {
+    fn new(n: usize) -> Self {
+        Self { out_adj: vec![BTreeSet::new(); n], in_adj: vec![BTreeSet::new(); n] }
+    }
+
+    fn add(&mut self, src: usize, dst: usize) {
+        if src != dst {
+            self.out_adj[src].insert(dst);
+            self.in_adj[dst].insert(src);
+        }
+    }
+
+    /// The links in the notes' own text.
+    fn from_notes(corpus: &ScannedCorpus) -> Self {
+        let mut g = Self::new(corpus.notes.len());
+        for (i, note) in corpus.notes.iter().enumerate() {
+            for t in &note.targets {
+                if let Some(&j) = corpus.index.get(t) {
+                    g.add(i, j);
+                }
+            }
+        }
+        g
+    }
+}
+
+/// The indexed links, when querying the vault root and the live `vault_note`
+/// index matches the scanned disk corpus 1-to-1 in both path set and per-note
+/// `content_sha256`.
 ///
-/// Returns `Ok(None)` — falling back to [`disk_walk_ppr`] — when:
+/// Only edges the vault sync mirrored ([`graph_index::VAULT_LINK_SCOPE`])
+/// count: a `links_to` edge a caller asserted is no wikilink on disk.
+///
+/// Returns `Ok(None)` — falling back to [`LinkGraph::from_notes`] — when:
 /// - `path` targets a subdirectory (so subtree `notes`, `edges`, and PPR mass
 ///   stay strictly scoped to the requested directory), or
 /// - any note is missing from the index, extra live `vault_note` rows remain
 ///   after an external deletion, or any note's disk content hash differs from
 ///   its indexed `meta_json.content_sha256` (e.g. external disk edit).
-fn try_indexed_ppr(conn: &mut Connection, corpus: &ScannedCorpus) -> UaResult<Option<Value>> {
+fn indexed_links(conn: &mut Connection, corpus: &ScannedCorpus) -> UaResult<Option<LinkGraph>> {
     if !corpus.is_vault_root || corpus.notes.is_empty() || corpus.seeds == 0 {
         return Ok(None);
     }
-    let indexed = kg::live_vault_note_nodes(conn, DEFAULT_ORG)?;
+    // One read transaction: the edges belong to the digests just checked.
+    let tx = conn.transaction()?;
+    let indexed = kg::live_vault_note_nodes(&tx, DEFAULT_ORG)?;
     if indexed.len() != corpus.notes.len() {
         return Ok(None);
     }
-    let mut indexed_by_path: HashMap<String, (String, Option<String>)> =
-        HashMap::with_capacity(indexed.len());
+    let by_path: HashMap<&str, usize> =
+        corpus.notes.iter().enumerate().map(|(i, note)| (note.path.as_str(), i)).collect();
+    let mut by_id: HashMap<String, usize> = HashMap::with_capacity(indexed.len());
     for node in indexed {
-        let digest = serde_json::from_str::<Value>(&node.meta_json).ok().and_then(|v| {
-            v.get(graph_index::META_CONTENT_SHA256).and_then(Value::as_str).map(str::to_string)
-        });
-        indexed_by_path.insert(node.external_id, (node.id, digest));
-    }
-    let mut id_by_path: HashMap<&str, &str> = HashMap::with_capacity(corpus.notes.len());
-    for note in &corpus.notes {
-        let Some((id, stored_hash)) = indexed_by_path.get(&note.path) else {
-            return Ok(None);
-        };
-        if stored_hash.as_deref() != Some(graph_index::content_sha256(&note.content).as_str()) {
+        let Some(&i) = by_path.get(node.external_id.as_str()) else { return Ok(None) };
+        let on_disk = graph_index::content_sha256(&corpus.notes[i].content);
+        if graph_index::stored_digest(&node.meta_json).as_deref() != Some(on_disk.as_str()) {
             return Ok(None);
         }
-        id_by_path.insert(note.path.as_str(), id.as_str());
+        by_id.insert(node.id, i);
     }
-
-    // Top lexical seeds (up to PPR_MAX_SEEDS), deterministic order.
-    let mut seed_indices: Vec<usize> = (0..corpus.notes.len()).filter(|&i| corpus.lexical[i] > 0.0).collect();
-    seed_indices.sort_by(|&a, &b| {
-        corpus.lexical[b]
-            .partial_cmp(&corpus.lexical[a])
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| corpus.notes[a].path.cmp(&corpus.notes[b].path))
-    });
-    seed_indices.truncate(PPR_MAX_SEEDS);
-    let seed_inputs: Vec<SeedInput> = seed_indices
-        .iter()
-        .filter_map(|&i| {
-            id_by_path
-                .get(corpus.notes[i].path.as_str())
-                .map(|id| SeedInput { node_id: (*id).to_string(), weight: corpus.lexical[i] })
-        })
-        .collect();
-    if seed_inputs.is_empty() {
-        return Ok(None);
+    let mut g = LinkGraph::new(corpus.notes.len());
+    for (_, src, dst) in kg::live_vault_links_in_scope(&tx, DEFAULT_ORG, graph_index::VAULT_LINK_SCOPE)? {
+        if let (Some(&i), Some(&j)) = (by_id.get(&src), by_id.get(&dst)) {
+            g.add(i, j);
+        }
     }
-
-    let mut repo = SqliteGraph::new(conn);
-    let expanded = seed_expand(
-        &mut repo,
-        SeedExpandRequest {
-            org_id: DEFAULT_ORG.to_string(),
-            seeds: seed_inputs,
-            edge_kinds: vec![EdgeKind::LinksTo],
-            node_kinds: vec![NodeKind::VaultNote],
-            as_of: None,
-            include_proposed: false,
-            walk_direction: WalkDirection::Undirected,
-            damping: Some(DAMPING),
-            max_iters: Some(MAX_ITERS),
-            eps: Some(EPS),
-            max_results: Some(PPR_MAX_RESULTS),
-            skip_hubs_over: None,
-            deadline_ms: None,
-            scope: VisibilityScope::org_only(),
-        },
-    )?;
-
-    let ppr_by_path: HashMap<&str, (f64, usize, usize)> = expanded
-        .results
-        .iter()
-        .map(|item| (item.external_id.as_str(), (item.pagerank_norm, item.links_out, item.links_in)))
-        .collect();
-
-    let max_lex = corpus.lexical.iter().cloned().fold(0.0, f64::max);
-    let mut ranked: Vec<(f64, f64, f64, usize, usize, usize)> = (0..corpus.notes.len())
-        .filter_map(|i| {
-            let lex = corpus.lexical[i];
-            let (pn, lout, lin) =
-                ppr_by_path.get(corpus.notes[i].path.as_str()).copied().unwrap_or((0.0, 0, 0));
-            if lex <= 0.0 && pn <= 0.0 {
-                return None;
-            }
-            let ln = if max_lex > 0.0 { lex / max_lex } else { 0.0 };
-            Some((0.5 * ln + 0.5 * pn, ln, pn, lout, lin, i))
-        })
-        .collect();
-    ranked.sort_by(|x, y| {
-        y.0.partial_cmp(&x.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| corpus.notes[x.5].path.cmp(&corpus.notes[y.5].path))
-    });
-
-    let results: Vec<Value> = ranked
-        .into_iter()
-        .take(corpus.cap)
-        .map(|(score, ln, pn, lout, lin, i)| {
-            let note = &corpus.notes[i];
-            json!({
-                "path": note.path,
-                "title": note.title,
-                "score": round4(score),
-                "lexical": round4(ln),
-                "pagerank": round4(pn),
-                "snippet": snippet(&note.content, &corpus.terms),
-                "links_out": lout,
-                "links_in": lin,
-            })
-        })
-        .collect();
-
-    let graph = json!({
-        "notes": corpus.notes.len(),
-        "edges": expanded.graph.edges,
-        "seeds": corpus.seeds,
-        "source": "graph",
-    });
-    Ok(Some(json!({ "results": results, "graph": graph })))
+    Ok(Some(g))
 }
 
-fn disk_walk_ppr(corpus: ScannedCorpus) -> Value {
+/// Rank the corpus over `links`; `source` names where they came from when that
+/// is not the disk.
+fn rank(corpus: &ScannedCorpus, links: &LinkGraph, source: Option<&str>) -> Value {
     let n = corpus.notes.len();
     if n == 0 {
         return json!({"results": [], "graph": {"notes": 0, "edges": 0, "seeds": 0}});
     }
 
     // Directed adjacency for reporting, undirected union for the walk.
-    let mut out_adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
-    let mut in_adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
-    for (i, note) in corpus.notes.iter().enumerate() {
-        for t in &note.targets {
-            if let Some(&j) = corpus.index.get(t)
-                && j != i
-            {
-                out_adj[i].insert(j);
-                in_adj[j].insert(i);
-            }
-        }
-    }
+    let LinkGraph { out_adj, in_adj } = links;
     let undirected: Vec<Vec<usize>> =
         (0..n).map(|i| out_adj[i].union(&in_adj[i]).copied().collect()).collect();
     let edges: usize = out_adj.iter().map(BTreeSet::len).sum();
-    let graph = json!({"notes": n, "edges": edges, "seeds": corpus.seeds});
+    let mut graph = json!({"notes": n, "edges": edges, "seeds": corpus.seeds});
+    if let Some(source) = source {
+        graph["source"] = json!(source);
+    }
     if corpus.seeds == 0 {
         return json!({"results": [], "graph": graph});
     }
@@ -367,20 +302,17 @@ pub fn register(r: &mut Registry) {
             |ctx: ToolCtx, a: QueryArgs| async move {
                 let v = vault(&ctx)?;
                 let corpus = blocking(move || scan_corpus(&v, &a)).await?;
-                if corpus.notes.is_empty() || corpus.seeds == 0 {
-                    return Ok(disk_walk_ppr(corpus));
-                }
                 let db = ctx.hub.db().clone();
                 let (indexed, corpus) = db
-                    .read_mut_async(move |conn| {
-                        let out = try_indexed_ppr(conn, &corpus)?;
-                        Ok((out, corpus))
-                    })
+                    .read_mut_async(move |conn| Ok((indexed_links(conn, &corpus)?, corpus)))
                     .await?;
-                match indexed {
-                    Some(v) => Ok(v),
-                    None => Ok(disk_walk_ppr(corpus)),
-                }
+                blocking(move || {
+                    Ok(match indexed {
+                        Some(links) => rank(&corpus, &links, Some("graph")),
+                        None => rank(&corpus, &LinkGraph::from_notes(&corpus), None),
+                    })
+                })
+                .await
             },
         )
         .family("vault")

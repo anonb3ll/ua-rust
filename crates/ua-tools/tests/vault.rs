@@ -790,7 +790,7 @@ async fn okf_front_matter_flows_from_vault_to_memory_reads() {
 }
 
 #[tokio::test]
-async fn vault_write_and_move_index_links_to_and_vault_query_uses_seed_expand() {
+async fn vault_write_and_move_index_links_to_and_vault_query_reads_the_index() {
     let t = T::new();
     let a = agent("builder-1");
     let op = human();
@@ -833,7 +833,7 @@ async fn vault_write_and_move_index_links_to_and_vault_query_uses_seed_expand() 
         .await;
     assert_eq!(nbs["neighbors"].as_array().unwrap().len(), 2, "expected 2 incoming links_to: {nbs}");
 
-    // `vault_query` uses indexed `seed_expand` (`graph.source == "graph"`).
+    // `vault_query` walks the indexed links (`graph.source == "graph"`).
     let q = t.ok(&a, "vault_query", json!({"query": "rust"})).await;
     assert_eq!(q["graph"]["source"], "graph", "{q}");
     assert_eq!(q["graph"]["notes"], 4);
@@ -1009,7 +1009,7 @@ async fn vault_query_falls_back_on_external_disk_drift_and_scopes_subdirectory_q
         after_edit["results"].as_array().unwrap().iter().map(|r| r["path"].as_str().unwrap()).collect();
     assert_eq!(edit_paths, ["Wiki/Sub/Alpha.md", "Wiki/Outside.md"]);
 
-    // Re-syncing restores fresh indexed `seed_expand` reads.
+    // Re-syncing restores indexed reads.
     ua_tools::families::vault::graph_index::sync_vault_for_hub(&t.hub, &op, false).unwrap();
     let resynced = t.ok(&a, "vault_query", json!({"query": "quartz"})).await;
     assert_eq!(resynced["graph"]["source"], "graph", "{resynced}");
@@ -1028,4 +1028,69 @@ async fn vault_query_falls_back_on_external_disk_drift_and_scopes_subdirectory_q
     let del_paths: Vec<&str> =
         after_delete["results"].as_array().unwrap().iter().map(|r| r["path"].as_str().unwrap()).collect();
     assert_eq!(del_paths, ["Wiki/Sub/Alpha.md"]);
+}
+
+/// Only the links the vault sync mirrored are walked, so an edge a caller
+/// asserted between two notes does not make the index disagree with the disk.
+#[tokio::test]
+async fn vault_query_ignores_asserted_links_to_edges() {
+    let t = T::new();
+    let a = agent("builder-1");
+    for (path, text) in [
+        ("Wiki/Rust.md", "# Rust\nSee [[Cargo]].\n"),
+        ("Wiki/Cargo.md", "# Cargo\nThe build tool.\n"),
+        ("Wiki/Island.md", "# Island\nUnrelated text.\n"),
+    ] {
+        t.ok(&a, "vault_write", json!({"path": path, "content": text})).await;
+    }
+    let mut ids = Vec::new();
+    for path in ["Wiki/Rust.md", "Wiki/Island.md"] {
+        let n = t.ok(&a, "graph_node_get", json!({"kind": "vault_note", "external_id": path})).await;
+        ids.push(n["node"]["id"].clone());
+    }
+    t.ok(&a, "graph_edge_assert", json!({"src_id": ids[0], "dst_id": ids[1], "kind": "links_to"})).await;
+
+    let q = t.ok(&a, "vault_query", json!({"query": "rust"})).await;
+    // Every note is below Wiki/, and a query below the root walks the disk.
+    let disk = t.ok(&a, "vault_query", json!({"query": "rust", "path": "Wiki"})).await;
+    assert_eq!(q["graph"]["source"], "graph", "{q}");
+    assert!(disk["graph"].get("source").is_none(), "{disk}");
+    assert_eq!(q["graph"]["edges"], 1, "{q}");
+    assert_eq!(q["results"], disk["results"]);
+}
+
+/// A strong lexical hit can rank below the first 50 notes by PageRank alone.
+/// It still reports the links it has.
+#[tokio::test]
+async fn vault_query_reports_link_counts_of_a_hit_with_low_pagerank() {
+    let t = T::new();
+    let a = agent("builder-1");
+    // Each strong note gives its PageRank away to a hub, which spreads it over
+    // its leaves.
+    for s in ["A", "B"] {
+        t.put(
+            &format!("Wiki/Strong{s}.md"),
+            &format!("# Quartz\n{}\nSee [[Hub{s}]].\n", "quartz ".repeat(10)),
+        );
+        let leaves: String = (0..50).map(|i| format!("[[Leaf{s}{i}]]\n")).collect();
+        t.put(&format!("Wiki/Hub{s}.md"), &format!("# Hub\n{leaves}"));
+        for i in 0..50 {
+            t.put(&format!("Wiki/Leaf{s}{i}.md"), "# Leaf\n");
+        }
+    }
+    // Weak hits in linked pairs keep all of theirs.
+    for i in 0..60 {
+        t.put(&format!("Wiki/Weak{i:02}.md"), &format!("# Weak\nquartz [[Weak{:02}]]\n", i ^ 1));
+    }
+    ua_tools::families::vault::graph_index::sync_vault_for_hub(&t.hub, &human(), false).unwrap();
+
+    let q = t.ok(&a, "vault_query", json!({"query": "quartz"})).await;
+    let disk = t.ok(&a, "vault_query", json!({"query": "quartz", "path": "Wiki"})).await;
+    assert_eq!(q["graph"]["source"], "graph", "{}", q["graph"]);
+    for path in ["Wiki/StrongA.md", "Wiki/StrongB.md"] {
+        let strong = q["results"].as_array().unwrap().iter().find(|r| r["path"] == path).unwrap();
+        assert_eq!(strong["links_out"], 1, "{strong}");
+        assert!(strong["pagerank"].as_f64().unwrap() > 0.0, "{strong}");
+    }
+    assert_eq!(q["results"], disk["results"]);
 }

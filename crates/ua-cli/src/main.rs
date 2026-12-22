@@ -660,9 +660,9 @@ async fn run_cmd(
         // local session stores and posts over HTTP MCP; never locks hub DB.
         Cmd::Usage(args) => ops::usage::run(args).await,
         // `ua kg bench` runs on a throwaway scratch hub: no hub lock, no open.
-        Cmd::Kg(ops::kg::KgArgs { cmd: ops::kg::KgCmd::Bench { fixture, out, force }, .. }) => {
-            Ok(ops::kg::run_bench(fixture, out, force).await)
-        }
+        Cmd::Kg(ops::kg::KgArgs {
+            cmd: ops::kg::KgCmd::Bench { fixture, out, force, latency_100k }, ..
+        }) => Ok(ops::kg::run_bench(fixture, out, force, latency_100k).await),
         // Offline evidence commands never touch the hub database: no lock, no
         // open, no migration. A signing key must not require a hub to exist.
         Cmd::Evidence(ops::evidence::EvidenceArgs {

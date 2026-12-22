@@ -2556,8 +2556,17 @@ fn ua_verify_bin() -> &'static Path {
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .output()
             .expect("cargo builds ua-verify");
-        assert!(out.status.success(), "building ua-verify: {}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8_lossy(&out.stdout)
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success() {
+            // With JSON messages the compiler's errors are on stdout.
+            let errors: String = stdout
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .filter_map(|m| m["message"]["rendered"].as_str().map(str::to_string))
+                .collect();
+            panic!("building ua-verify: {}\n{errors}", String::from_utf8_lossy(&out.stderr));
+        }
+        stdout
             .lines()
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .filter(|m| m["target"]["name"] == "ua-verify")

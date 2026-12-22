@@ -271,16 +271,9 @@ pub fn register(r: &mut Registry) {
                 });
                 record(&ctx, "agent.journal.appended", event).await?;
                 if let Some(rel) = out.get("path").and_then(Value::as_str).map(str::to_string) {
-                    let max_nodes = ctx.hub.cfg().graph_max_nodes_per_org;
-                    let max_edges = ctx.hub.cfg().graph_max_edges_per_org;
-                    let max_live = ctx.hub.cfg().graph_max_live_edges_per_node;
-                    if let Err(err) = ctx
-                        .hub
-                        .db()
-                        .write_async(move |tx| {
-                            super::graph_index::sync_vault_note(tx, &v_sync, &rel, max_nodes, max_edges, max_live)
-                        })
-                        .await
+                    let hub = ctx.hub.clone();
+                    if let Err(err) =
+                        blocking(move || super::graph_index::sync_vault_note(&hub, &v_sync, &rel)).await
                     {
                         tracing::debug!(error = %err, "vault_journal: graph sync skipped");
                     }

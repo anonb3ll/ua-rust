@@ -4,11 +4,11 @@
 //! the same note (the `episode_key` column is unique per organization), and
 //! two concurrent first calls leave one note.
 
-use serde_json::{Value, json};
+use serde_json::json;
 use ua_core::{Caller, Config, UaError, UaResult};
 use ua_store::Db;
 
-use super::save::{self, SaveRequest};
+use super::save::{self, SaveRequest, Saved};
 
 /// Most characters accepted in `outcome`.
 pub const MAX_OUTCOME_CHARS: usize = 4000;
@@ -105,9 +105,9 @@ fn render(req: &DistillRequest) -> UaResult<(String, String)> {
 }
 
 /// Write or update the episode note for `req`. The caller owns the session
-/// or run (checked by the tool handler). Returns `{id, created, revision,
-/// episode_key}`.
-pub async fn distill(db: &Db, cfg: &Config, caller: &Caller, req: DistillRequest) -> UaResult<Value> {
+/// or run (checked by the tool handler). The receipt is `{id, created,
+/// revision, episode_key}`.
+pub async fn distill(db: &Db, cfg: &Config, caller: &Caller, req: DistillRequest) -> UaResult<Saved> {
     let (key, content) = render(&req)?;
     if req.evidence.is_empty() {
         return Err(UaError::invalid("episode evidence naming the session or run is required"));
@@ -136,14 +136,15 @@ pub async fn distill(db: &Db, cfg: &Config, caller: &Caller, req: DistillRequest
                 ..Default::default()
             },
         };
-        match save::save(db, cfg, caller, save_req).await {
-            Ok(v) => {
-                return Ok(json!({
+        match save::save_tracked(db, cfg, caller, save_req).await {
+            Ok(Saved { result: v, previous_mentions }) => {
+                let result = json!({
                     "id": v["id"],
                     "created": v["created"],
                     "revision": v["revision"],
                     "episode_key": key,
-                }));
+                });
+                return Ok(Saved { result, previous_mentions });
             }
             Err(UaError::Conflict(msg)) if existing.is_none() && msg.contains("episode_key") => {
                 existing = lookup(org.clone(), key.clone()).await?;

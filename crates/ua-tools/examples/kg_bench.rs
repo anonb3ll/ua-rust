@@ -30,19 +30,22 @@ async fn main() {
 async fn entry() -> Result<i32, String> {
     let mut fixture = None;
     let mut out: Option<PathBuf> = None;
+    let mut latency_100k = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--fixture" => fixture = Some(PathBuf::from(args.next().ok_or("--fixture needs a path")?)),
             "--out" => out = Some(PathBuf::from(args.next().ok_or("--out needs a path")?)),
+            "--latency-100k" => latency_100k = true,
             "-h" | "--help" => {
-                println!("usage: kg-bench [--fixture PATH] [--out PATH]");
+                println!("usage: kg-bench [--fixture PATH] [--out PATH] [--latency-100k]");
                 return Ok(0);
             }
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
-    let report = kg_bench::run(kg_bench::Options { fixture }).await.map_err(|e| e.to_string())?;
+    let report =
+        kg_bench::run(kg_bench::Options { fixture, latency_100k }).await.map_err(|e| e.to_string())?;
     eprint!("{}", kg_bench::table(&report));
     let body = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())? + "\n";
     if let Some(path) = &out {

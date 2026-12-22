@@ -197,35 +197,57 @@ impl From<SaveArgs> for SaveRequest {
     }
 }
 
-async fn reconcile_note_mentions_best_effort(ctx: &ToolCtx, note_id: String) {
-    let org_id = ctx.caller.org_id.clone();
-    let now = ctx.hub.cfg().clock.now();
-    let max_nodes = ctx.hub.cfg().graph_max_nodes_per_org;
-    let max_edges = ctx.hub.cfg().graph_max_edges_per_org;
-    let max_live = ctx.hub.cfg().graph_max_live_edges_per_node;
-    // Project live org-visible mention keys as `memory_entity` nodes +
-    // `refers_to` edges and archive/retract keys that lost their last live
-    // org-visible backing note (`docs/knowledge-graph.md`, K5).
-    // `memory_entities` stays authoritative even if graph quotas are reached.
-    if let Err(err) = ctx
+/// Bring the knowledge graph's projection of one changed note's mention keys
+/// up to date (`docs/graph.md`, K5): archive keys that lost their last live
+/// org-visible backing note, then project the note's live ones. `previous`
+/// holds the keys the change replaced.
+///
+/// The note is already committed and `memory_entities` stays authoritative, so
+/// a failure here is logged, never returned. The two steps are separate
+/// transactions so a graph quota refusal in the second keeps the prune.
+async fn reconcile_note_mentions_best_effort(
+    ctx: &ToolCtx,
+    note_id: String,
+    previous: Vec<(String, String)>,
+) {
+    let cfg = ctx.hub.cfg();
+    let now = cfg.clock.now();
+    let (org, id, at) = (ctx.caller.org_id.clone(), note_id.clone(), now.clone());
+    let pruned = ctx
+        .hub
+        .db()
+        .write_async(move |tx| ua_graph::projection::prune_note_mentions(tx, &org, &id, &previous, &at))
+        .await;
+    if let Err(err) = pruned {
+        tracing::warn!(
+            error = %err,
+            note_id = %note_id,
+            "memory: mention prune failed; keys this note no longer backs stay visible until recall_maintenance"
+        );
+    }
+
+    let max_nodes = cfg.graph_max_nodes_per_org;
+    let max_edges = cfg.graph_max_edges_per_org;
+    let max_live = cfg.graph_max_live_edges_per_node;
+    let (org, id) = (ctx.caller.org_id.clone(), note_id.clone());
+    let projected = ctx
         .hub
         .db()
         .write_async(move |tx| {
-            ua_graph::projection::project_note_mentions(
-                tx, &org_id, &note_id, &now, max_nodes, max_edges, max_live,
-            )
+            ua_graph::projection::project_note_mentions(tx, &org, &id, &now, max_nodes, max_edges, max_live)
         })
-        .await
-    {
-        tracing::debug!(error = %err, "memory: mention projection skipped");
+        .await;
+    if let Err(err) = projected {
+        tracing::warn!(error = %err, note_id = %note_id, "memory: mention projection failed");
     }
 }
 
 async fn save(ctx: ToolCtx, a: SaveArgs) -> UaResult<Value> {
     let check_only = a.check_only;
-    let res = ua_memory::save::save(ctx.hub.db(), ctx.hub.cfg(), &ctx.caller, a.into()).await?;
+    let saved = ua_memory::save::save_tracked(ctx.hub.db(), ctx.hub.cfg(), &ctx.caller, a.into()).await?;
+    let res = saved.result;
     if !check_only && let Some(note_id) = res.get("id").and_then(Value::as_str).map(str::to_string) {
-        reconcile_note_mentions_best_effort(&ctx, note_id).await;
+        reconcile_note_mentions_best_effort(&ctx, note_id, saved.previous_mentions).await;
     }
     Ok(res)
 }
@@ -430,7 +452,7 @@ async fn delete(ctx: ToolCtx, a: IdArgs) -> UaResult<Value> {
     let IdArgs { id } = a;
     let res = ua_memory::lifecycle::delete(ctx.hub.db(), ctx.hub.cfg(), &ctx.caller, id.clone()).await?;
     if res.get("deleted").and_then(Value::as_bool) == Some(true) {
-        reconcile_note_mentions_best_effort(&ctx, id).await;
+        reconcile_note_mentions_best_effort(&ctx, id, Vec::new()).await;
     }
     Ok(res)
 }
@@ -439,7 +461,7 @@ async fn restore(ctx: ToolCtx, a: IdArgs) -> UaResult<Value> {
     let IdArgs { id } = a;
     let res = ua_memory::lifecycle::restore(ctx.hub.db(), ctx.hub.cfg(), &ctx.caller, id.clone()).await?;
     if res.get("restored").and_then(Value::as_bool) == Some(true) {
-        reconcile_note_mentions_best_effort(&ctx, id).await;
+        reconcile_note_mentions_best_effort(&ctx, id, Vec::new()).await;
     }
     Ok(res)
 }
@@ -555,7 +577,27 @@ async fn prune_candidates(ctx: ToolCtx, a: PruneArgs) -> UaResult<Value> {
 
 async fn recall_maintenance(ctx: ToolCtx, a: MaintenanceArgs) -> UaResult<Value> {
     let scope = ReadScope::resolve(ctx.hub.db(), &ctx.caller).await?;
-    ua_memory::maintenance::recall_maintenance(ctx.hub.db(), ctx.hub.cfg(), &scope, a.into()).await
+    let out =
+        ua_memory::maintenance::recall_maintenance(ctx.hub.db(), ctx.hub.cfg(), &scope, a.into()).await?;
+    // A save prunes only its own note's keys. An expired note, or a prune that
+    // failed, is caught here.
+    let (org, now) = (ctx.caller.org_id.clone(), ctx.hub.cfg().clock.now());
+    let pruned = ctx
+        .hub
+        .db()
+        .write_async(move |tx| {
+            ua_graph::projection::prune_org_mentions(
+                tx,
+                &org,
+                &now,
+                ua_graph::projection::DEFAULT_ORG_PROJECTION_LIMIT,
+            )
+        })
+        .await;
+    if let Err(err) = pruned {
+        tracing::warn!(error = %err, "recall_maintenance: mention prune failed");
+    }
+    Ok(out)
 }
 
 fn register_maintenance(r: &mut Registry) {
@@ -579,7 +621,8 @@ fn register_maintenance(r: &mut Registry) {
         )
         .family("memory")
         .read_only()
-        // Backfills missing/stale derived vector indexes; never modifies or deletes notes.
+        // Backfills missing/stale derived vector indexes and archives projected
+        // mention keys no note backs; never modifies or deletes notes.
         .side_effects(|_| true),
     );
 }
@@ -670,7 +713,7 @@ async fn distill(ctx: ToolCtx, a: DistillArgs) -> UaResult<Value> {
         }
         (format!("run:{rid}"), vec![format!("run:{rid}")])
     };
-    let res = ua_memory::distill::distill(
+    let saved = ua_memory::distill::distill(
         ctx.hub.db(),
         ctx.hub.cfg(),
         &ctx.caller,
@@ -684,8 +727,9 @@ async fn distill(ctx: ToolCtx, a: DistillArgs) -> UaResult<Value> {
         },
     )
     .await?;
+    let res = saved.result;
     if let Some(note_id) = res.get("id").and_then(Value::as_str).map(str::to_string) {
-        reconcile_note_mentions_best_effort(&ctx, note_id).await;
+        reconcile_note_mentions_best_effort(&ctx, note_id, saved.previous_mentions).await;
     }
     Ok(res)
 }
@@ -759,8 +803,8 @@ async fn memory_conflict_resolve(ctx: ToolCtx, a: ConflictResolveArgs) -> UaResu
     // nodes and auto-projected `refers_to` edges; reconcile both notes
     // best-effort just like `memory_save` / `memory_delete`.
     if matches!(resolution, Resolution::SupersedeA | Resolution::SupersedeB | Resolution::BothValid) {
-        reconcile_note_mentions_best_effort(&ctx, a_id).await;
-        reconcile_note_mentions_best_effort(&ctx, b_id).await;
+        reconcile_note_mentions_best_effort(&ctx, a_id, Vec::new()).await;
+        reconcile_note_mentions_best_effort(&ctx, b_id, Vec::new()).await;
     }
     Ok(res)
 }

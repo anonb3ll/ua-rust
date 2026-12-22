@@ -25,9 +25,8 @@ use std::collections::BTreeSet;
 use rusqlite::Connection;
 use serde::Serialize;
 use ua_core::{UaError, UaResult};
-use ua_store::WriteTx;
 use ua_store::graph::{GraphEdgeRow, VisibilityScope};
-use ua_store::kg;
+use ua_store::{WriteTx, kg, memory_entities};
 
 use crate::entity;
 use crate::ontology::{self, ListFilter};
@@ -46,7 +45,7 @@ use crate::write::{
 pub const AUTO_PROJECTION_SCOPE: &str = "auto:mention_projection";
 
 /// Default upper bound on distinct live `org`-backed mention keys scanned by
-/// one [`project_org_mentions`] batch pass.
+/// one [`project_org_mentions`] or [`prune_org_mentions`] batch pass.
 pub const DEFAULT_ORG_PROJECTION_LIMIT: usize = 4_096;
 
 /// Default upper bound on affected mention keys reconciled after one entity
@@ -422,16 +421,38 @@ fn archive_unbacked_memory_entity_node(
     Ok(())
 }
 
-/// Project all live mention keys of one note if (and only if) that note is
-/// live, non-deleted, non-superseded, non-expired, and `org`-visible, AND
-/// retract `auto:mention_projection` `refers_to` edges + archive any live
-/// `memory_entity` node in `org_id` that no longer has any live, `org`-visible
-/// backing note.
+/// Retract `auto:mention_projection` edges of, and archive, the `memory_entity`
+/// nodes of one changed note's keys that no live, `org`-visible note of
+/// `org_id` backs any more.
 ///
-/// Unbacked nodes are pruned before projecting new keys (handling visibility
-/// narrowing, mention removal where `memory_entities::replace_for_note`
-/// replaces prior rows, superseding, deletion, and expiry) so pruning cannot
-/// be blocked by node/edge quota ceilings.
+/// `previous` holds the keys the change replaced; the note's stored rows are
+/// added to them, because deleting or superseding a note keeps its rows as
+/// retired. Only these keys are examined; the whole-organization sweep is
+/// [`prune_org_mentions`].
+///
+/// Run this in its own transaction, before [`project_note_mentions`]: a quota
+/// refusal while projecting new keys must not roll the prune back.
+pub fn prune_note_mentions(
+    tx: &mut WriteTx<'_>,
+    org_id: &str,
+    note_id: &str,
+    previous: &[(String, String)],
+    now: &str,
+) -> UaResult<ProjectionReport> {
+    let stored = memory_entities::keys_for_note(tx, org_id, note_id)?;
+    let external_ids: BTreeSet<String> =
+        previous.iter().chain(&stored).filter_map(|(k, v)| mention_external_id(k, v)).collect();
+    let external_ids: Vec<String> = external_ids.into_iter().collect();
+    let mut report = ProjectionReport::default();
+    for node_id in kg::unbacked_live_memory_entity_nodes_among(tx, org_id, &external_ids, now)? {
+        archive_unbacked_memory_entity_node(tx, org_id, &node_id, &mut report)?;
+    }
+    Ok(report)
+}
+
+/// Project all live mention keys of one note if (and only if) that note is
+/// live, non-deleted, non-superseded, non-expired, and `org`-visible. Keys the
+/// note no longer backs are [`prune_note_mentions`]' job.
 pub fn project_note_mentions(
     tx: &mut WriteTx<'_>,
     org_id: &str,
@@ -441,23 +462,29 @@ pub fn project_note_mentions(
     max_edges_per_org: u64,
     max_live_edges_per_node: u64,
 ) -> UaResult<ProjectionReport> {
-    let mut report = ProjectionReport::default();
-    let unbacked = kg::unbacked_live_memory_entity_nodes(tx, org_id, now, DEFAULT_ORG_PROJECTION_LIMIT)?;
-    for node_id in unbacked {
-        archive_unbacked_memory_entity_node(tx, org_id, &node_id, &mut report)?;
-    }
-
     let live_keys = kg::live_org_note_mentions(tx, org_id, note_id, now)?;
-    if !live_keys.is_empty() {
-        let projected = project_mention_keys(
-            tx,
-            org_id,
-            &live_keys,
-            max_nodes_per_org,
-            max_edges_per_org,
-            max_live_edges_per_node,
-        )?;
-        report.merge(projected);
+    project_mention_keys(
+        tx,
+        org_id,
+        &live_keys,
+        max_nodes_per_org,
+        max_edges_per_org,
+        max_live_edges_per_node,
+    )
+}
+
+/// Archive up to `limit` `memory_entity` nodes of `org_id`, oldest first, that
+/// no live, `org`-visible note backs. This catches what no note change reports:
+/// a note that expired, or a [`prune_note_mentions`] that failed.
+pub fn prune_org_mentions(
+    tx: &mut WriteTx<'_>,
+    org_id: &str,
+    now: &str,
+    limit: usize,
+) -> UaResult<ProjectionReport> {
+    let mut report = ProjectionReport::default();
+    for node_id in kg::unbacked_live_memory_entity_nodes(tx, org_id, now, limit)? {
+        archive_unbacked_memory_entity_node(tx, org_id, &node_id, &mut report)?;
     }
     Ok(report)
 }
@@ -475,11 +502,7 @@ pub fn project_org_mentions(
     max_edges_per_org: u64,
     max_live_edges_per_node: u64,
 ) -> UaResult<ProjectionReport> {
-    let mut report = ProjectionReport::default();
-    let unbacked = kg::unbacked_live_memory_entity_nodes(tx, org_id, now, limit)?;
-    for node_id in unbacked {
-        archive_unbacked_memory_entity_node(tx, org_id, &node_id, &mut report)?;
-    }
+    let mut report = prune_org_mentions(tx, org_id, now, limit)?;
     let keys = kg::distinct_live_org_mentions(tx, org_id, now, limit)?;
     if !keys.is_empty() {
         let projected = project_mention_keys(

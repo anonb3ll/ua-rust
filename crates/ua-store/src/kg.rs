@@ -1389,23 +1389,15 @@ pub fn live_refers_to_edges(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Live (unarchived) `memory_entity` node ids in `org_id` that have no live,
-/// non-deleted, non-superseded, non-expired, `org`-visible backing note at
-/// `now`, oldest first, capped at `limit`.
+/// Predicate selecting live `memory_entity` rows on alias `n` with no
+/// live, non-deleted, non-superseded, non-expired, `org`-visible backing note
+/// in the same organization. Binds two parameters (`org_id`, `now`).
 ///
 /// Splits `n.external_id` (`<kind>:<value>`, where `kind` never contains `:`)
 /// with `instr`/`substr` so the `NOT EXISTS` probe seeks `idx_memory_entities_kv`.
-pub fn unbacked_live_memory_entity_nodes(
-    conn: &Connection,
-    org_id: &str,
-    now: &str,
-    limit: usize,
-) -> UaResult<Vec<String>> {
-    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT n.id \
-         FROM graph_nodes n \
-         WHERE n.org_id = ? AND n.kind = 'memory_entity' AND n.archived_at IS NULL \
+fn unbacked_memory_entity_sql() -> String {
+    format!(
+        "n.org_id = ? AND n.kind = 'memory_entity' AND n.archived_at IS NULL \
            AND NOT EXISTS ( \
                SELECT 1 \
                FROM memory_entities e \
@@ -1416,10 +1408,48 @@ pub fn unbacked_live_memory_entity_nodes(
                  AND e.value = substr(n.external_id, instr(n.external_id, ':') + 1) \
                  AND e.retired_at IS NULL \
                  AND {ORG_LIVE_NOTE_M} \
-           ) \
-         ORDER BY n.created_at ASC, n.id ASC LIMIT ?"
+           )"
+    )
+}
+
+/// Unbacked live `memory_entity` node ids across all of `org_id` at `now`,
+/// oldest first, capped at `limit`. For batch passes; a single-note change
+/// uses [`unbacked_live_memory_entity_nodes_among`].
+pub fn unbacked_live_memory_entity_nodes(
+    conn: &Connection,
+    org_id: &str,
+    now: &str,
+    limit: usize,
+) -> UaResult<Vec<String>> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let unbacked = unbacked_memory_entity_sql();
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT n.id FROM graph_nodes n WHERE {unbacked} ORDER BY n.created_at ASC, n.id ASC LIMIT ?"
     ))?;
     let rows = stmt.query_map(params![org_id, now, limit], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The subset of `external_ids` (`<kind>:<value>`) whose live `memory_entity`
+/// node in `org_id` is unbacked at `now`. A key another live, `org`-visible
+/// note of `org_id` still carries is not returned.
+pub fn unbacked_live_memory_entity_nodes_among(
+    conn: &Connection,
+    org_id: &str,
+    external_ids: &[String],
+    now: &str,
+) -> UaResult<Vec<String>> {
+    if external_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let encoded = json_ids(external_ids);
+    let unbacked = unbacked_memory_entity_sql();
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT n.id FROM graph_nodes n WHERE {unbacked} \
+           AND n.external_id IN (SELECT value FROM json_each(?)) \
+         ORDER BY n.created_at ASC, n.id ASC"
+    ))?;
+    let rows = stmt.query_map(params![org_id, now, encoded], |r| r.get::<_, String>(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -2412,7 +2442,7 @@ pub fn close_episode_sources(
     Ok(rows)
 }
 
-/// Outgoing entity-valued `fact` edges of `src_id` matching temporal/state
+/// Outgoing entity-valued `fact` edges of `src_id` matching temporal/state/predicate
 /// filters where both endpoints and live-source evidence are visible in `scope`,
 /// indexed directly via `idx_graph_edges_fact_out (org_id, src_id, predicate_id, state, valid_to) WHERE predicate_id IS NOT NULL`.
 #[allow(clippy::too_many_arguments)]
@@ -2423,9 +2453,14 @@ pub fn list_outgoing_fact_edges(
     as_of: Option<&str>,
     world_at: Option<&str>,
     include_proposed: bool,
+    predicate_ids: Option<&[String]>,
     scope: &crate::graph::VisibilityScope,
     limit: usize,
 ) -> UaResult<Vec<KgFactEdgeRow>> {
+    let pred_json = predicate_ids
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| ua_core::UaError::internal(format!("serialize predicate filter: {e}")))?;
     let sql = "SELECT e.id, e.org_id, e.src_id, e.dst_id, e.state, e.predicate_id, e.world_from, e.world_to, \
          e.valid_from, e.valid_to, e.confidence, e.asserted_by, e.asserted_by_kind, e.source_kind, \
          e.source_ref, e.meta_json, e.asserted_at \
@@ -2439,6 +2474,7 @@ pub fn list_outgoing_fact_edges(
              OR (o.visibility = 'private' AND o.owner_type = ?7 AND o.owner_id = ?8) \
              OR (o.visibility = 'team' AND o.team_id IN (SELECT value FROM json_each(?9)))) \
          WHERE e.org_id = ?1 AND e.src_id = ?2 AND e.predicate_id IS NOT NULL AND e.kind = 'fact' \
+         AND (?10 IS NULL OR e.predicate_id IN (SELECT value FROM json_each(?10))) \
          AND (?3 IS NULL OR (e.valid_from <= ?3 AND (e.valid_to IS NULL OR ?3 < e.valid_to))) \
          AND ((?3 IS NOT NULL) OR e.valid_to IS NULL) \
          AND (?4 IS NULL OR ((e.world_from IS NULL OR e.world_from <= ?4) \
@@ -2460,7 +2496,7 @@ pub fn list_outgoing_fact_edges(
            AND (ep.visibility = 'org' \
                OR (ep.visibility = 'private' AND ep.owner_type = ?7 AND ep.owner_id = ?8) \
                OR (ep.visibility = 'team' AND ep.team_id IN (SELECT value FROM json_each(?9)))) \
-         WHERE src.org_id = e.org_id AND src.edge_id = e.id \
+         WHERE src.org_id = e.org_id AND src.edge_id = e.id AND src.edge_id IS NOT NULL \
            AND (?3 IS NULL OR src.created_at <= ?3)) = 1 \
          ORDER BY e.valid_from, e.id LIMIT ?6";
     let (owner_type, owner_id, teams) = scope_binds(scope);
@@ -2477,7 +2513,8 @@ pub fn list_outgoing_fact_edges(
                 limit,
                 owner_type,
                 owner_id,
-                teams
+                teams,
+                pred_json
             ],
             fact_edge_row,
         )?
@@ -2485,7 +2522,7 @@ pub fn list_outgoing_fact_edges(
     Ok(rows)
 }
 
-/// Incoming entity-valued `fact` edges of `dst_id` matching temporal/state
+/// Incoming entity-valued `fact` edges of `dst_id` matching temporal/state/predicate
 /// filters where both endpoints and live-source evidence are visible in `scope`,
 /// indexed directly via `idx_graph_edges_fact_in (org_id, dst_id, predicate_id, state, valid_to) WHERE predicate_id IS NOT NULL`.
 #[allow(clippy::too_many_arguments)]
@@ -2496,9 +2533,14 @@ pub fn list_incoming_fact_edges(
     as_of: Option<&str>,
     world_at: Option<&str>,
     include_proposed: bool,
+    predicate_ids: Option<&[String]>,
     scope: &crate::graph::VisibilityScope,
     limit: usize,
 ) -> UaResult<Vec<KgFactEdgeRow>> {
+    let pred_json = predicate_ids
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| ua_core::UaError::internal(format!("serialize predicate filter: {e}")))?;
     let sql = "SELECT e.id, e.org_id, e.src_id, e.dst_id, e.state, e.predicate_id, e.world_from, e.world_to, \
          e.valid_from, e.valid_to, e.confidence, e.asserted_by, e.asserted_by_kind, e.source_kind, \
          e.source_ref, e.meta_json, e.asserted_at \
@@ -2512,6 +2554,7 @@ pub fn list_incoming_fact_edges(
              OR (o.visibility = 'private' AND o.owner_type = ?7 AND o.owner_id = ?8) \
              OR (o.visibility = 'team' AND o.team_id IN (SELECT value FROM json_each(?9)))) \
          WHERE e.org_id = ?1 AND e.dst_id = ?2 AND e.predicate_id IS NOT NULL AND e.kind = 'fact' \
+         AND (?10 IS NULL OR e.predicate_id IN (SELECT value FROM json_each(?10))) \
          AND (?3 IS NULL OR (e.valid_from <= ?3 AND (e.valid_to IS NULL OR ?3 < e.valid_to))) \
          AND ((?3 IS NOT NULL) OR e.valid_to IS NULL) \
          AND (?4 IS NULL OR ((e.world_from IS NULL OR e.world_from <= ?4) \
@@ -2533,7 +2576,7 @@ pub fn list_incoming_fact_edges(
            AND (ep.visibility = 'org' \
                OR (ep.visibility = 'private' AND ep.owner_type = ?7 AND ep.owner_id = ?8) \
                OR (ep.visibility = 'team' AND ep.team_id IN (SELECT value FROM json_each(?9)))) \
-         WHERE src.org_id = e.org_id AND src.edge_id = e.id \
+         WHERE src.org_id = e.org_id AND src.edge_id = e.id AND src.edge_id IS NOT NULL \
            AND (?3 IS NULL OR src.created_at <= ?3)) = 1 \
          ORDER BY e.valid_from, e.id LIMIT ?6";
     let (owner_type, owner_id, teams) = scope_binds(scope);
@@ -2550,7 +2593,8 @@ pub fn list_incoming_fact_edges(
                 limit,
                 owner_type,
                 owner_id,
-                teams
+                teams,
+                pred_json
             ],
             fact_edge_row,
         )?
@@ -4014,6 +4058,66 @@ pub mod bench_support {
         let mut stmt = conn.prepare("SELECT id, meta_json FROM kg_literals WHERE org_id = ?1 ORDER BY id")?;
         let rows = stmt.query_map([org_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Seed a synthetic org-visible graph (`n_entities` services and `n_facts`
+    /// `core:depends_on_service` edges) for `ua kg bench --latency-100k`.
+    pub fn seed_latency_corpus(
+        conn: &Connection,
+        n_entities: usize,
+        n_facts: usize,
+        now: &str,
+    ) -> UaResult<()> {
+        let mut node_stmt = conn.prepare(
+            "INSERT INTO graph_nodes (id, org_id, kind, external_id, display_label, visibility, \
+             asserted_by, asserted_by_kind, source_kind, source_ref, meta_json, created_at, updated_at, class_id) \
+             VALUES (?1, 'default', 'entity', ?2, ?3, 'org', 'operator', 'person', 'import', 'bench', '{}', ?4, ?4, 'core:Service')",
+        )?;
+        let mut alias_stmt = conn.prepare(
+            "INSERT INTO graph_node_aliases (id, org_id, node_id, alias, alias_norm, kind, \
+             source_kind, source_ref, asserted_by, asserted_by_kind, created_at) \
+             VALUES (?1, 'default', ?2, ?3, ?4, 'label', 'import', 'bench', 'operator', 'person', ?5)",
+        )?;
+        for i in 0..n_entities {
+            let id = format!("N{i:06}");
+            let ext = format!("Service:BENCH{i:06}");
+            let label = format!("ServiceBench{i:04}");
+            let norm = label.to_ascii_lowercase();
+            node_stmt.execute(params![id, ext, label, now])?;
+            alias_stmt.execute(params![format!("A{i:06}"), id, label, norm, now])?;
+        }
+        drop(node_stmt);
+        drop(alias_stmt);
+
+        let mut edge_stmt = conn.prepare(
+            "INSERT INTO graph_edges (id, org_id, src_id, dst_id, kind, assertion_scope, state, weight, \
+             asserted_by, asserted_by_kind, asserted_at, source_kind, source_ref, valid_from, meta_json, \
+             predicate_id, confidence) \
+             VALUES (?1, 'default', ?2, ?3, 'fact', 'core:depends_on_service', 'active', 1.0, \
+             'operator', 'person', ?4, 'import', 'bench', ?4, '{}', 'core:depends_on_service', 0.9)",
+        )?;
+        let per_node = n_facts.div_ceil(n_entities.max(1));
+        let mut inserted = 0usize;
+        for i in 0..n_entities {
+            let src = format!("N{i:06}");
+            for step in 1..=per_node + 1 {
+                let j = (i + step * 7) % n_entities;
+                if j == i {
+                    continue;
+                }
+                let dst = format!("N{j:06}");
+                let eid = format!("E{inserted:07}");
+                edge_stmt.execute(params![eid, src, dst, now])?;
+                inserted += 1;
+                if inserted >= n_facts {
+                    break;
+                }
+            }
+            if inserted >= n_facts {
+                break;
+            }
+        }
+        Ok(())
     }
 }
 

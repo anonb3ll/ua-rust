@@ -185,13 +185,21 @@ pub enum KgCmd {
         /// Overwrite an existing `--out` file.
         #[arg(long)]
         force: bool,
+        /// Measure the `latency` section against a synthetic 100,000-fact hub.
+        #[arg(long)]
+        latency_100k: bool,
     },
 }
 
 /// Run `ua kg bench` without touching the configured hub database.
 /// Exit codes: 0 = all floors hold, 1 = a floor failed, 2 = bench error.
-pub async fn run_bench(fixture: Option<PathBuf>, out: Option<PathBuf>, force: bool) -> ExitCode {
-    match run_bench_inner(fixture, out, force).await {
+pub async fn run_bench(
+    fixture: Option<PathBuf>,
+    out: Option<PathBuf>,
+    force: bool,
+    latency_100k: bool,
+) -> ExitCode {
+    match run_bench_inner(fixture, out, force, latency_100k).await {
         Ok(code) => code,
         Err(err) => {
             eprintln!("Error: {err:#}");
@@ -204,11 +212,14 @@ async fn run_bench_inner(
     fixture: Option<PathBuf>,
     out: Option<PathBuf>,
     force: bool,
+    latency_100k: bool,
 ) -> anyhow::Result<ExitCode> {
     if let Some(ref path) = fixture {
         reject_if_symlink(path, "fixture")?;
     }
-    let report = kg_bench::run(kg_bench::Options { fixture }).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    let report = kg_bench::run(kg_bench::Options { fixture, latency_100k })
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     eprint!("{}", kg_bench::table(&report));
     let body = serde_json::to_string_pretty(&report)? + "\n";
     if let Some(ref path) = out {
