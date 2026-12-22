@@ -491,8 +491,9 @@ Shipped in K6 (`ua_graph::retrieval`, tools `kg_search`, `kg_path`,
 - **Context pack** (memory §6, entity section from #3113) adds the top facts
   about the entities in play, with evidence and world time, inside the pack's
   fence.
-- `vault_query` reads indexed `vault_note` / `links_to` rows through
-  `seed_expand` (graph.md C2), keeping the disk walk as a fallback.
+- `vault_query` reads its links from the indexed `vault_note` / `links_to` rows
+  the vault sync mirrored (graph.md C2), never from edges a caller asserted,
+  and from the notes on disk when the index does not match them.
 
 ## Communities
 
