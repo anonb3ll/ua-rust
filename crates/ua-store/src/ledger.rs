@@ -1001,6 +1001,11 @@ pub struct VerifyReport {
 /// Every row's `hash_v` (when the column exists, after
 /// `organization.v1.store`) must be `1` or `2`, and once any `hash_v = 2` row
 /// appears, no subsequent row may carry `hash_v = 1` (downgrade refusal).
+///
+/// Neither an unhashed row nor a `hash_v = 1` row covers its `org_id`, and
+/// every such row belongs to the default organization: the migration gave it
+/// that value, and `ua-import` refuses or drops a source organization. Any
+/// other `org_id` on one was edited in place, so it fails verification.
 pub fn verify(conn: &Connection) -> UaResult<VerifyReport> {
     verify_through(conn, i64::MAX)
 }
@@ -1031,10 +1036,19 @@ pub fn verify_through(conn: &Connection, through_seq: i64) -> UaResult<VerifyRep
             first_bad_seq: Some(seq),
             reason: Some(reason.to_string()),
         };
+        // Read untyped, so a tampered non-text value is reported, not an error.
+        let org_id = match r.get::<_, rusqlite::types::Value>(12)? {
+            rusqlite::types::Value::Text(s) => Some(s),
+            _ => None,
+        };
+        let in_default_org = org_id.as_deref() == Some(ua_core::DEFAULT_ORG);
         let entry: Option<String> = r.get(10)?;
         let Some(entry) = entry else {
             if report.checked > 0 {
                 return Ok(fail("unhashed row after the hash chain started"));
+            }
+            if !in_default_org {
+                return Ok(fail("unhashed row names an organization other than the default"));
             }
             report.unhashed_legacy_prefix += 1;
             first_unhashed.get_or_insert(seq);
@@ -1046,6 +1060,9 @@ pub fn verify_through(conn: &Connection, through_seq: i64) -> UaResult<VerifyRep
             rusqlite::types::Value::Integer(HASH_V1) => {
                 if seen_v2 {
                     return Ok(fail("hash_v downgrade: hash_v = 1 row after hash_v = 2"));
+                }
+                if !in_default_org {
+                    return Ok(fail("hash_v = 1 row names an organization other than the default"));
                 }
                 HASH_V1
             }
@@ -1069,10 +1086,6 @@ pub fn verify_through(conn: &Connection, through_seq: i64) -> UaResult<VerifyRep
             return Ok(fail("prev_hash does not link to the previous entry"));
         }
         let get = |i: usize| -> rusqlite::Result<Option<String>> { r.get(i) };
-        let org_id = match r.get::<_, rusqlite::types::Value>(12)? {
-            rusqlite::types::Value::Text(s) => Some(s),
-            _ => None,
-        };
         let Some(recomputed) = compute_entry_hash_for_version(
             hash_v,
             prev.as_deref(),

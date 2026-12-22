@@ -10,6 +10,7 @@ Run `ua kg bench` directly (or the `kg_bench` example):
 ```text
 ua kg bench
 ua kg bench --fixture my-fixture.json --out report.json
+ua kg bench --latency-100k
 cargo run -p ua-tools --example kg_bench
 ```
 
@@ -18,8 +19,11 @@ every floor holds, 1 when one does not, and 2 on an error.
 
 Every check calls the same tools agents call (`Registry::call`) on a
 throwaway hub. Profiles, organization fences and visibility apply as they do
-in production. The report carries no ids or timestamps, so two runs on the
-same fixture print the same bytes; the CI test checks that.
+in production. The report carries no ids or timestamps, so all non-timing
+sections print the same bytes across runs (the CI test asserts this after
+normalizing only the live `latency` millisecond measurements). Passing
+`--latency-100k` seeds a separate 5,000-entity / 100,000-fact synthetic hub
+for the `latency` section against the same `p95 <= 150 ms` floor.
 
 ## Fixture
 

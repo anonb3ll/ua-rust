@@ -4,7 +4,7 @@
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use ua_core::{Caller, Config, UaError, UaResult};
-use ua_store::{Db, WriteTx};
+use ua_store::{Db, WriteTx, memory_entities};
 
 use super::embed::{self, BruteForceIndex, VectorIndex, embedder_for_org};
 use super::entities;
@@ -295,6 +295,20 @@ struct Outcome {
     result: Value,
     /// Note to (re-)embed after commit: id, title, content.
     embed_after: Option<(String, Option<String>, String)>,
+    previous_mentions: Vec<(String, String)>,
+}
+
+/// A save and what it replaced.
+#[derive(Debug)]
+pub struct Saved {
+    /// The receipt [`save`] returns.
+    pub result: Value,
+    /// Mention keys (`(kind, value)`) that the updated or superseded note
+    /// held before this save, read in the save's own transaction. The caller
+    /// uses them to prune the knowledge graph's projection of keys no note
+    /// backs any more. They can name a private note's mentions, so they are
+    /// never part of the receipt.
+    pub previous_mentions: Vec<(String, String)>,
 }
 
 /// Create a note (no `id`) or update one, as `caller`, in the caller's
@@ -308,6 +322,11 @@ struct Outcome {
 /// only if the note still holds that text. If a re-embed fails, stale rows
 /// are left untouched and are never scored until backfilled.
 pub async fn save(db: &Db, cfg: &Config, caller: &Caller, req: SaveRequest) -> UaResult<Value> {
+    Ok(save_tracked(db, cfg, caller, req).await?.result)
+}
+
+/// [`save`], also reporting the mention keys the save replaced.
+pub async fn save_tracked(db: &Db, cfg: &Config, caller: &Caller, req: SaveRequest) -> UaResult<Saved> {
     let p = Prepared::new(caller, req)?;
     let embedder = embedder_for_org(db, cfg, &caller.org_id).await;
     let identity = embedder.identity();
@@ -351,7 +370,7 @@ pub async fn save(db: &Db, cfg: &Config, caller: &Caller, req: SaveRequest) -> U
         if p.redacted > 0 {
             out["redacted"] = json!(p.redacted);
         }
-        return Ok(out);
+        return Ok(Saved { result: out, previous_mentions: Vec::new() });
     }
 
     let org = caller.org_id.clone();
@@ -363,7 +382,7 @@ pub async fn save(db: &Db, cfg: &Config, caller: &Caller, req: SaveRequest) -> U
             write(tx, &cfg_write, &caller, p, create_vecs.map(|(v, chunks)| (m, v, chunks)), similar)
         })
         .await?;
-    let result = outcome.result;
+    let saved = Saved { result: outcome.result, previous_mentions: outcome.previous_mentions };
 
     // Update: embed the committed text (single vector plus chunks for long
     // notes), and store the vectors only if the note still holds that text.
@@ -397,7 +416,7 @@ pub async fn save(db: &Db, cfg: &Config, caller: &Caller, req: SaveRequest) -> U
             }
         }
     }
-    Ok(result)
+    Ok(saved)
 }
 
 /// The live notes `scope` can see that are at least
@@ -611,7 +630,7 @@ fn write(
     // note) is read through the caller's scope: a hidden note is not_found.
     let scope = ReadScope::for_caller(tx, caller)?;
     if let Some(cached) = idempotent_replay(tx, cfg, caller, &scope, &p)? {
-        return Ok(Outcome { result: cached, embed_after: None });
+        return Ok(Outcome { result: cached, embed_after: None, previous_mentions: Vec::new() });
     }
     // Read inside the write transaction, so timestamps (and version
     // history) follow commit order under contention.
@@ -825,6 +844,7 @@ fn update(
     )?;
     note::stamp_versions(tx, org, id, since, ts)?;
     let narrowed = final_vis.reach() < old_vis.reach();
+    let previous_mentions = memory_entities::keys_for_note(tx, org, id)?;
     entities::replace_for_note(
         tx,
         org,
@@ -861,7 +881,7 @@ fn update(
     let changed =
         (old.title.as_deref(), old.content.as_str()) != (saved.title.as_deref(), saved.content.as_str());
     let embed_after = changed.then(|| (id.to_string(), saved.title.clone(), saved.content.clone()));
-    Ok(Outcome { result, embed_after })
+    Ok(Outcome { result, embed_after, previous_mentions })
 }
 
 /// Change a note's visibility from `from` to `to`, or refuse. Widening is
@@ -1089,6 +1109,7 @@ fn create(
     }
     entities::replace_for_note(tx, org, &id, p.title.as_deref(), &p.content, &tags, None)?;
 
+    let mut previous_mentions = Vec::new();
     if let Some(target) = &target {
         // Invalidate, never delete: the old note keeps its content and
         // memory_restore reverses the pointer. When a verified human supersedes
@@ -1114,6 +1135,7 @@ fn create(
             )));
         }
         note::stamp_versions(tx, org, &target.id, since, ts)?;
+        previous_mentions = memory_entities::keys_for_note(tx, org, &target.id)?;
         entities::retire_for_note(tx, org, &target.id, ts)?;
         emit(
             tx,
@@ -1162,7 +1184,7 @@ fn create(
         result["redacted"] = json!(p.redacted);
     }
     record_idempotency(tx, caller, &p, &result, ts)?;
-    Ok(Outcome { result, embed_after: None })
+    Ok(Outcome { result, embed_after: None, previous_mentions })
 }
 
 /// True when `r` names a `task:<id>` evidence ref (trimmed and ASCII

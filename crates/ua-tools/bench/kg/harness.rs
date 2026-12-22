@@ -32,6 +32,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::time::Instant;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -48,7 +49,13 @@ const FLOOR: &str = include_str!("floor.json");
 pub const UNSCORED_CATEGORIES: &[&str] = &["fuzzy"];
 
 /// Sections later slices fill in, with the slice that owns each.
-const NOT_BUILT: &[(&str, &str)] = &[("extraction", "K4"), ("latency", "K6")];
+const NOT_BUILT: &[(&str, &str)] = &[("extraction", "K4")];
+
+/// Warm-up and measured query counts for the `latency` section.
+const LATENCY_WARMUP_QUERIES: usize = 5;
+const LATENCY_MEASURED_QUERIES: usize = 25;
+const LATENCY_100K_ENTITIES: usize = 5_000;
+const LATENCY_100K_FACTS: usize = 100_000;
 
 /// Internal human operator caller the bench adds alongside fixture actors.
 const OPERATOR: &str = "operator";
@@ -531,6 +538,9 @@ impl Fixture {
 pub struct Options {
     /// Read the fixture from here instead of the checked-in one.
     pub fixture: Option<PathBuf>,
+    /// Seed a separate 5,000-entity / 100,000-fact synthetic hub for the
+    /// `latency` section instead of timing warm `kg_search` on the fixture.
+    pub latency_100k: bool,
 }
 
 /// A throwaway hub home, removed on drop.
@@ -730,12 +740,14 @@ pub async fn run(opts: Options) -> UaResult<Value> {
     let multi_hop = multi_hop_section(&fx, &hub, &reg, &callers, &truth_to_entity).await?;
     let leaks = leak_section(&fx, &hub, &reg, &callers, &landed, &origins, &fact_state).await;
     let temporal_qa = temporal_qa_section(&fx, &hub, &reg, &callers, &landed, &fact_state).await?;
+    let latency = latency_section(&fx, &hub, &reg, &callers, &truth_to_entity, opts.latency_100k).await?;
 
     let mut sections = serde_json::Map::new();
     sections.insert("resolution".into(), resolution);
     sections.insert("multi_hop".into(), multi_hop);
     sections.insert("leaks".into(), leaks);
     sections.insert("temporal_qa".into(), temporal_qa);
+    sections.insert("latency".into(), latency);
     for (name, slice) in NOT_BUILT {
         sections.insert((*name).into(), json!({ "status": "not_built", "slice": slice }));
     }
@@ -1712,6 +1724,132 @@ async fn multi_hop_section(
     }))
 }
 
+fn round2(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
+
+async fn latency_section(
+    fx: &Fixture,
+    hub: &Hub,
+    reg: &Registry,
+    callers: &BTreeMap<String, Caller>,
+    truth_to_entity: &BTreeMap<String, String>,
+    scale_100k: bool,
+) -> UaResult<Value> {
+    let f: Floor =
+        serde_json::from_str(FLOOR).map_err(|e| UaError::internal(format!("kg bench floor.json: {e}")))?;
+
+    let (corpus, entities, facts, mut times_ms) = if scale_100k {
+        let scratch = Scratch::new()?;
+        let mut cfg = Config {
+            home: scratch.0.clone(),
+            db_path: Some(scratch.0.join("ua.db")),
+            human_identities: vec![OPERATOR.to_string()],
+            ..Config::default()
+        };
+        cfg.memory.embedder = "off".into();
+        cfg.embed_model = "bench-lexical".into();
+        let scale_hub =
+            Hub::open(cfg).map_err(|e| UaError::internal(format!("kg bench latency hub: {e:#}")))?;
+        let now = ua_core::time::now();
+        scale_hub
+            .db()
+            .write_async(move |tx| {
+                ua_store::kg::bench_support::seed_latency_corpus(
+                    tx,
+                    LATENCY_100K_ENTITIES,
+                    LATENCY_100K_FACTS,
+                    &now,
+                )
+            })
+            .await?;
+        let dev = Caller {
+            label: "builder-1".into(),
+            kind: ActorKind::Agent,
+            profile: Profile::Developer,
+            enforce_profile: true,
+            session_key: None,
+            transport: Transport::Http,
+            org_id: DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
+        };
+        for i in 0..LATENCY_WARMUP_QUERIES {
+            let q = format!("ServiceBench{:04}", i * 13);
+            let _ = reg
+                .call(
+                    &scale_hub,
+                    &dev,
+                    "kg_search",
+                    json!({ "query": q, "max_results": 10, "explain": true }),
+                )
+                .await?;
+        }
+        let mut times = Vec::with_capacity(LATENCY_MEASURED_QUERIES);
+        for i in 0..LATENCY_MEASURED_QUERIES {
+            let q = format!("ServiceBench{:04}", (i * 197) % LATENCY_100K_ENTITIES);
+            let t0 = Instant::now();
+            let hits =
+                ua_tools::families::kg::bench_search_read(&scale_hub, DEFAULT_ORG, "builder-1", q).await?;
+            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+            if hits == 0 {
+                return Err(UaError::internal("kg bench latency query returned zero results"));
+            }
+            times.push(dt);
+        }
+        ("synthetic_100k", LATENCY_100K_ENTITIES, LATENCY_100K_FACTS, times)
+    } else {
+        let query_bank: Vec<(String, String, String)> = if !fx.multi_hop_queries.is_empty() {
+            fx.multi_hop_queries
+                .iter()
+                .filter_map(|q| {
+                    callers.get(&q.actor).map(|c| (c.org_id.clone(), c.label.clone(), q.query.clone()))
+                })
+                .collect()
+        } else {
+            fx.mentions
+                .iter()
+                .filter_map(|m| {
+                    callers.get(&m.actor).map(|c| (c.org_id.clone(), c.label.clone(), m.label.clone()))
+                })
+                .collect()
+        };
+        if query_bank.is_empty() {
+            return Err(UaError::invalid("kg bench latency: fixture has no queries or mentions to time"));
+        }
+        for i in 0..LATENCY_WARMUP_QUERIES {
+            let (org, actor, q) = &query_bank[i % query_bank.len()];
+            let _ = ua_tools::families::kg::bench_search_read(hub, org, actor, q.clone()).await?;
+        }
+        let mut times = Vec::with_capacity(LATENCY_MEASURED_QUERIES);
+        for i in 0..LATENCY_MEASURED_QUERIES {
+            let (org, actor, q) = &query_bank[i % query_bank.len()];
+            let t0 = Instant::now();
+            let _ = ua_tools::families::kg::bench_search_read(hub, org, actor, q.clone()).await?;
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        ("fixture", truth_to_entity.len(), fx.facts.len() + fx.temporal_facts.len(), times)
+    };
+
+    times_ms.sort_by(f64::total_cmp);
+    let p50_ms = round2(times_ms[times_ms.len() / 2]);
+    let p95_idx = ((times_ms.len() * 95) / 100).min(times_ms.len() - 1);
+    let p95_ms = round2(times_ms[p95_idx]);
+    let max_ms = round2(*times_ms.last().unwrap_or(&0.0));
+
+    Ok(json!({
+        "status": "ok",
+        "corpus": corpus,
+        "entities": entities,
+        "facts": facts,
+        "queries": times_ms.len(),
+        "p50_ms": p50_ms,
+        "p95_ms": p95_ms,
+        "max_ms": max_ms,
+        "floor_p95_ms": f.latency.max_p95_ms,
+    }))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Floor {
@@ -1719,6 +1857,13 @@ struct Floor {
     multi_hop: MultiHopFloor,
     leaks: LeakFloor,
     temporal_qa: TemporalQaFloor,
+    latency: LatencyFloor,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LatencyFloor {
+    max_p95_ms: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1778,6 +1923,13 @@ fn floor(report: &Value) -> UaResult<Value> {
         "value": tq,
         "ok": tq + 1e-9 >= f.temporal_qa.accuracy,
     }));
+    let lat_p95 = report["sections"]["latency"]["p95_ms"].as_f64().unwrap_or(f64::INFINITY);
+    checks.push(json!({
+        "metric": "latency.p95_ms",
+        "max": f.latency.max_p95_ms,
+        "value": lat_p95,
+        "ok": lat_p95 <= f.latency.max_p95_ms + 1e-9,
+    }));
     let ok = checks.iter().all(|c| c["ok"] == json!(true));
     Ok(json!({ "ok": ok, "checks": checks }))
 }
@@ -1823,6 +1975,17 @@ pub fn table(report: &Value) -> String {
     out.push_str(&format!(
         "leaks: {} checks, {} failures\n",
         report["sections"]["leaks"]["checks"], report["sections"]["leaks"]["failures"]
+    ));
+    let lat = &report["sections"]["latency"];
+    out.push_str(&format!(
+        "latency ({}, {} facts, {} queries): p50 {}ms, p95 {}ms, max {}ms (floor <= {}ms)\n",
+        lat["corpus"].as_str().unwrap_or("unknown"),
+        lat["facts"],
+        lat["queries"],
+        lat["p50_ms"],
+        lat["p95_ms"],
+        lat["max_ms"],
+        lat["floor_p95_ms"],
     ));
     for (name, _) in NOT_BUILT {
         out.push_str(&format!(

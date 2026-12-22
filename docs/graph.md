@@ -15,8 +15,8 @@ C2 progress: slice 1 (domain-only node and edge-weight updates), C2a
 (`task_dependencies` on `depends_on` edges), C2b (the default organization's
 `task_goal_links` on `serves_goal` edges,
 [C2 slice b](#c2-slice-b-task_goal_links--serves_goal)), and vault `links_to`
-indexing (`vault_note` / `links_to` projection + `vault_query` via
-`seed_expand`, with disk-walk fallback; task #3146 Slice 1) have landed.
+indexing (`vault_note` / `links_to` projection + `vault_query` over the
+mirrored links, with disk-walk fallback; task #3146 Slice 1) have landed.
 
 ## Why one graph store
 
@@ -221,7 +221,12 @@ note narrows to `private`, loses a mention, is superseded/deleted, or expires
 with no other live `org`-visible backing note, projection retracts its
 `auto:mention_projection` `refers_to` edges (`valid_to = now`) and archives
 the unbacked `memory_entity` node via `graph_node_update` (unarchiving it if
-later re-backed by a live `org`-visible note).
+later re-backed by a live `org`-visible note). A note change examines only
+that note's own previous and current keys, in a transaction of its own before
+new keys are projected, so a graph quota refusal cannot undo the prune. Both
+steps run after the note commits and log a failure at `warn` without failing
+the save. `recall_maintenance` sweeps the whole organization (up to 4,096
+nodes a call) for keys whose notes expired or whose prune failed.
 
 ## Provenance and temporal validity
 
@@ -732,7 +737,7 @@ tables, tool contracts, and tests remain untouched until C2.
 | `goals.parent_goal_id` | `crates/ua-tools/src/families/tasks/mod.rs:84` | Why-chain tree column (max depth 8). | Unchanged | **Stays** authoritative on `goals`; optional read-only mirror to `goal_parent` in C2 if cross-domain traversals need it. |
 | `graph_canvas_scenes`, `graph_canvas_revisions` | `crates/ua-tools/src/families/graph.rs` | Excalidraw scene blob store + deterministic parser emitting `task_suggestions` and `dependency_suggestions` (**proposals only**). | Unchanged | **Stays as-is.** Canvas scenes are visual documents, never an authoritative edge store. Post-C2 UI/tools may render a `ua-graph` subgraph onto a board, while human-approved proposals still create real edges through domain tools. |
 | `memory_entities`, `memory_links` | `crates/ua-tools/src/families/export.rs:586` (`GRAPH_TABLES`), [memory.md](memory.md) §4–§5 | Do not exist in `crates/` today; `export.rs` checks `has_table()` for Python-hub migration manifests. | Unchanged | **No separate tables (`graph.v1` is the only edge store).** `memory.md` §4's model stands while its storage section is superseded by `graph_nodes` / `graph_edges` (amended in Memory v2 `#2799`, not C2). Memory §4 entity/link writes go through `GraphRepo` once C1 lands; `export.rs::GRAPH_TABLES` reads from `ua-graph` (or a compatibility view). |
-| `vault_query` (`[[wikilink]]` PPR) | `crates/ua-tools/src/families/vault/query.rs` | On-the-fly disk walk + undirected Personalized PageRank over markdown files. | Unchanged | **Stays disk-authoritative in C1.** In C2+ (with track B9 content-hash vault ingest), `vault_query` can read indexed `vault_note` / `links_to` rows through `seed_expand`, keeping the disk walk as fallback for unindexed vaults. |
+| `vault_query` (`[[wikilink]]` PPR) | `crates/ua-tools/src/families/vault/query.rs` | On-the-fly disk walk + undirected Personalized PageRank over markdown files. | Unchanged | **Stays disk-authoritative in C1.** In C2+ (with track B9 content-hash vault ingest), `vault_query` reads its links from the indexed `links_to` rows the vault sync mirrored (`assertion_scope = 'vault:wikilink'`) and ranks them with its own walk, keeping the disk walk as fallback for unindexed vaults. |
 | Relational FKs (`tasks.parent_id`, `deliverables.task_id`, `delegations.task_id`, `task_hold_members`, `plan_steps.plan_id`) | Their owning families | Core relational invariants enforced by owning tables. | Unchanged | **Stay authoritative** on their owning tables; projected into `graph_edges` (`subtask_of`, `produces`, `delegated_to`) in the same write transaction only where cross-domain traversal or G3 provenance needs them. For acyclic mirrors (`subtask_of`), a `cycle_check_bound_exceeded` refusal rolls back the enclosing transaction (retryable only on the 2,000 ms wall-clock backstop; node/edge caps are deterministic). |
 | Team-spec topology (`delegates_to`, `reviews`, `escalates_to`, `can_observe`) | [organization.md](organization.md) (`team_specs`) | Enforced seat interaction rules inside append-only canonical JSON specs. | Unchanged | **Authoritative in `team_specs`**; projected into `graph_edges` on spec commit in C2+ in the same write transaction for graph queries and visualization, never editable directly via `graph_edge_assert`. For acyclic mirrors (`delegates_to`, `escalates_to`), a `cycle_check_bound_exceeded` refusal rolls back the spec commit (retryable only on the 2,000 ms wall-clock backstop; node/edge caps are deterministic). |
 
