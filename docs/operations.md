@@ -295,10 +295,11 @@ Key restore safeguards:
    place (or rollback staging is preserved on disk and reported if rollback itself
    fails). Pass `--revoke-sessions` to invalidate UI sessions, login links,
    passkey challenges (`webauthn_states`), OAuth grants/tokens/codes/requests,
-   and node `session_credentials` in the restore
-   transaction; **note that `--revoke-sessions` does not revoke `agent_tokens`,
-   static `UA_AGENT_TOKENS`, or `managed_secrets` ciphertext**—rotate compromised agent
-   tokens (`ua token revoke`/`rotate`) and managed secrets separately.
+   node `session_credentials`, passkeys, active `agent_tokens`, approved
+   `approvals` not yet used, and active `policy_authorizations` in the restore
+   transaction. Agents then need new tokens and people must enrol passkeys again.
+   **It does not touch static `UA_AGENT_TOKENS`, `ui_keys`, or
+   `managed_secrets` ciphertext**: rotate those separately.
 
 ### Older builds and a newer database
 
@@ -1092,9 +1093,9 @@ To publish a release:
    `v<version>` and push the tag. The tag's dry run must pass. The `plan` job
    warns on a dry run, and refuses to publish, when the tag and the Cargo
    version differ, when the commit is not on `main`, or when any CI job named
-   in the workflow's `RELEASE_REQUIRED_CHECKS` (today `vocab`, `check` and
-   `dispatch-macos`: the ruleset's required contexts plus the macOS job) is
-   not `success` on that exact commit. Tags are outside the branch ruleset,
+   in the workflow's `RELEASE_REQUIRED_CHECKS` (today `vocab`, `check`,
+   `check-shards` and `dispatch-macos`, the merge gate) is not `success` on
+   that exact commit. Tags are outside the branch ruleset,
    so this is what keeps an unverified commit from being published. When the
    merge gate's required checks change, change that list with it.
 3. Dispatch on the tag with publishing on:

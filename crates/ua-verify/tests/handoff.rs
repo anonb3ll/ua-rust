@@ -49,6 +49,12 @@ fn receipt(t: &Value) -> Vec<u8> {
 // Use the spec's org vector, replacing one event and the empty artifact
 // index. Recompute every hash and signature so negative cases also pass core.
 fn bundle(merge: Option<i64>) -> (tempfile::TempDir, Value) {
+    bundle_with(merge, None)
+}
+
+/// [`bundle`], with `revised` as the task an earlier
+/// `agent.deliverable.revised` event names for the target's revision.
+fn bundle_with(merge: Option<i64>, revised: Option<i64>) -> (tempfile::TempDir, Value) {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/evidence/vectors/bundles/valid-org");
     let tmp = tempfile::tempdir().unwrap();
     let dest = tmp.path();
@@ -58,11 +64,21 @@ fn bundle(merge: Option<i64>) -> (tempfile::TempDir, Value) {
         serde_json::from_slice(&fs::read(src.join("ledger/checkpoint.json")).unwrap()).unwrap();
     let mut events: Vec<Event> =
         parse_jsonl_strict(&fs::read(src.join("ledger/events.jsonl")).unwrap()).unwrap();
+    let n = events.len();
+    let mut rewritten = Vec::new();
+    if let Some(task_id) = revised {
+        let p = json!({"task_id":task_id, "deliverable_id":70, "revision_id":t["revision_id"], "rev_no":t["revision"],
+            "kind":"commit", "identity":t["reviewed_head"], "org_id":"acme"});
+        rewritten.push((n - 2, "agent.deliverable.revised", p));
+    }
     if let Some(task_id) = merge {
-        let e = events.last_mut().unwrap();
-        e.channel = "agent.git.merged".into();
-        e.payload = json!({"task_id":task_id, "head":t["reviewed_head"], "commit_hash":t["merge_commit"]})
-            .to_string();
+        let p = json!({"task_id":task_id, "head":t["reviewed_head"], "commit_hash":t["merge_commit"]});
+        rewritten.push((n - 1, "agent.git.merged", p));
+    }
+    for (i, channel, payload) in rewritten {
+        let e = &mut events[i];
+        e.channel = channel.into();
+        e.payload = payload.to_string();
         e.entry_hash = entry_hash(
             2,
             &RowFields {
@@ -154,6 +170,20 @@ fn a_merge_for_another_task_cannot_complete_the_trace() {
     let v = verify_handoff(&bytes(&t), &receipt(&t), Some(tmp.path()), &trust());
     assert_eq!((v.exit_code, v.reason), (1, "merge_mismatch"));
     assert_eq!(v.merge_record, Status::Refused);
+}
+
+/// The index's task is an ordinal and the merge event's the hub's own id. The
+/// revision's event ties the two together, and a merge of any other task is
+/// still refused.
+#[test]
+fn a_raw_task_id_is_resolved_through_the_revision_event() {
+    let (tmp, t) = bundle_with(Some(4242), Some(4242));
+    let v = verify_handoff(&bytes(&t), &receipt(&t), Some(tmp.path()), &trust());
+    assert_eq!((v.exit_code, v.reason, v.independently_verified), (0, "hub_attested", false));
+    // Even the pinned ordinal does not stand in for the raw id once it is known.
+    let (tmp, t) = bundle_with(Some(101), Some(4242));
+    let v = verify_handoff(&bytes(&t), &receipt(&t), Some(tmp.path()), &trust());
+    assert_eq!((v.exit_code, v.reason), (1, "merge_mismatch"));
 }
 
 #[test]

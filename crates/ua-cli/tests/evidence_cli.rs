@@ -1647,3 +1647,43 @@ fn db_revoked_key_cannot_hide_careless_rewrite_or_variant_a_over_cli() {
     assert_eq!(var_a.status.code(), Some(1), "{}", text(&var_a.stdout));
     assert_eq!(serde_json::from_slice::<Value>(&var_a.stdout).unwrap()["state"], "ledger_mismatch");
 }
+
+/// `sign --handoff-grant` signs the statement it rebuilds from the grant's
+/// target, never one the file merely claims, and opens no hub.
+#[test]
+fn sign_handoff_grant_signs_only_the_statement_of_its_target() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("offline");
+    std::fs::create_dir_all(&home).unwrap();
+    let key = root.path().join("op.key");
+    let made = ua(&home).args(["evidence", "key-generate", "--out", key.to_str().unwrap()]).output().unwrap();
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let made: Value = serde_json::from_slice(&made.stdout).unwrap();
+
+    let target = serde_json::json!({ "org_id": "acme", "task_id": 3, "merge_commit": "c".repeat(40) });
+    let digest = |v: &Value| {
+        ua_store::evidence_bundle::sha256_hex(&ua_store::evidence_bundle::to_canonical_bytes(v).unwrap())
+    };
+    let statement = serde_json::json!({
+        "format": "ua.handoff.v1", "target_sha256": digest(&target), "sealed": true, "reviewed": true,
+    });
+    let file = root.path().join("grant.json");
+    let sign = |grant: Value| {
+        std::fs::write(&file, grant.to_string()).unwrap();
+        ua(&home)
+            .args(["evidence", "sign", "--key-file", key.to_str().unwrap()])
+            .args(["--handoff-grant", file.to_str().unwrap()])
+            .output()
+            .unwrap()
+    };
+    let out = sign(serde_json::json!({ "target": target, "statement": statement }));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let public = made["public_key"].as_str().unwrap();
+    ua_store::evidence::verify_ed25519(public, &digest(&statement), text(&out.stdout).trim()).unwrap();
+
+    let other = serde_json::json!({ "org_id": "acme", "task_id": 4, "merge_commit": "c".repeat(40) });
+    let out = sign(serde_json::json!({ "target": other, "statement": statement }));
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(text(&out.stderr).contains("refusing to sign"), "{}", text(&out.stderr));
+    assert!(!home.join("ua.db").exists(), "signing must not create a hub DB");
+}

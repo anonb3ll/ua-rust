@@ -1,23 +1,26 @@
-# Organization-Scoped Evidence Bundle Export (Design — `#3155`)
+# Organization-Scoped Evidence Bundle Export (`#3155`)
 
-Status: **design, no code.** This document specifies the governed,
+Status: **shipped on `main`.** This document specifies the governed,
 organization-scoped evidence bundle export path (`#3155`, Step 5 follow-up to
 `#2792`) so Step 5 of the [software factory scenario](software-factory.md)
 runs identically for every organization without using the hub-wide
 `export_migration_manifest` (`default`-only).
 
-Implementation touches red-tier surfaces (export egress allow-list,
-organization authority, profile lists, and bundle export). Code waits for
-design review and explicit owner approval on the exact implementation head.
+The implementation below (per-org ledger migration for `github/authz.rs` and
+`continuity/workflow.rs`, typed `export_schema.rs` rules, `.read_only()`
+`evidence_bundle_export`, and Step 5 migration in `factory_scenario.rs`) has
+landed on `main`; the sections below remain the contract and red-tier checklist
+for those surfaces.
 
 ## 1. Motivation and boundary with `#3103`
 
-Steps 1–4 of the software factory scorecard have 47/47 parity between
-`default` and a second organization (`#442`, `two_org_software_factory_scorecard_parity`).
-Step 5 (`verify.*`, 17 checks in `crates/ua-server/tests/factory_scenario.rs`)
-is the sole remaining parity blocker because it currently calls
-`export_migration_manifest`, which `crates/ua-tools/src/families/export.rs`
-refuses outside `default` with `org_unsupported`.
+Steps 1–4 of the software factory scorecard had 47/47 parity between `default`
+and a second organization (`#442`), with Step 5 (`verify.*`, 17 checks in
+`crates/ua-server/tests/factory_scenario.rs`) previously blocked on
+`export_migration_manifest` (`org_unsupported` outside `default`). With
+`#3155` landed, Step 5 uses `evidence_bundle_export` and
+`two_org_software_factory_scorecard_parity` covers Steps 1–5 across both
+organizations.
 
 `#3155` and the `#3103` producer/binding slice ([artifact-handoff.md](artifact-handoff.md))
 share the same bundle and egress layer. Sequencing `#3155` before `#3103`
@@ -297,7 +300,7 @@ In `crates/ua-server/tests/factory_scenario.rs`:
   3. `verify.rejects-incomplete-bundle`: dropping `agent.github.policy_authorization.consumed` from `ledger/events.jsonl` is rejected (`completeness`/`integrity: refused`, org chain & row-count mismatch against signed checkpoint).
   4. `verify.authenticity-against-trusted-key`: signed bundle verifies (`authorship: verified`) against the pinned public key and is rejected against an unrelated key (`key_mismatch` / `unknown_key`).
   5. `verify.unavailable-and-unhashed-evidence-reported`: verifier verdict explicitly reports `redacted_events`, `withheld.json` counts, and `unhashed_legacy_prefix`.
-- **Demarcated for `#3103` Phase 2 (unchanged in `#3155`):**
+- **Demarcated for `#3103` Phase 2 (unchanged in `#3155`; both rows pass since, see [artifact-handoff.md](artifact-handoff.md#how-the-hub-does-it)):**
   - `verify.trace-artifact-to-handoff` stays `fail` (private handoff/seal events remain withheld until `#3103` write-time binding + detached `ua.handoff.v1` receipt).
   - `verify.auditor-authorization` stays `not-built` (notes that org-wide `OrgRole::Auditor` now gates org bundle export, while per-release narrow auditor grants belong to `#3103`).
   - `verify.trace-artifact-to-policy` and `verify.trace-artifact-to-run-attempt` stay `not-built`.

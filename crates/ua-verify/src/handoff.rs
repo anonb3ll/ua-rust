@@ -145,6 +145,18 @@ pub fn verify_handoff(target: &[u8], receipt: &[u8], dir: Option<&Path>, trust: 
     v
 }
 
+/// The pinned organization's clear, hash-verified events on `channel`.
+fn clear_events<'a>(
+    t: &'a Target,
+    bundle: &'a CheckedBundle,
+    channel: &'a str,
+) -> impl Iterator<Item = &'a crate::model::Event> {
+    bundle
+        .events
+        .iter()
+        .filter(move |e| e.hash_verified() && e.hash_v == 2 && e.org_id == t.org_id && e.channel == channel)
+}
+
 fn corroborate(t: &Target, bundle: &CheckedBundle, v: &mut HandoffVerdict) -> (u8, &'static str) {
     let m = &bundle.manifest;
     if m.class != Class::Org || m.org_id.as_ref() != Some(&t.org_id) || m.digest != t.manifest_digest {
@@ -173,16 +185,34 @@ fn corroborate(t: &Target, bundle: &CheckedBundle, v: &mut HandoffVerdict) -> (u
         return (1, "artifact_mismatch");
     }
     v.artifact_index = Status::Verified;
-    let mut found = false;
-    for e in &bundle.events {
-        if !e.hash_verified() || e.hash_v != 2 || e.org_id != t.org_id || e.channel != "agent.git.merged" {
+    // The index carries organization-local ordinals, event payloads the hub's
+    // own ids. The revision's one hash-verified event names both the pinned
+    // revision and the raw task, so it says which task the merge must name.
+    let mut raw_task = None;
+    for e in clear_events(t, bundle, "agent.deliverable.revised") {
+        let Ok(p) = parse_strict::<Value>(e.payload.as_bytes()) else { return (1, "invalid_revision") };
+        if p["revision_id"] != t.revision_id {
             continue;
         }
+        let task = p["task_id"].as_i64();
+        if p["identity"] != t.reviewed_head
+            || p["rev_no"] != t.revision
+            || task.is_none()
+            || raw_task.is_some()
+        {
+            v.artifact_index = Status::Refused;
+            return (1, "artifact_mismatch");
+        }
+        raw_task = task;
+    }
+    let task_id = raw_task.unwrap_or(t.task_id);
+    let mut found = false;
+    for e in clear_events(t, bundle, "agent.git.merged") {
         let Ok(p) = parse_strict::<Value>(e.payload.as_bytes()) else { return (1, "invalid_merge") };
         if p["commit_hash"] != t.merge_commit {
             continue;
         }
-        if p["head"] != t.reviewed_head || p["task_id"] != t.task_id || found {
+        if p["head"] != t.reviewed_head || p["task_id"] != task_id || found {
             v.merge_record = Status::Refused;
             return (1, "merge_mismatch");
         }
