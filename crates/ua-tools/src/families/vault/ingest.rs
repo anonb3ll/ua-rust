@@ -10,6 +10,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use ua_core::{UaError, UaResult};
+use ua_store::graph::MEMORY_NOT_DELETED_M;
 use ua_store::{EventInput, WriteTx, ledger};
 
 use super::{
@@ -382,9 +383,13 @@ async fn to_memory(ctx: ToolCtx, a: ToMemoryArgs) -> UaResult<Value> {
                 Ok(conn
                     .query_row(
                         &format!(
+                            // Tags that do not parse prove no vault tag, so
+                            // that note is left alone and the page is copied
+                            // into a new one.
                             "SELECT m.id, m.content FROM memory m WHERE m.title = ? \
-                             AND EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?) AND {pred} \
-                             AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = 'meta:deleted') \
+                             AND CASE WHEN json_valid(m.tags, 3) \
+                             THEN EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?) ELSE 0 END \
+                             AND {pred} AND {MEMORY_NOT_DELETED_M} \
                              ORDER BY m.seq LIMIT 1"
                         ),
                         rusqlite::params_from_iter(p),
