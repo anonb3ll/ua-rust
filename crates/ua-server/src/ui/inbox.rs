@@ -8,12 +8,14 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use ua_core::UaError;
 
 use super::{Outcome, PageCtx, Ui, list, non_empty, outcome, pretty, redirect, render, text};
 
 #[derive(Debug, Clone)]
 pub struct ApprovalView {
     pub id: i64,
+    pub status: String,
     pub tool: String,
     pub requested_by: String,
     pub created_at: String,
@@ -38,6 +40,7 @@ impl ApprovalView {
     fn from(v: &Value) -> Self {
         Self {
             id: super::int(v, "id"),
+            status: text(v, "status"),
             tool: text(v, "tool"),
             requested_by: text(v, "requested_by"),
             created_at: text(v, "created_at"),
@@ -96,6 +99,58 @@ async fn build(ui: &Ui, error: Option<String>) -> InboxPage {
 
 pub async fn page(ui: Ui) -> InboxPage {
     build(&ui, None).await
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "ui/approval.html")]
+pub struct ApprovalPage {
+    pub page: PageCtx,
+    pub a: ApprovalView,
+}
+
+/// One approval, the page a chat notification links to. Read-only apart from
+/// the same resolve form the inbox already posts. A row in another
+/// organization answers as missing.
+pub async fn detail(ui: Ui, Path(id): Path<i64>) -> Response {
+    let hub = ui.state.hub.clone();
+    let row = match ui
+        .run_read("approval_pending", json!({}), move |caller, _args| async move {
+            let org = caller.org_id;
+            hub.db()
+                .read_async(move |c| {
+                    ua_tools::approvals::get(c, &org, id).map(Some).or_else(|e| match e {
+                        UaError::NotFound(_) => Ok(None),
+                        other => Err(other),
+                    })
+                })
+                .await
+        })
+        .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            let page = super::work::MissingPage {
+                page: ui.page("inbox", "Not found", None),
+                what: format!("approval {id}"),
+                back: "/ui/inbox",
+            };
+            return render(StatusCode::NOT_FOUND, page);
+        }
+        Err(e) => {
+            let page = super::work::MissingPage {
+                page: ui.page("inbox", "Unavailable", Some(super::describe("approval_pending", &e))),
+                what: format!("approval {id}"),
+                back: "/ui/inbox",
+            };
+            return render(crate::api::status_for(&e), page);
+        }
+    };
+    let value = serde_json::to_value(&row).unwrap_or(Value::Null);
+    let page = ApprovalPage {
+        page: ui.page("inbox", format!("Approval #{id}"), None),
+        a: ApprovalView::from(&value),
+    };
+    render(StatusCode::OK, page)
 }
 
 #[derive(Debug, Deserialize)]

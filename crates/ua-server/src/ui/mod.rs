@@ -22,7 +22,7 @@ mod inbox;
 mod kg;
 mod memory;
 mod runs;
-mod work;
+pub(super) mod work;
 
 use std::collections::HashMap;
 
@@ -46,6 +46,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui", get(|| async { Redirect::to("/ui/inbox") }))
         .route("/ui/", get(|| async { Redirect::to("/ui/inbox") }))
         .route("/ui/inbox", get(inbox::page))
+        .route("/ui/approvals/{id}", get(inbox::detail))
         .route("/ui/approvals/{id}/resolve", post(inbox::resolve))
         .route("/ui/work", get(work::board))
         .route("/ui/tasks", post(work::create))

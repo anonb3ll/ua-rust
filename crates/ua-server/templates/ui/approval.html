@@ -1,0 +1,25 @@
+{% extends "ui/base.html" %}
+{% block content %}
+<p><a href="/ui/inbox">Inbox</a></p>
+<h1>#{{ a.id }} <code>{{ a.tool }}</code></h1>
+<p class="muted">Status <strong>{{ a.status }}</strong>. Requested by <strong>{{ a.requested_by }}</strong> at <time>{{ a.created_at }}</time></p>
+{% if !a.resolved_by.is_empty() %}
+<p class="muted">Decided by <strong>{{ a.resolved_by }}</strong> via {{ a.resolved_via }} at <time>{{ a.resolved_at }}</time>{% if !a.expires_at.is_empty() %}, expires <time>{{ a.expires_at }}</time>{% endif %}.</p>
+{% endif %}
+{% if !a.change.is_empty() %}<details open><summary>Change ({{ a.change_counts }} lines)</summary><pre class="diff">{{ a.change }}</pre></details>{% endif %}
+{% if !a.change_note.is_empty() %}<p class="muted">Change: {{ a.change_note }}</p>{% endif %}
+<details open><summary>Arguments</summary><pre>{{ a.payload }}</pre></details>
+{% if a.status == "pending" %}
+<form class="inline" method="post" action="/ui/approvals/{{ a.id }}/resolve">
+  <input type="hidden" name="_csrf" value="{{ page.csrf }}">
+  <label>Reason <input type="text" name="reason" maxlength="500" autocomplete="off"></label>
+  <button class="primary" type="submit" name="decision" value="approve">Approve</button>
+  <button class="danger" type="submit" name="decision" value="deny">Deny</button>
+</form>
+{% else if a.status == "approved" %}
+<form class="inline" method="post" action="/ui/approvals/{{ a.id }}/resolve">
+  <input type="hidden" name="_csrf" value="{{ page.csrf }}">
+  <button class="danger" type="submit" name="decision" value="revoke">Revoke</button>
+</form>
+{% endif %}
+{% endblock %}

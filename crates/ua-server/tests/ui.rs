@@ -289,6 +289,28 @@ async fn approving_through_the_inbox_form_lets_the_retry_through() {
     assert_eq!(approval_status(&state, id), "consumed");
 }
 
+#[tokio::test]
+async fn an_approval_has_its_own_page_and_resolving_is_unchanged() {
+    let (app, state) = app(gated_config());
+    let id = park(&state, "Needs a page").await;
+
+    let resp = send(&app, get(&format!("/ui/approvals/{id}"), Some(OPERATOR_TOKEN))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_text(resp).await;
+    assert!(html.contains(&format!("#{id}")));
+    assert!(html.contains("task_add"));
+    assert!(html.contains("pending"));
+    assert!(html.contains(&format!("/ui/approvals/{id}/resolve")));
+    assert!(html.contains("Approve"));
+    assert_eq!(approval_status(&state, id), "pending");
+
+    let missing = send(&app, get("/ui/approvals/9999", Some(OPERATOR_TOKEN))).await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    let inbox = body_text(send(&app, get("/ui/inbox", Some(OPERATOR_TOKEN))).await).await;
+    assert!(inbox.contains(&format!("href=\"/ui/approvals/{id}\"")));
+}
+
 /// The inbox shows which adapter each live pass was approved through;
 /// a row resolved before that was recorded reads "unknown".
 #[tokio::test]
