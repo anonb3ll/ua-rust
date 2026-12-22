@@ -11,7 +11,7 @@
 # out the one `node IN (SELECT ..)` subquery. See docs/store.md.
 #
 
-# label_predicate: 183 in 40 files
+# label_predicate: 180 in 39 files
 label_predicate ua-cli/src/main.rs 1
 label_predicate ua-cli/src/ops/init.rs 1
 label_predicate ua-deliverables/src/files.rs 1
@@ -57,11 +57,10 @@ label_predicate ua-tools/src/families/skill_registry.rs 5
 label_predicate ua-tools/src/families/tasks/write.rs 1
 label_predicate ua-tools/src/families/tokens.rs 3
 label_predicate ua-tools/src/families/wake.rs 12
-label_predicate ua-tools/src/families/zulip.rs 1
 label_predicate ua-tools/src/policy.rs 1
 label_predicate ua-tools/src/sessions.rs 2
 
-# attribution_predicate: 19 in 15 files
+# attribution_predicate: 18 in 14 files
 attribution_predicate ua-memory/src/note.rs 1
 attribution_predicate ua-store/src/ledger.rs 1
 attribution_predicate ua-store/src/task_comments.rs 1
@@ -75,15 +74,13 @@ attribution_predicate ua-tools/src/families/node_queue/mod.rs 1
 attribution_predicate ua-tools/src/families/observability.rs 1
 attribution_predicate ua-tools/src/families/relay/mod.rs 1
 attribution_predicate ua-tools/src/families/runs.rs 1
-attribution_predicate ua-tools/src/families/zulip.rs 1
 attribution_predicate ua-tools/src/policy.rs 2
 
-# caller_label_bind: 13 in 8 files
+# caller_label_bind: 12 in 7 files
 caller_label_bind ua-tools/src/approvals.rs 4
 caller_label_bind ua-tools/src/families/dispatch/tools.rs 1
 caller_label_bind ua-tools/src/families/managed_secrets.rs 1
 caller_label_bind ua-tools/src/families/relay/mod.rs 3
 caller_label_bind ua-tools/src/families/workflows/engine.rs 1
-caller_label_bind ua-tools/src/families/zulip.rs 1
 caller_label_bind ua-tools/src/policy.rs 1
 caller_label_bind ua-tools/src/registry.rs 1

@@ -206,6 +206,6 @@ relay_github_secret = "relay-github"
   That would post text the human did not approve, so an uncertain send stays
   `uncertain` and blocks a duplicate until a human checks the thread and
   records the outcome with `resolve` (the original's `resolve_attempt`).
-- **No dry-run adapter, and GitHub only** (no Zulip, Slack or others). The
+- **No dry-run adapter, and GitHub only** (no Slack or others). The
   token comes from the managed-secret store, not a GitHub App installation.
   There is no auto-send: every send needs a human approval.

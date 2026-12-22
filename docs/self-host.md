@@ -316,7 +316,7 @@ The chart supports two complementary backup mechanisms (see `D-2`):
     - object storage endpoint CIDR/FQDN (when Litestream or offsite `ua backup` is enabled),
     - enterprise IdP endpoint CIDR/FQDN (when OIDC/SAML is enabled),
     - ledger anchor witness CIDR/FQDN (`UA_LEDGER_ANCHOR_URL`, when enabled),
-    - optional GitHub/Slack/Zulip integrations (off by default).
+    - optional GitHub/Slack integrations (off by default).
   - In `values-airgap.yaml`, external internet egress is completely absent.
 - **Structured logging:** sets `UA_LOG_FORMAT=json` and configurable `UA_LOG`
   (default `info`) for container log collectors and SIEM pipelines. Because
@@ -457,7 +457,7 @@ ua-airgap-<version>-<arch>/
   at a customer-local witness inside the air-gapped enclave.
 - **Zero-outbound-network runtime invariant:** with `[memory] embedder = "local"`
   (`crates/ua-core/src/config.rs:582-608`), `UA_LEDGER_ANCHOR_INTERVAL_S=0` (or
-  local witness), and no remote telemetry/Slack/GitHub/Zulip configured,
+  local witness), and no remote telemetry/Slack/GitHub configured,
   `ua serve` makes **no outbound network connections on its own** at startup or
   idle runtime. Because agents can still invoke outbound tools at runtime,
   air-gapped operators should also disable agent-invoked egress paths in

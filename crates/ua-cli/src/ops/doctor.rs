@@ -786,7 +786,11 @@ fn check_schema(db_path: &Path) -> CheckResult {
             Status::Warn,
             format!("missing=[{}], extra=[{}]", c.missing.join(", "), c.extra.join(", ")),
         ),
-        Ok(_) => check("schema", Status::Pass, format!("all {} expected schema parts match", expected.len())),
+        Ok(c) => check(
+            "schema",
+            Status::Pass,
+            format!("all {} expected schema parts match", expected.len() - c.retired.len()),
+        ),
         Err(e) => check("schema", Status::Fail, format!("schema check failed: {e}")),
     }
 }

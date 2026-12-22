@@ -1312,14 +1312,14 @@ fn approval_check(cfg: &Config, reg: &Registry) -> Value {
 /// A check of the hub's own resources, which belong to the default
 /// organization: its filesystem (the vault, the workspace), the shared
 /// database file (its size, WAL size and page counts) and schema, the
-/// policy file, notification webhook, Zulip connector, HTTP listener and
+/// policy file, notification webhook, HTTP listener and
 /// approval and auth configuration.
 /// Another organization's caller gets one neutral line, the same whatever
 /// the hub holds, and the check never runs for it: it learns neither
 /// whether a path exists, whether a directory is writable, how large the
 /// hub's database is or which schema objects drifted, whether a policy file
 /// is configured or broken, where the webhook points or how its last
-/// delivery went, nor the listener configuration, Zulip host, approval
+/// delivery went, nor the listener configuration, approval
 /// count or number of static tokens or humans
 /// (`docs/organization.md`, hub resources).
 fn hub_resource_check(caller: &Caller, capability: &str, gate: &str, check: impl FnOnce() -> Value) -> Value {
@@ -1876,12 +1876,13 @@ fn database_check(facts: &DbFacts, path: Option<&Path>) -> (Value, Value) {
 }
 
 fn schema_check(schema_compat: &Result<ua_store::backup::SchemaCompatibility, String>) -> Value {
-    let expected = crate::schema_parts();
     let gate = "schema_parts";
     let compat = match schema_compat {
         Ok(c) => c,
         Err(e) => return finding("schema", DEGRADED, format!("schema check failed: {e}"), gate),
     };
+    // Retired parts a newer database never had are not expected of it.
+    let expected = crate::schema_parts().len() - compat.retired.len();
     if compat.has_tampering_or_unowned_objects() {
         let mut issues = Vec::new();
         if let Some(ref err) = compat.reference_error {
@@ -1937,16 +1938,15 @@ fn schema_check(schema_compat: &Result<ua_store::backup::SchemaCompatibility, St
             "schema",
             DEGRADED,
             format!(
-                "all {} schema parts applied, and {} part(s) from a newer build ({}) that this build ignores; \
+                "all {expected} schema parts applied, and {} part(s) from a newer build ({}) that this build ignores; \
                  it opened the database only because --allow-newer-schema or UA_ALLOW_NEWER_SCHEMA is set",
-                expected.len(),
                 compat.extra.len(),
                 compat.extra.join(", ")
             ),
             gate,
         )
     } else {
-        finding("schema", LIVE, format!("all {} schema parts applied", expected.len()), gate)
+        finding("schema", LIVE, format!("all {expected} schema parts applied"), gate)
     }
 }
 
@@ -2150,60 +2150,6 @@ fn slack_check(cfg: &Config) -> Value {
         LIVE
     };
     finding("slack", status, detail, gate)
-}
-
-/// Zulip: DORMANT until site, email and key are all set; the API key's value
-/// is never read here beyond whether it is present.
-fn zulip_check(cfg: &Config) -> Value {
-    use secrecy::ExposeSecret;
-
-    use crate::families::zulip;
-    let gate = "UA_ZULIP_SITE, UA_ZULIP_EMAIL, UA_ZULIP_API_KEY, UA_ZULIP_RETIRED, zulip_channels";
-    let set = |v: Option<&str>| v.is_some_and(|s| !s.trim().is_empty());
-    let site = set(cfg.zulip_site.as_deref());
-    let email = set(cfg.zulip_email.as_deref());
-    let key = cfg.zulip_api_key.as_ref().is_some_and(|k| !k.expose_secret().trim().is_empty());
-    match (site, email, key) {
-        (false, false, false) => {
-            return finding(
-                "zulip",
-                DORMANT,
-                "Zulip is not configured; zulip_* tools refuse every call",
-                gate,
-            );
-        }
-        (true, true, true) => {}
-        _ => {
-            return finding(
-                "zulip",
-                MISCONFIGURED,
-                "zulip_site, zulip_email and UA_ZULIP_API_KEY must all be set",
-                gate,
-            );
-        }
-    }
-    let raw = cfg.zulip_site.as_deref().unwrap_or("");
-    let Ok(url) = zulip::parse_site(raw, cfg.fetch_allow_loopback) else {
-        return finding(
-            "zulip",
-            MISCONFIGURED,
-            "zulip_site must be an https URL without credentials, a query or a fragment",
-            gate,
-        );
-    };
-    let host = url.host_str().unwrap_or("");
-    let channels = zulip::channels(cfg).len();
-    let send = if zulip::zulip_retired(cfg.zulip_retired.as_deref()) {
-        "send retired"
-    } else {
-        "send open behind a human approval per message"
-    };
-    finding(
-        "zulip",
-        LIVE,
-        format!("{host}; {channels} channel(s); {send}; {} link host(s) allowed", cfg.zulip_link_hosts.len()),
-        gate,
-    )
 }
 
 fn policy_check(cfg: &Config) -> Value {
@@ -2428,12 +2374,6 @@ async fn system_doctor(ctx: ToolCtx, a: DoctorArgs) -> UaResult<Value> {
             "notify_webhook",
             "UA_NOTIFY_WEBHOOK_URL, UA_NOTIFY_WEBHOOK_SECRET",
             || notify_check(cfg, &facts),
-        ),
-        hub_resource_check(
-            &ctx.caller,
-            "zulip",
-            "UA_ZULIP_SITE, UA_ZULIP_EMAIL, UA_ZULIP_API_KEY, UA_ZULIP_RETIRED, zulip_channels",
-            || zulip_check(cfg),
         ),
         hub_resource_check(&ctx.caller, "slack", SLACK_GATE, || slack_check(cfg)),
         github,

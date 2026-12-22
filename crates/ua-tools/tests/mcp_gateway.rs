@@ -501,7 +501,7 @@ async fn secrets_are_write_only_encrypted_and_operator_only() {
         .err(
             &human(),
             "managed_secret_set",
-            json!({ "name": "fake-token", "consumer": "zulip", "value": "v" }),
+            json!({ "name": "fake-token", "consumer": "relay", "value": "v" }),
         )
         .await;
     assert_eq!(reason(&e), "secret_consumer_change");

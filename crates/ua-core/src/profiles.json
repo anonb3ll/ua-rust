@@ -41,9 +41,7 @@
   "routine_fire",
   "routine_pause",
   "vault_archive_plan",
-  "vault_move",
-  "zulip_resolve_send",
-  "zulip_send_message"
+  "vault_move"
  ],
  "LEAD_EXTRA_TOOLS": [
   "audit_triage_tasks",
@@ -130,9 +128,7 @@
   "vault_archive_plan",
   "vault_move",
   "vault_to_memory_ingest",
-  "workflow_run",
-  "zulip_resolve_send",
-  "zulip_send_message"
+  "workflow_run"
  ],
  "RESEARCH_ALLOWED_TOOLS": [
   "board_grep",

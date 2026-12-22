@@ -445,9 +445,18 @@ fn lists() -> Lists<'static> {
     }
 }
 
+/// Every part, the retired ones included: a database an earlier build made
+/// has their tables, and they stay classified and guarded.
+fn released_parts() -> Vec<ua_store::Part> {
+    ua_tools::schema_parts()
+        .into_iter()
+        .chain(ua_tools::optional_schema_parts())
+        .map(ua_store::Part::as_released)
+        .collect()
+}
+
 fn schema() -> Connection {
-    let mut parts = ua_tools::schema_parts();
-    parts.extend(ua_tools::optional_schema_parts());
+    let parts = released_parts();
     let mut conn = Connection::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
     ua_store::schema::apply(&mut conn, &parts).unwrap();
@@ -968,6 +977,7 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         .into_iter()
         .take_while(|p| p.name != ua_org::PEOPLE_PART_NAME)
         .chain(ua_tools::optional_schema_parts())
+        .map(ua_store::Part::as_released)
         .collect();
     let mut conn = Connection::open_in_memory().unwrap();
     ua_store::schema::apply(&mut conn, &before_m1).unwrap();
@@ -1394,8 +1404,7 @@ fn a_unique_index_added_after_the_guards_fails_the_coverage_check() {
         name: "synthetic.v1.offices_slug",
         sql: "CREATE UNIQUE INDEX offices_slug_global ON offices (slug);",
     };
-    let mut parts = ua_tools::schema_parts();
-    parts.extend(ua_tools::optional_schema_parts());
+    let mut parts = released_parts();
     parts.push(LATER.into());
     let mut conn = Connection::open_in_memory().unwrap();
     ua_store::schema::apply(&mut conn, &parts).unwrap();

@@ -5,7 +5,7 @@
 //!
 //! - [`Class::Public`] (`non_public_reason`, `is_public`): what may be
 //!   reached on the public internet. `ua_tools::families::web::non_public_reason`
-//!   is a re-export of it, and the web tools, Zulip, the relay's GitHub
+//!   is a re-export of it, and the web tools, the relay's GitHub
 //!   client, GitHub REST, Slack and the `Public` outbound policies use it.
 //! - [`Class::GlobalUnicastOnly`] (`non_global_unicast_reason`,
 //!   `is_global_unicast`): the public class, minus every IPv6 form that

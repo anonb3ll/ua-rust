@@ -265,7 +265,7 @@ fn a_fresh_store_gets_the_parts_and_reopening_applies_nothing() {
     }
     drop(conn);
     let conn = rusqlite::Connection::open(&path).unwrap();
-    assert!(ua_store::schema::unrecorded_parts(&conn, &names).unwrap().is_empty());
+    assert!(ua_store::schema::unrecorded_parts(&conn, &ua_tools::schema_parts()).unwrap().is_empty());
     drop(conn);
     // Re-open: idempotent.
     drop(ua_store::Db::open(&path, &ua_tools::schema_parts()).unwrap());

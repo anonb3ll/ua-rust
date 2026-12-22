@@ -208,9 +208,11 @@ pub fn insert(conn: &Connection, table: &str, cols: &[(&str, Value)]) -> anyhow:
 
 /// Build the populated legacy store at `path` with `parts`. With the I4
 /// parts among them the build fails: the fixture's case-variant pairs are
-/// exactly what the org-local name keys refuse.
+/// exactly what the org-local name keys refuse. Retired parts
+/// ([`Part::retired_with`]) are applied as the builds of that time did.
 pub fn build(path: &Path, parts: &[Part]) -> anyhow::Result<Built> {
-    let db = Db::open(path, parts)?;
+    let parts: Vec<Part> = parts.iter().map(|p| p.as_released()).collect();
+    let db = Db::open(path, &parts)?;
     let mut built = Built::default();
     db.write(|tx| {
         // The forget comes first, so the reused row below is a later registration.

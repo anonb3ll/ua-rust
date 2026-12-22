@@ -79,6 +79,10 @@ pub struct SchemaCompatibility {
     pub ok: bool,
     pub reference_error: Option<String>,
     pub missing: Vec<String>,
+    /// Retired parts ([`Part::retired_with`]) this database never had and is
+    /// not expected to: not a finding.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub retired: Vec<String>,
     pub drifted: Vec<String>,
     pub extra: Vec<String>,
     pub missing_objects: Vec<String>,
@@ -456,6 +460,7 @@ pub fn check_schema_compatibility<E: Into<Part> + Copy>(
     }
 
     let mut missing = Vec::new();
+    let mut retired = Vec::new();
     let mut drifted = Vec::new();
     let mut known = BTreeSet::new();
     let mut applied_parts = Vec::new();
@@ -463,12 +468,19 @@ pub fn check_schema_compatibility<E: Into<Part> + Copy>(
 
     for part in &expected {
         known.insert(part.name);
-        full_parts.push(*part);
+        // The references replay what an earlier build applied, so a retired
+        // part runs unconditionally here: its names stay known (a look-alike
+        // table is still a conflict), and a database that records it is
+        // checked against its exact released DDL.
+        full_parts.push(part.as_released());
         let sum = part.checksum();
         match applied.get(part.name) {
+            None if part.only_with.is_some_and(|base| !applied.contains_key(base)) => {
+                retired.push(part.name.to_string());
+            }
             None => missing.push(part.name.to_string()),
             Some(s) => {
-                applied_parts.push(*part);
+                applied_parts.push(part.as_released());
                 if *s != sum {
                     drifted.push(part.name.to_string());
                 }
@@ -617,6 +629,7 @@ pub fn check_schema_compatibility<E: Into<Part> + Copy>(
         ok,
         reference_error,
         missing,
+        retired,
         drifted,
         extra,
         missing_objects,

@@ -2335,7 +2335,7 @@ fn the_credential_ids_upgrade_the_legacy_store_and_leave_its_rows_null() {
     for (table, census) in &before {
         match table.as_str() {
             "schema_parts" | "schema_procedures" | "event_log" => {}
-            // The grant table gains its organization (and I5c's Zulip cursors
+            // The grant table gains its organization (and I5c's retired Zulip cursors
             // and vault ledger theirs): every row is the default's, and no
             // row moves.
             "oauth_grants" | "zulip_fetch_cursors" | "vault_ingest_ledger" => {

@@ -170,6 +170,9 @@ async fn dropped_names_give_migration_hints_outside_the_catalog() {
         ("red_team_qa", "security_audit"),
         ("synthetic_workflow", "no replacement"),
         ("org_proposal", "work_proposal_file"),
+        ("zulip_send_message", "Zulip bridge was removed"),
+        ("zulip_fetch_messages", "Zulip bridge was removed"),
+        ("zulip_resolve_send", "Zulip bridge was removed"),
     ] {
         assert!(e.reg.get(name).is_none(), "{name}");
         let err = e.call(&me, name, json!({"prompt": "private-input"})).await.unwrap_err();

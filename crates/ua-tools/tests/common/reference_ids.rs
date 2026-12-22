@@ -245,11 +245,14 @@ fn t(s: &str) -> Value {
 }
 
 /// A fresh store with every part, a second organization and two agents and
-/// two nodes in each.
+/// two nodes in each. The retired Zulip parts are included, as in a database
+/// an earlier build made: their references are still written to and guarded.
 pub fn store() -> (tempfile::TempDir, Connection) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ua.db");
-    drop(ua_store::Db::open(&path, &ua_tools::schema_parts()).unwrap());
+    let parts: Vec<ua_store::Part> =
+        ua_tools::schema_parts().into_iter().map(ua_store::Part::as_released).collect();
+    drop(ua_store::Db::open(&path, &parts).unwrap());
     let conn = Connection::open(&path).unwrap();
     conn.execute(
         "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) VALUES (?1, ?1, 'B', '[]', ?2)",

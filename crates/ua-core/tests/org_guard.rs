@@ -206,7 +206,7 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
 
 /// Hub-global files whose `EventInput::new(DEFAULT_ORG, ...)` sites represent
 /// permanently hub-scoped state (login, OAuth, backup, evidence keys, ledger
-/// markers, bootstrap, hub-only MCP/Slack/Zulip/Vault/Workspace/provider
+/// markers, bootstrap, hub-only MCP/Slack/Vault/Workspace/provider
 /// accounts, CLI tokens).
 const GLOBAL_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-cli/src/main.rs", 2),
@@ -231,7 +231,6 @@ const GLOBAL_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-tools/src/families/slack.rs", 10),
     ("ua-tools/src/families/tokens.rs", 1),
     ("ua-tools/src/families/vault/mod.rs", 1),
-    ("ua-tools/src/families/zulip.rs", 5),
 ];
 
 /// Free-function and path-qualified emitter names that still hard-code
@@ -722,7 +721,7 @@ fn the_vault_ingest_mark_is_the_one_event_in_the_callers_organization() {
         assert_eq!(found.len(), 1, "{other}: {found:?}");
         assert!(found[0].contains("affected row"), "{found:?}");
     }
-    for path in ["crates/ua-tools/src/families/vault/mod.rs", "crates/ua-tools/src/families/zulip/mod.rs"] {
+    for path in ["crates/ua-tools/src/families/vault/mod.rs", "crates/ua-tools/src/families/slack/mod.rs"] {
         let found = at(path, &format!("fn f() {{ {call} }}"));
         assert_eq!(found.len(), 1, "{path}: {found:?}");
     }
@@ -797,7 +796,7 @@ fn converted_and_unlisted_files_cannot_write_default_org_events() {
             .is_empty()
     );
     // Global files are also two-way exact: spare allowance cannot accumulate.
-    let spare = check_default("crates/ua-tools/src/families/zulip.rs", "fn f() {}");
+    let spare = check_default("crates/ua-tools/src/families/slack.rs", "fn f() {}");
     assert_eq!(spare.len(), 1, "{spare:?}");
     assert!(spare[0].contains("shrink or remove"), "{spare:?}");
 

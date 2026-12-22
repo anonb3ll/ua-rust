@@ -756,6 +756,9 @@ pub(crate) fn missing_tool(name: &str) -> UaError {
         "red_team_qa" => "use security_audit, CI and task checks",
         "synthetic_workflow" => "no replacement is available for this legacy acceptance fixture",
         "org_proposal" => "use coordination_manage action work_proposal_file",
+        "zulip_send_message" | "zulip_fetch_messages" | "zulip_resolve_send" => {
+            "the Zulip bridge was removed and has no replacement; see docs/zulip.md"
+        }
         _ => return UaError::not_found(format!("unknown tool {name:?}")),
     };
     UaError::invalid_code("tool_not_ported", format!("{name} is not ported to this hub. {instead}"))

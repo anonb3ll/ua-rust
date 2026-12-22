@@ -350,6 +350,7 @@ them and the allow-list profiles do not.
 
 The maintainer approved every row below as Drop on 2026-12-16 (task #3069),
 after the 2026-12-10 proposal (task #2926). None is registered today.
+The Zulip row was approved later, under task #2776.
 
 **What a caller gets (task #3098).** For one release, a call to a dropped tool
 name answers `invalid_argument` with reason code `tool_not_ported` (`400` over
@@ -377,6 +378,7 @@ Old skills and scripts meanwhile fail with a pointer instead of a puzzle.
 | `cloud_worker_recover` | Drop | None | Not every tool: it restarted the Python hub's own private cloud worker through `gcloud_ops`. Cloud executors are deferred (above) | The `gcloud` CLI |
 | `POST /api/llm/v1/chat/completions` (the LLM broker) | Drop | None outside the Python hub | Non-goal: no model calls made by the hub | Agents call their providers directly, under their own credentials and budgets |
 | `org_proposal` | Drop (task #3068) | One: an operator's proposal-register script reads `/api/org-proposals` | Merged into work proposals: the Python tool recorded a proposed organization change and a human decision, and its `apply` only marked the proposal applied. `ua import python-hub` lists `org_proposals` among its unmapped tables | `coordination_manage` action `work_proposal_file`; a verified human decides it with `work_proposal_decide` |
+| `zulip_send_message`, `zulip_fetch_messages`, `zulip_resolve_send` | Drop (task #2776) | Not searched | The Zulip bridge is retired. These were registered here until then | None ([zulip](zulip.md)) |
 | `/api/org-proposals`, `/api/org-proposals/{id}` | Drop (task #3068) | The same script | Follows `org_proposal`. The script already treats a `404` as an absent capability | `GET /api/work-proposals` and `GET /api/work-proposals/{id}` |
 
 ## Planning actions in `goal_manage` and `plan_manage` (task #3069)
@@ -407,6 +409,7 @@ integrations stay retired" none is revived. The maintainer settled them on
 | `unified-agent-bridge` (unified_brain and A2A bridge CLI) | Drop | No timer and no caller. Cloud agents keep using `unified_brain` threads through that repository's own script |
 | Vault sync | Drop | The vault sits on the hub host; the `vault_*` tools read and write it directly |
 | TUI dashboard | Drop | The server-rendered control centre at `/ui` |
+| Zulip bridge (task #2776) | Drop, approved by the owner on its own card. It had been ported; the tools, configuration, doctor line and outbound policy are removed | None. Existing tables stay readable for one release ([zulip](zulip.md)) |
 | Slack live chat | Redesign | The existing Slack row above: outbound through the relay's gates, inbound through the one delivery table |
 | Mobile watch | Redesign | Folded into the approval-alerts design (task #3005) |
 

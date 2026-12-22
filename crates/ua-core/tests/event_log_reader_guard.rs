@@ -250,12 +250,6 @@ const ALLOWED_READERS: &[AllowedReader] = &[
         kinds: &[ReaderKind::Scoped],
         reason: "two LEFT JOIN event_log queries driven by message_index filtered by i.org_id = ?, plus session_packet query enforcing VISIBLE_EVENT",
     },
-    AllowedReader {
-        path: "ua-tools/src/families/zulip.rs",
-        count: 1,
-        kinds: &[ReaderKind::Namespaced],
-        reason: "throttle counts hourly agent.zulip.send_checked rows for verified caller.label in hub-only zulip",
-    },
 ];
 
 #[derive(Debug, Clone, Copy)]
