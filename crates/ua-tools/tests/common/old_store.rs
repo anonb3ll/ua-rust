@@ -93,6 +93,7 @@ pub fn people_parts() -> Vec<&'static str> {
     names.push(ua_store::sessions::LINEAGE_SCHEMA.name);
     names.push(ua_store::handoff_bindings::SCHEMA.name);
     names.push(ua_store::handoff_bindings::TENANT_PART.name);
+    names.push(ua_store::handoff_bindings::MERGE_EVIDENCE_SCHEMA.name);
     names.push(ua_org::schema::ORG_STEERING_PART.name);
     names.push(ua_store::steering::SCHEMA.name);
     names.push(ua_store::steering::TENANT_PART.name);

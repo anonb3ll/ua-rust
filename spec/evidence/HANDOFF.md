@@ -42,16 +42,19 @@ Obtain the binding and scope from the release record through a trusted
 channel. Never choose a binding by task, timestamp or matching commit.
 Without that pin, two attempts at the same commit are indistinguishable.
 
-A receipt contains exactly `statement` and `signature`. The statement has
-four members. The format string separates this signature from other uses
-of the key. The target digest commits to the entire scope without repeating
-its identifiers in the receipt.
+A receipt contains exactly `statement` and `signature`. A v1 statement has
+four members; a v2 statement has a fifth, `merge_evidence`. The format string
+separates this signature from other uses of the key. The target digest
+commits to the entire scope without repeating its identifiers in the receipt.
 
 | Member | Value |
 | --- | --- |
-| `format` | `ua.handoff.v1` |
+| `format` | `ua.handoff.v1` (a merge the hub performed) or `ua.handoff.v2` |
 | `target_sha256` | SHA-256 of the target encoded as bundle canonical JSON (§1.2) |
 | `sealed`, `reviewed` | Both boolean true, referring to the same binding at merge |
+| `merge_evidence` | `ua.handoff.v2` only: `"git"` or `"forge"`. A v1 statement is the `"git"` class. `"forge"` means the hub relied on the forge's report of the merge |
+
+A v1 statement never carries `merge_evidence`; a v2 statement always does.
 
 The 128-character Ed25519 signature covers the **raw 32 bytes** of SHA-256
 of the statement's bundle canonical JSON. Verify strictly under the
@@ -70,14 +73,23 @@ an explicit anchor, require one unambiguous matching trust-file entry.
   organization bundle with the pinned digest and organization. Exactly
   one artifact must match the deliverable, revision number, revision ID
   and task. A commit uses media type `application/vnd.ua.git-commit` and
-  carries its full reviewed head in the index's `sha256` field. Exactly
+  carries its full reviewed head in the index's `sha256` field. A v1
+  statement, or a v2 statement with `merge_evidence: "git"`, requires exactly
   one clear, hash-verified v2 `agent.git.merged` event for the merge commit
-  must agree on task and reviewed head.
+  agreeing on task and reviewed head. A v2 statement with
+  `merge_evidence: "forge"` instead requires exactly one clear, hash-verified
+  v2 `agent.github.pr_merged` event agreeing on `merge_commit`, head and
+  task; a forge receipt never completes against `agent.git.merged` alone, and
+  a v1 or `"git"` receipt never completes against a forge row alone.
 - The artifact index carries organization-local ordinals and event payloads
   carry the hub's own ids. If the bundle has a clear, hash-verified
   `agent.deliverable.revised` event for the pinned `revision_id`, that event
   must agree on revision number and commit, and the merge must name **its**
   task id. Without one, the merge must name the target's `task_id`.
+
+The verdict carries `merge_evidence` (`git` or `forge`). For `forge` its
+`trust_limit` says the hub relied on GitHub's report that the reviewed head
+merged as this merge commit and did not observe the git merge.
 
 The result confirms only the scoped assertion and the named supporting
 records. The hub vouches for the repository binding and private facts.

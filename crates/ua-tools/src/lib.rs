@@ -463,6 +463,9 @@ pub fn schema_parts() -> Vec<Part> {
     // organization triggers and no-move guards.
     parts.push(ua_store::handoff_bindings::SCHEMA.into());
     parts.push(ua_store::handoff_bindings::TENANT_PART.into());
+    // How the merge that released a binding was observed (`git` or `forge`),
+    // task #3221. Additive column.
+    parts.push(ua_store::handoff_bindings::MERGE_EVIDENCE_SCHEMA.into());
     // Built-in nudge-only steering reactor (`organization.v2.steering`,
     // `steering.v1`, `organization.v1.steering`,
     // `docs/team-board-and-steering.md` §6, task #3195).

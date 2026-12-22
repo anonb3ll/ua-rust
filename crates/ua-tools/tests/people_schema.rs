@@ -191,6 +191,7 @@ fn the_legacy_store_through_i6_takes_m1_and_keeps_every_row() {
             ua_store::sessions::LINEAGE_SCHEMA.name,
             ua_store::handoff_bindings::SCHEMA.name,
             ua_store::handoff_bindings::TENANT_PART.name,
+            ua_store::handoff_bindings::MERGE_EVIDENCE_SCHEMA.name,
             ua_org::schema::ORG_STEERING_PART.name,
             ua_store::steering::SCHEMA.name,
             ua_store::steering::TENANT_PART.name,

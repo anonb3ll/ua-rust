@@ -118,6 +118,18 @@ pub const TENANT_PART: Procedure = crate::org::tenant_part(
     &["handoff_bindings", "handoff_receipt_grants"],
 );
 
+/// `handoff.bindings.v2`: how the merge that released a binding was observed:
+/// `"git"` when `git_merge_task` ran the merge itself, `"forge"` when the hub
+/// linked a pull request merged on GitHub from its report. Existing released
+/// rows are NULL and read as `"git"` (v1). Additive column, no rebuild.
+pub const MERGE_EVIDENCE_SCHEMA: SchemaPart = SchemaPart {
+    name: "handoff.bindings.v2",
+    sql: "
+ALTER TABLE handoff_bindings ADD COLUMN merge_evidence TEXT
+    CHECK (merge_evidence IS NULL OR merge_evidence IN ('git','forge'));
+",
+};
+
 /// One `handoff_bindings` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
@@ -131,10 +143,13 @@ pub struct Binding {
     pub repo: String,
     pub head_sha: String,
     pub merge_commit: Option<String>,
+    /// `"git"` or `"forge"` once released; `None` before release and on rows
+    /// released before `handoff.bindings.v2` (read as `"git"`).
+    pub merge_evidence: Option<String>,
 }
 
 const BINDING_COLUMNS: &str = "binding_id, note_id, message_id, task_id, deliverable_id, revision_id, rev_no, \
-                               repo, head_sha, merge_commit";
+                               repo, head_sha, merge_commit, merge_evidence";
 
 fn binding_row(r: &Row<'_>) -> rusqlite::Result<Binding> {
     Ok(Binding {
@@ -148,6 +163,7 @@ fn binding_row(r: &Row<'_>) -> rusqlite::Result<Binding> {
         repo: r.get(7)?,
         head_sha: r.get(8)?,
         merge_commit: r.get(9)?,
+        merge_evidence: r.get(10)?,
     })
 }
 
@@ -187,10 +203,11 @@ pub struct Grant {
     pub expires_at: String,
     pub signature: Option<String>,
     pub revoked_at: Option<String>,
+    /// The binding's merge evidence (`None` reads as `"git"`).
+    pub merge_evidence: Option<String>,
 }
 
-const GRANT_COLUMNS: &str =
-    "g.grant_id, g.key_id, g.target_sha256, g.created_at, g.expires_at, g.signature, g.revoked_at";
+const GRANT_COLUMNS: &str = "g.grant_id, g.key_id, g.target_sha256, g.created_at, g.expires_at, g.signature, g.revoked_at, b.merge_evidence";
 
 fn grant_row(r: &Row<'_>) -> rusqlite::Result<Grant> {
     Ok(Grant {
@@ -201,6 +218,7 @@ fn grant_row(r: &Row<'_>) -> rusqlite::Result<Grant> {
         expires_at: r.get(4)?,
         signature: r.get(5)?,
         revoked_at: r.get(6)?,
+        merge_evidence: r.get(7)?,
     })
 }
 
@@ -347,7 +365,9 @@ pub fn cite_review(tx: &mut WriteTx<'_>, org: &str, binding_id: &str) -> UaResul
 /// Freeze the one binding that `task_id`'s passing review at `head` cites,
 /// when its seal is still valid, and return its id. `None` leaves the release
 /// unlinked: no citation, a contradicted review, a superseded seal, another
-/// repository or a merge commit that is already linked.
+/// repository or a merge commit that is already linked. `evidence` is how the
+/// merge was observed: `"git"` or `"forge"`.
+#[allow(clippy::too_many_arguments)]
 pub fn freeze_release(
     tx: &mut WriteTx<'_>,
     org: &str,
@@ -356,14 +376,16 @@ pub fn freeze_release(
     repo: &str,
     merge_commit: &str,
     now: &str,
+    evidence: &str,
 ) -> UaResult<Option<String>> {
     let Some(binding_id) = releasable(tx, org, task_id, head, repo)? else { return Ok(None) };
     if released_binding(tx, org, task_id, merge_commit)?.is_some() {
         return Ok(None);
     }
     tx.execute(
-        "UPDATE handoff_bindings SET merge_commit = ?3, released_at = ?4 WHERE org_id = ?1 AND binding_id = ?2",
-        params![org, binding_id, merge_commit, now],
+        "UPDATE handoff_bindings SET merge_commit = ?3, released_at = ?4, merge_evidence = ?5 \
+         WHERE org_id = ?1 AND binding_id = ?2",
+        params![org, binding_id, merge_commit, now, evidence],
     )?;
     Ok(Some(binding_id))
 }
@@ -440,7 +462,9 @@ pub fn insert_grant(tx: &mut WriteTx<'_>, org: &str, g: &NewGrant<'_>) -> UaResu
 pub fn grant(c: &Connection, org: &str, grant_id: &str) -> UaResult<Option<Grant>> {
     Ok(c.query_row(
         &format!(
-            "SELECT {GRANT_COLUMNS} FROM handoff_receipt_grants g WHERE g.org_id = ?1 AND g.grant_id = ?2"
+            "SELECT {GRANT_COLUMNS} FROM handoff_receipt_grants g \
+             JOIN handoff_bindings b ON b.binding_id = g.binding_id AND b.org_id = g.org_id \
+             WHERE g.org_id = ?1 AND g.grant_id = ?2"
         ),
         params![org, grant_id],
         grant_row,
@@ -491,4 +515,166 @@ pub fn revoke_grant(tx: &mut WriteTx<'_>, org: &str, grant_id: &str, now: &str) 
 pub fn record(tx: &mut WriteTx<'_>, org: &str, by: &str, payload: Value) -> UaResult<()> {
     ledger::append(tx, EventInput::new(org, "agent.lifecycle.handoff", payload).by(by))?;
     Ok(())
+}
+
+// --- pull requests merged on the forge (docs/artifact-handoff.md, task #3221) ---------------
+
+/// The ledger channel a merged pull request is recorded on.
+pub const PR_MERGED_CHANNEL: &str = "agent.github.pr_merged";
+
+/// One task of a project bound to a repository, with the fields the caller
+/// parses for the `evidence_ref` / `closes:` link. No status filter: the
+/// task a merge resolves to is resolved whatever its state.
+#[derive(Debug, Clone)]
+pub struct TaskLink {
+    pub id: i64,
+    pub project: String,
+    pub evidence_ref: Option<String>,
+    pub notes: Option<String>,
+    pub claimed_by: Option<String>,
+    pub next_owner: Option<String>,
+}
+
+/// Every task of `org` in a project bound to `repo` (case-blind), oldest first.
+pub fn project_tasks_for_repo(c: &Connection, org: &str, repo: &str) -> UaResult<Vec<TaskLink>> {
+    let mut stmt = c.prepare(
+        "SELECT t.id, t.project, t.evidence_ref, t.notes, t.claimed_by, t.next_owner \
+         FROM tasks t JOIN project_repo_bindings b ON b.org_id = ?2 AND b.project = t.project \
+         WHERE t.org_id = ?2 AND lower(b.repo) = lower(?1) ORDER BY t.id",
+    )?;
+    let rows = stmt
+        .query_map(params![repo, org], |r| {
+            Ok(TaskLink {
+                id: r.get(0)?,
+                project: r.get::<_, Option<String>>(1)?.unwrap_or_else(|| "default".into()),
+                evidence_ref: r.get(2)?,
+                notes: r.get(3)?,
+                claimed_by: r.get(4)?,
+                next_owner: r.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Whether any handoff binding for `task_id` at `head` in `repo` was ever cited
+/// by a review, whatever its seal's state now. Used only to decide whether an
+/// unlinked merge gets the withheld admin row.
+pub fn cited_binding(c: &Connection, org: &str, task_id: i64, head: &str, repo: &str) -> UaResult<bool> {
+    let found: Option<i64> = c
+        .query_row(
+            "SELECT 1 FROM handoff_bindings WHERE org_id = ?1 AND task_id = ?2 AND head_sha = ?3 \
+             AND lower(repo) = lower(?4) AND review_recorded_at IS NOT NULL LIMIT 1",
+            params![org, task_id, head, repo],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+/// What one merged pull request carries for its merge row and freeze.
+#[derive(Debug, Clone)]
+pub struct ForgeMerge<'a> {
+    pub org: &'a str,
+    pub repo: &'a str,
+    pub pr: u64,
+    pub head: &'a str,
+    pub merge_commit: &'a str,
+    pub base_ref: &'a str,
+    /// `webhook`, `poll` or `queue`.
+    pub merge_source: &'a str,
+    /// The acting hub/GitHub caller label.
+    pub by: &'a str,
+    pub now: &'a str,
+}
+
+/// The result of [`record_forge_merge`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeOutcome {
+    /// The merge row was written by this call (false on a repeat delivery).
+    pub recorded: bool,
+    /// The release is linked to a sealed, cited handoff.
+    pub linked: bool,
+    /// A cited binding existed for this task and head (any seal state), so an
+    /// unlinked merge is the actionable case for an organization admin.
+    pub cited: bool,
+}
+
+/// Record a pull request merged on the forge and, when its sealed cited
+/// handoff is still valid, freeze it, in one transaction.
+///
+/// The row is written for every resolved merge whether or not a handoff links,
+/// so it never discloses one. A repeated delivery of the same merge finds the
+/// row and writes nothing more. A failed freeze rolls back only itself: the
+/// row stays and the release is unlinked.
+pub fn record_forge_merge(tx: &mut WriteTx<'_>, task_id: i64, m: &ForgeMerge<'_>) -> UaResult<ForgeOutcome> {
+    let seen: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM event_log WHERE org_id = ?1 AND channel = ?2 \
+             AND json_extract(payload, '$.task_id') = ?3 AND json_extract(payload, '$.merge_commit') = ?4 \
+             LIMIT 1",
+            params![m.org, PR_MERGED_CHANNEL, task_id, m.merge_commit],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if seen.is_some() {
+        let linked =
+            released_binding(tx, m.org, task_id, m.merge_commit)?.is_some_and(|b| b.head_sha == m.head);
+        let cited = cited_binding(tx, m.org, task_id, m.head, m.repo)?;
+        return Ok(ForgeOutcome { recorded: false, linked, cited });
+    }
+    ledger::append(
+        tx,
+        EventInput::new(
+            m.org,
+            PR_MERGED_CHANNEL,
+            serde_json::json!({
+                "task_id": task_id,
+                "repo": m.repo,
+                "pr": m.pr,
+                "head": m.head,
+                "merge_commit": m.merge_commit,
+                "base_ref": m.base_ref,
+                "merge_source": m.merge_source,
+            }),
+        )
+        .by(m.by),
+    )?;
+    let frozen = tx.savepoint(|tx| {
+        let Some(id) = freeze_release(tx, m.org, task_id, m.head, m.repo, m.merge_commit, m.now, "forge")?
+        else {
+            return Ok(false);
+        };
+        // By the hub, not the merge reporter: merging alone gives no view of
+        // the handoff (the same rule as `freeze_in_tx`).
+        record(
+            tx,
+            m.org,
+            "system",
+            serde_json::json!({ "kind": "handoff_binding", "state": "released", "binding_id": id }),
+        )?;
+        Ok(true)
+    });
+    let linked = frozen.unwrap_or_else(|e| {
+        tracing::warn!(task_id, error = %e, "could not link a forge-merged release to its handoff");
+        false
+    });
+    let cited = if linked { false } else { cited_binding(tx, m.org, task_id, m.head, m.repo)? };
+    Ok(ForgeOutcome { recorded: true, linked, cited })
+}
+
+/// Whether a forge merge of `head` for `task_id` is linked now: an already
+/// released binding at that head, or one [`releasable`] would freeze.
+pub fn forge_link_state(
+    c: &Connection,
+    org: &str,
+    task_id: i64,
+    head: &str,
+    repo: &str,
+    merge_commit: &str,
+) -> UaResult<bool> {
+    if released_binding(c, org, task_id, merge_commit)?.is_some_and(|b| b.head_sha == head) {
+        return Ok(true);
+    }
+    Ok(releasable(c, org, task_id, head, repo)?.is_some())
 }
