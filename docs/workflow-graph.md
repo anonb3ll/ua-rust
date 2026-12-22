@@ -272,10 +272,10 @@ CREATE INDEX IF NOT EXISTS idx_workflow_step_attempts_org_run
     ON workflow_step_attempts(org_id, run_id, step_name, iteration, attempt);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_step_attempts_one_open
     ON workflow_step_attempts(run_id, step_name, iteration)
-    WHERE status IN ('started', 'outcome_unknown');
+    WHERE status IN ('started', 'outcome_unknown', 'indeterminate');
 CREATE INDEX IF NOT EXISTS idx_workflow_step_attempts_unresolved
     ON workflow_step_attempts(org_id, run_id, status)
-    WHERE status IN ('started', 'outcome_unknown');
+    WHERE status IN ('started', 'outcome_unknown', 'indeterminate');
 
 CREATE TRIGGER IF NOT EXISTS workflow_step_attempts_same_org
 BEFORE INSERT ON workflow_step_attempts
@@ -373,18 +373,22 @@ language or unbounded loops. A step may declare an optional `repeat` block:
     command: "cargo check -p {{ loop.item }}"
 ```
 
-Or a bounded convergence loop without `over`:
+Or a bounded work-performing convergence loop without `over` (`repeat.until`
+executes iterations back-to-back with **no wait, sleep, or backoff** between
+iterations — waiting for external state is out of scope and belongs to
+scheduled routines or wakes, not a busy-polling loop):
 
 ```yaml
-- name: poll_ready
-  tool: task_list
-  needs: [launch]
+- name: drain_batch
+  tool: audit_triage_tasks
+  needs: [prepare]
   repeat:
     max_iterations: 5
-    until: { field: "status", equals: "ready" }
+    until: { field: "remaining", equals: 0 }
     on_exhausted: fail              # fail (default, omitted from digest) | done
   args:
-    status: "open"
+    limit: 10
+    cursor: "{{ loop.prev }}"
 ```
 
 ### Schema & Validation Rules (`Definition::validate`)
@@ -415,6 +419,14 @@ Or a bounded convergence loop without `over`:
     step (blocking downstream dependents unless overridden by
     `when: { step: s, is: failed }` with `on_failure: continue`); `"done"`
     completes the step so a downstream step can inspect `{{ steps.s.last }}`.
+- **Explicit idempotency keys in repeated steps:** If a repeated step
+  (`step.repeat.is_some()`) calls a tool declaring `ToolDef::idempotency_arg`
+  and supplies an explicit value for that argument in `step.args`,
+  `Definition::validate` **refuses the definition at load time** unless that
+  value contains `{{ loop.index }}`. A fixed author key would cause iteration
+  `0` to run and every later iteration to replay iteration `0`'s stored result
+  silently as `done` without doing work. Omitting the key lets §5c inject
+  `wf:{run_id}:{step_name}:{iteration}`, which already varies per iteration.
 - **Loop placeholders:** `{{ loop.index }}` (0-based integer), `{{ loop.item }}`
   (only when `repeat.over` is set), and `{{ loop.prev }}` (only when
   `repeat.over` is absent; `null` on `iteration == 0`) are permitted in
@@ -432,8 +444,9 @@ Or a bounded convergence loop without `over`:
 - **Iteration execution:** Iterations run sequentially `0, 1, ...` inside the
   single-executor loop, writing one `workflow_checkpoints` row per executed
   iteration with `iteration = k` (and `workflow_step_attempts` per §5c).
-  - `pending-approval`, `denied`, and G4 `outcome_unknown` **always** halt the
-    step and run immediately, even when `on_iteration_failure: continue` is set.
+  - `pending-approval`, `denied`, `indeterminate`, and G4 `outcome_unknown`
+    **always** halt the step and run immediately, even when
+    `on_iteration_failure: continue` is set.
   - When `over` resolves to an empty array `[]`, no iteration runs; the step's
     terminal status is **`skipped`** via a `workflow_node_skips` row
     (`iteration = 0, reason = 'repeat_stop'`). Dependents without `when` are
@@ -525,14 +538,15 @@ For every state-changing step (`def.read_only == false`, `state_changing = 1`):
    bypassing approval.
 2. **Write-ahead start (`Tx 1`):** Inside a lease-fenced `WriteTx` verifying
    `workflow_runs(run_id, org_id, lease_token)` is still held by this executor,
-   if replaying a prior Case A `'started'` attempt, transition that prior
-   attempt to `status = 'superseded'` (`settled_at = now`) in the same
-   transaction, then insert `(org_id, run_id, step_name, iteration, attempt,
-   tool, state_changing=1, lease_token, idempotency_key, args_digest,
-   status='started', started_at)` into `workflow_step_attempts`. The partial
-   unique index `idx_workflow_step_attempts_one_open` guarantees at most one
-   open (`started` / `outcome_unknown`) attempt per `(run_id, step_name,
-   iteration)`.
+   if replaying a prior Case A `'started'` or `'indeterminate'` attempt,
+   transition that prior attempt to `status = 'superseded'`
+   (`settled_at = now`) in the same transaction, then insert `(org_id, run_id,
+   step_name, iteration, attempt, tool, state_changing=1, lease_token,
+   idempotency_key, args_digest, status='started', started_at)` into
+   `workflow_step_attempts`. The partial unique index
+   `idx_workflow_step_attempts_one_open` guarantees at most one open
+   (`started` / `outcome_unknown` / `indeterminate`) attempt per `(run_id,
+   step_name, iteration)`.
    - If the lease check fails before `Tx 1`, abort immediately without running
      the tool (**L30**).
 3. **Execute tool:** Call `registry().call(hub, caller, tool, final_args)`.
@@ -546,31 +560,49 @@ For every state-changing step (`def.read_only == false`, `state_changing = 1`):
      without inserting into `workflow_checkpoints` (**L30 preserved**), while
      the earlier `started` row in `workflow_step_attempts` warns the new holder.
 
-### Resume Resolution of Unsettled `started` / `outcome_unknown` Attempts
+### Resume Resolution of Unsettled `started`, `outcome_unknown`, and `indeterminate` Attempts
 
 When a resuming executor acquires a valid lease and inspects `(step_name,
 iteration)` with no terminal `done` checkpoint:
 
-- **Case A — Unsettled `started` attempt on an idempotent tool:**
+- **Case A — Open `'started'` or `'indeterminate'` attempt on an idempotent tool:**
   If `tool.idempotency_arg.is_some()`, `attempt.idempotency_key.is_some()`, and
   the freshly substituted post-injection `args_digest` equals
   `attempt.args_digest`:
-  in `Tx 1`, mark the prior `'started'` attempt `N` as `status = 'superseded'`
-  (`settled_at = now`) and insert `attempt = N + 1` with the **same**
-  `idempotency_key`, then replay `registry().call(...)`. The tool's same-tx
-  `idempotency_keys` table guarantees at-most-once mutation. If `args_digest`
-  differs (for example, inputs or upstream state shifted), fall through to
-  Case B so a mismatched replay can never occur silently.
-- **Case B — Unsettled `started` attempt on a non-idempotent tool (or existing
-  `outcome_unknown` attempt):**
-  Transition `started` → `outcome_unknown` in a lease-fenced `WriteTx`, write
-  an `indeterminate` checkpoint with `error = "step_outcome_unknown: ..."`, set
-  `workflow_runs.status = 'indeterminate'`, release the lease, and return
-  `Report { status: "indeterminate", code: Some("step_outcome_unknown"), ... }`.
-  (Update `workflows/langgraph.rs:263` so `"indeterminate"` forwards
-  `report.code` rather than hardcoding `"run_error"`.)
-  **Every subsequent `workflow_run(resume=true)` refuses to re-run that step
-  until it is explicitly reconciled.**
+  in `Tx 1`, mark the prior `'started'` or `'indeterminate'` attempt `N` as
+  `status = 'superseded'` (`settled_at = now`) and insert `attempt = N + 1`
+  with the **same** `idempotency_key`, then replay `registry().call(...)`. The
+  tool's same-tx `idempotency_keys` table guarantees at-most-once mutation. If
+  `args_digest` differs (for example, inputs or upstream state shifted), fall
+  through to Case B so a mismatched replay can never occur silently.
+- **Case B — Open `'started'`, `'indeterminate'`, or `'outcome_unknown'` attempt on a non-idempotent tool (or mismatched `args_digest`):**
+  - If the attempt is `'started'`, transition `started` → `outcome_unknown` in
+    a lease-fenced `WriteTx` and write an `indeterminate` checkpoint with
+    `error = "step_outcome_unknown: ..."`.
+  - If the attempt is already settled as `'indeterminate'` (for example, a
+    non-idempotent tool returned a non-policy/non-approval error or produced an
+    output exceeding 1 MiB in `run_one`, `engine.rs:998-1037` — where in the
+    oversized-output case the tool certainly ran) or `'outcome_unknown'`, keep
+    the existing checkpoint and attempt status intact.
+  - In all Case B branches, ensure `workflow_runs.status = 'indeterminate'`,
+    release the lease, and return
+    `Report { status: "indeterminate", code: Some("step_outcome_unknown"), ... }`
+    (updating `workflows/langgraph.rs:263` so `"indeterminate"` forwards
+    `report.code` rather than hardcoding `"run_error"`).
+  - **Every subsequent `workflow_run(resume=true)` refuses to re-run that step
+    until it is explicitly reconciled.** *Behaviour change:* this replaces
+    today's advisory "verify out of band, then resume" behaviour for
+    `indeterminate` state-changing steps (`engine.rs:998-1037`), which
+    previously re-ran the tool on resume because `run_steps` skipped only
+    `done` checkpoints.
+
+**Pre-upgrade interrupted runs.** A workflow run interrupted *before* the
+`workflows.v4.graph_and_attempts` migration has no row in
+`workflow_step_attempts` for its in-flight step. On its first resume after the
+upgrade, a step with no checkpoint and no attempt row is treated as not yet
+started (so that pre-upgrade interruption is not retrospectively protected),
+and every state-changing step started from that resume onward writes its
+attempt row and is protected normally.
 
 **Honest boundary on concurrent stale executors after lease expiry.** If
 executor A hangs inside an already-dispatched non-idempotent tool call (such
@@ -609,7 +641,7 @@ included in `STEP_TOOLS` so a workflow cannot self-reconcile):
   - Refuses with `conflict` (`resume_in_flight`) if the run currently holds a
     live lease (`lease_expires_at > now`), and refuses with `conflict`
     (`not_reconcilable`) if the target `(step_name, iteration)` has no
-    `started` or `outcome_unknown` attempt.
+    `started`, `outcome_unknown`, or `indeterminate` attempt.
 - **Atomic effect (one `WriteTx`):**
   - Clears any expired `lease_token` / `lease_expires_at` on `workflow_runs`.
   - Updates the open attempt row to `status = 'reconciled'`,
@@ -732,19 +764,23 @@ additive schema with zero further migrations.
 - Bounded repeat (C3c Slice 3): `repeat.over` and `repeat.until` obey
   `max_iterations <= 16`, static total execution cap `<= 256`, and cumulative
   output cap `<= 8 MiB`; resuming mid-repeat does not replay completed
-  iterations, and an approval for iteration `0` cannot authorize iteration `1`.
+  iterations, an approval for iteration `0` cannot authorize iteration `1`, and
+  a repeated step supplying an explicit `idempotency_arg` without
+  `{{ loop.index }}` is refused at load time.
 - G4 crash & lease-expiry safety (Slice 1, new invariants in
   `crates/ua-tools/tests/dispatch_leases.rs` & `workflows.rs`):
-  - **L40:** A non-idempotent state-changing step interrupted by crash or lease
-    expiry transitions to `outcome_unknown` / `indeterminate`
-    (`step_outcome_unknown`) on resume and never auto-replays.
-  - **L41:** `workflow_step_reconcile` (`done` / `failed` / `not_run`) enforces
+  - **L40:** A non-idempotent state-changing step interrupted by crash/lease
+    expiry **or** settled `indeterminate` (tool error or >1 MiB output) blocks
+    resume with `step_outcome_unknown` and never auto-replays.
+  - **L41:** `workflow_step_reconcile` (`done` / `failed` / `not_run`) accepts
+    `started`, `outcome_unknown`, and `indeterminate` attempts, enforces
     owner/org-operator authority, refuses live leases and foreign orgs, and
     unblocks resume cleanly for all three outcomes.
   - **L42:** An idempotent state-changing tool (`task_add`, `task_update`,
-    `delegate`, `memory_save`) interrupted before checkpointing auto-replays
-    with the identical deterministic `wf:{run_id}:{step_name}:{iteration}` key
-    (producing one effect, never two) and falls back to `outcome_unknown` if
+    `delegate`, `memory_save`) interrupted before checkpointing or settled
+    `indeterminate` auto-replays with the identical deterministic
+    `wf:{run_id}:{step_name}:{iteration}` key (superseding the prior attempt
+    and producing one effect, never two) and falls back to `outcome_unknown` if
     `args_digest` changed.
   - **L43:** Existing **L30** stays green (`workflow_checkpoints` count remains
     `0` for a lease-losing executor), while the taking-over executor observes
