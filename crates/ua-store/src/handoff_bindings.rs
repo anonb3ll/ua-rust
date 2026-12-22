@@ -608,25 +608,26 @@ pub struct ForgeOutcome {
 /// row and writes nothing more. A failed freeze rolls back only itself: the
 /// row stays and the release is unlinked.
 pub fn record_forge_merge(tx: &mut WriteTx<'_>, task_id: i64, m: &ForgeMerge<'_>) -> UaResult<ForgeOutcome> {
+    let org = m.org;
     let seen: Option<i64> = tx
         .query_row(
             "SELECT 1 FROM event_log WHERE org_id = ?1 AND channel = ?2 \
              AND json_extract(payload, '$.task_id') = ?3 AND json_extract(payload, '$.merge_commit') = ?4 \
              LIMIT 1",
-            params![m.org, PR_MERGED_CHANNEL, task_id, m.merge_commit],
+            params![org, PR_MERGED_CHANNEL, task_id, m.merge_commit],
             |r| r.get(0),
         )
         .optional()?;
     if seen.is_some() {
         let linked =
-            released_binding(tx, m.org, task_id, m.merge_commit)?.is_some_and(|b| b.head_sha == m.head);
-        let cited = cited_binding(tx, m.org, task_id, m.head, m.repo)?;
+            released_binding(tx, org, task_id, m.merge_commit)?.is_some_and(|b| b.head_sha == m.head);
+        let cited = cited_binding(tx, org, task_id, m.head, m.repo)?;
         return Ok(ForgeOutcome { recorded: false, linked, cited });
     }
     ledger::append(
         tx,
         EventInput::new(
-            m.org,
+            org,
             PR_MERGED_CHANNEL,
             serde_json::json!({
                 "task_id": task_id,

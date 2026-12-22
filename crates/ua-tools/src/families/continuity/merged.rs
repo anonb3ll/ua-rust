@@ -243,19 +243,6 @@ fn notice_recipients_for(claimed_by: Option<&str>, next_owner: Option<&str>) -> 
     out
 }
 
-/// The id of one unlinked-release notice: one per (task, PR, merge commit,
-/// recipient), so a repeated delivery sends nothing more.
-fn unlinked_notice_id(task: i64, repo: &str, pr: u64, merge: &str, recipient: &str) -> String {
-    let raw = format!("handoff-unlinked:{repo}:{pr}:{merge}:t{task}:{recipient}");
-    let id = raw.replacen('/', ":", 1);
-    if id.len() <= 200 && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
-    {
-        return id;
-    }
-    use sha2::Digest;
-    format!("handoff-unlinked:{}", hex::encode(sha2::Sha256::digest(raw.as_bytes())))
-}
-
 /// Organization `org`'s unfinished tasks in its projects bound to `repo`.
 /// Another organization's tasks and bindings never join.
 fn candidates(conn: &rusqlite::Connection, org: &str, repo: &str) -> UaResult<Vec<Row>> {
@@ -460,7 +447,8 @@ pub(crate) async fn close_merged(
     // whether or not a handoff links, and the cited sealed binding is frozen
     // when it still stands (task #3221, docs/artifact-handoff.md).
     let mut forge_merges: Vec<Value> = Vec::new();
-    let (mut handoff_notified, mut handoff_notice_errors) = (Vec::new(), Vec::new());
+    let mut handoff_notified = Vec::new();
+    let handoff_notice_errors: Vec<Value> = Vec::new();
     let ledger_actor = ua_store::ledger::LedgerActor::of(actor);
     for (pr, r) in forge_prs.iter().zip(resolved.iter()) {
         let Some(r) = r else { continue };
@@ -527,37 +515,17 @@ pub(crate) async fn close_merged(
                 entry["recorded"] = json!(out.recorded);
                 if !out.linked {
                     entry["handoff_warning"] = json!(super::binding::UNLINKED_WARNING);
-                    // Idempotent ids: a redelivery retries notices the first
-                    // pass did not get to send and repeats nothing.
-                    for to in notice_recipients_for(claimed_by.as_deref(), next_owner.as_deref()) {
-                        let mid = unlinked_notice_id(task, &pr.repo, pr.number, &pr.merge_sha, &to);
-                        let (o4, t2, id, body) =
-                            (org.clone(), to.clone(), mid.clone(), super::binding::UNLINKED_WARNING);
-                        let minimize = hub.cfg().retention.messages_days_for(&o4).is_some();
-                        let res = hub
-                            .db()
-                            .write_async(move |tx| {
-                                crate::families::messaging::send_system(
-                                    tx,
-                                    &o4,
-                                    NOTICE_SENDER,
-                                    &t2,
-                                    None,
-                                    &id,
-                                    body,
-                                    Some(task),
-                                    minimize,
-                                )
-                            })
-                            .await;
-                        match res {
-                            Ok(v) => handoff_notified.push(json!({
-                                "task_id": task, "to_agent": to, "message_id": v["message_id"]
-                            })),
-                            Err(e) => handoff_notice_errors.push(json!({
-                                "task_id": task, "to_agent": to, "error": e.to_string()
-                            })),
+                    // The warning rides on the merge notice those people
+                    // already receive. A second message made every ordinary
+                    // merge look like two notices.
+                    for bucket in [&mut closed, &mut skipped, &mut ambiguous, &mut blocked, &mut off_branch] {
+                        if let Some(row) = bucket.iter_mut().find(|row| row["task_id"].as_i64() == Some(task))
+                        {
+                            row["handoff_warning"] = json!(super::binding::UNLINKED_WARNING);
                         }
+                    }
+                    for to in notice_recipients_for(claimed_by.as_deref(), next_owner.as_deref()) {
+                        handoff_notified.push(json!({ "task_id": task, "to_agent": to }));
                     }
                 }
             }
@@ -657,8 +625,11 @@ fn notice_body(m: &Value) -> String {
         m["merge_sha"].as_str().unwrap_or_default(),
     );
     if m["outcome"] == "close" {
-        return format!(
-            "PR {url}, task #{id} merged as {sha}. The hub closed the task with the merge commit as its evidence."
+        return with_handoff_warning(
+            m,
+            format!(
+                "PR {url}, task #{id} merged as {sha}. The hub closed the task with the merge commit as its evidence."
+            ),
         );
     }
     if m["outcome"] == "merged_to_non_default" {
@@ -668,14 +639,25 @@ fn notice_body(m: &Value) -> String {
             m["base_ref"].as_str().unwrap_or("an unknown branch"),
             m["merge_branch"].as_str().unwrap_or("unknown"),
         );
-        return format!(
-            "PR {url} merged into {base} as {sha}, not the merge branch {want}. Task #{id} stays open until its work lands on {want}."
+        return with_handoff_warning(
+            m,
+            format!(
+                "PR {url} merged into {base} as {sha}, not the merge branch {want}. Task #{id} stays open until its work lands on {want}."
+            ),
         );
     }
     let mut body = format!("PR {url}, task #{id} merged as {sha}. Close the task once its proof is in.");
     if let Some(reason) = m["reason"].as_str().filter(|r| !r.trim().is_empty()) {
         let reason: String = reason.chars().take(300).collect();
         body.push_str(&format!(" It was not closed on merge: {reason}."));
+    }
+    with_handoff_warning(m, body)
+}
+
+fn with_handoff_warning(m: &Value, mut body: String) -> String {
+    if let Some(warning) = m["handoff_warning"].as_str().filter(|s| !s.is_empty()) {
+        body.push(' ');
+        body.push_str(warning);
     }
     body
 }

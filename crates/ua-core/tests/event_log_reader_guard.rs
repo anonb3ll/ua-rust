@@ -138,9 +138,9 @@ const ALLOWED_READERS: &[AllowedReader] = &[
     },
     AllowedReader {
         path: "ua-store/src/handoff_bindings.rs",
-        count: 1,
+        count: 2,
         kinds: &[ReaderKind::Scoped],
-        reason: "LEFT JOIN event_log driven by message_index filtered by i.org_id",
+        reason: "LEFT JOIN event_log driven by message_index filtered by i.org_id, and the repeat-delivery lookup of agent.github.pr_merged filtered by org_id",
     },
     AllowedReader {
         path: "ua-store/src/identity.rs",
