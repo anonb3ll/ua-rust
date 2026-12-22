@@ -309,7 +309,12 @@ because a test would either fail or fix the wrong behaviour in place.
 - **G4. A state-changing workflow step can run twice.** The engine
   checkpoints a step after it ran, with no record that it started. If the
   executor stops in between, or one step outlasts the 600 s lease and the
-  owner resumes, the step runs again.
+  owner resumes, the step runs again. Proposed closure design (write-ahead
+  `workflow_step_attempts`, deterministic idempotency-key replay for tools with
+  native same-tx keys, and `outcome_unknown` + `workflow_step_reconcile` for
+  non-idempotent tools) is specified with C3c in
+  [workflow-graph.md](workflow-graph.md#5c-state-changing-step-crash-and-lease-expiry-safety-g4-3208)
+  (`#3208`).
 
 Limits that are not defects, but that a scheduler must know: a run with no
 harness has no renewal call; a delegation has no lease; a task claim belongs
