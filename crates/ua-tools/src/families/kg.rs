@@ -1337,6 +1337,42 @@ fn l2_norm(v: &[f32]) -> f64 {
     v.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>().sqrt()
 }
 
+/// Measure pure warm `kg_search` retrieval latency directly against the hub
+/// read pool (local leg set, `explain: true`, without per-call `tool_calls`
+/// write telemetry) for `ua kg bench`. Returns the number of matched results.
+pub async fn bench_search_read(
+    hub: &crate::Hub,
+    org_id: &str,
+    actor: &str,
+    query: String,
+) -> UaResult<usize> {
+    let org_id = org_id.to_string();
+    let scope = ua_store::graph::VisibilityScope::for_principal("agent", actor, Vec::new());
+    hub.db()
+        .read_async(move |conn| {
+            let res = retrieval::kg_search(
+                conn,
+                SearchRequest {
+                    org_id,
+                    query,
+                    classes: None,
+                    predicates: None,
+                    world_at: None,
+                    as_of: None,
+                    mode: "local".into(),
+                    include_proposed: false,
+                    max_results: Some(10),
+                    explain: true,
+                    skip_hubs_over: None,
+                    scope,
+                },
+                None,
+            )?;
+            Ok(res.results.len())
+        })
+        .await
+}
+
 async fn handle_search(ctx: ToolCtx, a: KgSearchArgs) -> UaResult<Value> {
     let org_id = ctx.caller.org_id.clone();
     let scope = caller_scope(&ctx);

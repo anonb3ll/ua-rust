@@ -7,29 +7,60 @@ mod kg_bench;
 
 use kg_bench::{Fixture, Options};
 
+fn strip_live_latency_timings(report: &serde_json::Value) -> serde_json::Value {
+    let mut normalized = report.clone();
+    if let Some(lat) = normalized.pointer_mut("/sections/latency").and_then(serde_json::Value::as_object_mut)
+    {
+        for key in ["p50_ms", "p95_ms", "max_ms"] {
+            if lat.contains_key(key) {
+                lat.insert(key.into(), json!(0.0));
+            }
+        }
+    }
+    if let Some(checks) = normalized.pointer_mut("/floor/checks").and_then(serde_json::Value::as_array_mut) {
+        for check in checks {
+            if check.get("metric") == Some(&json!("latency.p95_ms")) {
+                check["value"] = json!(0.0);
+            }
+        }
+    }
+    normalized
+}
+
 #[tokio::test]
 async fn fixture_bench_is_deterministic_and_meets_its_floor() {
     let a = kg_bench::run(Options::default()).await.unwrap();
     let b = kg_bench::run(Options::default()).await.unwrap();
-    let (ja, jb) = (serde_json::to_string_pretty(&a).unwrap(), serde_json::to_string_pretty(&b).unwrap());
-    assert_eq!(ja, jb, "kg bench report changed between runs");
-    assert_eq!(kg_bench::table(&a), kg_bench::table(&b));
-    assert_eq!(a["floor"]["ok"], json!(true), "{ja}");
-    assert_eq!(a["sections"]["leaks"]["failures"], json!(0), "{ja}");
-    assert!(a["sections"]["leaks"]["checks"].as_u64().unwrap() >= 90, "{ja}");
-    assert!(a["sections"]["multi_hop"]["recall_at_10"].as_f64().unwrap() >= 0.80, "{ja}");
-    assert!(a["sections"]["multi_hop"]["cited_path_rate"].as_f64().unwrap() >= 0.80, "{ja}");
+    let (ja, jb) = (
+        serde_json::to_string_pretty(&strip_live_latency_timings(&a)).unwrap(),
+        serde_json::to_string_pretty(&strip_live_latency_timings(&b)).unwrap(),
+    );
+    assert_eq!(ja, jb, "kg bench deterministic report changed between runs");
+    assert_eq!(
+        kg_bench::table(&strip_live_latency_timings(&a)),
+        kg_bench::table(&strip_live_latency_timings(&b))
+    );
+    let raw_a = serde_json::to_string_pretty(&a).unwrap();
+    assert_eq!(a["floor"]["ok"], json!(true), "{raw_a}");
+    assert_eq!(a["sections"]["leaks"]["failures"], json!(0), "{raw_a}");
+    assert!(a["sections"]["leaks"]["checks"].as_u64().unwrap() >= 90, "{raw_a}");
+    assert!(a["sections"]["multi_hop"]["recall_at_10"].as_f64().unwrap() >= 0.80, "{raw_a}");
+    assert!(a["sections"]["multi_hop"]["cited_path_rate"].as_f64().unwrap() >= 0.80, "{raw_a}");
     let tq = &a["sections"]["temporal_qa"];
-    assert_eq!(tq["status"], json!("ok"), "{ja}");
-    assert_eq!(tq["failed"], json!([]), "{ja}");
-    assert_eq!(tq["total"], a["fixture"]["questions"], "{ja}");
-    assert_eq!(tq["correct"], tq["total"], "{ja}");
-    assert_eq!(tq["accuracy"], json!(1.0), "{ja}");
-    assert_eq!(tq["by_kind"]["world_at"]["accuracy"], json!(1.0), "{ja}");
-    assert_eq!(tq["by_kind"]["as_of"]["accuracy"], json!(1.0), "{ja}");
-    for section in ["extraction", "latency"] {
-        assert_eq!(a["sections"][section]["status"], json!("not_built"), "{section}");
-    }
+    assert_eq!(tq["status"], json!("ok"), "{raw_a}");
+    assert_eq!(tq["failed"], json!([]), "{raw_a}");
+    assert_eq!(tq["total"], a["fixture"]["questions"], "{raw_a}");
+    assert_eq!(tq["correct"], tq["total"], "{raw_a}");
+    assert_eq!(tq["accuracy"], json!(1.0), "{raw_a}");
+    assert_eq!(tq["by_kind"]["world_at"]["accuracy"], json!(1.0), "{raw_a}");
+    assert_eq!(tq["by_kind"]["as_of"]["accuracy"], json!(1.0), "{raw_a}");
+    let lat = &a["sections"]["latency"];
+    assert_eq!(lat["status"], json!("ok"), "{raw_a}");
+    assert_eq!(lat["corpus"], json!("fixture"), "{raw_a}");
+    assert_eq!(lat["queries"], json!(25), "{raw_a}");
+    let p95 = lat["p95_ms"].as_f64().unwrap();
+    assert!((0.0..=150.0).contains(&p95), "fixture p95_ms={p95}: {raw_a}");
+    assert_eq!(a["sections"]["extraction"]["status"], json!("not_built"), "{raw_a}");
 }
 
 #[test]

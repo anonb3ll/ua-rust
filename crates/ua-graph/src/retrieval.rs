@@ -659,6 +659,14 @@ struct EligibleEdge {
     dst_id: String,
 }
 
+fn pred_filter_vec(pred_filter: Option<&HashSet<String>>) -> Option<Vec<String>> {
+    pred_filter.map(|pf| {
+        let mut v: Vec<String> = pf.iter().cloned().collect();
+        v.sort();
+        v
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_incident_visible_edges(
     conn: &Connection,
@@ -672,6 +680,7 @@ fn load_incident_visible_edges(
     skip_hubs_over: usize,
 ) -> UaResult<Vec<EligibleEdge>> {
     let fetch_cap = skip_hubs_over.saturating_add(1);
+    let pred_ids = pred_filter_vec(pred_filter);
     let out_rows = kg::list_outgoing_fact_edges(
         conn,
         org_id,
@@ -679,6 +688,7 @@ fn load_incident_visible_edges(
         as_of,
         world_at,
         include_proposed,
+        pred_ids.as_deref(),
         scope,
         fetch_cap,
     )?;
@@ -689,6 +699,7 @@ fn load_incident_visible_edges(
         as_of,
         world_at,
         include_proposed,
+        pred_ids.as_deref(),
         scope,
         fetch_cap,
     )?;
@@ -696,11 +707,6 @@ fn load_incident_visible_edges(
     let mut seen = HashSet::new();
     for row in out_rows.into_iter().chain(in_rows) {
         if !seen.insert(row.id.clone()) {
-            continue;
-        }
-        if let Some(pf) = pred_filter
-            && !pf.contains(&row.predicate_id)
-        {
             continue;
         }
         let src_id = row.src_id.clone();
@@ -1504,6 +1510,7 @@ fn collect_hit_facts(
     limit: usize,
 ) -> UaResult<Vec<HitFactSummary>> {
     let sub_label = entity_view.label.as_deref().unwrap_or(&entity_view.external_id);
+    let pred_ids = pred_filter_vec(pred_filter);
     let mut out = Vec::new();
     for row in kg::list_outgoing_fact_edges(
         conn,
@@ -1512,14 +1519,10 @@ fn collect_hit_facts(
         as_of,
         world_at,
         include_proposed,
+        pred_ids.as_deref(),
         scope,
         limit * 2,
     )? {
-        if let Some(pf) = pred_filter
-            && !pf.contains(&row.predicate_id)
-        {
-            continue;
-        }
         let evidence_count = count_visible_live_edge_sources(conn, org_id, &row.id, as_of, scope)?;
         let predicate =
             pred_names.get(&row.predicate_id).cloned().unwrap_or_else(|| row.predicate_id.clone());
@@ -1586,14 +1589,10 @@ fn collect_hit_facts(
         as_of,
         world_at,
         include_proposed,
+        pred_ids.as_deref(),
         scope,
         limit * 2,
     )? {
-        if let Some(pf) = pred_filter
-            && !pf.contains(&row.predicate_id)
-        {
-            continue;
-        }
         let evidence_count = count_visible_live_edge_sources(conn, org_id, &row.id, as_of, scope)?;
         let predicate =
             pred_names.get(&row.predicate_id).cloned().unwrap_or_else(|| row.predicate_id.clone());
@@ -1947,6 +1946,7 @@ pub fn kg_entity_timeline(conn: &Connection, req: TimelineRequest) -> UaResult<T
     cache.views.insert(entity_view.id.clone(), entity_view.clone());
 
     let fetch_cap = MAX_TIMELINE_LIMIT + 1;
+    let pred_ids = pred_filter_vec(pred_filter.as_ref());
     let mut entries: Vec<TimelineEntry> = Vec::new();
 
     for row in kg::list_outgoing_fact_edges(
@@ -1956,14 +1956,10 @@ pub fn kg_entity_timeline(conn: &Connection, req: TimelineRequest) -> UaResult<T
         as_of.as_deref(),
         None,
         req.include_proposed,
+        pred_ids.as_deref(),
         &req.scope,
         fetch_cap,
     )? {
-        if let Some(pf) = &pred_filter
-            && !pf.contains(&row.predicate_id)
-        {
-            continue;
-        }
         let Some(fv) = facts::visible_edge_fact(conn, org_id, &row, as_of.as_deref(), &req.scope)? else {
             continue;
         };
@@ -1987,14 +1983,10 @@ pub fn kg_entity_timeline(conn: &Connection, req: TimelineRequest) -> UaResult<T
         as_of.as_deref(),
         None,
         req.include_proposed,
+        pred_ids.as_deref(),
         &req.scope,
         fetch_cap,
     )? {
-        if let Some(pf) = &pred_filter
-            && !pf.contains(&row.predicate_id)
-        {
-            continue;
-        }
         let Some(fv) = facts::visible_edge_fact(conn, org_id, &row, as_of.as_deref(), &req.scope)? else {
             continue;
         };
@@ -2157,13 +2149,15 @@ pub fn context_pack_facts(
             Ok(())
         };
 
-        for row in kg::list_outgoing_fact_edges(conn, org_id, eid, as_of.as_deref(), None, false, scope, 10)?
+        for row in
+            kg::list_outgoing_fact_edges(conn, org_id, eid, as_of.as_deref(), None, false, None, scope, 10)?
         {
             if let Some(fv) = facts::visible_edge_fact(conn, org_id, &row, as_of.as_deref(), scope)? {
                 push_edge(row, fv, &mut cache)?;
             }
         }
-        for row in kg::list_incoming_fact_edges(conn, org_id, eid, as_of.as_deref(), None, false, scope, 10)?
+        for row in
+            kg::list_incoming_fact_edges(conn, org_id, eid, as_of.as_deref(), None, false, None, scope, 10)?
         {
             if let Some(fv) = facts::visible_edge_fact(conn, org_id, &row, as_of.as_deref(), scope)? {
                 push_edge(row, fv, &mut cache)?;
