@@ -11,6 +11,7 @@
 //! tables without coordinating version numbers.
 
 pub mod agent_sessions;
+pub mod approvals;
 pub mod attribution;
 pub mod backup;
 pub mod board;
