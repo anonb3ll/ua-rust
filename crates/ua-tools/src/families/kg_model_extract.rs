@@ -550,8 +550,23 @@ pub async fn run_model_extraction(
         requested_visibility,
         dry_run,
         embedding_cosines,
+        None,
     )
     .await
+}
+
+/// Optional `kg_ingest_log` bookkeeping target passed by `kg_ingest` step 3 so
+/// a completed model run records its own `extractor = "model"` log row
+/// atomically with its entity/fact commit. When absent (manual
+/// `kg_model_extract`), no `kg_ingest_log` row is written.
+#[derive(Debug, Clone)]
+pub(crate) struct ModelIngestLogTarget {
+    pub source_kind: String,
+    pub source_id: String,
+    pub owner_scope: String,
+    pub content_hash: String,
+    pub forced: bool,
+    pub now: String,
 }
 
 /// Shared execution path used by both `kg_model_extract` and `kg_ingest` step 3
@@ -578,6 +593,7 @@ pub(crate) async fn run_model_extraction_with_writer(
     requested_visibility: Option<String>,
     dry_run: bool,
     embedding_cosines: BTreeMap<String, BTreeMap<String, f64>>,
+    ingest_log: Option<ModelIngestLogTarget>,
 ) -> UaResult<ModelExtractRunOutcome> {
     let org_id = org_id.to_string();
     let hub_threshold = hub.cfg().kg.extract.accept_threshold;
@@ -660,6 +676,7 @@ pub(crate) async fn run_model_extraction_with_writer(
     let validated_facts = validated.facts;
     let dropped = validated.dropped;
     let truncation = validated.truncation;
+    let truncation_json = serde_json::to_string(&truncation)?;
     let episode_id_w = episode.id.clone();
     let extractor_name_w = extractor_name.clone();
     let extractor_version_w = extractor_version.clone();
@@ -790,6 +807,56 @@ pub(crate) async fn run_model_extraction_with_writer(
                         }
                         Err(err) => return Err(err),
                     }
+                }
+
+                if let Some(target) = ingest_log {
+                    let mut superseded_ids = std::collections::BTreeSet::new();
+                    for prev in kg::active_visible_ingest_logs(
+                        tx,
+                        &org_id_w,
+                        &target.source_kind,
+                        &target.source_id,
+                        &extractor_name_w,
+                        &scope_w,
+                    )? {
+                        kg::supersede_ingest_log(tx, &org_id_w, &prev.id, &target.now)?;
+                        superseded_ids.insert(prev.id);
+                    }
+                    if let Some(prev) = kg::active_ingest_log(
+                        tx,
+                        &org_id_w,
+                        &target.source_kind,
+                        &target.source_id,
+                        &target.owner_scope,
+                        &extractor_name_w,
+                    )? && !superseded_ids.contains(&prev.id)
+                    {
+                        kg::supersede_ingest_log(tx, &org_id_w, &prev.id, &target.now)?;
+                    }
+                    kg::insert_ingest_log(
+                        tx,
+                        &ua_store::kg::KgIngestLogRow {
+                            id: ulid::Ulid::generate().to_string(),
+                            org_id: org_id_w.clone(),
+                            source_kind: target.source_kind,
+                            source_id: target.source_id,
+                            owner_scope: target.owner_scope,
+                            content_hash: target.content_hash,
+                            extractor: extractor_name_w.clone(),
+                            extractor_version: extractor_version_w.clone(),
+                            episode_id: episode_id_w.clone(),
+                            status: "active".to_string(),
+                            entities_count: i64::try_from(entities_extracted).unwrap_or(i64::MAX),
+                            facts_count: i64::try_from(facts_written + facts_duplicate).unwrap_or(i64::MAX),
+                            sources_closed: 0,
+                            forced: target.forced,
+                            truncated_json: truncation_json,
+                            asserted_by: principal.as_str().to_string(),
+                            asserted_by_kind: writer_kind.as_str().to_string(),
+                            created_at: target.now,
+                            superseded_at: None,
+                        },
+                    )?;
                 }
 
                 Ok((

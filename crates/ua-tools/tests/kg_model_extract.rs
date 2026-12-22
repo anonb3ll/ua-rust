@@ -1296,7 +1296,7 @@ async fn kg_ingest_step3_wires_openai_compat_extractor_and_respects_double_gate(
         ]
     })
     .to_string();
-    let (stub_url, recorded) = spawn_openai_stub(vec![extracted.clone(), extracted]).await;
+    let (stub_url, recorded) = spawn_openai_stub(vec![extracted.clone(), extracted.clone(), extracted]).await;
 
     // 1) Hub configured, org gate OFF -> kg_ingest runs structural only ("disabled"), 0 HTTP calls.
     let mut cfg = Config::default();
@@ -1409,7 +1409,9 @@ async fn kg_ingest_step3_wires_openai_compat_extractor_and_respects_double_gate(
     assert_eq!(unconf_res["episodes_processed"], 1);
     assert_eq!(unconf_res["model_extraction"]["status"], "unconfigured");
 
-    // 5) Scheduled pass also runs step 3 for enabled orgs using server-loaded notes.
+    // 5) Scheduled pass also runs step 3 for enabled orgs using server-loaded notes:
+    //    it extracts both the new `note4` AND backfills `note1` (which was structurally
+    //    ingested while the org gate was off), skipping already-extracted `note2`.
     let note4 = reg
         .call(
             &hub,
@@ -1427,8 +1429,392 @@ async fn kg_ingest_step3_wires_openai_compat_extractor_and_respects_double_gate(
     let _ = note4;
     let sched = ua_tools::families::kg::ingest_scheduled_pass(&hub).await.unwrap();
     assert!(sched.episodes_processed >= 1);
-    assert_eq!(sched.model_episodes_extracted, 1);
+    assert_eq!(sched.model_episodes_extracted, 2);
+    assert_eq!(recorded.lock().unwrap().len(), 3);
+
+    // Repeating the scheduled pass makes zero outbound calls once every note has a model log row.
+    let sched2 = ua_tools::families::kg::ingest_scheduled_pass(&hub).await.unwrap();
+    assert_eq!(sched2.episodes_processed, 0);
+    assert_eq!(sched2.model_episodes_extracted, 0);
+    assert_eq!(recorded.lock().unwrap().len(), 3);
+
+    reset_rate_limit_for_org(DEFAULT_ORG);
+}
+
+#[tokio::test]
+async fn kg_ingest_model_step_retries_after_quota_hit_in_next_window() {
+    let _rate_guard = default_org_rate_lock().lock().await;
+    reset_rate_limit_for_org(DEFAULT_ORG);
+    let extracted_a = json!({
+        "entities": [
+            { "class": "Service", "label": "OrderApi" },
+            { "class": "Service", "label": "OrderDb" }
+        ],
+        "facts": [
+            {
+                "subject": "OrderApi",
+                "predicate": "depends_on_service",
+                "object": "OrderDb",
+                "confidence": 0.90,
+                "span": { "quote": "OrderApi uses OrderDb." }
+            }
+        ]
+    })
+    .to_string();
+    let extracted_b = json!({
+        "entities": [
+            { "class": "Service", "label": "ShippingApi" },
+            { "class": "Service", "label": "CarrierDb" }
+        ],
+        "facts": [
+            {
+                "subject": "ShippingApi",
+                "predicate": "depends_on_service",
+                "object": "CarrierDb",
+                "confidence": 0.90,
+                "span": { "quote": "ShippingApi uses CarrierDb." }
+            }
+        ]
+    })
+    .to_string();
+    let (stub_url, recorded) = spawn_openai_stub(vec![extracted_a, extracted_b]).await;
+
+    let mut cfg = Config::default();
+    cfg.kg.extract.backend = "openai_compat".into();
+    cfg.kg.extract.openai_compat_url = Some(stub_url);
+    cfg.kg.extract.openai_compat_model = Some("local-test".into());
+    cfg.kg.extract.max_episodes_per_hour = 1;
+    let (hub, _dir) = open_hub_with(cfg);
+    let reg = builtin_registry();
+    let op = operator();
+    let dev = agent("builder-k7-quota-retry");
+    run_gated_org_settings(&reg, &hub, &op, &operator2(), json!({ "kg_model_extraction": true }))
+        .await
+        .unwrap();
+
+    let note_a = reg
+        .call(
+            &hub,
+            &dev,
+            "memory_save",
+            json!({
+                "title": "Orders",
+                "content": "OrderApi uses OrderDb.",
+                "tags": ["arch"],
+                "visibility": "org"
+            }),
+        )
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let note_b = reg
+        .call(
+            &hub,
+            &dev,
+            "memory_save",
+            json!({
+                "title": "Shipping",
+                "content": "ShippingApi uses CarrierDb.",
+                "tags": ["arch"],
+                "visibility": "org"
+            }),
+        )
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // First pass: both structurally ingested; note_a model-extracted, note_b hits 1/hr cap.
+    let pass1 = reg
+        .call(&hub, &dev, "kg_ingest", json!({ "source": "memory", "source_ids": [&note_a, &note_b] }))
+        .await
+        .unwrap();
+    assert_eq!(pass1["episodes_processed"], 2);
+    assert_eq!(pass1["model_extraction"]["status"], "rate_limited", "{pass1}");
+    assert_eq!(pass1["model_extraction"]["episodes_extracted"], 1);
+    assert_eq!(pass1["model_extraction"]["errors"], 1);
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+
+    // Next hourly window: structural skips both as unchanged; note_a is skipped (already done),
+    // while note_b is retried and succeeds.
+    reset_rate_limit_for_org(DEFAULT_ORG);
+    let pass2 = reg
+        .call(&hub, &dev, "kg_ingest", json!({ "source": "memory", "source_ids": [&note_a, &note_b] }))
+        .await
+        .unwrap();
+    assert_eq!(pass2["episodes_processed"], 0);
+    assert_eq!(pass2["episodes_skipped_unchanged"], 2);
+    assert_eq!(pass2["model_extraction"]["status"], "applied", "{pass2}");
+    assert_eq!(pass2["model_extraction"]["episodes_extracted"], 1);
+    assert_eq!(pass2["model_extraction"]["facts_written"], 1);
     assert_eq!(recorded.lock().unwrap().len(), 2);
+
+    // Third pass: both notes now have completed model runs -> 0 outbound calls.
+    reset_rate_limit_for_org(DEFAULT_ORG);
+    let pass3 = reg
+        .call(&hub, &dev, "kg_ingest", json!({ "source": "memory", "source_ids": [&note_a, &note_b] }))
+        .await
+        .unwrap();
+    assert_eq!(pass3["episodes_skipped_unchanged"], 2);
+    assert_eq!(pass3["model_extraction"]["status"], "skipped_unchanged", "{pass3}");
+    assert_eq!(pass3["model_extraction"]["episodes_extracted"], 0);
+    assert_eq!(recorded.lock().unwrap().len(), 2);
+
+    reset_rate_limit_for_org(DEFAULT_ORG);
+}
+
+#[tokio::test]
+async fn kg_ingest_model_step_retries_after_endpoint_error_then_succeeds() {
+    let _rate_guard = default_org_rate_lock().lock().await;
+    reset_rate_limit_for_org(DEFAULT_ORG);
+
+    let extracted = json!({
+        "entities": [
+            { "class": "Service", "label": "CatalogApi" },
+            { "class": "Service", "label": "CatalogDb" }
+        ],
+        "facts": [
+            {
+                "subject": "CatalogApi",
+                "predicate": "depends_on_service",
+                "object": "CatalogDb",
+                "confidence": 0.92,
+                "span": { "quote": "CatalogApi depends on CatalogDb." }
+            }
+        ]
+    })
+    .to_string();
+
+    // While `fail_mode` is true, every POST returns HTTP 500 (even across any
+    // HTTP client retry); once cleared before pass 2, POSTs return 200 OK.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls = Arc::new(Mutex::new(0usize));
+    let fail_mode = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let calls_bg = calls.clone();
+    let fail_bg = fail_mode.clone();
+    let ok_content = extracted.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else { break };
+            let calls_bg = calls_bg.clone();
+            let fail_bg = fail_bg.clone();
+            let ok_content = ok_content.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let Ok(n) = stream.read(&mut tmp).await else { return };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        for line in String::from_utf8_lossy(&buf[..pos]).lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                *calls_bg.lock().unwrap() += 1;
+                let resp = if fail_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                    let body = r#"{"error":"transient upstream failure"}"#;
+                    format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    let payload = json!({
+                        "id": "chatcmpl-retry",
+                        "object": "chat.completion",
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": ok_content },
+                            "finish_reason": "stop"
+                        }]
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let mut cfg = Config::default();
+    cfg.kg.extract.backend = "openai_compat".into();
+    cfg.kg.extract.openai_compat_url = Some(format!("http://127.0.0.1:{}/v1", addr.port()));
+    cfg.kg.extract.openai_compat_model = Some("local-test".into());
+    cfg.kg.extract.max_episodes_per_hour = 20;
+    let (hub, _dir) = open_hub_with(cfg);
+    let reg = builtin_registry();
+    let op = operator();
+    let dev = agent("builder-k7-err-retry");
+    run_gated_org_settings(&reg, &hub, &op, &operator2(), json!({ "kg_model_extraction": true }))
+        .await
+        .unwrap();
+
+    let note_id = reg
+        .call(
+            &hub,
+            &dev,
+            "memory_save",
+            json!({
+                "title": "Catalog",
+                "content": "CatalogApi depends on CatalogDb.",
+                "tags": ["arch"],
+                "visibility": "org"
+            }),
+        )
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // First pass: structural succeeds; endpoint 500 records no model ingest log row.
+    let pass1 = reg
+        .call(&hub, &dev, "kg_ingest", json!({ "source": "memory", "source_ids": [&note_id] }))
+        .await
+        .unwrap();
+    assert_eq!(pass1["episodes_processed"], 1);
+    assert_eq!(pass1["model_extraction"]["status"], "partial_error", "{pass1}");
+    assert_eq!(pass1["model_extraction"]["episodes_extracted"], 0);
+    assert_eq!(pass1["model_extraction"]["errors"], 1);
+    let calls_after_pass1 = *calls.lock().unwrap();
+    assert!(calls_after_pass1 >= 1);
+
+    // Endpoint recovers. Second pass on unchanged note: structural skips; model retries and succeeds.
+    fail_mode.store(false, std::sync::atomic::Ordering::SeqCst);
+    let pass2 = reg
+        .call(&hub, &dev, "kg_ingest", json!({ "source": "memory", "source_ids": [&note_id] }))
+        .await
+        .unwrap();
+    assert_eq!(pass2["episodes_processed"], 0);
+    assert_eq!(pass2["episodes_skipped_unchanged"], 1);
+    assert_eq!(pass2["model_extraction"]["status"], "applied", "{pass2}");
+    assert_eq!(pass2["model_extraction"]["episodes_extracted"], 1);
+    assert_eq!(pass2["model_extraction"]["facts_written"], 1);
+    assert_eq!(*calls.lock().unwrap(), calls_after_pass1 + 1);
+
+    // Third pass: unchanged note with completed model log makes zero outbound calls.
+    let pass3 = reg
+        .call(&hub, &dev, "kg_ingest", json!({ "source": "memory", "source_ids": [&note_id] }))
+        .await
+        .unwrap();
+    assert_eq!(pass3["episodes_skipped_unchanged"], 1);
+    assert_eq!(pass3["model_extraction"]["status"], "skipped_unchanged", "{pass3}");
+    assert_eq!(*calls.lock().unwrap(), calls_after_pass1 + 1);
+
+    srv.abort();
+    reset_rate_limit_for_org(DEFAULT_ORG);
+}
+
+#[tokio::test]
+async fn kg_ingest_model_step_backfills_note_ingested_before_gate_enabled() {
+    let _rate_guard = default_org_rate_lock().lock().await;
+    reset_rate_limit_for_org(DEFAULT_ORG);
+
+    let extracted = json!({
+        "entities": [
+            { "class": "Service", "label": "AuthApi" },
+            { "class": "Service", "label": "SessionDb" }
+        ],
+        "facts": [
+            {
+                "subject": "AuthApi",
+                "predicate": "depends_on_service",
+                "object": "SessionDb",
+                "confidence": 0.91,
+                "span": { "quote": "AuthApi depends on SessionDb." }
+            }
+        ]
+    })
+    .to_string();
+    let (stub_url, recorded) = spawn_openai_stub(vec![extracted]).await;
+
+    let mut cfg = Config::default();
+    cfg.kg.extract.backend = "openai_compat".into();
+    cfg.kg.extract.openai_compat_url = Some(stub_url);
+    cfg.kg.extract.openai_compat_model = Some("local-test".into());
+    cfg.kg.extract.max_episodes_per_hour = 20;
+    let (hub, _dir) = open_hub_with(cfg);
+    let reg = builtin_registry();
+    let op = operator();
+    let dev = agent("builder-k7-backfill");
+
+    let note_id = reg
+        .call(
+            &hub,
+            &dev,
+            "memory_save",
+            json!({
+                "title": "Auth",
+                "content": "AuthApi depends on SessionDb.",
+                "tags": ["arch"],
+                "visibility": "org"
+            }),
+        )
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // First pass with org gate OFF: structural ingest commits, 0 HTTP calls.
+    let pass1 = reg
+        .call(&hub, &dev, "kg_ingest", json!({ "source": "memory", "source_ids": [&note_id] }))
+        .await
+        .unwrap();
+    assert_eq!(pass1["episodes_processed"], 1);
+    assert_eq!(pass1["model_extraction"]["status"], "disabled");
+    assert_eq!(recorded.lock().unwrap().len(), 0);
+
+    // Enable org gate, then re-ingest unchanged note -> structural skips, model step runs.
+    run_gated_org_settings(&reg, &hub, &op, &operator2(), json!({ "kg_model_extraction": true }))
+        .await
+        .unwrap();
+    let pass2 = reg
+        .call(&hub, &dev, "kg_ingest", json!({ "source": "memory", "source_ids": [&note_id] }))
+        .await
+        .unwrap();
+    assert_eq!(pass2["episodes_processed"], 0);
+    assert_eq!(pass2["episodes_skipped_unchanged"], 1);
+    assert_eq!(pass2["model_extraction"]["status"], "applied", "{pass2}");
+    assert_eq!(pass2["model_extraction"]["episodes_extracted"], 1);
+    assert_eq!(pass2["model_extraction"]["facts_written"], 1);
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+
+    // Third pass: unchanged note with completed model run makes 0 outbound calls.
+    let pass3 = reg
+        .call(&hub, &dev, "kg_ingest", json!({ "source": "memory", "source_ids": [&note_id] }))
+        .await
+        .unwrap();
+    assert_eq!(pass3["episodes_skipped_unchanged"], 1);
+    assert_eq!(pass3["model_extraction"]["status"], "skipped_unchanged", "{pass3}");
+    assert_eq!(recorded.lock().unwrap().len(), 1);
 
     reset_rate_limit_for_org(DEFAULT_ORG);
 }

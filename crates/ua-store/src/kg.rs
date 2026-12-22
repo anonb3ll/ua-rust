@@ -3737,10 +3737,13 @@ pub fn supersede_ingest_log(conn: &Connection, org_id: &str, log_id: &str, at: &
     Ok(n == 1)
 }
 
-/// Count episodes ingested in `org_id` at or after `since` (RFC 3339 UTC).
+/// Count structural episodes ingested in `org_id` at or after `since` (RFC 3339 UTC).
+/// Scoped to `extractor = 'structural'` so model-step `kg_ingest_log` rows
+/// (which have their own `kg.extract.max_episodes_per_hour` budget) do not
+/// double-count against `kg_ingest_max_episodes_per_hour`.
 pub fn count_ingests_since(conn: &Connection, org_id: &str, since: &str) -> UaResult<i64> {
     Ok(conn.query_row(
-        "SELECT COUNT(*) FROM kg_ingest_log WHERE org_id = ?1 AND created_at >= ?2",
+        "SELECT COUNT(*) FROM kg_ingest_log WHERE org_id = ?1 AND extractor = 'structural' AND created_at >= ?2",
         params![org_id, since],
         |r| r.get(0),
     )?)

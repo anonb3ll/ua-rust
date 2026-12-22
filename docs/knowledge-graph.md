@@ -427,6 +427,19 @@ Visibility is the source's, read through the same choke point graph.md uses for
      both hub `[kg.extract]` and organization `kg_model_extraction` are enabled
      (staying structural-only when `disabled` or `unconfigured`, and keeping
      structural commits if the model endpoint hits quota or errors).
+   - **Independent model ingest log:** each completed step-3 model run records
+     its own `kg_ingest_log` row (`extractor = "model"`,
+     `extractor_version = <model>`) atomically with its committed entities and
+     facts, so episodes that hit quota, saw an endpoint error, or were
+     structurally ingested before `kg_model_extraction` was enabled are retried
+     on subsequent passes even when the structural hash is unchanged, while
+     unchanged episodes with a completed model run make zero outbound calls.
+   - **Visibility scope of outbound payloads:** calling `kg_ingest` with both
+     gates on sends the caller's own ingested `private` and `team` notes (as
+     well as `org` notes) to the configured model endpoint while keeping
+     extracted entities confined to the episode's visibility partition. The
+     scheduled `kg_ingest` job ingests and sends `org`-visible notes only, and
+     checks its cancellation token between episodes.
    - **Hourly limiter semantics:** `kg.extract.max_episodes_per_hour` is
      enforced by an in-process per-organization sliding window (resets on hub
      restart) and is charged on every outbound extractor call, including
