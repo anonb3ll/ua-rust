@@ -1241,7 +1241,13 @@ async fn another_organizations_approval_is_missing_over_http_and_the_ui() {
     assert!(ta.contains(&format!("approval {theirs}")), "{ta}");
     same(ta, tb);
 
-    let page = |id: i64| send(&app, get(&format!("/ui/approvals/{id}"), Some(OPERATOR_TOKEN)));
+    // Reuse the session cookie. A cookieless GET mints a new token, so the
+    // pages would differ in nothing but that.
+    let page = |id: i64| {
+        let mut req = get(&format!("/ui/approvals/{id}"), Some(OPERATOR_TOKEN));
+        req.headers_mut().insert(header::COOKIE, format!("ua_csrf={csrf}").parse().unwrap());
+        send(&app, req)
+    };
     let (a, b) = (page(theirs).await, page(missing).await);
     assert_eq!((a.status(), b.status()), (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND));
     let (ta, tb) = (body_text(a).await, body_text(b).await);

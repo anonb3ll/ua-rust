@@ -151,10 +151,8 @@ pub async fn detail(ui: Ui, Path(id): Path<i64>) -> Response {
     let mut value = serde_json::to_value(&row).unwrap_or(Value::Null);
     // The stored status stays `approved`. The page matches the inbox, which
     // lists a pass past its TTL as expired and offers no revoke.
-    if expired {
-        if let Some(obj) = value.as_object_mut() {
-            obj.insert("status".into(), json!("expired"));
-        }
+    if expired && let Some(obj) = value.as_object_mut() {
+        obj.insert("status".into(), json!("expired"));
     }
     let page = ApprovalPage {
         page: ui.page("inbox", format!("Approval #{id}"), None),
