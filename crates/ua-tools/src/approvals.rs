@@ -721,16 +721,7 @@ pub async fn notify_pending(hub: &Hub, org: &str, tool: &str, id: i64) {
         return;
     };
     let (o, now) = (org.to_string(), ua_core::time::now());
-    let claimed = hub
-        .db()
-        .write_async(move |tx| {
-            let n = tx.execute(
-                "UPDATE approvals SET notice_queued_at = ?1 WHERE org_id = ?2 AND id = ?3 AND notice_queued_at IS NULL",
-                params![now, o, id],
-            )?;
-            Ok(n == 1)
-        })
-        .await;
+    let claimed = hub.db().write_async(move |tx| ua_store::approvals::claim_notice(tx, &o, id, &now)).await;
     match claimed {
         Ok(true) => {}
         Ok(false) => return,
