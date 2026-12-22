@@ -229,3 +229,5 @@ organization.v1.handoff_bindings
 organization.v2.steering
 steering.v1
 organization.v1.steering
+workflows.v4.graph_and_attempts
+organization.v1.workflows_v4

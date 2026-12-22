@@ -56,6 +56,7 @@ pub mod task_dependencies;
 pub mod task_reads;
 pub mod tool_calls;
 pub mod tool_outputs;
+pub mod workflows;
 
 pub use db::{Db, Fence, WriteTx};
 pub use ledger::{Event, EventInput};

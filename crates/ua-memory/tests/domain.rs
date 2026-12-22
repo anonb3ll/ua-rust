@@ -1018,3 +1018,171 @@ async fn task_evidence_refs_stay_with_note_owner_or_human_overwrite() {
     .unwrap();
     assert_eq!(pack_ids(77).await, vec![note_a]);
 }
+
+/// A malformed `memory.tags` row written directly to SQLite must never fail
+/// listing, lexical search, tag filtering, maintenance, freshness counts, or
+/// conflict listing: benign non-JSON text is tolerated as live (and fails tag
+/// inclusion without raising), while undecodable text containing
+/// `meta:deleted`, `meta:index`, or `\` fails closed (#3228).
+#[tokio::test]
+async fn malformed_memory_tags_rows_never_fail_queries_and_fail_closed() {
+    use std::collections::BTreeSet;
+    use ua_memory::maintenance::{PruneRequest, embedding_freshness_counts, prune_candidates};
+    use ua_memory::scope::ReadScope;
+    use ua_memory::search::ListRequest;
+    use ua_store::graph::VisibilityScope;
+    use ua_store::memory_conflicts;
+
+    let (db, cfg, a) = (db(), cfg(), agent("builder-1"));
+    let save_note = |title: &str, tags: Vec<&str>| {
+        let (db, cfg, a) = (&db, &cfg, &a);
+        let title = title.to_string();
+        let tags: Vec<String> = tags.into_iter().map(str::to_string).collect();
+        async move {
+            let v = save::save(
+                db,
+                cfg,
+                a,
+                SaveRequest {
+                    content: format!("Quokka observation for {title}."),
+                    title: Some(title),
+                    tags: Some(tags),
+                    salience: Some(0.2),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            v["id"].as_str().unwrap().to_string()
+        }
+    };
+
+    let good = save_note("good-note", vec!["alpha"]).await;
+    let corrupt_benign = save_note("corrupt-benign", vec!["alpha"]).await;
+    let corrupt_deleted = save_note("corrupt-deleted", vec!["alpha"]).await;
+    let corrupt_index = save_note("corrupt-index", vec!["alpha"]).await;
+    let corrupt_backslash = save_note("corrupt-backslash", vec!["alpha"]).await;
+
+    // Seed open `contradicts` links covering both `m.tags` (src) and `s.tags` (dst)
+    // before corrupting `memory.tags` via raw SQL.
+    db.write_async({
+        let (good, benign, deleted) = (good.clone(), corrupt_benign.clone(), corrupt_deleted.clone());
+        let (index, backslash) = (corrupt_index.clone(), corrupt_backslash.clone());
+        move |tx| {
+            let links = [(&good, &benign), (&good, &deleted), (&deleted, &good)];
+            for (src, dst) in links {
+                tx.execute(
+                    "INSERT INTO memory_links (org_id, src_id, dst_id, rel, asserted_by, proposed, created_at) \
+                     VALUES (?1, ?2, ?3, 'contradicts', 'builder-1', 0, '2026-01-10T00:00:00+00:00')",
+                    rusqlite::params![ua_core::DEFAULT_ORG, src, dst],
+                )?;
+            }
+            for (id, raw) in [
+                (&benign, "not-json"),
+                (&deleted, "[meta:deleted"),
+                (&index, "[meta:index"),
+                (&backslash, r#"["alpha", \bad"#),
+            ] {
+                tx.execute("UPDATE memory SET tags = ?1 WHERE id = ?2", rusqlite::params![raw, id])?;
+            }
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+
+    let scope = ReadScope::org_only(ua_core::DEFAULT_ORG);
+    let ids_of = |v: &serde_json::Value, key: &str| -> BTreeSet<String> {
+        v[key].as_array().unwrap().iter().map(|row| row["id"].as_str().unwrap().to_string()).collect()
+    };
+    let live_expected: BTreeSet<String> = [good.clone(), corrupt_benign.clone()].into_iter().collect();
+    let only_good: BTreeSet<String> = [good.clone()].into_iter().collect();
+
+    // 1. `search::list` (exercises `note::Eligibility::filter`).
+    let listed = search::list(&db, &cfg, &scope, ListRequest::default()).await.unwrap();
+    assert_eq!(ids_of(&listed, "items"), live_expected, "list: {listed}");
+
+    let listed_alpha =
+        search::list(&db, &cfg, &scope, ListRequest { tag: Some("alpha".into()), ..Default::default() })
+            .await
+            .unwrap();
+    assert_eq!(ids_of(&listed_alpha, "items"), only_good, "list(alpha): {listed_alpha}");
+
+    let listed_untagged =
+        search::list(&db, &cfg, &scope, ListRequest { tag: Some("untagged".into()), ..Default::default() })
+            .await
+            .unwrap();
+    assert!(ids_of(&listed_untagged, "items").is_empty(), "list(untagged): {listed_untagged}");
+
+    let listed_index =
+        search::list(&db, &cfg, &scope, ListRequest { tag: Some("meta:index".into()), ..Default::default() })
+            .await
+            .unwrap();
+    assert!(ids_of(&listed_index, "items").is_empty(), "list(meta:index): {listed_index}");
+
+    // 2. `search::search` (exercises `ua_store::memory_lexical::build_eligibility_sql`).
+    let found =
+        search::search(&db, &cfg, &scope, SearchRequest { query: "quokka".into(), ..Default::default() })
+            .await
+            .unwrap();
+    assert_eq!(ids_of(&found, "results"), live_expected, "search: {found}");
+
+    let found_alpha = search::search(
+        &db,
+        &cfg,
+        &scope,
+        SearchRequest { query: "quokka".into(), tags: Some(vec!["alpha".into()]), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids_of(&found_alpha, "results"), only_good, "search(alpha): {found_alpha}");
+
+    let found_untagged = search::search(
+        &db,
+        &cfg,
+        &scope,
+        SearchRequest { query: "quokka".into(), tags: Some(vec!["untagged".into()]), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    assert!(ids_of(&found_untagged, "results").is_empty(), "search(untagged): {found_untagged}");
+
+    let found_index = search::search(
+        &db,
+        &cfg,
+        &scope,
+        SearchRequest { query: "quokka".into(), tags: Some(vec!["meta:index".into()]), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    assert!(ids_of(&found_index, "results").is_empty(), "search(meta:index): {found_index}");
+
+    // 3. `maintenance::prune_candidates` (exercises `live_notes`).
+    let pruned = prune_candidates(
+        &db,
+        &cfg,
+        &scope,
+        PruneRequest { salience_threshold: Some(0.3), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids_of(&pruned, "candidates"), live_expected, "prune_candidates: {pruned}");
+
+    // 4. `maintenance::embedding_freshness_counts` & `memory_conflicts::list_conflicts`.
+    let (counts, conflicts) = db
+        .read_async(move |conn| {
+            let counts = embedding_freshness_counts(conn, ua_core::DEFAULT_ORG, None)?;
+            let vis = VisibilityScope::org_only();
+            let conflicts = memory_conflicts::list_conflicts(conn, ua_core::DEFAULT_ORG, &vis, true, 50)?;
+            Ok((counts, conflicts))
+        })
+        .await
+        .unwrap();
+    assert_eq!(counts.live_notes, 2, "only good + benign corrupt rows count as live: {counts:?}");
+    let pairs: Vec<(String, String)> = conflicts.into_iter().map(|r| (r.src_id, r.dst_id)).collect();
+    assert_eq!(
+        pairs,
+        vec![(good, corrupt_benign)],
+        "malformed rows carrying meta:deleted fail closed on both src (m) and dst (s)"
+    );
+}

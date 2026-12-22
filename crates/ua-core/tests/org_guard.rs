@@ -151,6 +151,9 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // `ua_store::steering::record_nudge` (task #3195): `agent.steering.nudge`
     // carries the organization of the `steering_nudges` row it pairs with.
     ("ua-store/src/steering.rs", "org_id", 1),
+    // `ua_store::workflows::append_workflow_event` (task #3224): workflow run,
+    // step, finish, and reconciliation events carry the run's organization.
+    ("ua-store/src/workflows.rs", "org_id", 1),
     // `ua_store::sessions::append_rotated_event` (task #3194): `agent.session.rotated`
     // carries the affected session's organization.
     ("ua-store/src/sessions.rs", "org", 1),
@@ -416,7 +419,6 @@ const LEGACY_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-tools/src/families/tasks/mod.rs", 1),
     ("ua-tools/src/families/tokens.rs", 2),
     ("ua-tools/src/families/wake.rs", 2),
-    ("ua-tools/src/families/workflows/engine.rs", 3),
     ("ua-tools/src/sessions.rs", 1),
 ];
 

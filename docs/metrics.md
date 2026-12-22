@@ -195,7 +195,7 @@ Task `#3158` builds directly on `#3123` without modifying the compiler:
 
 1. **`#3123` provides:** versioned Ossie `0.1.1` definitions, `semantic_model_version` SHA-256 lookup/resolution (against built-in definitions in Slice 1 and immutable `metric_definitions` version history in Slice 3; unknown versions fail closed with `metric_version_not_found`), deterministic `compiled_sql`, `params_digest` over the resolved typed bound parameter sequence, and `result_digest`.
 2. **`#3158` adds:**
-   - Ledger receipt emission (`agent.computation.executed`) carrying `metric`, `semantic_model_version`, `params_digest`, `compiled_sql_sha256`, `result_digest`, `as_of`, and (for append-only strict replay) the dataset's monotonic watermark (`max_id` / `max_seq`).
+   - Ledger receipt emission (`agent.computation.executed`) carrying `metric`, `semantic_model_version`, `params_digest`, `compiled_sql_sha256`, `result_commitment` (the per-receipt salted commitment, distinct from `metric_query`'s unsalted `result_digest`), `as_of`, and (for append-only strict replay) the dataset's monotonic watermark (`max_id` / `max_seq`).
    - Deterministic hub-side SQLite attester (zero LLM) that resolves the recorded `semantic_model_version`, re-compiles from the recorded definition + typed bound parameters, checks `compiled_sql_sha256` against the receipt, re-runs against the authoritative hub store/snapshot (bounded by watermark when present), and emits a linked verdict event included in evidence bundles for offline `ua evidence verify`.
    - `context_pack` / Control Center gating that flags or refuses values whose attestation failed or whose definition is past `stale_after`.
 
