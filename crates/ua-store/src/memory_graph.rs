@@ -235,11 +235,13 @@ struct ResolvedEntityNeighbor {
     df: usize,
 }
 
-/// Fast O(1) guard: whether `graph.v4` knowledge tables are installed AND
-/// `org_id` has at least one active `refers_to` edge. Keeps search overhead
+/// Fast guard: whether `graph.v4` knowledge tables are installed AND `org_id`
+/// has at least one active `refers_to` edge the walk could follow: a live one
+/// (`valid_to IS NULL`), or, for an `as_of` read, one valid at that instant, so
+/// an edge retracted since still counts for history. Keeps search overhead
 /// negligible when an organization has no resolved mention edges yet (and
 /// stays safe on bare `ua-memory`-only test databases).
-fn has_active_refers_to(conn: &Connection, org_id: &str) -> UaResult<bool> {
+fn has_active_refers_to(conn: &Connection, org_id: &str, as_of: Option<&str>) -> UaResult<bool> {
     let has_kg_col: bool = conn
         .query_row(
             "SELECT 1 FROM pragma_table_info('graph_nodes') WHERE name = 'merged_into' LIMIT 1",
@@ -253,8 +255,10 @@ fn has_active_refers_to(conn: &Connection, org_id: &str) -> UaResult<bool> {
     }
     Ok(conn
         .query_row(
-            "SELECT 1 FROM graph_edges WHERE org_id = ?1 AND kind = 'refers_to' AND state = 'active' LIMIT 1",
-            params![org_id],
+            "SELECT 1 FROM graph_edges \
+             WHERE org_id = ?1 AND kind = 'refers_to' AND state = 'active' \
+               AND (valid_to IS NULL OR ?2 < valid_to) AND (?2 IS NULL OR valid_from <= ?2) LIMIT 1",
+            params![org_id, as_of],
             |_| Ok(true),
         )
         .optional()?
@@ -616,7 +620,7 @@ pub fn expand(
     for s in &seeds {
         skip.insert(s.clone());
     }
-    let follow_refers_to = has_active_refers_to(conn, &elig.org)?;
+    let follow_refers_to = has_active_refers_to(conn, &elig.org, elig.as_of.as_deref())?;
 
     let mut scores: HashMap<String, f64> = HashMap::new();
     let mut seq_by_id: HashMap<String, i64> = HashMap::new();
@@ -707,4 +711,33 @@ pub fn expand(
         .collect();
 
     Ok(GraphExpansion { seed_count, hits })
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+
+    use super::has_active_refers_to;
+
+    /// A retracted edge must not keep the walk switched on for a current read,
+    /// but an `as_of` read inside its validity window still needs it, and
+    /// another organization's live edge never counts.
+    #[test]
+    fn has_active_refers_to_ignores_retracted_edges_except_as_of() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE graph_nodes (id TEXT, merged_into TEXT);
+             CREATE TABLE graph_edges (org_id TEXT, kind TEXT, state TEXT, valid_from TEXT, valid_to TEXT);
+             INSERT INTO graph_edges VALUES
+                 ('org-a', 'refers_to', 'active', '2026-01-01T00:00:00+00:00', '2026-02-01T00:00:00+00:00'),
+                 ('org-b', 'refers_to', 'active', '2026-01-01T00:00:00+00:00', NULL);",
+        )
+        .unwrap();
+        assert!(!has_active_refers_to(&c, "org-a", None).unwrap());
+        assert!(has_active_refers_to(&c, "org-b", None).unwrap());
+        assert!(has_active_refers_to(&c, "org-a", Some("2026-01-15T00:00:00+00:00")).unwrap());
+        for outside in ["2025-12-31T00:00:00+00:00", "2026-02-01T00:00:00+00:00"] {
+            assert!(!has_active_refers_to(&c, "org-a", Some(outside)).unwrap(), "{outside}");
+        }
+    }
 }

@@ -1087,3 +1087,158 @@ async fn kg_retrieval_historical_as_of_respects_source_visibility_at_as_of() {
         "hidden live-sourced path leaked after org source closed: {later_path}"
     );
 }
+
+/// Regression test (#3170): hub cutoff applies per-predicate when `predicates`
+/// is set, pushing the predicate filter into SQL before `LIMIT skip_hubs_over + 1`
+/// so high-degree hubs on unrelated predicates do not crowd out or suppress
+/// traversal along the requested predicate(s).
+#[tokio::test]
+async fn hub_cutoff_respects_predicate_filter_before_limit() {
+    let (hub, _dir) = hub_with_model(None);
+    let reg = builtin_registry();
+    let op = operator();
+    let dev = agent("builder-1");
+
+    let upsert = |class: &str, label: &str| {
+        let reg = &reg;
+        let hub = &hub;
+        let op = &op;
+        let class = class.to_string();
+        let label = label.to_string();
+        async move {
+            reg.call(hub, op, "kg_entity_upsert", json!({ "class": class, "label": label }))
+                .await
+                .unwrap()["entity"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+
+    let src_svc = upsert("Service", "PredHubSource").await;
+    let hub_svc = upsert("Service", "PredHubCenter").await;
+    let dst_svc = upsert("Service", "PredHubTarget").await;
+
+    // Give PredHubCenter 8 `uses` edges (above skip_hubs_over = 3) so it is a hub
+    // when unfiltered, and only 2 `depends_on_service` edges (src -> hub -> dst).
+    for i in 0..8 {
+        let tool = upsert("Tool", &format!("PredHubTool{i}")).await;
+        reg.call(
+            &hub,
+            &op,
+            "kg_fact_assert",
+            json!({ "subject": hub_svc, "predicate": "uses", "object": tool }),
+        )
+        .await
+        .unwrap();
+    }
+    reg.call(
+        &hub,
+        &op,
+        "kg_fact_assert",
+        json!({ "subject": src_svc, "predicate": "depends_on_service", "object": hub_svc }),
+    )
+    .await
+    .unwrap();
+    reg.call(
+        &hub,
+        &op,
+        "kg_fact_assert",
+        json!({ "subject": hub_svc, "predicate": "depends_on_service", "object": dst_svc }),
+    )
+    .await
+    .unwrap();
+
+    // Unfiltered with skip_hubs_over = 3: hub_svc has 10 visible edges (> 3) and is skipped.
+    let unfiltered_path = reg
+        .call(&hub, &dev, "kg_path", json!({ "from": src_svc, "to": dst_svc, "skip_hubs_over": 3 }))
+        .await
+        .unwrap();
+    assert_eq!(
+        unfiltered_path["found"],
+        json!(false),
+        "unfiltered hub should be skipped at skip_hubs_over=3: {unfiltered_path}"
+    );
+
+    // Filtered to `depends_on_service` with skip_hubs_over = 3: hub_svc has only
+    // 2 matching edges (<= 3), so both `kg_path` and `kg_search` traverse it.
+    let filtered_path = reg
+        .call(
+            &hub,
+            &dev,
+            "kg_path",
+            json!({
+                "from": src_svc,
+                "to": dst_svc,
+                "predicates": ["depends_on_service"],
+                "skip_hubs_over": 3,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        filtered_path["found"],
+        json!(true),
+        "filtered traversal should pass through hub with filtered degree 2 <= 3: {filtered_path}"
+    );
+    assert_eq!(filtered_path["hops"], json!(2));
+
+    let filtered_search = reg
+        .call(
+            &hub,
+            &dev,
+            "kg_search",
+            json!({
+                "query": "PredHubSource",
+                "predicates": ["depends_on_service"],
+                "skip_hubs_over": 3,
+                "max_results": 10,
+                "explain": true,
+            }),
+        )
+        .await
+        .unwrap();
+    let hit_ids: Vec<&str> = filtered_search["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["entity"]["id"].as_str())
+        .collect();
+    assert!(
+        hit_ids.contains(&dst_svc.as_str()),
+        "kg_search should reach PredHubTarget via filtered hub: {filtered_search}"
+    );
+
+    // Adding 2 more `depends_on_service` edges on hub_svc pushes its filtered degree
+    // to 4 (> 3), so the hub cutoff now skips it even under the predicate filter.
+    for i in 0..2 {
+        let extra = upsert("Service", &format!("PredHubExtra{i}")).await;
+        reg.call(
+            &hub,
+            &op,
+            "kg_fact_assert",
+            json!({ "subject": hub_svc, "predicate": "depends_on_service", "object": extra }),
+        )
+        .await
+        .unwrap();
+    }
+    let over_cap_path = reg
+        .call(
+            &hub,
+            &dev,
+            "kg_path",
+            json!({
+                "from": src_svc,
+                "to": dst_svc,
+                "predicates": ["depends_on_service"],
+                "skip_hubs_over": 3,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        over_cap_path["found"],
+        json!(false),
+        "hub with filtered degree 4 > 3 should be skipped: {over_cap_path}"
+    );
+}
