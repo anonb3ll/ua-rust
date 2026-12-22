@@ -333,20 +333,16 @@ pub(crate) fn unresolved_run_for_task(
     task_id: i64,
     except: Option<&str>,
 ) -> UaResult<Option<String>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {RUN_COLUMNS} FROM dispatch_runs WHERE org_id = ?1 AND task_id = ?2 AND run_id IS NOT ?3 \
-         AND state IN ('finished','failed','blocked') AND termination_outcome IS NOT 'confirmed' \
-         ORDER BY created_at DESC"
-    ))?;
-    let runs: Vec<Run> =
-        stmt.query_map(params![org, task_id, except], run_from_row)?.collect::<Result<_, _>>()?;
-    Ok(runs.iter().find_map(|run| {
-        if outcome_unknown(run) {
-            Some(outcome_unknown_advice(run))
-        } else {
-            executor::recorded_process_alive(run).then(|| process_alive_advice(run))
+    for run_id in ua_store::dispatch_halt::ended_unconfirmed_run_ids(conn, org, task_id, except)? {
+        let Some(run) = load_run(conn, org, &run_id)? else { continue };
+        if outcome_unknown(&run) {
+            return Ok(Some(outcome_unknown_advice(&run)));
         }
-    }))
+        if executor::recorded_process_alive(&run) {
+            return Ok(Some(process_alive_advice(&run)));
+        }
+    }
+    Ok(None)
 }
 
 /// Record that the work of an ended run has stopped, without changing its
@@ -361,10 +357,17 @@ pub(crate) fn confirm_stopped(
     termination: &str,
     note: Option<&str>,
 ) -> UaResult<Value> {
-    let edge = Edge { to: None, sets: Vec::new(), require_unlocked: false }
-        .set("termination_outcome", "confirmed".to_string());
-    if let Err(why) = transition(tx, run, edge)? {
-        return Ok(refusal(why, &run.run_id, json!({ "state": run.state })));
+    let seen = run.termination_outcome.as_deref();
+    if !ua_store::dispatch_halt::confirm_run_stopped(
+        tx,
+        &run.org_id,
+        &run.run_id,
+        &run.state,
+        run.fence,
+        seen,
+        &now(),
+    )? {
+        return Ok(refusal("state_race", &run.run_id, json!({ "state": run.state })));
     }
     let ulid = record_transition(
         tx,
