@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use ua_core::{ActorKind, Caller, UaError, UaResult};
+use ua_store::graph::{MEMORY_NOT_DELETED_M, MEMORY_NOT_INDEX_M};
 use ua_store::{EventInput, WriteTx, ledger};
 
 use super::rank;
@@ -596,27 +597,9 @@ impl Eligibility {
         // built on this filter (the FTS leg, the vector scan, listing, a
         // contradiction count) ranks and caps only notes the caller can see.
         let (scope_sql, mut p) = (MEMORY_SCOPE_M, self.scope.binds());
-        let mut sql = vec![scope_sql.to_string()];
-        if wants_index_notes(&self.tags) {
-            sql.push(
-                "(m.tags = '[]' OR (instr(m.tags, '\\u') = 0 AND instr(m.tags, ?) = 0) \
-                 OR NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?))"
-                    .to_string(),
-            );
-            p.push(SqlValue::Text(DELETED_TAG.into()));
-            p.push(SqlValue::Text(DELETED_TAG.into()));
-        } else {
-            sql.push(
-                "(m.tags = '[]' \
-                 OR (instr(m.tags, '\\u') = 0 AND instr(m.tags, ?) = 0 AND instr(m.tags, ?) = 0) \
-                 OR (NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?) \
-                     AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?)))"
-                    .to_string(),
-            );
-            p.push(SqlValue::Text(DELETED_TAG.into()));
-            p.push(SqlValue::Text(INDEX_TAG.into()));
-            p.push(SqlValue::Text(DELETED_TAG.into()));
-            p.push(SqlValue::Text(INDEX_TAG.into()));
+        let mut sql = vec![scope_sql.to_string(), MEMORY_NOT_DELETED_M.to_string()];
+        if !wants_index_notes(&self.tags) {
+            sql.push(MEMORY_NOT_INDEX_M.to_string());
         }
         // A `superseded_by` naming a note the caller cannot see is treated
         // as NULL, so a hidden replacement neither hides the note nor
@@ -662,10 +645,16 @@ impl Eligibility {
         for t in &self.tags {
             if t == UNTAGGED {
                 sql.push(
-                    "(m.tags = '[]' OR EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?))".into(),
+                    "(m.tags = '[]' OR (CASE WHEN json_valid(m.tags, 3) \
+                      THEN EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?) ELSE 0 END))"
+                        .into(),
                 );
             } else {
-                sql.push("EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?)".into());
+                sql.push(
+                    "(CASE WHEN json_valid(m.tags, 3) \
+                      THEN EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?) ELSE 0 END)"
+                        .into(),
+                );
             }
             p.push(SqlValue::Text(t.clone()));
         }

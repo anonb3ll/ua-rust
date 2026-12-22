@@ -297,6 +297,24 @@ pub const MEMORY_NOT_DELETED_M: &str = "(CASE \
      THEN EXISTS (SELECT 1 FROM json_each(m.tags) WHERE json_each.value = 'meta:deleted') \
      ELSE 1 END) = 0";
 
+/// Same not-deleted predicate as [`MEMORY_NOT_DELETED_M`], on alias `s`.
+pub const MEMORY_NOT_DELETED_S: &str = "(CASE \
+     WHEN instr(s.tags, 'meta:deleted') = 0 AND instr(s.tags, '\\') = 0 THEN 0 \
+     WHEN json_valid(s.tags, 3) \
+     THEN EXISTS (SELECT 1 FROM json_each(s.tags) WHERE json_each.value = 'meta:deleted') \
+     ELSE 1 END) = 0";
+
+/// True for a `memory` row on alias `m` that carries no index tag
+/// (`ua_memory::note::INDEX_TAG`). Constant text with no binds; uses the same
+/// fast pre-filter and fail-closed semantics as [`MEMORY_NOT_DELETED_M`], so
+/// malformed `tags` never raise and undecodable text carrying `meta:index` or
+/// `\` is treated as an index note.
+pub const MEMORY_NOT_INDEX_M: &str = "(CASE \
+     WHEN instr(m.tags, 'meta:index') = 0 AND instr(m.tags, '\\') = 0 THEN 0 \
+     WHEN json_valid(m.tags, 3) \
+     THEN EXISTS (SELECT 1 FROM json_each(m.tags) WHERE json_each.value = 'meta:index') \
+     ELSE 1 END) = 0";
+
 impl VisibilityScope {
     /// The owner half of [`MEMORY_SCOPE_M`]'s binds: `(owner_type,
     /// owner_id)`, or two `NULL`s for a caller with no owner key.
