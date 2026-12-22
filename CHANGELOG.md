@@ -7,11 +7,702 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-No version has been released. The items below are what `main` contains, taken
-from its commit history.
+### Added
+
+### Fixed
+
+### Changed
+
+### Behaviour changes
+
+### Security
+
+## [0.1.0] - 2026-12-22
+
+The first release. The project is alpha: tools, schemas and configuration can
+change between 0.x versions. The items below are everything `main` contained
+at this version, newest task first.
 
 ### Added
 
+- Run `ua-cli` unit and feature-contract tests under `--features embeddings` in
+  the `embeddings` CI job, and validate `deploy/` templates (Docker Compose
+  overlays, Dockerfile `buildx --check`, `systemd-analyze verify`, launchd
+  plist parsing / macOS `plutil -lint`, Litestream/workflow/Cloud Build YAML,
+  and `shellcheck`) in CI (tasks #2736, #3213).
+- Normalized raw Pi and ACP cache/thought token fields in
+  `ParsedUsage::from_receipt_json` (`ua-cost`, task #3197) using the same
+  normalization rules as `parse_pi_jsonl` and `parse_acp_jsonl`, while keeping
+  hub snake_case fields cache-inclusive.
+- Added built-in nudge-only event-driven steering reactor (`idle_watchdog` and `publish_nudge`) with per-organization opt-in via approval-gated `org_settings_update`, org-bound narrow-grant system caller through `Registry::call`, SQLite restart deduplication, configurable per-worker-per-claim cap (default 3), self-trigger suppression, and clear `agent.steering.nudge` evidence export (#3195).
+- Atomic worker generation rotation (`docs/team-board-and-steering.md` §5,
+  epic #3191, task #3194): added `sessions.v2.lineage` (`parent_session_id`,
+  `generation`, self-parent and cross-organization parent triggers on
+  `agent_sessions`), `ua_store::sessions`, `coordination_manage(action="session_rotate")`
+  (atomic board `RETIRE`, handoff sealing anchored to workflow head and latest
+  deliverable revision, generation lineage, direct live node-item and
+  dispatch-run resolution with cancellation intent, `dispatch_run_halts`, and
+  `session_rotated` credential revocation, post-commit stop +
+  `finalize_cancellation_with_class`, and `agent.session.rotated` clear export
+  schema), plus rotation-time-ordered handoff inheritance in `session_packet`
+  for `uas_...` session credentials.
+- Token-count budgets, mission/subtree rollups, and Pi/ACP usage parsers
+  (`docs/team-board-and-steering.md` §4, epic #3191, task #3193): extended
+  `policy.yaml` `budgets[]` with optional `limit_tokens`
+  (`input_tokens + output_tokens` across all billing classes, including
+  subscription runs, without double-counting cache or reasoning breakdowns) and
+  `include_descendants` on `scope: task`
+  budgets, added `task_id` + `include_descendants` mission/subtree scoping to
+  `cost_rollup`, `GET /api/costs`, and `budget_status` (with `total_tokens` in
+  rollups and `committed_tokens` / `limit_tokens` in `agent.budget.*` export
+  schemas), and added Pi (`--mode json`) and ACP JSON-RPC/receipt usage parsers
+  to `ua-cost::usage` and `node_receipt`.
+- Mission Gist Board and multi-agent steering design (`docs/team-board-and-steering.md`,
+  epic #3191, task #3192): added `board.v1` + `organization.v1.board` schema
+  parts, `ua_store::board` append-only scoped storage, `board_post` /
+  `board_read` / `board_grep` / `board_unfold` tools with deterministic
+  `evidence=` validation, code-anchor folding, TTL claims, parameterized
+  boolean grep, `G<n>` detail unfold, `agent.board.posted` clear export schema,
+  and compact `session_packet` board projection.
+- Narrowed mention-projection reconcile error swallowing in `kg_entity_merge` and `kg_entity_unmerge` to `graph_quota_exceeded` and `node_edge_limit_exceeded` only (matching `kg_entity_upsert`), so unexpected SQL or integrity errors propagate and roll back the transaction atomically (#3183).
+- Wire `OpenAiCompatExtractor` into step 3 of `kg_ingest` (both the MCP tool
+  and the scheduled ingest pass) so newly ingested or changed episodes run
+  model extraction over server-loaded source note content whenever both hub
+  `[kg.extract]` and organization `kg_model_extraction` are enabled; completed
+  model runs record their own `kg_ingest_log` row (`extractor = "model"`) so
+  quota hits, transient endpoint errors, or notes ingested before enabling
+  model extraction are retried automatically while unchanged completed episodes
+  make zero outbound calls, and the scheduled ingester checks its cancellation
+  token between episodes (task #3181).
+- Document that `kg_model_extract` with `dry_run = true` still invokes the
+  outbound extractor and consumes the organization's in-process
+  `kg.extract.max_episodes_per_hour` quota (which resets on hub restart), and
+  that manual `kg_ingest` sends the caller's own ingested `private`/`team`
+  notes while the scheduled job sends `org`-visible notes only (task #3181).
+- Visibility-scoped live fact lookups (`find_visible_live_fact_edge` and `find_visible_live_literal`) in `assert_or_attach_episode_fact` so visible live facts are matched in SQL rather than shadowed by hidden private-episode rows (#3180).
+- Made `kg_ingest` entity resolution (`by_name`) class-aware using predicate `domain` and `range_class` (with ontology subclass checks) so same-label entities in different classes resolve to the matching class instead of skipping facts (#3180).
+- Fix `fs_query_ast` truncation and walk bounds (task #3177): only set
+  `truncated: true` when a `(limit + 1)`-th capture exists rather than on exact
+  `limit` matches, and enforce the wall-clock deadline and a walked-entry cap at
+  the top of the candidate walk so non-matching or oversized file directories
+  stay bounded.
+- Fixed a UTF-8 char-boundary panic in `ua_graph::extract::contains_word_ci` when scanning multi-byte actor names without a preceding ASCII word boundary (#3176).
+- Fixed `vault/graph_index::note_title` truncation to respect `DISPLAY_LABEL_MAX_BYTES` on a UTF-8 char boundary instead of taking 200 chars (#3176).
+- Wired `memory_entity`/`refers_to` mention projection reconciliation into `memory_conflict_resolve` (`supersede_a`, `supersede_b`, `both_valid`), `kg_entity_merge`, and `kg_entity_unmerge` (#3176).
+- Harden knowledge-graph entity merge and unmerge (task #3175): check survivor
+  live fact visibility symmetrically to prevent hidden-fact dedupe probing and
+  visible fact loss, enforce predicate domain and range when merging a subclass
+  into a superclass, and canonicalize subsequently-merged endpoints on unmerge.
+- Harden organization evidence bundle exports (task #3174): include
+  `agent_tokens`, `agent_sessions`, and `principal_names` (with case-insensitive
+  foreign exclusion) when computing `default`-only legacy `sdk.*` originators,
+  and guard ephemeral org windows when `from_org_seq` falls after `window_to`
+  or `window_to` precedes the organization's first hashed event.
+- Harden knowledge-graph interchange (`kg_export` / `kg_import`): drop closed facts carrying non-null `validTo` on import (`closed_fact_not_importable`), filter class-scoped `kg_export` facts in SQL before `LIMIT` for accurate truncation reporting, preserve inner errors from the `kg_import` dry-run savepoint, cap new episode inserts per `kg_import` call (`MAX_IMPORT_EPISODE_INSERTS = 2,000`), and document curator promotion when re-importing `include_proposed` exports (#3171).
+- Push predicate filters into SQL in `list_outgoing_fact_edges` and `list_incoming_fact_edges` before `LIMIT` so `skip_hubs_over` evaluates filtered degree rather than unfiltered hub edges (#3170).
+- Wire the `latency` section into `ua kg bench` (reporting warm `kg_search` `p50_ms`/`p95_ms`/`max_ms` against the 150 ms p95 floor, with `--latency-100k` for a synthetic 100,000-fact hub) (#3170).
+- Configurable Streamable HTTP `/mcp` session idle timeout
+  (`mcp_session_idle_timeout_s` / `UA_MCP_SESSION_IDLE_TIMEOUT_S`, default
+  `1800` seconds = 30 minutes; `0` disables idle eviction) and caller-scoped,
+  organization-scoped `SessionStore` resumption (`mcp_session_resume_ttl_s` /
+  `UA_MCP_SESSION_RESUME_TTL_S`, default `86400` seconds = 24 hours; `0`
+  disables resumption) so long-lived MCP clients recover transparently across
+  idle evictions and hub restarts without cross-caller, cross-organization, or
+  cross-grant session reuse (task #3169).
+- Qualified symbol index v2 (task #3168): add `code_symbols.qualified_name`,
+  per-file records (`code_symbol_files`) for content-hash incremental re-index
+  (storing mtime for status), bounded syntactic reference candidates
+  (`code_symbol_refs`) and the
+  read-only tools `fs_index_status` and `fs_reference_candidates`; search
+  matches qualified names, unchanged files are left untouched, deleted files
+  are removed, and schema parts `code.v2.index`, `code.v2.qualified_names` and
+  `organization.v1.tools.code_v2` carry the tenant rules.
+- Code intelligence design and structural query tool (task #3165): add
+  `fs_query_ast`, a read-only tree-sitter S-expression query over workspace
+  source files with bounded captures, file and time limits, sandboxed paths
+  and honest parse-failure reporting; document the layered code-intelligence
+  architecture in `docs/code-intelligence.md`.
+- Enforce a running byte budget during inline organization evidence bundle
+  export (task #3164): stream `event_log` rows in `collect_ledger_events` and
+  charge serialized file bytes as each row and staged artifact is produced so
+  oversized windows fail closed early with `bundle_too_large` instead of
+  buffering the entire bundle in memory.
+- Knowledge-graph bench temporal QA (task #3163, K3 of `docs/knowledge-graph.md`):
+  `ua kg bench` gains `facts` and `questions` fixture arrays and a
+  `temporal_qa` section that asserts entity and literal facts through
+  `kg_fact_assert` / `kg_fact_review`, covering world-time windows,
+  bitemporal invalidation, contradictions, proposed/active review, evidence
+  sources, private endpoints and hidden sources, and cross-organization
+  facts, then scores `world_at` and `as_of` question sets against exact
+  fixture fact keys. The `leaks` section now also checks hidden and
+  cross-organization facts and conflict routing against hidden facts; the
+  temporal-QA floor ratchets to 1.0 in `floor.json`, with the fixture fields
+  and first run recorded in `docs/evals/kg-bench.md`.
+- Fix `memory_save` idempotency replay overwriting the cached receipt's
+  `similar` array (task #3162): `create()` and `update()` now build the
+  complete receipt (including initial `similar` and `redacted` counts) before
+  recording `idempotency_keys`, and replays return the stored receipt
+  verbatim instead of self-matching the newly created note when an embedder
+  is active.
+- Add Slice 0 design note `docs/attested-computations.md` specifying `ua-rust`'s
+  attested computation layer over `#3123`'s declarative metric registry (OKF
+  v0.3 §10 and `usecases/ossie` stage-2 alignment, `agent.computation.executed`
+  receipt schema and SQLite read/write watermark transaction semantics,
+  zero-LLM deterministic `SqliteAttester` ABI and linked
+  `agent.computation.{verified,failed}` verdict events, offline
+  `ua evidence verify --bundle` packaging, `context_pack` and Control Center
+  display gates, draft-until-published OKF import, and Slices 1–3 acceptance
+  criteria) (task #3158).
+- Added Open Knowledge Format (OKF) v0.3 bundle export and import (`kg_export format=okf` and `kg_import format=okf`) behind versioned adapter `okf/0.3` (`ua_graph::okf`), sharing K9's snapshot, dry-run savepoint, resolution, and visibility-fence machinery: exports ontology, visible entities, visible memory notes, visible indexed Wiki pages (with export-only `[[wikilink]]` conversion leaving vault files untouched), per-directory `index.md`, `x-ua-edges` / `x-ua-facts` extensions, newest-first `log.md`, explicit per-section truncation markers (`truncated`, `truncation`, `x-ua-truncated`) when export bounds are reached (with `wiki_vault_read_denied` when the caller's profile lacks `vault_read`, so `wiki/` is omitted without reading vault bodies, and fail-closed fact/node visibility filtering for `log.md`), lossless org-to-org entity/fact/ontology round-trip within export bounds, and OKF §11 tolerant import (#3157).
+- Open Knowledge Format (OKF v0.3) profile for vault pages and memory notes
+  (task #3156): `ua-memory`'s `okf` module reads a note's front matter as an
+  OKF concept; `vault_read`, `memory_get`, `memory_list`, `memory_search` and
+  `context_pack` return an `okf` block (type, lifecycle status, declared trust
+  tier from current `verified` events, staleness). Retired concepts rank lower
+  in `memory_search` and are left out of `context_pack` (listed in
+  `okf_retired`); stale ones are flagged and down-weighted. A declared trust
+  tier never raises a rank. `memory_promote` pages carry OKF `status`,
+  `generated` and `sources`. See `docs/memory.md` section 8.
+- Organization-scoped `evidence_bundle_export` MCP/HTTP tool (task #3155):
+  read-only `ua.evidence.bundle.v2` (`org` class) exporter capped at 2 MiB
+  inline with strict `checkpoint_id` class/organization opacity, frozen
+  snapshot reuse, and handler-level `require_org_operator(OrgRole::Auditor)`
+  authority gating.
+- Strictly typed `export_schema.rs` egress allow-list entries for
+  `agent.git.merged`, `agent.github.policy_authorization.{recorded,consumed}`,
+  and `agent.task.workflow` (`check` / `verify` rows), plus server-derived
+  metadata-only `client_asserted` provenance rows in `evidence/rows.jsonl` for
+  redacted `sdk.*` events verified offline in `ua-store` (task #3155).
+- Add the `ua kg` CLI (`ingest`, `search`, `export`, `import`, `bench`) wired through `Registry::call`, including atomic `--out` / OKF `--out-dir` bundle writes, dry-run-by-default imports (file, stdin, or OKF directory), multi-org fail-closed local auth, and offline throwaway-hub `ua kg bench` (#3152).
+- Add typed `kg_*` methods and Zod response schemas for all 18 knowledge-graph tools to `@unified-agent/client` (`sdk/typescript`) with unit and live conformance tests (#3152).
+- Document structural ingestion's `range_class` object-creation behavior in `docs/knowledge-graph.md`.
+- Add the Control Center Knowledge Graph surfaces at `/ui/kg` (hybrid search & vocabulary overview, `/ui/kg/entities/{id}` entity page with facts by predicate, timeline, resolved evidence source links and neighbours, `/ui/kg/review` review queue with CSRF-protected accept/reject/merge/publish actions, and `/ui/kg/graph` bounded `kg_path` and `k_hop` SVG view), all routed through `Registry::call` (#3152).
+- Knowledge-graph interchange tools `kg_export` (JSON-LD with PROV-O provenance
+  and bitemporal axes, Apache Ossie 0.1.1 YAML/JSON vocabulary behind versioned
+  adapter `ossie/0.1.1`, and export-only RDF Turtle) and `kg_import` (JSON-LD
+  and JSONL with `dry_run = true` default, K2a tiers 1-2 entity resolution,
+  historical `valid_from <= now`, `source_kind = 'import'`, and structured
+  `created`/`merged`/`dropped` reports) (task #3151).
+- Knowledge-graph communities (K8, task #3150): deterministic seeded Leiden
+  communities over org-visible active entity-to-entity facts weighted by
+  confidence, `community` nodes with `member_of` edges and deterministic
+  summaries (top entities by PageRank, top predicates, date range, fact ids),
+  versioned rebuilds that close prior `member_of` edges, `agent.kg.communities_rebuilt`,
+  the scheduled `kg_communities_interval_s` job, and the `kg_search`
+  `mode = "global"` community leg with fenced summaries.
+- Knowledge-graph model extractor, tier-3 resolution, and review queue
+  (task #3149, slice K7): added the `Extractor` trait and OpenAI-compatible
+  client over `ua-ingress` (`UA_KG_EXTRACT_API_KEY` only, off by default,
+  double-gated by `[kg.extract]` and `orgs.kg_model_extraction`), raise-only
+  `orgs.kg_accept_threshold`, `system_doctor` `kg_model_extractor`
+  diagnostics (`unconfigured` when opted in without hub config), nonce-fenced
+  untrusted prompt scrubbing and ontology validation, tier-3 trigram and
+  deterministic multi-signal entity scoring with proposed `same_as` edges,
+  and the `kg_review_queue` and `kg_model_extract` tools.
+- Knowledge-graph retrieval tools `kg_search` (lexical alias FTS5 + rendered
+  fact sentence BM25, optional semantic embeddings via `ua-memory`, bounded
+  Personalized PageRank over visible facts, RRF fusion, and `explain` shortest
+  paths with OS-CSPRNG fenced evidence), `kg_path` (bounded bidirectional
+  shortest path with fenced evidence), and `kg_entity_timeline` (chronological
+  world-time entity fact history), plus active KG facts inside `context_pack`
+  and `ua kg bench` multi-hop QA scoring (task #3148).
+- Memory §5 graph leg and knowledge-graph mention projection (task #3147,
+  K5 of `docs/knowledge-graph.md`):
+  - Distinct live `org`-visible mention keys in `memory_entities` are
+    projected into `graph_nodes` (`kind = 'memory_entity'`,
+    `external_id = '<kind>:<value>'`) and deterministically linked to
+    resolved, organization-visible canonical `entity` nodes via `refers_to`
+    edges (reconciled on `memory_save` and `kg_entity_upsert`, with
+    idempotent batch catch-up in `ua_graph::projection::project_org_mentions`).
+  - `memory_search`'s graph leg follows active `refers_to` edges (respecting
+    `as_of`, `merged_into` survivors, caller `VisibilityScope`, and
+    eligible-only hub cutoffs) to surface cross-alias and cross-kind note
+    neighbors with `refers_to` provenance in `explanation.graph_via`.
+  - Private-only mention keys are never projected as organization-visible
+    nodes, and hidden notes or private/cross-org entities never bridge or
+    shift visible recall.
+- Knowledge-graph ingestion foundation and vault `links_to` indexing
+  (task #3146, K4 Slice 1 of `docs/knowledge-graph.md` and `docs/graph.md` C2):
+  - Added deterministic structural extractor (`ua_graph::extract`) covering
+    YAML front-matter ontology predicates, `[[wikilinks]]`, PR and task
+    references, repositories, projects, branches, URLs, and known agents /
+    organization members, with code-fence/inline-code immunity, hard
+    per-episode caps (64 entities, 128 facts, 32 aliases, 16 KiB span budget)
+    reported explicitly on truncation, and the `#3119` replace fail-safe
+    guard (`>10` and `>75%` closed rows refused unless forced).
+  - Indexed vault notes as `vault_note` nodes and `[[wikilink]]` edges as
+    `links_to` (`vault:wikilink` scope) incrementally on `vault_write`,
+    `vault_move`, and `vault_journal`, plus full-vault sync guarded by the
+    `#3119` fail-safe (`sync_vault_for_hub`).
+  - Wired `vault_query` to run Personalized PageRank through
+    `ua_graph::seed_expand` over indexed `vault_note` / `links_to` rows
+    (`graph.source = "graph"`), keeping the disk walk as a fallback for
+    unindexed notes.
+  - Added `kg.v4.ingest` (`kg_ingest_log`) + `organization.v1.kg_ingest`,
+    `episode` nodes and domain-owned `derived_from` lineage edges, the
+    `ua_graph::ingest` transaction-per-episode pipeline (content-hash gate,
+    entity resolution with private-note non-leakage, K3 fact assertion and
+    idempotent source attachment, `#3119` replacement fail-safe, hourly org
+    rate limit, and `agent.kg.episode_ingested` ledger events), the `kg_ingest`
+    MCP tool, and the scheduled background ingester (`kg_ingest_interval_s`).
+- Knowledge-graph facts (task #3145, K3 of `docs/knowledge-graph.md`):
+  bitemporal entity facts (`graph_edges(kind = 'fact')` with
+  `assertion_scope = predicate_id`), literal facts (`kg_literals`) and
+  evidence (`graph_edge_sources`) in the `kg.v3.facts` schema part with
+  `organization.v1.kg_facts` tenant triggers. `kg_fact_assert` validates the
+  published ontology's domain, range and literal datatype, world and record
+  time, and noisy-or confidence from sources (capped at 0.99 for model
+  extraction); agents propose facts unless the predicate has `auto_accept`
+  and the assertion is not model-extracted, while operators write active
+  facts. `kg_fact_review` accepts or rejects proposed facts with reviewer
+  authority and refuses self-review; `kg_facts` reads with `as_of`/`world_at`
+  filters plus endpoint and episode-source visibility. A `cardinality = one`
+  active assertion with a later world start invalidates the old fact
+  bitemporally, copying its live sources; a same/older start writes a
+  proposed `contradicts` edge between the two object entities (or a
+  `meta_json` note for literals). Conflict routing, duplicate refusals and
+  review gating apply the same visibility rule as reads: a fact hidden from
+  the caller is left alone and never named. Events `agent.kg.fact_asserted`,
+  `agent.kg.fact_accepted` and `agent.kg.fact_invalidated` land on the
+  affected organization's ledger and carry ids and counts only outside the
+  default organization. Closing an episode closes its source rows and
+  unbacked facts (unless a person asserted them directly).
+- Knowledge-graph entities (task #3144, K2a of `docs/knowledge-graph.md`):
+  `kg_entity_upsert` resolves a described entity to an existing one, by a
+  live key and then by one exact normalised name within its class, or
+  creates it with a stable `<Class>:<ULID>` id; `kg_entity_get` reads an
+  entity with its class ancestry and live names, following a merge to the
+  survivor. Names (label, aliases, keys) live in a new `graph_node_aliases`
+  table with a trigram search index; they are retired, never edited or
+  deleted. Private entities are never read or matched by other callers, and
+  events of non-default organizations carry ids only.
+- Knowledge-graph bench (task #3144, K2b of `docs/knowledge-graph.md`):
+  `kg_bench` example (`ua kg bench` once the `ua kg` CLI lands) resolves a
+  synthetic two-organization fixture through `kg_entity_upsert` and scores
+  pairwise entity-resolution precision, recall and F1, per-category
+  accuracy, and leak checks (no caller resolves to, is offered or can read
+  another organization's or another caller's private entity). CI holds the
+  floor in `crates/ua-tools/bench/kg/floor.json`; sections for later slices
+  report `not_built`. See `docs/evals/kg-bench.md`.
+- Knowledge-graph resolution visibility (task #3144, K2b): tier 2 matches
+  only entities with the requested visibility, team and owner. An
+  organization-visible `kg_entity_upsert` no longer lands on the caller's
+  private namesake, and a private upsert no longer adds its names to an
+  organization entity (which published them to the organization). The kg
+  bench gains a private-name leak check and three cases, and its floor
+  ratchets to precision, recall and F1 of 1.0.
+- Knowledge-graph entity merge (task #3144, K2b): `kg_entity_merge` folds one
+  entity into another (an active `same_as` edge, `merged_into`, names copied
+  to the survivor, facts and literal facts closed and re-written there with
+  their sources) and `kg_entity_unmerge` restores exactly what that merge
+  moved, as new rows, recorded in the new `kg_merge_moves` table. Both need
+  reviewer authority; the entities must be in the same visibility partition,
+  and every fact moved must be visible to the caller (`merge_scope_denied`).
+  Events of non-default organizations carry ids and counts only.
+- Knowledge-graph ontology registry (task #3143, K1 of
+  `docs/knowledge-graph.md`): `kg_ontology_get`, `kg_ontology_propose` and
+  `kg_ontology_publish` list, draft and publish an organization's classes
+  and predicates on top of a built-in core pack. Agents write drafts; only a
+  verified human operator or the organization's owner publishes, and only
+  published definitions resolve. A one-time upgrade
+  (`graph.v4.knowledge_columns`) rebuilds `graph_nodes` and `graph_edges`
+  to admit the knowledge kinds and columns, keeping every row, index and
+  trigger.
+- Add Slice 0 design note `docs/metrics.md` specifying `ua-rust`'s declarative
+  metric registry (Apache Ossie `0.1.1` YAML definitions, OKF v0.3
+  `usecases/ossie` stage-1/stage-2 guards, deterministic SQLite compiler with
+  mandatory in-SQL tenant and reader scope injection, `metric_list` /
+  `metric_query` contracts, confirmed hub consumers, and the `#3158` attested
+  computation boundary) (task #3123).
+- Context packs match notes by task, branch and project references.
+  Saving or restoring a note extracts its entities locally (task #3113).
+- The Control Center offers an editable example and two messages to guide
+  connected assistants through drafting and reviewing a shared task
+  (task #3104).
+- Document a proposed release-to-handoff proof and test that an unrelated
+  coordinator receives only redacted entries for the review message and
+  sealed note in a migration manifest (task #3103).
+- Check a detached sealed-handoff assertion offline with `ua-verify`.
+  Report the hub claim separately from independent verification and
+  refuse mismatched release evidence (task #3103).
+- Link a release to the exact sealed handoff its reviewer received:
+  `session_handoff_seal` takes `message_id` and `revision_id`,
+  `task_check_record` takes `handoff_binding`, and `git_merge_task` freezes
+  the link. An organization owner or admin can grant one auditor a signed,
+  hub-attested receipt for one release (`handoff_receipt_grant`,
+  `handoff_receipt_sign`, `handoff_receipt_revoke`, read with
+  `handoff_receipt`). It names no participant and no content (task #3103).
+- Add `ua evidence sign --handoff-grant` to sign such a receipt offline
+  (task #3103).
+- `git_merge_task` returns `handoff_warning` when no sealed handoff is linked
+  to the release, in `dry_run` too, and keeps the merge event when storing the
+  link fails (task #3103).
+- Fix `ua-verify` refusing a valid handoff receipt whenever a task's position
+  in its organization differed from its id (task #3103).
+- Cost ledger slice S4 (`#3080`): added Claude Code, Codex, and Antigravity stream/receipt usage parsers (`ua-cost::usage`) with billing detection and sticky `cost_complete`, wired into the local dispatch supervisor and `node_receipt`.
+- Added `ua usage measure` and `ua usage hook` CLI subcommands to measure local Claude Code (including subagent) and Codex transcripts once per message id and report `harness_reported` spend via `cost_record`.
+- Added read-only `GET /api/costs` JSON endpoint and `/ui/costs` Control Center page backed by `Registry::call("cost_rollup", ...)`, supporting per-session and per-dimension rollups.
+- Cost Ledger S3 hard-stop enforcement gates and run-scoped dispatch halts (`docs/cost-ledger.md` §§7.1–7.2):
+  - Additive `dispatch.v6.run_halt` (`dispatch_run_halts`) and `organization.v1.dispatch_run_halt` schema parts, plus `ua_store::dispatch_halt::active_run_halt`, `raise_run_halt`, `clear_run_halt`, and `queued_node_items_for_run`.
+  - Clean query split: admission gates continue consulting global/org `active_halt` only, while item claim, executor launch/supervise, lease reaper, and node heartbeat consult `active_run_halt(conn, org, run_id)` so a run-scoped halt stops only that run without blocking sibling runs in the same organization.
+  - Atomic `BEGIN IMMEDIATE` budget gates in `task_claim` (admission and lease renewal), `task_update(status="doing")`, `dispatch_task`, `dispatch_resume`, `node_dispatch`, and in-flight `cost_record` (`budget_stop: true` with atomic run halt, queued node-item cancellation, and deduplicated `agent.budget.blocked` / `agent.budget.run_stop` events).
+  - Structured `details` payload on `UaError::Denied` (`budget_exceeded`) matching `docs/cost-ledger.md` §7.2, and active task-lease / standalone node-item exposure in `open_active_runs`.
+- Cost ledger slice S2 (#3078): fail-closed `budgets:` parser in `policy.yaml` (hub-operator managed with optional `org_id` selector, `run_reserve_usd` default `0`, strict unknown-key rejection), `budget_status` reporting live committed/remaining micro-USD plus `uncovered_unknown_runs` and `uncovered_unknown_microusd`, deduplicated `agent.budget.warning` emission from `cost_record` per `(org_id, budget_name, scope_kind, scope_id, period_key)`, approval-gated `budget_override_request` (requiring human `Authority::Operator` approval receipt) and `budget_override_revoke`, and evidence-bundle egress rules for `agent.budget.*` channels.
+- Cost ledger slice S1 (task #3077): the `ua-cost` crate, the `cost.v1`
+  schema part (`cost_events`, `budget_overrides`, born tenant-scoped, with
+  `organization.v1.cost` adding the organization triggers), and the
+  `cost_record` and `cost_rollup` tools. `cost_record` appends one spend
+  event and its `agent.cost.recorded` ledger event in one transaction,
+  attributed to the verified caller; money is integer micro-USD parsed from
+  `cost_usd` (a decimal string or number), and an idempotency key is unique
+  per organization (an identical replay returns `duplicate: true`, a changed
+  payload is `idempotency_conflict`). A `run_id` is fenced to the principal
+  that first recorded under it in the organization: another principal's
+  report under it is refused (`run_fenced`) unless the caller is an
+  operator, checked in the insert's transaction. `cost_rollup` totals the
+  caller's organization by org, agent, task, session, run, provider, model
+  or billing over `[since, until)` (default the current UTC month); a caller
+  that is not an operator sees only its own spend. A run is keyed by its
+  principal and `run_id` together, so two principals' runs never merge; a
+  run stays incomplete once any event is, and stays api-billed once any
+  event is. `agent.cost.recorded` exports in clear with an explicit field
+  allow-list.
+- Write-time secret redaction across `memory_save` (title, content, tags,
+  evidence), `message_send` (body and typed handoff strings), `task_add` /
+  `task_update` (title, notes, `append_note`, `evidence_ref`, `waiting_on`,
+  `terminal_predicate`), `task_comment` (body), and their emitted ledger
+  events, backed by shared `ua_core::redact::redact_secrets` and reporting
+  `redacted: n` in tool results when secrets are scrubbed (task #3074).
+- Org-scopable storage retention configuration (`Config::retention`, off by
+  default; `[retention]` + `[retention.orgs.<org_id>]`) for `message_index`,
+  `tool_calls`, and ended `agent_sessions`, executed in the lease reaper while
+  keeping `event_log` append-only (minimizing `agent.message.*` ledger bodies
+  when message retention is enabled for an organization).
+- Policy presets (`#3073`, P1): a `policy.yaml` may declare `preset: observe | balanced | locked`. The preset expands deterministically at load time into `preset-*` baseline rules (the prefix is reserved for explicit rules), `locked` sets `default_action: deny`, and explicit settings may only tighten the preset: `enabled: false` and `default_action: allow` under `locked` are refused, an explicit `allow` rule whose tool pattern overlaps a preset `deny`/`require_approval` rule is refused, and additional rate limits only add bounds. Unknown presets fail closed. `ua doctor` and `config_revision_manage:show` report the declared preset and expanded rule count.
+- Generic oversized-result handle at `Registry::call` (#3072): when a
+  `read_only` tool on the pinned `RESULT_CAP_ELIGIBLE` agent-context
+  read/list/search allowlist returns JSON on an interactive agent transport
+  (`mcp`, `stdio`) whose compact wire size exceeds `tool_result_cap_bytes`
+  (default 256 KiB; `0` disables), the hub redacts secrets and stores the
+  pretty-printed JSON in `tool_outputs`, returning a bounded
+  `{oversized: true, output_handle, bytes, preview, ...}` envelope readable
+  with `tool_output_read`. Pass `full_output: true` to opt out and return the
+  raw unredacted result inline (`full_output` is stripped before `admit` across
+  all transports so approval payloads never carry it, and is advertised in MCP
+  schemas for eligible tools; note that the stored handle copy is
+  secret-redacted while `full_output: true` returns the raw value inline).
+  Write tools, programmatic adapters (`http`, `cli`, `ui`, `internal`,
+  `slack`), machine payloads (`node_config`), self-capping proxies
+  (`mcp_gateway`), budgeted packets (`context_pack`, `session_packet`),
+  exports, and cursor-paged/handle tools (`tool_output_read`, `run_cmd`,
+  `task_list`, `event_log_query`) always return inline.
+- Output handles for `run_cmd` and the `tool_output_read` tool, plus the
+  `tool_outputs.v1` and `organization.v1.tools.tool_outputs` schema parts
+  (task #3071). When `run_cmd` cuts its reply at 50 KB it now keeps each
+  non-empty stream (secrets redacted, up to 4 MiB each) under one random
+  `output_handle` and reports `output_streams` and `output_expires_at`.
+  `tool_output_read` returns a line window (`offset`, `limit` up to 2000,
+  `next_offset`) or only the lines containing a substring, within a 64 KiB
+  reply. Only the caller that ran the command, in its organization, can read
+  a handle; any other handle, including an expired one, is `not_found`.
+  `tool_output_retention_hours` (default 24, at most 720; 0 stores nothing)
+  sets the expiry, and each store purges a batch of expired rows.
+- `context_pack` MCP resources: `ua://memory/context-pack`, `ua://tasks/{id}/context-pack`, and `ua://memory/context-pack/{query}`, routed through `Registry::call` with full profile and tenant enforcement (#3056).
+- Hook delivery and 128-bit OS-CSPRNG per-pack fencing (`ua_memory::pack::render_hook_block`, `context_pack(format="hook")` omitting raw unfenced `items`, and `POST /api/inbox/session` with `source="compact"|"resume"` or `include_context_pack=true`): scrubs marker/delimiter occurrences from untrusted text, enforces the interim §6 injection rule (verified-human and caller-owned notes injected, others listed by id and escaped title; team-seat reach waits for `memory.scope.v2`), and prepends live task state (preferring the request/session `task_id` from the real task row, falling back to the caller's active `doing` claim: stage/goal/focus, graded checks, open PRs/heads, recent evidence events, open errors) on compaction/resume (#3056).
+- Session-grant narrowing for `context_pack` (`ACP_SESSION_ALLOWED_TOOLS` + `SessionGrant::narrow` pinned to the grant's own `task_id`, refusing `query` or other task ids) (#3056).
+- Contradiction workbench and `context_pack` contradictions section, slice P4b
+  (task #3055). `memory.links.v1` adds `memory_entities` and `memory_links`
+  (proposed contradictions included), the organization fences and tenant part,
+  the accepted-relation mirrors for `supersedes`, `contradicts` and `evidence`,
+  and the idempotent backfill. `memory_conflicts` lists open pairs whose two
+  notes the caller can see, proposed ones marked, with an HTML-escaped
+  rendering for a review inbox. `memory_conflict_resolve` accepts a proposal,
+  supersedes A or B, sets both notes valid over different ranges, or dismisses
+  the pair; the resolver must own both notes or be a person session with
+  `team_lead` or above. `context_pack` gains the contradictions section after
+  episodes: the far side of open accepted contradictions touching notes already
+  included, deduplicated and under the same prefix budget rule.
+- `memory_distill` and the `memory.episodes.v1` schema part, plus the
+  `context_pack` episodes section, slice P4a (task #3054). `memory_distill`
+  turns a session or dispatch run the verified agent caller owns into one
+  episode note (`episode_key` `session:<id>` or `run:<id>`, partial unique
+  index per organization): a repeat call updates it and two concurrent first
+  calls leave one. It caps each field and the rendered note, records evidence
+  naming the session or run (and the session's task), and hides no size or
+  ownership failure. `context_pack` lists the caller's own episodes from the
+  last 14 days after decisions, newest first, deduplicated against earlier
+  sections and cut by the same prefix budget rule, honouring `as_of` and
+  counting no access or recall.
+- `context_pack` decisions section and `memory_feedback_events`, slice P3
+  (task #3050): after the task and title sections, the pack lists notes
+  tagged `decision` with salience 0.7 or more at `org` visibility that a
+  verified human owns or confirmed (marked `helpful`), highest salience
+  first, ties by note id, each note once. Under `as_of`, only confirmations
+  recorded by then count; the budget's prefix rule runs across sections.
+  `memory_feedback` now also writes one `memory_feedback_events` row per call
+  (schema parts `memory.feedback.v1` and
+  `organization.v1.memory_feedback_events`), in the same transaction as the
+  counters, recording whether a verified human gave the signal.
+- Mixed-workload benchmark harness (task #3034): the `bench_mixed` example of
+  `ua-server` seeds a disposable two-organization hub with an active policy
+  and drives registry calls, the HTTP API, the dispatch poll and event streams
+  per client count, recording latency percentiles, throughput, CPU, peak RSS,
+  WAL growth and SQLite VM work, with `summary` and `compare` subcommands.
+  `tests/hot_query_work.rs` bounds VM work on the hot reads in CI, and the
+  manual `bench-mixed` workflow runs the tiers with an optional baseline ref.
+- TypeScript SDK streams tool progress (task #3030): `HubTransport` reads
+  a `text/event-stream` response chunk by chunk when the fetch result has a
+  readable body, so `onProgress` fires as each progress frame arrives rather
+  than after the final response. A fetch without a readable body keeps the
+  buffered path. New exports: `SseFrameParser` and the types
+  `FetchBodyReader` and `JsonRpcFrame`.
+- Readiness probe endpoint `GET /readyz` (task #3022, slice S1): unauthenticated
+  and outside `guard::protect` host checks for kubelet/load-balancer pod-IP
+  probes; returns `503 Service Unavailable` (`reason: "draining"`) immediately
+  once the server shutdown token cancels (while `GET /healthz` stays `200 OK`),
+  runs a bounded SQLite read probe (`Db::ping_async`) returning `503`
+  (`reason: "store_unavailable"`) without leaking internal details when the
+  store is wedged, and returns `200 OK` when ready.
+- Structured JSON logging via `UA_LOG_FORMAT=text|json` (default `text`,
+  fail-closed on unrecognized values) while preserving `CAPPED_TARGETS`
+  suppression for `rmcp`, `tungstenite`, and `tokio_tungstenite` (task #3022).
+- Composable Docker Compose override files
+  (`deploy/docker/compose.litestream.yaml`,
+  `deploy/docker/compose.proxy.yaml`, `deploy/docker/compose.airgap.yaml`)
+  preserving the hardened loopback defaults and sibling workspace mount
+  (task #3022).
+- `coordination_manage(action="agent_rename")` (slice I10, §10 rows 11 and 18): renames an agent within the caller's organization while preserving its immutable `agent_id`, grants, seats, nodes, managed tokens, and ledger attribution, atomically rotating its `principal_names` interval and moving any bound `agent_lifecycle` row off the old label.
+- Integration test coverage for §10 rows 11, 12, 16, and 18 (`identity_two_org`, `github_webhook`, and `ops_cli`).
+- `context_pack` tool, slice P2 (task #3011): the memory to start a task with,
+  cut to a token budget (4 characters per token over title and content).
+  Notes carrying the evidence ref `task:<id>` come first, then notes matching
+  the task's title and the query by the scoped BM25 leg of `memory_search`;
+  ties break by note id, so the same state and `as_of` give the same pack.
+  Every candidate passes the readers' eligibility filter, the pack stops at the
+  first note that does not fit and never truncates one, each item cites its
+  note id and section, and building a pack counts no access or recall. Every
+  profile that allows `memory_search` allows it.
+- Design federated browser sign-in for people across Google, GitHub OAuth Apps,
+  and generic OIDC, covering `(issuer, subject)` identity keying, operator-bound
+  bootstrap, rate- and row-bounded `/start` writes, PKCE/state/nonce-digest/JWKS
+  invariants, GitHub verified primary email checks, fail-closed linking,
+  `ua-ingress` SSRF policies, no-email org-scoped ledger events, and
+  `ua login-revoke` integration (task #3007).
+- Self-hosting design specification (`docs/self-host.md`, slice S0): defines
+  the Kubernetes Helm chart (`StatefulSet` single-writer + `ReadWriteOnce` PVC
+  + Litestream sidecar + `NetworkPolicy`), Docker Compose production override
+  files (`litestream`, `proxy`, `airgap`), `/readyz` readiness probe and
+  `UA_LOG_FORMAT=json` requirements, zero-network air-gap bundle with pinned
+  `bge-small-en-v1.5` embedding model, FIPS-module TLS build (`rustls` on
+  `aws-lc-rs` FIPS) with workspace crypto inventory,
+  enterprise SSO/SCIM boundaries, upfront decisions (`D-1`–`D-4`), ordered
+  slices (`S0`–`S6`), and acceptance matrix (`A1`–`A12`) (task #3006).
+- Operator approvals design document (`docs/operator-approvals.md`) covering
+  Slack, Microsoft Teams, and mobile push notifications with exact
+  `(org_id, approval_id, payload_sha256)` binding, reconciling the `#2724`
+  notify-only baseline and passkey step-up, framing upfront maintainer
+  decisions D-1 and D-2, and defining delivery slices S0–S4 (task #3005).
+- OpenTelemetry export design specification (`docs/telemetry.md`, task #3004,
+  slice S0): defines the GenAI semantic convention mapping for governed
+  `execute_tool` spans, permanent privacy and secret-redaction invariants,
+  OTLP/HTTP-protobuf egress through `ua-ingress` (`policy::OTLP_EXPORTER`),
+  `[telemetry]` configuration and subscriber reload/flush lifecycle, doctor
+  checks, and the S0/S1/S2 delivery plan.
+- Optional OpenTelemetry trace export through the guarded OTLP/HTTP transport
+  (`--features otel`). Operators can enable a hub-wide collector, configure
+  sampling, and inspect exporter status in the doctor. HTTP and MCP requests
+  carry W3C trace context into governed tool spans.
+- Design specification for the org-scoped cost ledger, integer microdollar
+  accounting, `policy.yaml` budget warn/hard-stop enforcement on claim and
+  dispatch gates, approval-gated operator overrides, and metered billing
+  readiness (`docs/cost-ledger.md`, task #3003 Slice S0).
+- `ua connect <harness>` configures Streamable HTTP `/mcp` entries (and
+  optional Claude Code `SessionStart` hooks) across Claude Code, Codex, Cursor,
+  Gemini CLI, Antigravity, GitHub Copilot, OpenCode, and Hermes with unified
+  diff preview (`--dry-run`), symlink refusal, atomic replacement, and
+  timestamped backups, never writing raw bearer tokens to disk (task #3002).
+- `ua connect --check <harness>` validates the configured harness entry and
+  executes a live Streamable HTTP `/mcp` conformance probe via `ua-ingress`
+  (`policy::CONNECT_CHECK`), verifying `tools/list`, a governed `profile_status`
+  call, and ledger visibility via `evidence_append` + `event_log_query`
+  (task #3002).
+- Design document for the hosted and self-hostable Ed25519 anchor witness
+  (`docs/anchor-witness.md`, task #3001, Slice S0): specifies the
+  `POST /v1/anchors/witness` protocol, `ua.evidence.witness_receipt.v1`
+  canonical Ed25519 countersignature format, write-once GCS WORM storage
+  (`ifGenerationMatch=0`, `roles/storage.objectCreator`-only IAM) with
+  idempotency analysis, hub `ua-ingress` (`LEDGER_ANCHOR`) and
+  `witness_countersig_ed25519` offline verifier alignment, upfront maintainer
+  decisions (irreversible 7-year Bucket Lock, key custody, caller auth), and
+  Slices S1–S3 delivery plan.
+- Added the Slice S0 design specification for offline-verifiable `ua Evidence` entitlements (`docs/entitlement.md`), covering the `ua.entitlement.v1` Ed25519-signed licence format, zero phone-home verification on the existing `edition` seam, clock-driven grace/expiry degradation to read-only evidence with zero ledger loss, `system_doctor`/`ua doctor` reporting, and maintainer decisions on Apache-2.0 gating and signing-key custody (`#3000`).
+- Release pipeline (task #2999): `.github/workflows/release.yml` builds the
+  `ua` binaries for Linux x86_64 and aarch64 and macOS aarch64 (through
+  `binaries.yml`, which gains the Linux aarch64 build), `SHA256SUMS` with a
+  keyless cosign signature, a CycloneDX SBOM, SLSA build provenance and SBOM
+  attestations, the `deploy/docker` image for linux/amd64 and linux/arm64,
+  the npm candidates of `sdk/typescript` and a rendered Homebrew formula.
+  Every run is a dry run unless a maintainer dispatches it on a `v*` tag
+  with `publish=true`. `install.sh` installs a release into `~/.local/bin`
+  after checking the checksum and, with cosign installed, the signature;
+  `packaging/homebrew/ua.rb.template` is the formula template.
+  docs/operations.md section 11 lists the maintainer's steps.
+- Added `ua Evidence` compliance mapping packs (`packs/compliance/{soc2-cc6-cc7-cc8,eu-ai-act-art12,iso-42001}.yaml`), schema-checked offline report evaluator (`ua_tools::families::compliance_packs`), governed read-only operator tool `compliance_pack_report`, and documentation (`docs/compliance-packs.md`) mapping exported ledger channels, bundle artifacts, verifier claims, and known gaps to SOC 2 (CC6/CC7/CC8), EU AI Act Article 12, and ISO/IEC 42001 AIMS areas (`#2998`).
+- An open, versioned spec for evidence bundles (`spec/evidence/SPEC.md`):
+  layout, canonical serialisation, the hash-chain rules, checkpoint
+  signatures, anchors, receipts and verifier exit codes, with 65 test vectors
+  (one rule broken per vector) in `spec/evidence/vectors/` (task #2997).
+- `ua-verify`, a standalone offline verifier that depends only on hashing,
+  signature and encoding crates, never on `ua-store`, `ua-tools` or
+  `ua-server`; a `cargo metadata` test holds that boundary, and both it and
+  the reference verifier must reach each vector's documented result
+  (task #2997).
+- Governed MCP Resources for plans (`ua://plans`, `ua://plans/{id}`), vault notes (`ua://vault/notes`, `ua://vault/notes/{path}`), and organization registry/memberships (`ua://org/chart`, `ua://org/members`), all routed strictly through `Registry::call` inside `grant::scope` so profile visibility, org isolation, role checks, and `tool_calls` auditing match their backing tools (`plan_manage`, `vault_list`, `vault_read`, `org_registry_read`, `org_member_list`).
+- Downstream MCP gateway per-tool SHA-256 definition pins (`tool_sha256` on
+  `ServerSpec`) over canonical `(name, description, input_schema)`. Pinned
+  calls verify the server's live `tools/list` definition before invoking the
+  tool, refusing drift, disappearance, duplicates, or truncated tool lists
+  with `tool_definition_changed` and auditing each refusal on
+  `agent.mcp_gateway.call`; `mcp_gateway` live `list` reports each catalogued
+  tool's `definition_sha256` and `pin_match` (task #2987 / #2720).
+- Advertise and serve governed MCP Prompts (`prompts/list`, `prompts/get`) on `/mcp` and `ua mcp` for version-pinned organization skills (`skill:<name>@<version>`), routed strictly through `Registry::call` (`skill_registry` `list`/`get`) inside `SessionGrant` scope with zero-existence-leak profile filtering, per-organization isolation, yank enforcement, hash verification, and `tool_calls` auditing (task #2986 / #2720).
+- `ua evidence anchor --discard-pending --reason <TEXT>` (backed by atomic `ua_store::ledger_anchor::discard_pending_anchor`) provides an explicit operator exit path for a permanently rejected or corrupt in-flight `pending_record_json`: refuses while an active claim lease is held, clears `pending_record_json`, and atomically appends an `evidence.anchor.pending_discarded` ledger event so the next anchor rebuilds cleanly from `last_anchored_seq + 1`.
+- Include visible supersession lineage in `session_packet`: live notes in `memory` carry `supersedes` when they replace visible notes, and a separate `superseded_decisions` list records each replaced note with `superseded_by` while keeping superseded notes out of `memory` and enforcing caller read scope (`MEMORY_SCOPE_S`) on the lineage query (task #2982).
+- Off-box ledger range anchoring and verification (task #2979 / #2899 item 1):
+  - New `ledger.v2.anchors` schema part (`ledger_anchors` append-only local
+    receipt log and single-row `ledger_anchor_state` operational health table).
+  - Contiguous hashes-only range anchors (`AnchorRecord`: `version`, `from_seq`,
+    `to_seq`, `count`, `first_prev_hash`, `first_hash`, `head_hash`,
+    `anchored_at`) — no event payloads, actor labels, org names, or channels
+    leave the box.
+  - Operator-configured sink (`UA_LEDGER_ANCHOR_URL`, `UA_LEDGER_ANCHOR_HEADER`,
+    `UA_LEDGER_ANCHOR_SECRET`, `UA_LEDGER_ANCHOR_INTERVAL_S`,
+    `UA_LEDGER_ANCHOR_MAX_STALE_S`, `UA_LEDGER_ANCHOR_MAX_ATTEMPTS`) routed
+    strictly through `ua_ingress::Outbound::pinned` under the new
+    `ledger.anchor` policy (`Addresses::OperatorConfigured`, no redirects,
+    cleartext credentials refused off loopback).
+  - `ua evidence anchor` to publish the next unanchored range and
+    `ua evidence verify-anchor` (`--from-sink`, `--anchor-file`, `--local`) to
+    recompute hashes across anchored ranges and report match or divergence with
+    exact `(from_seq, to_seq)` ranges, plus a non-blocking periodic publisher in
+    `ua serve`.
+  - `system_doctor` `ledger_anchor` check (zero network calls) that degrades on
+    delivery failure, missing initial anchor, or unanchored events exceeding
+    `ledger_anchor_max_stale_s` without ever blocking ledger writes, documented
+    in `docs/operations.md`.
+- Direct unit test `stage_refuses_enforced_profile_without_fs_read` covering
+  `skill_registry::stage()`'s defense-in-depth `fs_read` profile guard and
+  module-doc note on Unix `openat` + `O_NOFOLLOW` workspace reads (task #2978).
+- The SSE isolation test in `ua-server` drains org-b's live stream and its
+  `Last-Event-ID` backfill past org-a's unredacted `harness_config_closed`
+  event, so both deliveries prove org-b never receives it (task #2970).
+- **Added** a two-way direct `event_log` SQL reader ratchet (`crates/ua-core/tests/event_log_reader_guard.rs`) beside `org_guard` with a closed five-value reason vocabulary (`scoped`, `namespaced`, `after-auth`, `hub-wide`, `hub-internal`) documented in `docs/policy.md` (#2967).
+- **Fixed** `harness_config` close events dropping non-default node names after `VISIBLE_EVENT` org filtering landed, verified tenant readability and cross-org isolation across `event_log_query`, `export_migration_manifest`, and SSE, and blocked disallowed or malformed companion `.md` front matter at `skill_registry` staging time (#2963).
+- Changelog fragments (task #2953): a pull request adds its entries as
+  `changelog.d/<task-id>.md` instead of editing CHANGELOG.md, so one landing
+  no longer makes every other open pull request conflict.
+  `scripts/changelog-compile.sh` folds the fragments into the Unreleased
+  section and deletes them when a release is cut (`--check` only validates
+  them), and the `vocab` CI job runs `scripts/changelog-gate.sh`, which fails
+  a pull request that edits CHANGELOG.md unless it is a release compile or is
+  listed in `scripts/changelog-grandfathered.txt`.
+  `scripts/changelog-gate-selftest.sh` covers both scripts.
+- Tool dispositions from the parity inventory (task #2926). The six
+  `horizon2_*` tools and `org_proposal` are registered as deferred tools
+  (`ua-tools` `families::deferred`): every call answers the new error
+  `not_implemented` (reason code `tool_deferred`, HTTP `501`) with what the
+  tool waits for, before any approval is parked, and reads and writes
+  nothing. `GET /api/work-proposals` and `GET /api/work-proposals/{id}` read
+  work proposals through `coordination_manage` with the Python hub's shapes;
+  `/api/org-proposals*` and `/api/proposals` answer `501` naming their
+  disposition. `docs/parity.md` records these, schedules the family reviews
+  of `bug_worker_manage`, `red_team_qa` and `synthetic_workflow`, and keeps
+  at Defer, unregistered, ten candidates for Drop that the maintainer has not
+  approved: the GCP tools, the credential pool, `model_quota_status`,
+  `deployment_claim`, `gemini_ask`, `pi_run_task`, `propose_skill_clusters`,
+  `browser_derive_task_reference`, `cloud_worker_recover` and the LLM broker
+  route.
+- Scoped recall for memory notes (task #2847, parts A and B). The
+  `memory.scope.v1` part adds `visibility` (`private` or `org`), an owner
+  key (`owner_type`, `owner_id`; a user, agent or organization id, never a
+  label) and `owner_verified`; a trigger refuses a private or verified note
+  with no owner. `memory.scope.v1.backfill` makes every existing note
+  org-visible, owns it by the membership its author names in the note's own
+  organization, else its agent, else the organization, and verifies none.
+- Every reader of memory is scoped: a caller sees its organization's `org`
+  notes and the `private` notes it owns, by the same key its writes stamp.
+  An unverified caller sees `org` notes only. This covers `memory_search`
+  (both legs, the contradiction count and the explanation), `memory_list`,
+  `memory_get` (links, versions, `supersedes`), every write path that reads
+  its target (update, `supersedes`, `contradicts`, the similar-note check,
+  idempotent replay), `memory_delete`, `memory_restore`, `memory_feedback`,
+  `memory_prune_candidates`, `recall_maintenance`, `platform_object_get`
+  (`memory_note`), `export_memory`, `session_packet`, learning-proposal
+  dedupe, vault ingest, `state_sync_verify`'s memory counts and the graph's
+  `memory_note` join. A note the caller cannot see answers exactly like a
+  missing one. A `superseded_by` or `contradicts` link to a hidden note
+  reads as absent. `memory_promote` copies only `org` notes.
+  Lexical scores still use FTS5's whole-index statistics, so a hidden note
+  can shift a visible note's lexical score and order (never its presence);
+  `docs/memory.md` §3 records this as a v1 exception until task #2975
+  scores from scoped statistics.
+- `memory_save` takes `visibility`. `private` is written only for an owner
+  a read can match (a verified human, or an agent whose credential names
+  its id); anyone else is refused (`verified_identity_required`,
+  `owner_required`). An organization whose default is `private` (or `team`,
+  until teams exist) writes `private` notes, and refuses such a writer
+  unless it passes `visibility: "org"`. `team` is refused until teams
+  exist. Only a note's owner widens it, and a replacement is at least as
+  visible as the note it supersedes. A private note's ledger events carry
+  ids only.
+- The people bootstrap re-owns notes to a new membership without verifying
+  them. `ua memory attest-owners --org --author` is the operator's way to
+  mark them verified, with one ids-only `agent.memory.owner_verified` event
+  per note on the note's organization's ledger. A note's `revision` changes
+  once, because its digest now covers its scope.
+- Two-organization matrix scorecard (task #2792, slice L1): the 23 rows of
+  `docs/organization.md` §10 run as named checks in
+  `crates/ua-server/tests/two_org_matrix.rs`, through the registry and the
+  HTTP router with an A caller and a B caller, each ending pass, fail or
+  not-built. The test fails on any difference from
+  `crates/ua-server/tests/fixtures/two_org_matrix.txt`, in either direction.
+  Measured at this commit: 13 pass, 6 fail, 4 not-built.
+- Added a read-only Control Center page at `/ui/approvals/{id}` so a
+  notification can link to one approval. Resolving it still uses the
+  existing inbox form (task #2724).
+- An approved pass past its TTL is labeled expired on that page and offers
+  no revoke. The stored status stays approved.
+- Parking an approval sends one notify-only chat notice through the
+  notification webhook: the tool name and a link to `/ui/approvals/{id}`,
+  nothing else. It is off unless `approval_notify` and `public_url` are set,
+  a retried call sends nothing more, a failed send leaves the approval
+  pending, and the notice never includes the payload. `ua doctor` reports
+  `approval_notify`.
+- MCP Resources (`resources/list`, `resources/templates/list`, `resources/read`)
+  for tasks (`ua://tasks/open`, `ua://tasks/doing`, `ua://tasks/{id}/packet`)
+  and memory (`ua://memory/recent`, `ua://memory/{id}`,
+  `ua://memory/search/{query}`), routed strictly through `Registry::call` inside
+  `grant::scope` with profile, organization, visibility, and audit equivalence
+  to the backing tools (task #2720).
+- `docs/dispatch-leases.md`: the contract for wakes, claims, leases, fences,
+  retries, cancellation, recovery and budget stops, with a named test for each
+  invariant and the known gaps (task #2719). No behaviour change.
+- Workflow definitions accept `needs` and check template references against
+  direct and transitive dependencies (task #2717). `workflow_list` shows
+  the resolved dependencies. Existing linear workflows keep their digests.
+  The loader accepts up to 64 steps per workflow.
+- Workflow steps run on a deterministic ready-set scheduler: the lowest-index
+  step whose needs are all `done` runs next, so fan-out and fan-in work and a
+  linear definition keeps its exact order and report. A new per-step
+  `on_failure: continue` lets independent branches finish after a step fails
+  (the run still ends with that failure's status); dependents of a failed step
+  do not run, and resume re-derives the ready set from completed checkpoints
+  without replaying a completed branch. `on_failure: stop` (the default) is
+  omitted from the definition digest so existing runs stay resumable.
+- Ledger verification now refuses an imported or pre-migration row
+  (`hash_v = 1` or unhashed) that names an organization other than the default
+  (task #2697). The hash of such a row does not cover `org_id`, so an edit in
+  place went unnoticed before. No stored row, hash or export format changes.
 - Tests for the Unix-socket listeners (task #2944): with no `[sockets]`
   configuration the hub binds no socket, a socket directory alone binds none
   either, and with every policy configured the node, runs, operator and
@@ -1194,6 +1885,450 @@ from its commit history.
 
 ### Fixed
 
+- The task queue no longer offers a task that dispatch refuses because an
+  earlier run may still be working (task #3212). `queue_health` leaves it out
+  of `ready_unowned` and lists it, with the refusal, in the new
+  `ready_unowned_blocked`; `queue_stale` shows the refusal under `protected`;
+  `queue_sweep` skips it; and `queue_park`, `queue_fold` and close-on-merge
+  leave it alone until the run is resolved.
+- `dispatch_retry_cancellation` no longer falsely confirms cessation on
+  node-routed runs (task #3210). Instead of invoking local process termination
+  on a run with `pid = NULL`, it routes through `node_queue::cancel_for_run`
+  inside the write transaction: still-claimed items keep cessation `unknown`,
+  lapsed-lease items refuse with `outcome_unknown` pointing to
+  `node_item_reconcile`, and still-queued items cancel the queue row before
+  confirming cessation. `executor::terminate` also refuses node-routed runs as
+  `not_ours`, and `node_queue::cancel_for_run` fails closed (`unknown`) when
+  the referenced item is missing.
+- `node_dispatch` (and `insert_item` defense-in-depth) now refuses to queue
+  agent-backend work bound to a `task_id` before parking an approval when that
+  task already has a live run, an unconfirmed cancelled run, an unresolved
+  `lease_expired_outcome_unknown` run, or an ended run whose recorded process
+  is still alive (task #3211). Supervised commands (`backend == "command"`,
+  via `node_command_start` and command restarts) are exempt because they are
+  helper work for the task rather than a second worker on it; standalone
+  `node_dispatch` items without a colliding dispatch run also continue to
+  queue as before.
+- One task can no longer get two live processes through these paths (task
+  #3207). A new dispatch is refused while an earlier run on the task has an
+  unknown outcome (`lease_expired_outcome_unknown`), runs routed to a node
+  included. `dispatch_retry_cancellation`, `dispatch_confirm_cancellation` and
+  `node_item_reconcile` now resolve such a run, and the refusal names the one
+  to use. This includes runs recorded before this change.
+- A dispatch supervisor stops its child when the run is over or has moved to a
+  newer fence, instead of letting it run to its timeout (task #3207). A task
+  whose run reported its own end takes no resume or new dispatch until the
+  process is gone.
+- The lease reaper checks a lease again before it kills or fails a run, so a
+  renewal during the sweep wins (task #3207).
+- A routine fire whose start cannot be recorded no longer runs its workflow;
+  the next hub start runs it once (task #3207).
+- A release now also requires the `check-shards` job (the workspace tests) on
+  its exact commit; the publish gate had not listed it since the tests moved
+  out of `check` (task #3204).
+- `docs/operations.md` and `docs/memory-sync.md` say what
+  `ua restore --revoke-sessions` revokes today, agent tokens and passkeys
+  included (task #3204).
+- CI test shards build one feature mode at a time (task #3202): `check-shard`
+  deletes the default mode's test binaries before it builds the
+  `--no-default-features` ones. Both sets together filled the runner's disk
+  and failed every shard of some pull requests.
+- Vault graph sync (`crates/ua-tools/src/families/vault/graph_index.rs`) no
+  longer leaves missing links behind a seemingly current index (task #3201):
+  - `plan_note` resolves already-indexed backlink sources under the vault root
+    with `resolve_in_vault` rather than the caller's profile scope, so a
+    `remote-vault-curator` write under `Wiki/` wires links from indexed notes
+    outside `Wiki/` without exposing those notes to the caller.
+  - `archive_vault_node` drops `meta_json.content_sha256` on archive (and
+    `ensure_vault_node` clears any pre-existing stale digest if an archived row
+    is unarchived as a link-target stub), so a deleted and recreated note never
+    resurfaces live with a matching digest and missing outgoing links.
+- Knowledge graph: enforce active-at-`as_of` source-episode visibility in SQL before `LIMIT` in `kg_facts` (`list_fact_edges` and `list_literals`), and exclude closed visible sources from keeping a live fact readable when only hidden live sources remain (#3173).
+- Knowledge graph: enforce live source-episode visibility in SQL on `fact` edges and referenced subject/fact visibility on KG-generated `contradicts` edges across generic graph reads (`graph_neighbors`, `graph_traverse`, `graph_shortest_path`, `graph_expand`) and `graph_edge_retract`, and isolate per-conflict `contradicts` edges by `assertion_scope` (#3172).
+- `vault_write`, `vault_journal`, `vault_move` and the full vault graph sync no
+  longer walk, read and hash the vault while they hold the database's write
+  lock. The scan runs first; if a scanned note or the index changed by the time
+  of the write, the sync scans again instead of indexing stale content
+  (task #3167).
+- A note first indexed as the target of another note's link now gets the links
+  of every indexed note that points to it once it is written (task #3167).
+- `vault_query` over the graph index walks only the links mirrored from the
+  notes, not `links_to` edges a caller asserted, and reports real `links_out`
+  and `links_in` for every hit. Its results now equal the disk walk's
+  (task #3167).
+- A `remote-vault-curator` write no longer replaces the label of a linked note
+  outside `Wiki/` with that note's path (task #3167).
+- Mention projection cleanup after a memory change (task #3166):
+  - A failed prune or projection is logged at `warn` instead of `debug`. The
+    two run as separate transactions, so reaching a graph quota while
+    projecting new keys no longer rolls back the prune of old ones.
+  - Saving a note prunes only the keys that note (or the note it supersedes)
+    held, instead of sweeping up to 4,096 nodes of the organization. A key
+    another live, org-visible note carries stays.
+  - `recall_maintenance` runs the organization sweep, which catches keys of
+    expired notes and of a prune that failed.
+  - The graph leg of `memory_search` skips the `refers_to` walk once every
+    such edge is retracted; an `as_of` search still follows edges valid then.
+- Fleet diagnostics grade nodes and display heartbeat ages at the same
+  instant. The shutdown test runs alone under nextest to avoid competing
+  with other tests during process cleanup (tasks #3133 and #3134).
+- Python imports and `ua memory backfill-entities --org <id>` fill in
+  missing entity matches for older notes. Context packs use an
+  organization-scoped entity index (task #3124).
+- Graph expansion now counts only links with two readable endpoints
+  toward the exact ranking limit. Private links could previously force a
+  switch to approximate results (task #3120).
+- Rejected task forms keep the draft for correction without reloading
+  the board. Recognized secrets are redacted before redisplay (task #3104).
+- Gateway refusals (`agent.gateway.decision`) are recorded in the denied
+  caller's own organization instead of the default organization, so a
+  non-default organization can read its own denials and other organizations
+  cannot (#3100).
+- Best-effort `ua_cost::record` calls inside `record_executor_usage` (shared by
+  `node_receipt` and executor runs) now run inside a SQLite `WriteTx::savepoint`
+  so a partial failure rolls back SQLite writes, pending ledger events, and
+  cached actor state cleanly without aborting the outer commit (#3094).
+- `ua usage hook` now settles permanent payload refusals (HTTP
+  400/404/409/410/413/422, JSON-RPC `-32600`/`-32601`/`-32602`, and tool
+  errors `conflict`, `invalid_argument`, `not_found`, `not_implemented`) out of
+  its pending queue while keeping transient transport/5xx/408/429,
+  auth/policy/approval/config failures (HTTP 401/403, `unauthenticated`,
+  `denied`, `approval_required`, invalid `--hub-url`), and local transcript
+  measure errors pending for retry (#3094).
+- `check_agent_capability` / `capability_catalog`: match active managed tokens by stable `agent_id` (`agent_id = ?` with legacy `agent_id IS NULL AND agent_label = ? COLLATE NOCASE` fallback) so renamed agents keep their active-token check and reused labels cannot inherit a renamed agent's token (#3085).
+- Resolved non-default organization and non-hub-owner person session profiles in `ua-server/src/auth.rs::caller_for` from `org_memberships.profile` (or role-appropriate defaults when unset), bounded by `orgs.allowed_profiles`, instead of hardcoding `Profile::Reviewer` (`#3084`).
+- Added `coordination_manage` to `OPERATOR_ALLOWED_TOOLS` in `crates/ua-core/src/profiles.json` so hub-owner sessions running under `Profile::Operator` with `enforce_profile: true` can execute agent/node lifecycle actions (`#3084`).
+- `ua import python-hub`: rebuild mirrored `memory_links` rows (`supersedes`, `contradicts`, and `memory:<id>` `evidence`) idempotently via `ua_store::memory_conflicts::rebuild_mirrored_links` after `memory` rows are copied, so forward references in source `rowid` order are never dropped by `AFTER INSERT` triggers (#3081).
+- CI's `check` job downloads every platform's crates (`cargo fetch`) before
+  its tests, so `ingress_guard`'s offline `cargo metadata --all-features` no
+  longer fails on `android_system_properties` after a lockfile change rotates
+  the cache (task #3044).
+- Apply the single-organization check to anonymous stdio prompt listings and
+  use a uniform authentication error for local CLI and stdio startup
+  (task #3042).
+- `task_list` page lineage, ranked `updated_at` scoring and ranked row loads
+  look tasks up by id again. Without planner statistics they had walked every
+  task in the organization through an `org_id` index (task #3040).
+- `scripts/cloud-ci.sh` no longer classes a code head with a very large
+  changed-file list as documentation-only: the check feeds `grep -q` from a
+  here-string, so an early match cannot fail the pipeline under `pipefail`
+  (task #3039).
+- `scripts/changelog-compile.sh` no longer stops part way through a fold when a
+  fragment is large: the first-line lookup no longer pipes into `head`, whose
+  early exit could end the writer with SIGPIPE (task #3038).
+- Bound `/readyz` to one SQLite probe at a time, even after a request times
+  out. Document readiness, log formatting, and the air-gap Compose minimum
+  (task #3027).
+- `deploy/docker/compose.airgap.yaml` no longer declares host ports that an
+  `internal: true` network cannot publish; reach the hub with
+  `docker compose exec` or at the container address (tasks #3026, #3027).
+- Removed unused `FASTEMBED_CACHE_DIR` and `HF_HOME` environment variables from
+  `deploy/docker/Dockerfile` and documented the verified offline model path
+  `$UA_HOME/models/<slug>/<revision>/` (task #3022).
+- `github_credential_set` / `github_credential_clear`: allow an organization's `org_admin` or `org_owner` membership session to manage that non-default organization's GitHub token and webhook secret (§10 row 16).
+- `docs/organization.md`: align the suspended-organization reason code text (`org_suspended` -> `organization_suspended`) with the shipped code (§4, §10 row 10, Authority checks, Acceptance #13).
+- Forgetting an agent removes its ID-bound seat in that organization, so
+  registering the label again starts without a seat (task #3017).
+- Allow organization members and agents to share a name while isolating task
+  claims, policy, approvals, credentials, mailboxes, and node work (task #3016).
+- Allow non-default organization owners and admins to manage their own
+  organization's memberships (`org_member_list`, `org_member_add`,
+  `org_member_remove`, `org_member_rename`, `org_member_set_role`), registry
+  (`org_registry_read`, `org_office_register`, `org_role_register`,
+  `org_seat_register`, `org_service_register`), and settings
+  (`org_settings_update`, `org_owner` only), scoped strictly to `caller.org_id`
+  (task #3015).
+- Return one indistinguishable `two_person_required` refusal when a
+  non-hub-owner passes a non-member `user_id` to `org_member_add`, preventing
+  cross-organization probing of missing, suspended, foreign-org, hub-owner, or
+  unattached user IDs, and scope bootstrap-name reservation to the default
+  organization.
+- Write `agent.org.registry` and `agent.org.settings` audit events to the
+  affected organization's own ledger (`OrgWrite::record`) instead of the
+  default organization's ledger.
+- Unauthenticated stdio MCP (`ua mcp`), `ua call`, and anonymous registry
+  callers now fail closed with `auth_required_multi_org` whenever the store
+  holds any organization other than `default` (active or suspended) or `orgs`
+  cannot be read, regardless of `enforce_auth`, closing §10 row 19 while
+  preserving single-organization parity and authenticated multi-organization
+  callers (task #3013).
+- Restrict adding new `task:<id>` evidence refs on `memory_save` updates to the
+  note's verified owner or a verified human operator passing `overwrite=true`
+  (`ua-memory`, task #3012). Peers and unverified callers attempting to attach
+  a new `task:` ref are refused with `not_owner` so they cannot steer another
+  author's note into a task's `context_pack`; non-task evidence refs and
+  idempotent re-submissions of already-present `task:` refs keep working.
+- **The ledger refuses a writer-supplied `actor` on hub-written channels (#3008).** `ledger::append` stamped the caller's verified principal as `actor: {org_id, kind, id}` but skipped the stamp when the payload already carried an `actor` key of any type, and only refused an `actor` *object*. The static guard added in `#2887` sees literal keys, not one assembled at runtime, so a writer could shadow attribution where the scanner could not look. Now any pre-existing `actor` on a channel the hub writes is refused (`actor_reserved`) before anything is recorded, with or without a scoped caller; a human-readable label belongs in `actor_label`, which the ledger leaves alone. Client channels (`sdk.*`, `agent.log`) keep their payload as written and are never stamped. Historical rows are unaffected: fixtures that model the pre-`#2887` string-`actor` shape now write the chain directly (`append_legacy_actor_row`), and the two attribution tests that asserted the old "the writer's string is kept" behaviour assert the refusal instead.
+- Memory lifecycle (`agent.memory.superseded`, `agent.memory.deleted`,
+  `agent.memory.restored`), node lifecycle (`agent.node.retire`,
+  `agent.node.unretire`, `agent.node.reassign`, `agent.node.forget`,
+  `agent.node.hub_recovery`), and node-queue (`agent.node` `cancelled`,
+  `cancel_requested`, `reconciled`, `command_adopted`) ledger events no longer
+  shadow the reserved `actor` payload key with a string (`agent.node.hub_recovery`
+  records the operator label under `actor_label`), allowing `ledger::stamp_actor`
+  to stamp the verified principal object `{org_id, kind, id}` so attribution
+  survives agent renames (task #2995, split from #2887).
+- `dispatch_kill_switch` (`action="halt"`) now collects per-run `Ok`/`Err` results in `halted_runs` instead of aborting on the first `halt_run` error after the kill switch has already committed, and surfaces top-level `ok` (`runs_failed == 0`), `partial` (`runs_failed > 0`), `runs_halted`, and `runs_failed` alongside the committed switch state (`halted`, `changed`, `event_ulid`) so partial halt failures never masquerade as `ok: true`.
+- Vault file writes, appends, reads, lock checks, revision checks, moves, and
+  listings now open files and parent directories beneath the canonical vault
+  root via `workspace::beneath` (`openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`
+  with `O_NOFOLLOW` directory-handle walk fallback and `renameat`), closing
+  the TOCTOU symlink write/read/move race and refusing hard-linked write
+  targets (security follow-up #2737 L2 / task #2989).
+- An idle `ua serve` no longer holds a CPU core in the memory embedding
+  backfill (task #2988). The per-note chunk checks now look notes up by the
+  `memory_chunks` primary key. Without table statistics, SQLite used the
+  organization-wide `(org_id, model)` index for them, so every 60-second
+  tick read every chunk row once per note and never finished before the
+  next. No schema change.
+- Off-box ledger anchor verification and doctor health (`#2983`):
+  `fetch_from_sink` now paginates with `?after_seq=<seq>` when a sink returns
+  `next_after_seq` / `has_more` (failing closed on non-advancing cursors),
+  `verify_anchors` sorts records by `(from_seq, to_seq)` so newest-first sinks
+  do not trigger false `anchor_order_mismatch` failures, `system_doctor`
+  reports `DEGRADED` rather than `LIVE` on a database read error for
+  `ledger_anchor_state`, `UpToDate` clears stale config errors once fixed, and
+  claim leases include exponential retry backoff.
+- MCP server writes omit the actor principal pair when a node acts under an
+  agent label or a user label no longer names its membership (task #2981).
+- `routines::org_of` now fails closed on a missing or blank `org_id` instead of
+  falling back to an empty string, and `create_fire` calls `require_org` before
+  writing tasks, receipts, or ledger events so malformed or unknown
+  organizations are refused (task #2976).
+- Extend `event_log_reader_guard` to scan `SELECT` subqueries inside `UPDATE`
+  and `DELETE`, `UPDATE ... FROM` clauses, and `CREATE [TEMP|TEMPORARY] VIEW
+  ... AS SELECT` bodies while keeping non-view DDL and bare `UPDATE`/`DELETE`
+  targets skipped (task #2972).
+- Source guards no longer lose production code after a `#[cfg(test)]` enum
+  variant, struct field or match arm (task #2969). The shared test-item
+  remover (`crates/ua-core/tests/support`) ended such a span at the next `{`
+  or `;`, so `#[cfg(test)] Bypass,` blanked the whole next item, hiding it
+  from `org_guard`, `authz_guard`, `principal_guard`, `ingress_guard`,
+  `update_guard` and `org_classification`. A span now ends at its own `,`,
+  `;` or closing `}`, or before an unmatched closer, and the new
+  `support_spans` self-tests plant a production reader after each such form.
+  In today's tree this un-hides `managed_secrets::Stored` and the closing
+  brace of `put`'s gate `match`; no guard count changes.
+- Skill registry workspace staging and drift (`skill_registry.rs`, task #2961):
+  - Enforce the `fs_read` profile check on `publish {name, path}` staging
+    (matching `drift`), refusing enforced profiles without workspace read
+    access (`profile_denied`) before touching disk or creating a staging row.
+  - Eliminate per-segment symlink TOCTOU in workspace reads (`publish` staging
+    and `drift`) on Unix by walking every segment from the sandbox root via
+    `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`, capturing package
+    files strictly through `capture_package_from_dirfd`, and running skill
+    review in memory (`skills::review_in_memory`) on the captured bytes rather
+    than re-opening paths by string.
+- Managed secrets and GitHub credentials (`managed_secrets.rs`,
+  `github/credentials.rs`, `registry.rs`, task #2960): move
+  `managed_secret_set` and `github_credential_set` to `gates_in_handler()` with
+  `PutGate` (`ReplaceOnly` / `Always`) driven by the registry's gate plan so
+  unauthorized callers are refused before any keyed fingerprint is computed or
+  approval is parked, replacing an existing secret under a policy
+  `require_approval` rule completes in one approval pass instead of looping,
+  and any handler returning `ApprovalRequired` releases its policy reservation
+  without recording a `tool_calls` row (matching pre-handler
+  `GateOutcome::Pending`) so cooldowns and rate limits do not block the
+  approved retry.
+- MCP gateway and registry (`mcp/scope.rs`, `mcp/gateway.rs`, `mcp/redact.rs`,
+  `mcp/mod.rs`, `ua-ingress/addr.rs`, task #2959): refuse cloud metadata
+  addresses (including CGNAT and AWS/GCP/Oracle ULA IPv6 metadata endpoints)
+  in `scope::classify` and `ua-ingress`, scrub live tool descriptions before
+  truncating to `MAX_DESCRIPTION_CHARS`, check object-key and interleaved
+  key-value streams both before and after scrubbing in `Redactor::scrub_value`,
+  bound live tool listings to `MAX_RESPONSE_BYTES` by trimming descriptions
+  after stripping schemas, match legacy `read_profiles` aliases in
+  `reads_allowed` without altering `spec_sha256`, and allow registering a
+  server name after its reviewed config entry is removed.
+- Workflow and LangGraph start and resume authority (`workflows/mod.rs`,
+  `workflows/engine.rs`, `workflows/langgraph.rs`, task #2958): refuse
+  unverified callers with `identity_required` on both start and resume, load
+  `workflow_runs.owner_id` and bind both task claimant (`claimed_by_id`) and
+  run owner (`owner_id`) checks via `agents::names_agent` (preventing a new
+  holder of a renamed or recycled label from starting or resuming runs on the
+  old holder's live claim, while keeping renamed holders authorized on their
+  own claims and runs), compare `claimed_by_id` in `origin_lapse`, and compare
+  claim leases with `tasks::ts_le` instead of lexicographic string comparison.
+- Routines (`routines.rs`, task #2957): check `governance::stopped` by stored
+  `owner_id`, refuse when the label's current holder no longer matches
+  `owner_id`, and check case-insensitive `cfg.revoked_agents` before running a
+  routine's workflow in `run_fire_workflow` (recording
+  `workflow_status = 'denied'` when refused), mark member-owned routine
+  workflows `not_run` instead of running them as `ActorKind::Agent`, skip
+  suspended organizations in `routines::tick`, `release_queued`, and
+  `reconcile_fires` reruns, and bind `require_operator` (`routine_pause`,
+  `routine_fire`) to `ua_org::authz::verified_label` + stored `owner_id` via
+  `agents::names_agent` so verified `Member` owners can operate their own
+  routines while a new holder of a retired/forgotten label cannot operate the
+  previous principal's routines.
+- Nodes, node queue, session credentials, and wake (`nodes.rs`,
+  `node_queue/{acceptance,credentials,mod}.rs`, `wake.rs`, task #2956): preserve
+  stored `code_sha` when a restart `node_register` omits it, void device
+  acceptance when `code_sha` is explicitly cleared or differs from the active
+  acceptance record, resolve `agent_id` before retirement/revocation/org checks
+  in `credentials::decide` so renamed agents keep live session credentials if
+  their old label is reused and retired, refuse `node_acceptance_start` on
+  retired nodes with `node_retired`, invoke `command::record_completion` in
+  `sweep_tx` so owners receive `node_command_notice` on wait/lease timeouts,
+  enforce `governance::stopped` in `node_wake_check`, and preserve
+  `paused_reason` in `node_wake_receipt(delivered)` while
+  `unacked_attempts >= BREAKER_AFTER`.
+- Harness config and provider accounts (`harness_config/{policy,mod}.rs`,
+  `provider_accounts.rs`, task #2955): validate front matter on markdown files
+  and scan rules, skill descriptions, skill bodies/content, all bundle skill
+  files (including `SKILL.md`), and merged registry skills for secrets/private
+  keys and companion markdown front matter, include `files` in the
+  `harness_config_publish` approval payload, enforce `require_hub_org`
+  (`org_unsupported`) on all `provider_account_*` and `provider_quota_status`
+  tools so default-org runs and notes never leak to other organizations, and
+  make `provider_account_update(clear_error=true)` clear `last_error_at` and
+  `last_error_run` even when `last_error_class` is `NULL`. Note: because
+  `harness_config::active()` re-validates stored bundles on read, any
+  previously published bundle containing disallowed markdown front matter or
+  credential-like patterns in `rules`, `description`, `body`, or `SKILL.md`
+  now fails closed with `unsafe_bundle` across `node_config` (`get`, `report`,
+  `applied`) — recover by publishing a clean bundle under a new version string;
+  registry skills that trip the new checks are omitted from the served bundle
+  with an `unsafe_skill` note.
+- `workflows` and `relay` multi-org isolation, principal-pair binding, and
+  claim-lease fixes (#2952):
+  - `workflows/engine.rs` now redacts non-default organization originators
+    (`approvals::ledger_originator`) and tenant input/output digests
+    (`plans::ledger_text`) on `agent.workflow.started`, `agent.workflow.step`,
+    and `agent.workflow.finished` events written to `DEFAULT_ORG`'s ledger;
+  - `relay::begin_send` now verifies the approval requester by `(kind, id)`
+    principal pair when `approval.requested_by_id` is recorded (matching
+    `Row::requested_by_caller`), so a renamed agent can send its approved draft
+    and a reused label cannot bind to another principal's approval;
+  - `langgraph::start_authority` now checks `task.lock_expires_at` and refuses
+    `stale_authority` when the claim lease has expired instead of starting a
+    run that can never resume.
+- `skill_registry` workspace sandbox, authorization, list, and yank-drift fixes (#2951):
+  - `workspace_target` (used by `drift` and `publish {name, path}` staging) now
+    resolves paths through `workspace::sandbox` so `agent_workspaces` (`deny` and
+    per-agent roots) are enforced instead of reading the hub root workspace, and
+    `drift` now enforces verified identity, `fs_read` profile access, and
+    `not_own_agent` when `agent_label` names another agent (operators retain
+    cross-agent checks);
+  - `list` no longer copies `yanked_at` into `"content"` on yanked versions and
+    now reports `yanked: true` for hash-yanked twins;
+  - `drift` now excludes both exact `(name, version)` yanks and hash-yanked twins
+    before selecting each skill's latest active version, classifying hash-yanked
+    twins as `yanked` (not `synced`) and non-yanked versions as `synced` or
+    `unassigned` rather than falsely flagging them `yanked`.
+- Memory supersede, overwrite, and restore authorization (`ua-memory`, task
+  #2950):
+  - Restrict `memory_save(overwrite=true)` (both in-place replacement and
+    cross-author `supersedes`) to the verified note owner or a verified human
+    operator, refusing other agents and unverified callers claiming the owner's
+    `author` label with `not_owner`.
+  - Enforce the `human_only` rule when un-superseding a note via
+    `memory_restore` if a verified human superseded it (stamped via
+    `meta:superseded-by-human` and checked against `cfg.human_identities` for
+    legacy rows, matching soft delete), refuse non-human edits to notes marked
+    `meta:superseded-by-human`, refuse non-human creation or addition of
+    reserved `meta:*` markers (including via peer `append=true`), and preserve
+    existing `meta:*` markers on non-human updates.
+  - Re-check note salience (`Some(n.salience)`) in `assert_privileged` on both
+    deleted and superseded `memory_restore` paths, and check existing
+    `broadcast`/high-salience status before in-place updates (including appends
+    and evidence additions) or supersedes so non-humans cannot strip `broadcast`
+    or modify/supersede/restore high-salience (`> 0.8`) notes.
+- Partial unique index `BEFORE INSERT` guard (`ua-store/src/org.rs`, task
+  #2949): include `new_predicate` (`NEW.*`) in `tenant_no_move_sql` (mirroring
+  `tenant_no_move_update_sql`) and register the
+  `organization.v1.tenant_no_move_partial_predicate` refresh part
+  (`no_move_refresh_part`) so existing databases upgrade their `*_org_no_move`
+  triggers and stop falsely rejecting cross-organization inserts whose rows do
+  not match a partial unique index's predicate (e.g. non-active `task_holds` or
+  cancelled `deliverable_releases`).
+- `ua-graph`, `ua-org`, and `ua-store` schema/query correctness (task #2948):
+  - `ua_graph::query::k_hop` now rebuilds `visited_nodes` after truncating
+    excess seeds to `max_nodes`, preventing dangling edges to dropped seeds;
+  - `ua_graph::write::retract_edge` now calls `validate_actor` so mismatched
+    `system` actor/kind pairs are rejected consistently with `graph_node_update`
+    and `graph_edge_update`;
+  - `ua_graph::query::seed_expand` rejects non-finite or non-positive summed
+    seed weights before dividing;
+  - `ua_org::registry::register_seat_by` matches office `slug` before `name`,
+    matching `find_office`;
+  - `ua_store::schema::apply_checked` re-checks `pending(&tx, alone)` inside
+    the `Immediate` record transaction so concurrent non-serve opens do not
+    fail on a duplicate `schema_parts.name` insert.
+- `ua-cli` and `ua-store` security, restore, and evidence-verifier bugs (task #2947):
+  - `ua token issue` now trims labels (rejecting empty) and matches configured
+    human identities case-insensitively (`ua_tools::families::tokens::is_human_label`)
+    before minting tokens without an interactive operator TTY;
+  - `ua token revoke` now trims labels, matches unbound tokens case-insensitively,
+    resolves bound `agent_id` for the default organization so renamed agents'
+    tokens are revoked by their current label, prints a hint naming the current
+    label when active bound rows still carry a renamed agent's old label, and
+    records `agent_id` and `count` on `agent.token.revoked`;
+  - `ua restore` now inspects the rehearsal marker on the staged, SHA-256-verified
+    immutable copy inside `restore_database` rather than pre-opening `--from`
+    before validation, and `rehearsal_marker_at` follows symlinks to regular
+    files while refusing non-regular targets;
+  - `ua restore --revoke-sessions` now also expires `webauthn_states` passkey
+    ceremony challenges;
+  - `ua_store::evidence_bundle::verify_bundle_dir` uses checked addition when
+    summing `withheld.json` class counts (refusing `withheld_count_mismatch` on
+    `u64` overflow) and returns a clean `Refused` (`invalid_org_id`) verdict
+    instead of panicking when `compute_entry_hash_for_version` rejects an event's
+    `org_id`;
+  - `ua evidence verify --prev-checkpoint` now refuses conflicting hub checkpoint
+    hashes at equal `seq` and mismatched `org_id` values across org checkpoints
+    (exit 2), merges agreeing org checkpoints on `global_head_hash`, and
+    resolves zero-row org continuation pins regardless of CLI order;
+  - `ua init` keeps its shared `HubLock` inside `minted_context` until after any
+    rollback write completes;
+  - `ua_store::db::open_reader` drops `SQLITE_OPEN_URI` so reader opens match the
+    writer's literal-path handling.
+- `ua-core` and `ua-ingress` security & config fixes (#2946):
+  `canonicalize_lenient` now resolves symlinks (including dangling symlinks,
+  capped at 40 total symlink expansions) before applying `..` instead of
+  collapsing `..` lexically first, closing a `link/../target` bypass of
+  workspace `path-escape`, `secret-path`, and `hook_dir` checks;
+  `GIT_VALUE_FLAGS` now includes `--attr-source`, `--config-env`,
+  `--shallow-file`, and `--super-prefix`; `ua-ingress` refuses RFC 8215
+  local-use NAT64 `64:ff9b:1::/48` in `Class::Public` (keeping only well-known
+  `64:ff9b::/96`), and `relay::gates` flags local-use NAT64 as non-publishable;
+  and `Config::normalized()` expands `~` on `deliverable_release_root`.
+- `memory_restore` on superseded notes now requires a verified owner or human
+  (refusing anonymous callers) and enforces `assert_privileged` so non-human
+  callers cannot un-supersede `broadcast`-tagged notes, matching deleted-note
+  restore and `memory_save(supersedes)`; `days_ago` also clamps huge positive
+  and negative finite day counts to the 4-digit UTC range so they cannot
+  overflow or silently fall back to `now` (#2943).
+- `dispatch` cancellation and lease-reaper paths are now fenced against
+  resumed fences (`executor::terminate` checks `c.fence == run.fence` before
+  signalling a live process group and returns `stale_fence` rather than
+  killing a newer fence or falling through to `orphan_proof`;
+  `finalize_cancellation` takes `expected_fence` and refuses with `stale_fence`
+  on mismatch, propagated from `cancel_run`, `retry_cancellation`,
+  `confirm_cancellation`, `reaper`, `executor`, and `node_queue`), and the
+  GitHub poller preserves failed-lookup PRs in `open_json`, withholds `etag`
+  (`NULL`), and records `last_error` when `pulls/{number}` fails transiently so
+  merged PRs are retried on the next poll rather than permanently dropped behind
+  `304 Not Modified` (#2942).
+- `ua import python-hub` (`ua-import`) now finalizes principal identities
+  after copying legacy rows: `ua_import::import_schema_parts()` checks
+  `schema_parts` read-only (not file existence) and opens any target where
+  `identity.v1.backfill` is not yet recorded (fresh, refused, or interrupted
+  imports) with `pre_backfill_schema_parts()`, then runs `identity.v1.backfill`
+  natively once all tables and ledger rows are imported. Imports into an
+  already-backfilled database refuse loudly if any agent needing an interval is
+  a forget-and-reuse candidate (and otherwise mint `NULL` `agents.agent_id` /
+  `nodes.node_id` rows, open their `principal_names` intervals and note that a
+  fresh re-import into a new database is recommended for full backfill
+  accounting); databases previously imported before this fix should be freshly
+  re-imported. `fix_self_ref` also skips optional self-reference columns absent
+  from older Python hub schemas (#2941).
+- Migrated the remaining five governance event families (`agent.config.revision`, `hub.session_credential.revoked`, governance claims/holds/lifecycle/hub-recovery, continuity queue park/fold/unpark, and dispatch transitions/kill-switch) off string-typed `"actor"` payload fields so `ua_store::ledger::stamp_actor` records principal-ID attribution `{org_id, kind, id}` under `"actor"` (preserving human-readable `"actor_label"` on `agent.dispatch.transition` and `agent.governance.hub_recovery`, keeping tool replies unchanged, and reading both `actor_label` and legacy string `actor` in `dispatch_delivery_receipt`).
+- Updated evidence bundle export schema (`FieldType::ActorOrLegacyLabel` on `agent.config.revision` and `hub.session_credential.revoked`, plus `"kind"` on `hub.session_credential.revoked`) so mixed-history bundles spanning pre-change string `"actor"` rows and post-change stamped principal `"actor"` rows export in clear and verify offline, and added a static AST guard (`ua-store::actor_key_guard`) preventing non-client ledger writers from shadowing `ACTOR_KEY`.
+- `memory_promote` and `vault_to_memory_ingest` no longer fail on a note whose
+  stored `tags` are not JSON (task #2882). Such a note counts as deleted only
+  when its text carries the delete tag, the rule graph reads already apply.
+  Ingest never matches such a note to a vault page or overwrites it.
 - TypeScript SDK (`@unified-agent/client`, #2945): `memorySearch()` now
   treats `explanation.entity` and `explanation.entity_matches` as optional
   (matching `ua-rust`'s `memory_search` payload), `capabilityCatalog()` accepts
@@ -1306,6 +2441,214 @@ from its commit history.
 
 ### Changed
 
+- Proposed (design note first, no code) how a pull request merged on GitHub
+  links to its sealed handoff (`docs/artifact-handoff.md`, task #3221):
+  the one task the pull-request link resolves, then matching on its
+  unreleased binding for the organization, bound repository and full head
+  commit whose cited passing review still stands; a `ua.handoff.v2` statement
+  carrying `merge_evidence` (`forge` or `git`); an exportable
+  `agent.github.pr_merged` merge row written for every such merge whatever the
+  link; an additive `handoff.bindings.v2` column; and the idempotent, warning
+  and privacy rules. The owner's go is needed before any code.
+- Amended `docs/workflow-graph.md` and cross-referenced `docs/dispatch-leases.md`
+  gap G4 with the combined C3c and G4 design before code (task #3208, #2717):
+  - Unified logical checkpoint key `(run_id, step_name, iteration)` and additive
+    schema slot `workflows.v4.graph_and_attempts` + `organization.v1.workflows_v4`
+    in `crates/ua-store/src/workflows.rs` (`workflow_checkpoints.iteration`,
+    `workflow_node_skips`, and `workflow_step_attempts`), avoiding table rebuilds
+    and preserving invariant L30 and existing `routines_tenant` triggers.
+  - Bounded single-step repeat (`repeat.over` fan-out and `repeat.until`
+    convergence loops, `max_iterations <= 16`, static total execution cap `<= 256`,
+    cumulative output cap `<= 8 MiB`, per-iteration approval-payload binding, and
+    digest stability).
+  - G4 state-changing step crash and lease-expiry safety: exhaustive `STEP_TOOLS`
+    classification, declarative `ToolDef::idempotency_arg` for deterministic
+    same-tx replay (`task_add`, `task_update`, `delegate`, `memory_save`),
+    fail-closed `outcome_unknown` + `workflow_step_reconcile` for non-idempotent
+    mutating tools, org-scoped workflow ledger events, and planned invariants
+    L40–L43.
+- Refresh `docs/knowledge-graph.md` (K0–K10 shipped status, current main
+  baseline, `kg_entity_get` fields, ledger event list, and all 18 shipped MCP
+  tools), `docs/org-evidence-export.md` (shipped status for `#3155`), and
+  `docs/evals/kg-bench.md` (fix cross-reference to Leak check 3 above)
+  (task #3178).
+- Check only the `latency` section's shape and non-latency floors in the
+  gating `kg_bench` CI test (`fixture_bench_is_deterministic_and_meets_its_floor`)
+  so a loaded runner does not flake on wall-clock `p95_ms`, while keeping the
+  150 ms p95 floor enforced by `ua kg bench` and `floor.json` (task #3178).
+- Migrated `agent.github.policy_authorization.*`, `agent.task.workflow`
+  (including non-default `review_ready.checks`), and `evidence_append`
+  (`sdk.*`, with per-organization dedupe and hourly usage budgets) from
+  `DEFAULT_ORG` to per-organization ledger partitions, bringing the two-org
+  software factory scorecard to 64/64 parity across Steps 1-5 (task #3155).
+  Retrying a pre-upgrade non-default `evidence_append` `dedupe_key` after
+  upgrade appends a second event under the new org-scoped key format.
+- An organization's owner now holds operator authority inside its own
+  non-default organization: it can engage and lift that organization's
+  dispatch kill switch, release claims, clear task quarantine, cancel
+  deliverable releases, file work proposals for another identity, and manage
+  the organization's own cost records and budget overrides. Hub-wide
+  authority (the global kill switch, other organizations, nodes, credentials
+  and hub configuration) stays with the default organization. The
+  classification of every operator check is in
+  `docs/org-operator-authority.md` (#3110).
+- `require_same_org` now checks organization equality only: equal non-default organizations pass, cross-organization rows still refuse `org_mismatch`, and the four hub `Authority` variants keep their own `default`-only guard. Deliverables in a non-default organization stay default-only until `row_org` and the deliverable ledger events move (`#3107`).
+- Approvals in a non-default organization are decided by that organization's own members: a verified person session with an active membership whose role is in the organization's `approval_roles` setting (default `["org_owner"]`; writer roles only, only an `org_owner` changes it via `org_settings_update`). `default` keeps the verified-human rule. Schema part `organization.v2.org_approval_roles` adds `orgs.approval_roles`.
+- Retired Python tools (task #3098) return `tool_not_ported` with migration
+  guidance for one release. They are absent from the registry. Organization
+  proposals now point to work proposals. The old proposal and model broker
+  routes return HTTP 404 with `route_not_ported`. Remove these hints in the
+  release immediately following this one, restoring ordinary unknown names
+  and routes.
+- `ua import python-hub` & `docs/parity.md`: record Python `memory_entities` as an explicit accepted loss (deferred until entity extraction lands) in `docs/parity.md` and import report notes (#3081).
+- Parity decisions (task #3069): `docs/parity.md` records the maintainer's
+  2026-12-16 dispositions. The 12 Drop-proposed tools and the LLM broker
+  route are Drop, as are `org_proposal` and its routes (merged into work
+  proposals, task #3068), `red_team_qa`, `synthetic_workflow`, the
+  `goal_manage` `operating_*` and `plan_manage` `joint_*` actions, and six
+  retired integrations. `autonomy_*` becomes dispatch grants, Slack live chat
+  and the mobile watch are Redesign, and queue grooming becomes a weekly
+  reviewed `queue_sweep`. A dropped tool answers with a refusal naming its
+  replacement for one release (task #3098).
+- `session_packet`: removed the duplicated `related_memory` FTS path; `session_packet` now calls `context_pack` through the governed registry with the caller's own credential (#3056).
+- `session_start`: wired `include_packet` and `recall_prior_packet` to build real `session_packet` payloads instead of returning `packet_unavailable` (#3056).
+- CI builds and tests `--features otel` on every pull request: clippy for
+  `ua-tools`, `ua-server` and `ua-cli`, plus the telemetry, doctor and trace
+  propagation tests (task #3041).
+- Schema part `tasks.v4.queue_order` adds the partial index
+  `idx_tasks_org_queue` for live tasks (task #3033). `task_list`'s default
+  status queue reads and pages in index order instead of sorting each
+  status band, and project, priority and parent filters are checked from
+  the index entry. Ordering and cursors are unchanged.
+- `task_list` resolves lineage for a whole page in one recursive query
+  instead of one statement per hop per row (task #3032). Compact pages drop
+  note bodies as rows decode, ranked search loads full rows only for the
+  final hits, and selection and decoration share one read snapshot. Output,
+  order and cursors are unchanged.
+- The memory embedding backfill reads a bounded number of notes per pass
+  (task #3031). Each pass per organization has separate budgets: at
+  most 1,024 live notes scanned and 8 batches embedded. The scan reads in
+  short leases, checks chunk freshness with one lookup per page of notes
+  instead of one per note, and returns a continuation cursor when its budget
+  runs out, even when it found nothing stale. On an all-fresh corpus a
+  60-second tick no longer reads the whole organization. `recall_maintenance`
+  reports `rows_scanned`, `scan_statements`, `scan_limited`, `reached_end`
+  and `cursor`. No schema change.
+- Raised workspace `rust-version` from `1.88` to `1.99` (the minimum toolchain
+  that supports Edition 2024 `default-features = false` overrides on inherited
+  workspace dependencies) and added an `msrv` CI job that compiles the
+  workspace on that exact toolchain across default, lean, `embeddings`, and
+  `otel` feature sets (task #3010).
+- The `deploy/docker` image builds with Rust 1.100 on Debian 13 (trixie)
+  and runs on `debian:trixie-slim` (task #2999). It did not build before:
+  Cargo 1.88 rejects the workspace manifest, and the prebuilt ONNX Runtime
+  of the default `embeddings` feature needs glibc 2.38, newer than Debian
+  12's. The Linux binaries from `binaries.yml` are built on Ubuntu 24.04
+  and need glibc 2.39 or newer.
+- Added schema part `mcp_servers.v2.principal_ids` adding `(kind, id)` principal
+  columns (`registered_by_kind`/`registered_by_id`,
+  `reviewed_by_kind`/`reviewed_by_id`, `revoked_by_kind`/`revoked_by_id`),
+  pair-agreement triggers against `default`-org principals (`agents`, `nodes`,
+  `org_memberships`), and an explicit backfill that resolves unambiguous live
+  `default`-org principals while leaving unregistered, retired, non-default, or
+  cross-kind ambiguous labels `NULL`; updated `mcp_server_register`,
+  `mcp_server_review`, and `mcp_server_revoke` to dual-write verified principal
+  ids alongside display labels and removed `mcp/mod.rs` from `label_key_guard`'s
+  `caller_label_bind` baseline (task #2974).
+- Tenant ledger org attribution (`org_guard.rs`, `managed_secrets.rs`,
+  `github/credentials.rs`, task #2954): add exact two-way
+  `GLOBAL_DEFAULT_EVENT_FILES` and `LEGACY_DEFAULT_EVENT_FILES` ratchets in
+  `org_guard` covering `EventInput::new`, `EventInput { .. }` literals, all
+  non-method `emit(` / `org_emit(` calls (bare, `use`-imported, `use super::*`,
+  or path-qualified), and forbidding `EventInput`/`emit`/`org_emit` aliasing
+  outside tests; move `managed_secret.*` and `github.credential.*` ledger
+  events onto the affected secret's own `org_id` while keeping non-default org
+  secret/consumer name redaction (`ledger_text`) until ledger readers filter by
+  organization.
+- Tenant ledger org attribution (`routines.rs`, `org_guard.rs`, task #2954):
+  move all five `agent.routine.*` ledger writes onto the affected routine's
+  own `org` with `approvals::ledger_originator` while keeping non-default
+  `fire_key` redaction (`run:<id>`) until ledger readers filter by
+  organization.
+- Tenant ledger org attribution (`node_queue/mod.rs`, `nodes.rs`,
+  `org_guard.rs`, task #2954): move `node_queue::emit` ledger writes onto the
+  affected row's `org` while keeping `ledger_payload` redaction until ledger
+  readers filter by organization, and sanitize cross-org hub-recovery operator
+  labels to `"system"` in `nodes::operator_action`.
+- Tenant ledger org attribution (`harness_config/mod.rs`, `org_guard.rs`, task
+  #2954): move `agent.harness_config` ledger events onto the affected row's
+  `org` with `approvals::ledger_originator` while keeping non-default node name
+  redaction in `close_for_node` until ledger readers filter by organization.
+- Plan ledger events (`agent.plan.*`) now record under the affected plan's
+  `org_id` via `plans::emit_for_org` with unredacted payloads instead of
+  `DEFAULT_ORG` with `null` redaction, shrinking `org_guard`'s legacy
+  `plans.rs` allowance from 11 to 1 (task #2954).
+- Autonomous cycle (`agent.cycle.updated`) and delegation
+  (`agent.delegation.*`, delegate-created `agent.task.created`) ledger events
+  now record under the affected row's `org_id` via `plans::emit_for_org` with
+  unredacted payloads and acting originators, retiring `plans::emit` and
+  `delegation::org_emit` and removing `plans.rs`, `cycles.rs`, and
+  `delegation.rs` from `org_guard`'s legacy default-org allow-list (task #2954).
+- Task, comment, dependency, project, goal, and routine-created task ledger
+  events (`agent.task.*`, `agent.project.built`, `agent.goal.*`) now record
+  under the affected row's `org_id` via `tasks::emit_for_org` with unredacted
+  payloads and originators, removing `tasks/{comments,goals,graph,write}.rs`
+  and `routines.rs` from `org_guard`'s legacy `DEFAULT_ORG` list (-21 sites;
+  `tasks::emit` stays only for unconverted external callers until they convert;
+  task #2954).
+- Evidence bundles move to format `ua.evidence.bundle.v2` (task #2889): an
+  approval receipt carries the requester's and the resolver's verified
+  `(kind, id)` pairs (`requester_pair`, `resolver_pair`), read from the
+  `agent.approval.requested` and `agent.approval.resolved` events and never
+  from the `approvals` row, and export and verify decide
+  `resolver_is_requester` (and so the resolver's `agent` / `human` kind) by
+  those pairs when both are present, by the labels otherwise. The verifier
+  binds each pair to its event and still verifies `v1` bundles exactly as
+  before; a `v1` receipt carrying a pair is refused
+  (`receipt_format_mismatch`). `ua evidence sign-bundle` signs either format.
+- A `v2` receipt says where its requester pair came from
+  (`requester_pair_source`: `bundle`, or `ledger` with `requester_pair_ref`
+  naming the `agent.approval.requested` row) and which rule decided
+  `resolver_is_requester` (`resolver_is_requester_source`: `pair`, `label` or
+  `snapshot`); the verifier binds both and counts label-decided receipts.
+  Export fails closed with `requester_pair_unavailable` when an approval's
+  requested event is in neither the bundle nor the ledger before the
+  checkpoint (task #2889).
+- CI pilot for sharding the test passes (task #2879): a new `check-shard`
+  matrix runs the `check` job's two nextest passes (default features and
+  `--no-default-features`) split four ways with `--partition count:K/4`,
+  with doc tests in shard 4. `check-shard-coverage` confirms that each
+  mode's shard lists are disjoint and together equal the full test list,
+  and `check-shards` is green only when every shard and the coverage check
+  succeeded. None of these is a required check: `check` stays the merge
+  gate and is unchanged until a separate change promotes the pilot.
+- `docs/memory.md` §Scoped recall splits the memory scope migration in two
+  (task #2847). `memory.scope.v1` ships tenant scope only — `private` and `org`
+  visibility, `owner`, `owner_verified` and `credential_id` — because
+  `organization.v2.people` is applied and `teams` are not; its column `CHECK`
+  refuses `'team'`, so a writer that asks for team visibility fails closed
+  instead of writing a row no membership table can authorise. Team scope becomes
+  `memory.scope.v2`: a `memory` rebuild that widens the `CHECK`, adds `team_id`
+  and installs the two scope triggers when `organization.v3` lands. A
+  `memory_default_visibility` of `team` degrades to `private` through the
+  existing single-team fallback while v2 is absent. Documentation only.
+- `docs/memory.md` §Scoped recall now matches the shipped schema and write
+  path (task #2847): the owner column is `owner_id` (a key, never a label;
+  an agent's is `memory.author_id`), the backfill is its own part
+  (`memory.scope.v1.backfill`), the owner triggers and index are listed,
+  `reown_for_user` takes `(org_id, user_id)` and runs from the people
+  bootstrap while the importer uses `backfill_owners`, `credential_id` is
+  unset until part C, and the `private`-write refusals, the replacement's
+  inherited tier and the transitional narrowing rule are written down.
+  Documentation only.
+- Slack Socket Mode dials through `ua-ingress` (task #2739): the new
+  `ua_ingress::socket::connect` checks the socket URL against the
+  `slack.socket` policy (`wss` to `slack.com` or a name under it, default
+  port, no credentials), refuses the dial when any resolved address is not
+  public, and runs TLS with rustls and the platform verifier. Plain `ws` to
+  loopback passes only under the test hook, and is now address-checked
+  there too. The ingress ratchet's `ua-server` `direct_dial` drops from 3
+  to 1 (the WebSocket handshake).
 - The Python hub's `observability_manage` actions `anomalies_notify`,
   `heartbeat`, `runs_in_flight`, `run_history`, `run_coverage`,
   `cost_rollup`, `budget_status`, `tool_allowance`, `scorecard`,
@@ -1482,6 +2825,139 @@ from its commit history.
 
 ### Behaviour changes
 
+- A delegated task follows the parent rules of `task_add` (task #3225): it
+  inherits the parent's domain (before: always `general`), and a parent at the
+  nesting cap of 8 is refused.
+- A delegation or routine title that starts with `#` loses the leading `#` on
+  the task it creates, since a task title is not a markdown heading (task
+  #3225). The routine keeps its own title.
+- `agent.task.created` events from routine fires also carry `title`,
+  `priority` and `parent_id`, and those from delegations `priority` and
+  `parent_id`, like every other task's (task #3225).
+- Request log lines carry the matched route (`http.route`) and the method
+  (`http.request.method`) instead of the full URI and HTTP version, in every
+  build, not only with `--features otel` (task #3041). A path's query string
+  is no longer logged with the request; log searches that matched on `uri=`
+  should match on `http.route=` instead.
+- The HTTP request span now starts after authentication, so a request that
+  host checking or authentication refuses has no request span and no
+  request log line (task #3041).
+- TypeScript SDK progress frames whose `progressToken` differs from the
+  request's token are ignored (task #3030). Frames with no token are still
+  delivered.
+- TypeScript SDK `callTool` rejects once its signal aborts or its timeout
+  fires, even if the response body is already buffered (task #3030). An
+  abort from inside `onProgress` stops further events, and an error thrown
+  by `onProgress` reaches the caller unchanged instead of being reported as
+  malformed JSON-RPC.
+- Policy gate fail-closed on missing or empty `policy_file` (`ua-tools`,
+  `ua-cli`, task #3014): enforce the three-state policy contract for every
+  organization. Leaving `policy_file` unset keeps the built-in default policy;
+  a configured `policy_file` that is missing or unreadable now evicts its cache
+  entry and refuses every governed call with `policy_unavailable`; a configured
+  file that parses cleanly with zero rules while enabled (empty, whitespace- or
+  comment-only, `{}`, `version: 1`, `rules: []`) denies all governed calls
+  (`policy_empty`) and reports `MISCONFIGURED` (`Fail` in `ua doctor`,
+  `MISCONFIGURED` in `system_doctor`, also fixing `system_doctor` swallowing
+  load errors as `LIVE`). Explicit `enabled: false` continues to disable policy
+  evaluation. `config_revision_manage` never deletes the policy file and
+  refuses commits or rollbacks that would leave an empty or zero-rule enabled
+  policy.
+- Lexical BM25 scores and tie ordering in `memory_search` and
+  `session_packet` `related_memory` move whenever notes hidden from the caller
+  exist in the store, because corpus statistics (`N`, `df`, `avgdl`) now count
+  only the caller's eligible notes rather than the whole index; ties on
+  lexical score break deterministically by insertion order (`memory.seq`).
+- Lexical scans are bounded to `MAX_QUERY_TERMS = 32` distinct FTS5-indexed
+  terms (kept in FTS5 order) and `MAX_LEXICAL_MATCHES = 10_000` eligible
+  matches (in deterministic FTS5 rowid / `memory.seq` order). When either cap
+  is hit, `memory_search` reports `retrieval.lexical_truncated: true`.
+- `memory-bench --lexical-latency` measures p95 latency on a 100,000-note
+  stopword-heavy corpus against the 100 ms target.
+- `approval_resolve` records the `agent.approval.resolved` event's
+  `resolver_is_requester` by pair when the request and the resolver both
+  carry one, and no longer requires the label the request recorded for a
+  requester's own deny or revoke: a renamed agent can withdraw its own
+  request again, and the receipt exports it as the agent's (task #2889).
+- An `agent.approval.requested` event imported from the previous hub
+  (`kind: "approval"`, `ref_id`) is recognized as its approval's request, so
+  imported approvals decide by labels instead of failing export as
+  `requester_pair_unavailable`. The receipt records which key matched
+  (`requested_id_source`: `approval_id`, preferred, or `ref_id`), and the
+  verifier recomputes it from a requested event the bundle carries
+  (task #2889).
+- A `ledger` `requester_pair_ref` into the bundle's window must name the
+  hash-only stub the bundle holds there by that stub's chain-bound hash: a
+  different hash is refused as `receipt_event_mismatch`, a position the
+  bundle holds no event at as `requester_pair_unavailable` (task #2889).
+- Gate 1 M2b, the `is_human` sweep (task #2791): who acts as a human is
+  read from the user rows when a credential is resolved. A static or managed
+  bearer token, a mapped Slack user and a local CLI `--label` act as a human
+  only while the label's bootstrap user is a hub owner (active, created by
+  the bootstrap, still configured), so suspending that user also drops their
+  token, Slack and CLI authority. A merge authorization stops covering
+  merges, and a routine fired in person stops running as a human, once its
+  person is no hub owner. `Config::is_human` and `Caller::is_human` are
+  removed; checks go through `ua_org::authz` and `ua_org::people`.
+- Gate 1 M2c, role reads (task #2791): every membership role signs in to the
+  Control Center (`team_lead`, `member` and `auditor` as well as owners and
+  admins). What a session may do inside its organization is its role,
+  re-read from the membership on every call; no role is hub authority,
+  which stays a hub owner's by id. A team lead holds nothing a member does
+  not until teams exist.
+- **Breaking for API consumers:** a person who is not a hub owner is
+  reported with kind `person` (was `member`) by `/api/whoami` and
+  `/api/session` (task #2791). A client that compares the `kind` string to
+  `member` must accept `person`. A serialized `member` still reads back as
+  `person`; nothing in this repository compared the string.
+- An owner or auditor of a suspended organization signs in and makes read
+  calls only; every other role of it is refused, as before (task #2791).
+- Gate 1 M3, membership administration (task #2791): new tools
+  `org_member_list`, `org_member_add`, `org_member_remove`,
+  `org_member_rename` and `org_member_set_role` administer the caller's
+  organization's memberships, by user id. A hub owner makes every change; an
+  `org_admin` adds new users as `member` or `auditor` and removes, renames or
+  demotes memberships below owner; an owner's membership needs an
+  `org_owner`, a hub owner's a hub owner. Granting `team_lead`, `org_admin`
+  or `org_owner`, or adding a user who belongs to another organization or is
+  a hub owner, is two-person and only a hub owner makes it until approvals
+  record the authority they need. Every change is one ledger event on
+  `agent.org.membership`.
+- `user_suspend` and `user_reactivate` (hub owner only) suspend a user
+  hub-wide and end every Control Center credential it holds (task #2791).
+- `org_member_set_role` takes an optional `org_id` for the owner repair
+  (task #2791): a hub owner in the default organization grants `org_owner`
+  in another organization to an active user who already holds a membership
+  there, so an organization a suspension left with no active owner gets one
+  back. Nothing else crosses organizations; the event is on that
+  organization's ledger with `repair: true`.
+- `org_member_list` is readable by any person of the organization, whatever
+  its role, and by a hub owner (task #2791).
+- `org_create` (hub owner only) creates an organization with an existing
+  user as its first `org_owner`; it is refused `enrollment_closed` except on
+  a rehearsal store (task #2791).
+- Gate 1 M7, organization suspension (task #2791): `org_suspend` and
+  `org_reactivate` (hub owner only) suspend and reactivate an organization
+  by id; the default organization cannot be suspended. While suspended, its
+  callers are refused `organization_suspended`, except that its owners and
+  auditors make read calls, and its open event streams close. Its sessions
+  and agent tokens are kept, not revoked, and work again after
+  reactivation. Each change is one `agent.org.status` event on that
+  organization's ledger.
+- `org_suspend` cancels the organization's live dispatch runs after the
+  suspension commits (task #2791): each ends `cancelled` with failure reason
+  `organization_suspended`, terminal and never retried, and the answer lists
+  them as `runs_stopped`.
+- The Zulip bridge is removed (task #2776): the tools `zulip_send_message`,
+  `zulip_fetch_messages` and `zulip_resolve_send`, the `zulip_*` configuration
+  keys, `[zulip_channels]` and `UA_ZULIP_API_KEY`, the `zulip` line of
+  `system_doctor` and the `zulip.api` outbound policy. A new database no
+  longer gets the `zulip.v1` schema part. An existing one keeps `zulip_sends`
+  and `zulip_fetch_cursors` with every row and still opens, upgrades, passes
+  the doctor and exports evidence; the hub no longer uses the tables. Old
+  configuration keys are ignored, and for one release a call to a removed tool
+  answers `tool_not_ported`. Revoke the bot's API key in Zulip
+  ([docs/zulip.md](docs/zulip.md)).
 - Control Center sessions, login links, passkeys and passkey ceremonies
   without a `user_id` (made before slice M2a) are refused, not adopted by
   name: sign in again with `ua login-link` and register the passkey again.
@@ -1965,6 +3441,170 @@ from its commit history.
 
 ### Security
 
+- A credential in a delegation's spec or a routine's notes is redacted in the
+  task it creates (task #3225): `delegate`, `handoff` and routine fires now
+  create their task with the same helper as `task_add`. The spec kept on the
+  delegation row and the derived title are redacted as well. The idempotency
+  receipt still covers the request as sent, so a retry replays.
+- Update `Cargo.lock` for RustSec advisories and yanked crates (MSRV 1.99
+  preserved; all updated crates declare `rust-version <= 1.87`):
+  - `url` `2.5.8 -> 2.5.9` (`form_urlencoded` `1.2.2 -> 1.2.3`) for
+    `RUSTSEC-2026-0592` (stack overflow in `Url::origin()`, reachable from
+    untrusted `Origin` headers when `public_url` is set)
+  - `serde_json` `1.0.154 -> 1.0.157` for `RUSTSEC-2026-0650` (stack overflow
+    parsing `Value` with `raw_value` enabled via `axum`), `RUSTSEC-2026-0649`,
+    and `RUSTSEC-2026-0659`
+  - `cookie` `0.18.2 -> 0.18.4` for `RUSTSEC-2026-0594`
+  - `p521` `0.14.0 -> 0.14.1` and `ecdsa` `0.17.0 -> 0.17.1` for
+    `RUSTSEC-2026-0662`
+  - Replace yanked `pin-project-lite` (`0.2.17 -> 0.2.19`) and `serde` /
+    `serde_core` / `serde_derive` (`1.0.229 -> 1.0.230`) (task #3214).
+- Add `deny.toml` and a `supply-chain` CI job running pinned `cargo-deny` 0.22.3
+  (verified by SHA-256) over all features (`advisories`, `licenses`, `bans`,
+  `sources`) (tasks #2736, #3213).
+- Pin every third-party GitHub Action across `.github/workflows/` to a full
+  40-character commit SHA and enforce SHA pinning with
+  `scripts/check-workflow-pins.sh`; install `cargo-nextest` 0.9.152 in `ci.yml`
+  from its SHA-256-verified release archive (tasks #2736, #3213).
+- `POST /logout` from another site no longer signs the browser out. Without a
+  live session it is refused with 403 and no `Set-Cookie` unless it comes from
+  the hub's own page; a live session with its CSRF token signs out as before.
+  The passkeys page sends `Referrer-Policy: strict-origin` so its sign-out form
+  carries a real `Origin` (task #3209).
+- `GET /login/link` names the account the link signs in, so a person sent
+  someone else's link can notice. It still never consumes the link. A link that
+  is unknown, used or expired, or whose person may no longer sign in, gets one
+  400 page that names nobody, instead of a Continue button (task #3209).
+- `POST /login/link` refuses a request another site sent, by `Sec-Fetch-Site`
+  and `Origin`, before the login link is consumed; the link stays usable. The
+  link page sends `Referrer-Policy: strict-origin` so its own form carries a
+  real `Origin`. A hub behind a proxy that rewrites `Host` needs `public_url`
+  (or a trusted `X-Forwarded-Host`) for login links, as `/ui` already does
+  (task #3205).
+- Person profile resolution (`resolve_person_profile`) no longer includes
+  `operator` in the `org_owner`/`org_admin` default ladder and ignores
+  explicit `org_memberships.profile = 'operator'`, keeping `operator`
+  hub-owner-only; `org_create` and office/seat registration now refuse
+  `operator` and `acp-session` via `Profile::parse_org_assignable`
+  (task #3096).
+- With `--features otel`, only an authenticated caller continues its own
+  trace (task #3041). The `traceparent` and `tracestate` headers of an
+  anonymous or refused request are ignored, on HTTP and MCP requests alike,
+  so an unauthenticated caller can no longer force its spans past
+  `[telemetry].sample_ratio` with a sampled parent or a chosen trace id.
+- `deploy/docker/compose.proxy.yaml` trusts only the proxy's fixed address
+  (`172.28.0.10/32`) instead of the whole edge subnet, which included the
+  bridge gateway that host connections arrive from (tasks #3026, #3027).
+- `ua restore --revoke-sessions` now also revokes `passkeys`, active `agent_tokens`, unconsumed approved `approvals` passes, and active `policy_authorizations` inside the restore transaction, closing the gap where an untrusted or rolled-back backup could re-introduce passkeys, agent tokens, or one-time approval passes.
+- `RestoreReport` and the `ops.restored` ledger event now include `credential_counts` per credential/session/approval table present in the backup snapshot (on both `--dry-run` and real restores), and CLI help for `--expected-sha256` states explicitly that the digest must come from outside the backup store.
+- Add persistent per-organization and hub-wide dispatch kill switch
+  (`dispatch_kill_switch`, schema part `dispatch.v5.kill_switch`, table
+  `dispatch_halts`), atomically ledgered on `agent.dispatch.kill_switch` with
+  actor and reason. Operator-only and exempt from approval gating
+  (`.never_gated()`), consulted at every step (`dispatch_task`,
+  `dispatch_resume`, `dispatch_report_self`, `executor::launch` / `supervise`,
+  lease reaper, and node queue enqueue / claim / heartbeat), and terminating
+  active runs with terminal `state = "cancelled"`,
+  `failure_reason = "dispatch_halted"`, `failure_class = "halt"` without ever
+  reclaiming halted runs as `retryable` (task #2977).
+- Scoped lexical BM25 for memory search and `session_packet` related memory
+  (task #2975, closing the v1 exception from #2847). `memory_fts` is now used
+  only as a match index and tokenizer; BM25 (`N`, document frequency `df`,
+  per-field term frequency `tf` via connection-local `temp.memory_fts_vocab`,
+  and field lengths decoded from `memory_fts_docsize`) is computed in Rust
+  over eligible notes only (`ua_store::memory_lexical`), with top-`FTS_LIMIT`
+  truncation applied after scoring. Hidden notes in other organizations or
+  other owners' `private` notes no longer shift visible notes' raw lexical
+  scores, order, or candidate selection.
+- Redact dispatched child stdout and stderr before writing `$UA_HOME/runs/*.log`
+  or buffering quota tails, scrubbing the run's minted `uas_` credential,
+  credential-named `env_allowlist` values, known secret shapes, `Bearer`
+  tokens, and PEM private key blocks (task #2973).
+- Add `dispatch_log_retention_days` (default 30; `0` disables pruning) and
+  prune expired finished run logs during lease-reaper sweeps while sparing
+  active runs, symlinks, and non-`.log` files (task #2973).
+- `ingress_guard` now enforces two-way manifest (`ALLOWED_EGRESS_DEPS`) and
+  `--all-features` transitive (`ALLOWED_TRANSITIVE_EGRESS`) egress-dependency
+  ratchets with an evasion self-test so non-`ua-ingress` crates cannot silently
+  add `reqwest`, `opentelemetry-otlp` with built-in client features, `ureq`,
+  `hyper` client, or vendor SDKs with their own HTTP transports; `docs/ingress.md`
+  and `docs/policy.md` document third-party transports as red-tier egress
+  decisions (task #2971).
+- Scope remaining direct `event_log` reads by organization (`ua-tools`, task
+  #2966, follow-up from #2964):
+  - Route `extract_from_lifecycle` (`propose_session_learnings`,
+    `ua-tools/src/families/sessions_lifecycle.rs`) through `EventReader::query`
+    (`VISIBLE_EVENT`) and require `e.org_id == org` so cross-org
+    `agent.lifecycle.*` rows can neither leak into another organization's
+    learning proposals nor crowd out its 200-event window.
+  - Apply `VISIBLE_EVENT` to `evidence_report`'s `client_asserted` (`sdk.*`)
+    query (`ua-tools/src/families/evidence.rs`) so cross-org client events
+    carrying another organization's `task_id` never leak into `client_asserted`.
+  - Scope `item_events` in `ua-tools/src/families/node_queue/acceptance.rs` by
+    `org_id = ?` matching `node_queue`'s per-org ledger writes.
+- Attribute Control Center sign-in (`agent.ui.login`), failed sign-in (`agent.ui.login_failed`), passkey registration (`agent.ui.passkey_registered`), and logout (`agent.ui.logout`) events to the affected session or target membership's organization so tenant admins see their own members' sign-in telemetry while remaining isolated from other organizations and hub-global transitions (`agent.ui.org_switched`, `agent.ui.login_link_created`, `agent.ui.credentials_revoked`), and accept an optional `org` parameter on `POST /login/passkey/start` without widening enumeration or schema (task #2965).
+- Reader-side organization filter in `VISIBLE_EVENT`'s ordinary branch
+  (`ua-tools/src/families/events.rs`, `ua-store/src/ledger.rs`,
+  `ua-server/src/events.rs`, task #2964, prerequisite for #2954 stage 2):
+  - Scope ordinary-channel ledger rows in `VISIBLE_EVENT` to
+    `(org_id = ? OR ?)` bound to `(reader.org, reader.unrestricted)` across
+    `event_log_query`, `EventReader::includes`, `evidence_report`,
+    `export_data` manifests, observability queries, and session/platform event
+    reads.
+  - Carry `org_id` in memory on `ledger::Event` (`#[serde(skip)]`) so live
+    `/api/events/stream` SSE streams filter ordinary-channel events by
+    organization without extra SQLite reads.
+  - **Behavioral note for tenant operators and restricted default-org readers:**
+    non-default organization operators no longer see hub-global `DEFAULT_ORG`
+    authentication events (such as `agent.ui.login`, passkey changes, and
+    bootstrap), and restricted `DEFAULT_ORG` readers (such as developer agents)
+    no longer see ordinary-channel events from non-default organizations in the
+    Control Center activity feed or `event_log_query`; hub administrators remain
+    unrestricted.
+- Record cross-org hub recovery in the default-organization ledger and align
+  agent hub-recovery actor handling (`ua-tools/src/families/nodes.rs`,
+  `ua-tools/src/families/governance/lifecycle.rs`,
+  `ua-tools/src/families/agents.rs`, task #2962):
+  - Emit `agent.node.hub_recovery` in `DEFAULT_ORG` on mutating cross-org
+    `node_retire` and `node_forget` (`any_org=true`) carrying the acting
+    operator, `target_org_id`, `verb`, and the target organization's
+    `target_event_ulid` without copying target-organization content.
+  - Align cross-org `agent_retire` and `agent_forget` (`any_org=true`) with the
+    node recovery path: write `"system"` rather than the default-organization
+    operator's label into the target organization's `agent_lifecycle.actor` and
+    `imposed_by` (and side-effect cancellations/revocations), and emit a
+    matching `agent.governance.hub_recovery` audit event in `DEFAULT_ORG`.
+- Pin the SHA-256 digest (`binary_sha256`) of stdio downstream MCP server
+  executables at registration and review, bind it into approval payloads and
+  `agent.mcp_server` ledger events, refuse unpinned stdio servers that inject
+  managed secrets (`binary_not_pinned`), and refuse changed binaries
+  (`binary_digest_mismatch`) before decrypting secrets or spawning the child.
+  Existing config-declared stdio servers with `secrets` and no `binary_sha256`
+  will refuse with `binary_not_pinned` after upgrading until an operator runs
+  `mcp_server_review` or adds `binary_sha256` to config (task #2899).
+- A person's name is read from the membership rows, not only from
+  `human_identities` (task #2791): no OAuth grant or client, node or dispatch
+  session credential, or managed agent token is issued under the name of any
+  membership of its organization.
+- An auditor's session makes read calls only: every tool that changes state
+  answers `role_read_only` before anything runs, and so does an approval
+  request, even for a tool that only reads (task #2791).
+- A person's session whose membership no longer holds it (another name, a
+  removed membership, a suspended user) is refused every call with
+  `membership_required`, and a failed membership read refuses (task #2791).
+- The last owner of an organization (an active user's `org_owner`
+  membership) cannot be removed or demoted: the owners are counted after the
+  write, inside the same transaction, so concurrent demotions cannot leave
+  none (task #2791).
+- Removing a membership revokes that user's sessions in that organization in
+  the same transaction; a membership change or user suspension makes an open
+  event stream re-check its caller at once (task #2791).
+- A person's name is never another user's bootstrap name, and the last
+  active hub owner cannot be suspended (task #2791).
+- Which tools count as read-only is pinned by a test (task #2791): an
+  auditor may run any tool declared `read_only`, so adding one, or a
+  read-only tool named for a write or routing actions, fails
+  `crates/ua-tools/tests/read_only_audit.rs` until it is reviewed.
 - Signed-in browsers can change state in the Control Center again (task
   #2938). Two CSRF checks disagreed on `/ui`: the auth middleware wanted the
   session's token in `X-CSRF-Token`, while the UI's middleware wanted the
@@ -2231,4 +3871,5 @@ from its commit history.
 - Deleted elements in a planning canvas are not parsed as live shapes, and
   canvas history is bounded by `graph_canvas_history_max_bytes` per board.
 
-[Unreleased]: https://github.com/anonb3ll/ua-rust/commits/main
+[Unreleased]: https://github.com/anonb3ll/ua-rust/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/anonb3ll/ua-rust/releases/tag/v0.1.0
