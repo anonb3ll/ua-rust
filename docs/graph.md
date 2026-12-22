@@ -221,7 +221,12 @@ note narrows to `private`, loses a mention, is superseded/deleted, or expires
 with no other live `org`-visible backing note, projection retracts its
 `auto:mention_projection` `refers_to` edges (`valid_to = now`) and archives
 the unbacked `memory_entity` node via `graph_node_update` (unarchiving it if
-later re-backed by a live `org`-visible note).
+later re-backed by a live `org`-visible note). A note change examines only
+that note's own previous and current keys, in a transaction of its own before
+new keys are projected, so a graph quota refusal cannot undo the prune. Both
+steps run after the note commits and log a failure at `warn` without failing
+the save. `recall_maintenance` sweeps the whole organization (up to 4,096
+nodes a call) for keys whose notes expired or whose prune failed.
 
 ## Provenance and temporal validity
 

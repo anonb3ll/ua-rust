@@ -58,11 +58,16 @@ struct H {
 
 impl H {
     fn new(clock: &str) -> Self {
+        Self::with(clock, |_| {})
+    }
+
+    fn with(clock: &str, tweak: impl FnOnce(&mut Config)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::for_home(dir.path());
         cfg.embed_model = "graph-leg-lexical-only-model".into();
         cfg.clock = ua_core::time::Clock::fixed(clock).unwrap();
         cfg.human_identities = vec![HUMAN.into()];
+        tweak(&mut cfg);
         let hub = Hub::in_memory(cfg).unwrap();
         ua_tools::people::bootstrap(&hub).unwrap();
         hub.db()
@@ -1523,4 +1528,191 @@ async fn kg_entity_merge_and_unmerge_reconcile_auto_refers_to_projections() {
         vec![borealis.clone()],
         "kg_entity_unmerge must reconcile auto refers_to edges back to restored entity"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Single-note mention prune (#3166)
+// ---------------------------------------------------------------------------
+
+/// Whether `org`'s `memory_entity` node for `ext_id` is live; `None` when the
+/// node was never projected.
+fn mention_live(hub: &Hub, org: &str, ext_id: &str) -> Option<bool> {
+    use rusqlite::OptionalExtension;
+    hub.db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT archived_at IS NULL FROM graph_nodes \
+                 WHERE org_id = ?1 AND kind = 'memory_entity' AND external_id = ?2",
+                params![org, ext_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+        })
+        .unwrap()
+}
+
+#[derive(Clone, Default)]
+struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl LogBuf {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+
+    /// Capture this thread's events at `warn` and above until the guard drops.
+    fn capture_warnings(&self) -> tracing::subscriber::DefaultGuard {
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(self.clone())
+            .finish();
+        tracing::subscriber::set_default(sub)
+    }
+}
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'w> tracing_subscriber::fmt::MakeWriter<'w> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&'w self) -> LogBuf {
+        self.clone()
+    }
+}
+
+/// A save examines the keys its own note held, not the organization's: a key
+/// another note of the organization still backs survives, another
+/// organization's same key neither moves nor props it up, and an unrelated
+/// unbacked key waits for the batch pass.
+#[tokio::test]
+async fn a_single_note_save_prunes_only_that_notes_unbacked_keys() {
+    let h = H::new("2026-06-01T12:00:00+00:00");
+    seed_org_b_agent(&h.hub);
+    let op = human();
+    let a = agent(AGENT_A, DEFAULT_ORG);
+    let b = agent(AGENT_ORG_B, ORG_B);
+
+    let stray = h.save(&a, json!({ "content": "About [[stray-key]].", "visibility": "org" })).await;
+    let narrowed = h
+        .save(&op, json!({ "content": "About [[solo-key]] and [[shared-key]].", "visibility": "org" }))
+        .await;
+    h.save(&a, json!({ "content": "Also about [[shared-key]].", "visibility": "org" })).await;
+    h.save(&b, json!({ "content": "Elsewhere: [[solo-key]], [[shared-key]].", "visibility": "org" })).await;
+    // Unback the stray key behind the projection's back, as an expiry does.
+    h.hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE memory SET expires_at = '2026-01-01T00:00:00+00:00' WHERE org_id = ?1 AND id = ?2",
+                params![DEFAULT_ORG, stray],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Drop the mentions and narrow the note in the same save.
+    h.save(&op, json!({ "id": narrowed, "content": "Nothing named.", "visibility": "private" })).await;
+
+    assert_eq!(mention_live(&h.hub, DEFAULT_ORG, "wikilink:solo-key"), Some(false));
+    assert_eq!(mention_live(&h.hub, DEFAULT_ORG, "wikilink:shared-key"), Some(true));
+    assert_eq!(mention_live(&h.hub, ORG_B, "wikilink:solo-key"), Some(true));
+    assert_eq!(mention_live(&h.hub, ORG_B, "wikilink:shared-key"), Some(true));
+    assert_eq!(
+        mention_live(&h.hub, DEFAULT_ORG, "wikilink:stray-key"),
+        Some(true),
+        "a single-note save must not sweep the organization"
+    );
+
+    h.ok(&op, "recall_maintenance", json!({})).await;
+    assert_eq!(mention_live(&h.hub, DEFAULT_ORG, "wikilink:stray-key"), Some(false));
+    assert_eq!(mention_live(&h.hub, DEFAULT_ORG, "wikilink:shared-key"), Some(true));
+    assert_eq!(mention_live(&h.hub, ORG_B, "wikilink:solo-key"), Some(true));
+}
+
+/// `memory_distill` rewrites its episode note through the same save path.
+#[tokio::test]
+async fn a_repeated_distill_prunes_the_replaced_episode_keys() {
+    let h = H::new("2026-06-01T12:00:00+00:00");
+    let a = agent(AGENT_A, DEFAULT_ORG);
+    let session = h.ok(&a, "session_start", json!({ "kind": "executor" })).await;
+    let sid = session["session_id"].as_str().unwrap().to_string();
+    // The session is bound to the agent id minted for the label; act with it.
+    let agent_id: String = h
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT agent_id FROM agents WHERE org_id = ?1 AND label = ?2",
+                params![DEFAULT_ORG, AGENT_A],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let a = Caller { principal_kind: Some(ua_core::PrincipalKind::Agent), principal_id: Some(agent_id), ..a };
+
+    h.ok(&a, "memory_distill", json!({ "session_id": sid, "outcome": "Built [[first-key]]." })).await;
+    assert_eq!(mention_live(&h.hub, DEFAULT_ORG, "wikilink:first-key"), Some(true));
+    h.ok(&a, "memory_distill", json!({ "session_id": sid, "outcome": "Built [[second-key]]." })).await;
+    assert_eq!(mention_live(&h.hub, DEFAULT_ORG, "wikilink:first-key"), Some(false));
+    assert_eq!(mention_live(&h.hub, DEFAULT_ORG, "wikilink:second-key"), Some(true));
+}
+
+/// A failed prune keeps the save, is logged at `warn`, and is repaired by
+/// `recall_maintenance`.
+#[tokio::test]
+async fn a_failed_prune_keeps_the_save_warns_and_is_repaired_by_maintenance() {
+    let h = H::new("2026-06-01T12:00:00+00:00");
+    let op = human();
+    let id = h.save(&op, json!({ "content": "About [[narrow-key]].", "visibility": "org" })).await;
+    let ddl = |sql: &'static str| {
+        h.hub.db().write(move |tx| Ok(tx.execute_batch(sql)?)).unwrap();
+    };
+    ddl("CREATE TRIGGER test_refuse_archive BEFORE UPDATE OF archived_at ON graph_nodes \
+         BEGIN SELECT RAISE(ABORT, 'forced prune failure'); END;");
+
+    let log = LogBuf::default();
+    {
+        let _guard = log.capture_warnings();
+        h.save(&op, json!({ "id": id, "content": "About [[narrow-key]].", "visibility": "private" })).await;
+    }
+    let note = h.ok(&op, "memory_get", json!({ "id": id })).await;
+    assert_eq!(note["visibility"], "private", "the save stands: {note}");
+    assert_eq!(mention_live(&h.hub, DEFAULT_ORG, "wikilink:narrow-key"), Some(true));
+    let text = log.text();
+    assert!(text.contains("WARN") && text.contains("mention prune failed"), "log: {text}");
+
+    ddl("DROP TRIGGER test_refuse_archive;");
+    h.ok(&op, "recall_maintenance", json!({})).await;
+    assert_eq!(mention_live(&h.hub, DEFAULT_ORG, "wikilink:narrow-key"), Some(false));
+}
+
+/// A quota refusal while projecting the new keys must not undo the prune of
+/// the old one.
+#[tokio::test]
+async fn a_projection_quota_refusal_does_not_roll_back_the_prune() {
+    let h = H::with("2026-06-01T12:00:00+00:00", |cfg| cfg.graph_max_nodes_per_org = 1);
+    let op = human();
+    let id = h.save(&op, json!({ "content": "About [[old-key]].", "visibility": "org" })).await;
+    assert_eq!(mention_live(&h.hub, DEFAULT_ORG, "wikilink:old-key"), Some(true));
+
+    let log = LogBuf::default();
+    {
+        let _guard = log.capture_warnings();
+        h.save(&op, json!({ "id": id, "content": "Now [[new-one]] and [[new-two]]." })).await;
+    }
+    assert_eq!(mention_live(&h.hub, DEFAULT_ORG, "wikilink:old-key"), Some(false));
+    assert_eq!(
+        mention_live(&h.hub, DEFAULT_ORG, "wikilink:new-two"),
+        None,
+        "the quota refused the projection"
+    );
+    let text = log.text();
+    assert!(text.contains("WARN") && text.contains("mention projection failed"), "log: {text}");
 }

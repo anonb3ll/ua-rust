@@ -4,10 +4,21 @@
 //! here so `ua-memory` reaches `memory_entities` through `ua-store` rather
 //! than executing raw SQL directly.
 
-use rusqlite::params;
+use rusqlite::{Connection, params};
 use ua_core::UaResult;
 
 use crate::WriteTx;
+
+/// Every `(kind, value)` key of `(org_id, note_id)`, retired or not. A retired
+/// row still names a key the note used to back, so projection cleanup reads
+/// both.
+pub fn keys_for_note(conn: &Connection, org_id: &str, note_id: &str) -> UaResult<Vec<(String, String)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT kind, value FROM memory_entities WHERE org_id = ?1 AND note_id = ?2 ORDER BY kind, value",
+    )?;
+    let rows = stmt.query_map(params![org_id, note_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
 
 /// Replace every `memory_entities` row of `(org_id, note_id)` with `rows`
 /// (`(kind, value)` pairs), optionally stamping `retired_at` (e.g. when a note

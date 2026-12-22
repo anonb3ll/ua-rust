@@ -1389,23 +1389,15 @@ pub fn live_refers_to_edges(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Live (unarchived) `memory_entity` node ids in `org_id` that have no live,
-/// non-deleted, non-superseded, non-expired, `org`-visible backing note at
-/// `now`, oldest first, capped at `limit`.
+/// Predicate selecting live `memory_entity` rows on alias `n` with no
+/// live, non-deleted, non-superseded, non-expired, `org`-visible backing note
+/// in the same organization. Binds two parameters (`org_id`, `now`).
 ///
 /// Splits `n.external_id` (`<kind>:<value>`, where `kind` never contains `:`)
 /// with `instr`/`substr` so the `NOT EXISTS` probe seeks `idx_memory_entities_kv`.
-pub fn unbacked_live_memory_entity_nodes(
-    conn: &Connection,
-    org_id: &str,
-    now: &str,
-    limit: usize,
-) -> UaResult<Vec<String>> {
-    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT n.id \
-         FROM graph_nodes n \
-         WHERE n.org_id = ? AND n.kind = 'memory_entity' AND n.archived_at IS NULL \
+fn unbacked_memory_entity_sql() -> String {
+    format!(
+        "n.org_id = ? AND n.kind = 'memory_entity' AND n.archived_at IS NULL \
            AND NOT EXISTS ( \
                SELECT 1 \
                FROM memory_entities e \
@@ -1416,10 +1408,48 @@ pub fn unbacked_live_memory_entity_nodes(
                  AND e.value = substr(n.external_id, instr(n.external_id, ':') + 1) \
                  AND e.retired_at IS NULL \
                  AND {ORG_LIVE_NOTE_M} \
-           ) \
-         ORDER BY n.created_at ASC, n.id ASC LIMIT ?"
+           )"
+    )
+}
+
+/// Unbacked live `memory_entity` node ids across all of `org_id` at `now`,
+/// oldest first, capped at `limit`. For batch passes; a single-note change
+/// uses [`unbacked_live_memory_entity_nodes_among`].
+pub fn unbacked_live_memory_entity_nodes(
+    conn: &Connection,
+    org_id: &str,
+    now: &str,
+    limit: usize,
+) -> UaResult<Vec<String>> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let unbacked = unbacked_memory_entity_sql();
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT n.id FROM graph_nodes n WHERE {unbacked} ORDER BY n.created_at ASC, n.id ASC LIMIT ?"
     ))?;
     let rows = stmt.query_map(params![org_id, now, limit], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The subset of `external_ids` (`<kind>:<value>`) whose live `memory_entity`
+/// node in `org_id` is unbacked at `now`. A key another live, `org`-visible
+/// note of `org_id` still carries is not returned.
+pub fn unbacked_live_memory_entity_nodes_among(
+    conn: &Connection,
+    org_id: &str,
+    external_ids: &[String],
+    now: &str,
+) -> UaResult<Vec<String>> {
+    if external_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let encoded = json_ids(external_ids);
+    let unbacked = unbacked_memory_entity_sql();
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT n.id FROM graph_nodes n WHERE {unbacked} \
+           AND n.external_id IN (SELECT value FROM json_each(?)) \
+         ORDER BY n.created_at ASC, n.id ASC"
+    ))?;
+    let rows = stmt.query_map(params![org_id, now, encoded], |r| r.get::<_, String>(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
