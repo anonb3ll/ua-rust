@@ -51,7 +51,11 @@ when a fact does not match.
    `handoff_binding`. A later review record without it drops the citation.
 3. **Freeze.** `git_merge_task` stores the merge commit on the binding that
    review cites, in the merge event's transaction. If the seal was superseded
-   meanwhile, the merge still happens and the release stays unlinked.
+   meanwhile, the merge still happens and the release stays unlinked. An
+   unlinked merge, and a `dry_run` that would be one, answers with
+   `handoff_warning`. The text never says why. Use the dry run: a release
+   cannot be linked after its merge. If storing the link fails, the merge
+   event is kept and the release is unlinked.
 4. **Grant.** An organization owner or admin calls `handoff_receipt_grant`
    for one auditor, one merge commit and one bundle's `manifest_digest`, for
    1-90 days. The reply is the claim to sign.

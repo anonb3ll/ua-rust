@@ -271,6 +271,12 @@ impl Env {
 
     /// Merge `w` under a policy authorization; the merge commit.
     async fn merge(&self, w: &Work) -> String {
+        self.merge_warnings(w).await.0
+    }
+
+    /// [`Self::merge`] after a dry run: the merge commit and the
+    /// `handoff_warning` of the dry run and of the merge.
+    async fn merge_warnings(&self, w: &Work) -> (String, Value, Value) {
         let auth = self
             .ok(
                 &human(),
@@ -280,9 +286,16 @@ impl Env {
             .await["authorization"]["id"]
             .clone();
         self.ok(&reviewer(), "task_update", json!({ "id": w.task, "status": "done" })).await;
-        self.ok(&lead(), "git_merge_task", json!({ "task_id": w.task, "policy_authorization_id": auth }))
-            .await;
-        git(&self.ws, &["rev-parse", "main"])
+        let args = json!({ "task_id": w.task, "policy_authorization_id": auth });
+        let mut dry = args.clone();
+        dry["dry_run"] = json!(true);
+        let dry = self.ok(&lead(), "git_merge_task", dry).await;
+        let merged = self.ok(&lead(), "git_merge_task", args).await;
+        (
+            git(&self.ws, &["rev-parse", "main"]),
+            dry["handoff_warning"].clone(),
+            merged["handoff_warning"].clone(),
+        )
     }
 
     async fn grant(&self, who: &Caller, w: &Work, merge: &str) -> Result<Value, UaError> {
@@ -558,4 +571,57 @@ async fn a_released_binding_cannot_be_altered_in_place() {
     ] {
         assert!(env.sql(&sql).is_err(), "{sql}");
     }
+}
+
+#[tokio::test]
+async fn an_unlinked_merge_warns_the_same_way_whatever_the_cause() {
+    let env = Env::new().await;
+    let linked = env.work("linked.txt").await;
+    let binding = env.bound(&linked, &linked.session).await;
+    env.review(&reviewer(), &linked, Some(&binding)).await.unwrap();
+    let (_, dry, merged) = env.merge_warnings(&linked).await;
+    assert!(dry.is_null() && merged.is_null(), "a linked release has no warning: {dry} {merged}");
+
+    let none = env.work("none.txt").await;
+    let (_, dry, merged) = env.merge_warnings(&none).await;
+    assert!(dry.as_str().is_some_and(|s| s.contains("no sealed handoff")), "{dry}");
+    assert_eq!(dry, merged);
+
+    // A handoff that exists but no longer counts reads like none at all.
+    let stale = env.work("stale.txt").await;
+    let binding = env.bound(&stale, &stale.session).await;
+    env.review(&reviewer(), &stale, Some(&binding)).await.unwrap();
+    env.bound(&stale, &stale.session).await;
+    let (_, stale_dry, stale_merged) = env.merge_warnings(&stale).await;
+    assert_eq!((&stale_dry, &stale_merged), (&dry, &merged));
+}
+
+#[tokio::test]
+async fn a_failed_freeze_keeps_the_merge_event() {
+    let env = Env::new().await;
+    let w = env.work("first.txt").await;
+    let binding = env.bound(&w, &w.session).await;
+    env.review(&reviewer(), &w, Some(&binding)).await.unwrap();
+    env.sql(
+        "CREATE TRIGGER fail_freeze AFTER UPDATE OF merge_commit ON handoff_bindings \
+         BEGIN SELECT RAISE(ABORT, 'forced'); END",
+    )
+    .unwrap();
+    let (merge, dry, merged) = env.merge_warnings(&w).await;
+    assert!(dry.is_null(), "the citation is valid: {dry}");
+    assert!(merged.is_string(), "the failed link is reported: {merged}");
+    let (events, released): (i64, i64) = env
+        .hub
+        .db()
+        .read(move |c| {
+            Ok(c.query_row(
+                "SELECT (SELECT COUNT(*) FROM event_log WHERE channel = 'agent.git.merged' \
+                          AND json_extract(payload, '$.commit_hash') = ?1), \
+                        (SELECT COUNT(*) FROM handoff_bindings WHERE released_at IS NOT NULL)",
+                [&merge],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!((events, released), (1, 0));
 }

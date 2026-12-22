@@ -204,13 +204,13 @@ pub(crate) async fn record(ctx: &ToolCtx, channel: &'static str, payload: Value)
 }
 
 /// [`record`], then `then` in the same write transaction with the event's
-/// organization.
-pub(crate) async fn record_with(
+/// organization. Returns what `then` returns.
+pub(crate) async fn record_with<T: Send + 'static>(
     ctx: &ToolCtx,
     channel: &'static str,
     payload: Value,
-    then: impl FnOnce(&mut ua_store::WriteTx<'_>, &str) -> UaResult<()> + Send + 'static,
-) -> UaResult<()> {
+    then: impl FnOnce(&mut ua_store::WriteTx<'_>, &str) -> UaResult<T> + Send + 'static,
+) -> UaResult<T> {
     let by = ctx.caller.label.clone();
     let org = ctx.caller.org_id.clone();
     let row_org = org.clone();
