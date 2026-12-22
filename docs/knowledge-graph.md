@@ -1,9 +1,10 @@
 # Knowledge graph
 
-Status: **design (K0), no code.** Scope: the knowledge layer of track C
-(#2717), task #3142. This document is the review gate for the knowledge layer
-before code lands, in the same way [graph.md](graph.md) was for the graph store.
-A change to a shape it fixes goes through a ruling here first.
+Status: **shipped (K0–K10) on `main`.** Scope: the knowledge layer of track C
+(#2717), task #3142. This document started as the K0 design gate before code
+landed, in the same way [graph.md](graph.md) was for the graph store, and
+remains the ruling reference for the knowledge layer. A change to a shape it
+fixes goes through a ruling here first.
 
 Companions: [graph.md](graph.md) (the store this builds on),
 [memory.md](memory.md) (§4 links and entities, §5 graph leg, §6 context pack),
@@ -19,20 +20,23 @@ predicate, immutable provenance, `[valid_from, valid_to)` validity with
 `shortest_path` and Personalized PageRank (`seed_expand`). Tasks, goals and
 dependencies already live on it (C2a, C2b).
 
-It is not yet a **knowledge** graph. Checked against `main` at `dd75dae0`:
+The original K0 audit against `dd75dae0` found an operational graph without
+entities, facts, world time, an ontology, ingestion, graph retrieval,
+communities, interchange, or quality floors. Checked against `main` at
+`aa549d8b` (after K1–K10):
 
 | A knowledge graph needs | ua today |
 |---|---|
-| Canonical entities (people, projects, services, concepts) with names and aliases | Only domain objects (task, goal, agent, …). Memory has deterministic mention keys (`memory_entities`: task ids, branches, `project:` names, wikilinks; `memory.links.v1`, #3113, backfilled by #3124), but they are strings with no aliases, no class and no merging, and they are not in the graph store. |
-| Entity resolution (one thing, many names) | None. |
-| Facts: subject, predicate, object, with evidence and confidence | Edges have kinds but no predicate vocabulary, no confidence and no evidence span. |
-| World time (when a fact was true) apart from record time (when ua learned it) | One interval. `valid_from` is the assertion time for every non-import write, so "the service moved region in March" cannot be stated in April. |
-| An ontology: classes, predicates, domain and range, cardinality | Closed `CHECK` lists, changed only by a schema part. #3121 is open at low priority. |
-| Ingestion: text in, entities and facts out | None. Vault links are walked from disk on every `vault_query`; memory notes write no edges. |
-| Graph retrieval in recall | The memory graph leg reports `"status": "disabled"` (`crates/ua-memory/src/search.rs`, "memory notes have no topical link graph"). Memory §4's tables exist (`memory_entities`, `memory_links`); §5, the leg that ranks over them, is unbuilt. |
-| Global questions ("what are the main themes across this org?") | No clustering or summaries. |
-| Interchange | No export or import of the graph. |
-| A quality bar | The C1 benchmark measures latency and caps, not answer quality. |
+| Canonical entities (people, projects, services, concepts) with names and aliases | Shipped in K2a/K2b (`graph_nodes(kind='entity')`, `graph_node_aliases`, `kg_entity_upsert`, `kg_entity_get`, `kg_entity_merge`, `kg_entity_unmerge`). Memory's mention keys (`memory_entities`) are projected as `memory_entity` nodes with `refers_to` edges (K5) and pruned on edit/retire/maintenance (`#3166`). |
+| Entity resolution (one thing, many names) | Shipped: deterministic key and exact-alias tiers 1–2 in K2a; tier 3 trigram FTS5 + embedding cosine scoring and tier 4 proposed `same_as` edges in K7 (`ua_graph::resolution`). |
+| Facts: subject, predicate, object, with evidence and confidence | Shipped in K3 (`graph_edges(kind='fact')`, `kg_literals`, `graph_edge_sources`, `kg_fact_assert`, `kg_fact_review`, `kg_facts`). |
+| World time (when a fact was true) apart from record time (when ua learned it) | Shipped in K3: independent `world_from`/`world_to` and `valid_from`/`valid_to` axes, bitemporal invalidation, and `world_at`/`as_of` filters on reads. |
+| An ontology: classes, predicates, domain and range, cardinality | Shipped in K1 (`kg_classes`, `kg_predicates`, built-in core pack, `kg_ontology_get`, `kg_ontology_propose`, `kg_ontology_publish`). |
+| Ingestion: text in, entities and facts out | Shipped in K4 (`kg_ingest` structural extractor, `episode` nodes, hash gate, `#3119` fail-safe, vault `links_to` indexing and disk-outside-tx sync `#3167`) and K7 (optional `kg_model_extract` behind hub + org gates). |
+| Graph retrieval in recall | Shipped: memory §5 graph leg over `memory_entities`/`memory_links` + `refers_to` (K5), plus `kg_search`, `kg_path`, `kg_entity_timeline`, and the `context_pack` facts section (K6). |
+| Global questions ("what are the main themes across this org?") | Shipped in K8 (`ua_graph::communities` deterministic seeded Leiden communities, summaries, and `kg_search mode="global"`). |
+| Interchange | Shipped in K9 (`kg_export` / `kg_import` for JSON-LD with PROV-O, JSONL, Apache Ossie 0.1.1, and Turtle export) and `#3157` (OKF v0.3 Markdown + YAML bundles). |
+| A quality bar | Shipped in `ua kg bench` (`crates/ua-tools/bench/kg/`): deterministic fixture and 100k latency mode covering resolution, leaks, temporal QA, multi-hop QA, and latency (`extraction` bench section remains `not_built`). |
 
 Peers have parts of this. Temporal knowledge-graph memory (Zep / Graphiti)
 separates world time from record time and invalidates facts instead of
@@ -449,10 +453,13 @@ shortest path from a seed and the evidence rows that support every hop.
 Evidence snippets are returned inside the same untrusted fence the context pack
 uses.
 
-Other read tools: `kg_entity_get` (label, aliases, class, facts grouped by
-predicate with both times, evidence counts, neighbours), `kg_entity_timeline`
-(facts ordered by world time), `kg_facts` (filter by subject, predicate,
-object, time), `kg_path` (explainable path between two entities).
+Other read tools: `kg_entity_get` (entity class, class ancestry, label,
+aliases, and keys, plus `resolved_from` when following a merge redirect; facts
+and neighbours are read through `kg_facts`, `kg_entity_timeline`, and
+`graph_neighbors`, and combined on the Control Center `/ui/kg/entities/{id}`
+page), `kg_entity_timeline` (facts ordered by world time), `kg_facts` (filter
+by subject, predicate, object, time), `kg_path` (explainable path between two
+entities).
 
 Shipped in K6 (`ua_graph::retrieval`, tools `kg_search`, `kg_path`,
 `kg_entity_timeline`, plus `context_pack` facts section):
@@ -483,17 +490,19 @@ Shipped in K6 (`ua_graph::retrieval`, tools `kg_search`, `kg_path`,
 
 ### Memory and context pack
 
-- **Memory §5 graph leg** reads the live §4 tables (`memory_entities`,
-  `memory_links`) with memory.md's caps and, once a key is resolved, follows
-  `refers_to` into the entity layer. It joins
-  fusion at a lower weight than the content legs, as memory.md specifies. The
-  `"status": "disabled"` report goes away.
-- **Context pack** (memory §6, entity section from #3113) adds the top facts
-  about the entities in play, with evidence and world time, inside the pack's
-  fence.
-- `vault_query` reads its links from the indexed `vault_note` / `links_to` rows
-  the vault sync mirrored (graph.md C2), never from edges a caller asserted,
-  and from the notes on disk when the index does not match them.
+- **Memory §5 graph leg** (shipped in K5, `#3147`, with mention pruning on
+  edit/retire/maintenance in `#3166`) reads the live §4 tables
+  (`memory_entities`, `memory_links`) with memory.md's caps and, once a key is
+  resolved, follows `refers_to` into the entity layer. It joins fusion at a
+  lower weight than the content legs, as memory.md specifies. The
+  `"status": "disabled"` report is gone.
+- **Context pack** (memory §6, entity section from #3113; facts section
+  shipped in K6) adds the top facts about the entities in play, with evidence
+  and world time, inside the pack's fence.
+- `vault_query` (shipped in K4 Slice 1, `#3146`; updated in `#3167`) reads its
+  links from the indexed `vault_note` / `links_to` rows the vault sync
+  mirrored (graph.md C2), never from edges a caller asserted, and from the
+  notes on disk when the index does not match them.
 
 ## Communities
 
@@ -543,12 +552,14 @@ Everything in graph.md's security model applies. In addition:
 - **Evidence follows its source.** A reader sees a source row only when they
   can read its episode's source. A fact whose sources are all hidden is hidden
   from that reader, even if its endpoints are visible.
-- **Ledger events:** `agent.kg.ontology_published`, `agent.kg.entity_created`,
-  `agent.kg.entity_merged`, `agent.kg.entity_unmerged`,
-  `agent.kg.fact_asserted`, `agent.kg.fact_accepted`,
-  `agent.kg.fact_invalidated`, `agent.kg.episode_ingested`,
-  `agent.kg.communities_rebuilt`. Outside the default organization they carry
-  ids and counts only, never labels or text (graph.md rule).
+- **Ledger events:** `agent.kg.ontology_proposed`,
+  `agent.kg.ontology_published`, `agent.kg.entity_created`,
+  `agent.kg.entity_named`, `agent.kg.entity_merged`,
+  `agent.kg.entity_unmerged`, `agent.kg.fact_asserted`,
+  `agent.kg.fact_accepted`, `agent.kg.fact_invalidated`,
+  `agent.kg.episode_ingested`, `agent.kg.communities_rebuilt`,
+  `agent.kg.imported`. Outside the default organization they carry ids and
+  counts only, never labels or text (graph.md rule).
 - **Bounds.** All reads use graph.md's caps. `kg_search` adds at most 200
   candidates per leg and 50 results. Ingest is limited per call (16 episodes)
   and per organization per hour (configurable).
@@ -634,12 +645,17 @@ Shipped in K9 (`ua_graph::interchange`, tools `kg_export`, `kg_import`):
 
 ## Surfaces
 
-- **MCP tools** (through `Registry::call`, names final in K-slice PRs):
-  `kg_search`, `kg_entity_get`, `kg_entity_timeline`, `kg_facts`, `kg_path`,
-  `kg_fact_assert`, `kg_fact_review`, `kg_entity_merge`, `kg_entity_unmerge`,
-  `kg_ontology_get`, `kg_ontology_propose`, `kg_ontology_publish`,
-  `kg_ingest`, `kg_export`, `kg_import`. Read tools join the profiles that hold
-  `graph_neighbors`; write and review tools follow `graph_edge_assert`.
+- **MCP tools** (all 18 shipped on `main` through `Registry::call`):
+  - Read-only (8): `kg_ontology_get`, `kg_entity_get`, `kg_facts`,
+    `kg_entity_timeline`, `kg_search`, `kg_path`, `kg_review_queue`,
+    `kg_export`.
+  - Write and review (10): `kg_ontology_propose`, `kg_ontology_publish`,
+    `kg_entity_upsert`, `kg_entity_merge`, `kg_entity_unmerge`,
+    `kg_fact_assert`, `kg_fact_review`, `kg_ingest`, `kg_model_extract`,
+    `kg_import`.
+  Read tools join the profiles that hold `graph_neighbors`; write and review
+  tools follow `graph_edge_assert` (`kg_model_extract` is omitted from
+  `OPERATOR_ALLOWED_TOOLS`).
 - **HTTP and the TypeScript SDK** expose the same calls.
 - **Control Center:** an entity page (label, aliases, facts by predicate with a
   timeline, evidence with source links, neighbours), a review queue (proposed
@@ -742,19 +758,19 @@ the C1 benchmark floor is re-run on the PR.
 Each slice is one PR with its own tests, and the ones that touch quality gate
 on `ua kg bench`. Existing tasks are folded in, not duplicated.
 
-| Slice | Scope | Depends on | Gate |
-|---|---|---|---|
-| **K0** | This document. | — | Design read + independent diff read |
-| **K1** | `graph.v4` rebuild; ontology registry with the core pack; `kg_ontology_*` tools (#3121 4a). | K0 | Migration parity, C1 floors, refusal tests |
-| **K2** | Entities, aliases, keys, resolution tiers 1–2, merge and unmerge; `kg_entity_*` tools; `ua kg bench` harness and fixture. | K1 | ER floor, leak tests |
-| **K3** | Facts with predicate, world time, confidence, evidence; literals; invalidation and contradiction routing; `kg_fact_*`, `kg_facts`. | K2 | Temporal QA floor |
-| **K4** | Episodes, structural extractor, `kg_ingest` with hash gate and fail-safe (#3119); memory notes and vault notes as sources; vault `links_to` indexing (graph.md C2). | K3 | Structural extraction floors |
-| **K5** | The memory §5 graph leg over the existing `memory_entities` / `memory_links` tables (#3113, #3124); projection of mention keys as `memory_entity` nodes with `refers_to` to resolved entities. | Leg: none (may start now). Projection: K2 | Memory bench no regression, leak tests |
-| **K6** | `kg_search` (four legs, fusion, `explain`), `kg_path`, context-pack facts section. | K4 | Multi-hop QA floor, latency floor |
-| **K7** | Model extractor (`Extractor` trait, OpenAI-compatible implementation, off by default), proposed-fact review queue; resolution tier 3. | K4 | Model-extraction precision floor, injection tests |
-| **K8** | Communities and summaries; `mode = "global"`. | K6 | Leak tests on summaries |
-| **K9** | Interchange: JSON-LD export and import, JSONL import, Ossie vocabulary export (#3121 4b). | K3 | Round-trip test |
-| **K10** | Control Center entity page, review queue, graph view; TypeScript SDK; `ua kg` CLI. | K6 | UI tests |
+| Slice | Status | Scope | Depends on | Gate |
+|---|---|---|---|---|
+| **K0** | Shipped | This document. | — | Design read + independent diff read |
+| **K1** | Shipped | `graph.v4` rebuild; ontology registry with the core pack; `kg_ontology_*` tools (#3121 4a). | K0 | Migration parity, C1 floors, refusal tests |
+| **K2** | Shipped (K2a/K2b) | Entities, aliases, keys, resolution tiers 1–2, merge and unmerge; `kg_entity_*` tools; `ua kg bench` harness and fixture. | K1 | ER floor, leak tests |
+| **K3** | Shipped | Facts with predicate, world time, confidence, evidence; literals; invalidation and contradiction routing; `kg_fact_*`, `kg_facts`. | K2 | Temporal QA floor |
+| **K4** | Shipped (Slices 1–2) | Episodes, structural extractor, `kg_ingest` with hash gate and fail-safe (#3119); memory notes and vault notes as sources; vault `links_to` indexing (graph.md C2, `#3167`). | K3 | Structural extraction floors |
+| **K5** | Shipped | The memory §5 graph leg over `memory_entities` / `memory_links` (#3113, #3124); projection of mention keys as `memory_entity` nodes with `refers_to` to resolved entities (pruning in `#3166`). | Leg: none. Projection: K2 | Memory bench no regression, leak tests |
+| **K6** | Shipped | `kg_search` (lexical, semantic, PPR, fusion, `explain`), `kg_path`, `kg_entity_timeline`, context-pack facts section; predicate-before-cutoff and latency bench (`#3170`). | K4 | Multi-hop QA floor, latency floor |
+| **K7** | Shipped (Slice 1) | Model extractor (`Extractor` trait, OpenAI-compatible implementation, off by default), `kg_model_extract`, `kg_review_queue`; resolution tiers 3–4. | K4 | Model-extraction precision floor, injection tests |
+| **K8** | Shipped | Communities (seeded Leiden) and summaries; `kg_search` `mode = "global"`. | K6 | Leak tests on summaries |
+| **K9** | Shipped | Interchange: JSON-LD export and import, JSONL import, Ossie vocabulary export (#3121 4b), Turtle export, and OKF v0.3 Markdown+YAML bundles (`#3157`, `#3171`). | K3 | Round-trip test |
+| **K10** | Shipped (Slices 1–2) | `ua kg` CLI, TypeScript SDK, and Control Center `/ui/kg` entity page, review queue, and graph view (`#3152`). | K6 | UI tests |
 
 #3120 (per-link read filtering) has landed (`b6b003b0`); K3 builds on it.
 #3118 (human-promoted canonical memory notes, Memory v2) stays separate from
