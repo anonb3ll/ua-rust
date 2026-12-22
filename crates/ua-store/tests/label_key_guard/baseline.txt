@@ -76,11 +76,10 @@ attribution_predicate ua-tools/src/families/relay/mod.rs 1
 attribution_predicate ua-tools/src/families/runs.rs 1
 attribution_predicate ua-tools/src/policy.rs 2
 
-# caller_label_bind: 12 in 7 files
+# caller_label_bind: 11 in 6 files
 caller_label_bind ua-tools/src/approvals.rs 4
 caller_label_bind ua-tools/src/families/dispatch/tools.rs 1
 caller_label_bind ua-tools/src/families/managed_secrets.rs 1
 caller_label_bind ua-tools/src/families/relay/mod.rs 3
-caller_label_bind ua-tools/src/families/workflows/engine.rs 1
 caller_label_bind ua-tools/src/policy.rs 1
 caller_label_bind ua-tools/src/registry.rs 1

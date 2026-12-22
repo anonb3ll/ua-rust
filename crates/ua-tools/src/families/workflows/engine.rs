@@ -2,37 +2,47 @@
 //! routines.
 //!
 //! A run is a row in `workflow_runs`; every step outcome is a row in
-//! `workflow_checkpoints`. Steps are a dependency graph (`needs`): at each tick
-//! the lowest-index step whose needs are all `done` runs, so a linear
-//! definition still runs in order. A step either calls a tool through the
-//! governed [`Registry::call`] path with the run's caller, or is a local step
-//! whose output is its substituted arguments. A step may also carry an
+//! `workflow_checkpoints`; every state-changing step execution writes a
+//! write-ahead row in `workflow_step_attempts` before calling the tool (G4,
+//! `docs/workflow-graph.md` §5c). Steps are a dependency graph (`needs`): at
+//! each tick the lowest-index step whose needs are all `done` runs, so a
+//! linear definition still runs in order. A step either calls a tool through
+//! the governed [`Registry::call`] path with the run's caller, or is a local
+//! step whose output is its substituted arguments. A step may also carry an
 //! approval gate that must pass before it runs.
 //!
-//! Resuming a run replays nothing: outputs of steps already checkpointed as
-//! `done` are read back into the scope and the ready set is re-derived from
-//! those checkpoints. One executor holds a run at a time (a lease in the run
-//! row); every checkpoint write checks the lease, so an executor whose lease
-//! was taken over records nothing further.
+//! Resuming a run never replays completed steps: outputs of steps already
+//! checkpointed as `done` are read back into the scope and the ready set is
+//! re-derived from those checkpoints. Unsettled state-changing attempts either
+//! replay deterministically with the same idempotency key (Case A) or block
+//! with `step_outcome_unknown` until reconciled via `workflow_step_reconcile`
+//! (Case B). One executor holds a run at a time (a lease in the run row);
+//! every attempt start and checkpoint settle checks the lease, so an executor
+//! whose lease was taken over records nothing further (L30).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{LazyLock, OnceLock};
 
 use regex::Regex;
-use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use ua_core::{Caller, Config, UaError, UaResult};
-use ua_store::{EventInput, WriteTx, ledger};
+use ua_store::workflows::{
+    self as store, AcquireLease, BeginAttempt, CheckpointRow, FinishRun, MarkOutcomeUnknown, NewRun,
+    SettleStep,
+};
 
 use crate::approvals::{self, GateOutcome};
 use crate::hub::Hub;
 use crate::registry::Registry;
 
+pub(crate) use ua_store::workflows::{RunRow, load_run};
+
 /// Tools a reviewed workflow step may name. Excluded on purpose: the
 /// workflow, routine, cycle and langgraph tools (no recursion), the approval
-/// tools (a workflow must not resolve its own gate), destructive deletes and
+/// tools (a workflow must not resolve its own gate), `workflow_step_reconcile`
+/// (a workflow must not reconcile itself), destructive deletes and
 /// repo-mutating git tools. A curated tool that this build does not register
 /// fails the definition at load time; nothing falls back to an ungoverned call.
 pub(crate) const STEP_TOOLS: &[&str] = &[
@@ -66,7 +76,6 @@ pub(crate) const STEP_TOOLS: &[&str] = &[
     "plan_step_retry",
     "plan_update",
     "python_lint_and_format",
-    "review_and_notify",
     "run_cmd",
     "run_cmd_check",
     "security_audit",
@@ -85,7 +94,7 @@ pub(crate) const STEP_TOOLS: &[&str] = &[
 
 pub(crate) const MAX_STEP_RETRIES: u32 = 3;
 /// A step output larger than this cannot be checkpointed.
-const MAX_OUTPUT_BYTES: usize = 1 << 20;
+pub(crate) const MAX_OUTPUT_BYTES: usize = 1 << 20;
 /// Seconds an executor holds a run before another may take it over.
 const LEASE_SECONDS: i64 = 600;
 const MAX_STEPS: usize = 64;
@@ -123,24 +132,26 @@ pub(crate) fn is_ulid(s: &str) -> bool {
 // Definitions
 
 /// One step of a definition.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StepDef {
     pub name: String,
     /// The tool to call; `None` makes a local step whose output is its args.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
+    #[serde(default)]
     pub args: Value,
+    #[serde(default)]
     pub retries: u32,
     /// Approval-queue tool name that must pass before the step runs.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<String>,
     /// Empty means the previous step. Omit it to keep linear resume digests stable.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<String>,
     /// `Some("continue")` lets independent branches finish after this step
     /// fails; the default `stop` is `None` and omitted so linear digests stay
     /// stable.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_failure: Option<String>,
 }
 
@@ -173,19 +184,32 @@ impl StepDef {
 }
 
 /// A workflow definition: loaded from reviewed YAML or built in.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Definition {
     pub name: String,
+    #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
     pub inputs: Vec<String>,
     pub steps: Vec<StepDef>,
 }
 
 impl Definition {
     /// Direct edges, including the implicit edge of a linear step.
-    fn needs(&self, i: usize) -> &[String] {
+    pub(crate) fn needs(&self, i: usize) -> &[String] {
         let explicit = &self.steps[i].needs;
         if explicit.is_empty() && i > 0 { std::slice::from_ref(&self.steps[i - 1].name) } else { explicit }
+    }
+
+    /// Direct dependents of `step_name` (steps whose `self.needs(i)` includes
+    /// `step_name`).
+    pub(crate) fn direct_dependents(&self, step_name: &str) -> Vec<String> {
+        self.steps
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.needs(*i).iter().any(|n| n == step_name))
+            .map(|(_, s)| s.name.clone())
+            .collect()
     }
 
     /// Content digest; a resumed run must find the same definition.
@@ -571,63 +595,6 @@ pub(crate) fn substitute(v: &Value, scope: &Value) -> UaResult<Value> {
 // ---------------------------------------------------------------------------
 // Runs
 
-/// A stored run.
-#[derive(Debug, Clone)]
-pub(crate) struct RunRow {
-    pub run_id: String,
-    pub kind: String,
-    pub name: String,
-    pub definition_digest: String,
-    pub inputs: Map<String, Value>,
-    pub task_id: Option<i64>,
-    pub owner: String,
-    /// Principal id of `owner` recorded by the `workflow_runs.owner>owner_id`
-    /// trigger (slice I5), or `None` for legacy / human-owned runs.
-    pub owner_id: Option<String>,
-    pub owner_profile: String,
-    pub status: String,
-    /// The run's organization: its starter's, or its routine's. Every later
-    /// read and write of the run and its checkpoints is scoped to it.
-    pub org_id: String,
-}
-
-/// A run of `org` by id; another organization's run answers as a missing one.
-pub(crate) fn load_run(conn: &Connection, org: &str, run_id: &str) -> UaResult<Option<RunRow>> {
-    Ok(conn
-        .query_row(
-            "SELECT run_id, kind, name, definition_digest, inputs, task_id, owner, owner_id, owner_profile, status, org_id \
-             FROM workflow_runs WHERE run_id = ?1 AND org_id = ?2",
-            params![run_id, org],
-            |r| {
-                let inputs: String = r.get(4)?;
-                Ok(RunRow {
-                    run_id: r.get(0)?,
-                    kind: r.get(1)?,
-                    name: r.get(2)?,
-                    definition_digest: r.get(3)?,
-                    inputs: serde_json::from_str(&inputs).unwrap_or_default(),
-                    task_id: r.get(5)?,
-                    owner: r.get(6)?,
-                    owner_id: r.get(7)?,
-                    owner_profile: r.get(8)?,
-                    status: r.get(9)?,
-                    org_id: r.get(10)?,
-                })
-            },
-        )
-        .optional()?)
-}
-
-/// Refuse an organization `orgs` does not hold, before anything is written.
-/// Organizations are never deleted, so the check cannot go stale.
-pub(crate) fn require_org(c: &Connection, org: &str) -> UaResult<()> {
-    let known = c.query_row("SELECT 1 FROM orgs WHERE id = ?1", [org], |_| Ok(())).optional()?;
-    if known.is_none() {
-        return Err(UaError::invalid(format!("unknown organization {org:?}; no workflow run was recorded")));
-    }
-    Ok(())
-}
-
 /// Store a new run in organization `org` (the caller's, or for a routine's
 /// fire the routine's). Nothing executes until [`execute`].
 #[allow(clippy::too_many_arguments)]
@@ -641,51 +608,30 @@ pub(crate) async fn create_run(
     inputs: &Map<String, Value>,
     task_id: Option<i64>,
 ) -> UaResult<()> {
-    let (caller, run_id, kind) = (caller.clone(), run_id.to_string(), kind.to_string());
-    let org = org.to_string();
+    let (owner, owner_profile) = (caller.label.clone(), caller.profile.as_str().to_string());
+    let (run_id, kind, org) = (run_id.to_string(), kind.to_string(), org.to_string());
     let (name, digest) = (def.name.clone(), def.digest());
     let definition = serde_json::to_string(def)?;
     let inputs_text = serde_json::to_string(inputs)?;
+    let inputs_sha256 = sha256_hex(&inputs_text);
     hub.db()
         .write_async(move |tx| {
-            require_org(tx, &org)?;
-            let now = ua_core::time::now();
-            tx.execute(
-                "INSERT INTO workflow_runs (org_id, run_id, kind, name, definition_digest, definition, inputs, \
-                 task_id, owner, owner_profile, status, next_step, created_at, updated_at) \
-                 VALUES (?11, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'running', 0, ?10, ?10)",
-                params![
-                    run_id,
-                    kind,
-                    name,
-                    digest,
-                    definition,
-                    inputs_text,
-                    task_id,
-                    caller.label,
-                    caller.profile.as_str(),
-                    now,
-                    org
-                ],
-            )?;
-            // ORG-EVENT-DEFAULT: use the run's organization once org_guard allows it.
-            ledger::append(
+            store::create_run(
                 tx,
-                EventInput::new(
-                    ua_core::DEFAULT_ORG,
-                    "agent.workflow.started",
-                    json!({
-                        "run_id": run_id,
-                        "kind": kind,
-                        "workflow": name,
-                        "task_id": task_id,
-                        "definition_digest": digest,
-                        "inputs_sha256": crate::families::plans::ledger_text(&org, &sha256_hex(&inputs_text)),
-                    }),
-                )
-                .by(crate::approvals::ledger_originator(&org, &caller.label)),
-            )?;
-            Ok(())
+                &NewRun {
+                    org_id: &org,
+                    run_id: &run_id,
+                    kind: &kind,
+                    name: &name,
+                    definition_digest: &digest,
+                    definition: &definition,
+                    inputs_text: &inputs_text,
+                    inputs_sha256: &inputs_sha256,
+                    task_id,
+                    owner: &owner,
+                    owner_profile: &owner_profile,
+                },
+            )
         })
         .await
 }
@@ -696,7 +642,7 @@ pub(crate) struct Report {
     pub run_id: String,
     /// `done`, `failed`, `pending-approval`, `denied`, `indeterminate` or `conflict`.
     pub status: String,
-    /// Refusal code: `resume_in_flight`, `lease_lost`, `approval_denied`, ...
+    /// Refusal code: `resume_in_flight`, `lease_lost`, `approval_denied`, `step_outcome_unknown`, ...
     pub code: Option<String>,
     pub error: Option<String>,
     /// One entry per step that has a checkpoint, in definition order.
@@ -729,51 +675,10 @@ impl Outcome {
     }
 }
 
-struct Checkpoint {
-    step_name: String,
-    tool: Option<String>,
-    status: String,
-    attempts: i64,
-    output: Option<Value>,
-    output_digest: Option<String>,
-    error: Option<String>,
-    approval_id: Option<i64>,
-}
-
-/// The newest checkpoint of each step.
-fn latest_checkpoints(conn: &Connection, org: &str, run_id: &str) -> UaResult<BTreeMap<String, Checkpoint>> {
-    let mut stmt = conn.prepare(
-        "SELECT step_name, tool, status, attempts, output, output_digest, error, approval_id \
-         FROM workflow_checkpoints WHERE run_id = ?1 AND org_id = ?2 ORDER BY seq",
-    )?;
-    let rows = stmt.query_map(params![run_id, org], |r| {
-        let output: Option<String> = r.get(4)?;
-        Ok(Checkpoint {
-            step_name: r.get(0)?,
-            tool: r.get(1)?,
-            status: r.get(2)?,
-            attempts: r.get(3)?,
-            output: output.and_then(|o| serde_json::from_str(&o).ok()),
-            output_digest: r.get(5)?,
-            error: r.get(6)?,
-            approval_id: r.get(7)?,
-        })
-    })?;
-    let mut out = BTreeMap::new();
-    for cp in rows {
-        let cp = cp?;
-        out.insert(cp.step_name.clone(), cp);
-    }
-    Ok(out)
-}
-
-fn step_reports(
-    conn: &Connection,
-    org: &str,
-    run_id: &str,
+fn step_reports_from(
+    latest: &BTreeMap<String, CheckpointRow>,
     def: &Definition,
-) -> UaResult<(Vec<Value>, Map<String, Value>)> {
-    let latest = latest_checkpoints(conn, org, run_id)?;
+) -> (Vec<Value>, Map<String, Value>) {
     let mut steps = Vec::new();
     let mut outputs = Map::new();
     for step in &def.steps {
@@ -796,7 +701,7 @@ fn step_reports(
         }
         steps.push(entry);
     }
-    Ok((steps, outputs))
+    (steps, outputs)
 }
 
 fn lease_deadline() -> String {
@@ -804,12 +709,6 @@ fn lease_deadline() -> String {
         .checked_add(jiff::SignedDuration::from_secs(LEASE_SECONDS))
         .unwrap_or_else(|_| jiff::Timestamp::now());
     ua_core::time::format_ts(ts)
-}
-
-enum Acquire {
-    Held,
-    Finished,
-    Busy,
 }
 
 /// Refuse to run a step of a run in organization `run_org` as a caller of
@@ -829,41 +728,49 @@ pub(crate) fn require_caller_in_run_org(caller: &Caller, run_org: &str) -> UaRes
     )))
 }
 
+/// Inject the deterministic workflow idempotency key (`wf:{run_id}:{step}:{iter}`)
+/// when the tool declares `ToolDef::idempotency_arg` and the substituted args
+/// do not already carry a non-empty string for that field.
+fn prepare_step_args(
+    args: Value,
+    idempotency_arg: Option<&str>,
+    run_id: &str,
+    step_name: &str,
+    iteration: i64,
+) -> (Value, Option<String>) {
+    let Some(arg_name) = idempotency_arg else {
+        return (args, None);
+    };
+    let mut out = args;
+    let existing = out
+        .as_object()
+        .and_then(|m| m.get(arg_name))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(key) = existing {
+        return (out, Some(key));
+    }
+    let key = format!("wf:{run_id}:{step_name}:{iteration}");
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert(arg_name.to_string(), Value::String(key.clone()));
+    }
+    (out, Some(key))
+}
+
 /// Execute (or continue) a run as `caller` until it finishes, fails, is
 /// denied or waits on an approval.
 pub(crate) async fn execute(hub: &Hub, caller: &Caller, run: &RunRow, def: &Definition) -> UaResult<Report> {
     // Before the lease: a refused run is left exactly as it was.
     require_caller_in_run_org(caller, &run.org_id)?;
     let token = new_run_id();
-    let (rid, tok, org) = (run.run_id.clone(), token.clone(), run.org_id.clone());
-    let acquired = hub
-        .db()
-        .write_async(move |tx| {
-            let (status, lease, expires): (String, Option<String>, Option<String>) = tx.query_row(
-                "SELECT status, lease_token, lease_expires_at FROM workflow_runs WHERE run_id = ?1 AND org_id = ?2",
-                params![rid, org],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
-            if status == "done" {
-                return Ok(Acquire::Finished);
-            }
-            let now = ua_core::time::now();
-            let live = lease.is_some() && expires.as_deref().is_some_and(|e| e > now.as_str());
-            if live {
-                return Ok(Acquire::Busy);
-            }
-            tx.execute(
-                "UPDATE workflow_runs SET lease_token = ?2, lease_expires_at = ?3, status = 'running', \
-                 error = NULL, updated_at = ?4 WHERE run_id = ?1 AND org_id = ?5",
-                params![rid, tok, lease_deadline(), now, org],
-            )?;
-            Ok(Acquire::Held)
-        })
-        .await?;
+    let (rid, tok, org, deadline) = (run.run_id.clone(), token.clone(), run.org_id.clone(), lease_deadline());
+    let acquired =
+        hub.db().write_async(move |tx| store::acquire_lease(tx, &org, &rid, &tok, &deadline)).await?;
     match acquired {
-        Acquire::Held => {}
-        Acquire::Finished => return finished_report(hub, run, def, "done", None, true).await,
-        Acquire::Busy => {
+        AcquireLease::Held => {}
+        AcquireLease::Finished => return finished_report(hub, run, def, "done", None, true).await,
+        AcquireLease::Busy => {
             let mut report = finished_report(hub, run, def, "conflict", None, false).await?;
             report.code = Some("resume_in_flight".into());
             report.error = Some("another executor holds this run; try again shortly".into());
@@ -878,15 +785,7 @@ pub(crate) async fn execute(hub: &Hub, caller: &Caller, run: &RunRow, def: &Defi
             let (rid, tok, msg, org) = (run.run_id.clone(), token.clone(), e.to_string(), run.org_id.clone());
             let _ = hub
                 .db()
-                .write_async(move |tx| {
-                    tx.execute(
-                        "UPDATE workflow_runs SET status = 'failed', error = ?3, lease_token = NULL, \
-                         lease_expires_at = NULL, updated_at = ?4 WHERE run_id = ?1 AND lease_token = ?2 \
-                         AND org_id = ?5",
-                        params![rid, tok, msg, ua_core::time::now(), org],
-                    )?;
-                    Ok(())
-                })
+                .write_async(move |tx| store::release_lease_on_error(tx, &org, &rid, &tok, &msg))
                 .await;
             Err(e)
         }
@@ -921,7 +820,13 @@ async fn finished_report(
     duplicate: bool,
 ) -> UaResult<Report> {
     let (rid, d, org) = (run.run_id.clone(), def.clone(), run.org_id.clone());
-    let (steps, outputs) = hub.db().read_async(move |c| step_reports(c, &org, &rid, &d)).await?;
+    let (steps, outputs) = hub
+        .db()
+        .read_async(move |c| {
+            let latest = store::latest_checkpoints(c, &org, &rid)?;
+            Ok(step_reports_from(&latest, &d))
+        })
+        .await?;
     Ok(Report {
         run_id: run.run_id.clone(),
         status: status.into(),
@@ -948,58 +853,61 @@ fn classify(err: &UaError) -> Option<Outcome> {
     }
 }
 
-async fn run_one(hub: &Hub, caller: &Caller, run: &RunRow, step: &StepDef, scope: &Value) -> (Outcome, i64) {
-    let args = match substitute(&step.args, scope) {
-        Ok(a) => a,
-        Err(e) => return (Outcome::Failed(e.to_string()), 0),
-    };
-    if let Some(gate) = &step.gate {
-        // `execute` refused a caller outside the run's organization; check
-        // again where it matters, so the approval below is parked in the
-        // organization its payload binds.
-        if let Err(e) = require_caller_in_run_org(caller, &run.org_id) {
-            return (Outcome::Failed(e.to_string()), 0);
-        }
-        // The payload binds the run's organization, so a pass is never
-        // consumed across organizations.
-        let payload = json!({
-            "org_id": run.org_id,
-            "run_id": run.run_id,
-            "step": step.name,
-            "tool": step.tool,
-            "args_sha256": sha256_hex(&approvals::canonical_payload(&args)),
-        });
-        let (h, c, g) = (hub.clone(), caller.clone(), gate.clone());
-        let gated = hub.db().write_async(move |tx| approvals::gate(tx, h.cfg(), &c, &g, &payload)).await;
-        match gated {
-            Ok(GateOutcome::Pass { .. }) => {}
-            Ok(GateOutcome::Pending { approval_id }) => {
-                return (
-                    Outcome::Pending {
-                        approval_id,
-                        error: format!("waiting on approval {approval_id} for {gate}"),
-                    },
-                    0,
-                );
-            }
-            Ok(GateOutcome::Denied { approval_id, reason }) => {
-                return (
-                    Outcome::Denied {
-                        code: "approval_denied".into(),
-                        error: format!("approval {approval_id} was denied: {}", reason.unwrap_or_default()),
-                    },
-                    0,
-                );
-            }
-            Err(e) => return (Outcome::Failed(e.to_string()), 0),
-        }
+/// Evaluate `step.gate` (if declared) over the pre-injection substituted `args`
+/// so in-flight gated approvals stay valid across idempotency-key injection.
+/// Returns `None` when the step may proceed, or `Some(Outcome)` when stopped.
+async fn evaluate_step_gate(
+    hub: &Hub,
+    caller: &Caller,
+    run: &RunRow,
+    step: &StepDef,
+    args: &Value,
+) -> Option<Outcome> {
+    let gate = step.gate.as_ref()?;
+    // `execute` refused a caller outside the run's organization; check
+    // again where it matters, so the approval below is parked in the
+    // organization its payload binds.
+    if let Err(e) = require_caller_in_run_org(caller, &run.org_id) {
+        return Some(Outcome::Failed(e.to_string()));
+    }
+    // The payload binds the run's organization, so a pass is never
+    // consumed across organizations.
+    let payload = json!({
+        "org_id": run.org_id,
+        "run_id": run.run_id,
+        "step": step.name,
+        "tool": step.tool,
+        "args_sha256": sha256_hex(&approvals::canonical_payload(args)),
+    });
+    let (h, c, g) = (hub.clone(), caller.clone(), gate.clone());
+    let gated = hub.db().write_async(move |tx| approvals::gate(tx, h.cfg(), &c, &g, &payload)).await;
+    match gated {
+        Ok(GateOutcome::Pass { .. }) => None,
+        Ok(GateOutcome::Pending { approval_id }) => Some(Outcome::Pending {
+            approval_id,
+            error: format!("waiting on approval {approval_id} for {gate}"),
+        }),
+        Ok(GateOutcome::Denied { approval_id, reason }) => Some(Outcome::Denied {
+            code: "approval_denied".into(),
+            error: format!("approval {approval_id} was denied: {}", reason.unwrap_or_default()),
+        }),
+        Err(e) => Some(Outcome::Failed(e.to_string())),
+    }
+}
+
+/// Run a local step or read-only tool step (no write-ahead attempt row).
+async fn run_non_mutating(
+    hub: &Hub,
+    caller: &Caller,
+    run: &RunRow,
+    step: &StepDef,
+    args: Value,
+) -> (Outcome, i64) {
+    if let Some(stopped) = evaluate_step_gate(hub, caller, run, step, &args).await {
+        return (stopped, 0);
     }
     let Some(tool) = &step.tool else { return (Outcome::Done(args), 1) };
-    // Only a read-only tool is safe to call again: a mutating tool that
-    // failed may have changed something before it did, so it runs once and a
-    // failure is left `indeterminate` for an operator.
-    let read_only = registry().get(tool).is_some_and(|d| d.read_only);
-    let max_attempts = if read_only { i64::from(step.retries) + 1 } else { 1 };
+    let max_attempts = i64::from(step.retries) + 1;
     let mut attempts = 0;
     let mut last_error = String::new();
     while attempts < max_attempts {
@@ -1026,16 +934,37 @@ async fn run_one(hub: &Hub, caller: &Caller, run: &RunRow, step: &StepDef, scope
             }
         }
     }
-    if read_only {
-        (Outcome::Failed(last_error), attempts)
-    } else {
-        (
-            Outcome::Indeterminate(format!(
-                "{tool} failed and may have changed state before it did; it is not retried automatically. \
-                 Verify its effects, then resume the run: {last_error}"
-            )),
-            attempts,
-        )
+    (Outcome::Failed(last_error), attempts)
+}
+
+/// Run one state-changing tool call (single attempt, never auto-retried).
+async fn run_mutating_call(hub: &Hub, caller: &Caller, tool: &str, final_args: Value) -> (Outcome, i64) {
+    match registry().call(hub, caller, tool, final_args).await {
+        Ok(v) => {
+            let size = serde_json::to_string(&v).map(|s| s.len()).unwrap_or(usize::MAX);
+            if size > MAX_OUTPUT_BYTES {
+                return (
+                    Outcome::Indeterminate(format!(
+                        "{tool} ran but its output ({size} bytes) exceeds the {MAX_OUTPUT_BYTES}-byte \
+                         checkpoint limit; verify its effects before resuming"
+                    )),
+                    1,
+                );
+            }
+            (Outcome::Done(v), 1)
+        }
+        Err(e) => {
+            if let Some(outcome) = classify(&e) {
+                return (outcome, 1);
+            }
+            (
+                Outcome::Indeterminate(format!(
+                    "{tool} failed and may have changed state before it did; it is not retried automatically. \
+                     Verify its effects, then resume or reconcile the run: {e}"
+                )),
+                1,
+            )
+        }
     }
 }
 
@@ -1050,9 +979,11 @@ struct StepCheckpoint<'a> {
     step: &'a StepDef,
     result: &'a (Outcome, i64),
     next_step: i64,
+    attempt_id: Option<i64>,
 }
 
-/// Record one step outcome. Returns false when the lease was lost.
+/// Record one step outcome (lease-fenced Tx 2). Returns false when the lease
+/// was lost without inserting into `workflow_checkpoints` (L30).
 async fn checkpoint(hub: &Hub, caller: &Caller, run: &RunRow, cp: &StepCheckpoint<'_>) -> UaResult<bool> {
     let (outcome, attempts) = (&cp.result.0, cp.result.1);
     let (output, digest) = match outcome {
@@ -1073,62 +1004,96 @@ async fn checkpoint(hub: &Hub, caller: &Caller, run: &RunRow, cp: &StepCheckpoin
     let status = outcome.status();
     let (rid, tok, label) = (run.run_id.clone(), cp.token.to_string(), caller.label.clone());
     let (name, tool, org) = (cp.step.name.clone(), cp.step.tool.clone(), run.org_id.clone());
-    let (idx, next_step) = (cp.idx, cp.next_step);
+    let (idx, next_step, attempt_id, deadline) =
+        (cp.idx as i64, cp.next_step, cp.attempt_id, lease_deadline());
     hub.db()
-        .write_async(move |tx: &mut WriteTx<'_>| {
-            let now = ua_core::time::now();
-            let n = tx.execute(
-                "UPDATE workflow_runs SET updated_at = ?3, lease_expires_at = ?4, next_step = ?5 \
-                 WHERE run_id = ?1 AND lease_token = ?2 AND org_id = ?6",
-                params![rid, tok, now, lease_deadline(), next_step, org],
-            )?;
-            if n == 0 {
-                return Ok(false);
-            }
-            let seq: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM workflow_checkpoints WHERE run_id = ?1 AND org_id = ?2",
-                params![rid, org],
-                |r| r.get(0),
-            )?;
-            tx.execute(
-                "INSERT INTO workflow_checkpoints (org_id, run_id, seq, step_index, step_name, tool, status, \
-                 attempts, output, output_digest, error, approval_id, created_at) \
-                 VALUES (?13, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![
-                    rid,
-                    seq,
-                    idx as i64,
-                    name,
-                    tool,
+        .write_async(move |tx| {
+            store::settle_step(
+                tx,
+                &SettleStep {
+                    org_id: &org,
+                    run_id: &rid,
+                    lease_token: &tok,
+                    lease_expires_at: &deadline,
+                    next_step,
+                    step_index: idx,
+                    step_name: &name,
+                    iteration: 0,
+                    tool: tool.as_deref(),
                     status,
                     attempts,
-                    output,
-                    digest,
-                    error,
+                    output: output.as_deref(),
+                    output_digest: digest.as_deref(),
+                    error: error.as_deref(),
                     approval_id,
-                    now,
-                    org
-                ],
-            )?;
-            // ORG-EVENT-DEFAULT: use the run's organization once org_guard allows it.
-            ledger::append(
-                tx,
-                EventInput::new(
-                    ua_core::DEFAULT_ORG,
-                    "agent.workflow.step",
-                    json!({
-                        "run_id": rid,
-                        "step": name,
-                        "tool": tool,
-                        "status": status,
-                        "attempts": attempts,
-                        "output_digest": digest.as_deref().map(|d| crate::families::plans::ledger_text(&org, d)),
-                        "approval_id": approval_id,
-                    }),
-                )
-                .by(crate::approvals::ledger_originator(&org, &label)),
-            )?;
-            Ok(true)
+                    attempt_id,
+                    originator: &label,
+                },
+            )
+        })
+        .await
+}
+
+struct ResumeState {
+    latest: BTreeMap<String, CheckpointRow>,
+    done: BTreeSet<String>,
+    done_outputs: Map<String, Value>,
+    /// Pre-existing terminal failures (`reconciled_outcome = 'failed'`, or an
+    /// `on_failure: continue` failure/indeterminate step that already has a
+    /// downstream skip or compensating step recorded).
+    terminal_failed: BTreeMap<String, (&'static str, String)>,
+}
+
+async fn load_resume_state(hub: &Hub, run: &RunRow, def: &Definition) -> UaResult<ResumeState> {
+    let (org, rid, def_clone) = (run.org_id.clone(), run.run_id.clone(), def.clone());
+    hub.db()
+        .read_async(move |c| {
+            let latest = store::latest_checkpoints(c, &org, &rid)?;
+            let (_, done_outputs) = step_reports_from(&latest, &def_clone);
+            let done: BTreeSet<String> = done_outputs.keys().cloned().collect();
+            let reconciled_failed = store::reconciled_failed_steps(c, &org, &rid)?;
+
+            let mut terminal_failed: BTreeMap<String, (&'static str, String)> = BTreeMap::new();
+            for step in &def_clone.steps {
+                if done.contains(&step.name) {
+                    continue;
+                }
+                if let Some(note) = reconciled_failed.get(&step.name) {
+                    let err = latest
+                        .get(&step.name)
+                        .and_then(|cp| cp.error.clone())
+                        .unwrap_or_else(|| note.clone());
+                    terminal_failed.insert(step.name.clone(), ("failed", err));
+                    continue;
+                }
+                let cp_status = latest.get(&step.name).map(|cp| cp.status.as_str());
+                let open = store::open_attempt(c, &org, &rid, &step.name, 0)?;
+                let has_failure = matches!(cp_status, Some("failed" | "indeterminate"))
+                    || open
+                        .as_ref()
+                        .is_some_and(|a| matches!(a.status.as_str(), "indeterminate" | "outcome_unknown"));
+                if has_failure && step.continues_on_failure() {
+                    let dependents = def_clone.direct_dependents(&step.name);
+                    if !dependents.is_empty()
+                        && store::has_downstream_skip_or_compensating(c, &org, &rid, &dependents)?
+                    {
+                        let status = if cp_status == Some("indeterminate")
+                            || open.as_ref().is_some_and(|a| a.status != "failed")
+                        {
+                            "indeterminate"
+                        } else {
+                            "failed"
+                        };
+                        let err = latest
+                            .get(&step.name)
+                            .and_then(|cp| cp.error.clone())
+                            .unwrap_or_else(|| format!("step {:?} failed", step.name));
+                        terminal_failed.insert(step.name.clone(), (status, err));
+                    }
+                }
+            }
+
+            Ok(ResumeState { latest, done, done_outputs, terminal_failed })
         })
         .await
 }
@@ -1140,11 +1105,10 @@ async fn run_steps(
     def: &Definition,
     token: &str,
 ) -> UaResult<Report> {
-    let (rid, d, org) = (run.run_id.clone(), def.clone(), run.org_id.clone());
-    let (_, done_outputs) = hub.db().read_async(move |c| step_reports(c, &org, &rid, &d)).await?;
-    let mut done: BTreeSet<String> = done_outputs.keys().cloned().collect();
+    let resume = load_resume_state(hub, run, def).await?;
+    let mut done = resume.done;
     let mut steps_scope = Map::new();
-    for (name, out) in &done_outputs {
+    for (name, out) in &resume.done_outputs {
         steps_scope.insert(name.clone(), as_scope_value(out));
     }
     let mut scope =
@@ -1155,14 +1119,229 @@ async fn run_steps(
     let mut error = None;
     let mut approval_id = None;
     let mut pending_step = None;
-    // Steps that failed in this pass and opted into `on_failure: continue`.
-    // Their dependents are never ready (a need must be `done`), so failed-need
-    // propagation is implicit in the ready set. Resume retries them because
-    // this set is local to the pass.
     let mut failed_this_pass: BTreeSet<String> = BTreeSet::new();
-    while let Some(idx) = next_ready(def, &done, &failed_this_pass) {
+
+    // Terminal-failure precedence (§4 & §5c): initialize final_status/error
+    // from the earliest pre-existing terminal failure so finishing independent
+    // branches can never flip the run back to `done`. If any pre-existing
+    // terminal failure has `on_failure: stop`, halt immediately without
+    // running further steps.
+    let mut stop_immediately = false;
+    for step in &def.steps {
+        if let Some((st, err)) = resume.terminal_failed.get(&step.name) {
+            failed_this_pass.insert(step.name.clone());
+            if final_status == "done" {
+                final_status = *st;
+                error = Some(err.clone());
+            }
+            if !step.continues_on_failure() {
+                stop_immediately = true;
+            }
+        }
+    }
+
+    while !stop_immediately && let Some(idx) = next_ready(def, &done, &failed_this_pass) {
         let step = &def.steps[idx];
-        let result = run_one(hub, caller, run, step, &scope).await;
+        let args = match substitute(&step.args, &scope) {
+            Ok(a) => a,
+            Err(e) => {
+                let result = (Outcome::Failed(e.to_string()), 0);
+                let cp = StepCheckpoint {
+                    token,
+                    idx,
+                    step,
+                    result: &result,
+                    next_step: idx as i64,
+                    attempt_id: None,
+                };
+                if !checkpoint(hub, caller, run, &cp).await? {
+                    return lease_lost_report(hub, run, def).await;
+                }
+                if step.continues_on_failure() {
+                    failed_this_pass.insert(step.name.clone());
+                    if final_status == "done" {
+                        final_status = "failed";
+                        error = Some(e.to_string());
+                    }
+                    continue;
+                }
+                final_status = "failed";
+                error = Some(e.to_string());
+                break;
+            }
+        };
+
+        let tool_meta = step.tool.as_deref().map(|t| {
+            let def = registry().get(t);
+            let read_only = def.is_some_and(|d| d.read_only);
+            let idempotency_arg = def.and_then(|d| d.idempotency_arg);
+            (t, read_only, idempotency_arg)
+        });
+
+        let (result, attempt_id) = match tool_meta {
+            // Local step or read-only tool: no write-ahead attempt row.
+            None | Some((_, true, _)) => (run_non_mutating(hub, caller, run, step, args).await, None),
+            // State-changing tool: two-transaction lease-fenced G4 protocol.
+            Some((tool_name, false, idempotency_arg)) => {
+                let (final_args, idem_key) =
+                    prepare_step_args(args.clone(), idempotency_arg, &run.run_id, &step.name, 0);
+                let args_digest = sha256_hex(&ua_core::canonical::to_string(&final_args));
+                let (org, rid, sname) = (run.org_id.clone(), run.run_id.clone(), step.name.clone());
+                let open =
+                    hub.db().read_async(move |c| store::open_attempt(c, &org, &rid, &sname, 0)).await?;
+
+                let supersede_id = match open {
+                    None => None,
+                    Some(att)
+                        if idempotency_arg.is_some()
+                            && att.status != "outcome_unknown"
+                            && idem_key.is_some()
+                            && att.idempotency_key == idem_key
+                            && att.args_digest == args_digest =>
+                    {
+                        // Case A: deterministic replay with identical key & args.
+                        Some(att.id)
+                    }
+                    Some(att) => {
+                        // Case B: non-idempotent tool, mismatched args_digest,
+                        // or already `outcome_unknown` — fail closed until
+                        // explicitly reconciled via `workflow_step_reconcile`.
+                        let reason = if att.status == "started" {
+                            let msg = if idempotency_arg.is_some() && att.args_digest != args_digest {
+                                format!(
+                                    "step_outcome_unknown: prior attempt of {tool_name} did not settle and \
+                                     its arguments changed before resume; verify its effects and call \
+                                     workflow_step_reconcile before resuming"
+                                )
+                            } else {
+                                format!(
+                                    "step_outcome_unknown: prior attempt of {tool_name} did not settle \
+                                     before crash or lease expiry; verify its effects and call \
+                                     workflow_step_reconcile before resuming"
+                                )
+                            };
+                            let (org, rid, tok, deadline) =
+                                (run.org_id.clone(), run.run_id.clone(), token.to_string(), lease_deadline());
+                            let (sname, tname, label, err_copy) =
+                                (step.name.clone(), tool_name.to_string(), caller.label.clone(), msg.clone());
+                            let marked = hub
+                                .db()
+                                .write_async(move |tx| {
+                                    store::mark_attempt_outcome_unknown(
+                                        tx,
+                                        &MarkOutcomeUnknown {
+                                            org_id: &org,
+                                            run_id: &rid,
+                                            lease_token: &tok,
+                                            lease_expires_at: &deadline,
+                                            next_step: idx as i64,
+                                            step_index: idx as i64,
+                                            step_name: &sname,
+                                            iteration: 0,
+                                            tool: &tname,
+                                            attempts: att.attempt,
+                                            attempt_id: att.id,
+                                            error: &err_copy,
+                                            originator: &label,
+                                        },
+                                    )
+                                })
+                                .await?;
+                            if !marked {
+                                return lease_lost_report(hub, run, def).await;
+                            }
+                            msg
+                        } else {
+                            resume.latest.get(&step.name).and_then(|cp| cp.error.clone()).unwrap_or_else(
+                                || {
+                                    format!(
+                                        "step_outcome_unknown: step {:?} ({tool_name}) has an unresolved \
+                                         {:?} attempt; call workflow_step_reconcile before resuming",
+                                        step.name, att.status
+                                    )
+                                },
+                            )
+                        };
+                        final_status = "indeterminate";
+                        code = Some("step_outcome_unknown".into());
+                        error = Some(reason);
+                        break;
+                    }
+                };
+
+                // Approval gate runs BEFORE Tx 1 so pending/denied gates never
+                // create an `outcome_unknown` blocker, and Case A replay after
+                // a consumed one-time pass parks a fresh approval.
+                if let Some(stopped) = evaluate_step_gate(hub, caller, run, step, &args).await {
+                    let result = (stopped, 0);
+                    let cp = StepCheckpoint {
+                        token,
+                        idx,
+                        step,
+                        result: &result,
+                        next_step: idx as i64,
+                        attempt_id: None,
+                    };
+                    if !checkpoint(hub, caller, run, &cp).await? {
+                        return lease_lost_report(hub, run, def).await;
+                    }
+                    match result.0 {
+                        Outcome::Pending { approval_id: id, error: e } => {
+                            final_status = "pending-approval";
+                            approval_id = Some(id);
+                            pending_step = Some(step.name.clone());
+                            error = Some(e);
+                        }
+                        Outcome::Denied { code: c, error: e } => {
+                            final_status = "denied";
+                            code = Some(c);
+                            error = Some(e);
+                        }
+                        Outcome::Failed(e) | Outcome::Indeterminate(e) => {
+                            final_status = "failed";
+                            error = Some(e);
+                        }
+                        Outcome::Done(_) => {}
+                    }
+                    break;
+                }
+
+                // Tx 1: write-ahead attempt row (lease-fenced, superseding any
+                // prior Case A attempt atomically).
+                let (org, rid, tok, deadline) =
+                    (run.org_id.clone(), run.run_id.clone(), token.to_string(), lease_deadline());
+                let (sname, tname, key_copy, digest_copy) =
+                    (step.name.clone(), tool_name.to_string(), idem_key.clone(), args_digest.clone());
+                let began = hub
+                    .db()
+                    .write_async(move |tx| {
+                        store::begin_step_attempt(
+                            tx,
+                            &BeginAttempt {
+                                org_id: &org,
+                                run_id: &rid,
+                                lease_token: &tok,
+                                lease_expires_at: &deadline,
+                                step_name: &sname,
+                                iteration: 0,
+                                tool: &tname,
+                                idempotency_key: key_copy.as_deref(),
+                                args_digest: &digest_copy,
+                                supersede_attempt_id: supersede_id,
+                            },
+                        )
+                    })
+                    .await?;
+                let Some(aid) = began else {
+                    return lease_lost_report(hub, run, def).await;
+                };
+
+                // Execute the tool call, then settle in Tx 2 below.
+                let res = run_mutating_call(hub, caller, tool_name, final_args).await;
+                (res, Some(aid))
+            }
+        };
+
         let next_step = if matches!(result.0, Outcome::Done(_)) {
             let mut done_after = done.clone();
             done_after.insert(step.name.clone());
@@ -1170,12 +1349,9 @@ async fn run_steps(
         } else {
             idx as i64
         };
-        let cp = StepCheckpoint { token, idx, step, result: &result, next_step };
+        let cp = StepCheckpoint { token, idx, step, result: &result, next_step, attempt_id };
         if !checkpoint(hub, caller, run, &cp).await? {
-            let mut report = finished_report(hub, run, def, "conflict", None, false).await?;
-            report.code = Some("lease_lost".into());
-            report.error = Some("this executor's lease expired and another took the run over".into());
-            return Ok(report);
+            return lease_lost_report(hub, run, def).await;
         }
         match result.0 {
             Outcome::Done(v) => {
@@ -1230,38 +1406,33 @@ async fn run_steps(
     let released = hub
         .db()
         .write_async(move |tx| {
-            let now = ua_core::time::now();
-            let n = tx.execute(
-                "UPDATE workflow_runs SET status = ?3, error = ?4, lease_token = NULL, lease_expires_at = NULL, \
-                 updated_at = ?5, completed_at = CASE WHEN ?3 = 'done' THEN ?5 ELSE completed_at END \
-                 WHERE run_id = ?1 AND lease_token = ?2 AND org_id = ?6",
-                params![rid, tok, st, err, now, org],
-            )?;
-            if n == 0 {
-                return Ok(false);
-            }
-            // ORG-EVENT-DEFAULT: use the run's organization once org_guard allows it.
-            ledger::append(
+            store::finish_run(
                 tx,
-                EventInput::new(
-                    ua_core::DEFAULT_ORG,
-                    "agent.workflow.finished",
-                    json!({ "run_id": rid, "status": st }),
-                )
-                .by(crate::approvals::ledger_originator(&org, &label)),
-            )?;
-            Ok(true)
+                &FinishRun {
+                    org_id: &org,
+                    run_id: &rid,
+                    lease_token: &tok,
+                    status: st,
+                    error: err.as_deref(),
+                    originator: &label,
+                },
+            )
         })
         .await?;
     if !released {
-        let mut report = finished_report(hub, run, def, "conflict", None, false).await?;
-        report.code = Some("lease_lost".into());
-        return Ok(report);
+        return lease_lost_report(hub, run, def).await;
     }
     let mut report = finished_report(hub, run, def, final_status, error, false).await?;
     report.code = code;
     report.approval_id = approval_id;
     report.pending_step = pending_step;
+    Ok(report)
+}
+
+async fn lease_lost_report(hub: &Hub, run: &RunRow, def: &Definition) -> UaResult<Report> {
+    let mut report = finished_report(hub, run, def, "conflict", None, false).await?;
+    report.code = Some("lease_lost".into());
+    report.error = Some("this executor's lease expired and another took the run over".into());
     Ok(report)
 }
 
@@ -1272,6 +1443,43 @@ fn as_scope_value(v: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn step_tools_are_all_registered_and_exclude_reconcile() {
+        let reg = registry();
+        assert!(
+            !STEP_TOOLS.contains(&"workflow_step_reconcile"),
+            "workflow_step_reconcile must never be callable as a workflow step"
+        );
+        assert!(!STEP_TOOLS.contains(&"review_and_notify"), "stale review_and_notify must stay removed");
+        for tool in STEP_TOOLS {
+            assert!(reg.get(tool).is_some(), "curated step tool {tool:?} is not registered");
+        }
+    }
+
+    #[test]
+    fn declared_idempotency_args_exist_in_schemas_and_are_mutating() {
+        let reg = registry();
+        let mut declared: Vec<&str> = Vec::new();
+        for def in reg.all() {
+            if let Some(arg) = def.idempotency_arg {
+                assert!(!def.read_only, "read-only tool {:?} must not declare idempotency_arg", def.name);
+                let props = def
+                    .input_schema
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .unwrap_or_else(|| panic!("tool {:?} schema missing properties", def.name));
+                assert!(
+                    props.contains_key(arg),
+                    "tool {:?} declares idempotency_arg={arg:?} missing from input_schema",
+                    def.name
+                );
+                declared.push(def.name);
+            }
+        }
+        declared.sort();
+        assert_eq!(declared, vec!["delegate", "memory_save", "task_add", "task_update"]);
+    }
 
     #[test]
     fn substitution_keeps_types_and_interpolates() {
@@ -1442,8 +1650,7 @@ steps:
         assert_eq!(before, after);
 
         // The step itself refuses too, should a future path skip `execute`.
-        let scope = json!({ "inputs": {}, "steps": {} });
-        let (outcome, _) = run_one(&hub, &caller, &run, &def.steps[0], &scope).await;
+        let (outcome, _) = run_non_mutating(&hub, &caller, &run, &def.steps[0], json!({})).await;
         let Outcome::Failed(m) = outcome else { panic!("the step should fail") };
         assert!(m.contains("refusing to run it"), "{m}");
         assert_eq!(count("SELECT COUNT(*) FROM approvals").unwrap(), 0);

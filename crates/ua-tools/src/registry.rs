@@ -71,6 +71,11 @@ pub struct ToolDef {
     pub input_schema: Value,
     /// True when the tool never changes state.
     pub read_only: bool,
+    /// Optional argument name that enforces same-transaction idempotency for
+    /// this mutating tool (`docs/workflow-graph.md` §5c). Only set on tools
+    /// whose idempotency check and key insert run in the same `WriteTx` as
+    /// the domain mutation.
+    pub idempotency_arg: Option<&'static str>,
     /// True when the tool always needs a one-time human approval, whatever
     /// the configuration says (merges, deletes, restarts).
     pub always_gated: bool,
@@ -163,6 +168,13 @@ impl ToolDef {
 
     pub fn read_only(mut self) -> Self {
         self.read_only = true;
+        self
+    }
+
+    /// Declare the argument name that provides same-transaction idempotency
+    /// for this mutating tool (see [`ToolDef::idempotency_arg`]).
+    pub fn idempotency_arg(mut self, arg: &'static str) -> Self {
+        self.idempotency_arg = Some(arg);
         self
     }
 
@@ -290,6 +302,7 @@ where
         family: "core",
         input_schema: schema,
         read_only: false,
+        idempotency_arg: None,
         always_gated: false,
         never_gated: false,
         gates_in_handler: false,

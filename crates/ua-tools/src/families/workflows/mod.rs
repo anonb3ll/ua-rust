@@ -179,6 +179,24 @@ pub struct RunArgs {
     pub closure: Option<Value>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReconcileStepArgs {
+    /// Workflow run id containing the unresolved attempt.
+    pub run_id: String,
+    /// Step name with an open (`started`, `outcome_unknown`, or `indeterminate`) attempt.
+    pub step_name: String,
+    /// 0-based step iteration (default 0).
+    #[serde(default)]
+    pub iteration: u32,
+    /// Verified outcome: `"done"`, `"failed"`, or `"not_run"`.
+    pub outcome: String,
+    /// Non-empty explanation (1-500 chars) of how the step's external effects were verified.
+    pub note: String,
+    /// Optional JSON output for the step (allowed only when `outcome == "done"`, at most 1 MiB).
+    pub output: Option<Value>,
+}
+
 /// Public shape of a workflow run.
 pub(crate) fn report_json(workflow: &str, report: &engine::Report, resumed: bool) -> Value {
     let mut out = json!({
@@ -359,6 +377,159 @@ pub(crate) async fn run_as(
     engine::execute(hub, caller, &run, &def).await
 }
 
+async fn workflow_step_reconcile(ctx: ToolCtx, a: ReconcileStepArgs) -> UaResult<Value> {
+    let Some(caller_label) = ua_org::authz::verified_label(&ctx.caller) else {
+        return Err(UaError::denied(
+            "identity_required",
+            "a verified caller is required to reconcile a workflow step",
+        ));
+    };
+    let run_id = a.run_id.trim().to_string();
+    if run_id.is_empty() {
+        return Err(UaError::invalid("run_id must not be empty"));
+    }
+    let step_name = a.step_name.trim().to_string();
+    if step_name.is_empty() {
+        return Err(UaError::invalid("step_name must not be empty"));
+    }
+    if !matches!(a.outcome.as_str(), "done" | "failed" | "not_run") {
+        return Err(UaError::invalid(format!(
+            "outcome must be \"done\", \"failed\", or \"not_run\", got {:?}",
+            a.outcome
+        )));
+    }
+    let note = a.note.trim().to_string();
+    let note_len = note.chars().count();
+    if note_len == 0 || note_len > 500 {
+        return Err(UaError::invalid("note must be 1 to 500 characters"));
+    }
+    let (output_text, output_digest) = match &a.output {
+        Some(v) => {
+            if a.outcome != "done" {
+                return Err(UaError::invalid("output is only allowed when outcome is \"done\""));
+            }
+            let text = serde_json::to_string(v)?;
+            if text.len() > engine::MAX_OUTPUT_BYTES {
+                return Err(UaError::invalid(format!(
+                    "output ({} bytes) exceeds the {}-byte checkpoint limit",
+                    text.len(),
+                    engine::MAX_OUTPUT_BYTES
+                )));
+            }
+            let digest = engine::sha256_hex(&text);
+            (Some(text), Some(digest))
+        }
+        None => (None, None),
+    };
+
+    let caller_id = caller_agent_id(&ctx.hub, &ctx.caller, caller_label).await?;
+    let (reconciled_by_kind, reconciled_by_id) = match ctx.caller.principal() {
+        Some((kind, id)) => (Some(kind.as_str().to_string()), Some(id.to_string())),
+        None => match &caller_id {
+            Some(aid) => (Some("agent".to_string()), Some(aid.clone())),
+            None => (None, None),
+        },
+    };
+    let caller_label = caller_label.to_string();
+    let caller = ctx.caller.clone();
+    let cfg = ctx.hub.cfg().clone();
+    let org = caller.org_id.clone();
+    let iteration = i64::from(a.iteration);
+    let outcome = a.outcome.clone();
+
+    let result = ctx
+        .hub
+        .db()
+        .write_async(move |tx| {
+            let run = ua_store::workflows::load_run(tx, &org, &run_id)?
+                .ok_or_else(|| UaError::not_found(format!("no workflow run {run_id:?}")))?;
+            let is_owner = crate::families::agents::names_agent(
+                &run.owner,
+                run.owner_id.as_deref(),
+                &caller_label,
+                caller_id.as_deref(),
+            );
+            let is_org_op = ua_org::authz::holds_org_operator(tx, &cfg, &caller, &org)?;
+            if !is_owner && !is_org_op {
+                return Err(UaError::denied(
+                    "not_run_owner",
+                    format!(
+                        "run {} belongs to {:?}; only its owner or an organization operator may reconcile it",
+                        run.run_id, run.owner
+                    ),
+                ));
+            }
+            let now = ua_core::time::now();
+            if ua_store::workflows::lease_is_live(
+                run.lease_token.as_deref(),
+                run.lease_expires_at.as_deref(),
+                &now,
+            ) {
+                return Err(UaError::conflict_code(
+                    "resume_in_flight",
+                    "cannot reconcile a workflow step while an executor holds a live lease on the run",
+                ));
+            }
+            let attempt = ua_store::workflows::open_attempt(tx, &org, &run_id, &step_name, iteration)?
+                .ok_or_else(|| {
+                    UaError::conflict_code(
+                        "not_reconcilable",
+                        format!(
+                            "run {run_id} step {step_name:?} iteration {iteration} has no open attempt to reconcile"
+                        ),
+                    )
+                })?;
+
+            let parsed_def: Option<engine::Definition> = serde_json::from_str(&run.definition).ok();
+            let (step_index, dependents) = match &parsed_def {
+                Some(def) => {
+                    let idx = def.steps.iter().position(|s| s.name == step_name).unwrap_or(0) as i64;
+                    (idx, def.direct_dependents(&step_name))
+                }
+                None => (0, Vec::new()),
+            };
+            if !dependents.is_empty()
+                && outcome != "failed"
+                && ua_store::workflows::has_downstream_skip_or_compensating(tx, &org, &run_id, &dependents)?
+            {
+                return Err(UaError::conflict(format!(
+                    "step {step_name:?} already has downstream skips or compensating steps recorded; only outcome=\"failed\" is allowed"
+                )));
+            }
+
+            ua_store::workflows::reconcile_step_attempt(
+                tx,
+                &attempt,
+                &ua_store::workflows::ReconcileInput {
+                    org_id: &org,
+                    run_id: &run_id,
+                    step_name: &step_name,
+                    iteration,
+                    step_index,
+                    outcome: &outcome,
+                    note: &note,
+                    output: output_text.as_deref(),
+                    output_digest: output_digest.as_deref(),
+                    reconciled_by: &caller_label,
+                    reconciled_by_kind: reconciled_by_kind.as_deref(),
+                    reconciled_by_id: reconciled_by_id.as_deref(),
+                },
+            )
+        })
+        .await?;
+
+    Ok(json!({
+        "run_id": result.run_id,
+        "step_name": result.step_name,
+        "iteration": result.iteration,
+        "attempt": result.attempt,
+        "previous_status": result.previous_status,
+        "outcome": result.outcome,
+        "checkpoint_seq": result.checkpoint_seq,
+        "note": a.note.trim(),
+    }))
+}
+
 pub fn register(r: &mut Registry) {
     r.add(
         tool(
@@ -385,6 +556,19 @@ pub fn register(r: &mut Registry) {
             workflow_run,
         )
         .handler_may_gate(crate::HandlerGate::Always)
+        .family("workflows"),
+    );
+    r.add(
+        tool(
+            "workflow_step_reconcile",
+            "Reconcile an unresolved state-changing workflow step attempt (`started`, `outcome_unknown`, or \
+             `indeterminate`) after verifying its external effects. Requires the run owner or an organization \
+             operator and no live lease on the run. `outcome` is `done` (records a done checkpoint with \
+             optional `output`), `failed` (records a terminal failed checkpoint that is never retried on \
+             resume), or `not_run` (allows the next resume to start a fresh attempt). Returns {run_id, \
+             step_name, iteration, attempt, previous_status, outcome, checkpoint_seq, note}.",
+            workflow_step_reconcile,
+        )
         .family("workflows"),
     );
     langgraph::register(r);

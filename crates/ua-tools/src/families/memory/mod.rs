@@ -267,7 +267,8 @@ fn register_save(r: &mut Registry) {
              history. Returns {id, created, revision}.",
             save,
         )
-        .family("memory"),
+        .family("memory")
+        .idempotency_arg("idempotency_key"),
     );
 }
 

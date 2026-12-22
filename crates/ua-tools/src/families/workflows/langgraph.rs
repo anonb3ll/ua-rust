@@ -260,7 +260,9 @@ fn classify(report: &Report) -> (&'static str, &'static str, Option<String>) {
             ("denied", "run_denied", Some(report.code.clone().unwrap_or_else(|| "policy_denied".into())))
         }
         "conflict" => ("conflict", "run_conflict", report.code.clone()),
-        "indeterminate" => ("failed", "run_failed", Some("run_error".into())),
+        "indeterminate" => {
+            ("failed", "run_failed", Some(report.code.clone().unwrap_or_else(|| "run_error".into())))
+        }
         _ => ("failed", "run_failed", Some("gateway_failed".into())),
     }
 }

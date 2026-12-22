@@ -127,7 +127,8 @@ pub fn register(r: &mut Registry) {
             "Add a task (or a subtask with parent_id). Returns {id}.",
             |ctx: ToolCtx, a: AddArgs| async move { add(ctx, a).await },
         )
-        .family("tasks"),
+        .family("tasks")
+        .idempotency_arg("idempotency_key"),
     );
     r.add(
         tool(
@@ -136,7 +137,8 @@ pub fn register(r: &mut Registry) {
              Returns the full updated task row.",
             |ctx: ToolCtx, a: UpdateArgs| async move { update(ctx, a).await },
         )
-        .family("tasks"),
+        .family("tasks")
+        .idempotency_arg("idempotency_key"),
     );
     r.add(
         tool(

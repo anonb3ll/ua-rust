@@ -982,9 +982,10 @@ async fn a_fire_whose_start_was_not_recorded_runs_once_at_the_next_start() {
     assert_eq!(runs(), 1);
 }
 
-/// Regression tests for task #2952:
-/// 1. Non-default org workflow ledger writes redact `originator`,
-///    `inputs_sha256`, and `output_digest` in `DEFAULT_ORG`'s `event_log`.
+/// Regression tests for task #2952 / #3224:
+/// 1. Non-default org workflow ledger writes land in the run's own
+///    organization partition (`org_id = 'org-b'`, zero rows in `DEFAULT_ORG`)
+///    with unredacted `originator`, `inputs_sha256`, and `output_digest`.
 /// 2. `langgraph_run` refuses to start when the task's claim lease has expired
 ///    (`stale_authority`) without creating a `workflow_runs` row.
 #[tokio::test]
@@ -1006,8 +1007,8 @@ async fn non_default_org_workflow_events_are_redacted_and_expired_claim_refuses_
         })
         .unwrap();
 
-    // 1. Run workflow as a non-default org caller: ledger events in DEFAULT_ORG
-    //    must redact originator, inputs_sha256, and output_digest.
+    // 1. Run workflow as a non-default org caller: ledger events land strictly
+    //    in `org-b`'s partition with zero leakage into `DEFAULT_ORG`.
     let mut org_b_caller = agent("orgb-secret-worker");
     org_b_caller.org_id = "org-b".into();
     let run = h
@@ -1016,35 +1017,41 @@ async fn non_default_org_workflow_events_are_redacted_and_expired_claim_refuses_
     assert_eq!(run["status"], "done", "{run}");
     let run_id = run["run_id"].as_str().unwrap().to_string();
 
-    let rows: Vec<(String, Option<String>, Value)> = h
+    let rows: Vec<(String, String, Option<String>, Value)> = h
         .hub
         .db()
         .read(|c| {
             let mut stmt = c.prepare(
-                "SELECT channel, originator, payload FROM event_log \
+                "SELECT org_id, channel, originator, payload FROM event_log \
                  WHERE channel IN ('agent.workflow.started', 'agent.workflow.step', 'agent.workflow.finished') \
                  ORDER BY seq ASC",
             )?;
             let out = stmt
                 .query_map([], |r| {
-                    let ch: String = r.get(0)?;
-                    let orig: Option<String> = r.get(1)?;
-                    let payload: String = r.get(2)?;
-                    Ok((ch, orig, serde_json::from_str::<Value>(&payload).unwrap()))
+                    let org: String = r.get(0)?;
+                    let ch: String = r.get(1)?;
+                    let orig: Option<String> = r.get(2)?;
+                    let payload: String = r.get(3)?;
+                    Ok((org, ch, orig, serde_json::from_str::<Value>(&payload).unwrap()))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(out)
         })
         .unwrap();
-    let org_b_events: Vec<_> = rows.iter().filter(|(_, _, p)| p["run_id"] == run_id).collect();
+    let org_b_events: Vec<_> = rows.iter().filter(|(_, _, _, p)| p["run_id"] == run_id).collect();
     assert_eq!(org_b_events.len(), 3, "expected started/step/finished: {org_b_events:?}");
-    for (ch, orig, payload) in &org_b_events {
-        assert_eq!(orig.as_deref(), Some("system"), "{ch} leaked non-default org originator: {orig:?}");
+    for (event_org, ch, orig, payload) in &org_b_events {
+        assert_eq!(event_org, "org-b", "{ch} leaked into wrong org partition: {event_org}");
+        assert_eq!(
+            orig.as_deref(),
+            Some("orgb-secret-worker"),
+            "{ch} should attribute acting caller inside org-b: {orig:?}"
+        );
         if ch == "agent.workflow.started" {
-            assert_eq!(payload["inputs_sha256"], Value::Null, "{ch} leaked inputs_sha256: {payload}");
+            assert!(payload["inputs_sha256"].is_string(), "{ch} missing inputs_sha256: {payload}");
         }
         if ch == "agent.workflow.step" {
-            assert_eq!(payload["output_digest"], Value::Null, "{ch} leaked output_digest: {payload}");
+            assert!(payload["output_digest"].is_string(), "{ch} missing output_digest: {payload}");
         }
     }
 
