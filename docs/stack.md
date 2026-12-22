@@ -33,7 +33,7 @@ were considered and are not used are under [Planned or not adopted](#planned-or-
 | Config | figment 0.10 (defaults → TOML → `UA_*` env) | confique 0.4 | Layered with source-aware errors. |
 | Secrets in memory | secrecy 0.10 | — | Redacted `Debug`, zeroized on drop. |
 | `.env` | dotenvy 0.15 | — | Local development only. |
-| Logging | tracing + tracing-subscriber | — | Plain-text output. There is no JSON layer and no OpenTelemetry export. |
+| Logging | tracing + tracing-subscriber | — | Plain-text output. There is no JSON layer. Trace export is behind the `otel` cargo feature (off by default; see [telemetry.md](telemetry.md)). |
 | Git | The `git` CLI, run through the workspace command runner | gix 0.90, git2 0.21 | gix cannot yet remove worktrees or run merges. |
 | HTTP client | reqwest 0.13 (rustls) | ureq 3 | rustls is now the default backend. |
 | Content extraction | dom_smoothie 0.19 + htmd 0.6 | trafilatura 0.6 | Readability-style main content, then Markdown. dom_smoothie is behind the `readability` cargo feature (on by default); without it the whole page is converted and results say `extraction: "full-page"`. |
@@ -64,7 +64,6 @@ workspace crate today. Treat each as a candidate, not a decision.
 | Tool argument validation | jsonschema | Arguments are typed structs that reject unknown fields. |
 | TUI | ratatui + crossterm | No terminal UI exists. |
 | CLI completions | clap_complete | |
-| Telemetry | OpenTelemetry export behind an `otel` feature | |
 | File watching | notify + notify-debouncer-full | |
 | LLM providers | An `LlmProvider` trait over genai | |
 | Git reads | gix | Reads and writes both use the `git` CLI. |

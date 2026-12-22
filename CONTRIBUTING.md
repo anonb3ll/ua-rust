@@ -81,7 +81,8 @@ are folded into `CHANGELOG.md` only when a release is cut
 `.github/workflows/ci.yml` for one exact commit on Google Cloud Build and posts
 the results as GitHub commit statuses. GitHub Actions is the CI: its minutes
 are free for this public repository, it runs the macOS dispatch job, and its
-`vocab`, `check` and `dispatch-macos` runs are what the merge gate requires.
+`vocab`, `check`, `check-shards` (the workspace tests) and `dispatch-macos` runs
+are what the merge gate and a release require.
 Cloud Build costs $0.0156 a minute for the same work, so it is **not** run for
 a normal landing - it is the fallback for when Actions is unavailable, about
 $0.25 a run.
