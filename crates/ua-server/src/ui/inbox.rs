@@ -145,7 +145,17 @@ pub async fn detail(ui: Ui, Path(id): Path<i64>) -> Response {
             return render(crate::api::status_for(&e), page);
         }
     };
-    let value = serde_json::to_value(&row).unwrap_or(Value::Null);
+    let cfg = ui.state.hub.cfg().clone();
+    let mut row = row;
+    let expired = ua_tools::approvals::stamp_pass_expiry(&cfg, &mut row);
+    let mut value = serde_json::to_value(&row).unwrap_or(Value::Null);
+    // The stored status stays `approved`. The page matches the inbox, which
+    // lists a pass past its TTL as expired and offers no revoke.
+    if expired {
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("status".into(), json!("expired"));
+        }
+    }
     let page = ApprovalPage {
         page: ui.page("inbox", format!("Approval #{id}"), None),
         a: ApprovalView::from(&value),

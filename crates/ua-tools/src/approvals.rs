@@ -887,6 +887,19 @@ pub fn get(conn: &rusqlite::Connection, org: &str, id: i64) -> UaResult<Approval
     Ok(row)
 }
 
+/// Set `expires_at` on an approved pass and report whether it is past its TTL.
+/// The stored status stays `approved`; a page labels the pass expired from
+/// the bool. [`row_to_approval`] leaves `expires_at` empty because the list
+/// path stamps it only after splitting live passes from expired ones.
+pub fn stamp_pass_expiry(cfg: &Config, row: &mut ApprovalRow) -> bool {
+    if row.status != "approved" {
+        return false;
+    }
+    let resolved = row.resolved_at.as_deref();
+    row.expires_at = pass_expires_at(cfg, resolved);
+    pass_expired(cfg, resolved)
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PendingArgs {

@@ -22,7 +22,7 @@ mod inbox;
 mod kg;
 mod memory;
 mod runs;
-pub(super) mod work;
+mod work;
 
 use std::collections::HashMap;
 
