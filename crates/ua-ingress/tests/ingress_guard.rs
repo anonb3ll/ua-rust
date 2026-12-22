@@ -78,11 +78,11 @@ const BASELINE: &[(&str, &str, usize)] = &[
     // v6_kind}` (which judge publication, not reachability, but have the
     // same shape).
     ("ua-tools", "address_classifier", 4),
-    // Loopback URL hosts in `slack.rs` (2), `zulip.rs` (2),
+    // Loopback URL hosts in `slack.rs` (2),
     // `github/client.rs` (2) and `harness_config/policy.rs` (2); loopback
     // bind or host checks in `observability.rs` (2) and `vault/obsidian.rs`
     // (1).
-    ("ua-tools", "inline_address_check", 11),
+    ("ua-tools", "inline_address_check", 9),
     // `mcp::gateway` (`web::http_client`, `github::client`,
     // `vault::obsidian` and `notify` are gone: their consumers use
     // `Outbound`).
@@ -418,7 +418,7 @@ fn each_category_is_caught() {
         ("const S: &str = r#\"CREATE TABLE \"github_delivery_bodies\" (x)\"#;", "delivery_table"),
         ("const S: &str = \"CREATE TABLE IF NOT EXISTS\n    slack_seen_deliveries (x)\";", "delivery_table"),
         // Under another name: by a name mark, or by a column.
-        ("const S: &str = \"CREATE TABLE zulip_webhook_log (id TEXT)\";", "delivery_table"),
+        ("const S: &str = \"CREATE TABLE chat_webhook_log (id TEXT)\";", "delivery_table"),
         ("const S: &str = \"CREATE TABLE inbound_replays (id TEXT)\";", "delivery_table"),
         (
             "const S: &str = \"CREATE TABLE IF NOT EXISTS chat_inbox (\n    team TEXT,\n    event_id TEXT NOT NULL,\n    PRIMARY KEY (team, event_id)\n)\";",

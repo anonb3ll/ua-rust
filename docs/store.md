@@ -203,6 +203,11 @@ when aggregates move behind repository traits:
   ship as new parts with new names. `Db::open_with` continues to enforce `Fence`
   (refusing unknown newer parts unless `allow_newer` is set) and `ServeLock`
   (refusing migrations while another `ua serve` holds the database).
+- **Retired parts.** A part of a removed feature stays registered, in its
+  original position and with its released SQL, as `Part::retired_with(base)`
+  (`crates/ua-tools/src/retired.rs`): it applies only to a database that
+  already records `base`. A new database never gets its tables; an existing one
+  keeps them, and the schema check still verifies them.
 - **Procedure checksum caveat.** A `Procedure` checksum covers only `(name,
   version, args)`, **not** the Rust code of `run` (`schema.rs:93-120`). If a
   released `Procedure` is ever relocated into `ua-store`, its `name`, `version`,

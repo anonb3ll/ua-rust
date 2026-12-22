@@ -1349,7 +1349,7 @@ mod tests {
         assert!(check_name("../x").is_err());
         assert!(check_name("").is_err());
         assert!(check_consumer("mcp:docs").is_ok());
-        assert!(check_consumer("zulip").is_ok());
+        assert!(check_consumer("relay").is_ok());
         assert!(check_consumer("").is_err());
         assert!(check_consumer("MCP:docs").is_err());
         assert!(check_consumer("mcp:").is_err());

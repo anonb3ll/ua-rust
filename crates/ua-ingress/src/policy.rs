@@ -240,11 +240,11 @@ pub const WEB_PAGE: Policy = Policy {
 /// API key.
 pub const WEB_SEARCH: Policy = Policy { name: "web.search", allow_scheme_downgrade: false, ..WEB_PAGE };
 
-/// The Zulip REST API at the configured site: https, any host (the site
-/// comes from config and is pinned by the caller), public addresses, no
-/// redirects, a 4 MiB body, 20 seconds for the call.
-pub const ZULIP_API: Policy = Policy {
-    name: "zulip.api",
+/// The relay's GitHub REST calls at the configured API base: https, any host
+/// (the base comes from config and is pinned by the caller), public
+/// addresses, no redirects, a 256 KiB body, 20 seconds for the call.
+pub const RELAY_GITHUB: Policy = Policy {
+    name: "relay.github",
     schemes: Schemes::HttpsOnly,
     hosts: Hosts::Any,
     default_port_only: false,
@@ -252,15 +252,11 @@ pub const ZULIP_API: Policy = Policy {
     max_redirects: 0,
     allow_scheme_downgrade: false,
     accept_invalid_certs: false,
-    max_body_bytes: 4 * 1024 * 1024,
+    max_body_bytes: 256 * 1024,
     connect_timeout: Duration::from_secs(10),
     request_timeout: Duration::from_secs(20),
     total_timeout: Duration::from_secs(20),
 };
-
-/// The relay's GitHub REST calls at the configured API base: as
-/// [`ZULIP_API`] with a 256 KiB body.
-pub const RELAY_GITHUB: Policy = Policy { name: "relay.github", max_body_bytes: 256 * 1024, ..ZULIP_API };
 
 /// The GitHub REST API at `api.github.com` (`github_api_url` left at its
 /// default): https, that one host, public addresses, no redirects, an 8 MiB
@@ -501,7 +497,6 @@ pub const POLICIES: &[&Policy] = &[
     &SLACK_SOCKET,
     &WEB_PAGE,
     &WEB_SEARCH,
-    &ZULIP_API,
     &RELAY_GITHUB,
     &GITHUB_REST,
     &EMBEDDER_LOCAL,
@@ -747,14 +742,14 @@ mod tests {
         assert!(POLICIES.iter().all(|p| !p.is_relaxed()));
         // A hand-made relaxed policy is not one of ua_ingress's.
         for odd in [
-            Policy { name: "odd.op", addresses: Addresses::OperatorConfigured, ..ZULIP_API },
+            Policy { name: "odd.op", addresses: Addresses::OperatorConfigured, ..RELAY_GITHUB },
             Policy { max_body_bytes: 1, ..NOTIFY_WEBHOOK },
             Policy { total_timeout: Duration::from_secs(300), ..GITHUB_ENTERPRISE },
         ] {
             assert!(matches!(odd.validate_pinned(), Err(OutboundError::InvalidPolicy { .. })), "{odd:?}");
         }
         // A strict policy may be pinned too.
-        ZULIP_API.validate_pinned().unwrap();
+        RELAY_GITHUB.validate_pinned().unwrap();
     }
 
     #[test]

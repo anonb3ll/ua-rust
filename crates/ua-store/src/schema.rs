@@ -23,6 +23,13 @@
 //! transaction: the pending parts before it are committed first, it runs with
 //! no transaction open (so it can, for example, turn `PRAGMA foreign_keys`
 //! off), and the parts after it resume in a new transaction.
+//!
+//! A part can be **retired** ([`Part::retired_with`]): the feature it served
+//! is gone, so a new database never gets it, but a database that already
+//! records its base part keeps it, still takes the retired parts that extend
+//! it, and has it checked against the same released checksum. A retired part
+//! stays registered in its original position: its name must stay known (the
+//! unknown-part fence) and the schema check replays it.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
@@ -76,17 +83,20 @@ pub enum PartKind {
 pub struct Part {
     pub name: &'static str,
     pub kind: PartKind,
+    /// `Some(base)`: a retired part, applied only to a database that already
+    /// records the part `base` (see [`Part::retired_with`]).
+    pub only_with: Option<&'static str>,
 }
 
 impl From<SchemaPart> for Part {
     fn from(p: SchemaPart) -> Self {
-        Part { name: p.name, kind: PartKind::Static { sql: p.sql } }
+        Part { name: p.name, kind: PartKind::Static { sql: p.sql }, only_with: None }
     }
 }
 
 impl From<Procedure> for Part {
     fn from(p: Procedure) -> Self {
-        Part { name: p.name, kind: PartKind::Procedure(p) }
+        Part { name: p.name, kind: PartKind::Procedure(p), only_with: None }
     }
 }
 
@@ -106,6 +116,21 @@ impl SchemaPart {
 }
 
 impl Part {
+    /// This part, retired: [`apply`] runs it only on a database that already
+    /// records `base`. A retired base part names itself, so it is never
+    /// applied anew; a part that extends it names the base, so a database
+    /// from before the extension still upgrades. The checksum is unchanged.
+    pub fn retired_with(self, base: &'static str) -> Part {
+        Part { only_with: Some(base), ..self }
+    }
+
+    /// This part as the builds that released it applied it: to every
+    /// database. For replaying a recorded schema (the schema check) and for
+    /// tests that build a database an earlier build made.
+    pub fn as_released(self) -> Part {
+        Part { only_with: None, ..self }
+    }
+
     /// The checksum recorded in `schema_parts`: the SHA-256 of the SQL for a
     /// static part; for a procedure, of its name, `version` and `args`, so a
     /// procedure whose argument list changed (a table added to a tenant part)
@@ -180,10 +205,11 @@ pub fn unknown_parts(conn: &Connection, known: &[&str]) -> anyhow::Result<Vec<St
     Ok(names.into_iter().filter(|n| !known.contains(&n.as_str())).collect())
 }
 
-/// The names in `names` that `schema_parts` does not record yet, in order:
-/// what an open would apply. A database without the tracking table records
-/// none.
-pub fn unrecorded_parts(conn: &Connection, names: &[&str]) -> anyhow::Result<Vec<String>> {
+/// The names of the `parts` that `schema_parts` does not record yet, in
+/// order: what an open would apply. A retired part whose base the database
+/// does not record is left out, since an open never applies it. A database
+/// without the tracking table records none.
+pub fn unrecorded_parts<P: Into<Part> + Copy>(conn: &Connection, parts: &[P]) -> anyhow::Result<Vec<String>> {
     let has: bool = conn
         .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_parts'", [], |_| {
             Ok(true)
@@ -191,17 +217,24 @@ pub fn unrecorded_parts(conn: &Connection, names: &[&str]) -> anyhow::Result<Vec
         .optional()?
         .unwrap_or(false);
     let mut out = Vec::new();
-    for n in names {
-        let recorded = has
-            && conn
-                .query_row("SELECT 1 FROM schema_parts WHERE name = ?1", [n], |_| Ok(true))
-                .optional()?
-                .unwrap_or(false);
-        if !recorded {
-            out.push(n.to_string());
+    for part in self::parts(parts) {
+        let applies = match part.only_with {
+            Some(base) => has && recorded(conn, base)?,
+            None => true,
+        };
+        if applies && !(has && recorded(conn, part.name)?) {
+            out.push(part.name.to_string());
         }
     }
     Ok(out)
+}
+
+/// Whether `schema_parts` records `name`. The tracking table must exist.
+pub(crate) fn recorded(conn: &Connection, name: &str) -> anyhow::Result<bool> {
+    Ok(conn
+        .query_row("SELECT 1 FROM schema_parts WHERE name = ?1", [name], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false))
 }
 
 /// The refusal when a database records parts this build does not know
@@ -235,13 +268,17 @@ impl std::fmt::Display for NewerSchema {
 impl std::error::Error for NewerSchema {}
 
 /// Whether `part` still has to run: `false` when it is recorded with the same
-/// checksum, an error when it is recorded with a different one.
+/// checksum or is retired and its base is not recorded, an error when it is
+/// recorded with a different checksum.
 fn pending(conn: &Connection, part: &Part) -> anyhow::Result<bool> {
     let existing: Option<String> = conn
         .query_row("SELECT checksum FROM schema_parts WHERE name = ?1", [part.name], |r| r.get(0))
         .optional()?;
     match existing {
-        None => Ok(true),
+        None => match part.only_with {
+            Some(base) => recorded(conn, base),
+            None => Ok(true),
+        },
         Some(prev) if prev == part.checksum() => Ok(false),
         Some(_) => match part.kind {
             PartKind::Static { .. } => anyhow::bail!(
@@ -412,6 +449,36 @@ mod tests {
             .query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(tables, 0, "not even the tracking table was created");
+    }
+
+    #[test]
+    fn a_retired_part_is_applied_only_where_its_base_is_recorded() {
+        let base = Part::from(SchemaPart { name: "old.v1", sql: "CREATE TABLE old (id INTEGER);" });
+        let ext = Part::from(SchemaPart { name: "old.v2", sql: "ALTER TABLE old ADD COLUMN x TEXT;" });
+        let live = Part::from(SchemaPart { name: "live.v1", sql: "CREATE TABLE live (id INTEGER);" });
+        let now = [base.retired_with("old.v1"), ext.retired_with("old.v1"), live];
+        assert_eq!(now[0].checksum(), base.checksum(), "retiring a part keeps its checksum");
+
+        // A new database gets neither, and never has them pending.
+        let mut conn = Connection::open_in_memory().unwrap();
+        assert_eq!(unrecorded_parts(&conn, &now).unwrap(), ["live.v1"]);
+        assert_eq!(apply(&mut conn, &now).unwrap(), ["live.v1"]);
+        assert!(unrecorded_parts(&conn, &now).unwrap().is_empty());
+        assert!(apply(&mut conn, &now).unwrap().is_empty());
+
+        // A database that has the base still takes the part that extends it.
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply(&mut conn, &[base]).unwrap();
+        conn.execute_batch("INSERT INTO old VALUES (7);").unwrap();
+        assert_eq!(unrecorded_parts(&conn, &now).unwrap(), ["old.v2", "live.v1"]);
+        assert_eq!(apply(&mut conn, &now).unwrap(), ["old.v2", "live.v1"]);
+        let row: (i64, Option<String>) =
+            conn.query_row("SELECT id, x FROM old", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(row, (7, None));
+
+        // A recorded retired part is still held to its released checksum.
+        let edited = Part::from(SchemaPart { name: "old.v1", sql: "CREATE TABLE old (id TEXT);" });
+        assert!(apply(&mut conn, &[edited.retired_with("old.v1")]).is_err());
     }
 
     #[test]

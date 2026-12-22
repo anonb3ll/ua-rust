@@ -208,7 +208,8 @@ pub const MESSAGING_PART_NAME: &str = "identity.v1.tools.messaging";
 
 /// The messaging family (slice I5c): message recipients and senders, relay
 /// drafts, the notification outbox and pending notifications, Zulip sends and
-/// fetch cursors, and the vault ingest ledger. `zulip_fetch_cursors` and
+/// fetch cursors (retired, `RETIRED_TABLES`), and the vault ingest ledger.
+/// `zulip_fetch_cursors` and
 /// `vault_ingest_ledger` held no `org_id`; every Zulip and vault tool is
 /// refused outside the default organization, so each of their rows is the
 /// default organization's, and the part gives them `org_id` with its tenant
@@ -230,6 +231,24 @@ pub const MESSAGING_REFS: &[&str] = &[
     "zulip_fetch_cursors.agent_label>agent_id@principal:passed",
     "vault_ingest_ledger.agent>agent_id@principal:passed",
 ];
+
+/// Tables a released reference part names whose own part is retired, each
+/// with that part ([`crate::schema::Part::retired_with`]). The Zulip bridge
+/// is gone, so a new database has neither table, but [`MESSAGING_REFS`] and
+/// [`PEOPLE_REFS`] are released (their checksums cover every argument) and
+/// keep naming them. An argument on one of these tables is skipped when the
+/// database never recorded the table's part; on a database that did, it
+/// applies exactly as released, and a missing table is still refused.
+const RETIRED_TABLES: &[(&str, &str)] = &[("zulip_sends", "zulip.v1"), ("zulip_fetch_cursors", "zulip.v1")];
+
+/// Whether `table` is retired and this database never had it.
+fn never_had(conn: &Connection, table: &str) -> anyhow::Result<bool> {
+    let Some((_, part)) = RETIRED_TABLES.iter().find(|(t, _)| *t == table) else { return Ok(false) };
+    if table_exists(conn, table)? {
+        return Ok(false);
+    }
+    Ok(!(table_exists(conn, "schema_parts")? && crate::schema::recorded(conn, part)?))
+}
 
 /// `identity.v1.tools.messaging`. Registered by `ua-tools` after the I5b
 /// parts.
@@ -331,7 +350,13 @@ fn people_run(conn: &Connection, args: &'static [&'static str]) -> anyhow::Resul
     if !table_exists(conn, "org_memberships")? {
         bail!("org_memberships does not exist; apply organization.v2.people first");
     }
-    let refs = args.iter().map(|a| people_ref(a)).collect::<anyhow::Result<Vec<_>>>()?;
+    let mut refs = Vec::with_capacity(args.len());
+    for arg in args {
+        let r = people_ref(arg)?;
+        if !never_had(conn, &r.table)? {
+            refs.push(r);
+        }
+    }
     // Everything is checked before anything is dropped.
     for r in &refs {
         let t = &r.table;
@@ -897,6 +922,10 @@ fn refs_run(conn: &Connection, refs: &'static [&'static str]) -> anyhow::Result<
     }
     let mut all = Vec::new();
     for spec in &specs {
+        let (Spec::Org(table) | Spec::Ref(Ref { table, .. })) = spec;
+        if never_had(conn, table)? {
+            continue;
+        }
         let (what, stmts) = match spec {
             Spec::Org(table) => (table.clone(), crate::org::tenant_sql(conn, table)?),
             Spec::Ref(r) => (format!("{}.{}", r.table, r.id), ref_sql(conn, r)?),

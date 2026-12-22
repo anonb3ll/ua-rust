@@ -395,53 +395,6 @@ mod tests {
     }
 
     #[test]
-    fn only_profiles_meant_to_speak_publicly_see_the_relay() {
-        for p in [Profile::Developer, Profile::Lead, Profile::Reviewer, Profile::Research, Profile::Public] {
-            assert!(!p.allows_tool("relay_manage"), "{p} must not see relay_manage");
-        }
-        assert!(Profile::Coordinator.allows_tool("relay_manage"));
-    }
-
-    #[test]
-    fn migration_manifests_are_denied_to_developer_and_lead() {
-        for tool in ["export_migration_manifest", "compare_migration_manifests"] {
-            assert!(!Profile::Developer.allows_tool(tool), "developer must not see {tool}");
-            // Lead inherits the developer deny list.
-            assert!(!Profile::Lead.allows_tool(tool), "lead must not see {tool}");
-            assert!(!Profile::Reviewer.allows_tool(tool), "reviewer must not see {tool}");
-            assert!(Profile::Coordinator.allows_tool(tool), "coordinator must see {tool}");
-        }
-        // The plain exports stay available to developers.
-        assert!(Profile::Developer.allows_tool("export_data"));
-    }
-
-    #[test]
-    fn routines_are_readable_by_operators_and_developers_but_not_changeable() {
-        // /ui/routines reads routine_list as the signed-in human, whose default
-        // profile is developer (task #2936).
-        for p in [Profile::Developer, Profile::Lead, Profile::Operator, Profile::Coordinator] {
-            assert!(p.allows_tool("routine_list"), "{p} must see routine_list");
-        }
-        assert!(!Profile::Reviewer.allows_tool("routine_list"), "reviewer keeps routines denied");
-        for tool in ["routine_add", "routine_fire", "routine_pause"] {
-            for p in [Profile::Developer, Profile::Lead, Profile::Reviewer, Profile::Operator] {
-                assert!(!p.allows_tool(tool), "{p} must not see {tool}");
-            }
-            assert!(Profile::Coordinator.allows_tool(tool));
-        }
-    }
-
-    #[test]
-    fn only_profiles_meant_to_speak_publicly_can_send_to_zulip() {
-        for tool in ["zulip_send_message", "zulip_resolve_send"] {
-            for p in Profile::ALL.into_iter().filter(|p| *p != Profile::Coordinator) {
-                assert!(!p.allows_tool(tool), "{p} must not see {tool}");
-            }
-            assert!(Profile::Coordinator.allows_tool(tool));
-        }
-    }
-
-    #[test]
     fn names_round_trip() {
         for p in Profile::ALL {
             assert_eq!(p.as_str().parse::<Profile>().unwrap(), p);

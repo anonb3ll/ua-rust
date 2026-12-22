@@ -249,20 +249,6 @@ autonomy_max_cost_cents = 1000.0
 # this file.
 # relay_denylist = ["project[- ]codename"]
 
-# Zulip (see docs/zulip.md). Both tools stay off until zulip_site,
-# zulip_email and the API key are set. Set the API key in the hub's
-# environment as UA_ZULIP_API_KEY, not in this file; it is never logged.
-# zulip_send_message also stays retired until zulip_retired is 0, false, no
-# or off, and every send needs a human approval of the exact text.
-# zulip_site = "https://chat.example.com"
-# zulip_email = "bot@example.com"
-# zulip_retired = "0"
-# Hosts a message may link to; every other link is refused.
-# zulip_link_hosts = ["docs.example.com"]
-# Users a message may @-mention; wildcards and groups are always refused.
-# zulip_mention_allowlist = ["Jane Doe"]
-# zulip_send_calls_per_hour = 30
-
 # Slack ingress (docs/slack.md): slash commands at /api/slack/commands and
 # Events API callbacks at /api/slack/events. Off by default; both routes
 # answer 404 unless slack_enabled is on AND UA_SLACK_SIGNING_SECRET is set in
@@ -325,10 +311,6 @@ autonomy_max_cost_cents = 1000.0
 # [sync_guard]
 # min_removed = 10
 # max_share = 0.75
-
-# Logical channel names agents use, mapped to Zulip stream names.
-# [zulip_channels]
-# general = "general"
 
 # Operator-only trace export. Requires a build with the optional otel feature.
 # Set collector credentials through UA_TELEMETRY_OTLP_HEADERS.

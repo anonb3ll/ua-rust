@@ -43,6 +43,7 @@ pub mod hub;
 pub mod people;
 pub mod policy;
 pub mod registry;
+mod retired;
 pub mod routes;
 pub mod sessions;
 pub mod telemetry;
@@ -52,7 +53,9 @@ pub use registry::{ApprovalRequest, HandlerGate, Registry, ToolCtx, ToolDef, too
 
 use ua_store::{Part, SchemaPart};
 
-/// Every schema part, in application order.
+/// Every schema part, in application order. Retired parts are among them, in
+/// their original position, and apply only to a database that already has them
+/// ([`Part::retired_with`]).
 pub fn schema_parts() -> Vec<Part> {
     let mut parts: Vec<SchemaPart> = vec![
         ua_store::ledger::SCHEMA,
@@ -66,6 +69,8 @@ pub fn schema_parts() -> Vec<Part> {
     // `orgs`, the default organization and the ledger's organization columns.
     parts.push(ua_store::org::STORE_PART.into());
     parts.extend(families::schema_parts().into_iter().map(Part::from));
+    // Retired: only a database that already has it (`retired`).
+    parts.push(retired::zulip_schema());
     // The generated triggers of the registry tables (their org_id already exists).
     parts.push(families::org::TENANT_PART.into());
     // The organization column and triggers of the code family's table.
@@ -82,10 +87,11 @@ pub fn schema_parts() -> Vec<Part> {
     parts.push(families::governance::PROJECT_BINDINGS_TENANT_KEYS.into());
     parts.push(families::governance::PROJECT_BINDINGS_TENANT_PART.into());
     // The organization column and triggers of the notification tables (no
-    // key rebuild: neither family has a key beyond an AUTOINCREMENT id).
+    // key rebuild: no key beyond an AUTOINCREMENT id), then the retired Zulip
+    // table's, on a database that has it.
     parts.push(families::notify::TENANT_PART.into());
     parts.push(families::notify::ORG_INDEXES.into());
-    parts.push(families::zulip::TENANT_PART.into());
+    parts.push(retired::zulip_tenant_part());
     // The organization key rebuild and triggers of the harness config tables.
     parts.push(families::harness_config::TENANT_KEYS.into());
     parts.push(families::harness_config::TENANT_PART.into());
@@ -307,8 +313,9 @@ pub fn schema_parts() -> Vec<Part> {
     // Reference ids of the messaging family (slice I5c): a message's
     // recipient (label-resolved: the caller chose it) and, as writer-passed
     // `(kind, id)` pairs, everyone who acts: senders, relay requesters,
-    // notification and Zulip agents, cursor owners and vault ingest marks.
-    // `zulip_fetch_cursors` and `vault_ingest_ledger` gain `org_id` here.
+    // notification agents and vault ingest marks. `vault_ingest_ledger` gains
+    // `org_id` here, and so do the retired Zulip tables' references on a
+    // database that has those tables.
     parts.push(ua_store::principal_refs::MESSAGING_PART.into());
     // Reference ids of the organization registry (slice I5d): the principal
     // a role grant, seat or service identity names and the actor who added

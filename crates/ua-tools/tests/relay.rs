@@ -563,7 +563,7 @@ async fn allowlist_and_credential_are_checked_before_a_human_is_asked() {
     let e = h.refused(&agent(), "draft", json!({ "target": "acme/widgets", "text": CLEAN })).await;
     assert_eq!(reason(&e), "invalid_argument");
     let e =
-        h.refused(&agent(), "draft", json!({ "channel": "zulip", "target": TARGET, "text": CLEAN })).await;
+        h.refused(&agent(), "draft", json!({ "channel": "slack", "target": TARGET, "text": CLEAN })).await;
     assert_eq!(reason(&e), "invalid_argument");
     // The allowlist is case-insensitive.
     let ok = h.relay(&agent(), "check", json!({ "target": "acme/docs#7", "text": CLEAN })).await;

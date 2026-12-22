@@ -17,7 +17,7 @@ same range tables:
 
 | Class | Functions | Used by |
 |---|---|---|
-| `Class::Public` | `non_public_reason`, `is_public` | `ua_tools::families::web::non_public_reason` (a re-export): the web tools, Zulip, the relay's GitHub client, GitHub REST and Slack replies; outbound policies (and the Socket Mode dial, `socket::connect`) with `Addresses::Public`, `PublicOrLoopback` or `OperatorConfigured` |
+| `Class::Public` | `non_public_reason`, `is_public` | `ua_tools::families::web::non_public_reason` (a re-export): the web tools, the relay's GitHub client, GitHub REST and Slack replies; outbound policies (and the Socket Mode dial, `socket::connect`) with `Addresses::Public`, `PublicOrLoopback` or `OperatorConfigured` |
 | `Class::GlobalUnicastOnly` | `non_global_unicast_reason`, `is_global_unicast` | `ua_server::oauth::cimd::is_public_ip` (a re-export); outbound policies with `Addresses::GlobalUnicastOnly` |
 
 Refused in both classes:
@@ -521,7 +521,7 @@ category is caught, and that the lookalikes above are not. Baselines:
 | `ua-cli` | `inline_address_check` | 1 | `ops/doctor.rs`, the bind address |
 | `ua-tools` | `client_builder` | 1 | `mcp/gateway` (`web::http_client`, the GitHub REST client, the Obsidian client and the notify client were removed when their consumers moved onto `Outbound`) |
 | `ua-tools` | `address_classifier` | 4 | `mcp/scope.rs` `classify`, `classify_v4`; `relay/gates.rs` `v4_kind`, `v6_kind` |
-| `ua-tools` | `inline_address_check` | 11 | loopback URL hosts in `slack.rs`, `zulip.rs`, `github/client.rs`, `harness_config/policy.rs` (2 each); `observability.rs` (2); `vault/obsidian.rs` (1) |
+| `ua-tools` | `inline_address_check` | 9 | loopback URL hosts in `slack.rs`, `github/client.rs`, `harness_config/policy.rs` (2 each); `observability.rs` (2); `vault/obsidian.rs` (1) |
 | `ua-tools` | `delivery_table` | 4 | `github_deliveries`, `github_delivery_bodies` (still created, no longer read or written; dropped one release later), `slack_seen_signatures`, `slack_seen_deliveries`. `inbound_deliveries` is in `ua-ingress` and not counted |
 
 `web::vet_ip` was counted as a classifier when the crate landed; it only
@@ -594,7 +594,6 @@ now checked as `PublicOrLoopback`.
 | The Slack Socket Mode WebSocket (`slack_socket.rs`, through `socket::connect`) | `slack.socket`: `wss` to `slack.com` or a name under it, on the default port, public addresses, 15 s each to resolve, connect and finish TLS; builds no HTTP client |
 | `web_fetch` | `web.page`: http or https, any host and port, public addresses, 5 redirects with https to http followed, 2 MB cap (cut), 20 s a request, 45 s in all |
 | `web_search` (DuckDuckGo, Brave, Tavily) | `web.search`: as `web.page`, but a redirect from https to http is refused |
-| Zulip (`zulip_send_message`, `zulip_fetch_messages`) | `zulip.api`: https to the configured site, public addresses, no redirects, 4 MiB cap (each call reads less), 20 s |
 | The relay's GitHub comments (`relay/github.rs`) | `relay.github`: https to `relay_github_api_url`, public addresses, no redirects, 256 KiB cap (cut), 20 s |
 | GitHub REST (`github/client.rs`: CI checks, polling, merged pull requests), public API | `github.rest`: https to `api.github.com`, public addresses, no redirects, 8 MiB cap (refused past it), 10 s to connect, 20 s for the call; one client per API base, reused |
 | GitHub REST against a GHES root in `github_api_url` | `github.enterprise`: as `github.rest` for any host, with `OperatorConfigured` addresses |
@@ -615,7 +614,7 @@ reach a public address.
 ## Planned slices
 
 1. Move the remaining HTTP client consumers onto policies (the MCP
-   gateway; the web, Zulip, relay, Slack Web API, GitHub REST, Obsidian,
+   gateway; the web, relay, Slack Web API, GitHub REST, Obsidian,
    notify and OAuth CIMD consumers have moved).
 2. One inbound-delivery table, with a cut-over for GitHub deliveries
    (done: [Inbound deliveries](#inbound-deliveries)).

@@ -343,11 +343,11 @@ fn rehearsal_check(db: &Path) -> anyhow::Result<ExitCode> {
     require_marker(db, "rehearsal-check (it migrates the store it checks)")?;
     // Exclusive for the whole check: nothing else opens the copy meanwhile.
     let _lock = ua_import::HubLock::acquire(db, "rehearsal-check")?;
-    let names: Vec<&str> = ua_tools::schema_parts().iter().map(|p| p.name).collect();
+    let parts = ua_tools::schema_parts();
     let pending = {
         let conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .with_context(|| format!("opening {} read-only", db.display()))?;
-        ua_store::schema::unrecorded_parts(&conn, &names)?
+        ua_store::schema::unrecorded_parts(&conn, &parts)?
     };
     let before = identity::census_at(db)?;
     // What the identity parts will refuse (slice I4), read before migrating:
@@ -355,7 +355,7 @@ fn rehearsal_check(db: &Path) -> anyhow::Result<ExitCode> {
     // organization and rowid, goes to stderr.
     let collisions = ua_store::principals::case_collisions_at(db)?;
     let started = std::time::Instant::now();
-    let migrated = ua_tools::hub::open_db(db, &ua_tools::schema_parts(), false, None).map(drop);
+    let migrated = ua_tools::hub::open_db(db, &parts, false, None).map(drop);
     let migrate_ms = started.elapsed().as_millis();
     let after = identity::census_at(db)?;
     let health = check_database(db)?;
@@ -446,7 +446,7 @@ fn rehearsal_check(db: &Path) -> anyhow::Result<ExitCode> {
         applied_parts: {
             let conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .with_context(|| format!("opening {} read-only", db.display()))?;
-            let still = ua_store::schema::unrecorded_parts(&conn, &names)?;
+            let still = ua_store::schema::unrecorded_parts(&conn, &parts)?;
             pending.into_iter().filter(|p| !still.contains(p)).collect()
         },
         migrate_ms,

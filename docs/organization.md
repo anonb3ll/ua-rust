@@ -814,6 +814,9 @@ token issuance off until these proofs pass.
   the default organization's ledger. They must move to the binding's
   organization with the `ORG-EVENT-DEFAULT` switch, in the same change that
   lets a second organization bind; the payload shape stays as it is.
+- **Zulip is retired** (task #2776, [zulip](zulip.md)). What this page says
+  about the Zulip tools describes how they worked; the tables' organization
+  columns and triggers still hold on a database that has them.
 - The notification tables: `organization.v1.tools.notify` gives
   `notify_outbox` and `pending_notifications` their `org_id` and triggers,
   `notify.v2.org_indexes` adds indexes led by `org_id`, and
@@ -1983,9 +1986,9 @@ token issuance off until these proofs pass.
     count). Neutral hub lines, `DORMANT` "not available to this
     organization" whatever the hub holds, for `hub_auth`, `http_bind`,
     `approval_gating`, `vault`, `workspace_root`, `database`, `schema`,
-    `notify_webhook`, `zulip`, `slack`, `search_provider` and `policy_file`. The hub skips these
+    `notify_webhook`, `slack`, `search_provider` and `policy_file`. The hub skips these
     checks for other organizations. The neutral lines conceal the
-    listener port and auth state, approval counts, Zulip host, Slack
+    listener port and auth state, approval counts, Slack
     configuration, search provider and key presence, static token and
     human counts, paths, database and WAL sizes, page counts,
     deep `quick_check`, schema drift, webhook configuration and latest

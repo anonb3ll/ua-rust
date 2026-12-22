@@ -15,9 +15,14 @@
 use ua_store::Part;
 
 /// Every registered part except those `leave_out` names, and except every
-/// identity part.
+/// identity part. Retired parts are among them, as the builds of that time
+/// applied them.
 pub fn without(leave_out: impl Fn(&str) -> bool) -> Vec<Part> {
-    ua_tools::schema_parts().into_iter().filter(|p| !leave_out(p.name) && !is_identity(p.name)).collect()
+    ua_tools::schema_parts()
+        .into_iter()
+        .filter(|p| !leave_out(p.name) && !is_identity(p.name))
+        .map(Part::as_released)
+        .collect()
 }
 
 /// An identity part (I4, I5 and later), registered after every family part,

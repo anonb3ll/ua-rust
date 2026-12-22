@@ -224,7 +224,7 @@ fn check_fence<P: Into<Part> + Copy>(
     if !unknown.is_empty() && !fence.allow_newer {
         return Err(schema::NewerSchema { db: db.display().to_string(), unknown }.into());
     }
-    let pending = schema::unrecorded_parts(conn, &names)?;
+    let pending = schema::unrecorded_parts(conn, parts)?;
     if !pending.is_empty() {
         let serving_this =
             fence.serving.is_some_and(|l| lock::canonical_db_path(db).is_ok_and(|p| p == l.database()));

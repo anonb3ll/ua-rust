@@ -1192,6 +1192,19 @@ from its commit history.
   events gain `payload_sha256`; `resolved` gains `expires_at` on an approval.
   Additive: no response or schema changes.
 
+### Removed
+
+- The Zulip bridge (task #2776): the tools `zulip_send_message`,
+  `zulip_fetch_messages` and `zulip_resolve_send`, the `zulip_*` configuration
+  keys, `[zulip_channels]` and `UA_ZULIP_API_KEY`, the `zulip` line of
+  `system_doctor` and the `zulip.api` outbound policy. A new database no
+  longer gets the `zulip.v1` schema part. An existing one keeps `zulip_sends`
+  and `zulip_fetch_cursors` with every row and still opens, upgrades, passes
+  the doctor and exports evidence; the hub no longer uses the tables. Old
+  configuration keys are ignored, and for one release a call to a removed tool
+  answers `tool_not_ported`. Revoke the bot's API key in Zulip
+  ([docs/zulip.md](docs/zulip.md)).
+
 ### Fixed
 
 - TypeScript SDK (`@unified-agent/client`, #2945): `memorySearch()` now
