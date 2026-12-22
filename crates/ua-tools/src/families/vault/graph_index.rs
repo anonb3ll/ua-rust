@@ -215,6 +215,13 @@ pub(crate) fn stored_digest(meta_json: &str) -> Option<String> {
         .and_then(|m| m.get(META_CONTENT_SHA256).and_then(Value::as_str).map(str::to_string))
 }
 
+/// Remove `content_sha256` from a `vault_note` row's `meta_json` when present,
+/// returning the updated JSON object to write.
+fn meta_without_digest(meta_json: &str) -> Option<Value> {
+    let mut obj = serde_json::from_str::<Value>(meta_json).ok().and_then(|v| v.as_object().cloned())?;
+    obj.remove(META_CONTENT_SHA256).map(|_| Value::Object(obj))
+}
+
 fn index_snapshot(conn: &Connection) -> UaResult<IndexSnapshot> {
     Ok(kg::live_vault_note_nodes(conn, DEFAULT_ORG)?
         .into_iter()
@@ -317,6 +324,9 @@ fn ensure_vault_node(
                 Some(Value::Object(obj))
             }
         }
+        // Unarchiving a row as a link-target stub (no content read) must never
+        // carry forward a pre-archive digest, whose outgoing edges were retracted.
+        None if was_archived => meta_without_digest(&node.meta_json),
         None => None,
     };
     if new_label.is_some() || was_archived || updated_meta.is_some() {
@@ -409,8 +419,9 @@ fn assert_vault_link(
     Ok(())
 }
 
-/// Archive a `vault_note` row whose file is gone and retract its
-/// `vault:wikilink` edges.
+/// Archive a `vault_note` row whose file is gone, retract its `vault:wikilink`
+/// edges, and drop `meta_json.content_sha256` so an unarchived target stub
+/// never looks current without its outgoing links.
 fn archive_vault_node(
     tx: &mut WriteTx<'_>,
     node_id: &str,
@@ -431,6 +442,8 @@ fn archive_vault_node(
         )?;
         report.edges_retracted += 1;
     }
+    let cleared_meta =
+        tx.find_node_by_id_internal(DEFAULT_ORG, node_id)?.and_then(|n| meta_without_digest(&n.meta_json));
     graph_node_update(
         tx,
         UpdateNodeRequest {
@@ -443,7 +456,7 @@ fn archive_vault_node(
             owner_type: FieldPatch::Unchanged,
             owner_id: FieldPatch::Unchanged,
             display_label: FieldPatch::Unchanged,
-            meta_json: None,
+            meta_json: cleared_meta,
             archived_at: FieldPatch::Set(now.to_string()),
         },
     )?;
@@ -600,7 +613,16 @@ fn plan_note(v: &Vault, rel_path: &str, seen: &IndexSnapshot) -> Option<NotePlan
             if other_rel == rel_path {
                 continue;
             }
-            let Ok(other_path) = v.resolve(other_rel) else { continue };
+            // Hub mirror indexing: `other_rel` is already an indexed org-visible
+            // `vault_note`, and nothing read here is returned to the caller.
+            // Keep vault-root/symlink/hidden-file confinement via
+            // `resolve_in_vault` while bypassing the caller's profile scope so
+            // a `remote-vault-curator` write does not leave an indexed note
+            // outside `Wiki/` missing its link to `rel_path`.
+            let Ok(other_path) = ua_core::safety::resolve_in_vault(other_rel, &v.root, &v.write_dirs, false)
+            else {
+                continue;
+            };
             let Some(other) = read_for_index(v, &other_path) else { continue };
             if catalog.resolved_links(other_rel, &other).contains(rel_path) {
                 backlinks.push((other_rel.clone(), other_id.clone()));
@@ -1097,6 +1119,100 @@ mod tests {
             .await;
         assert_eq!(t.links_from("Wiki/Page.md"), ["Projects/Plan.md"]);
         assert_eq!(label().as_deref(), Some("Launch plan"));
+    }
+
+    #[tokio::test]
+    async fn curator_write_wires_backlinks_from_indexed_notes_outside_wiki() {
+        let t = T::new();
+        let curator = caller(ActorKind::Agent, Profile::RemoteVaultCurator, "curator-1");
+        t.put("Projects/Plan.md", "# Launch plan\nSee [[NewPage]].\n");
+        sync_vault_for_hub(&t.hub, &operator(), false).unwrap();
+        assert!(t.links_from("Projects/Plan.md").is_empty());
+
+        t.ok(&curator, "vault_write", json!({"path": "Wiki/NewPage.md", "content": "# NewPage\nNotes.\n"}))
+            .await;
+        assert_eq!(t.links_from("Projects/Plan.md"), ["Wiki/NewPage.md"]);
+
+        let q = t.ok(&builder(), "vault_query", json!({"query": "launch"})).await;
+        assert_eq!(q["graph"]["source"], "graph", "{q}");
+        assert_eq!(q["graph"]["edges"], 1, "{q}");
+        let plan = q["results"].as_array().unwrap().iter().find(|r| r["path"] == "Projects/Plan.md").unwrap();
+        assert_eq!(plan["links_out"], 1, "{plan}");
+    }
+
+    #[tokio::test]
+    async fn archived_note_recreated_as_link_target_drops_digest_until_resynced() {
+        let t = T::new();
+        let text_a = "# Alpha\nSee [[Beta]].\n";
+        t.write("Wiki/Beta.md", "# Beta\nTarget note.\n").await;
+        t.write("Wiki/Alpha.md", text_a).await;
+        assert_eq!(t.links_from("Wiki/Alpha.md"), ["Wiki/Beta.md"]);
+
+        // Delete Alpha and archive it via full sync; digest must be cleared.
+        std::fs::remove_file(t.root.join("Wiki/Alpha.md")).unwrap();
+        sync_vault_for_hub(&t.hub, &operator(), false).unwrap();
+        assert!(!t.snapshot().contains_key("Wiki/Alpha.md"));
+        let archived_digest: Option<String> = t
+            .hub
+            .db()
+            .read(|c| {
+                let meta: String = c.query_row(
+                    "SELECT meta_json FROM graph_nodes WHERE org_id = ?1 AND kind = 'vault_note' AND external_id = 'Wiki/Alpha.md'",
+                    [DEFAULT_ORG],
+                    |r| r.get(0),
+                )?;
+                Ok(stored_digest(&meta))
+            })
+            .unwrap();
+        assert_eq!(archived_digest, None, "archiving must drop content_sha256");
+
+        // Recreate Alpha with identical bytes, then unarchive it only as a link
+        // target of Gamma. Its digest must stay absent so `vault_query` does
+        // not trust an index missing Alpha -> Beta.
+        t.put("Wiki/Alpha.md", text_a);
+        t.write("Wiki/Gamma.md", "# Gamma\nSee [[Alpha]].\n").await;
+        assert_eq!(t.snapshot()["Wiki/Alpha.md"].1, None);
+        let q = t.ok(&builder(), "vault_query", json!({"query": "alpha"})).await;
+        assert!(q["graph"].get("source").is_none(), "must fall back to disk: {q}");
+        assert_eq!(q["graph"]["edges"], 2, "{q}");
+
+        // Writing Alpha reconciles its outgoing link and restores indexed reads.
+        t.write("Wiki/Alpha.md", text_a).await;
+        assert_eq!(t.links_from("Wiki/Alpha.md"), ["Wiki/Beta.md"]);
+        assert_eq!(t.snapshot()["Wiki/Alpha.md"].1.as_deref(), Some(content_sha256(text_a).as_str()));
+        let q = t.ok(&builder(), "vault_query", json!({"query": "alpha"})).await;
+        assert_eq!(q["graph"]["source"], "graph", "{q}");
+        assert_eq!(q["graph"]["edges"], 2, "{q}");
+    }
+
+    #[tokio::test]
+    async fn legacy_archived_note_with_digest_drops_it_when_unarchived_as_target() {
+        let t = T::new();
+        let text_a = "# Alpha\nSee [[Beta]].\n";
+        t.write("Wiki/Beta.md", "# Beta\nTarget note.\n").await;
+        t.write("Wiki/Alpha.md", text_a).await;
+        std::fs::remove_file(t.root.join("Wiki/Alpha.md")).unwrap();
+        sync_vault_for_hub(&t.hub, &operator(), false).unwrap();
+
+        // Simulate a row archived before this fix that still carries its digest.
+        let stale_meta = json!({ META_CONTENT_SHA256: content_sha256(text_a) }).to_string();
+        t.hub
+            .db()
+            .write(move |tx| {
+                tx.execute(
+                    "UPDATE graph_nodes SET meta_json = ?1 WHERE org_id = ?2 AND kind = 'vault_note' AND external_id = 'Wiki/Alpha.md'",
+                    rusqlite::params![stale_meta, DEFAULT_ORG],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        t.put("Wiki/Alpha.md", text_a);
+        t.write("Wiki/Gamma.md", "# Gamma\nSee [[Alpha]].\n").await;
+        assert_eq!(t.snapshot()["Wiki/Alpha.md"].1, None);
+        let q = t.ok(&builder(), "vault_query", json!({"query": "alpha"})).await;
+        assert!(q["graph"].get("source").is_none(), "must fall back to disk: {q}");
+        assert_eq!(q["graph"]["edges"], 2, "{q}");
     }
 
     #[test]
