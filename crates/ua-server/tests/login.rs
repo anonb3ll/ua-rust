@@ -34,6 +34,60 @@ async fn login_link_is_single_use() {
     assert!(set_cookie_header(&second).is_none());
 }
 
+/// A login link's POST must come from the hub's own page. A refusal does not
+/// consume the link (#3205).
+#[tokio::test]
+async fn a_cross_site_login_link_post_is_refused_and_leaves_the_link_usable() {
+    let hub = TestHub::new(config());
+    let post = |token: &str, headers: &[(&'static str, &'static str)]| {
+        let mut req = form("/login/link", &[("token", token)], None);
+        req.headers_mut().insert(header::HOST, "hub.example.com".parse().unwrap());
+        for (k, v) in headers {
+            req.headers_mut().insert(*k, v.parse().unwrap());
+        }
+        req
+    };
+    let new_token = || {
+        let url = ua_server::login::create_login_link(&hub.state.hub, "operator", "test").unwrap();
+        query_param(&url, "token").unwrap()
+    };
+    let (site, own, other) = ("sec-fetch-site", BASE, "https://other.example.net");
+
+    let token = new_token();
+    let refused: &[&[(&str, &str)]] = &[
+        &[(site, "cross-site"), ("origin", other)],
+        &[(site, "cross-site"), ("origin", "null")],
+        &[(site, "cross-site")],
+        &[(site, "same-site"), ("origin", "https://sub.example.com")],
+        &[(site, "none")],
+        &[("origin", other)],
+        &[("origin", "null")],
+        // Contradictory: one header says this hub, the other does not.
+        &[(site, "cross-site"), ("origin", own)],
+        &[(site, "same-origin"), ("origin", other)],
+    ];
+    for headers in refused {
+        let resp = hub.send(post(&token, headers)).await;
+        assert_eq!(resp.status(), 403, "{headers:?}");
+        assert!(set_cookie_header(&resp).is_none(), "{headers:?}");
+    }
+    let resp = hub.send(post(&token, &[(site, "same-origin"), ("origin", own)])).await;
+    assert_eq!(location(&resp), "/login/passkeys", "the refused posts left the link usable");
+    assert!(set_cookie_header(&resp).is_some());
+
+    let accepted: &[&[(&str, &str)]] =
+        &[&[("origin", own)], &[(site, "same-origin")], &[(site, "same-origin"), ("origin", "null")], &[]];
+    for headers in accepted {
+        let resp = hub.send(post(&new_token(), headers)).await;
+        assert!(resp.status().is_redirection(), "{headers:?}: {}", resp.status());
+        assert!(set_cookie_header(&resp).is_some(), "{headers:?}");
+    }
+
+    // The page's policy makes its own form send a real `Origin`.
+    let page = hub.send(get("/login/link?token=x", None, None)).await;
+    assert_eq!(page.headers().get_all(header::REFERRER_POLICY).iter().collect::<Vec<_>>(), ["strict-origin"]);
+}
+
 #[tokio::test]
 async fn login_link_expires_and_is_human_only() {
     let hub = TestHub::new(config());

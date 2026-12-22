@@ -316,7 +316,7 @@ Code: `crates/ua-server/src/login.rs`.
 | `GET /login?next=/ui/...` | Sign-in page (passkey). `next` must be a path on this hub: printable ASCII only (no space, tab, newline or other control character, nothing non-ASCII), one leading `/` (not `//`), no backslash, and still on the same origin when joined onto a fixed base URL. Anything else signs in to `/ui`. |
 | `POST /login/passkey/start`, `/login/passkey/finish` | Passkey assertion (JSON). |
 | `GET /login/link?token=...` | Confirmation page for a login link. Does not consume it, so link previews cannot burn it. |
-| `POST /login/link` | Consumes the link and opens a session. |
+| `POST /login/link` | Consumes the link and opens a session. Refused with 403, the link unused, unless it comes from the hub's own page ([below](#csrf-the-login-link-form)). |
 | `GET /login/passkeys` | Lists the human's passkeys and registers new ones. |
 | `POST /login/passkeys/register/start`, `/finish` | Passkey registration (session + CSRF header). |
 | `POST /logout` | Ends the session (CSRF token in the header or a `csrf` form field). |
@@ -371,6 +371,37 @@ out on the consent page and have to sign in again on every authorization.
 `Lax` sends the cookie on top-level `GET` navigations only; cross-site
 `POST`s, fetches and iframes still go without it, and every state-changing
 cookie request needs the CSRF token as well.
+
+## CSRF: the login link form
+
+`POST /login/link` runs before there is a session, so no CSRF token can
+protect it. Without an origin check another site could sign a browser in to
+an account the person did not choose. The hub decides by the browser's
+headers, before it looks at the link, so a refused link stays usable:
+
+| `Sec-Fetch-Site` | `Origin` | Answer |
+|---|---|---|
+| `same-origin` | absent, `null`, or this hub | accepted |
+| `same-origin` | another host | refused (contradictory) |
+| anything else (`cross-site`, `same-site`, `none`) | any | refused |
+| absent | this hub | accepted |
+| absent | another host, or `null` | refused |
+| absent | absent | accepted: not a browser's cross-site POST, which carries `Origin` |
+
+"This hub" is the host the request names, the origin of `public_url`, or the
+`X-Forwarded-Host` of a peer in `trusted_proxies`. A repeated or unreadable
+header is refused.
+
+Browsers send `Sec-Fetch-Site` only over HTTPS or to loopback. On a hub
+reached over plain HTTP by another name, `Origin` is all there is, and a page
+under `Referrer-Policy: no-referrer` sends `Origin: null` even to itself. The
+link page therefore uses `strict-origin`: its form names its origin, and the
+`Referer` never carries the link's token.
+
+A reverse proxy that passes `Host` through needs nothing. One that rewrites
+`Host` needs `public_url` set to the address people open (or the proxy in
+`trusted_proxies`, sending `X-Forwarded-Host`), as `/ui` and `/api` already
+do.
 
 ## CSRF: integrating the UI
 

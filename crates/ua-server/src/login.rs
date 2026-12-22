@@ -56,7 +56,7 @@ use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Form, Json, Router};
@@ -1212,7 +1212,12 @@ async fn link_page(Query(q): Query<LinkQuery>) -> Response {
 <button type=\"submit\">Continue</button></form>",
         html_escape(&token)
     );
-    html_page(StatusCode::OK, "Sign in", &body)
+    let mut resp = html_page(StatusCode::OK, "Sign in", &body);
+    // `no-referrer` would make this form's own POST say `Origin: null`, which
+    // over plain HTTP (no `Sec-Fetch-Site`) looks like any other site's.
+    // `strict-origin` names the origin and still never the link's token.
+    resp.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("strict-origin"));
+    resp
 }
 
 #[derive(Deserialize)]
@@ -1266,11 +1271,26 @@ pub fn consume_login_link(
     Ok(Fenced::Issued((raw, m)))
 }
 
+/// Consume the link and open its session. A POST from another site is refused
+/// before the link is looked up, so the link stays usable: it could otherwise
+/// sign this browser in to an account the person did not choose.
 async fn link_consume(
     State(state): State<AppState>,
+    uri: Uri,
+    extensions: Extensions,
     headers: HeaderMap,
     Form(f): Form<LinkForm>,
 ) -> Response {
+    let peer_ip = crate::proxy::peer_ip(&extensions);
+    if !crate::guard::same_origin_form(&headers, &uri, state.hub.cfg(), peer_ip) {
+        return html_page(
+            StatusCode::FORBIDDEN,
+            "Request refused",
+            "<h1>This sign-in did not come from the hub's own page</h1><p>The login link was not used. Open \
+             it again and press Continue. If this repeats behind a reverse proxy, set \
+             <code>public_url</code> to the address you open.</p>",
+        );
+    }
     let (hub, ua) = (state.hub.clone(), user_agent(&headers));
     let consumed = state
         .hub
