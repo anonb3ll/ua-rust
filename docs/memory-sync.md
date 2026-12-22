@@ -56,7 +56,7 @@ What already exists, and what it is used for here:
 | Governed call path | `ua-tools/src/registry.rs` (`Registry::call`, private `admit`), `ua-tools/src/approvals.rs` (`gate_via` binds tool and exact args) | admission and approval of every pushed operation | admission is private and not reusable inside another transaction (D7) |
 | Node registration, heartbeat, ownership gate | `families/nodes.rs`, `node_queue::owned_node`, `governance::claim_block` | transport and part of the revocation gate | an agent token does not identify a device (D8) |
 | Durable claim operations | `node_queue/claim.rs` (`node_claim_ops`) | the idempotency pattern for pushed operations | none |
-| Restore | `ua-store/src/backup.rs` (`revoke_active_sessions`, used by `ua restore --revoke-sessions`) | the restore fence hooks in here | it revokes sessions, OAuth and session credentials, not agent tokens, memberships or node retirements (D9) |
+| Restore | `ua-store/src/backup.rs` (`revoke_active_sessions`, used by `ua restore --revoke-sessions`) | the restore fence hooks in here | it revokes sessions, OAuth, session credentials, passkeys, agent tokens and unused approval passes, not memberships or node retirements (D9) |
 | Consolidation records | `memory.md` §4 (`memory_consolidations.summary_note_id REFERENCES memory(id)`, no delete action) | forget must clear it (D10) | a hard delete of a summary would fail the foreign key |
 | Maintenance candidates | `ua-memory/src/maintenance.rs` (`prune_candidates`: `access_count == 0`; `recall_maintenance`: `recalled_count == 0`) | report-only lists | local reads are not counted on the hub (Open questions, 8) |
 | AES-256-GCM, Ed25519 | `docs/stack.md`; `aes-gcm` and `ed25519-dalek` are already in `Cargo.lock` | key wrapping and the device key | none |
@@ -560,8 +560,9 @@ is calling; only a key held on the device can show that.
 
 A restored database can bring back active replicas, valid credentials,
 memberships and tokens revoked after the backup, forgotten text and older
-operation floors. `revoke_active_sessions` (`ua-store/src/backup.rs`) does not
-cover agent tokens, memberships or node retirements. So:
+operation floors. `revoke_active_sessions` (`ua-store/src/backup.rs`) runs
+only when the operator passes `--revoke-sessions`, and it does not cover
+memberships or node retirements. So:
 
 **The security journal.** An append-only file outside the database,
 `<ua home>/security.journal`, ids only, holding every **authority-reducing**

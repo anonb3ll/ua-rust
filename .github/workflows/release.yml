@@ -48,11 +48,11 @@ concurrency:
 env:
   IMAGE: ghcr.io/${{ github.repository }}
   # The CI jobs that must have succeeded on the exact commit before it can be
-  # published (the plan job checks them). `check` and `vocab` are the
-  # required contexts of the main branch ruleset; `dispatch-macos` is the
-  # third job CONTRIBUTING names as the merge gate. Edit this list when the
-  # gate changes.
-  RELEASE_REQUIRED_CHECKS: vocab check dispatch-macos
+  # published (the plan job checks them). They are the merge
+  # gate CONTRIBUTING names. `check-shards` is the workspace test suite;
+  # `check` alone runs only lint, feature builds and doc tests. Edit this
+  # list when the gate changes.
+  RELEASE_REQUIRED_CHECKS: vocab check check-shards dispatch-macos
 
 jobs:
   # What this run is: its version, its tag, and whether it may publish.
