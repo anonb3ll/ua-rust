@@ -871,9 +871,9 @@ async fn l43_lease_loss_leaves_open_started_attempt_and_two_org_isolation() {
         .await;
     assert_eq!(rec["outcome"], "done", "{rec}");
     assert_eq!(
-        h.text(&format!(
+        h.text(
             "SELECT COUNT(*) FROM event_log WHERE org_id = 'org-b' AND channel = 'agent.workflow.step_reconciled'"
-        )),
+        ),
         "1"
     );
     assert_eq!(
