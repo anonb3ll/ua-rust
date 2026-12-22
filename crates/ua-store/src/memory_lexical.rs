@@ -545,8 +545,6 @@ impl Default for MemoryEligibility {
     }
 }
 
-const DELETED_TAG: &str = "meta:deleted";
-const INDEX_TAG: &str = "meta:index";
 const UNTAGGED_TAG: &str = "untagged";
 
 pub(crate) fn build_eligibility_sql(elig: &MemoryEligibility) -> (String, Vec<SqlValue>) {
@@ -554,26 +552,9 @@ pub(crate) fn build_eligibility_sql(elig: &MemoryEligibility) -> (String, Vec<Sq
         || vec![SqlValue::Text(elig.org.clone()), elig.owner_binds[0].clone(), elig.owner_binds[1].clone()];
     let mut p = scope_binds();
     let mut sql = vec![crate::graph::MEMORY_SCOPE_M.to_string()];
+    sql.push(crate::graph::MEMORY_NOT_DELETED_M.to_string());
     if elig.exclude_index_notes {
-        sql.push(
-            "(m.tags = '[]' \
-             OR (instr(m.tags, '\\u') = 0 AND instr(m.tags, ?) = 0 AND instr(m.tags, ?) = 0) \
-             OR (NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?) \
-                 AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?)))"
-                .to_string(),
-        );
-        p.push(SqlValue::Text(DELETED_TAG.into()));
-        p.push(SqlValue::Text(INDEX_TAG.into()));
-        p.push(SqlValue::Text(DELETED_TAG.into()));
-        p.push(SqlValue::Text(INDEX_TAG.into()));
-    } else {
-        sql.push(
-            "(m.tags = '[]' OR (instr(m.tags, '\\u') = 0 AND instr(m.tags, ?) = 0) \
-             OR NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?))"
-                .to_string(),
-        );
-        p.push(SqlValue::Text(DELETED_TAG.into()));
-        p.push(SqlValue::Text(DELETED_TAG.into()));
+        sql.push(crate::graph::MEMORY_NOT_INDEX_M.to_string());
     }
     let sup_sql = crate::graph::MEMORY_SCOPE_S;
     let unsuperseded = format!(
@@ -607,9 +588,17 @@ pub(crate) fn build_eligibility_sql(elig: &MemoryEligibility) -> (String, Vec<Sq
     }
     for t in &elig.tags {
         if t == UNTAGGED_TAG {
-            sql.push("(m.tags = '[]' OR EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?))".into());
+            sql.push(
+                "(m.tags = '[]' OR (CASE WHEN json_valid(m.tags, 3) \
+                  THEN EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?) ELSE 0 END))"
+                    .into(),
+            );
         } else {
-            sql.push("EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?)".into());
+            sql.push(
+                "(CASE WHEN json_valid(m.tags, 3) \
+                  THEN EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?) ELSE 0 END)"
+                    .into(),
+            );
         }
         p.push(SqlValue::Text(t.clone()));
     }
