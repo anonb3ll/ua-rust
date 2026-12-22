@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 use ua_core::{ActorKind, Caller, Config, Profile, UaError, identity::Transport};
 use ua_tools::ci::{CiOutcome, CiRun, CiVerifier, Verdict, VerifyFuture};
+use ua_tools::families::dispatch::reap_expired_leases;
 use ua_tools::{Hub, Registry, builtin_registry};
 
 const HEAD: &str = "abcdef1234567";
@@ -1021,6 +1022,98 @@ async fn health_reports_review_ready_milestones_and_ready_unowned_work() {
     assert_eq!(health["milestones"]["review_ready_unjudged"], 0);
     assert_eq!(health["milestones"]["review_ready"], 1);
     assert_eq!(health["ready_unowned"], 0);
+}
+
+fn entry(list: &Value, id: i64) -> Option<&Value> {
+    list.as_array().unwrap().iter().find(|t| t["task_id"] == json!(id))
+}
+
+/// Task #3212: dispatch refuses a task whose last run ended with an unknown
+/// outcome, so the queue must not call that task idle or ready. It stays
+/// listed, with the refusal dispatch gives.
+#[tokio::test]
+async fn a_task_dispatch_refuses_is_listed_with_the_reason_not_offered() {
+    let h = H::new();
+    let wt = tempfile::tempdir().unwrap();
+    let first = h.task("Prerequisite", None).await;
+    let parent = h.task("Epic", None).await;
+    let tid = h.task("Lost its run", Some(parent)).await;
+    h.ok(&builder(), "dependency_add", json!({ "task_id": tid, "depends_on_task_id": first })).await;
+    h.ok(&builder(), "task_update", json!({ "id": first, "status": "done" })).await;
+    h.sql(&format!("UPDATE tasks SET worktree_path = '{}' WHERE id = {tid}", wt.path().display()));
+
+    let args = json!({ "task_id": tid, "agent": "builder-1" });
+    let UaError::ApprovalRequired { approval_id, .. } =
+        h.call(&builder(), "dispatch_task", args.clone()).await.unwrap_err()
+    else {
+        panic!("dispatch_task is always gated")
+    };
+    h.ok(&human(), "approval_resolve", json!({ "id": approval_id, "decision": "approve" })).await;
+    let run = h.ok(&builder(), "dispatch_task", args.clone()).await["run_id"].as_str().unwrap().to_string();
+    // The recorded pid is alive and cannot be identified: nobody can tell.
+    h.sql(&format!(
+        "UPDATE dispatch_runs SET pid = {}, lease_expires_at = '2000-01-01T00:00:00+00:00' WHERE run_id = '{run}'",
+        std::process::id()
+    ));
+    let swept = reap_expired_leases(&h.hub).unwrap();
+    assert_eq!(swept["failed"][0]["run_id"], json!(run), "{swept}");
+    // The claim is given up, and everything has been quiet for 40 days.
+    h.ok(&builder(), "task_update", json!({ "id": tid, "status": "open", "release_claim": true })).await;
+    let old = days_ago(40);
+    let age = format!(
+        "UPDATE tasks SET updated_at = '{old}', created_at = '{old}', claimed_at = NULL WHERE id IN ({parent}, {tid})"
+    );
+    h.sql(&age);
+
+    let refusal = h.call(&builder(), "dispatch_task", args.clone()).await.unwrap_err().to_string();
+    assert!(refusal.contains("outcome_unknown") && refusal.contains(&run), "{refusal}");
+    let names_the_refusal = |v: &Value| {
+        let why = v.as_str().unwrap_or_default();
+        !why.is_empty() && refusal.contains(why)
+    };
+
+    // Not counted as ready; listed beside the count instead.
+    let health = h.act_ok(&builder(), "queue_health", json!({})).await;
+    assert_eq!(health["ready_unowned"], 0, "dispatch refuses it: {health}");
+    let blocked = entry(&health["ready_unowned_blocked"], tid).expect("still visible");
+    assert!(names_the_refusal(&blocked["reason"]), "{blocked}");
+    assert_eq!(health["stale"], 2, "{health}");
+    assert_eq!(health["stale_actionable"], 1, "only the parent: {health}");
+
+    // Still in the stale list, protected by the same reason.
+    let stale = h.act_ok(&builder(), "queue_stale", json!({})).await;
+    let row = entry(&stale["tasks"], tid).expect("still visible");
+    assert!(names_the_refusal(&row["protected"][0]), "{row}");
+
+    // Neither the task nor its parent is proposed; both say why.
+    let sweep = h.act_ok(&builder(), "queue_sweep", json!({})).await;
+    assert_eq!(sweep["proposals"], json!([]), "{sweep}");
+    for id in [tid, parent] {
+        let skipped = entry(&sweep["skipped"], id).expect("skipped with a reason");
+        assert!(skipped["reason"].as_str().unwrap().contains(&run), "{skipped}");
+    }
+
+    // Parking would hide it, on its own or folded into its parent.
+    for id in [tid, parent] {
+        let e = h.act_err(&human(), "queue_park", json!({ "task_id": id, "reason": "idle" })).await;
+        assert_eq!(reason(&e), "task_live", "{e}");
+        assert!(e.to_string().contains("dispatch_confirm_cancellation"), "{e}");
+    }
+
+    // Resolving the run clears every view.
+    h.ok(
+        &human(),
+        "dispatch_confirm_cancellation",
+        json!({ "run_id": run, "note": "checked the host, nothing runs" }),
+    )
+    .await;
+    h.sql(&age);
+    let health = h.act_ok(&builder(), "queue_health", json!({})).await;
+    assert_eq!(health["ready_unowned"], 1, "{health}");
+    assert_eq!(health["ready_unowned_blocked"], json!([]), "{health}");
+    assert_eq!(health["stale_actionable"], 2, "{health}");
+    let parked = h.act_ok(&builder(), "queue_park", json!({ "task_id": parent, "reason": "idle" })).await;
+    assert_eq!(parked["folded"], json!([tid]), "{parked}");
 }
 
 // --- delegation stats ---------------------------------------------------------------

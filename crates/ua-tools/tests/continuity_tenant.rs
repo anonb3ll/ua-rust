@@ -664,6 +664,48 @@ async fn the_lookups_never_follow_a_row_into_another_organization() {
     h.ok(&a, "task_claim", json!({ "id": ta2 })).await;
 }
 
+/// Task #3212: an unresolved run shows only in its own organization's queue.
+#[tokio::test]
+async fn an_unresolved_run_blocks_only_its_own_organizations_queue() {
+    let h = H::new();
+    let mut ids = Vec::new();
+    for org in [DEFAULT_ORG, ORG_B] {
+        let who = agent(org);
+        let done = h.ok(&who, "task_add", json!({ "title": "Prerequisite" })).await["id"].as_i64().unwrap();
+        let id = h.ok(&who, "task_add", json!({ "title": "Follow-up" })).await["id"].as_i64().unwrap();
+        h.ok(&who, "dependency_add", json!({ "task_id": id, "depends_on_task_id": done })).await;
+        h.ok(&who, "task_update", json!({ "id": done, "status": "done" })).await;
+        ids.push(id);
+    }
+    let [ta, tb] = ids[..] else { panic!("two tasks") };
+    let old = "2026-01-01T00:00:00+00:00";
+    h.sql(&format!(
+        "UPDATE tasks SET created_at = '{old}', updated_at = '{old}' WHERE id IN ({ta}, {tb});
+         INSERT INTO dispatch_runs (org_id, run_id, task_id, agent_label, state, failure_reason, actor, created_at, \
+         updated_at) VALUES ('{ORG_B}', 'run-b-lost', {tb}, '{B_AGENT}', 'failed', 'lease_expired_outcome_unknown', \
+         '{B_AGENT}', '{old}', '{old}')"
+    ))
+    .unwrap();
+
+    for (org, id, ready, blocked) in [(DEFAULT_ORG, ta, 1, 0), (ORG_B, tb, 0, 1)] {
+        let who = agent(org);
+        let health = h.coord_ok(&who, "queue_health", json!({})).await;
+        assert_eq!(health["ready_unowned"], ready, "{org}: {health}");
+        assert_eq!(health["ready_unowned_blocked"].as_array().unwrap().len(), blocked, "{org}: {health}");
+        let stale = h.coord_ok(&who, "queue_stale", json!({})).await;
+        assert_eq!(stale["total"], 1, "{org}: {stale}");
+        assert_eq!(stale["tasks"][0]["task_id"], id, "{org}: {stale}");
+        let sweep = h.coord_ok(&who, "queue_sweep", json!({})).await;
+        assert_eq!(sweep["skipped"].as_array().unwrap().len(), blocked, "{org}: {sweep}");
+        for v in [&health, &stale, &sweep] {
+            assert_eq!(v.to_string().contains("run-b-lost"), org == ORG_B, "{org}: {v}");
+        }
+    }
+    let e = h.coord_err(&agent(ORG_B), "queue_park", json!({ "task_id": tb, "reason": "idle" })).await;
+    assert_eq!(reason(&e), "task_live", "{e}");
+    h.coord_ok(&agent(DEFAULT_ORG), "queue_park", json!({ "task_id": ta, "reason": "idle" })).await;
+}
+
 #[tokio::test]
 async fn organization_b_writes_land_in_organization_b() {
     let h = H::new();
