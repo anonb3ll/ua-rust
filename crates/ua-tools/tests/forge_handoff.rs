@@ -54,17 +54,27 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-async fn start_mock(pulls: Arc<Mutex<HashMap<u64, Value>>>) -> String {
-    async fn serve(State(m): State<Arc<Mutex<HashMap<u64, Value>>>>, req: Request) -> Response {
+#[derive(Default)]
+struct Mock {
+    pulls: HashMap<u64, Value>,
+    open: Vec<Value>,
+}
+
+async fn start_mock(mock: Arc<Mutex<Mock>>) -> String {
+    async fn serve(State(m): State<Arc<Mutex<Mock>>>, req: Request) -> Response {
         let path = req.uri().path().to_string();
         let _ = req.headers().get(header::AUTHORIZATION);
         if path == "/repos/example/widgets" {
             return (StatusCode::OK, axum::Json(json!({ "full_name": REPO, "default_branch": "main" })))
                 .into_response();
         }
+        if path == "/repos/example/widgets/pulls" {
+            let open = m.lock().unwrap().open.clone();
+            return (StatusCode::OK, axum::Json(json!(open))).into_response();
+        }
         if let Some(rest) = path.strip_prefix("/repos/example/widgets/pulls/") {
             let n = rest.parse::<u64>().unwrap_or(0);
-            let found = m.lock().unwrap().get(&n).cloned();
+            let found = m.lock().unwrap().pulls.get(&n).cloned();
             return match found {
                 Some(v) => (StatusCode::OK, axum::Json(v)).into_response(),
                 None => {
@@ -74,13 +84,24 @@ async fn start_mock(pulls: Arc<Mutex<HashMap<u64, Value>>>) -> String {
         }
         StatusCode::BAD_REQUEST.into_response()
     }
-    let app = Router::new().fallback(serve).with_state(pulls);
+    let app = Router::new().fallback(serve).with_state(mock);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
     format!("http://{addr}")
+}
+
+/// A list entry for a pull request that is still open.
+fn open_pull(number: u64, head: &str) -> Value {
+    json!({
+        "number": number,
+        "state": "open",
+        "merged": false,
+        "head": { "ref": format!("feature-{number}"), "sha": head },
+        "base": { "ref": "main", "repo": { "full_name": REPO, "default_branch": "main" } },
+    })
 }
 
 fn pull(number: u64, head: &str, base: &str) -> Value {
@@ -141,7 +162,7 @@ struct Env {
     _dirs: [tempfile::TempDir; 2],
     hub: Hub,
     reg: Registry,
-    pulls: Arc<Mutex<HashMap<u64, Value>>>,
+    mock: Arc<Mutex<Mock>>,
 }
 
 #[allow(dead_code)]
@@ -154,8 +175,8 @@ struct Work {
 
 impl Env {
     async fn new() -> Self {
-        let pulls: Arc<Mutex<HashMap<u64, Value>>> = Arc::default();
-        let base = start_mock(pulls.clone()).await;
+        let mock: Arc<Mutex<Mock>> = Arc::default();
+        let base = start_mock(mock.clone()).await;
         let (home, ws_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let ws = ws_dir.path().canonicalize().unwrap();
         git(&ws, &["init", "-q", "-b", "main"]);
@@ -199,7 +220,7 @@ impl Env {
                 )
             })
             .unwrap();
-        let env = Self { _dirs: [home, ws_dir], hub, reg: builtin_registry(), pulls };
+        let env = Self { _dirs: [home, ws_dir], hub, reg: builtin_registry(), mock };
         env.act(&human(), "project_repo_bind", json!({ "project": "default", "repo": REPO })).await;
         env
     }
@@ -360,7 +381,7 @@ async fn a_merged_pr_links_its_sealed_handoff_through_the_queue() {
     let env = Env::new().await;
     let w = env.work(7).await;
     let _binding = env.sealed_and_cited(&w).await;
-    env.pulls.lock().unwrap().insert(7, pull(7, HEAD, "main"));
+    env.mock.lock().unwrap().pulls.insert(7, pull(7, HEAD, "main"));
 
     // Dry run reports the link and writes nothing.
     let dry = env.queue_pass(true).await;
@@ -433,14 +454,14 @@ async fn an_unlinked_merge_writes_the_same_row_and_warns_the_holders() {
     env.ok(&builder(), "task_update", json!({ "id": uncited.task, "next_owner": "builder-2" })).await;
 
     // A PR merged into another branch resolves to no task: no row.
-    env.pulls.lock().unwrap().insert(9, pull(9, HEAD, "feature-x"));
+    env.mock.lock().unwrap().pulls.insert(9, pull(9, HEAD, "feature-x"));
     let off = env.work(9).await;
     let _ = off;
 
     {
-        let mut p = env.pulls.lock().unwrap();
-        p.insert(7, pull(7, HEAD, "main"));
-        p.insert(8, pull(8, HEAD, "main"));
+        let mut m = env.mock.lock().unwrap();
+        m.pulls.insert(7, pull(7, HEAD, "main"));
+        m.pulls.insert(8, pull(8, HEAD, "main"));
     }
     let out = env.queue_pass(false).await;
     let merges = out["forge_merges"].as_array().unwrap();
@@ -528,4 +549,230 @@ async fn a_webhook_merged_pr_links_and_wrong_head_does_not() {
         .unwrap();
     assert_eq!(evidence.as_deref(), Some("forge"));
     assert_eq!(env.rows("agent.github.pr_merged").await.len(), 2);
+}
+
+#[tokio::test]
+async fn an_unclaimed_open_task_closes_and_links_in_the_same_pass() {
+    let env = Env::new().await;
+    let w = env.work(13).await;
+    let _b = env.sealed_and_cited(&w).await;
+    // Release the claim and reopen: the task is now closeable, and close_one
+    // will replace its evidence_ref with the merge commit before returning.
+    env.ok(&builder(), "task_update", json!({ "id": w.task, "status": "open", "release_claim": true })).await;
+    // The task predates the PR's merge (the mock merges at 2026-12-22T12:00Z).
+    let task = w.task;
+    env.hub
+        .db()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE tasks SET created_at = '2026-01-02T00:00:00+00:00', \
+                 updated_at = '2026-01-02T00:00:00+00:00' WHERE id = ?1",
+                [task],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    env.mock.lock().unwrap().pulls.insert(13, pull(13, HEAD, "main"));
+    let out = env.queue_pass(false).await;
+    assert_eq!(out["closed"][0]["task_id"], w.task, "{out}");
+    let m = out["forge_merges"].as_array().unwrap().iter().find(|m| m["pr"] == 13).unwrap();
+    assert_eq!(m["handoff_linked"], true, "{out}");
+    assert_eq!(m["recorded"], true, "{out}");
+    let rows = env.rows("agent.github.pr_merged").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["payload"]["task_id"], w.task);
+}
+
+#[tokio::test]
+async fn a_binding_already_released_by_a_local_merge_answers_linked_on_the_first_forge_row() {
+    let env = Env::new().await;
+    let w = env.work(14).await;
+    let _b = env.sealed_and_cited(&w).await;
+    // Stands in for git_merge_task's own freeze: the release exists first and
+    // no forge row does (task #3221 D8).
+    let (org, task) = (DEFAULT_ORG, w.task);
+    let frozen = env
+        .hub
+        .db()
+        .write(move |tx| {
+            ua_store::handoff_bindings::freeze_release(
+                tx,
+                org,
+                task,
+                HEAD,
+                REPO,
+                MERGE_SHA,
+                "2026-12-22T12:00:00+00:00",
+                "git",
+            )
+        })
+        .unwrap();
+    assert!(frozen.is_some(), "the sealed, cited binding must be releasable");
+    let out = env.deliver("d-local", &merged_payload(14, HEAD, "main")).await;
+    let m = &out["result"]["forge_merges"][0];
+    assert_eq!(m["handoff_linked"], true, "{out}");
+    assert_eq!(m["recorded"], true, "{out}");
+    assert!(m.get("handoff_warning").is_none(), "{out}");
+    assert!(out["result"]["handoff_notified"].as_array().unwrap().is_empty(), "{out}");
+    let unlinked_rows: i64 = env
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.lifecycle.handoff' \
+                 AND json_extract(payload, '$.state') = 'unlinked'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(unlinked_rows, 0, "a linked release writes no unlinked admin row");
+    let evidence: Option<String> = env
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT merge_evidence FROM handoff_bindings WHERE released_at IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(evidence.as_deref(), Some("git"), "the local merge keeps its evidence class");
+}
+
+#[tokio::test]
+async fn the_poller_links_a_sealed_handoff() {
+    let env = Env::new().await;
+    let w = env.work(15).await;
+    let _b = env.sealed_and_cited(&w).await;
+    env.mock.lock().unwrap().open = vec![open_pull(15, HEAD)];
+    let first = ua_tools::families::github::poll_once(&env.hub).await.unwrap();
+    assert_eq!(first["repos"][0]["open"], 1, "{first}");
+    assert!(env.rows("agent.github.pr_merged").await.is_empty());
+    // The PR merges: it leaves the open list and the lookup says merged.
+    {
+        let mut m = env.mock.lock().unwrap();
+        m.open.clear();
+        m.pulls.insert(15, pull(15, HEAD, "main"));
+    }
+    let second = ua_tools::families::github::poll_once(&env.hub).await.unwrap();
+    assert_eq!(second["repos"][0]["merged"], json!([15]), "{second}");
+    let rows = env.rows("agent.github.pr_merged").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["payload"]["merge_source"], "poll");
+    assert_eq!(rows[0]["payload"]["task_id"], w.task);
+    let evidence: Option<String> = env
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT merge_evidence FROM handoff_bindings WHERE released_at IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(evidence.as_deref(), Some("forge"));
+}
+
+#[tokio::test]
+async fn two_organizations_bound_to_one_repo_stay_separate() {
+    let env = Env::new().await;
+    env.hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
+                 VALUES ('org-b', 'org-b', 'Org B', '[\"developer\",\"coordinator\"]', '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO project_repo_bindings (project, repo, default_branch, bound_by, bound_at, org_id) \
+                 VALUES ('default', ?1, 'main', 'operator', '2026-01-01T00:00:00+00:00', 'org-b')",
+                [REPO],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let agent_b = Caller { org_id: "org-b".into(), ..agent("builder-b") };
+    let task_b = env
+        .ok(
+            &agent_b,
+            "task_add",
+            json!({ "title": "org b ship", "evidence_ref": "https://github.com/example/widgets/pull/16" }),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    let task_a = env
+        .ok(
+            &builder(),
+            "task_add",
+            json!({ "title": "org a ship", "evidence_ref": "https://github.com/example/widgets/pull/17" }),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    // org-b records its own forge row in its own ledger.
+    let (org_b, repo) = ("org-b".to_string(), REPO.to_string());
+    let row_b = env
+        .hub
+        .db()
+        .write_async(move |tx| {
+            ua_store::handoff_bindings::record_forge_merge(
+                tx,
+                task_b,
+                &ua_store::handoff_bindings::ForgeMerge {
+                    org: &org_b,
+                    repo: &repo,
+                    pr: 16,
+                    head: HEAD,
+                    merge_commit: MERGE_SHA,
+                    base_ref: "main",
+                    merge_source: "queue",
+                    by: "pr-watch",
+                    now: "2026-12-22T12:00:00+00:00",
+                },
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!((row_b.recorded, row_b.linked), (true, false));
+    {
+        let mut m = env.mock.lock().unwrap();
+        m.pulls.insert(16, pull(16, HEAD, "main"));
+        m.pulls.insert(17, pull(17, HEAD, "main"));
+    }
+    // The default organization's pass resolves only its own task.
+    let out_a = env.queue_pass(false).await;
+    let merges = out_a["forge_merges"].as_array().unwrap();
+    assert_eq!(merges.len(), 1, "{out_a}");
+    assert_eq!(merges[0]["task_id"], task_a, "{out_a}");
+    let b_rows: i64 = env
+        .hub
+        .db()
+        .read(move |c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE org_id = 'org-b' \
+                 AND channel = 'agent.github.pr_merged' AND json_extract(payload, '$.task_id') = ?1",
+                [task_b],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(b_rows, 1);
+    let a_sees_b: i64 = env
+        .hub
+        .db()
+        .read(move |c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE org_id = 'default' \
+                 AND channel = 'agent.github.pr_merged' AND json_extract(payload, '$.task_id') = ?1",
+                [task_b],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(a_sees_b, 0);
 }

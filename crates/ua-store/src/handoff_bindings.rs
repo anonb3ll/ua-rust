@@ -640,26 +640,44 @@ pub fn record_forge_merge(tx: &mut WriteTx<'_>, task_id: i64, m: &ForgeMerge<'_>
         )
         .by(m.by),
     )?;
-    let frozen = tx.savepoint(|tx| {
-        let Some(id) = freeze_release(tx, m.org, task_id, m.head, m.repo, m.merge_commit, m.now, "forge")?
-        else {
-            return Ok(false);
-        };
-        // By the hub, not the merge reporter: merging alone gives no view of
-        // the handoff (the same rule as `freeze_in_tx`).
+    // A release `git_merge_task` already froze for this merge commit answers
+    // linked on the first forge row too (D8): the row is new, the link is not.
+    let already = released_binding(tx, m.org, task_id, m.merge_commit)?;
+    let linked = if already.as_ref().is_some_and(|b| b.head_sha == m.head) {
+        true
+    } else {
+        let frozen = tx.savepoint(|tx| {
+            let Some(id) =
+                freeze_release(tx, m.org, task_id, m.head, m.repo, m.merge_commit, m.now, "forge")?
+            else {
+                return Ok(false);
+            };
+            // By the hub, not the merge reporter: merging alone gives no view of
+            // the handoff (the same rule as `freeze_in_tx`).
+            record(
+                tx,
+                m.org,
+                "system",
+                serde_json::json!({ "kind": "handoff_binding", "state": "released", "binding_id": id }),
+            )?;
+            Ok(true)
+        });
+        frozen.unwrap_or_else(|e| {
+            tracing::warn!(task_id, error = %e, "could not link a forge-merged release to its handoff");
+            false
+        })
+    };
+    let cited = if linked { false } else { cited_binding(tx, m.org, task_id, m.head, m.repo)? };
+    if !linked && cited {
+        // The actionable case for an org admin, in the merge's own transaction
+        // so a crash cannot lose it: withheld channel only.
         record(
             tx,
             m.org,
             "system",
-            serde_json::json!({ "kind": "handoff_binding", "state": "released", "binding_id": id }),
+            serde_json::json!({ "kind": "handoff_binding", "state": "unlinked", "task_id": task_id }),
         )?;
-        Ok(true)
-    });
-    let linked = frozen.unwrap_or_else(|e| {
-        tracing::warn!(task_id, error = %e, "could not link a forge-merged release to its handoff");
-        false
-    });
-    let cited = if linked { false } else { cited_binding(tx, m.org, task_id, m.head, m.repo)? };
+    }
     Ok(ForgeOutcome { recorded: true, linked, cited })
 }
 

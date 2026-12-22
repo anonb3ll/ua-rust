@@ -386,6 +386,15 @@ pub(crate) async fn close_merged(
             Ok(out)
         })
         .await?;
+    // Resolve the forge links BEFORE any close runs: close_one replaces
+    // `evidence_ref` with the merge commit and clears `next_owner`, so a
+    // snapshot taken afterwards would lose the pull-request link (D4) and the
+    // warning recipients (D9) of the very tasks this pass closes.
+    let (o2, prs2) = (org.clone(), forge_prs.clone());
+    let resolved: Vec<Option<ResolvedMerge>> = hub
+        .db()
+        .read_async(move |c| prs2.iter().map(|pr| resolve_merge_task(c, &o2, pr, &forge_rules)).collect())
+        .await?;
     let (mut ambiguous, mut blocked, mut would_close, mut closed, mut skipped) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut off_branch = Vec::new();
@@ -446,15 +455,10 @@ pub(crate) async fn close_merged(
             })
             .await?;
     }
-    // Pull requests merged on the forge: the task comes from the PR link (D4),
-    // the merge row is written for every resolved merge whether or not a
-    // handoff links, and the cited sealed binding is frozen when it still
-    // stands (task #3221, docs/artifact-handoff.md).
-    let (o2, prs2) = (org.clone(), forge_prs.clone());
-    let resolved: Vec<Option<ResolvedMerge>> = hub
-        .db()
-        .read_async(move |c| prs2.iter().map(|pr| resolve_merge_task(c, &o2, pr, &forge_rules)).collect())
-        .await?;
+    // Pull requests merged on the forge: the task snapshot is the one taken
+    // before the close loop; the merge row is written for every resolved merge
+    // whether or not a handoff links, and the cited sealed binding is frozen
+    // when it still stands (task #3221, docs/artifact-handoff.md).
     let mut forge_merges: Vec<Value> = Vec::new();
     let (mut handoff_notified, mut handoff_notice_errors) = (Vec::new(), Vec::new());
     let ledger_actor = ua_store::ledger::LedgerActor::of(actor);
@@ -483,9 +487,18 @@ pub(crate) async fn close_merged(
         let (o, repo, h, merge, by) =
             (org.clone(), pr.repo.clone(), head.clone(), pr.merge_sha.clone(), actor.label.clone());
         let (number, base_ref) = (pr.number, pr.base_ref.clone().unwrap_or_default());
+        let (cfg_check, actor_check) = (hub.cfg().clone(), actor.clone());
         let outcome = ua_store::ledger::scope_actor(
             ledger_actor.clone(),
             hub.db().write_async(move |tx| {
+                if ua_org::authz::ordinary_person(&actor_check)
+                    && !ua_org::authz::holds_org_operator(tx, &cfg_check, &actor_check, &o)?
+                {
+                    return Err(UaError::denied(
+                        "operator_required",
+                        "queue_close_merged with dry_run=false is for a lifecycle operator or a human; a dry run is open to all",
+                    ));
+                }
                 handoff::record_forge_merge(
                     tx,
                     task,
@@ -514,58 +527,44 @@ pub(crate) async fn close_merged(
                 entry["recorded"] = json!(out.recorded);
                 if !out.linked {
                     entry["handoff_warning"] = json!(super::binding::UNLINKED_WARNING);
-                    if out.recorded {
-                        if out.cited {
-                            let (o3, task) = (org.clone(), r.task_id);
-                            let row = hub
-                                .db()
-                                .write_async(move |tx| {
-                                    handoff::record(
-                                        tx,
-                                        &o3,
-                                        "system",
-                                        json!({ "kind": "handoff_binding", "state": "unlinked", "task_id": task }),
-                                    )
-                                })
-                                .await;
-                            if let Err(e) = row {
-                                tracing::warn!(task_id = task, error = %e, "unlinked handoff row not recorded");
-                            }
-                        }
-                        for to in notice_recipients_for(claimed_by.as_deref(), next_owner.as_deref()) {
-                            let mid = unlinked_notice_id(task, &pr.repo, pr.number, &pr.merge_sha, &to);
-                            let (o4, t2, id, body) =
-                                (org.clone(), to.clone(), mid.clone(), super::binding::UNLINKED_WARNING);
-                            let minimize = hub.cfg().retention.messages_days_for(&o4).is_some();
-                            let res = hub
-                                .db()
-                                .write_async(move |tx| {
-                                    crate::families::messaging::send_system(
-                                        tx,
-                                        &o4,
-                                        NOTICE_SENDER,
-                                        &t2,
-                                        None,
-                                        &id,
-                                        body,
-                                        Some(task),
-                                        minimize,
-                                    )
-                                })
-                                .await;
-                            match res {
-                                Ok(v) => handoff_notified.push(json!({
-                                    "task_id": task, "to_agent": to, "message_id": v["message_id"]
-                                })),
-                                Err(e) => handoff_notice_errors.push(json!({
-                                    "task_id": task, "to_agent": to, "error": e.to_string()
-                                })),
-                            }
+                    // Idempotent ids: a redelivery retries notices the first
+                    // pass did not get to send and repeats nothing.
+                    for to in notice_recipients_for(claimed_by.as_deref(), next_owner.as_deref()) {
+                        let mid = unlinked_notice_id(task, &pr.repo, pr.number, &pr.merge_sha, &to);
+                        let (o4, t2, id, body) =
+                            (org.clone(), to.clone(), mid.clone(), super::binding::UNLINKED_WARNING);
+                        let minimize = hub.cfg().retention.messages_days_for(&o4).is_some();
+                        let res = hub
+                            .db()
+                            .write_async(move |tx| {
+                                crate::families::messaging::send_system(
+                                    tx,
+                                    &o4,
+                                    NOTICE_SENDER,
+                                    &t2,
+                                    None,
+                                    &id,
+                                    body,
+                                    Some(task),
+                                    minimize,
+                                )
+                            })
+                            .await;
+                        match res {
+                            Ok(v) => handoff_notified.push(json!({
+                                "task_id": task, "to_agent": to, "message_id": v["message_id"]
+                            })),
+                            Err(e) => handoff_notice_errors.push(json!({
+                                "task_id": task, "to_agent": to, "error": e.to_string()
+                            })),
                         }
                     }
                 }
             }
             Err(e) => {
+                if e.reason_code() == Some("operator_required") {
+                    return Err(e);
+                }
                 tracing::warn!(task_id = task, error = %e, "forge merge row not recorded");
                 entry["handoff_linked"] = json!(false);
                 entry["error"] = json!(e.to_string());
