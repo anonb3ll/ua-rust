@@ -1984,6 +1984,44 @@ fn notify_check(cfg: &Config, facts: &DbFacts) -> Value {
     }
 }
 
+/// `approval_notify`: whether parking an approval would actually reach a chat.
+/// Off is DORMANT; on without a public URL or without a webhook cannot deliver
+/// the notify-only notice. No value of any secret is reported.
+fn approval_notify_check(cfg: &Config) -> Value {
+    let gate = "approval_notify, public_url, UA_NOTIFY_WEBHOOK_URL";
+    if !cfg.approval_notify {
+        return finding(
+            "approval_notify",
+            DORMANT,
+            "approval_notify is off; parking an approval sends nothing",
+            gate,
+        );
+    }
+    let set = |v: &Option<String>| v.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
+    if !set(&cfg.public_url) {
+        return finding(
+            "approval_notify",
+            MISCONFIGURED,
+            "approval_notify is on but public_url is unset, so a notice has no link to send",
+            gate,
+        );
+    }
+    if !set(&cfg.notify_webhook_url) {
+        return finding(
+            "approval_notify",
+            MISCONFIGURED,
+            "approval_notify is on but no notification webhook is configured",
+            gate,
+        );
+    }
+    finding(
+        "approval_notify",
+        LIVE,
+        "approval_notify is on; a parked approval sends its tool name and a link to its page",
+        gate,
+    )
+}
+
 /// Organizations the GitHub credential line names at most.
 const GITHUB_ORGS_SHOWN: usize = 50;
 
@@ -2374,6 +2412,12 @@ async fn system_doctor(ctx: ToolCtx, a: DoctorArgs) -> UaResult<Value> {
             "notify_webhook",
             "UA_NOTIFY_WEBHOOK_URL, UA_NOTIFY_WEBHOOK_SECRET",
             || notify_check(cfg, &facts),
+        ),
+        hub_resource_check(
+            &ctx.caller,
+            "approval_notify",
+            "approval_notify, public_url, UA_NOTIFY_WEBHOOK_URL",
+            || approval_notify_check(cfg),
         ),
         hub_resource_check(&ctx.caller, "slack", SLACK_GATE, || slack_check(cfg)),
         github,

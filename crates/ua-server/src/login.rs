@@ -1202,22 +1202,57 @@ struct LinkQuery {
     token: Option<String>,
 }
 
-/// Show a confirmation button. The GET never consumes the link, so a link
-/// preview or prefetch cannot burn it.
-async fn link_page(Query(q): Query<LinkQuery>) -> Response {
-    let token = q.token.unwrap_or_default();
-    let body = format!(
-        "<h1>Sign in to the hub</h1><p>This one-time link opens a Control Center session in this browser.</p>\
-<form method=\"post\" action=\"/login/link\"><input type=\"hidden\" name=\"token\" value=\"{}\">\
-<button type=\"submit\">Continue</button></form>",
-        html_escape(&token)
-    );
-    let mut resp = html_page(StatusCode::OK, "Sign in", &body);
-    // `no-referrer` would make this form's own POST say `Origin: null`, which
-    // over plain HTTP (no `Sec-Fetch-Site`) looks like any other site's.
-    // `strict-origin` names the origin and still never the link's token.
+/// Let `resp`'s own form POST name its origin. [`html_page`]'s `no-referrer`
+/// makes it say `Origin: null`, which over plain HTTP (no `Sec-Fetch-Site`)
+/// looks like any other site's ([`crate::guard::same_origin_form`]).
+/// `strict-origin` names the origin and still never the page's path or query,
+/// so never a login link's token.
+fn with_form_origin(mut resp: Response) -> Response {
     resp.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("strict-origin"));
     resp
+}
+
+/// The one answer to a login link that signs nobody in, whatever the reason:
+/// unknown, used, expired or its person no longer eligible.
+fn dead_link_page() -> Response {
+    html_page(
+        StatusCode::BAD_REQUEST,
+        "Link expired",
+        "<h1>This link is no longer valid</h1><p>Login links work once and expire quickly. Run \
+         <code>ua login-link &lt;label&gt;</code> for a new one.</p>",
+    )
+}
+
+/// The membership the login link `token` would sign in now, without consuming
+/// it: the choice [`consume_login_link`] makes.
+fn peek_login_link(c: &rusqlite::Connection, token: &str) -> UaResult<Option<Membership>> {
+    match ua_store::people::login_link_user(c, &digest(token.trim()))?.flatten() {
+        Some(user_id) => ua_tools::people::login_member(c, ua_core::DEFAULT_ORG, &user_id),
+        None => Ok(None),
+    }
+}
+
+/// Name the account the link opens, so a person sent someone else's link can
+/// notice, and show a confirmation button. The GET never consumes the link,
+/// so a link preview or prefetch cannot burn it. A link that signs nobody in
+/// gets [`dead_link_page`].
+async fn link_page(State(state): State<AppState>, Query(q): Query<LinkQuery>) -> Response {
+    let token = q.token.unwrap_or_default();
+    let peeked = token.clone();
+    let member = match state.hub.db().read_async(move |c| peek_login_link(c, &peeked)).await {
+        Ok(Some(m)) => m,
+        Ok(None) => return dead_link_page(),
+        Err(e) => return server_error(e),
+    };
+    let body = format!(
+        "<h1>Sign in to the hub</h1><p>This one-time link signs this browser in to the Control Center as \
+<strong>{}</strong>. Continue only if that is your account.</p>\
+<form method=\"post\" action=\"/login/link\"><input type=\"hidden\" name=\"token\" value=\"{}\">\
+<button type=\"submit\">Continue</button></form>",
+        html_escape(&member.name),
+        html_escape(&token)
+    );
+    with_form_origin(html_page(StatusCode::OK, "Sign in", &body))
 }
 
 #[derive(Deserialize)]
@@ -1241,13 +1276,7 @@ pub fn consume_login_link(
     user_agent: Option<&str>,
 ) -> UaResult<Fenced<(String, Membership)>> {
     let (hash, now) = (digest(token.trim()), ua_core::time::now());
-    let user: Option<Option<String>> = tx
-        .query_row(
-            "SELECT user_id FROM login_links WHERE token_hash = ?1 AND used_at IS NULL AND expires_at > ?2",
-            params![hash, now],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let user = ua_store::people::login_link_user(tx, &hash)?;
     if user.is_some() {
         tx.execute("UPDATE login_links SET used_at = ?2 WHERE token_hash = ?1", params![hash, now])?;
     }
@@ -1301,12 +1330,7 @@ async fn link_consume(
         Ok(Fenced::Issued((raw, _))) => {
             with_session(&state, raw, Redirect::to("/login/passkeys").into_response()).await
         }
-        Ok(Fenced::SourceGone) => html_page(
-            StatusCode::BAD_REQUEST,
-            "Link expired",
-            "<h1>This link is no longer valid</h1><p>Login links work once and expire quickly. Run \
-             <code>ua login-link &lt;label&gt;</code> for a new one.</p>",
-        ),
+        Ok(Fenced::SourceGone) => dead_link_page(),
         Err(e) => server_error(e),
     }
 }
@@ -1318,7 +1342,18 @@ struct LogoutForm {
     csrf: Option<String>,
 }
 
-async fn logout(State(state): State<AppState>, headers: HeaderMap, Form(f): Form<LogoutForm>) -> Response {
+/// End the session and clear its cookie. With a live session the CSRF token
+/// vouches for the request. Without one there is no token to check, and the
+/// `SameSite=Lax` cookie is also missing from another site's POST, so the
+/// request must come from the hub's own page: clearing the cookie on any
+/// other would let that site sign the browser out.
+async fn logout(
+    State(state): State<AppState>,
+    uri: Uri,
+    extensions: Extensions,
+    headers: HeaderMap,
+    Form(f): Form<LogoutForm>,
+) -> Response {
     if let Some(sess) = session_from_headers(&state, &headers).await {
         let provided = header_str(&headers, CSRF_HEADER).or(f.csrf.as_deref());
         if !csrf_matches(&sess, provided) {
@@ -1346,6 +1381,19 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap, Form(f): Form
         if let Err(e) = res {
             return server_error(e);
         }
+    } else if !crate::guard::same_origin_form(
+        &headers,
+        &uri,
+        state.hub.cfg(),
+        crate::proxy::peer_ip(&extensions),
+    ) {
+        return html_page(
+            StatusCode::FORBIDDEN,
+            "Request refused",
+            "<h1>This sign-out did not come from the hub's own page</h1><p>Nothing was changed. Open the hub \
+             and sign out there. If this repeats behind a reverse proxy, set <code>public_url</code> to the \
+             address you open.</p>",
+        );
     }
     ([(header::SET_COOKIE, clear_cookie(&state))], Redirect::to("/login")).into_response()
 }
@@ -1563,7 +1611,8 @@ async fn passkeys_page(State(state): State<AppState>, headers: HeaderMap) -> Res
         label = html_escape(&sess.label),
         csrf = html_escape(&sess.csrf_token),
     );
-    html_page(StatusCode::OK, "Passkeys", &body)
+    // The sign-out form must still work once the session has expired.
+    with_form_origin(html_page(StatusCode::OK, "Passkeys", &body))
 }
 
 #[cfg(test)]

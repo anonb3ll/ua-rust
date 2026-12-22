@@ -13,8 +13,9 @@
 //!   `application/json`, which a cross-site page cannot do without a CORS
 //!   preflight this server never grants (except the signed Slack routes,
 //!   which take a form and no credential). The `/ui` forms have their own
-//!   CSRF check (`ui::csrf`), and `POST /login/link`, which has no session to
-//!   hold a token, checks its origin with `same_origin_form`.
+//!   CSRF check (`ui::csrf`), and `POST /login/link` and a `POST /logout`
+//!   without a live session, which have no session to hold a token, check
+//!   their origin with `same_origin_form`.
 
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
@@ -144,8 +145,8 @@ fn same_origin(h: &HeaderMap, uri: &Uri, cfg: &Config, peer_ip: Option<std::net:
         || public.is_some_and(|p| p.origin().is_tuple() && origin.origin() == p.origin())
 }
 
-/// Whether a sign-in form POST comes from this hub's own page. There is no
-/// session yet, so no CSRF token can vouch for the request and the browser's
+/// Whether a sign-in or sign-out form POST comes from this hub's own page.
+/// There is no session, so no CSRF token can vouch for the request and the browser's
 /// headers decide, more strictly than in [`same_origin`]:
 ///
 /// - `Sec-Fetch-Site`, when sent, must be `same-origin` (`same-site`, another

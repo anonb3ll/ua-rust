@@ -315,11 +315,11 @@ Code: `crates/ua-server/src/login.rs`.
 |---|---|
 | `GET /login?next=/ui/...` | Sign-in page (passkey). `next` must be a path on this hub: printable ASCII only (no space, tab, newline or other control character, nothing non-ASCII), one leading `/` (not `//`), no backslash, and still on the same origin when joined onto a fixed base URL. Anything else signs in to `/ui`. |
 | `POST /login/passkey/start`, `/login/passkey/finish` | Passkey assertion (JSON). |
-| `GET /login/link?token=...` | Confirmation page for a login link. Does not consume it, so link previews cannot burn it. |
+| `GET /login/link?token=...` | Confirmation page for a login link: names the account it signs in, so you can tell a link that is not yours. Does not consume it, so link previews cannot burn it. A link that is unknown, used or expired, or whose person may no longer sign in, gets one 400 page that names nobody and does not say which. |
 | `POST /login/link` | Consumes the link and opens a session. Refused with 403, the link unused, unless it comes from the hub's own page ([below](#csrf-the-login-link-form)). |
 | `GET /login/passkeys` | Lists the human's passkeys and registers new ones. |
 | `POST /login/passkeys/register/start`, `/finish` | Passkey registration (session + CSRF header). |
-| `POST /logout` | Ends the session (CSRF token in the header or a `csrf` form field). |
+| `POST /logout` | Ends the session (CSRF token in the header or a `csrf` form field) and clears its cookie. Without a live session it only clears the cookie, and is refused with 403 unless it comes from the hub's own page ([below](#csrf-the-login-link-form)). |
 | `GET /api/session` | The CSRF helper (below). |
 | `GET /login/assets/login.js`, `/login/assets/page.css` | The sign-in pages' script and style, public. |
 
@@ -339,8 +339,8 @@ ua login-link <label>
 ```
 
 `<label>` must be in `human_identities`. It prints a single-use URL that
-expires after `login_link_ttl_secs`. Open it, press Continue, then register a
-passkey on the page you land on.
+expires after `login_link_ttl_secs`. Open it, check that it names your account,
+press Continue, then register a passkey on the page you land on.
 
 **The session cookie** `ua_session` is encrypted (axum-extra
 `PrivateCookieJar`; the key is generated on first use and kept in the
@@ -395,8 +395,16 @@ header is refused.
 Browsers send `Sec-Fetch-Site` only over HTTPS or to loopback. On a hub
 reached over plain HTTP by another name, `Origin` is all there is, and a page
 under `Referrer-Policy: no-referrer` sends `Origin: null` even to itself. The
-link page therefore uses `strict-origin`: its form names its origin, and the
-`Referer` never carries the link's token.
+link page and the passkeys page (which has a sign-out form) therefore use
+`strict-origin`: their forms name their origin, and the `Referer` never
+carries the link's token.
+
+`POST /logout` applies the same table when it finds no live session. Another
+site's POST arrives without the `SameSite=Lax` cookie, so it looks like that
+too, and clearing the cookie would sign the browser out; it gets 403 and no
+`Set-Cookie`. The hub's own sign-out form still clears the cookie of a session
+that has expired. With a live session the CSRF token decides, whatever these
+headers say.
 
 A reverse proxy that passes `Host` through needs nothing. One that rewrites
 `Host` needs `public_url` set to the address people open (or the proxy in
