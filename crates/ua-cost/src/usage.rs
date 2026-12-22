@@ -1270,12 +1270,8 @@ fn is_pi_error_stop(msg: &Map<String, Value>) -> bool {
     )
 }
 
-/// Extract token counts and optional USD cost from a Pi `--mode json` message.
-/// Pi (`pi-ai`) uses `input`, `output`, `cacheRead`, `cacheWrite`, optional
-/// `reasoning`/`thinking`, `totalTokens`, and `cost.total`. When `totalTokens`
-/// equals `input + output + reasoning` with `cacheRead > 0`, `input` already
-/// includes cached prompt tokens (OpenAI convention); otherwise `cacheRead` and
-/// `cacheWrite` are added into total prompt `input` (Anthropic/pi-ai convention).
+/// Fold Pi cache tokens into total prompt `input` unless `totalTokens` shows
+/// `input` is already cache-inclusive (OpenAI vs Anthropic/pi-ai convention).
 fn normalize_pi_tokens(raw: Tokens, total_tokens: Option<i64>) -> Tokens {
     let input_already_includes_cache = total_tokens.is_some_and(|tot| {
         (raw.cache_read > 0 || raw.cache_write > 0)
@@ -1309,6 +1305,12 @@ fn normalize_acp_tokens(mut t: Tokens, total_tokens: Option<i64>) -> Tokens {
     t
 }
 
+/// Extract token counts and optional USD cost from a Pi `--mode json` message.
+/// Pi (`pi-ai`) uses `input`, `output`, `cacheRead`, `cacheWrite`, optional
+/// `reasoning`/`thinking`, `totalTokens`, and `cost.total`. When `totalTokens`
+/// equals `input + output + reasoning` with `cacheRead > 0`, `input` already
+/// includes cached prompt tokens (OpenAI convention); otherwise `cacheRead` and
+/// `cacheWrite` are added into total prompt `input` (Anthropic/pi-ai convention).
 fn extract_pi_message_usage(
     msg: &Map<String, Value>,
     event: &Map<String, Value>,

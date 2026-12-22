@@ -24,6 +24,7 @@ pub mod proxy;
 pub mod slack_api;
 #[cfg(feature = "slack-socket")]
 pub mod slack_socket;
+pub mod steering;
 pub mod uds;
 pub mod ui;
 
@@ -234,6 +235,7 @@ pub async fn serve_http_on(
         Err(why) => tracing::info!("{why}"),
     }
     start_slack_socket(&state, &ct);
+    steering::start(&state, &ct);
     let app = router(state.clone(), ct.clone());
     let app_tcp = app.clone().into_make_service_with_connect_info::<std::net::SocketAddr>();
     // One router (one MCP session manager) behind every listener; each drains on the same token.

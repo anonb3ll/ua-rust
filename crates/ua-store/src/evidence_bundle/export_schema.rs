@@ -169,6 +169,25 @@ const BOARD_POSTED_FIELDS: &[(&str, FieldType)] = &[
     ("actor", Actor),
 ];
 
+/// `agent.steering.nudge` (`ua-store/src/steering.rs`,
+/// `docs/team-board-and-steering.md` §6): structured ids, enums, counts,
+/// window timestamps, and self-trigger markers only; never free text.
+const STEERING_NUDGE_FIELDS: &[(&str, FieldType)] = &[
+    ("org_id", Label),
+    ("rule", Enum(&["idle_watchdog", "publish_nudge"])),
+    ("subject", Id),
+    ("window_start", Int),
+    ("claim_key", Id),
+    ("task_id", Int),
+    ("session_id", Id),
+    ("nudge_index", Int),
+    ("outcome", Enum(&["sent", "refused"])),
+    ("error_code", Label),
+    ("reactor_marker", Enum(&["steering_reactor"])),
+    ("steering_reactor", Bool),
+    ("actor", Actor),
+];
+
 /// `agent.cost.recorded` (`docs/cost-ledger.md` §5): the explicit
 /// allow-list. No field carries free text.
 const COST_RECORDED_FIELDS: &[(&str, FieldType)] = &[
@@ -530,6 +549,10 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
     // Mission gist board (`ua-store/src/board.rs`, `docs/team-board-and-steering.md` §3.6):
     // ids, enums, sequence numbers, and booleans only; never content or detail.
     export("agent.board.posted", BOARD_POSTED_FIELDS),
+    // Built-in nudge-only steering reactor (`ua-store/src/steering.rs`,
+    // `docs/team-board-and-steering.md` §6): structured ids, enums, counts, and
+    // self-trigger markers only; never free text.
+    export("agent.steering.nudge", STEERING_NUDGE_FIELDS),
     // Cost ledger (`ua-cost/src/record.rs`, `docs/cost-ledger.md` §5): ids,
     // enums, counts and integer micro-USD only. `cost_record` refuses a run
     // or session id that is not an `Id`, and a provider or model that is not

@@ -33,6 +33,7 @@ fn db() -> Db {
         Part::from(ua_org::SCHEMA),
         Part::from(ua_org::ORG_APPROVAL_ROLES_PART),
         Part::from(ua_org::ORG_KG_EXTRACTION_PART),
+        Part::from(ua_org::ORG_STEERING_PART),
         Part::from(PAIR_COLUMNS),
     ])
     .unwrap()

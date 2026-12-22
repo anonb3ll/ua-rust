@@ -32,7 +32,13 @@ fn caller_principal(caller: &Caller) -> (String, String, String) {
     match caller.principal() {
         Some((kind, id)) => (kind.as_str().to_string(), id.to_string(), caller.label.clone()),
         None => {
-            let kind = if ua_org::authz::person(caller) { "user" } else { "agent" };
+            let kind = if caller.kind == ua_core::ActorKind::System {
+                "system"
+            } else if ua_org::authz::person(caller) {
+                "user"
+            } else {
+                "agent"
+            };
             (kind.to_string(), caller.label.clone(), caller.label.clone())
         }
     }

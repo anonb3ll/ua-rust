@@ -43,6 +43,6 @@ pub use registry::{
     register_service, role_for_identity, update_settings, validate_approver_roles,
 };
 pub use schema::{
-    ORG_APPROVAL_ROLES_PART, ORG_KG_EXTRACTION_PART, PEOPLE_PART, PEOPLE_PART_NAME, PEOPLE_TENANT_PART,
-    PEOPLE_TENANT_PART_NAME, SCHEMA, people_parts, schema_parts,
+    ORG_APPROVAL_ROLES_PART, ORG_KG_EXTRACTION_PART, ORG_STEERING_PART, PEOPLE_PART, PEOPLE_PART_NAME,
+    PEOPLE_TENANT_PART, PEOPLE_TENANT_PART_NAME, SCHEMA, people_parts, schema_parts,
 };
