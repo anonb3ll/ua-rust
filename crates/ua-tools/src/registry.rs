@@ -71,6 +71,11 @@ pub struct ToolDef {
     pub input_schema: Value,
     /// True when the tool never changes state.
     pub read_only: bool,
+    /// Optional argument name that enforces same-transaction idempotency for
+    /// this mutating tool (`docs/workflow-graph.md` §5c). Only set on tools
+    /// whose idempotency check and key insert run in the same `WriteTx` as
+    /// the domain mutation.
+    pub idempotency_arg: Option<&'static str>,
     /// True when the tool always needs a one-time human approval, whatever
     /// the configuration says (merges, deletes, restarts).
     pub always_gated: bool,
@@ -163,6 +168,13 @@ impl ToolDef {
 
     pub fn read_only(mut self) -> Self {
         self.read_only = true;
+        self
+    }
+
+    /// Declare the argument name that provides same-transaction idempotency
+    /// for this mutating tool (see [`ToolDef::idempotency_arg`]).
+    pub fn idempotency_arg(mut self, arg: &'static str) -> Self {
+        self.idempotency_arg = Some(arg);
         self
     }
 
@@ -290,6 +302,7 @@ where
         family: "core",
         input_schema: schema,
         read_only: false,
+        idempotency_arg: None,
         always_gated: false,
         never_gated: false,
         gates_in_handler: false,
@@ -571,6 +584,8 @@ impl Registry {
                     span.record("ua.approval.id", approval_id);
                     // A parked call has not run; it does not count against limits.
                     release_reservation(&mut reservation).await;
+                    crate::approvals::notify_pending(hub, caller.org_id.as_str(), &gate_tool, approval_id)
+                        .await;
                     return Err(UaError::ApprovalRequired { tool: gate_tool, approval_id });
                 }
                 GateOutcome::Denied { approval_id, reason } => {
@@ -612,11 +627,20 @@ impl Registry {
             let handler_fut = (def.handler)(ctx, args);
             let work = async move {
                 let result = REGISTRY_GATED.scope(gated, handler_fut).await;
-                if matches!(result, Err(UaError::ApprovalRequired { .. })) {
+                if let Err(UaError::ApprovalRequired { tool, approval_id }) = &result {
                     // Any handler returning ApprovalRequired has parked before
                     // side effects (matching pre-handler GateOutcome::Pending):
                     // release the reservation without writing a tool_calls row
                     // so cooldowns and rate limits do not block the approved retry.
+                    // The notice is a second write; its failure does not change
+                    // this result.
+                    crate::approvals::notify_pending(
+                        &hub_owned,
+                        caller_owned.org_id.as_str(),
+                        tool,
+                        *approval_id,
+                    )
+                    .await;
                     release_reservation(&mut reservation).await;
                     return result;
                 }
@@ -654,7 +678,11 @@ impl Registry {
                 .unwrap_or_else(|e| Err(UaError::internal(format!("tool call task failed: {e}"))))
         } else {
             let result = REGISTRY_GATED.scope(plan.gated, (def.handler)(ctx, args)).await;
-            if matches!(result, Err(UaError::ApprovalRequired { .. })) {
+            if let Err(UaError::ApprovalRequired { tool, approval_id }) = &result {
+                // Same notice as the reserved path. This branch has no
+                // reservation to release; a failed enqueue still leaves the
+                // parked approval as it is.
+                crate::approvals::notify_pending(hub, caller.org_id.as_str(), tool, *approval_id).await;
                 return result;
             }
             let rec = Recorded { tool: name, action_tool: routed.as_deref() };

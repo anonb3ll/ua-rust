@@ -11,6 +11,7 @@
 //! tables without coordinating version numbers.
 
 pub mod agent_sessions;
+pub mod approvals;
 pub mod attribution;
 pub mod backup;
 pub mod board;
@@ -54,6 +55,7 @@ pub mod task_dependencies;
 pub mod task_reads;
 pub mod tool_calls;
 pub mod tool_outputs;
+pub mod workflows;
 
 pub use db::{Db, Fence, WriteTx};
 pub use ledger::{Event, EventInput};

@@ -11,7 +11,9 @@ use rusqlite::{Connection, params};
 use ua_core::UaResult;
 
 use crate::WriteTx;
-use crate::graph::{MEMORY_SCOPE_M, MEMORY_SCOPE_S, VisibilityScope};
+use crate::graph::{
+    MEMORY_NOT_DELETED_M, MEMORY_NOT_DELETED_S, MEMORY_SCOPE_M, MEMORY_SCOPE_S, VisibilityScope,
+};
 
 /// One open `contradicts` link between two notes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,8 +59,8 @@ pub fn list_conflicts(
          WHERE l.org_id = ? AND l.rel = 'contradicts' AND l.retired_at IS NULL \
            AND (? OR l.proposed = 0) \
            AND {MEMORY_SCOPE_M} AND {MEMORY_SCOPE_S} \
-           AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = 'meta:deleted') \
-           AND NOT EXISTS (SELECT 1 FROM json_each(s.tags) WHERE value = 'meta:deleted') \
+           AND {MEMORY_NOT_DELETED_M} \
+           AND {MEMORY_NOT_DELETED_S} \
          ORDER BY l.created_at, l.src_id, l.dst_id, l.proposed DESC, l.asserted_by \
          LIMIT ?"
     );

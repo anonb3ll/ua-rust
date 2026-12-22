@@ -408,3 +408,45 @@ async fn auth_refusal_backs_off_without_scanning_and_resumes_at_the_refused_note
     assert_eq!(r2.notes_embedded, 20, "{r2:?}");
     assert!(r2.reached_end && !r2.stopped_auth_refused, "{r2:?}");
 }
+
+/// Malformed `memory.tags` written directly to SQLite must never crash the
+/// embedding backfill scan: benign non-JSON text is still scanned and
+/// embedded, while undecodable text carrying `meta:deleted`, `meta:index`,
+/// or `\` fails closed and is skipped (#3228).
+#[tokio::test]
+async fn backfill_tolerates_malformed_memory_tags_and_fails_closed() {
+    let model = "scan-budget-malformed-tags";
+    let (_calls, _refuse) = CountingEmbedder::register(model);
+    let db = db();
+    add_notes(&db, ORG, "mal", 5);
+    db.write_async(|tx| {
+        for (id, raw) in [
+            ("mal-1", "not-json"),
+            ("mal-2", "[meta:deleted"),
+            ("mal-3", "[meta:index"),
+            ("mal-4", r#"["ok", \bad"#),
+        ] {
+            tx.execute("UPDATE memory SET tags = ?1 WHERE id = ?2", rusqlite::params![raw, id])?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let report = backfill_embeddings(&db, &cfg(model, T0), ORG).await.unwrap();
+    assert!(report.reached_end, "{report:?}");
+    assert_eq!(report.notes_embedded, 2, "only mal-0 (valid) and mal-1 (benign non-json): {report:?}");
+
+    let embedded: Vec<String> = db
+        .read_async(|c| {
+            let mut stmt =
+                c.prepare("SELECT note_id FROM memory_embeddings WHERE org_id = ?1 ORDER BY note_id")?;
+            let rows = stmt
+                .query_map(rusqlite::params![ORG], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+        .unwrap();
+    assert_eq!(embedded, vec!["mal-0".to_string(), "mal-1".to_string()]);
+}

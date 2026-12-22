@@ -193,6 +193,7 @@ memory.feedback.v1
 organization.v1.memory_feedback_events
 tool_calls.v4.user
 approvals.v4.legacy_requester
+approvals.v5.notice_queued
 messaging.v4.mailbox_address
 node_queue.v4.requester
 governance.v5.principal_ids
@@ -229,3 +230,5 @@ handoff.bindings.v2
 organization.v2.steering
 steering.v1
 organization.v1.steering
+workflows.v4.graph_and_attempts
+organization.v1.workflows_v4

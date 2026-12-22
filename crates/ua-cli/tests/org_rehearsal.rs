@@ -28,6 +28,7 @@ const M1: [&str; 5] = [
 /// `mcp_servers.v2.principal_ids`, `ledger.v2.anchors`,
 /// `dispatch.v5.kill_switch`, `tasks.v4.queue_order`, `memory.feedback.v1`,
 /// `organization.v1.memory_feedback_events`, `approvals.v4.legacy_requester`,
+/// `approvals.v5.notice_queued`,
 /// `messaging.v4.mailbox_address`, `node_queue.v4.requester`,
 /// `governance.v5.principal_ids`, `memory.episodes.v1`, `memory.links.v1`,
 /// `organization.v1.memory_links`, `tool_outputs.v1`,
@@ -37,7 +38,7 @@ const M1: [&str; 5] = [
 /// `kg.v4.ingest`/`organization.v1.kg_ingest`, then the code-intel v2 parts
 /// `code.v2.index`, `organization.v1.tools.code_v2` and
 /// `code.v2.qualified_names`, then `board.v1` and `organization.v1.board`).
-const POST_M1: [&str; 50] = [
+const POST_M1: [&str; 53] = [
     "oauth.v3.grant_approver_user_id",
     "memory.scope.v1",
     "memory.scope.v1.backfill",
@@ -49,6 +50,7 @@ const POST_M1: [&str; 50] = [
     "memory.feedback.v1",
     "organization.v1.memory_feedback_events",
     "approvals.v4.legacy_requester",
+    "approvals.v5.notice_queued",
     "messaging.v4.mailbox_address",
     "node_queue.v4.requester",
     "governance.v5.principal_ids",
@@ -88,6 +90,8 @@ const POST_M1: [&str; 50] = [
     "organization.v2.steering",
     "steering.v1",
     "organization.v1.steering",
+    "workflows.v4.graph_and_attempts",
+    "organization.v1.workflows_v4",
 ];
 
 use std::os::unix::fs::PermissionsExt;

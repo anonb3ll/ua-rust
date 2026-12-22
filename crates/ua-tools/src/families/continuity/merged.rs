@@ -197,7 +197,9 @@ fn task_links(row: &Row, host: &str) -> (PrLinks, PrLinks) {
 /// ignoring task state and protection, on the project's merge branch.
 struct ResolvedMerge {
     task_id: i64,
+    #[allow(dead_code)]
     claimed_by: Option<String>,
+    #[allow(dead_code)]
     next_owner: Option<String>,
 }
 
@@ -229,18 +231,6 @@ fn resolve_merge_task(
         return Ok(None);
     }
     Ok(Some(ResolvedMerge { task_id: t.id, claimed_by: t.claimed_by, next_owner: t.next_owner }))
-}
-
-/// Who hears about an unlinked release: its claimant and its `next_owner`,
-/// once each, never the notice sender itself.
-fn notice_recipients_for(claimed_by: Option<&str>, next_owner: Option<&str>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for label in [claimed_by, next_owner].into_iter().flatten().map(str::trim) {
-        if !label.is_empty() && label != NOTICE_SENDER && !out.iter().any(|o| o == label) {
-            out.push(label.to_string());
-        }
-    }
-    out
 }
 
 /// Organization `org`'s unfinished tasks in its projects bound to `repo`.
@@ -447,13 +437,10 @@ pub(crate) async fn close_merged(
     // whether or not a handoff links, and the cited sealed binding is frozen
     // when it still stands (task #3221, docs/artifact-handoff.md).
     let mut forge_merges: Vec<Value> = Vec::new();
-    let mut handoff_notified = Vec::new();
-    let handoff_notice_errors: Vec<Value> = Vec::new();
     let ledger_actor = ua_store::ledger::LedgerActor::of(actor);
     for (pr, r) in forge_prs.iter().zip(resolved.iter()) {
         let Some(r) = r else { continue };
         let task = r.task_id;
-        let (claimed_by, next_owner) = (r.claimed_by.clone(), r.next_owner.clone());
         let head = pr.head_sha.clone().unwrap_or_default();
         if dry_run {
             let (o, repo, h, merge) = (org.clone(), pr.repo.clone(), head.clone(), pr.merge_sha.clone());
@@ -515,17 +502,18 @@ pub(crate) async fn close_merged(
                 entry["recorded"] = json!(out.recorded);
                 if !out.linked {
                     entry["handoff_warning"] = json!(super::binding::UNLINKED_WARNING);
-                    // The warning rides on the merge notice those people
-                    // already receive. A second message made every ordinary
-                    // merge look like two notices.
+                    // Stamp the notice for this pull request only. One task can
+                    // match two merged pull requests in the same pass.
+                    let number = pr.number;
+                    let repo = pr.repo.as_str();
                     for bucket in [&mut closed, &mut skipped, &mut ambiguous, &mut blocked, &mut off_branch] {
-                        if let Some(row) = bucket.iter_mut().find(|row| row["task_id"].as_i64() == Some(task))
-                        {
+                        if let Some(row) = bucket.iter_mut().find(|row| {
+                            row["task_id"].as_i64() == Some(task)
+                                && row["repo"].as_str() == Some(repo)
+                                && row["pr"].as_u64() == Some(number)
+                        }) {
                             row["handoff_warning"] = json!(super::binding::UNLINKED_WARNING);
                         }
-                    }
-                    for to in notice_recipients_for(claimed_by.as_deref(), next_owner.as_deref()) {
-                        handoff_notified.push(json!({ "task_id": task, "to_agent": to }));
                     }
                 }
             }
@@ -553,8 +541,6 @@ pub(crate) async fn close_merged(
         "notified": notified,
         "notice_errors": notice_errors,
         "forge_merges": forge_merges,
-        "handoff_notified": handoff_notified,
-        "handoff_notice_errors": handoff_notice_errors,
         "would_close": would_close,
         "closed": closed,
         "skipped": skipped,

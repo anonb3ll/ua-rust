@@ -398,6 +398,9 @@ pub fn schema_parts() -> Vec<Part> {
     // legacy rows and record user ids on approvals, mailboxes, node items,
     // task holds, and work proposals. After `identity.v1.people`.
     parts.push(approvals::LEGACY_REQUESTER_SCHEMA.into());
+    // `approvals.v5.notice_queued`: one mark per approval row, so a retried
+    // parked call sends one notify-only notice and no more (task #2724).
+    parts.push(approvals::NOTICE_SCHEMA.into());
     parts.push(families::messaging::MAILBOX_ADDRESS_SCHEMA.into());
     parts.push(families::node_queue::REQUESTER_SCHEMA.into());
     parts.push(families::governance::PRINCIPAL_IDS_SCHEMA.into());
@@ -472,6 +475,11 @@ pub fn schema_parts() -> Vec<Part> {
     parts.push(ua_org::schema::ORG_STEERING_PART.into());
     parts.push(ua_store::steering::SCHEMA.into());
     parts.push(ua_store::steering::TENANT_PART.into());
+    // Workflow graph skips and state-changing step-attempt journal
+    // (`workflows.v4.graph_and_attempts`, `organization.v1.workflows_v4`,
+    // `docs/workflow-graph.md` §4 & §5c, C3c + G4 Slice 1, task #3224).
+    parts.push(ua_store::workflows::V4_SCHEMA.into());
+    parts.push(ua_store::workflows::V4_TENANT_PART.into());
     parts
 }
 

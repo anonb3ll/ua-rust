@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use ua_core::{Caller, Config, UaError, UaResult};
 use ua_store::{EventInput, Procedure, SchemaPart, WriteTx, ledger};
 
+use crate::hub::Hub;
 use crate::registry::{Registry, ToolCtx, blocking, tool};
 
 pub const SCHEMA: SchemaPart = SchemaPart {
@@ -90,6 +91,17 @@ WHERE requested_by_id IS NULL AND EXISTS (
       AND (person.from_at IS NULL OR julianday(person.from_at) <= julianday(approvals.created_at))
       AND (person.to_at IS NULL OR julianday(person.to_at) >= julianday(approvals.created_at))
 );
+",
+};
+
+/// `approvals.v5.notice_queued`: when the hub queued the notify-only chat
+/// notice for this pending approval. One mark per approval row is what keeps
+/// an identical retry (which reuses the pending row) and every handler path
+/// that returns the same `approval_id` to one notice.
+pub const NOTICE_SCHEMA: SchemaPart = SchemaPart {
+    name: "approvals.v5.notice_queued",
+    sql: "
+ALTER TABLE approvals ADD COLUMN notice_queued_at TEXT;
 ",
 };
 
@@ -673,6 +685,59 @@ fn park(
     put_pair(&mut event, "requested_by", (kind, id.as_deref()));
     ledger::append(tx, EventInput::new(org, "agent.approval.requested", event).by(&caller.label))?;
     Ok(approval_id)
+}
+
+/// The chat text for one parked approval: the tool name and a link to its
+/// page, and nothing else. `None` when there is no public URL, or the tool
+/// name is not a single token. The caller then records the attempt without
+/// a link.
+pub fn notice_text(tool: &str, id: i64, public_url: Option<&str>) -> Option<String> {
+    if tool.is_empty() || tool.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let url = public_url.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(format!("{tool}\n{}/ui/approvals/{id}", url.trim_end_matches('/')))
+}
+
+/// The attribution a hub-originated approval notice is sent under, like
+/// `review_ready`'s.
+const APPROVAL_NOTICE_AGENT: &str = "hub";
+
+/// After the approval row has committed, try to send its notice once.
+///
+/// The `notice_queued_at` mark is claimed in one write transaction, so an
+/// identical retry that reuses the pending row, and every handler path that
+/// returns the same `approval_id`, sends nothing more. The delivery itself
+/// runs in a spawned task through the ordinary notification outbox and
+/// webhook: `send_event` waits up to 20 s per attempt and the caller gets
+/// `ApprovalRequired` at once. A failure is recorded and swallowed: the
+/// approval stays pending either way. Does nothing while `approval_notify`
+/// is off, or without a public URL for the link.
+pub async fn notify_pending(hub: &Hub, org: &str, tool: &str, id: i64) {
+    if !hub.cfg().approval_notify {
+        return;
+    }
+    let Some(text) = notice_text(tool, id, hub.cfg().public_url.as_deref()) else {
+        return;
+    };
+    let (o, now) = (org.to_string(), ua_core::time::now());
+    let claimed = hub.db().write_async(move |tx| ua_store::approvals::claim_notice(tx, &o, id, &now)).await;
+    match claimed {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(e) => {
+            tracing::warn!(approval_id = id, code = e.code(), "approval notice was not queued");
+            return;
+        }
+    }
+    let (hub, org) = (hub.clone(), org.to_string());
+    tokio::spawn(async move {
+        if let Err(e) =
+            crate::families::notify::send_event(&hub, &org, "approval", APPROVAL_NOTICE_AGENT, &text).await
+        {
+            tracing::warn!(approval_id = id, code = e.code(), "approval notice was not delivered");
+        }
+    });
 }
 
 /// Where an approval for one exact call stands, without consuming a pass.

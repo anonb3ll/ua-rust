@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fold the changelog fragments in changelog.d/ into the Unreleased section of
 # CHANGELOG.md and delete them (task #2953). Run by hand when a release is cut;
-# see docs/operations.md, section 9, and changelog.d/README.md for the format.
+# see docs/operations.md, section 10, and changelog.d/README.md for the format.
 #
 # Usage: scripts/changelog-compile.sh [--check] [--root DIR]
 #

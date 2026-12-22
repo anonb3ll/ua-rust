@@ -9,14 +9,13 @@ use serde_json::{Value, json};
 use ua_core::time::Clock;
 use ua_core::{Config, UaError, UaResult};
 use ua_store::Db;
+use ua_store::graph::{MEMORY_NOT_DELETED_M, MEMORY_NOT_INDEX_M};
 
 use crate::blocking;
 
 use super::chunks::{self, BACKFILL_BATCH};
 use super::embed::{self, embedder_for_org};
-use super::note::{
-    self, DELETED_TAG, INDEX_TAG, NOTE_COLS, Note, days_ago, embed_text, fetch_unscoped, text_sha,
-};
+use super::note::{self, NOTE_COLS, Note, days_ago, embed_text, fetch_unscoped, text_sha};
 use super::scope::{MEMORY_SCOPE_M, ReadScope};
 
 /// Thresholds for [`prune_candidates`]. The `memory_prune_candidates` tool
@@ -33,21 +32,18 @@ pub struct PruneRequest {
 }
 
 /// The notes `scope` can see that are not soft-deleted and not index notes
-/// ([`INDEX_TAG`]), newest first, with the linked notes among them the
+/// ([`note::INDEX_TAG`]), newest first, with the linked notes among them the
 /// scope can see (for [`Note::superseded_seen`]).
 fn live_notes(
     conn: &rusqlite::Connection,
     scope: &ReadScope,
 ) -> UaResult<(Vec<Note>, std::collections::HashSet<String>)> {
-    let (pred, mut p) = (MEMORY_SCOPE_M, scope.binds());
+    let (pred, p) = (MEMORY_SCOPE_M, scope.binds());
     let sql = format!(
         "SELECT {NOTE_COLS} FROM memory m \
-         WHERE {pred} AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?) \
-         AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?) \
+         WHERE {pred} AND {MEMORY_NOT_DELETED_M} AND {MEMORY_NOT_INDEX_M} \
          ORDER BY m.updated_at DESC, m.seq DESC"
     );
-    p.push(rusqlite::types::Value::Text(DELETED_TAG.into()));
-    p.push(rusqlite::types::Value::Text(INDEX_TAG.into()));
     let mut stmt = conn.prepare(&sql)?;
     let notes: Vec<Note> =
         stmt.query_map(rusqlite::params_from_iter(p), Note::from_row)?.collect::<Result<_, _>>()?;
@@ -232,16 +228,23 @@ pub(crate) const CHUNK_TOTALS_SQL: &str = "SELECT note_id, model, content_sha, C
 /// in `seq` order, with their single vector's identity and fingerprint.
 /// Unscoped on purpose: a hub job writing vectors on no caller's behalf
 /// embeds every visibility.
-const SCAN_PAGE_SQL: &str = "SELECT m.seq, m.id, m.title, m.content, e.model, e.content_sha \
-     FROM memory m \
-     LEFT JOIN memory_embeddings e ON e.note_id = m.id AND e.org_id = m.org_id \
-     WHERE m.org_id = ?1 \
-       AND m.seq > ?2 \
-       AND m.superseded_by IS NULL \
-       AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?3) \
-       AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?5) \
-     ORDER BY m.seq ASC \
-     LIMIT ?4";
+fn scan_page_sql() -> &'static str {
+    static SQL: OnceLock<String> = OnceLock::new();
+    SQL.get_or_init(|| {
+        format!(
+            "SELECT m.seq, m.id, m.title, m.content, e.model, e.content_sha \
+             FROM memory m \
+             LEFT JOIN memory_embeddings e ON e.note_id = m.id AND e.org_id = m.org_id \
+             WHERE m.org_id = ?1 \
+               AND m.seq > ?2 \
+               AND m.superseded_by IS NULL \
+               AND {MEMORY_NOT_DELETED_M} \
+               AND {MEMORY_NOT_INDEX_M} \
+             ORDER BY m.seq ASC \
+             LIMIT ?3"
+        )
+    })
+}
 const MAX_TRACKED_CURSORS: usize = 4096;
 const MAX_TRACKED_FAILURES: usize = 8192;
 const MAX_TRACKED_AUTH_BACKOFFS: usize = 4096;
@@ -562,13 +565,13 @@ fn next_stale_batch(
     max_rows: usize,
 ) -> UaResult<ScanStep> {
     let mut step = ScanStep { pending: Vec::new(), cursor, reached_end: false, rows: 0, statements: 0 };
-    let mut page_stmt = conn.prepare_cached(SCAN_PAGE_SQL)?;
+    let mut page_stmt = conn.prepare_cached(scan_page_sql())?;
     let mut chunk_stmt = conn.prepare_cached(CHUNK_TOTALS_SQL)?;
 
     while step.pending.len() < BACKFILL_BATCH && step.rows < max_rows {
         let limit = (max_rows - step.rows).min(SCAN_PAGE_ROWS);
         let rows: Vec<ScanRow> = page_stmt
-            .query_map(params![org, step.cursor, DELETED_TAG, limit as i64, INDEX_TAG], |r| {
+            .query_map(params![org, step.cursor, limit as i64], |r| {
                 Ok(ScanRow {
                     seq: r.get(0)?,
                     id: r.get(1)?,
@@ -849,17 +852,17 @@ pub fn embedding_freshness_counts(
     active_identity: Option<&str>,
 ) -> UaResult<EmbeddingCounts> {
     let mut counts = EmbeddingCounts::default();
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT m.id, m.title, m.content, e.model, e.content_sha \
          FROM memory m \
          LEFT JOIN memory_embeddings e ON e.note_id = m.id AND e.org_id = m.org_id \
          WHERE m.org_id = ?1 \
            AND m.superseded_by IS NULL \
-           AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?2) \
-           AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?3)",
-    )?;
+           AND {MEMORY_NOT_DELETED_M} \
+           AND {MEMORY_NOT_INDEX_M}"
+    ))?;
     let mut chunk_stmt = conn.prepare(CHUNK_FRESHNESS_SQL)?;
-    let rows = stmt.query_map(params![org, DELETED_TAG, INDEX_TAG], |r| {
+    let rows = stmt.query_map(params![org], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, Option<String>>(1)?,

@@ -495,7 +495,41 @@ async fn an_unlinked_merge_writes_the_same_row_and_warns_the_holders() {
         })
         .unwrap();
     assert_eq!(t, "doing");
-    assert_eq!(out["handoff_notified"].as_array().unwrap().len(), 2, "{out}");
+    let inbox = env.ok(&builder(), "message_list", json!({ "to_agent": "builder-1" })).await;
+    let bodies: Vec<&str> =
+        inbox["messages"].as_array().unwrap().iter().filter_map(|m| m["body"].as_str()).collect();
+    assert!(bodies.iter().any(|b| b.contains("pull/8") && b.contains("no sealed handoff")), "{bodies:?}");
+    assert!(bodies.iter().any(|b| b.contains("pull/7") && !b.contains("no sealed handoff")), "{bodies:?}");
+}
+
+#[tokio::test]
+async fn two_merged_pulls_on_one_task_warn_only_the_unlinked_one() {
+    let env = Env::new().await;
+    let w = env.work(7).await;
+    let _b = env.sealed_and_cited(&w).await;
+    env.ok(
+        &builder(),
+        "task_update",
+        json!({
+            "id": w.task,
+            "evidence_ref": "https://github.com/example/widgets/pull/7 https://github.com/example/widgets/pull/8"
+        }),
+    )
+    .await;
+    let other = "d".repeat(40);
+    {
+        let mut m = env.mock.lock().unwrap();
+        m.pulls.insert(7, pull(7, HEAD, "main"));
+        m.pulls.insert(8, pull(8, &other, "main"));
+    }
+    env.queue_pass(false).await;
+    let inbox = env.ok(&builder(), "message_list", json!({ "to_agent": "builder-1" })).await;
+    let bodies: Vec<&str> =
+        inbox["messages"].as_array().unwrap().iter().filter_map(|m| m["body"].as_str()).collect();
+    let linked = bodies.iter().find(|b| b.contains("pull/7")).expect(&format!("{bodies:?}"));
+    let unlinked = bodies.iter().find(|b| b.contains("pull/8")).expect(&format!("{bodies:?}"));
+    assert!(!linked.contains("no sealed handoff"), "{linked}");
+    assert!(unlinked.contains("no sealed handoff"), "{unlinked}");
 }
 
 #[tokio::test]
@@ -613,7 +647,6 @@ async fn a_binding_already_released_by_a_local_merge_answers_linked_on_the_first
     assert_eq!(m["handoff_linked"], true, "{out}");
     assert_eq!(m["recorded"], true, "{out}");
     assert!(m.get("handoff_warning").is_none(), "{out}");
-    assert!(out["result"]["handoff_notified"].as_array().unwrap().is_empty(), "{out}");
     let unlinked_rows: i64 = env
         .hub
         .db()
