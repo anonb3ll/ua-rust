@@ -32,7 +32,7 @@ use ua_store::evidence_bundle::{
     ExportBundleOptions, MAX_BUNDLE_FILE_BYTES, MAX_BUNDLE_TOTAL_BYTES, PinnedHubHead, PinnedOrgHead,
     compute_org_window_checkpoint, export_bundle_anchored, is_known_bundle_format,
     load_verified_hub_cross_check, parse_ssh_ed25519_public_key, sha256_hex, snapshot_checkpoint,
-    snapshot_load, verify_bundle_dir,
+    snapshot_load, to_canonical_bytes, verify_bundle_dir,
 };
 use ua_tools::Hub;
 
@@ -115,14 +115,19 @@ pub enum EvidenceCmd {
         key_file: PathBuf,
         /// Checkpoint JSON file written by `ua evidence checkpoint --out` (or
         /// a bare checkpoint JSON object). Mutually exclusive with `--bundle`.
-        #[arg(long, conflicts_with = "bundle", required_unless_present = "bundle")]
+        #[arg(long, conflicts_with = "bundle", required_unless_present_any = ["bundle", "handoff_grant"])]
         checkpoint_file: Option<PathBuf>,
         /// Exported evidence bundle directory to sign offline. Recomputes
         /// `manifest.json`'s digest and verifies every file hash before
         /// writing `manifest.sig` (or `--out`). Mutually exclusive with
         /// `--checkpoint-file`.
-        #[arg(long, conflicts_with = "checkpoint_file", required_unless_present = "checkpoint_file")]
+        #[arg(long, conflicts_with = "checkpoint_file")]
         bundle: Option<PathBuf>,
+        /// The JSON reply of `handoff_receipt_grant`. Recomputes the
+        /// `ua.handoff.v1` statement from its `target` and signs that; pass
+        /// the signature to `handoff_receipt_sign`.
+        #[arg(long, conflicts_with_all = ["checkpoint_file", "bundle", "prev_checkpoint"])]
+        handoff_grant: Option<PathBuf>,
         /// Optional local copy of the previous checkpoint file you signed, to
         /// display its head and verify continuity before signing the new one.
         #[arg(long)]
@@ -450,11 +455,12 @@ pub async fn run(hub: &Hub, args: EvidenceArgs) -> anyhow::Result<ExitCode> {
             println!("{}", serde_json::to_string_pretty(&summary)?);
             Ok(ExitCode::SUCCESS)
         }
-        EvidenceCmd::Sign { key_file, checkpoint_file, bundle, prev_checkpoint, out } => {
+        EvidenceCmd::Sign { key_file, checkpoint_file, bundle, handoff_grant, prev_checkpoint, out } => {
             run_sign_cmd(
                 &key_file,
                 checkpoint_file.as_deref(),
                 bundle.as_deref(),
+                handoff_grant.as_deref(),
                 prev_checkpoint.as_deref(),
                 out.as_deref(),
             )?;
@@ -928,9 +934,13 @@ pub fn run_sign_cmd(
     key_file: &Path,
     checkpoint_file: Option<&Path>,
     bundle: Option<&Path>,
+    handoff_grant: Option<&Path>,
     prev_checkpoint: Option<&Path>,
     out: Option<&Path>,
 ) -> anyhow::Result<()> {
+    if let Some(grant) = handoff_grant {
+        return run_sign_handoff(key_file, grant, out);
+    }
     match (checkpoint_file, bundle) {
         (Some(cp), None) => run_sign(key_file, cp, prev_checkpoint, out),
         (None, Some(dir)) => {
@@ -942,6 +952,41 @@ pub fn run_sign_cmd(
         (Some(_), Some(_)) => anyhow::bail!("pass either --checkpoint-file or --bundle, not both"),
         (None, None) => anyhow::bail!("either --checkpoint-file or --bundle is required"),
     }
+}
+
+/// Sign the `ua.handoff.v1` statement of a receipt grant offline
+/// (`spec/evidence/HANDOFF.md`). The statement is rebuilt from the grant's
+/// target, whose fields are shown first; a grant whose own statement says
+/// anything else is refused.
+pub fn run_sign_handoff(key_file: &Path, grant_file: &Path, out: Option<&Path>) -> anyhow::Result<()> {
+    let grant: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(grant_file).with_context(|| format!("reading {}", grant_file.display()))?,
+    )
+    .with_context(|| format!("parsing {}", grant_file.display()))?;
+    let target = grant["target"].as_object().context("the grant carries no target")?;
+    let statement = json!({
+        "format": "ua.handoff.v1",
+        "target_sha256": sha256_hex(&to_canonical_bytes(target)?),
+        "sealed": true,
+        "reviewed": true,
+    });
+    if grant["statement"] != statement {
+        anyhow::bail!("refusing to sign: the grant's statement does not match its target");
+    }
+    let (sig, public_key) = sign_digest(key_file, &sha256_hex(&to_canonical_bytes(&statement)?))?;
+    eprintln!("signing a hub-attested sealed-handoff statement (ua.handoff.v1) for:");
+    for (field, value) in target {
+        eprintln!("  {field}: {value}");
+    }
+    eprintln!("  signing_pub_key: {public_key}");
+    match out {
+        Some(path) => {
+            reject_if_symlink(path, "signature file")?;
+            write_atomic_file(path, sig.as_bytes(), false)?;
+        }
+        None => println!("{sig}"),
+    }
+    Ok(())
 }
 
 /// Sign an exported evidence bundle directory offline without opening any hub

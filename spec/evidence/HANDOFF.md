@@ -7,9 +7,9 @@ leaves `independently_verified` false.
 
 Use this check only with an independently obtained release target and a
 trusted hub key. Keep both outside the export. A receipt cannot supply
-either one. No issuer or auditor access is enabled by this specification.
-The [binding design](../../docs/artifact-handoff.md) describes the required
-write-time checks before a hub could issue a receipt.
+either one. This specification enables no issuer or auditor access.
+The [binding design](../../docs/artifact-handoff.md) describes the
+write-time checks and grants behind a receipt.
 
 ```sh
 ua-verify --handoff-target target.json --handoff-receipt receipt.json \
@@ -73,6 +73,11 @@ an explicit anchor, require one unambiguous matching trust-file entry.
   carries its full reviewed head in the index's `sha256` field. Exactly
   one clear, hash-verified v2 `agent.git.merged` event for the merge commit
   must agree on task and reviewed head.
+- The artifact index carries organization-local ordinals and event payloads
+  carry the hub's own ids. If the bundle has a clear, hash-verified
+  `agent.deliverable.revised` event for the pinned `revision_id`, that event
+  must agree on revision number and commit, and the merge must name **its**
+  task id. Without one, the merge must name the target's `task_id`.
 
 The result confirms only the scoped assertion and the named supporting
 records. The hub vouches for the repository binding and private facts.

@@ -13,7 +13,8 @@
 //!   `application/json`, which a cross-site page cannot do without a CORS
 //!   preflight this server never grants (except the signed Slack routes,
 //!   which take a form and no credential). The `/ui` forms have their own
-//!   CSRF check (`ui::csrf`).
+//!   CSRF check (`ui::csrf`), and `POST /login/link`, which has no session to
+//!   hold a token, checks its origin with `same_origin_form`.
 
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
@@ -141,6 +142,39 @@ fn same_origin(h: &HeaderMap, uri: &Uri, cfg: &Config, peer_ip: Option<std::net:
     request_authority(h, uri).is_some_and(names)
         || (proxy_trusted && crate::proxy::forwarded_last(h, "x-forwarded-host").is_some_and(names))
         || public.is_some_and(|p| p.origin().is_tuple() && origin.origin() == p.origin())
+}
+
+/// Whether a sign-in form POST comes from this hub's own page. There is no
+/// session yet, so no CSRF token can vouch for the request and the browser's
+/// headers decide, more strictly than in [`same_origin`]:
+///
+/// - `Sec-Fetch-Site`, when sent, must be `same-origin` (`same-site`, another
+///   port or subdomain, is refused too). It then excuses `Origin: null`, which
+///   a page under `Referrer-Policy: no-referrer` sends to its own origin, but
+///   not an `Origin` naming another host.
+/// - Without it (browsers omit it over plain HTTP to anything but loopback),
+///   `Origin` must pass [`same_origin`]; `null` does not.
+/// - With neither header the request passes: browsers send `Origin` on every
+///   cross-origin POST, so this is a command-line client.
+///
+/// A repeated or unreadable header is refused.
+pub(crate) fn same_origin_form(
+    h: &HeaderMap,
+    uri: &Uri,
+    cfg: &Config,
+    peer_ip: Option<std::net::IpAddr>,
+) -> bool {
+    for name in ["sec-fetch-site", header::ORIGIN.as_str()] {
+        let mut values = h.get_all(name).iter();
+        if values.next().is_some_and(|v| v.to_str().is_err()) || values.next().is_some() {
+            return false;
+        }
+    }
+    match header_str(h, "sec-fetch-site") {
+        Some("same-origin") if header_str(h, header::ORIGIN.as_str()) == Some("null") => true,
+        Some("same-origin") | None => same_origin(h, uri, cfg, peer_ip),
+        Some(_) => false,
+    }
 }
 
 fn has_body(h: &HeaderMap) -> bool {
@@ -300,6 +334,39 @@ mod tests {
         norm.insert(header::HOST, "HUB.EXAMPLE.COM:443".parse().unwrap());
         norm.insert(header::ORIGIN, "https://hub.example.com".parse().unwrap());
         assert!(same_origin(&norm, &uri, &Config::for_home(std::env::temp_dir()), None));
+    }
+
+    /// A sign-in form behind a proxy: a rewritten `Host` needs `public_url` or
+    /// a trusted `X-Forwarded-Host`, and `Sec-Fetch-Site: same-origin` does
+    /// not excuse an `Origin` naming another host (#3205).
+    #[test]
+    fn same_origin_form_behind_a_proxy_and_with_malformed_headers() {
+        let uri = Uri::from_static("/login/link");
+        let mut cfg = Config::for_home(std::env::temp_dir());
+        cfg.trusted_proxies = vec!["10.0.0.1".into()];
+        let trusted: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "localhost:8765".parse().unwrap());
+        h.insert("x-forwarded-host", "hub.example.com".parse().unwrap());
+        h.insert(header::ORIGIN, "https://hub.example.com".parse().unwrap());
+        for site in [None, Some("same-origin")] {
+            if let Some(site) = site {
+                h.insert("sec-fetch-site", site.parse().unwrap());
+            }
+            assert!(same_origin_form(&h, &uri, &cfg, Some(trusted)), "{site:?}");
+            assert!(!same_origin_form(&h, &uri, &cfg, None), "{site:?}");
+            let mut public = cfg.clone();
+            public.public_url = Some("https://hub.example.com".into());
+            assert!(same_origin_form(&h, &uri, &public, None), "{site:?}");
+        }
+        // Repeated or unreadable headers are refused, whatever comes first.
+        h.append("sec-fetch-site", "cross-site".parse().unwrap());
+        assert!(!same_origin_form(&h, &uri, &cfg, Some(trusted)));
+        h.insert("sec-fetch-site", axum::http::HeaderValue::from_bytes(b"\xff").unwrap());
+        assert!(!same_origin_form(&h, &uri, &cfg, Some(trusted)));
+        h.remove("sec-fetch-site");
+        h.append(header::ORIGIN, "https://other.example.net".parse().unwrap());
+        assert!(!same_origin_form(&h, &uri, &cfg, Some(trusted)));
     }
 
     /// Edge cases: a trailing dot names the same host (only one dot), case

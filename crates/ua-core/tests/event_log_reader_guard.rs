@@ -137,6 +137,12 @@ const ALLOWED_READERS: &[AllowedReader] = &[
         reason: "store-level evidence snapshot chain lookup; no tenant caller",
     },
     AllowedReader {
+        path: "ua-store/src/handoff_bindings.rs",
+        count: 1,
+        kinds: &[ReaderKind::Scoped],
+        reason: "LEFT JOIN event_log driven by message_index filtered by i.org_id",
+    },
+    AllowedReader {
         path: "ua-store/src/identity.rs",
         count: 1,
         kinds: &[ReaderKind::HubInternal],

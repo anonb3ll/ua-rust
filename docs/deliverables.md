@@ -165,9 +165,9 @@ own `agent.task.workflow` event (`kind: "capsule"`, `fields: ["head_sha"]`).
 
 Later slices add:
 
-- **Handoff binding.** A sealed handoff note names the revision it hands
-  over (by default the latest), and the session packet shows it, flagged
-  when a newer revision exists.
+- **Handoff revision in the packet.** A seal can name the revision it hands
+  over ([artifact-handoff.md](artifact-handoff.md#how-the-hub-does-it)); the
+  session packet does not show it yet, or flag a newer revision.
 - **Release through approval.** `git_merge_task` now enforces the
   review-at-head gate when `"review"` is in the task's `expected_checks`: it
   requires a passing, uncontradicted `review` check at the exact commit being

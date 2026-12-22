@@ -300,7 +300,7 @@ In `crates/ua-server/tests/factory_scenario.rs`:
   3. `verify.rejects-incomplete-bundle`: dropping `agent.github.policy_authorization.consumed` from `ledger/events.jsonl` is rejected (`completeness`/`integrity: refused`, org chain & row-count mismatch against signed checkpoint).
   4. `verify.authenticity-against-trusted-key`: signed bundle verifies (`authorship: verified`) against the pinned public key and is rejected against an unrelated key (`key_mismatch` / `unknown_key`).
   5. `verify.unavailable-and-unhashed-evidence-reported`: verifier verdict explicitly reports `redacted_events`, `withheld.json` counts, and `unhashed_legacy_prefix`.
-- **Demarcated for `#3103` Phase 2 (unchanged in `#3155`):**
+- **Demarcated for `#3103` Phase 2 (unchanged in `#3155`; both rows pass since, see [artifact-handoff.md](artifact-handoff.md#how-the-hub-does-it)):**
   - `verify.trace-artifact-to-handoff` stays `fail` (private handoff/seal events remain withheld until `#3103` write-time binding + detached `ua.handoff.v1` receipt).
   - `verify.auditor-authorization` stays `not-built` (notes that org-wide `OrgRole::Auditor` now gates org bundle export, while per-release narrow auditor grants belong to `#3103`).
   - `verify.trace-artifact-to-policy` and `verify.trace-artifact-to-run-attempt` stay `not-built`.

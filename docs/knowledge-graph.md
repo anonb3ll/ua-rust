@@ -419,6 +419,31 @@ Visibility is the source's, read through the same choke point graph.md uses for
    - `kg_review_queue` (read-only): surfaces proposed facts, proposed
      `same_as` merges, and proposed `contradicts` edges with endpoint and
      source-episode visibility enforced in SQL before `LIMIT`.
+
+   Shipped in K7 slice 2 (`#3181`):
+   - `kg_ingest` (both the MCP tool and scheduled job) wires
+     `OpenAiCompatExtractor` into step 3 so newly ingested or changed episodes
+     automatically run model extraction over server-loaded source content when
+     both hub `[kg.extract]` and organization `kg_model_extraction` are enabled
+     (staying structural-only when `disabled` or `unconfigured`, and keeping
+     structural commits if the model endpoint hits quota or errors).
+   - **Independent model ingest log:** each completed step-3 model run records
+     its own `kg_ingest_log` row (`extractor = "model"`,
+     `extractor_version = <model>`) atomically with its committed entities and
+     facts, so episodes that hit quota, saw an endpoint error, or were
+     structurally ingested before `kg_model_extraction` was enabled are retried
+     on subsequent passes even when the structural hash is unchanged, while
+     unchanged episodes with a completed model run make zero outbound calls.
+   - **Visibility scope of outbound payloads:** calling `kg_ingest` with both
+     gates on sends the caller's own ingested `private` and `team` notes (as
+     well as `org` notes) to the configured model endpoint while keeping
+     extracted entities confined to the episode's visibility partition. The
+     scheduled `kg_ingest` job ingests and sends `org`-visible notes only, and
+     checks its cancellation token between episodes.
+   - **Hourly limiter semantics:** `kg.extract.max_episodes_per_hour` is
+     enforced by an in-process per-organization sliding window (resets on hub
+     restart) and is charged on every outbound extractor call, including
+     `kg_model_extract` with `dry_run = true`.
 4. **Resolution** for every extracted entity, then fact writes, then source
    rows, all in one write transaction per episode with one
    `agent.kg.episode_ingested` event that lists counts. When structural
@@ -767,7 +792,7 @@ on `ua kg bench`. Existing tasks are folded in, not duplicated.
 | **K4** | Shipped (Slices 1–2) | Episodes, structural extractor, `kg_ingest` with hash gate and fail-safe (#3119); memory notes and vault notes as sources; vault `links_to` indexing (graph.md C2, `#3167`). | K3 | Structural extraction floors |
 | **K5** | Shipped | The memory §5 graph leg over `memory_entities` / `memory_links` (#3113, #3124); projection of mention keys as `memory_entity` nodes with `refers_to` to resolved entities (pruning in `#3166`). | Leg: none. Projection: K2 | Memory bench no regression, leak tests |
 | **K6** | Shipped | `kg_search` (lexical, semantic, PPR, fusion, `explain`), `kg_path`, `kg_entity_timeline`, context-pack facts section; predicate-before-cutoff and latency bench (`#3170`). | K4 | Multi-hop QA floor, latency floor |
-| **K7** | Shipped (Slice 1) | Model extractor (`Extractor` trait, OpenAI-compatible implementation, off by default), `kg_model_extract`, `kg_review_queue`; resolution tiers 3–4. | K4 | Model-extraction precision floor, injection tests |
+| **K7** | Shipped (Slices 1–2) | Model extractor (`Extractor` trait, OpenAI-compatible implementation, off by default), `kg_model_extract`, `kg_review_queue`, resolution tiers 3–4, and step-3 `kg_ingest` / scheduled pass wiring (`#3181`). | K4 | Model-extraction precision floor, injection tests |
 | **K8** | Shipped | Communities (seeded Leiden) and summaries; `kg_search` `mode = "global"`. | K6 | Leak tests on summaries |
 | **K9** | Shipped | Interchange: JSON-LD export and import, JSONL import, Ossie vocabulary export (#3121 4b), Turtle export, and OKF v0.3 Markdown+YAML bundles (`#3157`, `#3171`). | K3 | Round-trip test |
 | **K10** | Shipped (Slices 1–2) | `ua kg` CLI, TypeScript SDK, and Control Center `/ui/kg` entity page, review queue, and graph view (`#3152`). | K6 | UI tests |

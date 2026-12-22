@@ -105,7 +105,7 @@ from it and may lag behind it.
 
 ## Current scorecard
 
-64 checks: 51 pass, 1 fail, 12 not-built.
+64 checks: 58 pass, 0 fail, 6 not-built.
 
 ### 1. Plan and delegate
 
@@ -193,26 +193,27 @@ back; see [policy](policy.md#approvals-in-the-audit-record).
 | Check | Status | Reason |
 | --- | --- | --- |
 | `verify.trace-artifact-to-task` | pass | |
-| `verify.trace-artifact-to-handoff` | fail | The release handoff is addressed to the reviewer. The auditor receives its ID and stored hash. Tracing the handoff to the reviewed revision requires authorized access. |
+| `verify.trace-artifact-to-handoff` | pass | `ua-verify` confirms offline that the hub attests to a sealed handoff at the reviewed head of the release. It is the hub's claim, never independent verification ([how](artifact-handoff.md#how-the-hub-does-it)). |
 | `verify.trace-artifact-to-approval` | pass | |
 | `verify.trace-artifact-to-policy` | not-built | The approval carries a caller-supplied policy reference (free text); no policy record exists to resolve it against. |
 | `verify.policy-reference-recorded` | pass | A label, not a resolvable policy. |
 | `verify.trace-artifact-to-run-attempt` | not-built | A merge is not recorded against a run attempt. |
 | `verify.trace-artifact-to-checks-at-revision` | pass | |
 | `verify.record-fingerprint-recomputed-offline` | pass | Detects only a record edited without updating the stated fingerprint. |
-| `verify.integrity-an-editor-cannot-recompute` | not-built | The fingerprint is an unkeyed SHA-256 inside the bundle; the listed ledger rows are outside it, and the chain flag is the exporter's own claim. |
-| `verify.rejects-tampered-ledger-row` | not-built | No single-bundle verifier: `compare_migration_manifests` trusts the exporter's `chain_ok` and leaves listed ledger rows outside the fingerprint. |
-| `verify.rejects-incomplete-bundle` | not-built | No bundle declares a scope and interval it is complete for, and nothing checks listed rows against the declared count and rolling hash. |
-| `verify.authenticity-against-trusted-key` | not-built | Exports carry no signature or signed checkpoint. |
+| `verify.integrity-an-editor-cannot-recompute` | pass | The organization bundle's manifest is signed offline; recomputing the hashes without the key is refused. |
+| `verify.rejects-tampered-ledger-row` | pass | The bundle verifier recomputes every clear row's hash. |
+| `verify.rejects-incomplete-bundle` | pass | A dropped row breaks the row count and chain hash in the signed checkpoint. |
+| `verify.authenticity-against-trusted-key` | pass | Checked against a key pinned outside the bundle; an unrelated key is refused. |
 | `verify.asserted-evidence-labelled` | pass | |
-| `verify.unavailable-and-unhashed-evidence-reported` | not-built | No bundle verifier reports unavailable evidence or unhashed legacy rows. |
-| `verify.private-content-kept-out` | pass | The migration manifest gives the auditor only the ID and stored hash (a `redacted` placeholder) for rows outside its event visibility — messages, handoff notes and conversation-handoff links. |
-| `verify.unauthorized-caller-refused-export` | pass | Refused by the developer profile; the gate is the coordinator profile, not an auditor grant. |
-| `verify.auditor-authorization` | not-built | No auditor role or grant exists: any coordinator-profile agent may export the whole hub. |
+| `verify.unavailable-and-unhashed-evidence-reported` | pass | The verdict lists redacted, withheld and unhashed evidence. |
+| `verify.private-content-kept-out` | pass | The bundle carries only hashes for messages, handoff notes and conversation-handoff links. |
+| `verify.unauthorized-caller-refused-export` | pass | Refused for a developer agent and for a coordinator agent; only a person holding the owner, admin or auditor role may export. |
+| `verify.auditor-authorization` | pass | The organization's auditor role gates the bundle export; one release's handoff receipt also needs an owner's grant naming that auditor. Every other reader gets the answer for an unknown release. |
 
-The bundle in step 5 is the migration manifest with its ledger rows listed
-(`export_migration_manifest(events_since_ulid=...)`), carried as bytes to the
-second hub and compared there.
+The bundle in step 5 is the organization evidence bundle
+(`evidence_bundle_export`), signed with a disposable key outside the hub and
+verified from files alone. The handoff receipt is checked by running the
+`ua-verify` binary on the same files.
 
 ## What the scenario does not cover yet
 
