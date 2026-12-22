@@ -19,9 +19,17 @@ docker buildx build --check --progress=plain -f deploy/docker/Dockerfile .
 echo "deploy-templates: checking systemd unit files..."
 tmp_root="$(mktemp -d)"
 trap 'rm -rf "$tmp_root"' EXIT
-mkdir -p "$tmp_root/usr/local/bin" "$tmp_root/etc/systemd/system"
+mkdir -p "$tmp_root/usr/local/bin" "$tmp_root/etc/systemd/system" "$tmp_root/usr/lib/systemd/system"
 printf '#!/bin/sh\nexit 0\n' > "$tmp_root/usr/local/bin/ua"
 chmod +x "$tmp_root/usr/local/bin/ua"
+# Copy standard host *.target units into the isolated root so systemd-analyze on
+# Ubuntu 24.04 resolves implicit/standard targets (sysinit.target, timers.target,
+# sockets.target, network-online.target, etc.) while keeping real unit errors fatal.
+for target_dir in /usr/lib/systemd/system /lib/systemd/system; do
+    if [ -d "$target_dir" ]; then
+        cp -n "$target_dir"/*.target "$tmp_root/usr/lib/systemd/system/" 2>/dev/null || true
+    fi
+done
 cp deploy/systemd/*.service deploy/systemd/*.socket deploy/systemd/*.timer "$tmp_root/etc/systemd/system/"
 systemd-analyze --root="$tmp_root" verify \
     "$tmp_root/etc/systemd/system/ua-hub.service" \
