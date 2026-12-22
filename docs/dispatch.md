@@ -4,6 +4,9 @@
 hub starts as a child process. The hub tracks each attempt as a run, with a
 lease and a fence, and records how it ended.
 
+The rules for wakes, leases, fences and retries, across dispatch, the node
+queue, routines and workflows, are in [dispatch-leases.md](dispatch-leases.md).
+
 ## Harnesses
 
 A harness is a `[harnesses.<name>]` table in the hub config:
