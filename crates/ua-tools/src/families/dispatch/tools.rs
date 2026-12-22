@@ -1453,9 +1453,10 @@ async fn retry_cancellation(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
     operator(&ctx, "dispatch_retry_cancellation").await?;
     let rid = trimmed("run_id", &a.run_id)?;
     let run = require_run(&ctx, &rid).await?;
-    if super::outcome_unknown(&run)
-        || (matches!(run.state.as_str(), "failed" | "finished") && executor::recorded_process_alive(&run))
-    {
+    // A blocked run with a recorded cancellation is reconciled below instead.
+    let reported_over = matches!(run.state.as_str(), "failed" | "finished")
+        || (run.state == "blocked" && run.termination_outcome.is_none());
+    if super::outcome_unknown(&run) || (reported_over && executor::recorded_process_alive(&run)) {
         return stop_ended_run(&ctx, run).await;
     }
     if !reconcilable_for_retry(&run) {

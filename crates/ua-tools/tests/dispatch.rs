@@ -1248,17 +1248,23 @@ mod spawn {
     /// An operator need not wait for the supervisor's next renewals.
     #[tokio::test]
     async fn an_operator_stops_a_process_that_outlived_its_report() {
-        let h = H::new();
-        let me = agent("agent-1");
-        let tid = h.task().await;
-        let run = h.dispatch(tid, Some("sleep")).await;
-        let rid = run["run_id"].as_str().unwrap().to_string();
-        h.ok(&me, "dispatch_report_self", json!({ "state": "failed", "run_id": rid })).await;
-        let r = h.ok(&human(), "dispatch_retry_cancellation", json!({ "run_id": rid })).await;
-        assert_eq!((&r["termination"], &r["cessation"]), (&json!("killed"), &json!("confirmed")), "{r}");
-        let r = h.wait_for(&rid, |r| r["exit"]["signal"].is_i64()).await;
-        assert_eq!(r["run_state"], "failed", "{r}");
-        assert_eq!(h.dispatch(tid, None).await["ok"], true);
+        for state in ["failed", "blocked"] {
+            let h = H::new();
+            let me = agent("agent-1");
+            let tid = h.task().await;
+            let run = h.dispatch(tid, Some("sleep")).await;
+            let rid = run["run_id"].as_str().unwrap().to_string();
+            h.ok(&me, "dispatch_report_self", json!({ "state": state, "run_id": rid })).await;
+            let reason =
+                format!("SELECT COALESCE(failure_reason, '') FROM dispatch_runs WHERE run_id = '{rid}'");
+            let reported = h.scalar(&reason);
+            let r = h.ok(&human(), "dispatch_retry_cancellation", json!({ "run_id": rid })).await;
+            assert_eq!((&r["termination"], &r["cessation"]), (&json!("killed"), &json!("confirmed")), "{r}");
+            let r = h.wait_for(&rid, |r| r["exit"]["signal"].is_i64()).await;
+            assert_eq!(r["run_state"], state, "the report stands: {r}");
+            assert_eq!(h.scalar(&reason), reported, "{state}: the reported reason was overwritten");
+            assert_eq!(h.dispatch(tid, None).await["ok"], true);
+        }
     }
 
     /// A supervisor whose run moved on without it (a newer fence, or handed
