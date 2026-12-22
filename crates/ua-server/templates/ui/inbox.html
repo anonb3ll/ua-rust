@@ -18,7 +18,7 @@
 {% else %}
 {% for a in q.pending %}
 <article class="panel" id="approval-{{ a.id }}" aria-labelledby="approval-{{ a.id }}-h">
-  <h3 id="approval-{{ a.id }}-h">#{{ a.id }} <code>{{ a.tool }}</code></h3>
+  <h3 id="approval-{{ a.id }}-h"><a href="/ui/approvals/{{ a.id }}">#{{ a.id }}</a> <code>{{ a.tool }}</code></h3>
   <p class="muted">Requested by <strong>{{ a.requested_by }}</strong> at <time>{{ a.created_at }}</time></p>
   {% if !a.change.is_empty() %}<details open><summary>Change ({{ a.change_counts }} lines)</summary><pre class="diff">{{ a.change }}</pre></details>{% endif %}
   {% if !a.change_note.is_empty() %}<p class="muted">Change: {{ a.change_note }}</p>{% endif %}
@@ -44,7 +44,7 @@
 <tbody>
 {% for a in q.live %}
 <tr id="approval-{{ a.id }}">
-  <td>#{{ a.id }}</td><td><code>{{ a.tool }}</code></td><td>{{ a.requested_by }}</td><td>{{ a.resolved_by }}</td><td>{{ a.resolved_via }}</td><td><time>{{ a.resolved_at }}</time></td><td><time>{{ a.expires_at }}</time></td>
+  <td><a href="/ui/approvals/{{ a.id }}">#{{ a.id }}</a></td><td><code>{{ a.tool }}</code></td><td>{{ a.requested_by }}</td><td>{{ a.resolved_by }}</td><td>{{ a.resolved_via }}</td><td><time>{{ a.resolved_at }}</time></td><td><time>{{ a.expires_at }}</time></td>
   <td>
     <form class="inline" method="post" action="/ui/approvals/{{ a.id }}/resolve">
       <input type="hidden" name="_csrf" value="{{ page.csrf }}">

@@ -289,6 +289,68 @@ async fn approving_through_the_inbox_form_lets_the_retry_through() {
     assert_eq!(approval_status(&state, id), "consumed");
 }
 
+#[tokio::test]
+async fn an_approval_has_its_own_page_and_resolving_is_unchanged() {
+    let (app, state) = app(gated_config());
+    let id = park(&state, "Needs a page").await;
+
+    let resp = send(&app, get(&format!("/ui/approvals/{id}"), Some(OPERATOR_TOKEN))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_text(resp).await;
+    assert!(html.contains(&format!("#{id}")));
+    assert!(html.contains("task_add"));
+    assert!(html.contains("pending"));
+    assert!(html.contains(&format!("/ui/approvals/{id}/resolve")));
+    assert!(html.contains("Approve"));
+    assert_eq!(approval_status(&state, id), "pending");
+
+    let missing = send(&app, get("/ui/approvals/9999", Some(OPERATOR_TOKEN))).await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    let inbox = body_text(send(&app, get("/ui/inbox", Some(OPERATOR_TOKEN))).await).await;
+    assert!(inbox.contains(&format!("href=\"/ui/approvals/{id}\"")));
+}
+
+#[tokio::test]
+async fn an_expired_pass_is_labeled_expired_on_its_page() {
+    let (app, state) = app(gated_config());
+    let id = park(&state, "Past its time").await;
+    let csrf = csrf_cookie(&app, Some(OPERATOR_TOKEN)).await;
+    let resp = send(
+        &app,
+        form(
+            &format!("/ui/approvals/{id}/resolve"),
+            Some(OPERATOR_TOKEN),
+            Some(&csrf),
+            None,
+            &format!("_csrf={csrf}&decision=approve&reason=ok"),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+    let live = body_text(send(&app, get(&format!("/ui/approvals/{id}"), Some(OPERATOR_TOKEN))).await).await;
+    assert!(live.contains("Status <strong>approved</strong>"), "{live}");
+    assert!(live.contains("expires"), "{live}");
+    assert!(live.contains("value=\"revoke\""), "{live}");
+
+    state
+        .hub
+        .db()
+        .write(move |tx| {
+            Ok(tx.execute(
+                "UPDATE approvals SET resolved_at = '2020-01-01T00:00:00+00:00' WHERE id = ?1",
+                [id],
+            )?)
+        })
+        .unwrap();
+    let html = body_text(send(&app, get(&format!("/ui/approvals/{id}"), Some(OPERATOR_TOKEN))).await).await;
+    assert!(html.contains("Status <strong>expired</strong>"), "{html}");
+    assert!(html.contains("expires"), "{html}");
+    assert!(!html.contains("value=\"revoke\""), "{html}");
+    assert_eq!(approval_status(&state, id), "approved");
+}
+
 /// The inbox shows which adapter each live pass was approved through;
 /// a row resolved before that was recorded reads "unknown".
 #[tokio::test]
@@ -1175,6 +1237,19 @@ async fn another_organizations_approval_is_missing_over_http_and_the_ui() {
     let (a, b) = (ui(theirs).await, ui(missing).await);
     assert_eq!(a.status(), b.status());
     assert_eq!(a.status(), StatusCode::NOT_FOUND);
+    let (ta, tb) = (body_text(a).await, body_text(b).await);
+    assert!(ta.contains(&format!("approval {theirs}")), "{ta}");
+    same(ta, tb);
+
+    // Reuse the session cookie. A cookieless GET mints a new token, so the
+    // pages would differ in nothing but that.
+    let page = |id: i64| {
+        let mut req = get(&format!("/ui/approvals/{id}"), Some(OPERATOR_TOKEN));
+        req.headers_mut().insert(header::COOKIE, format!("ua_csrf={csrf}").parse().unwrap());
+        send(&app, req)
+    };
+    let (a, b) = (page(theirs).await, page(missing).await);
+    assert_eq!((a.status(), b.status()), (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND));
     let (ta, tb) = (body_text(a).await, body_text(b).await);
     assert!(ta.contains(&format!("approval {theirs}")), "{ta}");
     same(ta, tb);
