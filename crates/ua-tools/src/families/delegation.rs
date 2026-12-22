@@ -26,6 +26,7 @@ use ua_core::{UaError, UaResult};
 use ua_store::{Procedure, SchemaPart, WriteTx};
 
 use super::plans::{emit_for_org, parse_params, row_map, write_identity};
+use super::tasks;
 use crate::approvals;
 use crate::registry::{Registry, ToolCtx, blocking, tool};
 
@@ -683,43 +684,32 @@ fn create(ctx: &ToolCtx, a: DelegateArgs) -> UaResult<Value> {
             )));
         };
         if to_agent.eq_ignore_ascii_case(&from_agent) {
-            return Err(UaError::invalid("from_agent and to_agent must differ: you cannot delegate to yourself"));
+            return Err(UaError::invalid(
+                "from_agent and to_agent must differ: you cannot delegate to yourself",
+            ));
         }
         let ts = ua_core::time::now();
-        let (parent_untrusted, parent_project) = match a.parent_task_id {
-            Some(pid) => tx
-                .query_row(
-                    "SELECT untrusted, project FROM tasks WHERE org_id = ?1 AND id = ?2",
-                    params![org, pid],
-                    |r| Ok((r.get::<_, i64>(0)? != 0, Some(r.get::<_, String>(1)?))),
-                )
-                .optional()?
-                .ok_or_else(|| UaError::not_found(format!("no task with id {pid}")))?,
-            None => (false, None),
-        };
+        let parent = a.parent_task_id.map(|pid| tasks::require_task(tx, &org, pid)).transpose()?;
+        let parent_project = parent.as_ref().and_then(|p| tasks::str_field(p, "project")).map(String::from);
         let project = project.clone().or(parent_project).unwrap_or_else(|| "default".into());
-        let title = derive_title(&task_spec);
+        // Redacted before the title is cut from it: a secret cut short would
+        // no longer look like one. The receipt digest stays over the request
+        // as sent (`digest_for`).
+        let task_spec = ua_core::redact::redact_secrets(&task_spec).0;
+        let title = tasks::fit_title(&derive_title(&task_spec), "untitled delegation");
         let mut notes = format!("[delegated-by: {from_agent}] [delegated-to: {to_agent}]");
         if let Some(d) = &deadline {
             notes.push_str(&format!("\n[deadline: {d}]"));
         }
         notes.push_str(&format!("\n\ntask-spec:\n{task_spec}"));
-        tx.execute(
-            "INSERT INTO tasks (title, notes, status, priority, parent_id, created_at, updated_at, untrusted, \
-             project, lane, org_id) VALUES (?1, ?2, 'open', ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                title,
-                notes,
-                priority,
-                a.parent_task_id,
-                ts,
-                i64::from(parent_untrusted),
-                project,
-                to_agent,
-                org
-            ],
-        )?;
-        let task_id = tx.last_insert_rowid();
+        let mut task = tasks::NewTask::simple(title, notes, &priority);
+        task.parent_id = a.parent_task_id;
+        task.event_fields.insert("project".into(), json!(project));
+        task.event_fields.insert("lane".into(), json!(to_agent));
+        task.event_fields.insert("via".into(), json!("delegate"));
+        task.project = Some(project);
+        task.lane = Some(to_agent.clone());
+        let task_id = tasks::insert_task(tx, &org, task, &caller.label)?;
         // The delegation and its task are both the caller's organization's.
         // The sender's verified agent id (slice I7a, condition D1) only when
         // the caller delegates as itself; a claimed sender gets none.
@@ -731,19 +721,6 @@ fn create(ctx: &ToolCtx, a: DelegateArgs) -> UaResult<Value> {
             params![from_agent, to_agent, task_id, task_spec, deadline, callback, ts, org, from_agent_id],
         )?;
         let delegation_id = tx.last_insert_rowid();
-        emit_for_org(
-            tx,
-            &org,
-            &caller,
-            "agent.task.created",
-            json!({
-                "task_id": task_id,
-                "title": title,
-                "project": project,
-                "lane": to_agent,
-                "via": "delegate",
-            }),
-        )?;
         emit_for_org(
             tx,
             &org,

@@ -687,6 +687,63 @@ async fn catch_up_all_queues_behind_open_work() {
     assert_eq!(out["released"], 1, "{out}");
 }
 
+/// Task #3225: a fire creates its task with the same helper as every other
+/// task. A stored title the task rules refuse is fitted, so the fire works.
+#[tokio::test]
+async fn a_fires_task_is_redacted_and_keeps_its_status_and_event_fields() {
+    let h = H::with(|c| c.routines_enabled = true);
+    let l = lead("lead-1");
+    let secret = format!("ghp_{}", "A1b2".repeat(9));
+    let id = h
+        .ok(
+            &l,
+            "routine_add",
+            json!({
+                "title": "# Nightly check", "notes": format!("Use {secret} here"), "trigger": "api",
+                "concurrency": "queue", "project": "web", "domain": "ops", "lane": "tracking",
+            }),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    for (key, fire, status) in [("evt-1", "created", "open"), ("evt-2", "queued", "blocked")] {
+        let fired = h.ok(&l, "routine_fire", json!({ "routine_id": id, "idempotency_key": key })).await;
+        assert_eq!(fired["status"], fire, "{fired}");
+        let task = fired["task_id"].as_i64().unwrap();
+        let (row, events) = h
+            .hub
+            .db()
+            .read(|c| {
+                let row: Vec<String> = c.query_row(
+                    "SELECT title, notes, status, priority, project, domain, lane FROM tasks WHERE id = ?1",
+                    [task],
+                    |r| (0..7).map(|i| r.get(i)).collect(),
+                )?;
+                let events: Vec<(String, String)> = c
+                    .prepare(
+                        "SELECT payload, originator FROM event_log WHERE channel = 'agent.task.created' \
+                         AND json_extract(payload, '$.task_id') = ?1",
+                    )?
+                    .query_map([task], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?;
+                Ok((row, events))
+            })
+            .unwrap();
+        assert!(row[1].starts_with("Use [REDACTED_SECRET] here\n[routine: "), "{row:?}");
+        assert_eq!(row[0], "Nightly check");
+        assert_eq!(row[2..], [status, "med", "web", "ops", "tracking"]);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].1, "lead-1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&events[0].0).unwrap(),
+            json!({
+                "task_id": task, "routine_id": id, "status": status, "title": "Nightly check",
+                "priority": "med", "parent_id": null,
+            })
+        );
+    }
+}
+
 #[tokio::test]
 async fn api_routines_fire_once_per_key_and_run_their_workflow_as_owner() {
     let h = H::with(|c| c.routines_enabled = true);

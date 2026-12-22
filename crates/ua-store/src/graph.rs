@@ -270,6 +270,33 @@ pub const MEMORY_SCOPE_M: &str = "m.org_id = ? AND (m.visibility = 'org' \
 pub const MEMORY_SCOPE_S: &str = "s.org_id = ? AND (s.visibility = 'org' \
      OR (s.visibility = 'private' AND s.owner_type = ? AND s.owner_id = ?))";
 
+/// True for a `memory` row on alias `m` that carries no delete tag. Constant
+/// text with no binds; it never raises, whatever `tags` holds.
+///
+/// Fast pre-filter before touching `json_valid` / `json_each`: parsing JSON
+/// on every candidate row cost ~2us/row and blew the exact-PPR floor (graph
+/// bench 5b). In RFC 8259 JSON (and SQLite's JSON5 extension), any valid
+/// string element that decodes to `meta:deleted` either contains the literal
+/// bytes `meta:deleted` or uses a backslash escape (such as `\u003a` or
+/// `\u006d`). Skipping JSON parsing only when `m.tags` contains neither the
+/// literal delete tag nor `\` keeps zero JSON parsing on normal rows while
+/// routing every equivalent JSON encoding (Unicode escapes, extra whitespace,
+/// or JSON5 single quotes) through `json_valid(..., 3)` (RFC 8259 JSON +
+/// JSON5, matching `json_each`) + `json_each`, matching
+/// `ua_memory::note::Eligibility::filter`. A row that trips the pre-filter
+/// with undecodable text cannot prove the tag absent and fails closed
+/// (`ELSE 1`).
+///
+/// The tag is `ua_memory::note::DELETED_TAG`, held as a literal because
+/// `ua-store` cannot depend on `ua-memory`; `crates/ua-graph/tests/graph_store.rs`
+/// pins the behaviour, so a rename there fails a test rather than silently
+/// exposing deleted notes.
+pub const MEMORY_NOT_DELETED_M: &str = "(CASE \
+     WHEN instr(m.tags, 'meta:deleted') = 0 AND instr(m.tags, '\\') = 0 THEN 0 \
+     WHEN json_valid(m.tags, 3) \
+     THEN EXISTS (SELECT 1 FROM json_each(m.tags) WHERE json_each.value = 'meta:deleted') \
+     ELSE 1 END) = 0";
+
 impl VisibilityScope {
     /// The owner half of [`MEMORY_SCOPE_M`]'s binds: `(owner_type,
     /// owner_id)`, or two `NULL`s for a caller with no owner key.
@@ -955,13 +982,6 @@ fn decode_edge(r: &Row<'_>, off: usize) -> rusqlite::Result<GraphEdgeRow> {
 /// it names.
 const MEMORY_NOTE_KIND: &str = "memory_note";
 
-/// `ua_memory::note::DELETED_TAG`. A note is soft-deleted by tagging, not by
-/// deleting the row, so a traversal has to apply that tag too or it keeps
-/// returning tombstones. Held as a literal because `ua-store` cannot depend on
-/// `ua-memory`; `crates/ua-graph/tests/graph_store.rs` pins the behaviour, so a
-/// rename there fails a test rather than silently exposing deleted notes.
-const MEMORY_DELETED_TAG: &str = "meta:deleted";
-
 /// Append a parameterized visibility predicate on node alias `alias` (e.g. `"n"` or `""`),
 /// including the C2c rule (`docs/graph.md`, "What the join enforces until #2799"):
 /// for a `memory_note` node, the note row decides in the same statement.
@@ -1005,21 +1025,8 @@ pub(crate) fn push_visibility_sql(
     // the node row, because the empty alias leaves `graph_nodes` unqualified.
     // Name the outer table explicitly in that case.
     let outer = if alias.is_empty() { "graph_nodes" } else { alias };
-    // Fast pre-filter before touching `json_valid` / `json_each`: parsing JSON
-    // on every candidate row cost ~2us/row and blew the exact-PPR floor (graph
-    // bench 5b). In RFC 8259 JSON (and SQLite's JSON5 extension), any valid
-    // string element that decodes to `meta:deleted` either contains the literal
-    // bytes `meta:deleted` or uses a backslash escape (such as `\u003a` or
-    // `\u006d`). Skipping JSON parsing only when `m.tags` contains neither the
-    // literal delete tag nor `\` keeps zero JSON parsing on normal rows while
-    // routing every equivalent JSON encoding (Unicode escapes, extra
-    // whitespace, or JSON5 single quotes) through `json_valid(..., 3)` (RFC
-    // 8259 JSON + JSON5, matching `json_each`) + `json_each`, matching
-    // `ua_memory::note::Eligibility::filter`. A row that trips the pre-filter
-    // with undecodable text cannot prove the tag absent and fails closed
-    // (`ELSE 1`).
-    bind.push(SqlValue::Text(MEMORY_DELETED_TAG.to_string()));
-    let tag_idx = bind.len();
+    // A note is soft-deleted by tagging, not by deleting the row, so a
+    // traversal has to apply that tag too or it keeps returning tombstones.
     bind.push(SqlValue::Text(now()));
     let now_idx = bind.len();
     sql.push_str(&format!(
@@ -1027,10 +1034,7 @@ pub(crate) fn push_visibility_sql(
          SELECT 1 FROM memory m \
          WHERE m.org_id = {outer}.org_id AND m.id = {outer}.external_id \
          AND m.superseded_by IS NULL \
-         AND (CASE WHEN instr(m.tags, ?{tag_idx}) = 0 AND instr(m.tags, '\\') = 0 THEN 0 \
-              WHEN json_valid(m.tags, 3) \
-              THEN EXISTS (SELECT 1 FROM json_each(m.tags) WHERE json_each.value = ?{tag_idx}) \
-              ELSE 1 END) = 0 \
+         AND {MEMORY_NOT_DELETED_M} \
          AND (m.expires_at IS NULL OR m.expires_at > ?{now_idx})"
     ));
     // The note's own scope decides too: a graph node's visibility is a copy

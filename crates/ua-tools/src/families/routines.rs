@@ -37,7 +37,7 @@ use ua_core::{ActorKind, Caller, UaError, UaResult, identity::Transport};
 use ua_store::{EventInput, Procedure, SchemaPart, WriteTx, ledger};
 
 use crate::families::plans::{row_map, write_identity};
-use crate::families::tasks::check_slug;
+use crate::families::tasks::{NewTask, check_slug, fit_title, insert_task};
 use crate::families::workflows;
 use crate::hub::Hub;
 use crate::registry::{Registry, ToolCtx, blocking, tool};
@@ -337,28 +337,17 @@ fn create_fire(
         let notes = routine["notes"].as_str().unwrap_or_default().trim().to_string();
         let marker = format!("[routine: {id}] [scheduled: {at_text}]");
         let notes = if notes.is_empty() { marker } else { format!("{notes}\n{marker}") };
-        tx.execute(
-            "INSERT INTO tasks (title, notes, status, priority, created_at, updated_at, project, domain, lane, \
-             org_id) VALUES (?1, ?2, ?3, 'med', ?4, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                routine["title"].as_str().unwrap_or_default(),
-                notes,
-                if status == "queued" { "blocked" } else { "open" },
-                now,
-                routine["project"].as_str().unwrap_or("default"),
-                routine["domain"].as_str().unwrap_or("general"),
-                routine["lane"].as_str().unwrap_or("default"),
-                org,
-            ],
-        )?;
-        let task_id = tx.last_insert_rowid();
-        crate::families::tasks::emit_for_org(
-            tx,
-            &org,
-            "agent.task.created",
-            json!({ "task_id": task_id, "routine_id": id, "status": if status == "queued" { "blocked" } else { "open" } }),
-            by,
-        )?;
+        // A stored title the task rules would refuse is fitted, never a
+        // reason for a fire to fail.
+        let title = fit_title(routine["title"].as_str().unwrap_or_default(), &format!("Routine {id}"));
+        let mut task = NewTask::simple(title, notes, "med");
+        task.project = routine["project"].as_str().map(String::from);
+        task.domain = routine["domain"].as_str().map(String::from);
+        task.lane = routine["lane"].as_str().map(String::from);
+        task.status = if status == "queued" { "blocked" } else { "open" };
+        task.event_fields.insert("routine_id".into(), json!(id));
+        task.event_fields.insert("status".into(), json!(task.status));
+        let task_id = insert_task(tx, &org, task, by)?;
         (status, Some(task_id), None)
     };
     tx.execute(
