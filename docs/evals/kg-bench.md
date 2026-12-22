@@ -169,7 +169,7 @@ Tier 2 now matches only entities in the requested visibility partition (same
 visibility, team and owner). That closes the `Nightjar` miss, and it closes a
 leak the fixture then gained a case for: a private mention whose name matched
 an organization entity added its private aliases to that entity, publishing
-them to the whole organization (`m37`). Leak check 3 below catches it.
+them to the whole organization (`m37`). Leak check 3 above catches it.
 
 | Metric | Value | Floor |
 |---|---:|---:|
