@@ -127,6 +127,13 @@ pub enum NudgeEligibility {
     ClaimCapReached { count: i64 },
 }
 
+/// Delivery outcome recorded on the paired `agent.steering.nudge` ledger event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NudgeOutcome<'a> {
+    Sent,
+    Refused { error_code: &'a str },
+}
+
 /// Input to [`record_nudge`].
 #[derive(Debug, Clone)]
 pub struct NewSteeringNudge<'a> {
@@ -139,6 +146,7 @@ pub struct NewSteeringNudge<'a> {
     pub task_id: Option<i64>,
     pub session_id: Option<&'a str>,
     pub max_nudges_per_claim: i64,
+    pub outcome: NudgeOutcome<'a>,
 }
 
 /// Committed steering nudge row + paired ledger event ULID.
@@ -472,6 +480,10 @@ pub fn record_nudge(
 
     let id = ulid::Ulid::generate().to_string();
     let created_at = ua_core::time::now();
+    let outcome_str = match input.outcome {
+        NudgeOutcome::Sent => "sent",
+        NudgeOutcome::Refused { .. } => "refused",
+    };
     let mut payload = json!({
         "org_id": org_id,
         "rule": input.rule.as_str(),
@@ -479,9 +491,13 @@ pub fn record_nudge(
         "window_start": input.window_start,
         "claim_key": input.claim_key,
         "nudge_index": next_index,
+        "outcome": outcome_str,
         "reactor_marker": STEERING_REACTOR_MARKER,
         "steering_reactor": true,
     });
+    if let NudgeOutcome::Refused { error_code } = input.outcome {
+        payload["error_code"] = json!(error_code);
+    }
     if let Some(task_id) = input.task_id {
         payload["task_id"] = json!(task_id);
     }

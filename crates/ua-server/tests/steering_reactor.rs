@@ -569,6 +569,8 @@ async fn reactor_ignores_its_own_events_and_clear_export_schema_matches() {
         .await
         .unwrap();
     let payload: Value = serde_json::from_str(&raw_payload).unwrap();
+    assert_eq!(payload["outcome"], "sent");
+    assert!(payload.get("error_code").is_none());
     assert_eq!(payload["steering_reactor"], true);
     assert_eq!(payload["reactor_marker"], STEERING_REACTOR_MARKER);
     assert_eq!(originator.as_deref(), Some(STEERING_ACTOR));
@@ -784,14 +786,15 @@ async fn refused_message_send_backs_off_for_window_and_respects_claim_cap() {
     let (hub, reg) = open_hub(&home);
     enable_steering_direct(&hub, DEFAULT_ORG, true, 300, true, 3).await;
 
-    // Seed an idle claimed task whose worker label is rejected by `message_send`
-    // (whitespace fails recipient validation), forcing a deterministic refusal.
+    // Seed an idle claimed task whose worker label is empty (`""`): `to_agent` is
+    // rejected by `message_send` (`invalid_argument`) while `subject` remains
+    // `FieldType::Id`-safe for clear evidence export.
     let task_id =
         create_claimed_task(&hub, &reg, DEFAULT_ORG, "worker-refuse", "refuse task", "2026-01-01T00:00:00Z")
             .await;
     hub.db()
         .write_async(move |tx| {
-            tx.execute("UPDATE tasks SET claimed_by = 'invalid worker' WHERE id = ?1", [task_id])?;
+            tx.execute("UPDATE tasks SET claimed_by = '' WHERE id = ?1", [task_id])?;
             Ok(())
         })
         .await
@@ -802,6 +805,32 @@ async fn refused_message_send_backs_off_for_window_and_respects_claim_cap() {
     let r1 = tick_once(&hub, &reg, t1).await.unwrap();
     assert_eq!(r1.errors, 1);
     assert_eq!(r1.idle_nudges_sent, 0);
+
+    // Ledger event must record `outcome = "refused"` and the error code (never claiming a sent nudge),
+    // and still pass clear evidence export schema validation.
+    let refused_raw: String = hub
+        .db()
+        .read_async(|c| {
+            let p: String = c.query_row(
+                "SELECT payload FROM event_log WHERE channel = ?1 ORDER BY seq DESC LIMIT 1",
+                [STEERING_NUDGE_CHANNEL],
+                |r| r.get(0),
+            )?;
+            Ok(p)
+        })
+        .await
+        .unwrap();
+    let refused_payload: Value = serde_json::from_str(&refused_raw).unwrap();
+    assert_eq!(refused_payload["outcome"], "refused", "payload={refused_payload}");
+    assert!(
+        refused_payload["error_code"].as_str().is_some_and(|c| !c.is_empty()),
+        "expected non-empty error_code on refused nudge event: {refused_payload}"
+    );
+    assert_eq!(
+        schema_stub_class(STEERING_NUDGE_CHANNEL, &refused_payload, CheckpointClass::Org),
+        None,
+        "refused payload must export cleanly: {refused_payload}"
+    );
 
     // Tick 2 30s later (00:06:30Z): backed off for the window — zero new errors or retries.
     let t2 = "2026-01-01T00:06:30Z".parse::<Timestamp>().unwrap().as_second();

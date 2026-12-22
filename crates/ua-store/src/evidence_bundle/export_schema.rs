@@ -181,6 +181,8 @@ const STEERING_NUDGE_FIELDS: &[(&str, FieldType)] = &[
     ("task_id", Int),
     ("session_id", Id),
     ("nudge_index", Int),
+    ("outcome", Enum(&["sent", "refused"])),
+    ("error_code", Label),
     ("reactor_marker", Enum(&["steering_reactor"])),
     ("steering_reactor", Bool),
     ("actor", Actor),

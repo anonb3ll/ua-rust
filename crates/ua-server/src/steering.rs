@@ -25,8 +25,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use ua_core::UaResult;
 use ua_store::steering::{
-    self, IdleCandidate, NewSteeringNudge, NudgeEligibility, OrgSteeringConfig, PublishCandidate,
-    STEERING_REACTOR_MARKER, SteeringRule,
+    self, IdleCandidate, NewSteeringNudge, NudgeEligibility, NudgeOutcome, OrgSteeringConfig,
+    PublishCandidate, STEERING_REACTOR_MARKER, SteeringRule,
 };
 use ua_tools::families::steering::reactor_caller;
 use ua_tools::{Hub, Registry};
@@ -216,6 +216,7 @@ async fn dispatch_idle_nudge(
                 Some(cand.task_id),
                 cand.session_id.as_deref(),
                 cfg.max_nudges_per_claim,
+                None,
             )
             .await?;
             if recorded {
@@ -245,6 +246,7 @@ async fn dispatch_idle_nudge(
                 Some(cand.task_id),
                 cand.session_id.as_deref(),
                 cfg.max_nudges_per_claim,
+                Some(err.code()),
             )
             .await?;
             report.errors += 1;
@@ -340,6 +342,7 @@ async fn dispatch_publish_nudge(
                 Some(cand.task_id),
                 Some(cand.session_id.as_str()),
                 cfg.max_nudges_per_claim,
+                None,
             )
             .await?;
             if recorded {
@@ -370,6 +373,7 @@ async fn dispatch_publish_nudge(
                 Some(cand.task_id),
                 Some(cand.session_id.as_str()),
                 cfg.max_nudges_per_claim,
+                Some(err.code()),
             )
             .await?;
             report.errors += 1;
@@ -424,15 +428,21 @@ async fn persist_nudge(
     task_id: Option<i64>,
     session_id: Option<&str>,
     max_nudges_per_claim: i64,
+    refused_error_code: Option<&str>,
 ) -> UaResult<bool> {
     let org_id = org_id.to_string();
     let subject = subject.to_string();
     let worker_key = worker_key.to_string();
     let claim_key = claim_key.to_string();
     let session_id = session_id.map(str::to_string);
+    let refused_error_code = refused_error_code.map(str::to_string);
     let recorded = hub
         .db()
         .write_async(move |tx| {
+            let outcome = match refused_error_code.as_deref() {
+                None => NudgeOutcome::Sent,
+                Some(error_code) => NudgeOutcome::Refused { error_code },
+            };
             steering::record_nudge(
                 tx,
                 &org_id,
@@ -446,6 +456,7 @@ async fn persist_nudge(
                     task_id,
                     session_id: session_id.as_deref(),
                     max_nudges_per_claim,
+                    outcome,
                 },
             )
         })
