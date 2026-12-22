@@ -1065,24 +1065,32 @@ async fn vault_query_ignores_asserted_links_to_edges() {
 async fn vault_query_reports_link_counts_of_a_hit_with_low_pagerank() {
     let t = T::new();
     let a = agent("builder-1");
-    // Strong gives its PageRank away to Hub, which spreads it over 50 notes.
-    t.put("Wiki/Strong.md", &format!("# Quartz\n{}\nSee [[Hub]].\n", "quartz ".repeat(10)));
-    let leaves: String = (0..50).map(|i| format!("[[Leaf{i}]]\n")).collect();
-    t.put("Wiki/Hub.md", &format!("# Hub\n{leaves}"));
-    for i in 0..50 {
-        t.put(&format!("Wiki/Leaf{i}.md"), "# Leaf\n");
+    // Each strong note gives its PageRank away to a hub, which spreads it over
+    // its leaves.
+    for s in ["A", "B"] {
+        t.put(
+            &format!("Wiki/Strong{s}.md"),
+            &format!("# Quartz\n{}\nSee [[Hub{s}]].\n", "quartz ".repeat(10)),
+        );
+        let leaves: String = (0..50).map(|i| format!("[[Leaf{s}{i}]]\n")).collect();
+        t.put(&format!("Wiki/Hub{s}.md"), &format!("# Hub\n{leaves}"));
+        for i in 0..50 {
+            t.put(&format!("Wiki/Leaf{s}{i}.md"), "# Leaf\n");
+        }
     }
     // Weak hits in linked pairs keep all of theirs.
     for i in 0..60 {
-        t.put(&format!("Wiki/Weak{i}.md"), &format!("# Weak\nquartz [[Weak{}]]\n", i ^ 1));
+        t.put(&format!("Wiki/Weak{i:02}.md"), &format!("# Weak\nquartz [[Weak{:02}]]\n", i ^ 1));
     }
     ua_tools::families::vault::graph_index::sync_vault_for_hub(&t.hub, &human(), false).unwrap();
 
     let q = t.ok(&a, "vault_query", json!({"query": "quartz"})).await;
     let disk = t.ok(&a, "vault_query", json!({"query": "quartz", "path": "Wiki"})).await;
     assert_eq!(q["graph"]["source"], "graph", "{}", q["graph"]);
-    let strong = q["results"].as_array().unwrap().iter().find(|r| r["path"] == "Wiki/Strong.md").unwrap();
-    assert_eq!(strong["links_out"], 1, "{strong}");
-    assert!(strong["pagerank"].as_f64().unwrap() > 0.0, "{strong}");
+    for path in ["Wiki/StrongA.md", "Wiki/StrongB.md"] {
+        let strong = q["results"].as_array().unwrap().iter().find(|r| r["path"] == path).unwrap();
+        assert_eq!(strong["links_out"], 1, "{strong}");
+        assert!(strong["pagerank"].as_f64().unwrap() > 0.0, "{strong}");
+    }
     assert_eq!(q["results"], disk["results"]);
 }

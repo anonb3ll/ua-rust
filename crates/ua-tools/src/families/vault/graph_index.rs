@@ -977,7 +977,7 @@ mod tests {
         // write transaction is open.
         let mut db = PathBuf::new();
         let t = T::with_db(|home| {
-            db = home.join("hub.sqlite");
+            db = home.join("hub.db");
             ua_store::Db::open(&db, &crate::schema_parts()).unwrap()
         });
         let reads = Arc::new(AtomicUsize::new(0));
