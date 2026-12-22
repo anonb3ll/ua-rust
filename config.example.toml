@@ -38,6 +38,10 @@ allowed_hosts = ["localhost", "127.0.0.1", "::1"]
 # Public base URL. Use https:// for anything but loopback: browsers drop the
 # Secure session cookie and refuse passkeys on plain http to other hosts.
 # public_url = "https://hub.example.com"
+# Enqueue a notify-only chat notice (the tool name and a link to its
+# approval page) when an approval is parked. Off by default; the notice
+# carries no payload and a failed enqueue leaves the approval pending.
+# approval_notify = false
 # Reverse proxies whose X-Forwarded-For/-Host/-Proto headers are believed
 # (IP addresses or CIDR networks). Empty ignores them all. tailscale serve
 # keeps the inbound Host and needs no entry. Listing loopback lets any local
