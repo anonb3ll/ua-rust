@@ -276,6 +276,111 @@ pub(crate) fn live_run_for_task(conn: &Connection, org: &str, task_id: i64) -> U
         .optional()?)
 }
 
+/// Failure reason of a run whose lease lapsed while the hub could not tell
+/// whether its process, or its node, had stopped.
+pub(crate) const OUTCOME_UNKNOWN: &str = "lease_expired_outcome_unknown";
+
+/// Whether `run` failed with an unknown outcome that nobody has resolved
+/// since ([`confirm_stopped`]): its work may still be running.
+pub(crate) fn outcome_unknown(run: &Run) -> bool {
+    run.state == "failed"
+        && run.failure_reason.as_deref() == Some(OUTCOME_UNKNOWN)
+        && run.termination_outcome.as_deref() != Some("confirmed")
+}
+
+/// The node work item a routed run is bound to (`node:<node>:<item>`).
+pub(crate) fn routed_item(run: &Run) -> Option<&str> {
+    run.evidence_ref.as_deref()?.strip_prefix("node:")?.rsplit(':').next()
+}
+
+/// What to do about a run with an unknown outcome.
+pub(crate) fn outcome_unknown_advice(run: &Run) -> String {
+    match routed_item(run) {
+        Some(item) => format!(
+            "outcome_unknown: run {} lost its lease on its node and may still be running there. Check the node, \
+             then the node's agent or an operator records what happened with \
+             coordination_manage(action=\"node_item_reconcile\", item_id={item:?}). If the item is already \
+             reconciled, an operator calls dispatch_confirm_cancellation on the run",
+            run.run_id
+        ),
+        None => format!(
+            "outcome_unknown: run {} lost its lease and its process may still be running. An operator calls \
+             dispatch_retry_cancellation to stop it, or checks that it is gone and calls \
+             dispatch_confirm_cancellation with a note",
+            run.run_id
+        ),
+    }
+}
+
+/// What to do about an ended run whose recorded process still runs.
+pub(crate) fn process_alive_advice(run: &Run) -> String {
+    format!(
+        "process_alive: run {} is {} but its process (pid {}) is still running. The hub that supervises it stops \
+         it within two lease renewals; an operator can stop it now with dispatch_retry_cancellation",
+        run.run_id,
+        run.state,
+        run.pid.map_or_else(|| "unknown".into(), |p| p.to_string())
+    )
+}
+
+/// Why another process may still be working on `task_id` although no run
+/// holds its live slot: an earlier run other than `except` whose outcome is
+/// unknown, or that ended while its recorded process still runs. `None` when
+/// a new attempt cannot overlap one.
+pub(crate) fn unresolved_run_for_task(
+    conn: &Connection,
+    org: &str,
+    task_id: i64,
+    except: Option<&str>,
+) -> UaResult<Option<String>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {RUN_COLUMNS} FROM dispatch_runs WHERE org_id = ?1 AND task_id = ?2 AND run_id IS NOT ?3 \
+         AND state IN ('finished','failed','blocked') AND termination_outcome IS NOT 'confirmed' \
+         ORDER BY created_at DESC"
+    ))?;
+    let runs: Vec<Run> =
+        stmt.query_map(params![org, task_id, except], run_from_row)?.collect::<Result<_, _>>()?;
+    Ok(runs.iter().find_map(|run| {
+        if outcome_unknown(run) {
+            Some(outcome_unknown_advice(run))
+        } else {
+            executor::recorded_process_alive(run).then(|| process_alive_advice(run))
+        }
+    }))
+}
+
+/// Record that the work of an ended run has stopped, without changing its
+/// state or failure reason: cessation `confirmed`, a ledger event and a
+/// receipt. This is what lets the task be dispatched, or the run resumed,
+/// after an unknown outcome.
+pub(crate) fn confirm_stopped(
+    tx: &mut WriteTx<'_>,
+    run: &Run,
+    actor: &str,
+    source: &str,
+    termination: &str,
+    note: Option<&str>,
+) -> UaResult<Value> {
+    let edge = Edge { to: None, sets: Vec::new(), require_unlocked: false }
+        .set("termination_outcome", "confirmed".to_string());
+    if let Err(why) = transition(tx, run, edge)? {
+        return Ok(refusal(why, &run.run_id, json!({ "state": run.state })));
+    }
+    let ulid = record_transition(
+        tx,
+        &run.org_id,
+        &run.run_id,
+        "cessation_confirmed",
+        actor,
+        json!({ "source": source, "termination": termination, "note": note }),
+    )?;
+    insert_receipt(tx, &run.org_id, &run.run_id, source, actor, ulid.as_deref())?;
+    Ok(json!({
+        "ok": true, "run_id": run.run_id, "state": run.state, "termination": termination,
+        "cessation": "confirmed",
+    }))
+}
+
 pub(crate) fn now() -> String {
     ua_core::time::now()
 }

@@ -76,7 +76,10 @@ returns `cancel`, the ids the node must stop. A lease that lapses fails the
 item with `lease_expired_outcome_unknown`. The hub cannot tell whether the
 work ran, so the item cannot be restarted until the node's agent or an
 operator records the real outcome with `node_item_reconcile` (params
-`item_id, status, note`). The hub's failure is kept as `prior`.
+`item_id, status, note`). The hub's failure is kept as `prior`. If a dispatch
+run is linked to the item, reconciling also resolves the run: its task can be
+dispatched again (see
+[runs that block their task](dispatch.md#runs-that-block-their-task)).
 
 A **claim operation** (`claim_op = {id, mode, issued_at}`) makes a claim
 durable. If the node loses the answer, it asks again under the same id and

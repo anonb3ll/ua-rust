@@ -1611,7 +1611,25 @@ pub(crate) async fn node_item_reconcile(ctx: ToolCtx, a: ReconcileArgs) -> UaRes
                 json!({ "node": item.node, "item_id": id, "status": status, "note": note }),
                 &who,
             )?;
-            Ok(json!({ "item_id": id, "status": status, "reconciled": true, "restartable": true }))
+            let mut out = json!({ "item_id": id, "status": status, "reconciled": true, "restartable": true });
+            // The linked run failed with the item, its outcome unknown. What
+            // the reconciliation says about the work holds for the run too,
+            // which frees its task for a new dispatch.
+            if run_bound(tx, &item)?
+                && let Some(rid) = item.run_id.as_deref()
+                && let Some(run) = super::dispatch::load_run(tx, &org, rid)?
+                && super::dispatch::outcome_unknown(&run)
+            {
+                out["run"] = super::dispatch::confirm_stopped(
+                    tx,
+                    &run,
+                    &who,
+                    "node_item_reconcile",
+                    &format!("node_reconciled:{status}"),
+                    Some(&note),
+                )?;
+            }
+            Ok(out)
         })
         .await
 }

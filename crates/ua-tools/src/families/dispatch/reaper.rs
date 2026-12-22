@@ -4,7 +4,9 @@
 //! 1. finishes cancellations whose intent was recorded but never finalized
 //!    (a crash between the intent write and the stop attempt), so the lease
 //!    path below never turns such a run into a plain `retryable` one;
-//! 2. for every live run whose lease has passed: renews it when this process
+//! 2. for every live run whose lease has passed (checked again right before
+//!    it is judged and in the write that ends it, so a renewal in between
+//!    wins): renews it when this process
 //!    still supervises the child at the same fence; kills the group of a
 //!    recorded child proven to be an orphan (see
 //!    [`executor::orphan_proof`]) and hands the run back as `retryable`
@@ -28,12 +30,33 @@ use serde_json::{Value, json};
 use ua_core::UaResult;
 
 use super::{
-    Outcome, after_seconds, classify_termination, executor, finalize_cancellation_with_class, halt, now,
-    runs_where,
+    OUTCOME_UNKNOWN, Outcome, Run, after_seconds, classify_termination, executor,
+    finalize_cancellation_with_class, halt, load_run, now, runs_where, states,
 };
 use crate::hub::Hub;
 
 const ACTOR: &str = "lease-reaper";
+
+/// Whether the run's lease has passed.
+fn lapsed(run: &Run) -> bool {
+    run.lease_expires_at
+        .as_deref()
+        .and_then(ua_core::time::parse_ts)
+        .is_none_or(|exp| exp <= jiff::Timestamp::now())
+}
+
+/// `seen` as it is now, if it is still the same live attempt with no
+/// cancellation and its lease has still passed. `None` when its supervisor
+/// renewed it, or someone else ended it, since the sweep read it.
+fn still_lapsed(c: &rusqlite::Connection, seen: &Run) -> UaResult<Option<Run>> {
+    Ok(load_run(c, &seen.org_id, &seen.run_id)?.filter(|r| {
+        r.fence == seen.fence
+            && states::is_live(&r.state)
+            && r.termination_outcome.is_none()
+            && r.lease_expires_at.is_some()
+            && lapsed(r)
+    }))
+}
 
 /// Run one reaper sweep. Blocking: call it off the async runtime.
 /// A hub job with no caller: it spans every organization, and each run is
@@ -128,9 +151,7 @@ pub fn reap_expired_leases(hub: &Hub) -> UaResult<Value> {
         {
             continue;
         }
-        let expired =
-            run.lease_expires_at.as_deref().and_then(ua_core::time::parse_ts).is_none_or(|exp| exp <= now_ts);
-        if !expired {
+        if !lapsed(&run) {
             continue;
         }
         if executor::supervises(&run.run_id, run.fence) {
@@ -146,14 +167,21 @@ pub fn reap_expired_leases(hub: &Hub) -> UaResult<Value> {
             renewed.push(json!({ "run_id": run.run_id }));
             continue;
         }
+        // The list above may be stale by now: read the run again before
+        // anything is signalled.
+        let Some(run) = db.read(|c| still_lapsed(c, &run))? else { continue };
         let termination = executor::terminate(&run);
         let (state, reason) = match termination {
             "already_gone" => ("retryable", "lease_expired"),
             "killed" | "killed_orphan" => ("retryable", "lease_expired_orphan_killed"),
-            _ => ("failed", "lease_expired_outcome_unknown"),
+            _ => ("failed", OUTCOME_UNKNOWN),
         };
         let orphan_alive = state == "failed";
         let res = db.write(|tx| {
+            // A renewal while the process was being judged wins too.
+            if still_lapsed(tx, &run)?.is_none() {
+                return Ok(json!({ "ok": false, "reason": "lease_renewed" }));
+            }
             super::record_outcome(
                 tx,
                 Outcome {

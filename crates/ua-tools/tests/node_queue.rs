@@ -915,6 +915,46 @@ async fn routed(h: &H) -> (String, String) {
     (out["run_id"].as_str().unwrap().to_string(), out["item_id"].as_str().unwrap().to_string())
 }
 
+/// A routed run whose node went silent blocks a new dispatch of its task
+/// until the item is reconciled, or an operator confirms the run itself
+/// (the way out for an item reconciled before the run followed it).
+#[tokio::test]
+async fn a_lapsed_routed_run_blocks_its_task_until_it_is_resolved() {
+    for by_item in [true, false] {
+        let h = H::new();
+        h.register_default().await;
+        let (run, item) = routed(&h).await;
+        h.claim().await;
+        h.sql(&format!(
+            "UPDATE node_dispatch SET lease_expires_at = '2000-01-01T00:00:00+00:00' WHERE id = '{item}'"
+        ));
+        ua_tools::families::node_queue::sweep(&h.hub, None).unwrap();
+        let state = format!("SELECT state FROM dispatch_runs WHERE run_id = '{run}'");
+        assert_eq!(h.scalar(&state), "failed");
+        let tid = h.scalar(&format!("SELECT task_id FROM dispatch_runs WHERE run_id = '{run}'"));
+        let again = json!({ "task_id": tid, "agent": "builder-1", "node": NODE });
+        let e = h.err(&device(), "dispatch_task", again.clone()).await;
+        for part in ["outcome_unknown", "node_item_reconcile", item.as_str()] {
+            assert!(e.to_string().contains(part), "the refusal names {part}: {e}");
+        }
+        // The hub has no process to stop, so it cannot prove anything.
+        let e = h.err(&human(), "dispatch_retry_cancellation", json!({ "run_id": run })).await;
+        assert!(e.to_string().contains("node_item_reconcile"), "{e}");
+
+        if by_item {
+            let params = json!({ "item_id": item, "status": "killed", "note": "the node was rebuilt" });
+            let out = h.manage(&device(), "node_item_reconcile", params).await.unwrap();
+            assert_eq!(out["run"]["cessation"], "confirmed", "{out}");
+        } else {
+            let args = json!({ "run_id": run, "note": "the node was rebuilt" });
+            h.ok(&human(), "dispatch_confirm_cancellation", args).await;
+        }
+        assert_eq!(h.scalar(&state), "failed", "the run keeps its outcome");
+        let next = h.gated(&device(), "dispatch_task", again).await;
+        assert_ne!(next["run_id"], json!(run), "{next}");
+    }
+}
+
 #[tokio::test]
 async fn an_interrupted_cancel_of_a_routed_run_is_finished_by_the_queue() {
     // The cancel recorded its intent and was cut off; the item's wait then ran out.

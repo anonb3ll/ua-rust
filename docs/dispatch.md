@@ -377,7 +377,18 @@ A live supervisor renews its run's lease every third of
 passed. `ua serve` runs one reaper sweep at startup, then one every
 `dispatch_reaper_interval_s` seconds. Only `ua serve` runs the reaper. A
 `ua call` or a stdio MCP session does not, so it never judges another
-process's children.
+process's children. A sweep reads each run again just before it judges it and
+once more in the write that ends it, so a lease renewed in between wins.
+
+A supervisor whose renewal finds nothing to renew checks why:
+
+- The run was cancelled or handed back, or is at a newer fence: it stops the
+  child at once.
+- The run ended by its own `dispatch_report_self`: the child has until the
+  next renewal to exit, then it is stopped.
+- A cancellation is under way: the cancel stops the child.
+
+A child stopped this way changes nothing about the run's recorded outcome.
 
 At launch the hub records the child's pid, process group and start time,
 and its own pid and start time. On Linux the start times come from field 22
@@ -399,6 +410,23 @@ Without that proof, for example when the starting hub is still alive or on
 other platforms, the run is reported as `not_ours`. Nothing is signalled,
 the expired run fails with `lease_expired_outcome_unknown`, and an operator
 must confirm cessation.
+
+### Runs that block their task
+
+A task takes no new dispatch, and a failed run no resume, while an earlier
+run on it may still be working:
+
+| Refusal | Cause | Way out |
+|---|---|---|
+| `outcome_unknown` | The run failed with `lease_expired_outcome_unknown`. | `dispatch_retry_cancellation` stops the process if it is provably the hub's. Otherwise check that it is gone, then `dispatch_confirm_cancellation` with a note. |
+| `outcome_unknown`, run routed to a node | The node's lease lapsed. | `node_item_reconcile` on the item, by the node's agent or an operator. For an item that was already reconciled: `dispatch_confirm_cancellation` on the run. |
+| `process_alive` | The run reported its own end, but its recorded process still runs. | Wait for its supervisor to stop it, or `dispatch_retry_cancellation`. |
+
+This holds for runs of any age, including those recorded before the rule.
+Resolving a run records the actor, a receipt and the note, and sets its
+`termination_outcome` to `confirmed`. The run stays `failed` with its reason.
+`dispatch_confirm_cancellation` is refused while the recorded process is seen
+running.
 
 ## Hub shutdown
 
@@ -425,7 +453,9 @@ down. A call still running at the deadline is dropped with the process; a
 call that changes state does so inside its own transactions, so nothing is
 half-written, but its client gets no answer.
 
-Routine fires are marked `running` before their workflow starts. At the
+Routine fires are marked `running` before their workflow starts. If that mark
+cannot be written the workflow does not start (`status = not_started`), and
+the fire counts as never started. At the
 next start, a fire left `running` is marked `interrupted` and not repeated
 (part of it may have run). A fire whose workflow never started runs it then
 if the fire is less than a day old; an older one is marked `not_run`. Each
