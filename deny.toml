@@ -1,0 +1,44 @@
+# Supply-chain policy enforced in CI (`cargo-deny`, task #2736 / #3213).
+# Run locally with `cargo deny check`.
+
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.10.0-rc.19 is pulled transitively by webauthn-rs-core 0.6.2 -> crypto-glue 0.2.2 (which requires rsa/sha2 removed in rsa 0.10.0); webauthn-rs only verifies public signatures and 0.10.0-rc.19 already uses the constant-time crypto-bigint backend" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 is required by ed25519-dalek 2.2.0 (^4); for 4.0.0-4.1.3 the AVX-512 bug only applies when compiled on nightly, whereas ua-rust builds on stable" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 (unmaintained) is pulled transitively by croner 4.0.3, rmcp 3.11.0, and schemars 1.2.3; hub timestamps already use jiff" },
+]
+
+[licenses]
+confidence-threshold = 0.8
+unused-allowed-license = "warn"
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+# Internal workspace crates depend on each other by path without `publish = false`,
+# so `wildcards = "deny"` rejects them even with `allow-wildcard-paths = true`.
+wildcards = "warn"
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

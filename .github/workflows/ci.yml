@@ -37,7 +37,9 @@ jobs:
   vocab:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Fetch the trusted checker
         run: |
           # The private denylist must never reach head-controlled code. A pull
@@ -86,11 +88,46 @@ jobs:
           persist-credentials: false
       - run: shellcheck --version
       - run: shellcheck --shell=sh install.sh
+      - run: shellcheck scripts/check-workflow-pins.sh scripts/check-deploy-templates.sh
+
+  # Supply-chain & template verification (#2736 / #3213):
+  # - cargo-deny (advisories, licenses, bans, sources via deny.toml)
+  # - every third-party GitHub Action in .github/workflows/ pinned by 40-char SHA
+  # - deploy templates (Docker Compose, Dockerfile, systemd, launchd, litestream,
+  #   workflow YAMLs, Cloud Build step script)
+  supply-chain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned cargo-deny
+        env:
+          CARGO_DENY_VERSION: "0.22.3"
+          CARGO_DENY_SHA256: "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/cargo-deny-bin"
+          mkdir -p "$bin"
+          curl -fsSL -o "$RUNNER_TEMP/cargo-deny.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          echo "${CARGO_DENY_SHA256}  $RUNNER_TEMP/cargo-deny.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/cargo-deny.tar.gz" --strip-components=1 -C "$bin"
+          echo "$bin" >> "$GITHUB_PATH"
+          "$bin/cargo-deny" --version
+      - name: Check dependencies with cargo-deny
+        run: cargo-deny check --hide-inclusion-graph
+      - name: Verify all GitHub Actions are SHA-pinned
+        run: scripts/check-workflow-pins.sh
+      - name: Check deploy templates
+        run: scripts/check-deploy-templates.sh
 
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # ubuntu-latest starts with ~14 GB free because of unused preinstalled
       # toolchains; compiling default, --no-default-features, and doc tests in
       # one job can overflow the runner disk (os error 28, #3093).
@@ -99,10 +136,10 @@ jobs:
           df -h /
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           df -h /
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets
       # The build without the optional heavy deps (tree-sitter, dom_smoothie,
@@ -128,7 +165,9 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # Free ~25+ GB of unused preinstalled toolchains before building two
       # nextest profiles (os error 28, #3093). Doc tests run only in `check`:
       # a third build here overflowed the disk again (#3199).
@@ -137,19 +176,30 @@ jobs:
           df -h /
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           df -h /
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: Start the shard clock
         run: echo "SHARD_START=$(date +%s)" >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         id: cache
         with:
           # One cache for the four shards (they build the same targets);
           # only shard 1 writes it back, so they do not race to save.
           shared-key: check-shard
           save-if: ${{ matrix.shard == 1 }}
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
+      - name: Install pinned cargo-nextest
+        env:
+          NEXTEST_VERSION: "0.9.152"
+          NEXTEST_SHA256: "d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a"
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/nextest-bin"
+          mkdir -p "$bin"
+          curl -fsSL -o "$RUNNER_TEMP/nextest.tar.gz" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${NEXTEST_SHA256}  $RUNNER_TEMP/nextest.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$bin"
+          echo "$bin" >> "$GITHUB_PATH"
+          "$bin/cargo-nextest" --version
       # ingress_guard runs an offline `cargo metadata --all-features`, which
       # needs every platform's crates on disk; building one shard's tests
       # does not download target-specific packages (it failed on
@@ -183,7 +233,7 @@ jobs:
           if [ "${{ matrix.shard }}" = 1 ]; then
             cargo nextest list --workspace --no-default-features --message-format oneline --color never > shard-lists/lean-all.txt
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: shard-lists-${{ matrix.shard }}
           path: shard-lists/
@@ -212,7 +262,7 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: shard-lists-*
           merge-multiple: true
@@ -258,18 +308,20 @@ jobs:
   embeddings:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy -p ua-memory -p ua-tools -p ua-cli --all-targets --features embeddings -- -D warnings
       # #2836: the recorded fixture floor is a lexical-build number, so a
       # hybrid path can sit under it unnoticed. Fetch the pinned model (its
       # per-file SHA-256 is verified) and run the floor with the embedder on.
       # The model is ~130 MB, so cache it; a poisoned cache fails the fetch's
       # own verification rather than the floor.
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.ua-rust/models
           key: ua-embed-models-${{ runner.os }}-${{ hashFiles('crates/ua-memory/src/models.rs') }}
@@ -277,6 +329,7 @@ jobs:
       - run: cargo test -p ua-memory --features embeddings --test bench fixture_floor_holds_with_the_embedder_on -- --nocapture
       - run: cargo test -p ua-memory --features embeddings
       - run: cargo test -p ua-tools --features embeddings --test memory --test memory_chunks --test memory_embedder --test memory_embedder_no_proxy --test observability
+      - run: cargo test -p ua-cli --features embeddings --bin ua --test features
       - run: cargo build -p ua-cli --release --features embeddings
       - run: scripts/check-binary-size.sh target/release/ua
 
@@ -286,11 +339,13 @@ jobs:
   otel:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy -p ua-tools -p ua-server -p ua-cli --all-targets --features otel -- -D warnings
       - run: cargo test -p ua-server --features otel --lib telemetry
       - run: cargo test -p ua-server --features otel --test mcp_depth telemetry_
@@ -303,7 +358,9 @@ jobs:
   msrv:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Read workspace MSRV from Cargo.toml
         id: msrv
         run: |
@@ -320,7 +377,7 @@ jobs:
           echo "version=$msrv" >> "$GITHUB_OUTPUT"
           echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
           echo "Workspace MSRV: $msrv (testing exact toolchain $toolchain)"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: ${{ steps.msrv.outputs.toolchain }}
       - name: Verify exact MSRV toolchain is active
@@ -332,7 +389,7 @@ jobs:
             echo "::error::expected $expected..., got $actual"
             exit 1
           fi
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: msrv-${{ steps.msrv.outputs.toolchain }}
       - run: cargo check --workspace --all-targets --locked
@@ -346,9 +403,13 @@ jobs:
   dispatch-macos:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint launchd plists
+        run: plutil -lint deploy/launchd/*.plist
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test -p ua-tools --test dispatch
       - run: cargo test -p ua-tools --lib governance::procscan
       # Workspace file tools open beneath the root; on macOS the component
