@@ -1643,6 +1643,19 @@ async fn a_repeated_distill_prunes_the_replaced_episode_keys() {
     let a = agent(AGENT_A, DEFAULT_ORG);
     let session = h.ok(&a, "session_start", json!({ "kind": "executor" })).await;
     let sid = session["session_id"].as_str().unwrap().to_string();
+    // The session is bound to the agent id minted for the label; act with it.
+    let agent_id: String = h
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT agent_id FROM agents WHERE org_id = ?1 AND label = ?2",
+                params![DEFAULT_ORG, AGENT_A],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let a = Caller { principal_kind: Some(ua_core::PrincipalKind::Agent), principal_id: Some(agent_id), ..a };
 
     h.ok(&a, "memory_distill", json!({ "session_id": sid, "outcome": "Built [[first-key]]." })).await;
     assert_eq!(mention_live(&h.hub, DEFAULT_ORG, "wikilink:first-key"), Some(true));
