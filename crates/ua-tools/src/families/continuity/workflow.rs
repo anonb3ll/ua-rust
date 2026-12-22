@@ -183,6 +183,9 @@ pub struct CheckRecordArgs {
     pub detail: Option<String>,
     /// Try to verify a resolvable reference at once (default true).
     pub verify: Option<bool>,
+    /// For a passing `review` at the full head: the binding id of the sealed
+    /// handoff you received and reviewed.
+    pub handoff_binding: Option<String>,
     /// Acting identity for an unverified caller; a verified caller acts as itself.
     pub actor: Option<String>,
 }
@@ -225,7 +228,7 @@ pub(crate) fn sha(raw: &str, field: &str) -> UaResult<String> {
     }
 }
 
-fn is_full_sha(s: &str) -> bool {
+pub(super) fn is_full_sha(s: &str) -> bool {
     s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
@@ -865,6 +868,12 @@ pub(crate) async fn task_check_record(ctx: ToolCtx, a: CheckRecordArgs) -> UaRes
     }
     let detail = a.detail.as_deref().map(|d| bounded(d, "detail", DETAIL_MAX)).transpose()?;
     let verify = a.verify.unwrap_or(true);
+    let binding = a.handoff_binding.as_deref().map(str::trim).filter(|b| !b.is_empty()).map(str::to_string);
+    if binding.is_some() && (name != "review" || outcome != "pass" || !is_full_sha(&head)) {
+        return Err(UaError::invalid(
+            "handoff_binding goes with a passing review check at the full 40-character head_sha",
+        ));
+    }
 
     let (ctx2, who2, name2, head2) = (ctx.clone(), who.clone(), name.clone(), head.clone());
     let org = ctx.caller.org_id.clone();
@@ -941,8 +950,11 @@ pub(crate) async fn task_check_record(ctx: ToolCtx, a: CheckRecordArgs) -> UaRes
                     json!({ "kind": "check", "task_id": id, "name": name2, "head_sha": head2,
                             "outcome": outcome, "grade": ATTESTED }),
                 )
-                .by(who2),
+                .by(who2.clone()),
             )?;
+            if let Some(b) = &binding {
+                super::binding::cite_in_tx(tx, &ctx2, b, id, &head2, &who2)?;
+            }
             Ok(has_repo)
         })
         .await?;

@@ -223,6 +223,8 @@ organization.v1.kg_ingest
 board.v1
 organization.v1.board
 sessions.v2.lineage
+handoff.bindings.v1
+organization.v1.handoff_bindings
 organization.v2.steering
 steering.v1
 organization.v1.steering

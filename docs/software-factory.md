@@ -62,7 +62,7 @@ the same entry points that operators and agents use.
    legacy evidence explicitly. Keep private content out of the export unless
    the auditor is authorized to see it. The proposed
    [organization-scoped evidence export](org-evidence-export.md) specifies
-   governed per-organization bundle export for this step, and the proposed
+   governed per-organization bundle export for this step, and the
    [release handoff proof](artifact-handoff.md) describes how to distinguish
    two attempts on the same task without exposing private correspondence.
 

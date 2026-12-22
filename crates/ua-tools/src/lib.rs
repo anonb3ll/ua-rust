@@ -451,6 +451,11 @@ pub fn schema_parts() -> Vec<Part> {
     // `parent_session_id` and `generation` columns plus org-parent triggers on
     // `agent_sessions`.
     parts.push(ua_store::sessions::LINEAGE_SCHEMA.into());
+    // Release-to-handoff bindings and receipt grants (`handoff.bindings.v1`,
+    // `docs/artifact-handoff.md`, task #3103), then their generated
+    // organization triggers and no-move guards.
+    parts.push(ua_store::handoff_bindings::SCHEMA.into());
+    parts.push(ua_store::handoff_bindings::TENANT_PART.into());
     // Built-in nudge-only steering reactor (`organization.v2.steering`,
     // `steering.v1`, `organization.v1.steering`,
     // `docs/team-board-and-steering.md` §6, task #3195).
