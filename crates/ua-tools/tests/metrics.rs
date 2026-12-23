@@ -660,3 +660,132 @@ async fn profile_access_matrix_matches_cost_rollup_and_kg_export() {
         assert_eq!(e2.code(), "denied", "{p:?} metric_query: {e2:?}");
     }
 }
+
+#[tokio::test]
+async fn slice2_observability_consumers_match_metric_registry() {
+    let (hub, reg, _dir) = make_hub(true);
+    let op = caller("operator", ActorKind::Human, Profile::Coordinator, DEFAULT_ORG);
+    let dev = agent("builder-1", Profile::Developer, DEFAULT_ORG);
+
+    // Empty hub: error_rate must stay 0.0 (not null) and done_task_cycle_days.avg must be null.
+    let empty_snap = reg.call(&hub, &op, "metrics_snapshot", json!({})).await.unwrap();
+    assert_eq!(empty_snap["done_task_cycle_days"]["avg"], Value::Null);
+    assert_eq!(empty_snap["tool_calls_last_7_days"]["error_rate"], json!(0.0));
+    let empty_perf = reg.call(&hub, &op, "perf_summary", json!({ "since_hours": 24.0 })).await.unwrap();
+    assert_eq!(empty_perf["total"]["error_rate"], json!(0.0));
+
+    // Seed tasks (open + done + negative-skew done), tool_calls (multi-caller + page=1),
+    // and delegations (completed/failed/in_flight + sender-only agent).
+    hub.db()
+        .write_async(|tx| {
+            tx.execute(
+                "INSERT INTO tasks (title, status, priority, project, created_at, updated_at, completed_at, org_id) \
+                 VALUES ('t1', 'open', 'high', 'alpha', '2026-12-20T00:00:00+00:00', '2026-12-20T00:00:00+00:00', NULL, ?1)",
+                params![DEFAULT_ORG],
+            )?;
+            tx.execute(
+                "INSERT INTO tasks (title, status, priority, project, created_at, updated_at, completed_at, org_id) \
+                 VALUES ('t2', 'done', 'med', 'alpha', '2026-12-20T00:00:00+00:00', '2026-12-22T00:00:00+00:00', '2026-12-22T00:00:00+00:00', ?1)",
+                params![DEFAULT_ORG],
+            )?;
+            // Negative clock skew (completed_at < created_at) clamps to 0.0 days in both registry and snapshot.
+            tx.execute(
+                "INSERT INTO tasks (title, status, priority, project, created_at, updated_at, completed_at, org_id) \
+                 VALUES ('t3', 'done', 'low', 'alpha', '2026-12-22T00:00:00+00:00', '2026-12-22T00:00:00+00:00', '2026-12-21T00:00:00+00:00', ?1)",
+                params![DEFAULT_ORG],
+            )?;
+
+            // Tool calls inside 24h window: builder-1 has 2 ok + 1 error (plus 1 ignored page=1 row);
+            // builder-2 has 1 error.
+            for (c, tool, outcome, page) in [
+                ("builder-1", "task_list", "ok", 0),
+                ("builder-1", "task_list", "ok", 0),
+                ("builder-1", "task_update", "error", 0),
+                ("builder-1", "task_list", "error", 1),
+                ("builder-2", "task_update", "error", 0),
+            ] {
+                tx.execute(
+                    "INSERT INTO tool_calls (tool, caller, profile, transport, outcome, duration_ms, started_at, page, org_id) \
+                     VALUES (?1, ?2, 'developer', 'mcp', ?3, 15, '2026-12-22T17:00:00+00:00', ?4, ?5)",
+                    params![tool, c, outcome, page, DEFAULT_ORG],
+                )?;
+            }
+
+            // Delegations: lead-1 sends to builder-1 (1 completed, 1 failed, 1 in_flight)
+            // and builder-2 (1 in_flight only -> null completion_rate).
+            for (to, status, completed) in [
+                ("builder-1", "completed", Some("2026-12-22T17:30:00+00:00")),
+                ("builder-1", "failed", Some("2026-12-22T17:40:00+00:00")),
+                ("builder-1", "in_flight", None),
+                ("builder-2", "in_flight", None),
+            ] {
+                tx.execute(
+                    "INSERT INTO delegations (org_id, task_id, from_agent, to_agent, task_spec, status, created_at, updated_at, completed_at, attempts) \
+                     VALUES (?1, 1, 'lead-1', ?2, 'work', ?3, '2026-12-22T17:00:00+00:00', '2026-12-22T17:00:00+00:00', ?4, 1)",
+                    params![DEFAULT_ORG, to, status, completed],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // 1. metrics_snapshot parity (unrestricted operator).
+    let snap = reg.call(&hub, &op, "metrics_snapshot", json!({})).await.unwrap();
+    assert_eq!(snap["tasks_by_status"], json!({ "done": 2, "open": 1 }));
+    assert_eq!(snap["done_task_cycle_days"]["count"], json!(2));
+    assert_eq!(snap["done_task_cycle_days"]["avg"], json!(1.0));
+    assert_eq!(snap["tool_calls_last_7_days"]["scope"], json!("all"));
+
+    // 2. metrics_snapshot + perf_summary parity for restricted developer (`own_calls` excludes builder-2 & page=1).
+    let dev_snap = reg.call(&hub, &dev, "metrics_snapshot", json!({})).await.unwrap();
+    let dev_perf = reg.call(&hub, &dev, "perf_summary", json!({ "since_hours": 24.0 })).await.unwrap();
+    assert_eq!(dev_snap["tool_calls_last_7_days"]["scope"], json!("own_calls"));
+    assert_eq!(dev_perf["scope"], json!("own_calls"));
+    // builder-1 seeded 3 page=0 calls (2 ok, 1 error) <= fixed NOW (`as_of`),
+    // so both `metrics_snapshot` and `perf_summary` return identical numbers.
+    assert_eq!(dev_snap["tool_calls_last_7_days"]["calls"], json!(3));
+    assert_eq!(dev_snap["tool_calls_last_7_days"]["errors"], json!(1));
+    assert_eq!(dev_perf["total"]["calls"], json!(3));
+    assert_eq!(dev_perf["total"]["errors"], json!(1));
+    assert_eq!(dev_perf["total"]["error_rate"], dev_snap["tool_calls_last_7_days"]["error_rate"]);
+    assert_eq!(dev_perf["total"]["error_rate"], json!(0.3333));
+
+    // 3. delegation_stats completion_rate matches `delegation_completion_rate` registry metric.
+    let dstats = reg
+        .call(
+            &hub,
+            &op,
+            "observability_manage",
+            json!({ "action": "delegation_stats", "params": { "window_days": 7.0 } }),
+        )
+        .await
+        .unwrap();
+    let dmetric = reg
+        .call(
+            &hub,
+            &op,
+            "metric_query",
+            json!({
+                "metric": "delegation_completion_rate",
+                "dimensions": ["to_agent"],
+                "since": "2026-12-15T18:00:00+00:00",
+            }),
+        )
+        .await
+        .unwrap();
+    let agents = dstats["agents"].as_array().unwrap();
+    let b1 = agents.iter().find(|a| a["agent"] == "builder-1").unwrap();
+    let b2 = agents.iter().find(|a| a["agent"] == "builder-2").unwrap();
+    let l1 = agents.iter().find(|a| a["agent"] == "lead-1").unwrap();
+    let m_b1 = dmetric["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["dimensions"]["to_agent"] == "builder-1")
+        .unwrap();
+    assert_eq!(b1["completion_rate"], m_b1["value"]);
+    assert_eq!(b1["completion_rate"], json!(0.5));
+    assert_eq!(b2["completion_rate"], Value::Null);
+    assert_eq!(l1["completion_rate"], Value::Null);
+}
