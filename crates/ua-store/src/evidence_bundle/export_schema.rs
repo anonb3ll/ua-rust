@@ -191,6 +191,25 @@ const STEERING_NUDGE_FIELDS: &[(&str, FieldType)] = &[
     ("actor", Actor),
 ];
 
+/// `agent.steering.halt` (`ua-store/src/steering.rs`, `docs/steering-halts.md`
+/// §5, task #3226): structured ids, enums, fence, cessation state, and
+/// self-trigger markers only; never free text.
+const STEERING_HALT_FIELDS: &[(&str, FieldType)] = &[
+    ("org_id", Label),
+    ("rule", Enum(&["silence_watchdog", "duplicate_claim_guard"])),
+    ("action", Enum(&["warn", "halt_requested", "cancelled", "refused", "breaker_tripped"])),
+    ("target_kind", Enum(&["dispatch_run", "node_item", "board_claim", "session"])),
+    ("target_id", Id),
+    ("task_id", Int),
+    ("fence", Int),
+    ("winner_target_id", Id),
+    ("cessation", Enum(&["requested", "confirmed", "unknown"])),
+    ("error_code", Label),
+    ("reactor_marker", Enum(&["steering_reactor"])),
+    ("steering_reactor", Bool),
+    ("actor", Actor),
+];
+
 /// `agent.cost.recorded` (`docs/cost-ledger.md` §5): the explicit
 /// allow-list. No field carries free text.
 const COST_RECORDED_FIELDS: &[(&str, FieldType)] = &[
@@ -641,10 +660,11 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
     // Mission gist board (`ua-store/src/board.rs`, `docs/team-board-and-steering.md` §3.6):
     // ids, enums, sequence numbers, and booleans only; never content or detail.
     export("agent.board.posted", BOARD_POSTED_FIELDS),
-    // Built-in nudge-only steering reactor (`ua-store/src/steering.rs`,
-    // `docs/team-board-and-steering.md` §6): structured ids, enums, counts, and
-    // self-trigger markers only; never free text.
+    // Built-in steering reactor (`ua-store/src/steering.rs`,
+    // `docs/team-board-and-steering.md` §6 & `docs/steering-halts.md` §5):
+    // structured ids, enums, counts, and self-trigger markers only; never free text.
     export("agent.steering.nudge", STEERING_NUDGE_FIELDS),
+    export("agent.steering.halt", STEERING_HALT_FIELDS),
     // Cost ledger (`ua-cost/src/record.rs`, `docs/cost-ledger.md` §5): ids,
     // enums, counts and integer micro-USD only. `cost_record` refuses a run
     // or session id that is not an `Id`, and a provider or model that is not

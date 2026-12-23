@@ -25,8 +25,9 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use ua_core::UaResult;
 use ua_store::steering::{
-    self, IdleCandidate, NewSteeringNudge, NudgeEligibility, NudgeOutcome, OrgSteeringConfig,
-    PublishCandidate, STEERING_REACTOR_MARKER, SteeringRule,
+    self, DuplicateClaimCandidate, IdleCandidate, NewSteeringAction, NewSteeringNudge, NudgeEligibility,
+    NudgeOutcome, OrgSteeringConfig, PublishCandidate, STEERING_REACTOR_MARKER, SilenceCandidate,
+    SteeringActionKind, SteeringHaltRule, SteeringRule, SteeringTargetKind,
 };
 use ua_tools::families::steering::reactor_caller;
 use ua_tools::{Hub, Registry};
@@ -42,6 +43,8 @@ pub struct TickReport {
     pub orgs_checked: usize,
     pub idle_nudges_sent: usize,
     pub publish_nudges_sent: usize,
+    pub silence_warnings_sent: usize,
+    pub duplicate_claim_warnings_sent: usize,
     pub skipped_duplicate: usize,
     pub skipped_cap: usize,
     pub skipped_not_idle: usize,
@@ -65,11 +68,18 @@ pub fn start(state: &AppState, ct: &CancellationToken) {
                 _ = interval.tick() => {
                     let now = Timestamp::now().as_second();
                     match tick_once(&hub, &registry, now).await {
-                        Ok(report) if report.idle_nudges_sent > 0 || report.publish_nudges_sent > 0 => {
+                        Ok(report)
+                            if report.idle_nudges_sent > 0
+                                || report.publish_nudges_sent > 0
+                                || report.silence_warnings_sent > 0
+                                || report.duplicate_claim_warnings_sent > 0 =>
+                        {
                             tracing::info!(
                                 orgs = report.orgs_checked,
                                 idle_nudges = report.idle_nudges_sent,
                                 publish_nudges = report.publish_nudges_sent,
+                                silence_warnings = report.silence_warnings_sent,
+                                duplicate_claim_warnings = report.duplicate_claim_warnings_sent,
                                 "steering reactor tick completed"
                             );
                         }
@@ -101,13 +111,19 @@ pub async fn handle_event(
     }
     if matches!(channel, "agent.session.ended" | "agent.session.reaped") {
         let report = tick_once(hub, registry, now_unix).await?;
-        return Ok(report.idle_nudges_sent > 0 || report.publish_nudges_sent > 0);
+        return Ok(report.idle_nudges_sent > 0
+            || report.publish_nudges_sent > 0
+            || report.silence_warnings_sent > 0
+            || report.duplicate_claim_warnings_sent > 0);
     }
     Ok(false)
 }
 
 /// Run one deterministic evaluation pass across all active organizations that
-/// opted into at least one v1 steering rule.
+/// opted into at least one steering rule.
+///
+/// Slice 1 (`#3226`) runs `silence_watchdog` and `duplicate_claim_guard` in
+/// strictly `warn`-only mode regardless of `cfg.halt_mode` (zero cancellations).
 pub async fn tick_once(hub: &Hub, registry: &Registry, now_unix: i64) -> UaResult<TickReport> {
     let orgs = hub.db().read_async(steering::enabled_orgs).await?;
     let mut report = TickReport { orgs_checked: orgs.len(), ..Default::default() };
@@ -117,6 +133,12 @@ pub async fn tick_once(hub: &Hub, registry: &Registry, now_unix: i64) -> UaResul
         }
         if cfg.publish_nudge {
             eval_publish_nudge(hub, registry, &cfg, now_unix, &mut report).await?;
+        }
+        if cfg.silence_watchdog {
+            eval_silence_watchdog(hub, registry, &cfg, now_unix, &mut report).await?;
+        }
+        if cfg.duplicate_claim_guard {
+            eval_duplicate_claim_guard(hub, registry, &cfg, now_unix, &mut report).await?;
         }
     }
     Ok(report)
@@ -476,4 +498,286 @@ fn idempotent_message_id(rule: SteeringRule, subject: &str, window_start: i64) -
 
 fn parse_unix(ts: &str) -> Option<i64> {
     ts.parse::<Timestamp>().ok().map(|t| t.as_second())
+}
+
+async fn eval_silence_watchdog(
+    hub: &Hub,
+    registry: &Registry,
+    cfg: &OrgSteeringConfig,
+    now_unix: i64,
+    report: &mut TickReport,
+) -> UaResult<()> {
+    let org_id = cfg.org_id.clone();
+    let now_iso =
+        Timestamp::from_second(now_unix).map(|ts| ts.to_string()).unwrap_or_else(|_| ua_core::time::now());
+    let candidates = hub.db().read_async(move |c| steering::silence_candidates(c, &org_id, &now_iso)).await?;
+    let window_secs = cfg.silence_window_secs.max(steering::MIN_SILENCE_WINDOW_SECS);
+
+    for cand in candidates {
+        let (Some(started_unix), Some(last_unix)) =
+            (parse_unix(&cand.started_at), parse_unix(&cand.last_activity_at))
+        else {
+            report.skipped_not_idle += 1;
+            continue;
+        };
+        if now_unix - started_unix < window_secs || now_unix - last_unix < window_secs {
+            report.skipped_not_idle += 1;
+            continue;
+        }
+        dispatch_silence_warning(hub, registry, cfg, &cand, now_unix, window_secs, report).await?;
+    }
+    Ok(())
+}
+
+async fn dispatch_silence_warning(
+    hub: &Hub,
+    registry: &Registry,
+    cfg: &OrgSteeringConfig,
+    cand: &SilenceCandidate,
+    now_unix: i64,
+    window_secs: i64,
+    report: &mut TickReport,
+) -> UaResult<()> {
+    let dedupe_key = format!("warn:run:{}:fence:{}", cand.run_id, cand.fence);
+    if action_recorded(hub, &cfg.org_id, SteeringHaltRule::SilenceWatchdog, &dedupe_key).await? {
+        report.skipped_duplicate += 1;
+        return Ok(());
+    }
+
+    let grace_secs = (window_secs / 3).clamp(60, 300);
+    let silence_secs = parse_unix(&cand.last_activity_at).map(|t| now_unix - t).unwrap_or(window_secs);
+    let caller = reactor_caller(&cfg.org_id);
+    let msg_id = idempotent_halt_message_id(SteeringHaltRule::SilenceWatchdog, &dedupe_key);
+    let args = json!({
+        "act": "request",
+        "to_agent": cand.worker_label,
+        "task_id": cand.task_id,
+        "expects_reply": true,
+        "message_id": msg_id,
+        "body": format!(
+            "[steering:silence_watchdog warn] Run {} (fence {}) on task #{} has recorded no output, \
+             tool, heartbeat, workflow, or board activity for {}s (window={}s, grace={}s). \
+             Post a brief checkpoint or heartbeat if still active. (marker={STEERING_REACTOR_MARKER})",
+            cand.run_id, cand.fence, cand.task_id, silence_secs, window_secs, grace_secs
+        ),
+    });
+
+    match registry.call(hub, &caller, "message_send", args).await {
+        Ok(_) => {
+            let recorded = persist_action(
+                hub,
+                &cfg.org_id,
+                SteeringHaltRule::SilenceWatchdog,
+                SteeringActionKind::Warn,
+                SteeringTargetKind::DispatchRun,
+                &cand.run_id,
+                Some(cand.task_id),
+                Some(cand.fence),
+                None,
+                None,
+                None,
+                &dedupe_key,
+            )
+            .await?;
+            if recorded {
+                report.silence_warnings_sent += 1;
+            } else {
+                report.skipped_duplicate += 1;
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                org = %cfg.org_id,
+                run_id = %cand.run_id,
+                code = err.code(),
+                "steering silence_watchdog warning message_send refused; backing off for run fence"
+            );
+            let _ = persist_action(
+                hub,
+                &cfg.org_id,
+                SteeringHaltRule::SilenceWatchdog,
+                SteeringActionKind::Refused,
+                SteeringTargetKind::DispatchRun,
+                &cand.run_id,
+                Some(cand.task_id),
+                Some(cand.fence),
+                None,
+                None,
+                Some(err.code()),
+                &dedupe_key,
+            )
+            .await?;
+            report.errors += 1;
+        }
+    }
+    Ok(())
+}
+
+async fn eval_duplicate_claim_guard(
+    hub: &Hub,
+    registry: &Registry,
+    cfg: &OrgSteeringConfig,
+    now_unix: i64,
+    report: &mut TickReport,
+) -> UaResult<()> {
+    let org_id = cfg.org_id.clone();
+    let candidates = hub.db().read_async(move |c| steering::duplicate_claim_candidates(c, &org_id)).await?;
+
+    for cand in candidates {
+        let Some(overlap_unix) = parse_unix(&cand.overlap_started_at) else {
+            report.skipped_not_idle += 1;
+            continue;
+        };
+        if now_unix - overlap_unix < steering::DUPLICATE_CLAIM_STABILIZATION_SECS {
+            report.skipped_not_idle += 1;
+            continue;
+        }
+        dispatch_duplicate_claim_warning(hub, registry, cfg, &cand, report).await?;
+    }
+    Ok(())
+}
+
+async fn dispatch_duplicate_claim_warning(
+    hub: &Hub,
+    registry: &Registry,
+    cfg: &OrgSteeringConfig,
+    cand: &DuplicateClaimCandidate,
+    report: &mut TickReport,
+) -> UaResult<()> {
+    let dedupe_key =
+        format!("warn:{}:{}:winner:{}", cand.target_kind.as_str(), cand.target_id, cand.winner_target_id);
+    if action_recorded(hub, &cfg.org_id, SteeringHaltRule::DuplicateClaimGuard, &dedupe_key).await? {
+        report.skipped_duplicate += 1;
+        return Ok(());
+    }
+
+    let caller = reactor_caller(&cfg.org_id);
+    let msg_id = idempotent_halt_message_id(SteeringHaltRule::DuplicateClaimGuard, &dedupe_key);
+    let args = json!({
+        "act": "inform",
+        "to_agent": cand.loser_worker_label,
+        "task_id": cand.task_id,
+        "expects_reply": false,
+        "message_id": msg_id,
+        "body": format!(
+            "[steering:duplicate_claim_guard warn] Overlapping {} {} on task #{} conflicts with \
+             authoritative winner {}. Reconcile or wind down duplicate work. (marker={STEERING_REACTOR_MARKER})",
+            cand.target_kind.as_str(), cand.target_id, cand.task_id, cand.winner_target_id
+        ),
+    });
+
+    match registry.call(hub, &caller, "message_send", args).await {
+        Ok(_) => {
+            let recorded = persist_action(
+                hub,
+                &cfg.org_id,
+                SteeringHaltRule::DuplicateClaimGuard,
+                SteeringActionKind::Warn,
+                cand.target_kind,
+                &cand.target_id,
+                Some(cand.task_id),
+                cand.fence,
+                Some(&cand.winner_target_id),
+                None,
+                None,
+                &dedupe_key,
+            )
+            .await?;
+            if recorded {
+                report.duplicate_claim_warnings_sent += 1;
+            } else {
+                report.skipped_duplicate += 1;
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                org = %cfg.org_id,
+                target_id = %cand.target_id,
+                code = err.code(),
+                "steering duplicate_claim_guard warning message_send refused; backing off"
+            );
+            let _ = persist_action(
+                hub,
+                &cfg.org_id,
+                SteeringHaltRule::DuplicateClaimGuard,
+                SteeringActionKind::Refused,
+                cand.target_kind,
+                &cand.target_id,
+                Some(cand.task_id),
+                cand.fence,
+                Some(&cand.winner_target_id),
+                None,
+                Some(err.code()),
+                &dedupe_key,
+            )
+            .await?;
+            report.errors += 1;
+        }
+    }
+    Ok(())
+}
+
+async fn action_recorded(
+    hub: &Hub,
+    org_id: &str,
+    rule: SteeringHaltRule,
+    dedupe_key: &str,
+) -> UaResult<bool> {
+    let org_id = org_id.to_string();
+    let dedupe_key = dedupe_key.to_string();
+    hub.db().read_async(move |c| steering::action_already_recorded(c, &org_id, rule, &dedupe_key)).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn persist_action(
+    hub: &Hub,
+    org_id: &str,
+    rule: SteeringHaltRule,
+    action: SteeringActionKind,
+    target_kind: SteeringTargetKind,
+    target_id: &str,
+    task_id: Option<i64>,
+    fence: Option<i64>,
+    winner_target_id: Option<&str>,
+    cessation: Option<&str>,
+    error_code: Option<&str>,
+    dedupe_key: &str,
+) -> UaResult<bool> {
+    let org_id = org_id.to_string();
+    let target_id = target_id.to_string();
+    let winner_target_id = winner_target_id.map(str::to_string);
+    let cessation = cessation.map(str::to_string);
+    let error_code = error_code.map(str::to_string);
+    let dedupe_key = dedupe_key.to_string();
+    let recorded = hub
+        .db()
+        .write_async(move |tx| {
+            steering::record_action(
+                tx,
+                &org_id,
+                &NewSteeringAction {
+                    rule,
+                    action,
+                    target_kind,
+                    target_id: &target_id,
+                    task_id,
+                    fence,
+                    winner_target_id: winner_target_id.as_deref(),
+                    cessation: cessation.as_deref(),
+                    error_code: error_code.as_deref(),
+                    dedupe_key: &dedupe_key,
+                },
+            )
+        })
+        .await?;
+    Ok(recorded.is_some())
+}
+
+fn idempotent_halt_message_id(rule: SteeringHaltRule, dedupe_key: &str) -> String {
+    let safe_key: String = dedupe_key
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-') { c } else { '_' })
+        .take(150)
+        .collect();
+    format!("steer:{}:{safe_key}", rule.as_str())
 }
