@@ -416,25 +416,63 @@ pub fn list_receipts(
     metric: Option<&str>,
     limit: usize,
 ) -> UaResult<Vec<StoredComputationReceipt>> {
+    list_receipts_page(conn, org_id, metric, None, limit)
+}
+
+/// Keyset-paginated receipt listing ordered newest-first by
+/// `(created_at DESC, computation_id DESC)`. `before` is the last seen
+/// `(created_at, computation_id)` tuple from the previous page.
+pub fn list_receipts_page(
+    conn: &Connection,
+    org_id: &str,
+    metric: Option<&str>,
+    before: Option<(&str, &str)>,
+    limit: usize,
+) -> UaResult<Vec<StoredComputationReceipt>> {
     let capped = limit.clamp(1, 500) as i64;
-    if let Some(m) = metric {
-        let sql = format!(
-            "SELECT {RECEIPT_COLUMNS} FROM computation_receipts \
-             WHERE org_id = ?1 AND metric = ?2 \
-             ORDER BY created_at DESC, computation_id DESC LIMIT ?3"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map((org_id, m, capped), receipt_from_row)?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
-    } else {
-        let sql = format!(
-            "SELECT {RECEIPT_COLUMNS} FROM computation_receipts \
-             WHERE org_id = ?1 \
-             ORDER BY created_at DESC, computation_id DESC LIMIT ?2"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map((org_id, capped), receipt_from_row)?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    match (metric, before) {
+        (Some(m), None) => {
+            let sql = format!(
+                "SELECT {RECEIPT_COLUMNS} FROM computation_receipts \
+                 WHERE org_id = ?1 AND metric = ?2 \
+                 ORDER BY created_at DESC, computation_id DESC LIMIT ?3"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map((org_id, m, capped), receipt_from_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        }
+        (None, None) => {
+            let sql = format!(
+                "SELECT {RECEIPT_COLUMNS} FROM computation_receipts \
+                 WHERE org_id = ?1 \
+                 ORDER BY created_at DESC, computation_id DESC LIMIT ?2"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map((org_id, capped), receipt_from_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        }
+        (Some(m), Some((b_ts, b_id))) => {
+            let sql = format!(
+                "SELECT {RECEIPT_COLUMNS} FROM computation_receipts \
+                 WHERE org_id = ?1 AND metric = ?2 \
+                   AND (created_at < ?3 OR (created_at = ?3 AND computation_id < ?4)) \
+                 ORDER BY created_at DESC, computation_id DESC LIMIT ?5"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map((org_id, m, b_ts, b_id, capped), receipt_from_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        }
+        (None, Some((b_ts, b_id))) => {
+            let sql = format!(
+                "SELECT {RECEIPT_COLUMNS} FROM computation_receipts \
+                 WHERE org_id = ?1 \
+                   AND (created_at < ?2 OR (created_at = ?2 AND computation_id < ?3)) \
+                 ORDER BY created_at DESC, computation_id DESC LIMIT ?4"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map((org_id, b_ts, b_id, capped), receipt_from_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        }
     }
 }
 

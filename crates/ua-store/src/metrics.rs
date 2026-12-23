@@ -1409,14 +1409,32 @@ fn compile_plan(req: &MetricQueryRequest, scope: &MetricScope, now: Timestamp) -
     })
 }
 
-/// Read the current monotonic integer watermark for an append-only dataset
+/// Read the current monotonic integer watermark for an append-mostly dataset
 /// inside the caller's read transaction (`#3158` replay boundary). Returns
-/// `Ok(None)` for mutable-state datasets without a monotonic watermark column.
-pub fn read_dataset_watermark(conn: &Connection, dataset: DatasetId) -> UaResult<Option<MetricWatermark>> {
+/// `Ok(None)` for mutable-state datasets or when an in-flight `tool_calls`
+/// reservation (`outcome = 'running'`) exists in `org_id` at or below the
+/// watermark, because `record_call` later updates or deletes those rows.
+pub fn read_dataset_watermark(
+    conn: &Connection,
+    org_id: &str,
+    dataset: DatasetId,
+) -> UaResult<Option<MetricWatermark>> {
     match dataset {
         DatasetId::ToolCalls => {
-            let max_id: i64 =
-                conn.query_row("SELECT COALESCE(MAX(id), 0) FROM tool_calls", [], |r| r.get(0))?;
+            let max_id: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM tool_calls WHERE org_id = ?1",
+                [org_id],
+                |r| r.get(0),
+            )?;
+            let has_running: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tool_calls \
+                 WHERE org_id = ?1 AND id <= ?2 AND outcome = 'running')",
+                (org_id, max_id),
+                |r| r.get(0),
+            )?;
+            if has_running {
+                return Ok(None);
+            }
             Ok(Some(MetricWatermark { table: "tool_calls".into(), max_id }))
         }
         DatasetId::Tasks | DatasetId::Delegations | DatasetId::Approvals => Ok(None),

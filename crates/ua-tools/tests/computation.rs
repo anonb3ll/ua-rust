@@ -563,3 +563,125 @@ async fn cross_org_isolation_peer_restricted_oracle_guard_and_profile_enforcemen
     assert_eq!(ver_cnt, 2);
     assert_eq!(fail_cnt, 0);
 }
+
+#[tokio::test]
+async fn running_tool_calls_fall_back_to_snapshot_when_finished_or_deleted() {
+    let (hub, reg, _dir) = make_hub(false);
+    let op = operator(DEFAULT_ORG);
+
+    // Seed one finished call and one reserved in-flight `'running'` call.
+    seed_tool_call(&hub, DEFAULT_ORG, "builder-1", "task_list", "ok", "2026-12-22T17:00:00+00:00").await;
+    seed_tool_call(&hub, DEFAULT_ORG, "builder-1", "task_update", "running", "2026-12-22T17:01:00+00:00")
+        .await;
+
+    // Execute while the `'running'` row exists: must NOT promise watermark replay,
+    // must use `created_at_snapshot` + `watermark: null`, and inline verify must succeed
+    // atomically inside the single write transaction.
+    let exec_finish = reg
+        .call(&hub, &op, "computation_execute", json!({ "metric": "tool_call_error_rate" }))
+        .await
+        .unwrap();
+    assert_eq!(exec_finish["point_in_time"], json!("created_at_snapshot"), "{exec_finish}");
+    assert_eq!(exec_finish["watermark"], Value::Null, "{exec_finish}");
+    assert_eq!(exec_finish["attestation_status"], json!("verified"), "{exec_finish}");
+    let cid_finish = exec_finish["computation_id"].as_str().unwrap().to_string();
+
+    // Now the reserved call finishes (`running` -> `ok`): the receipt honestly never
+    // promised watermark replay (`watermark: null`), and a deferred verify against the
+    // mutated live table records `result_mismatch` rather than falsely claiming replay.
+    hub.db()
+        .write_async(|tx| {
+            tx.execute(
+                "UPDATE tool_calls SET outcome = 'ok' WHERE org_id = ?1 AND outcome = 'running'",
+                params![DEFAULT_ORG],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let v_after_finish =
+        reg.call(&hub, &op, "computation_verify", json!({ "computation_id": cid_finish })).await.unwrap();
+    assert_eq!(v_after_finish["status"], json!("failed"), "{v_after_finish}");
+    assert_eq!(v_after_finish["mismatch_code"], json!("result_mismatch"), "{v_after_finish}");
+
+    // Case 2: a reserved `'running'` row that is later deleted (call never started).
+    seed_tool_call(&hub, DEFAULT_ORG, "builder-2", "task_add", "running", "2026-12-22T17:02:00+00:00").await;
+    let exec_del = reg
+        .call(
+            &hub,
+            &op,
+            "computation_execute",
+            json!({
+                "metric": "tool_call_count",
+                "filters": [{ "dimension": "tool", "op": "eq", "operand": "task_add" }]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exec_del["point_in_time"], json!("created_at_snapshot"), "{exec_del}");
+    assert_eq!(exec_del["watermark"], Value::Null, "{exec_del}");
+    assert_eq!(exec_del["attestation_status"], json!("verified"), "{exec_del}");
+    let cid_del = exec_del["computation_id"].as_str().unwrap().to_string();
+
+    hub.db()
+        .write_async(|tx| {
+            tx.execute(
+                "DELETE FROM tool_calls WHERE org_id = ?1 AND outcome = 'running'",
+                params![DEFAULT_ORG],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let v_after_del =
+        reg.call(&hub, &op, "computation_verify", json!({ "computation_id": cid_del })).await.unwrap();
+    assert_eq!(v_after_del["status"], json!("failed"), "{v_after_del}");
+    assert_eq!(v_after_del["mismatch_code"], json!("result_mismatch"), "{v_after_del}");
+
+    // Once no `'running'` rows remain in the org, watermark replay resumes cleanly.
+    let exec_clean =
+        reg.call(&hub, &op, "computation_execute", json!({ "metric": "tool_call_count" })).await.unwrap();
+    assert_eq!(exec_clean["point_in_time"], json!("append_only"), "{exec_clean}");
+    assert!(exec_clean["watermark"].is_object(), "{exec_clean}");
+    assert_eq!(exec_clean["attestation_status"], json!("verified"), "{exec_clean}");
+}
+
+#[tokio::test]
+async fn computation_list_paginates_past_newer_peer_receipts_for_restricted_caller() {
+    let (hub, reg, _dir) = make_hub(true);
+    let b1 = agent("builder-1", Profile::Developer, DEFAULT_ORG);
+    let b2 = agent("builder-2", Profile::Developer, DEFAULT_ORG);
+
+    seed_tool_call(&hub, DEFAULT_ORG, "builder-1", "task_list", "ok", "2026-12-22T17:00:00+00:00").await;
+    seed_tool_call(&hub, DEFAULT_ORG, "builder-2", "task_list", "ok", "2026-12-22T17:00:00+00:00").await;
+
+    // builder-1 writes 2 receipts first.
+    let r1 = reg
+        .call(&hub, &b1, "computation_execute", json!({ "metric": "tool_call_count", "verify": false }))
+        .await
+        .unwrap();
+    let r2 = reg
+        .call(&hub, &b1, "computation_execute", json!({ "metric": "tool_call_count", "verify": false }))
+        .await
+        .unwrap();
+    let cid1 = r1["computation_id"].as_str().unwrap().to_string();
+    let cid2 = r2["computation_id"].as_str().unwrap().to_string();
+
+    // Peer builder-2 writes 40 newer receipts (> page_size of 32 and >> limit * 2 for limit = 2).
+    for _ in 0..40 {
+        reg.call(&hub, &b2, "computation_execute", json!({ "metric": "tool_call_count", "verify": false }))
+            .await
+            .unwrap();
+    }
+
+    // Restricted builder-1 with limit = 2 must still see BOTH of its own receipts!
+    let listed = reg.call(&hub, &b1, "computation_list", json!({ "limit": 2 })).await.unwrap();
+    assert_eq!(listed["count"], json!(2), "{listed}");
+    let ids: Vec<&str> = listed["computations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["computation_id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&cid1.as_str()) && ids.contains(&cid2.as_str()), "got {ids:?}");
+}

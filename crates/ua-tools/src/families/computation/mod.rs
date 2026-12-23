@@ -17,7 +17,7 @@ use ua_core::{UaError, UaResult};
 use ua_store::computation::{
     CHANNEL_VERIFIED, NewComputationReceipt, NewComputationVerdict, RUNTIME_SQLITE, SqliteComputationStore,
     StoredComputationReceipt, compute_result_commitment, generate_result_salt, get_receipt,
-    get_receipt_event, list_receipts, list_verdicts, record_receipt, record_verdict, watermark_to_json,
+    get_receipt_event, list_receipts_page, list_verdicts, record_receipt, record_verdict, watermark_to_json,
 };
 use ua_store::ledger::Event;
 use ua_store::metrics::{
@@ -319,26 +319,34 @@ async fn handle_computation_execute(ctx: ToolCtx, a: ComputationExecuteArgs) -> 
     let source_query_id = format!("q_{}", Ulid::generate());
     let result_salt = generate_result_salt();
 
-    let (receipt, rows, truncated, verdict_ev) = if summary.point_in_time == "append_only" {
-        // Path A (`docs/attested-computations.md` §3): read + watermark capture inside
-        // a single read snapshot transaction, then record receipt in a short write tx.
+    // Path A (`docs/attested-computations.md` §3): attempt read + watermark capture inside
+    // a single read snapshot transaction. If an in-flight `tool_calls` reservation
+    // (`outcome = 'running'`) sits at or below the watermark in this org, `read_dataset_watermark`
+    // returns `None` and we fall back to Path B (single write transaction, `watermark = null`,
+    // `point_in_time = "created_at_snapshot"`) instead of promising replay.
+    let path_a_exec = if summary.point_in_time == "append_only" {
         let req_read = base_req.clone();
         let scope_read = scope.clone();
         let dataset = summary.dataset;
-        let exec = ctx
-            .hub
+        ctx.hub
             .db()
             .read_mut_async(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-                let wm = read_dataset_watermark(&tx, dataset)?;
+                let Some(wm) = read_dataset_watermark(&tx, &scope_read.org_id, dataset)? else {
+                    return Ok(None);
+                };
                 let mut pinned = req_read;
-                pinned.watermark = wm;
+                pinned.watermark = Some(wm);
                 let compiled = compile_metric(&pinned, &scope_read, now)?;
                 let out = run_compiled_metric(&tx, compiled)?;
-                Ok(out)
+                Ok(Some(out))
             })
-            .await?;
+            .await?
+    } else {
+        None
+    };
 
+    let (receipt, rows, truncated, verdict_ev) = if let Some(exec) = path_a_exec {
         let rows_val = Value::Array(exec.rows.clone());
         let result_json = ua_core::canonical::to_string(&rows_val);
         let result_commitment = compute_result_commitment(&result_salt, &rows_val);
@@ -382,7 +390,7 @@ async fn handle_computation_execute(ctx: ToolCtx, a: ComputationExecuteArgs) -> 
                             as_of: &compiled.as_of,
                             watermark: compiled.watermark.as_ref(),
                             scope_mode: compiled.scope_mode,
-                            point_in_time: compiled.summary.point_in_time,
+                            point_in_time: "append_only",
                             created_at: &created_at,
                             originator: &originator,
                         },
@@ -430,9 +438,12 @@ async fn handle_computation_execute(ctx: ToolCtx, a: ComputationExecuteArgs) -> 
 
         (receipt, exec.rows, exec.truncated, verdict_ev)
     } else {
-        // Path B (`docs/attested-computations.md` §3): mutable-state datasets execute,
-        // record the receipt, and (when `verify == true`) verify inside one `BEGIN IMMEDIATE`
-        // transaction so no concurrent write can interleave before attestation.
+        // Path B (`docs/attested-computations.md` §3): mutable-state datasets (or
+        // `tool_calls` while an in-flight `'running'` reservation exists in the org)
+        // execute, record the receipt with `watermark = null` and
+        // `point_in_time = "created_at_snapshot"`, and (when `verify == true`) verify
+        // inside one `BEGIN IMMEDIATE` transaction so no concurrent write can interleave
+        // before attestation.
         let req_write = base_req;
         let scope_write = scope.clone();
         let att_scope_write = att_scope.clone();
@@ -474,7 +485,7 @@ async fn handle_computation_execute(ctx: ToolCtx, a: ComputationExecuteArgs) -> 
                         as_of: &exec.compiled.as_of,
                         watermark: None,
                         scope_mode: exec.compiled.scope_mode,
-                        point_in_time: exec.compiled.summary.point_in_time,
+                        point_in_time: "created_at_snapshot",
                         created_at: &created_at_w,
                         originator: &originator_w,
                     },
@@ -630,40 +641,55 @@ async fn handle_computation_list(ctx: ToolCtx, a: ComputationListArgs) -> UaResu
         .hub
         .db()
         .read_async(move |conn| {
-            // Over-fetch slightly before Rust-side peer-restricted visibility filtering
-            // (never filter by caller in SQL per `label_key_guard.rs`).
-            let raw = list_receipts(conn, &org_id, metric.as_deref(), (limit * 2).min(500))?;
-            let mut out = Vec::new();
-            for rec in raw {
-                if !caller_can_access_receipt(&rec, &att_scope) {
-                    continue;
-                }
-                let verdicts = list_verdicts(conn, &org_id, &rec.receipt_ulid)?;
-                let status = attestation_status_from_verdicts(&verdicts);
-                let latest = verdicts.last();
-                out.push(json!({
-                    "computation_id": rec.computation_id,
-                    "source_query_id": rec.source_query_id,
-                    "receipt_ulid": rec.receipt_ulid,
-                    "receipt_seq": rec.receipt_seq,
-                    "semantic_model": rec.semantic_model,
-                    "semantic_model_version": rec.semantic_model_version,
-                    "computation_sha256": rec.computation_sha256,
-                    "metric": rec.metric,
-                    "runtime": rec.runtime,
-                    "as_of": rec.as_of,
-                    "scope_mode": rec.scope_mode,
-                    "point_in_time": rec.point_in_time,
-                    "watermark": watermark_to_json(rec.watermark().as_ref()),
-                    "result_commitment": rec.result_commitment,
-                    "created_at": rec.created_at,
-                    "attestation_status": status,
-                    "latest_verdict_id": latest.and_then(|e| e.payload.get("verdict_id")).cloned().unwrap_or(Value::Null),
-                    "mismatch_code": latest.and_then(|e| e.payload.get("mismatch_code")).cloned().unwrap_or(Value::Null),
-                }));
-                if out.len() >= limit {
+            // Keyset-paginate org receipts in Rust and filter by caller visibility
+            // (never filter by caller in SQL per `label_key_guard.rs`) until we collect
+            // `limit` visible rows or exhaust the org's receipts.
+            let page_size = (limit * 2).clamp(32, 200);
+            let mut cursor: Option<(String, String)> = None;
+            let mut out = Vec::with_capacity(limit);
+            loop {
+                let before = cursor.as_ref().map(|(ts, id)| (ts.as_str(), id.as_str()));
+                let page = list_receipts_page(conn, &org_id, metric.as_deref(), before, page_size)?;
+                if page.is_empty() {
                     break;
                 }
+                let full_page = page.len() == page_size;
+                let last_key = page.last().map(|r| (r.created_at.clone(), r.computation_id.clone()));
+                for rec in page {
+                    if !caller_can_access_receipt(&rec, &att_scope) {
+                        continue;
+                    }
+                    let verdicts = list_verdicts(conn, &org_id, &rec.receipt_ulid)?;
+                    let status = attestation_status_from_verdicts(&verdicts);
+                    let latest = verdicts.last();
+                    out.push(json!({
+                        "computation_id": rec.computation_id,
+                        "source_query_id": rec.source_query_id,
+                        "receipt_ulid": rec.receipt_ulid,
+                        "receipt_seq": rec.receipt_seq,
+                        "semantic_model": rec.semantic_model,
+                        "semantic_model_version": rec.semantic_model_version,
+                        "computation_sha256": rec.computation_sha256,
+                        "metric": rec.metric,
+                        "runtime": rec.runtime,
+                        "as_of": rec.as_of,
+                        "scope_mode": rec.scope_mode,
+                        "point_in_time": rec.point_in_time,
+                        "watermark": watermark_to_json(rec.watermark().as_ref()),
+                        "result_commitment": rec.result_commitment,
+                        "created_at": rec.created_at,
+                        "attestation_status": status,
+                        "latest_verdict_id": latest.and_then(|e| e.payload.get("verdict_id")).cloned().unwrap_or(Value::Null),
+                        "mismatch_code": latest.and_then(|e| e.payload.get("mismatch_code")).cloned().unwrap_or(Value::Null),
+                    }));
+                    if out.len() >= limit {
+                        return Ok(out);
+                    }
+                }
+                if !full_page {
+                    break;
+                }
+                cursor = last_key;
             }
             Ok(out)
         })
