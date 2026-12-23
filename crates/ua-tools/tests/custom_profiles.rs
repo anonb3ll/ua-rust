@@ -95,7 +95,10 @@ fn strict_startup_validation_refuses_bad_profile_definitions() {
     assert!(err.contains("plan_manage"), "{err}");
 
     // 4. Reserved names (`acp-session`, legacy aliases) & bad slugs -> refused.
-    for bad in ["acp-session", "steward", "cto", "chief-of-staff", "BadSlug", "a", "a--b"] {
+    for bad in ["acp-session", "BadSlug", "a", "a--b"]
+        .into_iter()
+        .chain(Profile::LEGACY_ALIASES.iter().map(|(alias, _)| *alias))
+    {
         let mut cfg = make_cfg(&dir);
         cfg.profile_definitions.insert(
             bad.into(),
@@ -350,4 +353,194 @@ async fn behavioral_constraints_inherit_and_auditor_ceiling_wins() {
     let err =
         reg.call(&hub, &auditor, "task_add", json!({ "title": "blocked by auditor" })).await.unwrap_err();
     assert_eq!(err.code(), "denied", "{err:?}");
+}
+
+#[tokio::test]
+async fn intersected_ceiling_enforced_inside_handlers_and_server_helpers() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy_path = dir.path().join("policy.yaml");
+    std::fs::write(
+        &policy_path,
+        "version: 1\nenabled: true\nprofile_defaults:\n  inter-constraint: reviewer\n  inter-handler: hold-no-update\nrules:\n  - name: allow-all\n    type: tool\n    tool: '*'\n    action: allow\n",
+    )
+    .unwrap();
+
+    let mut cfg = make_cfg(&dir);
+    cfg.policy_file = Some(policy_path);
+    cfg.profiles.insert("inter-constraint".into(), "developer".into());
+    cfg.profiles.insert("inter-handler".into(), "developer".into());
+
+    // Custom profile with `task_update` (task_edit_other_claims = true) + `fs_write`
+    // (which `reviewer` lacks). Intersected with `reviewer` overlay: keeps `task_update`,
+    // drops `fs_write`, and enforces `task_edit_other_claims = false` inside `task_update`.
+    cfg.profile_definitions.insert(
+        "task-and-fs".into(),
+        ProfileDef {
+            mode: Some(ProfileMode::AllowList),
+            allow_tools: vec!["task_list".into(), "task_update".into(), "fs_write".into()],
+            ..Default::default()
+        },
+    );
+
+    // Two incomparable subsets of `developer`, both granting `coordination_manage:task_hold`,
+    // only one granting `task_update`, the other granting `task_add`.
+    // Intersected ceiling admits `coordination_manage(action="task_hold")` into the handler,
+    // where `ctx.allows_tool("task_update")` must see the intersected ceiling and refuse.
+    let mut hold_actions = BTreeMap::new();
+    hold_actions.insert("coordination_manage".into(), vec!["task_hold".into()]);
+    cfg.profile_definitions.insert(
+        "hold-with-update".into(),
+        ProfileDef {
+            mode: Some(ProfileMode::AllowList),
+            allow_tools: vec!["coordination_manage".into(), "task_update".into(), "task_list".into()],
+            allow_actions: hold_actions.clone(),
+            ..Default::default()
+        },
+    );
+    cfg.profile_definitions.insert(
+        "hold-no-update".into(),
+        ProfileDef {
+            mode: Some(ProfileMode::AllowList),
+            allow_tools: vec!["coordination_manage".into(), "task_add".into(), "task_list".into()],
+            allow_actions: hold_actions,
+            ..Default::default()
+        },
+    );
+
+    let hub = Hub::in_memory(cfg).unwrap();
+    let reg = builtin_registry();
+
+    // Seed a claimed task and an unclaimed task.
+    let dev = agent("builder-1", Profile::Developer);
+    let claimed_tid = reg.call(&hub, &dev, "task_add", json!({ "title": "claimed" })).await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    reg.call(&hub, &dev, "task_claim", json!({ "id": claimed_tid })).await.unwrap();
+    let free_tid =
+        reg.call(&hub, &dev, "task_add", json!({ "title": "free" })).await.unwrap()["id"].as_i64().unwrap();
+
+    // (a) Intersected constraint inside `task_update` + server helper `hub.allows_tool`.
+    let c_constraint = agent("inter-constraint", Profile::Custom("task-and-fs".into()));
+    assert!(hub.allows_tool(&c_constraint, "task_update"));
+    assert!(!hub.allows_tool(&c_constraint, "fs_write"));
+    let err = reg
+        .call(&hub, &c_constraint, "task_update", json!({ "id": claimed_tid, "title": "hijack" }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.reason_code(), Some("reviewer_claimed_task"), "{err:?}");
+    assert!(
+        reg.call(&hub, &c_constraint, "task_update", json!({ "id": free_tid, "title": "renamed" }))
+            .await
+            .is_ok()
+    );
+
+    // (b) Intersected `ctx.allows_tool("task_update")` inside `governance::holds::task_hold`.
+    let c_handler = agent("inter-handler", Profile::Custom("hold-with-update".into()));
+    assert!(hub.allows_tool(&c_handler, "coordination_manage"));
+    assert!(hub.allows_action(&c_handler, "coordination_manage", "task_hold"));
+    assert!(!hub.allows_tool(&c_handler, "task_update"));
+    assert!(!hub.allows_tool(&c_handler, "task_add"));
+    let err = reg
+        .call(
+            &hub,
+            &c_handler,
+            "coordination_manage",
+            json!({ "action": "task_hold", "params": { "root_task_id": free_tid } }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.reason_code(), Some("profile_denied"), "{err:?}");
+    assert!(err.to_string().contains("task_update"), "{err:?}");
+}
+
+#[tokio::test]
+async fn non_default_org_ignores_default_org_overrides_and_custom_profiles() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = make_cfg(&dir);
+    // Widen default-org `public` to include `memory_search`, narrow default-org `developer`
+    // to deny `task_add`, and define a default-org custom profile `triage-readonly`.
+    cfg.profile_definitions.insert(
+        "public".into(),
+        ProfileDef {
+            extends: Some("public".into()),
+            allow_tools: vec!["memory_search".into()],
+            ..Default::default()
+        },
+    );
+    cfg.profile_definitions.insert(
+        "developer".into(),
+        ProfileDef {
+            extends: Some("developer".into()),
+            deny_tools: vec!["task_add".into()],
+            ..Default::default()
+        },
+    );
+    cfg.profile_definitions.insert(
+        "triage-readonly".into(),
+        ProfileDef {
+            mode: Some(ProfileMode::AllowList),
+            allow_tools: vec!["task_list".into(), "profile_status".into()],
+            ..Default::default()
+        },
+    );
+
+    let hub = Hub::in_memory(cfg).unwrap();
+    let reg = builtin_registry();
+
+    // Seed a second active organization `org-b`.
+    hub.db()
+        .write_async(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
+                 VALUES ('org-b', 'org-b', 'Org B', 'active', '[\"developer\",\"public\",\"coordinator\"]', '2026-12-22T00:00:00+00:00')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let org_agent =
+        |org: &str, label: &str, profile: Profile| Caller { org_id: org.into(), ..agent(label, profile) };
+
+    // Default org sees the overrides and custom profile.
+    let def_pub = org_agent(DEFAULT_ORG, "def-pub", Profile::Public);
+    assert!(hub.allows_tool(&def_pub, "memory_search"));
+    assert!(reg.call(&hub, &def_pub, "memory_search", json!({ "query": "hi" })).await.is_ok());
+
+    let def_dev = org_agent(DEFAULT_ORG, "def-dev", Profile::Developer);
+    assert!(!hub.allows_tool(&def_dev, "task_add"));
+    let err =
+        reg.call(&hub, &def_dev, "task_add", json!({ "title": "denied in default" })).await.unwrap_err();
+    assert_eq!(err.reason_code(), Some("profile_denied"), "{err:?}");
+
+    let def_custom = org_agent(DEFAULT_ORG, "def-custom", Profile::Custom("triage-readonly".into()));
+    assert!(reg.call(&hub, &def_custom, "task_list", json!({})).await.is_ok());
+
+    // Non-default org (`org-b`) resolves strictly against the 10 compiled built-ins:
+    // 1. Widened default-org `public` override never reaches `org-b`.
+    let b_pub = org_agent("org-b", "b-pub", Profile::Public);
+    assert!(!hub.allows_tool(&b_pub, "memory_search"));
+    assert!(!reg.visible_to(&hub, &b_pub).iter().any(|t| t.name == "memory_search"));
+    let err = reg.call(&hub, &b_pub, "memory_search", json!({ "query": "hi" })).await.unwrap_err();
+    assert_eq!(err.reason_code(), Some("profile_denied"), "{err:?}");
+
+    // 2. Narrowed default-org `developer` override does not restrict `org-b`.
+    let b_dev = org_agent("org-b", "b-dev", Profile::Developer);
+    assert!(hub.allows_tool(&b_dev, "task_add"));
+    assert!(reg.call(&hub, &b_dev, "task_add", json!({ "title": "allowed in org-b" })).await.is_ok());
+
+    // 3. Default-org custom profile fails closed in `org-b` and cannot be activated there.
+    let b_custom = org_agent("org-b", "b-custom", Profile::Custom("triage-readonly".into()));
+    assert!(!hub.allows_tool(&b_custom, "task_list"));
+    assert!(reg.visible_to(&hub, &b_custom).is_empty());
+    let err = reg.call(&hub, &b_custom, "task_list", json!({})).await.unwrap_err();
+    assert_eq!(err.reason_code(), Some("profile_denied"), "{err:?}");
+
+    let b_coord = org_agent("org-b", "b-coord", Profile::Coordinator);
+    let err = reg
+        .call(&hub, &b_coord, "profile_activate", json!({ "profile": "triage-readonly" }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_argument", "{err:?}");
 }

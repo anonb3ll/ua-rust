@@ -205,8 +205,8 @@ pub(crate) fn label_refused(hub: &Hub, c: &Connection, org: &str, label: &str) -
 /// not.
 pub(crate) fn ceiling(hub: &Hub, org: &str, label: &str) -> BTreeSet<String> {
     let own = crate::sessions::default_profile(hub, org, label);
-    let own_res = hub.resolve_profile(&own);
-    let acp_res = hub.resolve_profile(&Profile::AcpSession);
+    let own_res = hub.resolve_profile_for_org(org, &own);
+    let acp_res = hub.resolve_profile_for_org(org, &Profile::AcpSession);
     crate::builtin_registry_shared()
         .all()
         .map(|t| t.name)

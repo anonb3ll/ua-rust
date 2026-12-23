@@ -183,8 +183,7 @@ async fn ingest_status(ctx: ToolCtx, a: IngestStatusArgs) -> UaResult<Value> {
     if !a.mark {
         return ctx.hub.db().read_async(move |conn| classify(&v, conn, &p)).await;
     }
-    let can_mark =
-        ctx.hub.resolve_profile(&ctx.caller.profile).is_some_and(|p| p.constraints.vault_ingest_mark);
+    let can_mark = ctx.resolved_profile().is_some_and(|p| p.constraints.vault_ingest_mark);
     if !can_mark {
         return Err(UaError::denied(
             "profile_denied",

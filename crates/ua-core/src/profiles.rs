@@ -723,9 +723,16 @@ fn compile_builtin(p: &Profile, universe: &ToolUniverse) -> ResolvedProfile {
 const MAX_EXTENDS_DEPTH: usize = 4;
 
 /// Compiled catalog of all built-in + deployment-defined session profiles.
+///
+/// `builtins` holds the 10 untouched compiled built-ins; `profiles` holds the
+/// default organization's view (built-ins overlaid with `[profile_definitions]`
+/// from `config.toml`). Non-default organizations resolve strictly through
+/// `builtins` in Slice 1 so default-org overrides and custom profiles never
+/// cross organization boundaries (`docs/profiles.md` §5, §8).
 #[derive(Debug, Clone)]
 pub struct ProfileCatalog {
     universe: ToolUniverse,
+    builtins: BTreeMap<String, ResolvedProfile>,
     profiles: BTreeMap<String, ResolvedProfile>,
 }
 
@@ -801,6 +808,12 @@ impl ProfileCatalog {
                         "profile_definitions.{name}: inheritance depth exceeds maximum of {MAX_EXTENDS_DEPTH}"
                     ));
                 }
+                // A built-in override extending its own name inherits directly
+                // from the compiled built-in default and terminates.
+                let is_builtin = Profile::ALL.iter().any(|p| p.as_str() == parent);
+                if parent == cur && is_builtin {
+                    break;
+                }
                 if !visited.insert(parent) {
                     return Err(format!(
                         "profile_definitions.{name}: cyclic 'extends' chain involving {parent:?}"
@@ -855,7 +868,10 @@ impl ProfileCatalog {
             let mut next_remaining = Vec::new();
             for name in remaining {
                 let def = &defs[&name];
+                let self_builtin =
+                    def.extends.as_deref() == Some(name.as_str()) && builtins.contains_key(&name);
                 if let Some(parent) = def.extends.as_deref()
+                    && !self_builtin
                     && defs.contains_key(parent)
                     && !resolved_custom.contains_key(parent)
                 {
@@ -863,10 +879,14 @@ impl ProfileCatalog {
                     continue;
                 }
                 let base_opt = def.extends.as_deref().map(|parent| {
-                    resolved_custom
-                        .get(parent)
-                        .or_else(|| builtins.get(parent))
-                        .expect("parent verified in check_definitions_syntax")
+                    if self_builtin {
+                        builtins.get(parent).expect("self built-in verified above")
+                    } else {
+                        resolved_custom
+                            .get(parent)
+                            .or_else(|| builtins.get(parent))
+                            .expect("parent verified in check_definitions_syntax")
+                    }
                 });
                 let compiled = compile_custom_def(&name, def, base_opt, &universe)?;
                 resolved_custom.insert(name, compiled);
@@ -877,19 +897,39 @@ impl ProfileCatalog {
             remaining = next_remaining;
         }
 
-        let mut profiles = builtins;
+        let mut profiles = builtins.clone();
         for (name, prof) in resolved_custom {
             profiles.insert(name, prof);
         }
-        Ok(Self { universe, profiles })
+        Ok(Self { universe, builtins, profiles })
     }
 
     pub fn universe(&self) -> &ToolUniverse {
         &self.universe
     }
 
+    /// Resolve one profile in the default organization's catalog.
     pub fn resolve(&self, id: &ProfileId) -> Option<&ResolvedProfile> {
         self.profiles.get(id.as_str())
+    }
+
+    /// Resolve one of the 10 untouched compiled built-in profiles.
+    pub fn resolve_builtin(&self, id: &ProfileId) -> Option<&ResolvedProfile> {
+        self.builtins.get(id.as_str())
+    }
+
+    /// Resolve one profile for organization `org_id`.
+    ///
+    /// Default organization sees `[profile_definitions]` overrides and custom
+    /// profiles; any non-default organization sees only the 10 compiled
+    /// built-ins (custom profiles fail closed and default-org built-in
+    /// overrides never leak to other organizations).
+    pub fn resolve_for_org(&self, org_id: &str, id: &ProfileId) -> Option<&ResolvedProfile> {
+        if org_id == crate::DEFAULT_ORG {
+            self.profiles.get(id.as_str())
+        } else {
+            self.builtins.get(id.as_str())
+        }
     }
 
     pub fn resolve_name(&self, raw: &str) -> Option<&ResolvedProfile> {
@@ -897,11 +937,23 @@ impl ProfileCatalog {
         self.resolve(&id)
     }
 
+    pub fn resolve_name_for_org(&self, org_id: &str, raw: &str) -> Option<&ResolvedProfile> {
+        let id = Profile::parse_id(raw.trim()).ok()?;
+        self.resolve_for_org(org_id, &id)
+    }
+
     /// Resolve a name that an identity may be assigned (refuses `acp-session`
-    /// and unknown names).
+    /// and unknown names) in the default organization.
     pub fn resolve_assignable(&self, raw: &str) -> Result<&ResolvedProfile, String> {
+        self.resolve_assignable_for_org(crate::DEFAULT_ORG, raw)
+    }
+
+    /// Resolve a name that an identity in organization `org_id` may be assigned
+    /// (refuses `acp-session`, unknown names, and default-org custom profiles
+    /// for non-default organizations).
+    pub fn resolve_assignable_for_org(&self, org_id: &str, raw: &str) -> Result<&ResolvedProfile, String> {
         let id = Profile::parse_assignable_id(raw.trim())?;
-        self.resolve(&id).ok_or_else(|| format!("unknown profile {:?}", raw.trim()))
+        self.resolve_for_org(org_id, &id).ok_or_else(|| format!("unknown profile {:?}", raw.trim()))
     }
 
     /// Canonical profile name when `raw` names a built-in, legacy alias, or
@@ -911,9 +963,19 @@ impl ProfileCatalog {
     }
 
     /// Exact subset containment (`target ⊆ ceiling`) between two profiles in
-    /// this catalog. Returns `false` (fail closed) if either profile is unknown.
+    /// the default organization's catalog. Returns `false` (fail closed) if
+    /// either profile is unknown.
     pub fn is_subset_of(&self, target: &ProfileId, ceiling: &ProfileId) -> bool {
-        let (Some(t), Some(c)) = (self.resolve(target), self.resolve(ceiling)) else {
+        self.is_subset_of_for_org(crate::DEFAULT_ORG, target, ceiling)
+    }
+
+    /// Exact subset containment (`target ⊆ ceiling`) between two profiles in
+    /// organization `org_id`. Returns `false` (fail closed) if either profile
+    /// is unknown in `org_id`.
+    pub fn is_subset_of_for_org(&self, org_id: &str, target: &ProfileId, ceiling: &ProfileId) -> bool {
+        let (Some(t), Some(c)) =
+            (self.resolve_for_org(org_id, target), self.resolve_for_org(org_id, ceiling))
+        else {
             return false;
         };
         t.is_subset_of(c, &self.universe)
@@ -1109,6 +1171,8 @@ mod tests {
         assert!(Profile::AcpSession.allows_tool("task_comment"));
         assert!(!Profile::AcpSession.allows_tool("task_add"));
         assert!(!Profile::AcpSession.allows_tool("profile_activate"));
+        // A node session credential is confined to its claimed item: it must
+        // never read other agents' notes or write notes in its owner's name.
         for t in ["memory_get", "memory_list", "memory_save", "memory_search"] {
             assert!(!Profile::AcpSession.allows_tool(t), "{t}");
         }
@@ -1116,9 +1180,12 @@ mod tests {
 
     #[test]
     fn a_routed_action_needs_the_standalone_tool_or_an_action_grant() {
+        // Deny-list profiles: the standalone tool's own entry decides.
         assert!(!Profile::Reviewer.allows_routed("plan_delete"));
         assert!(Profile::Developer.allows_routed("plan_delete"));
         assert!(!Profile::Developer.allows_routed("export_migration_manifest"));
+        // Allow-list profiles reach manager actions by the standalone name in
+        // their action lists, without seeing the standalone tool itself.
         assert!(!Profile::Research.allows_tool("plan_create"));
         assert!(Profile::Research.allows_routed("plan_create"));
         assert!(!Profile::Research.allows_routed("plan_delete"));
@@ -1163,15 +1230,19 @@ mod tests {
     fn migration_manifests_are_denied_to_developer_and_lead() {
         for tool in ["export_migration_manifest", "compare_migration_manifests"] {
             assert!(!Profile::Developer.allows_tool(tool), "developer must not see {tool}");
+            // Lead inherits the developer deny list.
             assert!(!Profile::Lead.allows_tool(tool), "lead must not see {tool}");
             assert!(!Profile::Reviewer.allows_tool(tool), "reviewer must not see {tool}");
             assert!(Profile::Coordinator.allows_tool(tool), "coordinator must see {tool}");
         }
+        // The plain exports stay available to developers.
         assert!(Profile::Developer.allows_tool("export_data"));
     }
 
     #[test]
     fn routines_are_readable_by_operators_and_developers_but_not_changeable() {
+        // /ui/routines reads routine_list as the signed-in human, whose default
+        // profile is developer (task #2936).
         for p in [Profile::Developer, Profile::Lead, Profile::Operator, Profile::Coordinator] {
             assert!(p.allows_tool("routine_list"), "{p} must see routine_list");
         }

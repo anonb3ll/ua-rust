@@ -600,7 +600,7 @@ pub(crate) async fn task_hold(ctx: ToolCtx, a: HoldArgs) -> UaResult<Value> {
     if verb == "cancel" && policy == "after_active_runs_finish" {
         return Err(UaError::invalid(NO_AUTO_RELEASE_CANCEL));
     }
-    if !ctx.hub.allows_tool(&ctx.caller, "task_update") {
+    if !ctx.allows_tool("task_update") {
         return Err(UaError::denied(
             "profile_denied",
             format!("task holds need task_update in the active profile ({})", ctx.caller.profile),

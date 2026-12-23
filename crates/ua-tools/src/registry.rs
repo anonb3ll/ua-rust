@@ -23,9 +23,44 @@ use crate::routes::Route;
 pub struct ToolCtx {
     pub hub: Hub,
     pub caller: Caller,
+    /// Effective compiled profile resolved by [`Registry::admit`] (including
+    /// any org scoping, policy overlay, or incomparable-subset intersection).
+    /// `None` only when a test constructs `ToolCtx` directly outside
+    /// [`Registry::call`]; helper methods fall back to [`resolve_effective`].
+    pub resolved_profile: Option<Arc<ua_core::ResolvedProfile>>,
 }
 
 impl ToolCtx {
+    /// The caller's effective resolved profile for this call, preserving any
+    /// policy overlay or incomparable-subset intersection computed at admission.
+    pub fn resolved_profile(&self) -> Option<Arc<ua_core::ResolvedProfile>> {
+        if let Some(ref p) = self.resolved_profile {
+            return Some(Arc::clone(p));
+        }
+        match resolve_effective(&self.hub, &self.caller) {
+            EffectiveProfile::Resolved { resolved, .. } => Some(resolved),
+            EffectiveProfile::PolicyUnavailable(_) | EffectiveProfile::UnknownProfile(_) => None,
+        }
+    }
+
+    /// Whether this call's effective profile allows `tool`.
+    pub fn allows_tool(&self, tool: &str) -> bool {
+        !self.caller.enforce_profile || self.resolved_profile().is_some_and(|p| p.allows_tool(tool))
+    }
+
+    /// Whether this call's effective profile allows `action` on consolidated `tool`.
+    pub fn allows_action(&self, tool: &str, action: &str) -> bool {
+        !self.caller.enforce_profile
+            || self
+                .resolved_profile()
+                .is_some_and(|p| p.allows_action(tool, action, self.hub.profile_catalog().universe()))
+    }
+
+    /// Whether this call's effective profile may reach `standalone` directly or
+    /// via an allowed consolidated manager action.
+    pub fn allows_routed(&self, standalone: &str) -> bool {
+        !self.caller.enforce_profile || self.resolved_profile().is_some_and(|p| p.allows_routed(standalone))
+    }
     /// Whether the caller holds operator authority over organization
     /// `org`'s own rows ([`ua_org::authz::holds_org_operator`]): the hub
     /// operator in the default organization, the organization's active owner
@@ -424,15 +459,15 @@ pub enum EffectiveProfile {
     UnknownProfile(String),
     Resolved {
         caller: Caller,
-        resolved: Box<ua_core::ResolvedProfile>,
+        resolved: Arc<ua_core::ResolvedProfile>,
         loaded_policy: Option<Arc<policy::Policy>>,
     },
 }
 
-/// Resolve `caller`'s effective profile in `hub`'s catalog, applying any
-/// narrowing `policy.profile_defaults` overlay (with capability intersection
-/// when an activated profile and overlay are incomparable subsets of the
-/// identity's default).
+/// Resolve `caller`'s effective profile in `hub`'s catalog for `caller.org_id`,
+/// applying any narrowing `policy.profile_defaults` overlay (with capability
+/// intersection when an activated profile and overlay are incomparable subsets
+/// of the identity's default).
 pub fn resolve_effective(hub: &Hub, caller: &Caller) -> EffectiveProfile {
     let loaded = hub.cfg().policy_file.as_deref().map(policy::load);
     let loaded_policy = match loaded {
@@ -441,7 +476,7 @@ pub fn resolve_effective(hub: &Hub, caller: &Caller) -> EffectiveProfile {
         Some(Err(reason)) => return EffectiveProfile::PolicyUnavailable(reason),
     };
     let catalog = hub.profile_catalog();
-    let Some(caller_res) = catalog.resolve(&caller.profile) else {
+    let Some(caller_res) = catalog.resolve_for_org(&caller.org_id, &caller.profile) else {
         return EffectiveProfile::UnknownProfile(format!(
             "profile {} is not defined in this hub's profile catalog",
             caller.profile
@@ -455,11 +490,11 @@ pub fn resolve_effective(hub: &Hub, caller: &Caller) -> EffectiveProfile {
         && let Some(ref p) = loaded_policy
     {
         let code_default = crate::sessions::default_profile(hub, &caller.org_id, &caller.label);
-        let overlay_res = policy::overlay_profile(catalog, p, &caller.label, &code_default);
+        let overlay_res = policy::overlay_profile(catalog, &caller.org_id, p, &caller.label, &code_default);
         match overlay_res {
             Err(reason) => return EffectiveProfile::UnknownProfile(reason),
             Ok(Some(overlay_id)) => {
-                if let Some(overlay_resolved) = catalog.resolve(&overlay_id) {
+                if let Some(overlay_resolved) = catalog.resolve_for_org(&caller.org_id, &overlay_id) {
                     let universe = catalog.universe();
                     if overlay_resolved.is_subset_of(&eff_resolved, universe) {
                         eff_caller = Caller { profile: overlay_id, ..eff_caller };
@@ -475,7 +510,7 @@ pub fn resolve_effective(hub: &Hub, caller: &Caller) -> EffectiveProfile {
         }
     }
 
-    EffectiveProfile::Resolved { caller: eff_caller, resolved: Box::new(eff_resolved), loaded_policy }
+    EffectiveProfile::Resolved { caller: eff_caller, resolved: Arc::new(eff_resolved), loaded_policy }
 }
 
 impl Registry {
@@ -582,8 +617,15 @@ impl Registry {
         // matches the same one-time approval). Defer an invalid-type error
         // until after `admit` so org/profile/grant/policy refusals run first.
         let full_output_res = extract_full_output(def, &mut args);
-        let Admitted { caller, args, policy_gated, mut reservation, route, route_policy_gated } =
-            self.admit(hub, caller, name, args, true, Some(span)).await?;
+        let Admitted {
+            caller,
+            resolved_profile,
+            args,
+            policy_gated,
+            mut reservation,
+            route,
+            route_policy_gated,
+        } = self.admit(hub, caller, name, args, true, Some(span)).await?;
         let caller = &caller;
         let routed = route.as_ref().and_then(Route::recorded);
         if let Some(act) = routed.as_deref() {
@@ -684,7 +726,8 @@ impl Registry {
 
         let page = skip_eligible(def, &args, plan.gated, reservation.id());
         span.record("ua.tool.page_skip", page);
-        let ctx = ToolCtx { hub: hub.clone(), caller: caller.clone() };
+        let ctx =
+            ToolCtx { hub: hub.clone(), caller: caller.clone(), resolved_profile: Some(resolved_profile) };
         let started_at = ua_core::time::now();
         let clock = std::time::Instant::now();
         let result = if reservation.id().is_some() {
@@ -957,7 +1000,7 @@ impl Registry {
         let span = tool_call_span(def, caller);
         let span_inner = span.clone();
         let result = async move {
-            let Admitted { caller, args, policy_gated, mut reservation, route, route_policy_gated } =
+            let Admitted { caller, args, policy_gated, mut reservation, route, route_policy_gated, .. } =
                 self.admit(hub, caller, name, args, true, Some(&span_inner)).await?;
             let routed = route.as_ref().and_then(Route::recorded);
             if let Some(act) = routed.as_deref() {
@@ -1202,7 +1245,6 @@ impl Registry {
         let mut route_policy_gated = false;
         let mut reservation = ReservationGuard::new(hub.clone(), caller.org_id.clone(), None);
         if let Some(p) = loaded_policy {
-            let p = (*p).clone();
             // Evaluate and reserve the `tool_calls` row in one write
             // transaction. The single writer serializes concurrent calls,
             // so rate limits and cooldowns count calls still in flight.
@@ -1301,7 +1343,15 @@ impl Registry {
             }
         }
 
-        Ok(Admitted { caller, args, policy_gated, reservation, route, route_policy_gated })
+        Ok(Admitted {
+            caller,
+            resolved_profile: eff_resolved,
+            args,
+            policy_gated,
+            reservation,
+            route,
+            route_policy_gated,
+        })
     }
 }
 
@@ -1431,6 +1481,9 @@ fn unprojected_secret(name: &str) -> UaError {
 struct Admitted {
     /// The caller, with any policy overlay applied.
     caller: Caller,
+    /// The caller's effective resolved profile (including any overlay or
+    /// incomparable-subset intersection).
+    resolved_profile: Arc<ua_core::ResolvedProfile>,
     /// The arguments after the session grant's narrowing.
     args: Value,
     /// A policy `require_approval` rule matched.
@@ -2436,7 +2489,7 @@ mod family_org_guards {
     async fn handler_only(hub: &Hub, tool: &str, args: Value) -> UaResult<Value> {
         let reg = crate::builtin_registry_shared();
         let def = reg.get(tool).unwrap_or_else(|| panic!("no tool {tool}"));
-        (def.handler)(ToolCtx { hub: hub.clone(), caller: ghost() }, args).await
+        (def.handler)(ToolCtx { hub: hub.clone(), caller: ghost(), resolved_profile: None }, args).await
     }
 
     fn count(hub: &Hub, sql: &str) -> i64 {

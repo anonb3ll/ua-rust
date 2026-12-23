@@ -1933,7 +1933,7 @@ async fn collect_okf_supplement(
     //    Vault bodies are readable through `kg_export format=okf` only for a
     //    caller whose profile also allows `vault_read`; otherwise omit `wiki/`
     //    and report it explicitly (same gate as messaging/grounding doc checks).
-    let can_read_vault = ctx.hub.allows_tool(&ctx.caller, "vault_read");
+    let can_read_vault = ctx.allows_tool("vault_read");
     if include_docs && org_id == ua_core::DEFAULT_ORG && !can_read_vault {
         supplement.truncation.wiki_vault_read_denied = true;
     }

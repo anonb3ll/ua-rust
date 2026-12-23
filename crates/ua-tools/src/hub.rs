@@ -273,29 +273,65 @@ impl Hub {
         &self.inner.profiles
     }
 
-    /// Resolve one profile id in this hub's compiled catalog.
+    /// Resolve one profile id in the default organization's compiled catalog.
     pub fn resolve_profile(&self, id: &ua_core::Profile) -> Option<&ua_core::ResolvedProfile> {
         self.inner.profiles.resolve(id)
     }
 
-    /// Whether `caller`'s active profile allows `tool` (fail closed if unknown).
+    /// Resolve one profile id for organization `org_id` (default org sees
+    /// `[profile_definitions]`; non-default orgs see only the 10 compiled
+    /// built-ins).
+    pub fn resolve_profile_for_org(
+        &self,
+        org_id: &str,
+        id: &ua_core::Profile,
+    ) -> Option<&ua_core::ResolvedProfile> {
+        self.inner.profiles.resolve_for_org(org_id, id)
+    }
+
+    /// Whether `caller`'s effective profile (after org scoping, policy overlay,
+    /// and any incomparable-subset intersection) allows `tool` (fail closed if
+    /// unknown or policy unavailable).
     pub fn allows_tool(&self, caller: &ua_core::Caller, tool: &str) -> bool {
-        !caller.enforce_profile || self.resolve_profile(&caller.profile).is_some_and(|p| p.allows_tool(tool))
+        if !caller.enforce_profile {
+            return true;
+        }
+        match crate::registry::resolve_effective(self, caller) {
+            crate::registry::EffectiveProfile::Resolved { resolved, .. } => resolved.allows_tool(tool),
+            crate::registry::EffectiveProfile::PolicyUnavailable(_)
+            | crate::registry::EffectiveProfile::UnknownProfile(_) => false,
+        }
     }
 
-    /// Whether `caller`'s active profile allows `action` on consolidated `tool`.
+    /// Whether `caller`'s effective profile allows `action` on consolidated
+    /// `tool` (fail closed if unknown or policy unavailable).
     pub fn allows_action(&self, caller: &ua_core::Caller, tool: &str, action: &str) -> bool {
-        !caller.enforce_profile
-            || self
-                .resolve_profile(&caller.profile)
-                .is_some_and(|p| p.allows_action(tool, action, self.inner.profiles.universe()))
+        if !caller.enforce_profile {
+            return true;
+        }
+        match crate::registry::resolve_effective(self, caller) {
+            crate::registry::EffectiveProfile::Resolved { resolved, .. } => {
+                resolved.allows_action(tool, action, self.inner.profiles.universe())
+            }
+            crate::registry::EffectiveProfile::PolicyUnavailable(_)
+            | crate::registry::EffectiveProfile::UnknownProfile(_) => false,
+        }
     }
 
-    /// Whether `caller`'s active profile may reach `standalone` directly or via
-    /// an allowed consolidated manager action.
+    /// Whether `caller`'s effective profile may reach `standalone` directly or
+    /// via an allowed consolidated manager action (fail closed if unknown or
+    /// policy unavailable).
     pub fn allows_routed(&self, caller: &ua_core::Caller, standalone: &str) -> bool {
-        !caller.enforce_profile
-            || self.resolve_profile(&caller.profile).is_some_and(|p| p.allows_routed(standalone))
+        if !caller.enforce_profile {
+            return true;
+        }
+        match crate::registry::resolve_effective(self, caller) {
+            crate::registry::EffectiveProfile::Resolved { resolved, .. } => {
+                resolved.allows_routed(standalone)
+            }
+            crate::registry::EffectiveProfile::PolicyUnavailable(_)
+            | crate::registry::EffectiveProfile::UnknownProfile(_) => false,
+        }
     }
 
     /// Mark this hub as the one serving deliveries: check the webhook

@@ -141,8 +141,7 @@ pub(crate) fn vault(ctx: &ToolCtx) -> UaResult<Vault> {
         return Err(UaError::invalid("the configured vault root is not a directory"));
     }
     let vault_write_scope = ctx
-        .hub
-        .resolve_profile(&ctx.caller.profile)
+        .resolved_profile()
         .map(|p| p.constraints.vault_write_scope)
         .unwrap_or(ua_core::VaultWriteScope::CuratedOnly);
     Ok(Vault {

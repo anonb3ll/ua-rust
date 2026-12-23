@@ -409,7 +409,7 @@ async fn start(ctx: ToolCtx, a: StartArgs) -> UaResult<Value> {
         }
     };
     let profile = crate::sessions::default_profile(&ctx.hub, &ctx.caller.org_id, &actor);
-    let resolved = ctx.hub.resolve_profile(&profile);
+    let resolved = ctx.hub.resolve_profile_for_org(&ctx.caller.org_id, &profile);
     let registry = crate::families::workflows::step_registry();
     let denied: Vec<String> = requested
         .iter()

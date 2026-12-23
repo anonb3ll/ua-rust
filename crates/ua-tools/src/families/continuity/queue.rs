@@ -200,8 +200,7 @@ pub(super) fn queue_writer(ctx: &ToolCtx, actor: Option<&str>, verb: &'static st
         "unparking a task" => "queue_unpark",
         _ => "",
     };
-    let allowed_by_profile =
-        !action_name.is_empty() && ctx.hub.allows_action(&ctx.caller, "coordination_manage", action_name);
+    let allowed_by_profile = !action_name.is_empty() && ctx.allows_action("coordination_manage", action_name);
     if !maintainer && !allowed_by_profile {
         return Err(UaError::denied(
             "profile_denied",

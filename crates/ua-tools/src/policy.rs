@@ -998,23 +998,35 @@ pub fn loaded_sync_guard(cfg: &ua_core::Config) -> ua_core::UaResult<ua_core::Sy
 // ---------------------------------------------------------------------------
 // Profile overlay.
 
-/// Whether an overlay may move an identity from `code_default` to `chosen`:
-/// exact capability subset containment (`chosen ⊆ code_default`, covering
-/// effective tools, per-manager actions, and constraints; `docs/profiles.md`
-/// §2.2). Replaces linear integer rank.
-pub fn overlay_allowed(catalog: &ua_core::ProfileCatalog, chosen: &Profile, code_default: &Profile) -> bool {
+/// Whether an overlay may move an identity in organization `org_id` from
+/// `code_default` to `chosen`: exact capability subset containment
+/// (`chosen ⊆ code_default`, covering effective tools, per-manager actions,
+/// and constraints; `docs/profiles.md` §2.2). Replaces linear integer rank.
+pub fn overlay_allowed_for_org(
+    catalog: &ua_core::ProfileCatalog,
+    org_id: &str,
+    chosen: &Profile,
+    code_default: &Profile,
+) -> bool {
     if !chosen.assignable() {
         return false;
     }
-    catalog.is_subset_of(chosen, code_default)
+    catalog.is_subset_of_for_org(org_id, chosen, code_default)
 }
 
-/// The overlay profile for `label`, when the policy names one that is allowed
-/// over `code_default`. Returns `Err(...)` (fail closed) if `profile_defaults`
-/// names a custom profile not present in `catalog`; returns `Ok(None)` when no
-/// entry exists or the entry would escalate past `code_default`.
+/// [`overlay_allowed_for_org`] in the default organization.
+pub fn overlay_allowed(catalog: &ua_core::ProfileCatalog, chosen: &Profile, code_default: &Profile) -> bool {
+    overlay_allowed_for_org(catalog, ua_core::DEFAULT_ORG, chosen, code_default)
+}
+
+/// The overlay profile for `label` in organization `org_id`, when the policy
+/// names one that is allowed over `code_default`. Returns `Err(...)` (fail
+/// closed) if `profile_defaults` names a profile not present in `org_id`'s
+/// catalog; returns `Ok(None)` when no entry exists or the entry would
+/// escalate past `code_default`.
 pub fn overlay_profile(
     catalog: &ua_core::ProfileCatalog,
+    org_id: &str,
     policy: &Policy,
     label: &str,
     code_default: &Profile,
@@ -1023,10 +1035,10 @@ pub fn overlay_profile(
         return Ok(None);
     };
     let chosen = Profile::parse_assignable_id(raw)?;
-    if catalog.resolve(&chosen).is_none() {
+    if catalog.resolve_for_org(org_id, &chosen).is_none() {
         return Err(format!("policy profile_defaults.{label} names unknown profile {raw:?}"));
     }
-    Ok(overlay_allowed(catalog, &chosen, code_default).then_some(chosen))
+    Ok(overlay_allowed_for_org(catalog, org_id, &chosen, code_default).then_some(chosen))
 }
 
 // ---------------------------------------------------------------------------

@@ -507,8 +507,7 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
     let key =
         check_idempotency_key(a.idempotency_key.as_deref())?.map(|k| caller_scoped_key(&ctx.caller, &k));
     let caller = ctx.caller.clone();
-    let can_edit_other_claims =
-        ctx.hub.resolve_profile(&caller.profile).is_some_and(|p| p.constraints.task_edit_other_claims);
+    let can_edit_other_claims = ctx.resolved_profile().is_some_and(|p| p.constraints.task_edit_other_claims);
     let org = caller.org_id.clone();
     let cfg = ctx.hub.cfg().clone();
     let identity = if is_verified(&caller) {
