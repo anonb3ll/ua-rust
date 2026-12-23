@@ -666,7 +666,7 @@ mod tests {
         let others = [Authority::Operator, Authority::LifecycleOperator, Authority::TransitionalHuman];
         for label in ["local", "operator", "fleet-bot", "builder-1"] {
             for profile in [Profile::Developer, Profile::Coordinator, Profile::Operator] {
-                let anon = caller(label, ActorKind::Anonymous, profile);
+                let anon = caller(label, ActorKind::Anonymous, profile.clone());
                 assert!(holds(&anon, Authority::LocalTrustReader));
                 for a in others {
                     assert!(!holds(&anon, a), "{label} {profile:?} {a:?}");
@@ -752,7 +752,7 @@ mod tests {
         ];
         for label in ["operator", "fleet-bot", "local"] {
             for profile in [Profile::Developer, Profile::Coordinator, Profile::Operator, Profile::Reviewer] {
-                let m = caller(label, ActorKind::Person, profile);
+                let m = caller(label, ActorKind::Person, profile.clone());
                 for cfg in [cfg(), listed.clone()] {
                     for a in all {
                         assert!(!Authz::new(&cfg).holds(&m, &[a], DEFAULT_ORG), "{label} {profile:?} {a:?}");

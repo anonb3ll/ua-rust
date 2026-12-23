@@ -55,7 +55,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use ua_core::{Profile, UaError, UaResult};
+use ua_core::{UaError, UaResult};
 use ua_store::WriteTx;
 
 use super::same_label;
@@ -80,8 +80,6 @@ const CHANNEL_PARKED: &str = "agent.queue.parked";
 const CHANNEL_FOLDED: &str = "agent.queue.folded";
 const CHANNEL_UNPARKED: &str = "agent.queue.unparked";
 const PARK_FIELDS: [&str; 4] = ["parked_at", "parked_by", "parked_reason", "folded_into"];
-/// Profiles that may park, fold or unpark a task nobody holds.
-const QUEUE_WRITER_PROFILES: [Profile; 3] = [Profile::Coordinator, Profile::Lead, Profile::Developer];
 
 // --- arguments ----------------------------------------------------------------------
 
@@ -177,15 +175,6 @@ impl Writer {
     ) -> UaResult<Self> {
         let maintainer =
             self.hub_maintainer || ua_org::authz::holds_org_operator(tx, cfg, caller, &caller.org_id)?;
-        if !maintainer && !QUEUE_WRITER_PROFILES.contains(&caller.profile) {
-            return Err(UaError::denied(
-                "profile_denied",
-                format!(
-                    "{} needs the coordinator, lead or developer profile, a lifecycle operator or a human",
-                    self.verb
-                ),
-            ));
-        }
         Ok(Self {
             who: self.who.clone(),
             maintainer,
@@ -205,11 +194,19 @@ pub(super) fn queue_writer(ctx: &ToolCtx, actor: Option<&str>, verb: &'static st
         &ctx.caller.org_id,
     );
     let maintainer = hub_maintainer || ctx.org_operator(&ctx.caller.org_id)?;
-    if !maintainer && !QUEUE_WRITER_PROFILES.contains(&ctx.caller.profile) {
+    let action_name = match verb {
+        "parking a task" => "queue_park",
+        "folding a task" => "queue_fold",
+        "unparking a task" => "queue_unpark",
+        _ => "",
+    };
+    let allowed_by_profile =
+        !action_name.is_empty() && ctx.hub.allows_action(&ctx.caller, "coordination_manage", action_name);
+    if !maintainer && !allowed_by_profile {
         return Err(UaError::denied(
             "profile_denied",
             format!(
-                "{verb} needs the coordinator, lead or developer profile, a lifecycle operator or a human"
+                "{verb} needs coordination_manage:{action_name} in the active profile, a lifecycle operator or a human"
             ),
         ));
     }

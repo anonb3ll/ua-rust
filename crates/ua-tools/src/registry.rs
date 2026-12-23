@@ -415,6 +415,69 @@ pub struct Registry {
     tools: BTreeMap<&'static str, ToolDef>,
 }
 
+/// Result of resolving a caller's effective profile and policy overlay
+/// (`docs/profiles.md` §5, task `#2743`). Shared by [`Registry::visible_to`],
+/// [`Registry::call`], and `ua-server/src/events.rs` so tool listing and
+/// admission always agree and fail closed together.
+pub enum EffectiveProfile {
+    PolicyUnavailable(String),
+    UnknownProfile(String),
+    Resolved {
+        caller: Caller,
+        resolved: Box<ua_core::ResolvedProfile>,
+        loaded_policy: Option<Arc<policy::Policy>>,
+    },
+}
+
+/// Resolve `caller`'s effective profile in `hub`'s catalog, applying any
+/// narrowing `policy.profile_defaults` overlay (with capability intersection
+/// when an activated profile and overlay are incomparable subsets of the
+/// identity's default).
+pub fn resolve_effective(hub: &Hub, caller: &Caller) -> EffectiveProfile {
+    let loaded = hub.cfg().policy_file.as_deref().map(policy::load);
+    let loaded_policy = match loaded {
+        None => None,
+        Some(Ok(p)) => Some(p),
+        Some(Err(reason)) => return EffectiveProfile::PolicyUnavailable(reason),
+    };
+    let catalog = hub.profile_catalog();
+    let Some(caller_res) = catalog.resolve(&caller.profile) else {
+        return EffectiveProfile::UnknownProfile(format!(
+            "profile {} is not defined in this hub's profile catalog",
+            caller.profile
+        ));
+    };
+    let mut eff_caller = caller.clone();
+    let mut eff_resolved = caller_res.clone();
+
+    if caller.enforce_profile
+        && ua_org::authz::agent(caller)
+        && let Some(ref p) = loaded_policy
+    {
+        let code_default = crate::sessions::default_profile(hub, &caller.org_id, &caller.label);
+        let overlay_res = policy::overlay_profile(catalog, p, &caller.label, &code_default);
+        match overlay_res {
+            Err(reason) => return EffectiveProfile::UnknownProfile(reason),
+            Ok(Some(overlay_id)) => {
+                if let Some(overlay_resolved) = catalog.resolve(&overlay_id) {
+                    let universe = catalog.universe();
+                    if overlay_resolved.is_subset_of(&eff_resolved, universe) {
+                        eff_caller = Caller { profile: overlay_id, ..eff_caller };
+                        eff_resolved = overlay_resolved.clone();
+                    } else if !eff_resolved.is_subset_of(overlay_resolved, universe) {
+                        // Incomparable subsets of `code_default`: intersect so
+                        // neither ceiling can widen the other.
+                        eff_resolved = eff_resolved.intersect(overlay_resolved, universe);
+                    }
+                }
+            }
+            Ok(None) => {}
+        }
+    }
+
+    EffectiveProfile::Resolved { caller: eff_caller, resolved: Box::new(eff_resolved), loaded_policy }
+}
+
 impl Registry {
     pub fn add(&mut self, def: ToolDef) {
         if self.tools.insert(def.name, def.clone()).is_some() {
@@ -441,19 +504,36 @@ impl Registry {
 
     /// The tools `caller` can see. Profile filtering applies only when the
     /// caller's session enforces it; legacy aliases are then hidden too. A
-    /// session-credential request sees only its grant's tools.
-    pub fn visible_to<'a>(&'a self, caller: &'a Caller) -> impl Iterator<Item = &'a ToolDef> + 'a {
+    /// session-credential request sees only its grant's tools. Uses the same
+    /// effective-profile and policy-overlay resolution as [`Registry::call`]
+    /// so `list_tools` and `call_tool` always agree (`docs/profiles.md` §5).
+    pub fn visible_to<'a>(&'a self, hub: &'a Hub, caller: &'a Caller) -> Vec<&'a ToolDef> {
         let grant = crate::grant::current();
-        // `acp-session` without a grant sees nothing: the profile is only
-        // ever held by a verified session credential.
-        let orphan = grant.is_none() && caller.profile == ua_core::Profile::AcpSession;
-        self.tools.values().filter(move |t| {
-            !orphan
-                && grant.as_ref().is_none_or(|g| g.allows_tool(t.name))
-                && (!caller.enforce_profile
-                    || (caller.profile.allows_tool(t.name) && !ua_core::Profile::is_legacy_alias(t.name))
-                    || grant_admits(grant.as_deref(), t.name))
-        })
+        if grant.is_none() && caller.profile.is_acp_session() {
+            return Vec::new();
+        }
+        let resolved = resolve_effective(hub, caller);
+        let (eff_caller, eff_resolved) = match resolved {
+            EffectiveProfile::Resolved { caller: c, resolved: r, .. } => (c, r),
+            EffectiveProfile::PolicyUnavailable(_) | EffectiveProfile::UnknownProfile(_) => {
+                return Vec::new();
+            }
+        };
+        let grant_effective = if grant.is_some() {
+            crate::sessions::effective_resolved_profile(hub, &caller.org_id, &caller.label)
+        } else {
+            None
+        };
+        self.tools
+            .values()
+            .filter(|t| {
+                grant.as_ref().is_none_or(|g| g.allows_tool(t.name))
+                    && (!eff_caller.enforce_profile
+                        || (eff_resolved.allows_tool(t.name) && !ua_core::Profile::is_legacy_alias(t.name))
+                        || (grant_admits(grant.as_deref(), t.name)
+                            && grant_effective.as_ref().is_some_and(|p| p.allows_tool(t.name))))
+            })
+            .collect()
     }
 
     /// The governed call path. See the crate docs for the order of checks.
@@ -1028,7 +1108,7 @@ impl Registry {
                     return Err(err);
                 }
             },
-            None if caller.profile == ua_core::Profile::AcpSession => {
+            None if caller.profile.is_acp_session() => {
                 let err = UaError::denied(
                     "session_grant_required",
                     "the acp-session profile runs only under a verified session credential",
@@ -1046,35 +1126,40 @@ impl Registry {
         let routed = route_res.as_ref().ok().and_then(Option::as_ref).and_then(Route::recorded);
         let routed = routed.as_deref();
 
-        // The policy file is read once per call (cached by mtime). A file that
-        // cannot be loaded refuses the call below, after the profile check.
-        let loaded = hub.cfg().policy_file.as_deref().map(policy::load);
-
-        // A policy overlay may lower an agent's profile below its default.
-        let caller = match &loaded {
-            Some(Ok(p)) if caller.enforce_profile && ua_org::authz::agent(caller) => {
-                let code_default = crate::sessions::default_profile(hub, &caller.org_id, &caller.label);
-                match policy::overlay_profile(p, &caller.label, code_default, self.tools.keys().copied()) {
-                    Some(overlay) if caller.profile.rank() > overlay.rank() => {
-                        Caller { profile: overlay, ..caller.clone() }
-                    }
-                    _ => caller.clone(),
-                }
+        // Shared effective-profile + policy-overlay resolution (same helper as
+        // `Registry::visible_to` so listing and admission agree).
+        let (caller, eff_resolved, loaded_policy) = match resolve_effective(hub, caller) {
+            EffectiveProfile::Resolved { caller, resolved, loaded_policy } => {
+                (caller, resolved, loaded_policy)
             }
-            _ => caller.clone(),
+            EffectiveProfile::UnknownProfile(msg) => {
+                if let Some(span) = span {
+                    span.record("ua.caller.profile", caller.profile.as_str());
+                }
+                let err = UaError::denied("profile_denied", msg);
+                record_decision_routed(hub, caller, name, routed, &err, "").await;
+                return Err(err);
+            }
+            EffectiveProfile::PolicyUnavailable(reason) => {
+                if let Some(span) = span {
+                    span.record("ua.caller.profile", caller.profile.as_str());
+                }
+                let err =
+                    UaError::denied("policy_unavailable", format!("policy gate failed closed: {reason}"));
+                record_decision_routed(hub, caller, name, routed, &err, "").await;
+                return Err(err);
+            }
         };
         if let Some(span) = span {
             span.record("ua.caller.profile", caller.profile.as_str());
         }
 
+        let catalog = hub.profile_catalog();
         if caller.enforce_profile {
-            // A run credential's tool beyond `acp-session` passes only while
-            // the agent's effective profile (any policy overlay that names
-            // it, whatever its rank) still allows that tool.
             let granted = grant_admits(crate::grant::current().as_deref(), name)
-                && crate::sessions::effective_profile(hub, &caller.org_id, &caller.label)
+                && crate::sessions::effective_resolved_profile(hub, &caller.org_id, &caller.label)
                     .is_some_and(|p| p.allows_tool(name));
-            if !caller.profile.allows_tool(name) && !granted {
+            if !eff_resolved.allows_tool(name) && !granted {
                 let err = UaError::denied(
                     "profile_denied",
                     format!("tool {name} is not available to profile {}", caller.profile),
@@ -1083,7 +1168,7 @@ impl Registry {
                 return Err(err);
             }
             if let Some(action) = profile_action(name, &args)
-                && !caller.profile.allows_action(name, action)
+                && !eff_resolved.allows_action(name, action, catalog.universe())
             {
                 let err = UaError::denied(
                     "action_denied",
@@ -1099,7 +1184,7 @@ impl Registry {
             // allow that tool too (or grant it as an action).
             if let Some(r) = &route
                 && let Some(standalone) = r.standalone()
-                && !caller.profile.allows_routed(standalone)
+                && !eff_resolved.allows_routed(standalone)
             {
                 let err = UaError::denied(
                     "profile_denied",
@@ -1116,98 +1201,86 @@ impl Registry {
         let mut policy_gated = false;
         let mut route_policy_gated = false;
         let mut reservation = ReservationGuard::new(hub.clone(), caller.org_id.clone(), None);
-        match loaded {
-            None => {}
-            Some(Err(reason)) => {
-                let err =
-                    UaError::denied("policy_unavailable", format!("policy gate failed closed: {reason}"));
-                record_decision_routed(hub, &caller, name, routed, &err, "").await;
-                return Err(err);
-            }
-            Some(Ok(p)) => {
-                // Evaluate and reserve the `tool_calls` row in one write
-                // transaction. The single writer serializes concurrent calls,
-                // so rate limits and cooldowns count calls still in flight.
-                // A routed call is evaluated under its own name too, on the
-                // action's arguments; either refusal refuses it.
-                let (c, n, a) = (caller.clone(), name.to_string(), args.clone());
-                let key = route.as_ref().and_then(|r| r.gate_name().map(|k| (k, r.args.clone())));
-                let rec = routed.map(str::to_string);
-                let eval = move |conn: &rusqlite::Connection| {
-                    let (door, door_rule) = policy::evaluate_matched(conn, &p, &c, &n, &a, false)?;
-                    let (own, own_rule) = match &key {
-                        Some((k, ka)) => policy::evaluate_matched(conn, &p, &c, k, ka, true)?,
-                        None => (Verdict::Allow, None),
-                    };
-                    let rule = if matches!(door, Verdict::RequireApproval(_))
-                        && !matches!(own, Verdict::RequireApproval(_))
-                    {
-                        door_rule
-                    } else {
-                        own_rule.or(door_rule)
-                    };
-                    Ok::<_, policy::Refusal>((door, own, rule))
+        if let Some(p) = loaded_policy {
+            let p = (*p).clone();
+            // Evaluate and reserve the `tool_calls` row in one write
+            // transaction. The single writer serializes concurrent calls,
+            // so rate limits and cooldowns count calls still in flight.
+            // A routed call is evaluated under its own name too, on the
+            // action's arguments; either refusal refuses it.
+            let (c, n, a) = (caller.clone(), name.to_string(), args.clone());
+            let key = route.as_ref().and_then(|r| r.gate_name().map(|k| (k, r.args.clone())));
+            let rec = routed.map(str::to_string);
+            let eval = move |conn: &rusqlite::Connection| {
+                let (door, door_rule) = policy::evaluate_matched(conn, &p, &c, &n, &a, false)?;
+                let (own, own_rule) = match &key {
+                    Some((k, ka)) => policy::evaluate_matched(conn, &p, &c, k, ka, true)?,
+                    None => (Verdict::Allow, None),
                 };
-                let verdict = if reserve {
-                    // Construct `ReservationGuard` inside the blocking closure
-                    // immediately after `db.write` commits so that if the
-                    // caller cancels while the reserving write is in flight,
-                    // Tokio drops the detached task's return value on the
-                    // blocking thread and `ReservationGuard::drop` deletes the
-                    // committed `'running'` row instead of leaking it.
-                    let (c, n) = (caller.clone(), name.to_string());
-                    let hub_owned = hub.clone();
-                    let org_owned = caller.org_id.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let res = hub_owned.db().write(move |tx| match eval(tx) {
-                            Ok(v) => {
-                                let id = reserve_call(tx, &c, &n, rec.as_deref())?;
-                                Ok(Ok((v, id)))
-                            }
-                            Err(r) => Ok(Err(r)),
-                        });
-                        res.map(|inner| {
-                            inner.map(|(v, id)| (v, ReservationGuard::new(hub_owned, org_owned, Some(id))))
-                        })
+                let rule = if matches!(door, Verdict::RequireApproval(_))
+                    && !matches!(own, Verdict::RequireApproval(_))
+                {
+                    door_rule
+                } else {
+                    own_rule.or(door_rule)
+                };
+                Ok::<_, policy::Refusal>((door, own, rule))
+            };
+            let verdict = if reserve {
+                // Construct `ReservationGuard` inside the blocking closure
+                // immediately after `db.write` commits so that if the
+                // caller cancels while the reserving write is in flight,
+                // Tokio drops the detached task's return value on the
+                // blocking thread and `ReservationGuard::drop` deletes the
+                // committed `'running'` row instead of leaking it.
+                let (c, n) = (caller.clone(), name.to_string());
+                let hub_owned = hub.clone();
+                let org_owned = caller.org_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    let res = hub_owned.db().write(move |tx| match eval(tx) {
+                        Ok(v) => {
+                            let id = reserve_call(tx, &c, &n, rec.as_deref())?;
+                            Ok(Ok((v, id)))
+                        }
+                        Err(r) => Ok(Err(r)),
+                    });
+                    res.map(|inner| {
+                        inner.map(|(v, id)| (v, ReservationGuard::new(hub_owned, org_owned, Some(id))))
+                    })
+                })
+                .await
+                .map_err(|e| UaError::internal(format!("blocking task failed: {e}")))
+                .and_then(|r| r)
+            } else {
+                let hub_empty = hub.clone();
+                let org_empty = caller.org_id.clone();
+                hub.db()
+                    .read_async(move |c2| {
+                        Ok(eval(c2).map(|v| (v, ReservationGuard::new(hub_empty, org_empty, None))))
                     })
                     .await
-                    .map_err(|e| UaError::internal(format!("blocking task failed: {e}")))
-                    .and_then(|r| r)
-                } else {
-                    let hub_empty = hub.clone();
-                    let org_empty = caller.org_id.clone();
-                    hub.db()
-                        .read_async(move |c2| {
-                            Ok(eval(c2).map(|v| (v, ReservationGuard::new(hub_empty, org_empty, None))))
-                        })
-                        .await
+            }
+            .unwrap_or_else(|e| {
+                Err(policy::Refusal {
+                    error: UaError::denied("policy_unavailable", format!("policy gate failed closed: {e}")),
+                    rule: String::new(),
+                })
+            });
+            match verdict {
+                Ok(((door, own, rule), guard)) => {
+                    if let (Some(span), Some(rule)) = (span, rule) {
+                        span.record("ua.policy.rule", rule.as_str());
+                    }
+                    reservation = guard;
+                    policy_gated = matches!(door, Verdict::RequireApproval(_));
+                    route_policy_gated = matches!(own, Verdict::RequireApproval(_));
                 }
-                .unwrap_or_else(|e| {
-                    Err(policy::Refusal {
-                        error: UaError::denied(
-                            "policy_unavailable",
-                            format!("policy gate failed closed: {e}"),
-                        ),
-                        rule: String::new(),
-                    })
-                });
-                match verdict {
-                    Ok(((door, own, rule), guard)) => {
-                        if let (Some(span), Some(rule)) = (span, rule) {
-                            span.record("ua.policy.rule", rule.as_str());
-                        }
-                        reservation = guard;
-                        policy_gated = matches!(door, Verdict::RequireApproval(_));
-                        route_policy_gated = matches!(own, Verdict::RequireApproval(_));
+                Err(refusal) => {
+                    if let Some(span) = span.filter(|_| !refusal.rule.is_empty()) {
+                        span.record("ua.policy.rule", refusal.rule.as_str());
                     }
-                    Err(refusal) => {
-                        if let Some(span) = span.filter(|_| !refusal.rule.is_empty()) {
-                            span.record("ua.policy.rule", refusal.rule.as_str());
-                        }
-                        record_decision_routed(hub, &caller, name, routed, &refusal.error, &refusal.rule)
-                            .await;
-                        return Err(refusal.error);
-                    }
+                    record_decision_routed(hub, &caller, name, routed, &refusal.error, &refusal.rule).await;
+                    return Err(refusal.error);
                 }
             }
         }

@@ -2563,10 +2563,10 @@ async fn mcp_health_telemetry(ctx: ToolCtx, _a: NoArgs) -> UaResult<Value> {
     let reg = crate::builtin_registry_shared();
     let reader = EventReader::new(ctx.hub.cfg(), &ctx.caller);
     let calls = ctx.hub.db().read_async(move |c| call_counts(c, &reader)).await?;
-    let callable = || reg.visible_to(&ctx.caller);
-    let callable_count = callable().count();
-    let schema = schema_fingerprint(callable());
-    let semantic = semantic_fingerprint(callable());
+    let visible = reg.visible_to(&ctx.hub, &ctx.caller);
+    let callable_count = visible.len();
+    let schema = schema_fingerprint(visible.iter().copied());
+    let semantic = semantic_fingerprint(visible.iter().copied());
     let calls_24 = calls["last_24h"]["calls"].as_i64().unwrap_or(0);
     let rate_24 = calls["last_24h"]["error_rate"].as_f64().unwrap_or(0.0);
     let status =

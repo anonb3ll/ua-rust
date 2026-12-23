@@ -459,8 +459,8 @@ pub fn manifest() -> Value {
 }
 
 /// Whether `caller`'s profile may read objects gated by `tool`.
-pub fn may_read(caller: &Caller, tool: &str) -> bool {
-    !caller.enforce_profile || caller.profile.allows_tool(tool)
+pub fn may_read(hub: &Hub, caller: &Caller, tool: &str) -> bool {
+    hub.allows_tool(caller, tool)
 }
 
 /// Refuse a read of `kind` unless `caller` could call `tool` (the kind's
@@ -497,7 +497,7 @@ async fn read_gate(
     tool: &'static str,
 ) -> Result<(), (UaError, String)> {
     let refuse = |code: &str, msg: String| (UaError::denied(code, msg), String::new());
-    if !may_read(caller, tool) {
+    if !may_read(hub, caller, tool) {
         return Err(refuse(
             "profile_denied",
             format!("{kind} objects need {tool} permission, which profile {} does not have", caller.profile),
@@ -509,8 +509,7 @@ async fn read_gate(
     let routed =
         crate::routes::route(tool, &json!({ "action": "get" })).ok().flatten().and_then(|r| r.standalone());
     if let Some(s) = routed
-        && caller.enforce_profile
-        && !caller.profile.allows_routed(s)
+        && !hub.allows_routed(caller, s)
     {
         return Err(refuse(
             "profile_denied",

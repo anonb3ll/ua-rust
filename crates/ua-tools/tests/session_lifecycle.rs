@@ -797,10 +797,13 @@ async fn crew_intervene_guards() {
             .await;
     assert_eq!(r.unwrap()["from_agent"], "lead-1");
 
-    // The reviewer profile may watch a crew but not steer it.
+    // The reviewer profile may watch a crew but not steer it (denied at profile admission).
     let reviewer = Caller { profile: Profile::Reviewer, ..agent("reviewer-1") };
-    let denied =
-        approved_call(&e, &reviewer, json!({ "session_id": s2, "message": "hi" })).await.unwrap_err();
+    let denied = e
+        .reg
+        .call(&e.hub, &reviewer, "crew_intervene", json!({ "session_id": s2, "message": "hi" }))
+        .await
+        .unwrap_err();
     assert_eq!(denied.code(), "denied");
     e.ok(&reviewer, "crew_view", json!({ "session_id": s2 })).await;
 }

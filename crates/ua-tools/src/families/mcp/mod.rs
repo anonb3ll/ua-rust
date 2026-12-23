@@ -905,7 +905,9 @@ impl ServerSpec {
         if self.read_profiles.is_empty() {
             return managed_secrets::is_secret_admin(cfg, caller);
         }
-        self.read_profiles.iter().any(|p| Profile::canonical_name(p) == Some(caller.profile.as_str()))
+        self.read_profiles.iter().any(|p| {
+            Profile::canonical_name(p) == Some(caller.profile.as_str()) || p.trim() == caller.profile.as_str()
+        })
     }
 }
 

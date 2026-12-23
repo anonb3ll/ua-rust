@@ -761,6 +761,10 @@ pub fn sync_vault_for_hub(
             &[ua_org::authz::Authority::Operator],
             DEFAULT_ORG,
         ),
+        vault_write_scope: hub
+            .resolve_profile(&caller.profile)
+            .map(|p| p.constraints.vault_write_scope)
+            .unwrap_or_default(),
     };
     let limits = Limits::of(hub);
     let _guard = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -979,6 +983,7 @@ mod tests {
                 inbox: String::new(),
                 caller: builder(),
                 operator: false,
+                vault_write_scope: ua_core::VaultWriteScope::default(),
             }
         }
     }

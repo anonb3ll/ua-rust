@@ -120,8 +120,8 @@ async fn profiles_decide_who_reaches_the_refusal() {
     let e = env(|_| {});
     // Deny-list profiles see the tools and get the refusal.
     for profile in [Profile::Developer, Profile::Lead, Profile::Reviewer, Profile::Coordinator] {
-        let me = agent("builder-1", profile);
-        let visible: Vec<&str> = e.reg.visible_to(&me).map(|t| t.name).collect();
+        let me = agent("builder-1", profile.clone());
+        let visible: Vec<&str> = e.reg.visible_to(&e.hub, &me).into_iter().map(|t| t.name).collect();
         for d in DEFERRED {
             assert!(visible.contains(&d.tool), "{profile:?} should list {}", d.tool);
             let err = e.call(&me, d.tool, json!({})).await.unwrap_err();
@@ -130,7 +130,7 @@ async fn profiles_decide_who_reaches_the_refusal() {
     }
     // Allow-list profiles are granted none of them.
     for profile in [Profile::Operator, Profile::Research, Profile::Public] {
-        let me = agent("viewer-1", profile);
+        let me = agent("viewer-1", profile.clone());
         for d in DEFERRED {
             let err = e.call(&me, d.tool, json!({})).await.unwrap_err();
             assert_eq!(err.code(), "denied", "{profile:?} {}: {err:?}", d.tool);

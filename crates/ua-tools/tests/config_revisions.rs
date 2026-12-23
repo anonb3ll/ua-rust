@@ -356,9 +356,10 @@ async fn profile_overlay_commits_validate_privilege() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), "denied", "{err}");
-    // Escalation above the configured default is refused too.
+    // Escalation above the configured default's capabilities is refused too
+    // (coordinator grants tools like config_revision_manage that developer denies).
     let err = env
-        .manage(&lead(), json!({ "action": "commit", "kind": "profile", "document": { "overlay": { "builder-1": "lead" } } }))
+        .manage(&lead(), json!({ "action": "commit", "kind": "profile", "document": { "overlay": { "builder-1": "coordinator" } } }))
         .await
         .unwrap_err();
     assert_eq!(err.code(), "denied", "{err}");
@@ -367,7 +368,8 @@ async fn profile_overlay_commits_validate_privilege() {
         .manage(&lead(), json!({ "action": "commit", "kind": "profile", "document": { "overlay": { "lead-1": "developer" } } }))
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("coordinator"), "{err}");
+    assert!(err.to_string().contains("config authority"), "{err}");
+    assert!(err.to_string().contains("config_revision_manage"), "{err}");
 
     let shown = env.ok(json!({ "action": "show", "kind": "profile", "revision": 1 })).await;
     assert_eq!(shown["document"]["overlay"]["builder-1"], "research");
