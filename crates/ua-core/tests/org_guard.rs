@@ -157,9 +157,10 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // `ua_store::sessions::append_rotated_event` (task #3194): `agent.session.rotated`
     // carries the affected session's organization.
     ("ua-store/src/sessions.rs", "org", 1),
-    // `ua_store::handoff_bindings::record` (task #3103): binding and receipt
-    // grant events carry the organization of the row they describe.
-    ("ua-store/src/handoff_bindings.rs", "org", 1),
+    // `ua_store::handoff_bindings` (tasks #3103, #3221): binding, receipt
+    // grant, and forge-merge events carry the organization of the row they
+    // describe.
+    ("ua-store/src/handoff_bindings.rs", "org", 2),
     // `ua_cost::record` (task #3077): `agent.cost.recorded` carries the
     // organization of the `cost_events` row it pairs with.
     ("ua-cost/src/record.rs", "org", 1),

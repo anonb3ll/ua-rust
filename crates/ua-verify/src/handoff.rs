@@ -37,6 +37,10 @@ struct Statement {
     target_sha256: String,
     sealed: bool,
     reviewed: bool,
+    /// `ua.handoff.v2` only: `"git"` when the hub ran the merge, `"forge"`
+    /// when it relied on GitHub's report of the merge. Omitted in v1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    merge_evidence: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -45,6 +49,13 @@ struct Receipt {
     statement: Statement,
     signature: String,
 }
+
+/// The trust limit for a merge the hub performed itself (`ua.handoff.v1`, or
+/// `ua.handoff.v2` with `merge_evidence: "git"`).
+const TRUST_LIMIT: &str = "Only the hub attests to the sealed handoff. No outside signature or independent check of its private contents.";
+/// The trust limit for a merge reported by the forge (`ua.handoff.v2`,
+/// `merge_evidence: "forge"`): the hub did not observe the git merge.
+const FORGE_TRUST_LIMIT: &str = "Only the hub attests to the sealed handoff. The hub relied on GitHub's report that the reviewed head merged as this merge commit; it did not observe the git merge.";
 
 /// A successful signature authenticates a hub claim, never the hidden events.
 #[derive(Debug, Serialize)]
@@ -55,6 +66,9 @@ pub struct HandoffVerdict {
     pub independently_verified: bool,
     pub artifact_index: Status,
     pub merge_record: Status,
+    /// How the merge was observed: `"git"` (the hub merged it) or `"forge"`
+    /// (the hub relied on the forge's report).
+    pub merge_evidence: &'static str,
     pub trust_limit: &'static str,
 }
 
@@ -67,7 +81,8 @@ impl HandoffVerdict {
             independently_verified: false,
             artifact_index: Status::Unverified,
             merge_record: Status::Unverified,
-            trust_limit: "Only the hub attests to the sealed handoff. No outside signature or independent check of its private contents.",
+            merge_evidence: "git",
+            trust_limit: TRUST_LIMIT,
         }
     }
 }
@@ -111,9 +126,12 @@ pub fn verify_handoff(target: &[u8], receipt: &[u8], dir: Option<&Path>, trust: 
     }
     let Ok(r) = parse_strict::<Receipt>(receipt) else { return result(1, "invalid_receipt") };
     let s = &r.statement;
-    if s.format != "ua.handoff.v1" {
-        return result(2, "unsupported_receipt");
-    }
+    let evidence: &'static str = match (s.format.as_str(), s.merge_evidence.as_deref()) {
+        ("ua.handoff.v1", None) | ("ua.handoff.v2", Some("git")) => "git",
+        ("ua.handoff.v2", Some("forge")) => "forge",
+        ("ua.handoff.v1" | "ua.handoff.v2", _) => return result(1, "invalid_receipt"),
+        _ => return result(2, "unsupported_receipt"),
+    };
     let Ok(target_bytes) = to_canonical_bytes(&expected) else { return result(2, "invalid_target") };
     if s.target_sha256 != sha256_hex(&target_bytes) || !s.sealed || !s.reviewed {
         return result(1, "handoff_mismatch");
@@ -134,6 +152,10 @@ pub fn verify_handoff(target: &[u8], receipt: &[u8], dir: Option<&Path>, trust: 
     }
     let mut v = result(2, "missing_bundle");
     v.hub_attestation = Status::Verified;
+    v.merge_evidence = evidence;
+    if evidence == "forge" {
+        v.trust_limit = FORGE_TRUST_LIMIT;
+    }
     let Some(dir) = dir else { return v };
     let (core, bundle) = checked_bundle(dir, trust, MAX_FILE_BYTES, MAX_TOTAL_BYTES);
     let Some(bundle) = bundle else {
@@ -206,10 +228,17 @@ fn corroborate(t: &Target, bundle: &CheckedBundle, v: &mut HandoffVerdict) -> (u
         raw_task = task;
     }
     let task_id = raw_task.unwrap_or(t.task_id);
+    // A locally observed merge is proved by `agent.git.merged`; a merge the
+    // hub learned from the forge is proved only by `agent.github.pr_merged`.
+    let (channel, commit_key) = if v.merge_evidence == "forge" {
+        ("agent.github.pr_merged", "merge_commit")
+    } else {
+        ("agent.git.merged", "commit_hash")
+    };
     let mut found = false;
-    for e in clear_events(t, bundle, "agent.git.merged") {
+    for e in clear_events(t, bundle, channel) {
         let Ok(p) = parse_strict::<Value>(e.payload.as_bytes()) else { return (1, "invalid_merge") };
-        if p["commit_hash"] != t.merge_commit {
+        if p[commit_key] != t.merge_commit {
             continue;
         }
         if p["head"] != t.reviewed_head || p["task_id"] != task_id || found {

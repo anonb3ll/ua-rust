@@ -513,6 +513,22 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
             ("actor", Actor),
         ],
     ),
+    // Pull requests merged on the forge (`ua-tools/src/families/continuity/merged.rs`,
+    // #3221): the row is written for every resolved merge whether or not a
+    // handoff links, so it exports in clear with typed fields only.
+    export(
+        "agent.github.pr_merged",
+        &[
+            ("task_id", Int),
+            ("repo", Label),
+            ("pr", Int),
+            ("head", Hex),
+            ("merge_commit", Hex),
+            ("base_ref", Label),
+            ("merge_source", Enum(&["webhook", "poll", "queue"])),
+            ("actor", Actor),
+        ],
+    ),
     // Standing policy authorizations (`ua-tools/src/families/github/authz.rs`, #3155):
     // `revoked` and `restored` carry free-text `reason` and stay stubbed by `stub_family("agent.github")`.
     export(

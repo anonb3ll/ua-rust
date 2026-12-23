@@ -70,6 +70,7 @@ use crate::families::github::client::{BoundRepo, GhError, GitHub, full_sha};
 use crate::families::tasks::{emit, int_field, ledger_text, str_field};
 use crate::registry::ToolCtx;
 use ua_org::authz::{Authority, Authz};
+use ua_store::handoff_bindings as handoff;
 
 const CHANNEL: &str = "agent.github.closed_on_merge";
 const OFF_BRANCH_CHANNEL: &str = "agent.github.merged_to_non_default";
@@ -84,6 +85,8 @@ pub(crate) struct MergedPr {
     pub number: u64,
     /// The merge commit, 40 hex.
     pub merge_sha: String,
+    /// The PR's head commit (`pull_request.head.sha`), 40 hex, when reported.
+    pub head_sha: Option<String>,
     /// The PR's head branch, when known.
     pub head_ref: Option<String>,
     /// The branch the PR merged into (`pull_request.base.ref`).
@@ -176,12 +179,54 @@ pub(crate) fn closes_markers(notes: &str, host: &str) -> BTreeSet<(String, u64)>
     out
 }
 
+/// The links a task's fields name: its `evidence_ref` and its notes'
+/// `closes:` markers, each marked with where it was found.
+fn links_of(evidence_ref: Option<&str>, notes: Option<&str>, host: &str) -> (PrLinks, PrLinks) {
+    (pr_links(evidence_ref.unwrap_or_default(), host), closes_markers(notes.unwrap_or_default(), host))
+}
+
 /// The links that tie a task to a PR: its `evidence_ref` and its notes'
 /// `closes:` markers, each marked with where it was found.
 fn task_links(row: &Row, host: &str) -> (PrLinks, PrLinks) {
-    let evidence = pr_links(str_field(row, "evidence_ref").unwrap_or_default(), host);
-    let markers = closes_markers(str_field(row, "notes").unwrap_or_default(), host);
-    (evidence, markers)
+    let (evidence, notes) = (str_field(row, "evidence_ref"), str_field(row, "notes"));
+    links_of(evidence, notes, host)
+}
+
+/// A merged pull request resolved to one task through the task's own PR link
+/// (`evidence_ref` or `closes:` marker) — never through a handoff binding —
+/// ignoring task state and protection, on the project's merge branch.
+struct ResolvedMerge {
+    task_id: i64,
+}
+
+/// The one task a merged PR resolves to, when there is exactly one and the
+/// merge is on the task's project merge branch with a full head and commit.
+fn resolve_merge_task(
+    conn: &rusqlite::Connection,
+    org: &str,
+    pr: &MergedPr,
+    rules: &Rules,
+) -> UaResult<Option<ResolvedMerge>> {
+    let Some(head) = pr.head_sha.as_deref() else { return Ok(None) };
+    if full_sha(head).is_none() || full_sha(&pr.merge_sha).is_none() {
+        return Ok(None);
+    }
+    let mut found = Vec::new();
+    for row in handoff::project_tasks_for_repo(conn, org, &pr.repo)? {
+        let (evidence, markers) = links_of(row.evidence_ref.as_deref(), row.notes.as_deref(), &rules.host);
+        if evidence.union(&markers).any(|(r, n)| *r == pr.repo && *n == pr.number) {
+            found.push(row);
+        }
+    }
+    if found.len() != 1 {
+        return Ok(None);
+    }
+    let t = found.remove(0);
+    let want = rules.branches.get(&t.project).cloned().or_else(|| pr.default_branch.clone());
+    if want.is_none() || pr.base_ref.is_none() || want != pr.base_ref {
+        return Ok(None);
+    }
+    Ok(Some(ResolvedMerge { task_id: t.id }))
 }
 
 /// Organization `org`'s unfinished tasks in its projects bound to `repo`.
@@ -292,10 +337,12 @@ pub(crate) async fn close_merged(
     actor: &Caller,
     prs: Vec<MergedPr>,
     dry_run: bool,
+    merge_source: &'static str,
 ) -> UaResult<Value> {
     let considered = prs.len();
     let rules = Rules::of(hub.cfg());
     let org = actor.org_id.clone();
+    let (forge_prs, forge_rules) = (prs.clone(), rules.clone());
     let o = org.clone();
     let matches: Vec<Value> = hub
         .db()
@@ -311,6 +358,15 @@ pub(crate) async fn close_merged(
             }
             Ok(out)
         })
+        .await?;
+    // Resolve the forge links BEFORE any close runs: close_one replaces
+    // `evidence_ref` with the merge commit and clears `next_owner`, so a
+    // snapshot taken afterwards would lose the pull-request link (D4) and the
+    // warning recipients (D9) of the very tasks this pass closes.
+    let (o2, prs2) = (org.clone(), forge_prs.clone());
+    let resolved: Vec<Option<ResolvedMerge>> = hub
+        .db()
+        .read_async(move |c| prs2.iter().map(|pr| resolve_merge_task(c, &o2, pr, &forge_rules)).collect())
         .await?;
     let (mut ambiguous, mut blocked, mut would_close, mut closed, mut skipped) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -372,6 +428,102 @@ pub(crate) async fn close_merged(
             })
             .await?;
     }
+    // Pull requests merged on the forge: the task snapshot is the one taken
+    // before the close loop; the merge row is written for every resolved merge
+    // whether or not a handoff links, and the cited sealed binding is frozen
+    // when it still stands (task #3221, docs/artifact-handoff.md).
+    let mut forge_merges: Vec<Value> = Vec::new();
+    let ledger_actor = ua_store::ledger::LedgerActor::of(actor);
+    for (pr, r) in forge_prs.iter().zip(resolved.iter()) {
+        let Some(r) = r else { continue };
+        let task = r.task_id;
+        let head = pr.head_sha.clone().unwrap_or_default();
+        if dry_run {
+            let (o, repo, h, merge) = (org.clone(), pr.repo.clone(), head.clone(), pr.merge_sha.clone());
+            let linked = hub
+                .db()
+                .read_async(move |c| handoff::forge_link_state(c, &o, task, &h, &repo, &merge))
+                .await?;
+            let mut entry = json!({
+                "repo": pr.repo, "pr": pr.number, "task_id": task,
+                "head": pr.head_sha, "merge_commit": pr.merge_sha,
+                "handoff_linked": linked, "dry_run": true,
+            });
+            if !linked {
+                entry["handoff_warning"] = json!(super::binding::UNLINKED_WARNING);
+            }
+            forge_merges.push(entry);
+            continue;
+        }
+        let (o, repo, h, merge, by) =
+            (org.clone(), pr.repo.clone(), head.clone(), pr.merge_sha.clone(), actor.label.clone());
+        let (number, base_ref) = (pr.number, pr.base_ref.clone().unwrap_or_default());
+        let (cfg_check, actor_check) = (hub.cfg().clone(), actor.clone());
+        let outcome = ua_store::ledger::scope_actor(
+            ledger_actor.clone(),
+            hub.db().write_async(move |tx| {
+                if ua_org::authz::ordinary_person(&actor_check)
+                    && !ua_org::authz::holds_org_operator(tx, &cfg_check, &actor_check, &o)?
+                {
+                    return Err(UaError::denied(
+                        "operator_required",
+                        "queue_close_merged with dry_run=false is for a lifecycle operator or a human; a dry run is open to all",
+                    ));
+                }
+                handoff::record_forge_merge(
+                    tx,
+                    task,
+                    &handoff::ForgeMerge {
+                        org: &o,
+                        repo: &repo,
+                        pr: number,
+                        head: &h,
+                        merge_commit: &merge,
+                        base_ref: &base_ref,
+                        merge_source,
+                        by: &by,
+                        now: &ua_core::time::now(),
+                    },
+                )
+            }),
+        )
+        .await;
+        let mut entry = json!({
+            "repo": pr.repo, "pr": pr.number, "task_id": task,
+            "head": pr.head_sha, "merge_commit": pr.merge_sha,
+        });
+        match outcome {
+            Ok(out) => {
+                entry["handoff_linked"] = json!(out.linked);
+                entry["recorded"] = json!(out.recorded);
+                if !out.linked {
+                    entry["handoff_warning"] = json!(super::binding::UNLINKED_WARNING);
+                    // Stamp the notice for this pull request only. One task can
+                    // match two merged pull requests in the same pass.
+                    let number = pr.number;
+                    let repo = pr.repo.as_str();
+                    for bucket in [&mut closed, &mut skipped, &mut ambiguous, &mut blocked, &mut off_branch] {
+                        if let Some(row) = bucket.iter_mut().find(|row| {
+                            row["task_id"].as_i64() == Some(task)
+                                && row["repo"].as_str() == Some(repo)
+                                && row["pr"].as_u64() == Some(number)
+                        }) {
+                            row["handoff_warning"] = json!(super::binding::UNLINKED_WARNING);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if e.reason_code() == Some("operator_required") {
+                    return Err(e);
+                }
+                tracing::warn!(task_id = task, error = %e, "forge merge row not recorded");
+                entry["handoff_linked"] = json!(false);
+                entry["error"] = json!(e.to_string());
+            }
+        }
+        forge_merges.push(entry);
+    }
     let (notified, notice_errors) = if dry_run {
         (Vec::new(), Vec::new())
     } else {
@@ -384,6 +536,7 @@ pub(crate) async fn close_merged(
         "prs_considered": considered,
         "notified": notified,
         "notice_errors": notice_errors,
+        "forge_merges": forge_merges,
         "would_close": would_close,
         "closed": closed,
         "skipped": skipped,
@@ -454,8 +607,11 @@ fn notice_body(m: &Value) -> String {
         m["merge_sha"].as_str().unwrap_or_default(),
     );
     if m["outcome"] == "close" {
-        return format!(
-            "PR {url}, task #{id} merged as {sha}. The hub closed the task with the merge commit as its evidence."
+        return with_handoff_warning(
+            m,
+            format!(
+                "PR {url}, task #{id} merged as {sha}. The hub closed the task with the merge commit as its evidence."
+            ),
         );
     }
     if m["outcome"] == "merged_to_non_default" {
@@ -465,14 +621,25 @@ fn notice_body(m: &Value) -> String {
             m["base_ref"].as_str().unwrap_or("an unknown branch"),
             m["merge_branch"].as_str().unwrap_or("unknown"),
         );
-        return format!(
-            "PR {url} merged into {base} as {sha}, not the merge branch {want}. Task #{id} stays open until its work lands on {want}."
+        return with_handoff_warning(
+            m,
+            format!(
+                "PR {url} merged into {base} as {sha}, not the merge branch {want}. Task #{id} stays open until its work lands on {want}."
+            ),
         );
     }
     let mut body = format!("PR {url}, task #{id} merged as {sha}. Close the task once its proof is in.");
     if let Some(reason) = m["reason"].as_str().filter(|r| !r.trim().is_empty()) {
         let reason: String = reason.chars().take(300).collect();
         body.push_str(&format!(" It was not closed on merge: {reason}."));
+    }
+    with_handoff_warning(m, body)
+}
+
+fn with_handoff_warning(m: &Value, mut body: String) -> String {
+    if let Some(warning) = m["handoff_warning"].as_str().filter(|s| !s.is_empty()) {
+        body.push(' ');
+        body.push_str(warning);
     }
     body
 }
@@ -627,7 +794,7 @@ pub(crate) async fn queue_close_merged(ctx: ToolCtx, a: CloseMergedArgs) -> UaRe
             "queue_close_merged with dry_run=false is for a lifecycle operator or a human; a dry run is open to all",
         ));
     }
-    let mut out = close_merged(&ctx.hub, &ctx.caller, prs, dry_run).await?;
+    let mut out = close_merged(&ctx.hub, &ctx.caller, prs, dry_run, "queue").await?;
     out["not_merged_or_failed"] = json!(lookups);
     out["truncated"] = json!(truncated);
     Ok(out)
@@ -644,6 +811,7 @@ pub(crate) fn merged_from_api(repo: &str, pr: &Value) -> Option<MergedPr> {
         repo: repo.to_ascii_lowercase(),
         number,
         merge_sha: full_sha(pr["merge_commit_sha"].as_str()?)?,
+        head_sha: pr["head"]["sha"].as_str().and_then(full_sha),
         head_ref: pr["head"]["ref"].as_str().map(str::to_string),
         base_ref: pr["base"]["ref"].as_str().map(str::to_string),
         default_branch: pr["base"]["repo"]["default_branch"].as_str().map(str::to_string),
