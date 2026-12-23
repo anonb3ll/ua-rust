@@ -19,6 +19,7 @@ pub struct Hub {
 struct HubInner {
     cfg: Config,
     db: Db,
+    profiles: Arc<ua_core::ProfileCatalog>,
     ci: Arc<dyn CiVerifier>,
     webhook_scan: Arc<WebhookScan>,
     ledger_status: Arc<RwLock<Option<LedgerStatus>>>,
@@ -209,8 +210,9 @@ impl Hub {
     /// directly, the one audited bypass.
     pub fn open_with(cfg: Config, allow_newer: bool) -> anyhow::Result<Self> {
         ua_store::identity::refuse_opening_rehearsal(&cfg.db_path())?;
+        let profiles = Self::compile_profiles(&cfg)?;
         let db = open_db(&cfg.db_path(), &crate::schema_parts(), allow_newer, None)?;
-        Ok(Self::new(cfg, db))
+        Ok(Self::from_parts(cfg, db, profiles))
     }
 
     /// The open for the process that serves the database (`ua serve`, or a
@@ -229,26 +231,107 @@ impl Hub {
         // (`docs/identity-migration.md`, section 5). Checked read-only, before
         // any part is applied.
         ua_store::identity::refuse_serving_rehearsal(&cfg.db_path())?;
+        let profiles = Self::compile_profiles(&cfg)?;
         let db = open_db(&cfg.db_path(), &crate::schema_parts(), false, Some(serving))?;
-        Ok(Self::new(cfg, db).serving())
+        Ok(Self::from_parts(cfg, db, profiles).serving())
     }
 
     /// An in-memory hub for tests. It stands for a serving hub: it checks
     /// the webhook secrets for sharing, as [`Hub::open_serving`] does.
     pub fn in_memory(cfg: Config) -> anyhow::Result<Self> {
+        let profiles = Self::compile_profiles(&cfg)?;
         let db = Db::open_in_memory(&crate::schema_parts())?;
-        Ok(Self::new(cfg, db).serving())
+        Ok(Self::from_parts(cfg, db, profiles).serving())
+    }
+
+    fn compile_profiles(cfg: &Config) -> anyhow::Result<Arc<ua_core::ProfileCatalog>> {
+        cfg.check_profiles()?;
+        let universe = crate::tool_universe(crate::builtin_registry_shared());
+        let catalog = ua_core::ProfileCatalog::compile(&cfg.profile_definitions, universe)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        Ok(Arc::new(catalog))
+    }
+
+    fn from_parts(cfg: Config, db: Db, profiles: Arc<ua_core::ProfileCatalog>) -> Self {
+        crate::families::memory::remote::install_http_embedder_factory();
+        let ci = Arc::new(GitHubCiVerifier::new(cfg.clone(), db.clone()));
+        let webhook_scan = WebhookScan::new(cfg.clone(), db.clone());
+        let ledger_status = Arc::new(RwLock::new(None));
+        Self { inner: Arc::new(HubInner { cfg, db, profiles, ci, webhook_scan, ledger_status }) }
     }
 
     /// A hub over `db`. It does not serve GitHub deliveries: its webhook
     /// sharing check has not run, so every webhook route is refused
     /// ([`Hub::webhook_route_shared`]).
     pub fn new(cfg: Config, db: Db) -> Self {
-        crate::families::memory::remote::install_http_embedder_factory();
-        let ci = Arc::new(GitHubCiVerifier::new(cfg.clone(), db.clone()));
-        let webhook_scan = WebhookScan::new(cfg.clone(), db.clone());
-        let ledger_status = Arc::new(RwLock::new(None));
-        Self { inner: Arc::new(HubInner { cfg, db, ci, webhook_scan, ledger_status }) }
+        let profiles = Self::compile_profiles(&cfg).expect("invalid profile configuration");
+        Self::from_parts(cfg, db, profiles)
+    }
+
+    /// Compiled profile catalog (10 built-ins + `[profile_definitions.<name>]`).
+    pub fn profile_catalog(&self) -> &ua_core::ProfileCatalog {
+        &self.inner.profiles
+    }
+
+    /// Resolve one profile id in the default organization's compiled catalog.
+    pub fn resolve_profile(&self, id: &ua_core::Profile) -> Option<&ua_core::ResolvedProfile> {
+        self.inner.profiles.resolve(id)
+    }
+
+    /// Resolve one profile id for organization `org_id` (default org sees
+    /// `[profile_definitions]`; non-default orgs see only the 10 compiled
+    /// built-ins).
+    pub fn resolve_profile_for_org(
+        &self,
+        org_id: &str,
+        id: &ua_core::Profile,
+    ) -> Option<&ua_core::ResolvedProfile> {
+        self.inner.profiles.resolve_for_org(org_id, id)
+    }
+
+    /// Whether `caller`'s effective profile (after org scoping, policy overlay,
+    /// and any incomparable-subset intersection) allows `tool` (fail closed if
+    /// unknown or policy unavailable).
+    pub fn allows_tool(&self, caller: &ua_core::Caller, tool: &str) -> bool {
+        if !caller.enforce_profile {
+            return true;
+        }
+        match crate::registry::resolve_effective(self, caller) {
+            crate::registry::EffectiveProfile::Resolved { resolved, .. } => resolved.allows_tool(tool),
+            crate::registry::EffectiveProfile::PolicyUnavailable(_)
+            | crate::registry::EffectiveProfile::UnknownProfile(_) => false,
+        }
+    }
+
+    /// Whether `caller`'s effective profile allows `action` on consolidated
+    /// `tool` (fail closed if unknown or policy unavailable).
+    pub fn allows_action(&self, caller: &ua_core::Caller, tool: &str, action: &str) -> bool {
+        if !caller.enforce_profile {
+            return true;
+        }
+        match crate::registry::resolve_effective(self, caller) {
+            crate::registry::EffectiveProfile::Resolved { resolved, .. } => {
+                resolved.allows_action(tool, action, self.inner.profiles.universe())
+            }
+            crate::registry::EffectiveProfile::PolicyUnavailable(_)
+            | crate::registry::EffectiveProfile::UnknownProfile(_) => false,
+        }
+    }
+
+    /// Whether `caller`'s effective profile may reach `standalone` directly or
+    /// via an allowed consolidated manager action (fail closed if unknown or
+    /// policy unavailable).
+    pub fn allows_routed(&self, caller: &ua_core::Caller, standalone: &str) -> bool {
+        if !caller.enforce_profile {
+            return true;
+        }
+        match crate::registry::resolve_effective(self, caller) {
+            crate::registry::EffectiveProfile::Resolved { resolved, .. } => {
+                resolved.allows_routed(standalone)
+            }
+            crate::registry::EffectiveProfile::PolicyUnavailable(_)
+            | crate::registry::EffectiveProfile::UnknownProfile(_) => false,
+        }
     }
 
     /// Mark this hub as the one serving deliveries: check the webhook
@@ -263,7 +346,8 @@ impl Hub {
         let (cfg, db) = (self.inner.cfg.clone(), self.inner.db.clone());
         let webhook_scan = self.inner.webhook_scan.clone();
         let ledger_status = self.inner.ledger_status.clone();
-        Self { inner: Arc::new(HubInner { cfg, db, ci, webhook_scan, ledger_status }) }
+        let profiles = self.inner.profiles.clone();
+        Self { inner: Arc::new(HubInner { cfg, db, ci, webhook_scan, ledger_status, profiles }) }
     }
 
     /// Keep the outcome of a full ledger verify (`ua_store::ledger::verify`)

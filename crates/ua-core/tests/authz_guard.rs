@@ -57,7 +57,7 @@ const BASELINE: &[(&str, &str, usize)] = &[
     ("ua-tools", "actor_kind_check", 22),
     ("ua-tools", "config_identity_read", 4),
     ("ua-tools", "operator_fn_def", 2),
-    ("ua-tools", "profile_check", 13),
+    ("ua-tools", "profile_check", 4),
 ];
 
 const CATEGORIES: &[&str] = &[

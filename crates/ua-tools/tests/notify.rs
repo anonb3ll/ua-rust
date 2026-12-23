@@ -264,7 +264,7 @@ async fn notify_keeps_the_profile_gate() {
     let reg = builtin_registry();
     for profile in [Profile::Developer, Profile::Reviewer] {
         let err = reg
-            .call(&hub, &caller("builder-1", profile), "notify", json!({ "message": "hi" }))
+            .call(&hub, &caller("builder-1", profile.clone()), "notify", json!({ "message": "hi" }))
             .await
             .unwrap_err();
         assert_eq!(err.code(), "denied", "{profile}");

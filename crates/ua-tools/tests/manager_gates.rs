@@ -1076,7 +1076,7 @@ async fn every_door_is_held_to_its_targets_gates() {
         let e = env(None, |_| {});
         for p in Profile::ALL.into_iter().filter(|p| p.assignable()) {
             if p.allows_tool(d.tool) && !p.allows_routed(d.target) {
-                let err = e.call(&agent("x-1", p), d.tool, args.clone()).await.unwrap_err();
+                let err = e.call(&agent("x-1", p.clone()), d.tool, args.clone()).await.unwrap_err();
                 assert_eq!(reason(&err), "profile_denied", "{} as {p}: {err}", d.tool);
             }
         }

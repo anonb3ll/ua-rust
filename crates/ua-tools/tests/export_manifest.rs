@@ -452,7 +452,7 @@ async fn only_coordinators_export_or_compare_manifests() {
     }
     let compare_args = json!({"left": {"manifest_version": 2}, "right": {"manifest_version": 2}});
     for p in [Profile::Developer, Profile::Lead, Profile::Reviewer] {
-        let who = caller("someone-1", p);
+        let who = caller("someone-1", p.clone());
         let err = reg.call(&e.hub, &who, "export_migration_manifest", json!({})).await.unwrap_err();
         assert_eq!(err.code(), "denied", "{p}: {err}");
         let err =
@@ -463,7 +463,7 @@ async fn only_coordinators_export_or_compare_manifests() {
     // but its manifest and compare actions are not a way around the deny list.
     let dev = caller("builder-2", Profile::Developer);
     for p in [Profile::Developer, Profile::Lead] {
-        let who = caller("someone-2", p);
+        let who = caller("someone-2", p.clone());
         for (action, params) in [("manifest", json!({})), ("compare", compare_args.clone())] {
             let err = reg
                 .call(&e.hub, &who, "export_data", json!({"action": action, "params": params}))

@@ -183,10 +183,14 @@ async fn ingest_status(ctx: ToolCtx, a: IngestStatusArgs) -> UaResult<Value> {
     if !a.mark {
         return ctx.hub.db().read_async(move |conn| classify(&v, conn, &p)).await;
     }
-    if ctx.caller.profile == ua_core::Profile::Research {
+    let can_mark = ctx.resolved_profile().is_some_and(|p| p.constraints.vault_ingest_mark);
+    if !can_mark {
         return Err(UaError::denied(
             "profile_denied",
-            "the research profile cannot mark vault ingest status; read-only checks remain allowed",
+            format!(
+                "profile {} cannot mark vault ingest status (vault_ingest_mark = false); read-only checks remain allowed",
+                ctx.caller.profile
+            ),
         ));
     }
     let agent = attributed_agent(&ctx.caller, a.agent.as_deref())?

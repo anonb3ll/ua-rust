@@ -484,7 +484,7 @@ impl Resolvers<'_> {
     /// May the caller's profile use `tool`? A doc claim checks a note only
     /// for a caller that could read it itself.
     fn profile_allows(&self, tool: &str) -> bool {
-        !self.ctx.caller.enforce_profile || self.ctx.caller.profile.allows_tool(tool)
+        self.ctx.allows_tool(tool)
     }
 
     async fn doc(&mut self, claim: &Claim) -> Outcome {

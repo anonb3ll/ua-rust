@@ -230,6 +230,10 @@ pub struct Config {
     /// Identity label → default profile name. Unlisted identities get `developer`.
     /// Legacy profile names are accepted and rewritten to the current name.
     pub profiles: BTreeMap<String, String>,
+    /// User-defined session profiles (`[profile_definitions.<name>]`, TOML only,
+    /// `docs/profiles.md`, task `#2743`).
+    #[serde(default)]
+    pub profile_definitions: BTreeMap<String, crate::profiles::ProfileDef>,
     /// Per-agent workspace overrides: label → root (or `"deny"`).
     pub agent_workspaces: BTreeMap<String, String>,
     /// Embedding model for semantic memory search (needs the `embeddings` feature).
@@ -1153,6 +1157,7 @@ impl Default for Config {
             revoked_agents: Vec::new(),
             agent_scopes: BTreeMap::new(),
             profiles: BTreeMap::new(),
+            profile_definitions: BTreeMap::new(),
             agent_workspaces: BTreeMap::new(),
             embed_model: "BAAI/bge-small-en-v1.5".into(),
             memory: MemoryConfig::default(),
@@ -1472,20 +1477,38 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Refuse a profile no identity may be given (`acp-session`, which only a
-    /// verified session credential runs under) in `profiles` or
-    /// `oauth_profile`.
+    /// Validate `[profile_definitions.<name>]` syntax/DAG/reservations and
+    /// refuse `acp-session` or unknown profile names in `profiles` or
+    /// `oauth_profile` (`docs/profiles.md` §2.3-2.4, task `#2743`).
     pub fn check_profiles(&self) -> anyhow::Result<()> {
+        crate::ProfileCatalog::check_definitions_syntax(&self.profile_definitions)
+            .map_err(|e| anyhow::anyhow!(e))?;
         let reserved = |name: &str| name.trim().parse::<crate::Profile>().is_ok_and(|p| !p.assignable());
+        let known_assignable = |name: &str| {
+            let trimmed = name.trim();
+            trimmed.parse::<crate::Profile>().is_ok_and(|p| p.assignable())
+                || self.profile_definitions.contains_key(trimmed)
+        };
         if reserved(&self.oauth_profile) {
             anyhow::bail!(
                 "oauth_profile = {:?}: that profile is reserved for session credentials and cannot be configured",
                 self.oauth_profile
             );
         }
+        if !known_assignable(&self.oauth_profile) {
+            anyhow::bail!(
+                "oauth_profile = {:?}: unknown profile (define it under [profile_definitions.<name>] or use a built-in profile)",
+                self.oauth_profile
+            );
+        }
         if let Some((label, p)) = self.profiles.iter().find(|(_, p)| reserved(p)) {
             anyhow::bail!(
                 "profiles.{label} = {p:?}: that profile is reserved for session credentials and cannot be configured"
+            );
+        }
+        if let Some((label, p)) = self.profiles.iter().find(|(_, p)| !known_assignable(p)) {
+            anyhow::bail!(
+                "profiles.{label} = {p:?}: unknown profile (define it under [profile_definitions.<name>] or use a built-in profile)"
             );
         }
         Ok(())
@@ -1750,6 +1773,7 @@ impl Config {
                     .ignore(&[
                         "config",
                         "mcp_servers",
+                        "profile_definitions",
                         "slack_identities",
                         "embed_api_key",
                         "sync_guard",
@@ -1981,7 +2005,11 @@ impl Config {
     /// caller would otherwise fall back to the broad `developer` default, so
     /// OAuth credentials, whose identity is meant to be narrowed, require it.
     pub fn explicit_profile(&self, label: &str) -> Option<crate::Profile> {
-        self.profiles.get(label).and_then(|p| p.parse::<crate::Profile>().ok()).filter(|p| p.assignable())
+        let raw = self.profiles.get(label)?.trim();
+        if let Ok(p) = raw.parse::<crate::Profile>() {
+            return p.assignable().then_some(p);
+        }
+        self.profile_definitions.contains_key(raw).then(|| crate::Profile::Custom(raw.to_string()))
     }
 
     /// The identities allowed to run lifecycle operator actions:

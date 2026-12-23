@@ -281,27 +281,19 @@ fn admit(state: &AppState, caller: &Caller, scope: &EventScope) -> Result<Admiss
             Some(_) => return Err("organization_suspended"),
         }
     }
-    let loaded = state.hub.cfg().policy_file.as_deref().map(policy::load);
-    let mut profile = caller.profile;
-    if let Some(Ok(p)) = &loaded
-        && caller.enforce_profile
-        && ua_tools::people::agent(caller)
-    {
-        let code_default = ua_tools::sessions::default_profile(&state.hub, &caller.org_id, &caller.label);
-        let tools = state.registry.all().map(|t| t.name);
-        if let Some(overlay) = policy::overlay_profile(p, &caller.label, code_default, tools)
-            && profile.rank() > overlay.rank()
-        {
-            profile = overlay;
-        }
-    }
-    if caller.enforce_profile && !profile.allows_tool(TOOL) {
+    let (caller, eff_resolved, loaded_policy) =
+        match ua_tools::registry::resolve_effective(&state.hub, caller) {
+            ua_tools::registry::EffectiveProfile::Resolved { caller, resolved, loaded_policy } => {
+                (caller, resolved, loaded_policy)
+            }
+            ua_tools::registry::EffectiveProfile::UnknownProfile(_) => return Err("profile_denied"),
+            ua_tools::registry::EffectiveProfile::PolicyUnavailable(_) => return Err("policy_unavailable"),
+        };
+    if caller.enforce_profile && !eff_resolved.allows_tool(TOOL) {
         return Err("profile_denied");
     }
-    let Some(loaded) = loaded else { return Ok(Admission::Allowed) };
-    let policy = loaded.map_err(|_| "policy_unavailable")?;
+    let Some(policy) = loaded_policy else { return Ok(Admission::Allowed) };
     let policy = without_throttles(&policy);
-    let caller = Caller { profile, ..caller.clone() };
     let args = scope.admission_args();
     let verdict = state
         .hub

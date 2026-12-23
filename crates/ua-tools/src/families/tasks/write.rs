@@ -5,7 +5,7 @@ use rusqlite::{OptionalExtension, params, params_from_iter};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use ua_core::{Profile, UaError, UaResult};
+use ua_core::{UaError, UaResult};
 
 use super::*;
 use crate::families::{agents, governance};
@@ -507,6 +507,7 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
     let key =
         check_idempotency_key(a.idempotency_key.as_deref())?.map(|k| caller_scoped_key(&ctx.caller, &k));
     let caller = ctx.caller.clone();
+    let can_edit_other_claims = ctx.resolved_profile().is_some_and(|p| p.constraints.task_edit_other_claims);
     let org = caller.org_id.clone();
     let cfg = ctx.hub.cfg().clone();
     let identity = if is_verified(&caller) {
@@ -584,12 +585,13 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
                          expired claim may be released"
                     )));
                 }
-                if caller.profile == Profile::Reviewer && !(a.release_claim && claim_expired) {
+                if !can_edit_other_claims && !(a.release_claim && claim_expired) {
                     return Err(UaError::denied(
                         "reviewer_claimed_task",
                         format!(
-                            "task {id} is claimed by {holder:?}; the reviewer profile may not update another agent's claimed \
-                             task. Groom unclaimed or self-claimed tasks, or ask the claimant"
+                            "task {id} is claimed by {holder:?}; profile {} may not update another agent's claimed \
+                             task (task_edit_other_claims = false). Groom unclaimed or self-claimed tasks, or ask the claimant",
+                            caller.profile
                         ),
                     ));
                 }

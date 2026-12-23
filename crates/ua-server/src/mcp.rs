@@ -208,8 +208,10 @@ impl UaMcp {
     async fn visible_tool_names(&self, ctx: &RequestContext<RoleServer>) -> BTreeSet<&'static str> {
         let caller = self.caller(ctx);
         let registry = &self.state.registry;
-        grant::scope(self.grant(ctx), async { registry.visible_to(&caller).map(|def| def.name).collect() })
-            .await
+        grant::scope(self.grant(ctx), async {
+            registry.visible_to(&self.state.hub, &caller).into_iter().map(|def| def.name).collect()
+        })
+        .await
     }
 
     /// Re-check the single-organization policy for a live stdio session so
@@ -499,9 +501,10 @@ impl ServerHandler for UaMcp {
         self.ensure_stdio_allowed().await?;
         let caller = self.caller(&ctx);
         let registry = &self.state.registry;
-        let tools =
-            grant::scope(self.grant(&ctx), async { registry.visible_to(&caller).map(to_mcp_tool).collect() })
-                .await;
+        let tools = grant::scope(self.grant(&ctx), async {
+            registry.visible_to(&self.state.hub, &caller).into_iter().map(to_mcp_tool).collect()
+        })
+        .await;
         Ok(ListToolsResult::with_all_items(tools))
     }
 

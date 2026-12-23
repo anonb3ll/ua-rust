@@ -541,6 +541,64 @@ pub fn builtin_registry() -> Registry {
     r
 }
 
+/// Build the compiled [`ua_core::ToolUniverse`] from `reg`, [`BUILD_FEATURES`],
+/// and [`routes::MANAGERS`] for strict `[profile_definitions.<name>]`
+/// validation and capability subset containment (`docs/profiles.md`, task `#2743`).
+pub fn tool_universe(reg: &Registry) -> ua_core::ToolUniverse {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut registered_tools = BTreeSet::new();
+    let mut read_only_tools = BTreeSet::new();
+    let mut vault_tools = BTreeSet::new();
+    for t in reg.all() {
+        registered_tools.insert(t.name.to_string());
+        if t.read_only {
+            read_only_tools.insert(t.name.to_string());
+        }
+        if t.family == "vault" {
+            vault_tools.insert(t.name.to_string());
+        }
+    }
+    let compiled_out_tools: BTreeSet<String> = BUILD_FEATURES
+        .iter()
+        .filter(|f| !f.enabled)
+        .flat_map(|f| f.tools.iter().map(|s| (*s).to_string()))
+        .collect();
+
+    let mut managers = BTreeMap::new();
+    for m in routes::MANAGERS {
+        let mut spec = ua_core::ManagerSpec::default();
+        for &(act, target) in m.actions {
+            if target == routes::Target::Refused {
+                continue;
+            }
+            spec.canonical_actions.insert(act.to_string());
+            spec.spelling_to_canonical.insert(act.to_string(), act.to_string());
+            if let routes::Target::Standalone(st) = target {
+                spec.canonical_to_standalone.insert(act.to_string(), st.to_string());
+                spec.spelling_to_canonical.insert(st.to_string(), act.to_string());
+            }
+        }
+        for &(alias, to) in m.aliases {
+            if spec.canonical_actions.contains(to) {
+                spec.spelling_to_canonical.insert(alias.to_string(), to.to_string());
+            }
+        }
+        for (_, list) in ua_core::Profile::action_lists() {
+            for spelling in list {
+                if let Some((canon, target)) = m.resolve(spelling)
+                    && target != routes::Target::Refused
+                {
+                    spec.spelling_to_canonical.insert(spelling.clone(), canon.to_string());
+                }
+            }
+        }
+        managers.insert(m.tool.to_string(), spec);
+    }
+
+    ua_core::ToolUniverse { registered_tools, compiled_out_tools, read_only_tools, vault_tools, managers }
+}
+
 /// One optional Cargo feature of this build, as callers see it.
 #[derive(Debug, Clone, Copy)]
 pub struct BuildFeature {

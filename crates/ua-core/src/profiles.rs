@@ -1,49 +1,66 @@
-//! Session profiles: capability overlays that decide which tools a session sees.
+//! Session profiles: capability ceilings that decide which tools and manager
+//! actions a session may see and call (`docs/profiles.md`, task `#2743`).
 //!
-//! A profile is not an identity. It is bound to the verified identity plus the
-//! client session, and is chosen by the hub, never by prompt text. Deny-list
-//! profiles (`developer`, `lead`, `reviewer`) keep new tools reachable until
-//! someone denies them; allow-list profiles (`research`, `operator`, `public`,
-//! the remote profiles) cannot be widened by registering a new tool.
+//! A profile is never an authority (hub owner, `org_owner`, approver, lifecycle
+//! operator, or auditor): authority comes exclusively from verified identity,
+//! organization memberships, and explicit grants in `ua-org`.
 //!
-//! The tool lists are data (`profiles.json`), carried over from the original
-//! implementation so the contracts match.
-//!
-//! Profile names are capability tiers. The original implementation used other
-//! names for five of them; those names are accepted as aliases wherever a
-//! profile name is parsed (see [`Profile::LEGACY_ALIASES`]), and every output
-//! uses the current name.
+//! Built-in profiles (`profiles.json`) remain compiled defaults that a
+//! deployment can keep, override, or supplement via `[profile_definitions.<name>]`
+//! in `config.toml` (Slice 1) and tenant-scoped SQLite rows in Slice 2.
+//! Narrowing checks (`profile_activate`, policy `profile_defaults` overlays)
+//! enforce exact capability subset containment (tools, actions, and constraints)
+//! rather than a linear integer rank.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::LazyLock;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+/// Queue mutation actions on `coordination_manage` excluded from built-in
+/// `operator` (retiring the hardcoded `QUEUE_WRITER_PROFILES` check in
+/// `ua-tools/src/families/continuity/queue.rs` with zero `profiles.json` edits).
+const OPERATOR_DENIED_COORD_ACTIONS: &[&str] = &["queue_park", "queue_fold", "queue_unpark"];
+
+/// Session profile identifier: one of the 10 compiled built-in profiles or a
+/// validated user-defined slug (`Profile::Custom(slug)`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Profile {
     Developer,
     /// The developer surface plus review and verification tools.
-    #[serde(alias = "cto")]
     Lead,
     /// Reads and reviews; cannot write files, claim work or delegate.
-    #[serde(alias = "steward")]
     Reviewer,
-    /// Every tool; the identity that holds config authority.
-    #[serde(alias = "chief-of-staff")]
+    /// Every tool; the built-in unrestricted profile.
     Coordinator,
     Operator,
     Research,
     Public,
     /// A remote assistant: memory reads, messages and task listing.
-    #[serde(alias = "cloud-assistant")]
     RemoteAssistant,
     /// The remote assistant surface plus vault access confined to `Wiki/`.
-    #[serde(alias = "cloud-vault-steward")]
     RemoteVaultCurator,
     AcpSession,
+    /// User-defined session profile loaded from configuration (`#2743`).
+    Custom(String),
+}
+
+/// Alias naming a profile identifier (`docs/profiles.md` §8).
+pub type ProfileId = Profile;
+
+impl Serialize for Profile {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Profile {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Profile::parse_id(&raw).map_err(serde::de::Error::custom)
+    }
 }
 
 impl Profile {
@@ -70,7 +87,7 @@ impl Profile {
         ("cloud-vault-steward", Profile::RemoteVaultCurator),
     ];
 
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Profile::Developer => "developer",
             Profile::Lead => "lead",
@@ -82,19 +99,86 @@ impl Profile {
             Profile::RemoteAssistant => "remote-assistant",
             Profile::RemoteVaultCurator => "remote-vault-curator",
             Profile::AcpSession => "acp-session",
+            Profile::Custom(name) => name.as_str(),
         }
+    }
+
+    /// True iff this is the hub-internal reserved `acp-session` profile.
+    pub fn is_acp_session(&self) -> bool {
+        matches!(self, Profile::AcpSession)
+    }
+
+    /// True iff this is one of the 10 compiled built-in profiles.
+    pub fn is_builtin(&self) -> bool {
+        !matches!(self, Profile::Custom(_))
+    }
+
+    /// True iff `name` is one of the 5 reserved legacy compatibility aliases.
+    pub fn is_legacy_alias_name(name: &str) -> bool {
+        Self::LEGACY_ALIASES.iter().any(|(alias, _)| *alias == name)
+    }
+
+    /// Validate a user-defined profile slug (`docs/profiles.md` §5):
+    /// `^[a-z][a-z0-9-]{1,47}$`, no trailing hyphen, no consecutive hyphens.
+    pub fn validate_slug(name: &str) -> Result<(), String> {
+        let bytes = name.as_bytes();
+        if bytes.len() < 2 || bytes.len() > 48 {
+            return Err(format!("profile name {name:?} must be 2..=48 characters"));
+        }
+        if !bytes[0].is_ascii_lowercase() {
+            return Err(format!("profile name {name:?} must start with a lowercase ASCII letter"));
+        }
+        if bytes[bytes.len() - 1] == b'-' {
+            return Err(format!("profile name {name:?} must not end with '-'"));
+        }
+        let mut prev_dash = false;
+        for &b in bytes {
+            if !(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+                return Err(format!(
+                    "profile name {name:?} may contain only lowercase ASCII letters, digits, and '-'"
+                ));
+            }
+            if b == b'-' && prev_dash {
+                return Err(format!("profile name {name:?} must not contain consecutive '--'"));
+            }
+            prev_dash = b == b'-';
+        }
+        Ok(())
+    }
+
+    /// Parse any built-in name, legacy alias, or valid user-defined slug into a
+    /// [`ProfileId`]. Does not verify whether a custom slug exists in a
+    /// deployment's [`ProfileCatalog`].
+    pub fn parse_id(name: &str) -> Result<ProfileId, String> {
+        if let Ok(builtin) = name.parse::<Profile>() {
+            return Ok(builtin);
+        }
+        Self::validate_slug(name)?;
+        Ok(Profile::Custom(name.to_string()))
+    }
+
+    /// Parse any assignable built-in, legacy alias, or valid custom slug
+    /// (refuses `acp-session`).
+    pub fn parse_assignable_id(name: &str) -> Result<ProfileId, String> {
+        let p = Self::parse_id(name)?;
+        if !p.assignable() {
+            return Err(format!(
+                "profile {p} is reserved for session credentials and cannot be activated or configured"
+            ));
+        }
+        Ok(p)
     }
 
     /// Whether the profile may be assigned to an identity: activated with
     /// `profile_activate`, named in `profiles`, `oauth_profile` or a policy
     /// `profile_defaults` / overlay entry. `acp-session` is not: only a
     /// verified session credential runs under it, and only with its grant.
-    pub fn assignable(self) -> bool {
-        self != Profile::AcpSession
+    pub fn assignable(&self) -> bool {
+        !self.is_acp_session()
     }
 
-    /// Parse `name` as a profile an identity may be given (see
-    /// [`Profile::assignable`]).
+    /// Parse `name` as an assignable compiled built-in profile (built-ins +
+    /// legacy aliases only).
     pub fn parse_assignable(name: &str) -> Result<Profile, String> {
         let p: Profile = name.parse()?;
         if !p.assignable() {
@@ -110,8 +194,8 @@ impl Profile {
     /// `acp-session` (session credentials only) and `operator` (hub-owner
     /// `[profiles]` config only, never assignable through `orgs.allowed_profiles`
     /// or `org_memberships.profile`).
-    pub fn org_assignable(self) -> bool {
-        self.assignable() && self != Profile::Operator
+    pub fn org_assignable(&self) -> bool {
+        self.assignable() && *self != Profile::Operator
     }
 
     /// Parse `name` as a profile an organization, member, office, or seat may
@@ -127,41 +211,55 @@ impl Profile {
     }
 
     /// The legacy alias of this profile, if it had another name.
-    pub fn legacy_alias(self) -> Option<&'static str> {
-        Self::LEGACY_ALIASES.iter().find(|(_, p)| *p == self).map(|(n, _)| *n)
+    pub fn legacy_alias(&self) -> Option<&'static str> {
+        Self::LEGACY_ALIASES.iter().find(|(_, p)| p == self).map(|(n, _)| *n)
     }
 
-    /// The current name for `name` when it is a profile name or a legacy
-    /// alias, else `None`.
+    /// The current name for `name` when it is a built-in profile name or a
+    /// legacy alias, else `None`.
     pub fn canonical_name(name: &str) -> Option<&'static str> {
-        name.parse::<Profile>().ok().map(Profile::as_str)
+        name.parse::<Profile>().ok().map(|p| match p {
+            Profile::Developer => "developer",
+            Profile::Lead => "lead",
+            Profile::Reviewer => "reviewer",
+            Profile::Coordinator => "coordinator",
+            Profile::Operator => "operator",
+            Profile::Research => "research",
+            Profile::Public => "public",
+            Profile::RemoteAssistant => "remote-assistant",
+            Profile::RemoteVaultCurator => "remote-vault-curator",
+            Profile::AcpSession => "acp-session",
+            Profile::Custom(_) => unreachable!(),
+        })
     }
 
-    /// Privilege rank used for activation: an agent may switch only to a
-    /// profile ranked no higher than its default. Humans may go higher.
-    pub fn rank(self) -> u8 {
+    /// Declarative built-in constraints for the 10 compiled defaults
+    /// (`docs/profiles.md` §3).
+    pub fn builtin_constraints(&self) -> ProfileConstraints {
         match self {
-            Profile::Public => 0,
-            Profile::RemoteAssistant => 1,
-            Profile::RemoteVaultCurator => 2,
-            Profile::Research => 3,
-            Profile::AcpSession => 3,
-            Profile::Operator => 4,
-            Profile::Reviewer => 5,
-            Profile::Developer => 6,
-            Profile::Lead => 7,
-            Profile::Coordinator => 8,
+            Profile::RemoteVaultCurator => ProfileConstraints {
+                vault_write_scope: VaultWriteScope::CuratedOnly,
+                ..ProfileConstraints::default()
+            },
+            Profile::Research => {
+                ProfileConstraints { vault_ingest_mark: false, ..ProfileConstraints::default() }
+            }
+            Profile::Reviewer => {
+                ProfileConstraints { task_edit_other_claims: false, ..ProfileConstraints::default() }
+            }
+            _ => ProfileConstraints::default(),
         }
     }
 
-    /// Whether the profile exposes `tool`.
-    pub fn allows_tool(self, tool: &str) -> bool {
+    /// Whether the compiled built-in profile exposes `tool`.
+    /// Custom profiles fail closed here — resolve them through [`ProfileCatalog`].
+    pub fn allows_tool(&self, tool: &str) -> bool {
         let s = &*SETS;
         match self {
             Profile::Coordinator => true,
             Profile::Developer => !s.developer_denied.contains(tool),
             Profile::Lead => s.lead_extra.contains(tool) || !s.developer_denied.contains(tool),
-            Profile::Reviewer => !s.reviewer_denied.contains(tool),
+            Profile::Reviewer => tool != "crew_intervene" && !s.reviewer_denied.contains(tool),
             Profile::Operator => s.operator_allowed.contains(tool),
             Profile::Research => s.research_allowed.contains(tool),
             Profile::Public => s.public_allowed.contains(tool),
@@ -170,12 +268,14 @@ impl Profile {
             // A session credential for one claimed ACP node item: a fixed
             // read/report set, narrowed further by the credential's grant.
             Profile::AcpSession => s.acp_session_allowed.contains(tool),
+            Profile::Custom(_) => false,
         }
     }
 
-    /// Whether the profile may run `action` of a consolidated `*_manage` tool.
-    /// Deny-list profiles may run every action of a tool they can see.
-    pub fn allows_action(self, tool: &str, action: &str) -> bool {
+    /// Whether the compiled built-in profile may run `action` of a consolidated
+    /// `*_manage` tool. Custom profiles fail closed here — resolve them through
+    /// [`ProfileCatalog`].
+    pub fn allows_action(&self, tool: &str, action: &str) -> bool {
         if !self.allows_tool(tool) {
             return false;
         }
@@ -189,16 +289,19 @@ impl Profile {
                 s.remote_assistant_actions.contains(action)
             }
             Profile::Public => false,
+            Profile::Operator => {
+                !(tool == "coordination_manage" && OPERATOR_DENIED_COORD_ACTIONS.contains(&action))
+            }
+            Profile::Custom(_) => false,
             _ => true,
         }
     }
 
-    /// Whether the profile may run, through a consolidated `*_manage` tool
-    /// it may call, an action whose handler is the standalone tool `tool`:
-    /// the profile exposes `tool`, or (for an allow-list profile) one of its
-    /// action lists names `tool`, which is how such a profile is granted a
-    /// manager action without the standalone tool.
-    pub fn allows_routed(self, tool: &str) -> bool {
+    /// Whether the compiled built-in profile may run, through a consolidated
+    /// `*_manage` tool it may call, an action whose handler is the standalone
+    /// tool `tool`. Custom profiles fail closed here — resolve them through
+    /// [`ProfileCatalog`].
+    pub fn allows_routed(&self, tool: &str) -> bool {
         if self.allows_tool(tool) {
             return true;
         }
@@ -262,9 +365,785 @@ impl FromStr for Profile {
         Profile::ALL
             .into_iter()
             .find(|p| p.as_str() == s)
-            .or_else(|| Profile::LEGACY_ALIASES.iter().find(|(n, _)| *n == s).map(|(_, p)| *p))
+            .or_else(|| Profile::LEGACY_ALIASES.iter().find(|(n, _)| *n == s).map(|(_, p)| p.clone()))
             .ok_or_else(|| format!("unknown profile {s:?}"))
     }
+}
+
+// ---------------------------------------------------------------------------
+// Declarative profile definitions & catalog (`docs/profiles.md`, #2743 Slice 1)
+
+/// Base tool selection mode for a standalone `[profile_definitions.<name>]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileMode {
+    AllowList,
+    DenyList,
+    AllowAll,
+}
+
+/// Declarative vault write confinement (`docs/profiles.md` §3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultWriteScope {
+    CuratedOnly,
+    #[default]
+    Unrestricted,
+}
+
+/// Partial constraints patch accepted in TOML (`[profile_definitions.<name>.constraints]`);
+/// omitted fields inherit from the parent under `extends` (or default when standalone).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileConstraintsPatch {
+    #[serde(default)]
+    pub vault_write_scope: Option<VaultWriteScope>,
+    #[serde(default)]
+    pub vault_ingest_mark: Option<bool>,
+    #[serde(default)]
+    pub task_edit_other_claims: Option<bool>,
+    #[serde(default)]
+    pub read_only_only: Option<bool>,
+}
+
+/// Resolved declarative behavioral constraints on a [`ResolvedProfile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileConstraints {
+    pub vault_write_scope: VaultWriteScope,
+    pub vault_ingest_mark: bool,
+    pub task_edit_other_claims: bool,
+    pub read_only_only: bool,
+}
+
+impl Default for ProfileConstraints {
+    fn default() -> Self {
+        Self {
+            vault_write_scope: VaultWriteScope::Unrestricted,
+            vault_ingest_mark: true,
+            task_edit_other_claims: true,
+            read_only_only: false,
+        }
+    }
+}
+
+impl ProfileConstraints {
+    fn apply_patch(self, patch: &ProfileConstraintsPatch) -> Self {
+        Self {
+            vault_write_scope: patch.vault_write_scope.unwrap_or(self.vault_write_scope),
+            vault_ingest_mark: patch.vault_ingest_mark.unwrap_or(self.vault_ingest_mark),
+            task_edit_other_claims: patch.task_edit_other_claims.unwrap_or(self.task_edit_other_claims),
+            read_only_only: patch.read_only_only.unwrap_or(self.read_only_only),
+        }
+    }
+
+    fn stricter(a: Self, b: Self) -> Self {
+        Self {
+            vault_write_scope: if a.vault_write_scope == VaultWriteScope::CuratedOnly
+                || b.vault_write_scope == VaultWriteScope::CuratedOnly
+            {
+                VaultWriteScope::CuratedOnly
+            } else {
+                VaultWriteScope::Unrestricted
+            },
+            vault_ingest_mark: a.vault_ingest_mark && b.vault_ingest_mark,
+            task_edit_other_claims: a.task_edit_other_claims && b.task_edit_other_claims,
+            read_only_only: a.read_only_only || b.read_only_only,
+        }
+    }
+
+    fn is_unrestricted(&self) -> bool {
+        self.vault_write_scope == VaultWriteScope::Unrestricted
+            && self.vault_ingest_mark
+            && self.task_edit_other_claims
+            && !self.read_only_only
+    }
+}
+
+/// Declarative user-defined session profile (`[profile_definitions.<name>]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileDef {
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub extends: Option<String>,
+    #[serde(default)]
+    pub mode: Option<ProfileMode>,
+    #[serde(default)]
+    pub allow_tools: Vec<String>,
+    #[serde(default)]
+    pub deny_tools: Vec<String>,
+    #[serde(default)]
+    pub allow_actions: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub constraints: ProfileConstraintsPatch,
+}
+
+/// Pure-data specification of one consolidated `*_manage` tool, built from
+/// `ua_tools::routes::MANAGERS` so `ua-core` stays independent of `ua-tools`.
+#[derive(Debug, Clone, Default)]
+pub struct ManagerSpec {
+    /// All non-`Refused` canonical action names accepted by this manager.
+    pub canonical_actions: BTreeSet<String>,
+    /// Mapping from any accepted raw action spelling / alias (including legacy
+    /// names like `plan_create` or `list`) to its canonical action name.
+    pub spelling_to_canonical: BTreeMap<String, String>,
+    /// Optional standalone tool routed to by each canonical action.
+    pub canonical_to_standalone: BTreeMap<String, String>,
+}
+
+impl ManagerSpec {
+    pub fn resolve_action(&self, raw: &str) -> Option<&str> {
+        let trimmed = raw.trim();
+        if let Some(c) = self.spelling_to_canonical.get(trimmed) {
+            return Some(c.as_str());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(c) = self.spelling_to_canonical.get(&lower) {
+            return Some(c.as_str());
+        }
+        if self.canonical_actions.contains(trimmed) {
+            return Some(self.canonical_actions.get(trimmed).unwrap().as_str());
+        }
+        if self.canonical_actions.contains(&lower) {
+            return Some(self.canonical_actions.get(&lower).unwrap().as_str());
+        }
+        None
+    }
+}
+
+/// Compiled tool registry universe supplied to [`ProfileCatalog::compile`].
+#[derive(Debug, Clone, Default)]
+pub struct ToolUniverse {
+    pub registered_tools: BTreeSet<String>,
+    pub compiled_out_tools: BTreeSet<String>,
+    pub read_only_tools: BTreeSet<String>,
+    pub vault_tools: BTreeSet<String>,
+    pub managers: BTreeMap<String, ManagerSpec>,
+}
+
+impl ToolUniverse {
+    pub fn knows_tool(&self, name: &str) -> bool {
+        self.registered_tools.contains(name) || self.compiled_out_tools.contains(name)
+    }
+}
+
+/// Immutable compiled capability set for one session profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedProfile {
+    pub id: ProfileId,
+    pub description: Option<String>,
+    pub builtin: bool,
+    /// Exact set of registered tools exposed to this profile.
+    pub effective_tools: BTreeSet<String>,
+    /// For every consolidated manager tool in `effective_tools`, the exact set
+    /// of allowed canonical action names.
+    pub manager_actions: BTreeMap<String, BTreeSet<String>>,
+    /// Standalone tools reachable via allowed `(manager, action)` routes.
+    pub routed_standalone: BTreeSet<String>,
+    /// Resolved declarative behavioral constraints.
+    pub constraints: ProfileConstraints,
+}
+
+impl ResolvedProfile {
+    pub fn allows_tool(&self, tool: &str) -> bool {
+        self.effective_tools.contains(tool)
+    }
+
+    pub fn allows_action(&self, tool: &str, action: &str, universe: &ToolUniverse) -> bool {
+        if !self.allows_tool(tool) {
+            return false;
+        }
+        let Some(spec) = universe.managers.get(tool) else {
+            return true;
+        };
+        let Some(allowed) = self.manager_actions.get(tool) else {
+            return false;
+        };
+        if let Some(canon) = spec.resolve_action(action) {
+            return allowed.contains(canon);
+        }
+        // Unknown action name on a manager tool: if the profile grants every
+        // canonical action on this manager, let the tool handler report
+        // `invalid_argument` instead of turning bad input into `denied`.
+        spec.canonical_actions.is_subset(allowed)
+    }
+
+    pub fn allows_routed(&self, standalone: &str) -> bool {
+        self.allows_tool(standalone) || self.routed_standalone.contains(standalone)
+    }
+
+    /// True iff this profile exposes every registered tool with unrestricted
+    /// manager actions and unrestricted constraints (replacing literal
+    /// `profile == Profile::Coordinator` checks).
+    pub fn is_unrestricted(&self, universe: &ToolUniverse) -> bool {
+        if !self.constraints.is_unrestricted() {
+            return false;
+        }
+        if !universe.registered_tools.is_subset(&self.effective_tools) {
+            return false;
+        }
+        for (mgr, spec) in &universe.managers {
+            // A manager this build compiled out is nobody's to grant.
+            if !universe.registered_tools.contains(mgr) {
+                continue;
+            }
+            let Some(allowed) = self.manager_actions.get(mgr) else {
+                return false;
+            };
+            if !spec.canonical_actions.is_subset(allowed) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Exact capability subset containment (`self ⊆ ceiling`, `docs/profiles.md` §2.2):
+    /// tools, per-manager canonical actions, and tool-relevant constraints.
+    pub fn is_subset_of(&self, ceiling: &ResolvedProfile, universe: &ToolUniverse) -> bool {
+        if !self.effective_tools.is_subset(&ceiling.effective_tools) {
+            return false;
+        }
+        for (mgr, self_actions) in &self.manager_actions {
+            let Some(ceil_actions) = ceiling.manager_actions.get(mgr) else {
+                return false;
+            };
+            if !self_actions.is_subset(ceil_actions) {
+                return false;
+            }
+        }
+        if !self.routed_standalone.iter().all(|s| ceiling.allows_routed(s)) {
+            return false;
+        }
+        // Tool-relevance-aware constraint containment: a constraint on `ceiling`
+        // restricts `self` whenever `self` can reach a tool governed by it.
+        if ceiling.constraints.vault_write_scope == VaultWriteScope::CuratedOnly
+            && self.effective_tools.iter().any(|t| universe.vault_tools.contains(t))
+            && self.constraints.vault_write_scope != VaultWriteScope::CuratedOnly
+        {
+            return false;
+        }
+        if !ceiling.constraints.vault_ingest_mark
+            && self.allows_tool("vault_ingest_status")
+            && self.constraints.vault_ingest_mark
+        {
+            return false;
+        }
+        if !ceiling.constraints.task_edit_other_claims
+            && self.allows_tool("task_update")
+            && self.constraints.task_edit_other_claims
+        {
+            return false;
+        }
+        if ceiling.constraints.read_only_only
+            && self.effective_tools.iter().any(|t| !universe.read_only_tools.contains(t))
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Capability intersection (`self ∩ other`) used when an activated profile
+    /// and a policy overlay are incomparable subsets of the caller's default:
+    /// guarantees the resulting ceiling never widens past either profile.
+    pub fn intersect(&self, other: &ResolvedProfile, universe: &ToolUniverse) -> ResolvedProfile {
+        let effective_tools: BTreeSet<String> =
+            self.effective_tools.intersection(&other.effective_tools).cloned().collect();
+        let mut manager_actions = BTreeMap::new();
+        for mgr in effective_tools.iter().filter(|t| universe.managers.contains_key(t.as_str())) {
+            let a = self.manager_actions.get(mgr);
+            let b = other.manager_actions.get(mgr);
+            let inter = match (a, b) {
+                (Some(sa), Some(sb)) => sa.intersection(sb).cloned().collect(),
+                _ => BTreeSet::new(),
+            };
+            manager_actions.insert(mgr.clone(), inter);
+        }
+        let routed_standalone: BTreeSet<String> = self
+            .effective_tools
+            .iter()
+            .chain(self.routed_standalone.iter())
+            .filter(|s| other.allows_routed(s) && !effective_tools.contains(*s))
+            .cloned()
+            .collect();
+        for (mgr, acts) in &mut manager_actions {
+            if let Some(spec) = universe.managers.get(mgr) {
+                acts.retain(|canon| {
+                    spec.canonical_to_standalone
+                        .get(canon)
+                        .is_none_or(|s| effective_tools.contains(s) || routed_standalone.contains(s))
+                });
+            }
+        }
+        ResolvedProfile {
+            id: self.id.clone(),
+            description: self.description.clone(),
+            builtin: false,
+            effective_tools,
+            manager_actions,
+            routed_standalone,
+            constraints: ProfileConstraints::stricter(self.constraints, other.constraints),
+        }
+    }
+}
+
+fn compile_builtin(p: &Profile, universe: &ToolUniverse) -> ResolvedProfile {
+    let effective_tools: BTreeSet<String> =
+        universe.registered_tools.iter().filter(|t| p.allows_tool(t)).cloned().collect();
+    let mut manager_actions = BTreeMap::new();
+    for (mgr, spec) in &universe.managers {
+        if !effective_tools.contains(mgr) {
+            continue;
+        }
+        let mut allowed = BTreeSet::new();
+        for canon in &spec.canonical_actions {
+            if p.allows_action(mgr, canon) {
+                allowed.insert(canon.clone());
+            }
+        }
+        // Built-in allow-list action tables (`profiles.json`) also name raw
+        // spellings such as `plan_create` or `agent_list`; map them to canonical.
+        for (spelling, canon) in &spec.spelling_to_canonical {
+            if p.allows_action(mgr, spelling) {
+                allowed.insert(canon.clone());
+            }
+        }
+        // Drop any canonical action whose routed standalone target is refused
+        // by `p.allows_routed` (e.g., `operator` on `coordination_manage`).
+        allowed.retain(|canon| {
+            spec.canonical_to_standalone.get(canon).is_none_or(|standalone| p.allows_routed(standalone))
+        });
+        manager_actions.insert(mgr.clone(), allowed);
+    }
+    // Preserve exact built-in `allows_routed` semantics: a standalone target
+    // not already in `effective_tools` is routed-allowed ONLY when the built-in
+    // profile explicitly grants it (e.g., `research` / `remote-*` action lists),
+    // never merely because the manager tool is visible (e.g., `operator`).
+    let mut routed_standalone = BTreeSet::new();
+    for spec in universe.managers.values() {
+        for standalone in spec.canonical_to_standalone.values() {
+            if !effective_tools.contains(standalone) && p.allows_routed(standalone) {
+                routed_standalone.insert(standalone.clone());
+            }
+        }
+    }
+    ResolvedProfile {
+        id: p.clone(),
+        description: None,
+        builtin: true,
+        effective_tools,
+        manager_actions,
+        routed_standalone,
+        constraints: p.builtin_constraints(),
+    }
+}
+
+const MAX_EXTENDS_DEPTH: usize = 4;
+
+/// Compiled catalog of all built-in + deployment-defined session profiles.
+///
+/// `builtins` holds the 10 untouched compiled built-ins; `profiles` holds the
+/// default organization's view (built-ins overlaid with `[profile_definitions]`
+/// from `config.toml`). Non-default organizations resolve strictly through
+/// `builtins` in Slice 1 so default-org overrides and custom profiles never
+/// cross organization boundaries (`docs/profiles.md` §5, §8).
+#[derive(Debug, Clone)]
+pub struct ProfileCatalog {
+    universe: ToolUniverse,
+    builtins: BTreeMap<String, ResolvedProfile>,
+    profiles: BTreeMap<String, ResolvedProfile>,
+}
+
+impl ProfileCatalog {
+    /// Syntax, grammar, reservation, and inheritance-DAG validation that can
+    /// run inside `Config::check_profiles` before the tool registry exists.
+    pub fn check_definitions_syntax(defs: &BTreeMap<String, ProfileDef>) -> Result<(), String> {
+        for (name, def) in defs {
+            Profile::validate_slug(name)?;
+            if name == "acp-session" {
+                return Err(
+                    "profile_definitions.acp-session: 'acp-session' is reserved for session credentials and cannot be defined or overridden".into()
+                );
+            }
+            if Profile::is_legacy_alias_name(name) {
+                return Err(format!(
+                    "profile_definitions.{name}: {name:?} is a reserved legacy alias and cannot be defined as a custom profile"
+                ));
+            }
+            match (&def.extends, def.mode) {
+                (Some(_), Some(_)) => {
+                    return Err(format!("profile_definitions.{name}: cannot set both 'extends' and 'mode'"));
+                }
+                (None, None) => {
+                    return Err(format!("profile_definitions.{name}: must set either 'extends' or 'mode'"));
+                }
+                (None, Some(ProfileMode::AllowAll)) => {
+                    if !def.allow_tools.is_empty() {
+                        return Err(format!(
+                            "profile_definitions.{name}: mode = 'allow_all' cannot set 'allow_tools'"
+                        ));
+                    }
+                    if def.constraints.read_only_only == Some(true) {
+                        return Err(format!(
+                            "profile_definitions.{name}: mode = 'allow_all' conflicts with constraints.read_only_only = true"
+                        ));
+                    }
+                }
+                (None, Some(ProfileMode::DenyList)) if !def.allow_tools.is_empty() => {
+                    return Err(format!(
+                        "profile_definitions.{name}: mode = 'deny_list' cannot set 'allow_tools'"
+                    ));
+                }
+                _ => {}
+            }
+            if let Some(parent) = &def.extends {
+                if parent == "acp-session" {
+                    return Err(format!(
+                        "profile_definitions.{name}: cannot extend reserved profile 'acp-session'"
+                    ));
+                }
+                if Profile::is_legacy_alias_name(parent) {
+                    return Err(format!(
+                        "profile_definitions.{name}: extends = {parent:?} uses a legacy alias; use the current profile name"
+                    ));
+                }
+                let is_builtin = Profile::ALL.iter().any(|p| p.as_str() == parent);
+                if !is_builtin && !defs.contains_key(parent) {
+                    return Err(format!("profile_definitions.{name}: extends unknown profile {parent:?}"));
+                }
+            }
+        }
+        // Cycle & max-depth check across `extends` chains.
+        for name in defs.keys() {
+            let mut visited = BTreeSet::new();
+            visited.insert(name.as_str());
+            let mut cur = name.as_str();
+            let mut depth = 0usize;
+            while let Some(parent) = defs.get(cur).and_then(|d| d.extends.as_deref()) {
+                depth += 1;
+                if depth > MAX_EXTENDS_DEPTH {
+                    return Err(format!(
+                        "profile_definitions.{name}: inheritance depth exceeds maximum of {MAX_EXTENDS_DEPTH}"
+                    ));
+                }
+                // A built-in override extending its own name inherits directly
+                // from the compiled built-in default and terminates.
+                let is_builtin = Profile::ALL.iter().any(|p| p.as_str() == parent);
+                if parent == cur && is_builtin {
+                    break;
+                }
+                if !visited.insert(parent) {
+                    return Err(format!(
+                        "profile_definitions.{name}: cyclic 'extends' chain involving {parent:?}"
+                    ));
+                }
+                // Extending a built-in terminates unless that built-in is itself overridden.
+                if !defs.contains_key(parent) {
+                    break;
+                }
+                cur = parent;
+            }
+        }
+        Ok(())
+    }
+
+    /// Compile all 10 built-in profiles plus `[profile_definitions.<name>]`
+    /// validated strictly against `universe` (fail closed on unknown tools,
+    /// unknown actions, `read_only_only` violations, cycles, or reserved names).
+    pub fn compile(defs: &BTreeMap<String, ProfileDef>, universe: ToolUniverse) -> Result<Self, String> {
+        Self::check_definitions_syntax(defs)?;
+
+        let mut builtins: BTreeMap<String, ResolvedProfile> = BTreeMap::new();
+        for p in Profile::ALL {
+            builtins.insert(p.as_str().to_string(), compile_builtin(&p, &universe));
+        }
+
+        // Validate tool names up front on every definition.
+        for (name, def) in defs {
+            let unknown_allow: Vec<&str> =
+                def.allow_tools.iter().map(String::as_str).filter(|t| !universe.knows_tool(t)).collect();
+            if !unknown_allow.is_empty() {
+                return Err(format!(
+                    "profile_definitions.{name}: unknown tool(s) in allow_tools: {}",
+                    unknown_allow.join(", ")
+                ));
+            }
+            let unknown_deny: Vec<&str> =
+                def.deny_tools.iter().map(String::as_str).filter(|t| !universe.knows_tool(t)).collect();
+            if !unknown_deny.is_empty() {
+                return Err(format!(
+                    "profile_definitions.{name}: unknown tool(s) in deny_tools: {}",
+                    unknown_deny.join(", ")
+                ));
+            }
+        }
+
+        // Topological resolution of all custom / overridden definitions.
+        let mut resolved_custom: BTreeMap<String, ResolvedProfile> = BTreeMap::new();
+        let mut remaining: Vec<String> = defs.keys().cloned().collect();
+        while !remaining.is_empty() {
+            let before = remaining.len();
+            let mut next_remaining = Vec::new();
+            for name in remaining {
+                let def = &defs[&name];
+                let self_builtin =
+                    def.extends.as_deref() == Some(name.as_str()) && builtins.contains_key(&name);
+                if let Some(parent) = def.extends.as_deref()
+                    && !self_builtin
+                    && defs.contains_key(parent)
+                    && !resolved_custom.contains_key(parent)
+                {
+                    next_remaining.push(name);
+                    continue;
+                }
+                let base_opt = def.extends.as_deref().map(|parent| {
+                    if self_builtin {
+                        builtins.get(parent).expect("self built-in verified above")
+                    } else {
+                        resolved_custom
+                            .get(parent)
+                            .or_else(|| builtins.get(parent))
+                            .expect("parent verified in check_definitions_syntax")
+                    }
+                });
+                let compiled = compile_custom_def(&name, def, base_opt, &universe)?;
+                resolved_custom.insert(name, compiled);
+            }
+            if next_remaining.len() == before {
+                return Err("profile_definitions: could not resolve cyclic 'extends' graph".into());
+            }
+            remaining = next_remaining;
+        }
+
+        let mut profiles = builtins.clone();
+        for (name, prof) in resolved_custom {
+            profiles.insert(name, prof);
+        }
+        Ok(Self { universe, builtins, profiles })
+    }
+
+    pub fn universe(&self) -> &ToolUniverse {
+        &self.universe
+    }
+
+    /// Resolve one profile in the default organization's catalog.
+    pub fn resolve(&self, id: &ProfileId) -> Option<&ResolvedProfile> {
+        self.profiles.get(id.as_str())
+    }
+
+    /// Resolve one of the 10 untouched compiled built-in profiles.
+    pub fn resolve_builtin(&self, id: &ProfileId) -> Option<&ResolvedProfile> {
+        self.builtins.get(id.as_str())
+    }
+
+    /// Resolve one profile for organization `org_id`.
+    ///
+    /// Default organization sees `[profile_definitions]` overrides and custom
+    /// profiles; any non-default organization sees only the 10 compiled
+    /// built-ins (custom profiles fail closed and default-org built-in
+    /// overrides never leak to other organizations).
+    pub fn resolve_for_org(&self, org_id: &str, id: &ProfileId) -> Option<&ResolvedProfile> {
+        if org_id == crate::DEFAULT_ORG {
+            self.profiles.get(id.as_str())
+        } else {
+            self.builtins.get(id.as_str())
+        }
+    }
+
+    pub fn resolve_name(&self, raw: &str) -> Option<&ResolvedProfile> {
+        let id = Profile::parse_id(raw.trim()).ok()?;
+        self.resolve(&id)
+    }
+
+    pub fn resolve_name_for_org(&self, org_id: &str, raw: &str) -> Option<&ResolvedProfile> {
+        let id = Profile::parse_id(raw.trim()).ok()?;
+        self.resolve_for_org(org_id, &id)
+    }
+
+    /// Resolve a name that an identity may be assigned (refuses `acp-session`
+    /// and unknown names) in the default organization.
+    pub fn resolve_assignable(&self, raw: &str) -> Result<&ResolvedProfile, String> {
+        self.resolve_assignable_for_org(crate::DEFAULT_ORG, raw)
+    }
+
+    /// Resolve a name that an identity in organization `org_id` may be assigned
+    /// (refuses `acp-session`, unknown names, and default-org custom profiles
+    /// for non-default organizations).
+    pub fn resolve_assignable_for_org(&self, org_id: &str, raw: &str) -> Result<&ResolvedProfile, String> {
+        let id = Profile::parse_assignable_id(raw.trim())?;
+        self.resolve_for_org(org_id, &id).ok_or_else(|| format!("unknown profile {:?}", raw.trim()))
+    }
+
+    /// Canonical profile name when `raw` names a built-in, legacy alias, or
+    /// defined custom profile in this catalog.
+    pub fn canonical_name<'a>(&'a self, raw: &str) -> Option<&'a str> {
+        self.resolve_name(raw).map(|p| p.id.as_str())
+    }
+
+    /// Exact subset containment (`target ⊆ ceiling`) between two profiles in
+    /// the default organization's catalog. Returns `false` (fail closed) if
+    /// either profile is unknown.
+    pub fn is_subset_of(&self, target: &ProfileId, ceiling: &ProfileId) -> bool {
+        self.is_subset_of_for_org(crate::DEFAULT_ORG, target, ceiling)
+    }
+
+    /// Exact subset containment (`target ⊆ ceiling`) between two profiles in
+    /// organization `org_id`. Returns `false` (fail closed) if either profile
+    /// is unknown in `org_id`.
+    pub fn is_subset_of_for_org(&self, org_id: &str, target: &ProfileId, ceiling: &ProfileId) -> bool {
+        let (Some(t), Some(c)) =
+            (self.resolve_for_org(org_id, target), self.resolve_for_org(org_id, ceiling))
+        else {
+            return false;
+        };
+        t.is_subset_of(c, &self.universe)
+    }
+
+    pub fn all(&self) -> impl Iterator<Item = &ResolvedProfile> {
+        self.profiles.values()
+    }
+}
+
+fn compile_custom_def(
+    name: &str,
+    def: &ProfileDef,
+    base: Option<&ResolvedProfile>,
+    universe: &ToolUniverse,
+) -> Result<ResolvedProfile, String> {
+    let id = Profile::parse_id(name)?;
+    let (mut effective_tools, mut manager_actions, mut routed_standalone, mut constraints) =
+        if let Some(parent) = base {
+            let mut tools = parent.effective_tools.clone();
+            for t in &def.allow_tools {
+                if universe.registered_tools.contains(t) {
+                    tools.insert(t.clone());
+                }
+            }
+            let mut actions = parent.manager_actions.clone();
+            // If `allow_tools` added a manager not on the parent, initialize its
+            // action set to all canonical actions unless narrowed by `allow_actions`.
+            for t in &def.allow_tools {
+                if let Some(spec) = universe.managers.get(t)
+                    && !actions.contains_key(t)
+                {
+                    actions.insert(t.clone(), spec.canonical_actions.clone());
+                }
+            }
+            (tools, actions, parent.routed_standalone.clone(), parent.constraints)
+        } else {
+            let tools: BTreeSet<String> = match def.mode.expect("checked in syntax") {
+                ProfileMode::AllowList => def
+                    .allow_tools
+                    .iter()
+                    .filter(|t| universe.registered_tools.contains(*t))
+                    .cloned()
+                    .collect(),
+                ProfileMode::DenyList | ProfileMode::AllowAll => universe.registered_tools.clone(),
+            };
+            let mut actions = BTreeMap::new();
+            for (mgr, spec) in &universe.managers {
+                if tools.contains(mgr) {
+                    actions.insert(mgr.clone(), spec.canonical_actions.clone());
+                }
+            }
+            (tools, actions, BTreeSet::new(), ProfileConstraints::default())
+        };
+
+    // Subtraction (`deny_tools`) always wins on both direct tools and routed targets.
+    for t in &def.deny_tools {
+        effective_tools.remove(t);
+        manager_actions.remove(t);
+        routed_standalone.remove(t);
+    }
+
+    constraints = constraints.apply_patch(&def.constraints);
+
+    if constraints.read_only_only {
+        let non_ro: Vec<&str> = effective_tools
+            .iter()
+            .map(String::as_str)
+            .filter(|t| !universe.read_only_tools.contains(*t))
+            .collect();
+        if !non_ro.is_empty() {
+            return Err(format!(
+                "profile_definitions.{name}: constraints.read_only_only = true forbids non-read-only tool(s): {}",
+                non_ro.join(", ")
+            ));
+        }
+    }
+
+    // Validate and apply `allow_actions`. Explicitly naming an action in
+    // `allow_actions` grants its routed standalone target unless `deny_tools`
+    // explicitly denied that standalone tool (`deny_tools` always wins).
+    let denied_set: BTreeSet<&str> = def.deny_tools.iter().map(String::as_str).collect();
+    for (mgr, raw_actions) in &def.allow_actions {
+        let Some(spec) = universe.managers.get(mgr) else {
+            return Err(format!(
+                "profile_definitions.{name}: allow_actions.{mgr} names a tool that is not a consolidated manager"
+            ));
+        };
+        if !effective_tools.contains(mgr) {
+            return Err(format!(
+                "profile_definitions.{name}: allow_actions.{mgr} names a manager not present in the profile's effective tools"
+            ));
+        }
+        let mut resolved = BTreeSet::new();
+        for raw_act in raw_actions {
+            let Some(canon) = spec.resolve_action(raw_act) else {
+                return Err(format!(
+                    "profile_definitions.{name}: unknown action {raw_act:?} for manager {mgr:?}"
+                ));
+            };
+            resolved.insert(canon.to_string());
+        }
+        // Remove any prior inherited routed targets for this manager that are
+        // no longer in `resolved`, then add explicitly granted routed targets
+        // not blocked by `deny_tools`.
+        for (canon, standalone) in &spec.canonical_to_standalone {
+            if !resolved.contains(canon) {
+                routed_standalone.remove(standalone);
+            } else if !effective_tools.contains(standalone) && !denied_set.contains(standalone.as_str()) {
+                routed_standalone.insert(standalone.clone());
+            }
+        }
+        manager_actions.insert(mgr.clone(), resolved);
+    }
+
+    // Strip any routed_standalone whose manager is no longer in effective_tools
+    // or whose standalone tool is already directly in effective_tools.
+    routed_standalone.retain(|s| {
+        !effective_tools.contains(s)
+            && !denied_set.contains(s.as_str())
+            && manager_actions.iter().any(|(mgr, acts)| {
+                universe
+                    .managers
+                    .get(mgr)
+                    .is_some_and(|spec| acts.iter().any(|a| spec.canonical_to_standalone.get(a) == Some(s)))
+            })
+    });
+
+    // Drop any manager action whose routed standalone target is denied or
+    // unreachable (`deny_tools` always wins, even over `allow_actions`).
+    for (mgr, acts) in &mut manager_actions {
+        if let Some(spec) = universe.managers.get(mgr) {
+            acts.retain(|canon| {
+                spec.canonical_to_standalone.get(canon).is_none_or(|standalone| {
+                    !denied_set.contains(standalone.as_str())
+                        && (effective_tools.contains(standalone) || routed_standalone.contains(standalone))
+                })
+            });
+        }
+    }
+
+    Ok(ResolvedProfile {
+        id,
+        description: def.description.clone(),
+        builtin: false,
+        effective_tools,
+        manager_actions,
+        routed_standalone,
+        constraints,
+    })
 }
 
 #[derive(Deserialize)]
@@ -331,12 +1210,17 @@ mod tests {
         assert!(Profile::Lead.allows_tool("some_tool_added_later"));
         assert!(!Profile::Lead.allows_tool("approval_resolve"));
         assert!(!Profile::Reviewer.allows_tool("fs_write"));
+        assert!(!Profile::Reviewer.allows_tool("crew_intervene"));
         assert!(Profile::Reviewer.allows_tool("fs_read"));
         assert!(Profile::Operator.allows_tool("approval_resolve"));
         assert!(Profile::Operator.allows_tool("agent_token_issue"));
         assert!(Profile::Operator.allows_tool("agent_token_rotate"));
         assert!(Profile::Operator.allows_tool("agent_token_list"));
         assert!(Profile::Operator.allows_tool("coordination_manage"));
+        assert!(!Profile::Operator.allows_action("coordination_manage", "queue_park"));
+        assert!(!Profile::Operator.allows_action("coordination_manage", "queue_fold"));
+        assert!(!Profile::Operator.allows_action("coordination_manage", "queue_unpark"));
+        assert!(Profile::Operator.allows_action("coordination_manage", "queue_close_merged"));
         assert!(!Profile::Operator.allows_tool("fs_write"));
         assert!(!Profile::Operator.allows_tool("run_cmd"));
         assert!(!Profile::Operator.allows_tool("git_commit_staged"));
@@ -348,8 +1232,8 @@ mod tests {
         assert!(Profile::AcpSession.allows_tool("task_comment"));
         assert!(!Profile::AcpSession.allows_tool("task_add"));
         assert!(!Profile::AcpSession.allows_tool("profile_activate"));
-        // A node session credential must not read other agents' notes or
-        // write notes in its owner's name.
+        // A node session credential is confined to its claimed item: it must
+        // never read other agents' notes or write notes in its owner's name.
         for t in ["memory_get", "memory_list", "memory_save", "memory_search"] {
             assert!(!Profile::AcpSession.allows_tool(t), "{t}");
         }
@@ -375,7 +1259,8 @@ mod tests {
     fn acp_session_is_not_assignable() {
         assert!(!Profile::AcpSession.assignable());
         assert!(Profile::parse_assignable("acp-session").is_err());
-        for p in Profile::ALL.into_iter().filter(|p| *p != Profile::AcpSession) {
+        assert!(Profile::parse_assignable_id("acp-session").is_err());
+        for p in Profile::ALL.into_iter().filter(|p| !p.is_acp_session()) {
             assert_eq!(Profile::parse_assignable(p.as_str()), Ok(p));
         }
         assert_eq!(Profile::parse_assignable("cto"), Ok(Profile::Lead));
@@ -437,6 +1322,12 @@ mod tests {
             assert_eq!(p.as_str().parse::<Profile>().unwrap(), p);
             assert_eq!(p.to_string(), p.as_str());
         }
+        let custom = Profile::parse_id("triage-readonly").unwrap();
+        assert_eq!(custom, Profile::Custom("triage-readonly".into()));
+        let ser = serde_json::to_value(&custom).unwrap();
+        assert_eq!(ser, serde_json::json!("triage-readonly"));
+        let de: Profile = serde_json::from_value(ser).unwrap();
+        assert_eq!(de, custom);
     }
 
     #[test]
@@ -448,11 +1339,28 @@ mod tests {
             assert_ne!(p.as_str(), old, "an alias is not the current name");
             let via_serde: Profile = serde_json::from_value(serde_json::json!(old)).unwrap();
             assert_eq!(via_serde, p);
-            assert_eq!(serde_json::to_value(p).unwrap(), serde_json::json!(p.as_str()));
+            assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::json!(p.as_str()));
         }
         assert_eq!(Profile::Developer.legacy_alias(), None);
         assert!("nobody".parse::<Profile>().is_err());
         assert_eq!(Profile::canonical_name("nobody"), None);
+    }
+
+    #[test]
+    fn slug_grammar_and_syntax_validation() {
+        for good in ["ab", "triage-readonly", "ops-v2", "a1-b2-c3"] {
+            assert!(Profile::validate_slug(good).is_ok(), "{good}");
+        }
+        for bad in ["", "a", "BadName", "1abc", "-lead", "lead-", "a--b", &"a".repeat(49), "has space"] {
+            assert!(Profile::validate_slug(bad).is_err(), "{bad}");
+        }
+        let mut defs = BTreeMap::new();
+        let reserved_alias = Profile::LEGACY_ALIASES[0].0;
+        defs.insert(
+            reserved_alias.into(),
+            ProfileDef { mode: Some(ProfileMode::AllowList), ..Default::default() },
+        );
+        assert!(ProfileCatalog::check_definitions_syntax(&defs).is_err());
     }
 
     #[test]

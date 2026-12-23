@@ -761,6 +761,13 @@ pub fn sync_vault_for_hub(
             &[ua_org::authz::Authority::Operator],
             DEFAULT_ORG,
         ),
+        vault_write_scope: match crate::registry::resolve_effective(hub, caller) {
+            crate::registry::EffectiveProfile::Resolved { resolved, .. } => {
+                resolved.constraints.vault_write_scope
+            }
+            crate::registry::EffectiveProfile::PolicyUnavailable(_)
+            | crate::registry::EffectiveProfile::UnknownProfile(_) => ua_core::VaultWriteScope::CuratedOnly,
+        },
     };
     let limits = Limits::of(hub);
     let _guard = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -979,6 +986,7 @@ mod tests {
                 inbox: String::new(),
                 caller: builder(),
                 operator: false,
+                vault_write_scope: ua_core::VaultWriteScope::default(),
             }
         }
     }

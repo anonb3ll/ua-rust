@@ -2206,7 +2206,7 @@ pub(super) fn stage_members(
 /// `publish {staging_id}` versions the staged copy without reading the
 /// workspace again.
 fn stage(ctx: &ToolCtx, who: &str, name: Option<String>, path: &str) -> UaResult<Value> {
-    if ctx.caller.enforce_profile && !ctx.caller.profile.allows_tool("fs_read") {
+    if !ctx.allows_tool("fs_read") {
         return Err(UaError::denied(
             "profile_denied",
             "staging a workspace skill reads the workspace and requires read access",
@@ -2626,7 +2626,7 @@ fn drift_compare_hash(stored_hash: &str, manifest: Option<&Value>) -> String {
 
 fn drift(ctx: &ToolCtx, p: DriftParams) -> UaResult<Value> {
     let who = author(ctx)?;
-    if ctx.caller.enforce_profile && !ctx.caller.profile.allows_tool("fs_read") {
+    if !ctx.allows_tool("fs_read") {
         return Err(UaError::denied(
             "profile_denied",
             "checking skill drift reads the workspace and requires read access",
@@ -4290,7 +4290,7 @@ fn stage_and_swap_members(
 /// (`docs/skill-sources.md` §4 & §6).
 async fn install(ctx: ToolCtx, p: InstallParams) -> UaResult<Value> {
     let who = author(&ctx)?;
-    if ctx.caller.enforce_profile && !ctx.caller.profile.allows_tool("fs_write") {
+    if !ctx.allows_tool("fs_write") {
         return Err(UaError::denied(
             "profile_denied",
             "installing a skill writes to the workspace and requires write access",
@@ -4552,6 +4552,7 @@ mod tests {
                 principal_kind: None,
                 principal_id: None,
             },
+            resolved_profile: None,
         };
         let (b, a) = (ctx("org-b"), ctx(ua_core::DEFAULT_ORG));
         let who = "ops-bot";
@@ -4771,6 +4772,7 @@ mod tests {
                 principal_kind: None,
                 principal_id: None,
             },
+            resolved_profile: None,
         };
 
         // Attempting to yank a default-org skill from org-b returns `not_found`.
@@ -5120,7 +5122,7 @@ mod tests {
             principal_kind: None,
             principal_id: None,
         };
-        let ctx = ToolCtx { hub, caller };
+        let ctx = ToolCtx { hub, caller, resolved_profile: None };
         let err = stage(&ctx, "ops-bot", Some("demo-skill".into()), "skills/demo-skill").unwrap_err();
         assert_eq!(err.reason_code(), Some("profile_denied"), "{err:?}");
         assert!(
