@@ -109,7 +109,15 @@ Limits to know about:
    the message and seal event references together under a fresh opaque
    binding ID. A retry of the same operation returns the same binding.
    A conflicting retry fails. Never infer a link from the latest note.
-3. Have the authenticated recipient cite that binding when recording review.
+3. When the verified recipient reads the bound handoff message (`message_list`,
+   `message_inbox`, or `session_packet`'s `prior_handoff`), include its current
+   valid binding ID as `handoff_binding` on that message row, applying the same
+   recipient, session-restriction, non-sender, non-producer, non-superseded, and
+   organization checks as citing it. Omit `handoff_binding` completely for
+   every other reader (sender, other agents, coordinators, another session
+   when the message names one, unverified callers, and other organizations) so
+   their views show no difference before and after the seal. Have the
+   authenticated recipient cite that binding when recording review.
    Check recipient and any session restriction internally. Reject a superseded
    seal, a different principal or a changed revision. Record the binding on
    that review and select that exact review at merge. Recheck validity at

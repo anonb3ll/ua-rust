@@ -126,6 +126,14 @@ struct Work {
 
 impl Env {
     async fn new() -> Self {
+        Self::build(true).await
+    }
+
+    async fn new_single_org() -> Self {
+        Self::build(false).await
+    }
+
+    async fn build(with_other_org: bool) -> Self {
         let (home, ws_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let ws = ws_dir.path().canonicalize().unwrap();
         git(&ws, &["init", "-q", "-b", "main"]);
@@ -148,21 +156,29 @@ impl Env {
         let at = "2026-01-01T00:00:00+00:00";
         hub.db()
             .write(move |tx| {
-                tx.execute(
-                    "INSERT INTO orgs (id, slug, display_name, status, created_at) \
-                     VALUES (?1, ?1, 'Org B', 'active', ?2)",
-                    [OTHER_ORG, at],
-                )?;
-                for (org, user, name) in [
-                    (DEFAULT_ORG, AUDITOR_1, "auditor-1"),
-                    (DEFAULT_ORG, AUDITOR_2, "auditor-2"),
-                    (OTHER_ORG, AUDITOR_B, "auditor-1"),
-                ] {
+                if with_other_org {
+                    tx.execute(
+                        "INSERT INTO orgs (id, slug, display_name, status, created_at) \
+                         VALUES (?1, ?1, 'Org B', 'active', ?2)",
+                        [OTHER_ORG, at],
+                    )?;
+                }
+                for (org, user, name) in
+                    [(DEFAULT_ORG, AUDITOR_1, "auditor-1"), (DEFAULT_ORG, AUDITOR_2, "auditor-2")]
+                {
                     tx.execute("INSERT INTO users (id, created_at) VALUES (?1, ?2)", [user, at])?;
                     tx.execute(
                         "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
                          VALUES (?1, ?2, ?3, 'auditor', 'operator', ?4)",
                         [org, user, name, at],
+                    )?;
+                }
+                if with_other_org {
+                    tx.execute("INSERT INTO users (id, created_at) VALUES (?1, ?2)", [AUDITOR_B, at])?;
+                    tx.execute(
+                        "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+                         VALUES (?1, ?2, ?3, 'auditor', 'operator', ?4)",
+                        [OTHER_ORG, AUDITOR_B, "auditor-1", at],
                     )?;
                 }
                 ua_store::evidence::key_add(
@@ -852,4 +868,307 @@ async fn handoff_receipt_grant_does_not_warn_for_prerelease_newer_or_other_org_d
         g.get("ordinal_warning").is_none(),
         "pre-release, newer-task, and other-org deletes must not warn: {g}"
     );
+}
+
+#[tokio::test]
+async fn recipient_reads_binding_on_message_cites_and_merges_without_manual_id() {
+    let env = Env::new().await;
+    let w = env.work("auto-binding.txt").await;
+    let message = env.message(w.task, &w.head, REPO).await;
+
+    // Before sealing, the recipient's message_list view carries no handoff_binding key.
+    let before = env.ok(&reviewer(), "message_list", json!({ "message_id": message })).await;
+    let before_row = &before["messages"][0];
+    assert!(before_row.get("handoff_binding").is_none(), "unbound message has no binding: {before_row}");
+
+    // Builder seals the draft bound to the handoff message and does NOT send the binding id
+    // to the reviewer out of band.
+    let note = env.draft(&w.session).await;
+    let sealed = env.seal(note, &message, w.rev).await.unwrap();
+    let expected = sealed["handoff_binding"].as_str().unwrap().to_string();
+
+    // Reviewer discovers the binding directly from its inbox (and message_list), cites it
+    // on the review check, and the release links and verifies cleanly.
+    let inbox = env.act(&reviewer(), "message_inbox", json!({ "act": "handoff" })).await;
+    let inbox_row = inbox["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["message_id"] == message)
+        .expect("bound handoff message in reviewer inbox");
+    let discovered = inbox_row["handoff_binding"]
+        .as_str()
+        .expect("verified recipient sees handoff_binding on inbox read")
+        .to_string();
+    assert_eq!(discovered, expected);
+
+    let listed = env.ok(&reviewer(), "message_list", json!({ "message_id": message })).await;
+    assert_eq!(listed["messages"][0]["handoff_binding"].as_str(), Some(discovered.as_str()));
+
+    env.review(&reviewer(), &w, Some(&discovered)).await.unwrap();
+    let merge = env.merge(&w).await;
+    let g = env.signed_grant(&w, &merge).await;
+    assert_eq!(g["target"]["binding_id"], discovered.as_str());
+    env.receipt(&auditor_1(), &merge).await.unwrap();
+
+    // Once released, the binding is no longer an active citable binding on message reads.
+    let after_release = env.ok(&reviewer(), "message_list", json!({ "message_id": message })).await;
+    assert!(
+        after_release["messages"][0].get("handoff_binding").is_none(),
+        "released binding must not be surfaced as active: {after_release}"
+    );
+}
+
+#[tokio::test]
+async fn non_recipients_other_sessions_and_superseded_seals_never_see_handoff_binding() {
+    let env = Env::new().await;
+    let w = env.work("disclosure-boundary.txt").await;
+
+    // 1. Label-addressed handoff message: compare every non-recipient's view before vs after seal.
+    let message = env.message(w.task, &w.head, REPO).await;
+
+    let other_agent = agent("builder-3");
+    let other_org_recipient = Caller { org_id: OTHER_ORG.into(), ..reviewer() };
+    let unverified_reader = Caller::local("builder-2", Transport::Stdio);
+
+    let sender_before = env.ok(&builder(), "message_list", json!({ "message_id": message })).await;
+    let other_before = env.ok(&other_agent, "message_list", json!({ "message_id": message })).await;
+    let lead_before = env.ok(&lead(), "message_list", json!({ "message_id": message })).await;
+    let human_before =
+        env.ok(&human(), "message_list", json!({ "to_agent": "builder-2", "message_id": message })).await;
+    // In a multi-org hub an unverified local caller is refused identically before and after seal.
+    let unverified_before = env
+        .call(&unverified_reader, "message_list", json!({ "to_agent": "builder-2", "message_id": message }))
+        .await
+        .unwrap_err();
+    let other_org_before =
+        env.ok(&other_org_recipient, "message_list", json!({ "message_id": message })).await;
+
+    let note = env.draft(&w.session).await;
+    let sealed = env.seal(note, &message, w.rev).await.unwrap();
+    let binding_v1 = sealed["handoff_binding"].as_str().unwrap().to_string();
+
+    // Every non-recipient view is byte-for-byte identical before and after the seal.
+    assert_eq!(
+        env.ok(&builder(), "message_list", json!({ "message_id": message })).await,
+        sender_before,
+        "sender view must not change after seal"
+    );
+    assert_eq!(
+        env.ok(&other_agent, "message_list", json!({ "message_id": message })).await,
+        other_before,
+        "other agent view must not change after seal"
+    );
+    assert_eq!(
+        env.ok(&lead(), "message_list", json!({ "message_id": message })).await,
+        lead_before,
+        "coordinator view must not change after seal"
+    );
+    assert_eq!(
+        env.ok(&human(), "message_list", json!({ "to_agent": "builder-2", "message_id": message })).await,
+        human_before,
+        "human operator / unrestricted view must not change after seal"
+    );
+    assert_eq!(
+        format!(
+            "{:?}",
+            env.call(
+                &unverified_reader,
+                "message_list",
+                json!({ "to_agent": "builder-2", "message_id": message })
+            )
+            .await
+            .unwrap_err()
+        ),
+        format!("{unverified_before:?}"),
+        "unverified caller must see no difference after seal"
+    );
+    assert_eq!(
+        env.ok(&other_org_recipient, "message_list", json!({ "message_id": message })).await,
+        other_org_before,
+        "other organization with same agent label must not see handoff_binding"
+    );
+
+    // Verified recipient sees binding_v1.
+    let rec_v1 = env.ok(&reviewer(), "message_list", json!({ "message_id": message })).await;
+    assert_eq!(rec_v1["messages"][0]["handoff_binding"].as_str(), Some(binding_v1.as_str()));
+
+    // 2. Superseded seal (via session_rotate): binding_v1 disappears completely; successor's
+    //    new seal on the same message surfaces ONLY the new binding id.
+    let rotated = env.act(&builder(), "session_rotate", json!({ "session_id": w.session })).await;
+    let after_supersede = env.ok(&reviewer(), "message_list", json!({ "message_id": message })).await;
+    assert!(
+        after_supersede["messages"][0].get("handoff_binding").is_none(),
+        "superseded seal's binding must not be shown: {after_supersede}"
+    );
+    let note2 = env.draft(rotated["new_session_id"].as_str().unwrap()).await;
+    let binding_v2 =
+        env.seal(note2, &message, w.rev).await.unwrap()["handoff_binding"].as_str().unwrap().to_string();
+    assert_ne!(binding_v1, binding_v2);
+    let rec_v2 = env.ok(&reviewer(), "message_list", json!({ "message_id": message })).await;
+    assert_eq!(rec_v2["messages"][0]["handoff_binding"].as_str(), Some(binding_v2.as_str()));
+
+    // 3. Session-targeted handoff message: only the named session sees handoff_binding;
+    //    another session of the same recipient (and label-level reads) see no difference.
+    let sess_r1 = env
+        .ok(&reviewer(), "session_start", json!({ "kind": "interactive", "task_id": w.task }))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sess_r2 = env
+        .ok(&reviewer(), "session_start", json!({ "kind": "interactive", "task_id": w.task }))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sess_msg = env
+        .ok(
+            &builder(),
+            "message_send",
+            json!({
+                "act": "handoff",
+                "to_session": sess_r1,
+                "task_id": w.task,
+                "body": MARKER,
+                "handoff": { "done": [MARKER], "next_action": "review", "reviewed_head_sha": w.head, "repo": REPO },
+            }),
+        )
+        .await["message_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let other_sess_before =
+        env.ok(&reviewer(), "message_list", json!({ "session_id": sess_r2, "message_id": sess_msg })).await;
+    let label_read_before = env.ok(&reviewer(), "message_list", json!({ "message_id": sess_msg })).await;
+    let human_sess_before =
+        env.ok(&human(), "message_list", json!({ "to_agent": "builder-2", "message_id": sess_msg })).await;
+
+    let note3 = env.draft(rotated["new_session_id"].as_str().unwrap()).await;
+    let sess_binding =
+        env.seal(note3, &sess_msg, w.rev).await.unwrap()["handoff_binding"].as_str().unwrap().to_string();
+
+    assert_eq!(
+        env.ok(&reviewer(), "message_list", json!({ "session_id": sess_r2, "message_id": sess_msg })).await,
+        other_sess_before,
+        "another session of the recipient must see no difference after seal"
+    );
+    assert_eq!(
+        env.ok(&reviewer(), "message_list", json!({ "message_id": sess_msg })).await,
+        label_read_before,
+        "label read without target session_id must see no difference after seal"
+    );
+    assert_eq!(
+        env.ok(&human(), "message_list", json!({ "to_agent": "builder-2", "message_id": sess_msg })).await,
+        human_sess_before,
+        "unrestricted operator reading session-targeted message must see no difference after seal"
+    );
+
+    let target_sess_list =
+        env.ok(&reviewer(), "message_list", json!({ "session_id": sess_r1, "message_id": sess_msg })).await;
+    assert_eq!(
+        target_sess_list["messages"][0]["handoff_binding"].as_str(),
+        Some(sess_binding.as_str()),
+        "target session sees handoff_binding via message_list"
+    );
+    let target_sess_inbox =
+        env.act(&reviewer(), "message_inbox", json!({ "session_id": sess_r1, "act": "handoff" })).await;
+    let inbox_match = target_sess_inbox["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["message_id"] == sess_msg)
+        .expect("session-targeted handoff in target session inbox");
+    assert_eq!(
+        inbox_match["handoff_binding"].as_str(),
+        Some(sess_binding.as_str()),
+        "target session sees handoff_binding via message_inbox"
+    );
+
+    // 4. `session_packet` (`prior_handoff`): verified recipient with matching session sees
+    //    `handoff_binding`; sender, human operator, and recipient reading another session do not.
+    let pkt_target =
+        env.ok(&reviewer(), "session_packet", json!({ "task_id": w.task, "session_id": sess_r1 })).await;
+    assert_eq!(
+        pkt_target["prior_handoff"]["handoff_binding"].as_str(),
+        Some(sess_binding.as_str()),
+        "target session sees handoff_binding on session_packet prior_handoff: {pkt_target}"
+    );
+    let pkt_other_sess =
+        env.ok(&reviewer(), "session_packet", json!({ "task_id": w.task, "session_id": sess_r2 })).await;
+    assert!(
+        pkt_other_sess["prior_handoff"].get("handoff_binding").is_none(),
+        "other session must not see handoff_binding on session_packet: {pkt_other_sess}"
+    );
+    let pkt_sender = env.ok(&builder(), "session_packet", json!({ "task_id": w.task })).await;
+    assert!(
+        pkt_sender["prior_handoff"].get("handoff_binding").is_none(),
+        "sender must not see handoff_binding on session_packet: {pkt_sender}"
+    );
+    let pkt_human = env.ok(&human(), "session_packet", json!({ "task_id": w.task })).await;
+    assert!(
+        pkt_human["prior_handoff"].get("handoff_binding").is_none(),
+        "human operator must not see handoff_binding on session_packet: {pkt_human}"
+    );
+
+    // 5. Principal-id mismatch: when `message_index.recipient_id` pins an agent_id, a caller
+    //    with the same label but a different `PrincipalKind::Agent` id does not see the binding,
+    //    while the matching agent_id does.
+    let imposter_agent_id = "0190a5b2-0000-7000-8000-00000000bb99";
+    let sess_msg_for_sql = sess_msg.clone();
+    let real_agent_id: String = env
+        .hub
+        .db()
+        .write(move |tx| {
+            let aid: String = tx.query_row(
+                "SELECT agent_id FROM agents WHERE org_id = ?1 AND label = 'builder-2'",
+                [DEFAULT_ORG],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "UPDATE message_index SET recipient_id = ?1 WHERE org_id = ?2 AND message_id = ?3",
+                rusqlite::params![&aid, DEFAULT_ORG, &sess_msg_for_sql],
+            )?;
+            Ok(aid)
+        })
+        .unwrap();
+    let imposter = Caller {
+        principal_kind: Some(PrincipalKind::Agent),
+        principal_id: Some(imposter_agent_id.into()),
+        ..reviewer()
+    };
+    let imposter_view =
+        env.ok(&imposter, "message_list", json!({ "session_id": sess_r1, "message_id": sess_msg })).await;
+    assert!(
+        imposter_view["messages"][0].get("handoff_binding").is_none(),
+        "different agent principal_id must not see handoff_binding: {imposter_view}"
+    );
+    let real_principal = Caller {
+        principal_kind: Some(PrincipalKind::Agent),
+        principal_id: Some(real_agent_id),
+        ..reviewer()
+    };
+    let real_view = env
+        .ok(&real_principal, "message_list", json!({ "session_id": sess_r1, "message_id": sess_msg }))
+        .await;
+    assert_eq!(real_view["messages"][0]["handoff_binding"].as_str(), Some(sess_binding.as_str()));
+
+    // 6. Single-org unverified local caller (no OTHER_ORG row): can read the message row,
+    //    and its view is byte-for-byte identical before and after sealing (no `handoff_binding`).
+    let single_env = Env::new_single_org().await;
+    let sw = single_env.work("single-org.txt").await;
+    let smsg = single_env.message(sw.task, &sw.head, REPO).await;
+    let local_before = single_env
+        .ok(&unverified_reader, "message_list", json!({ "to_agent": "builder-2", "message_id": smsg }))
+        .await;
+    assert_eq!(local_before["messages"].as_array().unwrap().len(), 1);
+    assert!(local_before["messages"][0].get("handoff_binding").is_none());
+    let snote = single_env.draft(&sw.session).await;
+    let ssealed = single_env.seal(snote, &smsg, sw.rev).await.unwrap();
+    assert!(ssealed["handoff_binding"].as_str().is_some());
+    let local_after = single_env
+        .ok(&unverified_reader, "message_list", json!({ "to_agent": "builder-2", "message_id": smsg }))
+        .await;
+    assert_eq!(local_after, local_before, "unverified single-org reader must never see handoff_binding");
 }
