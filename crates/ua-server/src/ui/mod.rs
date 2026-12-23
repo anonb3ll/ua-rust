@@ -47,6 +47,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui", get(|| async { Redirect::to("/ui/inbox") }))
         .route("/ui/", get(|| async { Redirect::to("/ui/inbox") }))
         .route("/ui/app", get(spa::page))
+        .route("/ui/app/", get(spa::page))
         .route("/ui/app/{*path}", get(spa::page))
         .route("/ui/inbox", get(inbox::page))
         .route("/ui/approvals/{id}", get(inbox::detail))

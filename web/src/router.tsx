@@ -103,7 +103,7 @@ export const workRoute = createRoute({
     return (
       <WorkPage
         search={workRoute.useSearch()}
-        // Typing in the search box replaces the entry, so Back leaves the page.
+        // Each change adds a history entry unless the caller passes `replace`.
         onSearch={(patch, replace) =>
           void navigate({ search: (old) => parseWorkSearch({ ...old, ...patch }), replace: replace ?? false })
         }

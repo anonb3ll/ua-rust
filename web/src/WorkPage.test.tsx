@@ -153,7 +153,10 @@ it("refetches once for a burst of events and stops when signed out", () => {
   source.dispatchEvent(new Event("agent.task.updated"));
   act(() => void vi.advanceTimersByTime(3000));
   expect(refetch).toHaveBeenCalledTimes(1);
+  source.dispatchEvent(new Event("agent.task.updated"));
   source.dispatchEvent(new Event("auth_revoked"));
+  act(() => void vi.advanceTimersByTime(3000));
+  expect(refetch).toHaveBeenCalledTimes(1);
   expect(states).toEqual(["signed-out"]);
   expect(source.closed).toBe(true);
   stop();

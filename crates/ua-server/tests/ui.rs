@@ -255,7 +255,7 @@ async fn every_page_renders_with_its_key_elements() {
 async fn the_react_page_and_its_assets_are_served() {
     let (app, _) = app(local_config());
     let mut html = String::new();
-    for uri in ["/ui/app", "/ui/app/work", "/ui/app/work?task=1"] {
+    for uri in ["/ui/app", "/ui/app/", "/ui/app/work", "/ui/app/work?task=1"] {
         let resp = send(&app, get(uri, None)).await;
         assert_eq!(resp.status(), StatusCode::OK, "{uri}");
         assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-cache", "{uri}");

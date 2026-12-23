@@ -39,6 +39,9 @@ export function connectLive(client: QueryClient, onState: (s: LiveState) => void
   };
   for (const channel of [...TASK_CHANNELS, "gap"]) source.addEventListener(channel, refresh);
   source.addEventListener("auth_revoked", () => {
+    // A queued refetch would only fail with a 401 now.
+    clearTimeout(timer);
+    timer = undefined;
     source.close();
     onState("signed-out");
   });
