@@ -717,11 +717,7 @@ impl Registry {
             };
             let gate_tool = bind.name.clone();
             let via = (gate_tool != name).then(|| name.to_string());
-            let reusable_allowed = !bind.policy_gated
-                && bind.def.reusable_pass_allowed
-                && !bind.def.always_gated
-                && !bind.def.secret_args
-                && !bind.def.gates_in_handler;
+            let reusable_allowed = bind.reusable_eligible();
             let session_anchor = reusable_allowed.then(approvals::current_verified_session_anchor).flatten();
             let (h, c, n, a) = (hub.clone(), caller.clone(), gate_tool.clone(), gate_args);
             let outcome = match hub
@@ -1027,7 +1023,11 @@ impl Registry {
             d.check_args(&r.args)?;
         }
         let Some(bind) = plan.bind else { return Ok(ApprovalRequest::GatesInHandler) };
-        Ok(ApprovalRequest::Payload { tool: bind.name.clone(), payload: bind.payload(hub.cfg())? })
+        Ok(ApprovalRequest::Payload {
+            tool: bind.name.clone(),
+            payload: bind.payload(hub.cfg())?,
+            reusable_eligible: bind.reusable_eligible(),
+        })
     }
 
     /// Run a read-only repository query `run` under `name`'s full registry
@@ -1520,6 +1520,18 @@ impl Bind<'_> {
             None => Ok(self.args.clone()),
         }
     }
+
+    /// Whether this binding is eligible for a scoped reusable pass (`#3185`
+    /// Slice 1): policy `require_approval` rules stay strictly one-shot, and
+    /// only compiled opt-in non-`always_gated`, non-`secret_args`,
+    /// non-`gates_in_handler` tools participate.
+    fn reusable_eligible(&self) -> bool {
+        !self.policy_gated
+            && self.def.reusable_pass_allowed
+            && !self.def.always_gated
+            && !self.def.secret_args
+            && !self.def.gates_in_handler
+    }
 }
 
 /// The action a profile's action allow-list is checked against: the
@@ -1569,8 +1581,10 @@ struct Admitted {
 pub enum ApprovalRequest {
     /// The approval would bind this payload under this tool name (the tool
     /// called, or the standalone tool or `tool:action` key a consolidated
-    /// tool's action is gated as).
-    Payload { tool: String, payload: Value },
+    /// tool's action is gated as). `reusable_eligible` is `true` only when
+    /// the call is gated by `approval_tools` (not a policy `require_approval`
+    /// rule) on a compiled opt-in tool.
+    Payload { tool: String, payload: Value, reusable_eligible: bool },
     /// No rule gates the call, so there is nothing to approve.
     NotGated,
     /// The tool evaluates its gate in its handler on values it resolves;

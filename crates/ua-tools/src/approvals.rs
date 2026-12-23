@@ -757,12 +757,12 @@ pub fn gate_via_with_options(
         )
         .optional()?;
     if let Some(approval_id) = pending {
-        if let Some(anchor) = session_anchor {
-            ua_store::approvals::set_requested_session_anchor(tx, org, approval_id, anchor)?;
+        if reusable_pass_allowed && let Some(anchor) = session_anchor {
+            ua_store::approvals::set_requested_session_anchor_if_empty(tx, org, approval_id, anchor)?;
         }
         return Ok(GateOutcome::Pending { approval_id });
     }
-    park(tx, caller, tool, &canon, &now, via, session_anchor)
+    park(tx, caller, tool, &canon, &now, via, reusable_pass_allowed, session_anchor)
         .map(|approval_id| GateOutcome::Pending { approval_id })
 }
 
@@ -776,6 +776,7 @@ fn canonical_sha256_of(tool: &str, canon: &str) -> String {
 
 /// Insert a pending request for `canon` in the caller's organization and
 /// ledger it.
+#[allow(clippy::too_many_arguments)]
 fn park(
     tx: &mut WriteTx<'_>,
     caller: &Caller,
@@ -783,6 +784,7 @@ fn park(
     canon: &str,
     now: &str,
     via: Option<&str>,
+    reusable_eligible: bool,
     session_anchor: Option<&str>,
 ) -> UaResult<i64> {
     let org = caller.org_id.as_str();
@@ -801,8 +803,8 @@ fn park(
         params![tool, canon, caller.label, now, org, kind, id, unbound_human],
     )?;
     let approval_id = tx.last_insert_rowid();
-    if let Some(anchor) = session_anchor {
-        ua_store::approvals::set_requested_session_anchor(tx, org, approval_id, anchor)?;
+    if reusable_eligible {
+        ua_store::approvals::mark_requested_reusable(tx, org, approval_id, session_anchor)?;
     }
     let mut event = json!({
         "approval_id": approval_id,
@@ -972,6 +974,12 @@ pub fn peek(
 /// pass, denial or pending request that already exists, else park a new
 /// pending request. Never consumes a pass; [`gate`] does that when the call
 /// runs.
+///
+/// Direct callers (`harness_config`, `skill_registry`, and other handler-gated
+/// one-shot flows) are always strictly one-shot and never stamp a reusable-pass
+/// session anchor. Callers that have already evaluated registry/policy gates
+/// (such as `/api/approvals/request` via `Registry::approval_request`) use
+/// [`request_with_options`] with the exact `reusable_eligible` result.
 pub fn request(
     tx: &mut WriteTx<'_>,
     cfg: &Config,
@@ -979,15 +987,37 @@ pub fn request(
     tool: &str,
     args: &Value,
 ) -> UaResult<RequestState> {
+    request_with_options(tx, cfg, caller, tool, args, false)
+}
+
+/// Like [`request`], stamping the caller's verified session anchor onto a
+/// newly parked pending row **only** when `reusable_eligible` is `true`
+/// (`approval_tools`-gated, non-policy-gated, compiled opt-in tool).
+pub fn request_with_options(
+    tx: &mut WriteTx<'_>,
+    cfg: &Config,
+    caller: &Caller,
+    tool: &str,
+    args: &Value,
+    reusable_eligible: bool,
+) -> UaResult<RequestState> {
     require_org(tx, &caller.org_id)?;
     let (kind, id) = requester_pair(tx, caller)?;
     if let Some(state) = peek(tx, cfg, &caller.org_id, (&caller.label, kind, id.as_deref()), tool, args)? {
         return Ok(state);
     }
     let now = ua_core::time::now();
-    let session_anchor = current_verified_session_anchor();
-    let approval_id =
-        park(tx, caller, tool, &canonical_payload(args), &now, None, session_anchor.as_deref())?;
+    let session_anchor = reusable_eligible.then(current_verified_session_anchor).flatten();
+    let approval_id = park(
+        tx,
+        caller,
+        tool,
+        &canonical_payload(args),
+        &now,
+        None,
+        reusable_eligible,
+        session_anchor.as_deref(),
+    )?;
     Ok(RequestState::Pending { approval_id })
 }
 
@@ -1763,8 +1793,11 @@ pub fn register(r: &mut Registry) {
              person session whose active membership role is in the organization's configured \
              approver roles (default org_owner); an org_owner may resolve its own one-shot request \
              there (recorded self_approved: true). Optional pass_scope=\"session\" (with \
-             pass_duration_secs and pass_max_uses) grants a scoped reusable pass for an opt-in \
-             allow-listed tool when enabled and approved by an independent approver.",
+             pass_duration_secs and pass_max_uses) grants a scoped reusable pass for an \
+             approval_tools-gated opt-in allow-listed tool when enabled and approved by an \
+             independent approver; unlike a one-shot approval, a reusable pass matches \
+             (organization, tool, requester, session) and covers any arguments to that tool \
+             (not bound to the original request's payload).",
             |ctx: ToolCtx, a: ResolveArgs| blocking(move || resolve(&ctx, a)),
         )
         .family("approvals"),

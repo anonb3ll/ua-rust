@@ -400,8 +400,8 @@ async fn session_pass_cred_and_mcp_spend_caps_precedence_and_evidence_bundle() {
     shas.dedup();
     assert_eq!(shas.len(), 3, "each reuse must bind its own call's payload_sha256");
 
-    // 2. Verified `mcp:<sid>` anchor works identically across differing args.
-    let mcp_anchor = "mcp:sess-verified-001".to_string();
+    // 2. Verified `mcp:<sha256>` anchor works identically across differing args.
+    let mcp_anchor = ua_store::approvals::mcp_session_anchor("sess-verified-001");
     let e_mcp = with_verified_session_anchor(
         Some(mcp_anchor.clone()),
         reg.call(&hub, &dev, "task_add", json!({ "title": "MCP One" })),
@@ -458,7 +458,7 @@ async fn live_authority_rechecks_no_self_grant_and_immediate_revocation() {
     let owner_b = seed_person_member(&hub, "org-b", "u-owner-b", "alice", "org_owner");
     let admin_b = seed_person_member(&hub, "org-b", "u-admin-b", "bob", "org_admin");
     let dev_b = seed_agent(&hub, "org-b", "dev-b", Profile::Developer);
-    let anchor_owner = "mcp:owner-b-sess".to_string();
+    let anchor_owner = ua_store::approvals::mcp_session_anchor("owner-b-sess");
     let e_self = with_verified_session_anchor(
         Some(anchor_owner),
         reg.call(&hub, &owner_b, "task_add", json!({ "title": "Owner self" })),
@@ -807,4 +807,104 @@ async fn source_approval_revoke_hides_one_shot_and_policy_rules_stay_one_shot() 
     assert!(hub.allows_tool(&dev, "approval_pass_revoke"));
     assert!(hub.allows_tool(&reviewer, "approval_pass_revoke"));
     assert!(hub.allows_tool(&op, "approval_pass_revoke"));
+
+    // 5. No tool response (`approval_resolve`, `approval_pending`, `approval_pass_revoke`) ever
+    //    serializes `scope_session_key` or the session anchor.
+    let list_json = reg.call(&hub, &op, "approval_pending", json!({})).await.unwrap();
+    assert!(!list_json.to_string().contains("scope_session_key"), "{list_json}");
+    assert!(!list_json.to_string().contains("cred-pol-1"), "{list_json}");
+    let pass_to_revoke = list_json["reusable_passes"][0]["id"].as_i64().unwrap();
+    let rev_json = reg
+        .call(&hub, &op, "approval_pass_revoke", json!({ "pass_id": pass_to_revoke, "reason": "done" }))
+        .await
+        .unwrap();
+    assert!(!rev_json.to_string().contains("scope_session_key"), "{rev_json}");
+    assert!(!rev_json.to_string().contains("cred-pol-1"), "{rev_json}");
+
+    // 6. Pending request anchor is never overwritten by a second session retrying the same call.
+    let s1_anchor = ua_store::approvals::mcp_session_anchor("pending-sess-1");
+    let s2_anchor = ua_store::approvals::mcp_session_anchor("pending-sess-2");
+    let e_s1 = with_verified_session_anchor(
+        Some(s1_anchor.clone()),
+        reg.call(&hub, &dev, "task_add", json!({ "title": "Sticky Anchor" })),
+    )
+    .await
+    .unwrap_err();
+    let UaError::ApprovalRequired { approval_id: aid_sticky, .. } = e_s1 else { panic!() };
+    let e_s2 = with_verified_session_anchor(
+        Some(s2_anchor.clone()),
+        reg.call(&hub, &dev, "task_add", json!({ "title": "Sticky Anchor" })),
+    )
+    .await
+    .unwrap_err();
+    let UaError::ApprovalRequired { approval_id: aid_sticky2, .. } = e_s2 else { panic!() };
+    assert_eq!(aid_sticky, aid_sticky2);
+    let stored = hub
+        .db()
+        .read(move |c| ua_store::approvals::requested_session_anchor(c, DEFAULT_ORG, aid_sticky))
+        .unwrap();
+    assert_eq!(
+        stored.as_deref(),
+        Some(s1_anchor.as_str()),
+        "second session must not overwrite pending anchor"
+    );
+
+    // 7. Direct `approvals::request(...)` (used by `harness_config` / `skill_registry`) stays
+    //    strictly one-shot even if called inside a verified session anchor scope.
+    let dev_clone = dev.clone();
+    let cfg_clone = hub.cfg().clone();
+    let hub_clone = hub.clone();
+    let direct_state = with_verified_session_anchor(Some(s1_anchor), async move {
+        hub_clone
+            .db()
+            .write_async(move |tx| {
+                ua_tools::approvals::request(
+                    tx,
+                    &cfg_clone,
+                    &dev_clone,
+                    "task_add",
+                    &json!({ "title": "Direct Request One Shot" }),
+                )
+            })
+            .await
+            .unwrap()
+    })
+    .await;
+    let direct_aid = direct_state.approval_id();
+    let direct_err = reg
+        .call(
+            &hub,
+            &op,
+            "approval_resolve",
+            json!({ "id": direct_aid, "decision": "approve", "pass_scope": "session" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(direct_err.reason_code(), Some("reusable_pass_session_unbound"), "{direct_err:?}");
+
+    // 8. Retired node is NOT live (`requester_is_live` checks `retired_at IS NULL`).
+    let node_id = "0190a5b2-0000-7000-8000-000000009901";
+    hub.db()
+        .write(move |tx| {
+            let now = ua_core::time::now();
+            tx.execute(
+                "INSERT INTO nodes (org_id, node, agent, node_id, registered_at, updated_at) \
+                 VALUES (?1, 'node-retire-test', 'dev-pol', ?2, ?3, ?3)",
+                rusqlite::params![DEFAULT_ORG, node_id, now],
+            )?;
+            assert!(
+                ua_store::approvals::requester_is_live(tx, DEFAULT_ORG, "node", node_id)?,
+                "active node must be live"
+            );
+            tx.execute(
+                "UPDATE nodes SET retired_at = ?3 WHERE org_id = ?1 AND node_id = ?2",
+                rusqlite::params![DEFAULT_ORG, node_id, now],
+            )?;
+            assert!(
+                !ua_store::approvals::requester_is_live(tx, DEFAULT_ORG, "node", node_id)?,
+                "retired node must NOT be live"
+            );
+            Ok(())
+        })
+        .unwrap();
 }

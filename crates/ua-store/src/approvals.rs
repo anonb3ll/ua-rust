@@ -19,6 +19,7 @@ pub const REUSABLE_PASSES_SCHEMA: SchemaPart = SchemaPart {
     name: "approvals.v6.reusable_passes",
     sql: "
 ALTER TABLE approvals ADD COLUMN requested_session_anchor TEXT;
+ALTER TABLE approvals ADD COLUMN requested_reusable_eligible INTEGER NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS approval_passes (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -102,27 +103,59 @@ pub fn claim_notice(tx: &mut WriteTx<'_>, org: &str, id: i64, now: &str) -> UaRe
     Ok(n == 1)
 }
 
-/// Record the server-verified session anchor (`"cred:<id>"` or `"mcp:<sid>"`)
-/// on a parked approval row so `approval_resolve(pass_scope="session")` binds
-/// strictly to the requester's verified session.
-pub fn set_requested_session_anchor(
+/// Build the non-clear session anchor for a server-verified Streamable HTTP
+/// `Mcp-Session-Id` by hashing it with SHA-256 (`"mcp:<64-hex>"`) so raw
+/// session IDs are never persisted in clear in SQLite.
+pub fn mcp_session_anchor(session_id: &str) -> String {
+    format!("mcp:{}", crate::evidence_bundle::canonical::sha256_hex(session_id.as_bytes()))
+}
+
+/// Mark a newly parked `approval_tools`-gated, non-policy-gated, opt-in
+/// approval row as reusable-pass eligible and record its verified session
+/// anchor (without overwriting any anchor already stored).
+pub fn mark_requested_reusable(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    approval_id: i64,
+    anchor: Option<&str>,
+) -> UaResult<()> {
+    tx.execute(
+        "UPDATE approvals \
+         SET requested_reusable_eligible = 1, \
+             requested_session_anchor = COALESCE(requested_session_anchor, ?1) \
+         WHERE org_id = ?2 AND id = ?3",
+        params![anchor, org, approval_id],
+    )?;
+    Ok(())
+}
+
+/// Record the server-verified session anchor (`"cred:<id>"` or
+/// `"mcp:<sha256>"`) on an already-pending reusable-eligible approval row
+/// **only** when its anchor is still empty, so a second session retrying an
+/// identical pending request cannot hijack or overwrite the original session's
+/// anchor, and a non-eligible (e.g. policy-gated) row can never be promoted.
+pub fn set_requested_session_anchor_if_empty(
     tx: &mut WriteTx<'_>,
     org: &str,
     approval_id: i64,
     anchor: &str,
 ) -> UaResult<()> {
     tx.execute(
-        "UPDATE approvals SET requested_session_anchor = ?1 WHERE org_id = ?2 AND id = ?3",
+        "UPDATE approvals SET requested_session_anchor = ?1 \
+         WHERE org_id = ?2 AND id = ?3 AND requested_reusable_eligible = 1 AND requested_session_anchor IS NULL",
         params![anchor, org, approval_id],
     )?;
     Ok(())
 }
 
-/// Read the server-verified session anchor recorded when `approval_id` was parked.
+/// Read the server-verified session anchor recorded when `approval_id` was
+/// parked, returning `None` (fail closed) unless the row was explicitly marked
+/// reusable-eligible (`approval_tools`-gated, non-policy-gated).
 pub fn requested_session_anchor(conn: &Connection, org: &str, approval_id: i64) -> UaResult<Option<String>> {
     Ok(conn
         .query_row(
-            "SELECT requested_session_anchor FROM approvals WHERE org_id = ?1 AND id = ?2",
+            "SELECT requested_session_anchor FROM approvals \
+             WHERE org_id = ?1 AND id = ?2 AND requested_reusable_eligible = 1",
             params![org, approval_id],
             |r| r.get::<_, Option<String>>(0),
         )
@@ -146,6 +179,10 @@ pub struct ApprovalPassRow {
     pub requester_id: String,
     pub requester_label: String,
     pub scope_kind: String,
+    /// Server-verified session anchor (`cred:<id>` or `mcp:<sha256>`). Never
+    /// serialized into tool or API responses so session identifiers never leave
+    /// the hub.
+    #[serde(skip_serializing)]
     pub scope_session_key: Option<String>,
     pub scope_repo: Option<String>,
     pub status: String,
@@ -489,8 +526,8 @@ pub fn session_anchor_is_live(conn: &Connection, org_id: &str, anchor: &str, now
         )?;
         return Ok(live);
     }
-    if let Some(sid) = anchor.strip_prefix("mcp:") {
-        return Ok(!sid.is_empty());
+    if let Some(digest) = anchor.strip_prefix("mcp:") {
+        return Ok(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
     }
     Ok(false)
 }
@@ -532,7 +569,7 @@ pub fn requester_is_live(
         }
         "node" => {
             let live: bool = conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM nodes WHERE org_id = ?1 AND node_id = ?2)",
+                "SELECT EXISTS (SELECT 1 FROM nodes WHERE org_id = ?1 AND node_id = ?2 AND retired_at IS NULL)",
                 params![org_id, requester_id],
                 |r| r.get(0),
             )?;

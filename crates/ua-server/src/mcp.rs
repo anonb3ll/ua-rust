@@ -718,7 +718,7 @@ async fn guard_mcp_session(
 
     let method = req.method().clone();
     let mcp_anchor = identity.grant.as_ref().map(|g| format!("cred:{}", g.credential_id)).or_else(|| {
-        if identity.verified { req_sid.as_deref().map(|sid| format!("mcp:{sid}")) } else { None }
+        if identity.verified { req_sid.as_deref().map(ua_store::approvals::mcp_session_anchor) } else { None }
     });
     if let Some(ref anchor) = mcp_anchor {
         req.extensions_mut().insert(VerifiedMcpSessionAnchor(anchor.clone()));

@@ -24,19 +24,19 @@ One-time, exact-arguments approval remains the unconditional default. Calling `a
 
 ### 2.2 Scope kinds and non-spoofable anchors
 
-When resolving a pending approval for an eligible tool, an authorized approver may optionally grant a bounded reusable pass beside approving that request:
+When resolving a pending approval for an `approval_tools`-gated, opt-in eligible tool (never a policy `require_approval` rule), an authorized approver may optionally grant a bounded reusable pass beside approving that request. **Unlike a one-shot approval, a reusable pass is not bound to the original request's payload:** it matches `(org_id, tool, requester_pair, scope)` and **covers any arguments** to that tool until it expires, reaches `max_uses`, or is revoked (each use still writes its own `agent.approval.consumed` event carrying that call's `payload_sha256`).
 
 | Scope kind | Required anchors | What calls it may satisfy |
 | --- | --- | --- |
 | `once` *(default)* | `(org_id, tool, canonical_payload(args), requester_pair)` | Single exact-args call (existing `approvals` row, zero change) |
-| `session` | `(org_id, tool, requester_pair, session_anchor)` | Calls of an opt-in eligible `tool` by the same principal within the same server-verified session |
+| `session` | `(org_id, tool, requester_pair, session_anchor)` | Calls with **any arguments** of an `approval_tools`-gated, opt-in eligible `tool` by the same principal within the same server-verified session |
 | `repo` | `(org_id, tool, requester_pair, normalized_repo)` | Calls of an opt-in eligible `tool` by the same principal targeting the same bound repository |
 | `session_and_repo` | `(org_id, tool, requester_pair, session_anchor, normalized_repo)` | Intersection of `session` and `repo` for an opt-in eligible `tool` |
 
 **Anchor rules (fail closed):**
 
 1. **Organization & requester pair are mandatory.** Every reusable pass pins `(org_id, requester_kind, requester_id)`. Legacy callers without a resolved principal pair cannot receive or spend reusable passes. A pass granted in one organization never satisfies a call in another.
-2. **Server-owned `session_anchor` only.** Valid anchors are a Streamable HTTP `McpSessionRegistry`-owned `Mcp-Session-Id` (`crates/ua-server/src/mcp_sessions.rs`) or a `uas_` `SessionGrant.credential_id`. A raw, client-supplied `X-UA-Session` header on `/api` is **not** a trusted session anchor; calls without a server-verified session anchor fail closed for `session` and `session_and_repo` scopes.
+2. **Server-owned `session_anchor` only (never returned in clear).** Valid anchors are a SHA-256 digest of a Streamable HTTP `McpSessionRegistry`-owned `Mcp-Session-Id` (`mcp:<sha256>`, `crates/ua-server/src/mcp_sessions.rs`) or a `uas_` `SessionGrant.credential_id` (`cred:<id>`). `scope_session_key` is omitted from all tool and API responses (`#[serde(skip_serializing)]`). A raw, client-supplied `X-UA-Session` header on `/api` is **not** a trusted session anchor; calls without a server-verified session anchor fail closed for `session` and `session_and_repo` scopes. Once a pending request records an anchor, subsequent retries do not overwrite it.
 3. **Server-normalized `repo` only.** `normalized_repo` is derived server-side via `governance::bindings::normalize_repo` from the call's resolved task/project/worktree binding — never copied verbatim from unvalidated client input.
 4. **Immutable, clamped expiry.** The approver picks a duration `duration_secs` (for example `15m`, `1h`, `8h`) strictly bounded by `0 < duration_secs <= min(cfg.approval_pass_ttl_hours, cfg.approval_reusable_pass_max_hours) * 3600`. Expiry is persisted as an immutable `expires_at` timestamp (unlike one-shot passes that recompute from live config), and an optional `max_uses` cap may bound total reuses.
 
@@ -89,8 +89,8 @@ Inside `approvals::gate_via` (preserving `approval_contract.rs` call sites):
 
 **Ledger & egress allow-list (`export_schema.rs` + `org_guard.rs`):**
 
-- `agent.approval.pass_granted`: `approval_id`, `pass_id`, `tool`, `scope_kind` (`Enum`), `expires_at` (`Timestamp`), `max_uses` (`Int`, optional), `approved_transport` (`Label`), `resolver_is_requester` (`Bool`), `self_approved` (`Bool`), `requested_by_kind`/`requested_by_id`, `resolved_by_kind`/`resolved_by_id`, `actor`.
-- `agent.approval.pass_revoked`: `pass_id`, `tool`, `revoked_by_kind`, `revoked_by_id`, `actor`.
+- `agent.approval.pass_granted`: `pass_id` (`Int`), `source_approval_id` (`Int`), `tool` (`Label`), `scope_kind` (`Enum(&["session","repo","session_and_repo"])`), `max_uses` (`Int`), `expires_at` (`Timestamp`), `requester_kind` (`Enum(PRINCIPAL_KINDS)`), `requester_id` (`Id`), `approved_by` (`Label`), `approved_by_kind` (`Enum(PRINCIPAL_KINDS)`), `approved_by_id` (`Id`), `transport` (`Label`), `actor` (`Actor`).
+- `agent.approval.pass_revoked`: `pass_id` (`Int`), `source_approval_id` (`Int`), `tool` (`Label`), `revoked_by` (`Label`), `revoked_by_kind` (`Enum(PRINCIPAL_KINDS)`), `revoked_by_id` (`Id`), `actor` (`Actor`).
 - `agent.approval.consumed`: add optional `pass_id` (`Int`) and `pass_scope` (`Enum(&["once","session","repo","session_and_repo"])`) to the existing `export_schema.rs` allow-list.
 
 ### 2.6 Threat model & operator decisions needed before code
@@ -150,7 +150,7 @@ pub struct CallerProvenance {
 
 ### 3.4 Storage, UI/API display, and ledger export
 
-- **Storage (`crates/ua-store/src/approvals.rs`):** Additive schema part (`approvals.v6.caller_provenance`, combinable with `#3185` if sequenced together, or standalone) adding nullable columns on `approvals`: `caller_provenance_source`, `caller_client_name`, `caller_client_version`, `caller_harness`, `caller_process_hint`. Recorded on `park` via `ua-store` helpers (`sql_guard` stays `<= 16` in `ua-tools/src/approvals.rs`).
+- **Storage (`crates/ua-store/src/approvals.rs`):** Additive schema part (`approvals.v7.caller_provenance`, following `#3185`'s `approvals.v6.reusable_passes`) adding nullable columns on `approvals`: `caller_provenance_source`, `caller_client_name`, `caller_client_version`, `caller_harness`, `caller_process_hint`. Recorded on `park` via `ua-store` helpers (`sql_guard` stays `<= 16` in `ua-tools/src/approvals.rs`).
 - **API & UI:** Returned as an optional `caller_provenance` object on `ApprovalRow`, `GET /api/approvals/{id}`, `/ui/inbox`, and `/ui/approvals/{id}` (labeled *"Client-asserted (unverified)"*). Because approvals are strictly org-scoped, another organization's reader receives `404` / `not_found` (never sees another org's row or provenance).
 - **Ledger & `export_schema.rs`:** Add optional typed fields `provenance_source` (`Enum`), `client_name` (`Label`), `client_version` (`Label`), `harness` (`Label`), and `process_hint` (`Label`) to `agent.approval.requested` (and presenting-caller provenance on `agent.approval.consumed` / `agent.approval.refused`). Because approval events live in `row.org_id`'s ledger post-`#3106`, cross-org leaks cannot occur in org bundles; in hub bundles, provenance follows the same per-org redaction policy as `requested_by`.
 - **Optional future follow-up (red tier, out of Slice 1 scope):** a per-harness policy flag (`always_ask_harnesses`) that disables `#3185` reusable passes for named harnesses (fail-closed if provenance is missing or matches the list).
@@ -162,7 +162,7 @@ pub struct CallerProvenance {
 | Slice | Scope | Tier | Schema slot? |
 | --- | --- | --- | --- |
 | **Slice 0 (this doc)** | Design note `docs/approvals.md` covering `#3185` and `#3186` | green | No |
-| **`#3186` Slice 1 — Caller provenance** | `CallerProvenance` + ingress normalization (`ua-core`), MCP/HTTP/CLI/UI capture (`ua-server`, `ua-cli`), `approvals.v6.caller_provenance` (`ua-store/src/approvals.rs`), `export_schema.rs` allow-list updates, `/ui/inbox` + `/ui/approvals/{id}` display | **red** (schema + `export_schema.rs`) | **Yes (1 slot)** |
+| **`#3186` Slice 1 — Caller provenance** | `CallerProvenance` + ingress normalization (`ua-core`), MCP/HTTP/CLI/UI capture (`ua-server`, `ua-cli`), `approvals.v7.caller_provenance` (`ua-store/src/approvals.rs`), `export_schema.rs` allow-list updates, `/ui/inbox` + `/ui/approvals/{id}` display | **red** (schema + `export_schema.rs`) | **Yes (1 slot)** |
 | **`#3185` Slice 1 — Scoped reusable passes** | `approval_passes` (`approvals.v6.reusable_passes` + `organization.v1.tools.approval_passes` + `organization.v4.approval_reusable_passes`), opt-in `ToolDef::reusable_pass_allowed` (exact 7 tools, default `false`), no self-grants, live approver/requester/session re-checks, `session`-only matching in `gate_via_with_options`, `approval_pass_revoke`, per-use `agent.approval.consumed` ledgering, `export_schema.rs` + `org_guard.rs`, Control Center list/revoke | **red** (safety boundary + schema + `profiles.json` + `export_schema.rs`) | **Yes (1 slot)** |
 
 ### Acceptance tests
