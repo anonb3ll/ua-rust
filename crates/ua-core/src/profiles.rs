@@ -584,8 +584,9 @@ impl ResolvedProfile {
             return false;
         }
         for (mgr, spec) in &universe.managers {
-            if !self.effective_tools.contains(mgr) {
-                return false;
+            // A manager this build compiled out is nobody's to grant.
+            if !universe.registered_tools.contains(mgr) {
+                continue;
             }
             let Some(allowed) = self.manager_actions.get(mgr) else {
                 return false;

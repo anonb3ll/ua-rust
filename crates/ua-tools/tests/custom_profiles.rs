@@ -578,6 +578,16 @@ async fn builtin_catalog_parity_and_deny_tools_blocks_routed_actions() {
             assert_eq!(resolved.allows_tool(t), p.allows_tool(t), "allows_tool mismatch for {p} on {t}");
         }
         for (mgr, spec) in &universe.managers {
+            // A manager behind a Cargo feature this build lacks stays in the
+            // route table but is refused to every profile.
+            if !universe.registered_tools.contains(mgr) {
+                assert!(
+                    universe.compiled_out_tools.contains(mgr),
+                    "{mgr} is neither registered nor compiled out"
+                );
+                assert!(!resolved.allows_tool(mgr), "{p} must not reach compiled-out {mgr}");
+                continue;
+            }
             for act in &spec.canonical_actions {
                 let action_ok = p.allows_action(mgr, act)
                     || spec.spelling_to_canonical.iter().any(|(sp, c)| c == act && p.allows_action(mgr, sp));
@@ -597,6 +607,10 @@ async fn builtin_catalog_parity_and_deny_tools_blocks_routed_actions() {
             }
         }
     }
+
+    // Holds with and without default features: compiled-out managers do not count.
+    assert!(catalog.resolve_builtin(&Profile::Coordinator).unwrap().is_unrestricted(universe));
+    assert!(!catalog.resolve_builtin(&Profile::Developer).unwrap().is_unrestricted(universe));
 
     // 2. Regression check: `operator` must NOT reach coordination_manage's standalone targets
     //    that are outside `OPERATOR_ALLOWED_TOOLS`, and `manager_actions` drops them too.
