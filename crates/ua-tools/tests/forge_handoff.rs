@@ -526,8 +526,8 @@ async fn two_merged_pulls_on_one_task_warn_only_the_unlinked_one() {
     let inbox = env.ok(&builder(), "message_list", json!({ "to_agent": "builder-1" })).await;
     let bodies: Vec<&str> =
         inbox["messages"].as_array().unwrap().iter().filter_map(|m| m["body"].as_str()).collect();
-    let linked = bodies.iter().find(|b| b.contains("pull/7")).expect(&format!("{bodies:?}"));
-    let unlinked = bodies.iter().find(|b| b.contains("pull/8")).expect(&format!("{bodies:?}"));
+    let linked = bodies.iter().find(|b| b.contains("pull/7")).unwrap_or_else(|| panic!("{bodies:?}"));
+    let unlinked = bodies.iter().find(|b| b.contains("pull/8")).unwrap_or_else(|| panic!("{bodies:?}"));
     assert!(!linked.contains("no sealed handoff"), "{linked}");
     assert!(unlinked.contains("no sealed handoff"), "{unlinked}");
 }

@@ -197,10 +197,6 @@ fn task_links(row: &Row, host: &str) -> (PrLinks, PrLinks) {
 /// ignoring task state and protection, on the project's merge branch.
 struct ResolvedMerge {
     task_id: i64,
-    #[allow(dead_code)]
-    claimed_by: Option<String>,
-    #[allow(dead_code)]
-    next_owner: Option<String>,
 }
 
 /// The one task a merged PR resolves to, when there is exactly one and the
@@ -230,7 +226,7 @@ fn resolve_merge_task(
     if want.is_none() || pr.base_ref.is_none() || want != pr.base_ref {
         return Ok(None);
     }
-    Ok(Some(ResolvedMerge { task_id: t.id, claimed_by: t.claimed_by, next_owner: t.next_owner }))
+    Ok(Some(ResolvedMerge { task_id: t.id }))
 }
 
 /// Organization `org`'s unfinished tasks in its projects bound to `repo`.
