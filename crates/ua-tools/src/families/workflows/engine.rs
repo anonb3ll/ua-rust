@@ -1721,6 +1721,15 @@ async fn load_resume_state(hub: &Hub, run: &RunRow, def: &Definition) -> UaResul
                             .iter()
                             .find_map(|((n, _), cp)| (n == &step.name).then(|| cp.error.clone()).flatten())
                             .unwrap_or_else(|| format!("step {:?} failed", step.name));
+                        steps_scope.insert(
+                            step.name.clone(),
+                            reconstruct_partial_repeat_scope(
+                                &step.name,
+                                repeat,
+                                &latest_by_iter,
+                                &reconciled_failed,
+                            ),
+                        );
                         terminal_failed.insert(step.name.clone(), (st, err));
                     }
                 }
@@ -1737,6 +1746,39 @@ async fn load_resume_state(hub: &Hub, run: &RunRow, def: &Definition) -> UaResul
             })
         })
         .await
+}
+
+/// Reconstruct `scope["steps"][step_name]` for a repeated step that terminated
+/// early on a failed or indeterminate iteration, matching the exact shape
+/// exposed by the first pass so downstream compensating steps see identical
+/// placeholder values across approval/resume boundaries (`docs/workflow-graph.md`
+/// §5b).
+fn reconstruct_partial_repeat_scope(
+    step_name: &str,
+    repeat: &RepeatDef,
+    latest_by_iter: &BTreeMap<(String, i64), CheckpointRow>,
+    reconciled_failed: &BTreeMap<(String, i64), String>,
+) -> Value {
+    let mut iterations = Vec::new();
+    let mut failed_iterations = Vec::new();
+    let continues_iter = repeat.over.is_some() && repeat.continues_on_iteration_failure();
+    for k in 0..repeat.max_iterations as usize {
+        let key = (step_name.to_string(), k as i64);
+        if let Some(cp) = latest_by_iter.get(&key)
+            && cp.status == "done"
+        {
+            iterations.push(cp.output.clone().unwrap_or(Value::Null));
+        } else if continues_iter
+            && (reconciled_failed.contains_key(&key)
+                || latest_by_iter.get(&key).is_some_and(|cp| cp.status == "failed"))
+        {
+            iterations.push(Value::Null);
+            failed_iterations.push(k);
+        } else {
+            break;
+        }
+    }
+    repeat_scope_value(&iterations, &failed_iterations)
 }
 
 enum InstanceHalt {
@@ -2165,6 +2207,7 @@ async fn run_steps(
                             return lease_lost_report(hub, run, def).await;
                         }
                         if step.continues_on_failure() {
+                            scope["steps"][&step.name] = empty_repeat_scope();
                             terminals.insert(step.name.clone(), StepTerminal::Failed);
                             if final_status == "done" {
                                 final_status = "failed";
@@ -2192,6 +2235,7 @@ async fn run_steps(
                             return lease_lost_report(hub, run, def).await;
                         }
                         if step.continues_on_failure() {
+                            scope["steps"][&step.name] = empty_repeat_scope();
                             terminals.insert(step.name.clone(), StepTerminal::Failed);
                             if final_status == "done" {
                                 final_status = "failed";
@@ -2219,6 +2263,7 @@ async fn run_steps(
                             return lease_lost_report(hub, run, def).await;
                         }
                         if step.continues_on_failure() {
+                            scope["steps"][&step.name] = empty_repeat_scope();
                             terminals.insert(step.name.clone(), StepTerminal::Failed);
                             if final_status == "done" {
                                 final_status = "failed";

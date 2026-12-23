@@ -1903,3 +1903,71 @@ steps:
         .unwrap();
     assert_eq!(superseded, 1, "iter 1 attempt 1 must be superseded by Case A replay");
 }
+
+/// C3c Slice 3: when a repeated step stops early on a failed iteration (default
+/// `on_iteration_failure: stop`) with `on_failure: continue`, a compensating
+/// step that reads `steps.<s>.count` and parks for approval still sees the
+/// identical `steps.<s>` scope on resume after approval.
+#[tokio::test]
+async fn c3c_slice3_compensating_step_keeps_failed_repeat_scope_on_resume() {
+    let h = H::with(|c| c.approval_tools = vec!["task_add".into()]);
+    let b = agent("builder-1");
+    let op = human();
+
+    h.def(
+        "rep-fail-compensate-resume",
+        r#"
+inputs: [statuses]
+steps:
+  - name: check
+    tool: task_list
+    on_failure: continue
+    repeat:
+      max_iterations: 4
+      over: "{{ inputs.statuses }}"
+    args:
+      status: "{{ loop.item }}"
+  - name: fix
+    tool: task_add
+    needs: [check]
+    when: { step: check, is: failed }
+    args:
+      title: "compensated-after-{{ steps.check.count }}-ok"
+"#,
+    );
+
+    // Pass 1: iteration 0 ("open") succeeds, iteration 1 ("bogus") fails and stops
+    // `check` early (`count == 1`); `fix` resolves `"compensated-after-1-ok"` and
+    // parks for approval (writing a pending checkpoint, so `has_downstream` is true).
+    let p1 = h
+        .ok(
+            &b,
+            "workflow_run",
+            json!({
+                "name": "rep-fail-compensate-resume",
+                "inputs": { "statuses": ["open", "bogus", "done"] },
+            }),
+        )
+        .await;
+    assert_eq!(p1["status"], "pending-approval", "{p1}");
+    let run_id = p1["run_id"].as_str().unwrap().to_string();
+    let aid = p1["approval_id"].as_i64().unwrap();
+    assert_eq!(h.task_count().await, 0, "fix has not executed yet");
+
+    // Approve `fix` and resume: `load_resume_state` must reconstruct `steps.check`
+    // (`count == 1`, `failed_iterations == []`) identically so `fix` matches its
+    // approval payload and creates the compensating task while the run stays `failed`.
+    h.ok(&op, "approval_resolve", json!({ "id": aid, "decision": "approve" })).await;
+    let p2 = h
+        .ok(
+            &b,
+            "workflow_run",
+            json!({ "name": "rep-fail-compensate-resume", "run_id": run_id, "resume": true }),
+        )
+        .await;
+    assert_eq!(p2["status"], "failed", "terminal-failure precedence must hold: {p2}");
+    assert_eq!(h.task_count().await, 1, "compensating step must run once after approval");
+    let title: String =
+        h.hub.db().read(|c| Ok(c.query_row("SELECT title FROM tasks LIMIT 1", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(title, "compensated-after-1-ok");
+}
