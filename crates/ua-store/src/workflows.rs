@@ -459,12 +459,27 @@ pub fn release_lease_on_error(
     Ok(())
 }
 
-/// The newest checkpoint of each step (for `iteration = 0` in Slice 1).
+/// The newest checkpoint of each step (for `iteration = 0`).
 pub fn latest_checkpoints(
     conn: &Connection,
     org_id: &str,
     run_id: &str,
 ) -> UaResult<BTreeMap<String, CheckpointRow>> {
+    let mut out = BTreeMap::new();
+    for ((name, iter), cp) in latest_checkpoints_by_iter(conn, org_id, run_id)? {
+        if iter == 0 {
+            out.insert(name, cp);
+        }
+    }
+    Ok(out)
+}
+
+/// The newest checkpoint of each logical step instance `(step_name, iteration)`.
+pub fn latest_checkpoints_by_iter(
+    conn: &Connection,
+    org_id: &str,
+    run_id: &str,
+) -> UaResult<BTreeMap<(String, i64), CheckpointRow>> {
     let mut stmt = conn.prepare(
         "SELECT seq, step_index, step_name, iteration, tool, status, attempts, output, output_digest, \
          error, approval_id \
@@ -489,9 +504,21 @@ pub fn latest_checkpoints(
     let mut out = BTreeMap::new();
     for cp in rows {
         let cp = cp?;
-        out.insert(cp.step_name.clone(), cp);
+        out.insert((cp.step_name.clone(), cp.iteration), cp);
     }
     Ok(out)
+}
+
+/// Cumulative UTF-8 byte length of stored checkpoint outputs across `run_id`
+/// inside `org_id` (enforces `MAX_RUN_OUTPUT_BYTES`, `docs/workflow-graph.md` §5b).
+pub fn run_output_bytes(conn: &Connection, org_id: &str, run_id: &str) -> UaResult<usize> {
+    let total: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(LENGTH(CAST(output AS BLOB))), 0) \
+         FROM workflow_checkpoints WHERE org_id = ?1 AND run_id = ?2 AND output IS NOT NULL",
+        params![org_id, run_id],
+        |r| r.get(0),
+    )?;
+    Ok(usize::try_from(total.max(0)).unwrap_or(usize::MAX))
 }
 
 fn map_attempt(r: &rusqlite::Row<'_>) -> rusqlite::Result<AttemptRow> {
@@ -541,6 +568,59 @@ pub fn open_attempt(
     Ok(conn.query_row(&sql, params![org_id, run_id, step_name, iteration], map_attempt).optional()?)
 }
 
+/// All open (`started`, `outcome_unknown`, or `indeterminate`) attempts for
+/// `(org_id, run_id, step_name)` across all iterations, ordered by iteration.
+pub fn open_attempts_for_step(
+    conn: &Connection,
+    org_id: &str,
+    run_id: &str,
+    step_name: &str,
+) -> UaResult<Vec<AttemptRow>> {
+    let sql = format!(
+        "SELECT {ATTEMPT_COLS} FROM workflow_step_attempts \
+         WHERE org_id = ?1 AND run_id = ?2 AND step_name = ?3 \
+           AND status IN ('started', 'outcome_unknown', 'indeterminate') \
+         ORDER BY iteration, attempt"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![org_id, run_id, step_name], map_attempt)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Step instances `(step_name, iteration)` whose latest attempt was explicitly
+/// reconciled as `failed` (terminal for the run, never retried on resume),
+/// mapped to their reconciled note.
+pub fn reconciled_failed_instances(
+    conn: &Connection,
+    org_id: &str,
+    run_id: &str,
+) -> UaResult<BTreeMap<(String, i64), String>> {
+    let mut stmt = conn.prepare(
+        "SELECT a.step_name, a.iteration, COALESCE(a.reconciled_note, 'reconciled as failed') \
+         FROM workflow_step_attempts a \
+         WHERE a.org_id = ?1 AND a.run_id = ?2 \
+           AND a.attempt = ( \
+               SELECT MAX(b.attempt) FROM workflow_step_attempts b \
+               WHERE b.org_id = a.org_id AND b.run_id = a.run_id \
+                 AND b.step_name = a.step_name AND b.iteration = a.iteration \
+           ) \
+           AND a.status = 'reconciled' AND a.reconciled_outcome = 'failed'",
+    )?;
+    let rows = stmt.query_map(params![org_id, run_id], |r| {
+        Ok(((r.get::<_, String>(0)?, r.get::<_, i64>(1)?), r.get::<_, String>(2)?))
+    })?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let (key, note) = row?;
+        out.insert(key, note);
+    }
+    Ok(out)
+}
+
 /// Steps (`iteration = 0`) whose latest attempt was explicitly reconciled as
 /// `failed` (terminal for the run, never retried on resume), mapped to their
 /// reconciled note.
@@ -549,25 +629,11 @@ pub fn reconciled_failed_steps(
     org_id: &str,
     run_id: &str,
 ) -> UaResult<BTreeMap<String, String>> {
-    let mut stmt = conn.prepare(
-        "SELECT a.step_name, COALESCE(a.reconciled_note, 'reconciled as failed') \
-         FROM workflow_step_attempts a \
-         WHERE a.org_id = ?1 AND a.run_id = ?2 AND a.iteration = 0 \
-           AND a.attempt = ( \
-               SELECT MAX(b.attempt) FROM workflow_step_attempts b \
-               WHERE b.org_id = a.org_id AND b.run_id = a.run_id \
-                 AND b.step_name = a.step_name AND b.iteration = a.iteration \
-           ) \
-           AND a.status = 'reconciled' AND a.reconciled_outcome = 'failed'",
-    )?;
-    let rows =
-        stmt.query_map(params![org_id, run_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-    let mut out = BTreeMap::new();
-    for row in rows {
-        let (step, note) = row?;
-        out.insert(step, note);
-    }
-    Ok(out)
+    Ok(reconciled_failed_instances(conn, org_id, run_id)?
+        .into_iter()
+        .filter(|((_, iter), _)| *iter == 0)
+        .map(|((step, _), note)| (step, note))
+        .collect())
 }
 
 /// All persisted skips for `(org_id, run_id)`, keyed by `(step_name, iteration)`.
