@@ -63,9 +63,12 @@ impl ApprovalView {
     }
 }
 
+const INBOX_PENDING_LIMIT: usize = 100;
+
 pub struct Queue {
     pub pending: Vec<ApprovalView>,
-    pub pending_total: i64,
+    /// Live queue count straight from `approval_pending` rows (`N+` when capped).
+    pub pending_count: String,
     pub pending_attestation: Option<super::computations::InboxAttestation>,
     pub can_verify: bool,
     pub live: Vec<ApprovalView>,
@@ -82,27 +85,26 @@ pub struct InboxPage {
 }
 
 async fn build(ui: &Ui, error: Option<String>) -> InboxPage {
-    let queue = match ui.read("approval_pending", json!({ "newest_expired": true })).await {
+    let queue = match ui
+        .read("approval_pending", json!({ "newest_expired": true, "limit": INBOX_PENDING_LIMIT }))
+        .await
+    {
         Ok(v) => {
             let rows = |k: &str| list(&v, k).iter().map(ApprovalView::from).collect::<Vec<_>>();
             let pending = rows("pending");
+            let pending_count = if pending.len() >= INBOX_PENDING_LIMIT {
+                format!("{}+", pending.len())
+            } else {
+                pending.len().to_string()
+            };
             let mut expired = rows("expired_passes");
             expired.reverse();
-            let metric_total = if ui.may("metric_query") {
-                ui.read("metric_query", json!({ "metric": "approval_queue_pending" }))
-                    .await
-                    .ok()
-                    .and_then(|m| m["rows"].as_array()?.first()?.get("value")?.as_i64())
-            } else {
-                None
-            };
-            let pending_total = metric_total.unwrap_or(pending.len() as i64);
             let pending_attestation =
                 super::computations::latest_for_metric(ui, "approval_queue_pending").await;
             let can_verify = ui.may("computation_verify");
             Ok(Queue {
                 pending,
-                pending_total,
+                pending_count,
                 pending_attestation,
                 can_verify,
                 live: rows("approved_unconsumed"),

@@ -877,6 +877,33 @@ pub struct PackArgs {
     pub computation_ids: Option<Vec<String>>,
 }
 
+const MAX_PACK_COMPUTATION_IDS: usize = 20;
+
+/// Whether `caller` is permitted by its effective profile (including custom
+/// profiles and policy overlays) and active session grant to invoke
+/// `computation_get`. Callers that may call `context_pack` without
+/// `computation_get` (`remote-assistant`, `remote-vault-curator`, `acp-session`
+/// without an explicit grant, or a custom profile denying `computation_get`)
+/// must not receive computation rows through `context_pack` (`#3158` Slice 2).
+fn caller_allows_computation_get(hub: &crate::Hub, caller: &ua_core::Caller) -> bool {
+    let grant = crate::grant::current();
+    if grant.is_none() && caller.profile == ua_core::Profile::AcpSession {
+        return false;
+    }
+    if let Some(g) = grant.as_deref()
+        && !g.allows_tool("computation_get")
+    {
+        return false;
+    }
+    if hub.allows_tool(caller, "computation_get") {
+        return true;
+    }
+    grant.as_deref().is_some_and(|g| g.admits_beyond_profile("computation_get"))
+        && crate::sessions::effective_profile(hub, &caller.org_id, &caller.label)
+            .and_then(|p| hub.resolve_profile_for_org(&caller.org_id, &p))
+            .is_some_and(|resolved| resolved.allows_tool("computation_get"))
+}
+
 async fn context_pack(ctx: ToolCtx, a: PackArgs) -> UaResult<Value> {
     let PackArgs { task_id, query, budget, as_of, format, computation_ids } = a;
     let hook_mode = match format.as_deref().map(str::trim) {
@@ -891,8 +918,10 @@ async fn context_pack(ctx: ToolCtx, a: PackArgs) -> UaResult<Value> {
     let explicit_comp_ids: Vec<String> = match computation_ids {
         None => Vec::new(),
         Some(ids) => {
-            if ids.len() > 20 {
-                return Err(ua_core::UaError::invalid("computation_ids supports at most 20 items"));
+            if ids.len() > MAX_PACK_COMPUTATION_IDS {
+                return Err(ua_core::UaError::invalid(format!(
+                    "computation_ids supports at most {MAX_PACK_COMPUTATION_IDS} items"
+                )));
             }
             let mut clean = Vec::with_capacity(ids.len());
             for raw in ids {
@@ -984,8 +1013,10 @@ async fn context_pack(ctx: ToolCtx, a: PackArgs) -> UaResult<Value> {
         }
     }
     let mut all_comp_ids = explicit_comp_ids;
-    if let Some(items) = out.get("items").and_then(Value::as_array) {
-        for item in items {
+    if all_comp_ids.len() < MAX_PACK_COMPUTATION_IDS
+        && let Some(items) = out.get("items").and_then(Value::as_array)
+    {
+        'notes: for item in items {
             if let Some(evs) = item.get("evidence").and_then(Value::as_array) {
                 for ev in evs {
                     if let Some(id) = ev.as_str().and_then(|s| s.strip_prefix("computation:"))
@@ -993,26 +1024,48 @@ async fn context_pack(ctx: ToolCtx, a: PackArgs) -> UaResult<Value> {
                         && !all_comp_ids.iter().any(|s| s == id)
                     {
                         all_comp_ids.push(id.to_string());
+                        if all_comp_ids.len() >= MAX_PACK_COMPUTATION_IDS {
+                            break 'notes;
+                        }
                     }
                 }
             }
         }
     }
     if !all_comp_ids.is_empty() {
-        let m_scope = super::events::EventReader::new(ctx.hub.cfg(), &ctx.caller).metric_scope();
-        let att_scope = crate::families::computation::attestation_scope_from_metric_scope(&m_scope);
-        let eval_at = out
-            .get("as_of")
-            .and_then(Value::as_str)
-            .and_then(|s| s.parse::<jiff::Timestamp>().ok())
-            .unwrap_or_else(|| ctx.hub.cfg().clock.timestamp());
-        let (attested, unattested) = ctx
-            .hub
-            .db()
-            .read_async(move |c| {
-                crate::families::computation::resolve_pack_computations(c, &att_scope, &all_comp_ids, eval_at)
-            })
-            .await?;
+        let (attested, unattested) = if caller_allows_computation_get(&ctx.hub, &ctx.caller) {
+            let m_scope = super::events::EventReader::new(ctx.hub.cfg(), &ctx.caller).metric_scope();
+            let att_scope = crate::families::computation::attestation_scope_from_metric_scope(&m_scope);
+            let eval_at = out
+                .get("as_of")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+                .unwrap_or_else(|| ctx.hub.cfg().clock.timestamp());
+            ctx.hub
+                .db()
+                .read_async(move |c| {
+                    crate::families::computation::resolve_pack_computations(
+                        c,
+                        &att_scope,
+                        &all_comp_ids,
+                        eval_at,
+                    )
+                })
+                .await?
+        } else {
+            let missing = all_comp_ids
+                .into_iter()
+                .map(|id| {
+                    serde_json::json!({
+                        "computation_id": id,
+                        "metric": Value::Null,
+                        "status": "missing",
+                        "as_of": Value::Null,
+                    })
+                })
+                .collect();
+            (Vec::new(), missing)
+        };
         if !attested.is_empty() {
             out["attested_computations"] = serde_json::json!(attested);
         }

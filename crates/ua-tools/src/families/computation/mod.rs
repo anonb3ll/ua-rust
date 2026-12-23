@@ -186,6 +186,38 @@ pub fn evaluate_receipt_attestation(
             mismatch_code,
         };
     }
+    // Re-check mutable `computation_receipts` columns (`result_json`, `as_of`,
+    // `semantic_model`, `semantic_model_version`, `computation_sha256`, and
+    // resolved `metric` definition hash) against the hash-chained verdict event
+    // before returning `verified` or `stale`. Post-verdict SQLite edits must fail closed.
+    let verdict_commitment = latest.payload.get("result_commitment").and_then(Value::as_str);
+    let verdict_recomputed = latest.payload.get("recomputed_result_commitment").and_then(Value::as_str);
+    let verdict_as_of = latest.payload.get("as_of").and_then(Value::as_str);
+    let verdict_model = latest.payload.get("semantic_model").and_then(Value::as_str);
+    let verdict_version = latest.payload.get("semantic_model_version").and_then(Value::as_str);
+    let verdict_comp_sha = latest.payload.get("computation_sha256").and_then(Value::as_str);
+    let parsed_rows = serde_json::from_str::<Value>(&receipt.result_json).ok();
+    let metadata_ok = verdict_as_of == Some(receipt.as_of.as_str())
+        && verdict_model == Some(receipt.semantic_model.as_str())
+        && verdict_version == Some(receipt.semantic_model_version.as_str())
+        && verdict_comp_sha == Some(receipt.computation_sha256.as_str());
+    let commitment_ok = match (verdict_commitment, verdict_recomputed, parsed_rows.as_ref()) {
+        (Some(vc), Some(vr), Some(rows)) => {
+            let live = compute_result_commitment(&receipt.result_salt, rows);
+            live == vc && live == vr
+        }
+        _ => false,
+    };
+    if !metadata_ok || !commitment_ok {
+        return EvaluatedAttestation {
+            status: "failed",
+            stale: false,
+            stale_after: None,
+            warning: None,
+            verdict_id,
+            mismatch_code: Some("tampered_receipt".into()),
+        };
+    }
     let Some(def) = defs.resolve(&receipt.semantic_model, &receipt.semantic_model_version, &receipt.metric)
     else {
         return EvaluatedAttestation {
@@ -197,6 +229,16 @@ pub fn evaluate_receipt_attestation(
             mismatch_code: Some("definition_not_found".into()),
         };
     };
+    if def.metric != receipt.metric || def.computation_sha256 != receipt.computation_sha256 {
+        return EvaluatedAttestation {
+            status: "failed",
+            stale: false,
+            stale_after: None,
+            warning: None,
+            verdict_id,
+            mismatch_code: Some("tampered_receipt".into()),
+        };
+    }
     if def.lifecycle != "published" {
         return EvaluatedAttestation {
             status: "failed",
@@ -797,6 +839,7 @@ async fn handle_computation_get(ctx: ToolCtx, a: ComputationGetArgs) -> UaResult
         "stale": eval.stale,
         "stale_after": eval.stale_after,
         "warning": eval.warning,
+        "mismatch_code": eval.mismatch_code,
         "latest_verdict": latest_verdict,
         "verdicts": verdict_values,
     }))

@@ -903,4 +903,327 @@ async fn slice2_context_pack_attestation_gating_staleness_hook_fence_and_isolati
         .await
         .unwrap();
     assert_eq!(op_sees_b1["attested_computations"].as_array().unwrap().len(), 1);
+
+    // 7. Non-ASCII `semantic_model_version` in hook rendering never panics.
+    let non_ascii_pack = json!({
+        "attested_computations": [{
+            "computation_id": "comp-utf8",
+            "verdict_id": "verd-utf8",
+            "metric": "tasks_by_status",
+            "semantic_model_version": "αβγδεζηθικλμνξο",
+            "as_of": "2026-12-22T18:00:00+00:00",
+            "attestation_status": "verified",
+            "stale": false,
+            "rows": [],
+        }]
+    });
+    let non_ascii_rendered = ua_memory::pack::render_hook_block_with_marker(
+        &non_ascii_pack,
+        None,
+        None,
+        ua_memory::pack::DEFAULT_HOOK_MAX_CHARS,
+        hostile_marker,
+    );
+    assert!(non_ascii_rendered.text.contains("version=αβγδεζηθικλμ"), "{}", non_ascii_rendered.text);
+}
+
+#[tokio::test]
+async fn slice2_post_verify_tamper_profile_gating_and_combined_id_cap() {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use ua_tools::grant::{GrantBinding, SessionGrant};
+
+    let (hub, reg, _dir) = {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_home(dir.path().to_path_buf());
+        cfg.clock = Clock::fixed(NOW).unwrap();
+        cfg.enforce_auth = true;
+        cfg.human_identities = vec!["operator".into()];
+        cfg.profile_definitions.insert(
+            "no-comp-dev".into(),
+            ua_core::ProfileDef {
+                extends: Some("developer".into()),
+                deny_tools: vec!["computation_get".into()],
+                ..Default::default()
+            },
+        );
+        cfg.profile_definitions.insert(
+            "pack-and-comp".into(),
+            ua_core::ProfileDef {
+                mode: Some(ua_core::ProfileMode::AllowList),
+                allow_tools: vec!["context_pack".into(), "computation_get".into()],
+                ..Default::default()
+            },
+        );
+        (Hub::in_memory(cfg).unwrap(), builtin_registry(), dir)
+    };
+    let coord = caller("operator", ActorKind::Human, Profile::Coordinator, DEFAULT_ORG);
+    reg.call(&hub, &coord, "task_add", json!({ "title": "Tamper and cap test" })).await.unwrap();
+
+    // 1. Execute and verify a receipt (`verified`), then mutate `result_json` AFTER verification.
+    let exec =
+        reg.call(&hub, &coord, "computation_execute", json!({ "metric": "tasks_by_status" })).await.unwrap();
+    assert_eq!(exec["attestation_status"], json!("verified"));
+    let cid = exec["computation_id"].as_str().unwrap().to_string();
+
+    // Save a note citing `cid` for context_pack + hook checks.
+    reg.call(
+        &hub,
+        &coord,
+        "memory_save",
+        json!({
+            "title": "Verified then tampered note",
+            "content": "Watch the commitment.",
+            "evidence": [format!("computation:{cid}")],
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Before tamper: computation_get and context_pack treat it as verified.
+    let before = reg.call(&hub, &coord, "computation_get", json!({ "computation_id": cid })).await.unwrap();
+    assert_eq!(before["attestation_status"], json!("verified"));
+
+    // Mutate stored `result_json` AFTER the verified verdict event was already recorded!
+    hub.db()
+        .write_async({
+            let cid = cid.clone();
+            move |tx| {
+                tx.execute(
+                    "UPDATE computation_receipts SET result_json = '[{\"dimensions\":{},\"value\":88888}]' \
+                     WHERE computation_id = ?1",
+                    [cid],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    // computation_get & computation_list must re-check commitment against the hash-chained verdict.
+    let after_get =
+        reg.call(&hub, &coord, "computation_get", json!({ "computation_id": cid })).await.unwrap();
+    assert_eq!(after_get["attestation_status"], json!("failed"), "{after_get}");
+    assert_eq!(after_get["mismatch_code"], json!("tampered_receipt"), "{after_get}");
+
+    let after_list = reg
+        .call(&hub, &coord, "computation_list", json!({ "metric": "tasks_by_status", "limit": 5 }))
+        .await
+        .unwrap();
+    let row =
+        after_list["computations"].as_array().unwrap().iter().find(|r| r["computation_id"] == cid).unwrap();
+    assert_eq!(row["attestation_status"], json!("failed"), "{row}");
+    assert_eq!(row["mismatch_code"], json!("tampered_receipt"), "{row}");
+
+    // context_pack JSON + hook modes must withhold tampered rows and never leak 88888.
+    let pack_json = reg
+        .call(&hub, &coord, "context_pack", json!({ "query": "Verified then tampered", "budget": 4000 }))
+        .await
+        .unwrap();
+    assert!(pack_json.get("attested_computations").is_none(), "{pack_json}");
+    let unatt = pack_json["unattested_computations"].as_array().unwrap();
+    assert_eq!(unatt.len(), 1, "{pack_json}");
+    assert_eq!(unatt[0]["status"], json!("failed"));
+    assert_eq!(unatt[0]["mismatch_code"], json!("tampered_receipt"));
+    assert!(!pack_json.to_string().contains("88888"), "{pack_json}");
+
+    let pack_hook = reg
+        .call(
+            &hub,
+            &coord,
+            "context_pack",
+            json!({ "query": "Verified then tampered", "budget": 4000, "format": "hook" }),
+        )
+        .await
+        .unwrap();
+    let block = pack_hook["hook_block"].as_str().unwrap();
+    assert!(!block.contains("88888"), "{block}");
+    assert!(!block.contains("[ATTESTED"), "{block}");
+
+    // Post-verdict metadata tamper: editing `as_of` or relabelling `metric` after verification
+    // must ALSO fail closed as `tampered_receipt`.
+    let meta_exec =
+        reg.call(&hub, &coord, "computation_execute", json!({ "metric": "tasks_by_status" })).await.unwrap();
+    let meta_cid = meta_exec["computation_id"].as_str().unwrap().to_string();
+    hub.db()
+        .write_async({
+            let cid = meta_cid.clone();
+            move |tx| {
+                tx.execute(
+                    "UPDATE computation_receipts SET as_of = '2099-01-01T00:00:00+00:00' WHERE computation_id = ?1",
+                    [cid],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+    let after_asof =
+        reg.call(&hub, &coord, "computation_get", json!({ "computation_id": meta_cid })).await.unwrap();
+    assert_eq!(after_asof["attestation_status"], json!("failed"), "{after_asof}");
+    assert_eq!(after_asof["mismatch_code"], json!("tampered_receipt"), "{after_asof}");
+
+    let relabel_exec =
+        reg.call(&hub, &coord, "computation_execute", json!({ "metric": "tasks_by_status" })).await.unwrap();
+    let relabel_cid = relabel_exec["computation_id"].as_str().unwrap().to_string();
+    hub.db()
+        .write_async({
+            let cid = relabel_cid.clone();
+            move |tx| {
+                tx.execute(
+                    "UPDATE computation_receipts SET metric = 'approval_queue_pending' WHERE computation_id = ?1",
+                    [cid],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+    let after_relabel =
+        reg.call(&hub, &coord, "computation_get", json!({ "computation_id": relabel_cid })).await.unwrap();
+    assert_eq!(after_relabel["attestation_status"], json!("failed"), "{after_relabel}");
+    assert_eq!(after_relabel["mismatch_code"], json!("tampered_receipt"), "{after_relabel}");
+
+    // 2. Profile + SessionGrant gating: create a fresh clean verified `org_only` receipt.
+    let clean_exec =
+        reg.call(&hub, &coord, "computation_execute", json!({ "metric": "tasks_by_status" })).await.unwrap();
+    assert_eq!(clean_exec["attestation_status"], json!("verified"));
+    let clean_cid = clean_exec["computation_id"].as_str().unwrap().to_string();
+
+    // Seed a task + note referencing `clean_cid` so both explicit and note-derived paths are tested.
+    let task_val =
+        reg.call(&hub, &coord, "task_add", json!({ "title": "Remote profile check" })).await.unwrap();
+    let task_id = task_val["id"].as_i64().unwrap();
+    reg.call(
+        &hub,
+        &coord,
+        "memory_save",
+        json!({
+            "title": "Task metric note",
+            "content": "Referenced receipt.",
+            "evidence": [format!("task:{task_id}"), format!("computation:{clean_cid}")],
+        }),
+    )
+    .await
+    .unwrap();
+
+    // `remote-assistant` and `remote-vault-curator` may call `context_pack` but NOT `computation_get`:
+    // both must get identical `missing` pointers.
+    for (lbl, prof) in [("remote-1", Profile::RemoteAssistant), ("curator-1", Profile::RemoteVaultCurator)] {
+        let remote = agent(lbl, prof, DEFAULT_ORG);
+        let remote_pack = reg
+            .call(
+                &hub,
+                &remote,
+                "context_pack",
+                json!({ "task_id": task_id, "budget": 4000, "computation_ids": [clean_cid.clone()] }),
+            )
+            .await
+            .unwrap();
+        assert!(remote_pack.get("attested_computations").is_none(), "{lbl}: {remote_pack}");
+        let r_un = remote_pack["unattested_computations"].as_array().unwrap();
+        assert_eq!(r_un.len(), 1, "{lbl}: {remote_pack}");
+        assert_eq!(r_un[0]["status"], json!("missing"));
+        assert_eq!(r_un[0]["metric"], Value::Null);
+        assert_eq!(r_un[0]["as_of"], Value::Null);
+    }
+
+    // Custom profile denying `computation_get` (`no-comp-dev`) gets identical `missing` pointers,
+    // while custom profile allowing both (`pack-and-comp`) receives the attested rows.
+    let custom_denied = agent("custom-no-comp", Profile::Custom("no-comp-dev".into()), DEFAULT_ORG);
+    let cd_pack = reg
+        .call(
+            &hub,
+            &custom_denied,
+            "context_pack",
+            json!({ "task_id": task_id, "budget": 4000, "computation_ids": [clean_cid.clone()] }),
+        )
+        .await
+        .unwrap();
+    assert!(cd_pack.get("attested_computations").is_none(), "{cd_pack}");
+    let cd_un = cd_pack["unattested_computations"].as_array().unwrap();
+    assert_eq!(cd_un.len(), 1, "{cd_pack}");
+    assert_eq!(cd_un[0]["status"], json!("missing"));
+    assert_eq!(cd_un[0]["metric"], Value::Null);
+
+    let custom_allowed = agent("custom-with-comp", Profile::Custom("pack-and-comp".into()), DEFAULT_ORG);
+    let ca_pack = reg
+        .call(
+            &hub,
+            &custom_allowed,
+            "context_pack",
+            json!({ "task_id": task_id, "budget": 4000, "computation_ids": [clean_cid.clone()] }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ca_pack["attested_computations"].as_array().unwrap().len(), 1, "{ca_pack}");
+
+    // `acp-session` with a SessionGrant allowing `context_pack` (not `computation_get`) must also get `missing`.
+    let acp = agent("acp-worker", Profile::AcpSession, DEFAULT_ORG);
+    let grant = Arc::new(SessionGrant {
+        tools: BTreeSet::from(["context_pack".into()]),
+        credential_id: "cred-acp-comp-test".into(),
+        binding: GrantBinding::NodeItem { item_id: "item-comp-1".into() },
+        task_id: Some(task_id),
+    });
+    let acp_pack = ua_tools::grant::scope(Some(grant), async {
+        reg.call(
+            &hub,
+            &acp,
+            "context_pack",
+            json!({ "budget": 4000, "computation_ids": [clean_cid.clone()] }),
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert!(acp_pack.get("attested_computations").is_none(), "{acp_pack}");
+    let a_un = acp_pack["unattested_computations"].as_array().unwrap();
+    assert_eq!(a_un.len(), 1, "{acp_pack}");
+    assert_eq!(a_un[0]["status"], json!("missing"));
+    assert_eq!(a_un[0]["metric"], Value::Null);
+
+    // 3. Combined explicit + note-derived cap of 20 (explicit IDs win first).
+    let cap_task = reg.call(&hub, &coord, "task_add", json!({ "title": "Cap twenty" })).await.unwrap();
+    let cap_tid = cap_task["id"].as_i64().unwrap();
+    for batch in 0..2 {
+        let mut evs = vec![format!("task:{cap_tid}")];
+        for i in 0..15 {
+            evs.push(format!("computation:note-comp-{batch}-{i:02}"));
+        }
+        reg.call(
+            &hub,
+            &coord,
+            "memory_save",
+            json!({
+                "title": format!("Batch {batch} refs"),
+                "content": "Many computation refs.",
+                "evidence": evs,
+            }),
+        )
+        .await
+        .unwrap();
+    }
+    let explicit: Vec<String> = (0..5).map(|i| format!("explicit-comp-{i:02}")).collect();
+    let cap_pack = reg
+        .call(
+            &hub,
+            &coord,
+            "context_pack",
+            json!({
+                "task_id": cap_tid,
+                "budget": 8000,
+                "computation_ids": explicit,
+            }),
+        )
+        .await
+        .unwrap();
+    let cap_total = cap_pack.get("attested_computations").and_then(Value::as_array).map_or(0, Vec::len)
+        + cap_pack.get("unattested_computations").and_then(Value::as_array).map_or(0, Vec::len);
+    assert_eq!(cap_total, 20, "combined explicit + note-derived ids must be capped at 20: {cap_pack}");
+    let cap_un = cap_pack["unattested_computations"].as_array().unwrap();
+    for i in 0..5 {
+        let id = format!("explicit-comp-{i:02}");
+        assert!(cap_un.iter().any(|u| u["computation_id"] == id), "missing explicit {id}: {cap_pack}");
+    }
 }

@@ -2010,12 +2010,14 @@ async fn control_center_summary_cards_match_metric_registry_and_work_chips_exclu
         .unwrap();
     let _aid = park(&state, "Gate me").await;
 
-    // /ui/inbox pending chip matches `metric_query(approval_queue_pending)` = 1.
+    // /ui/inbox pending chip reflects the live `approval_pending` queue count (= 1)
+    // with no attestation strip when no computation exists yet.
     let inbox_html = body_text(send(&router, get("/ui/inbox", None)).await).await;
     assert!(
         inbox_html.contains(r#"<h2 id="pending-h">Pending approvals <span class="chip">1</span></h2>"#),
         "{inbox_html}"
     );
+    assert!(!inbox_html.contains("att-banner"), "{inbox_html}");
 
     // /ui/work unfiltered and filtered column chips match visible `task_list` cards
     // (excluding archived and parked tasks).
@@ -2072,26 +2074,16 @@ async fn slice2_control_center_computation_attestation_badges_refusal_and_csrf_v
         .unwrap();
     let cid_verified = v_exec["computation_id"].as_str().unwrap().to_string();
 
-    let s_exec = state
+    // Execute a verified receipt with an old `as_of` (> 90 days before now) so
+    // BuiltinDefinitionResolver legitimately classifies it as `stale` without mutating SQLite.
+    let _s_exec = state
         .registry
-        .call(&state.hub, &op, "computation_execute", json!({ "metric": "approval_queue_pending" }))
-        .await
-        .unwrap();
-    let cid_stale = s_exec["computation_id"].as_str().unwrap().to_string();
-    // Backdate `as_of` by > 90 days so BuiltinDefinitionResolver classifies it as `stale`.
-    state
-        .hub
-        .db()
-        .write_async({
-            let cid_stale = cid_stale.clone();
-            move |tx| {
-                tx.execute(
-                    "UPDATE computation_receipts SET as_of = '2020-01-01T00:00:00+00:00' WHERE computation_id = ?1",
-                    [cid_stale],
-                )?;
-                Ok(())
-            }
-        })
+        .call(
+            &state.hub,
+            &op,
+            "computation_execute",
+            json!({ "metric": "approval_queue_pending", "as_of": "2020-01-01T00:00:00+00:00" }),
+        )
         .await
         .unwrap();
 
@@ -2226,4 +2218,174 @@ async fn slice2_control_center_computation_attestation_badges_refusal_and_csrf_v
     let verified_after =
         body_text(send(&router, get(&format!("/ui/computations/{cid_pending}"), None)).await).await;
     assert!(verified_after.contains(r#"<span class="chip ok">Attested</span>"#), "{verified_after}");
+}
+
+#[tokio::test]
+async fn slice2_inbox_headline_display_gates_and_post_verify_tamper() {
+    let mut cfg = local_config();
+    cfg.approval_tools = vec!["task_add".into()];
+    cfg.human_identities = vec!["operator".into()];
+    let (router, state) = app(cfg);
+    let op = local();
+    let human = Caller {
+        label: "operator".into(),
+        kind: ua_core::ActorKind::Human,
+        profile: ua_core::Profile::Operator,
+        enforce_profile: true,
+        session_key: None,
+        transport: ua_core::identity::Transport::Ui,
+        org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+
+    let pending_heading = |html: &str| -> String {
+        let start = html.find(r#"<h2 id="pending-h">"#).expect("pending-h heading");
+        let rest = &html[start..];
+        let end = rest.find("</h2>").expect("closing h2") + 5;
+        rest[..end].to_string()
+    };
+
+    // Seed a NONZERO live pending approval count (3 parked approvals).
+    let a1 = park(&state, "Inbox gate one").await;
+    let _a2 = park(&state, "Inbox gate two").await;
+    let _a3 = park(&state, "Inbox gate three").await;
+
+    // 1. No receipt yet: heading shows live count (`3`), NO receipt strip rendered.
+    let html_none = body_text(send(&router, get("/ui/inbox", None)).await).await;
+    assert_eq!(
+        pending_heading(&html_none),
+        r#"<h2 id="pending-h">Pending approvals <span class="chip">3</span></h2>"#
+    );
+    assert!(!html_none.contains("att-banner"), "no receipt means no strip: {html_none}");
+
+    // 2. Pending (unverified) receipt with a sentinel value (`42424`) distinct from live count `3`:
+    //    heading still shows live `3`, strip shows Unattested + Verify now, and NEVER renders `42424`.
+    let p_exec = state
+        .registry
+        .call(
+            &state.hub,
+            &op,
+            "computation_execute",
+            json!({ "metric": "approval_queue_pending", "verify": false }),
+        )
+        .await
+        .unwrap();
+    let cid_pending = p_exec["computation_id"].as_str().unwrap().to_string();
+    state
+        .hub
+        .db()
+        .write_async({
+            let cid = cid_pending.clone();
+            move |tx| {
+                tx.execute(
+                    "UPDATE computation_receipts SET result_json = '[{\"dimensions\":{},\"value\":42424}]' \
+                     WHERE computation_id = ?1",
+                    [cid],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+    let html_pending = body_text(send(&router, get("/ui/inbox", None)).await).await;
+    assert_eq!(
+        pending_heading(&html_pending),
+        r#"<h2 id="pending-h">Pending approvals <span class="chip">3</span></h2>"#
+    );
+    assert!(html_pending.contains("Unattested") && html_pending.contains("Verify now"), "{html_pending}");
+    assert!(!html_pending.contains("42424"), "pending receipt must withhold its value: {html_pending}");
+
+    // 3. Verified receipt at live count = 3, THEN resolve one approval so live count becomes 2:
+    //    heading updates immediately to `2`, while the separate verified receipt strip still shows
+    //    its own attested snapshot value (`3`) and `as_of`.
+    let v_exec = state
+        .registry
+        .call(&state.hub, &op, "computation_execute", json!({ "metric": "approval_queue_pending" }))
+        .await
+        .unwrap();
+    let cid_verified = v_exec["computation_id"].as_str().unwrap().to_string();
+    state
+        .registry
+        .call(&state.hub, &human, "approval_resolve", json!({ "id": a1, "decision": "deny" }))
+        .await
+        .unwrap();
+    let html_verified = body_text(send(&router, get("/ui/inbox", None)).await).await;
+    assert_eq!(
+        pending_heading(&html_verified),
+        r#"<h2 id="pending-h">Pending approvals <span class="chip">2</span></h2>"#
+    );
+    assert!(html_verified.contains(&format!("/ui/computations/{cid_verified}")), "{html_verified}");
+    assert!(
+        html_verified.contains("<code>approval_queue_pending</code>: <strong>3</strong>"),
+        "verified receipt strip must show its attested snapshot value (3): {html_verified}"
+    );
+
+    // 4. Stale receipt (executed with `as_of` > 90 days ago, verified without SQLite mutation):
+    //    strip renders `Stale definition` + dimmed value, heading stays live `2`.
+    let _stale_exec = state
+        .registry
+        .call(
+            &state.hub,
+            &op,
+            "computation_execute",
+            json!({ "metric": "approval_queue_pending", "as_of": "2020-01-01T00:00:00+00:00" }),
+        )
+        .await
+        .unwrap();
+    let html_stale = body_text(send(&router, get("/ui/inbox", None)).await).await;
+    assert_eq!(
+        pending_heading(&html_stale),
+        r#"<h2 id="pending-h">Pending approvals <span class="chip">2</span></h2>"#
+    );
+    assert!(
+        html_stale.contains("Stale definition")
+            && html_stale
+                .contains(r#"<span class="att-dimmed"><code>approval_queue_pending</code>: <strong>"#),
+        "{html_stale}"
+    );
+
+    // 5. Post-verify tamper (mutating `result_json` AFTER a verified verdict without re-verifying):
+    //    /ui/inbox strip, /ui/computations, and /ui/computations/{id} all fail closed as
+    //    `tampered_receipt` and NEVER render sentinel `88888`, while /ui/inbox heading stays live `2`.
+    let t_exec = state
+        .registry
+        .call(&state.hub, &op, "computation_execute", json!({ "metric": "approval_queue_pending" }))
+        .await
+        .unwrap();
+    let cid_tampered = t_exec["computation_id"].as_str().unwrap().to_string();
+    state
+        .hub
+        .db()
+        .write_async({
+            let cid = cid_tampered.clone();
+            move |tx| {
+                tx.execute(
+                    "UPDATE computation_receipts SET result_json = '[{\"dimensions\":{},\"value\":88888}]' \
+                     WHERE computation_id = ?1",
+                    [cid],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    let html_tampered_inbox = body_text(send(&router, get("/ui/inbox", None)).await).await;
+    assert_eq!(
+        pending_heading(&html_tampered_inbox),
+        r#"<h2 id="pending-h">Pending approvals <span class="chip">2</span></h2>"#
+    );
+    assert!(html_tampered_inbox.contains("Attestation failed (tampered_receipt)"), "{html_tampered_inbox}");
+    assert!(html_tampered_inbox.contains("failed figure withheld"), "{html_tampered_inbox}");
+    assert!(!html_tampered_inbox.contains("88888"), "tampered value leaked on /ui/inbox");
+
+    let html_tampered_list = body_text(send(&router, get("/ui/computations", None)).await).await;
+    assert!(html_tampered_list.contains("Attestation failed (tampered_receipt)"), "{html_tampered_list}");
+    assert!(!html_tampered_list.contains("88888"), "tampered value leaked on /ui/computations");
+
+    let html_tampered_detail =
+        body_text(send(&router, get(&format!("/ui/computations/{cid_tampered}"), None)).await).await;
+    assert!(html_tampered_detail.contains("Attestation failed (tampered_receipt)"), "{html_tampered_detail}");
+    assert!(!html_tampered_detail.contains("88888"), "tampered value leaked on /ui/computations/{{id}}");
 }

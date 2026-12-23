@@ -805,7 +805,8 @@ pub fn render_hook_block_with_marker(
                 scrub_marker(c.get("computation_id").and_then(Value::as_str).unwrap_or("-"), marker);
             let verdict_id = scrub_marker(c.get("verdict_id").and_then(Value::as_str).unwrap_or("-"), marker);
             let version_raw = c.get("semantic_model_version").and_then(Value::as_str).unwrap_or("-");
-            let short_ver = scrub_marker(&version_raw[..version_raw.len().min(12)], marker);
+            let short_ver_raw: String = version_raw.chars().take(12).collect();
+            let short_ver = scrub_marker(&short_ver_raw, marker);
             let as_of = scrub_marker(c.get("as_of").and_then(Value::as_str).unwrap_or("-"), marker);
             let rows_raw = c.get("rows").map(|r| r.to_string()).unwrap_or_else(|| "null".into());
             let rows = scrub_marker(&rows_raw, marker);

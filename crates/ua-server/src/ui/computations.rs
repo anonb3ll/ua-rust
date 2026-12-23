@@ -61,6 +61,9 @@ pub struct InboxAttestation {
     pub warning: String,
     pub verdict_id: String,
     pub mismatch_code: String,
+    /// Attested receipt headline value; populated ONLY when `status` is
+    /// `"verified"` or `"stale"`. Never populated for `"pending"` or `"failed"`.
+    pub headline_value: String,
 }
 
 fn short_hash(s: &str) -> String {
@@ -107,16 +110,40 @@ pub async fn latest_for_metric(ui: &Ui, metric: &str) -> Option<InboxAttestation
     }
     let v = ui.read("computation_list", json!({ "metric": metric, "limit": 1 })).await.ok()?;
     let item = list(&v, "computations").first()?;
+    let id = text(item, "computation_id");
+    let mut status = text(item, "attestation_status");
+    let mut mismatch_code = text(item, "mismatch_code");
+    let headline_value = if (status == "verified" || status == "stale") && ui.may("computation_get") {
+        match ui.read("computation_get", json!({ "computation_id": id, "include_rows": true })).await.ok() {
+            Some(detail) => {
+                let detail_status = text(&detail, "attestation_status");
+                if detail_status == "verified" || detail_status == "stale" {
+                    detail.get("rows").map(summarize_rows).unwrap_or_default()
+                } else {
+                    status = detail_status;
+                    let code = text(&detail, "mismatch_code");
+                    if !code.is_empty() {
+                        mismatch_code = code;
+                    }
+                    String::new()
+                }
+            }
+            None => String::new(),
+        }
+    } else {
+        String::new()
+    };
     Some(InboxAttestation {
-        id: text(item, "computation_id"),
+        id,
         receipt_ulid: text(item, "receipt_ulid"),
         short_version: short_hash(&text(item, "semantic_model_version")),
         as_of: text(item, "as_of"),
-        status: text(item, "attestation_status"),
+        status,
         stale_after: text(item, "stale_after"),
         warning: text(item, "warning"),
         verdict_id: text(item, "latest_verdict_id"),
-        mismatch_code: text(item, "mismatch_code"),
+        mismatch_code,
+        headline_value,
     })
 }
 
@@ -226,7 +253,12 @@ async fn render_detail(ui: &Ui, id: &str, status_code: StatusCode, error: Option
     let status = text(&v, "attestation_status");
     let latest = v.get("latest_verdict");
     let verdict_id = latest.map(|l| text(l, "verdict_id")).unwrap_or_default();
-    let mismatch_code = latest.map(|l| text(l, "mismatch_code")).unwrap_or_default();
+    let top_mismatch = text(&v, "mismatch_code");
+    let mismatch_code = if !top_mismatch.is_empty() {
+        top_mismatch
+    } else {
+        latest.map(|l| text(l, "mismatch_code")).unwrap_or_default()
+    };
     let (headline_value, rows_pretty) = if status == "verified" || status == "stale" {
         let rows = v.get("rows").unwrap_or(&Value::Null);
         (summarize_rows(rows), pretty(rows))
