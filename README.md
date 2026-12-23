@@ -62,14 +62,25 @@ Library choices and the reasons for them are in [docs/stack.md](docs/stack.md).
 
 ## Quick start
 
-Build the `ua` binary, start the hub, and check liveness. The process listens
-on `127.0.0.1:8765`. Auth is on by default. `GET /healthz` does not need a
-token.
+Install the latest release, start the hub, and check liveness. The process
+listens on `127.0.0.1:8765`. Auth is on by default. `GET /healthz` does not
+need a token.
 
 ```sh
-cargo build --release
-./target/release/ua serve
+curl -fsSL https://github.com/anonb3ll/ua-rust/releases/latest/download/install.sh | sh
+ua serve
 ```
+
+The script installs `ua` into `~/.local/bin`, which must be on your `PATH`.
+Builds exist for Linux x86_64 and aarch64 (glibc 2.39 or newer) and macOS on
+Apple silicon. The script always checks the download's SHA-256; when
+[cosign](https://github.com/sigstore/cosign) is installed it also verifies the
+release signature. There is a container image too,
+`ghcr.io/anonb3ll/ua-rust`. See [docs/operations.md](docs/operations.md) for
+both.
+
+To build from source instead, run `cargo build --release` and use
+`./target/release/ua` in place of `ua`.
 
 In a second shell, while `ua serve` is running:
 
@@ -78,7 +89,7 @@ curl -fsS http://127.0.0.1:8765/healthz
 ```
 
 Every other route needs a bearer token. Issue one for each agent with
-`./target/release/ua token issue <label>`; it prints the raw value once.
+`ua token issue <label>`; it prints the raw value once.
 
 The database file is `$UA_HOME/ua.db` (`$HOME/.ua-rust/ua.db` when `UA_HOME`
 is unset). Configuration is read from defaults, then `$UA_HOME/config.toml`
