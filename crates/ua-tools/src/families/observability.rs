@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 use ua_core::time::{format_ts, parse_ts};
 use ua_core::{Caller, Config, UaError, UaResult};
 use ua_store::ledger;
+use ua_store::metrics::{FilterOp, MetricFilter, MetricQueryRequest, MetricScope, execute_metric};
 
 use crate::families::agents::{self, AgentContextArgs, AgentListArgs};
 use crate::families::events::{CALL_SCOPE, EventReader, VISIBLE_EVENT};
@@ -223,8 +224,11 @@ fn metrics_snapshot(
     org: &str,
     reader: &EventReader,
     db_path: Option<&Path>,
+    now: Timestamp,
 ) -> UaResult<Value> {
-    let week = agents::ago(7 * 86_400);
+    let as_of = format_ts(now);
+    let week = format_ts(now.checked_sub(jiff::SignedDuration::from_secs(7 * 86_400)).unwrap_or(now));
+    let scope = reader.metric_scope();
     let mut events: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
     {
         let sql = format!(
@@ -243,20 +247,43 @@ fn metrics_snapshot(
     }
     let mut by_status = Map::new();
     {
-        let mut stmt = c.prepare("SELECT status, COUNT(*) FROM tasks WHERE org_id = ?1 GROUP BY status")?;
-        let rows = stmt.query_map([org], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
-        for row in rows {
-            let (s, n) = row?;
-            by_status.insert(s, json!(n));
+        let res = execute_metric(
+            c,
+            &MetricQueryRequest {
+                metric: "tasks_by_status".into(),
+                dimensions: vec!["status".into()],
+                limit: Some(1000),
+                ..Default::default()
+            },
+            &scope,
+            now,
+        )?;
+        if let Some(rows) = res["rows"].as_array() {
+            for row in rows {
+                if let Some(status) = row["dimensions"]["status"].as_str() {
+                    by_status.insert(status.to_string(), row["value"].clone());
+                }
+            }
         }
     }
+    let cycle_avg_res = execute_metric(
+        c,
+        &MetricQueryRequest { metric: "done_task_cycle_days".into(), ..Default::default() },
+        &scope,
+        now,
+    )?;
+    let cycle_avg = cycle_avg_res["rows"]
+        .as_array()
+        .and_then(|r| r.first())
+        .and_then(|r| r["value"].as_f64())
+        .map_or(Value::Null, |v| json!(round(v, 3)));
     let mut cycle: Vec<f64> = Vec::new();
     {
         let mut stmt = c.prepare(
             "SELECT created_at, completed_at FROM tasks WHERE org_id = ?1 AND status = 'done' \
-             AND completed_at IS NOT NULL",
+             AND completed_at IS NOT NULL AND created_at <= ?2",
         )?;
-        let rows = stmt.query_map([org], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let rows = stmt.query_map([org, &as_of], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         for row in rows {
             let (created, completed) = row?;
             if let (Some(a), Some(b)) = (parse_ts(&created), parse_ts(&completed)) {
@@ -266,35 +293,43 @@ fn metrics_snapshot(
     }
     // The call totals carry the same rule as perf_summary: the reader's
     // organization only, and in it restricted readers count only their own
-    // calls.
-    let (calls, errors): (i64, i64) = c.query_row(
-        &format!(
-            "SELECT COUNT(*), COALESCE(SUM(outcome != 'ok'), 0) FROM tool_calls \
-             WHERE started_at >= ? AND page = 0 AND {CALL_SCOPE}"
-        ),
-        params_from_iter(std::iter::once(&week as &dyn rusqlite::ToSql).chain(reader.call_bindings())),
-        |r| Ok((r.get(0)?, r.get(1)?)),
+    // calls — sourced from the governed `tool_call_error_rate` metric definition.
+    let tc_res = execute_metric(
+        c,
+        &MetricQueryRequest {
+            metric: "tool_call_error_rate".into(),
+            since: Some(week.clone()),
+            ..Default::default()
+        },
+        &scope,
+        now,
     )?;
+    let tc_row = tc_res["rows"].as_array().and_then(|r| r.first());
+    let calls = tc_row.and_then(|r| r["denominator"].as_i64()).unwrap_or(0);
+    let errors = tc_row.and_then(|r| r["numerator"].as_i64()).unwrap_or(0);
+    let error_rate = tc_row.and_then(|r| r["value"].as_f64()).map_or(0.0, |v| round(v, 4));
+    let scope_label =
+        tc_res["scope_mode"].as_str().unwrap_or(if reader.unrestricted() { "all" } else { "own_calls" });
     let size = match db_file_sizes(db_path) {
         (Some(main), _) => main as i64,
         _ => pragma_i64(c, "page_count")? * pragma_i64(c, "page_size")?,
     };
     let stat = |f: fn(&[f64]) -> f64| if cycle.is_empty() { Value::Null } else { json!(round(f(&cycle), 3)) };
     Ok(json!({
-        "generated_at": ua_core::time::now(),
+        "generated_at": as_of,
         "events_last_7_days": events,
         "tasks_by_status": by_status,
         "done_task_cycle_days": {
             "count": cycle.len(),
-            "avg": stat(|v| v.iter().sum::<f64>() / v.len() as f64),
+            "avg": cycle_avg,
             "min": stat(|v| v.iter().copied().fold(f64::INFINITY, f64::min)),
             "max": stat(|v| v.iter().copied().fold(0.0, f64::max)),
         },
         "tool_calls_last_7_days": {
             "calls": calls,
             "errors": errors,
-            "error_rate": rate(errors, calls),
-            "scope": if reader.unrestricted() { "all" } else { "own_calls" },
+            "error_rate": error_rate,
+            "scope": scope_label,
         },
         "db_size_bytes": size,
     }))
@@ -359,17 +394,22 @@ fn rss_bytes() -> Option<u64> {
     Some(pages * 4096)
 }
 
-fn perf_summary(c: &Connection, reader: &EventReader, a: PerfArgs) -> UaResult<Value> {
+fn perf_summary(c: &Connection, reader: &EventReader, a: PerfArgs, now: Timestamp) -> UaResult<Value> {
     let hours = a.since_hours.filter(|h| h.is_finite() && *h > 0.0).unwrap_or(PERF_WINDOW_HOURS_DEFAULT);
-    let cutoff = agents::ago((hours * 3600.0).min(1e12) as i64);
+    let as_of = format_ts(now);
+    let cutoff = format_ts(
+        now.checked_sub(jiff::SignedDuration::from_secs((hours * 3600.0).min(1e12) as i64)).unwrap_or(now),
+    );
+    let scope = reader.metric_scope();
     // Other callers' governed calls are private activity: a reader counts
     // only its own organization's calls, and a restricted reader's buckets
     // count only its own calls, like evidence's tool_call_window.
     let mut stmt = c.prepare(&format!(
-        "SELECT tool, caller, duration_ms, outcome FROM tool_calls WHERE started_at >= ? AND page = 0 \
-         AND {CALL_SCOPE} ORDER BY id DESC"
+        "SELECT tool, caller, duration_ms, outcome FROM tool_calls WHERE started_at >= ? AND started_at <= ? \
+         AND page = 0 AND {CALL_SCOPE} ORDER BY id DESC"
     ))?;
-    let args = std::iter::once(&cutoff as &dyn rusqlite::ToSql).chain(reader.call_bindings());
+    let bounds: [&dyn rusqlite::ToSql; 2] = [&cutoff, &as_of];
+    let args = bounds.into_iter().chain(reader.call_bindings());
     let rows = stmt.query_map(params_from_iter(args), |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
     })?;
@@ -387,15 +427,33 @@ fn perf_summary(c: &Connection, reader: &EventReader, a: PerfArgs) -> UaResult<V
         by_caller.entry(caller).or_default().add(ms, &outcome);
         total.add(ms, &outcome);
     }
+    let tc_res = execute_metric(
+        c,
+        &MetricQueryRequest {
+            metric: "tool_call_error_rate".into(),
+            since: Some(cutoff.clone()),
+            ..Default::default()
+        },
+        &scope,
+        now,
+    )?;
+    let mut total_json = total.summary(true);
+    if !capped && let Some(row) = tc_res["rows"].as_array().and_then(|r| r.first()) {
+        total_json["calls"] = json!(row["denominator"].as_i64().unwrap_or(0));
+        total_json["errors"] = json!(row["numerator"].as_i64().unwrap_or(0));
+        total_json["error_rate"] = json!(row["value"].as_f64().map_or(0.0, |v| round(v, 4)));
+    }
+    let scope_label =
+        tc_res["scope_mode"].as_str().unwrap_or(if reader.unrestricted() { "all" } else { "own_calls" });
     let rss = rss_bytes();
     Ok(json!({
         "window_hours": hours,
         "since": cutoff,
         "source": "tool_calls",
-        "scope": if reader.unrestricted() { "all" } else { "own_calls" },
+        "scope": scope_label,
         "by_tool": by_tool.into_iter().map(|(k, b)| (k, b.summary(true))).collect::<Map<_, _>>(),
         "by_caller": by_caller.into_iter().map(|(k, b)| (k, b.summary(false))).collect::<Map<_, _>>(),
-        "total": total.summary(true),
+        "total": total_json,
         "row_cap_reached": capped,
         "memory_rss_bytes": {
             "count": u64::from(rss.is_some()),
@@ -461,7 +519,13 @@ fn host_low_memory(org: &str, mem: Option<(f64, u64, u64)>) -> Option<Value> {
 /// the default organization's: `ledger_chain` gives another organization
 /// only whether the hub's ledger is broken ([`hub_ledger_ok`]), never where
 /// or why, and `host_low_memory` (the hub's RAM) never runs for it.
-fn check_anomalies(c: &Connection, org: &str, reader: &EventReader, hub: &crate::Hub) -> UaResult<Value> {
+fn check_anomalies(
+    c: &Connection,
+    org: &str,
+    reader: &EventReader,
+    hub: &crate::Hub,
+    now: Timestamp,
+) -> UaResult<Value> {
     let mut out: Vec<Value> = Vec::new();
 
     // stale_doing_task
@@ -664,29 +728,40 @@ fn check_anomalies(c: &Connection, org: &str, reader: &EventReader, hub: &crate:
 
     // tool_error_rate (from tool_calls, last 24 h): the reader's
     // organization only, and a restricted reader's rule counts only its own
-    // calls, same as perf_summary.
+    // calls — sourced from the governed `tool_call_error_rate` metric definition.
     {
-        let cutoff = agents::ago(86_400);
-        let mut stmt = c.prepare(&format!(
-            "SELECT tool, COUNT(*), SUM(outcome != 'ok') FROM tool_calls WHERE started_at >= ? AND page = 0 \
-             AND {CALL_SCOPE} GROUP BY tool HAVING COUNT(*) >= ? ORDER BY tool"
-        ))?;
-        let args = std::iter::once(&cutoff as &dyn rusqlite::ToSql)
-            .chain(reader.call_bindings())
-            .chain(std::iter::once(&TOOL_ERROR_MIN_CALLS as &dyn rusqlite::ToSql));
-        let rows = stmt.query_map(params_from_iter(args), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
-        })?;
-        for row in rows {
-            let (tool, calls, errors) = row?;
-            let r = rate(errors, calls);
-            if r >= TOOL_ERROR_RATE {
-                out.push(anomaly(
-                    "tool_error_rate",
-                    format!("tool:{tool}"),
-                    format!("{errors} of {calls} calls failed in the last 24 h ({:.0}%)", r * 100.0),
-                    "warning",
-                ));
+        let cutoff = format_ts(now.checked_sub(jiff::SignedDuration::from_secs(86_400)).unwrap_or(now));
+        let res = execute_metric(
+            c,
+            &MetricQueryRequest {
+                metric: "tool_call_error_rate".into(),
+                dimensions: vec!["tool".into()],
+                since: Some(cutoff),
+                limit: Some(1000),
+                ..Default::default()
+            },
+            &reader.metric_scope(),
+            now,
+        )?;
+        if let Some(rows) = res["rows"].as_array() {
+            for row in rows {
+                let Some(tool) = row["dimensions"]["tool"].as_str() else {
+                    continue;
+                };
+                let calls = row["denominator"].as_i64().unwrap_or(0);
+                if calls < TOOL_ERROR_MIN_CALLS {
+                    continue;
+                }
+                let errors = row["numerator"].as_i64().unwrap_or(0);
+                let r = row["value"].as_f64().map_or(0.0, |v| round(v, 4));
+                if r >= TOOL_ERROR_RATE {
+                    out.push(anomaly(
+                        "tool_error_rate",
+                        format!("tool:{tool}"),
+                        format!("{errors} of {calls} calls failed in the last 24 h ({:.0}%)", r * 100.0),
+                        "warning",
+                    ));
+                }
             }
         }
     }
@@ -776,8 +851,8 @@ fn latency(mut v: Vec<i64>) -> Value {
 /// creation to a terminal state (`completed_at`), `first_claim` from creation
 /// to the claim of delegations claimed exactly once. Only the reader's
 /// organization `org`'s delegations are counted.
-fn delegation_stats(c: &Connection, org: &str, a: DelegationStatsArgs) -> UaResult<Value> {
-    let now = Timestamp::now();
+fn delegation_stats(c: &Connection, org: &str, a: DelegationStatsArgs, now: Timestamp) -> UaResult<Value> {
+    let until = format_ts(now);
     let since = match a.since.as_deref() {
         Some(raw) => normalize_since("since", raw)?,
         None => {
@@ -790,11 +865,11 @@ fn delegation_stats(c: &Connection, org: &str, a: DelegationStatsArgs) -> UaResu
     let agent = a.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let mut sql = String::from(
         "SELECT from_agent, to_agent, status, created_at, completed_at, attempts, last_attempt_at \
-         FROM delegations WHERE org_id = ?1 AND created_at >= ?2",
+         FROM delegations WHERE org_id = ?1 AND created_at >= ?2 AND created_at <= ?3",
     );
-    let mut args = vec![org.to_string(), since.clone()];
+    let mut args = vec![org.to_string(), since.clone(), until.clone()];
     if let Some(ag) = &agent {
-        sql.push_str(" AND (from_agent = ?3 OR to_agent = ?3)");
+        sql.push_str(" AND (from_agent = ?4 OR to_agent = ?4)");
         args.push(ag.clone());
     }
     sql.push_str(&format!(" ORDER BY created_at DESC LIMIT {}", DELEGATION_ROW_CAP + 1));
@@ -807,6 +882,38 @@ fn delegation_stats(c: &Connection, org: &str, a: DelegationStatsArgs) -> UaResu
         .collect::<Result<_, _>>()?;
     let truncated = rows.len() > DELEGATION_ROW_CAP;
     rows.truncate(DELEGATION_ROW_CAP);
+
+    let mut rate_filters = Vec::new();
+    if let Some(ref ag) = agent {
+        rate_filters.push(MetricFilter {
+            dimension: "to_agent".into(),
+            op: FilterOp::Eq,
+            operand: Some(json!(ag)),
+        });
+    }
+    let del_scope = MetricScope { org_id: org.to_string(), unrestricted: true, own_caller: None };
+    let rate_res = execute_metric(
+        c,
+        &MetricQueryRequest {
+            metric: "delegation_completion_rate".into(),
+            dimensions: vec!["to_agent".into()],
+            filters: rate_filters,
+            since: Some(since.clone()),
+            limit: Some(1000),
+            ..Default::default()
+        },
+        &del_scope,
+        now,
+    )?;
+    let rate_truncated = rate_res["truncated"].as_bool().unwrap_or(false);
+    let mut rates_by_agent: BTreeMap<String, Option<f64>> = BTreeMap::new();
+    if let Some(rrows) = rate_res["rows"].as_array() {
+        for r in rrows {
+            if let Some(to) = r["dimensions"]["to_agent"].as_str() {
+                rates_by_agent.insert(to.to_string(), r["value"].as_f64().map(|v| round(v, 4)));
+            }
+        }
+    }
 
     let mut per_agent: BTreeMap<String, DelegationBucket> = BTreeMap::new();
     let mut pairs: BTreeMap<(String, String), BTreeMap<String, i64>> = BTreeMap::new();
@@ -836,7 +943,11 @@ fn delegation_stats(c: &Connection, org: &str, a: DelegationStatsArgs) -> UaResu
         .map(|(label, b)| {
             let count = |s: &str| b.by_state.get(s).copied().unwrap_or(0);
             let finished = count("completed") + count("failed") + count("cancelled");
-            let rate = (finished > 0).then(|| round(count("completed") as f64 / finished as f64, 4));
+            let rate = if !truncated && !rate_truncated {
+                rates_by_agent.get(&label).copied().flatten()
+            } else {
+                (finished > 0).then(|| round(count("completed") as f64 / finished as f64, 4))
+            };
             json!({
                 "agent": label,
                 "sent": b.sent,
@@ -859,7 +970,7 @@ fn delegation_stats(c: &Connection, org: &str, a: DelegationStatsArgs) -> UaResu
         })
         .collect();
     Ok(json!({
-        "window": { "since": since, "until": format_ts(now) },
+        "window": { "since": since, "until": until },
         "agent": agent,
         "total": rows.len(),
         "truncated": truncated,
@@ -952,19 +1063,22 @@ async fn manage(ctx: ToolCtx, a: ManageArgs) -> UaResult<Value> {
             let path = ctx.hub.db().path().map(Path::to_path_buf);
             let reader = EventReader::new(ctx.hub.cfg(), &ctx.caller);
             let org = ctx.caller.org_id.clone();
-            read(&ctx, move |c| metrics_snapshot(c, &org, &reader, path.as_deref())).await
+            let now = ctx.hub.cfg().clock.timestamp();
+            read(&ctx, move |c| metrics_snapshot(c, &org, &reader, path.as_deref(), now)).await
         }
         "anomalies" => {
             let _: NoArgs = parse_params("observability", act, p)?;
             let reader = EventReader::new(ctx.hub.cfg(), &ctx.caller);
             let org = ctx.caller.org_id.clone();
             let hub = ctx.hub.clone();
-            read(&ctx, move |c| check_anomalies(c, &org, &reader, &hub)).await
+            let now = ctx.hub.cfg().clock.timestamp();
+            read(&ctx, move |c| check_anomalies(c, &org, &reader, &hub, now)).await
         }
         "performance" => {
             let args: PerfArgs = parse_params("observability", act, p)?;
             let reader = EventReader::new(ctx.hub.cfg(), &ctx.caller);
-            read(&ctx, move |c| perf_summary(c, &reader, args)).await
+            let now = ctx.hub.cfg().clock.timestamp();
+            read(&ctx, move |c| perf_summary(c, &reader, args, now)).await
         }
         "agents" => {
             let args: AgentListArgs = parse_params("observability", act, p)?;
@@ -977,7 +1091,8 @@ async fn manage(ctx: ToolCtx, a: ManageArgs) -> UaResult<Value> {
         "delegation_stats" => {
             let args: DelegationStatsArgs = parse_params("observability", act, p)?;
             let org = ctx.caller.org_id.clone();
-            read(&ctx, move |c| delegation_stats(c, &org, args)).await
+            let now = ctx.hub.cfg().clock.timestamp();
+            read(&ctx, move |c| delegation_stats(c, &org, args, now)).await
         }
         other if crate::routes::is_refused("observability_manage", other) => {
             Err(crate::routes::not_ported("observability_manage", other))
@@ -2501,59 +2616,93 @@ pub(crate) fn semantic_fingerprint<'a>(tools: impl Iterator<Item = &'a crate::To
     hex::encode(h.finalize())
 }
 
-fn call_counts(c: &Connection, reader: &EventReader) -> UaResult<Value> {
+fn call_counts(c: &Connection, reader: &EventReader, now: Timestamp) -> UaResult<Value> {
     // Every bucket is fed by the same scoped rows as perf_summary: the
     // reader's organization only, and a restricted reader counts only its
-    // own calls.
+    // own calls — 24h totals, per-transport, and top-tools all come from
+    // the governed `tool_call_error_rate` metric definition.
     let scope = format!("AND {CALL_SCOPE}");
-    let day = agents::ago(86_400);
-    let windowed = || std::iter::once(&day as &dyn rusqlite::ToSql).chain(reader.call_bindings());
+    let day = format_ts(now.checked_sub(jiff::SignedDuration::from_secs(86_400)).unwrap_or(now));
+    let metric_scope = reader.metric_scope();
     let (total, last_call): (i64, Option<String>) = c.query_row(
         &format!("SELECT COUNT(*), MAX(started_at) FROM tool_calls WHERE page = 0 {scope}"),
         params_from_iter(reader.call_bindings()),
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let (calls, errors): (i64, i64) = c.query_row(
-        &format!(
-            "SELECT COUNT(*), COALESCE(SUM(outcome != 'ok'), 0) FROM tool_calls \
-             WHERE started_at >= ? AND page = 0 {scope}"
-        ),
-        params_from_iter(windowed()),
-        |r| Ok((r.get(0)?, r.get(1)?)),
+    let last_24_res = execute_metric(
+        c,
+        &MetricQueryRequest {
+            metric: "tool_call_error_rate".into(),
+            since: Some(day.clone()),
+            ..Default::default()
+        },
+        &metric_scope,
+        now,
     )?;
+    let last_24_row = last_24_res["rows"].as_array().and_then(|r| r.first());
+    let calls = last_24_row.and_then(|r| r["denominator"].as_i64()).unwrap_or(0);
+    let errors = last_24_row.and_then(|r| r["numerator"].as_i64()).unwrap_or(0);
+    let error_rate = last_24_row.and_then(|r| r["value"].as_f64()).map_or(0.0, |v| round(v, 4));
+    let scope_label =
+        last_24_res["scope_mode"].as_str().unwrap_or(if reader.unrestricted() { "all" } else { "own_calls" });
+
     let mut by_transport = Map::new();
     {
-        let mut stmt = c.prepare(&format!(
-            "SELECT transport, COUNT(*), SUM(outcome != 'ok') FROM tool_calls \
-             WHERE started_at >= ? AND page = 0 {scope} GROUP BY transport ORDER BY transport"
-        ))?;
-        let rows = stmt.query_map(params_from_iter(windowed()), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
-        })?;
-        for row in rows {
-            let (t, n, e) = row?;
-            by_transport.insert(t, json!({ "calls": n, "errors": e }));
+        let tr_res = execute_metric(
+            c,
+            &MetricQueryRequest {
+                metric: "tool_call_error_rate".into(),
+                dimensions: vec!["transport".into()],
+                since: Some(day.clone()),
+                limit: Some(1000),
+                ..Default::default()
+            },
+            &metric_scope,
+            now,
+        )?;
+        if let Some(rows) = tr_res["rows"].as_array() {
+            for row in rows {
+                if let Some(t) = row["dimensions"]["transport"].as_str() {
+                    let n = row["denominator"].as_i64().unwrap_or(0);
+                    let e = row["numerator"].as_i64().unwrap_or(0);
+                    by_transport.insert(t.to_string(), json!({ "calls": n, "errors": e }));
+                }
+            }
         }
     }
-    let mut top = Vec::new();
+    let mut top_pairs: Vec<(String, i64, i64)> = Vec::new();
     {
-        let mut stmt = c.prepare(&format!(
-            "SELECT tool, COUNT(*), SUM(outcome != 'ok') FROM tool_calls \
-             WHERE started_at >= ? AND page = 0 {scope} GROUP BY tool ORDER BY COUNT(*) DESC, tool LIMIT 20"
-        ))?;
-        let rows = stmt.query_map(params_from_iter(windowed()), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
-        })?;
-        for row in rows {
-            let (t, n, e) = row?;
-            top.push(json!({ "tool": t, "calls": n, "errors": e }));
+        let tool_res = execute_metric(
+            c,
+            &MetricQueryRequest {
+                metric: "tool_call_error_rate".into(),
+                dimensions: vec!["tool".into()],
+                since: Some(day),
+                limit: Some(1000),
+                ..Default::default()
+            },
+            &metric_scope,
+            now,
+        )?;
+        if let Some(rows) = tool_res["rows"].as_array() {
+            for row in rows {
+                if let Some(t) = row["dimensions"]["tool"].as_str() {
+                    let n = row["denominator"].as_i64().unwrap_or(0);
+                    let e = row["numerator"].as_i64().unwrap_or(0);
+                    top_pairs.push((t.to_string(), n, e));
+                }
+            }
         }
     }
+    top_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top_pairs.truncate(20);
+    let top: Vec<Value> =
+        top_pairs.into_iter().map(|(t, n, e)| json!({ "tool": t, "calls": n, "errors": e })).collect();
     Ok(json!({
         "total_calls": total,
         "last_call_at": last_call,
-        "scope": if reader.unrestricted() { "all" } else { "own_calls" },
-        "last_24h": { "calls": calls, "errors": errors, "error_rate": rate(errors, calls) },
+        "scope": scope_label,
+        "last_24h": { "calls": calls, "errors": errors, "error_rate": error_rate },
         "by_transport_24h": by_transport,
         "top_tools_24h": top,
     }))
@@ -2562,7 +2711,8 @@ fn call_counts(c: &Connection, reader: &EventReader) -> UaResult<Value> {
 async fn mcp_health_telemetry(ctx: ToolCtx, _a: NoArgs) -> UaResult<Value> {
     let reg = crate::builtin_registry_shared();
     let reader = EventReader::new(ctx.hub.cfg(), &ctx.caller);
-    let calls = ctx.hub.db().read_async(move |c| call_counts(c, &reader)).await?;
+    let now = ctx.hub.cfg().clock.timestamp();
+    let calls = ctx.hub.db().read_async(move |c| call_counts(c, &reader, now)).await?;
     let visible = reg.visible_to(&ctx.hub, &ctx.caller);
     let callable_count = visible.len();
     let schema = schema_fingerprint(visible.iter().copied());
@@ -2637,7 +2787,8 @@ pub fn register(r: &mut Registry) {
                 let path = ctx.hub.db().path().map(Path::to_path_buf);
                 let reader = EventReader::new(ctx.hub.cfg(), &ctx.caller);
                 let org = ctx.caller.org_id.clone();
-                read(&ctx, move |c| metrics_snapshot(c, &org, &reader, path.as_deref())).await
+                let now = ctx.hub.cfg().clock.timestamp();
+                read(&ctx, move |c| metrics_snapshot(c, &org, &reader, path.as_deref(), now)).await
             },
         )
         .family("observability")
@@ -2651,7 +2802,8 @@ pub fn register(r: &mut Registry) {
              scope is all for a mail-unrestricted reader and own_calls otherwise.",
             |ctx: ToolCtx, a: PerfArgs| async move {
                 let reader = EventReader::new(ctx.hub.cfg(), &ctx.caller);
-                read(&ctx, move |c| perf_summary(c, &reader, a)).await
+                let now = ctx.hub.cfg().clock.timestamp();
+                read(&ctx, move |c| perf_summary(c, &reader, a, now)).await
             },
         )
         .family("observability")
@@ -2669,7 +2821,8 @@ pub fn register(r: &mut Registry) {
                 let reader = EventReader::new(ctx.hub.cfg(), &ctx.caller);
                 let org = ctx.caller.org_id.clone();
                 let hub = ctx.hub.clone();
-                read(&ctx, move |c| check_anomalies(c, &org, &reader, &hub)).await
+                let now = ctx.hub.cfg().clock.timestamp();
+                read(&ctx, move |c| check_anomalies(c, &org, &reader, &hub, now)).await
             },
         )
         .family("observability")

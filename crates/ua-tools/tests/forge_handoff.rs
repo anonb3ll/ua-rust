@@ -105,12 +105,15 @@ fn open_pull(number: u64, head: &str) -> Value {
 }
 
 fn pull(number: u64, head: &str, base: &str) -> Value {
+    // Recent, or the webhook age limit (`github_webhook_max_age_hours`) refuses
+    // the delivery; an hour old, so the merge still predates the test's tasks.
+    let merged_at = (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1)).to_string();
     json!({
         "number": number,
         "state": "closed",
         "merged": true,
-        "merged_at": "2026-12-22T12:00:00Z",
-        "updated_at": "2026-12-22T12:00:00Z",
+        "merged_at": merged_at,
+        "updated_at": merged_at,
         "merge_commit_sha": MERGE_SHA,
         "head": { "ref": format!("feature-{number}"), "sha": head },
         "base": { "ref": base, "repo": { "full_name": REPO, "default_branch": "main" } },
@@ -593,7 +596,7 @@ async fn an_unclaimed_open_task_closes_and_links_in_the_same_pass() {
     // Release the claim and reopen: the task is now closeable, and close_one
     // will replace its evidence_ref with the merge commit before returning.
     env.ok(&builder(), "task_update", json!({ "id": w.task, "status": "open", "release_claim": true })).await;
-    // The task predates the PR's merge (the mock merges at 2026-12-22T12:00Z).
+    // The task predates the PR's merge (the mock merged an hour ago).
     let task = w.task;
     env.hub
         .db()
