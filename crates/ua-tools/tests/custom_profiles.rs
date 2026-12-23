@@ -544,3 +544,130 @@ async fn non_default_org_ignores_default_org_overrides_and_custom_profiles() {
         .unwrap_err();
     assert_eq!(err.code(), "invalid_argument", "{err:?}");
 }
+
+#[tokio::test]
+async fn builtin_catalog_parity_and_deny_tools_blocks_routed_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = make_cfg(&dir);
+    cfg.profile_definitions.insert(
+        "dev-no-plan-delete".into(),
+        ProfileDef {
+            extends: Some("developer".into()),
+            deny_tools: vec!["plan_delete".into()],
+            ..Default::default()
+        },
+    );
+    cfg.profile_definitions.insert(
+        "deny-wins-over-allow-actions".into(),
+        ProfileDef {
+            extends: Some("developer".into()),
+            deny_tools: vec!["plan_delete".into()],
+            allow_actions: BTreeMap::from([("plan_manage".into(), vec!["list".into(), "delete".into()])]),
+            ..Default::default()
+        },
+    );
+    let hub = Hub::in_memory(cfg).unwrap();
+    let reg = builtin_registry();
+    let catalog = hub.profile_catalog();
+    let universe = catalog.universe();
+
+    // 1. Exhaustive parity over every built-in × tool × manager action × routed standalone target.
+    for p in Profile::ALL {
+        let resolved = catalog.resolve_builtin(&p).expect("every built-in must compile");
+        for t in &universe.registered_tools {
+            assert_eq!(resolved.allows_tool(t), p.allows_tool(t), "allows_tool mismatch for {p} on {t}");
+        }
+        for (mgr, spec) in &universe.managers {
+            for act in &spec.canonical_actions {
+                let action_ok = p.allows_action(mgr, act)
+                    || spec.spelling_to_canonical.iter().any(|(sp, c)| c == act && p.allows_action(mgr, sp));
+                let routed_ok = spec.canonical_to_standalone.get(act).is_none_or(|s| p.allows_routed(s));
+                assert_eq!(
+                    resolved.allows_action(mgr, act, universe),
+                    action_ok && routed_ok,
+                    "allows_action mismatch for {p} on {mgr}:{act}"
+                );
+            }
+            for standalone in spec.canonical_to_standalone.values() {
+                assert_eq!(
+                    resolved.allows_routed(standalone),
+                    p.allows_routed(standalone),
+                    "allows_routed mismatch for {p} on {standalone} (via {mgr})"
+                );
+            }
+        }
+    }
+
+    // 2. Regression check: `operator` must NOT reach coordination_manage's standalone targets
+    //    that are outside `OPERATOR_ALLOWED_TOOLS`, and `manager_actions` drops them too.
+    let resolved_op = catalog.resolve_builtin(&Profile::Operator).unwrap();
+    for act in ["dependency_list", "agent_list", "agent_context", "handoff_list", "lineage"] {
+        assert!(
+            !resolved_op.allows_action("coordination_manage", act, universe),
+            "operator manager_actions must drop refused action {act}"
+        );
+    }
+    let op = Caller {
+        label: "operator".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: true,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    for act in ["dependency_list", "agent_list", "agent_context", "handoff_list", "lineage"] {
+        let err = reg
+            .call(&hub, &op, "coordination_manage", json!({ "action": act, "params": {} }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "denied", "operator must be denied {act}: {err:?}");
+        assert_eq!(
+            err.reason_code(),
+            Some("action_denied"),
+            "operator must be denied at action gate {act}: {err:?}"
+        );
+    }
+
+    // 3. Regression check: `deny_tools = ["plan_delete"]` must deny BOTH direct `plan_delete`
+    //    AND routed `plan_manage(action="delete")`, drop `"delete"` from `manager_actions`,
+    //    and beat `allow_actions = { plan_manage = ["list", "delete"] }`.
+    for slug in ["dev-no-plan-delete", "deny-wins-over-allow-actions"] {
+        let resolved_custom = catalog.resolve(&Profile::Custom(slug.into())).unwrap();
+        assert!(
+            !resolved_custom.allows_action("plan_manage", "delete", universe),
+            "{slug} must drop delete from plan_manage manager_actions"
+        );
+        assert!(!resolved_custom.allows_routed("plan_delete"), "{slug} must refuse routed plan_delete");
+    }
+    let no_del = agent("no-del-agent", Profile::Custom("dev-no-plan-delete".into()));
+    let err_direct = reg.call(&hub, &no_del, "plan_delete", json!({ "id": 1 })).await.unwrap_err();
+    assert_eq!(err_direct.reason_code(), Some("profile_denied"), "{err_direct:?}");
+    let err_routed = reg
+        .call(&hub, &no_del, "plan_manage", json!({ "action": "delete", "params": { "id": 1 } }))
+        .await
+        .unwrap_err();
+    assert_eq!(err_routed.code(), "denied", "{err_routed:?}");
+    assert_eq!(err_routed.reason_code(), Some("action_denied"), "{err_routed:?}");
+
+    // 4. `mcp_servers.read_profiles` consistency: `ServerSpec::normalize` accepts valid custom
+    //    profile slugs (matching `reads_allowed`) and rejects invalid slugs and `acp-session`.
+    let mut spec: ua_tools::families::mcp::ServerSpec = serde_json::from_value(json!({
+        "transport": "streamable_http",
+        "url": "https://example.com/mcp",
+        "tools": { "search": "read" },
+        "read_profiles": ["dev-no-plan-delete"],
+    }))
+    .unwrap();
+    spec.normalize("docs-mcp").expect("custom profile slug must pass ServerSpec::normalize");
+    assert!(spec.reads_allowed(hub.cfg(), &no_del));
+    assert!(!spec.reads_allowed(hub.cfg(), &agent("other", Profile::Developer)));
+
+    for bad in ["acp-session", "BadSlug", "a--b"] {
+        let mut bad_spec = spec.clone();
+        bad_spec.read_profiles = vec![bad.into()];
+        assert!(bad_spec.normalize("docs-mcp").is_err(), "{bad} must be refused by ServerSpec::normalize");
+    }
+}

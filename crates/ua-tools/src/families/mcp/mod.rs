@@ -755,9 +755,12 @@ impl ServerSpec {
             normalized_pins.insert(tool_name.clone(), norm);
         }
         self.tool_sha256 = normalized_pins;
+        let mut norm_profiles = Vec::with_capacity(self.read_profiles.len());
         for p in &self.read_profiles {
-            p.parse::<Profile>().map_err(UaError::invalid)?;
+            let parsed = Profile::parse_assignable_id(p.trim()).map_err(UaError::invalid)?;
+            norm_profiles.push(parsed.as_str().to_string());
         }
+        self.read_profiles = norm_profiles;
         self.read_profiles.sort();
         self.read_profiles.dedup();
         let timeout = self.timeout_s.unwrap_or(DEFAULT_TIMEOUT_S);

@@ -622,7 +622,7 @@ async fn it_has_the_node_session_ceiling_and_task_confinement() {
     // The tool list a run credential sees is its grant, the report included.
     let caller = session_caller(&v);
     let seen: std::collections::BTreeSet<String> = grant::scope(Some(Arc::new(v.grant.clone())), async {
-        h.reg.visible_to(&caller).map(|t| t.name.to_string()).collect()
+        h.reg.visible_to(&h.hub, &caller).into_iter().map(|t| t.name.to_string()).collect()
     })
     .await;
     assert_eq!(seen, v.grant.tools);
@@ -857,7 +857,7 @@ async fn a_policy_overlay_that_demotes_the_agent_withholds_the_report() {
         assert!(!v.grant.tools.contains("dispatch_report_self"), "{overlay}: {:?}", v.grant.tools);
         let caller = session_caller(&v);
         let listed: Vec<String> = grant::scope(Some(Arc::new(v.grant.clone())), async {
-            h.reg.visible_to(&caller).map(|t| t.name.to_string()).collect()
+            h.reg.visible_to(&h.hub, &caller).into_iter().map(|t| t.name.to_string()).collect()
         })
         .await;
         assert!(!listed.iter().any(|t| t == "dispatch_report_self"), "{overlay}: listed {listed:?}");

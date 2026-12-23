@@ -638,7 +638,11 @@ async fn profile_access_matrix_matches_cost_rollup_and_kg_export() {
         [Profile::Public, Profile::RemoteAssistant, Profile::RemoteVaultCurator, Profile::AcpSession];
 
     for p in allowed {
-        let c = if p == Profile::Operator { operator(DEFAULT_ORG) } else { agent("probe", p, DEFAULT_ORG) };
+        let c = if p == Profile::Operator {
+            operator(DEFAULT_ORG)
+        } else {
+            agent("probe", p.clone(), DEFAULT_ORG)
+        };
         assert!(p.allows_tool("metric_list"), "{p:?} should allow metric_list");
         assert!(p.allows_tool("metric_query"), "{p:?} should allow metric_query");
         reg.call(&hub, &c, "metric_list", json!({})).await.unwrap();
@@ -648,7 +652,7 @@ async fn profile_access_matrix_matches_cost_rollup_and_kg_export() {
     }
 
     for p in denied {
-        let c = agent("probe", p, DEFAULT_ORG);
+        let c = agent("probe", p.clone(), DEFAULT_ORG);
         assert!(!p.allows_tool("metric_list"), "{p:?} must deny metric_list");
         assert!(!p.allows_tool("metric_query"), "{p:?} must deny metric_query");
         let e1 = reg.call(&hub, &c, "metric_list", json!({})).await.unwrap_err();

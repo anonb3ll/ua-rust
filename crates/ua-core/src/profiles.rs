@@ -611,6 +611,9 @@ impl ResolvedProfile {
                 return false;
             }
         }
+        if !self.routed_standalone.iter().all(|s| ceiling.allows_routed(s)) {
+            return false;
+        }
         // Tool-relevance-aware constraint containment: a constraint on `ceiling`
         // restricts `self` whenever `self` can reach a tool governed by it.
         if ceiling.constraints.vault_write_scope == VaultWriteScope::CuratedOnly
@@ -655,7 +658,22 @@ impl ResolvedProfile {
             };
             manager_actions.insert(mgr.clone(), inter);
         }
-        let routed_standalone = compute_routed_standalone(&manager_actions, universe);
+        let routed_standalone: BTreeSet<String> = self
+            .effective_tools
+            .iter()
+            .chain(self.routed_standalone.iter())
+            .filter(|s| other.allows_routed(s) && !effective_tools.contains(*s))
+            .cloned()
+            .collect();
+        for (mgr, acts) in &mut manager_actions {
+            if let Some(spec) = universe.managers.get(mgr) {
+                acts.retain(|canon| {
+                    spec.canonical_to_standalone
+                        .get(canon)
+                        .is_none_or(|s| effective_tools.contains(s) || routed_standalone.contains(s))
+                });
+            }
+        }
         ResolvedProfile {
             id: self.id.clone(),
             description: self.description.clone(),
@@ -666,23 +684,6 @@ impl ResolvedProfile {
             constraints: ProfileConstraints::stricter(self.constraints, other.constraints),
         }
     }
-}
-
-fn compute_routed_standalone(
-    manager_actions: &BTreeMap<String, BTreeSet<String>>,
-    universe: &ToolUniverse,
-) -> BTreeSet<String> {
-    let mut routed = BTreeSet::new();
-    for (mgr, actions) in manager_actions {
-        if let Some(spec) = universe.managers.get(mgr) {
-            for act in actions {
-                if let Some(standalone) = spec.canonical_to_standalone.get(act) {
-                    routed.insert(standalone.clone());
-                }
-            }
-        }
-    }
-    routed
 }
 
 fn compile_builtin(p: &Profile, universe: &ToolUniverse) -> ResolvedProfile {
@@ -706,9 +707,25 @@ fn compile_builtin(p: &Profile, universe: &ToolUniverse) -> ResolvedProfile {
                 allowed.insert(canon.clone());
             }
         }
+        // Drop any canonical action whose routed standalone target is refused
+        // by `p.allows_routed` (e.g., `operator` on `coordination_manage`).
+        allowed.retain(|canon| {
+            spec.canonical_to_standalone.get(canon).is_none_or(|standalone| p.allows_routed(standalone))
+        });
         manager_actions.insert(mgr.clone(), allowed);
     }
-    let routed_standalone = compute_routed_standalone(&manager_actions, universe);
+    // Preserve exact built-in `allows_routed` semantics: a standalone target
+    // not already in `effective_tools` is routed-allowed ONLY when the built-in
+    // profile explicitly grants it (e.g., `research` / `remote-*` action lists),
+    // never merely because the manager tool is visible (e.g., `operator`).
+    let mut routed_standalone = BTreeSet::new();
+    for spec in universe.managers.values() {
+        for standalone in spec.canonical_to_standalone.values() {
+            if !effective_tools.contains(standalone) && p.allows_routed(standalone) {
+                routed_standalone.insert(standalone.clone());
+            }
+        }
+    }
     ResolvedProfile {
         id: p.clone(),
         description: None,
@@ -993,44 +1010,49 @@ fn compile_custom_def(
     universe: &ToolUniverse,
 ) -> Result<ResolvedProfile, String> {
     let id = Profile::parse_id(name)?;
-    let (mut effective_tools, mut manager_actions, mut constraints) = if let Some(parent) = base {
-        let mut tools = parent.effective_tools.clone();
-        for t in &def.allow_tools {
-            if universe.registered_tools.contains(t) {
-                tools.insert(t.clone());
+    let (mut effective_tools, mut manager_actions, mut routed_standalone, mut constraints) =
+        if let Some(parent) = base {
+            let mut tools = parent.effective_tools.clone();
+            for t in &def.allow_tools {
+                if universe.registered_tools.contains(t) {
+                    tools.insert(t.clone());
+                }
             }
-        }
-        let mut actions = parent.manager_actions.clone();
-        // If `allow_tools` added a manager not on the parent, initialize its
-        // action set to all canonical actions unless narrowed by `allow_actions`.
-        for t in &def.allow_tools {
-            if let Some(spec) = universe.managers.get(t)
-                && !actions.contains_key(t)
-            {
-                actions.insert(t.clone(), spec.canonical_actions.clone());
+            let mut actions = parent.manager_actions.clone();
+            // If `allow_tools` added a manager not on the parent, initialize its
+            // action set to all canonical actions unless narrowed by `allow_actions`.
+            for t in &def.allow_tools {
+                if let Some(spec) = universe.managers.get(t)
+                    && !actions.contains_key(t)
+                {
+                    actions.insert(t.clone(), spec.canonical_actions.clone());
+                }
             }
-        }
-        (tools, actions, parent.constraints)
-    } else {
-        let tools: BTreeSet<String> = match def.mode.expect("checked in syntax") {
-            ProfileMode::AllowList => {
-                def.allow_tools.iter().filter(|t| universe.registered_tools.contains(*t)).cloned().collect()
+            (tools, actions, parent.routed_standalone.clone(), parent.constraints)
+        } else {
+            let tools: BTreeSet<String> = match def.mode.expect("checked in syntax") {
+                ProfileMode::AllowList => def
+                    .allow_tools
+                    .iter()
+                    .filter(|t| universe.registered_tools.contains(*t))
+                    .cloned()
+                    .collect(),
+                ProfileMode::DenyList | ProfileMode::AllowAll => universe.registered_tools.clone(),
+            };
+            let mut actions = BTreeMap::new();
+            for (mgr, spec) in &universe.managers {
+                if tools.contains(mgr) {
+                    actions.insert(mgr.clone(), spec.canonical_actions.clone());
+                }
             }
-            ProfileMode::DenyList | ProfileMode::AllowAll => universe.registered_tools.clone(),
+            (tools, actions, BTreeSet::new(), ProfileConstraints::default())
         };
-        let mut actions = BTreeMap::new();
-        for (mgr, spec) in &universe.managers {
-            if tools.contains(mgr) {
-                actions.insert(mgr.clone(), spec.canonical_actions.clone());
-            }
-        }
-        (tools, actions, ProfileConstraints::default())
-    };
 
-    // Subtraction (`deny_tools`) always runs last.
+    // Subtraction (`deny_tools`) always wins on both direct tools and routed targets.
     for t in &def.deny_tools {
         effective_tools.remove(t);
         manager_actions.remove(t);
+        routed_standalone.remove(t);
     }
 
     constraints = constraints.apply_patch(&def.constraints);
@@ -1049,7 +1071,10 @@ fn compile_custom_def(
         }
     }
 
-    // Validate and apply `allow_actions`.
+    // Validate and apply `allow_actions`. Explicitly naming an action in
+    // `allow_actions` grants its routed standalone target unless `deny_tools`
+    // explicitly denied that standalone tool (`deny_tools` always wins).
+    let denied_set: BTreeSet<&str> = def.deny_tools.iter().map(String::as_str).collect();
     for (mgr, raw_actions) in &def.allow_actions {
         let Some(spec) = universe.managers.get(mgr) else {
             return Err(format!(
@@ -1070,10 +1095,45 @@ fn compile_custom_def(
             };
             resolved.insert(canon.to_string());
         }
+        // Remove any prior inherited routed targets for this manager that are
+        // no longer in `resolved`, then add explicitly granted routed targets
+        // not blocked by `deny_tools`.
+        for (canon, standalone) in &spec.canonical_to_standalone {
+            if !resolved.contains(canon) {
+                routed_standalone.remove(standalone);
+            } else if !effective_tools.contains(standalone) && !denied_set.contains(standalone.as_str()) {
+                routed_standalone.insert(standalone.clone());
+            }
+        }
         manager_actions.insert(mgr.clone(), resolved);
     }
 
-    let routed_standalone = compute_routed_standalone(&manager_actions, universe);
+    // Strip any routed_standalone whose manager is no longer in effective_tools
+    // or whose standalone tool is already directly in effective_tools.
+    routed_standalone.retain(|s| {
+        !effective_tools.contains(s)
+            && !denied_set.contains(s.as_str())
+            && manager_actions.iter().any(|(mgr, acts)| {
+                universe
+                    .managers
+                    .get(mgr)
+                    .is_some_and(|spec| acts.iter().any(|a| spec.canonical_to_standalone.get(a) == Some(s)))
+            })
+    });
+
+    // Drop any manager action whose routed standalone target is denied or
+    // unreachable (`deny_tools` always wins, even over `allow_actions`).
+    for (mgr, acts) in &mut manager_actions {
+        if let Some(spec) = universe.managers.get(mgr) {
+            acts.retain(|canon| {
+                spec.canonical_to_standalone.get(canon).is_none_or(|standalone| {
+                    !denied_set.contains(standalone.as_str())
+                        && (effective_tools.contains(standalone) || routed_standalone.contains(standalone))
+                })
+            });
+        }
+    }
+
     Ok(ResolvedProfile {
         id,
         description: def.description.clone(),
