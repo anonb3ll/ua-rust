@@ -30,7 +30,7 @@
 <div class="board">
 {% for c in columns %}
   <section class="column" aria-labelledby="col-{{ c.status }}">
-    <h2 id="col-{{ c.status }}"><span>{{ c.label }}</span> <span class="chip">{{ c.cards.len() }}{% if c.truncated %}+{% endif %}</span></h2>
+    <h2 id="col-{{ c.status }}"><span>{{ c.label }}</span> <span class="chip">{% if let Some(total) = c.total %}{{ total }}{% else %}{{ c.cards.len() }}{% if c.truncated %}+{% endif %}{% endif %}</span></h2>
     {% if let Some(e) = c.error %}<p class="error" role="alert">{{ e }}</p>{% endif %}
     <ul class="cards">
     {% for t in c.cards %}

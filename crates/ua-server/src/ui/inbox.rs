@@ -65,6 +65,7 @@ impl ApprovalView {
 
 pub struct Queue {
     pub pending: Vec<ApprovalView>,
+    pub pending_total: i64,
     pub live: Vec<ApprovalView>,
     pub expired: Vec<ApprovalView>,
     pub gated_tools: Vec<String>,
@@ -79,21 +80,35 @@ pub struct InboxPage {
 }
 
 async fn build(ui: &Ui, error: Option<String>) -> InboxPage {
-    let queue = ui.read("approval_pending", json!({ "newest_expired": true })).await.map(|v| {
-        let rows = |k: &str| list(&v, k).iter().map(ApprovalView::from).collect::<Vec<_>>();
-        let mut expired = rows("expired_passes");
-        expired.reverse();
-        Queue {
-            pending: rows("pending"),
-            live: rows("approved_unconsumed"),
-            expired,
-            gated_tools: list(&v, "gated_tools")
-                .iter()
-                .filter_map(|t| t.as_str().map(str::to_string))
-                .collect(),
-            ttl_hours: text(&v, "pass_ttl_hours"),
+    let queue = match ui.read("approval_pending", json!({ "newest_expired": true })).await {
+        Ok(v) => {
+            let rows = |k: &str| list(&v, k).iter().map(ApprovalView::from).collect::<Vec<_>>();
+            let pending = rows("pending");
+            let mut expired = rows("expired_passes");
+            expired.reverse();
+            let metric_total = if ui.may("metric_query") {
+                ui.read("metric_query", json!({ "metric": "approval_queue_pending" }))
+                    .await
+                    .ok()
+                    .and_then(|m| m["rows"].as_array()?.first()?.get("value")?.as_i64())
+            } else {
+                None
+            };
+            let pending_total = metric_total.unwrap_or(pending.len() as i64);
+            Ok(Queue {
+                pending,
+                pending_total,
+                live: rows("approved_unconsumed"),
+                expired,
+                gated_tools: list(&v, "gated_tools")
+                    .iter()
+                    .filter_map(|t| t.as_str().map(str::to_string))
+                    .collect(),
+                ttl_hours: text(&v, "pass_ttl_hours"),
+            })
         }
-    });
+        Err(e) => Err(e),
+    };
     InboxPage { page: ui.page("inbox", "Inbox", error), queue }
 }
 

@@ -1954,3 +1954,64 @@ async fn two_assistants_can_draft_and_review_from_the_task_number_alone() {
         body_text(send(&app, get(&format!("/ui/tasks/{}?flash=task_created", t["id"]), None)).await).await;
     assert!(!html.contains("data-copy-prompt"));
 }
+
+#[tokio::test]
+async fn control_center_summary_cards_match_metric_registry_and_fall_back_for_restricted_profiles() {
+    let mut cfg = local_config();
+    cfg.approval_tools = vec!["task_add".into()];
+    let (router, state) = app(cfg);
+
+    // Seed 2 open tasks in project "alpha" (1 high, 1 low) and 1 pending approval.
+    state
+        .hub
+        .db()
+        .write_async(|tx| {
+            tx.execute(
+                "INSERT INTO tasks (title, status, priority, project, created_at, updated_at, org_id) \
+                 VALUES ('A1', 'open', 'high', 'alpha', '2026-12-22T00:00:00+00:00', '2026-12-22T00:00:00+00:00', 'default')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO tasks (title, status, priority, project, created_at, updated_at, org_id) \
+                 VALUES ('A2', 'open', 'low', 'alpha', '2026-12-22T00:00:00+00:00', '2026-12-22T00:00:00+00:00', 'default')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let _aid = park(&state, "Gate me").await;
+
+    // /ui/inbox pending chip matches `metric_query(approval_queue_pending)` = 1.
+    let inbox_html = body_text(send(&router, get("/ui/inbox", None)).await).await;
+    assert!(
+        inbox_html.contains(r#"<h2 id="pending-h">Pending approvals <span class="chip">1</span></h2>"#),
+        "{inbox_html}"
+    );
+
+    // /ui/work unfiltered and filtered column chips match `metric_query(tasks_by_status)`.
+    let work_all = body_text(send(&router, get("/ui/work", None)).await).await;
+    assert!(
+        work_all.contains(r#"<h2 id="col-open"><span>Backlog</span> <span class="chip">2</span></h2>"#),
+        "{work_all}"
+    );
+    let work_high = body_text(send(&router, get("/ui/work?project=alpha&priority=high", None)).await).await;
+    assert!(
+        work_high.contains(r#"<h2 id="col-open"><span>Backlog</span> <span class="chip">1</span></h2>"#),
+        "{work_high}"
+    );
+    let work_search = body_text(send(&router, get("/ui/work?q=A1", None)).await).await;
+    assert!(
+        work_search.contains(r#"<h2 id="col-open"><span>Backlog</span> <span class="chip">1</span></h2>"#),
+        "{work_search}"
+    );
+
+    // Restricted profile (`public`, which denies `metric_query`) still renders /ui/work 200 OK via fallback.
+    let mut cfg = config();
+    cfg.enforce_auth = true;
+    cfg.profiles.insert("pub-viewer".into(), "public".into());
+    cfg.agent_tokens = Some(SecretString::from("pub-viewer:pub-tok-0001".to_string()));
+    let (auth_router, _auth_state) = app(cfg);
+    let resp = send(&auth_router, get("/ui/work", Some("pub-tok-0001"))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}

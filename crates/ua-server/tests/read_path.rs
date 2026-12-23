@@ -123,10 +123,11 @@ async fn an_agent_reading_the_board_leaves_one_summary_row_per_view() {
         .unwrap();
     assert_eq!(builder, 2);
 
-    // The same agent on a /ui page is recorded call by call, as before.
+    // The same agent on a /ui page is recorded call by call (6 `task_list`
+    // column reads + 1 `metric_query` summary count).
     let before = total(&hub);
     assert_eq!(hub.send(get("/ui/work", None, Some(BUILDER))).await.status(), StatusCode::OK);
-    assert_eq!(total(&hub), before + 6, "{:?}", rows(&hub));
+    assert_eq!(total(&hub), before + 7, "{:?}", rows(&hub));
 }
 
 /// With a policy file loaded every call reserves its row up front (rate
@@ -148,7 +149,7 @@ async fn with_a_policy_file_every_page_read_keeps_its_row() {
     let before = total(&hub);
     assert_eq!(hub.send(get("/ui/work", Some(&cookie), None)).await.status(), StatusCode::OK);
     let after = rows(&hub);
-    assert_eq!(total(&hub), before + 6, "{after:?}");
+    assert_eq!(total(&hub), before + 7, "{after:?}");
     assert!(after.iter().all(|(_, page, _)| !page), "reserved rows are ordinary rows: {after:?}");
 }
 
