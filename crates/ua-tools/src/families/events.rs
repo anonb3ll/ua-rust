@@ -148,6 +148,16 @@ impl EventReader {
         &self.org
     }
 
+    /// Project this reader's organization and `tool_calls` visibility into the
+    /// pure-data scope consumed by `ua_store::metrics`.
+    pub(super) fn metric_scope(&self) -> ua_store::metrics::MetricScope {
+        ua_store::metrics::MetricScope {
+            org_id: self.org.clone(),
+            unrestricted: self.unrestricted,
+            own_caller: self.own.clone(),
+        }
+    }
+
     pub(super) fn bindings(&self) -> [&dyn ToSql; 21] {
         [
             &self.org,

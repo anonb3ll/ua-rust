@@ -1,0 +1,1568 @@
+//! Declarative metric definitions, deterministic SQLite compiler, and scoped
+//! query execution (`docs/metrics.md`, task `#3123` Slice 1).
+//!
+//! All metric SQL compilation and execution lives inside `ua-store` behind
+//! closed Rust enums (`DatasetId`, `ColumnId`, `FilterOp`, `TimeGrain`,
+//! `MetricId`). Neither definitions nor callers can supply raw SQL fragments;
+//! organization, dataset (`tool_calls.page = 0`), and restricted-reader
+//! (`CALL_SCOPE`) visibility fences are injected unconditionally into the
+//! compiled `WHERE` clause before aggregation.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::LazyLock;
+
+use jiff::Timestamp;
+use rusqlite::Connection;
+use rusqlite::types::{Value as SqlValue, ValueRef};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use ua_core::time::{format_ts, parse_ts};
+use ua_core::{UaError, UaResult};
+
+/// Semantic model name for the built-in hub operational metrics.
+pub const SEMANTIC_MODEL: &str = "ua_hub_operations";
+/// Apache Ossie interchange version (`docs/metrics.md` §4).
+pub const OSSIE_VERSION: &str = "0.1.1";
+/// Apache Ossie adapter tag matching `kg_export`.
+pub const OSSIE_ADAPTER: &str = "ossie/0.1.1";
+/// Default stale-after horizon advertised on built-in metric definitions.
+pub const DEFAULT_STALE_AFTER_DAYS: u32 = 90;
+/// Maximum number of operands in an `in` filter list.
+const MAX_IN_OPERANDS: usize = 100;
+/// Maximum number of caller filters in one query.
+const MAX_FILTERS: usize = 32;
+
+/// Output format for `metric_list`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListFormat {
+    #[default]
+    Summary,
+    OssieYaml,
+    OssieJson,
+}
+
+/// Supported UTC time bucketing grains (`docs/metrics.md` §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeGrain {
+    Hour,
+    Day,
+    Week,
+    Month,
+}
+
+impl TimeGrain {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hour => "hour",
+            Self::Day => "day",
+            Self::Week => "week",
+            Self::Month => "month",
+        }
+    }
+}
+
+fn col_sql_lit(col: ColumnId) -> &'static str {
+    match col {
+        ColumnId::Id => "id",
+        ColumnId::OrgId => "org_id",
+        ColumnId::Status => "status",
+        ColumnId::Priority => "priority",
+        ColumnId::Project => "project",
+        ColumnId::Domain => "domain",
+        ColumnId::Lane => "lane",
+        ColumnId::CreatedAt => "created_at",
+        ColumnId::UpdatedAt => "updated_at",
+        ColumnId::CompletedAt => "completed_at",
+        ColumnId::Tool => "tool",
+        ColumnId::Caller => "caller",
+        ColumnId::Profile => "profile",
+        ColumnId::Transport => "transport",
+        ColumnId::StartedAt => "started_at",
+        ColumnId::DurationMs => "duration_ms",
+        ColumnId::Outcome => "outcome",
+        ColumnId::Page => "page",
+        ColumnId::FromAgent => "from_agent",
+        ColumnId::ToAgent => "to_agent",
+        ColumnId::RequestedBy => "requested_by",
+        ColumnId::ResolvedAt => "resolved_at",
+    }
+}
+
+fn table_sql_lit(ds: DatasetId) -> &'static str {
+    match ds {
+        DatasetId::Tasks => "tasks",
+        DatasetId::ToolCalls => "tool_calls",
+        DatasetId::Delegations => "delegations",
+        DatasetId::Approvals => "approvals",
+    }
+}
+
+fn grain_bucket_expr(grain: TimeGrain, col: ColumnId) -> String {
+    let col_lit = col_sql_lit(col);
+    match grain {
+        TimeGrain::Hour => format!("strftime('%Y-%m-%dT%H:00:00Z', {col_lit})"),
+        TimeGrain::Day => format!("strftime('%Y-%m-%d', {col_lit})"),
+        // Monday ISO week start in UTC over canonical RFC 3339 UTC strings.
+        TimeGrain::Week => format!("date({col_lit}, 'weekday 0', '-6 days')"),
+        TimeGrain::Month => format!("strftime('%Y-%m', {col_lit})"),
+    }
+}
+
+fn sql_in_placeholders(count: usize) -> String {
+    let mut s = String::new();
+    for i in 0..count {
+        if i > 0 {
+            s.push_str(", ");
+        }
+        s.push('?');
+    }
+    s
+}
+
+/// Supported structured filter operators (`docs/metrics.md` §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterOp {
+    Eq,
+    In,
+    Gte,
+    Lt,
+    IsNull,
+}
+
+impl FilterOp {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Eq => "eq",
+            Self::In => "in",
+            Self::Gte => "gte",
+            Self::Lt => "lt",
+            Self::IsNull => "is_null",
+        }
+    }
+}
+
+/// One caller-supplied structured filter predicate.
+///
+/// Uses `operand` rather than `value` so `approval_contract.rs`'s secret-name
+/// scanner stays strict without special-casing read-only filter predicates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricFilter {
+    pub dimension: String,
+    pub op: FilterOp,
+    #[serde(default)]
+    pub operand: Option<Value>,
+}
+
+/// Pure-data reader scope projected from `EventReader` in `ua-tools`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetricScope {
+    pub org_id: String,
+    /// True when the reader counts every caller's `tool_calls` within `org_id`.
+    pub unrestricted: bool,
+    /// Verified caller label used when `!unrestricted` (`CALL_SCOPE`).
+    pub own_caller: Option<String>,
+}
+
+impl MetricScope {
+    pub fn scope_mode(&self, dataset: DatasetId) -> &'static str {
+        match dataset {
+            DatasetId::ToolCalls => {
+                if self.unrestricted {
+                    "all"
+                } else {
+                    "own_calls"
+                }
+            }
+            DatasetId::Tasks | DatasetId::Delegations | DatasetId::Approvals => "org",
+        }
+    }
+}
+
+/// Optional monotonic integer watermark for append-only replay (`#3158` hook).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetricWatermark {
+    pub table: String,
+    pub max_id: i64,
+}
+
+/// Typed query request accepted by `explain_metric` and `execute_metric`.
+#[derive(Debug, Clone, Default)]
+pub struct MetricQueryRequest {
+    pub metric: String,
+    pub semantic_model_version: Option<String>,
+    pub dimensions: Vec<String>,
+    pub time_grain: Option<TimeGrain>,
+    pub filters: Vec<MetricFilter>,
+    pub since: Option<String>,
+    pub as_of: Option<String>,
+    pub limit: Option<usize>,
+    pub watermark: Option<MetricWatermark>,
+}
+
+/// Metadata summary returned by `resolve_metric` (also consumed by `#3158`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetricSummary {
+    pub name: &'static str,
+    pub metric_type: &'static str,
+    pub dataset: DatasetId,
+    pub description: &'static str,
+    pub owner: &'static str,
+    pub semantic_model: &'static str,
+    pub semantic_model_version: String,
+    pub computation_sha256: String,
+    pub dimensions: Vec<&'static str>,
+    pub default_time_dimension: &'static str,
+    pub allowed_grains: Vec<TimeGrain>,
+    pub point_in_time: &'static str,
+    pub stale_after_days: u32,
+    pub lifecycle: &'static str,
+}
+
+/// Closed catalog of hub SQLite tables supported by Slice 1 built-in metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DatasetId {
+    Tasks,
+    ToolCalls,
+    Delegations,
+    Approvals,
+}
+
+impl DatasetId {
+    pub const ALL: [Self; 4] = [Self::Tasks, Self::ToolCalls, Self::Delegations, Self::Approvals];
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "tasks" => Some(Self::Tasks),
+            "tool_calls" => Some(Self::ToolCalls),
+            "delegations" => Some(Self::Delegations),
+            "approvals" => Some(Self::Approvals),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tasks => "tasks",
+            Self::ToolCalls => "tool_calls",
+            Self::Delegations => "delegations",
+            Self::Approvals => "approvals",
+        }
+    }
+
+    pub const fn sql_table(self) -> &'static str {
+        self.as_str()
+    }
+
+    pub const fn source_name(self) -> &'static str {
+        match self {
+            Self::Tasks => "ua_hub.tasks",
+            Self::ToolCalls => "ua_hub.tool_calls",
+            Self::Delegations => "ua_hub.delegations",
+            Self::Approvals => "ua_hub.approvals",
+        }
+    }
+
+    pub const fn primary_key(self) -> &'static str {
+        "id"
+    }
+
+    pub const fn point_in_time(self) -> &'static str {
+        match self {
+            Self::ToolCalls => "append_only",
+            Self::Tasks | Self::Delegations | Self::Approvals => "created_at_snapshot",
+        }
+    }
+
+    pub const fn default_time_col(self) -> ColumnId {
+        match self {
+            Self::ToolCalls => ColumnId::StartedAt,
+            Self::Tasks | Self::Delegations | Self::Approvals => ColumnId::CreatedAt,
+        }
+    }
+
+    pub const fn watermark_col(self) -> Option<ColumnId> {
+        match self {
+            Self::ToolCalls => Some(ColumnId::Id),
+            Self::Tasks | Self::Delegations | Self::Approvals => None,
+        }
+    }
+
+    pub const fn columns(self) -> &'static [ColumnId] {
+        match self {
+            Self::Tasks => &[
+                ColumnId::Id,
+                ColumnId::OrgId,
+                ColumnId::Status,
+                ColumnId::Priority,
+                ColumnId::Project,
+                ColumnId::Domain,
+                ColumnId::Lane,
+                ColumnId::CreatedAt,
+                ColumnId::UpdatedAt,
+                ColumnId::CompletedAt,
+            ],
+            Self::ToolCalls => &[
+                ColumnId::Id,
+                ColumnId::OrgId,
+                ColumnId::Tool,
+                ColumnId::Caller,
+                ColumnId::Profile,
+                ColumnId::Transport,
+                ColumnId::StartedAt,
+                ColumnId::DurationMs,
+                ColumnId::Outcome,
+                ColumnId::Page,
+            ],
+            Self::Delegations => &[
+                ColumnId::Id,
+                ColumnId::OrgId,
+                ColumnId::FromAgent,
+                ColumnId::ToAgent,
+                ColumnId::Status,
+                ColumnId::CreatedAt,
+                ColumnId::CompletedAt,
+            ],
+            Self::Approvals => &[
+                ColumnId::Id,
+                ColumnId::OrgId,
+                ColumnId::Tool,
+                ColumnId::RequestedBy,
+                ColumnId::Status,
+                ColumnId::CreatedAt,
+                ColumnId::ResolvedAt,
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColKind {
+    Text,
+    Int,
+    Ts,
+}
+
+/// Closed catalog of typed SQLite columns across Slice 1 datasets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ColumnId {
+    Id,
+    OrgId,
+    Status,
+    Priority,
+    Project,
+    Domain,
+    Lane,
+    CreatedAt,
+    UpdatedAt,
+    CompletedAt,
+    Tool,
+    Caller,
+    Profile,
+    Transport,
+    StartedAt,
+    DurationMs,
+    Outcome,
+    Page,
+    FromAgent,
+    ToAgent,
+    RequestedBy,
+    ResolvedAt,
+}
+
+impl ColumnId {
+    pub const fn sql_name(self) -> &'static str {
+        match self {
+            Self::Id => "id",
+            Self::OrgId => "org_id",
+            Self::Status => "status",
+            Self::Priority => "priority",
+            Self::Project => "project",
+            Self::Domain => "domain",
+            Self::Lane => "lane",
+            Self::CreatedAt => "created_at",
+            Self::UpdatedAt => "updated_at",
+            Self::CompletedAt => "completed_at",
+            Self::Tool => "tool",
+            Self::Caller => "caller",
+            Self::Profile => "profile",
+            Self::Transport => "transport",
+            Self::StartedAt => "started_at",
+            Self::DurationMs => "duration_ms",
+            Self::Outcome => "outcome",
+            Self::Page => "page",
+            Self::FromAgent => "from_agent",
+            Self::ToAgent => "to_agent",
+            Self::RequestedBy => "requested_by",
+            Self::ResolvedAt => "resolved_at",
+        }
+    }
+
+    const fn kind(self) -> ColKind {
+        match self {
+            Self::Id | Self::DurationMs | Self::Page => ColKind::Int,
+            Self::CreatedAt | Self::UpdatedAt | Self::CompletedAt | Self::StartedAt | Self::ResolvedAt => {
+                ColKind::Ts
+            }
+            Self::OrgId
+            | Self::Status
+            | Self::Priority
+            | Self::Project
+            | Self::Domain
+            | Self::Lane
+            | Self::Tool
+            | Self::Caller
+            | Self::Profile
+            | Self::Transport
+            | Self::Outcome
+            | Self::FromAgent
+            | Self::ToAgent
+            | Self::RequestedBy => ColKind::Text,
+        }
+    }
+
+    const fn is_time(self) -> bool {
+        matches!(self.kind(), ColKind::Ts)
+    }
+
+    const fn is_dimension_field(self) -> bool {
+        !matches!(self, Self::Id | Self::OrgId | Self::Page | Self::DurationMs)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BaseFilter {
+    EqText(ColumnId, &'static str),
+    IsNotNull(ColumnId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MeasureAst {
+    CountAll,
+    /// `AVG(max(0.0, (unixepoch(completed_at) - unixepoch(created_at)) / 86400.0))`
+    AvgDoneCycleDays,
+    /// Ratio where numerator is `SUM(CASE WHEN col != val THEN 1 ELSE 0 END)` and denominator is `COUNT(*)`.
+    RatioCaseNeOverCount {
+        col: ColumnId,
+        not_eq: &'static str,
+    },
+    /// Ratio where numerator is `SUM(CASE WHEN col = num_val THEN 1 ELSE 0 END)`
+    /// and denominator is `SUM(CASE WHEN col IN (den_vals) THEN 1 ELSE 0 END)`.
+    RatioCaseEqOverIn {
+        col: ColumnId,
+        num_eq: &'static str,
+        den_in: &'static [&'static str],
+    },
+}
+
+impl MeasureAst {
+    const fn metric_type(self) -> &'static str {
+        match self {
+            Self::CountAll | Self::AvgDoneCycleDays => "simple",
+            Self::RatioCaseNeOverCount { .. } | Self::RatioCaseEqOverIn { .. } => "ratio",
+        }
+    }
+
+    const fn is_ratio(self) -> bool {
+        matches!(self, Self::RatioCaseNeOverCount { .. } | Self::RatioCaseEqOverIn { .. })
+    }
+
+    /// Deterministic SQLite expression generated for Ossie `expression.dialects` export.
+    fn dialect_sql(self) -> String {
+        match self {
+            Self::CountAll => "COUNT(*)".into(),
+            Self::AvgDoneCycleDays => "AVG(CASE WHEN unixepoch(completed_at) > unixepoch(created_at) \
+                 THEN CAST(unixepoch(completed_at) - unixepoch(created_at) AS REAL) / 86400.0 \
+                 ELSE 0.0 END)"
+                .into(),
+            Self::RatioCaseNeOverCount { col, not_eq } => format!(
+                "CAST(COALESCE(SUM(CASE WHEN {} != '{}' THEN 1 ELSE 0 END), 0) AS REAL) / NULLIF(COUNT(*), 0)",
+                col.sql_name(),
+                not_eq
+            ),
+            Self::RatioCaseEqOverIn { col, num_eq, den_in } => {
+                let in_list = den_in.iter().map(|v| format!("'{v}'")).collect::<Vec<_>>().join(", ");
+                format!(
+                    "CAST(COALESCE(SUM(CASE WHEN {} = '{}' THEN 1 ELSE 0 END), 0) AS REAL) / \
+                     NULLIF(COALESCE(SUM(CASE WHEN {} IN ({in_list}) THEN 1 ELSE 0 END), 0), 0)",
+                    col.sql_name(),
+                    num_eq,
+                    col.sql_name(),
+                )
+            }
+        }
+    }
+
+    fn ast_json(self) -> Value {
+        match self {
+            Self::CountAll => json!({ "agg": "count" }),
+            Self::AvgDoneCycleDays => json!({
+                "agg": "avg",
+                "expr": "nonneg_days_between(created_at, completed_at)"
+            }),
+            Self::RatioCaseNeOverCount { col, not_eq } => json!({
+                "numerator": { "agg": "sum", "case_ne": [col.sql_name(), not_eq] },
+                "denominator": { "agg": "count" }
+            }),
+            Self::RatioCaseEqOverIn { col, num_eq, den_in } => json!({
+                "numerator": { "agg": "sum", "case_eq": [col.sql_name(), num_eq] },
+                "denominator": { "agg": "sum", "case_in": [col.sql_name(), den_in] }
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BuiltinMetric {
+    name: &'static str,
+    description: &'static str,
+    owner: &'static str,
+    dataset: DatasetId,
+    measure: MeasureAst,
+    dimensions: &'static [ColumnId],
+    default_time_dimension: ColumnId,
+    allowed_grains: &'static [TimeGrain],
+    base_filters: &'static [BaseFilter],
+    stale_after_days: u32,
+}
+
+const ALL_GRAINS: &[TimeGrain] = &[TimeGrain::Hour, TimeGrain::Day, TimeGrain::Week, TimeGrain::Month];
+const TERMINAL_DELEGATION_STATUSES: &[&str] = &["completed", "failed", "cancelled"];
+
+const BUILTIN_METRICS: &[BuiltinMetric] = &[
+    BuiltinMetric {
+        name: "tasks_by_status",
+        description: "Count of tasks in the caller's organization, optionally grouped by status and task dimensions.",
+        owner: "platform",
+        dataset: DatasetId::Tasks,
+        measure: MeasureAst::CountAll,
+        dimensions: &[
+            ColumnId::Status,
+            ColumnId::Priority,
+            ColumnId::Project,
+            ColumnId::Domain,
+            ColumnId::Lane,
+            ColumnId::CreatedAt,
+        ],
+        default_time_dimension: ColumnId::CreatedAt,
+        allowed_grains: ALL_GRAINS,
+        base_filters: &[],
+        stale_after_days: DEFAULT_STALE_AFTER_DAYS,
+    },
+    BuiltinMetric {
+        name: "done_task_cycle_days",
+        description: "Mean non-negative cycle time in days from created_at to completed_at for done tasks.",
+        owner: "platform",
+        dataset: DatasetId::Tasks,
+        measure: MeasureAst::AvgDoneCycleDays,
+        dimensions: &[
+            ColumnId::Priority,
+            ColumnId::Project,
+            ColumnId::Domain,
+            ColumnId::Lane,
+            ColumnId::CreatedAt,
+        ],
+        default_time_dimension: ColumnId::CreatedAt,
+        allowed_grains: ALL_GRAINS,
+        base_filters: &[
+            BaseFilter::EqText(ColumnId::Status, "done"),
+            BaseFilter::IsNotNull(ColumnId::CompletedAt),
+        ],
+        stale_after_days: DEFAULT_STALE_AFTER_DAYS,
+    },
+    BuiltinMetric {
+        name: "tool_call_count",
+        description: "Count of non-paginated governed tool calls visible to the caller.",
+        owner: "platform",
+        dataset: DatasetId::ToolCalls,
+        measure: MeasureAst::CountAll,
+        dimensions: &[
+            ColumnId::Tool,
+            ColumnId::Caller,
+            ColumnId::Profile,
+            ColumnId::Transport,
+            ColumnId::Outcome,
+            ColumnId::StartedAt,
+        ],
+        default_time_dimension: ColumnId::StartedAt,
+        allowed_grains: ALL_GRAINS,
+        base_filters: &[],
+        stale_after_days: DEFAULT_STALE_AFTER_DAYS,
+    },
+    BuiltinMetric {
+        name: "tool_call_error_rate",
+        description: "Fraction of non-paginated governed tool calls visible to the caller whose outcome is not 'ok'.",
+        owner: "platform",
+        dataset: DatasetId::ToolCalls,
+        measure: MeasureAst::RatioCaseNeOverCount { col: ColumnId::Outcome, not_eq: "ok" },
+        dimensions: &[
+            ColumnId::Tool,
+            ColumnId::Caller,
+            ColumnId::Profile,
+            ColumnId::Transport,
+            ColumnId::Outcome,
+            ColumnId::StartedAt,
+        ],
+        default_time_dimension: ColumnId::StartedAt,
+        allowed_grains: ALL_GRAINS,
+        base_filters: &[],
+        stale_after_days: DEFAULT_STALE_AFTER_DAYS,
+    },
+    BuiltinMetric {
+        name: "delegation_completion_rate",
+        description: "Fraction of terminal delegations (completed, failed, cancelled) that finished completed.",
+        owner: "platform",
+        dataset: DatasetId::Delegations,
+        measure: MeasureAst::RatioCaseEqOverIn {
+            col: ColumnId::Status,
+            num_eq: "completed",
+            den_in: TERMINAL_DELEGATION_STATUSES,
+        },
+        dimensions: &[ColumnId::FromAgent, ColumnId::ToAgent, ColumnId::Status, ColumnId::CreatedAt],
+        default_time_dimension: ColumnId::CreatedAt,
+        allowed_grains: ALL_GRAINS,
+        base_filters: &[],
+        stale_after_days: DEFAULT_STALE_AFTER_DAYS,
+    },
+    BuiltinMetric {
+        name: "approval_queue_pending",
+        description: "Count of pending human approval requests in the caller's organization.",
+        owner: "platform",
+        dataset: DatasetId::Approvals,
+        measure: MeasureAst::CountAll,
+        dimensions: &[ColumnId::Tool, ColumnId::RequestedBy, ColumnId::CreatedAt],
+        default_time_dimension: ColumnId::CreatedAt,
+        allowed_grains: ALL_GRAINS,
+        base_filters: &[BaseFilter::EqText(ColumnId::Status, "pending")],
+        stale_after_days: DEFAULT_STALE_AFTER_DAYS,
+    },
+];
+
+struct Catalog {
+    semantic_model_version: String,
+    ossie_document: Value,
+    ossie_yaml: String,
+    computation_hashes: BTreeMap<&'static str, String>,
+}
+
+static CATALOG: LazyLock<Catalog> = LazyLock::new(build_catalog);
+
+fn sha256_prefixed(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    format!("sha256:{}", hex::encode(h.finalize()))
+}
+
+fn canonical_sha256(v: &Value) -> String {
+    let s = ua_core::canonical::to_string(v);
+    sha256_prefixed(s.as_bytes())
+}
+
+fn base_filter_json(bf: BaseFilter) -> Value {
+    match bf {
+        BaseFilter::EqText(col, val) => json!({
+            "column": col.sql_name(),
+            "op": "eq",
+            "operand": val,
+        }),
+        BaseFilter::IsNotNull(col) => json!({
+            "column": col.sql_name(),
+            "op": "is_null",
+            "operand": false,
+        }),
+    }
+}
+
+fn metric_extension_json(m: &BuiltinMetric) -> Value {
+    let mut obj = Map::new();
+    obj.insert("metric_type".into(), json!(m.measure.metric_type()));
+    obj.insert("dataset".into(), json!(m.dataset.as_str()));
+    obj.insert("owner".into(), json!(m.owner));
+    obj.insert("dimensions".into(), json!(m.dimensions.iter().map(|c| c.sql_name()).collect::<Vec<_>>()));
+    obj.insert("default_time_dimension".into(), json!(m.default_time_dimension.sql_name()));
+    obj.insert(
+        "allowed_grains".into(),
+        json!(m.allowed_grains.iter().map(|g| g.as_str()).collect::<Vec<_>>()),
+    );
+    obj.insert("measure".into(), m.measure.ast_json());
+    if !m.base_filters.is_empty() {
+        obj.insert(
+            "base_filters".into(),
+            Value::Array(m.base_filters.iter().copied().map(base_filter_json).collect()),
+        );
+    }
+    obj.insert("point_in_time".into(), json!(m.dataset.point_in_time()));
+    obj.insert("stale_after_days".into(), json!(m.stale_after_days));
+    Value::Object(obj)
+}
+
+fn build_ossie_document(dataset_filter: Option<DatasetId>) -> Value {
+    let datasets: Vec<Value> = DatasetId::ALL
+        .iter()
+        .copied()
+        .filter(|d| dataset_filter.is_none_or(|f| f == *d))
+        .map(|d| {
+            let fields: Vec<Value> = d
+                .columns()
+                .iter()
+                .copied()
+                .filter(|c| *c != ColumnId::OrgId && *c != ColumnId::Page)
+                .map(|c| {
+                    let mut field = Map::new();
+                    field.insert("name".into(), json!(c.sql_name()));
+                    if c.is_dimension_field() {
+                        field.insert("dimension".into(), json!({ "is_time": c.is_time() }));
+                    }
+                    field.insert(
+                        "expression".into(),
+                        json!({ "dialects": [{ "dialect": "ANSI_SQL", "expression": c.sql_name() }] }),
+                    );
+                    Value::Object(field)
+                })
+                .collect();
+            json!({
+                "name": d.as_str(),
+                "source": d.source_name(),
+                "primary_key": [d.primary_key()],
+                "fields": fields,
+            })
+        })
+        .collect();
+
+    let metrics: Vec<Value> = BUILTIN_METRICS
+        .iter()
+        .filter(|m| dataset_filter.is_none_or(|f| f == m.dataset))
+        .map(|m| {
+            let ext = metric_extension_json(m);
+            let ext_str = ua_core::canonical::to_string(&ext);
+            json!({
+                "name": m.name,
+                "description": m.description,
+                "expression": {
+                    "dialects": [{ "dialect": "SQLITE", "expression": m.measure.dialect_sql() }]
+                },
+                "custom_extensions": [{
+                    "vendor_name": "UA_METRICS",
+                    "data": ext_str,
+                }],
+            })
+        })
+        .collect();
+
+    json!({
+        "version": OSSIE_VERSION,
+        "adapter": OSSIE_ADAPTER,
+        "semantic_model": [{
+            "name": SEMANTIC_MODEL,
+            "description": "Core governed operational metrics over hub SQLite tables.",
+            "datasets": datasets,
+            "metrics": metrics,
+        }],
+    })
+}
+
+fn validate_builtins() {
+    let mut seen = BTreeMap::new();
+    for m in BUILTIN_METRICS {
+        assert!(seen.insert(m.name, ()).is_none(), "duplicate built-in metric {}", m.name);
+        let ds_cols = m.dataset.columns();
+        for dim in m.dimensions {
+            assert!(
+                ds_cols.contains(dim),
+                "metric {} declares dimension {:?} absent from dataset {:?}",
+                m.name,
+                dim,
+                m.dataset
+            );
+        }
+        assert!(
+            m.default_time_dimension.is_time() && m.dimensions.contains(&m.default_time_dimension),
+            "metric {} default_time_dimension must be a time column in dimensions",
+            m.name
+        );
+        for bf in m.base_filters {
+            let col = match *bf {
+                BaseFilter::EqText(c, _) | BaseFilter::IsNotNull(c) => c,
+            };
+            assert!(
+                ds_cols.contains(&col),
+                "metric {} base_filter column {:?} absent from dataset {:?}",
+                m.name,
+                col,
+                m.dataset
+            );
+        }
+    }
+}
+
+fn build_catalog() -> Catalog {
+    validate_builtins();
+    let doc = build_ossie_document(None);
+    let version = canonical_sha256(&doc);
+    let yaml = render_yaml(&doc);
+    let mut computation_hashes = BTreeMap::new();
+    for m in BUILTIN_METRICS {
+        let ast = metric_extension_json(m);
+        computation_hashes.insert(m.name, canonical_sha256(&ast));
+    }
+    Catalog { semantic_model_version: version, ossie_document: doc, ossie_yaml: yaml, computation_hashes }
+}
+
+/// Canonical `sha256:<hex>` content hash of the published built-in semantic model.
+pub fn semantic_model_version() -> &'static str {
+    &CATALOG.semantic_model_version
+}
+
+fn find_metric(name: &str) -> UaResult<&'static BuiltinMetric> {
+    BUILTIN_METRICS
+        .iter()
+        .find(|m| m.name == name)
+        .ok_or_else(|| UaError::not_found(format!("unknown metric '{name}'")))
+}
+
+/// Resolve one built-in metric definition, enforcing OKF stage-1 version pinning
+/// (`metric_version_mismatch` when `version` disagrees with the published hash).
+pub fn resolve_metric(metric: &str, version: Option<&str>) -> UaResult<MetricSummary> {
+    let m = find_metric(metric)?;
+    if let Some(want) = version
+        && want != CATALOG.semantic_model_version
+    {
+        return Err(UaError::invalid_code(
+            "metric_version_mismatch",
+            format!(
+                "requested semantic_model_version '{want}' does not match published '{}'",
+                CATALOG.semantic_model_version
+            ),
+        ));
+    }
+    Ok(MetricSummary {
+        name: m.name,
+        metric_type: m.measure.metric_type(),
+        dataset: m.dataset,
+        description: m.description,
+        owner: m.owner,
+        semantic_model: SEMANTIC_MODEL,
+        semantic_model_version: CATALOG.semantic_model_version.clone(),
+        computation_sha256: CATALOG.computation_hashes[m.name].clone(),
+        dimensions: m.dimensions.iter().map(|c| c.sql_name()).collect(),
+        default_time_dimension: m.default_time_dimension.sql_name(),
+        allowed_grains: m.allowed_grains.to_vec(),
+        point_in_time: m.dataset.point_in_time(),
+        stale_after_days: m.stale_after_days,
+        lifecycle: "published",
+    })
+}
+
+/// List published metrics visible to the caller's organization (`metric_list`).
+pub fn list_metrics(dataset: Option<&str>, format: ListFormat) -> UaResult<Value> {
+    let ds_filter = match dataset {
+        Some(raw) => Some(DatasetId::parse(raw).ok_or_else(|| {
+            UaError::invalid(format!(
+                "unknown dataset '{raw}'; expected one of: tasks, tool_calls, delegations, approvals"
+            ))
+        })?),
+        None => None,
+    };
+
+    match format {
+        ListFormat::Summary => {
+            let items: Vec<Value> = BUILTIN_METRICS
+                .iter()
+                .filter(|m| ds_filter.is_none_or(|f| f == m.dataset))
+                .map(|m| {
+                    json!({
+                        "name": m.name,
+                        "metric_type": m.measure.metric_type(),
+                        "dataset": m.dataset.as_str(),
+                        "description": m.description,
+                        "owner": m.owner,
+                        "version": OSSIE_VERSION,
+                        "semantic_model_version": CATALOG.semantic_model_version,
+                        "computation_sha256": CATALOG.computation_hashes[m.name],
+                        "dimensions": m.dimensions.iter().map(|c| c.sql_name()).collect::<Vec<_>>(),
+                        "default_time_dimension": m.default_time_dimension.sql_name(),
+                        "allowed_grains": m.allowed_grains.iter().map(|g| g.as_str()).collect::<Vec<_>>(),
+                        "point_in_time": m.dataset.point_in_time(),
+                        "stale_after": Value::Null,
+                        "stale_after_days": m.stale_after_days,
+                        "lifecycle": "published",
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "semantic_model": SEMANTIC_MODEL,
+                "semantic_model_version": CATALOG.semantic_model_version,
+                "metrics": items,
+            }))
+        }
+        ListFormat::OssieJson => {
+            let doc = if ds_filter.is_none() {
+                CATALOG.ossie_document.clone()
+            } else {
+                build_ossie_document(ds_filter)
+            };
+            Ok(json!({
+                "semantic_model": SEMANTIC_MODEL,
+                "semantic_model_version": CATALOG.semantic_model_version,
+                "format": "ossie_json",
+                "document": doc,
+            }))
+        }
+        ListFormat::OssieYaml => {
+            let yaml = if ds_filter.is_none() {
+                CATALOG.ossie_yaml.clone()
+            } else {
+                render_yaml(&build_ossie_document(ds_filter))
+            };
+            Ok(json!({
+                "semantic_model": SEMANTIC_MODEL,
+                "semantic_model_version": CATALOG.semantic_model_version,
+                "format": "ossie_yaml",
+                "yaml": yaml,
+            }))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CompiledFilterShape {
+    Eq,
+    Gte,
+    Lt,
+    In(usize),
+    IsNull,
+    IsNotNull,
+}
+
+struct SqlPlan {
+    metric: &'static BuiltinMetric,
+    selected_dims: Vec<ColumnId>,
+    time_grain: Option<TimeGrain>,
+    has_since: bool,
+    watermark_col: Option<ColumnId>,
+    filter_shapes: Vec<(ColumnId, CompiledFilterShape)>,
+    has_limit: bool,
+}
+
+struct CompiledPlan {
+    plan: SqlPlan,
+    params: Vec<SqlValue>,
+    as_of: String,
+    scope_mode: &'static str,
+    params_digest: String,
+    grouped_limit: Option<usize>,
+}
+
+fn render_metric_sql(plan: &SqlPlan) -> String {
+    let mut select_exprs: Vec<String> = Vec::new();
+    let mut group_exprs: Vec<String> = Vec::new();
+    let mut order_exprs: Vec<String> = Vec::new();
+
+    if let Some(grain) = plan.time_grain {
+        let bucket = grain_bucket_expr(grain, plan.metric.default_time_dimension);
+        select_exprs.push(format!("{bucket} AS time_bucket"));
+        group_exprs.push(bucket);
+        order_exprs.push("time_bucket ASC".into());
+    }
+    for &col in &plan.selected_dims {
+        let cname = col_sql_lit(col);
+        select_exprs.push(cname.to_string());
+        group_exprs.push(cname.to_string());
+        order_exprs.push(format!("{cname} ASC"));
+    }
+
+    match plan.metric.measure {
+        MeasureAst::CountAll => {
+            select_exprs.push("COUNT(*) AS metric_value".into());
+        }
+        MeasureAst::AvgDoneCycleDays => {
+            select_exprs.push(
+                "AVG(CASE WHEN unixepoch(completed_at) > unixepoch(created_at) \
+                 THEN CAST(unixepoch(completed_at) - unixepoch(created_at) AS REAL) / 86400.0 \
+                 ELSE 0.0 END) AS metric_value"
+                    .into(),
+            );
+        }
+        MeasureAst::RatioCaseNeOverCount { col, .. } => {
+            let cname = col_sql_lit(col);
+            let num_expr = format!("COALESCE(SUM(CASE WHEN {cname} != ? THEN 1 ELSE 0 END), 0)");
+            let den_expr = "COUNT(*)";
+            select_exprs.push(format!("{num_expr} AS metric_num"));
+            select_exprs.push(format!("{den_expr} AS metric_den"));
+            select_exprs.push(format!("CAST({num_expr} AS REAL) / NULLIF({den_expr}, 0) AS metric_value"));
+        }
+        MeasureAst::RatioCaseEqOverIn { col, den_in, .. } => {
+            let cname = col_sql_lit(col);
+            let phs = sql_in_placeholders(den_in.len());
+            let num_expr = format!("COALESCE(SUM(CASE WHEN {cname} = ? THEN 1 ELSE 0 END), 0)");
+            let den_expr = format!("COALESCE(SUM(CASE WHEN {cname} IN ({phs}) THEN 1 ELSE 0 END), 0)");
+            select_exprs.push(format!("{num_expr} AS metric_num"));
+            select_exprs.push(format!("{den_expr} AS metric_den"));
+            select_exprs.push(format!("CAST({num_expr} AS REAL) / NULLIF({den_expr}, 0) AS metric_value"));
+        }
+    }
+
+    let mut where_clauses: Vec<String> = Vec::new();
+    match plan.metric.dataset {
+        DatasetId::ToolCalls => {
+            let page_col = col_sql_lit(ColumnId::Page);
+            let org_col = col_sql_lit(ColumnId::OrgId);
+            let caller_col = col_sql_lit(ColumnId::Caller);
+            where_clauses.push(format!("{page_col} = 0"));
+            where_clauses.push(format!("({org_col} = ? AND (? OR {caller_col} = ?))"));
+        }
+        DatasetId::Tasks | DatasetId::Delegations | DatasetId::Approvals => {
+            let org_col = col_sql_lit(ColumnId::OrgId);
+            where_clauses.push(format!("{org_col} = ?"));
+        }
+    }
+
+    for bf in plan.metric.base_filters {
+        match *bf {
+            BaseFilter::EqText(col, _) => {
+                where_clauses.push(format!("{} = ?", col_sql_lit(col)));
+            }
+            BaseFilter::IsNotNull(col) => {
+                where_clauses.push(format!("{} IS NOT NULL", col_sql_lit(col)));
+            }
+        }
+    }
+
+    let time_col = col_sql_lit(plan.metric.default_time_dimension);
+    where_clauses.push(format!("{time_col} <= ?"));
+    if plan.has_since {
+        where_clauses.push(format!("{time_col} >= ?"));
+    }
+    if let Some(wm_col) = plan.watermark_col {
+        where_clauses.push(format!("{} <= ?", col_sql_lit(wm_col)));
+    }
+
+    for &(col, shape) in &plan.filter_shapes {
+        let cname = col_sql_lit(col);
+        match shape {
+            CompiledFilterShape::Eq => where_clauses.push(format!("{cname} = ?")),
+            CompiledFilterShape::Gte => where_clauses.push(format!("{cname} >= ?")),
+            CompiledFilterShape::Lt => where_clauses.push(format!("{cname} < ?")),
+            CompiledFilterShape::In(n) => {
+                let phs = sql_in_placeholders(n);
+                where_clauses.push(format!("{cname} IN ({phs})"));
+            }
+            CompiledFilterShape::IsNull => where_clauses.push(format!("{cname} IS NULL")),
+            CompiledFilterShape::IsNotNull => where_clauses.push(format!("{cname} IS NOT NULL")),
+        }
+    }
+
+    let mut sql = format!(
+        "SELECT {} FROM {} WHERE {}",
+        select_exprs.join(", "),
+        table_sql_lit(plan.metric.dataset),
+        where_clauses.join(" AND ")
+    );
+    if !group_exprs.is_empty() {
+        let _ = write!(sql, " GROUP BY {}", group_exprs.join(", "));
+        let _ = write!(sql, " ORDER BY {}", order_exprs.join(", "));
+    }
+    if plan.has_limit {
+        sql.push_str(" LIMIT ?");
+    }
+    sql
+}
+
+fn resolve_allowed_dimension(m: &BuiltinMetric, name: &str) -> UaResult<ColumnId> {
+    m.dimensions.iter().copied().find(|c| c.sql_name() == name).ok_or_else(|| {
+        UaError::invalid_code(
+            "dimension_not_allowed",
+            format!("dimension '{name}' is not allowed on metric '{}'", m.name),
+        )
+    })
+}
+
+fn parse_rfc3339_canonical(label: &str, raw: &str) -> UaResult<String> {
+    let ts = parse_ts(raw).ok_or_else(|| {
+        UaError::invalid(format!("{label} must be a valid RFC 3339 timestamp with UTC offset, got '{raw}'"))
+    })?;
+    Ok(format_ts(ts))
+}
+
+fn bind_scalar_operand(col: ColumnId, val: &Value) -> UaResult<(SqlValue, Value)> {
+    match col.kind() {
+        ColKind::Ts => {
+            let s = val.as_str().ok_or_else(|| {
+                UaError::invalid(format!(
+                    "filter on time dimension '{}' requires an RFC 3339 string",
+                    col.sql_name()
+                ))
+            })?;
+            let canon = parse_rfc3339_canonical(col.sql_name(), s)?;
+            Ok((SqlValue::Text(canon.clone()), Value::String(canon)))
+        }
+        ColKind::Int => {
+            let n = val.as_i64().ok_or_else(|| {
+                UaError::invalid(format!(
+                    "filter on integer dimension '{}' requires an integer",
+                    col.sql_name()
+                ))
+            })?;
+            Ok((SqlValue::Integer(n), json!(n)))
+        }
+        ColKind::Text => match val {
+            Value::String(s) => Ok((SqlValue::Text(s.clone()), Value::String(s.clone()))),
+            Value::Number(n) => {
+                let s = n.to_string();
+                Ok((SqlValue::Text(s.clone()), Value::String(s)))
+            }
+            Value::Bool(b) => {
+                let s = b.to_string();
+                Ok((SqlValue::Text(s.clone()), Value::String(s)))
+            }
+            _ => Err(UaError::invalid(format!(
+                "filter on dimension '{}' requires a scalar operand",
+                col.sql_name()
+            ))),
+        },
+    }
+}
+
+fn compile_plan(req: &MetricQueryRequest, scope: &MetricScope, now: Timestamp) -> UaResult<CompiledPlan> {
+    let m = find_metric(&req.metric)?;
+
+    // OKF stage-1 guard: refuse version hash mismatch up front.
+    if let Some(want) = req.semantic_model_version.as_deref()
+        && want != CATALOG.semantic_model_version
+    {
+        return Err(UaError::invalid_code(
+            "metric_version_mismatch",
+            format!(
+                "requested semantic_model_version '{want}' does not match published '{}'",
+                CATALOG.semantic_model_version
+            ),
+        ));
+    }
+
+    // OKF stage-2 guard: resolve and deduplicate requested dimensions.
+    let mut selected_dims: Vec<ColumnId> = Vec::with_capacity(req.dimensions.len());
+    for dim_name in &req.dimensions {
+        let col = resolve_allowed_dimension(m, dim_name)?;
+        if !selected_dims.contains(&col) {
+            selected_dims.push(col);
+        }
+    }
+
+    // Validate time_grain against allow-list and default_time_dimension.
+    if let Some(grain) = req.time_grain {
+        if !m.dimensions.contains(&m.default_time_dimension) {
+            return Err(UaError::invalid_code(
+                "dimension_not_allowed",
+                format!(
+                    "time_grain requires default_time_dimension '{}' in metric '{}' dimensions",
+                    m.default_time_dimension.sql_name(),
+                    m.name
+                ),
+            ));
+        }
+        if !m.allowed_grains.contains(&grain) {
+            return Err(UaError::invalid(format!(
+                "time_grain '{}' is not allowed on metric '{}'",
+                grain.as_str(),
+                m.name
+            )));
+        }
+    }
+
+    if req.filters.len() > MAX_FILTERS {
+        return Err(UaError::invalid(format!("at most {MAX_FILTERS} filters are allowed per query")));
+    }
+
+    let as_of = match req.as_of.as_deref() {
+        Some(raw) => parse_rfc3339_canonical("as_of", raw)?,
+        None => format_ts(now),
+    };
+    let since = req.since.as_deref().map(|raw| parse_rfc3339_canonical("since", raw)).transpose()?;
+
+    let scope_mode = scope.scope_mode(m.dataset);
+    let is_grouped = !selected_dims.is_empty() || req.time_grain.is_some();
+    let grouped_limit = if is_grouped { Some(req.limit.unwrap_or(100).clamp(1, 1000)) } else { None };
+
+    let mut params: Vec<SqlValue> = Vec::new();
+
+    // Measure parameters (matching render_metric_sql SELECT order).
+    match m.measure {
+        MeasureAst::CountAll | MeasureAst::AvgDoneCycleDays => {}
+        MeasureAst::RatioCaseNeOverCount { not_eq, .. } => {
+            params.push(SqlValue::Text(not_eq.to_string()));
+            params.push(SqlValue::Text(not_eq.to_string()));
+        }
+        MeasureAst::RatioCaseEqOverIn { num_eq, den_in, .. } => {
+            params.push(SqlValue::Text(num_eq.to_string()));
+            for v in den_in {
+                params.push(SqlValue::Text((*v).to_string()));
+            }
+            params.push(SqlValue::Text(num_eq.to_string()));
+            for v in den_in {
+                params.push(SqlValue::Text((*v).to_string()));
+            }
+        }
+    }
+
+    // Mandatory visibility & dataset fence parameters (always injected before aggregation).
+    match m.dataset {
+        DatasetId::ToolCalls => {
+            params.push(SqlValue::Text(scope.org_id.clone()));
+            params.push(SqlValue::Integer(i64::from(scope.unrestricted)));
+            params.push(scope.own_caller.clone().map_or(SqlValue::Null, SqlValue::Text));
+        }
+        DatasetId::Tasks | DatasetId::Delegations | DatasetId::Approvals => {
+            params.push(SqlValue::Text(scope.org_id.clone()));
+        }
+    }
+
+    // Definition base filter parameters.
+    for bf in m.base_filters {
+        if let BaseFilter::EqText(_, val) = *bf {
+            params.push(SqlValue::Text(val.to_string()));
+        }
+    }
+
+    // Mandatory as_of upper bound and optional since lower bound on default_time_dimension.
+    params.push(SqlValue::Text(as_of.clone()));
+    if let Some(ref s) = since {
+        params.push(SqlValue::Text(s.clone()));
+    }
+
+    // Optional append-only monotonic watermark (`#3158` replay boundary).
+    let mut canonical_watermark = Value::Null;
+    let mut watermark_col = None;
+    if let Some(ref wm) = req.watermark {
+        let wm_col = m.dataset.watermark_col().ok_or_else(|| {
+            UaError::invalid(format!(
+                "dataset '{}' does not support a monotonic integer watermark",
+                m.dataset.as_str()
+            ))
+        })?;
+        if wm.table != m.dataset.as_str() {
+            return Err(UaError::invalid(format!(
+                "watermark table '{}' does not match metric dataset '{}'",
+                wm.table,
+                m.dataset.as_str()
+            )));
+        }
+        params.push(SqlValue::Integer(wm.max_id));
+        watermark_col = Some(wm_col);
+        canonical_watermark = json!({ "table": wm.table, "max_id": wm.max_id });
+    }
+
+    // Caller structured filters (validated against allow-list; operands strictly bound).
+    let mut filter_shapes: Vec<(ColumnId, CompiledFilterShape)> = Vec::with_capacity(req.filters.len());
+    let mut canonical_filters: Vec<Value> = Vec::with_capacity(req.filters.len());
+    for f in &req.filters {
+        let col = resolve_allowed_dimension(m, &f.dimension)?;
+        let cname = col_sql_lit(col);
+        match f.op {
+            FilterOp::Eq => {
+                let raw = f.operand.as_ref().ok_or_else(|| {
+                    UaError::invalid(format!("filter op 'eq' on '{cname}' requires an operand"))
+                })?;
+                let (sql_v, canon_v) = bind_scalar_operand(col, raw)?;
+                params.push(sql_v);
+                filter_shapes.push((col, CompiledFilterShape::Eq));
+                canonical_filters.push(json!({ "dimension": cname, "op": "eq", "operand": canon_v }));
+            }
+            FilterOp::Gte => {
+                let raw = f.operand.as_ref().ok_or_else(|| {
+                    UaError::invalid(format!("filter op 'gte' on '{cname}' requires an operand"))
+                })?;
+                let (sql_v, canon_v) = bind_scalar_operand(col, raw)?;
+                params.push(sql_v);
+                filter_shapes.push((col, CompiledFilterShape::Gte));
+                canonical_filters.push(json!({ "dimension": cname, "op": "gte", "operand": canon_v }));
+            }
+            FilterOp::Lt => {
+                let raw = f.operand.as_ref().ok_or_else(|| {
+                    UaError::invalid(format!("filter op 'lt' on '{cname}' requires an operand"))
+                })?;
+                let (sql_v, canon_v) = bind_scalar_operand(col, raw)?;
+                params.push(sql_v);
+                filter_shapes.push((col, CompiledFilterShape::Lt));
+                canonical_filters.push(json!({ "dimension": cname, "op": "lt", "operand": canon_v }));
+            }
+            FilterOp::In => {
+                let arr = f.operand.as_ref().and_then(Value::as_array).ok_or_else(|| {
+                    UaError::invalid(format!(
+                        "filter op 'in' on '{cname}' requires a non-empty array operand"
+                    ))
+                })?;
+                if arr.is_empty() || arr.len() > MAX_IN_OPERANDS {
+                    return Err(UaError::invalid(format!(
+                        "filter op 'in' on '{cname}' requires 1..={MAX_IN_OPERANDS} elements"
+                    )));
+                }
+                let mut canon_items = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let (sql_v, canon_v) = bind_scalar_operand(col, item)?;
+                    params.push(sql_v);
+                    canon_items.push(canon_v);
+                }
+                filter_shapes.push((col, CompiledFilterShape::In(arr.len())));
+                canonical_filters.push(json!({ "dimension": cname, "op": "in", "operand": canon_items }));
+            }
+            FilterOp::IsNull => {
+                let is_null = match &f.operand {
+                    None => true,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => {
+                        return Err(UaError::invalid(format!(
+                            "filter op 'is_null' on '{cname}' accepts an optional boolean operand"
+                        )));
+                    }
+                };
+                filter_shapes.push((
+                    col,
+                    if is_null { CompiledFilterShape::IsNull } else { CompiledFilterShape::IsNotNull },
+                ));
+                canonical_filters.push(json!({ "dimension": cname, "op": "is_null", "operand": is_null }));
+            }
+        }
+    }
+
+    if let Some(lim) = grouped_limit {
+        params.push(SqlValue::Integer((lim + 1) as i64));
+    }
+
+    let scope_canon = match m.dataset {
+        DatasetId::ToolCalls => json!({
+            "org_id": scope.org_id,
+            "scope_mode": scope_mode,
+            "caller": if scope.unrestricted { Value::Null } else { json!(scope.own_caller) },
+        }),
+        DatasetId::Tasks | DatasetId::Delegations | DatasetId::Approvals => json!({
+            "org_id": scope.org_id,
+            "scope_mode": scope_mode,
+        }),
+    };
+    let params_canon = json!({
+        "metric": m.name,
+        "semantic_model": SEMANTIC_MODEL,
+        "semantic_model_version": CATALOG.semantic_model_version,
+        "dimensions": selected_dims.iter().map(|c| c.sql_name()).collect::<Vec<_>>(),
+        "time_grain": req.time_grain.map(TimeGrain::as_str),
+        "filters": canonical_filters,
+        "since": since,
+        "as_of": as_of,
+        "limit": grouped_limit,
+        "watermark": canonical_watermark,
+        "scope": scope_canon,
+    });
+    let params_digest = canonical_sha256(&params_canon);
+
+    Ok(CompiledPlan {
+        plan: SqlPlan {
+            metric: m,
+            selected_dims,
+            time_grain: req.time_grain,
+            has_since: since.is_some(),
+            watermark_col,
+            filter_shapes,
+            has_limit: grouped_limit.is_some(),
+        },
+        params,
+        as_of,
+        scope_mode,
+        params_digest,
+        grouped_limit,
+    })
+}
+
+/// Compile a metric query without executing it (`metric_query` with `explain = true`).
+pub fn explain_metric(req: &MetricQueryRequest, scope: &MetricScope, now: Timestamp) -> UaResult<Value> {
+    let compiled = compile_plan(req, scope, now)?;
+    let sql = render_metric_sql(&compiled.plan);
+    Ok(json!({
+        "metric": compiled.plan.metric.name,
+        "semantic_model": SEMANTIC_MODEL,
+        "semantic_model_version": CATALOG.semantic_model_version,
+        "as_of": compiled.as_of,
+        "scope_mode": compiled.scope_mode,
+        "compiled_sql": sql,
+        "bound_param_count": compiled.params.len(),
+        "params_digest": compiled.params_digest,
+    }))
+}
+
+fn value_ref_to_json(v: ValueRef<'_>) -> Value {
+    match v {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(i) => json!(i),
+        ValueRef::Real(f) => json!(f),
+        ValueRef::Text(bytes) => Value::String(String::from_utf8_lossy(bytes).into_owned()),
+        ValueRef::Blob(bytes) => Value::String(hex::encode(bytes)),
+    }
+}
+
+/// Compile and execute a metric query inside a single SQLite read connection (`metric_query`).
+pub fn execute_metric(
+    conn: &Connection,
+    req: &MetricQueryRequest,
+    scope: &MetricScope,
+    now: Timestamp,
+) -> UaResult<Value> {
+    let compiled = compile_plan(req, scope, now)?;
+    let sql = render_metric_sql(&compiled.plan);
+    let mut stmt = conn.prepare(&sql)?;
+    let has_bucket = compiled.plan.time_grain.is_some();
+    let dim_offset = usize::from(has_bucket);
+    let measure_offset = dim_offset + compiled.plan.selected_dims.len();
+    let is_ratio = compiled.plan.metric.measure.is_ratio();
+
+    let mut rows: Vec<Value> = stmt
+        .query_map(rusqlite::params_from_iter(compiled.params.iter()), |row| {
+            let mut dims = Map::new();
+            if has_bucket {
+                dims.insert("time_bucket".into(), value_ref_to_json(row.get_ref(0)?));
+            }
+            for (i, col) in compiled.plan.selected_dims.iter().enumerate() {
+                dims.insert(col.sql_name().into(), value_ref_to_json(row.get_ref(dim_offset + i)?));
+            }
+            let mut item = Map::new();
+            item.insert("dimensions".into(), Value::Object(dims));
+            if is_ratio {
+                let num = value_ref_to_json(row.get_ref(measure_offset)?);
+                let den = value_ref_to_json(row.get_ref(measure_offset + 1)?);
+                let val = value_ref_to_json(row.get_ref(measure_offset + 2)?);
+                item.insert("numerator".into(), num);
+                item.insert("denominator".into(), den);
+                item.insert("value".into(), val);
+            } else {
+                let val = value_ref_to_json(row.get_ref(measure_offset)?);
+                item.insert("value".into(), val);
+            }
+            Ok(Value::Object(item))
+        })?
+        .collect::<Result<_, _>>()?;
+
+    let truncated = match compiled.grouped_limit {
+        Some(lim) if rows.len() > lim => {
+            rows.truncate(lim);
+            true
+        }
+        _ => false,
+    };
+
+    let result_digest = canonical_sha256(&Value::Array(rows.clone()));
+    Ok(json!({
+        "metric": compiled.plan.metric.name,
+        "semantic_model": SEMANTIC_MODEL,
+        "semantic_model_version": CATALOG.semantic_model_version,
+        "as_of": compiled.as_of,
+        "scope_mode": compiled.scope_mode,
+        "compiled_sql": sql,
+        "params_digest": compiled.params_digest,
+        "result_digest": result_digest,
+        "rows": rows,
+        "truncated": truncated,
+        "stale": false,
+    }))
+}
+
+// ── Deterministic YAML 1.2 block renderer (matches ua-graph/interchange.rs) ─
+
+fn render_yaml(v: &Value) -> String {
+    let mut out = String::new();
+    write_yaml_value(&mut out, v, 0);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn write_indent(out: &mut String, indent: usize) {
+    for _ in 0..indent {
+        out.push(' ');
+    }
+}
+
+fn is_plain_yaml_key(k: &str) -> bool {
+    !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn write_yaml_value(out: &mut String, v: &Value, indent: usize) {
+    match v {
+        Value::Null => out.push_str("null\n"),
+        Value::Bool(b) => {
+            let _ = writeln!(out, "{b}");
+        }
+        Value::Number(n) => {
+            let _ = writeln!(out, "{n}");
+        }
+        Value::String(s) => {
+            let _ = writeln!(out, "{}", serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into()));
+        }
+        Value::Array(items) => {
+            if items.is_empty() {
+                out.push_str("[]\n");
+                return;
+            }
+            for item in items {
+                write_indent(out, indent);
+                match item {
+                    Value::Object(map) if !map.is_empty() => {
+                        out.push_str("- ");
+                        let mut iter = map.iter();
+                        if let Some((k, val)) = iter.next() {
+                            write_yaml_kv(out, k, val, indent + 2, false);
+                        }
+                        for (k, val) in iter {
+                            write_yaml_kv(out, k, val, indent + 2, true);
+                        }
+                    }
+                    Value::Array(sub) if !sub.is_empty() => {
+                        out.push_str("-\n");
+                        write_yaml_value(out, item, indent + 2);
+                    }
+                    _ => {
+                        out.push_str("- ");
+                        write_yaml_value(out, item, indent + 2);
+                    }
+                }
+            }
+        }
+        Value::Object(map) => {
+            if map.is_empty() {
+                out.push_str("{}\n");
+                return;
+            }
+            for (k, val) in map {
+                write_yaml_kv(out, k, val, indent, true);
+            }
+        }
+    }
+}
+
+fn write_yaml_kv(out: &mut String, key: &str, val: &Value, indent: usize, lead_indent: bool) {
+    if lead_indent {
+        write_indent(out, indent);
+    }
+    if is_plain_yaml_key(key) {
+        out.push_str(key);
+    } else {
+        out.push_str(&serde_json::to_string(key).unwrap_or_else(|_| "\"\"".into()));
+    }
+    match val {
+        Value::Object(m) if !m.is_empty() => {
+            out.push_str(":\n");
+            write_yaml_value(out, val, indent + 2);
+        }
+        Value::Array(a) if !a.is_empty() => {
+            out.push_str(":\n");
+            write_yaml_value(out, val, indent + 2);
+        }
+        _ => {
+            out.push_str(": ");
+            write_yaml_value(out, val, indent + 2);
+        }
+    }
+}

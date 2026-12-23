@@ -37,6 +37,7 @@ pub mod memory_feedback;
 pub mod memory_graph;
 pub mod memory_lexical;
 pub mod memory_tier;
+pub mod metrics;
 pub mod org;
 pub mod people;
 pub mod principal_backfill;

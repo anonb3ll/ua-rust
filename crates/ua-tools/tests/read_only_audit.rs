@@ -110,6 +110,8 @@ const READ_ONLY: &[&str] = &[
     "memory_prune_candidates",
     "memory_search",
     "message_list",
+    "metric_list",
+    "metric_query",
     "metrics_snapshot",
     "node_items",
     "node_list",
