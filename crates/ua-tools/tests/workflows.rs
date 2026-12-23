@@ -1971,3 +1971,95 @@ steps:
         h.hub.db().read(|c| Ok(c.query_row("SELECT title FROM tasks LIMIT 1", [], |r| r.get(0))?)).unwrap();
     assert_eq!(title, "compensated-after-1-ok");
 }
+
+/// Regression for `#3234`: when `repeat.over` fails to resolve (non-array,
+/// exceeding `max_iterations`, or substitution error) on a step with both
+/// `on_failure: continue` and `on_iteration_failure: continue`, resuming after
+/// approving a downstream compensating step must keep `empty_repeat_scope()`
+/// (`count == 0`, `failed_iterations == []`) rather than treating the iteration-0
+/// resolution-failure checkpoint as a failed iteration (`count == 1`).
+#[tokio::test]
+async fn c3c_slice3_over_resolution_failure_keeps_empty_repeat_scope_on_resume() {
+    let h = H::with(|c| c.approval_tools = vec!["task_add".into()]);
+    let b = agent("builder-1");
+    let op = human();
+
+    h.def(
+        "rep-over-bad-compensate-resume",
+        r#"
+inputs: [items]
+steps:
+  - name: check
+    tool: task_list
+    on_failure: continue
+    repeat:
+      max_iterations: 2
+      over: "{{ inputs.items }}"
+      on_iteration_failure: continue
+    args:
+      status: "{{ loop.item }}"
+  - name: fix
+    tool: task_add
+    needs: [check]
+    when: { step: check, is: failed }
+    args:
+      title: "over-failed-count-{{ steps.check.count }}"
+"#,
+    );
+
+    // Case 1: non-array `over` input ("not-an-array").
+    let p1 = h
+        .ok(
+            &b,
+            "workflow_run",
+            json!({
+                "name": "rep-over-bad-compensate-resume",
+                "inputs": { "items": "not-an-array" },
+            }),
+        )
+        .await;
+    assert_eq!(p1["status"], "pending-approval", "{p1}");
+    let run1 = p1["run_id"].as_str().unwrap().to_string();
+    let aid1 = p1["approval_id"].as_i64().unwrap();
+    assert_eq!(h.task_count().await, 0);
+
+    h.ok(&op, "approval_resolve", json!({ "id": aid1, "decision": "approve" })).await;
+    let r1 = h
+        .ok(
+            &b,
+            "workflow_run",
+            json!({ "name": "rep-over-bad-compensate-resume", "run_id": run1, "resume": true }),
+        )
+        .await;
+    assert_eq!(r1["status"], "failed", "must not re-prompt for approval: {r1}");
+    assert_eq!(h.task_count().await, 1);
+    let title1: String =
+        h.hub.db().read(|c| Ok(c.query_row("SELECT title FROM tasks LIMIT 1", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(title1, "over-failed-count-0");
+
+    // Case 2: `over` exceeds `max_iterations` (3 > 2).
+    let p2 = h
+        .ok(
+            &b,
+            "workflow_run",
+            json!({
+                "name": "rep-over-bad-compensate-resume",
+                "inputs": { "items": ["open", "doing", "done"] },
+            }),
+        )
+        .await;
+    assert_eq!(p2["status"], "pending-approval", "{p2}");
+    let run2 = p2["run_id"].as_str().unwrap().to_string();
+    let aid2 = p2["approval_id"].as_i64().unwrap();
+
+    h.ok(&op, "approval_resolve", json!({ "id": aid2, "decision": "approve" })).await;
+    let r2 = h
+        .ok(
+            &b,
+            "workflow_run",
+            json!({ "name": "rep-over-bad-compensate-resume", "run_id": run2, "resume": true }),
+        )
+        .await;
+    assert_eq!(r2["status"], "failed", "must not re-prompt for approval: {r2}");
+    assert_eq!(h.task_count().await, 2);
+}
