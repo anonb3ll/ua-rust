@@ -1605,60 +1605,71 @@ async fn load_resume_state(hub: &Hub, run: &RunRow, def: &Definition) -> UaResul
                     && store::has_downstream_skip_or_compensating(c, &org, &rid, &dependents)?;
                 let open_atts = store::open_attempts_for_step(c, &org, &rid, &step.name)?;
 
+                let mut over_resolution_failed = false;
                 if let Some(over_expr) = &repeat.over {
                     let cur_scope = json!({
                         "inputs": Value::Object(run_inputs.clone()),
                         "steps": Value::Object(steps_scope.clone()),
                     });
-                    if let Ok(Value::Array(arr)) = substitute(&Value::String(over_expr.clone()), &cur_scope)
-                        && !arr.is_empty()
-                        && arr.len() <= repeat.max_iterations as usize
-                    {
-                        let mut iterations = Vec::with_capacity(arr.len());
-                        let mut failed_iterations = Vec::new();
-                        let mut all_settled = true;
-                        let mut first_err: Option<String> = None;
-                        for k in 0..arr.len() {
-                            let key = (step.name.clone(), k as i64);
-                            if let Some(cp) = latest_by_iter.get(&key)
-                                && cp.status == "done"
-                            {
-                                iterations.push(cp.output.clone().unwrap_or(Value::Null));
-                            } else if let Some(note) = reconciled_failed.get(&key) {
-                                iterations.push(Value::Null);
-                                failed_iterations.push(k);
-                                first_err.get_or_insert_with(|| note.clone());
-                            } else if repeat.continues_on_iteration_failure()
-                                && let Some(cp) = latest_by_iter.get(&key)
-                                && cp.status == "failed"
-                            {
-                                iterations.push(Value::Null);
-                                failed_iterations.push(k);
-                                first_err.get_or_insert_with(|| {
-                                    cp.error.clone().unwrap_or_else(|| format!("iteration {k} failed"))
-                                });
-                            } else {
-                                all_settled = false;
-                                break;
+                    match substitute(&Value::String(over_expr.clone()), &cur_scope) {
+                        Ok(Value::Array(arr))
+                            if !arr.is_empty() && arr.len() <= repeat.max_iterations as usize =>
+                        {
+                            let mut iterations = Vec::with_capacity(arr.len());
+                            let mut failed_iterations = Vec::new();
+                            let mut all_settled = true;
+                            let mut first_err: Option<String> = None;
+                            for k in 0..arr.len() {
+                                let key = (step.name.clone(), k as i64);
+                                if let Some(cp) = latest_by_iter.get(&key)
+                                    && cp.status == "done"
+                                {
+                                    iterations.push(cp.output.clone().unwrap_or(Value::Null));
+                                } else if let Some(note) = reconciled_failed.get(&key) {
+                                    iterations.push(Value::Null);
+                                    failed_iterations.push(k);
+                                    first_err.get_or_insert_with(|| note.clone());
+                                } else if repeat.continues_on_iteration_failure()
+                                    && let Some(cp) = latest_by_iter.get(&key)
+                                    && cp.status == "failed"
+                                {
+                                    iterations.push(Value::Null);
+                                    failed_iterations.push(k);
+                                    first_err.get_or_insert_with(|| {
+                                        cp.error.clone().unwrap_or_else(|| format!("iteration {k} failed"))
+                                    });
+                                } else {
+                                    all_settled = false;
+                                    break;
+                                }
+                            }
+                            if all_settled {
+                                steps_scope.insert(
+                                    step.name.clone(),
+                                    repeat_scope_value(&iterations, &failed_iterations),
+                                );
+                                if failed_iterations.is_empty() {
+                                    done.insert(step.name.clone());
+                                } else if step.continues_on_failure() && has_downstream {
+                                    terminal_failed.insert(
+                                        step.name.clone(),
+                                        (
+                                            "failed",
+                                            first_err
+                                                .unwrap_or_else(|| format!("step {:?} failed", step.name)),
+                                        ),
+                                    );
+                                }
+                                continue;
                             }
                         }
-                        if all_settled {
-                            steps_scope.insert(
-                                step.name.clone(),
-                                repeat_scope_value(&iterations, &failed_iterations),
-                            );
-                            if failed_iterations.is_empty() {
-                                done.insert(step.name.clone());
-                            } else if step.continues_on_failure() && has_downstream {
-                                terminal_failed.insert(
-                                    step.name.clone(),
-                                    (
-                                        "failed",
-                                        first_err.unwrap_or_else(|| format!("step {:?} failed", step.name)),
-                                    ),
-                                );
-                            }
-                            continue;
+                        Ok(Value::Array(arr)) if arr.is_empty() => {}
+                        _ => {
+                            // `repeat.over` failed to resolve to a valid bounded array
+                            // (non-array, > max_iterations, or substitution error); the
+                            // first pass checkpointed iteration 0 as failed and exposed
+                            // `empty_repeat_scope()`.
+                            over_resolution_failed = true;
                         }
                     }
                 } else if let Some(until) = &repeat.until {
@@ -1721,15 +1732,17 @@ async fn load_resume_state(hub: &Hub, run: &RunRow, def: &Definition) -> UaResul
                             .iter()
                             .find_map(|((n, _), cp)| (n == &step.name).then(|| cp.error.clone()).flatten())
                             .unwrap_or_else(|| format!("step {:?} failed", step.name));
-                        steps_scope.insert(
-                            step.name.clone(),
+                        let partial_scope = if over_resolution_failed {
+                            empty_repeat_scope()
+                        } else {
                             reconstruct_partial_repeat_scope(
                                 &step.name,
                                 repeat,
                                 &latest_by_iter,
                                 &reconciled_failed,
-                            ),
-                        );
+                            )
+                        };
+                        steps_scope.insert(step.name.clone(), partial_scope);
                         terminal_failed.insert(step.name.clone(), (st, err));
                     }
                 }
