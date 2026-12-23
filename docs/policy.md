@@ -235,12 +235,12 @@ The event names what was refused without carrying it: `tool`,
 `task_id`, `approved_payload_sha256`, `presented_payload_sha256`,
 `changed_fields` (the top-level field names that differ, never their
 values), `approval_status`, `expired_at`, `detail` and `via`. It never
-holds payload content. Every event is still written to the default
-organization's ledger (`ORG-EVENT-DEFAULT`); when the approval belongs to
-another organization, `requested_by` is `null` there and the event's
-`originator` is `system`, never the requester's label. The same holds for
-the `requested`, `resolved` and `consumed` events: another organization's
-requester or resolver label is in neither the payload nor the originator.
+holds payload content. Each approval event (`requested`, `resolved`,
+`consumed`, `refused`) is written to its own organization's ledger
+([org-approval-events.md](org-approval-events.md)), so another
+organization's labels never enter the default organization's ledger. See
+also [approvals.md](approvals.md) for the `#3185` / `#3186` design notes
+on optional scoped reusable passes and client-asserted caller provenance.
 
 ## The approval queue and organizations
 
