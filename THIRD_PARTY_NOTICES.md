@@ -117,3 +117,46 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## React Control Center
+
+Bundled into `crates/ua-server/static/app/` by the build in `web/`; versions are
+in `web/package-lock.json`. All are under the MIT license below, except isbot
+(https://github.com/omrilotan/isbot), which is in the public domain (Unlicense).
+
+- React, React DOM, Scheduler, use-sync-external-store: https://github.com/facebook/react
+  - Copyright (c) Meta Platforms, Inc. and affiliates.
+- TanStack Query, Router, History, Table and Store: https://github.com/TanStack
+  - Copyright (c) 2021-present Tanner Linsley (Query, Router, History)
+  - Copyright (c) 2021 Tanner Linsley (Store)
+  - Copyright (c) 2016 Tanner Linsley (Table)
+- cookie-es: https://github.com/unjs/cookie-es
+  - Copyright (c) 2012-2014 Roman Shtylman <shtylman@gmail.com>
+  - Copyright (c) 2015 Douglas Christopher Wilson <doug@somethingdoug.com>
+  - Copyright (c) 2015 Nathan Friedly <nathan@nfriedly.com> (http://nfriedly.com/)
+- seroval, seroval-plugins: https://github.com/lxsmnsyc/seroval
+  - Copyright (c) 2025 Alexis Munsayac <alexis.munsayac@gmail.com>
+- Tailwind CSS (base styles): https://github.com/tailwindlabs/tailwindcss
+  - Copyright (c) Tailwind Labs, Inc.
+
+```
+MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

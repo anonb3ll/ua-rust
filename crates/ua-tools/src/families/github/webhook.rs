@@ -557,6 +557,7 @@ async fn handle(hub: &Hub, org: &str, p: &Parsed, bound: bool) -> Result<Value, 
                 repo: repo.clone(),
                 number,
                 merge_sha,
+                head_sha: pr["head"]["sha"].as_str().and_then(full_sha),
                 head_ref: pr["head"]["ref"].as_str().map(str::to_string),
                 base_ref: pr["base"]["ref"].as_str().map(str::to_string),
                 default_branch: payload["repository"]["default_branch"]
@@ -569,7 +570,7 @@ async fn handle(hub: &Hub, org: &str, p: &Parsed, bound: bool) -> Result<Value, 
                     .map(str::to_string)
                     .unwrap_or_else(|| format!("{repo}#{number}")),
             };
-            let result = close_merged(hub, &github_caller_for(org), vec![merged], false).await?;
+            let result = close_merged(hub, &github_caller_for(org), vec![merged], false, "webhook").await?;
             out["handled"] = json!("closed_on_merge");
             out["result"] = result;
         }

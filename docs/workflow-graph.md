@@ -1,12 +1,13 @@
 # Workflow graph runner (C3) — design amendment
 
-Status: **C3a and C3b implemented; C3c + G4 combined design proposed for review
-before code.** Definitions validate dependencies at load time, and execution
-runs on the deterministic ready-set scheduler with the per-step failure policy
-(`on_failure`). Persisted skips, `when`, bounded repeat (§5b), and G4
-state-changing step crash/lease-expiry safety (§5c, `#3208`) share one additive
-schema part (`workflows.v4.graph_and_attempts`) and are specified below for
-CTO and maintainer review before any engine code is written.
+Status: **C3a, C3b, C3c (Slices 1–3) + G4, and C3d implemented.**
+Definitions validate dependencies at load time, execution runs on the
+deterministic ready-set scheduler with per-step failure policy (`on_failure`),
+persisted skips (`workflow_node_skips`), `when` predicates, bounded `repeat`
+(§5b), and G4 state-changing step crash/lease-expiry safety (§5c, `#3208`,
+graduated to [dispatch-leases.md](dispatch-leases.md#10-invariants)
+**L40–L43**), all sharing one additive schema part
+(`workflows.v4.graph_and_attempts`).
 
 This document supersedes the framing of
 the C3 row in [graph.md](graph.md#slices-and-gates) ("Dependency-driven workflow
@@ -491,11 +492,13 @@ scheduled routines or wakes, not a busy-polling loop):
 
 ## 5c. State-changing step crash and lease-expiry safety (G4, `#3208`)
 
-Gap **G4** in [dispatch-leases.md](dispatch-leases.md#11-known-gaps): today
-`workflows/engine.rs` writes nothing to SQLite before calling
-`registry().call(...)`. If the executor crashes or loses its 600 s lease during
-a state-changing step, `workflow_checkpoints` has no row, so the next resume
-executes the state-changing tool a second time.
+Gap **G4** in [dispatch-leases.md](dispatch-leases.md#11-known-gaps) (now
+closed and graduated to [dispatch-leases.md](dispatch-leases.md#10-invariants)
+**L40–L43**): prior to C3c + G4 Slice 1 (`#513`), `workflows/engine.rs` wrote
+nothing to SQLite before calling `registry().call(...)`. If the executor
+crashed or lost its 600 s lease during a state-changing step,
+`workflow_checkpoints` had no row, so the next resume executed the
+state-changing tool a second time.
 
 ### Exhaustive `STEP_TOOLS` Classification (45 entries in `engine.rs:38-84`)
 
@@ -757,15 +760,15 @@ silent mismatch.
 | --- | --- | --- | --- | --- |
 | **C3a** *(landed #421)* | `needs` parsing, validation (earlier-only, data-flow-by-needs, caps), digest stability | green | no | parity tests: every existing definition loads and digests identically |
 | **C3b** *(landed #440)* | ready-set scheduler, fan-out/fan-in, `on_failure`, failed-need propagation in memory | green | no | fan-out, fan-in, resume mid-DAG, linear parity |
-| **C3c / G4 Slice 0** *(this doc)* | Combined design for `workflows.v4.graph_and_attempts`, skips, `when`, bounded `repeat`, and G4 attempt safety + `workflow_step_reconcile` | green | no | CTO + maintainer design review before code |
-| **C3c / G4 Slice 1** | `crates/ua-store/src/workflows.rs` (`workflows.v4.graph_and_attempts` + `organization.v1.workflows_v4`, migrating existing 11 `engine.rs` SQL sites to `ua-store` and retiring `engine.rs` from `LEGACY_DEFAULT_EVENT_FILES`), `ToolDef::idempotency_arg`, write-ahead attempts, idempotent replay, `outcome_unknown` blocker, `workflow_step_reconcile` (`profiles.json`), forward `report.code` in `langgraph.rs`, drop stale `review_and_notify` | **red** (schema + `profiles.json`) | **yes** | L30 preserved; new invariants **L40–L43**; `sql_guard` & `org_guard` ratcheted; two-org isolation; `org_classification` & `routines_tenant` green |
-| **C3c Slice 2** | Persisted `workflow_node_skips` + `when` predicate + C3b->C3c resume-after-failure consistency + `report.skips` | green | no *(uses Slice 1 table)* | skip persistence, `when` override, consistency check, resume after skip, two-org isolation |
-| **C3c Slice 3** | Bounded `repeat` (`max_iterations`, `over`, `until`, `on_iteration_failure`), `loop.*` substitution, per-iteration approval binding, static/output caps | green | no *(uses Slice 1 `iteration` column)* | fan-out & convergence loops, mid-repeat resume, per-iteration approval non-replay, digest stability, DoS caps |
-| **C3d** | LangGraph definitions re-expressed with `needs` where they benefit; move G4 out of `docs/dispatch-leases.md` §11 into §10 (L40–L43) | green | no | `langgraph_*` result parity unchanged; `vocab-check` clean |
+| **C3c / G4 Slice 0** *(landed #509)* | Combined design for `workflows.v4.graph_and_attempts`, skips, `when`, bounded `repeat`, and G4 attempt safety + `workflow_step_reconcile` | green | no | CTO + maintainer design review before code |
+| **C3c / G4 Slice 1** *(landed #513)* | `crates/ua-store/src/workflows.rs` (`workflows.v4.graph_and_attempts` + `organization.v1.workflows_v4`, migrating existing 11 `engine.rs` SQL sites to `ua-store` and retiring `engine.rs` from `LEGACY_DEFAULT_EVENT_FILES`), `ToolDef::idempotency_arg`, write-ahead attempts, idempotent replay, `outcome_unknown` blocker, `workflow_step_reconcile` (`profiles.json`), forward `report.code` in `langgraph.rs`, drop stale `review_and_notify` | **red** (schema + `profiles.json`) | **yes** | L30 preserved; new invariants **L40–L43**; `sql_guard` & `org_guard` ratcheted; two-org isolation; `org_classification` & `routines_tenant` green |
+| **C3c Slice 2** *(landed #524)* | Persisted `workflow_node_skips` + `when` predicate + C3b->C3c resume-after-failure consistency + `report.skips` | green | no *(uses Slice 1 table)* | skip persistence, `when` override, consistency check, resume after skip, two-org isolation |
+| **C3c Slice 3** *(PR #526)* | Bounded `repeat` (`max_iterations`, `over`, `until`, `on_iteration_failure`), `loop.*` substitution, per-iteration approval binding, static/output caps | green | no *(uses Slice 1 `iteration` column)* | fan-out & convergence loops, mid-repeat resume, per-iteration approval non-replay, digest stability, DoS caps |
+| **C3d** *(this graduation, #3233)* | Graduate G4 out of `docs/dispatch-leases.md` §11 into §10 (**L40–L43**) and update §5; built-in `langgraph.rs` definitions audited and confirmed strictly linear (preserving implicit linear `needs` keeps shipped digests stable) | green | no | `langgraph_*` result parity unchanged; `vocab-check` & `docs-hygiene-check` clean |
 
-Slice 1 holds the single schema slot and requires owner red-tier scope go
-before editing `profiles.json` or schema. Slices 2, 3, and C3d reuse Slice 1's
-additive schema with zero further migrations.
+Slice 1 (`#513`) took the single additive schema slot (`workflows.v4.graph_and_attempts`).
+Slices 2 (`#524`), 3 (`#526`), and C3d (`#3233`) reuse Slice 1's schema with
+zero further migrations.
 
 ## 9. Acceptance
 
@@ -828,9 +831,10 @@ additive schema with zero further migrations.
    compensating step cannot be expressed at all: `on_failure: continue` lets an
    *independent* branch finish, but it can never run a step that depends on the
    failure. C3c keeps both the skip table and `when`.
-3. **Sequencing.** C3a and C3b have landed; C3c + G4 Slice 1 holds the single
-   schema slot (`workflows.v4.graph_and_attempts`) and ships `ua-store::workflows`
-   + G4 first so Slices 2 and 3 land green-tier with no further migrations.
+3. ~~**Sequencing.**~~ — **settled.** C3a (`#421`), C3b (`#440`), C3c/G4 Slice
+   0 (`#509`), Slice 1 (`#513`), Slice 2 (`#524`), Slice 3 (`#526`), and C3d
+   (`#3233`) complete the C3 + G4 plan with one additive schema part
+   (`workflows.v4.graph_and_attempts`).
 4. **Deferred to a later slice if needed:** adding native idempotency keys to
    additional mutating `STEP_TOOLS` (such as `vault_write`, `vault_journal`, or
    `notify`) so they can graduate from Case B (`outcome_unknown` +

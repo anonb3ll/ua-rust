@@ -1,0 +1,73 @@
+@import "tailwindcss";
+
+@theme inline {
+  --color-bg: var(--ua-bg);
+  --color-surface: var(--ua-surface);
+  --color-raised: var(--ua-raised);
+  --color-hover: var(--ua-hover);
+  --color-line: var(--ua-border);
+  --color-line-strong: var(--ua-border-strong);
+  --color-fg: var(--ua-fg);
+  --color-muted: var(--ua-muted);
+  --color-accent: var(--ua-accent);
+  --color-accent-fg: var(--ua-accent-fg);
+  --color-accent-surface: var(--ua-accent-surface);
+  --color-link: var(--ua-link);
+  --color-ok: var(--ua-ok);
+  --color-warn: var(--ua-warn);
+  --color-danger: var(--ua-danger);
+}
+
+:root {
+  color-scheme: dark;
+  --ua-bg: #11111b;
+  --ua-surface: #181825;
+  --ua-raised: #1e1e2e;
+  --ua-hover: #232334;
+  --ua-border: #2a2b3d;
+  --ua-border-strong: #6c7086;
+  --ua-fg: #cdd6f4;
+  --ua-muted: #a6adc8;
+  --ua-accent: #cba6f7;
+  --ua-accent-fg: #11111b;
+  --ua-accent-surface: #2d293e;
+  --ua-link: #89b4fa;
+  --ua-ok: #a6e3a1;
+  --ua-warn: #f9e2af;
+  --ua-danger: #f38ba8;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --ua-bg: #eff1f5;
+    --ua-surface: #ffffff;
+    --ua-raised: #ffffff;
+    --ua-hover: #e9ecf2;
+    --ua-border: #dce0e8;
+    --ua-border-strong: #7c7f93;
+    --ua-fg: #4c4f69;
+    --ua-muted: #5c5f77;
+    --ua-accent: #7028d4;
+    --ua-accent-fg: #ffffff;
+    --ua-accent-surface: #efebfd;
+    --ua-link: #1650c8;
+    --ua-ok: #2f7d1f;
+    --ua-warn: #8a5a0c;
+    --ua-danger: #d20f39;
+  }
+}
+
+@layer base {
+  body { background: var(--ua-bg); color: var(--ua-fg); }
+  a { color: var(--ua-link); }
+  :focus-visible { outline: 2px solid var(--ua-accent); outline-offset: 2px; }
+}
+
+@layer components {
+  .nav-item { @apply block rounded-md px-3 py-2 text-sm whitespace-nowrap text-muted no-underline hover:bg-hover hover:text-fg; }
+  .nav-item-active { @apply bg-accent-surface font-medium text-accent; }
+  .field { @apply min-h-9 rounded-md border border-line-strong bg-raised px-2.5 py-1.5 text-sm text-fg; }
+  .btn { @apply min-h-9 cursor-pointer rounded-md border border-line-strong bg-raised px-3 py-1.5 text-sm text-fg hover:bg-hover disabled:cursor-default disabled:opacity-60; }
+  .btn-primary { @apply border-accent bg-accent font-medium text-accent-fg hover:bg-accent; }
+}

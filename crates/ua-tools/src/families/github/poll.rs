@@ -228,7 +228,7 @@ async fn poll_repo(hub: &Hub, gh: &GitHub, repo: &BoundRepo) -> UaResult<Value> 
     let closure = if merged.is_empty() {
         Value::Null
     } else {
-        close_merged(hub, &github_caller_for(&org), merged, false).await?
+        close_merged(hub, &github_caller_for(&org), merged, false, "poll").await?
     };
     let changed = !reverified.is_empty() || !merged_numbers.is_empty();
     let report = json!({

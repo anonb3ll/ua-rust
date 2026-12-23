@@ -1571,3 +1571,403 @@ steps:
     assert_eq!(org_b_events, 2);
     assert_eq!(default_events, 0, "zero org-b workflow events may leak into default org");
 }
+
+/// C3c Slice 3: `repeat.over` normal fan-out, empty array (`repeat_stop` skip +
+/// empty downstream scope reconstruction), non-array / >max_iterations failures,
+/// and `on_iteration_failure: continue` with a compensating `when: failed` step.
+#[tokio::test]
+async fn c3c_slice3_repeat_over_normal_empty_errors_and_continue_failure() {
+    let h = H::new();
+    let b = agent("builder-1");
+
+    // 1. Normal `repeat.over` + downstream scope `{ iterations, count, failed_iterations, last }`.
+    h.def(
+        "rep-over-ok",
+        r#"
+inputs: [titles]
+steps:
+  - name: make
+    tool: task_add
+    repeat:
+      max_iterations: 4
+      over: "{{ inputs.titles }}"
+    args:
+      title: "task-{{ loop.index }}-{{ loop.item }}"
+  - name: summary
+    tool: task_add
+    needs: [make]
+    args:
+      title: "made-{{ steps.make.count }}"
+"#,
+    );
+    let ok = h
+        .ok(&b, "workflow_run", json!({ "name": "rep-over-ok", "inputs": { "titles": ["a", "b", "c"] } }))
+        .await;
+    assert_eq!(ok["status"], "done", "{ok}");
+    assert_eq!(ok["outputs"]["make"]["count"], 3, "{ok}");
+    assert_eq!(ok["outputs"]["make"]["failed_iterations"], json!([]), "{ok}");
+    assert_eq!(ok["outputs"]["make"]["iterations"].as_array().unwrap().len(), 3, "{ok}");
+    assert!(ok["outputs"]["make"]["last"].is_object(), "{ok}");
+    assert_eq!(h.task_count().await, 4, "3 repeated tasks + 1 summary task");
+
+    // 2. Empty `repeat.over` -> `repeat_stop` skip, plain dep skipped (`need_skipped`),
+    //    `when: skipped` dependent runs and reads empty scope `{ iterations: [], count: 0, ... }`.
+    h.def(
+        "rep-over-empty",
+        r#"
+inputs: [titles]
+steps:
+  - name: make
+    tool: task_add
+    repeat:
+      max_iterations: 4
+      over: "{{ inputs.titles }}"
+    args:
+      title: "{{ loop.item }}"
+  - { name: plain_dep, tool: task_add, needs: [make], args: { title: "never" } }
+  - name: on_empty
+    tool: task_add
+    needs: [make]
+    when: { step: make, is: skipped }
+    args: { title: "empty-count-{{ steps.make.count }}" }
+"#,
+    );
+    let emp = h.ok(&b, "workflow_run", json!({ "name": "rep-over-empty", "inputs": { "titles": [] } })).await;
+    assert_eq!(emp["status"], "done", "{emp}");
+    let skips: Vec<(&str, &str)> = emp["skips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["name"].as_str().unwrap(), s["reason"].as_str().unwrap()))
+        .collect();
+    assert_eq!(skips, vec![("make", "repeat_stop"), ("plain_dep", "need_skipped")], "{emp}");
+    assert_eq!(emp["outputs"]["make"]["count"], 0, "{emp}");
+    assert_eq!(emp["outputs"]["make"]["iterations"], json!([]), "{emp}");
+    assert_eq!(h.task_count().await, 5, "only on_empty added 1 task");
+
+    // 3. Non-array and > max_iterations fail deterministically before iteration 0.
+    let non_arr = h
+        .ok(&b, "workflow_run", json!({ "name": "rep-over-ok", "inputs": { "titles": "not-an-array" } }))
+        .await;
+    assert_eq!(non_arr["status"], "failed", "{non_arr}");
+    assert!(non_arr["error"].as_str().unwrap().contains("JSON array"), "{non_arr}");
+    let too_many = h
+        .ok(
+            &b,
+            "workflow_run",
+            json!({ "name": "rep-over-ok", "inputs": { "titles": ["1", "2", "3", "4", "5"] } }),
+        )
+        .await;
+    assert_eq!(too_many["status"], "failed", "{too_many}");
+    assert!(too_many["error"].as_str().unwrap().contains("exceeding max_iterations"), "{too_many}");
+    assert_eq!(h.task_count().await, 5, "neither error ran any iteration");
+
+    // 4. `on_iteration_failure: continue` records `null` + failed index, finishes
+    //    remaining items, and lets `when: { step: ..., is: failed }` inspect `failed_iterations`.
+    h.def(
+        "rep-over-iter-continue",
+        r#"
+inputs: [statuses]
+steps:
+  - name: check
+    tool: task_list
+    on_failure: continue
+    repeat:
+      max_iterations: 4
+      over: "{{ inputs.statuses }}"
+      on_iteration_failure: continue
+    args:
+      status: "{{ loop.item }}"
+  - name: compensate
+    tool: task_add
+    needs: [check]
+    when: { step: check, is: failed }
+    args:
+      title: "failed-iters-{{ steps.check.failed_iterations }}"
+"#,
+    );
+    let cont = h
+        .ok(
+            &b,
+            "workflow_run",
+            json!({ "name": "rep-over-iter-continue", "inputs": { "statuses": ["open", "bogus_status", "done"] } }),
+        )
+        .await;
+    assert_eq!(cont["status"], "failed", "{cont}");
+    assert_eq!(cont["outputs"]["check"]["count"], 3, "{cont}");
+    assert_eq!(cont["outputs"]["check"]["failed_iterations"], json!([1]), "{cont}");
+    assert!(cont["outputs"]["check"]["iterations"][1].is_null(), "{cont}");
+    assert_eq!(h.task_count().await, 6, "compensate ran and inspected failed_iterations");
+}
+
+/// C3c Slice 3: `repeat.until` convergence, `loop.prev` passing, `on_exhausted: fail`
+/// (default) vs `on_exhausted: done`.
+#[tokio::test]
+async fn c3c_slice3_repeat_until_converge_and_exhausted_modes() {
+    let h = H::new();
+    let b = agent("builder-1");
+
+    // Converges on iteration 2 (`id == 3`) using `task_add` + `loop.prev`.
+    h.def(
+        "rep-until-conv",
+        r#"
+steps:
+  - name: step_loop
+    tool: task_add
+    repeat:
+      max_iterations: 5
+      until: { field: "id", equals: 3 }
+    args:
+      title: "iter-{{ loop.index }}-prev-{{ loop.prev }}"
+  - name: after
+    tool: task_add
+    needs: [step_loop]
+    args:
+      title: "converged-in-{{ steps.step_loop.count }}"
+"#,
+    );
+    let conv = h.ok(&b, "workflow_run", json!({ "name": "rep-until-conv" })).await;
+    assert_eq!(conv["status"], "done", "{conv}");
+    assert_eq!(conv["outputs"]["step_loop"]["count"], 3, "{conv}");
+    assert_eq!(conv["outputs"]["step_loop"]["last"]["id"], 3, "{conv}");
+    assert_eq!(h.task_count().await, 4, "3 loop tasks + 1 after task");
+
+    // Verify `loop.prev` was `null` on iteration 0 and carried iter 0's output on iteration 1.
+    let titles: Vec<String> = h
+        .hub
+        .db()
+        .read(|c| {
+            let mut stmt = c.prepare("SELECT title FROM tasks ORDER BY id")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(titles[0], "iter-0-prev-null");
+    assert!(titles[1].starts_with("iter-1-prev-{"), "got {:?}", titles[1]);
+    assert!(titles[1].contains("\"id\":1"), "got {:?}", titles[1]);
+
+    // Exhausted with default `on_exhausted: fail` -> failed.
+    h.def(
+        "rep-until-fail",
+        r#"
+steps:
+  - name: step_loop
+    tool: task_list
+    repeat:
+      max_iterations: 2
+      until: { field: "count", equals: 999 }
+    args: {}
+"#,
+    );
+    let ex_fail = h.ok(&b, "workflow_run", json!({ "name": "rep-until-fail" })).await;
+    assert_eq!(ex_fail["status"], "failed", "{ex_fail}");
+    assert!(ex_fail["error"].as_str().unwrap().contains("exhausted max_iterations"), "{ex_fail}");
+
+    // Exhausted with `on_exhausted: done` -> done, downstream sees `steps.step_loop.last`.
+    h.def(
+        "rep-until-done",
+        r#"
+steps:
+  - name: step_loop
+    tool: task_list
+    repeat:
+      max_iterations: 2
+      until: { field: "count", equals: 999 }
+      on_exhausted: done
+    args: {}
+  - name: after
+    tool: task_add
+    needs: [step_loop]
+    args:
+      title: "exhausted-{{ steps.step_loop.count }}"
+"#,
+    );
+    let ex_done = h.ok(&b, "workflow_run", json!({ "name": "rep-until-done" })).await;
+    assert_eq!(ex_done["status"], "done", "{ex_done}");
+    assert_eq!(ex_done["outputs"]["step_loop"]["count"], 2, "{ex_done}");
+    assert!(ex_done["outputs"]["step_loop"]["last"].is_object(), "{ex_done}");
+    assert_eq!(h.task_count().await, 5);
+}
+
+/// C3c Slice 3: mid-repeat resume skips completed iterations without replaying
+/// them, and per-iteration G4 keys (`wf:{run_id}:{step}:{k}`) replay an
+/// interrupted iteration safely with zero duplicate side effects.
+#[tokio::test]
+async fn c3c_slice3_mid_repeat_resume_and_per_iteration_g4_replay() {
+    // 1. Mid-repeat resume across approval pauses (3 iterations -> 3 distinct approvals, 3 tasks).
+    let h = H::with(|c| c.approval_tools = vec!["task_add".into()]);
+    let b = agent("builder-1");
+    let op = human();
+    h.def(
+        "rep-mid-resume",
+        r#"
+inputs: [items]
+steps:
+  - name: make
+    tool: task_add
+    repeat:
+      max_iterations: 4
+      over: "{{ inputs.items }}"
+    args:
+      title: "mid-{{ loop.item }}"
+"#,
+    );
+    let mut run_id = String::new();
+    let mut approval_ids = Vec::new();
+    for step_idx in 0..3 {
+        let out = if step_idx == 0 {
+            h.ok(
+                &b,
+                "workflow_run",
+                json!({ "name": "rep-mid-resume", "inputs": { "items": ["x", "y", "z"] } }),
+            )
+            .await
+        } else {
+            h.ok(&b, "workflow_run", json!({ "name": "rep-mid-resume", "run_id": run_id, "resume": true }))
+                .await
+        };
+        assert_eq!(out["status"], "pending-approval", "iter {step_idx}: {out}");
+        run_id = out["run_id"].as_str().unwrap().to_string();
+        let aid = out["approval_id"].as_i64().unwrap();
+        assert!(!approval_ids.contains(&aid), "each iteration must park a fresh approval");
+        approval_ids.push(aid);
+        h.ok(&op, "approval_resolve", json!({ "id": aid, "decision": "approve" })).await;
+    }
+    let done =
+        h.ok(&b, "workflow_run", json!({ "name": "rep-mid-resume", "run_id": run_id, "resume": true })).await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(done["outputs"]["make"]["count"], 3, "{done}");
+    assert_eq!(h.task_count().await, 3, "completed iterations must never replay on mid-repeat resume");
+
+    // 2. Per-iteration G4 Case A replay: lose lease after iteration 1 inserts its task,
+    //    then resume -> iteration 0 skipped, iteration 1 replayed idempotently (0 duplicates!),
+    //    iteration 2 executes -> exact 3 tasks total.
+    let h2 = H::new();
+    let b2 = agent("builder-1");
+    h2.def(
+        "rep-g4-replay",
+        r#"
+inputs: [items]
+steps:
+  - name: make
+    tool: task_add
+    repeat:
+      max_iterations: 4
+      over: "{{ inputs.items }}"
+    args:
+      title: "g4-{{ loop.item }}"
+"#,
+    );
+    h2.hub
+        .db()
+        .write(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER lose_on_second AFTER INSERT ON tasks \
+                 WHEN NEW.title = 'g4-two' BEGIN \
+                 UPDATE workflow_runs SET lease_token = 'other', lease_expires_at = '2000-01-01T00:00:00+00:00'; \
+                 END",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let g1 = h2
+        .ok(
+            &b2,
+            "workflow_run",
+            json!({ "name": "rep-g4-replay", "inputs": { "items": ["one", "two", "three"] } }),
+        )
+        .await;
+    assert_eq!(g1["code"], "lease_lost", "{g1}");
+    let g_rid = g1["run_id"].as_str().unwrap().to_string();
+    h2.hub.db().write(|tx| Ok(tx.execute_batch("DROP TRIGGER lose_on_second")?)).unwrap();
+
+    let g2 =
+        h2.ok(&b2, "workflow_run", json!({ "name": "rep-g4-replay", "run_id": g_rid, "resume": true })).await;
+    assert_eq!(g2["status"], "done", "{g2}");
+    assert_eq!(g2["outputs"]["make"]["count"], 3, "{g2}");
+    assert_eq!(h2.task_count().await, 3, "Case A per-iteration key must prevent duplicate task on iter 1");
+    let superseded: i64 = h2
+        .hub
+        .db()
+        .read({
+            let rid = g_rid.clone();
+            move |c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM workflow_step_attempts \
+                     WHERE run_id = ?1 AND step_name = 'make' AND iteration = 1 AND status = 'superseded'",
+                    [&rid],
+                    |r| r.get(0),
+                )?)
+            }
+        })
+        .unwrap();
+    assert_eq!(superseded, 1, "iter 1 attempt 1 must be superseded by Case A replay");
+}
+
+/// C3c Slice 3: when a repeated step stops early on a failed iteration (default
+/// `on_iteration_failure: stop`) with `on_failure: continue`, a compensating
+/// step that reads `steps.<s>.count` and parks for approval still sees the
+/// identical `steps.<s>` scope on resume after approval.
+#[tokio::test]
+async fn c3c_slice3_compensating_step_keeps_failed_repeat_scope_on_resume() {
+    let h = H::with(|c| c.approval_tools = vec!["task_add".into()]);
+    let b = agent("builder-1");
+    let op = human();
+
+    h.def(
+        "rep-fail-compensate-resume",
+        r#"
+inputs: [statuses]
+steps:
+  - name: check
+    tool: task_list
+    on_failure: continue
+    repeat:
+      max_iterations: 4
+      over: "{{ inputs.statuses }}"
+    args:
+      status: "{{ loop.item }}"
+  - name: fix
+    tool: task_add
+    needs: [check]
+    when: { step: check, is: failed }
+    args:
+      title: "compensated-after-{{ steps.check.count }}-ok"
+"#,
+    );
+
+    // Pass 1: iteration 0 ("open") succeeds, iteration 1 ("bogus") fails and stops
+    // `check` early (`count == 1`); `fix` resolves `"compensated-after-1-ok"` and
+    // parks for approval (writing a pending checkpoint, so `has_downstream` is true).
+    let p1 = h
+        .ok(
+            &b,
+            "workflow_run",
+            json!({
+                "name": "rep-fail-compensate-resume",
+                "inputs": { "statuses": ["open", "bogus", "done"] },
+            }),
+        )
+        .await;
+    assert_eq!(p1["status"], "pending-approval", "{p1}");
+    let run_id = p1["run_id"].as_str().unwrap().to_string();
+    let aid = p1["approval_id"].as_i64().unwrap();
+    assert_eq!(h.task_count().await, 0, "fix has not executed yet");
+
+    // Approve `fix` and resume: `load_resume_state` must reconstruct `steps.check`
+    // (`count == 1`, `failed_iterations == []`) identically so `fix` matches its
+    // approval payload and creates the compensating task while the run stays `failed`.
+    h.ok(&op, "approval_resolve", json!({ "id": aid, "decision": "approve" })).await;
+    let p2 = h
+        .ok(
+            &b,
+            "workflow_run",
+            json!({ "name": "rep-fail-compensate-resume", "run_id": run_id, "resume": true }),
+        )
+        .await;
+    assert_eq!(p2["status"], "failed", "terminal-failure precedence must hold: {p2}");
+    assert_eq!(h.task_count().await, 1, "compensating step must run once after approval");
+    let title: String =
+        h.hub.db().read(|c| Ok(c.query_row("SELECT title FROM tasks LIMIT 1", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(title, "compensated-after-1-ok");
+}
