@@ -84,7 +84,14 @@ Limits to know about:
 - The hub never holds the signing key or the signed bundle, so it cannot
   check that `manifest_digest` is right. A wrong one fails in `ua-verify`.
 - The target holds the task and deliverable positions of the moment of the
-  grant. Deleting an older task after the export makes the check fail closed.
+  grant. Deleting an older task after the export shifts live task positions,
+  and offline `ua-verify` continues to fail closed (`artifact_mismatch`). To
+  surface this at grant time without changing the bundle or receipt format,
+  `handoff_receipt_grant` refuses (`handoff_task_deleted`) if the released task
+  itself was deleted, and attaches `ordinal_warning` if an older task in the
+  organization was deleted after the release (or a post-release checkpoint
+  snapshot recorded a different ordinal) so the issuer knows to export a fresh
+  organization evidence bundle if theirs predates the deletion.
 - Binding and receipt events go to the organization's own ledger on
   `agent.lifecycle.handoff`, which bundles withhold. They name no note,
   message or participant beyond their writer.

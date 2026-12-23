@@ -144,9 +144,9 @@ const ALLOWED_READERS: &[AllowedReader] = &[
     },
     AllowedReader {
         path: "ua-store/src/handoff_bindings.rs",
-        count: 2,
+        count: 5,
         kinds: &[ReaderKind::Scoped],
-        reason: "LEFT JOIN event_log driven by message_index filtered by i.org_id, and the repeat-delivery lookup of agent.github.pr_merged filtered by org_id",
+        reason: "org-scoped handoff lookups: LEFT JOIN via message_index (i.org_id), repeat-delivery agent.github.pr_merged (org_id), binding release seq lookup (org_id), post-release agent.task.deleted check (org_id), and post-release org checkpoint snapshot seq join (c.org_id)",
     },
     AllowedReader {
         path: "ua-store/src/identity.rs",

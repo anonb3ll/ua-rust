@@ -146,10 +146,11 @@ pub struct Binding {
     /// `"git"` or `"forge"` once released; `None` before release and on rows
     /// released before `handoff.bindings.v2` (read as `"git"`).
     pub merge_evidence: Option<String>,
+    pub released_at: Option<String>,
 }
 
 const BINDING_COLUMNS: &str = "binding_id, note_id, message_id, task_id, deliverable_id, revision_id, rev_no, \
-                               repo, head_sha, merge_commit, merge_evidence";
+                               repo, head_sha, merge_commit, merge_evidence, released_at";
 
 fn binding_row(r: &Row<'_>) -> rusqlite::Result<Binding> {
     Ok(Binding {
@@ -164,6 +165,7 @@ fn binding_row(r: &Row<'_>) -> rusqlite::Result<Binding> {
         head_sha: r.get(8)?,
         merge_commit: r.get(9)?,
         merge_evidence: r.get(10)?,
+        released_at: r.get(11)?,
     })
 }
 
@@ -416,6 +418,21 @@ pub fn releasable(
     Ok(bound_repo.eq_ignore_ascii_case(repo).then(|| binding_id.clone()))
 }
 
+/// Live bundle ordinals for a released binding plus `#3223` ordinal-shift
+/// hazard detection (without altering bundle or receipt formats).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrdinalCheck {
+    /// Whether `b.task_id` still exists in `tasks` for `org`. If false, no
+    /// exported bundle can match this grant's live ordinal.
+    pub task_exists: bool,
+    pub task_ordinal: i64,
+    pub deliverable_ordinal: i64,
+    /// True when an older task (`id < b.task_id`) in `org` was deleted after
+    /// the release or a post-release `org` checkpoint snapshot recorded a
+    /// different ordinal for `b.task_id`.
+    pub older_task_ordinal_shifted: bool,
+}
+
 /// The task's and deliverable's 1-based positions among the organization's
 /// rows: the ordinals an `org` evidence bundle's artifact index carries.
 pub fn bundle_ordinals(c: &Connection, org: &str, task_id: i64, deliverable_id: i64) -> UaResult<(i64, i64)> {
@@ -425,6 +442,110 @@ pub fn bundle_ordinals(c: &Connection, org: &str, task_id: i64, deliverable_id: 
         params![org, task_id, deliverable_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?)
+}
+
+/// Compute live bundle ordinals for `b` and check whether task deletion since
+/// release may have shifted `b.task_id`'s ordinal relative to an already
+/// exported evidence bundle (`#3223`).
+pub fn check_bundle_ordinals(c: &Connection, org: &str, b: &Binding) -> UaResult<OrdinalCheck> {
+    let (task_exists, task_ordinal, deliverable_ordinal): (bool, i64, i64) = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE org_id = ?1 AND id = ?2), \
+                (SELECT COUNT(*) FROM tasks WHERE org_id = ?1 AND id <= ?2), \
+                (SELECT COUNT(*) FROM deliverables WHERE org_id = ?1 AND id <= ?3)",
+        params![org, b.task_id, b.deliverable_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    if !task_exists {
+        return Ok(OrdinalCheck {
+            task_exists: false,
+            task_ordinal,
+            deliverable_ordinal,
+            older_task_ordinal_shifted: false,
+        });
+    }
+
+    // Strict ledger commit order for the binding's release avoids 1-second
+    // timestamp ambiguity; falls back to `b.released_at` if no ledger row exists.
+    let release_seq: Option<i64> = c.query_row(
+        "SELECT MAX(seq) FROM event_log \
+         WHERE org_id = ?1 \
+           AND channel = 'agent.lifecycle.handoff' \
+           AND json_valid(payload) \
+           AND json_extract(payload, '$.kind') = 'handoff_binding' \
+           AND json_extract(payload, '$.state') = 'released' \
+           AND json_extract(payload, '$.binding_id') = ?2",
+        params![org, &b.binding_id],
+        |r| r.get(0),
+    )?;
+
+    // Check post-release `agent.task.deleted` events in this org, covering both
+    // the deleted root (`$.task_id`) and any cascaded descendants (`$.subtree`)
+    // in case an older task was reparented under a newer deleted root.
+    let older_deleted: bool = c.query_row(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM event_log \
+             WHERE org_id = ?1 \
+               AND channel = 'agent.task.deleted' \
+               AND ((?2 IS NOT NULL AND seq > ?2) \
+                    OR (?2 IS NULL AND ?3 IS NOT NULL AND created_at >= ?3)) \
+               AND json_valid(payload) \
+               AND ( \
+                   (json_type(payload, '$.task_id') = 'integer' \
+                    AND json_extract(payload, '$.task_id') < ?4) \
+                   OR (json_type(payload, '$.subtree') = 'array' \
+                       AND EXISTS ( \
+                           SELECT 1 FROM json_each(payload, '$.subtree') s \
+                           WHERE s.type = 'integer' AND s.value < ?4 \
+                       )) \
+               ) \
+         )",
+        params![org, release_seq, b.released_at.as_deref(), b.task_id],
+        |r| r.get(0),
+    )?;
+
+    // Also inspect post-release `org` checkpoint snapshots when present so a
+    // direct row deletion outside `task_delete` is still detected.
+    let mut snapshot_ordinal_shifted = false;
+    if !older_deleted {
+        let has_snapshots: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'evidence_export_snapshot') \
+             AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'evidence_checkpoint')",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_snapshots {
+            let mut stmt = c.prepare(
+                "SELECT s.snapshot \
+                 FROM evidence_export_snapshot s \
+                 JOIN evidence_checkpoint c ON c.checkpoint_id = s.checkpoint_id \
+                 LEFT JOIN event_log e ON e.entry_hash = c.global_head_hash COLLATE NOCASE \
+                 WHERE c.class = 'org' AND c.org_id = ?1 \
+                   AND ( \
+                       (?2 IS NOT NULL AND e.seq IS NOT NULL AND e.seq >= ?2) \
+                       OR ((?2 IS NULL OR e.seq IS NULL) AND ?3 IS NOT NULL AND c.created_at >= ?3) \
+                   )",
+            )?;
+            let snaps: Vec<String> = stmt
+                .query_map(params![org, release_seq, b.released_at.as_deref()], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            for raw in snaps {
+                if let Ok(snap) = serde_json::from_str::<crate::evidence_bundle::ExportSnapshot>(&raw)
+                    && snap.org_id.as_deref() == Some(org)
+                    && snap.task_ordinal(b.task_id).is_some_and(|ord| ord != task_ordinal)
+                {
+                    snapshot_ordinal_shifted = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(OrdinalCheck {
+        task_exists: true,
+        task_ordinal,
+        deliverable_ordinal,
+        older_task_ordinal_shifted: older_deleted || snapshot_ordinal_shifted,
+    })
 }
 
 /// A receipt grant to store.

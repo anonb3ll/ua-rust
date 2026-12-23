@@ -183,6 +183,7 @@ pub(super) fn bind_in_tx(
         head_sha: rev.identity,
         merge_commit: None,
         merge_evidence: None,
+        released_at: None,
     };
     store::insert_binding(tx, org, &binding, &ua_core::time::now())?;
     record(tx, org, agent, "handoff_binding", "bound", &binding.binding_id)?;
@@ -285,6 +286,14 @@ pub(crate) fn freeze_in_tx(
 /// for every cause, so it says nothing about a handoff the merger cannot read.
 pub(crate) const UNLINKED_WARNING: &str = "no sealed handoff is linked to this release, so no handoff receipt \
     can be granted for it; a merge links one only when the review at the merged head cites a valid handoff_binding";
+
+/// What `handoff_receipt_grant` tells the issuer when an older task deletion
+/// after release (or a stored checkpoint snapshot divergence) may have shifted
+/// the released task's bundle ordinal (`#3223`).
+pub(crate) const ORDINAL_SHIFT_WARNING: &str = "an older task in this organization was deleted after this \
+    release (or a stored checkpoint snapshot recorded a different task ordinal), so this grant's task_id \
+    ordinal may not match a bundle exported before the deletion; if your bundle predates the deletion, \
+    export a fresh organization evidence bundle before granting a receipt, otherwise ua-verify will fail closed";
 
 /// Whether a merge of `head` now would link a handoff.
 pub(crate) fn would_link(
@@ -409,14 +418,20 @@ pub(crate) async fn handoff_receipt_grant(ctx: ToolCtx, a: ReceiptGrantArgs) -> 
             let b = store::released_binding(tx, org, a.task_id, &merge_commit)?.ok_or_else(|| {
                 UaError::not_found(format!("no handoff was bound to task {}'s release", a.task_id))
             })?;
-            let (task_ordinal, deliverable_ordinal) =
-                store::bundle_ordinals(tx, org, b.task_id, b.deliverable_id)?;
+            let ord = store::check_bundle_ordinals(tx, org, &b)?;
+            if !ord.task_exists {
+                return Err(UaError::conflict_code(
+                    "handoff_task_deleted",
+                    "released task no longer exists in this organization; a valid handoff receipt cannot be \
+                     granted because no exported bundle ordinal can match it",
+                ));
+            }
             let target = json!({
                 "key_id": key.key_id,
                 "org_id": org,
                 "repository": b.repo,
-                "task_id": task_ordinal,
-                "deliverable_id": deliverable_ordinal,
+                "task_id": ord.task_ordinal,
+                "deliverable_id": ord.deliverable_ordinal,
                 "revision": b.rev_no,
                 "revision_id": b.revision_id,
                 "reviewed_head": b.head_sha,
@@ -445,13 +460,17 @@ pub(crate) async fn handoff_receipt_grant(ctx: ToolCtx, a: ReceiptGrantArgs) -> 
                 },
             )?;
             record(tx, org, &ctx.caller.label, "handoff_receipt", "granted", &b.binding_id)?;
-            Ok(json!({
+            let mut reply = json!({
                 "grant_id": grant_id,
                 "expires_at": expires_at,
                 "target": target,
                 "statement": statement(&target_sha256, b.merge_evidence.as_deref()),
                 "digest": statement_digest(&target_sha256, b.merge_evidence.as_deref())?,
-            }))
+            });
+            if ord.older_task_ordinal_shifted {
+                reply["ordinal_warning"] = json!(ORDINAL_SHIFT_WARNING);
+            }
+            Ok(reply)
         })
         .await
 }
