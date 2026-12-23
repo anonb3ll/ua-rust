@@ -29,9 +29,9 @@ When resolving a pending approval for an eligible tool, an authorized approver m
 | Scope kind | Required anchors | What calls it may satisfy |
 | --- | --- | --- |
 | `once` *(default)* | `(org_id, tool, canonical_payload(args), requester_pair)` | Single exact-args call (existing `approvals` row, zero change) |
-| `session` | `(org_id, tool, requester_pair, session_anchor)` | Any call of `tool` by the same principal within the same server-verified session |
-| `repo` | `(org_id, tool, requester_pair, normalized_repo)` | Any call of `tool` by the same principal targeting the same bound repository |
-| `session_and_repo` | `(org_id, tool, requester_pair, session_anchor, normalized_repo)` | Intersection of `session` and `repo` |
+| `session` | `(org_id, tool, requester_pair, session_anchor)` | Calls of an opt-in eligible `tool` by the same principal within the same server-verified session |
+| `repo` | `(org_id, tool, requester_pair, normalized_repo)` | Calls of an opt-in eligible `tool` by the same principal targeting the same bound repository |
+| `session_and_repo` | `(org_id, tool, requester_pair, session_anchor, normalized_repo)` | Intersection of `session` and `repo` for an opt-in eligible `tool` |
 
 **Anchor rules (fail closed):**
 
@@ -40,16 +40,27 @@ When resolving a pending approval for an eligible tool, an authorized approver m
 3. **Server-normalized `repo` only.** `normalized_repo` is derived server-side via `governance::bindings::normalize_repo` from the call's resolved task/project/worktree binding — never copied verbatim from unvalidated client input.
 4. **Immutable, clamped expiry.** The approver picks a duration `duration_secs` (for example `15m`, `1h`, `8h`) strictly bounded by `0 < duration_secs <= min(cfg.approval_pass_ttl_hours, cfg.approval_reusable_pass_max_hours) * 3600`. Expiry is persisted as an immutable `expires_at` timestamp (unlike one-shot passes that recompute from live config), and an optional `max_uses` cap may bound total reuses.
 
-### 2.3 Hardcoded non-overridable denylist
+### 2.3 Opt-in tool eligibility (`ToolDef::reusable_pass_allowed`, default `false`)
 
-Reusable passes are **refused at grant time and ignored at gate time** for high-risk, credential, and exact-head-bound tools, regardless of hub or organization configuration:
+Because a reusable pass does not bind exact call arguments, an open-ended tool such as `run_cmd` or `fs_write` placed in `approval_tools` would otherwise turn one approved harmless call into hours of arbitrary command execution or file writes. Eligibility is therefore **strictly opt-in per tool definition, fail-closed by default**:
 
-- Every tool with `ToolDef::always_gated == true` (`crates/ua-tools/src/registry.rs`, including `git_merge_task`, `deliverable_release`, `budget_override_request`, `harness_config_apply`, `dispatch_task`, `managed_secret_delete`, `github_credential_clear`, `mcp_server_revoke`, `org_*`, `sessions_lifecycle`).
-- Every tool with non-empty `ToolDef::secret_args` (no reusable pass over secret-carrying calls).
-- `config_revision_commit`, `config_revision_rollback`, and `relay_manage:send`.
-- Any custom handler gate (`crates/ua-tools/tests/approval_contract.rs`) whose binding pins an exact commit SHA, diff digest, or target revision unless explicitly opted in by a future reviewed design.
+- Add `pub reusable_pass_allowed: bool` (default `false`) to `ToolDef` (`crates/ua-tools/src/registry.rs`). Every tool without an explicit opt-in is **refused at grant time and ignored at gate time**, regardless of hub or organization configuration.
+- **Hard compile/test invariants (never opt-in eligible):**
+  - Open-ended execution or arbitrary-content write tools (`run_cmd`, `fs_write`, `vault_write`, `python_lint_and_format`, and any future command/file-write tool) must stay `reusable_pass_allowed = false`.
+  - Every tool with `ToolDef::always_gated == true` (`git_merge_task`, `deliverable_release`, `budget_override_request`, `harness_config_apply`, `dispatch_task`, `managed_secret_delete`, `github_credential_clear`, `mcp_server_revoke`, `org_*`, `sessions_lifecycle`).
+  - Every tool with non-empty `ToolDef::secret_args`.
+  - `config_revision_commit`, `config_revision_rollback`, `relay_manage:send`, and any custom handler gate (`crates/ua-tools/tests/approval_contract.rs`) whose binding pins an exact commit SHA, diff digest, or target revision.
+  - A registry invariant test asserts that no tool with `always_gated` or `secret_args` may set `reusable_pass_allowed = true`.
+- Hub config adds `approval_reusable_passes_enabled: bool` (default `false` until enabled by operator) and `approval_reusable_pass_max_hours: f64` (default `8.0`, hard ceiling `24.0`).
 
-Hub config adds `approval_reusable_passes_enabled: bool` (default `false` until enabled by operator) and `approval_reusable_pass_max_hours: f64` (default `8.0`, hard ceiling `24.0`).
+### 2.3a Separation of duties and live authority checks
+
+A pass that outlives a single call must enforce stricter authority rules than a one-time approval:
+
+- **No self-granted reusable passes (unconditional).** Even in a non-default organization where an `org_owner` may self-approve a single one-time request (`self_approved: true`), granting a reusable pass is **always refused when `approver == requester`**. Every reusable pass requires a distinct authorized approver.
+- **Live approver and requester authority re-checked on every spend:**
+  - **Approver authority loss:** At spend time inside `gate_via`, re-verify that `(approved_by_kind, approved_by_id)` still holds approval authority in `org_id` (active hub-owner human in `default`, or active `approval_roles` member in non-default organizations; matching `policy_authorizations`'s `authorizer_not_human` rule). If the approver has lost that role or left the organization, the pass immediately stops working, records `agent.approval.refused` (`reason = "not_eligible"`, `detail = "authorizer_not_eligible"`), and the call parks a fresh `pending` request.
+  - **Requester revocation, pause, retirement, or departure:** At spend time inside `gate_via`, re-verify that `(requester_kind, requester_id)` is still active and authorized in `org_id` (not paused, retired, revoked, or removed from the organization's membership/principal table) and, for `session` / `session_and_repo` scopes, that the bound session/credential has not been revoked. If any check fails, the pass stops working immediately and refuses fail-closed.
 
 ### 2.4 Storage (`ua-store`, 1 additive schema slot)
 
@@ -65,7 +76,8 @@ Inside `approvals::gate_via` (preserving `approval_contract.rs` call sites):
 
 1. **Exact-args `denied` row wins** (`RefusalReason::Denied`, unchanged).
 2. **Exact-args live one-time `approved` pass consumes first** (unchanged).
-3. **Eligible reusable pass check:** if `cfg.approval_reusable_passes_enabled` and the tool is not denylisted, query active `approval_passes` in `org_id` matching `(tool, requester_pair, scope)`.
+3. **Eligible reusable pass check:** if `cfg.approval_reusable_passes_enabled` and `tool_def.reusable_pass_allowed` is `true`, query active `approval_passes` in `org_id` matching `(tool, requester_pair, scope)`.
+   - Re-verify live approver authority and live requester/session status (§2.3a); if either has been lost, refuse spending (`agent.approval.refused`, `reason = "not_eligible"`) and park a fresh `pending` request.
    - If a matching pass is past `expires_at` (or `use_count >= max_uses`), mark it `expired`, ledger `agent.approval.refused` (`reason = "expired"`, `pass_id`) once, and continue to park a new `pending` request.
    - If live, increment `use_count` in the same `BEGIN IMMEDIATE` transaction and append **`agent.approval.consumed`** carrying `pass_id`, `pass_scope`, and **this call's** `payload_sha256` (so N reuses produce N hash-chained ledger events, each binding the exact arguments executed).
 4. **Otherwise reuse/park `pending`** exactly as today.
@@ -82,13 +94,15 @@ Inside `approvals::gate_via` (preserving `approval_contract.rs` call sites):
 
 - **Cross-org / cross-requester escape:** Prevented by `(org_id, requester_kind, requester_id)` key + tenant triggers + refusal for unbound legacy callers.
 - **Session spoofing:** Prevented by rejecting unverified `X-UA-Session` headers for `session` / `session_and_repo` scopes.
-- **Privilege widening onto red-tier tools:** Prevented by hardcoded non-overridable denylist (`always_gated`, `secret_args`, config/relay/release gates).
+- **Argument-blind widening on open-ended or red-tier tools:** Prevented by default-deny opt-in (`ToolDef::reusable_pass_allowed = false`); tools that run commands (`run_cmd`), write arbitrary files (`fs_write`, `vault_write`), carry secrets (`secret_args`), or are `always_gated` / revision-bound can never receive or consume a reusable pass.
+- **Stale authority & self-grant escalation:** Prevented by unconditionally refusing self-granted reusable passes (even for non-default `org_owner`) and re-checking live approver authority and requester active status on every spend.
 - **Control Center D1 posture:** Granting a reusable pass requires the same human/`org_owner` authority as approving (and fresh WebAuthn assertion once `docs/operator-approvals.md` §8.1 lands); `/ui/inbox` lists active reusable passes with scope, use count, expiry, and one-click Revoke.
 
 **Owner decisions before `#3185` Slice 1:**
-1. Which scope kinds ship in Slice 1 (`session` only, `session` + `repo`, or all three including `session_and_repo`)?
-2. Should `approval_reusable_passes_enabled` stay `false` by default (explicit opt-in in `config.toml`)?
-3. What default hard ceiling for `approval_reusable_pass_max_hours` (`8.0` vs `24.0`) and optional default `max_uses`?
+1. Which bounded tools make up the initial opt-in allow-list (`reusable_pass_allowed = true`) — keeping `run_cmd`, `fs_write`, `vault_write`, `always_gated`, and `secret_args` permanently excluded?
+2. Which scope kinds ship in Slice 1 (`session` only, `session` + `repo`, or all three including `session_and_repo`)?
+3. Should `approval_reusable_passes_enabled` stay `false` by default (explicit opt-in in `config.toml`)?
+4. What default hard ceiling for `approval_reusable_pass_max_hours` (`8.0` vs `24.0`) and optional default `max_uses`?
 
 ---
 
@@ -146,14 +160,16 @@ pub struct CallerProvenance {
 | --- | --- | --- | --- |
 | **Slice 0 (this doc)** | Design note `docs/approvals.md` covering `#3185` and `#3186` | green | No |
 | **`#3186` Slice 1 — Caller provenance** | `CallerProvenance` + ingress normalization (`ua-core`), MCP/HTTP/CLI/UI capture (`ua-server`, `ua-cli`), `approvals.v6.caller_provenance` (`ua-store/src/approvals.rs`), `export_schema.rs` allow-list updates, `/ui/inbox` + `/ui/approvals/{id}` display | **red** (schema + `export_schema.rs`) | **Yes (1 slot)** |
-| **`#3185` Slice 1 — Scoped reusable passes** | `approval_passes` (`approvals.v7.reusable_passes` + `organization.v1.tools.approval_passes`), hardcoded non-overridable denylist, `session` / `repo` / `session_and_repo` matching in `gate_via`, `approval_pass_revoke`, per-use `agent.approval.consumed` ledgering, `export_schema.rs` + `org_guard.rs`, Control Center list/revoke | **red** (safety boundary + schema + `profiles.json` + `export_schema.rs`) | **Yes (1 slot, or combined with `#3186` if approved together)** |
+| **`#3185` Slice 1 — Scoped reusable passes** | `approval_passes` (`approvals.v7.reusable_passes` + `organization.v1.tools.approval_passes`), opt-in `ToolDef::reusable_pass_allowed` (default `false`), no self-grants, live approver/requester authority re-checks, `session` / `repo` / `session_and_repo` matching in `gate_via`, `approval_pass_revoke`, per-use `agent.approval.consumed` ledgering, `export_schema.rs` + `org_guard.rs`, Control Center list/revoke | **red** (safety boundary + schema + `profiles.json` + `export_schema.rs`) | **Yes (1 slot, or combined with `#3186` if approved together)** |
 
 ### Acceptance tests
 
 1. **Provenance recorded & non-authoritative (`#3186`):** MCP `initialize` `clientInfo` (both HTTP — including resumed sessions — and stdio) and HTTP provenance headers are normalized, persisted on `approvals`, shown in API/UI, exported in clear without stubbing Check 8a, ignored completely by pass matching/authorization, and never visible to another organization.
 2. **One-time default preserved (`#3185`):** `approval_resolve` with no scope params behaves identically to today and passes all existing offline receipt tests.
 3. **Reusable pass boundaries (`#3185`):**
-   - Denylisted tools (`always_gated`, `secret_args`, `config_revision_*`, `relay_manage:send`) refuse reusable pass grants and ignore any forced row.
+   - Tools without `reusable_pass_allowed = true` — explicitly including `run_cmd`, `fs_write`, `always_gated`, `secret_args`, `config_revision_*`, and `relay_manage:send` — refuse reusable pass grants and ignore any forced row; a registry invariant test pins that no `always_gated` or `secret_args` tool may opt in.
+   - Self-granted reusable passes are unconditionally refused, including for a non-default `org_owner`.
+   - Removing the approver's approval role/human status, or pausing/retiring/removing the requester (or revoking its bound session), stops a live reusable pass on the very next call.
    - `session` pass requires a server-owned session anchor (rejects unowned `X-UA-Session`), never crosses org or requester pair, and logs one `agent.approval.consumed` event per call with that call's `payload_sha256`.
    - Expiry and `approval_pass_revoke` take effect immediately on the very next call.
 4. **Repo guards:** `sql_guard` (`ua-tools/src/approvals.rs <= 16`), `principal_guard`, `org_guard`, `approval_contract`, `read_only_audit`, and `evidence_bundle` offline verification all stay green.
