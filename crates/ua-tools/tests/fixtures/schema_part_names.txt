@@ -226,8 +226,11 @@ organization.v1.board
 sessions.v2.lineage
 handoff.bindings.v1
 organization.v1.handoff_bindings
+handoff.bindings.v2
 organization.v2.steering
 steering.v1
 organization.v1.steering
 workflows.v4.graph_and_attempts
 organization.v1.workflows_v4
+computation.v1
+organization.v1.computation

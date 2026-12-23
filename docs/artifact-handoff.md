@@ -77,8 +77,10 @@ the new id. A release frozen before the rotation keeps its binding.
 
 Limits to know about:
 
-- Only `git_merge_task` freezes a binding. A pull request merged on the forge
-  has none, and neither has any release from before this change.
+- A binding is frozen by `git_merge_task` or by linking a pull request merged
+  on the forge (below). A release from before this change, a pull request
+  merged before the hub ran this code, and a merge the hub could not resolve
+  to one task on the merge branch with a full head still have none.
 - The hub never holds the signing key or the signed bundle, so it cannot
   check that `manifest_digest` is right. A wrong one fails in `ua-verify`.
 - The target holds the task and deliverable positions of the moment of the
@@ -172,11 +174,11 @@ with the approval and deliverable event changes (#3106 and #3107) and the
 [organization-scoped evidence export design](org-evidence-export.md) (#3155). Any
 new grant, disclosure or policy requires owner approval before implementation.
 
-## Pull requests merged on the forge (proposed, #3221)
+## Pull requests merged on the forge (implemented, #3221)
 
-Status: **proposed; no code is written.** It needs the owner's go before
-implementation, as the last section of this document requires. The limits
-above still hold today.
+Status: **implemented 2026-12-22.** The owner approved the policy changes
+and answered the three questions below before the code was written; both
+slices are in the same change, and the limits above reflect it.
 
 ### What is missing
 
@@ -310,7 +312,7 @@ unlinked merges give the same `agent.github.pr_merged` row shape. Offline,
 receipt backed by a forge row. Neither slice reveals a handoff to a reader who
 could not already read it.
 
-### Owner questions (recommendation first)
+### Owner questions (answered 2026-12-22, recommendation first)
 
 1. Approve the policy changes: linking by the binding rule for the one task
    the pull-request link resolves (D1, D4), the exportable
@@ -326,6 +328,10 @@ could not already read it.
    disclose that this release linked when no notice arrives (the same fact the
    merger gets) and nothing about who handed off or why; the alternative is a
    neutral line on every release.
+
+Owner answers: (1) approve all three policy changes; (2) squash and rebase
+are linkable on the forge's report; (3) the claimant and `next_owner` get the
+constant warning on unlinked releases only.
 
 Not in scope: merges processed before this ships, re-linking a superseded
 seal, pull requests merged into another branch, and #3223.

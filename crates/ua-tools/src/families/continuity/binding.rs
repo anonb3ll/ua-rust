@@ -37,12 +37,19 @@ use crate::families::tasks::{require_org, require_task};
 use crate::registry::ToolCtx;
 
 const RECEIPT_FORMAT: &str = "ua.handoff.v1";
+/// A forge-merged release: the statement says the hub relied on the forge's
+/// report of the merge, and verifies only against `agent.github.pr_merged`.
+const RECEIPT_FORMAT_V2: &str = "ua.handoff.v2";
 const DEFAULT_GRANT_DAYS: i64 = 30;
 const MAX_GRANT_DAYS: i64 = 90;
 
 /// The verifier's wording for the same limit (`crates/ua-verify/src/handoff.rs`).
 const TRUST_LIMIT: &str = "Only the hub attests to the sealed handoff. No outside signature or independent \
                            check of its private contents.";
+/// The trust limit for a forge-merged release (`ua.handoff.v2`,
+/// `merge_evidence: "forge"`); same wording as `ua-verify`.
+const FORGE_TRUST_LIMIT: &str = "Only the hub attests to the sealed handoff. The hub relied on GitHub's \
+    report that the reviewed head merged as this merge commit; it did not observe the git merge.";
 
 /// A sealed note in one of these states still stands. `superseded` covers a
 /// newer seal and a session rotation.
@@ -175,6 +182,7 @@ pub(super) fn bind_in_tx(
         repo,
         head_sha: rev.identity,
         merge_commit: None,
+        merge_evidence: None,
     };
     store::insert_binding(tx, org, &binding, &ua_core::time::now())?;
     record(tx, org, agent, "handoff_binding", "bound", &binding.binding_id)?;
@@ -259,7 +267,7 @@ pub(crate) fn freeze_in_tx(
     }
     let now = ua_core::time::now();
     let frozen = tx.savepoint(|tx| {
-        let Some(id) = store::freeze_release(tx, org, task_id, head, repo, merge_commit, &now)? else {
+        let Some(id) = store::freeze_release(tx, org, task_id, head, repo, merge_commit, &now, "git")? else {
             return Ok(false);
         };
         // By the hub, not the merger: a row's writer can read it back, and
@@ -335,12 +343,24 @@ pub struct ReceiptArgs {
     pub manifest_digest: String,
 }
 
-fn statement(target_sha256: &str) -> Value {
+/// The claim to sign. A locally merged release keeps `ua.handoff.v1`; a
+/// forge-merged one (`merge_evidence = Some("forge")`) is `ua.handoff.v2`
+/// and names the evidence class in the signed statement.
+fn statement(target_sha256: &str, merge_evidence: Option<&str>) -> Value {
+    if merge_evidence == Some("forge") {
+        return json!({
+            "format": RECEIPT_FORMAT_V2,
+            "target_sha256": target_sha256,
+            "sealed": true,
+            "reviewed": true,
+            "merge_evidence": "forge",
+        });
+    }
     json!({ "format": RECEIPT_FORMAT, "target_sha256": target_sha256, "sealed": true, "reviewed": true })
 }
 
-fn statement_digest(target_sha256: &str) -> UaResult<String> {
-    Ok(sha256_hex(&to_canonical_bytes(&statement(target_sha256))?))
+fn statement_digest(target_sha256: &str, merge_evidence: Option<&str>) -> UaResult<String> {
+    Ok(sha256_hex(&to_canonical_bytes(&statement(target_sha256, merge_evidence))?))
 }
 
 /// A key that may sign now: known, Ed25519, neither retired nor revoked.
@@ -429,8 +449,8 @@ pub(crate) async fn handoff_receipt_grant(ctx: ToolCtx, a: ReceiptGrantArgs) -> 
                 "grant_id": grant_id,
                 "expires_at": expires_at,
                 "target": target,
-                "statement": statement(&target_sha256),
-                "digest": statement_digest(&target_sha256)?,
+                "statement": statement(&target_sha256, b.merge_evidence.as_deref()),
+                "digest": statement_digest(&target_sha256, b.merge_evidence.as_deref())?,
             }))
         })
         .await
@@ -452,7 +472,11 @@ pub(crate) async fn handoff_receipt_sign(ctx: ToolCtx, a: ReceiptSignArgs) -> Ua
                     return Err(UaError::conflict(format!("receipt grant {grant_id:?} is already signed")));
                 }
                 let key = signing_key(tx, &g.key_id)?;
-                verify_ed25519(&key.public_key, &statement_digest(&g.target_sha256)?, &signature)?;
+                verify_ed25519(
+                    &key.public_key,
+                    &statement_digest(&g.target_sha256, g.merge_evidence.as_deref())?,
+                    &signature,
+                )?;
                 store::set_grant_signature(tx, org, &grant_id, &signature)?;
                 store::record(
                     tx,
@@ -518,11 +542,13 @@ pub(crate) async fn handoff_receipt(ctx: ToolCtx, a: ReceiptArgs) -> UaResult<Va
         .read_async(move |c| {
             let g = readable(c, &ctx, &merge_commit, &manifest)?
                 .ok_or_else(|| UaError::not_found("no handoff receipt is available for this release"))?;
+            let forge = g.merge_evidence.as_deref() == Some("forge");
             Ok(json!({
-                "receipt": { "statement": statement(&g.target_sha256), "signature": g.signature },
+                "receipt": { "statement": statement(&g.target_sha256, g.merge_evidence.as_deref()), "signature": g.signature },
                 "hub_attestation": "the hub asserts that this release had a sealed and reviewed handoff",
                 "independently_verified": false,
-                "trust_limit": TRUST_LIMIT,
+                "merge_evidence": if forge { "forge" } else { "git" },
+                "trust_limit": if forge { FORGE_TRUST_LIMIT } else { TRUST_LIMIT },
             }))
         })
         .await

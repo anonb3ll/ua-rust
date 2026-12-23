@@ -1,0 +1,52 @@
+name: web
+
+# The React Control Center under web/: typecheck, tests, and proof that the
+# committed build in crates/ua-server/static/app is what web/ builds. The hub
+# embeds that build, so `cargo build` needs no Node.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "web/**"
+      - "crates/ua-server/static/app/**"
+      - ".github/workflows/web.yml"
+  pull_request:
+    paths:
+      - "web/**"
+      - "crates/ua-server/static/app/**"
+      - ".github/workflows/web.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: web
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - run: npm run build
+      - name: The committed build is current
+        run: |
+          if [ -n "$(git status --porcelain -- ../crates/ua-server/static/app)" ]; then
+            git status --short -- ../crates/ua-server/static/app
+            echo "::error::run 'npm ci && npm run build' in web/ and commit crates/ua-server/static/app"
+            exit 1
+          fi

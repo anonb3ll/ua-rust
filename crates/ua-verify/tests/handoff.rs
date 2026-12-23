@@ -46,6 +46,17 @@ fn receipt(t: &Value) -> Vec<u8> {
     bytes(&json!({"signature":sign(&sha256_hex(&bytes(&statement))), "statement":statement}))
 }
 
+fn receipt_v2(t: &Value, evidence: &str) -> Vec<u8> {
+    let statement = json!({"format":"ua.handoff.v2","target_sha256":sha256_hex(&bytes(t)),
+        "sealed":true,"reviewed":true,"merge_evidence":evidence});
+    bytes(&json!({"signature":sign(&sha256_hex(&bytes(&statement))), "statement":statement}))
+}
+
+/// A bundle whose last event is a pull request merged on the forge.
+fn bundle_forge(merge: Option<i64>) -> (tempfile::TempDir, Value) {
+    bundle_kind(merge, None, true)
+}
+
 // Use the spec's org vector, replacing one event and the empty artifact
 // index. Recompute every hash and signature so negative cases also pass core.
 fn bundle(merge: Option<i64>) -> (tempfile::TempDir, Value) {
@@ -55,6 +66,12 @@ fn bundle(merge: Option<i64>) -> (tempfile::TempDir, Value) {
 /// [`bundle`], with `revised` as the task an earlier
 /// `agent.deliverable.revised` event names for the target's revision.
 fn bundle_with(merge: Option<i64>, revised: Option<i64>) -> (tempfile::TempDir, Value) {
+    bundle_kind(merge, revised, false)
+}
+
+/// [`bundle_with`], optionally making the merge row a forge row
+/// (`agent.github.pr_merged`) instead of `agent.git.merged`.
+fn bundle_kind(merge: Option<i64>, revised: Option<i64>, forge: bool) -> (tempfile::TempDir, Value) {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/evidence/vectors/bundles/valid-org");
     let tmp = tempfile::tempdir().unwrap();
     let dest = tmp.path();
@@ -72,8 +89,19 @@ fn bundle_with(merge: Option<i64>, revised: Option<i64>) -> (tempfile::TempDir, 
         rewritten.push((n - 2, "agent.deliverable.revised", p));
     }
     if let Some(task_id) = merge {
-        let p = json!({"task_id":task_id, "head":t["reviewed_head"], "commit_hash":t["merge_commit"]});
-        rewritten.push((n - 1, "agent.git.merged", p));
+        let (channel, p) = if forge {
+            (
+                "agent.github.pr_merged",
+                json!({"task_id":task_id, "repo":"sample/widget", "pr":7, "head":t["reviewed_head"],
+                    "merge_commit":t["merge_commit"], "base_ref":"main", "merge_source":"webhook"}),
+            )
+        } else {
+            (
+                "agent.git.merged",
+                json!({"task_id":task_id, "head":t["reviewed_head"], "commit_hash":t["merge_commit"]}),
+            )
+        };
+        rewritten.push((n - 1, channel, p));
     }
     for (i, channel, payload) in rewritten {
         let e = &mut events[i];
@@ -270,4 +298,53 @@ fn cli_exposes_only_the_verdict_even_on_malicious_input() {
     for stream in [out.stdout, out.stderr] {
         assert!(!String::from_utf8_lossy(&stream).contains("private-marker"));
     }
+}
+
+#[test]
+fn a_forge_receipt_verifies_only_against_a_forge_merge_row() {
+    let (tmp, t) = bundle_forge(Some(101));
+    let v = verify_handoff(&bytes(&t), &receipt_v2(&t, "forge"), Some(tmp.path()), &trust());
+    assert_eq!((v.exit_code, v.reason), (0, "hub_attested"), "{v:?}");
+    assert_eq!(v.merge_evidence, "forge");
+    assert!(v.trust_limit.contains("GitHub's report"), "{}", v.trust_limit);
+
+    // The same forge receipt cannot complete against a locally observed merge.
+    let (tmp, t) = bundle(Some(101));
+    let v = verify_handoff(&bytes(&t), &receipt_v2(&t, "forge"), Some(tmp.path()), &trust());
+    assert_eq!((v.exit_code, v.reason), (2, "missing_merge"), "{v:?}");
+    assert_eq!(v.merge_evidence, "forge");
+
+    // A v1 receipt (a locally observed merge) cannot complete against a forge row.
+    let (tmp, t) = bundle_forge(Some(101));
+    let v = verify_handoff(&bytes(&t), &receipt(&t), Some(tmp.path()), &trust());
+    assert_eq!((v.exit_code, v.reason), (2, "missing_merge"), "{v:?}");
+    assert_eq!(v.merge_evidence, "git");
+
+    // A v2 "git" receipt still needs the locally observed merge row.
+    let (tmp, t) = bundle(Some(101));
+    let v = verify_handoff(&bytes(&t), &receipt_v2(&t, "git"), Some(tmp.path()), &trust());
+    assert_eq!((v.exit_code, v.reason), (0, "hub_attested"), "{v:?}");
+    assert_eq!(v.merge_evidence, "git");
+}
+
+#[test]
+fn malformed_evidence_statements_fail_closed() {
+    let t = target();
+    // A v1 statement carrying merge_evidence is refused before any signature check.
+    let statement = json!({"format":"ua.handoff.v1","target_sha256":sha256_hex(&bytes(&t)),
+        "sealed":true,"reviewed":true,"merge_evidence":"forge"});
+    let r = bytes(&json!({"signature":sign(&sha256_hex(&bytes(&statement))), "statement":statement}));
+    assert_eq!(verify_handoff(&bytes(&t), &r, None, &trust()).reason, "invalid_receipt");
+    // A v2 statement without an evidence value, or with an unknown one.
+    let statement = json!({"format":"ua.handoff.v2","target_sha256":sha256_hex(&bytes(&t)),
+        "sealed":true,"reviewed":true});
+    let r = bytes(&json!({"signature":sign(&sha256_hex(&bytes(&statement))), "statement":statement}));
+    assert_eq!(verify_handoff(&bytes(&t), &r, None, &trust()).reason, "invalid_receipt");
+    let r = receipt_v2(&t, "signed-by-judge");
+    assert_eq!(verify_handoff(&bytes(&t), &r, None, &trust()).reason, "invalid_receipt");
+    // An unknown format is unsupported.
+    let statement = json!({"format":"ua.handoff.v3","target_sha256":sha256_hex(&bytes(&t)),
+        "sealed":true,"reviewed":true,"merge_evidence":"forge"});
+    let r = bytes(&json!({"signature":sign(&sha256_hex(&bytes(&statement))), "statement":statement}));
+    assert_eq!(verify_handoff(&bytes(&t), &r, None, &trust()).reason, "unsupported_receipt");
 }

@@ -228,6 +228,9 @@ const TENANT: &[&str] = &[
     // generated triggers from `organization.v1.workflows_v4`
     "workflow_node_skips",
     "workflow_step_attempts",
+    // Attested computation receipts (`computation.v1`, task #3158 Slice 1):
+    // org_id from birth, generated triggers from `organization.v1.computation`.
+    "computation_receipts",
 ];
 
 /// Tenant tables that do not yet pass the tenant check. May only shrink.
@@ -1019,6 +1022,7 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         "steering_nudges",
         "workflow_node_skips",
         "workflow_step_attempts",
+        "computation_receipts",
     ];
     let without_people = |l: Lists<'static>| -> Vec<String> {
         problems(&conn, &l)

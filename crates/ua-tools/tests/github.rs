@@ -685,6 +685,71 @@ async fn queue_close_merged_is_a_dry_run_by_default() {
 }
 
 #[tokio::test]
+async fn queue_close_merged_leaves_a_task_with_an_unresolved_run_open() {
+    let h = H::new().await;
+    h.bind().await;
+    let t = h.task("unresolved run", Some("https://github.com/example/repo/pull/13")).await;
+    // Set next_owner without claiming so the unresolved run is the sole block
+    // reason while pr-watch still has a recipient to notify.
+    h.ok(&builder(), "task_update", json!({ "id": t, "next_owner": "builder-1" })).await;
+    let run_id = "run-unresolved-13";
+    let ts = "2026-01-01T00:00:00+00:00";
+    h.hub
+        .db()
+        .write(move |c| {
+            c.execute(
+                "INSERT INTO dispatch_runs (org_id, run_id, task_id, agent_label, state, failure_reason, actor, \
+                 created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 'failed', 'lease_expired_outcome_unknown', ?4, ?5, ?5)",
+                (ua_core::DEFAULT_ORG, run_id, t, "builder-1", ts),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    h.mock.lock().unwrap().pulls.insert(13, pull(13, FULL, true));
+
+    let out = h.act_ok(&human(), "queue_close_merged", json!({ "dry_run": false })).await;
+    assert_eq!(out["closed"], json!([]), "{out}");
+    let blocked = out["blocked"].as_array().unwrap();
+    assert_eq!(blocked.len(), 1, "{out}");
+    assert_eq!(blocked[0]["task_id"], t, "{out}");
+    let block_reason = blocked[0]["reason"].as_str().unwrap();
+    for part in ["outcome_unknown", run_id, "dispatch_confirm_cancellation"] {
+        assert!(block_reason.contains(part), "missing {part:?} in block reason: {block_reason}");
+    }
+    assert_eq!(h.get_task(t).await["status"], "open", "task with unresolved run must stay open");
+
+    let notified = out["notified"].as_array().unwrap();
+    assert_eq!(notified.len(), 1, "{out}");
+    assert_eq!(notified[0]["task_id"], t, "{out}");
+    assert_eq!(notified[0]["to_agent"], "builder-1", "{out}");
+    assert_eq!(out["notice_errors"], json!([]), "{out}");
+
+    let msgs = h.ok(&builder(), "message_list", json!({ "to_agent": "builder-1" })).await;
+    let mine = msgs["messages"].as_array().unwrap();
+    assert_eq!(mine.len(), 1, "{mine:?}");
+    assert_eq!(mine[0]["from_agent"], "pr-watch");
+    assert_eq!(mine[0]["act"], "inform");
+    let body = mine[0]["body"].as_str().unwrap();
+    for part in ["outcome_unknown", run_id, "dispatch_confirm_cancellation"] {
+        assert!(body.contains(part), "missing {part:?} in notice body: {body}");
+    }
+
+    // Confirming the unresolved run unblocks close-on-merge cleanly.
+    h.ok(
+        &human(),
+        "dispatch_confirm_cancellation",
+        json!({ "run_id": run_id, "note": "checked host, nothing runs" }),
+    )
+    .await;
+    let after = h.act_ok(&human(), "queue_close_merged", json!({ "dry_run": false })).await;
+    assert_eq!(after["closed"][0]["task_id"], t, "{after}");
+    assert_eq!(after["blocked"], json!([]), "{after}");
+    let task = h.get_task(t).await;
+    assert_eq!(task["status"], "done");
+    assert_eq!(task["evidence_ref"], MERGE_SHA);
+}
+
+#[tokio::test]
 async fn a_merge_tells_the_claimant_and_next_owner_once() {
     let h = H::new().await;
     h.bind().await;

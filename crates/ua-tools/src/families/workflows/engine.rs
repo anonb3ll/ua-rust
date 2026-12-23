@@ -95,6 +95,12 @@ pub(crate) const STEP_TOOLS: &[&str] = &[
 pub(crate) const MAX_STEP_RETRIES: u32 = 3;
 /// A step output larger than this cannot be checkpointed.
 pub(crate) const MAX_OUTPUT_BYTES: usize = 1 << 20;
+/// Maximum iterations allowed for a single repeated step (`docs/workflow-graph.md` §5b).
+const MAX_REPEAT_ITERATIONS: u32 = 16;
+/// Maximum static sum of step executions across a workflow definition (§5b).
+const MAX_TOTAL_STEP_EXECUTIONS: usize = 256;
+/// Cumulative byte cap across all checkpoint outputs of a single run (8 MiB, §5b).
+pub(crate) const MAX_RUN_OUTPUT_BYTES: usize = 8 << 20;
 /// Seconds an executor holds a run before another may take it over.
 const LEASE_SECONDS: i64 = 600;
 const MAX_STEPS: usize = 64;
@@ -144,6 +150,53 @@ pub(crate) struct WhenDef {
     pub is: String,
 }
 
+/// Convergence predicate for `repeat.until` (`docs/workflow-graph.md` §5b).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UntilDef {
+    /// Dotted path into the iteration's JSON output object.
+    pub field: String,
+    /// Exact JSON scalar equality (`bool`, `string`, `number`, or `null`).
+    pub equals: Value,
+}
+
+/// Bounded single-step repeat configuration (`docs/workflow-graph.md` §5b).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RepeatDef {
+    pub max_iterations: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<UntilDef>,
+    /// `"stop"` (default, normalized to `None`) or `"continue"` (allowed only with `over`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_iteration_failure: Option<String>,
+    /// `"fail"` (default, normalized to `None`) or `"done"` (allowed only with `until`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_exhausted: Option<String>,
+}
+
+impl RepeatDef {
+    fn normalized(mut self) -> Self {
+        if self.on_iteration_failure.as_deref() == Some("stop") {
+            self.on_iteration_failure = None;
+        }
+        if self.on_exhausted.as_deref() == Some("fail") {
+            self.on_exhausted = None;
+        }
+        self
+    }
+
+    fn continues_on_iteration_failure(&self) -> bool {
+        self.on_iteration_failure.as_deref() == Some("continue")
+    }
+
+    fn done_on_exhausted(&self) -> bool {
+        self.on_exhausted.as_deref() == Some("done")
+    }
+}
+
 /// One step of a definition.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StepDef {
@@ -170,6 +223,10 @@ pub(crate) struct StepDef {
     /// absent so linear and C3a/C3b resume digests stay stable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<WhenDef>,
+    /// Optional bounded single-step repeat (`over` or `until`). Omitted when
+    /// absent so linear and non-repeated resume digests stay stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<RepeatDef>,
 }
 
 impl StepDef {
@@ -183,6 +240,7 @@ impl StepDef {
             needs: vec![],
             on_failure: None,
             when: None,
+            repeat: None,
         }
     }
 
@@ -196,6 +254,7 @@ impl StepDef {
             needs: vec![],
             on_failure: None,
             when: None,
+            repeat: None,
         }
     }
 
@@ -253,6 +312,9 @@ impl Definition {
             if step.on_failure.as_deref() == Some("stop") {
                 step.on_failure = None;
             }
+            if let Some(repeat) = step.repeat.take() {
+                step.repeat = Some(repeat.normalized());
+            }
         }
         sha256_hex(&serde_json::to_string(&canon).unwrap_or_default())
     }
@@ -275,6 +337,7 @@ impl Definition {
         // Earlier-only edges give us the transitive closure in one pass.
         let mut ancestors: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         let mut continues: BTreeMap<&str, bool> = BTreeMap::new();
+        let mut total_executions: usize = 0;
         for (i, step) in self.steps.iter().enumerate() {
             if !NAME_RE.is_match(&step.name) {
                 return Err(UaError::invalid(format!("workflow {name:?} step {i} needs a valid `name`")));
@@ -361,15 +424,118 @@ impl Definition {
                     )));
                 }
             }
+            if let Some(repeat) = &step.repeat {
+                if repeat.max_iterations == 0 || repeat.max_iterations > MAX_REPEAT_ITERATIONS {
+                    return Err(UaError::invalid(format!(
+                        "workflow {name:?} step {:?}: repeat.max_iterations must be in 1..={MAX_REPEAT_ITERATIONS}, got {}",
+                        step.name, repeat.max_iterations
+                    )));
+                }
+                if repeat.over.is_some() == repeat.until.is_some() {
+                    return Err(UaError::invalid(format!(
+                        "workflow {name:?} step {:?}: repeat must set exactly one of `over` or `until`",
+                        step.name
+                    )));
+                }
+                if let Some(over) = &repeat.over {
+                    let Some(c) = WHOLE_RE.captures(over) else {
+                        return Err(UaError::invalid(format!(
+                            "workflow {name:?} step {:?}: repeat.over must be a single {{{{ ... }}}} placeholder",
+                            step.name
+                        )));
+                    };
+                    let mut parts = c[1].split('.');
+                    match (parts.next(), parts.next()) {
+                        (Some("inputs"), Some(input)) if declared.contains(input) => {}
+                        (Some("steps"), Some(prior)) if reachable.contains(prior) => {}
+                        _ => {
+                            return Err(UaError::invalid(format!(
+                                "workflow {name:?} step {:?}: repeat.over references {{{{ {} }}}}: only declared \
+                                 inputs and direct or transitive dependencies can be referenced",
+                                step.name, &c[1]
+                            )));
+                        }
+                    }
+                }
+                if let Some(until) = &repeat.until {
+                    if until.field.is_empty() || until.field.split('.').any(str::is_empty) {
+                        return Err(UaError::invalid(format!(
+                            "workflow {name:?} step {:?}: repeat.until.field must be a non-empty dotted path",
+                            step.name
+                        )));
+                    }
+                    if matches!(until.equals, Value::Array(_) | Value::Object(_)) {
+                        return Err(UaError::invalid(format!(
+                            "workflow {name:?} step {:?}: repeat.until.equals must be a JSON scalar \
+                             (bool, string, number, or null)",
+                            step.name
+                        )));
+                    }
+                }
+                if let Some(on_iter) = &repeat.on_iteration_failure {
+                    if !matches!(on_iter.as_str(), "stop" | "continue") {
+                        return Err(UaError::invalid(format!(
+                            "workflow {name:?} step {:?}: repeat.on_iteration_failure must be \"stop\" or \"continue\", got {on_iter:?}",
+                            step.name
+                        )));
+                    }
+                    if on_iter == "continue" && repeat.over.is_none() {
+                        return Err(UaError::invalid(format!(
+                            "workflow {name:?} step {:?}: repeat.on_iteration_failure = \"continue\" is allowed only with repeat.over",
+                            step.name
+                        )));
+                    }
+                }
+                if let Some(on_ex) = &repeat.on_exhausted {
+                    if !matches!(on_ex.as_str(), "fail" | "done") {
+                        return Err(UaError::invalid(format!(
+                            "workflow {name:?} step {:?}: repeat.on_exhausted must be \"fail\" or \"done\", got {on_ex:?}",
+                            step.name
+                        )));
+                    }
+                    if on_ex == "done" && repeat.until.is_none() {
+                        return Err(UaError::invalid(format!(
+                            "workflow {name:?} step {:?}: repeat.on_exhausted = \"done\" is allowed only with repeat.until",
+                            step.name
+                        )));
+                    }
+                }
+                if let Some(tool) = &step.tool
+                    && let Some(arg_name) = registry().get(tool).and_then(|d| d.idempotency_arg)
+                    && let Some(explicit) = step.args.get(arg_name)
+                    && !explicit.is_null()
+                    && explicit.as_str() != Some("")
+                    && !placeholders(explicit).iter().any(|p| p == "loop.index")
+                {
+                    return Err(UaError::invalid(format!(
+                        "workflow {name:?} step {:?}: explicit {arg_name:?} on repeated step calling {tool:?} \
+                         must include {{{{ loop.index }}}} (or omit it so the engine injects a per-iteration key)",
+                        step.name
+                    )));
+                }
+                total_executions = total_executions.saturating_add(repeat.max_iterations as usize);
+            } else {
+                total_executions = total_executions.saturating_add(1);
+            }
+            if total_executions > MAX_TOTAL_STEP_EXECUTIONS {
+                return Err(UaError::invalid(format!(
+                    "workflow {name:?}: total static step executions ({total_executions}) exceeds the limit of {MAX_TOTAL_STEP_EXECUTIONS}"
+                )));
+            }
             for path in placeholders(&step.args) {
                 let mut parts = path.split('.');
-                match (parts.next(), parts.next()) {
-                    (Some("inputs"), Some(input)) if declared.contains(input) => {}
-                    (Some("steps"), Some(prior)) if reachable.contains(prior) => {}
+                match (parts.next(), parts.next(), parts.next()) {
+                    (Some("inputs"), Some(input), _) if declared.contains(input) => {}
+                    (Some("steps"), Some(prior), _) if reachable.contains(prior) => {}
+                    (Some("loop"), Some("index"), None) if step.repeat.is_some() => {}
+                    (Some("loop"), Some("item"), _)
+                        if step.repeat.as_ref().is_some_and(|r| r.over.is_some()) => {}
+                    (Some("loop"), Some("prev"), _)
+                        if step.repeat.as_ref().is_some_and(|r| r.over.is_none()) => {}
                     _ => {
                         return Err(UaError::invalid(format!(
-                            "workflow {name:?} step {:?} references {{{{ {path} }}}}: only declared inputs and \
-                             direct or transitive dependencies can be referenced",
+                            "workflow {name:?} step {:?} references {{{{ {path} }}}}: only declared inputs, \
+                             direct or transitive dependencies, and permitted loop.* placeholders can be referenced",
                             step.name
                         )));
                     }
@@ -426,6 +592,8 @@ struct RawStep {
     on_failure: Option<String>,
     #[serde(default)]
     when: Option<WhenDef>,
+    #[serde(default)]
+    repeat: Option<RepeatDef>,
 }
 
 pub(crate) fn check_name(name: &str) -> UaResult<()> {
@@ -491,6 +659,7 @@ fn parse_definition(name: &str, text: &str) -> UaResult<Definition> {
                     _ => s.on_failure,
                 },
                 when: s.when,
+                repeat: s.repeat.map(RepeatDef::normalized),
             })
             .collect(),
     };
@@ -731,31 +900,100 @@ impl Outcome {
     }
 }
 
+fn empty_repeat_scope() -> Value {
+    json!({
+        "iterations": [],
+        "count": 0,
+        "failed_iterations": [],
+        "last": Value::Null,
+    })
+}
+
+fn repeat_scope_value(iterations: &[Value], failed_iterations: &[usize]) -> Value {
+    let last = iterations.last().cloned().unwrap_or(Value::Null);
+    json!({
+        "iterations": iterations,
+        "count": iterations.len(),
+        "failed_iterations": failed_iterations,
+        "last": last,
+    })
+}
+
+fn until_matches(output: &Value, until: &UntilDef) -> bool {
+    let mut cur = output;
+    for part in until.field.split('.') {
+        let Some(next) = cur.get(part) else {
+            return false;
+        };
+        cur = next;
+    }
+    cur == &until.equals
+}
+
+fn checkpoint_entry(cp: &CheckpointRow, include_iteration: bool) -> Value {
+    let mut entry = json!({
+        "name": cp.step_name,
+        "tool": cp.tool,
+        "status": cp.status,
+        "attempts": cp.attempts,
+        "error": cp.error,
+    });
+    if include_iteration {
+        entry["iteration"] = json!(cp.iteration);
+    }
+    if let Some(id) = cp.approval_id {
+        entry["approval_id"] = json!(id);
+    }
+    if cp.status == "done" {
+        entry["result"] = cp.output.clone().unwrap_or(Value::Null);
+        entry["output_digest"] = json!(cp.output_digest);
+    }
+    entry
+}
+
 fn step_reports_from(
-    latest: &BTreeMap<String, CheckpointRow>,
+    latest: &BTreeMap<(String, i64), CheckpointRow>,
+    skips: &BTreeMap<(String, i64), SkipRow>,
     def: &Definition,
 ) -> (Vec<Value>, Map<String, Value>) {
     let mut steps = Vec::new();
     let mut outputs = Map::new();
     for step in &def.steps {
-        let Some(cp) = latest.get(&step.name) else { continue };
-        let mut entry = json!({
-            "name": cp.step_name,
-            "tool": cp.tool,
-            "status": cp.status,
-            "attempts": cp.attempts,
-            "error": cp.error,
-        });
-        if let Some(id) = cp.approval_id {
-            entry["approval_id"] = json!(id);
+        if step.repeat.is_none() {
+            let Some(cp) = latest.get(&(step.name.clone(), 0)) else { continue };
+            if cp.status == "done" {
+                outputs.insert(cp.step_name.clone(), cp.output.clone().unwrap_or(Value::Null));
+            }
+            steps.push(checkpoint_entry(cp, false));
+            continue;
         }
-        if cp.status == "done" {
-            let result = cp.output.clone().unwrap_or(Value::Null);
-            entry["result"] = result.clone();
-            entry["output_digest"] = json!(cp.output_digest);
-            outputs.insert(cp.step_name.clone(), result);
+        let mut iter_cps: Vec<&CheckpointRow> =
+            latest.iter().filter(|((n, _), _)| n == &step.name).map(|(_, cp)| cp).collect();
+        iter_cps.sort_by_key(|cp| cp.iteration);
+        if iter_cps.is_empty() {
+            if skips.get(&(step.name.clone(), 0)).is_some_and(|s| s.reason == "repeat_stop") {
+                outputs.insert(step.name.clone(), empty_repeat_scope());
+            }
+            continue;
         }
-        steps.push(entry);
+        let mut iterations = Vec::new();
+        let mut failed_iterations = Vec::new();
+        let mut any_done = false;
+        for cp in &iter_cps {
+            steps.push(checkpoint_entry(cp, true));
+            if cp.status == "done" {
+                any_done = true;
+                iterations.push(cp.output.clone().unwrap_or(Value::Null));
+            } else if cp.status == "failed" {
+                iterations.push(Value::Null);
+                if let Ok(k) = usize::try_from(cp.iteration) {
+                    failed_iterations.push(k);
+                }
+            }
+        }
+        if any_done {
+            outputs.insert(step.name.clone(), repeat_scope_value(&iterations, &failed_iterations));
+        }
     }
     (steps, outputs)
 }
@@ -941,6 +1179,36 @@ fn next_ready(def: &Definition, terminals: &BTreeMap<String, StepTerminal>) -> O
         .map(|(i, _)| i)
 }
 
+/// Pure fixed-point projection of `workflow_runs.next_step` after `step_name`
+/// settles to `terminal`: drains newly decidable skips in memory before
+/// selecting the lowest-index ready step, so `next_step` does not report
+/// `def.steps.len()` while a `when: { is: skipped }` dependent is still due.
+fn next_step_after(
+    def: &Definition,
+    terminals: &BTreeMap<String, StepTerminal>,
+    step_name: &str,
+    terminal: StepTerminal,
+) -> i64 {
+    let mut after = terminals.clone();
+    after.insert(step_name.to_string(), terminal);
+    loop {
+        let mut progressed = false;
+        for (i, step) in def.steps.iter().enumerate() {
+            if after.contains_key(&step.name) {
+                continue;
+            }
+            if matches!(decide_step(def, i, &after), StepDecision::Skip(_)) {
+                after.insert(step.name.clone(), StepTerminal::Skipped);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    next_ready(def, &after).map_or(def.steps.len() as i64, |i| i as i64)
+}
+
 /// Persist all decidable skips in definition order to a fixed point before
 /// selecting the next runnable step (`docs/workflow-graph.md` §4).
 /// Returns `Ok(false)` when the lease was lost without recording the skip.
@@ -1005,9 +1273,9 @@ async fn finished_report(
     let (steps, skips, outputs) = hub
         .db()
         .read_async(move |c| {
-            let latest = store::latest_checkpoints(c, &org, &rid)?;
+            let latest = store::latest_checkpoints_by_iter(c, &org, &rid)?;
             let skip_rows = store::list_skips(c, &org, &rid)?;
-            let (steps, outputs) = step_reports_from(&latest, &d);
+            let (steps, outputs) = step_reports_from(&latest, &skip_rows, &d);
             let skips = skip_reports_from(&skip_rows, &d);
             Ok((steps, skips, outputs))
         })
@@ -1041,12 +1309,16 @@ fn classify(err: &UaError) -> Option<Outcome> {
 
 /// Evaluate `step.gate` (if declared) over the pre-injection substituted `args`
 /// so in-flight gated approvals stay valid across idempotency-key injection.
+/// For repeated steps (`gate_iteration = Some(k)`), binds `"iteration": k` into
+/// the approval payload so an approval for iteration `0` cannot replay on
+/// iteration `1` (`docs/workflow-graph.md` §5b).
 /// Returns `None` when the step may proceed, or `Some(Outcome)` when stopped.
 async fn evaluate_step_gate(
     hub: &Hub,
     caller: &Caller,
     run: &RunRow,
     step: &StepDef,
+    gate_iteration: Option<i64>,
     args: &Value,
 ) -> Option<Outcome> {
     let gate = step.gate.as_ref()?;
@@ -1058,13 +1330,16 @@ async fn evaluate_step_gate(
     }
     // The payload binds the run's organization, so a pass is never
     // consumed across organizations.
-    let payload = json!({
+    let mut payload = json!({
         "org_id": run.org_id,
         "run_id": run.run_id,
         "step": step.name,
         "tool": step.tool,
         "args_sha256": sha256_hex(&approvals::canonical_payload(args)),
     });
+    if let Some(k) = gate_iteration {
+        payload["iteration"] = json!(k);
+    }
     let (h, c, g) = (hub.clone(), caller.clone(), gate.clone());
     let gated = hub.db().write_async(move |tx| approvals::gate(tx, h.cfg(), &c, &g, &payload)).await;
     match gated {
@@ -1087,12 +1362,25 @@ async fn run_non_mutating(
     caller: &Caller,
     run: &RunRow,
     step: &StepDef,
+    gate_iteration: Option<i64>,
     args: Value,
 ) -> (Outcome, i64) {
-    if let Some(stopped) = evaluate_step_gate(hub, caller, run, step, &args).await {
+    if let Some(stopped) = evaluate_step_gate(hub, caller, run, step, gate_iteration, &args).await {
         return (stopped, 0);
     }
-    let Some(tool) = &step.tool else { return (Outcome::Done(args), 1) };
+    let Some(tool) = &step.tool else {
+        let size = serde_json::to_string(&args).map(|s| s.len()).unwrap_or(usize::MAX);
+        if size > MAX_OUTPUT_BYTES {
+            return (
+                Outcome::Failed(format!(
+                    "local step {:?} output ({size} bytes) exceeds the {MAX_OUTPUT_BYTES}-byte checkpoint limit",
+                    step.name
+                )),
+                1,
+            );
+        }
+        return (Outcome::Done(args), 1);
+    };
     let max_attempts = i64::from(step.retries) + 1;
     let mut attempts = 0;
     let mut last_error = String::new();
@@ -1163,6 +1451,7 @@ struct StepCheckpoint<'a> {
     token: &'a str,
     idx: usize,
     step: &'a StepDef,
+    iteration: i64,
     result: &'a (Outcome, i64),
     next_step: i64,
     attempt_id: Option<i64>,
@@ -1190,8 +1479,8 @@ async fn checkpoint(hub: &Hub, caller: &Caller, run: &RunRow, cp: &StepCheckpoin
     let status = outcome.status();
     let (rid, tok, label) = (run.run_id.clone(), cp.token.to_string(), caller.label.clone());
     let (name, tool, org) = (cp.step.name.clone(), cp.step.tool.clone(), run.org_id.clone());
-    let (idx, next_step, attempt_id, deadline) =
-        (cp.idx as i64, cp.next_step, cp.attempt_id, lease_deadline());
+    let (idx, iteration, next_step, attempt_id, deadline) =
+        (cp.idx as i64, cp.iteration, cp.next_step, cp.attempt_id, lease_deadline());
     hub.db()
         .write_async(move |tx| {
             store::settle_step(
@@ -1204,7 +1493,7 @@ async fn checkpoint(hub: &Hub, caller: &Caller, run: &RunRow, cp: &StepCheckpoin
                     next_step,
                     step_index: idx,
                     step_name: &name,
-                    iteration: 0,
+                    iteration,
                     tool: tool.as_deref(),
                     status,
                     attempts,
@@ -1221,72 +1510,556 @@ async fn checkpoint(hub: &Hub, caller: &Caller, run: &RunRow, cp: &StepCheckpoin
 }
 
 struct ResumeState {
-    latest: BTreeMap<String, CheckpointRow>,
+    latest_by_iter: BTreeMap<(String, i64), CheckpointRow>,
     done: BTreeSet<String>,
-    done_outputs: Map<String, Value>,
+    /// Reconstructed `scope["steps"]` entries for terminal steps (including
+    /// repeated steps and `repeat_stop` empty scopes).
+    steps_scope: Map<String, Value>,
     /// Persisted skips (`workflow_node_skips` for `iteration = 0`).
     skips: BTreeSet<String>,
+    /// Explicitly reconciled-as-failed step instances `(step_name, iteration)`.
+    reconciled_failed: BTreeMap<(String, i64), String>,
     /// Pre-existing terminal failures (`reconciled_outcome = 'failed'`, or an
     /// `on_failure: continue` failure/indeterminate step that already has a
     /// downstream skip or compensating step recorded).
     terminal_failed: BTreeMap<String, (&'static str, String)>,
+    /// Cumulative checkpoint output bytes already persisted in this run.
+    output_bytes: usize,
 }
 
 async fn load_resume_state(hub: &Hub, run: &RunRow, def: &Definition) -> UaResult<ResumeState> {
-    let (org, rid, def_clone) = (run.org_id.clone(), run.run_id.clone(), def.clone());
+    let (org, rid, def_clone, run_inputs) =
+        (run.org_id.clone(), run.run_id.clone(), def.clone(), run.inputs.clone());
     hub.db()
         .read_async(move |c| {
-            let latest = store::latest_checkpoints(c, &org, &rid)?;
-            let (_, done_outputs) = step_reports_from(&latest, &def_clone);
-            let done: BTreeSet<String> = done_outputs.keys().cloned().collect();
+            let latest_by_iter = store::latest_checkpoints_by_iter(c, &org, &rid)?;
             let skip_rows = store::list_skips(c, &org, &rid)?;
             let skips: BTreeSet<String> =
-                skip_rows.into_keys().filter(|(_, iter)| *iter == 0).map(|(name, _)| name).collect();
-            let reconciled_failed = store::reconciled_failed_steps(c, &org, &rid)?;
+                skip_rows.keys().filter(|(_, iter)| *iter == 0).map(|(name, _)| name.clone()).collect();
+            let reconciled_failed = store::reconciled_failed_instances(c, &org, &rid)?;
+            let output_bytes = store::run_output_bytes(c, &org, &rid)?;
 
+            let mut done = BTreeSet::new();
+            let mut steps_scope = Map::new();
             let mut terminal_failed: BTreeMap<String, (&'static str, String)> = BTreeMap::new();
+
             for step in &def_clone.steps {
-                if done.contains(&step.name) || skips.contains(&step.name) {
+                if let Some(sk) = skip_rows.get(&(step.name.clone(), 0)) {
+                    if sk.reason == "repeat_stop" && step.repeat.is_some() {
+                        steps_scope.insert(step.name.clone(), empty_repeat_scope());
+                    }
                     continue;
                 }
-                if let Some(note) = reconciled_failed.get(&step.name) {
-                    let err = latest
-                        .get(&step.name)
-                        .and_then(|cp| cp.error.clone())
-                        .unwrap_or_else(|| note.clone());
-                    terminal_failed.insert(step.name.clone(), ("failed", err));
-                    continue;
-                }
-                let cp_status = latest.get(&step.name).map(|cp| cp.status.as_str());
-                let open = store::open_attempt(c, &org, &rid, &step.name, 0)?;
-                let has_failure = matches!(cp_status, Some("failed" | "indeterminate"))
-                    || open
-                        .as_ref()
-                        .is_some_and(|a| matches!(a.status.as_str(), "indeterminate" | "outcome_unknown"));
-                if has_failure && step.continues_on_failure() {
-                    let dependents = def_clone.direct_dependents(&step.name);
-                    if !dependents.is_empty()
-                        && store::has_downstream_skip_or_compensating(c, &org, &rid, &dependents)?
+
+                let Some(repeat) = &step.repeat else {
+                    // Non-repeated step (`iteration = 0`).
+                    if let Some(cp) = latest_by_iter.get(&(step.name.clone(), 0))
+                        && cp.status == "done"
                     {
-                        let status = if cp_status == Some("indeterminate")
-                            || open.as_ref().is_some_and(|a| a.status != "failed")
-                        {
-                            "indeterminate"
-                        } else {
-                            "failed"
-                        };
-                        let err = latest
-                            .get(&step.name)
+                        let out = cp.output.clone().unwrap_or(Value::Null);
+                        steps_scope.insert(step.name.clone(), as_scope_value(&out));
+                        done.insert(step.name.clone());
+                        continue;
+                    }
+                    if let Some(note) = reconciled_failed.get(&(step.name.clone(), 0)) {
+                        let err = latest_by_iter
+                            .get(&(step.name.clone(), 0))
                             .and_then(|cp| cp.error.clone())
+                            .unwrap_or_else(|| note.clone());
+                        terminal_failed.insert(step.name.clone(), ("failed", err));
+                        continue;
+                    }
+                    let cp_status = latest_by_iter.get(&(step.name.clone(), 0)).map(|cp| cp.status.as_str());
+                    let open = store::open_attempt(c, &org, &rid, &step.name, 0)?;
+                    let has_failure = matches!(cp_status, Some("failed" | "indeterminate"))
+                        || open.as_ref().is_some_and(|a| {
+                            matches!(a.status.as_str(), "indeterminate" | "outcome_unknown")
+                        });
+                    if has_failure && step.continues_on_failure() {
+                        let dependents = def_clone.direct_dependents(&step.name);
+                        if !dependents.is_empty()
+                            && store::has_downstream_skip_or_compensating(c, &org, &rid, &dependents)?
+                        {
+                            let status = if cp_status == Some("indeterminate")
+                                || open.as_ref().is_some_and(|a| a.status != "failed")
+                            {
+                                "indeterminate"
+                            } else {
+                                "failed"
+                            };
+                            let err = latest_by_iter
+                                .get(&(step.name.clone(), 0))
+                                .and_then(|cp| cp.error.clone())
+                                .unwrap_or_else(|| format!("step {:?} failed", step.name));
+                            terminal_failed.insert(step.name.clone(), (status, err));
+                        }
+                    }
+                    continue;
+                };
+
+                // Repeated step (`repeat.over` or `repeat.until`): reconstruct
+                // terminal status and downstream scope from per-iteration
+                // checkpoints in topological order.
+                let dependents = def_clone.direct_dependents(&step.name);
+                let has_downstream = !dependents.is_empty()
+                    && store::has_downstream_skip_or_compensating(c, &org, &rid, &dependents)?;
+                let open_atts = store::open_attempts_for_step(c, &org, &rid, &step.name)?;
+
+                let mut over_resolution_failed = false;
+                if let Some(over_expr) = &repeat.over {
+                    let cur_scope = json!({
+                        "inputs": Value::Object(run_inputs.clone()),
+                        "steps": Value::Object(steps_scope.clone()),
+                    });
+                    match substitute(&Value::String(over_expr.clone()), &cur_scope) {
+                        Ok(Value::Array(arr))
+                            if !arr.is_empty() && arr.len() <= repeat.max_iterations as usize =>
+                        {
+                            let mut iterations = Vec::with_capacity(arr.len());
+                            let mut failed_iterations = Vec::new();
+                            let mut all_settled = true;
+                            let mut first_err: Option<String> = None;
+                            for k in 0..arr.len() {
+                                let key = (step.name.clone(), k as i64);
+                                if let Some(cp) = latest_by_iter.get(&key)
+                                    && cp.status == "done"
+                                {
+                                    iterations.push(cp.output.clone().unwrap_or(Value::Null));
+                                } else if let Some(note) = reconciled_failed.get(&key) {
+                                    iterations.push(Value::Null);
+                                    failed_iterations.push(k);
+                                    first_err.get_or_insert_with(|| note.clone());
+                                } else if repeat.continues_on_iteration_failure()
+                                    && let Some(cp) = latest_by_iter.get(&key)
+                                    && cp.status == "failed"
+                                {
+                                    iterations.push(Value::Null);
+                                    failed_iterations.push(k);
+                                    first_err.get_or_insert_with(|| {
+                                        cp.error.clone().unwrap_or_else(|| format!("iteration {k} failed"))
+                                    });
+                                } else {
+                                    all_settled = false;
+                                    break;
+                                }
+                            }
+                            if all_settled {
+                                steps_scope.insert(
+                                    step.name.clone(),
+                                    repeat_scope_value(&iterations, &failed_iterations),
+                                );
+                                if failed_iterations.is_empty() {
+                                    done.insert(step.name.clone());
+                                } else if step.continues_on_failure() && has_downstream {
+                                    terminal_failed.insert(
+                                        step.name.clone(),
+                                        (
+                                            "failed",
+                                            first_err
+                                                .unwrap_or_else(|| format!("step {:?} failed", step.name)),
+                                        ),
+                                    );
+                                }
+                                continue;
+                            }
+                        }
+                        Ok(Value::Array(arr)) if arr.is_empty() => {}
+                        _ => {
+                            // `repeat.over` failed to resolve to a valid bounded array
+                            // (non-array, > max_iterations, or substitution error); the
+                            // first pass checkpointed iteration 0 as failed and exposed
+                            // `empty_repeat_scope()`.
+                            over_resolution_failed = true;
+                        }
+                    }
+                } else if let Some(until) = &repeat.until {
+                    let mut iterations = Vec::new();
+                    let mut converged = false;
+                    let mut all_done = true;
+                    for k in 0..repeat.max_iterations as usize {
+                        let key = (step.name.clone(), k as i64);
+                        if let Some(cp) = latest_by_iter.get(&key)
+                            && cp.status == "done"
+                        {
+                            let v = cp.output.clone().unwrap_or(Value::Null);
+                            let matched = until_matches(&v, until);
+                            iterations.push(v);
+                            if matched {
+                                converged = true;
+                                break;
+                            }
+                        } else {
+                            all_done = false;
+                            break;
+                        }
+                    }
+                    if converged || (all_done && repeat.done_on_exhausted()) {
+                        steps_scope.insert(step.name.clone(), repeat_scope_value(&iterations, &[]));
+                        done.insert(step.name.clone());
+                        continue;
+                    }
+                    if all_done && !converged && step.continues_on_failure() && has_downstream {
+                        steps_scope.insert(step.name.clone(), repeat_scope_value(&iterations, &[]));
+                        terminal_failed.insert(
+                            step.name.clone(),
+                            (
+                                "failed",
+                                format!(
+                                    "step {:?} exhausted max_iterations ({}) without matching until",
+                                    step.name, repeat.max_iterations
+                                ),
+                            ),
+                        );
+                        continue;
+                    }
+                }
+
+                // Check terminal-failure precedence on any failed/indeterminate
+                // iteration of a repeated step with `on_failure: continue`.
+                if step.continues_on_failure() && has_downstream {
+                    let any_indet = open_atts
+                        .iter()
+                        .any(|a| matches!(a.status.as_str(), "indeterminate" | "outcome_unknown"))
+                        || latest_by_iter
+                            .iter()
+                            .any(|((n, _), cp)| n == &step.name && cp.status == "indeterminate");
+                    let any_fail = any_indet
+                        || latest_by_iter.iter().any(|((n, _), cp)| n == &step.name && cp.status == "failed")
+                        || reconciled_failed.keys().any(|(n, _)| n == &step.name);
+                    if any_fail {
+                        let st = if any_indet { "indeterminate" } else { "failed" };
+                        let err = latest_by_iter
+                            .iter()
+                            .find_map(|((n, _), cp)| (n == &step.name).then(|| cp.error.clone()).flatten())
                             .unwrap_or_else(|| format!("step {:?} failed", step.name));
-                        terminal_failed.insert(step.name.clone(), (status, err));
+                        let partial_scope = if over_resolution_failed {
+                            empty_repeat_scope()
+                        } else {
+                            reconstruct_partial_repeat_scope(
+                                &step.name,
+                                repeat,
+                                &latest_by_iter,
+                                &reconciled_failed,
+                            )
+                        };
+                        steps_scope.insert(step.name.clone(), partial_scope);
+                        terminal_failed.insert(step.name.clone(), (st, err));
                     }
                 }
             }
 
-            Ok(ResumeState { latest, done, done_outputs, skips, terminal_failed })
+            Ok(ResumeState {
+                latest_by_iter,
+                done,
+                steps_scope,
+                skips,
+                reconciled_failed,
+                terminal_failed,
+                output_bytes,
+            })
         })
         .await
+}
+
+/// Reconstruct `scope["steps"][step_name]` for a repeated step that terminated
+/// early on a failed or indeterminate iteration, matching the exact shape
+/// exposed by the first pass so downstream compensating steps see identical
+/// placeholder values across approval/resume boundaries (`docs/workflow-graph.md`
+/// §5b).
+fn reconstruct_partial_repeat_scope(
+    step_name: &str,
+    repeat: &RepeatDef,
+    latest_by_iter: &BTreeMap<(String, i64), CheckpointRow>,
+    reconciled_failed: &BTreeMap<(String, i64), String>,
+) -> Value {
+    let mut iterations = Vec::new();
+    let mut failed_iterations = Vec::new();
+    let continues_iter = repeat.over.is_some() && repeat.continues_on_iteration_failure();
+    for k in 0..repeat.max_iterations as usize {
+        let key = (step_name.to_string(), k as i64);
+        if let Some(cp) = latest_by_iter.get(&key)
+            && cp.status == "done"
+        {
+            iterations.push(cp.output.clone().unwrap_or(Value::Null));
+        } else if continues_iter
+            && (reconciled_failed.contains_key(&key)
+                || latest_by_iter.get(&key).is_some_and(|cp| cp.status == "failed"))
+        {
+            iterations.push(Value::Null);
+            failed_iterations.push(k);
+        } else {
+            break;
+        }
+    }
+    repeat_scope_value(&iterations, &failed_iterations)
+}
+
+enum InstanceHalt {
+    Pending { approval_id: i64, step_name: String, error: String },
+    Denied { code: String, error: String },
+    OutcomeUnknown { error: String },
+    LeaseLost,
+}
+
+enum InstanceResult {
+    Done(Value),
+    Failed(String),
+    Indeterminate(String),
+    Halt(InstanceHalt),
+}
+
+struct ExecCtx<'a> {
+    hub: &'a Hub,
+    caller: &'a Caller,
+    run: &'a RunRow,
+    token: &'a str,
+    latest_by_iter: &'a BTreeMap<(String, i64), CheckpointRow>,
+}
+
+/// Execute and checkpoint one logical step instance `(step, iteration)` —
+/// shared by non-repeated steps (`iteration = 0, gate_iteration = None`) and
+/// repeated step iterations (`iteration = k, gate_iteration = Some(k)`).
+#[allow(clippy::too_many_arguments)]
+async fn execute_step_instance(
+    ctx: &ExecCtx<'_>,
+    idx: usize,
+    step: &StepDef,
+    iteration: i64,
+    gate_iteration: Option<i64>,
+    scope: &Value,
+    next_step_on_done: i64,
+    cumulative_output_bytes: &mut usize,
+) -> UaResult<InstanceResult> {
+    let args = match substitute(&step.args, scope) {
+        Ok(a) => a,
+        Err(e) => {
+            let result = (Outcome::Failed(e.to_string()), 0);
+            let cp = StepCheckpoint {
+                token: ctx.token,
+                idx,
+                step,
+                iteration,
+                result: &result,
+                next_step: idx as i64,
+                attempt_id: None,
+            };
+            if !checkpoint(ctx.hub, ctx.caller, ctx.run, &cp).await? {
+                return Ok(InstanceResult::Halt(InstanceHalt::LeaseLost));
+            }
+            return Ok(InstanceResult::Failed(e.to_string()));
+        }
+    };
+
+    let tool_meta = step.tool.as_deref().map(|t| {
+        let def = registry().get(t);
+        let read_only = def.is_some_and(|d| d.read_only);
+        let idempotency_arg = def.and_then(|d| d.idempotency_arg);
+        (t, read_only, idempotency_arg)
+    });
+
+    let (mut result, attempt_id, is_mutating) = match tool_meta {
+        // Local step or read-only tool: no write-ahead attempt row.
+        None | Some((_, true, _)) => {
+            (run_non_mutating(ctx.hub, ctx.caller, ctx.run, step, gate_iteration, args).await, None, false)
+        }
+        // State-changing tool: two-transaction lease-fenced G4 protocol.
+        Some((tool_name, false, idempotency_arg)) => {
+            let (final_args, idem_key) =
+                prepare_step_args(args.clone(), idempotency_arg, &ctx.run.run_id, &step.name, iteration);
+            let args_digest = sha256_hex(&ua_core::canonical::to_string(&final_args));
+            let (org, rid, sname) = (ctx.run.org_id.clone(), ctx.run.run_id.clone(), step.name.clone());
+            let open = ctx
+                .hub
+                .db()
+                .read_async(move |c| store::open_attempt(c, &org, &rid, &sname, iteration))
+                .await?;
+
+            let supersede_id = match open {
+                None => None,
+                Some(att)
+                    if idempotency_arg.is_some()
+                        && att.status != "outcome_unknown"
+                        && idem_key.is_some()
+                        && att.idempotency_key == idem_key
+                        && att.args_digest == args_digest =>
+                {
+                    // Case A: deterministic replay with identical key & args.
+                    Some(att.id)
+                }
+                Some(att) => {
+                    // Case B: non-idempotent tool, mismatched args_digest,
+                    // or already `outcome_unknown` — fail closed until
+                    // explicitly reconciled via `workflow_step_reconcile`.
+                    let reason = if att.status == "started" {
+                        let msg = if idempotency_arg.is_some() && att.args_digest != args_digest {
+                            format!(
+                                "step_outcome_unknown: prior attempt of {tool_name} did not settle and \
+                                 its arguments changed before resume; verify its effects and call \
+                                 workflow_step_reconcile before resuming"
+                            )
+                        } else {
+                            format!(
+                                "step_outcome_unknown: prior attempt of {tool_name} did not settle \
+                                 before crash or lease expiry; verify its effects and call \
+                                 workflow_step_reconcile before resuming"
+                            )
+                        };
+                        let (org, rid, tok, deadline) = (
+                            ctx.run.org_id.clone(),
+                            ctx.run.run_id.clone(),
+                            ctx.token.to_string(),
+                            lease_deadline(),
+                        );
+                        let (sname, tname, label, err_copy) =
+                            (step.name.clone(), tool_name.to_string(), ctx.caller.label.clone(), msg.clone());
+                        let marked = ctx
+                            .hub
+                            .db()
+                            .write_async(move |tx| {
+                                store::mark_attempt_outcome_unknown(
+                                    tx,
+                                    &MarkOutcomeUnknown {
+                                        org_id: &org,
+                                        run_id: &rid,
+                                        lease_token: &tok,
+                                        lease_expires_at: &deadline,
+                                        next_step: idx as i64,
+                                        step_index: idx as i64,
+                                        step_name: &sname,
+                                        iteration,
+                                        tool: &tname,
+                                        attempts: att.attempt,
+                                        attempt_id: att.id,
+                                        error: &err_copy,
+                                        originator: &label,
+                                    },
+                                )
+                            })
+                            .await?;
+                        if !marked {
+                            return Ok(InstanceResult::Halt(InstanceHalt::LeaseLost));
+                        }
+                        msg
+                    } else {
+                        ctx.latest_by_iter
+                            .get(&(step.name.clone(), iteration))
+                            .and_then(|cp| cp.error.clone())
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "step_outcome_unknown: step {:?} iteration {iteration} ({tool_name}) \
+                                     has an unresolved {:?} attempt; call workflow_step_reconcile before resuming",
+                                    step.name, att.status
+                                )
+                            })
+                    };
+                    return Ok(InstanceResult::Halt(InstanceHalt::OutcomeUnknown { error: reason }));
+                }
+            };
+
+            // Approval gate runs BEFORE Tx 1 so pending/denied gates never
+            // create an `outcome_unknown` blocker, and Case A replay after
+            // a consumed one-time pass parks a fresh approval.
+            if let Some(stopped) =
+                evaluate_step_gate(ctx.hub, ctx.caller, ctx.run, step, gate_iteration, &args).await
+            {
+                let result = (stopped, 0);
+                let cp = StepCheckpoint {
+                    token: ctx.token,
+                    idx,
+                    step,
+                    iteration,
+                    result: &result,
+                    next_step: idx as i64,
+                    attempt_id: None,
+                };
+                if !checkpoint(ctx.hub, ctx.caller, ctx.run, &cp).await? {
+                    return Ok(InstanceResult::Halt(InstanceHalt::LeaseLost));
+                }
+                return Ok(match result.0 {
+                    Outcome::Pending { approval_id, error } => InstanceResult::Halt(InstanceHalt::Pending {
+                        approval_id,
+                        step_name: step.name.clone(),
+                        error,
+                    }),
+                    Outcome::Denied { code, error } => {
+                        InstanceResult::Halt(InstanceHalt::Denied { code, error })
+                    }
+                    Outcome::Failed(e) | Outcome::Indeterminate(e) => InstanceResult::Failed(e),
+                    Outcome::Done(v) => InstanceResult::Done(v),
+                });
+            }
+
+            // Tx 1: write-ahead attempt row (lease-fenced, superseding any
+            // prior Case A attempt atomically).
+            let (org, rid, tok, deadline) =
+                (ctx.run.org_id.clone(), ctx.run.run_id.clone(), ctx.token.to_string(), lease_deadline());
+            let (sname, tname, key_copy, digest_copy) =
+                (step.name.clone(), tool_name.to_string(), idem_key.clone(), args_digest.clone());
+            let began = ctx
+                .hub
+                .db()
+                .write_async(move |tx| {
+                    store::begin_step_attempt(
+                        tx,
+                        &BeginAttempt {
+                            org_id: &org,
+                            run_id: &rid,
+                            lease_token: &tok,
+                            lease_expires_at: &deadline,
+                            step_name: &sname,
+                            iteration,
+                            tool: &tname,
+                            idempotency_key: key_copy.as_deref(),
+                            args_digest: &digest_copy,
+                            supersede_attempt_id: supersede_id,
+                        },
+                    )
+                })
+                .await?;
+            let Some(aid) = began else {
+                return Ok(InstanceResult::Halt(InstanceHalt::LeaseLost));
+            };
+
+            // Execute the tool call, then settle in Tx 2 below.
+            let res = run_mutating_call(ctx.hub, ctx.caller, tool_name, final_args).await;
+            (res, Some(aid), true)
+        }
+    };
+
+    // Enforce cumulative run output cap (`MAX_RUN_OUTPUT_BYTES = 8 MiB`, §5b).
+    let mut done_size = 0usize;
+    if let Outcome::Done(ref v) = result.0 {
+        let size = serde_json::to_string(v).map(|s| s.len()).unwrap_or(usize::MAX);
+        if cumulative_output_bytes.saturating_add(size) > MAX_RUN_OUTPUT_BYTES {
+            let msg = format!(
+                "step {:?} output ({size} bytes) exceeds the {MAX_RUN_OUTPUT_BYTES}-byte cumulative run output limit",
+                step.name
+            );
+            result.0 = if is_mutating { Outcome::Indeterminate(msg) } else { Outcome::Failed(msg) };
+        } else {
+            done_size = size;
+        }
+    }
+
+    let next_step = if matches!(result.0, Outcome::Done(_)) { next_step_on_done } else { idx as i64 };
+    let cp =
+        StepCheckpoint { token: ctx.token, idx, step, iteration, result: &result, next_step, attempt_id };
+    if !checkpoint(ctx.hub, ctx.caller, ctx.run, &cp).await? {
+        return Ok(InstanceResult::Halt(InstanceHalt::LeaseLost));
+    }
+
+    Ok(match result.0 {
+        Outcome::Done(v) => {
+            *cumulative_output_bytes = cumulative_output_bytes.saturating_add(done_size);
+            InstanceResult::Done(v)
+        }
+        Outcome::Pending { approval_id, error } => {
+            InstanceResult::Halt(InstanceHalt::Pending { approval_id, step_name: step.name.clone(), error })
+        }
+        Outcome::Denied { code, error } => InstanceResult::Halt(InstanceHalt::Denied { code, error }),
+        Outcome::Failed(e) => InstanceResult::Failed(e),
+        Outcome::Indeterminate(e) => InstanceResult::Indeterminate(e),
+    })
 }
 
 async fn run_steps(
@@ -1304,12 +2077,9 @@ async fn run_steps(
     for name in &resume.skips {
         terminals.entry(name.clone()).or_insert(StepTerminal::Skipped);
     }
-    let mut steps_scope = Map::new();
-    for (name, out) in &resume.done_outputs {
-        steps_scope.insert(name.clone(), as_scope_value(out));
-    }
     let mut scope =
-        json!({ "inputs": Value::Object(run.inputs.clone()), "steps": Value::Object(steps_scope) });
+        json!({ "inputs": Value::Object(run.inputs.clone()), "steps": Value::Object(resume.steps_scope) });
+    let mut cumulative_output_bytes = resume.output_bytes;
 
     let mut final_status = "done";
     let mut code = None;
@@ -1336,274 +2106,412 @@ async fn run_steps(
         }
     }
 
+    let exec_ctx = ExecCtx { hub, caller, run, token, latest_by_iter: &resume.latest_by_iter };
+
+    macro_rules! apply_halt {
+        ($halt:expr) => {
+            match $halt {
+                InstanceHalt::LeaseLost => return lease_lost_report(hub, run, def).await,
+                InstanceHalt::Pending { approval_id: id, step_name: sname, error: e } => {
+                    final_status = "pending-approval";
+                    approval_id = Some(id);
+                    pending_step = Some(sname);
+                    error = Some(e);
+                }
+                InstanceHalt::Denied { code: c, error: e } => {
+                    final_status = "denied";
+                    code = Some(c);
+                    error = Some(e);
+                }
+                InstanceHalt::OutcomeUnknown { error: e } => {
+                    final_status = "indeterminate";
+                    code = Some("step_outcome_unknown".into());
+                    error = Some(e);
+                }
+            }
+        };
+    }
+
     if !stop_immediately {
-        loop {
+        'run: loop {
             if !drain_skips(hub, caller, run, def, token, &mut terminals).await? {
                 return lease_lost_report(hub, run, def).await;
             }
             let Some(idx) = next_ready(def, &terminals) else { break };
             let step = &def.steps[idx];
-            let args = match substitute(&step.args, &scope) {
-                Ok(a) => a,
-                Err(e) => {
-                    let result = (Outcome::Failed(e.to_string()), 0);
-                    let cp = StepCheckpoint {
-                        token,
-                        idx,
-                        step,
-                        result: &result,
-                        next_step: idx as i64,
-                        attempt_id: None,
-                    };
-                    if !checkpoint(hub, caller, run, &cp).await? {
-                        return lease_lost_report(hub, run, def).await;
+
+            let next_step_on_done = next_step_after(def, &terminals, &step.name, StepTerminal::Done);
+
+            let Some(repeat) = &step.repeat else {
+                // Non-repeated step (`iteration = 0`, no iteration field on approval payload).
+                match execute_step_instance(
+                    &exec_ctx,
+                    idx,
+                    step,
+                    0,
+                    None,
+                    &scope,
+                    next_step_on_done,
+                    &mut cumulative_output_bytes,
+                )
+                .await?
+                {
+                    InstanceResult::Done(v) => {
+                        scope["steps"][&step.name] = as_scope_value(&v);
+                        terminals.insert(step.name.clone(), StepTerminal::Done);
                     }
-                    if step.continues_on_failure() {
-                        terminals.insert(step.name.clone(), StepTerminal::Failed);
-                        if final_status == "done" {
+                    InstanceResult::Failed(e) => {
+                        if step.continues_on_failure() {
+                            terminals.insert(step.name.clone(), StepTerminal::Failed);
+                            if final_status == "done" {
+                                final_status = "failed";
+                                error = Some(e);
+                            }
+                        } else {
                             final_status = "failed";
-                            error = Some(e.to_string());
+                            error = Some(e);
+                            break 'run;
                         }
-                        continue;
                     }
-                    final_status = "failed";
-                    error = Some(e.to_string());
-                    break;
+                    InstanceResult::Indeterminate(e) => {
+                        if step.continues_on_failure() {
+                            terminals.insert(step.name.clone(), StepTerminal::Failed);
+                            if final_status == "done" {
+                                final_status = "indeterminate";
+                                error = Some(e);
+                            }
+                        } else {
+                            final_status = "indeterminate";
+                            error = Some(e);
+                            break 'run;
+                        }
+                    }
+                    InstanceResult::Halt(h) => {
+                        apply_halt!(h);
+                        break 'run;
+                    }
                 }
+                continue;
             };
 
-            let tool_meta = step.tool.as_deref().map(|t| {
-                let def = registry().get(t);
-                let read_only = def.is_some_and(|d| d.read_only);
-                let idempotency_arg = def.and_then(|d| d.idempotency_arg);
-                (t, read_only, idempotency_arg)
-            });
-
-            let (result, attempt_id) = match tool_meta {
-                // Local step or read-only tool: no write-ahead attempt row.
-                None | Some((_, true, _)) => (run_non_mutating(hub, caller, run, step, args).await, None),
-                // State-changing tool: two-transaction lease-fenced G4 protocol.
-                Some((tool_name, false, idempotency_arg)) => {
-                    let (final_args, idem_key) =
-                        prepare_step_args(args.clone(), idempotency_arg, &run.run_id, &step.name, 0);
-                    let args_digest = sha256_hex(&ua_core::canonical::to_string(&final_args));
-                    let (org, rid, sname) = (run.org_id.clone(), run.run_id.clone(), step.name.clone());
-                    let open =
-                        hub.db().read_async(move |c| store::open_attempt(c, &org, &rid, &sname, 0)).await?;
-
-                    let supersede_id = match open {
-                        None => None,
-                        Some(att)
-                            if idempotency_arg.is_some()
-                                && att.status != "outcome_unknown"
-                                && idem_key.is_some()
-                                && att.idempotency_key == idem_key
-                                && att.args_digest == args_digest =>
-                        {
-                            // Case A: deterministic replay with identical key & args.
-                            Some(att.id)
-                        }
-                        Some(att) => {
-                            // Case B: non-idempotent tool, mismatched args_digest,
-                            // or already `outcome_unknown` — fail closed until
-                            // explicitly reconciled via `workflow_step_reconcile`.
-                            let reason = if att.status == "started" {
-                                let msg = if idempotency_arg.is_some() && att.args_digest != args_digest {
-                                    format!(
-                                        "step_outcome_unknown: prior attempt of {tool_name} did not settle and \
-                                     its arguments changed before resume; verify its effects and call \
-                                     workflow_step_reconcile before resuming"
-                                    )
-                                } else {
-                                    format!(
-                                        "step_outcome_unknown: prior attempt of {tool_name} did not settle \
-                                     before crash or lease expiry; verify its effects and call \
-                                     workflow_step_reconcile before resuming"
-                                    )
-                                };
-                                let (org, rid, tok, deadline) = (
-                                    run.org_id.clone(),
-                                    run.run_id.clone(),
-                                    token.to_string(),
-                                    lease_deadline(),
-                                );
-                                let (sname, tname, label, err_copy) = (
-                                    step.name.clone(),
-                                    tool_name.to_string(),
-                                    caller.label.clone(),
-                                    msg.clone(),
-                                );
-                                let marked = hub
-                                    .db()
-                                    .write_async(move |tx| {
-                                        store::mark_attempt_outcome_unknown(
-                                            tx,
-                                            &MarkOutcomeUnknown {
-                                                org_id: &org,
-                                                run_id: &rid,
-                                                lease_token: &tok,
-                                                lease_expires_at: &deadline,
-                                                next_step: idx as i64,
-                                                step_index: idx as i64,
-                                                step_name: &sname,
-                                                iteration: 0,
-                                                tool: &tname,
-                                                attempts: att.attempt,
-                                                attempt_id: att.id,
-                                                error: &err_copy,
-                                                originator: &label,
-                                            },
-                                        )
-                                    })
-                                    .await?;
-                                if !marked {
-                                    return lease_lost_report(hub, run, def).await;
-                                }
-                                msg
-                            } else {
-                                resume.latest.get(&step.name).and_then(|cp| cp.error.clone()).unwrap_or_else(
-                                    || {
-                                        format!(
-                                            "step_outcome_unknown: step {:?} ({tool_name}) has an unresolved \
-                                         {:?} attempt; call workflow_step_reconcile before resuming",
-                                            step.name, att.status
-                                        )
-                                    },
-                                )
-                            };
-                            final_status = "indeterminate";
-                            code = Some("step_outcome_unknown".into());
-                            error = Some(reason);
-                            break;
-                        }
-                    };
-
-                    // Approval gate runs BEFORE Tx 1 so pending/denied gates never
-                    // create an `outcome_unknown` blocker, and Case A replay after
-                    // a consumed one-time pass parks a fresh approval.
-                    if let Some(stopped) = evaluate_step_gate(hub, caller, run, step, &args).await {
-                        let result = (stopped, 0);
+            // Repeated step (`repeat.over` or `repeat.until`, §5b).
+            if let Some(over_expr) = &repeat.over {
+                let resolved = substitute(&Value::String(over_expr.clone()), &scope);
+                let items = match resolved {
+                    Ok(Value::Array(arr)) if arr.len() <= repeat.max_iterations as usize => arr,
+                    Ok(Value::Array(arr)) => {
+                        let msg = format!(
+                            "step {:?}: repeat.over resolved to {} items, exceeding max_iterations ({})",
+                            step.name,
+                            arr.len(),
+                            repeat.max_iterations
+                        );
+                        let res = (Outcome::Failed(msg.clone()), 0);
                         let cp = StepCheckpoint {
                             token,
                             idx,
                             step,
-                            result: &result,
+                            iteration: 0,
+                            result: &res,
                             next_step: idx as i64,
                             attempt_id: None,
                         };
                         if !checkpoint(hub, caller, run, &cp).await? {
                             return lease_lost_report(hub, run, def).await;
                         }
-                        match result.0 {
-                            Outcome::Pending { approval_id: id, error: e } => {
-                                final_status = "pending-approval";
-                                approval_id = Some(id);
-                                pending_step = Some(step.name.clone());
-                                error = Some(e);
-                            }
-                            Outcome::Denied { code: c, error: e } => {
-                                final_status = "denied";
-                                code = Some(c);
-                                error = Some(e);
-                            }
-                            Outcome::Failed(e) | Outcome::Indeterminate(e) => {
+                        if step.continues_on_failure() {
+                            scope["steps"][&step.name] = empty_repeat_scope();
+                            terminals.insert(step.name.clone(), StepTerminal::Failed);
+                            if final_status == "done" {
                                 final_status = "failed";
-                                error = Some(e);
+                                error = Some(msg);
                             }
-                            Outcome::Done(_) => {}
+                            continue 'run;
                         }
-                        break;
+                        final_status = "failed";
+                        error = Some(msg);
+                        break 'run;
                     }
+                    Ok(_) => {
+                        let msg = format!("step {:?}: repeat.over must resolve to a JSON array", step.name);
+                        let res = (Outcome::Failed(msg.clone()), 0);
+                        let cp = StepCheckpoint {
+                            token,
+                            idx,
+                            step,
+                            iteration: 0,
+                            result: &res,
+                            next_step: idx as i64,
+                            attempt_id: None,
+                        };
+                        if !checkpoint(hub, caller, run, &cp).await? {
+                            return lease_lost_report(hub, run, def).await;
+                        }
+                        if step.continues_on_failure() {
+                            scope["steps"][&step.name] = empty_repeat_scope();
+                            terminals.insert(step.name.clone(), StepTerminal::Failed);
+                            if final_status == "done" {
+                                final_status = "failed";
+                                error = Some(msg);
+                            }
+                            continue 'run;
+                        }
+                        final_status = "failed";
+                        error = Some(msg);
+                        break 'run;
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let res = (Outcome::Failed(msg.clone()), 0);
+                        let cp = StepCheckpoint {
+                            token,
+                            idx,
+                            step,
+                            iteration: 0,
+                            result: &res,
+                            next_step: idx as i64,
+                            attempt_id: None,
+                        };
+                        if !checkpoint(hub, caller, run, &cp).await? {
+                            return lease_lost_report(hub, run, def).await;
+                        }
+                        if step.continues_on_failure() {
+                            scope["steps"][&step.name] = empty_repeat_scope();
+                            terminals.insert(step.name.clone(), StepTerminal::Failed);
+                            if final_status == "done" {
+                                final_status = "failed";
+                                error = Some(msg);
+                            }
+                            continue 'run;
+                        }
+                        final_status = "failed";
+                        error = Some(msg);
+                        break 'run;
+                    }
+                };
 
-                    // Tx 1: write-ahead attempt row (lease-fenced, superseding any
-                    // prior Case A attempt atomically).
+                if items.is_empty() {
                     let (org, rid, tok, deadline) =
                         (run.org_id.clone(), run.run_id.clone(), token.to_string(), lease_deadline());
-                    let (sname, tname, key_copy, digest_copy) =
-                        (step.name.clone(), tool_name.to_string(), idem_key.clone(), args_digest.clone());
-                    let began = hub
+                    let (sname, label) = (step.name.clone(), caller.label.clone());
+                    let recorded = hub
                         .db()
                         .write_async(move |tx| {
-                            store::begin_step_attempt(
+                            store::record_skip(
                                 tx,
-                                &BeginAttempt {
+                                &RecordSkip {
                                     org_id: &org,
                                     run_id: &rid,
                                     lease_token: &tok,
                                     lease_expires_at: &deadline,
                                     step_name: &sname,
                                     iteration: 0,
-                                    tool: &tname,
-                                    idempotency_key: key_copy.as_deref(),
-                                    args_digest: &digest_copy,
-                                    supersede_attempt_id: supersede_id,
+                                    reason: "repeat_stop",
+                                    originator: &label,
                                 },
                             )
                         })
                         .await?;
-                    let Some(aid) = began else {
+                    if !recorded {
                         return lease_lost_report(hub, run, def).await;
-                    };
-
-                    // Execute the tool call, then settle in Tx 2 below.
-                    let res = run_mutating_call(hub, caller, tool_name, final_args).await;
-                    (res, Some(aid))
+                    }
+                    scope["steps"][&step.name] = empty_repeat_scope();
+                    terminals.insert(step.name.clone(), StepTerminal::Skipped);
+                    continue 'run;
                 }
-            };
 
-            let next_step = if matches!(result.0, Outcome::Done(_)) {
-                let mut after = terminals.clone();
-                after.insert(step.name.clone(), StepTerminal::Done);
-                next_ready(def, &after).map_or(def.steps.len() as i64, |i| i as i64)
-            } else {
-                idx as i64
-            };
-            let cp = StepCheckpoint { token, idx, step, result: &result, next_step, attempt_id };
-            if !checkpoint(hub, caller, run, &cp).await? {
-                return lease_lost_report(hub, run, def).await;
-            }
-            match result.0 {
-                Outcome::Done(v) => {
-                    scope["steps"][&step.name] = as_scope_value(&v);
+                let mut iterations = Vec::with_capacity(items.len());
+                let mut failed_iterations = Vec::new();
+                let mut first_err: Option<String> = None;
+                let mut stopped_early = false;
+
+                for (k, item) in items.iter().enumerate() {
+                    let key = (step.name.clone(), k as i64);
+                    if let Some(cp) = resume.latest_by_iter.get(&key)
+                        && cp.status == "done"
+                    {
+                        iterations.push(cp.output.clone().unwrap_or(Value::Null));
+                        continue;
+                    }
+                    if let Some(note) = resume.reconciled_failed.get(&key) {
+                        if repeat.continues_on_iteration_failure() {
+                            iterations.push(Value::Null);
+                            failed_iterations.push(k);
+                            first_err.get_or_insert_with(|| note.clone());
+                            continue;
+                        }
+                        first_err = Some(note.clone());
+                        stopped_early = true;
+                        break;
+                    }
+                    if repeat.continues_on_iteration_failure()
+                        && let Some(cp) = resume.latest_by_iter.get(&key)
+                        && cp.status == "failed"
+                    {
+                        iterations.push(Value::Null);
+                        failed_iterations.push(k);
+                        first_err.get_or_insert_with(|| {
+                            cp.error.clone().unwrap_or_else(|| format!("iteration {k} failed"))
+                        });
+                        continue;
+                    }
+
+                    scope["loop"] = json!({ "index": k, "item": item });
+                    let iter_res = execute_step_instance(
+                        &exec_ctx,
+                        idx,
+                        step,
+                        k as i64,
+                        Some(k as i64),
+                        &scope,
+                        idx as i64,
+                        &mut cumulative_output_bytes,
+                    )
+                    .await?;
+                    if let Some(obj) = scope.as_object_mut() {
+                        obj.remove("loop");
+                    }
+
+                    match iter_res {
+                        InstanceResult::Done(v) => iterations.push(v),
+                        InstanceResult::Failed(e) => {
+                            if repeat.continues_on_iteration_failure() {
+                                iterations.push(Value::Null);
+                                failed_iterations.push(k);
+                                first_err.get_or_insert(e);
+                            } else {
+                                first_err = Some(e);
+                                stopped_early = true;
+                                break;
+                            }
+                        }
+                        InstanceResult::Indeterminate(e) => {
+                            // `indeterminate` ALWAYS halts the step and run immediately (§5b).
+                            final_status = "indeterminate";
+                            error = Some(e);
+                            break 'run;
+                        }
+                        InstanceResult::Halt(h) => {
+                            apply_halt!(h);
+                            break 'run;
+                        }
+                    }
+                }
+
+                scope["steps"][&step.name] = repeat_scope_value(&iterations, &failed_iterations);
+                if !stopped_early && failed_iterations.is_empty() {
                     terminals.insert(step.name.clone(), StepTerminal::Done);
-                }
-                Outcome::Pending { approval_id: id, error: e } => {
-                    final_status = "pending-approval";
-                    approval_id = Some(id);
-                    pending_step = Some(step.name.clone());
-                    error = Some(e);
-                    break;
-                }
-                Outcome::Denied { code: c, error: e } => {
-                    final_status = "denied";
-                    code = Some(c);
-                    error = Some(e);
-                    break;
-                }
-                Outcome::Failed(e) => {
+                } else {
+                    let msg = first_err.unwrap_or_else(|| format!("step {:?} failed", step.name));
                     if step.continues_on_failure() {
                         terminals.insert(step.name.clone(), StepTerminal::Failed);
                         if final_status == "done" {
                             final_status = "failed";
-                            error = Some(e);
+                            error = Some(msg);
                         }
                     } else {
                         final_status = "failed";
-                        error = Some(e);
-                        break;
+                        error = Some(msg);
+                        break 'run;
                     }
                 }
-                Outcome::Indeterminate(e) => {
+            } else if let Some(until) = &repeat.until {
+                let mut iterations = Vec::new();
+                let mut converged = false;
+                let mut iter_err: Option<String> = None;
+
+                for k in 0..repeat.max_iterations as usize {
+                    let key = (step.name.clone(), k as i64);
+                    if let Some(cp) = resume.latest_by_iter.get(&key)
+                        && cp.status == "done"
+                    {
+                        let v = cp.output.clone().unwrap_or(Value::Null);
+                        let matched = until_matches(&v, until);
+                        iterations.push(v);
+                        if matched {
+                            converged = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if let Some(note) = resume.reconciled_failed.get(&key) {
+                        iter_err = Some(note.clone());
+                        break;
+                    }
+
+                    let prev_val = iterations.last().cloned().unwrap_or(Value::Null);
+                    scope["loop"] = json!({ "index": k, "prev": prev_val });
+                    let iter_res = execute_step_instance(
+                        &exec_ctx,
+                        idx,
+                        step,
+                        k as i64,
+                        Some(k as i64),
+                        &scope,
+                        idx as i64,
+                        &mut cumulative_output_bytes,
+                    )
+                    .await?;
+                    if let Some(obj) = scope.as_object_mut() {
+                        obj.remove("loop");
+                    }
+
+                    match iter_res {
+                        InstanceResult::Done(v) => {
+                            let matched = until_matches(&v, until);
+                            iterations.push(v);
+                            if matched {
+                                converged = true;
+                                break;
+                            }
+                        }
+                        InstanceResult::Failed(e) => {
+                            iter_err = Some(e);
+                            break;
+                        }
+                        InstanceResult::Indeterminate(e) => {
+                            // `indeterminate` ALWAYS halts the step and run immediately (§5b).
+                            final_status = "indeterminate";
+                            error = Some(e);
+                            break 'run;
+                        }
+                        InstanceResult::Halt(h) => {
+                            apply_halt!(h);
+                            break 'run;
+                        }
+                    }
+                }
+
+                scope["steps"][&step.name] = repeat_scope_value(&iterations, &[]);
+                if let Some(msg) = iter_err {
                     if step.continues_on_failure() {
                         terminals.insert(step.name.clone(), StepTerminal::Failed);
                         if final_status == "done" {
-                            final_status = "indeterminate";
-                            error = Some(e);
+                            final_status = "failed";
+                            error = Some(msg);
                         }
                     } else {
-                        final_status = "indeterminate";
-                        error = Some(e);
-                        break;
+                        final_status = "failed";
+                        error = Some(msg);
+                        break 'run;
+                    }
+                } else if converged || repeat.done_on_exhausted() {
+                    terminals.insert(step.name.clone(), StepTerminal::Done);
+                } else {
+                    let msg = format!(
+                        "step {:?} exhausted max_iterations ({}) without matching until ({} == {})",
+                        step.name, repeat.max_iterations, until.field, until.equals
+                    );
+                    if step.continues_on_failure() {
+                        terminals.insert(step.name.clone(), StepTerminal::Failed);
+                        if final_status == "done" {
+                            final_status = "failed";
+                            error = Some(msg);
+                        }
+                    } else {
+                        final_status = "failed";
+                        error = Some(msg);
+                        break 'run;
                     }
                 }
             }
@@ -1860,7 +2768,7 @@ steps:
         assert_eq!(before, after);
 
         // The step itself refuses too, should a future path skip `execute`.
-        let (outcome, _) = run_non_mutating(&hub, &caller, &run, &def.steps[0], json!({})).await;
+        let (outcome, _) = run_non_mutating(&hub, &caller, &run, &def.steps[0], None, json!({})).await;
         let Outcome::Failed(m) = outcome else { panic!("the step should fail") };
         assert!(m.contains("refusing to run it"), "{m}");
         assert_eq!(count("SELECT COUNT(*) FROM approvals").unwrap(), 0);
@@ -1947,5 +2855,240 @@ steps:
         // If the OTHER direct need (`a != when.step`) failed, propagation wins before `when`.
         t.insert("a".into(), StepTerminal::Failed);
         assert_eq!(decide_step(&def, 6, &t), StepDecision::Skip("need_failed"));
+    }
+
+    #[test]
+    fn next_step_after_accounts_for_newly_decidable_skips() {
+        let yaml = r#"
+steps:
+  - { name: check, tool: task_list, on_failure: continue }
+  - { name: on_fail, tool: task_list, needs: [check], when: { step: check, is: failed } }
+  - { name: after_skip, tool: task_list, needs: [on_fail], when: { step: on_fail, is: skipped } }
+"#;
+        let def = parse_definition("ns", yaml).unwrap();
+        let terminals = BTreeMap::new();
+        // When `check` finishes `done`, `on_fail` becomes decidably skipped (`condition`),
+        // which unlocks `after_skip` (index 2) — so `next_step` must be 2, not 3 (done).
+        assert_eq!(next_step_after(&def, &terminals, "check", StepTerminal::Done), 2);
+    }
+
+    #[test]
+    fn repeat_validation_bounds_idempotency_guard_and_digest_stability() {
+        let base_over = r#"
+inputs: [items]
+steps:
+  - name: work
+    tool: task_add
+    repeat:
+      max_iterations: 4
+      over: "{{ inputs.items }}"
+    args:
+      title: "item-{{ loop.index }}-{{ loop.item }}"
+"#;
+        let d_over = parse_definition("rep-over", base_over).unwrap();
+        let with_stop = base_over.replace(
+            "      over: \"{{ inputs.items }}\"\n",
+            "      over: \"{{ inputs.items }}\"\n      on_iteration_failure: stop\n",
+        );
+        let d_stop = parse_definition("rep-over", &with_stop).unwrap();
+        assert_eq!(d_over.digest(), d_stop.digest(), "default on_iteration_failure: stop must normalize out");
+        let with_cont = with_stop.replace("on_iteration_failure: stop", "on_iteration_failure: continue");
+        let d_cont = parse_definition("rep-over", &with_cont).unwrap();
+        assert_ne!(d_over.digest(), d_cont.digest(), "non-default on_iteration_failure must alter digest");
+
+        // `until` default normalization (`on_exhausted: fail` -> None) vs `done`.
+        let base_until = r#"
+steps:
+  - name: poll
+    tool: task_list
+    repeat:
+      max_iterations: 3
+      until: { field: "count", equals: 0 }
+    args: {}
+"#;
+        let d_until = parse_definition("rep-until", base_until).unwrap();
+        let with_fail = base_until.replace(
+            "      until: { field: \"count\", equals: 0 }\n",
+            "      until: { field: \"count\", equals: 0 }\n      on_exhausted: fail\n",
+        );
+        assert_eq!(d_until.digest(), parse_definition("rep-until", &with_fail).unwrap().digest());
+        let with_done = with_fail.replace("on_exhausted: fail", "on_exhausted: done");
+        assert_ne!(d_until.digest(), parse_definition("rep-until", &with_done).unwrap().digest());
+
+        // Bounds: 0 and 17 refused.
+        assert!(parse_definition("r", &base_over.replace("max_iterations: 4", "max_iterations: 0")).is_err());
+        assert!(
+            parse_definition("r", &base_over.replace("max_iterations: 4", "max_iterations: 17")).is_err()
+        );
+
+        // Mutual exclusion: both or neither refused.
+        let both = base_over.replace(
+            "      over: \"{{ inputs.items }}\"\n",
+            "      over: \"{{ inputs.items }}\"\n      until: { field: \"ok\", equals: true }\n",
+        );
+        assert!(parse_definition("r", &both).is_err());
+        let neither = base_over.replace("      over: \"{{ inputs.items }}\"\n", "");
+        assert!(parse_definition("r", &neither).is_err());
+
+        // Cross-mode options refused.
+        let bad_iter_fail = base_until.replace(
+            "      until: { field: \"count\", equals: 0 }\n",
+            "      until: { field: \"count\", equals: 0 }\n      on_iteration_failure: continue\n",
+        );
+        assert!(parse_definition("r", &bad_iter_fail).is_err());
+        let bad_exhaust = base_over.replace(
+            "      over: \"{{ inputs.items }}\"\n",
+            "      over: \"{{ inputs.items }}\"\n      on_exhausted: done\n",
+        );
+        assert!(parse_definition("r", &bad_exhaust).is_err());
+
+        // Non-scalar `until.equals` refused.
+        let non_scalar = base_until.replace("equals: 0", "equals: [1, 2]");
+        assert!(parse_definition("r", &non_scalar).is_err());
+
+        // Explicit idempotency_key without `{{ loop.index }}` refused; with `{{ loop.index }}` accepted.
+        let fixed_key = base_over.replace(
+            "      title: \"item-{{ loop.index }}-{{ loop.item }}\"\n",
+            "      title: \"item-{{ loop.item }}\"\n      idempotency_key: \"fixed-key\"\n",
+        );
+        assert!(parse_definition("r", &fixed_key).unwrap_err().to_string().contains("loop.index"));
+        let indexed_key = fixed_key.replace("fixed-key", "key-{{ loop.index }}");
+        parse_definition("r", &indexed_key).unwrap();
+
+        // Loop placeholder mode restrictions.
+        let prev_in_over = base_over.replace("{{ loop.item }}", "{{ loop.prev }}");
+        assert!(parse_definition("r", &prev_in_over).is_err());
+        let item_in_until = base_until.replace("args: {}", "args: { status: \"{{ loop.item }}\" }");
+        assert!(parse_definition("r", &item_in_until).is_err());
+        let loop_without_repeat =
+            "steps:\n  - { name: a, tool: task_add, args: { title: \"{{ loop.index }}\" } }\n";
+        assert!(parse_definition("r", loop_without_repeat).is_err());
+
+        // Static total executions cap: 16 * 16 = 256 OK, 257 refused.
+        let mut cap_yaml = String::from("inputs: [items]\nsteps:\n");
+        for i in 0..16 {
+            cap_yaml.push_str(&format!(
+                "  - name: s{i}\n    tool: task_list\n    repeat: {{ max_iterations: 16, over: \"{{{{ inputs.items }}}}\" }}\n"
+            ));
+        }
+        parse_definition("cap", &cap_yaml).unwrap();
+        cap_yaml.push_str("  - { name: extra, tool: task_list }\n");
+        assert!(parse_definition("cap", &cap_yaml).unwrap_err().to_string().contains("256"));
+    }
+
+    #[tokio::test]
+    async fn repeat_per_iteration_approval_never_replays_and_cumulative_output_cap_halts() {
+        use ua_core::{ActorKind, Profile, identity::Transport};
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::in_memory(Config::for_home(dir.path())).unwrap();
+        let caller = Caller {
+            label: "builder-1".into(),
+            kind: ActorKind::Agent,
+            profile: Profile::Developer,
+            enforce_profile: true,
+            session_key: None,
+            transport: Transport::Internal,
+            org_id: ua_core::DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
+        };
+        let op = Caller {
+            label: "owner".into(),
+            kind: ActorKind::Human,
+            profile: Profile::Operator,
+            enforce_profile: true,
+            session_key: None,
+            transport: Transport::Http,
+            org_id: ua_core::DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
+        };
+
+        // 1. Per-iteration approval binding: identical substituted args on iter 0 and iter 1
+        //    still require a distinct approval for iter 1 (no cross-iteration replay).
+        let mut gated_step = StepDef::local("gated_loop", json!({ "fixed": "same-args" })).gated("merge");
+        gated_step.repeat = Some(RepeatDef {
+            max_iterations: 2,
+            over: Some("{{ inputs.items }}".into()),
+            until: None,
+            on_iteration_failure: None,
+            on_exhausted: None,
+        });
+        let def = Definition {
+            name: "gated-repeat".into(),
+            description: None,
+            inputs: vec!["items".into()],
+            steps: vec![gated_step],
+        };
+        let mut inputs = Map::new();
+        inputs.insert("items".into(), json!(["a", "b"]));
+        let run_id = new_run_id();
+        create_run(&hub, &caller, ua_core::DEFAULT_ORG, &run_id, "workflow", &def, &inputs, None)
+            .await
+            .unwrap();
+        let load = || {
+            let rid = run_id.clone();
+            hub.db().read(move |c| load_run(c, ua_core::DEFAULT_ORG, &rid)).unwrap().unwrap()
+        };
+
+        let r0 = execute(&hub, &caller, &load(), &def).await.unwrap();
+        assert_eq!(r0.status, "pending-approval");
+        let a0 = r0.approval_id.expect("iter 0 approval id");
+        registry()
+            .call(&hub, &op, "approval_resolve", json!({ "id": a0, "decision": "approve" }))
+            .await
+            .unwrap();
+
+        let r1 = execute(&hub, &caller, &load(), &def).await.unwrap();
+        assert_eq!(r1.status, "pending-approval", "iter 0 approval must never authorize iter 1");
+        let a1 = r1.approval_id.expect("iter 1 approval id");
+        assert_ne!(a0, a1, "iter 1 must park its own distinct approval bound to iteration=1");
+        registry()
+            .call(&hub, &op, "approval_resolve", json!({ "id": a1, "decision": "approve" }))
+            .await
+            .unwrap();
+
+        let r2 = execute(&hub, &caller, &load(), &def).await.unwrap();
+        assert_eq!(r2.status, "done");
+        assert_eq!(r2.outputs["gated_loop"]["count"], 2);
+
+        // 2. Cumulative 8 MiB run output cap (`MAX_RUN_OUTPUT_BYTES`): 960 KiB per iteration
+        //    passes single-step 1 MiB cap for 8 iterations (~7.5 MiB), then fails on iteration 8.
+        let chunk = "x".repeat(960 * 1024);
+        let mut big_step = StepDef::local("big", json!({ "blob": "{{ inputs.chunk }}" }));
+        big_step.repeat = Some(RepeatDef {
+            max_iterations: 10,
+            over: Some("{{ inputs.slots }}".into()),
+            until: None,
+            on_iteration_failure: None,
+            on_exhausted: None,
+        });
+        let big_def = Definition {
+            name: "big-repeat".into(),
+            description: None,
+            inputs: vec!["chunk".into(), "slots".into()],
+            steps: vec![big_step],
+        };
+        let mut big_inputs = Map::new();
+        big_inputs.insert("chunk".into(), json!(chunk));
+        big_inputs.insert("slots".into(), json!([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]));
+        let big_rid = new_run_id();
+        create_run(&hub, &caller, ua_core::DEFAULT_ORG, &big_rid, "workflow", &big_def, &big_inputs, None)
+            .await
+            .unwrap();
+        let big_run = hub
+            .db()
+            .read({
+                let rid = big_rid.clone();
+                move |c| load_run(c, ua_core::DEFAULT_ORG, &rid)
+            })
+            .unwrap()
+            .unwrap();
+        let big_rep = execute(&hub, &caller, &big_run, &big_def).await.unwrap();
+        assert_eq!(big_rep.status, "failed");
+        assert!(
+            big_rep.error.as_deref().unwrap_or_default().contains("cumulative run output limit"),
+            "{big_rep:?}"
+        );
     }
 }

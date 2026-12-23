@@ -140,7 +140,7 @@ can be better than at-most-once or at-least-once.
 | Wake text typed into a session | at most once per offer | `wake.rs` `reserve_attempt` |
 | Routine workflow | at most once per fire | `routines.rs` `run_fire_workflow`, `reconcile_fires` |
 | Workflow step, read-only | at least once | up to 3 retries |
-| Workflow step, state-changing | once per pass; **at least once across a crash**, see gap G4 | `workflows/engine.rs` `run_one` |
+| Workflow step, state-changing | at most once per idempotent tool (deterministic replay); non-idempotent blocks with `step_outcome_unknown` until reconciled (L40–L43) | `workflows/engine.rs` `run_steps`, `ua_store::workflows` (`workflow_step_attempts`), `workflows/mod.rs` `workflow_step_reconcile` |
 | GitHub delivery | at least once; its effects are idempotent | `Stale::Redeliver` |
 | Slack command | at most once | `Stale::Duplicate` |
 
@@ -300,21 +300,20 @@ Each is proved by the named test, which CI runs.
 | L37 | A supervisor whose run is over, or at a newer fence, stops its child | `dispatch::a_run_that_reported_itself_over_has_its_process_stopped`, `dispatch::a_supervisor_that_lost_its_run_stops_the_child` |
 | L38 | A lease renewed during a sweep wins | `dispatch::a_lease_renewed_during_the_sweep_wins` |
 | L39 | A fire whose start was not recorded runs once, at the next start | `workflows::a_fire_whose_start_was_not_recorded_runs_once_at_the_next_start` |
+| **Workflow state-changing steps (G4)** | | |
+| L40 | A non-idempotent state-changing workflow step interrupted by crash or lease loss, or settled `indeterminate`, blocks resume with `step_outcome_unknown` and never auto-replays | `dispatch_leases::g4_state_changing_step_never_runs_twice_after_lease_loss`, `dispatch_leases::l40_non_idempotent_crash_or_indeterminate_blocks_resume_until_reconciled` |
+| L41 | `workflow_step_reconcile` (`done`/`failed`/`not_run`) enforces owner/operator authority, refuses live leases and foreign orgs, enforces terminal-failure precedence, and unblocks resume | `dispatch_leases::l41_workflow_step_reconcile_outcomes_authority_and_terminal_precedence`, `dispatch_leases::c3c_slice2_natural_l41_and_l42_terminal_precedence` |
+| L42 | An idempotent state-changing workflow tool (`task_add`, `task_update`, `delegate`, `memory_save`) auto-replays with one effect under its deterministic key, falls back to `step_outcome_unknown` on `args_digest` mismatch, and respects terminal-failure precedence | `dispatch_leases::l42_idempotent_tools_replay_deterministically_and_respect_digest_and_terminal_precedence`, `dispatch_leases::c3c_slice2_natural_l41_and_l42_terminal_precedence` |
+| L43 | A lease-losing workflow executor preserves L30 (zero checkpoints) while leaving the unsettled `started` attempt visible in `workflow_step_attempts`, isolated per organization | `dispatch_leases::l43_lease_loss_leaves_open_started_attempt_and_two_org_isolation` |
 
 ## 11. Known gaps
 
-Behaviour a scheduler must allow for until it is fixed. It has no test here,
-because a test would either fail or fix the wrong behaviour in place.
-
-- **G4. A state-changing workflow step can run twice.** The engine
-  checkpoints a step after it ran, with no record that it started. If the
-  executor stops in between, or one step outlasts the 600 s lease and the
-  owner resumes, the step runs again. Proposed closure design (write-ahead
-  `workflow_step_attempts`, deterministic idempotency-key replay for tools with
-  native same-tx keys, and `outcome_unknown` + `workflow_step_reconcile` for
-  non-idempotent tools) is specified with C3c in
-  [workflow-graph.md](workflow-graph.md#5c-state-changing-step-crash-and-lease-expiry-safety-g4-3208)
-  (`#3208`).
+No open known gaps remain. Gap **G4** (state-changing workflow step
+at-least-once across crash or lease loss) was closed by C3c + G4 Slice 1
+(`#513`, `#3208`) via write-ahead `workflow_step_attempts`, deterministic
+idempotency-key replay, and `workflow_step_reconcile`, and graduated to
+section 10 invariants **L40–L43** (see
+[workflow-graph.md](workflow-graph.md#5c-state-changing-step-crash-and-lease-expiry-safety-g4-3208)).
 
 Limits that are not defects, but that a scheduler must know: a run with no
 harness has no renewal call; a delegation has no lease; a task claim belongs

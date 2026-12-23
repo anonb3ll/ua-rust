@@ -123,6 +123,12 @@ const ALLOWED_READERS: &[AllowedReader] = &[
         reason: "store-level backup and restore chain-tip verification; no tenant caller",
     },
     AllowedReader {
+        path: "ua-store/src/computation.rs",
+        count: 2,
+        kinds: &[ReaderKind::Scoped],
+        reason: "computation receipt and verdict lookups filter org_id = ?1 and agent.computation.* channels",
+    },
+    AllowedReader {
         path: "ua-store/src/evidence_bundle/export.rs",
         count: 5,
         kinds: &[ReaderKind::HubInternal],
@@ -138,9 +144,9 @@ const ALLOWED_READERS: &[AllowedReader] = &[
     },
     AllowedReader {
         path: "ua-store/src/handoff_bindings.rs",
-        count: 1,
+        count: 2,
         kinds: &[ReaderKind::Scoped],
-        reason: "LEFT JOIN event_log driven by message_index filtered by i.org_id",
+        reason: "LEFT JOIN event_log driven by message_index filtered by i.org_id, and the repeat-delivery lookup of agent.github.pr_merged filtered by org_id",
     },
     AllowedReader {
         path: "ua-store/src/identity.rs",
