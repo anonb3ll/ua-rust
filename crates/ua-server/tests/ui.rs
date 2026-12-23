@@ -1073,25 +1073,36 @@ async fn an_approval_request_meets_the_same_identity_checks_as_a_call() {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let policy = dir.join("policy.yaml");
-    // The overlay lowers builder-1 to research, which cannot update tasks.
-    std::fs::write(
-        &policy,
-        "version: 1\nenabled: true\nprofile_defaults:\n  builder-1: research\nrules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n",
-    )
-    .unwrap();
-    let mut cfg = config();
-    cfg.policy_file = Some(policy);
-    cfg.approval_tools = vec!["task_update".into(), "task_add".into()];
-    let (app, _state) = app(cfg);
-    let req = json!({ "tool": "task_update", "payload": { "id": 1, "append_note": "x" } });
-    let resp = send(&app, post_json("/api/approvals/request", Some(BUILDER_TOKEN), req)).await;
+    let overlay = |profile: &str| {
+        let policy = dir.join(format!("{profile}.yaml"));
+        std::fs::write(
+            &policy,
+            format!(
+                "version: 1\nenabled: true\nprofile_defaults:\n  builder-1: {profile}\nrules:\n  - {{name: allow_all, type: tool, tool: \"*\", action: allow}}\n"
+            ),
+        )
+        .unwrap();
+        let mut cfg = config();
+        cfg.policy_file = Some(policy);
+        cfg.approval_tools = vec!["task_delete".into(), "task_add".into()];
+        app(cfg).0
+    };
+    let add = json!({ "tool": "task_add", "payload": { "title": "x" } });
+    // The overlay lowers builder-1 to reviewer, which cannot delete tasks.
+    let reviewer = overlay("reviewer");
+    let req = json!({ "tool": "task_delete", "payload": { "id": 1 } });
+    let resp = send(&reviewer, post_json("/api/approvals/request", Some(BUILDER_TOKEN), req)).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert_eq!(body_json(resp).await["reason_code"], "profile_denied");
-    // Research may still add tasks, so the overlay is what refused above.
-    let req = json!({ "tool": "task_add", "payload": { "title": "x" } });
-    let resp = send(&app, post_json("/api/approvals/request", Some(BUILDER_TOKEN), req)).await;
+    // A reviewer may still add tasks, so the overlay is what refused above.
+    let resp = send(&reviewer, post_json("/api/approvals/request", Some(BUILDER_TOKEN), add.clone())).await;
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    // The route itself needs `approval_pending`, checked under the overlay
+    // too: research does not have it, so it cannot use the route at all.
+    let research = overlay("research");
+    let resp = send(&research, post_json("/api/approvals/request", Some(BUILDER_TOKEN), add)).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(body_text(resp).await.contains("not exposed by the active profile"));
     let _ = std::fs::remove_dir_all(&dir);
 
     // The prod-action check: a revoked agent cannot queue an always-gated call.

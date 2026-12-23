@@ -292,29 +292,37 @@ fn label_ok(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
-fn tool_names() -> Vec<&'static str> {
-    crate::builtin_registry_shared().all().map(|t| t.name).collect()
-}
-
 /// Validate a profile overlay: known labels and profiles, each entry repeats
-/// or lowers the identity's configured default without granting a tool that
-/// default refuses, and at least one identity holding config authority (the
-/// coordinator profile) remains.
+/// or narrows the identity's configured default by exact capability subset
+/// containment, and at least one identity holding `config_revision_manage`
+/// (and `approval_resolve` if previously held) remains (`docs/profiles.md` §3).
 fn validate_overlay(cfg: &Config, overlay: &Value) -> UaResult<Map<String, Value>> {
     let Some(obj) = overlay.as_object() else { return Err(bad("profile overlay must be an object")) };
-    let tools = tool_names();
+    let catalog = ua_core::ProfileCatalog::compile(
+        &cfg.profile_definitions,
+        crate::tool_universe(crate::builtin_registry_shared()),
+    )
+    .map_err(|e| bad(format!("invalid profile_definitions: {e}")))?;
     let mut clean = Map::new();
     for (key, value) in obj {
         if !label_ok(key) {
             return Err(bad(format!("invalid profile identity {key:?}")));
         }
-        let chosen: Profile = value
+        let chosen = value
             .as_str()
             .ok_or_else(|| bad(format!("unknown profile {value} for {key}")))
-            .and_then(|name| Profile::parse_assignable(name).map_err(|e| bad(format!("{e} for {key}"))))?;
-        let code_default: Profile =
-            cfg.profiles.get(key).and_then(|p| p.parse().ok()).unwrap_or(Profile::Developer);
-        if !policy::overlay_allowed(chosen, code_default, tools.iter().copied()) {
+            .and_then(|name| {
+                catalog
+                    .resolve_assignable(name)
+                    .map(|r| r.id.clone())
+                    .map_err(|e| bad(format!("{e} for {key}")))
+            })?;
+        let code_default = cfg
+            .profiles
+            .get(key)
+            .and_then(|p| catalog.resolve_name(p).map(|r| r.id.clone()))
+            .unwrap_or(Profile::Developer);
+        if !policy::overlay_allowed(&catalog, &chosen, &code_default) {
             return Err(UaError::denied(
                 "overlay_escalation",
                 format!(
@@ -325,32 +333,30 @@ fn validate_overlay(cfg: &Config, overlay: &Value) -> UaResult<Map<String, Value
         }
         clean.insert(key.clone(), json!(chosen.as_str()));
     }
-    // A lockout guard, not a grant of authority: the coordinator profile is
-    // the recovery path for config revisions, so an overlay may not demote
-    // every identity configured with it. Legacy profile names count as the
-    // profile they name.
-    let authority = Profile::Coordinator;
-    let holders: Vec<&String> = cfg
-        .profiles
-        .iter()
-        .filter(|(_, p)| p.parse::<Profile>().ok() == Some(authority))
-        .map(|(k, _)| k)
-        .collect();
-    let remaining = holders
-        .iter()
-        .filter(|k| {
-            clean
-                .get(k.as_str())
-                .and_then(Value::as_str)
-                .is_none_or(|p| p.parse::<Profile>().ok() == Some(authority))
-        })
-        .count();
-    if !holders.is_empty() && remaining == 0 {
-        return Err(bad(format!(
-            "profile overlay must leave at least one identity holding config authority (the {authority} profile); \
-             it is the recovery path for config revisions"
-        )));
-    }
+    // Declarative lockout guard (not a grant of authority): keep at least one
+    // configured identity holding `config_revision_manage` (and, if any
+    // configured identity held `approval_resolve`, at least one keeping it).
+    let allows_cap = |raw: &str, tool: &str| catalog.resolve_name(raw).is_some_and(|r| r.allows_tool(tool));
+    let check_lockout = |cap_tool: &str, label_desc: &str| -> UaResult<()> {
+        let holders: Vec<&String> =
+            cfg.profiles.iter().filter(|(_, p)| allows_cap(p, cap_tool)).map(|(k, _)| k).collect();
+        if holders.is_empty() {
+            return Ok(());
+        }
+        let remaining = holders
+            .iter()
+            .filter(|k| clean.get(k.as_str()).and_then(Value::as_str).is_none_or(|p| allows_cap(p, cap_tool)))
+            .count();
+        if remaining == 0 {
+            return Err(bad(format!(
+                "profile overlay must leave at least one identity holding {label_desc} ({cap_tool}); \
+                 it is the recovery path for config revisions"
+            )));
+        }
+        Ok(())
+    };
+    check_lockout("config_revision_manage", "config authority")?;
+    check_lockout("approval_resolve", "approval resolution authority")?;
     Ok(clean)
 }
 

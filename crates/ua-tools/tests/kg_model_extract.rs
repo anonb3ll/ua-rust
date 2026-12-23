@@ -1855,7 +1855,7 @@ async fn dry_run_model_extract_consumes_in_process_hourly_quota() {
     let content = "Billing uses Postgres for invoicing.";
     seed_episode_for_content(&hub, DEFAULT_ORG, "ep-dryrun-1", "org", None, Some("Dry run"), content);
 
-    let ctx = ua_tools::ToolCtx { hub: hub.clone(), caller: dev.clone() };
+    let ctx = ua_tools::ToolCtx { hub: hub.clone(), caller: dev.clone(), resolved_profile: None };
     let stub = StaticExtractor {
         out: RawModelExtraction {
             entities: vec![

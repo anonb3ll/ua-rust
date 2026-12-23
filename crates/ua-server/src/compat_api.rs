@@ -146,8 +146,8 @@ pub(crate) fn object_body(body: &Bytes) -> Result<Map<String, Value>, Box<Respon
     }
 }
 
-fn may(caller: &Caller, tool: &str) -> bool {
-    !caller.enforce_profile || caller.profile.allows_tool(tool)
+fn may(state: &AppState, caller: &Caller, tool: &str) -> bool {
+    state.hub.allows_tool(caller, tool)
 }
 
 /// The one "is this a human approver" rule for the compatibility API: a
@@ -763,7 +763,7 @@ async fn approval_detail(
         ("no", "only a human operator can approve".to_string())
     } else if row.requested_by.as_deref() == Some(caller.label.as_str()) {
         ("no", "the approver must differ from the requester".to_string())
-    } else if caller.enforce_profile && !caller.profile.allows_tool("approval_resolve") {
+    } else if !state.hub.allows_tool(&caller, "approval_resolve") {
         ("no", format!("approval_resolve is not available to profile {}", caller.profile))
     } else {
         ("yes", "you may approve this request".to_string())
@@ -862,7 +862,7 @@ async fn approval_request(
         );
     }
     let caller = caller(&state, &id, &headers);
-    if !may(&caller, "approval_pending") {
+    if !may(&state, &caller, "approval_pending") {
         return err(StatusCode::FORBIDDEN, "approval requests are not exposed by the active profile");
     }
     // An unknown tool reads like one the profile hides, so a profile-bound
@@ -1060,7 +1060,7 @@ async fn capability_catalog(
 ) -> Json<Value> {
     let caller = caller(&state, &id, &headers);
     let mut families: BTreeMap<&str, Vec<&ua_tools::ToolDef>> = BTreeMap::new();
-    for t in state.registry.visible_to(&caller) {
+    for t in state.registry.visible_to(&state.hub, &caller) {
         families.entry(t.family).or_default().push(t);
     }
     let items: Vec<Value> = families

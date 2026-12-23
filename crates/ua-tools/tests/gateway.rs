@@ -34,7 +34,7 @@ async fn profile_filter_and_denial_event() {
     let hub = hub();
     let reg = builtin_registry();
     let dev = agent("builder-1", Profile::Developer);
-    assert!(reg.visible_to(&dev).all(|t| t.name != "approval_resolve"));
+    assert!(reg.visible_to(&hub, &dev).into_iter().all(|t| t.name != "approval_resolve"));
 
     let err =
         reg.call(&hub, &dev, "approval_resolve", json!({"id": 1, "decision": "approve"})).await.unwrap_err();

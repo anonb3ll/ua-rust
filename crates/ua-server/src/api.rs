@@ -137,7 +137,8 @@ async fn list_tools(
     let registry = &state.registry;
     let tools: Vec<Value> = grant::scope(id.grant.clone(), async {
         registry
-            .visible_to(&caller)
+            .visible_to(&state.hub, &caller)
+            .into_iter()
             .map(|t| {
                 json!({
                     "name": t.name,

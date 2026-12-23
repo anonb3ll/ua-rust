@@ -37,7 +37,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -1277,6 +1277,7 @@ async fn write_redacted(
 async fn drain<R: AsyncRead + Unpin>(
     mut r: R,
     sink: Sink,
+    output_bytes: Arc<AtomicU64>,
     tail: Option<Arc<Mutex<Tail>>>,
     usage: Option<Arc<Mutex<crate::families::cost::StreamUsageParser>>>,
     redactor: Arc<LogRedactor>,
@@ -1293,6 +1294,9 @@ async fn drain<R: AsyncRead + Unpin>(
                 break;
             }
             Ok(n) => {
+                // Count raw bytes as soon as read so progress dots or output
+                // without newlines advance `last_output_at` at the next renewal.
+                output_bytes.fetch_add(n as u64, Ordering::Relaxed);
                 pending.extend_from_slice(&chunk[..n]);
                 if let Some(last_nl) = pending.iter().rposition(|&b| b == b'\n') {
                     let ready: Vec<u8> = pending.drain(..=last_nl).collect();
@@ -1327,22 +1331,28 @@ enum Renewal {
     Lost,
 }
 
-/// Renew the lease of `run_id` at `fence`, or say why no row matched.
+/// Renew the lease of `run_id` at `fence`, stamping `last_output_at` in the
+/// same UPDATE whenever child stdout/stderr bytes advanced since the prior
+/// renewal (`docs/steering-halts.md` §3, task #3226).
 fn renew_lease(
     tx: &mut ua_store::WriteTx<'_>,
     org: &str,
     run_id: &str,
     fence: i64,
     lease: u64,
+    output_advanced: bool,
 ) -> UaResult<Renewal> {
     if ua_store::dispatch_halt::active_run_halt(tx, org, run_id)?.is_some() {
         return Ok(Renewal::Halted);
     }
+    let now_ts = now();
+    let last_output_update = output_advanced.then_some(now_ts.as_str());
     let n = tx.execute(
-        "UPDATE dispatch_runs SET lease_expires_at = ?3, updated_at = ?4 WHERE run_id = ?1 \
+        "UPDATE dispatch_runs SET lease_expires_at = ?3, updated_at = ?4, \
+         last_output_at = COALESCE(?6, last_output_at) WHERE run_id = ?1 \
          AND org_id = ?5 AND fence = ?2 AND state IN ('claimed','launched','running') \
          AND termination_outcome IS NULL",
-        rusqlite::params![run_id, fence, after_seconds(lease), now(), org],
+        rusqlite::params![run_id, fence, after_seconds(lease), &now_ts, org, last_output_update],
     )?;
     if n == 1 {
         return Ok(Renewal::Renewed);
@@ -1381,18 +1391,28 @@ async fn supervise(
         crate::families::cost::HarnessKind::detect_from_harness(&spec.harness_name, &spec.harness.argv);
     let usage_parser =
         harness_kind.map(|k| Arc::new(Mutex::new(crate::families::cost::StreamUsageParser::new(k))));
+    let output_bytes = Arc::new(AtomicU64::new(0));
+    let mut last_seen_output_bytes = 0u64;
     let mut readers = Vec::new();
     if let Some(o) = stdout {
         readers.push(tokio::spawn(drain(
             o,
             sink.clone(),
+            output_bytes.clone(),
             out_tail.clone(),
             usage_parser.clone(),
             redactor.clone(),
         )));
     }
     if let Some(e) = stderr {
-        readers.push(tokio::spawn(drain(e, sink.clone(), Some(err_tail.clone()), None, redactor)));
+        readers.push(tokio::spawn(drain(
+            e,
+            sink.clone(),
+            output_bytes.clone(),
+            Some(err_tail.clone()),
+            None,
+            redactor,
+        )));
     }
 
     let lease = hub.cfg().dispatch_lease_seconds.max(1);
@@ -1424,7 +1444,15 @@ async fn supervise(
             }
             _ = tokio::time::sleep(renew_every) => {
                 let (rid, fence, org) = (spec.run_id.clone(), spec.fence, spec.org.clone());
-                let res = hub.db().write_async(move |tx| renew_lease(tx, &org, &rid, fence, lease)).await;
+                let cur_bytes = output_bytes.load(Ordering::Relaxed);
+                let output_advanced = cur_bytes > last_seen_output_bytes;
+                let res = hub
+                    .db()
+                    .write_async(move |tx| renew_lease(tx, &org, &rid, fence, lease, output_advanced))
+                    .await;
+                if matches!(res, Ok(Renewal::Renewed)) && output_advanced {
+                    last_seen_output_bytes = cur_bytes;
+                }
                 match res {
                     Ok(Renewal::Halted) => {
                         kill_switch_halted = true;

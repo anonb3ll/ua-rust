@@ -275,11 +275,11 @@ pub fn resolve_person_profile(c: &Connection, org_id: &str, user_id: &str) -> Ua
         .filter_map(|p| p.parse::<Profile>().ok())
         .filter(|p| p.org_assignable())
         .collect();
-    let is_allowed = |p: Profile| p.org_assignable() && allowed.contains(&p);
+    let is_allowed = |p: &Profile| p.org_assignable() && allowed.contains(p);
 
     if let Some(raw) = m.profile.as_deref().map(str::trim).filter(|s| !s.is_empty())
         && let Ok(explicit) = raw.parse::<Profile>()
-        && is_allowed(explicit)
+        && is_allowed(&explicit)
     {
         return Ok(explicit);
     }
@@ -294,7 +294,7 @@ pub fn resolve_person_profile(c: &Connection, org_id: &str, user_id: &str) -> Ua
         crate::authz::OrgRole::Member => &[Profile::Developer, Profile::Reviewer, Profile::Public],
         crate::authz::OrgRole::Auditor => &[Profile::Reviewer, Profile::Public],
     };
-    Ok(ladder.iter().copied().find(|&p| is_allowed(p)).unwrap_or(Profile::Public))
+    Ok(ladder.iter().find(|p| is_allowed(p)).cloned().unwrap_or(Profile::Public))
 }
 
 /// User `user_id`'s membership in `org_id`, if it signs in: what a login or

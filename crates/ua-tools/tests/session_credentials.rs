@@ -242,9 +242,9 @@ async fn a_credential_is_minted_once_and_runs_under_its_grant() {
         .await
         .unwrap_err();
     assert_eq!(reason(&e), "session_task_scope");
-    let listed = h.reg.visible_to(&Caller { profile: Profile::AcpSession, ..device() }).count();
+    let listed = h.reg.visible_to(&h.hub, &Caller { profile: Profile::AcpSession, ..device() }).len();
     let in_scope = grant::scope(Some(Arc::new(v.grant.clone())), async {
-        h.reg.visible_to(&Caller { profile: Profile::AcpSession, ..device() }).count()
+        h.reg.visible_to(&h.hub, &Caller { profile: Profile::AcpSession, ..device() }).len()
     })
     .await;
     assert_eq!(in_scope, v.grant.tools.len());
@@ -535,9 +535,13 @@ async fn the_acp_session_profile_cannot_be_activated_or_used_without_a_grant() {
     let unenforced = Caller { enforce_profile: false, ..orphan.clone() };
     let e = h.err(&unenforced, "task_list", json!({})).await;
     assert_eq!(reason(&e), "session_grant_required");
-    assert_eq!(h.reg.visible_to(&orphan).count(), 0);
+    assert_eq!(h.reg.visible_to(&h.hub, &orphan).len(), 0);
     // A policy overlay or profile default naming it is refused as well.
-    assert!(!ua_tools::policy::overlay_allowed(Profile::AcpSession, Profile::Developer, ["task_list"]));
+    assert!(!ua_tools::policy::overlay_allowed(
+        h.hub.profile_catalog(),
+        &Profile::AcpSession,
+        &Profile::Developer
+    ));
 }
 
 #[tokio::test]

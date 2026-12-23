@@ -485,7 +485,12 @@ async fn only_profiles_that_write_see_the_tool() {
         assert!(!profile.allows_tool("python_lint_and_format"), "{profile}");
         let err = e
             .reg
-            .call(&e.hub, &caller("someone-1", profile), "python_lint_and_format", json!({"path": "app.py"}))
+            .call(
+                &e.hub,
+                &caller("someone-1", profile.clone()),
+                "python_lint_and_format",
+                json!({"path": "app.py"}),
+            )
             .await
             .unwrap_err();
         assert_eq!(err.code(), "denied", "{profile}: {err}");

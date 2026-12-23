@@ -333,6 +333,16 @@ operator = "operator"
 lead-1 = "lead"
 reviewer-1 = "reviewer"
 
+# Your own profiles (default organization only), usable by name in [profiles]
+# above. A definition starts from a built-in profile (extends) or from a mode
+# ("allow_list", "deny_list", "allow_all"). deny_tools always wins, and also
+# blocks the matching action of a *_manage tool. An unknown tool, action or
+# profile name stops the hub at startup. See docs/profiles.md.
+# [profile_definitions.dev-no-plan-delete]
+# description = "Developer that cannot delete plans"
+# extends = "developer"
+# deny_tools = ["plan_delete"]
+
 # Per-agent workspace roots, or "deny" (default organization only).
 [agent_workspaces]
 # researcher-1 = "deny"

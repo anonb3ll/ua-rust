@@ -755,8 +755,10 @@ impl ServerSpec {
             normalized_pins.insert(tool_name.clone(), norm);
         }
         self.tool_sha256 = normalized_pins;
+        // Validated, never rewritten: a stored legacy alias is part of the
+        // spec hash its approval was granted for.
         for p in &self.read_profiles {
-            p.parse::<Profile>().map_err(UaError::invalid)?;
+            Profile::parse_assignable_id(p).map_err(UaError::invalid)?;
         }
         self.read_profiles.sort();
         self.read_profiles.dedup();
@@ -905,7 +907,9 @@ impl ServerSpec {
         if self.read_profiles.is_empty() {
             return managed_secrets::is_secret_admin(cfg, caller);
         }
-        self.read_profiles.iter().any(|p| Profile::canonical_name(p) == Some(caller.profile.as_str()))
+        self.read_profiles.iter().any(|p| {
+            Profile::canonical_name(p) == Some(caller.profile.as_str()) || p.trim() == caller.profile.as_str()
+        })
     }
 }
 

@@ -99,6 +99,8 @@ pub(crate) struct Vault {
     /// Vault-relative inbox directory.
     pub inbox: String,
     pub caller: Caller,
+    /// Declarative vault write scope resolved from the caller's active profile.
+    pub vault_write_scope: ua_core::VaultWriteScope,
     /// Whether the caller is an operator (a verified human).
     pub operator: bool,
 }
@@ -138,11 +140,16 @@ pub(crate) fn vault(ctx: &ToolCtx) -> UaResult<Vault> {
     if !root.is_dir() {
         return Err(UaError::invalid("the configured vault root is not a directory"));
     }
+    let vault_write_scope = ctx
+        .resolved_profile()
+        .map(|p| p.constraints.vault_write_scope)
+        .unwrap_or(ua_core::VaultWriteScope::CuratedOnly);
     Ok(Vault {
         root,
         write_dirs: cfg.vault_write_dirs.clone(),
         inbox: cfg.vault_inbox_dir.trim().trim_matches('/').to_string(),
         caller: ctx.caller.clone(),
+        vault_write_scope,
         operator: ua_org::authz::Authz::new(cfg).holds(
             &ctx.caller,
             &[ua_org::authz::Authority::Operator],
@@ -166,10 +173,11 @@ impl Vault {
         Ok(p)
     }
 
-    /// The remote-vault-curator profile reaches only `Wiki/` (and writes the
-    /// daily journal under `Logs/`).
+    /// Profiles with `constraints.vault_write_scope == CuratedOnly` (such as
+    /// `remote-vault-curator` and custom profiles extending it) reach only
+    /// `Wiki/` (and write the daily journal under `Logs/`).
     fn guard_profile(&self, p: &Path, for_write: bool) -> UaResult<()> {
-        if self.caller.profile != ua_core::Profile::RemoteVaultCurator {
+        if self.vault_write_scope != ua_core::VaultWriteScope::CuratedOnly {
             return Ok(());
         }
         let rel = self.rel(p);
@@ -180,7 +188,13 @@ impl Vault {
         if rel == "Wiki" || rel.starts_with("Wiki/") || journal {
             return Ok(());
         }
-        Err(UaError::denied("profile_vault_scope", "the remote-vault-curator profile is confined to Wiki/"))
+        Err(UaError::denied(
+            "profile_vault_scope",
+            format!(
+                "profile {} is confined to Wiki/ by vault_write_scope = curated_only",
+                self.caller.profile
+            ),
+        ))
     }
 
     /// `p` relative to the vault root, `/`-separated; `.` for the root.

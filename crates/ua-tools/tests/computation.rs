@@ -508,7 +508,7 @@ async fn cross_org_isolation_peer_restricted_oracle_guard_and_profile_enforcemen
     // Profile enforcement: Research & Reviewer allow list/get and deny execute/verify;
     // Public/RemoteAssistant/RemoteVaultCurator/AcpSession deny all four.
     for p in [Profile::Research, Profile::Reviewer] {
-        let c = agent("ro-agent", p, DEFAULT_ORG);
+        let c = agent("ro-agent", p.clone(), DEFAULT_ORG);
         assert!(reg.call(&hub, &c, "computation_list", json!({})).await.is_ok(), "{p:?} list");
         assert!(
             reg.call(&hub, &c, "computation_execute", json!({ "metric": "tasks_by_status" })).await.is_err(),
@@ -520,7 +520,7 @@ async fn cross_org_isolation_peer_restricted_oracle_guard_and_profile_enforcemen
         );
     }
     for p in [Profile::Public, Profile::RemoteAssistant, Profile::RemoteVaultCurator, Profile::AcpSession] {
-        let c = agent("restricted", p, DEFAULT_ORG);
+        let c = agent("restricted", p.clone(), DEFAULT_ORG);
         assert!(reg.call(&hub, &c, "computation_list", json!({})).await.is_err(), "{p:?} list");
         assert!(
             reg.call(&hub, &c, "computation_get", json!({ "computation_id": b1_cid })).await.is_err(),

@@ -409,11 +409,12 @@ async fn start(ctx: ToolCtx, a: StartArgs) -> UaResult<Value> {
         }
     };
     let profile = crate::sessions::default_profile(&ctx.hub, &ctx.caller.org_id, &actor);
+    let resolved = ctx.hub.resolve_profile_for_org(&ctx.caller.org_id, &profile);
     let registry = crate::families::workflows::step_registry();
     let denied: Vec<String> = requested
         .iter()
         .flatten()
-        .filter(|c| registry.get(c).is_none() || !profile.allows_tool(c))
+        .filter(|c| registry.get(c).is_none() || !resolved.is_some_and(|p| p.allows_tool(c)))
         .cloned()
         .collect();
     let (state, stop_reason) = if denied.is_empty() {

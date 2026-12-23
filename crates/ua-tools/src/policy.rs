@@ -478,7 +478,7 @@ pub fn parse_policy_value(data: &Value) -> Result<Policy, String> {
             let mut out = BTreeMap::new();
             for (k, v) in o {
                 let p = v.as_str().ok_or_else(|| format!("profile_defaults.{k} must be a profile name"))?;
-                Profile::parse_assignable(p).map_err(|e| format!("profile_defaults.{k}: {e}"))?;
+                Profile::parse_assignable_id(p).map_err(|e| format!("profile_defaults.{k}: {e}"))?;
                 out.insert(k.clone(), p.to_string());
             }
             out
@@ -998,37 +998,47 @@ pub fn loaded_sync_guard(cfg: &ua_core::Config) -> ua_core::UaResult<ua_core::Sy
 // ---------------------------------------------------------------------------
 // Profile overlay.
 
-/// Whether an overlay may move an identity from `code_default` to `chosen`:
-/// the same profile, or a strictly lower rank that grants no tool (among
-/// `tools`) the default refuses. Rank alone is not enough: `operator` sits
-/// below `developer` and still grants `approval_resolve`.
-pub fn overlay_allowed<'a>(
-    chosen: Profile,
-    code_default: Profile,
-    tools: impl IntoIterator<Item = &'a str>,
+/// Whether an overlay may move an identity in organization `org_id` from
+/// `code_default` to `chosen`: exact capability subset containment
+/// (`chosen ⊆ code_default`, covering effective tools, per-manager actions,
+/// and constraints; `docs/profiles.md` §2.2). Replaces linear integer rank.
+pub fn overlay_allowed_for_org(
+    catalog: &ua_core::ProfileCatalog,
+    org_id: &str,
+    chosen: &Profile,
+    code_default: &Profile,
 ) -> bool {
     if !chosen.assignable() {
         return false;
     }
-    if chosen == code_default {
-        return true;
-    }
-    if chosen.rank() >= code_default.rank() {
-        return false;
-    }
-    !tools.into_iter().any(|t| chosen.allows_tool(t) && !code_default.allows_tool(t))
+    catalog.is_subset_of_for_org(org_id, chosen, code_default)
 }
 
-/// The overlay profile for `label`, when the policy names one that is allowed
-/// over `code_default`.
-pub fn overlay_profile<'a>(
+/// [`overlay_allowed_for_org`] in the default organization.
+pub fn overlay_allowed(catalog: &ua_core::ProfileCatalog, chosen: &Profile, code_default: &Profile) -> bool {
+    overlay_allowed_for_org(catalog, ua_core::DEFAULT_ORG, chosen, code_default)
+}
+
+/// The overlay profile for `label` in organization `org_id`, when the policy
+/// names one that is allowed over `code_default`. Returns `Err(...)` (fail
+/// closed) if `profile_defaults` names a profile not present in `org_id`'s
+/// catalog; returns `Ok(None)` when no entry exists or the entry would
+/// escalate past `code_default`.
+pub fn overlay_profile(
+    catalog: &ua_core::ProfileCatalog,
+    org_id: &str,
     policy: &Policy,
     label: &str,
-    code_default: Profile,
-    tools: impl IntoIterator<Item = &'a str>,
-) -> Option<Profile> {
-    let chosen: Profile = policy.profile_defaults.get(label)?.parse().ok()?;
-    overlay_allowed(chosen, code_default, tools).then_some(chosen)
+    code_default: &Profile,
+) -> Result<Option<Profile>, String> {
+    let Some(raw) = policy.profile_defaults.get(label) else {
+        return Ok(None);
+    };
+    let chosen = Profile::parse_assignable_id(raw)?;
+    if catalog.resolve_for_org(org_id, &chosen).is_none() {
+        return Err(format!("policy profile_defaults.{label} names unknown profile {raw:?}"));
+    }
+    Ok(overlay_allowed_for_org(catalog, org_id, &chosen, code_default).then_some(chosen))
 }
 
 // ---------------------------------------------------------------------------
@@ -1149,23 +1159,26 @@ struct Principals {
 }
 
 fn principals(caller: &Caller, scope: &Scope) -> Principals {
-    Principals { agent: scope.agent.clone(), profile: caller.profile }
+    Principals { agent: scope.agent.clone(), profile: caller.profile.clone() }
 }
 
 /// One `roles` entry: `agent:<label>` names an identity, `profile:<name>` a
-/// profile (a legacy profile name is accepted). A bare entry is a profile
-/// when it parses as one, else an identity label.
+/// profile (built-in, legacy alias, or custom slug). A bare entry matches a
+/// built-in profile or the caller's custom profile name, else an identity label.
 fn role_matches(entry: &str, who: &Principals) -> bool {
     if let Some(label) = entry.strip_prefix("agent:") {
         return who.agent.as_deref() == Some(label);
     }
     if let Some(name) = entry.strip_prefix("profile:") {
-        return name.parse::<Profile>().is_ok_and(|p| p == who.profile);
+        return Profile::parse_id(name).is_ok_and(|p| p == who.profile);
     }
-    match entry.parse::<Profile>() {
-        Ok(p) => p == who.profile,
-        Err(_) => who.agent.as_deref() == Some(entry),
+    if let Ok(p) = entry.parse::<Profile>() {
+        return p == who.profile;
     }
+    if !who.profile.is_builtin() && who.profile.as_str() == entry {
+        return true;
+    }
+    who.agent.as_deref() == Some(entry)
 }
 
 fn roles_apply(rule: &PolicyRule, who: &Principals) -> bool {

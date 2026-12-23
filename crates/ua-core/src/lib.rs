@@ -24,4 +24,7 @@ pub use error::{UaError, UaResult};
 pub use identity::{ActorKind, Caller};
 pub use names::{AgentId, NameKind, NodeId, PrincipalKind, UserId};
 pub use org::DEFAULT_ORG;
-pub use profiles::Profile;
+pub use profiles::{
+    ManagerSpec, Profile, ProfileCatalog, ProfileConstraints, ProfileConstraintsPatch, ProfileDef, ProfileId,
+    ProfileMode, ResolvedProfile, ToolUniverse, VaultWriteScope,
+};

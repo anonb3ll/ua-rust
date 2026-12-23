@@ -62,8 +62,8 @@ fn caller(state: &AppState, id: &AuthIdentity, headers: &HeaderMap) -> Caller {
     caller_for(state, id, session_key(headers), Transport::Http)
 }
 
-fn may(caller: &Caller, tool: &str) -> bool {
-    !caller.enforce_profile || caller.profile.allows_tool(tool)
+fn may(state: &AppState, caller: &Caller, tool: &str) -> bool {
+    state.hub.allows_tool(caller, tool)
 }
 
 /// A trimmed optional string field from a JSON object body, bounded to
@@ -133,7 +133,7 @@ async fn session_register(
         return *r;
     }
     let caller = caller(&state, &id, &headers);
-    if !may(&caller, "session_start") {
+    if !may(&state, &caller, "session_start") {
         return err(StatusCode::FORBIDDEN, "session_start is not allowed for this profile");
     }
     let body = match object_body(&body) {
@@ -216,8 +216,7 @@ async fn session_register(
     // prior request) without granting authority. Profiles that allow
     // `session_start` but not `coordination_manage:session_wake_opt_in`
     // (such as `reviewer` / `research`) succeed when `wake` is false.
-    let can_wake =
-        !caller.enforce_profile || caller.profile.allows_action("coordination_manage", "session_wake_opt_in");
+    let can_wake = state.hub.allows_action(&caller, "coordination_manage", "session_wake_opt_in");
     let wake_granted = if can_wake || wake {
         let wake_args = json!({
             "action": "session_wake_opt_in",
@@ -288,7 +287,7 @@ async fn summary(
         return *r;
     }
     let caller = caller(&state, &id, &headers);
-    if !may(&caller, "message_list") {
+    if !may(&state, &caller, "message_list") {
         return err(StatusCode::FORBIDDEN, "message_list is not allowed for this profile");
     }
     let limit = match inbox_int(&q, "limit", Some(5), 1) {

@@ -889,13 +889,45 @@ pub struct NewSeat {
 /// recorded). See `docs/identity-migration.md`, open question 14.
 pub type ActorPair<'a> = (Option<&'a str>, Option<&'a str>);
 
-/// Per-organization nudge-only steering reactor settings stored on `orgs`.
+/// Per-organization steering halt execution mode (`docs/steering-halts.md` §5,
+/// task #3226). Slice 1 stays strictly `warn`-only even when set to `enforce`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SteeringHaltMode {
+    #[default]
+    Warn,
+    Enforce,
+}
+
+impl SteeringHaltMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Warn => "warn",
+            Self::Enforce => "enforce",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "warn" => Some(Self::Warn),
+            "enforce" => Some(Self::Enforce),
+            _ => None,
+        }
+    }
+}
+
+/// Per-organization steering reactor settings stored on `orgs`
+/// (`organization.v2.steering` + `organization.v3.steering_halt`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SteeringOrgSettings {
     pub idle_watchdog: bool,
     pub idle_window_secs: i64,
     pub publish_nudge: bool,
     pub max_nudges_per_claim: i64,
+    pub silence_watchdog: bool,
+    pub silence_window_secs: i64,
+    pub duplicate_claim_guard: bool,
+    pub halt_mode: SteeringHaltMode,
+    pub max_halts_per_hour: i64,
 }
 
 impl Default for SteeringOrgSettings {
@@ -905,6 +937,11 @@ impl Default for SteeringOrgSettings {
             idle_window_secs: crate::steering::DEFAULT_IDLE_WINDOW_SECS,
             publish_nudge: false,
             max_nudges_per_claim: crate::steering::DEFAULT_MAX_NUDGES_PER_CLAIM,
+            silence_watchdog: false,
+            silence_window_secs: crate::steering::DEFAULT_SILENCE_WINDOW_SECS,
+            duplicate_claim_guard: false,
+            halt_mode: SteeringHaltMode::Warn,
+            max_halts_per_hour: crate::steering::DEFAULT_MAX_HALTS_PER_HOUR,
         }
     }
 }
@@ -1043,15 +1080,25 @@ fn steering_settings_sql(c: &Connection, org_id: &str) -> UaResult<SteeringOrgSe
     let raw: Option<SteeringOrgSettings> = c
         .query_row(
             "SELECT steering_idle_watchdog, steering_idle_window_secs, \
-                    steering_publish_nudge, steering_max_nudges_per_claim \
+                    steering_publish_nudge, steering_max_nudges_per_claim, \
+                    steering_silence_watchdog, steering_silence_window_secs, \
+                    steering_duplicate_claim_guard, steering_halt_mode, \
+                    steering_max_halts_per_hour \
              FROM orgs WHERE id = ?1",
             [org_id],
             |r| {
+                let mode_raw: String = r.get(7)?;
+                let halt_mode = SteeringHaltMode::parse(&mode_raw).unwrap_or(SteeringHaltMode::Warn);
                 Ok(SteeringOrgSettings {
                     idle_watchdog: r.get::<_, i64>(0)? != 0,
                     idle_window_secs: r.get(1)?,
                     publish_nudge: r.get::<_, i64>(2)? != 0,
                     max_nudges_per_claim: r.get(3)?,
+                    silence_watchdog: r.get::<_, i64>(4)? != 0,
+                    silence_window_secs: r.get(5)?,
+                    duplicate_claim_guard: r.get::<_, i64>(6)? != 0,
+                    halt_mode,
+                    max_halts_per_hour: r.get(8)?,
                 })
             },
         )
@@ -1358,13 +1405,23 @@ impl OrgWrite for WriteTx<'_> {
              SET steering_idle_watchdog = ?1, \
                  steering_idle_window_secs = ?2, \
                  steering_publish_nudge = ?3, \
-                 steering_max_nudges_per_claim = ?4 \
-             WHERE id = ?5",
+                 steering_max_nudges_per_claim = ?4, \
+                 steering_silence_watchdog = ?5, \
+                 steering_silence_window_secs = ?6, \
+                 steering_duplicate_claim_guard = ?7, \
+                 steering_halt_mode = ?8, \
+                 steering_max_halts_per_hour = ?9 \
+             WHERE id = ?10",
             params![
                 i64::from(settings.idle_watchdog),
                 settings.idle_window_secs,
                 i64::from(settings.publish_nudge),
                 settings.max_nudges_per_claim,
+                i64::from(settings.silence_watchdog),
+                settings.silence_window_secs,
+                i64::from(settings.duplicate_claim_guard),
+                settings.halt_mode.as_str(),
+                settings.max_halts_per_hour,
                 org_id,
             ],
         )?;

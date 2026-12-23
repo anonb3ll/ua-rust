@@ -182,7 +182,7 @@ impl Ui {
 
     /// Whether the caller's profile exposes `tool` (for direct reads).
     pub fn may(&self, tool: &str) -> bool {
-        !self.caller.enforce_profile || self.caller.profile.allows_tool(tool)
+        self.state.hub.allows_tool(&self.caller, tool)
     }
 
     pub fn page(&self, nav: &'static str, title: impl Into<String>, error: Option<String>) -> PageCtx {

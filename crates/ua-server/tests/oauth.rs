@@ -776,15 +776,14 @@ async fn client_credentials_refuses_an_identity_without_a_configured_profile() {
     assert_eq!(e["error"], "unauthorized_client", "{e}");
     assert!(e["error_description"].as_str().unwrap().contains("profile"), "{e}");
 
-    // A profile name the hub does not know does not count either: it would
-    // fall back to developer.
+    // A profile name the hub does not know never falls back to developer: the
+    // hub refuses to start with it.
     let mut cfg = config();
     cfg.oauth_client_credentials = Some(format!("svc-3|{CC_SECRET}|bare-agent").into());
     cfg.profiles.insert("bare-agent".into(), "no-such-profile".into());
-    let hub = TestHub::new(cfg);
-    let (status, e) = cc_token(&hub, "svc-3", &[]).await;
-    assert_eq!(status, 400, "{e}");
-    assert_eq!(e["error"], "unauthorized_client", "{e}");
+    let err = cfg.check_profiles().unwrap_err().to_string();
+    assert!(err.contains("profiles.bare-agent") && err.contains("unknown profile"), "{err}");
+    assert!(ua_tools::Hub::in_memory(cfg).is_err(), "a hub must not start with an unknown profile");
 
     // Opting in is explicit: a `profiles` entry, developer included.
     let mut cfg = config();
@@ -962,17 +961,15 @@ async fn a_live_bearer_whose_profile_was_removed_never_resolves_to_developer() {
         let resp = later.send(get("/api/whoami", None, Some(access))).await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{access}");
         assert_eq!(mcp_initialize_status(&later, access).await, StatusCode::UNAUTHORIZED);
-        // An unknown profile name would fall back to developer as well.
-        let later = reconfigured(&hub, |c| {
-            for p in c.profiles.values_mut() {
-                *p = "no-such-profile".into();
-            }
-        });
-        assert_eq!(
-            later.send(get("/api/whoami", None, Some(access))).await.status(),
-            StatusCode::UNAUTHORIZED
-        );
     }
+    // An unknown profile name cannot resolve to developer either: the hub
+    // refuses to restart with it.
+    let mut cfg = hub.state.hub.cfg().clone();
+    for p in cfg.profiles.values_mut() {
+        *p = "no-such-profile".into();
+    }
+    let err = cfg.check_profiles().unwrap_err().to_string();
+    assert!(err.contains("unknown profile"), "{err}");
 }
 
 #[tokio::test]

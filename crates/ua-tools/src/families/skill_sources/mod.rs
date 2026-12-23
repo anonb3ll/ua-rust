@@ -620,6 +620,7 @@ mod tests {
                 principal_kind: None,
                 principal_id: None,
             },
+            resolved_profile: None,
         };
         let sha = "a".repeat(40);
         let add_params = SourceAddParams {
@@ -796,6 +797,7 @@ mod tests {
                 principal_kind: None,
                 principal_id: None,
             },
+            resolved_profile: None,
         };
         let staged = source_import_as(
             &b_ctx,

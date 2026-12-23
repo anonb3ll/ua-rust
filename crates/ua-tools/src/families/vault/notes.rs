@@ -815,6 +815,7 @@ mod tests {
                 principal_id: None,
             },
             operator: true,
+            vault_write_scope: ua_core::VaultWriteScope::default(),
         };
 
         // Resolve paths while `Wiki/sub` is a genuine directory inside the vault.

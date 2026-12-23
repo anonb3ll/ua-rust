@@ -57,18 +57,23 @@ pub fn default_profile(hub: &Hub, org: &str, label: &str) -> Profile {
     if org != ua_core::DEFAULT_ORG {
         return Profile::Developer;
     }
-    match hub.cfg().profiles.get(label).and_then(|p| p.parse::<Profile>().ok()) {
-        Some(p) if p.assignable() => p,
-        Some(_) => Profile::Public,
-        None => Profile::Developer,
+    let Some(raw) = hub.cfg().profiles.get(label) else {
+        return Profile::Developer;
+    };
+    if let Some(resolved) = hub.profile_catalog().resolve_name_for_org(org, raw) {
+        if resolved.id.assignable() {
+            return resolved.id.clone();
+        }
+        return Profile::Public;
     }
+    Profile::Custom(raw.trim().to_string())
 }
 
 /// The profile that governs agent `label` of organization `org` now: the
 /// policy file's `profile_defaults` overlay when it names the label and may
-/// apply (never wider than the code default), else [`default_profile`],
-/// whatever the overlay's rank. `None` when the policy file cannot be
-/// loaded; callers then fail closed.
+/// apply (exact subset of the code default), else [`default_profile`]. `None`
+/// when the policy file cannot be loaded or names an unknown profile; callers
+/// then fail closed.
 ///
 /// The one lookup behind a run credential's tools beyond `acp-session`
 /// ([`crate::grant::DISPATCH_RUN_TOOLS`]): the mint and every verify
@@ -77,14 +82,23 @@ pub fn default_profile(hub: &Hub, org: &str, label: &str) -> Profile {
 /// agent's run credential loses what the agent itself lost.
 pub fn effective_profile(hub: &Hub, org: &str, label: &str) -> Option<Profile> {
     let code_default = default_profile(hub, org, label);
+    let catalog = hub.profile_catalog();
+    catalog.resolve_for_org(org, &code_default)?;
     match hub.cfg().policy_file.as_deref().map(crate::policy::load) {
         None => Some(code_default),
-        Some(Ok(p)) => {
-            let names = crate::builtin_registry_shared().all().map(|t| t.name);
-            Some(crate::policy::overlay_profile(&p, label, code_default, names).unwrap_or(code_default))
-        }
+        Some(Ok(p)) => match crate::policy::overlay_profile(catalog, org, &p, label, &code_default) {
+            Ok(Some(overlay)) => Some(overlay),
+            Ok(None) => Some(code_default),
+            Err(_) => None,
+        },
         Some(Err(_)) => None,
     }
+}
+
+/// Resolved capability set for [`effective_profile`].
+pub fn effective_resolved_profile(hub: &Hub, org: &str, label: &str) -> Option<ua_core::ResolvedProfile> {
+    let id = effective_profile(hub, org, label)?;
+    hub.resolve_profile_for_org(org, &id).cloned()
 }
 
 /// The profile currently bound to (identity, session) in organization
@@ -117,8 +131,7 @@ fn read_bound_profile(
 
 fn parse_bound_profile(hub: &Hub, org: &str, label: &str, bound: Option<String>) -> Profile {
     bound
-        .and_then(|p| p.parse::<Profile>().ok())
-        .filter(|p| p.assignable())
+        .and_then(|p| hub.profile_catalog().resolve_assignable_for_org(org, &p).ok().map(|r| r.id.clone()))
         .unwrap_or_else(|| default_profile(hub, org, label))
 }
 
@@ -181,7 +194,7 @@ pub struct ActivateArgs {
 fn status(ctx: &ToolCtx) -> Value {
     let c: &Caller = &ctx.caller;
     let default = if ua_org::authz::ordinary_person(c) {
-        c.profile
+        c.profile.clone()
     } else {
         default_profile(&ctx.hub, &c.org_id, &c.label)
     };
@@ -196,7 +209,7 @@ fn status(ctx: &ToolCtx) -> Value {
     })
 }
 
-async fn bind(ctx: ToolCtx, profile: Option<Profile>) -> UaResult<Value> {
+async fn bind(ctx: ToolCtx, target: Option<Profile>) -> UaResult<Value> {
     if ua_org::authz::ordinary_person(&ctx.caller) {
         return Err(UaError::denied(
             "profile_not_bindable",
@@ -208,13 +221,15 @@ async fn bind(ctx: ToolCtx, profile: Option<Profile>) -> UaResult<Value> {
     };
     let label = ctx.caller.label.clone();
     let org = ctx.caller.org_id.clone();
-    if let Some(p) = profile {
+    if let Some(ref p) = target {
         let default = default_profile(&ctx.hub, &org, &label);
-        let escalates = p.rank() > default.rank();
+        let escalates = !ctx.hub.profile_catalog().is_subset_of_for_org(&org, p, &default);
         if escalates && ctx.caller.kind != ActorKind::Human {
             return Err(UaError::denied(
                 "profile_escalation",
-                format!("only a human may activate {p}, which is above the default {default}"),
+                format!(
+                    "only a human may activate {p}, which is not a capability subset of the default {default}"
+                ),
             ));
         }
     }
@@ -227,6 +242,7 @@ async fn bind(ctx: ToolCtx, profile: Option<Profile>) -> UaResult<Value> {
         _ => None,
     };
     let reserved = crate::families::agents::Reserved::of(ctx.hub.cfg());
+    let target_for_tx = target.clone();
     ctx.hub
         .db()
         .write_async(move |tx| {
@@ -239,7 +255,7 @@ async fn bind(ctx: ToolCtx, profile: Option<Profile>) -> UaResult<Value> {
             // trigger cannot tell `INSERT OR REPLACE` from `ON CONFLICT DO
             // UPDATE`. The abort means the same as the no-op (`n == 0` below),
             // so it answers the same way.
-            let n = match profile {
+            let n = match target_for_tx.as_ref() {
                 Some(p) => match tx.execute(
                     "INSERT INTO session_profiles (org_id, identity, session_key, profile, updated_at) \
                      VALUES (?5, ?1, ?2, ?3, ?4) \
@@ -261,7 +277,7 @@ async fn bind(ctx: ToolCtx, profile: Option<Profile>) -> UaResult<Value> {
             // Another organization's binding of this label and key (a label
             // that organization registered after the binding was made) is
             // never changed: the label is taken.
-            if profile.is_some() && n == 0 {
+            if target_for_tx.is_some() && n == 0 {
                 return Err(crate::families::agents::label_taken(&label2));
             }
             crate::families::agents::emit(
@@ -270,7 +286,7 @@ async fn bind(ctx: ToolCtx, profile: Option<Profile>) -> UaResult<Value> {
                 "agent.profile.changed",
                 json!({
                     "identity": crate::families::plans::ledger_text(&org, &label2),
-                    "profile": profile.map(Profile::as_str),
+                    "profile": target_for_tx.as_ref().map(Profile::as_str),
                 }),
                 &label2,
                 None,
@@ -278,7 +294,7 @@ async fn bind(ctx: ToolCtx, profile: Option<Profile>) -> UaResult<Value> {
             Ok(())
         })
         .await?;
-    let effective = profile.unwrap_or_else(|| default_profile(&ctx.hub, &org, &label));
+    let effective = target.unwrap_or_else(|| default_profile(&ctx.hub, &org, &label));
     Ok(
         json!({ "ok": true, "profile": effective.as_str(), "note": "applies to calls from this session from now on" }),
     )
@@ -297,16 +313,20 @@ pub fn register(r: &mut Registry) {
     r.add(
         tool(
             "profile_activate",
-            "Switch this session to another profile. Agents may only move to a profile no more privileged than their default.",
+            "Switch this session to another profile. Agents may only move to a profile whose capabilities are a subset of their default.",
             |ctx: ToolCtx, a: ActivateArgs| async move {
-                let p: Profile = a.profile.parse().map_err(UaError::invalid)?;
+                let p = Profile::parse_id(a.profile.trim()).map_err(UaError::invalid)?;
                 if !p.assignable() {
                     return Err(UaError::denied(
                         "profile_reserved",
                         format!("profile {p} is reserved for session credentials and cannot be activated"),
                     ));
                 }
-                bind(ctx, Some(p)).await
+                let Some(resolved) = ctx.hub.resolve_profile_for_org(&ctx.caller.org_id, &p) else {
+                    return Err(UaError::invalid(format!("unknown profile {:?}", a.profile)));
+                };
+                let id = resolved.id.clone();
+                bind(ctx, Some(id)).await
             },
         )
         .family("profiles"),
