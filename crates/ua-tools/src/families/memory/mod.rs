@@ -114,10 +114,10 @@ pub struct SaveArgs {
     /// `fact` (observed) or `inferred` (concluded; needs `evidence`).
     pub epistemic: Option<String>,
     /// Supporting refs `<kind>:<id>`; kind one of approval, commit,
-    /// delegation, event, memory, pr, run, session, task, url, vault. At most
-    /// 20; merged with stored refs on update. Adding a new `task:` ref on
-    /// update is restricted to the note owner or a verified human with
-    /// `overwrite=true`.
+    /// computation, delegation, event, memory, pr, run, session, task, url,
+    /// vault. At most 20; merged with stored refs on update. Adding a new
+    /// `task:` ref on update is restricted to the note owner or a verified
+    /// human with `overwrite=true`.
     pub evidence: Option<Vec<String>>,
     /// ISO date or datetime the claim became true.
     pub valid_from: Option<String>,
@@ -868,10 +868,17 @@ pub struct PackArgs {
     /// escaped title; team-seat injection waits for `memory.scope.v2`. Drops
     /// raw `items` so unfenced pointer-only note bodies are never exposed).
     pub format: Option<String>,
+    /// Optional explicit computation IDs (`#3158` Slice 2) to resolve alongside
+    /// any `computation:<id>` evidence refs on packed notes (max 20). Only
+    /// `verified` or `stale` computations appear in `attested_computations`
+    /// (and inside `hook_block`); `pending`, `failed`, or inaccessible IDs
+    /// land as metadata-only pointers in `unattested_computations`.
+    #[serde(default)]
+    pub computation_ids: Option<Vec<String>>,
 }
 
 async fn context_pack(ctx: ToolCtx, a: PackArgs) -> UaResult<Value> {
-    let PackArgs { task_id, query, budget, as_of, format } = a;
+    let PackArgs { task_id, query, budget, as_of, format, computation_ids } = a;
     let hook_mode = match format.as_deref().map(str::trim) {
         None | Some("") | Some("json") => false,
         Some("hook") => true,
@@ -879,6 +886,27 @@ async fn context_pack(ctx: ToolCtx, a: PackArgs) -> UaResult<Value> {
             return Err(ua_core::UaError::invalid(format!(
                 "format must be \"json\" or \"hook\", got {other:?}"
             )));
+        }
+    };
+    let explicit_comp_ids: Vec<String> = match computation_ids {
+        None => Vec::new(),
+        Some(ids) => {
+            if ids.len() > 20 {
+                return Err(ua_core::UaError::invalid("computation_ids supports at most 20 items"));
+            }
+            let mut clean = Vec::with_capacity(ids.len());
+            for raw in ids {
+                let t = raw.trim();
+                if t.is_empty() || t.len() > 128 || t.chars().any(char::is_whitespace) {
+                    return Err(ua_core::UaError::invalid(format!(
+                        "invalid computation_id {raw:?}: expected non-empty id without whitespace"
+                    )));
+                }
+                if !clean.iter().any(|s| s == t) {
+                    clean.push(t.to_string());
+                }
+            }
+            clean
         }
     };
     let (task_title, task_branch, task_project) = match task_id {
@@ -931,7 +959,7 @@ async fn context_pack(ctx: ToolCtx, a: PackArgs) -> UaResult<Value> {
         as_of,
         caller_label: Some(ctx.caller.label.clone()),
         caller_agent_id: caller_agent_id.clone(),
-        allow_empty_anchor: hook_mode,
+        allow_empty_anchor: hook_mode || !explicit_comp_ids.is_empty(),
     };
     let mut out = ua_memory::pack::context_pack(ctx.hub.db(), ctx.hub.cfg(), &scope, req).await?;
     if !kg_anchors.is_empty() {
@@ -955,6 +983,43 @@ async fn context_pack(ctx: ToolCtx, a: PackArgs) -> UaResult<Value> {
             out["kg_facts"] = serde_json::json!(kg_facts);
         }
     }
+    let mut all_comp_ids = explicit_comp_ids;
+    if let Some(items) = out.get("items").and_then(Value::as_array) {
+        for item in items {
+            if let Some(evs) = item.get("evidence").and_then(Value::as_array) {
+                for ev in evs {
+                    if let Some(id) = ev.as_str().and_then(|s| s.strip_prefix("computation:"))
+                        && !id.is_empty()
+                        && !all_comp_ids.iter().any(|s| s == id)
+                    {
+                        all_comp_ids.push(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if !all_comp_ids.is_empty() {
+        let m_scope = super::events::EventReader::new(ctx.hub.cfg(), &ctx.caller).metric_scope();
+        let att_scope = crate::families::computation::attestation_scope_from_metric_scope(&m_scope);
+        let eval_at = out
+            .get("as_of")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+            .unwrap_or_else(|| ctx.hub.cfg().clock.timestamp());
+        let (attested, unattested) = ctx
+            .hub
+            .db()
+            .read_async(move |c| {
+                crate::families::computation::resolve_pack_computations(c, &att_scope, &all_comp_ids, eval_at)
+            })
+            .await?;
+        if !attested.is_empty() {
+            out["attested_computations"] = serde_json::json!(attested);
+        }
+        if !unattested.is_empty() {
+            out["unattested_computations"] = serde_json::json!(unattested);
+        }
+    }
     if hook_mode {
         let rendered = ua_memory::pack::render_hook_block(
             &out,
@@ -962,12 +1027,13 @@ async fn context_pack(ctx: ToolCtx, a: PackArgs) -> UaResult<Value> {
             None,
             ua_memory::pack::DEFAULT_HOOK_MAX_CHARS,
         );
-        // Drop raw unfenced `items` and `kg_facts` in hook mode so callers (and
-        // the `ua://memory/context-pack` MCP resource) cannot accidentally
-        // inject unfenced bodies outside the fence. JSON callers use `format="json"`.
+        // Drop raw unfenced `items`, `kg_facts`, and `attested_computations`
+        // in hook mode so callers cannot accidentally inject unfenced data
+        // outside the 128-bit fence. JSON callers use `format="json"`.
         if let Some(obj) = out.as_object_mut() {
             obj.remove("items");
             obj.remove("kg_facts");
+            obj.remove("attested_computations");
         }
         out["hook_block"] = serde_json::json!(rendered.text);
         out["fence_marker"] = serde_json::json!(rendered.marker);

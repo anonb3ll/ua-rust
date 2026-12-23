@@ -132,12 +132,184 @@ fn parse_filter_op(raw: &str) -> UaResult<FilterOp> {
     }
 }
 
-fn attestation_scope_from_metric_scope(scope: &MetricScope) -> ResolvedAttestationScope {
+pub(crate) fn attestation_scope_from_metric_scope(scope: &MetricScope) -> ResolvedAttestationScope {
     ResolvedAttestationScope {
         org_id: scope.org_id.clone(),
         unrestricted: scope.unrestricted,
         own_caller: scope.own_caller.clone(),
     }
+}
+
+/// Warning attached to a `verified` receipt whose definition is past
+/// `stale_after` at evaluation time (`docs/attested-computations.md` §6).
+pub const STALE_DEFINITION_WARNING: &str = "definition past stale_after; re-verify before acting";
+
+/// Effective read/display attestation state for one stored receipt at `eval_at`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvaluatedAttestation {
+    /// `"verified"`, `"stale"`, `"pending"`, or `"failed"`.
+    pub status: &'static str,
+    pub stale: bool,
+    pub stale_after: Option<String>,
+    pub warning: Option<&'static str>,
+    pub verdict_id: Option<String>,
+    pub mismatch_code: Option<String>,
+}
+
+/// Evaluate the effective attestation status (including staleness) of a stored
+/// receipt from its ledger verdicts and definition resolver (`#3158` Slice 2).
+pub fn evaluate_receipt_attestation(
+    receipt: &StoredComputationReceipt,
+    verdicts: &[Event],
+    eval_at: Timestamp,
+    defs: &dyn DefinitionResolver,
+) -> EvaluatedAttestation {
+    let Some(latest) = verdicts.last() else {
+        return EvaluatedAttestation {
+            status: "pending",
+            stale: false,
+            stale_after: None,
+            warning: None,
+            verdict_id: None,
+            mismatch_code: None,
+        };
+    };
+    let verdict_id = latest.payload.get("verdict_id").and_then(Value::as_str).map(str::to_string);
+    if latest.channel != CHANNEL_VERIFIED {
+        let mismatch_code = latest.payload.get("mismatch_code").and_then(Value::as_str).map(str::to_string);
+        return EvaluatedAttestation {
+            status: "failed",
+            stale: false,
+            stale_after: None,
+            warning: None,
+            verdict_id,
+            mismatch_code,
+        };
+    }
+    let Some(def) = defs.resolve(&receipt.semantic_model, &receipt.semantic_model_version, &receipt.metric)
+    else {
+        return EvaluatedAttestation {
+            status: "failed",
+            stale: false,
+            stale_after: None,
+            warning: None,
+            verdict_id,
+            mismatch_code: Some("definition_not_found".into()),
+        };
+    };
+    if def.lifecycle != "published" {
+        return EvaluatedAttestation {
+            status: "failed",
+            stale: false,
+            stale_after: None,
+            warning: None,
+            verdict_id,
+            mismatch_code: Some("definition_not_found".into()),
+        };
+    }
+    let stale_limit = def.effective_stale_after().or_else(|| {
+        receipt.as_of.parse::<Timestamp>().ok().and_then(|ts| {
+            ts.checked_add(jiff::SignedDuration::from_hours(i64::from(def.stale_after_days) * 24)).ok()
+        })
+    });
+    let stale_after = stale_limit.map(ua_core::time::format_ts);
+    if stale_limit.is_some_and(|lim| eval_at >= lim) {
+        EvaluatedAttestation {
+            status: "stale",
+            stale: true,
+            stale_after,
+            warning: Some(STALE_DEFINITION_WARNING),
+            verdict_id,
+            mismatch_code: None,
+        }
+    } else {
+        EvaluatedAttestation {
+            status: "verified",
+            stale: false,
+            stale_after,
+            warning: None,
+            verdict_id,
+            mismatch_code: None,
+        }
+    }
+}
+
+/// Resolve computation IDs for `context_pack` into `(attested, unattested)`.
+/// Enforces org and peer-restricted visibility identically to nonexistent IDs
+/// (zero oracle leak) and never exposes `result_salt` or unverified `rows`.
+pub fn resolve_pack_computations_with(
+    conn: &rusqlite::Connection,
+    scope: &ResolvedAttestationScope,
+    computation_ids: &[String],
+    eval_at: Timestamp,
+    defs: &dyn DefinitionResolver,
+) -> UaResult<(Vec<Value>, Vec<Value>)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut attested = Vec::new();
+    let mut unattested = Vec::new();
+    for raw_id in computation_ids {
+        let id = raw_id.trim();
+        if id.is_empty() || !seen.insert(id.to_string()) {
+            continue;
+        }
+        let rec = get_receipt(conn, &scope.org_id, id)?.filter(|r| caller_can_access_receipt(r, scope));
+        let Some(rec) = rec else {
+            unattested.push(json!({
+                "computation_id": id,
+                "metric": Value::Null,
+                "status": "missing",
+                "as_of": Value::Null,
+            }));
+            continue;
+        };
+        let verdicts = list_verdicts(conn, &scope.org_id, &rec.receipt_ulid)?;
+        let eval = evaluate_receipt_attestation(&rec, &verdicts, eval_at, defs);
+        if eval.status == "verified" || eval.status == "stale" {
+            let rows = serde_json::from_str::<Value>(&rec.result_json).unwrap_or(Value::Null);
+            let mut item = json!({
+                "computation_id": rec.computation_id,
+                "receipt_ulid": rec.receipt_ulid,
+                "verdict_id": eval.verdict_id,
+                "metric": rec.metric,
+                "semantic_model": rec.semantic_model,
+                "semantic_model_version": rec.semantic_model_version,
+                "as_of": rec.as_of,
+                "watermark": watermark_to_json(rec.watermark().as_ref()),
+                "attestation_status": eval.status,
+                "stale": eval.stale,
+                "rows": rows,
+            });
+            if let Some(sa) = eval.stale_after {
+                item["stale_after"] = json!(sa);
+            }
+            if let Some(w) = eval.warning {
+                item["warning"] = json!(w);
+            }
+            attested.push(item);
+        } else {
+            let mut item = json!({
+                "computation_id": rec.computation_id,
+                "metric": rec.metric,
+                "status": eval.status,
+                "as_of": rec.as_of,
+            });
+            if let Some(code) = eval.mismatch_code {
+                item["mismatch_code"] = json!(code);
+            }
+            unattested.push(item);
+        }
+    }
+    Ok((attested, unattested))
+}
+
+/// Default `context_pack` computation resolver using `BuiltinDefinitionResolver`.
+pub fn resolve_pack_computations(
+    conn: &rusqlite::Connection,
+    scope: &ResolvedAttestationScope,
+    computation_ids: &[String],
+    eval_at: Timestamp,
+) -> UaResult<(Vec<Value>, Vec<Value>)> {
+    resolve_pack_computations_with(conn, scope, computation_ids, eval_at, &BuiltinDefinitionResolver)
 }
 
 fn verdict_event_to_json(ev: &Event) -> Value {
@@ -160,14 +332,6 @@ fn verdict_event_to_json(ev: &Event) -> Value {
         "attested_at": ev.payload.get("attested_at").cloned().unwrap_or(Value::Null),
         "attester_version": ev.payload.get("attester_version").cloned().unwrap_or(Value::Null),
     })
-}
-
-fn attestation_status_from_verdicts(verdicts: &[Event]) -> &'static str {
-    match verdicts.last() {
-        None => "pending",
-        Some(ev) if ev.channel == CHANNEL_VERIFIED => "verified",
-        Some(_) => "failed",
-    }
 }
 
 fn persist_verdict(
@@ -591,7 +755,12 @@ async fn handle_computation_get(ctx: ToolCtx, a: ComputationGetArgs) -> UaResult
         .filter(|(rec, _)| caller_can_access_receipt(rec, &att_scope))
         .ok_or_else(|| UaError::not_found(format!("computation '{computation_id}' not found")))?;
 
-    let status = attestation_status_from_verdicts(&verdicts);
+    let eval = evaluate_receipt_attestation(
+        &receipt,
+        &verdicts,
+        ctx.hub.cfg().clock.timestamp(),
+        &BuiltinDefinitionResolver,
+    );
     let verdict_values: Vec<Value> = verdicts.iter().map(verdict_event_to_json).collect();
     let latest_verdict = verdict_values.last().cloned().unwrap_or(Value::Null);
     let params_canonical: Value = serde_json::from_str(&receipt.params_canonical_json).unwrap_or(Value::Null);
@@ -624,7 +793,10 @@ async fn handle_computation_get(ctx: ToolCtx, a: ComputationGetArgs) -> UaResult
         "result_commitment": receipt.result_commitment,
         "created_at": receipt.created_at,
         "rows": rows,
-        "attestation_status": status,
+        "attestation_status": eval.status,
+        "stale": eval.stale,
+        "stale_after": eval.stale_after,
+        "warning": eval.warning,
         "latest_verdict": latest_verdict,
         "verdicts": verdict_values,
     }))
@@ -636,6 +808,7 @@ async fn handle_computation_list(ctx: ToolCtx, a: ComputationListArgs) -> UaResu
     let org_id = att_scope.org_id.clone();
     let limit = a.limit.unwrap_or(50).clamp(1, 200);
     let metric = a.metric;
+    let eval_at = ctx.hub.cfg().clock.timestamp();
 
     let rows = ctx
         .hub
@@ -660,8 +833,8 @@ async fn handle_computation_list(ctx: ToolCtx, a: ComputationListArgs) -> UaResu
                         continue;
                     }
                     let verdicts = list_verdicts(conn, &org_id, &rec.receipt_ulid)?;
-                    let status = attestation_status_from_verdicts(&verdicts);
-                    let latest = verdicts.last();
+                    let eval =
+                        evaluate_receipt_attestation(&rec, &verdicts, eval_at, &BuiltinDefinitionResolver);
                     out.push(json!({
                         "computation_id": rec.computation_id,
                         "source_query_id": rec.source_query_id,
@@ -678,9 +851,12 @@ async fn handle_computation_list(ctx: ToolCtx, a: ComputationListArgs) -> UaResu
                         "watermark": watermark_to_json(rec.watermark().as_ref()),
                         "result_commitment": rec.result_commitment,
                         "created_at": rec.created_at,
-                        "attestation_status": status,
-                        "latest_verdict_id": latest.and_then(|e| e.payload.get("verdict_id")).cloned().unwrap_or(Value::Null),
-                        "mismatch_code": latest.and_then(|e| e.payload.get("mismatch_code")).cloned().unwrap_or(Value::Null),
+                        "attestation_status": eval.status,
+                        "stale": eval.stale,
+                        "stale_after": eval.stale_after,
+                        "warning": eval.warning,
+                        "latest_verdict_id": eval.verdict_id,
+                        "mismatch_code": eval.mismatch_code,
                     }));
                     if out.len() >= limit {
                         return Ok(out);

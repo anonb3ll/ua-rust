@@ -2043,3 +2043,176 @@ async fn control_center_summary_cards_match_metric_registry_and_work_chips_exclu
     let resp = send(&auth_router, get("/ui/inbox", Some("pub-tok-0001"))).await;
     assert_eq!(resp.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn slice2_control_center_computation_attestation_badges_refusal_and_csrf_verify() {
+    let mut cfg = local_config();
+    cfg.profiles.insert("rev-1".into(), "reviewer".into());
+    cfg.agent_tokens = Some(SecretString::from("rev-1:rev-tok-0001".to_string()));
+    let (router, state) = app(cfg);
+    let op = local();
+
+    // Seed tasks + execute verified, stale, pending, and failed (tampered sentinel 99999) computations.
+    state.registry.call(&state.hub, &op, "task_add", json!({ "title": "T1" })).await.unwrap();
+    let v_exec = state
+        .registry
+        .call(&state.hub, &op, "computation_execute", json!({ "metric": "tasks_by_status" }))
+        .await
+        .unwrap();
+    let cid_verified = v_exec["computation_id"].as_str().unwrap().to_string();
+
+    let s_exec = state
+        .registry
+        .call(&state.hub, &op, "computation_execute", json!({ "metric": "approval_queue_pending" }))
+        .await
+        .unwrap();
+    let cid_stale = s_exec["computation_id"].as_str().unwrap().to_string();
+    // Backdate `as_of` by > 90 days so BuiltinDefinitionResolver classifies it as `stale`.
+    state
+        .hub
+        .db()
+        .write_async({
+            let cid_stale = cid_stale.clone();
+            move |tx| {
+                tx.execute(
+                    "UPDATE computation_receipts SET as_of = '2020-01-01T00:00:00+00:00' WHERE computation_id = ?1",
+                    [cid_stale],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    let p_exec = state
+        .registry
+        .call(&state.hub, &op, "computation_execute", json!({ "metric": "tasks_by_status", "verify": false }))
+        .await
+        .unwrap();
+    let cid_pending = p_exec["computation_id"].as_str().unwrap().to_string();
+
+    let f_exec = state
+        .registry
+        .call(
+            &state.hub,
+            &op,
+            "computation_execute",
+            json!({ "metric": "approval_queue_pending", "verify": false }),
+        )
+        .await
+        .unwrap();
+    let cid_failed = f_exec["computation_id"].as_str().unwrap().to_string();
+    state
+        .hub
+        .db()
+        .write_async({
+            let cid_failed = cid_failed.clone();
+            move |tx| {
+                tx.execute(
+                    "UPDATE computation_receipts SET result_json = '[{\"dimensions\":{},\"value\":99999}]' \
+                     WHERE computation_id = ?1",
+                    [cid_failed],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+    let f_verdict = state
+        .registry
+        .call(&state.hub, &op, "computation_verify", json!({ "computation_id": cid_failed }))
+        .await
+        .unwrap();
+    assert_eq!(f_verdict["status"], json!("failed"));
+
+    // Save a memory note citing the verified computation so /ui/memory/{id} renders the link.
+    let note = state
+        .registry
+        .call(
+            &state.hub,
+            &op,
+            "memory_save",
+            json!({
+                "title": "Metric note",
+                "content": "See computation.",
+                "evidence": [format!("computation:{cid_verified}")],
+            }),
+        )
+        .await
+        .unwrap();
+    let note_id = note["id"].as_str().unwrap().to_string();
+
+    let csrf_tok = csrf_cookie(&router, None).await;
+
+    // 1. /ui/computations renders all 4 states cleanly and NEVER renders tampered sentinel 99999.
+    let resp = send(&router, get("/ui/computations", None)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_text(resp).await;
+    assert!(body.contains(&format!("/ui/computations/{cid_verified}")), "{body}");
+    assert!(body.contains("Attested"), "{body}");
+    assert!(body.contains("Stale definition"), "{body}");
+    assert!(body.contains("Not yet attested"), "{body}");
+    assert!(body.contains("Attestation failed (tampered_receipt)"), "{body}");
+    assert!(!body.contains("99999"), "failed tampered value must NEVER appear in /ui/computations: {body}");
+
+    // 2. /ui/computations/{failed} refuses value and never leaks sentinel or result_salt.
+    let f_resp = send(&router, get(&format!("/ui/computations/{cid_failed}"), None)).await;
+    assert_eq!(f_resp.status(), StatusCode::OK);
+    let f_body = body_text(f_resp).await;
+    assert!(f_body.contains("Attestation failed (tampered_receipt)"), "{f_body}");
+    assert!(!f_body.contains("99999"), "failed detail page must not render tampered value: {f_body}");
+    assert!(!f_body.contains("result_salt"), "detail page must never leak result_salt: {f_body}");
+
+    // 3. Unknown computation -> 404.
+    let miss = send(&router, get("/ui/computations/01MISSING000000000000000000", None)).await;
+    assert_eq!(miss.status(), StatusCode::NOT_FOUND);
+
+    // 4. /ui/memory/{id} renders clickable computation link.
+    let m_body = body_text(send(&router, get(&format!("/ui/memory/{note_id}"), None)).await).await;
+    assert!(m_body.contains(&format!("/ui/computations/{cid_verified}")), "{m_body}");
+
+    // 5. /ui/inbox shows attestation failure banner for latest approval_queue_pending computation.
+    let inbox_body = body_text(send(&router, get("/ui/inbox", None)).await).await;
+    assert!(inbox_body.contains("Attestation failed (tampered_receipt)"), "{inbox_body}");
+
+    // 6. Reviewer profile does not see Verify now button; POST /verify enforces CSRF and succeeds with token.
+    let mut rev_cfg = config();
+    rev_cfg.enforce_auth = true;
+    rev_cfg.profiles.insert("rev-1".into(), "reviewer".into());
+    rev_cfg.agent_tokens = Some(SecretString::from("rev-1:rev-tok-0001".to_string()));
+    let (rev_router, _) = app(rev_cfg);
+    let rev_body = body_text(send(&rev_router, get("/ui/computations", Some("rev-tok-0001"))).await).await;
+    assert!(!rev_body.contains("Verify now"), "reviewer must not be shown Verify now button");
+
+    let no_csrf = send(
+        &router,
+        form(
+            &format!("/ui/computations/{cid_pending}/verify"),
+            None,
+            Some(&csrf_tok),
+            None,
+            "return_to=/ui/computations",
+        ),
+    )
+    .await;
+    assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+    let ok_verify = send(
+        &router,
+        form(
+            &format!("/ui/computations/{cid_pending}/verify"),
+            None,
+            Some(&csrf_tok),
+            None,
+            &format!("_csrf={csrf_tok}&return_to=/ui/computations/{cid_pending}"),
+        ),
+    )
+    .await;
+    assert_eq!(ok_verify.status(), StatusCode::SEE_OTHER);
+    let loc = ok_verify.headers().get(header::LOCATION).unwrap().to_str().unwrap();
+    assert!(loc.contains("flash=computation_verified"), "got location {loc}");
+
+    let verified_after =
+        body_text(send(&router, get(&format!("/ui/computations/{cid_pending}"), None)).await).await;
+    assert!(verified_after.contains(r#"<span class="chip ok">Attested</span>"#), "{verified_after}");
+}

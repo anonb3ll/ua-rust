@@ -786,6 +786,48 @@ pub fn render_hook_block_with_marker(
         }
     }
 
+    // 4. Attested computations (#3158 Slice 2): only `verified` or `stale`
+    //    computations render inside the 128-bit untrusted fence; `failed` and
+    //    `pending` computations stay out of the fenced body.
+    if let Some(comps) = pack.get("attested_computations").and_then(Value::as_array)
+        && !comps.is_empty()
+    {
+        let mut section = String::from("\n## Attested Computations\n");
+        let mut any = false;
+        for c in comps {
+            let status = c.get("attestation_status").and_then(Value::as_str).unwrap_or("");
+            if status != "verified" && status != "stale" {
+                continue;
+            }
+            any = true;
+            let metric = scrub_marker(c.get("metric").and_then(Value::as_str).unwrap_or("-"), marker);
+            let comp_id =
+                scrub_marker(c.get("computation_id").and_then(Value::as_str).unwrap_or("-"), marker);
+            let verdict_id = scrub_marker(c.get("verdict_id").and_then(Value::as_str).unwrap_or("-"), marker);
+            let version_raw = c.get("semantic_model_version").and_then(Value::as_str).unwrap_or("-");
+            let short_ver = scrub_marker(&version_raw[..version_raw.len().min(12)], marker);
+            let as_of = scrub_marker(c.get("as_of").and_then(Value::as_str).unwrap_or("-"), marker);
+            let rows_raw = c.get("rows").map(|r| r.to_string()).unwrap_or_else(|| "null".into());
+            let rows = scrub_marker(&rows_raw, marker);
+            section.push_str(&format!(
+                "- [ATTESTED {status}] {metric} (id={comp_id}, verdict={verdict_id}, version={short_ver}, as_of={as_of}): {rows}\n"
+            ));
+            if status == "stale"
+                && let Some(warn) = c.get("warning").and_then(Value::as_str)
+            {
+                let stale_after =
+                    scrub_marker(c.get("stale_after").and_then(Value::as_str).unwrap_or("-"), marker);
+                section.push_str(&format!(
+                    "  warning (stale_after={stale_after}): {}\n",
+                    scrub_marker(warn, marker)
+                ));
+            }
+        }
+        if any {
+            let _ = push_section(&mut body, &section, &mut truncated);
+        }
+    }
+
     let mut text = String::with_capacity(begin.len() + header.len() + body.len() + end.len() + 2);
     text.push_str(&begin);
     text.push_str(header);

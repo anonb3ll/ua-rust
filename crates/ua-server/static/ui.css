@@ -229,3 +229,19 @@ svg.kg-svg rect.kg-node { fill: var(--panel); stroke: var(--line); stroke-width:
 svg.kg-svg rect.kg-node.hi { stroke: var(--accent); stroke-width: 2.2; }
 svg.kg-svg text.kg-node-label { fill: var(--ink); font-size: 12px; font-weight: 600; text-anchor: middle; }
 svg.kg-svg text.kg-node-kind { fill: var(--muted); font-size: 10px; text-anchor: middle; }
+
+.att-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  margin: 6px 0;
+}
+.att-verified { border-color: var(--ok); }
+.att-stale, .att-pending { border-color: var(--warn); }
+.att-failed { border-color: var(--bad); }
+.att-value { font-size: 1.2em; margin: 8px 0; }
+.att-dimmed { opacity: 0.72; }

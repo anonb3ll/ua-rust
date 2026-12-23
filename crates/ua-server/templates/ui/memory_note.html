@@ -16,5 +16,17 @@
   <dt>Created</dt><dd>{{ created_at }}</dd>
   <dt>Updated</dt><dd>{{ note.updated_at }}</dd>
   <dt>Revision</dt><dd class="mono">{{ revision }}</dd>
+  {% if !evidence.is_empty() %}
+  <dt>Evidence</dt>
+  <dd>
+    {% for e in evidence %}
+      {% if let Some(cid) = e.computation_id %}
+        <a class="chip mono" href="/ui/computations/{{ cid }}">{{ e.raw }}</a>
+      {% else %}
+        <span class="chip mono">{{ e.raw }}</span>
+      {% endif %}
+    {% endfor %}
+  </dd>
+  {% endif %}
 </dl>
 {% endblock %}

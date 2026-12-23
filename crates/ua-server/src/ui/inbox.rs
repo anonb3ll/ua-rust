@@ -66,6 +66,8 @@ impl ApprovalView {
 pub struct Queue {
     pub pending: Vec<ApprovalView>,
     pub pending_total: i64,
+    pub pending_attestation: Option<super::computations::InboxAttestation>,
+    pub can_verify: bool,
     pub live: Vec<ApprovalView>,
     pub expired: Vec<ApprovalView>,
     pub gated_tools: Vec<String>,
@@ -95,9 +97,14 @@ async fn build(ui: &Ui, error: Option<String>) -> InboxPage {
                 None
             };
             let pending_total = metric_total.unwrap_or(pending.len() as i64);
+            let pending_attestation =
+                super::computations::latest_for_metric(ui, "approval_queue_pending").await;
+            let can_verify = ui.may("computation_verify");
             Ok(Queue {
                 pending,
                 pending_total,
+                pending_attestation,
+                can_verify,
                 live: rows("approved_unconsumed"),
                 expired,
                 gated_tools: list(&v, "gated_tools")

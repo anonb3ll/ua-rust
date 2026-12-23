@@ -12,6 +12,37 @@
 
 <section aria-labelledby="pending-h">
 <h2 id="pending-h">Pending approvals <span class="chip">{{ q.pending_total }}</span></h2>
+{% if let Some(att) = q.pending_attestation %}
+  {% if att.status == "verified" %}
+  <p class="att-banner att-verified">
+    <a class="chip ok" href="/ui/computations/{{ att.id }}">Attested</a>
+    <span class="mono">{{ att.short_version }}</span> · <time>{{ att.as_of }}</time>
+  </p>
+  {% else if att.status == "stale" %}
+  <p class="att-banner att-stale" role="status">
+    <a class="chip warn" href="/ui/computations/{{ att.id }}">Stale definition</a>
+    {% if !att.stale_after.is_empty() %}past <time>{{ att.stale_after }}</time>{% endif %}
+    {% if !att.warning.is_empty() %}· {{ att.warning }}{% endif %}
+  </p>
+  {% else if att.status == "pending" %}
+  <div class="att-banner att-pending" role="status">
+    <a class="chip warn" href="/ui/computations/{{ att.id }}">Unattested</a>
+    <span class="att-dimmed">Latest <code>approval_queue_pending</code> computation is not yet attested.</span>
+    {% if q.can_verify %}
+    <form class="inline" method="post" action="/ui/computations/{{ att.id }}/verify">
+      <input type="hidden" name="_csrf" value="{{ page.csrf }}">
+      <input type="hidden" name="return_to" value="/ui/inbox">
+      <button type="submit">Verify now</button>
+    </form>
+    {% endif %}
+  </div>
+  {% else %}
+  <p class="att-banner att-failed" role="alert">
+    <a class="chip bad" href="/ui/computations/{{ att.id }}">Attestation failed{% if !att.mismatch_code.is_empty() %} ({{ att.mismatch_code }}){% endif %}</a>
+    Latest <code>approval_queue_pending</code> computation failed attestation (receipt <span class="mono">{{ att.receipt_ulid }}</span>{% if !att.verdict_id.is_empty() %}, verdict <span class="mono">{{ att.verdict_id }}</span>{% endif %}); failed figure withheld.
+  </p>
+  {% endif %}
+{% endif %}
 {% if q.pending.is_empty() %}
 <p class="muted">Nothing is waiting for a decision.</p>
 <p>New here? <a href="/ui/work?example=welcome">Try a draft and review with two AI assistants</a> or <a href="/ui/work">open your work board</a>.</p>
