@@ -5308,6 +5308,7 @@ dependencies = [
  "jiff 1.0.1",
  "libc",
  "proc-macro2",
+ "rand 0.9.5",
  "rusqlite",
  "serde",
  "serde_json",

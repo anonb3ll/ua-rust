@@ -1,0 +1,565 @@
+//! Integration tests for `#3158` Slice 1: attested computations (`computation.v1`),
+//! deterministic `SqliteAttester`, salted `result_commitment`, append-only watermark
+//! replay, tampering detection, staleness, cross-org & peer-restricted isolation,
+//! and profile enforcement.
+
+use std::sync::Arc;
+
+use rusqlite::params;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use ua_core::identity::Transport;
+use ua_core::time::{Clock, parse_ts};
+use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, Profile};
+use ua_store::computation::{
+    CHANNEL_EXECUTED, CHANNEL_FAILED, CHANNEL_VERIFIED, SqliteComputationStore, compute_result_commitment,
+    get_receipt, get_receipt_event,
+};
+use ua_store::ledger;
+use ua_tools::families::computation::attester::{
+    BuiltinDefinitionResolver, ComputationAttester, DefinitionResolver, MismatchCode,
+    ResolvedAttestationScope, ResolvedDefinition, SqliteAttester,
+};
+use ua_tools::families::computation::verify_computation_with;
+use ua_tools::{Hub, Registry, builtin_registry};
+
+const NOW: &str = "2026-12-30T18:00:00+00:00";
+
+fn make_hub(enforce_auth: bool) -> (Hub, Registry, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::for_home(dir.path().to_path_buf());
+    cfg.clock = Clock::fixed(NOW).unwrap();
+    cfg.enforce_auth = enforce_auth;
+    cfg.human_identities = vec!["operator".into()];
+    let hub = Hub::in_memory(cfg).unwrap();
+    (hub, builtin_registry(), dir)
+}
+
+fn caller(label: &str, kind: ActorKind, profile: Profile, org_id: &str) -> Caller {
+    Caller {
+        label: label.into(),
+        kind,
+        profile,
+        enforce_profile: true,
+        session_key: None,
+        transport: Transport::Mcp,
+        org_id: org_id.into(),
+        principal_kind: None,
+        principal_id: None,
+    }
+}
+
+fn operator(org_id: &str) -> Caller {
+    caller("operator", ActorKind::Human, Profile::Operator, org_id)
+}
+
+fn agent(label: &str, profile: Profile, org_id: &str) -> Caller {
+    caller(label, ActorKind::Agent, profile, org_id)
+}
+
+async fn seed_org(hub: &Hub, org_id: &str) {
+    let id = org_id.to_string();
+    hub.db()
+        .write_async(move |tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO orgs (id, slug, display_name, created_at) \
+                 VALUES (?1, ?1, ?1, ?2)",
+                params![id, NOW],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+async fn seed_tool_call(hub: &Hub, org_id: &str, caller_label: &str, tool: &str, outcome: &str, ts: &str) {
+    let (org, cl, tl, oc, t) =
+        (org_id.to_string(), caller_label.to_string(), tool.to_string(), outcome.to_string(), ts.to_string());
+    hub.db()
+        .write_async(move |tx| {
+            tx.execute(
+                "INSERT INTO tool_calls (org_id, tool, caller, profile, transport, started_at, duration_ms, outcome, page) \
+                 VALUES (?1, ?2, ?3, 'developer', 'mcp', ?4, 12, ?5, 0)",
+                params![org, tl, cl, t, oc],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn execute_get_list_all_six_metrics_and_salted_commitments_hide_salt() {
+    let (hub, reg, _dir) = make_hub(true);
+    let op = operator(DEFAULT_ORG);
+    let dev = agent("builder-1", Profile::Developer, DEFAULT_ORG);
+
+    // Seed one task and one tool call so metrics return non-trivial counts.
+    reg.call(&hub, &dev, "task_add", json!({ "title": "attested-task-1" })).await.unwrap();
+    seed_tool_call(&hub, DEFAULT_ORG, "builder-1", "task_list", "ok", "2026-12-22T17:00:00+00:00").await;
+
+    let metrics = [
+        ("tasks_by_status", "created_at_snapshot", "org_only", false),
+        ("done_task_cycle_days", "created_at_snapshot", "org_only", false),
+        ("tool_call_count", "append_only", "all", true),
+        ("tool_call_error_rate", "append_only", "all", true),
+        ("delegation_completion_rate", "created_at_snapshot", "org_only", false),
+        ("approval_queue_pending", "created_at_snapshot", "org_only", false),
+    ];
+
+    for (name, pit, expected_scope, has_wm) in metrics {
+        let out = reg.call(&hub, &op, "computation_execute", json!({ "metric": name })).await.unwrap();
+        assert_eq!(out["metric"], json!(name), "{out}");
+        assert_eq!(out["runtime"], json!("sqlite"), "{out}");
+        assert_eq!(out["point_in_time"], json!(pit), "{out}");
+        assert_eq!(out["scope_mode"], json!(expected_scope), "{out}");
+        assert_eq!(out["attestation_status"], json!("verified"), "{out}");
+        assert_eq!(out["verdict"]["status"], json!("verified"), "{out}");
+        assert_eq!(out["verdict"]["mismatch_code"], Value::Null, "{out}");
+        assert_eq!(out["watermark"].is_object(), has_wm, "{name}: {out}");
+        if has_wm {
+            assert_eq!(out["watermark"]["table"], json!("tool_calls"));
+            assert!(out["watermark"]["max_id_or_seq"].as_i64().unwrap() >= 1);
+        }
+        // Bare 64-char hex for Hex fields; sha256: prefix for Id commitment fields.
+        let comp_sha = out["computation_sha256"].as_str().unwrap();
+        assert_eq!(comp_sha.len(), 64, "{comp_sha}");
+        assert!(comp_sha.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(out["result_commitment"].as_str().unwrap().starts_with("sha256:"));
+        assert!(out.get("result_salt").is_none(), "result_salt must never be returned");
+
+        let cid = out["computation_id"].as_str().unwrap();
+        let got = reg.call(&hub, &op, "computation_get", json!({ "computation_id": cid })).await.unwrap();
+        assert_eq!(got["computation_id"], json!(cid));
+        assert_eq!(got["attestation_status"], json!("verified"));
+        assert!(got.get("result_salt").is_none(), "computation_get must never leak result_salt");
+        assert_eq!(got["verdicts"].as_array().unwrap().len(), 1);
+    }
+
+    let listed = reg.call(&hub, &op, "computation_list", json!({})).await.unwrap();
+    assert_eq!(listed["count"], json!(6));
+    for item in listed["computations"].as_array().unwrap() {
+        assert!(item.get("result_salt").is_none(), "computation_list must never leak result_salt");
+        assert_eq!(item["attestation_status"], json!("verified"));
+    }
+
+    // Two identical runs produce distinct salted result_commitments (distinct 128-bit salts),
+    // while metric_query returns identical unsalted result_digest.
+    let mq1 = reg.call(&hub, &op, "metric_query", json!({ "metric": "tasks_by_status" })).await.unwrap();
+    let mq2 = reg.call(&hub, &op, "metric_query", json!({ "metric": "tasks_by_status" })).await.unwrap();
+    assert_eq!(mq1["result_digest"], mq2["result_digest"]);
+
+    let c1 =
+        reg.call(&hub, &op, "computation_execute", json!({ "metric": "tasks_by_status" })).await.unwrap();
+    let c2 =
+        reg.call(&hub, &op, "computation_execute", json!({ "metric": "tasks_by_status" })).await.unwrap();
+    assert_ne!(
+        c1["result_commitment"], c2["result_commitment"],
+        "salted commitments must differ across identical executions"
+    );
+
+    // Confirm result_salt never appears in event_log and ledger hash chain verifies cleanly.
+    let cid1 = c1["computation_id"].as_str().unwrap().to_string();
+    let salt1 = hub
+        .db()
+        .read_async(move |c| Ok(get_receipt(c, DEFAULT_ORG, &cid1)?.unwrap().result_salt))
+        .await
+        .unwrap();
+    assert_eq!(salt1.len(), 32);
+    let (chain_ok, salt_hits) = hub
+        .db()
+        .read_async(move |c| {
+            let v = ledger::verify(c)?;
+            let hits: i64 = c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE payload LIKE ?1",
+                [format!("%{salt1}%")],
+                |r| r.get(0),
+            )?;
+            Ok((v.ok, hits))
+        })
+        .await
+        .unwrap();
+    assert!(chain_ok, "hash_v=2 ledger chain must verify");
+    assert_eq!(salt_hits, 0, "result_salt must never appear in event_log");
+}
+
+#[tokio::test]
+async fn append_only_watermark_replays_cleanly_while_mutable_mutation_triggers_result_mismatch() {
+    let (hub, reg, _dir) = make_hub(true);
+    let op = operator(DEFAULT_ORG);
+
+    // 1. Append-only tool_calls: capture watermark, insert more rows, deferred verify still passes.
+    seed_tool_call(&hub, DEFAULT_ORG, "builder-1", "task_list", "ok", "2026-12-22T17:00:00+00:00").await;
+    let tc = reg
+        .call(&hub, &op, "computation_execute", json!({ "metric": "tool_call_count", "verify": false }))
+        .await
+        .unwrap();
+    assert_eq!(tc["attestation_status"], json!("pending"));
+    let tc_cid = tc["computation_id"].as_str().unwrap().to_string();
+    assert_eq!(tc["rows"][0]["value"], json!(1));
+
+    // Insert another tool_call with an earlier timestamp (<= as_of) AFTER execute:
+    // watermark pins max_id so deferred verification still recomputes 1 and verifies!
+    seed_tool_call(&hub, DEFAULT_ORG, "builder-1", "task_list", "ok", "2026-12-22T16:00:00+00:00").await;
+    let tc_verdict =
+        reg.call(&hub, &op, "computation_verify", json!({ "computation_id": tc_cid })).await.unwrap();
+    assert_eq!(tc_verdict["status"], json!("verified"), "{tc_verdict}");
+    assert_eq!(tc_verdict["result_commitment"], tc_verdict["recomputed_result_commitment"]);
+
+    // 2. Mutable tasks_by_status: inline verify passes in one tx; later mutation triggers result_mismatch.
+    let dev = agent("builder-1", Profile::Developer, DEFAULT_ORG);
+    let t = reg.call(&hub, &dev, "task_add", json!({ "title": "mutable-task" })).await.unwrap();
+    let tid = t["id"].as_i64().unwrap();
+    let tk = reg
+        .call(
+            &hub,
+            &op,
+            "computation_execute",
+            json!({ "metric": "tasks_by_status", "dimensions": ["status"], "verify": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tk["attestation_status"], json!("verified"));
+    assert_eq!(tk["watermark"], Value::Null);
+    assert_eq!(tk["rows"].as_array().unwrap().len(), 1, "expected 1 open task row: {tk}");
+    assert_eq!(tk["rows"][0]["dimensions"]["status"], json!("open"));
+    assert_eq!(tk["rows"][0]["value"], json!(1));
+    let tk_cid = tk["computation_id"].as_str().unwrap().to_string();
+
+    // Mutate the task's status after execute -> deferred computation_verify fails with result_mismatch.
+    reg.call(&hub, &dev, "task_update", json!({ "id": tid, "status": "done" })).await.unwrap();
+    let tk_verdict =
+        reg.call(&hub, &op, "computation_verify", json!({ "computation_id": tk_cid })).await.unwrap();
+    assert_eq!(tk_verdict["status"], json!("failed"), "{tk_verdict}");
+    assert_eq!(tk_verdict["mismatch_code"], json!("result_mismatch"), "{tk_verdict}");
+    assert_eq!(tk_verdict["compiled_sql_sha256"], tk_verdict["recompiled_sql_sha256"]);
+    assert_ne!(tk_verdict["result_commitment"], tk_verdict["recomputed_result_commitment"]);
+
+    let got = reg.call(&hub, &op, "computation_get", json!({ "computation_id": tk_cid })).await.unwrap();
+    assert_eq!(got["attestation_status"], json!("failed"));
+    assert_eq!(got["verdicts"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn tampering_rewritten_sql_unlisted_dimension_swapped_def_and_staleness_fail_closed() {
+    let (hub, reg, _dir) = make_hub(true);
+    let op = operator(DEFAULT_ORG);
+    seed_tool_call(&hub, DEFAULT_ORG, "builder-1", "task_list", "ok", "2026-12-22T17:00:00+00:00").await;
+
+    // 1. Unlisted dimension refused up front at computation_execute.
+    let err = reg
+        .call(
+            &hub,
+            &op,
+            "computation_execute",
+            json!({ "metric": "tasks_by_status", "dimensions": ["secret_col"] }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.reason_code(), Some("dimension_not_allowed"), "{err:?}");
+
+    // 2. Tampering compiled_sql or result_json in computation_receipts -> tampered_receipt.
+    let exec = reg
+        .call(&hub, &op, "computation_execute", json!({ "metric": "tool_call_count", "verify": false }))
+        .await
+        .unwrap();
+    let cid = exec["computation_id"].as_str().unwrap().to_string();
+
+    hub.db()
+        .write_async({
+            let cid = cid.clone();
+            move |tx| {
+                tx.execute(
+                    "UPDATE computation_receipts SET compiled_sql = 'SELECT 999' WHERE computation_id = ?1",
+                    [cid],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+    let v_tampered =
+        reg.call(&hub, &op, "computation_verify", json!({ "computation_id": cid })).await.unwrap();
+    assert_eq!(v_tampered["status"], json!("failed"));
+    assert_eq!(v_tampered["mismatch_code"], json!("tampered_receipt"));
+
+    // 3. Rewritten SQL matching receipt+ledger hashes -> sql_mismatch via SqliteAttester.
+    let exec2 = reg
+        .call(&hub, &op, "computation_execute", json!({ "metric": "tool_call_count", "verify": false }))
+        .await
+        .unwrap();
+    let cid2 = exec2["computation_id"].as_str().unwrap().to_string();
+    let scope_all =
+        ResolvedAttestationScope { org_id: DEFAULT_ORG.into(), unrestricted: true, own_caller: None };
+    let now_ts = parse_ts(NOW).unwrap();
+
+    let (mut rec2, mut ev2) = hub
+        .db()
+        .read_async({
+            let cid2 = cid2.clone();
+            move |c| {
+                let rec = get_receipt(c, DEFAULT_ORG, &cid2)?.unwrap();
+                let ev = get_receipt_event(c, DEFAULT_ORG, &rec.receipt_ulid)?.unwrap();
+                Ok((rec, ev))
+            }
+        })
+        .await
+        .unwrap();
+    let forged_sql = "SELECT 42";
+    let forged_sql_sha = hex::encode(Sha256::digest(forged_sql.as_bytes()));
+    rec2.compiled_sql = forged_sql.into();
+    rec2.compiled_sql_sha256 = forged_sql_sha.clone();
+    ev2.payload["compiled_sql_sha256"] = json!(forged_sql_sha);
+
+    let verdict_sql = hub
+        .db()
+        .read_async({
+            let scope_all = scope_all.clone();
+            move |c| {
+                let store = SqliteComputationStore::new(c);
+                SqliteAttester.attest(
+                    &store,
+                    &BuiltinDefinitionResolver,
+                    &rec2,
+                    &ev2,
+                    &scope_all,
+                    now_ts,
+                    false,
+                )
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(verdict_sql.mismatch_code, Some(MismatchCode::SqlMismatch));
+    assert!(verdict_sql.recompiled_sql_sha256.is_some());
+    assert!(verdict_sql.recomputed_result_commitment.is_none());
+
+    // 4. Injected unlisted dimension in params_canonical -> dimension_not_allowed.
+    let (mut rec3, mut ev3) = hub
+        .db()
+        .read_async({
+            let cid2 = cid2.clone();
+            move |c| {
+                let rec = get_receipt(c, DEFAULT_ORG, &cid2)?.unwrap();
+                let ev = get_receipt_event(c, DEFAULT_ORG, &rec.receipt_ulid)?.unwrap();
+                Ok((rec, ev))
+            }
+        })
+        .await
+        .unwrap();
+    let mut params_v: Value = serde_json::from_str(&rec3.params_canonical_json).unwrap();
+    params_v["dimensions"] = json!(["unlisted_dim"]);
+    let params_canon_str = ua_core::canonical::to_string(&params_v);
+    let new_params_digest = format!("sha256:{}", hex::encode(Sha256::digest(params_canon_str.as_bytes())));
+    rec3.params_canonical_json = params_canon_str;
+    rec3.params_digest = new_params_digest.clone();
+    ev3.payload["params_digest"] = json!(new_params_digest);
+
+    let verdict_dim = hub
+        .db()
+        .read_async({
+            let scope_all = scope_all.clone();
+            move |c| {
+                let store = SqliteComputationStore::new(c);
+                SqliteAttester.attest(
+                    &store,
+                    &BuiltinDefinitionResolver,
+                    &rec3,
+                    &ev3,
+                    &scope_all,
+                    now_ts,
+                    false,
+                )
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(verdict_dim.mismatch_code, Some(MismatchCode::DimensionNotAllowed));
+
+    // 5. Swapped/draft definition -> definition_not_found; altered AST hash -> tampered_receipt;
+    //    stale definition -> stale_definition.
+    struct CustomDefResolver {
+        override_fn: Box<dyn Fn(ResolvedDefinition) -> Option<ResolvedDefinition> + Send + Sync>,
+    }
+    impl DefinitionResolver for CustomDefResolver {
+        fn resolve(&self, m: &str, v: &str, metric: &str) -> Option<ResolvedDefinition> {
+            let base = BuiltinDefinitionResolver.resolve(m, v, metric)?;
+            (self.override_fn)(base)
+        }
+    }
+
+    let draft_res = Arc::new(CustomDefResolver {
+        override_fn: Box::new(|mut d| {
+            d.lifecycle = "draft".into();
+            Some(d)
+        }),
+    });
+    let v_draft =
+        verify_computation_with(&hub, scope_all.clone(), "operator".into(), cid2.clone(), false, draft_res)
+            .await
+            .unwrap();
+    assert_eq!(v_draft["mismatch_code"], json!("definition_not_found"));
+
+    let swapped_sha_res = Arc::new(CustomDefResolver {
+        override_fn: Box::new(|mut d| {
+            d.computation_sha256 = "f".repeat(64);
+            Some(d)
+        }),
+    });
+    let v_swapped = verify_computation_with(
+        &hub,
+        scope_all.clone(),
+        "operator".into(),
+        cid2.clone(),
+        false,
+        swapped_sha_res,
+    )
+    .await
+    .unwrap();
+    assert_eq!(v_swapped["mismatch_code"], json!("tampered_receipt"));
+
+    let stale_res = Arc::new(CustomDefResolver {
+        override_fn: Box::new(|mut d| {
+            d.stale_after = Some(parse_ts("2026-12-22T17:00:00+00:00").unwrap());
+            Some(d)
+        }),
+    });
+    let v_stale =
+        verify_computation_with(&hub, scope_all.clone(), "operator".into(), cid2.clone(), false, stale_res)
+            .await
+            .unwrap();
+    assert_eq!(v_stale["mismatch_code"], json!("stale_definition"));
+
+    // Sanity: tampered result_json fails receipt integrity.
+    let (mut rec4, ev4) = hub
+        .db()
+        .read_async({
+            let cid2 = cid2.clone();
+            move |c| {
+                let rec = get_receipt(c, DEFAULT_ORG, &cid2)?.unwrap();
+                let ev = get_receipt_event(c, DEFAULT_ORG, &rec.receipt_ulid)?.unwrap();
+                Ok((rec, ev))
+            }
+        })
+        .await
+        .unwrap();
+    rec4.result_json = "[{\"dimensions\":{},\"value\":999}]".into();
+    assert_ne!(
+        compute_result_commitment(&rec4.result_salt, &serde_json::from_str(&rec4.result_json).unwrap()),
+        rec4.result_commitment
+    );
+    let verdict_res_tamper = hub
+        .db()
+        .read_async(move |c| {
+            let store = SqliteComputationStore::new(c);
+            SqliteAttester.attest(&store, &BuiltinDefinitionResolver, &rec4, &ev4, &scope_all, now_ts, false)
+        })
+        .await
+        .unwrap();
+    assert_eq!(verdict_res_tamper.mismatch_code, Some(MismatchCode::TamperedReceipt));
+}
+
+#[tokio::test]
+async fn cross_org_isolation_peer_restricted_oracle_guard_and_profile_enforcement() {
+    let (hub, reg, _dir) = make_hub(true);
+    seed_org(&hub, "org-b").await;
+    let op = operator(DEFAULT_ORG);
+    let b1 = agent("builder-1", Profile::Developer, DEFAULT_ORG);
+    let b2 = agent("builder-2", Profile::Developer, DEFAULT_ORG);
+    let org_b_dev = agent("orgb-dev", Profile::Developer, "org-b");
+
+    seed_tool_call(&hub, DEFAULT_ORG, "builder-1", "task_list", "ok", "2026-12-22T17:00:00+00:00").await;
+    seed_tool_call(&hub, DEFAULT_ORG, "builder-2", "task_list", "error", "2026-12-22T17:00:00+00:00").await;
+
+    // builder-1 executes an own_calls receipt.
+    let b1_exec =
+        reg.call(&hub, &b1, "computation_execute", json!({ "metric": "tool_call_count" })).await.unwrap();
+    assert_eq!(b1_exec["scope_mode"], json!("own_calls"));
+    assert_eq!(b1_exec["rows"][0]["value"], json!(1));
+    assert_eq!(b1_exec["attestation_status"], json!("verified"));
+    let b1_cid = b1_exec["computation_id"].as_str().unwrap().to_string();
+
+    // Peer restricted caller builder-2 cannot get, list, or verify builder-1's receipt.
+    let b2_get = reg.call(&hub, &b2, "computation_get", json!({ "computation_id": b1_cid })).await;
+    assert!(b2_get.is_err(), "builder-2 must not read builder-1's own_calls receipt");
+    let b2_list = reg.call(&hub, &b2, "computation_list", json!({})).await.unwrap();
+    assert_eq!(b2_list["count"], json!(0), "builder-2 must not see builder-1's receipt in list");
+    let b2_verify =
+        reg.call(&hub, &b2, "computation_verify", json!({ "computation_id": b1_cid })).await.unwrap_err();
+    assert_eq!(b2_verify.reason_code(), Some("scope_violation"), "{b2_verify:?}");
+
+    // Same-org unrestricted operator CAN read, list, and verify builder-1's own_calls receipt!
+    let op_get = reg.call(&hub, &op, "computation_get", json!({ "computation_id": b1_cid })).await.unwrap();
+    assert_eq!(op_get["computation_id"], json!(b1_cid));
+    let op_ver =
+        reg.call(&hub, &op, "computation_verify", json!({ "computation_id": b1_cid })).await.unwrap();
+    assert_eq!(op_ver["status"], json!("verified"), "{op_ver}");
+
+    // Foreign org cannot read, list, or verify default org's receipt.
+    assert!(
+        reg.call(&hub, &org_b_dev, "computation_get", json!({ "computation_id": b1_cid })).await.is_err()
+    );
+    assert!(
+        reg.call(&hub, &org_b_dev, "computation_verify", json!({ "computation_id": b1_cid })).await.is_err()
+    );
+    let org_b_list = reg.call(&hub, &org_b_dev, "computation_list", json!({})).await.unwrap();
+    assert_eq!(org_b_list["count"], json!(0));
+
+    // Profile enforcement: Research & Reviewer allow list/get and deny execute/verify;
+    // Public/RemoteAssistant/RemoteVaultCurator/AcpSession deny all four.
+    for p in [Profile::Research, Profile::Reviewer] {
+        let c = agent("ro-agent", p, DEFAULT_ORG);
+        assert!(reg.call(&hub, &c, "computation_list", json!({})).await.is_ok(), "{p:?} list");
+        assert!(
+            reg.call(&hub, &c, "computation_execute", json!({ "metric": "tasks_by_status" })).await.is_err(),
+            "{p:?} execute"
+        );
+        assert!(
+            reg.call(&hub, &c, "computation_verify", json!({ "computation_id": b1_cid })).await.is_err(),
+            "{p:?} verify"
+        );
+    }
+    for p in [Profile::Public, Profile::RemoteAssistant, Profile::RemoteVaultCurator, Profile::AcpSession] {
+        let c = agent("restricted", p, DEFAULT_ORG);
+        assert!(reg.call(&hub, &c, "computation_list", json!({})).await.is_err(), "{p:?} list");
+        assert!(
+            reg.call(&hub, &c, "computation_get", json!({ "computation_id": b1_cid })).await.is_err(),
+            "{p:?} get"
+        );
+        assert!(
+            reg.call(&hub, &c, "computation_execute", json!({ "metric": "tasks_by_status" })).await.is_err(),
+            "{p:?} execute"
+        );
+        assert!(
+            reg.call(&hub, &c, "computation_verify", json!({ "computation_id": b1_cid })).await.is_err(),
+            "{p:?} verify"
+        );
+    }
+
+    // Check both receipt and verdict events exist in default org ledger.
+    let (exec_cnt, ver_cnt, fail_cnt) = hub
+        .db()
+        .read_async(move |c| {
+            let e: i64 = c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE org_id = ?1 AND channel = ?2",
+                params![DEFAULT_ORG, CHANNEL_EXECUTED],
+                |r| r.get(0),
+            )?;
+            let v: i64 = c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE org_id = ?1 AND channel = ?2",
+                params![DEFAULT_ORG, CHANNEL_VERIFIED],
+                |r| r.get(0),
+            )?;
+            let f: i64 = c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE org_id = ?1 AND channel = ?2",
+                params![DEFAULT_ORG, CHANNEL_FAILED],
+                |r| r.get(0),
+            )?;
+            Ok((e, v, f))
+        })
+        .await
+        .unwrap();
+    assert_eq!(exec_cnt, 1);
+    assert_eq!(ver_cnt, 2);
+    assert_eq!(fail_cnt, 0);
+}
