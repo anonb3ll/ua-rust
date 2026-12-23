@@ -1183,6 +1183,21 @@ async fn slice2_post_verify_tamper_profile_gating_and_combined_id_cap() {
     assert_eq!(a_un[0]["status"], json!("missing"));
     assert_eq!(a_un[0]["metric"], Value::Null);
 
+    // `acp-session` with NO grant (`enforce_profile: true`) must never receive computation rows
+    // (either refused or returning `missing` pointers).
+    let acp_no_grant = reg
+        .call(&hub, &acp, "context_pack", json!({ "budget": 4000, "computation_ids": [clean_cid.clone()] }))
+        .await;
+    match acp_no_grant {
+        Err(_) => {}
+        Ok(v) => {
+            assert!(v.get("attested_computations").is_none(), "{v}");
+            let un = v["unattested_computations"].as_array().unwrap();
+            assert_eq!(un.len(), 1, "{v}");
+            assert_eq!(un[0]["status"], json!("missing"));
+        }
+    }
+
     // 3. Combined explicit + note-derived cap of 20 (explicit IDs win first).
     let cap_task = reg.call(&hub, &coord, "task_add", json!({ "title": "Cap twenty" })).await.unwrap();
     let cap_tid = cap_task["id"].as_i64().unwrap();

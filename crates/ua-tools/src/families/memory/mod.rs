@@ -880,28 +880,14 @@ pub struct PackArgs {
 const MAX_PACK_COMPUTATION_IDS: usize = 20;
 
 /// Whether `caller` is permitted by its effective profile (including custom
-/// profiles and policy overlays) and active session grant to invoke
+/// profiles and policy overlays) and any active session grant to invoke
 /// `computation_get`. Callers that may call `context_pack` without
-/// `computation_get` (`remote-assistant`, `remote-vault-curator`, `acp-session`
-/// without an explicit grant, or a custom profile denying `computation_get`)
-/// must not receive computation rows through `context_pack` (`#3158` Slice 2).
+/// `computation_get` (`remote-assistant`, `remote-vault-curator`, `acp-session`,
+/// or a custom profile denying `computation_get`) receive identical `missing`
+/// pointers instead of computation rows (`#3158` Slice 2).
 fn caller_allows_computation_get(hub: &crate::Hub, caller: &ua_core::Caller) -> bool {
-    let grant = crate::grant::current();
-    if grant.is_none() && caller.profile == ua_core::Profile::AcpSession {
-        return false;
-    }
-    if let Some(g) = grant.as_deref()
-        && !g.allows_tool("computation_get")
-    {
-        return false;
-    }
-    if hub.allows_tool(caller, "computation_get") {
-        return true;
-    }
-    grant.as_deref().is_some_and(|g| g.admits_beyond_profile("computation_get"))
-        && crate::sessions::effective_profile(hub, &caller.org_id, &caller.label)
-            .and_then(|p| hub.resolve_profile_for_org(&caller.org_id, &p))
-            .is_some_and(|resolved| resolved.allows_tool("computation_get"))
+    crate::grant::current().is_none_or(|g| g.allows_tool("computation_get"))
+        && hub.allows_tool(caller, "computation_get")
 }
 
 async fn context_pack(ctx: ToolCtx, a: PackArgs) -> UaResult<Value> {
