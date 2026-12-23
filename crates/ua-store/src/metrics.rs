@@ -179,7 +179,7 @@ impl MetricScope {
                     "own_calls"
                 }
             }
-            DatasetId::Tasks | DatasetId::Delegations | DatasetId::Approvals => "org",
+            DatasetId::Tasks | DatasetId::Delegations | DatasetId::Approvals => "org_only",
         }
     }
 }
@@ -954,8 +954,38 @@ struct CompiledPlan {
     params: Vec<SqlValue>,
     as_of: String,
     scope_mode: &'static str,
+    params_canonical: Value,
     params_digest: String,
+    watermark: Option<MetricWatermark>,
     grouped_limit: Option<usize>,
+}
+
+/// Strip an optional `"sha256:"` prefix, returning the bare lowercase hex digest.
+pub fn strip_sha256_prefix(digest: &str) -> &str {
+    digest.strip_prefix("sha256:").unwrap_or(digest)
+}
+
+/// Compiled deterministic SQLite metric plan exposed for `#3158` attested computations.
+pub struct CompiledMetric {
+    pub summary: MetricSummary,
+    pub as_of: String,
+    pub scope_mode: &'static str,
+    pub compiled_sql: String,
+    pub compiled_sql_sha256: String,
+    pub params_canonical: Value,
+    pub params_digest: String,
+    pub watermark: Option<MetricWatermark>,
+    plan: SqlPlan,
+    params: Vec<SqlValue>,
+    grouped_limit: Option<usize>,
+}
+
+/// Result of executing a [`CompiledMetric`] against a SQLite connection.
+pub struct ExecutedMetric {
+    pub compiled: CompiledMetric,
+    pub rows: Vec<Value>,
+    pub truncated: bool,
+    pub result_digest: String,
 }
 
 fn render_metric_sql(plan: &SqlPlan) -> String {
@@ -1372,45 +1402,72 @@ fn compile_plan(req: &MetricQueryRequest, scope: &MetricScope, now: Timestamp) -
         params,
         as_of,
         scope_mode,
+        params_canonical: params_canon,
         params_digest,
+        watermark: req.watermark.clone(),
         grouped_limit,
     })
 }
 
-/// Compile a metric query without executing it (`metric_query` with `explain = true`).
-pub fn explain_metric(req: &MetricQueryRequest, scope: &MetricScope, now: Timestamp) -> UaResult<Value> {
-    let compiled = compile_plan(req, scope, now)?;
-    let sql = render_metric_sql(&compiled.plan);
-    Ok(json!({
-        "metric": compiled.plan.metric.name,
-        "semantic_model": SEMANTIC_MODEL,
-        "semantic_model_version": CATALOG.semantic_model_version,
-        "as_of": compiled.as_of,
-        "scope_mode": compiled.scope_mode,
-        "compiled_sql": sql,
-        "bound_param_count": compiled.params.len(),
-        "params_digest": compiled.params_digest,
-    }))
-}
-
-fn value_ref_to_json(v: ValueRef<'_>) -> Value {
-    match v {
-        ValueRef::Null => Value::Null,
-        ValueRef::Integer(i) => json!(i),
-        ValueRef::Real(f) => json!(f),
-        ValueRef::Text(bytes) => Value::String(String::from_utf8_lossy(bytes).into_owned()),
-        ValueRef::Blob(bytes) => Value::String(hex::encode(bytes)),
+/// Read the current monotonic integer watermark for an append-mostly dataset
+/// inside the caller's read transaction (`#3158` replay boundary). Returns
+/// `Ok(None)` for mutable-state datasets or when an in-flight `tool_calls`
+/// reservation (`outcome = 'running'`) exists in `org_id` at or below the
+/// watermark, because `record_call` later updates or deletes those rows.
+pub fn read_dataset_watermark(
+    conn: &Connection,
+    org_id: &str,
+    dataset: DatasetId,
+) -> UaResult<Option<MetricWatermark>> {
+    match dataset {
+        DatasetId::ToolCalls => {
+            let max_id: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM tool_calls WHERE org_id = ?1",
+                [org_id],
+                |r| r.get(0),
+            )?;
+            let has_running: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tool_calls \
+                 WHERE org_id = ?1 AND id <= ?2 AND outcome = 'running')",
+                (org_id, max_id),
+                |r| r.get(0),
+            )?;
+            if has_running {
+                return Ok(None);
+            }
+            Ok(Some(MetricWatermark { table: "tool_calls".into(), max_id }))
+        }
+        DatasetId::Tasks | DatasetId::Delegations | DatasetId::Approvals => Ok(None),
     }
 }
 
-/// Compile and execute a metric query inside a single SQLite read connection (`metric_query`).
-pub fn execute_metric(
-    conn: &Connection,
+/// Compile a metric query into a deterministic [`CompiledMetric`] without executing it.
+pub fn compile_metric(
     req: &MetricQueryRequest,
     scope: &MetricScope,
     now: Timestamp,
-) -> UaResult<Value> {
+) -> UaResult<CompiledMetric> {
     let compiled = compile_plan(req, scope, now)?;
+    let summary = resolve_metric(compiled.plan.metric.name, None)?;
+    let compiled_sql = render_metric_sql(&compiled.plan);
+    let compiled_sql_sha256 = hex::encode(Sha256::digest(compiled_sql.as_bytes()));
+    Ok(CompiledMetric {
+        summary,
+        as_of: compiled.as_of,
+        scope_mode: compiled.scope_mode,
+        compiled_sql,
+        compiled_sql_sha256,
+        params_canonical: compiled.params_canonical,
+        params_digest: compiled.params_digest,
+        watermark: compiled.watermark,
+        plan: compiled.plan,
+        params: compiled.params,
+        grouped_limit: compiled.grouped_limit,
+    })
+}
+
+/// Execute a pre-compiled deterministic [`CompiledMetric`] on the supplied SQLite connection.
+pub fn run_compiled_metric(conn: &Connection, compiled: CompiledMetric) -> UaResult<ExecutedMetric> {
     let sql = render_metric_sql(&compiled.plan);
     let mut stmt = conn.prepare(&sql)?;
     let has_bucket = compiled.plan.time_grain.is_some();
@@ -1453,6 +1510,13 @@ pub fn execute_metric(
     };
 
     let result_digest = canonical_sha256(&Value::Array(rows.clone()));
+    Ok(ExecutedMetric { compiled, rows, truncated, result_digest })
+}
+
+/// Compile a metric query without executing it (`metric_query` with `explain = true`).
+pub fn explain_metric(req: &MetricQueryRequest, scope: &MetricScope, now: Timestamp) -> UaResult<Value> {
+    let compiled = compile_plan(req, scope, now)?;
+    let sql = render_metric_sql(&compiled.plan);
     Ok(json!({
         "metric": compiled.plan.metric.name,
         "semantic_model": SEMANTIC_MODEL,
@@ -1460,10 +1524,41 @@ pub fn execute_metric(
         "as_of": compiled.as_of,
         "scope_mode": compiled.scope_mode,
         "compiled_sql": sql,
+        "bound_param_count": compiled.params.len(),
         "params_digest": compiled.params_digest,
-        "result_digest": result_digest,
-        "rows": rows,
-        "truncated": truncated,
+    }))
+}
+
+fn value_ref_to_json(v: ValueRef<'_>) -> Value {
+    match v {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(i) => json!(i),
+        ValueRef::Real(f) => json!(f),
+        ValueRef::Text(bytes) => Value::String(String::from_utf8_lossy(bytes).into_owned()),
+        ValueRef::Blob(bytes) => Value::String(hex::encode(bytes)),
+    }
+}
+
+/// Compile and execute a metric query inside a single SQLite read connection (`metric_query`).
+pub fn execute_metric(
+    conn: &Connection,
+    req: &MetricQueryRequest,
+    scope: &MetricScope,
+    now: Timestamp,
+) -> UaResult<Value> {
+    let compiled = compile_metric(req, scope, now)?;
+    let exec = run_compiled_metric(conn, compiled)?;
+    Ok(json!({
+        "metric": exec.compiled.summary.name,
+        "semantic_model": SEMANTIC_MODEL,
+        "semantic_model_version": CATALOG.semantic_model_version,
+        "as_of": exec.compiled.as_of,
+        "scope_mode": exec.compiled.scope_mode,
+        "compiled_sql": exec.compiled.compiled_sql,
+        "params_digest": exec.compiled.params_digest,
+        "result_digest": exec.result_digest,
+        "rows": exec.rows,
+        "truncated": exec.truncated,
         "stale": false,
     }))
 }

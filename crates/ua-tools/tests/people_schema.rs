@@ -198,6 +198,8 @@ fn the_legacy_store_through_i6_takes_m1_and_keeps_every_row() {
             ua_store::steering::TENANT_PART.name,
             ua_store::workflows::V4_SCHEMA.name,
             ua_store::workflows::V4_TENANT_PART.name,
+            ua_store::computation::SCHEMA.name,
+            ua_store::computation::TENANT_PART.name,
         ])
         .collect();
     assert_eq!(applied, expected, "only the M1 and post-M1 parts were pending");

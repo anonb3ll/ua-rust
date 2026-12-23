@@ -480,6 +480,10 @@ pub fn schema_parts() -> Vec<Part> {
     // `docs/workflow-graph.md` §4 & §5c, C3c + G4 Slice 1, task #3224).
     parts.push(ua_store::workflows::V4_SCHEMA.into());
     parts.push(ua_store::workflows::V4_TENANT_PART.into());
+    // Attested computations (`computation.v1`, `organization.v1.computation`,
+    // `docs/attested-computations.md` §3, task #3158 Slice 1).
+    parts.push(ua_store::computation::SCHEMA.into());
+    parts.push(ua_store::computation::TENANT_PART.into());
     parts
 }
 

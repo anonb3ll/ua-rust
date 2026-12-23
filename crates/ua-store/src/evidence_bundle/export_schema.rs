@@ -76,6 +76,9 @@ pub enum FieldType {
     /// historical safe [`FieldType::Label`] string (pre-`#2887` rows on
     /// channels that previously recorded a string `"actor"` in payload).
     ActorOrLegacyLabel,
+    /// Optional append-only monotonic watermark (`docs/attested-computations.md` §3):
+    /// exactly `{table, max_id_or_seq}`, a safe table label and a non-negative integer.
+    Watermark,
 }
 
 /// What a bundle does with a channel's rows.
@@ -111,7 +114,7 @@ const fn stub_exact(channel: &'static str) -> ChannelRule {
 
 use FieldType::{
     Actor, ActorOrLegacyLabel, Bool, Enum, FreeText, Hex, HubOnlyText, Id, IdArray, Int, IntArray, Label,
-    LabelArray, Timestamp,
+    LabelArray, Timestamp, Watermark,
 };
 
 /// The revocation reason codes the hub writes on token and OAuth session
@@ -280,6 +283,79 @@ const BUDGET_OVERRIDE_REVOKED_FIELDS: &[(&str, FieldType)] = &[
     ("scope_kind", Enum(BUDGET_SCOPES)),
     ("scope_id", Id),
     ("revoked_at", Timestamp),
+    ("actor", Actor),
+];
+
+const COMPUTATION_RUNTIMES: &[&str] = &["sqlite"];
+const COMPUTATION_SCOPE_MODES: &[&str] = &["all", "note_reader", "own_calls", "own_principal", "org_only"];
+const COMPUTATION_MISMATCH_CODES: &[&str] = &[
+    "sql_mismatch",
+    "definition_not_found",
+    "dimension_not_allowed",
+    "result_mismatch",
+    "stale_definition",
+    "scope_violation",
+    "tampered_receipt",
+];
+
+const COMPUTATION_EXECUTED_FIELDS: &[(&str, FieldType)] = &[
+    ("computation_id", FieldType::Ulid),
+    ("computation_sha256", Hex),
+    ("semantic_model", Label),
+    ("semantic_model_version", Id),
+    ("runtime", Enum(COMPUTATION_RUNTIMES)),
+    ("metric", Label),
+    ("params_digest", Id),
+    ("compiled_sql_sha256", Hex),
+    ("result_commitment", Id),
+    ("as_of", Timestamp),
+    ("watermark", Watermark),
+    ("source_query_id", Id),
+    ("scope_mode", Enum(COMPUTATION_SCOPE_MODES)),
+    ("org_id", Label),
+    ("actor", Actor),
+];
+
+const COMPUTATION_VERIFIED_FIELDS: &[(&str, FieldType)] = &[
+    ("verdict_id", FieldType::Ulid),
+    ("computation_id", FieldType::Ulid),
+    ("receipt_ulid", FieldType::Ulid),
+    ("receipt_entry_hash", Hex),
+    ("computation_sha256", Hex),
+    ("semantic_model", Label),
+    ("semantic_model_version", Id),
+    ("runtime", Enum(COMPUTATION_RUNTIMES)),
+    ("attester_version", Label),
+    ("params_digest", Id),
+    ("compiled_sql_sha256", Hex),
+    ("recompiled_sql_sha256", Hex),
+    ("result_commitment", Id),
+    ("recomputed_result_commitment", Id),
+    ("as_of", Timestamp),
+    ("attested_at", Timestamp),
+    ("org_id", Label),
+    ("actor", Actor),
+];
+
+const COMPUTATION_FAILED_FIELDS: &[(&str, FieldType)] = &[
+    ("verdict_id", FieldType::Ulid),
+    ("computation_id", FieldType::Ulid),
+    ("receipt_ulid", FieldType::Ulid),
+    ("receipt_entry_hash", Hex),
+    ("computation_sha256", Hex),
+    ("semantic_model", Label),
+    ("semantic_model_version", Id),
+    ("runtime", Enum(COMPUTATION_RUNTIMES)),
+    ("attester_version", Label),
+    ("params_digest", Id),
+    ("compiled_sql_sha256", Hex),
+    ("recompiled_sql_sha256", Hex),
+    ("result_commitment", Id),
+    ("recomputed_result_commitment", Id),
+    ("mismatch_code", Enum(COMPUTATION_MISMATCH_CODES)),
+    ("as_of", Timestamp),
+    ("attested_at", Timestamp),
+    ("org_id", Label),
     ("actor", Actor),
 ];
 
@@ -582,6 +658,13 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
     export("agent.budget.run_stop", BUDGET_RUN_STOP_FIELDS),
     export("agent.budget.override_granted", BUDGET_OVERRIDE_GRANTED_FIELDS),
     export("agent.budget.override_revoked", BUDGET_OVERRIDE_REVOKED_FIELDS),
+    // Attested computations (`ua-store/src/computation.rs`,
+    // `docs/attested-computations.md` §3, task #3158 Slice 1): structured ids,
+    // hashes, enums, timestamps, and optional `{table, max_id_or_seq}` watermark;
+    // never free text, SQL, rows, or `result_salt`.
+    export("agent.computation.executed", COMPUTATION_EXECUTED_FIELDS),
+    export("agent.computation.verified", COMPUTATION_VERIFIED_FIELDS),
+    export("agent.computation.failed", COMPUTATION_FAILED_FIELDS),
     // Evidence key store and checkpoints (`ua-store/src/evidence.rs`).
     export("evidence.key.added", &[("key_id", Label), ("algorithm", Label), ("actor", Actor)]),
     export("evidence.key.retired", &[("key_id", Label), ("retired_at", Timestamp), ("actor", Actor)]),
@@ -741,7 +824,16 @@ pub fn check_field(ty: FieldType, v: &Value, class: CheckpointClass) -> FieldChe
         },
         Actor => ok(is_actor_object(v)),
         ActorOrLegacyLabel => ok(is_actor_object(v) || v.as_str().is_some_and(is_safe_label)),
+        Watermark => ok(is_watermark_object(v)),
     }
+}
+
+fn is_watermark_object(v: &Value) -> bool {
+    v.as_object().is_some_and(|o| {
+        o.len() == 2
+            && o.get("table").and_then(Value::as_str).is_some_and(is_safe_label)
+            && o.get("max_id_or_seq").and_then(Value::as_i64).is_some_and(|n| n >= 0)
+    })
 }
 
 fn is_actor_object(v: &Value) -> bool {
@@ -1250,5 +1342,95 @@ mod tests {
                 "{non_export}"
             );
         }
+    }
+
+    #[test]
+    fn computation_channels_and_watermark_export_in_clear_and_reject_invalid() {
+        let ulid1 = "01J00000000000000000000001";
+        let ulid2 = "01J00000000000000000000002";
+        let ulid3 = "01J00000000000000000000003";
+        let hex64 = "a".repeat(64);
+        let prefixed = format!("sha256:{hex64}");
+        let actor = json!({"org_id": "default", "kind": "agent", "id": "agent-1"});
+
+        let executed = json!({
+            "computation_id": ulid1,
+            "computation_sha256": hex64,
+            "semantic_model": "ua_hub",
+            "semantic_model_version": prefixed,
+            "runtime": "sqlite",
+            "metric": "tool_call_count",
+            "params_digest": prefixed,
+            "compiled_sql_sha256": hex64,
+            "result_commitment": prefixed,
+            "as_of": "2026-12-23T00:00:00+00:00",
+            "watermark": {"table": "tool_calls", "max_id_or_seq": 42},
+            "source_query_id": "q_01J00000000000000000000009",
+            "scope_mode": "own_calls",
+            "org_id": "default",
+            "actor": actor,
+        });
+        assert_eq!(schema_stub_class("agent.computation.executed", &executed, HUB), None);
+        assert_eq!(schema_stub_class("agent.computation.executed", &executed, ORG), None);
+
+        // `watermark: null` is accepted for mutable-state datasets.
+        let mut null_wm = executed.clone();
+        null_wm["watermark"] = Value::Null;
+        null_wm["scope_mode"] = json!("org_only");
+        assert_eq!(schema_stub_class("agent.computation.executed", &null_wm, ORG), None);
+
+        // Bad watermark shapes or `sha256:` prefix in Hex field stub whole.
+        let mut bad_wm = executed.clone();
+        bad_wm["watermark"] = json!({"table": "tool_calls", "max_id": 42});
+        assert_eq!(
+            schema_stub_class("agent.computation.executed", &bad_wm, ORG),
+            Some(CLASS_UNLISTED_PAYLOAD)
+        );
+        let mut bad_hex = executed.clone();
+        bad_hex["computation_sha256"] = json!(prefixed);
+        assert_eq!(
+            schema_stub_class("agent.computation.executed", &bad_hex, ORG),
+            Some(CLASS_UNLISTED_PAYLOAD)
+        );
+        let mut leaked_salt = executed.clone();
+        leaked_salt["result_salt"] = json!("00112233445566778899aabbccddeeff");
+        assert_eq!(
+            schema_stub_class("agent.computation.executed", &leaked_salt, ORG),
+            Some(CLASS_UNLISTED_PAYLOAD)
+        );
+
+        let verified = json!({
+            "verdict_id": ulid2,
+            "computation_id": ulid1,
+            "receipt_ulid": ulid3,
+            "receipt_entry_hash": hex64,
+            "computation_sha256": hex64,
+            "semantic_model": "ua_hub",
+            "semantic_model_version": prefixed,
+            "runtime": "sqlite",
+            "attester_version": "ua-sqlite-attester/1",
+            "params_digest": prefixed,
+            "compiled_sql_sha256": hex64,
+            "recompiled_sql_sha256": hex64,
+            "result_commitment": prefixed,
+            "recomputed_result_commitment": prefixed,
+            "as_of": "2026-12-23T00:00:00+00:00",
+            "attested_at": "2026-12-23T00:00:01+00:00",
+            "org_id": "default",
+            "actor": actor,
+        });
+        assert_eq!(schema_stub_class("agent.computation.verified", &verified, ORG), None);
+
+        let mut failed = verified.clone();
+        failed["mismatch_code"] = json!("sql_mismatch");
+        failed["recomputed_result_commitment"] = Value::Null;
+        assert_eq!(schema_stub_class("agent.computation.failed", &failed, ORG), None);
+
+        let mut bad_code = failed.clone();
+        bad_code["mismatch_code"] = json!("arbitrary_reason");
+        assert_eq!(
+            schema_stub_class("agent.computation.failed", &bad_code, ORG),
+            Some(CLASS_UNLISTED_PAYLOAD)
+        );
     }
 }

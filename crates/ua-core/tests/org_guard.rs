@@ -154,6 +154,9 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // `ua_store::workflows::append_workflow_event` (task #3224): workflow run,
     // step, finish, and reconciliation events carry the run's organization.
     ("ua-store/src/workflows.rs", "org_id", 1),
+    // `ua_store::computation::append_computation_event` (task #3158 Slice 1):
+    // attested computation receipt and verdict events carry the receipt's organization.
+    ("ua-store/src/computation.rs", "org_id", 1),
     // `ua_store::sessions::append_rotated_event` (task #3194): `agent.session.rotated`
     // carries the affected session's organization.
     ("ua-store/src/sessions.rs", "org", 1),

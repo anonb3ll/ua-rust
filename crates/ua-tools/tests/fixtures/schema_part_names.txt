@@ -232,3 +232,5 @@ steering.v1
 organization.v1.steering
 workflows.v4.graph_and_attempts
 organization.v1.workflows_v4
+computation.v1
+organization.v1.computation

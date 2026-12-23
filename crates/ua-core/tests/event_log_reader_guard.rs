@@ -123,6 +123,12 @@ const ALLOWED_READERS: &[AllowedReader] = &[
         reason: "store-level backup and restore chain-tip verification; no tenant caller",
     },
     AllowedReader {
+        path: "ua-store/src/computation.rs",
+        count: 2,
+        kinds: &[ReaderKind::Scoped],
+        reason: "computation receipt and verdict lookups filter org_id = ?1 and agent.computation.* channels",
+    },
+    AllowedReader {
         path: "ua-store/src/evidence_bundle/export.rs",
         count: 5,
         kinds: &[ReaderKind::HubInternal],
