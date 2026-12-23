@@ -625,3 +625,231 @@ async fn a_failed_freeze_keeps_the_merge_event() {
         .unwrap();
     assert_eq!((events, released), (1, 0));
 }
+
+#[tokio::test]
+async fn older_task_deletion_shifts_grant_ordinal_and_warns_without_blocking_reexport() {
+    let env = Env::new().await;
+    let first = env.ok(&lead(), "task_add", json!({ "title": "older-task" })).await["id"].as_i64().unwrap();
+    let w = env.work("second.txt").await;
+    assert!(first < w.task);
+    let binding = env.bound(&w, &w.session).await;
+    env.review(&reviewer(), &w, Some(&binding)).await.unwrap();
+    let merge = env.merge(&w).await;
+
+    // 1. Export org bundle BEFORE deleting the older task: artifact index records task_id == 2.
+    let before = env.ok(&auditor_1(), "evidence_bundle_export", json!({ "key_id": KEY_ID })).await;
+    let before_digest = before["manifest_digest"].as_str().unwrap().to_string();
+    let before_artifacts: Value =
+        serde_json::from_str(before["files"]["artifacts/index.json"].as_str().unwrap()).unwrap();
+    let before_entry = before_artifacts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["revision_id"] == w.rev)
+        .expect("exported bundle must carry the released revision");
+    assert_eq!(before_entry["task_id"], 2);
+
+    // Grant BEFORE any deletion: ordinal matches (2) and no ordinal_warning is emitted.
+    let clean = env
+        .try_act(
+            &human(),
+            "handoff_receipt_grant",
+            json!({
+                "task_id": w.task,
+                "merge_commit": merge,
+                "auditor": "auditor-1",
+                "manifest_digest": before_digest,
+                "key_id": KEY_ID,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(clean["target"]["task_id"], 2);
+    assert!(clean.get("ordinal_warning").is_none(), "clean grant must not warn: {clean}");
+
+    // 2. Delete the older task AFTER the export: live ordinal shifts 2 -> 1!
+    env.ok(&lead(), "task_delete", json!({ "id": first })).await;
+
+    let shifted = env
+        .try_act(
+            &human(),
+            "handoff_receipt_grant",
+            json!({
+                "task_id": w.task,
+                "merge_commit": merge,
+                "auditor": "auditor-1",
+                "manifest_digest": before_digest,
+                "key_id": KEY_ID,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(shifted["target"]["task_id"], 1, "deleting older task shifts live ordinal 2 -> 1");
+    let warning = shifted["ordinal_warning"]
+        .as_str()
+        .expect("grant after post-release older-task deletion must warn via ordinal_warning");
+    assert!(warning.contains("older task"), "{warning}");
+    assert!(!warning.contains("older-task"), "warning must not leak deleted task title");
+
+    // 3. Recovery: exporting a fresh post-delete bundle matches the live ordinal (1),
+    //    and granting against it is NOT blocked.
+    let after = env.ok(&auditor_1(), "evidence_bundle_export", json!({ "key_id": KEY_ID })).await;
+    let after_digest = after["manifest_digest"].as_str().unwrap().to_string();
+    let after_artifacts: Value =
+        serde_json::from_str(after["files"]["artifacts/index.json"].as_str().unwrap()).unwrap();
+    let after_entry = after_artifacts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["revision_id"] == w.rev)
+        .expect("re-exported bundle must carry the released revision");
+    assert_eq!(after_entry["task_id"], 1);
+    let recovered = env
+        .try_act(
+            &human(),
+            "handoff_receipt_grant",
+            json!({
+                "task_id": w.task,
+                "merge_commit": merge,
+                "auditor": "auditor-1",
+                "manifest_digest": after_digest,
+                "key_id": KEY_ID,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered["target"]["task_id"], after_entry["task_id"]);
+}
+
+#[tokio::test]
+async fn handoff_receipt_grant_refuses_when_released_task_was_deleted() {
+    let env = Env::new().await;
+    let _first = env.ok(&lead(), "task_add", json!({ "title": "first" })).await["id"].as_i64().unwrap();
+    let w = env.work("self-deleted.txt").await;
+    let binding = env.bound(&w, &w.session).await;
+    env.review(&reviewer(), &w, Some(&binding)).await.unwrap();
+    let merge = env.merge(&w).await;
+
+    env.ok(&lead(), "task_delete", json!({ "id": w.task })).await;
+    let err = env.grant(&human(), &w, &merge).await.unwrap_err();
+    assert_eq!(reason(&err), "handoff_task_deleted", "{err:?}");
+}
+
+#[tokio::test]
+async fn handoff_receipt_grant_warns_on_checkpoint_snapshot_drift_and_cascaded_subtree_delete() {
+    // 1. Direct row deletion (without `agent.task.deleted`) is still caught via a post-release
+    //    `org` checkpoint snapshot whose frozen `task_ids` disagree with the live ordinal.
+    let env = Env::new().await;
+    let first = env.ok(&lead(), "task_add", json!({ "title": "snap-first" })).await["id"].as_i64().unwrap();
+    let w = env.work("snap-second.txt").await;
+    let binding = env.bound(&w, &w.session).await;
+    env.review(&reviewer(), &w, Some(&binding)).await.unwrap();
+    let merge = env.merge(&w).await;
+
+    // Record a post-release org checkpoint + export snapshot capturing task_ids = [first, w.task].
+    env.hub
+        .db()
+        .write(|tx| {
+            let now = ua_core::time::now();
+            let sum = ua_store::evidence_bundle::compute_org_window_checkpoint(
+                tx,
+                DEFAULT_ORG,
+                "2020-01-01T00:00:00Z",
+                &now,
+                Some(ua_store::ledger::GENESIS_HASH),
+            )?;
+            let cp = ua_store::evidence::Checkpoint {
+                checkpoint_id: "cp-snap-drift-1".into(),
+                class: ua_store::evidence::CheckpointClass::Org,
+                org_id: Some(DEFAULT_ORG.into()),
+                seq: None,
+                hash: None,
+                window: Some(sum.window),
+                global_from_hash: Some(sum.global_from_hash),
+                global_head_hash: Some(sum.global_head_hash),
+                org_row_count: Some(sum.org_row_count),
+                org_chain_hash: Some(sum.org_chain_hash),
+                key_id: KEY_ID.into(),
+                signed_at: now.clone(),
+            };
+            ua_store::evidence::checkpoint_write(tx, &cp, "operator")?;
+            ua_store::evidence_bundle::snapshot_checkpoint(tx, &cp.checkpoint_id, &now)?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Remove the older task row directly without emitting `agent.task.deleted`.
+    env.sql(&format!("DELETE FROM tasks WHERE org_id = '{DEFAULT_ORG}' AND id = {first}")).unwrap();
+    let g = env.grant(&human(), &w, &merge).await.unwrap();
+    assert_eq!(g["target"]["task_id"], 1);
+    assert!(g["ordinal_warning"].as_str().is_some(), "snapshot drift must emit ordinal_warning: {g}");
+
+    // 2. Cascaded subtree delete: reparent older task (`id < w2.task`) under a newer parent
+    //    (`id > w2.task`), then delete the newer parent; `$.subtree` contains the older task.
+    let env2 = Env::new().await;
+    let old_child =
+        env2.ok(&lead(), "task_add", json!({ "title": "old-child" })).await["id"].as_i64().unwrap();
+    let w2 = env2.work("mid-release.txt").await;
+    let newer_parent =
+        env2.ok(&lead(), "task_add", json!({ "title": "newer-parent" })).await["id"].as_i64().unwrap();
+    assert!(old_child < w2.task && w2.task < newer_parent);
+    env2.sql(&format!("UPDATE tasks SET parent_id = {newer_parent} WHERE id = {old_child}")).unwrap();
+    let binding2 = env2.bound(&w2, &w2.session).await;
+    env2.review(&reviewer(), &w2, Some(&binding2)).await.unwrap();
+    let merge2 = env2.merge(&w2).await;
+
+    env2.ok(&lead(), "task_delete", json!({ "id": newer_parent })).await;
+    let g2 = env2.grant(&human(), &w2, &merge2).await.unwrap();
+    assert_eq!(g2["target"]["task_id"], 1);
+    assert!(
+        g2["ordinal_warning"].as_str().is_some(),
+        "cascaded deletion of older reparented child must emit ordinal_warning: {g2}"
+    );
+}
+
+#[tokio::test]
+async fn handoff_receipt_grant_does_not_warn_for_prerelease_newer_or_other_org_deletes() {
+    let env = Env::new().await;
+    // Older task deleted BEFORE the release cannot shift any post-release bundle.
+    let pre_deleted =
+        env.ok(&lead(), "task_add", json!({ "title": "pre-release" })).await["id"].as_i64().unwrap();
+    env.ok(&lead(), "task_delete", json!({ "id": pre_deleted })).await;
+
+    // Seed an older task in OTHER_ORG (id < w.task) to verify cross-org isolation.
+    let other_org_task: i64 = env
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO tasks (title, status, priority, org_id, created_at, updated_at) \
+                 VALUES ('other-org-older', 'open', 'med', ?1, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                [OTHER_ORG],
+            )?;
+            Ok(tx.last_insert_rowid())
+        })
+        .unwrap();
+
+    let w = env.work("released.txt").await;
+    assert!(other_org_task < w.task);
+    let newer = env.ok(&lead(), "task_add", json!({ "title": "newer-task" })).await["id"].as_i64().unwrap();
+    assert!(newer > w.task);
+
+    let binding = env.bound(&w, &w.session).await;
+    env.review(&reviewer(), &w, Some(&binding)).await.unwrap();
+    let merge = env.merge(&w).await;
+
+    // Delete a newer task in DEFAULT_ORG after release: does not shift `w.task`'s ordinal.
+    env.ok(&lead(), "task_delete", json!({ "id": newer })).await;
+
+    // Delete the older task in OTHER_ORG after release (with ledger event in OTHER_ORG):
+    // must not affect DEFAULT_ORG.
+    let other_lead = Caller { org_id: OTHER_ORG.into(), ..lead() };
+    env.ok(&other_lead, "task_delete", json!({ "id": other_org_task })).await;
+
+    let g = env.grant(&human(), &w, &merge).await.unwrap();
+    assert_eq!(g["target"]["task_id"], 1);
+    assert!(
+        g.get("ordinal_warning").is_none(),
+        "pre-release, newer-task, and other-org deletes must not warn: {g}"
+    );
+}

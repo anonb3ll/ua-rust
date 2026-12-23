@@ -348,3 +348,15 @@ fn malformed_evidence_statements_fail_closed() {
     let r = bytes(&json!({"signature":sign(&sha256_hex(&bytes(&statement))), "statement":statement}));
     assert_eq!(verify_handoff(&bytes(&t), &r, None, &trust()).reason, "unsupported_receipt");
 }
+
+#[test]
+fn shifted_task_ordinal_fails_closed_as_artifact_mismatch() {
+    // Task #3223: bundle was exported when the released task was ordinal 101;
+    // deleting an older task before grant shifted the target's task_id to 100.
+    // Offline verification must remain fail-closed (`artifact_mismatch`).
+    let (tmp, mut t) = bundle(Some(101));
+    t["task_id"] = json!(100);
+    let v = verify_handoff(&bytes(&t), &receipt(&t), Some(tmp.path()), &trust());
+    assert_eq!((v.exit_code, v.reason), (1, "artifact_mismatch"), "{v:?}");
+    assert_eq!(v.artifact_index, Status::Refused);
+}
