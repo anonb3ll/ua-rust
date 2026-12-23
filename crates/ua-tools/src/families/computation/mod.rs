@@ -708,7 +708,8 @@ pub fn register(r: &mut Registry) {
             "Execute a registered declarative metric, record a hash-chained computation receipt with salted result commitment, and optionally run deterministic attestation.",
             handle_computation_execute,
         )
-        .family("observability"),
+        .family("observability")
+        .reusable_pass_allowed(),
     );
     r.add(
         tool(

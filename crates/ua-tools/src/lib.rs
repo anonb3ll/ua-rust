@@ -492,6 +492,12 @@ pub fn schema_parts() -> Vec<Part> {
     parts.push(ua_store::steering::DISPATCH_OUTPUT_ACTIVITY_SCHEMA.into());
     parts.push(ua_store::steering::ACTIONS_SCHEMA.into());
     parts.push(ua_store::steering::ACTIONS_TENANT_PART.into());
+    // Reusable approval passes (`organization.v4.approval_reusable_passes`,
+    // `approvals.v6.reusable_passes`, `organization.v1.tools.approval_passes`,
+    // `docs/approvals.md` §2.3, task #3185 Slice 1).
+    parts.push(ua_org::schema::ORG_APPROVAL_REUSABLE_PASSES_PART.into());
+    parts.push(ua_store::approvals::REUSABLE_PASSES_SCHEMA.into());
+    parts.push(ua_store::approvals::REUSABLE_PASSES_TENANT_PART.into());
     parts
 }
 

@@ -1,6 +1,6 @@
 # Approvals — Scoped Reusable Passes (`#3185`) and Caller Provenance (`#3186`)
 
-**Status:** Design note (`[spec-first]`, no code changes yet). Both features touch approval and evidence-export boundaries; implementation requires explicit owner scope approval (and scope selection for `#3185`) before coding.
+**Status:** `#3185` Slice 1 (`session`-scoped reusable approval passes) implemented (`[tier: red]`); `#3186` (caller provenance) remains design-only (`[spec-first]`) pending owner scope.
 
 ## 1. Current baseline
 
@@ -46,12 +46,15 @@ Because a reusable pass does not bind exact call arguments, an open-ended tool s
 
 - Add `pub reusable_pass_allowed: bool` (default `false`) to `ToolDef` (`crates/ua-tools/src/registry.rs`). Every tool without an explicit opt-in is **refused at grant time and ignored at gate time**, regardless of hub or organization configuration.
 - **Hard compile/test invariants (never opt-in eligible):**
-  - Open-ended execution or arbitrary-content write tools (`run_cmd`, `fs_write`, `vault_write`, `python_lint_and_format`, and any future command/file-write tool) must stay `reusable_pass_allowed = false`.
+  - Open-ended execution or arbitrary-content write tools (`run_cmd`, `fs_write`, `vault_write`, `task_update`, `memory_save`, and any future command/arbitrary-file-write tool) must stay `reusable_pass_allowed = false`.
   - Every tool with `ToolDef::always_gated == true` (`git_merge_task`, `deliverable_release`, `budget_override_request`, `harness_config_apply`, `dispatch_task`, `managed_secret_delete`, `github_credential_clear`, `mcp_server_revoke`, `org_*`, `sessions_lifecycle`).
-  - Every tool with non-empty `ToolDef::secret_args`.
+  - Every tool with non-empty `ToolDef::secret_args` or `ToolDef::gates_in_handler`.
   - `config_revision_commit`, `config_revision_rollback`, `relay_manage:send`, and any custom handler gate (`crates/ua-tools/tests/approval_contract.rs`) whose binding pins an exact commit SHA, diff digest, or target revision.
-  - A registry invariant test asserts that no tool with `always_gated` or `secret_args` may set `reusable_pass_allowed = true`.
-- Hub config adds `approval_reusable_passes_enabled: bool` (default `false` until enabled by operator) and `approval_reusable_pass_max_hours: f64` (default `8.0`, hard ceiling `24.0`).
+  - A registry invariant test (`crates/ua-tools/tests/approval_contract.rs`) asserts that no tool with `always_gated`, `secret_args`, or `gates_in_handler` may set `reusable_pass_allowed = true`, and pins the exact 7 Slice 1 compiled opt-in tools (`board_post`, `computation_execute`, `git_worktree_add`, `python_lint_and_format`, `task_add`, `task_comment`, `vault_journal`).
+- **Two-layer opt-in (hub + org):**
+  - Hub config defaults to `approval_reusable_passes_enabled = false`, `approval_reusable_pass_max_hours = 8.0` (hard ceiling `8.0` hours), and `approval_reusable_pass_default_max_uses = 10` (`1..=100`, hard ceiling `100`).
+  - Per-organization allow-list `orgs.approval_reusable_pass_tools` defaults to `[]` (`organization.v4.approval_reusable_passes`), updated via `org_settings_update` (`org_owner`, `always_gated`) strictly as a subset of the 7 compiled opt-in tools.
+  - Slice 1 enables `pass_scope = "session"` only; `repo` and `session_and_repo` are refused fail-closed in validation (schema `CHECK` allows all three forward-compatibly).
 
 ### 2.3a Separation of duties and live authority checks
 
@@ -160,7 +163,7 @@ pub struct CallerProvenance {
 | --- | --- | --- | --- |
 | **Slice 0 (this doc)** | Design note `docs/approvals.md` covering `#3185` and `#3186` | green | No |
 | **`#3186` Slice 1 — Caller provenance** | `CallerProvenance` + ingress normalization (`ua-core`), MCP/HTTP/CLI/UI capture (`ua-server`, `ua-cli`), `approvals.v6.caller_provenance` (`ua-store/src/approvals.rs`), `export_schema.rs` allow-list updates, `/ui/inbox` + `/ui/approvals/{id}` display | **red** (schema + `export_schema.rs`) | **Yes (1 slot)** |
-| **`#3185` Slice 1 — Scoped reusable passes** | `approval_passes` (`approvals.v7.reusable_passes` + `organization.v1.tools.approval_passes`), opt-in `ToolDef::reusable_pass_allowed` (default `false`), no self-grants, live approver/requester authority re-checks, `session` / `repo` / `session_and_repo` matching in `gate_via`, `approval_pass_revoke`, per-use `agent.approval.consumed` ledgering, `export_schema.rs` + `org_guard.rs`, Control Center list/revoke | **red** (safety boundary + schema + `profiles.json` + `export_schema.rs`) | **Yes (1 slot, or combined with `#3186` if approved together)** |
+| **`#3185` Slice 1 — Scoped reusable passes** | `approval_passes` (`approvals.v6.reusable_passes` + `organization.v1.tools.approval_passes` + `organization.v4.approval_reusable_passes`), opt-in `ToolDef::reusable_pass_allowed` (exact 7 tools, default `false`), no self-grants, live approver/requester/session re-checks, `session`-only matching in `gate_via_with_options`, `approval_pass_revoke`, per-use `agent.approval.consumed` ledgering, `export_schema.rs` + `org_guard.rs`, Control Center list/revoke | **red** (safety boundary + schema + `profiles.json` + `export_schema.rs`) | **Yes (1 slot)** |
 
 ### Acceptance tests
 

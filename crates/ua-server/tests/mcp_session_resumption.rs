@@ -473,3 +473,109 @@ async fn resume_ttl_zero_disables_resumption_and_idle_timeout_zero_disables_evic
         mcp_call_raw_on(&hub_no_evict.app, TOKEN_A1, &sid2, 4, "profile_status", json!({})).await;
     assert_eq!(st, StatusCode::OK, "expected live session to survive with idle_timeout=0: {body}");
 }
+
+#[tokio::test]
+async fn reusable_session_pass_works_end_to_end_over_http_mcp_and_isolates_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = build_cfg(dir.path().to_path_buf(), 60, 0);
+    cfg.agent_tokens = None;
+    cfg.human_identities = vec!["operator".into()];
+    cfg.approval_tools = vec!["task_add".into()];
+    cfg.approval_reusable_passes_enabled = true;
+    let hub = TestHub::new(cfg);
+
+    // Seed verified agent (`agents` + `agent_tokens`) so `/mcp` resolves a verified
+    // `(Agent, agent_id)` principal, and opt `task_add` into the org's reusable-pass allow-list.
+    let now = ua_core::time::now();
+    let agent_id = ua_store::principals::mint_agent_id().as_str().to_string();
+    hub.state
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE orgs SET approval_reusable_pass_tools = '[\"task_add\"]' WHERE id = 'default'",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO agents (org_id, label, agent_id, created_at, updated_at) \
+                 VALUES ('default', 'builder-1', ?1, ?2, ?2)",
+                rusqlite::params![agent_id, now],
+            )?;
+            tx.execute(
+                "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at) \
+                 VALUES ('default', 'builder-1', ?1, ?2)",
+                rusqlite::params![digest(TOKEN_A1), now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // 1. Open HTTP `/mcp` session 1 and call gated `task_add` -> parks with `mcp:<sid1>`.
+    let sid1 = mcp_open_on(&hub.app, TOKEN_A1).await;
+    let (st1, body1) =
+        mcp_call_raw_on(&hub.app, TOKEN_A1, &sid1, 10, "task_add", json!({ "title": "MCP First" })).await;
+    assert_eq!(st1, StatusCode::OK, "{body1}");
+    let rpc1 = parse_mcp_body(&body1);
+    assert_eq!(rpc1["result"]["isError"], json!(true), "expected parked approval error: {rpc1}");
+    let text1 = rpc1["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(text1.contains("approval_required"), "{rpc1}");
+
+    let (aid, stored_anchor): (i64, Option<String>) = hub
+        .state
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT id, requested_session_anchor FROM approvals WHERE tool = 'task_add' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(stored_anchor.as_deref(), Some(format!("mcp:{sid1}").as_str()));
+
+    // 2. Human resolves `aid` with `pass_scope = "session"`.
+    let op = human_caller();
+    let resolved = hub
+        .state
+        .registry
+        .call(
+            &hub.state.hub,
+            &op,
+            "approval_resolve",
+            json!({ "id": aid, "decision": "approve", "pass_scope": "session", "pass_max_uses": 3 }),
+        )
+        .await
+        .unwrap();
+    assert!(resolved["reusable_pass"]["id"].as_i64().is_some(), "{resolved}");
+
+    // 3. Session 1 calls `task_add` with DIFFERENT arguments over real HTTP `/mcp` -> PASSES!
+    let (st2, body2) =
+        mcp_call_raw_on(&hub.app, TOKEN_A1, &sid1, 11, "task_add", json!({ "title": "MCP Second Args" }))
+            .await;
+    assert_eq!(st2, StatusCode::OK, "{body2}");
+    let rpc2 = parse_mcp_body(&body2);
+    assert!(
+        rpc2["result"]["isError"].as_bool() != Some(true),
+        "second call on same /mcp session must spend reusable pass: {rpc2}"
+    );
+    let text2 = rpc2["result"]["content"][0]["text"].as_str().unwrap_or("");
+    let task_res: Value = serde_json::from_str(text2).expect("task_add JSON output");
+    assert!(task_res["id"].as_i64().is_some(), "{task_res}");
+
+    // 4. Separate HTTP `/mcp` session 2 for the SAME agent MUST NOT spend session 1's pass -> PARKS!
+    let sid2 = mcp_open_on(&hub.app, TOKEN_A1).await;
+    assert_ne!(sid1, sid2);
+    let (st3, body3) =
+        mcp_call_raw_on(&hub.app, TOKEN_A1, &sid2, 12, "task_add", json!({ "title": "MCP Other Session" }))
+            .await;
+    assert_eq!(st3, StatusCode::OK, "{body3}");
+    let rpc3 = parse_mcp_body(&body3);
+    assert_eq!(
+        rpc3["result"]["isError"],
+        json!(true),
+        "different /mcp session must park a new approval: {rpc3}"
+    );
+    let text3 = rpc3["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(text3.contains("approval_required"), "{rpc3}");
+}
