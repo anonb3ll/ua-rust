@@ -54,7 +54,6 @@ pub struct Column {
     pub status: &'static str,
     pub label: &'static str,
     pub cards: Vec<TaskCard>,
-    pub total: Option<i64>,
     pub truncated: bool,
     pub error: Option<String>,
 }
@@ -106,14 +105,7 @@ pub async fn board(ui: Ui, Query(q): Query<BoardQuery>) -> Response {
     let search = non_empty(&q.q);
     let mut columns: Vec<Column> = STATUSES
         .iter()
-        .map(|(status, label)| Column {
-            status,
-            label,
-            cards: Vec::new(),
-            total: None,
-            truncated: false,
-            error: None,
-        })
+        .map(|(status, label)| Column { status, label, cards: Vec::new(), truncated: false, error: None })
         .collect();
     if let Some(query) = &search {
         let mut args = base.clone();
@@ -149,43 +141,6 @@ pub async fn board(ui: Ui, Query(q): Query<BoardQuery>) -> Response {
                     c.truncated = v.get("truncated").and_then(Value::as_bool).unwrap_or(false);
                 }
                 Err(e) => c.error = Some(e),
-            }
-        }
-        // Source column summary totals from the governed `tasks_by_status` metric
-        // registry when the caller's profile exposes `metric_query` (`#3123` Slice 2).
-        if ui.may("metric_query") {
-            let mut metric_filters = Vec::new();
-            if let Some(p) = non_empty(&q.project) {
-                metric_filters.push(json!({ "dimension": "project", "op": "eq", "operand": p }));
-            }
-            if let Some(p) = non_empty(&q.priority).filter(|p| PRIORITIES.contains(&p.as_str())) {
-                metric_filters.push(json!({ "dimension": "priority", "op": "eq", "operand": p }));
-            }
-            if let Ok(mv) = ui
-                .read(
-                    "metric_query",
-                    json!({
-                        "metric": "tasks_by_status",
-                        "dimensions": ["status"],
-                        "filters": metric_filters,
-                        "limit": 100,
-                    }),
-                )
-                .await
-                && let Some(rows) = mv["rows"].as_array()
-            {
-                let mut by_status: std::collections::HashMap<&str, i64> = std::collections::HashMap::new();
-                for row in rows {
-                    if let (Some(st), Some(n)) = (row["dimensions"]["status"].as_str(), row["value"].as_i64())
-                    {
-                        by_status.insert(st, n);
-                    }
-                }
-                for c in columns.iter_mut() {
-                    if c.error.is_none() {
-                        c.total = Some(by_status.get(c.status).copied().unwrap_or(0));
-                    }
-                }
             }
         }
     }
