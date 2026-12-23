@@ -124,6 +124,24 @@ pub const ORG_STEERING_PART: SchemaPart = SchemaPart {
           CHECK (steering_max_nudges_per_claim >= 1 AND steering_max_nudges_per_claim <= 20);",
 };
 
+/// `organization.v3.steering_halt` (`docs/steering-halts.md` §5, task #3226
+/// Slice 1): per-organization opt-in settings for `silence_watchdog` and
+/// `duplicate_claim_guard`, defaulting to off and `warn` mode (`org_owner` +
+/// human-approval-gated via `org_settings_update`).
+pub const ORG_STEERING_HALT_PART: SchemaPart = SchemaPart {
+    name: "organization.v3.steering_halt",
+    sql: "ALTER TABLE orgs ADD COLUMN steering_silence_watchdog INTEGER NOT NULL DEFAULT 0 \
+          CHECK (steering_silence_watchdog IN (0,1));\n\
+          ALTER TABLE orgs ADD COLUMN steering_silence_window_secs INTEGER NOT NULL DEFAULT 1800 \
+          CHECK (steering_silence_window_secs >= 300 AND steering_silence_window_secs <= 86400);\n\
+          ALTER TABLE orgs ADD COLUMN steering_duplicate_claim_guard INTEGER NOT NULL DEFAULT 0 \
+          CHECK (steering_duplicate_claim_guard IN (0,1));\n\
+          ALTER TABLE orgs ADD COLUMN steering_halt_mode TEXT NOT NULL DEFAULT 'warn' \
+          CHECK (steering_halt_mode IN ('warn', 'enforce'));\n\
+          ALTER TABLE orgs ADD COLUMN steering_max_halts_per_hour INTEGER NOT NULL DEFAULT 3 \
+          CHECK (steering_max_halts_per_hour >= 1 AND steering_max_halts_per_hour <= 20);",
+};
+
 /// The name of [`PEOPLE_PART`].
 pub const PEOPLE_PART_NAME: &str = "organization.v2.people";
 

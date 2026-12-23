@@ -144,6 +144,26 @@ struct SettingsUpdateArgs {
     /// (1..=20; default 3; `org_owner` authority).
     #[serde(default)]
     steering_max_nudges_per_claim: Option<i64>,
+    /// Opt in to `silence_watchdog` steering rule (default false; `org_owner`
+    /// authority, human-approval gated).
+    #[serde(default)]
+    steering_silence_watchdog: Option<bool>,
+    /// Silence window in seconds before `silence_watchdog` warns/escalates
+    /// (300..=86400; default 1800; `org_owner` authority).
+    #[serde(default)]
+    steering_silence_window_secs: Option<i64>,
+    /// Opt in to `duplicate_claim_guard` steering rule (default false;
+    /// `org_owner` authority, human-approval gated).
+    #[serde(default)]
+    steering_duplicate_claim_guard: Option<bool>,
+    /// Steering halt rule execution mode (`"warn"` or `"enforce"`; default
+    /// `"warn"`; `org_owner` authority).
+    #[serde(default)]
+    steering_halt_mode: Option<String>,
+    /// Hourly circuit breaker cap on non-warn halt attempts (1..=20; default 3;
+    /// `org_owner` authority).
+    #[serde(default)]
+    steering_max_halts_per_hour: Option<i64>,
 }
 
 /// The organization's agents, with their ids, for the registry findings.
@@ -287,6 +307,11 @@ async fn settings_update(ctx: ToolCtx, args: SettingsUpdateArgs) -> UaResult<Val
         || args.steering_idle_window_secs.is_some()
         || args.steering_publish_nudge.is_some()
         || args.steering_max_nudges_per_claim.is_some()
+        || args.steering_silence_watchdog.is_some()
+        || args.steering_silence_window_secs.is_some()
+        || args.steering_duplicate_claim_guard.is_some()
+        || args.steering_halt_mode.is_some()
+        || args.steering_max_halts_per_hour.is_some()
         || args.kg_accept_threshold.is_none()
     {
         OrgRole::OrgOwner
@@ -302,6 +327,11 @@ async fn settings_update(ctx: ToolCtx, args: SettingsUpdateArgs) -> UaResult<Val
         steering_idle_window_secs: args.steering_idle_window_secs,
         steering_publish_nudge: args.steering_publish_nudge,
         steering_max_nudges_per_claim: args.steering_max_nudges_per_claim,
+        steering_silence_watchdog: args.steering_silence_watchdog,
+        steering_silence_window_secs: args.steering_silence_window_secs,
+        steering_duplicate_claim_guard: args.steering_duplicate_claim_guard,
+        steering_halt_mode: args.steering_halt_mode,
+        steering_max_halts_per_hour: args.steering_max_halts_per_hour,
     };
     let outcome = ctx
         .hub

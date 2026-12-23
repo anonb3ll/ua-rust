@@ -32,7 +32,9 @@ use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, Profile, UaError, identity
 use ua_server::steering::{handle_event, tick_once};
 use ua_store::evidence::CheckpointClass;
 use ua_store::evidence_bundle::export_schema::schema_stub_class;
-use ua_store::steering::{STEERING_ACTOR, STEERING_NUDGE_CHANNEL, STEERING_REACTOR_MARKER};
+use ua_store::steering::{
+    STEERING_ACTOR, STEERING_HALT_CHANNEL, STEERING_NUDGE_CHANNEL, STEERING_REACTOR_MARKER,
+};
 use ua_tools::families::steering::reactor_caller;
 use ua_tools::{Hub, Registry};
 
@@ -847,6 +849,379 @@ async fn refused_message_send_backs_off_for_window_and_respects_claim_cap() {
     let r5 = tick_once(&hub, &reg, t5).await.unwrap();
     assert_eq!(r5.errors, 0, "claim cap must bound refused attempts too: {r5:?}");
     assert_eq!(r5.skipped_cap, 1);
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+async fn enable_halt_steering_direct(
+    hub: &Hub,
+    org_id: &str,
+    silence_watchdog: bool,
+    silence_window_secs: i64,
+    duplicate_claim_guard: bool,
+    halt_mode: &str,
+    max_halts_per_hour: i64,
+) {
+    let org_id = org_id.to_string();
+    let halt_mode = halt_mode.to_string();
+    hub.db()
+        .write_async(move |tx| {
+            tx.execute(
+                "UPDATE orgs \
+                 SET steering_silence_watchdog = ?1, \
+                     steering_silence_window_secs = ?2, \
+                     steering_duplicate_claim_guard = ?3, \
+                     steering_halt_mode = ?4, \
+                     steering_max_halts_per_hour = ?5 \
+                 WHERE id = ?6",
+                rusqlite::params![
+                    i64::from(silence_watchdog),
+                    silence_window_secs,
+                    i64::from(duplicate_claim_guard),
+                    halt_mode,
+                    max_halts_per_hour,
+                    org_id,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn steering_halt_settings_default_off_owner_gated_and_validated() {
+    let home = temp_home("halt-settings");
+    let (hub, reg) = open_hub(&home);
+
+    // Fresh org has both halt rules off, mode = 'warn', window = 1800, cap = 3.
+    let defaults: (i64, i64, i64, String, i64) = hub
+        .db()
+        .read_async(|c| {
+            Ok(c.query_row(
+                "SELECT steering_silence_watchdog, steering_silence_window_secs, \
+                        steering_duplicate_claim_guard, steering_halt_mode, \
+                        steering_max_halts_per_hour \
+                 FROM orgs WHERE id = 'default'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(defaults, (0, 1800, 0, "warn".to_string(), 3));
+
+    // Non-owner cannot toggle halt steering settings (even if an approval were granted).
+    let dev = agent("dev-a", DEFAULT_ORG);
+    let dev_args = json!({ "steering_silence_watchdog": true });
+    let dev_aid = match reg.call(&hub, &dev, "org_settings_update", dev_args.clone()).await {
+        Err(UaError::ApprovalRequired { approval_id, .. }) => approval_id,
+        other => panic!("expected approval gate for dev, got {other:?}"),
+    };
+    let rev = human("reviewer-human", DEFAULT_ORG);
+    reg.call(&hub, &rev, "approval_resolve", json!({ "id": dev_aid, "decision": "approve" })).await.unwrap();
+    let err = reg.call(&hub, &dev, "org_settings_update", dev_args).await.unwrap_err();
+    assert_eq!(err.code(), "denied", "{err:?}");
+
+    // Owner update is human-approval gated, validates bounds, and persists + audits.
+    let op = human("operator", DEFAULT_ORG);
+    let args = json!({
+        "steering_silence_watchdog": true,
+        "steering_silence_window_secs": 600,
+        "steering_duplicate_claim_guard": true,
+        "steering_halt_mode": "enforce",
+        "steering_max_halts_per_hour": 5,
+    });
+    let approval_id = match reg.call(&hub, &op, "org_settings_update", args.clone()).await {
+        Err(UaError::ApprovalRequired { approval_id, .. }) => approval_id,
+        other => panic!("expected approval gate on halt settings update, got {other:?}"),
+    };
+    reg.call(&hub, &rev, "approval_resolve", json!({ "id": approval_id, "decision": "approve" }))
+        .await
+        .unwrap();
+    let updated = reg.call(&hub, &op, "org_settings_update", args).await.unwrap();
+    assert_eq!(updated["changed"], true);
+    assert_eq!(updated["settings"]["steering_silence_watchdog"], true);
+    assert_eq!(updated["settings"]["steering_silence_window_secs"], 600);
+    assert_eq!(updated["settings"]["steering_duplicate_claim_guard"], true);
+    assert_eq!(updated["settings"]["steering_halt_mode"], "enforce");
+    assert_eq!(updated["settings"]["steering_max_halts_per_hour"], 5);
+
+    // Invalid bounds and invalid mode are refused.
+    for bad in [
+        json!({ "steering_silence_window_secs": 120 }),
+        json!({ "steering_max_halts_per_hour": 0 }),
+        json!({ "steering_halt_mode": "kill" }),
+    ] {
+        let aid = match reg.call(&hub, &op, "org_settings_update", bad.clone()).await {
+            Err(UaError::ApprovalRequired { approval_id, .. }) => approval_id,
+            other => panic!("expected approval gate before validation or refusal, got {other:?}"),
+        };
+        reg.call(&hub, &rev, "approval_resolve", json!({ "id": aid, "decision": "approve" })).await.unwrap();
+        let err = reg.call(&hub, &op, "org_settings_update", bad).await.unwrap_err();
+        assert_eq!(err.code(), "invalid_argument", "{err:?}");
+    }
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn silence_watchdog_composite_liveness_exclusions_and_warn_only_dedupe() {
+    let home = temp_home("silence-slice1");
+    let (hub, reg) = open_hub(&home);
+    // Even with `steering_halt_mode = 'enforce'`, Slice 1 stays strictly warn-only (zero cancellations).
+    enable_halt_steering_direct(&hub, DEFAULT_ORG, true, 300, false, "enforce", 3).await;
+
+    let t_start = "2026-01-01T00:00:00Z";
+    let t_recent = "2026-01-01T00:08:00Z";
+    let t_now = "2026-01-01T00:10:00Z".parse::<Timestamp>().unwrap().as_second();
+
+    let t_out = create_claimed_task(&hub, &reg, DEFAULT_ORG, "w-out", "active stdout", t_start).await;
+    let t_tc = create_claimed_task(&hub, &reg, DEFAULT_ORG, "w-tc", "active tool call", t_start).await;
+    let t_wait = create_claimed_task(&hub, &reg, DEFAULT_ORG, "w-wait", "waiting_on task", t_start).await;
+    let t_node = create_claimed_task(&hub, &reg, DEFAULT_ORG, "w-node", "active node hb", t_start).await;
+    let t_silent =
+        create_claimed_task(&hub, &reg, DEFAULT_ORG, "w-silent", "genuinely wedged", t_start).await;
+
+    hub.db()
+        .write_async(move |tx| {
+            // Backdate tool_calls recorded by `create_claimed_task` setup to `t_start`
+            // so only the explicit `w-tc` call below counts as recent tool activity.
+            tx.execute("UPDATE tool_calls SET started_at = ?1", [t_start])?;
+            // 1. Run with advancing `last_output_at` (zero tool calls) -> NOT silent.
+            tx.execute(
+                "INSERT INTO dispatch_runs (run_id, task_id, agent_label, state, actor, fence, created_at, updated_at, started_at, last_output_at, org_id) \
+                 VALUES ('run-out', ?1, 'w-out', 'running', 'op', 1, ?2, ?2, ?2, ?3, 'default')",
+                rusqlite::params![t_out, t_start, t_recent],
+            )?;
+            // 2. Run with recent `tool_calls` (zero stdout) -> NOT silent.
+            tx.execute(
+                "INSERT INTO dispatch_runs (run_id, task_id, agent_label, state, actor, fence, created_at, updated_at, started_at, org_id) \
+                 VALUES ('run-tc', ?1, 'w-tc', 'running', 'op', 1, ?2, ?2, ?2, 'default')",
+                rusqlite::params![t_tc, t_start],
+            )?;
+            tx.execute(
+                "INSERT INTO tool_calls (tool, caller, profile, transport, started_at, duration_ms, outcome, org_id) \
+                 VALUES ('task_list', 'w-tc', 'developer', 'mcp', ?1, 5, 'ok', 'default')",
+                rusqlite::params![t_recent],
+            )?;
+            // 3. Run whose task has a live `waiting_on` -> excluded.
+            tx.execute("UPDATE tasks SET waiting_on = 'human approval' WHERE id = ?1", [t_wait])?;
+            tx.execute(
+                "INSERT INTO dispatch_runs (run_id, task_id, agent_label, state, actor, fence, created_at, updated_at, started_at, org_id) \
+                 VALUES ('run-wait', ?1, 'w-wait', 'running', 'op', 1, ?2, ?2, ?2, 'default')",
+                rusqlite::params![t_wait, t_start],
+            )?;
+            // 4. Remote node run with active `nodes.last_heartbeat` -> NOT silent.
+            tx.execute(
+                "INSERT INTO nodes (node, agent, registered_at, last_heartbeat, updated_at, org_id) \
+                 VALUES ('n1', 'w-node', ?1, ?2, ?2, 'default')",
+                rusqlite::params![t_start, t_recent],
+            )?;
+            tx.execute(
+                "INSERT INTO dispatch_runs (run_id, task_id, agent_label, harness, state, actor, fence, created_at, updated_at, started_at, org_id) \
+                 VALUES ('run-node', ?1, 'w-node', 'node:n1', 'running', 'op', 1, ?2, ?2, ?2, 'default')",
+                rusqlite::params![t_node, t_start],
+            )?;
+            tx.execute(
+                "INSERT INTO node_dispatch (id, node, agent, backend, prompt, cwd, timeout_s, run_id, task_id, status, created_by, created_at, updated_at, org_id) \
+                 VALUES ('item-node', 'n1', 'w-node', 'claude', 'p', '/tmp', 600, 'run-node', ?1, 'claimed', 'op', ?2, ?2, 'default')",
+                rusqlite::params![t_node, t_start],
+            )?;
+            // 5. Genuinely silent run -> warned once, NEVER halted in Slice 1.
+            tx.execute(
+                "INSERT INTO dispatch_runs (run_id, task_id, agent_label, state, actor, fence, created_at, updated_at, started_at, org_id) \
+                 VALUES ('run-silent', ?1, 'w-silent', 'running', 'op', 2, ?2, ?2, ?2, 'default')",
+                rusqlite::params![t_silent, t_start],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Tick 1: only `run-silent` is warned.
+    let r1 = tick_once(&hub, &reg, t_now).await.unwrap();
+    assert_eq!(r1.silence_warnings_sent, 1, "{r1:?}");
+    assert_eq!(count_steering_messages(&hub, DEFAULT_ORG, "w-silent").await, 1);
+    for quiet in ["w-out", "w-tc", "w-wait", "w-node"] {
+        assert_eq!(count_steering_messages(&hub, DEFAULT_ORG, quiet).await, 0, "{quiet} must not be warned");
+    }
+
+    // Verify `steering_actions` row + `agent.steering.halt` ledger event + clear export schema + zero halts.
+    let (action_count, run_state, term_out, raw_ev): (i64, String, Option<String>, String) = hub
+        .db()
+        .read_async(|c| {
+            let cnt: i64 = c.query_row(
+                "SELECT COUNT(*) FROM steering_actions WHERE org_id = 'default' AND rule = 'silence_watchdog' AND action = 'warn' AND target_id = 'run-silent'",
+                [],
+                |r| r.get(0),
+            )?;
+            let (st, to): (String, Option<String>) = c.query_row(
+                "SELECT state, termination_outcome FROM dispatch_runs WHERE run_id = 'run-silent'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let ev: String = c.query_row(
+                "SELECT payload FROM event_log WHERE channel = ?1 ORDER BY seq DESC LIMIT 1",
+                [STEERING_HALT_CHANNEL],
+                |r| r.get(0),
+            )?;
+            Ok((cnt, st, to, ev))
+        })
+        .await
+        .unwrap();
+    assert_eq!(action_count, 1);
+    assert_eq!(run_state, "running", "Slice 1 must never cancel or halt runs");
+    assert_eq!(term_out, None, "Slice 1 must never set termination_outcome");
+    let ev: Value = serde_json::from_str(&raw_ev).unwrap();
+    assert_eq!(ev["rule"], "silence_watchdog");
+    assert_eq!(ev["action"], "warn");
+    assert_eq!(ev["target_kind"], "dispatch_run");
+    assert_eq!(ev["target_id"], "run-silent");
+    assert_eq!(ev["fence"], 2);
+    assert_eq!(ev["steering_reactor"], true);
+    assert_eq!(schema_stub_class(STEERING_HALT_CHANNEL, &ev, CheckpointClass::Org), None, "ev={ev}");
+    assert!(
+        !handle_event(&hub, &reg, STEERING_HALT_CHANNEL, &ev, Some(STEERING_ACTOR), t_now + 600)
+            .await
+            .unwrap()
+    );
+
+    // Tick 2 past grace window (still within 300s of `t_recent` for the 3 active runs):
+    // `run-silent` is deduped with ZERO second warnings and ZERO halts.
+    let r2 = tick_once(&hub, &reg, t_now + 120).await.unwrap();
+    assert_eq!(r2.silence_warnings_sent, 0, "{r2:?}");
+    assert_eq!(r2.skipped_duplicate, 1, "{r2:?}");
+    assert_eq!(count_steering_messages(&hub, DEFAULT_ORG, "w-silent").await, 1);
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn duplicate_claim_guard_four_cases_stabilization_isolation_and_warn_only() {
+    let home = temp_home("dup-claim-slice1");
+    let (hub, reg) = open_hub(&home);
+
+    // Seed org-b and enable duplicate_claim_guard ONLY in default org (not org-b).
+    hub.db()
+        .write_async(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
+                 VALUES ('org-b', 'org-b', 'Org B', 'active', '[\"developer\"]', '2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    enable_halt_steering_direct(&hub, DEFAULT_ORG, false, 1800, true, "enforce", 3).await;
+
+    let t0 = "2026-01-01T00:00:00Z";
+    let t_overlap = "2026-01-01T00:01:00Z";
+    let t_before_grace = "2026-01-01T00:01:15Z".parse::<Timestamp>().unwrap().as_second();
+    let t_after_grace = "2026-01-01T00:02:00Z".parse::<Timestamp>().unwrap().as_second();
+
+    // Case A: stale live dispatch_run after claim takeover (winner = w-new, loser = w-old).
+    let t_a = create_claimed_task(&hub, &reg, DEFAULT_ORG, "w-new", "takeover", t_overlap).await;
+    // Case B: two overlapping open node_dispatch items on one task.
+    let t_b = create_claimed_task(&hub, &reg, DEFAULT_ORG, "w-node-win", "dup nodes", t0).await;
+    // Case C: rogue board_entries CLAIM post by another agent.
+    let t_c = create_claimed_task(&hub, &reg, DEFAULT_ORG, "w-board-win", "rogue board", t0).await;
+    // Case D: overlapping interactive agent_session on a claimed task with no dispatch_run.
+    let t_d = create_claimed_task(&hub, &reg, DEFAULT_ORG, "w-sess-win", "dup sess", t0).await;
+    // Org-B stale run (must stay completely untouched since duplicate_claim_guard is off in org-b).
+    let t_b_org = create_claimed_task(&hub, &reg, "org-b", "ob-new", "org-b takeover", t_overlap).await;
+
+    hub.db()
+        .write_async(move |tx| {
+            // Case A stale run in default org
+            tx.execute(
+                "INSERT INTO dispatch_runs (run_id, task_id, agent_label, state, actor, fence, created_at, updated_at, started_at, org_id) \
+                 VALUES ('run-stale-a', ?1, 'w-old', 'running', 'op', 1, ?2, ?2, ?2, 'default')",
+                rusqlite::params![t_a, t0],
+            )?;
+            // Case B two open node_dispatch items
+            tx.execute(
+                "INSERT INTO nodes (node, agent, registered_at, updated_at, org_id) VALUES ('nb1', 'w-node-win', ?1, ?1, 'default')",
+                [t0],
+            )?;
+            tx.execute(
+                "INSERT INTO node_dispatch (id, node, agent, backend, prompt, cwd, timeout_s, task_id, status, created_by, created_at, claimed_at, updated_at, org_id) \
+                 VALUES ('nd-win', 'nb1', 'w-node-win', 'claude', 'p', '/tmp', 600, ?1, 'claimed', 'op', ?2, ?2, ?2, 'default')",
+                rusqlite::params![t_b, t0],
+            )?;
+            tx.execute(
+                "INSERT INTO node_dispatch (id, node, agent, backend, prompt, cwd, timeout_s, task_id, status, created_by, created_at, claimed_at, updated_at, org_id) \
+                 VALUES ('nd-lose', 'nb1', 'w-node-lose', 'claude', 'p', '/tmp', 600, ?1, 'queued', 'op', ?2, NULL, ?2, 'default')",
+                rusqlite::params![t_b, t_overlap],
+            )?;
+            // Case C rogue board CLAIM entry
+            tx.execute(
+                "INSERT INTO board_entries (id, org_id, board_id, entry_seq, task_id, principal_kind, principal_id, agent_label, entry_type, content, created_at, ledger_ulid) \
+                 VALUES ('be-rogue', 'default', ('task:' || ?1), 1, ?1, 'agent', 'label:w-rogue', 'w-rogue', 'CLAIM', 'claiming anyway', ?2, '01TESTULID0000000000000001')",
+                rusqlite::params![t_c, t_overlap],
+            )?;
+            // Case D overlapping interactive session (fresh heartbeat relative to wall clock
+            // so message_send's stale-session check does not reap it between ticks).
+            let fresh_hb = ua_core::time::now();
+            tx.execute(
+                "INSERT INTO agent_sessions (id, agent, kind, status, task_id, started_at, last_heartbeat_at, org_id) \
+                 VALUES ('sess-overlap', 'w-sess-lose', 'claude', 'running', ?1, ?2, ?3, 'default')",
+                rusqlite::params![t_d, t_overlap, fresh_hb],
+            )?;
+            // Org-B stale run (isolated)
+            tx.execute(
+                "INSERT INTO dispatch_runs (run_id, task_id, agent_label, state, actor, fence, created_at, updated_at, started_at, org_id) \
+                 VALUES ('run-stale-orgb', ?1, 'ob-old', 'running', 'op', 1, ?2, ?2, ?2, 'org-b')",
+                rusqlite::params![t_b_org, t0],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Before 30s stabilization grace: zero warnings.
+    let r_early = tick_once(&hub, &reg, t_before_grace).await.unwrap();
+    assert_eq!(r_early.duplicate_claim_warnings_sent, 0, "{r_early:?}");
+
+    // After 30s grace: all 4 default-org cases warned once, org-b untouched, zero cancellations.
+    let r1 = tick_once(&hub, &reg, t_after_grace).await.unwrap();
+    assert_eq!(r1.duplicate_claim_warnings_sent, 4, "{r1:?}");
+    assert_eq!(count_steering_messages(&hub, DEFAULT_ORG, "w-old").await, 1);
+    assert_eq!(count_steering_messages(&hub, DEFAULT_ORG, "w-node-lose").await, 1);
+    assert_eq!(count_steering_messages(&hub, DEFAULT_ORG, "w-rogue").await, 1);
+    assert_eq!(count_steering_messages(&hub, DEFAULT_ORG, "w-sess-lose").await, 1);
+    assert_eq!(
+        count_steering_messages(&hub, DEFAULT_ORG, "w-node-win").await,
+        0,
+        "winner must never be warned"
+    );
+    assert_eq!(count_steering_messages(&hub, "org-b", "ob-old").await, 0, "org-b must stay isolated");
+
+    // Verify all 4 target_kinds recorded in `steering_actions`, org-b has 0 rows, and nothing was cancelled.
+    let (kinds, org_b_cnt, stale_state, node_cancel): (Vec<String>, i64, String, i64) = hub
+        .db()
+        .read_async(|c| {
+            let mut stmt = c.prepare(
+                "SELECT target_kind FROM steering_actions WHERE org_id = 'default' AND rule = 'duplicate_claim_guard' ORDER BY target_kind",
+            )?;
+            let kinds = stmt.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
+            let ob: i64 = c.query_row("SELECT COUNT(*) FROM steering_actions WHERE org_id = 'org-b'", [], |r| r.get(0))?;
+            let st: String = c.query_row("SELECT state FROM dispatch_runs WHERE run_id = 'run-stale-a'", [], |r| r.get(0))?;
+            let nc: i64 = c.query_row("SELECT cancel_requested FROM node_dispatch WHERE id = 'nd-lose'", [], |r| r.get(0))?;
+            Ok((kinds, ob, st, nc))
+        })
+        .await
+        .unwrap();
+    assert_eq!(kinds, vec!["board_claim", "dispatch_run", "node_item", "session"]);
+    assert_eq!(org_b_cnt, 0);
+    assert_eq!(stale_state, "running");
+    assert_eq!(node_cancel, 0);
+
+    // Next tick dedupes all 4 cleanly.
+    let r2 = tick_once(&hub, &reg, t_after_grace + 60).await.unwrap();
+    assert_eq!(r2.duplicate_claim_warnings_sent, 0, "{r2:?}");
+    assert_eq!(r2.skipped_duplicate, 4, "{r2:?}");
 
     let _ = std::fs::remove_dir_all(&home);
 }

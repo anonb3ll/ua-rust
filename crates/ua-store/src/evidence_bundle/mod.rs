@@ -437,12 +437,13 @@ pub fn has_ownership_arm(channel: &str) -> bool {
         || channel.starts_with("evidence.checkpoint.")
         || channel.starts_with("agent.deliverable.")
         // `agent.board.posted`, `agent.cost.recorded`, `agent.budget.*`,
-        // `agent.steering.nudge` and `agent.computation.*` always carry their
+        // `agent.steering.*` and `agent.computation.*` always carry their
         // row's `org_id`, which decides (rule 1 of [`row_owner`]).
         || channel == "agent.board.posted"
         || channel == "agent.cost.recorded"
         || channel.starts_with("agent.budget.")
         || channel == "agent.steering.nudge"
+        || channel == "agent.steering.halt"
         || channel.starts_with("agent.computation.")
         || channel == "agent.git.merged"
         || channel == "agent.github.pr_merged"

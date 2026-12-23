@@ -484,6 +484,14 @@ pub fn schema_parts() -> Vec<Part> {
     // `docs/attested-computations.md` §3, task #3158 Slice 1).
     parts.push(ua_store::computation::SCHEMA.into());
     parts.push(ua_store::computation::TENANT_PART.into());
+    // Steering halt telemetry, org settings, and action audit log
+    // (`organization.v3.steering_halt`, `dispatch.v7.output_activity`,
+    // `steering.v2.actions`, `organization.v1.steering_actions`,
+    // `docs/steering-halts.md` §5, task #3226 Slice 1).
+    parts.push(ua_org::schema::ORG_STEERING_HALT_PART.into());
+    parts.push(ua_store::steering::DISPATCH_OUTPUT_ACTIVITY_SCHEMA.into());
+    parts.push(ua_store::steering::ACTIONS_SCHEMA.into());
+    parts.push(ua_store::steering::ACTIONS_TENANT_PART.into());
     parts
 }
 

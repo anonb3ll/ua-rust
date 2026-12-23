@@ -576,6 +576,16 @@ pub struct OrgSettings {
     pub steering_publish_nudge: bool,
     /// Maximum nudges per worker per rule while the same claim is held (1..=20; default 3).
     pub steering_max_nudges_per_claim: i64,
+    /// Whether `silence_watchdog` steering is enabled for this organization (default false).
+    pub steering_silence_watchdog: bool,
+    /// Silence window in seconds before `silence_watchdog` warns/escalates (300..=86400; default 1800).
+    pub steering_silence_window_secs: i64,
+    /// Whether `duplicate_claim_guard` steering is enabled for this organization (default false).
+    pub steering_duplicate_claim_guard: bool,
+    /// Steering halt rule execution mode (`"warn"` or `"enforce"`; default `"warn"`).
+    pub steering_halt_mode: String,
+    /// Hourly circuit breaker cap on non-warn halt attempts (1..=20; default 3).
+    pub steering_max_halts_per_hour: i64,
 }
 
 /// Input for [`update_settings`]. A `None` field leaves that setting as it is.
@@ -589,6 +599,11 @@ pub struct UpdateOrgSettings {
     pub steering_idle_window_secs: Option<i64>,
     pub steering_publish_nudge: Option<bool>,
     pub steering_max_nudges_per_claim: Option<i64>,
+    pub steering_silence_watchdog: Option<bool>,
+    pub steering_silence_window_secs: Option<i64>,
+    pub steering_duplicate_claim_guard: Option<bool>,
+    pub steering_halt_mode: Option<String>,
+    pub steering_max_halts_per_hour: Option<i64>,
 }
 
 /// Validate and canonicalize an organization's approver roles: at least one,
@@ -630,6 +645,11 @@ pub fn update_settings(
         && input.steering_idle_window_secs.is_none()
         && input.steering_publish_nudge.is_none()
         && input.steering_max_nudges_per_claim.is_none()
+        && input.steering_silence_watchdog.is_none()
+        && input.steering_silence_window_secs.is_none()
+        && input.steering_duplicate_claim_guard.is_none()
+        && input.steering_halt_mode.is_none()
+        && input.steering_max_halts_per_hour.is_none()
     {
         return Err(UaError::invalid(
             "nothing to update: pass allow_remote_embedder, approval_roles, kg_model_extraction, \
@@ -661,6 +681,32 @@ pub fn update_settings(
             ua_store::steering::MAX_MAX_NUDGES_PER_CLAIM
         )));
     }
+    if let Some(secs) = input.steering_silence_window_secs
+        && !(ua_store::steering::MIN_SILENCE_WINDOW_SECS..=ua_store::steering::MAX_SILENCE_WINDOW_SECS)
+            .contains(&secs)
+    {
+        return Err(UaError::invalid(format!(
+            "steering_silence_window_secs must be between {} and {}",
+            ua_store::steering::MIN_SILENCE_WINDOW_SECS,
+            ua_store::steering::MAX_SILENCE_WINDOW_SECS
+        )));
+    }
+    if let Some(cap) = input.steering_max_halts_per_hour
+        && !(ua_store::steering::MIN_MAX_HALTS_PER_HOUR..=ua_store::steering::MAX_MAX_HALTS_PER_HOUR)
+            .contains(&cap)
+    {
+        return Err(UaError::invalid(format!(
+            "steering_max_halts_per_hour must be between {} and {}",
+            ua_store::steering::MIN_MAX_HALTS_PER_HOUR,
+            ua_store::steering::MAX_MAX_HALTS_PER_HOUR
+        )));
+    }
+    let parsed_halt_mode = match input.steering_halt_mode.as_deref() {
+        Some(raw) => Some(ua_store::org::SteeringHaltMode::parse(raw).ok_or_else(|| {
+            UaError::invalid(format!("steering_halt_mode must be \"warn\" or \"enforce\", got {raw:?}"))
+        })?),
+        None => None,
+    };
     let old_embedder = repo.allow_remote_embedder(org_id)?;
     let old_roles = repo.approval_roles(org_id)?;
     let old_kg_extract = repo.kg_model_extraction(org_id)?;
@@ -680,6 +726,13 @@ pub fn update_settings(
         max_nudges_per_claim: input
             .steering_max_nudges_per_claim
             .unwrap_or(old_steering.max_nudges_per_claim),
+        silence_watchdog: input.steering_silence_watchdog.unwrap_or(old_steering.silence_watchdog),
+        silence_window_secs: input.steering_silence_window_secs.unwrap_or(old_steering.silence_window_secs),
+        duplicate_claim_guard: input
+            .steering_duplicate_claim_guard
+            .unwrap_or(old_steering.duplicate_claim_guard),
+        halt_mode: parsed_halt_mode.unwrap_or(old_steering.halt_mode),
+        max_halts_per_hour: input.steering_max_halts_per_hour.unwrap_or(old_steering.max_halts_per_hour),
     };
     if old_embedder == new_embedder
         && old_roles == new_roles
@@ -698,6 +751,11 @@ pub fn update_settings(
                 steering_idle_window_secs: old_steering.idle_window_secs,
                 steering_publish_nudge: old_steering.publish_nudge,
                 steering_max_nudges_per_claim: old_steering.max_nudges_per_claim,
+                steering_silence_watchdog: old_steering.silence_watchdog,
+                steering_silence_window_secs: old_steering.silence_window_secs,
+                steering_duplicate_claim_guard: old_steering.duplicate_claim_guard,
+                steering_halt_mode: old_steering.halt_mode.as_str().to_string(),
+                steering_max_halts_per_hour: old_steering.max_halts_per_hour,
             },
         });
     }
@@ -729,6 +787,11 @@ pub fn update_settings(
             "steering_idle_window_secs": { "old": old_steering.idle_window_secs, "new": new_steering.idle_window_secs },
             "steering_publish_nudge": { "old": old_steering.publish_nudge, "new": new_steering.publish_nudge },
             "steering_max_nudges_per_claim": { "old": old_steering.max_nudges_per_claim, "new": new_steering.max_nudges_per_claim },
+            "steering_silence_watchdog": { "old": old_steering.silence_watchdog, "new": new_steering.silence_watchdog },
+            "steering_silence_window_secs": { "old": old_steering.silence_window_secs, "new": new_steering.silence_window_secs },
+            "steering_duplicate_claim_guard": { "old": old_steering.duplicate_claim_guard, "new": new_steering.duplicate_claim_guard },
+            "steering_halt_mode": { "old": old_steering.halt_mode.as_str(), "new": new_steering.halt_mode.as_str() },
+            "steering_max_halts_per_hour": { "old": old_steering.max_halts_per_hour, "new": new_steering.max_halts_per_hour },
         }),
         actor,
     )?;
@@ -743,6 +806,11 @@ pub fn update_settings(
             steering_idle_window_secs: new_steering.idle_window_secs,
             steering_publish_nudge: new_steering.publish_nudge,
             steering_max_nudges_per_claim: new_steering.max_nudges_per_claim,
+            steering_silence_watchdog: new_steering.silence_watchdog,
+            steering_silence_window_secs: new_steering.silence_window_secs,
+            steering_duplicate_claim_guard: new_steering.duplicate_claim_guard,
+            steering_halt_mode: new_steering.halt_mode.as_str().to_string(),
+            steering_max_halts_per_hour: new_steering.max_halts_per_hour,
         },
     })
 }
