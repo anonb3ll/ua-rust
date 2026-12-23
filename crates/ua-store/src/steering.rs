@@ -898,19 +898,22 @@ pub fn silence_candidates(conn: &Connection, org_id: &str, now_iso: &str) -> UaR
 pub fn duplicate_claim_candidates(conn: &Connection, org_id: &str) -> UaResult<Vec<DuplicateClaimCandidate>> {
     let mut out = Vec::new();
 
+    // Live dispatch_runs by task_id (used both in Case A and to detect
+    // standalone `node_dispatch` items overlapping a live `dispatch_runs` row).
+    let mut live_runs_by_task: std::collections::HashMap<i64, (String, String)> =
+        std::collections::HashMap::new();
+
     // Case A: live dispatch_runs whose principal no longer matches active `tasks.claimed_by(_id)`.
     {
         let mut stmt = conn.prepare(
             "SELECT r.run_id, r.task_id, r.fence, r.agent_label, r.agent_id, \
                     COALESCE(r.started_at, r.created_at), \
-                    t.claimed_by, t.claimed_by_id, t.claimed_at, t.ownership_generation \
+                    t.status, t.claimed_by, t.claimed_by_id, t.claimed_at, t.ownership_generation \
              FROM dispatch_runs r \
              JOIN tasks t ON t.id = r.task_id AND t.org_id = r.org_id \
              WHERE r.org_id = ?1 \
                AND r.state IN ('claimed', 'launched', 'running') \
                AND r.termination_outcome IS NULL \
-               AND t.status = 'doing' \
-               AND t.claimed_by IS NOT NULL \
                AND t.archived_at IS NULL \
              ORDER BY r.task_id ASC, r.created_at ASC, r.run_id ASC",
         )?;
@@ -926,7 +929,8 @@ pub fn duplicate_claim_candidates(conn: &Connection, org_id: &str) -> UaResult<V
                     r.get::<_, String>(6)?,
                     r.get::<_, Option<String>>(7)?,
                     r.get::<_, Option<String>>(8)?,
-                    r.get::<_, i64>(9)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, i64>(10)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -937,17 +941,25 @@ pub fn duplicate_claim_candidates(conn: &Connection, org_id: &str) -> UaResult<V
             run_label,
             run_aid,
             run_start,
+            task_status,
             claim_label,
             claim_aid,
             claimed_at,
             gen_no,
         ) in rows
         {
+            let is_stale_claim = task_status == "doing"
+                && claim_label.as_deref().is_some_and(|cl| {
+                    !same_principal(run_aid.as_deref(), &run_label, claim_aid.as_deref(), cl)
+                });
+            if !is_stale_claim {
+                live_runs_by_task.entry(task_id).or_insert_with(|| (run_id.clone(), run_start.clone()));
+            }
             if run_label.eq_ignore_ascii_case(STEERING_ACTOR) {
                 continue;
             }
-            if !same_principal(run_aid.as_deref(), &run_label, claim_aid.as_deref(), &claim_label) {
-                let winner_key = claim_aid.unwrap_or_else(|| format!("label:{claim_label}"));
+            if is_stale_claim && let Some(ref cl) = claim_label {
+                let winner_key = claim_aid.unwrap_or_else(|| format!("label:{cl}"));
                 let winner_target_id = format!("task:{task_id}:claim:{winner_key}:gen:{gen_no}");
                 let overlap_started_at = match claimed_at.as_deref() {
                     Some(c) if c > run_start.as_str() => c.to_string(),
@@ -966,7 +978,15 @@ pub fn duplicate_claim_candidates(conn: &Connection, org_id: &str) -> UaResult<V
         }
     }
 
-    // Case B: multiple open `node_dispatch` items on the same `task_id`.
+    // Case B + Case A (standalone node_dispatch items): open non-command
+    // `node_dispatch` items (`backend != 'command'`; supervised helper
+    // commands via `node_command_start` are never duplicate workers).
+    // Covers:
+    // - multiple open non-command `node_dispatch` items on one task (Case B),
+    // - a standalone (`run_id IS NULL`) item overlapping a live `dispatch_runs`
+    //   row on the same task (Case B), and
+    // - a standalone (`run_id IS NULL`) item whose agent no longer holds the
+    //   active `tasks.claimed_by(_id)` claim (Case A).
     {
         struct NodeItemRow {
             id: String,
@@ -976,18 +996,23 @@ pub fn duplicate_claim_candidates(conn: &Connection, org_id: &str) -> UaResult<V
             run_id: Option<String>,
             claimed_at: Option<String>,
             created_at: String,
+            task_status: String,
             task_claimed_by: Option<String>,
             task_claimed_by_id: Option<String>,
+            task_claimed_at: Option<String>,
+            task_ownership_gen: i64,
         }
         let mut stmt = conn.prepare(
             "SELECT nd.id, nd.task_id, nd.agent, nd.agent_id, nd.run_id, \
-                    nd.claimed_at, nd.created_at, t.claimed_by, t.claimed_by_id \
+                    nd.claimed_at, nd.created_at, \
+                    t.status, t.claimed_by, t.claimed_by_id, t.claimed_at, t.ownership_generation \
              FROM node_dispatch nd \
              JOIN tasks t ON t.id = nd.task_id AND t.org_id = nd.org_id \
              WHERE nd.org_id = ?1 \
                AND nd.task_id IS NOT NULL \
                AND nd.status IN ('queued', 'claimed') \
                AND nd.cancel_requested = 0 \
+               AND nd.backend != 'command' \
                AND t.archived_at IS NULL \
              ORDER BY nd.task_id ASC, nd.created_at ASC, nd.id ASC",
         )?;
@@ -1001,8 +1026,11 @@ pub fn duplicate_claim_candidates(conn: &Connection, org_id: &str) -> UaResult<V
                     run_id: r.get(4)?,
                     claimed_at: r.get(5)?,
                     created_at: r.get(6)?,
-                    task_claimed_by: r.get(7)?,
-                    task_claimed_by_id: r.get(8)?,
+                    task_status: r.get(7)?,
+                    task_claimed_by: r.get(8)?,
+                    task_claimed_by_id: r.get(9)?,
+                    task_claimed_at: r.get(10)?,
+                    task_ownership_gen: r.get(11)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1012,52 +1040,109 @@ pub fn duplicate_claim_candidates(conn: &Connection, org_id: &str) -> UaResult<V
         for row in rows {
             by_task.entry(row.task_id).or_default().push(row);
         }
+        let mut emitted_items: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (task_id, mut items) in by_task {
-            if items.len() < 2 {
-                continue;
+            // 1. Multiple open non-command items on one task: pick deterministic winner, emit losers.
+            if items.len() >= 2 {
+                items.sort_by(|a, b| {
+                    let a_owner = a.task_claimed_by.as_deref().is_some_and(|cl| {
+                        same_principal(a.agent_id.as_deref(), &a.agent, a.task_claimed_by_id.as_deref(), cl)
+                    });
+                    let b_owner = b.task_claimed_by.as_deref().is_some_and(|cl| {
+                        same_principal(b.agent_id.as_deref(), &b.agent, b.task_claimed_by_id.as_deref(), cl)
+                    });
+                    let a_rank = (
+                        !a_owner,
+                        a.run_id.is_none(),
+                        a.claimed_at.is_none(),
+                        a.claimed_at.as_deref().unwrap_or(""),
+                        a.created_at.as_str(),
+                        a.id.as_str(),
+                    );
+                    let b_rank = (
+                        !b_owner,
+                        b.run_id.is_none(),
+                        b.claimed_at.is_none(),
+                        b.claimed_at.as_deref().unwrap_or(""),
+                        b.created_at.as_str(),
+                        b.id.as_str(),
+                    );
+                    a_rank.cmp(&b_rank)
+                });
+                let winner = &items[0];
+                let winner_ts = winner.claimed_at.as_deref().unwrap_or(&winner.created_at);
+                for loser in &items[1..] {
+                    if loser.agent.eq_ignore_ascii_case(STEERING_ACTOR) {
+                        continue;
+                    }
+                    let loser_ts = loser.claimed_at.as_deref().unwrap_or(&loser.created_at);
+                    let overlap_started_at = winner_ts.max(loser_ts).to_string();
+                    if emitted_items.insert(loser.id.clone()) {
+                        out.push(DuplicateClaimCandidate {
+                            target_kind: SteeringTargetKind::NodeItem,
+                            target_id: loser.id.clone(),
+                            task_id,
+                            fence: None,
+                            winner_target_id: winner.id.clone(),
+                            loser_worker_label: loser.agent.clone(),
+                            overlap_started_at,
+                        });
+                    }
+                }
             }
-            items.sort_by(|a, b| {
-                let a_owner = a.task_claimed_by.as_deref().is_some_and(|cl| {
-                    same_principal(a.agent_id.as_deref(), &a.agent, a.task_claimed_by_id.as_deref(), cl)
-                });
-                let b_owner = b.task_claimed_by.as_deref().is_some_and(|cl| {
-                    same_principal(b.agent_id.as_deref(), &b.agent, b.task_claimed_by_id.as_deref(), cl)
-                });
-                let a_rank = (
-                    !a_owner,
-                    a.run_id.is_none(),
-                    a.claimed_at.is_none(),
-                    a.claimed_at.as_deref().unwrap_or(""),
-                    a.created_at.as_str(),
-                    a.id.as_str(),
-                );
-                let b_rank = (
-                    !b_owner,
-                    b.run_id.is_none(),
-                    b.claimed_at.is_none(),
-                    b.claimed_at.as_deref().unwrap_or(""),
-                    b.created_at.as_str(),
-                    b.id.as_str(),
-                );
-                a_rank.cmp(&b_rank)
-            });
-            let winner = &items[0];
-            let winner_ts = winner.claimed_at.as_deref().unwrap_or(&winner.created_at);
-            for loser in &items[1..] {
-                if loser.agent.eq_ignore_ascii_case(STEERING_ACTOR) {
+
+            // 2. Standalone (`run_id IS NULL`) items not already emitted as losers above:
+            //    check against a live `dispatch_runs` row on the task (Case B) or
+            //    stale ownership after a `task_claim` takeover (Case A).
+            for item in &items {
+                if item.run_id.is_some()
+                    || item.agent.eq_ignore_ascii_case(STEERING_ACTOR)
+                    || emitted_items.contains(&item.id)
+                {
                     continue;
                 }
-                let loser_ts = loser.claimed_at.as_deref().unwrap_or(&loser.created_at);
-                let overlap_started_at = winner_ts.max(loser_ts).to_string();
-                out.push(DuplicateClaimCandidate {
-                    target_kind: SteeringTargetKind::NodeItem,
-                    target_id: loser.id.clone(),
-                    task_id,
-                    fence: None,
-                    winner_target_id: winner.id.clone(),
-                    loser_worker_label: loser.agent.clone(),
-                    overlap_started_at,
-                });
+                let item_ts = item.claimed_at.as_deref().unwrap_or(&item.created_at);
+                if let Some((live_run_id, live_run_ts)) = live_runs_by_task.get(&task_id) {
+                    let overlap_started_at = live_run_ts.as_str().max(item_ts).to_string();
+                    if emitted_items.insert(item.id.clone()) {
+                        out.push(DuplicateClaimCandidate {
+                            target_kind: SteeringTargetKind::NodeItem,
+                            target_id: item.id.clone(),
+                            task_id,
+                            fence: None,
+                            winner_target_id: live_run_id.clone(),
+                            loser_worker_label: item.agent.clone(),
+                            overlap_started_at,
+                        });
+                    }
+                } else if item.task_status == "doing"
+                    && let Some(ref cl) = item.task_claimed_by
+                    && !same_principal(
+                        item.agent_id.as_deref(),
+                        &item.agent,
+                        item.task_claimed_by_id.as_deref(),
+                        cl,
+                    )
+                {
+                    let winner_key = item.task_claimed_by_id.clone().unwrap_or_else(|| format!("label:{cl}"));
+                    let winner_target_id =
+                        format!("task:{task_id}:claim:{winner_key}:gen:{}", item.task_ownership_gen);
+                    let overlap_started_at = match item.task_claimed_at.as_deref() {
+                        Some(c) if c > item_ts => c.to_string(),
+                        _ => item_ts.to_string(),
+                    };
+                    if emitted_items.insert(item.id.clone()) {
+                        out.push(DuplicateClaimCandidate {
+                            target_kind: SteeringTargetKind::NodeItem,
+                            target_id: item.id.clone(),
+                            task_id,
+                            fence: None,
+                            winner_target_id,
+                            loser_worker_label: item.agent.clone(),
+                            overlap_started_at,
+                        });
+                    }
+                }
             }
         }
     }

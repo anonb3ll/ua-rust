@@ -929,7 +929,7 @@ async fn steering_halt_settings_default_off_owner_gated_and_validated() {
         "steering_silence_watchdog": true,
         "steering_silence_window_secs": 600,
         "steering_duplicate_claim_guard": true,
-        "steering_halt_mode": "enforce",
+        "steering_halt_mode": "warn",
         "steering_max_halts_per_hour": 5,
     });
     let approval_id = match reg.call(&hub, &op, "org_settings_update", args.clone()).await {
@@ -944,14 +944,15 @@ async fn steering_halt_settings_default_off_owner_gated_and_validated() {
     assert_eq!(updated["settings"]["steering_silence_watchdog"], true);
     assert_eq!(updated["settings"]["steering_silence_window_secs"], 600);
     assert_eq!(updated["settings"]["steering_duplicate_claim_guard"], true);
-    assert_eq!(updated["settings"]["steering_halt_mode"], "enforce");
+    assert_eq!(updated["settings"]["steering_halt_mode"], "warn");
     assert_eq!(updated["settings"]["steering_max_halts_per_hour"], 5);
 
-    // Invalid bounds and invalid mode are refused.
+    // Invalid bounds, invalid mode, and Slice 1 refusal of `enforce` mode.
     for bad in [
         json!({ "steering_silence_window_secs": 120 }),
         json!({ "steering_max_halts_per_hour": 0 }),
         json!({ "steering_halt_mode": "kill" }),
+        json!({ "steering_halt_mode": "enforce" }),
     ] {
         let aid = match reg.call(&hub, &op, "org_settings_update", bad.clone()).await {
             Err(UaError::ApprovalRequired { approval_id, .. }) => approval_id,
@@ -1125,6 +1126,13 @@ async fn duplicate_claim_guard_four_cases_stabilization_isolation_and_warn_only(
     let t_a = create_claimed_task(&hub, &reg, DEFAULT_ORG, "w-new", "takeover", t_overlap).await;
     // Case B: two overlapping open node_dispatch items on one task.
     let t_b = create_claimed_task(&hub, &reg, DEFAULT_ORG, "w-node-win", "dup nodes", t0).await;
+    // Case B-stale: single standalone node_dispatch item whose agent lost the task claim.
+    let t_b_stale =
+        create_claimed_task(&hub, &reg, DEFAULT_ORG, "w-stale-win", "stale node", t_overlap).await;
+    // Case B-run: single standalone node_dispatch item overlapping a live dispatch_run.
+    let t_b_run = create_claimed_task(&hub, &reg, DEFAULT_ORG, "w-run-win", "node vs run", t0).await;
+    // Case B-cmd: supervised helper command (`backend = 'command'`) must NEVER be flagged.
+    let t_b_cmd = create_claimed_task(&hub, &reg, DEFAULT_ORG, "w-cmd-owner", "helper cmd", t0).await;
     // Case C: rogue board_entries CLAIM post by another agent.
     let t_c = create_claimed_task(&hub, &reg, DEFAULT_ORG, "w-board-win", "rogue board", t0).await;
     // Case D: overlapping interactive agent_session on a claimed task with no dispatch_run.
@@ -1155,6 +1163,29 @@ async fn duplicate_claim_guard_four_cases_stabilization_isolation_and_warn_only(
                  VALUES ('nd-lose', 'nb1', 'w-node-lose', 'claude', 'p', '/tmp', 600, ?1, 'queued', 'op', ?2, NULL, ?2, 'default')",
                 rusqlite::params![t_b, t_overlap],
             )?;
+            // Case B-stale: single standalone node_dispatch item after claim loss
+            tx.execute(
+                "INSERT INTO node_dispatch (id, node, agent, backend, prompt, cwd, timeout_s, task_id, status, created_by, created_at, claimed_at, updated_at, org_id) \
+                 VALUES ('nd-stale-single', 'nb1', 'w-stale-lose', 'claude', 'p', '/tmp', 600, ?1, 'claimed', 'op', ?2, ?2, ?2, 'default')",
+                rusqlite::params![t_b_stale, t0],
+            )?;
+            // Case B-run: live dispatch_run + overlapping standalone node_dispatch item
+            tx.execute(
+                "INSERT INTO dispatch_runs (run_id, task_id, agent_label, state, actor, fence, created_at, updated_at, started_at, org_id) \
+                 VALUES ('run-live-b', ?1, 'w-run-win', 'running', 'op', 1, ?2, ?2, ?2, 'default')",
+                rusqlite::params![t_b_run, t0],
+            )?;
+            tx.execute(
+                "INSERT INTO node_dispatch (id, node, agent, backend, prompt, cwd, timeout_s, task_id, status, created_by, created_at, claimed_at, updated_at, org_id) \
+                 VALUES ('nd-overlap-run', 'nb1', 'w-run-lose', 'claude', 'p', '/tmp', 600, ?1, 'claimed', 'op', ?2, ?2, ?2, 'default')",
+                rusqlite::params![t_b_run, t_overlap],
+            )?;
+            // Case B-cmd: supervised helper command (`backend = 'command'`) — excluded
+            tx.execute(
+                "INSERT INTO node_dispatch (id, node, agent, backend, prompt, cwd, timeout_s, task_id, status, created_by, created_at, claimed_at, updated_at, org_id) \
+                 VALUES ('nd-cmd-helper', 'nb1', 'w-cmd-helper', 'command', 'cargo test', '/tmp', 600, ?1, 'claimed', 'op', ?2, ?2, ?2, 'default')",
+                rusqlite::params![t_b_cmd, t0],
+            )?;
             // Case C rogue board CLAIM entry
             tx.execute(
                 "INSERT INTO board_entries (id, org_id, board_id, entry_seq, task_id, principal_kind, principal_id, agent_label, entry_type, content, created_at, ledger_ulid) \
@@ -1184,44 +1215,62 @@ async fn duplicate_claim_guard_four_cases_stabilization_isolation_and_warn_only(
     let r_early = tick_once(&hub, &reg, t_before_grace).await.unwrap();
     assert_eq!(r_early.duplicate_claim_warnings_sent, 0, "{r_early:?}");
 
-    // After 30s grace: all 4 default-org cases warned once, org-b untouched, zero cancellations.
+    // After 30s grace: all 6 default-org cases warned once, command helper & org-b untouched, zero cancellations.
     let r1 = tick_once(&hub, &reg, t_after_grace).await.unwrap();
-    assert_eq!(r1.duplicate_claim_warnings_sent, 4, "{r1:?}");
+    assert_eq!(r1.duplicate_claim_warnings_sent, 6, "{r1:?}");
     assert_eq!(count_steering_messages(&hub, DEFAULT_ORG, "w-old").await, 1);
     assert_eq!(count_steering_messages(&hub, DEFAULT_ORG, "w-node-lose").await, 1);
+    assert_eq!(count_steering_messages(&hub, DEFAULT_ORG, "w-stale-lose").await, 1);
+    assert_eq!(count_steering_messages(&hub, DEFAULT_ORG, "w-run-lose").await, 1);
     assert_eq!(count_steering_messages(&hub, DEFAULT_ORG, "w-rogue").await, 1);
     assert_eq!(count_steering_messages(&hub, DEFAULT_ORG, "w-sess-lose").await, 1);
+    assert_eq!(
+        count_steering_messages(&hub, DEFAULT_ORG, "w-cmd-helper").await,
+        0,
+        "backend=command helper must never be flagged"
+    );
     assert_eq!(
         count_steering_messages(&hub, DEFAULT_ORG, "w-node-win").await,
         0,
         "winner must never be warned"
     );
+    assert_eq!(
+        count_steering_messages(&hub, DEFAULT_ORG, "w-run-win").await,
+        0,
+        "live dispatch_run winner must never be warned"
+    );
     assert_eq!(count_steering_messages(&hub, "org-b", "ob-old").await, 0, "org-b must stay isolated");
 
-    // Verify all 4 target_kinds recorded in `steering_actions`, org-b has 0 rows, and nothing was cancelled.
-    let (kinds, org_b_cnt, stale_state, node_cancel): (Vec<String>, i64, String, i64) = hub
+    // Verify all 6 target_kinds recorded in `steering_actions`, run-overlap winner, org-b has 0 rows, and nothing was cancelled.
+    let (kinds, run_overlap_winner, org_b_cnt, stale_state, node_cancel): (Vec<String>, String, i64, String, i64) = hub
         .db()
         .read_async(|c| {
             let mut stmt = c.prepare(
                 "SELECT target_kind FROM steering_actions WHERE org_id = 'default' AND rule = 'duplicate_claim_guard' ORDER BY target_kind",
             )?;
             let kinds = stmt.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
+            let winner: String = c.query_row(
+                "SELECT winner_target_id FROM steering_actions WHERE org_id = 'default' AND target_id = 'nd-overlap-run'",
+                [],
+                |r| r.get(0),
+            )?;
             let ob: i64 = c.query_row("SELECT COUNT(*) FROM steering_actions WHERE org_id = 'org-b'", [], |r| r.get(0))?;
             let st: String = c.query_row("SELECT state FROM dispatch_runs WHERE run_id = 'run-stale-a'", [], |r| r.get(0))?;
             let nc: i64 = c.query_row("SELECT cancel_requested FROM node_dispatch WHERE id = 'nd-lose'", [], |r| r.get(0))?;
-            Ok((kinds, ob, st, nc))
+            Ok((kinds, winner, ob, st, nc))
         })
         .await
         .unwrap();
-    assert_eq!(kinds, vec!["board_claim", "dispatch_run", "node_item", "session"]);
+    assert_eq!(kinds, vec!["board_claim", "dispatch_run", "node_item", "node_item", "node_item", "session"]);
+    assert_eq!(run_overlap_winner, "run-live-b");
     assert_eq!(org_b_cnt, 0);
     assert_eq!(stale_state, "running");
     assert_eq!(node_cancel, 0);
 
-    // Next tick dedupes all 4 cleanly.
+    // Next tick dedupes all 6 cleanly.
     let r2 = tick_once(&hub, &reg, t_after_grace + 60).await.unwrap();
     assert_eq!(r2.duplicate_claim_warnings_sent, 0, "{r2:?}");
-    assert_eq!(r2.skipped_duplicate, 4, "{r2:?}");
+    assert_eq!(r2.skipped_duplicate, 6, "{r2:?}");
 
     let _ = std::fs::remove_dir_all(&home);
 }

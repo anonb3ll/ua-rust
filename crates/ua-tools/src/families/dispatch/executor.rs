@@ -1240,7 +1240,6 @@ impl BillingEnvHints {
 async fn write_redacted(
     bytes: &[u8],
     sink: &Sink,
-    output_bytes: &AtomicU64,
     tail: &Option<Arc<Mutex<Tail>>>,
     usage: &Option<Arc<Mutex<crate::families::cost::StreamUsageParser>>>,
     redactor: &LogRedactor,
@@ -1260,7 +1259,6 @@ async fn write_redacted(
     }
     let mut s = sink.lock().await;
     s.total += out.len() as u64;
-    output_bytes.fetch_add(out.len() as u64, Ordering::Relaxed);
     if s.written < s.cap {
         let take = (s.cap - s.written).min(out.len() as u64) as usize;
         if take < out.len() {
@@ -1291,36 +1289,25 @@ async fn drain<R: AsyncRead + Unpin>(
         match r.read(&mut chunk).await {
             Ok(0) | Err(_) => {
                 if !pending.is_empty() {
-                    let _ =
-                        write_redacted(&pending, &sink, &output_bytes, &tail, &usage, &redactor, &mut in_pem)
-                            .await;
+                    let _ = write_redacted(&pending, &sink, &tail, &usage, &redactor, &mut in_pem).await;
                 }
                 break;
             }
             Ok(n) => {
+                // Count raw bytes as soon as read so progress dots or output
+                // without newlines advance `last_output_at` at the next renewal.
+                output_bytes.fetch_add(n as u64, Ordering::Relaxed);
                 pending.extend_from_slice(&chunk[..n]);
                 if let Some(last_nl) = pending.iter().rposition(|&b| b == b'\n') {
                     let ready: Vec<u8> = pending.drain(..=last_nl).collect();
-                    if !write_redacted(&ready, &sink, &output_bytes, &tail, &usage, &redactor, &mut in_pem)
-                        .await
-                    {
+                    if !write_redacted(&ready, &sink, &tail, &usage, &redactor, &mut in_pem).await {
                         break;
                     }
                 } else if pending.len() >= DRAIN_MAX_LINE_BYTES {
                     let keep_from = forced_flush_split(&pending);
                     if keep_from > 0 {
                         let ready: Vec<u8> = pending.drain(..keep_from).collect();
-                        if !write_redacted(
-                            &ready,
-                            &sink,
-                            &output_bytes,
-                            &tail,
-                            &usage,
-                            &redactor,
-                            &mut in_pem,
-                        )
-                        .await
-                        {
+                        if !write_redacted(&ready, &sink, &tail, &usage, &redactor, &mut in_pem).await {
                             break;
                         }
                     }

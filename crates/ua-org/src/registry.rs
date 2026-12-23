@@ -702,9 +702,18 @@ pub fn update_settings(
         )));
     }
     let parsed_halt_mode = match input.steering_halt_mode.as_deref() {
-        Some(raw) => Some(ua_store::org::SteeringHaltMode::parse(raw).ok_or_else(|| {
-            UaError::invalid(format!("steering_halt_mode must be \"warn\" or \"enforce\", got {raw:?}"))
-        })?),
+        Some(raw) => {
+            let mode = ua_store::org::SteeringHaltMode::parse(raw).ok_or_else(|| {
+                UaError::invalid(format!("steering_halt_mode must be \"warn\" or \"enforce\", got {raw:?}"))
+            })?;
+            if mode == ua_store::org::SteeringHaltMode::Enforce {
+                return Err(UaError::invalid(
+                    "steering_halt_mode = \"enforce\" is not available yet (Slice 1 is warn-only; \
+                     enforce mode is enabled in Slice 2 so organizations cannot pre-arm automated halts)",
+                ));
+            }
+            Some(mode)
+        }
         None => None,
     };
     let old_embedder = repo.allow_remote_embedder(org_id)?;
