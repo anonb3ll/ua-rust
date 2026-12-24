@@ -854,8 +854,12 @@ impl ProfileCatalog {
         Self::check_definitions_syntax(defs)?;
 
         let mut builtins: BTreeMap<String, ResolvedProfile> = BTreeMap::new();
+        let mut builtin_compiled_out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for p in Profile::ALL {
             builtins.insert(p.as_str().to_string(), compile_builtin(&p, &universe));
+            let co: BTreeSet<String> =
+                universe.compiled_out_tools.iter().filter(|t| p.allows_tool(t)).cloned().collect();
+            builtin_compiled_out.insert(p.as_str().to_string(), co);
         }
 
         // Validate tool names up front on every definition.
@@ -880,6 +884,7 @@ impl ProfileCatalog {
 
         // Topological resolution of all custom / overridden definitions.
         let mut resolved_custom: BTreeMap<String, ResolvedProfile> = BTreeMap::new();
+        let mut custom_compiled_out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut remaining: Vec<String> = defs.keys().cloned().collect();
         while !remaining.is_empty() {
             let before = remaining.len();
@@ -898,16 +903,32 @@ impl ProfileCatalog {
                 }
                 let base_opt = def.extends.as_deref().map(|parent| {
                     if self_builtin {
-                        builtins.get(parent).expect("self built-in verified above")
+                        (
+                            builtins.get(parent).expect("self built-in verified above"),
+                            builtin_compiled_out.get(parent).expect("self built-in verified above"),
+                        )
                     } else {
-                        resolved_custom
-                            .get(parent)
-                            .or_else(|| builtins.get(parent))
-                            .expect("parent verified in check_definitions_syntax")
+                        (
+                            resolved_custom
+                                .get(parent)
+                                .or_else(|| builtins.get(parent))
+                                .expect("parent verified in check_definitions_syntax"),
+                            custom_compiled_out
+                                .get(parent)
+                                .or_else(|| builtin_compiled_out.get(parent))
+                                .expect("parent verified in check_definitions_syntax"),
+                        )
                     }
                 });
-                let compiled = compile_custom_def(&name, def, base_opt, &universe)?;
-                resolved_custom.insert(name, compiled);
+                let (compiled, co) = compile_custom_def(
+                    &name,
+                    def,
+                    base_opt.map(|(p, _)| p),
+                    base_opt.map(|(_, c)| c),
+                    &universe,
+                )?;
+                resolved_custom.insert(name.clone(), compiled);
+                custom_compiled_out.insert(name, co);
             }
             if next_remaining.len() == before {
                 return Err("profile_definitions: could not resolve cyclic 'extends' graph".into());
@@ -1008,50 +1029,67 @@ fn compile_custom_def(
     name: &str,
     def: &ProfileDef,
     base: Option<&ResolvedProfile>,
+    base_compiled_out: Option<&BTreeSet<String>>,
     universe: &ToolUniverse,
-) -> Result<ResolvedProfile, String> {
+) -> Result<(ResolvedProfile, BTreeSet<String>), String> {
     let id = Profile::parse_id(name)?;
-    let (mut effective_tools, mut manager_actions, mut routed_standalone, mut constraints) =
-        if let Some(parent) = base {
-            let mut tools = parent.effective_tools.clone();
-            for t in &def.allow_tools {
-                if universe.registered_tools.contains(t) {
-                    tools.insert(t.clone());
-                }
+    let (
+        mut effective_tools,
+        mut admitted_compiled_out,
+        mut manager_actions,
+        mut routed_standalone,
+        mut constraints,
+    ) = if let Some(parent) = base {
+        let mut tools = parent.effective_tools.clone();
+        let mut co = base_compiled_out.cloned().unwrap_or_default();
+        for t in &def.allow_tools {
+            if universe.registered_tools.contains(t) {
+                tools.insert(t.clone());
+            } else if universe.compiled_out_tools.contains(t) {
+                co.insert(t.clone());
             }
-            let mut actions = parent.manager_actions.clone();
-            // If `allow_tools` added a manager not on the parent, initialize its
-            // action set to all canonical actions unless narrowed by `allow_actions`.
-            for t in &def.allow_tools {
-                if let Some(spec) = universe.managers.get(t)
-                    && !actions.contains_key(t)
-                {
-                    actions.insert(t.clone(), spec.canonical_actions.clone());
-                }
+        }
+        let mut actions = parent.manager_actions.clone();
+        // If `allow_tools` added a registered manager not on the parent,
+        // initialize its action set to all canonical actions unless narrowed
+        // by `allow_actions`. Compiled-out managers are never executable.
+        for t in &def.allow_tools {
+            if tools.contains(t)
+                && let Some(spec) = universe.managers.get(t)
+                && !actions.contains_key(t)
+            {
+                actions.insert(t.clone(), spec.canonical_actions.clone());
             }
-            (tools, actions, parent.routed_standalone.clone(), parent.constraints)
-        } else {
-            let tools: BTreeSet<String> = match def.mode.expect("checked in syntax") {
-                ProfileMode::AllowList => def
-                    .allow_tools
+        }
+        (tools, co, actions, parent.routed_standalone.clone(), parent.constraints)
+    } else {
+        let (tools, co): (BTreeSet<String>, BTreeSet<String>) = match def.mode.expect("checked in syntax") {
+            ProfileMode::AllowList => (
+                def.allow_tools.iter().filter(|t| universe.registered_tools.contains(*t)).cloned().collect(),
+                def.allow_tools
                     .iter()
-                    .filter(|t| universe.registered_tools.contains(*t))
+                    .filter(|t| universe.compiled_out_tools.contains(*t))
                     .cloned()
                     .collect(),
-                ProfileMode::DenyList | ProfileMode::AllowAll => universe.registered_tools.clone(),
-            };
-            let mut actions = BTreeMap::new();
-            for (mgr, spec) in &universe.managers {
-                if tools.contains(mgr) {
-                    actions.insert(mgr.clone(), spec.canonical_actions.clone());
-                }
+            ),
+            ProfileMode::DenyList | ProfileMode::AllowAll => {
+                (universe.registered_tools.clone(), universe.compiled_out_tools.clone())
             }
-            (tools, actions, BTreeSet::new(), ProfileConstraints::default())
         };
+        let mut actions = BTreeMap::new();
+        for (mgr, spec) in &universe.managers {
+            if tools.contains(mgr) {
+                actions.insert(mgr.clone(), spec.canonical_actions.clone());
+            }
+        }
+        (tools, co, actions, BTreeSet::new(), ProfileConstraints::default())
+    };
 
-    // Subtraction (`deny_tools`) always wins on both direct tools and routed targets.
+    // Subtraction (`deny_tools`) always wins on direct tools, compiled-out
+    // admissions, and routed targets.
     for t in &def.deny_tools {
         effective_tools.remove(t);
+        admitted_compiled_out.remove(t);
         manager_actions.remove(t);
         routed_standalone.remove(t);
     }
@@ -1082,11 +1120,6 @@ fn compile_custom_def(
                 "profile_definitions.{name}: allow_actions.{mgr} names a tool that is not a consolidated manager"
             ));
         };
-        if !effective_tools.contains(mgr) {
-            return Err(format!(
-                "profile_definitions.{name}: allow_actions.{mgr} names a manager not present in the profile's effective tools"
-            ));
-        }
         let mut resolved = BTreeSet::new();
         for raw_act in raw_actions {
             let Some(canon) = spec.resolve_action(raw_act) else {
@@ -1095,6 +1128,18 @@ fn compile_custom_def(
                 ));
             };
             resolved.insert(canon.to_string());
+        }
+        if !effective_tools.contains(mgr) {
+            if admitted_compiled_out.contains(mgr) {
+                // Manager is compiled out of this build (e.g. `mcp_gateway` in a
+                // lean build) but admitted by this profile definition and every
+                // action name validated above: accept and ignore without adding
+                // it to `effective_tools`, `manager_actions`, or `routed_standalone`.
+                continue;
+            }
+            return Err(format!(
+                "profile_definitions.{name}: allow_actions.{mgr} names a manager not present in the profile's effective tools"
+            ));
         }
         // Remove any prior inherited routed targets for this manager that are
         // no longer in `resolved`, then add explicitly granted routed targets
@@ -1135,15 +1180,18 @@ fn compile_custom_def(
         }
     }
 
-    Ok(ResolvedProfile {
-        id,
-        description: def.description.clone(),
-        builtin: false,
-        effective_tools,
-        manager_actions,
-        routed_standalone,
-        constraints,
-    })
+    Ok((
+        ResolvedProfile {
+            id,
+            description: def.description.clone(),
+            builtin: false,
+            effective_tools,
+            manager_actions,
+            routed_standalone,
+            constraints,
+        },
+        admitted_compiled_out,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -1370,5 +1418,196 @@ mod tests {
             raw["VALID_PROFILES"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
         let known: BTreeSet<&str> = Profile::ALL.iter().map(|p| p.as_str()).collect();
         assert_eq!(listed, known);
+    }
+
+    #[test]
+    fn lean_build_compiled_out_manager_allow_actions_parity() {
+        let make_universe = |include_mcp_gateway: bool| {
+            let mut registered_tools: BTreeSet<String> =
+                ["task_list", "task_add", "plan_manage"].into_iter().map(String::from).collect();
+            let mut compiled_out_tools = BTreeSet::new();
+            if include_mcp_gateway {
+                registered_tools.insert("mcp_gateway".into());
+            } else {
+                compiled_out_tools.insert("mcp_gateway".into());
+            }
+            let read_only_tools: BTreeSet<String> = ["task_list"].into_iter().map(String::from).collect();
+            let mut managers = BTreeMap::new();
+            managers.insert(
+                "mcp_gateway".into(),
+                ManagerSpec {
+                    canonical_actions: ["call", "list"].into_iter().map(String::from).collect(),
+                    ..Default::default()
+                },
+            );
+            managers.insert(
+                "plan_manage".into(),
+                ManagerSpec {
+                    canonical_actions: ["list", "get"].into_iter().map(String::from).collect(),
+                    ..Default::default()
+                },
+            );
+            ToolUniverse {
+                registered_tools,
+                compiled_out_tools,
+                read_only_tools,
+                vault_tools: BTreeSet::new(),
+                managers,
+            }
+        };
+
+        let mcp_list = BTreeMap::from([("mcp_gateway".into(), vec!["list".into()])]);
+        let mut defs = BTreeMap::new();
+        defs.insert(
+            "allow-list-mcp".into(),
+            ProfileDef {
+                mode: Some(ProfileMode::AllowList),
+                allow_tools: vec!["task_list".into(), "mcp_gateway".into()],
+                allow_actions: mcp_list.clone(),
+                ..Default::default()
+            },
+        );
+        defs.insert(
+            "deny-list-mcp".into(),
+            ProfileDef {
+                mode: Some(ProfileMode::DenyList),
+                deny_tools: vec!["task_add".into()],
+                allow_actions: mcp_list.clone(),
+                ..Default::default()
+            },
+        );
+        defs.insert(
+            "allow-all-mcp".into(),
+            ProfileDef {
+                mode: Some(ProfileMode::AllowAll),
+                allow_actions: mcp_list.clone(),
+                ..Default::default()
+            },
+        );
+        defs.insert(
+            "extends-dev-mcp".into(),
+            ProfileDef {
+                extends: Some("developer".into()),
+                allow_actions: mcp_list.clone(),
+                ..Default::default()
+            },
+        );
+        defs.insert(
+            "extends-custom-mcp".into(),
+            ProfileDef {
+                extends: Some("allow-list-mcp".into()),
+                allow_actions: BTreeMap::from([("mcp_gateway".into(), vec!["call".into()])]),
+                ..Default::default()
+            },
+        );
+        defs.insert(
+            "extends-research-added".into(),
+            ProfileDef {
+                extends: Some("research".into()),
+                allow_tools: vec!["mcp_gateway".into()],
+                allow_actions: mcp_list.clone(),
+                ..Default::default()
+            },
+        );
+        defs.insert(
+            "extends-research-no-actions".into(),
+            ProfileDef {
+                extends: Some("research".into()),
+                allow_tools: vec!["mcp_gateway".into()],
+                ..Default::default()
+            },
+        );
+
+        let full_cat = ProfileCatalog::compile(&defs, make_universe(true)).expect("full universe compiles");
+        let lean_cat = ProfileCatalog::compile(&defs, make_universe(false)).expect("lean universe compiles");
+
+        for (slug, expect_list, expect_call) in [
+            ("allow-list-mcp", true, false),
+            ("deny-list-mcp", true, false),
+            ("allow-all-mcp", true, false),
+            ("extends-dev-mcp", true, false),
+            ("extends-custom-mcp", false, true),
+            ("extends-research-added", true, false),
+            ("extends-research-no-actions", true, true),
+        ] {
+            let id = Profile::Custom(slug.into());
+            let full = full_cat.resolve(&id).expect(slug);
+            let lean = lean_cat.resolve(&id).expect(slug);
+            assert!(full.allows_tool("mcp_gateway"), "full {slug}");
+            assert_eq!(full.allows_action("mcp_gateway", "list", full_cat.universe()), expect_list);
+            assert_eq!(full.allows_action("mcp_gateway", "call", full_cat.universe()), expect_call);
+
+            assert!(!lean.allows_tool("mcp_gateway"), "lean {slug} must not expose compiled-out manager");
+            assert!(
+                !lean.manager_actions.contains_key("mcp_gateway"),
+                "lean {slug} must not populate manager_actions for compiled-out manager"
+            );
+            assert!(!lean.allows_action("mcp_gateway", "list", lean_cat.universe()));
+            assert!(!lean.allows_action("mcp_gateway", "call", lean_cat.universe()));
+            assert!(lean.allows_tool("task_list"), "lean {slug} keeps registered tools");
+        }
+
+        // Fail-closed cases must be refused identically in full and lean universes.
+        let bad_cases: Vec<(&str, ProfileDef, &str)> = vec![
+            (
+                "typo-action",
+                ProfileDef {
+                    mode: Some(ProfileMode::AllowList),
+                    allow_tools: vec!["task_list".into(), "mcp_gateway".into()],
+                    allow_actions: BTreeMap::from([("mcp_gateway".into(), vec!["bogus".into()])]),
+                    ..Default::default()
+                },
+                "bogus",
+            ),
+            (
+                "denied-manager",
+                ProfileDef {
+                    extends: Some("developer".into()),
+                    deny_tools: vec!["mcp_gateway".into()],
+                    allow_actions: mcp_list.clone(),
+                    ..Default::default()
+                },
+                "mcp_gateway",
+            ),
+            (
+                "absent-from-allow-list",
+                ProfileDef {
+                    mode: Some(ProfileMode::AllowList),
+                    allow_tools: vec!["task_list".into()],
+                    allow_actions: mcp_list.clone(),
+                    ..Default::default()
+                },
+                "mcp_gateway",
+            ),
+            (
+                "absent-from-research",
+                ProfileDef {
+                    extends: Some("research".into()),
+                    allow_actions: mcp_list,
+                    ..Default::default()
+                },
+                "mcp_gateway",
+            ),
+            (
+                "non-manager",
+                ProfileDef {
+                    mode: Some(ProfileMode::AllowList),
+                    allow_tools: vec!["task_list".into()],
+                    allow_actions: BTreeMap::from([("task_list".into(), vec!["list".into()])]),
+                    ..Default::default()
+                },
+                "task_list",
+            ),
+        ];
+
+        for (label, def, needle) in bad_cases {
+            for include_mcp_gateway in [true, false] {
+                let mut bad = BTreeMap::new();
+                bad.insert(label.into(), def.clone());
+                let err = ProfileCatalog::compile(&bad, make_universe(include_mcp_gateway))
+                    .expect_err(&format!("{label} (full={include_mcp_gateway}) must fail"));
+                assert!(err.contains(needle), "{label} (full={include_mcp_gateway}): {err}");
+            }
+        }
     }
 }
