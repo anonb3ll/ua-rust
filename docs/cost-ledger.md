@@ -655,7 +655,9 @@ always-gated tool `budget_override_request`:
     `run_usage` without an `idempotency_key` (on `task_update` or `run_usage`)
     records a second `cost_events` row. Do not combine `task_update(run_usage)`
     with `ua usage hook` or direct `cost_record` for the same run, or spend
-    will be counted twice.
+    will be counted twice. `policy.yaml` `rate_limit` and `cooldown` rules on
+    `cost_record` do not count inline `task_update(run_usage)` calls (which are
+    logged under `task_update`).
 - **Read-only `/api/costs` and `/ui/costs`:**
   - `GET /api/costs` accepts `group_by` (`org`, `agent`, `task`, `session`,
     `run`, `provider`, `model`, `billing`), `since`, and `until`, routing

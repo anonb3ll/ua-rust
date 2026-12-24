@@ -107,7 +107,10 @@ pub struct ReportArgs {
     pub item: Option<String>,
 }
 
-fn chain_integrity(c: &Connection) -> UaResult<Value> {
+fn chain_integrity(c: &Connection, verify_count: Option<&mut usize>) -> UaResult<Value> {
+    if let Some(count) = verify_count {
+        *count += 1;
+    }
     let report = ledger::verify(c)?;
     let head: Option<(String, String)> = c
         .query_row(
@@ -317,7 +320,16 @@ fn client_asserted(rows: &[Map<String, Value>]) -> Value {
     })
 }
 
-fn build_report(
+pub(crate) struct ReportRequest<'a> {
+    pub args: &'a ReportArgs,
+    pub task_ids: Option<&'a [i64]>,
+    pub org: &'a str,
+    pub caller_label: &'a str,
+    pub verified_caller: bool,
+    pub reader: &'a EventReader,
+}
+
+pub(crate) fn build_report(
     c: &Connection,
     a: &ReportArgs,
     org: &str,
@@ -325,6 +337,23 @@ fn build_report(
     verified_caller: bool,
     reader: &EventReader,
 ) -> UaResult<Value> {
+    build_report_with_task_ids(
+        c,
+        &ReportRequest { args: a, task_ids: None, org, caller_label, verified_caller, reader },
+        None,
+    )
+}
+
+pub(crate) fn build_report_with_task_ids(
+    c: &Connection,
+    req: &ReportRequest<'_>,
+    verify_count: Option<&mut usize>,
+) -> UaResult<Value> {
+    let a = req.args;
+    let org = req.org;
+    let caller_label = req.caller_label;
+    let verified_caller = req.verified_caller;
+    let reader = req.reader;
     let since = a.since.as_deref().map(|s| normalize_since("since", s)).transpose()?;
     let until = a.until.as_deref().map(|s| normalize_until("until", s)).transpose()?;
     if let Some(item) = &a.item
@@ -337,7 +366,7 @@ fn build_report(
         _ if a.project_id.is_some() => MAX_LIMIT,
         _ => DEFAULT_LIMIT,
     };
-    let chain = chain_integrity(c)?;
+    let chain = chain_integrity(c, verify_count)?;
     let chain_ok = chain["verified"].as_bool().unwrap_or(false);
 
     if let Some(pid) = a.project_id {
@@ -380,6 +409,17 @@ fn build_report(
     if let Some(t) = &a.task_id {
         sql.push_str(" AND tasks.id = ?");
         args.push(t);
+    }
+    if let Some(filter_ids) = req.task_ids {
+        if filter_ids.is_empty() {
+            sql.push_str(" AND 0");
+        } else {
+            let marks = vec!["?"; filter_ids.len()].join(",");
+            sql.push_str(&format!(" AND tasks.id IN ({marks})"));
+            for tid in filter_ids {
+                args.push(tid);
+            }
+        }
     }
     if let Some(p) = &a.project {
         sql.push_str(" AND tasks.project = ?");
@@ -797,7 +837,7 @@ async fn state_sync_verify(ctx: ToolCtx, _a: VerifyArgs) -> UaResult<Value> {
                 )?,
                 c.query_row("SELECT COUNT(*) FROM tasks WHERE org_id = ?1", [&org], |r| r.get(0))?,
             );
-            Ok((fts, dangling(c, &scope)?, chain_integrity(c)?, counts))
+            Ok((fts, dangling(c, &scope)?, chain_integrity(c, None)?, counts))
         })
         .await?;
     let drifted: Vec<String> = fts

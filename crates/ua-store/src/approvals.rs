@@ -4,6 +4,8 @@
 //! Every SQL predicate over `approval_passes` keys on `(org_id, requester_kind,
 //! requester_id)` — never on agent or person labels (`label_key_guard.rs`).
 
+use std::collections::BTreeSet;
+
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -707,5 +709,230 @@ pub fn requester_is_live(
             Ok(live)
         }
         _ => Ok(false),
+    }
+}
+
+/// Bounded set of positive task IDs extracted from accepted approvals resolved
+/// by one exact resolver inside an organization (`#3257` S2 `by_human` query).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedTaskIds {
+    pub task_ids: Vec<i64>,
+    pub truncated: bool,
+}
+
+/// Classification of an approval resolver string inside one organization for
+/// provenance-graph `human` node emission (`#3257` S2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HumanResolverClass {
+    /// Active organization member (`org_memberships` + active `users`/`orgs`) or
+    /// default-organization configured human / bootstrap owner.
+    VerifiedHuman,
+    /// Label-only resolver not matching an agent or node principal in `org_id`.
+    UnverifiedLabel,
+    /// Matches an agent or node principal in `org_id` — never emitted as `human`.
+    AgentOrNode,
+}
+
+fn table_exists(conn: &Connection, name: &str) -> UaResult<bool> {
+    Ok(conn
+        .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", [name], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// Collect unique positive `COALESCE(task_id, parent_task_id)` values from
+/// accepted (`approved` / `consumed`) approvals in `org_id` whose `resolved_by`
+/// matches `resolver` exactly, bounded to at most `cap` matching rows.
+///
+/// Reviewed `label_key_guard` exception (`#3257` S2, CTO Option B): this is an
+/// org-scoped, display-only historical lookup over `approvals.resolved_by` for
+/// `GET /api/platform/provenance-graph?query=by_human` — never admission,
+/// ownership, or authorization. Filtering in SQL with `LIMIT (cap + 1)` keeps
+/// other resolvers from crowding out the target resolver in a busy org.
+///
+/// Payload JSON parsing stays in Rust: malformed JSON payloads and
+/// non-positive or non-integer task IDs are ignored without failing the query;
+/// a missing `approvals` table is treated as empty.
+pub fn approved_task_ids_for_resolver(
+    conn: &Connection,
+    org_id: &str,
+    resolver: &str,
+    cap: usize,
+) -> UaResult<ApprovedTaskIds> {
+    if !table_exists(conn, "approvals")? {
+        return Ok(ApprovedTaskIds { task_ids: Vec::new(), truncated: false });
+    }
+    let limit = cap.saturating_add(1) as i64;
+    let mut stmt = conn.prepare(
+        "SELECT payload FROM approvals \
+         WHERE org_id = ?1 \
+           AND status IN ('approved', 'consumed') \
+           AND resolved_by = ?2 \
+         ORDER BY id DESC \
+         LIMIT ?3",
+    )?;
+    let mut rows = stmt.query(params![org_id, resolver, limit])?;
+    let mut matched = 0usize;
+    let mut truncated = false;
+    let mut task_ids = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        matched += 1;
+        if matched > cap {
+            truncated = true;
+            break;
+        }
+        let payload: Option<String> = row.get(0)?;
+        let Some(raw) = payload else { continue };
+        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else { continue };
+        let raw_id = parsed
+            .get("task_id")
+            .filter(|v| !v.is_null())
+            .or_else(|| parsed.get("parent_task_id").filter(|v| !v.is_null()));
+        if let Some(tid) = raw_id.and_then(Value::as_i64).filter(|&id| id > 0) {
+            task_ids.insert(tid);
+        }
+    }
+    Ok(ApprovedTaskIds { task_ids: task_ids.into_iter().collect(), truncated })
+}
+
+/// Classify a non-empty resolver label inside `org_id`.
+///
+/// Registered agents and nodes in `org_id` are checked **first** so a label
+/// colliding with both an agent/node and a human name fails safe as
+/// [`HumanResolverClass::AgentOrNode`] and is never emitted as a `human` node.
+/// Otherwise, active org members and (in the default organization) configured
+/// `human_identities` or `org_bootstrap` owners are
+/// [`HumanResolverClass::VerifiedHuman`]; any other label is
+/// [`HumanResolverClass::UnverifiedLabel`].
+pub fn classify_human_resolver(
+    conn: &Connection,
+    org_id: &str,
+    label: &str,
+    configured_humans: &[String],
+) -> UaResult<HumanResolverClass> {
+    if table_exists(conn, "agents")? {
+        let mut stmt = conn.prepare("SELECT label FROM agents WHERE org_id = ?1")?;
+        let mut rows = stmt.query([org_id])?;
+        while let Some(row) = rows.next()? {
+            let agent_label: String = row.get(0)?;
+            if agent_label.eq_ignore_ascii_case(label) {
+                return Ok(HumanResolverClass::AgentOrNode);
+            }
+        }
+    }
+    if table_exists(conn, "nodes")? {
+        let mut stmt = conn.prepare("SELECT node FROM nodes WHERE org_id = ?1")?;
+        let mut rows = stmt.query([org_id])?;
+        while let Some(row) = rows.next()? {
+            let node_name: String = row.get(0)?;
+            if node_name.eq_ignore_ascii_case(label) {
+                return Ok(HumanResolverClass::AgentOrNode);
+            }
+        }
+    }
+    if table_exists(conn, "org_memberships")? && table_exists(conn, "users")? && table_exists(conn, "orgs")? {
+        let mut stmt = conn.prepare(
+            "SELECT m.name FROM org_memberships m \
+             JOIN users u ON u.id = m.user_id \
+             JOIN orgs o ON o.id = m.org_id \
+             WHERE m.org_id = ?1 AND u.status = 'active' AND o.status = 'active'",
+        )?;
+        let mut rows = stmt.query([org_id])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(0)?;
+            if name.eq_ignore_ascii_case(label) {
+                return Ok(HumanResolverClass::VerifiedHuman);
+            }
+        }
+    }
+    if org_id == ua_core::DEFAULT_ORG {
+        if configured_humans.iter().any(|h| h.eq_ignore_ascii_case(label)) {
+            return Ok(HumanResolverClass::VerifiedHuman);
+        }
+        if table_exists(conn, "org_bootstrap")? {
+            let mut stmt = conn.prepare("SELECT label FROM org_bootstrap")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let boot: String = row.get(0)?;
+                if boot.eq_ignore_ascii_case(label) {
+                    return Ok(HumanResolverClass::VerifiedHuman);
+                }
+            }
+        }
+    }
+    Ok(HumanResolverClass::UnverifiedLabel)
+}
+
+#[cfg(test)]
+mod provenance_resolver_tests {
+    use super::*;
+
+    fn mem_approvals_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE approvals ( \
+                id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                org_id TEXT NOT NULL, \
+                status TEXT NOT NULL, \
+                resolved_by TEXT, \
+                payload TEXT \
+             );",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn insert_approval(
+        conn: &Connection,
+        org_id: &str,
+        status: &str,
+        resolved_by: Option<&str>,
+        payload: Option<&str>,
+    ) {
+        conn.execute(
+            "INSERT INTO approvals (org_id, status, resolved_by, payload) VALUES (?1, ?2, ?3, ?4)",
+            params![org_id, status, resolved_by, payload],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn approved_task_ids_non_crowding_exact_match_truncation_and_malformed_payloads() {
+        let conn = mem_approvals_db();
+
+        // Older accepted approvals for `alice`, including parent_task_id fallback and malformed payloads.
+        insert_approval(&conn, "default", "approved", Some("alice"), Some(r#"{"task_id":10}"#));
+        insert_approval(&conn, "default", "consumed", Some("alice"), Some(r#"{"parent_task_id":11}"#));
+        insert_approval(&conn, "default", "approved", Some("alice"), Some("not-json"));
+        insert_approval(&conn, "default", "approved", Some("alice"), Some(r#"{"task_id":0}"#));
+        insert_approval(&conn, "default", "approved", Some("alice"), Some(r#"{"task_id":-5}"#));
+        insert_approval(&conn, "default", "approved", Some("alice"), Some(r#"{"task_id":"42"}"#));
+        insert_approval(&conn, "default", "approved", Some("alice"), None);
+
+        // Non-exact matches, denied rows, and other-org rows must never match `alice`.
+        insert_approval(&conn, "default", "approved", Some("Alice"), Some(r#"{"task_id":70}"#));
+        insert_approval(&conn, "default", "approved", Some("alice "), Some(r#"{"task_id":71}"#));
+        insert_approval(&conn, "default", "denied", Some("alice"), Some(r#"{"task_id":72}"#));
+        insert_approval(&conn, "org-b", "approved", Some("alice"), Some(r#"{"task_id":73}"#));
+
+        // >cap newer rows from another resolver must NOT crowd out `alice`.
+        for tid in 200..210 {
+            let pl = format!(r#"{{"task_id":{tid}}}"#);
+            insert_approval(&conn, "default", "approved", Some("busy-other"), Some(&pl));
+        }
+
+        let got = approved_task_ids_for_resolver(&conn, "default", "alice", 10).unwrap();
+        assert_eq!(got.task_ids, vec![10, 11]);
+        assert!(!got.truncated);
+
+        // Own matches > cap truncate cleanly to the newest `cap` matching rows.
+        let conn2 = mem_approvals_db();
+        for tid in [101, 102, 103, 104] {
+            let pl = format!(r#"{{"task_id":{tid}}}"#);
+            insert_approval(&conn2, "default", "approved", Some("alice"), Some(&pl));
+        }
+        let capped = approved_task_ids_for_resolver(&conn2, "default", "alice", 3).unwrap();
+        assert_eq!(capped.task_ids, vec![102, 103, 104]);
+        assert!(capped.truncated);
     }
 }

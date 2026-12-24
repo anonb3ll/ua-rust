@@ -23,9 +23,12 @@ live visibility join on `memory.scope.v1`), vault `links_to` indexing
 disk-walk fallback; task #3146 Slice 1), the knowledge layer (`kg.v1`–`kg.v4`
 and K5 Slice 2 `memory_entity` -> `refers_to` projection; #3142/#3147), and
 C3 (`docs/workflow-graph.md`, C3a–C3d workflow graph runner) have landed on
-`main`, closing `#2717`. Follow-ups (lineage mirrors, derived
-`/api/platform/provenance-graph`, `ua kg bench` extraction, `team_specs`
-topology) are tracked under `#3257`.
+`main`, closing `#2717`. Under `#3257`, `ua kg bench` extraction (S3) and
+derived `GET /api/platform/provenance-graph` (S2, zero-schema read model over
+`evidence_report`, where `scope_hash` is query-identifying only without org and
+`canonical_hash` covers sorted graph content per Python parity) have landed;
+lineage mirrors, `live_edge_counters`, and `team_specs` topology remain tracked
+there.
 
 ## Why one graph store
 
@@ -1125,7 +1128,7 @@ session profile:
 | --- | --- | --- |
 | **C0** | This document (`docs/graph.md`). | CTO design read + independent diff read. No code. |
 | **C1** | `GraphRepo` (SQLite) in `ua-store`, `crates/ua-graph`, `graph.v1` + `organization.v1.graph`, `org_classification.rs` entry, governed tools (`graph_node_get`, `graph_neighbors`, `graph_traverse`, `graph_shortest_path`, `graph_expand`, `graph_edge_assert`, `graph_edge_retract`), internal `graph_node_ensure`, isolation & DoS tests, benchmark harness meeting [Benchmark floor](#benchmark-floor-c1-acceptance-gate). | Independent review + benchmark floor + CI/Cloud Build green. |
-| **C2** | Consumer migrations, one PR per consumer: C2 slice 1 (landed: `graph_node_update`, `graph_edge_update_weight`, workspace update guard), **C2a (landed across all orgs: `task_dependencies` → `depends_on`, frozen legacy table)**, **C2b (landed across all orgs: `task_goal_links` → `serves_goal`, frozen legacy table)**, **C2c (landed: `memory_note` live visibility join)**, **vault `links_to` indexed PPR (landed: `#3146`)**, **KG K1–K8 + K5 S2 `memory_entity` projection (landed: `#3142`/`#3147`)**, **S1 (landed: all-org C2a/C2b cutover, closes `#2717`)**. Lineage mirrors, derived `/api/platform/provenance-graph`, `ua kg bench` extraction, and `team_specs` topology (blocked on `organization.v3`) are tracked in `#3257`. | Per-consumer parity + isolation tests. |
+| **C2** | Consumer migrations, one PR per consumer: C2 slice 1 (landed: `graph_node_update`, `graph_edge_update_weight`, workspace update guard), **C2a (landed across all orgs: `task_dependencies` → `depends_on`, frozen legacy table)**, **C2b (landed across all orgs: `task_goal_links` → `serves_goal`, frozen legacy table)**, **C2c (landed: `memory_note` live visibility join)**, **vault `links_to` indexed PPR (landed: `#3146`)**, **KG K1–K8 + K5 S2 `memory_entity` projection (landed: `#3142`/`#3147`)**, **S1 (landed: all-org C2a/C2b cutover, closes `#2717`)**, **`#3257` S3 (landed: `ua kg bench` extraction)**, **`#3257` S2 (landed: derived `GET /api/platform/provenance-graph` read model over `evidence_report`)**. Lineage mirrors, `live_edge_counters`, and `team_specs` topology (blocked on `organization.v3`) remain tracked in `#3257`. | Per-consumer parity + isolation tests. |
 | **C3** | **Landed (`docs/workflow-graph.md`, C3a–C3d):** dependency-driven workflow graph runner, skips, and step-attempt journal. | Complete on `main`. |
 
 **What C1 must not do:** no consumer rewrites, no `graph.links.v1`, no

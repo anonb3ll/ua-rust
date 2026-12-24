@@ -11,7 +11,7 @@
 # out the one `node IN (SELECT ..)` subquery. See docs/store.md.
 #
 
-# label_predicate: 180 in 39 files
+# label_predicate: 181 in 40 files
 label_predicate ua-cli/src/main.rs 1
 label_predicate ua-cli/src/ops/init.rs 1
 label_predicate ua-deliverables/src/files.rs 1
@@ -27,6 +27,13 @@ label_predicate ua-deliverables/src/lib.rs 2
 label_predicate ua-import/src/lib.rs 2
 label_predicate ua-memory/src/note.rs 1
 label_predicate ua-server/src/compat_api.rs 1
+# Exception (#3257 S2, PR #560, CTO Option B): `approved_task_ids_for_resolver`
+# performs one org-scoped, display-only historical lookup on `approvals.resolved_by`
+# (`status IN ('approved','consumed')`, `LIMIT cap + 1`) for
+# `GET /api/platform/provenance-graph?query=by_human` so other resolvers cannot
+# crowd out the target resolver under the 2,000-row cap. Never used for
+# admission, ownership, or authorization.
+label_predicate ua-store/src/approvals.rs 1
 label_predicate ua-store/src/org.rs 2
 label_predicate ua-tools/src/approvals.rs 7
 label_predicate ua-tools/src/families/agents.rs 13

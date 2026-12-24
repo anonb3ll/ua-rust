@@ -10,6 +10,7 @@
 //! | `GET  /api/platform/manifest` | `platform_manifest` |
 //! | `GET  /api/platform/objects/{kind}` | `platform_object_get` (collection kinds) |
 //! | `GET  /api/platform/objects/{kind}/{id}` | `platform_object_get` |
+//! | `GET  /api/platform/provenance-graph` | `event_log_query` (derived read-only graph over `evidence_report`) |
 //! | `GET  /api/evidence` | `evidence_report` (JSON only) |
 //! | `POST /api/evidence` | `evidence_append` (201; 200 for a deduplicated repeat; 202 while an approval is pending) |
 //!
@@ -20,10 +21,10 @@
 //! a workflow run or node item id is 404 there unless `kind` names its kind
 //! (or `all`), so `getRun` never receives a row its schema rejects.
 //!
-//! Not built: the provenance graph (`/api/platform/provenance-graph`) and the
-//! evidence export (`/api/evidence/export`) answer `501`. Work products are
-//! not ported pending an explicit product decision;
-//! `/api/work-products*` answers `501` and says so.
+//! Not built: other `/api/platform/*` views and the evidence export
+//! (`/api/evidence/export`) answer `501`. Work products are not ported pending
+//! an explicit product decision; `/api/work-products*` answers `501` and says
+//! so.
 //!
 //! Every route is behind the same middleware as the rest of `/api` (bearer or
 //! session cookie, host check, cross-site and CSRF checks on writes) and
@@ -41,6 +42,9 @@ use axum::{Extension, Json, Router};
 use serde_json::{Map, Value, json};
 use ua_core::identity::Transport;
 use ua_core::{Caller, UaError};
+use ua_tools::families::provenance_graph::{
+    MAX_LIMIT as PROVENANCE_MAX_LIMIT, ProvenanceQuery, RELEASE_MAX_TASK_IDS, query_provenance_graph,
+};
 use ua_tools::families::runs::{KINDS, SDK_KINDS};
 
 use crate::AppState;
@@ -55,10 +59,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/platform/manifest", get(manifest))
         .route("/api/platform/objects/{kind}", get(object_collection))
         .route("/api/platform/objects/{kind}/{id}", get(object))
-        .route(
-            "/api/platform/{*rest}",
-            any(|| async { not_built("platform", "the provenance graph and other platform views") }),
-        )
+        .route("/api/platform/provenance-graph", get(provenance_graph))
+        .route("/api/platform/{*rest}", any(|| async { not_built("platform", "other platform views") }))
         .route("/api/evidence", get(evidence_report).post(evidence_append))
         .route("/api/evidence/{*rest}", any(|| async { not_built("evidence", "the evidence export") }))
         .route("/api/work-products", any(|| async { not_ported() }))
@@ -234,6 +236,151 @@ async fn object(
 ) -> Response {
     let caller = caller(&state, &id, &headers);
     read_object(&state, &caller, kind, Some(object_id)).await
+}
+
+const TASK_SCOPE_PARAMS: [&str; 7] = ["task_id", "project_id", "since", "until", "agent", "pr", "limit"];
+const BY_HUMAN_PARAMS: [&str; 5] = ["query", "human", "since", "until", "limit"];
+const BY_RELEASE_PARAMS: [&str; 3] = ["query", "task_id", "task_ids"];
+
+fn reject_disallowed_params(
+    q: &HashMap<String, String>,
+    mode: &str,
+    allowed: &[&str],
+) -> Result<(), Box<Response>> {
+    let mut disallowed: Vec<&str> = q.keys().map(String::as_str).filter(|k| !allowed.contains(k)).collect();
+    if !disallowed.is_empty() {
+        disallowed.sort();
+        return Err(Box::new(err(
+            StatusCode::BAD_REQUEST,
+            format!("disallowed or unknown parameter(s) for {mode}: {}", disallowed.join(", ")),
+        )));
+    }
+    Ok(())
+}
+
+fn parse_int_list(q: &HashMap<String, String>, name: &str) -> Result<Option<Vec<i64>>, Box<Response>> {
+    let Some(raw) = q.get(name).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let mut ids = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            return Err(Box::new(err(
+                StatusCode::BAD_REQUEST,
+                format!("{name} must be a comma-separated list of positive integers"),
+            )));
+        }
+        match trimmed.parse::<i64>() {
+            Ok(n) if n > 0 => ids.push(n),
+            _ => {
+                return Err(Box::new(err(
+                    StatusCode::BAD_REQUEST,
+                    format!("{name} must be a comma-separated list of positive integers"),
+                )));
+            }
+        }
+    }
+    if ids.len() > RELEASE_MAX_TASK_IDS {
+        return Err(Box::new(err(
+            StatusCode::BAD_REQUEST,
+            format!("{name} accepts at most {RELEASE_MAX_TASK_IDS} task ids"),
+        )));
+    }
+    Ok(Some(ids))
+}
+
+fn parse_provenance_query(q: &HashMap<String, String>) -> Result<(ProvenanceQuery, Value), Box<Response>> {
+    let mut gate_args = Map::new();
+    let query = match q.get("query").map(|s| s.trim()) {
+        None => {
+            reject_disallowed_params(q, "task_scope", &TASK_SCOPE_PARAMS)?;
+            let task_id = int_param(q, "task_id")?;
+            let project_id = int_param(q, "project_id")?;
+            let limit = int_param(q, "limit")?;
+            let since = text_param(q, "since");
+            let until = text_param(q, "until");
+            let agent = text_param(q, "agent");
+            let pr = text_param(q, "pr");
+            if let Some(ref s) = since {
+                gate_args.insert("since".into(), json!(s));
+            }
+            if let Some(l) = limit {
+                gate_args.insert("limit".into(), json!(l.clamp(1, PROVENANCE_MAX_LIMIT) as usize));
+            }
+            ProvenanceQuery::TaskScope { task_id, project_id, since, until, agent, pr, limit }
+        }
+        Some("by_human") => {
+            reject_disallowed_params(q, "by_human", &BY_HUMAN_PARAMS)?;
+            let Some(human) = text_param(q, "human") else {
+                return Err(Box::new(err(StatusCode::BAD_REQUEST, "query=by_human requires human")));
+            };
+            let limit = int_param(q, "limit")?;
+            let since = text_param(q, "since");
+            let until = text_param(q, "until");
+            if let Some(ref s) = since {
+                gate_args.insert("since".into(), json!(s));
+            }
+            if let Some(l) = limit {
+                gate_args.insert("limit".into(), json!(l.clamp(1, PROVENANCE_MAX_LIMIT) as usize));
+            }
+            ProvenanceQuery::ByHuman { human, since, until, limit }
+        }
+        Some("by_release") => {
+            reject_disallowed_params(q, "by_release", &BY_RELEASE_PARAMS)?;
+            let task_id = int_param(q, "task_id")?;
+            let task_ids = parse_int_list(q, "task_ids")?;
+            let mut ids = task_ids.unwrap_or_default();
+            if let Some(tid) = task_id {
+                ids.push(tid);
+            }
+            if ids.is_empty() {
+                return Err(Box::new(err(
+                    StatusCode::BAD_REQUEST,
+                    "query=by_release requires task_id or task_ids",
+                )));
+            }
+            if ids.len() > RELEASE_MAX_TASK_IDS {
+                return Err(Box::new(err(
+                    StatusCode::BAD_REQUEST,
+                    format!("query=by_release accepts at most {RELEASE_MAX_TASK_IDS} task ids"),
+                )));
+            }
+            ProvenanceQuery::ByRelease { task_ids: ids }
+        }
+        Some(other) => {
+            return Err(Box::new(err(
+                StatusCode::BAD_REQUEST,
+                format!("unknown provenance graph query: {other:?}"),
+            )));
+        }
+    };
+    Ok((query, Value::Object(gate_args)))
+}
+
+async fn provenance_graph(
+    State(state): State<AppState>,
+    Extension(id): Extension<AuthIdentity>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let (parsed, gate_args) = match parse_provenance_query(&q) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let caller = caller(&state, &id, &headers);
+    let hub = state.hub.clone();
+    let res = ua_tools::grant::scope(
+        id.grant.clone(),
+        state.registry.run_read(&state.hub, &caller, "event_log_query", gate_args, move |c, _| async move {
+            query_provenance_graph(&hub, &c, parsed).await
+        }),
+    )
+    .await;
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => tool_err(&e),
+    }
 }
 
 // ---------------------------------------------------------------------------
