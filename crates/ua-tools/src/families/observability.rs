@@ -1450,6 +1450,32 @@ fn hub_resource_check(caller: &Caller, capability: &str, gate: &str, check: impl
     finding(capability, DORMANT, "not available to this organization", gate)
 }
 
+/// Whether each coding-agent harness of the hub's OS user has its own sandbox
+/// on (`crate::harness_sandbox`). Read from that user's files, so other
+/// organizations get the neutral line, like every other hub resource.
+fn harness_sandbox_checks(caller: &Caller) -> Vec<Value> {
+    use crate::harness_sandbox::{ROWS, Sources, State, check};
+    if caller.org_id != ua_core::DEFAULT_ORG {
+        return ROWS
+            .iter()
+            .map(|(row, gate)| hub_resource_check(caller, row, gate, || Value::Null))
+            .collect();
+    }
+    check(&Sources::for_this_user())
+        .into_iter()
+        .zip(ROWS)
+        .map(|(r, (_, gate))| {
+            let status = match r.state {
+                Some(State::On) => LIVE,
+                Some(State::Partial) => DEGRADED,
+                Some(State::Unknown) => UNKNOWN,
+                Some(State::Off) | None => DORMANT,
+            };
+            finding(r.row, status, r.detail, gate)
+        })
+        .collect()
+}
+
 fn vault_check(cfg: &Config) -> Value {
     let gate = "UA_VAULT_PATH, UA_VAULT_WRITE_DIRS";
     let Some(vault) = &cfg.vault_path else {
@@ -2497,7 +2523,7 @@ async fn system_doctor(ctx: ToolCtx, a: DoctorArgs) -> UaResult<Value> {
     } else {
         (hub_resource_check(&ctx.caller, "database", "UA_DB_PATH", || Value::Null), Value::Null)
     };
-    let checks = vec![
+    let mut checks = vec![
         hub_resource_check(&ctx.caller, "hub_auth", "UA_ENFORCE_AUTH, UA_AGENT_TOKENS", || {
             hub_auth_check(cfg, &facts)
         }),
@@ -2547,6 +2573,7 @@ async fn system_doctor(ctx: ToolCtx, a: DoctorArgs) -> UaResult<Value> {
         finding("org_registry", registry_status, registry.detail, "org registry"),
         finding("edition", LIVE, format!("edition {}", cfg.edition), "UA_EDITION"),
     ];
+    checks.extend(harness_sandbox_checks(&ctx.caller));
     let mut summary: BTreeMap<String, i64> = ["live", "dormant", "degraded", "misconfigured", "unknown"]
         .iter()
         .map(|k| (k.to_string(), 0))

@@ -988,6 +988,7 @@ pub trait OrgWrite: OrgRead {
     /// Remove the agent's ID-bound seats in this organization.
     fn delete_agent_seats(&mut self, org_id: &str, agent_id: &str) -> UaResult<usize>;
     fn insert_service(&mut self, org_id: &str, label: &str) -> UaResult<()>;
+    fn set_allowed_profiles(&mut self, org_id: &str, profiles: &[String]) -> UaResult<()>;
     fn set_allow_remote_embedder(&mut self, org_id: &str, allow: bool) -> UaResult<()>;
     fn set_approval_roles(&mut self, org_id: &str, roles: &[String]) -> UaResult<()>;
     fn set_approval_reusable_pass_tools(&mut self, org_id: &str, tools: &[String]) -> UaResult<()>;
@@ -1375,6 +1376,15 @@ impl OrgWrite for WriteTx<'_> {
             "INSERT INTO org_service_identities (org_id, label) VALUES (?1, ?2)",
             params![org_id, label],
         )?;
+        Ok(())
+    }
+
+    fn set_allowed_profiles(&mut self, org_id: &str, profiles: &[String]) -> UaResult<()> {
+        let raw = serde_json::to_string(profiles)?;
+        let n = self.execute("UPDATE orgs SET allowed_profiles = ?1 WHERE id = ?2", params![raw, org_id])?;
+        if n == 0 {
+            return Err(UaError::not_found(format!("unknown organization {org_id}")));
+        }
         Ok(())
     }
 

@@ -171,6 +171,13 @@ struct SettingsUpdateArgs {
     /// `org_owner` authority).
     #[serde(default)]
     steering_max_halts_per_hour: Option<i64>,
+    /// Profiles sessions, offices, seats, and memberships in this organization
+    /// may hold (`#2743` Slice 2; `org_owner` authority, always human-approval
+    /// gated). Custom slugs must already exist in `org_profiles` (or
+    /// `config.toml` for `default`). Removing a profile while referenced or
+    /// narrowing below an active non-default custom profile's ceiling is refused.
+    #[serde(default)]
+    allowed_profiles: Option<Vec<String>>,
 }
 
 /// The organization's agents, with their ids, for the registry findings.
@@ -320,12 +327,14 @@ async fn settings_update(ctx: ToolCtx, args: SettingsUpdateArgs) -> UaResult<Val
         || args.steering_halt_mode.is_some()
         || args.steering_max_halts_per_hour.is_some()
         || args.approval_reusable_pass_tools.is_some()
+        || args.allowed_profiles.is_some()
         || args.kg_accept_threshold.is_none()
     {
         OrgRole::OrgOwner
     } else {
         OrgRole::OrgAdmin
     };
+    let requested_allowed = args.allowed_profiles.clone();
     let input = UpdateOrgSettings {
         allow_remote_embedder: args.allow_remote_embedder,
         approval_roles: args.approval_roles,
@@ -341,15 +350,71 @@ async fn settings_update(ctx: ToolCtx, args: SettingsUpdateArgs) -> UaResult<Val
         steering_halt_mode: args.steering_halt_mode,
         steering_max_halts_per_hour: args.steering_max_halts_per_hour,
         approval_reusable_pass_tools: args.approval_reusable_pass_tools,
+        allowed_profiles: args.allowed_profiles,
     };
+    let org_for_cache = org.clone();
+    let hub_for_cache = hub.clone();
     let outcome = ctx
         .hub
         .db()
         .write_async(move |tx| {
             require_org_operator(tx, hub.cfg(), &caller, required_role, &org)?;
+            if let Some(ref raw_allowed) = requested_allowed {
+                let new_allowed = ua_org::validate_allowed_profiles(raw_allowed)?;
+                let old_allowed = ua_store::org::OrgRead::allowed_profiles(&mut SqliteOrg::new(tx), &org)?;
+                let loaded_defs = ua_store::profiles::load_org_defs(tx, &org)?;
+                for name in &new_allowed {
+                    let parsed = ua_core::Profile::parse_org_assignable_id(name)
+                        .map_err(ua_core::UaError::invalid)?;
+                    if !parsed.is_builtin() {
+                        let exists = loaded_defs.defs.contains_key(name)
+                            || hub.profile_catalog().has_config_def_for_org(&org, name);
+                        if !exists {
+                            return Err(ua_core::UaError::invalid(format!(
+                                "allowed_profiles: custom profile {name:?} is not defined in organization {org:?}"
+                            )));
+                        }
+                    }
+                }
+                for removed in &old_allowed {
+                    if !new_allowed.iter().any(|p| p == removed) {
+                        let refs = ua_store::profiles::find_profile_references(tx, &org, removed, false)?;
+                        if !refs.is_empty() {
+                            return Err(ua_core::UaError::conflict_code(
+                                "profile_in_use",
+                                format!(
+                                    "cannot remove profile {removed:?} from allowed_profiles while referenced by: {}",
+                                    refs.join(", ")
+                                ),
+                            ));
+                        }
+                    }
+                }
+                if !loaded_defs.defs.is_empty() || !loaded_defs.corrupt.is_empty() {
+                    hub.profile_catalog()
+                        .validate_org_allowed_profiles_change(
+                            &org,
+                            &loaded_defs.defs,
+                            &loaded_defs.corrupt,
+                            &old_allowed,
+                            &new_allowed,
+                        )
+                        .map_err(|e| {
+                            ua_core::UaError::conflict_code(
+                                "profile_ceiling_violation",
+                                format!(
+                                    "cannot update allowed_profiles because an active or newly admitted org profile fails validation against the new ceiling: {e}"
+                                ),
+                            )
+                        })?;
+                }
+            }
             ua_org::update_settings(tx, &org, input, &caller.label)
         })
         .await?;
+    if outcome.changed {
+        hub_for_cache.invalidate_org_profile_cache(&org_for_cache);
+    }
     Ok(json!({ "changed": outcome.changed, "settings": outcome.value }))
 }
 

@@ -96,6 +96,7 @@ const AUTH_CHANNELS: &[&str] = &[
     // re-check now and close, rather than reading on until the next tick.
     "agent.org.status",
     "agent.profile.changed",
+    "agent.profile.revision",
     "agent.config.revision",
 ];
 /// The tool whose admission a stream holds.

@@ -730,9 +730,10 @@ async fn approval_detail(
             // Only the caller's organization: another organization's approval
             // answers exactly as a missing one.
             let org = caller.org_id;
+            let cfg = hub.cfg().clone();
             hub.db()
                 .read_async(move |c| {
-                    approvals::get(c, &org, approval_id).map(Some).or_else(|e| match e {
+                    approvals::get_with_cfg(c, &cfg, &org, approval_id).map(Some).or_else(|e| match e {
                         UaError::NotFound(_) => Ok(None),
                         other => Err(other),
                     })

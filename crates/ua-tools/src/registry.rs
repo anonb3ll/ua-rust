@@ -497,18 +497,20 @@ pub enum EffectiveProfile {
     },
 }
 
-/// Resolve `caller`'s effective profile in `hub`'s catalog for `caller.org_id`,
-/// applying any narrowing `policy.profile_defaults` overlay (with capability
-/// intersection when an activated profile and overlay are incomparable subsets
-/// of the identity's default).
-pub fn resolve_effective(hub: &Hub, caller: &Caller) -> EffectiveProfile {
+/// Resolve `caller`'s effective profile against a preloaded `catalog` for
+/// `caller.org_id` (zero SQLite reads; guarantees a single consistent catalog
+/// snapshot across an admission or listing).
+pub fn resolve_effective_with_catalog(
+    hub: &Hub,
+    caller: &Caller,
+    catalog: &ua_core::ProfileCatalog,
+) -> EffectiveProfile {
     let loaded = hub.cfg().policy_file.as_deref().map(policy::load);
     let loaded_policy = match loaded {
         None => None,
         Some(Ok(p)) => Some(p),
         Some(Err(reason)) => return EffectiveProfile::PolicyUnavailable(reason),
     };
-    let catalog = hub.profile_catalog();
     let Some(caller_res) = catalog.resolve_for_org(&caller.org_id, &caller.profile) else {
         return EffectiveProfile::UnknownProfile(format!(
             "profile {} is not defined in this hub's profile catalog",
@@ -522,7 +524,8 @@ pub fn resolve_effective(hub: &Hub, caller: &Caller) -> EffectiveProfile {
         && ua_org::authz::agent(caller)
         && let Some(ref p) = loaded_policy
     {
-        let code_default = crate::sessions::default_profile(hub, &caller.org_id, &caller.label);
+        let code_default =
+            crate::sessions::default_profile_with_catalog(hub.cfg(), catalog, &caller.org_id, &caller.label);
         let overlay_res = policy::overlay_profile(catalog, &caller.org_id, p, &caller.label, &code_default);
         match overlay_res {
             Err(reason) => return EffectiveProfile::UnknownProfile(reason),
@@ -544,6 +547,23 @@ pub fn resolve_effective(hub: &Hub, caller: &Caller) -> EffectiveProfile {
     }
 
     EffectiveProfile::Resolved { caller: eff_caller, resolved: Arc::new(eff_resolved), loaded_policy }
+}
+
+/// Resolve `caller`'s effective profile in `hub`'s live catalog for `caller.org_id`,
+/// applying any narrowing `policy.profile_defaults` overlay (with capability
+/// intersection when an activated profile and overlay are incomparable subsets
+/// of the identity's default). Fails closed if the org catalog cannot be loaded.
+pub fn resolve_effective(hub: &Hub, caller: &Caller) -> EffectiveProfile {
+    let catalog_res = hub.org_profile_catalog(&caller.org_id);
+    let catalog = match catalog_res {
+        Ok(c) => c,
+        Err(err) => {
+            return EffectiveProfile::UnknownProfile(format!(
+                "organization profile catalog unavailable: {err}"
+            ));
+        }
+    };
+    resolve_effective_with_catalog(hub, caller, &catalog)
 }
 
 impl Registry {
@@ -580,7 +600,10 @@ impl Registry {
         if grant.is_none() && caller.profile.is_acp_session() {
             return Vec::new();
         }
-        let resolved = resolve_effective(hub, caller);
+        let Ok(org_catalog) = hub.org_profile_catalog(&caller.org_id) else {
+            return Vec::new();
+        };
+        let resolved = resolve_effective_with_catalog(hub, caller, &org_catalog);
         let (eff_caller, eff_resolved) = match resolved {
             EffectiveProfile::Resolved { caller: c, resolved: r, .. } => (c, r),
             EffectiveProfile::PolicyUnavailable(_) | EffectiveProfile::UnknownProfile(_) => {
@@ -588,7 +611,12 @@ impl Registry {
             }
         };
         let grant_effective = if grant.is_some() {
-            crate::sessions::effective_resolved_profile(hub, &caller.org_id, &caller.label)
+            crate::sessions::effective_resolved_profile_with_catalog(
+                hub.cfg(),
+                &org_catalog,
+                &caller.org_id,
+                &caller.label,
+            )
         } else {
             None
         };
@@ -1237,39 +1265,62 @@ impl Registry {
         let routed = route_res.as_ref().ok().and_then(Option::as_ref).and_then(Route::recorded);
         let routed = routed.as_deref();
 
-        // Shared effective-profile + policy-overlay resolution (same helper as
-        // `Registry::visible_to` so listing and admission agree).
-        let (caller, eff_resolved, loaded_policy) = match resolve_effective(hub, caller) {
-            EffectiveProfile::Resolved { caller, resolved, loaded_policy } => {
-                (caller, resolved, loaded_policy)
-            }
-            EffectiveProfile::UnknownProfile(msg) => {
+        // Load the organization's profile catalog once on the blocking pool so
+        // this admission uses one consistent snapshot with zero async-worker blocking.
+        let catalog_res = hub.org_profile_catalog_async(&caller.org_id).await;
+        let org_catalog = match catalog_res {
+            Ok(c) => c,
+            Err(e) => {
                 if let Some(span) = span {
                     span.record("ua.caller.profile", caller.profile.as_str());
                 }
-                let err = UaError::denied("profile_denied", msg);
-                record_decision_routed(hub, caller, name, routed, &err, "").await;
-                return Err(err);
-            }
-            EffectiveProfile::PolicyUnavailable(reason) => {
-                if let Some(span) = span {
-                    span.record("ua.caller.profile", caller.profile.as_str());
-                }
-                let err =
-                    UaError::denied("policy_unavailable", format!("policy gate failed closed: {reason}"));
+                let err = UaError::denied(
+                    "profile_denied",
+                    format!("organization profile catalog unavailable: {e}"),
+                );
                 record_decision_routed(hub, caller, name, routed, &err, "").await;
                 return Err(err);
             }
         };
+
+        // Shared effective-profile + policy-overlay resolution (same helper as
+        // `Registry::visible_to` so listing and admission agree).
+        let (caller, eff_resolved, loaded_policy) =
+            match resolve_effective_with_catalog(hub, caller, &org_catalog) {
+                EffectiveProfile::Resolved { caller, resolved, loaded_policy } => {
+                    (caller, resolved, loaded_policy)
+                }
+                EffectiveProfile::UnknownProfile(msg) => {
+                    if let Some(span) = span {
+                        span.record("ua.caller.profile", caller.profile.as_str());
+                    }
+                    let err = UaError::denied("profile_denied", msg);
+                    record_decision_routed(hub, caller, name, routed, &err, "").await;
+                    return Err(err);
+                }
+                EffectiveProfile::PolicyUnavailable(reason) => {
+                    if let Some(span) = span {
+                        span.record("ua.caller.profile", caller.profile.as_str());
+                    }
+                    let err =
+                        UaError::denied("policy_unavailable", format!("policy gate failed closed: {reason}"));
+                    record_decision_routed(hub, caller, name, routed, &err, "").await;
+                    return Err(err);
+                }
+            };
         if let Some(span) = span {
             span.record("ua.caller.profile", caller.profile.as_str());
         }
 
-        let catalog = hub.profile_catalog();
         if caller.enforce_profile {
             let granted = grant_admits(crate::grant::current().as_deref(), name)
-                && crate::sessions::effective_resolved_profile(hub, &caller.org_id, &caller.label)
-                    .is_some_and(|p| p.allows_tool(name));
+                && crate::sessions::effective_resolved_profile_with_catalog(
+                    hub.cfg(),
+                    &org_catalog,
+                    &caller.org_id,
+                    &caller.label,
+                )
+                .is_some_and(|p| p.allows_tool(name));
             if !eff_resolved.allows_tool(name) && !granted {
                 let err = UaError::denied(
                     "profile_denied",
@@ -1279,7 +1330,7 @@ impl Registry {
                 return Err(err);
             }
             if let Some(action) = profile_action(name, &args)
-                && !eff_resolved.allows_action(name, action, catalog.universe())
+                && !eff_resolved.allows_action(name, action, org_catalog.universe())
             {
                 let err = UaError::denied(
                     "action_denied",

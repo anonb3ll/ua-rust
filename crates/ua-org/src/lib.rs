@@ -40,7 +40,7 @@ pub use registry::{
     Outcome, RegisterOffice, RegisterRole, RegisterSeat, RegisterService, Registry, RoleGrant,
     SETTINGS_CHANNEL, Seat, UpdateOrgSettings, find_office, health, holds, load, office_for_identity,
     offices_for_identity, register_office, register_role, register_role_by, register_seat, register_seat_by,
-    register_service, role_for_identity, update_settings, validate_approver_roles,
+    register_service, role_for_identity, update_settings, validate_allowed_profiles, validate_approver_roles,
     validate_reusable_pass_tools,
 };
 pub use schema::{

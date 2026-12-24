@@ -82,6 +82,7 @@ use super::harness_config::render::{content_hash, py_dumps};
 use super::skills::hidden_chars;
 use crate::approvals::{self, GateOutcome};
 use crate::families::plans::ledger_text;
+use crate::hub::Hub;
 use crate::registry::{Registry, ToolCtx, blocking, tool};
 use ua_org::authz::{Authority, Authz};
 
@@ -502,12 +503,18 @@ fn check_target_type(raw: Option<&str>) -> UaResult<&'static str> {
     }
 }
 
-/// A profile target in its current name.
-fn profile_target(raw: &str) -> UaResult<String> {
-    Profile::canonical_name(raw.trim()).map(str::to_string).ok_or_else(|| {
-        let names: Vec<&str> = Profile::ALL.iter().map(|p| p.as_str()).collect();
-        UaError::invalid(format!("unknown profile {raw:?}; choose from {}", names.join(", ")))
-    })
+/// A profile target in its current name (built-in, legacy alias, or live
+/// organization-defined profile in `org`).
+fn profile_target(hub: &Hub, org: &str, raw: &str) -> UaResult<String> {
+    let trimmed = raw.trim();
+    if let Some(resolved) = hub.org_profile_catalog(org)?.resolve_name_for_org(org, trimmed) {
+        return Ok(resolved.id.as_str().to_string());
+    }
+    let names: Vec<&str> = Profile::ALL.iter().map(|p| p.as_str()).collect();
+    Err(UaError::invalid(format!(
+        "unknown profile {raw:?} in organization {org:?}; built-ins: {}",
+        names.join(", ")
+    )))
 }
 
 /// The names a profile's assignments may be stored under: its current name
@@ -2400,7 +2407,7 @@ fn assign_as(ctx: &ToolCtx, who: String, p: AssignParams) -> UaResult<Value> {
         return Err(UaError::invalid("target is required"));
     }
     if ttype == "profile" {
-        target = profile_target(&target)?;
+        target = profile_target(&ctx.hub, &ctx.caller.org_id, &target)?;
     }
     let pin = positive(p.version)?;
     let org = ctx.caller.org_id.as_str();
@@ -2576,7 +2583,7 @@ fn resolve_action(ctx: &ToolCtx, p: ResolveParams) -> UaResult<Value> {
         ));
     }
     let profile = match p.profile.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => Some(profile_target(raw)?),
+        Some(raw) => Some(profile_target(&ctx.hub, &ctx.caller.org_id, raw)?),
         None if label.is_empty() => None,
         None => {
             Some(crate::sessions::default_profile(&ctx.hub, &ctx.caller.org_id, &label).as_str().to_string())
@@ -2649,7 +2656,7 @@ fn drift(ctx: &ToolCtx, p: DriftParams) -> UaResult<Value> {
     let (sb_root, parts) = workspace_relative(ctx, &p.surface_dir)?;
     let on_disk = install_fs::scan_workspace_drift(&sb_root, &parts, &p.surface_dir)?;
     let profile = match (p.profile.as_deref().map(str::trim).filter(|s| !s.is_empty()), &label) {
-        (Some(raw), _) => Some(profile_target(raw)?),
+        (Some(raw), _) => Some(profile_target(&ctx.hub, &ctx.caller.org_id, raw)?),
         (None, Some(l)) => {
             Some(crate::sessions::default_profile(&ctx.hub, &ctx.caller.org_id, l).as_str().to_string())
         }

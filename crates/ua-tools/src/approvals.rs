@@ -1088,12 +1088,15 @@ pub struct ApprovalRow {
 }
 
 /// Display-only detail for a pending approval ([`ApprovalRow::display`]).
-fn display(c: &rusqlite::Connection, row: &ApprovalRow) -> UaResult<Option<Value>> {
+fn display(c: &rusqlite::Connection, cfg: Option<&Config>, row: &ApprovalRow) -> UaResult<Option<Value>> {
     if row.tool == crate::families::harness_config::APPLY_TOOL {
         return crate::families::harness_config::approval_display(c, &row.org_id, row.id, &row.payload);
     }
     if row.tool == crate::families::skill_registry::GATE {
         return crate::families::skill_registry::approval_display(c, &row.org_id, &row.payload);
+    }
+    if crate::families::profiles::is_profile_definition_write_tool(&row.tool) {
+        return crate::families::profiles::approval_display(c, cfg, &row.org_id, &row.payload);
     }
     Ok(None)
 }
@@ -1131,11 +1134,22 @@ fn row_to_approval(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRow> {
 /// approval sees what the approver saw. Another organization's approval
 /// answers exactly as a missing one.
 pub fn get(conn: &rusqlite::Connection, org: &str, id: i64) -> UaResult<ApprovalRow> {
+    get_inner(conn, None, org, id)
+}
+
+/// Like [`get`], passing the hub's live [`Config`] so default-organization
+/// `profile_definition_*` approval diffs compare against `config.toml`
+/// `[profile_definitions]` instead of omitting them.
+pub fn get_with_cfg(conn: &rusqlite::Connection, cfg: &Config, org: &str, id: i64) -> UaResult<ApprovalRow> {
+    get_inner(conn, Some(cfg), org, id)
+}
+
+fn get_inner(conn: &rusqlite::Connection, cfg: Option<&Config>, org: &str, id: i64) -> UaResult<ApprovalRow> {
     let mut row = conn
         .query_row("SELECT * FROM approvals WHERE org_id = ?1 AND id = ?2", params![org, id], row_to_approval)
         .optional()?
         .ok_or_else(|| UaError::not_found(format!("approval {id}")))?;
-    row.display = display(conn, &row)?;
+    row.display = display(conn, cfg, &row)?;
     Ok(row)
 }
 
@@ -1226,7 +1240,7 @@ fn list_pending(ctx: &ToolCtx, args: PendingArgs) -> UaResult<Value> {
             .query_map(params![tool_filter, limit as i64, org], row_to_approval)?
             .collect::<Result<_, _>>()?;
         for a in &mut pending {
-            a.display = display(c, a)?;
+            a.display = display(c, Some(&cfg), a)?;
         }
         let mut stmt = c.prepare(
             "SELECT * FROM approvals WHERE org_id = ?3 AND status = 'approved' AND (?1 IS NULL OR tool = ?1) \
@@ -1507,6 +1521,12 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
                         return Err(UaError::denied(
                             "self_approval",
                             "a reusable approval pass cannot be self-granted; an independent approver is required",
+                        ));
+                    }
+                    if crate::families::profiles::is_profile_definition_write_tool(&row.tool) {
+                        return Err(UaError::denied(
+                            "self_approval",
+                            "profile definition changes require an independent approver and cannot be self-approved",
                         ));
                     }
                     if is_org_owner_of(tx, &caller, &row.org_id)? {

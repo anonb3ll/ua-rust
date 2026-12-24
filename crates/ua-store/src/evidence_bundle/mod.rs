@@ -445,6 +445,7 @@ pub fn has_ownership_arm(channel: &str) -> bool {
         || channel == "agent.steering.nudge"
         || channel == "agent.steering.halt"
         || channel.starts_with("agent.computation.")
+        || channel == "agent.profile.revision"
         || channel == "agent.git.merged"
         || channel == "agent.github.pr_merged"
         || channel.starts_with("agent.github.policy_authorization.")
