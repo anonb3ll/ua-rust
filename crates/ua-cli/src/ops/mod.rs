@@ -1,6 +1,8 @@
 //! Operational CLI commands: `ua init`, `ua doctor`, `ua backup` (one-shot and scheduled), `ua restore` and `ua org`.
 
 pub mod backup;
+#[cfg(feature = "code-intel")]
+pub mod code;
 pub mod doctor;
 pub mod evidence;
 pub mod init;

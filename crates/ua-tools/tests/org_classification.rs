@@ -164,6 +164,9 @@ const TENANT: &[&str] = &[
     "code_symbols",
     "code_symbol_files",
     "code_symbol_refs",
+    "code_call_files",
+    "code_call_sites",
+    "code_import_names",
     // the GitHub poller's per-organization state: org_id and the triggers from birth
     "github_poll_repos",
     // inbound deliveries (`ua-ingress`): org_id and the triggers from birth
@@ -1029,6 +1032,9 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         "graph_node_aliases_fts",
         "code_symbol_files",
         "code_symbol_refs",
+        "code_call_files",
+        "code_call_sites",
+        "code_import_names",
         "board_entries",
         "handoff_bindings",
         "handoff_receipt_grants",

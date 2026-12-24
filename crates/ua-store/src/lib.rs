@@ -15,6 +15,7 @@ pub mod approvals;
 pub mod attribution;
 pub mod backup;
 pub mod board;
+pub mod code_calls;
 pub mod code_symbols;
 pub mod computation;
 pub mod cost_events;

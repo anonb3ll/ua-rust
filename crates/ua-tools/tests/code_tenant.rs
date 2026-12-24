@@ -254,6 +254,7 @@ async fn another_organization_has_no_code_index_of_the_hub_workspace() {
         ("fs_search_symbols", json!({ "query": "shared_fn" })),
         ("fs_list_symbols", json!({ "file_path": "src/lib.rs" })),
         ("fs_repo_map", json!({})),
+        ("fs_call_graph", json!({ "symbol": "shared_fn" })),
     ] {
         let err = env.call(OTHER, tool, args.clone()).await.unwrap_err();
         assert_eq!(err.reason_code(), Some("org_unsupported"), "{tool}({args}): {err}");
@@ -393,4 +394,68 @@ async fn dash_tools_refuse_another_organization_before_reading_the_docsets() {
         }
     }
     assert_eq!(seen[0], seen[1], "the same answer whether docsets are configured or not");
+}
+
+/// Another organization's calls and declarations under the same workspace key
+/// and file never reach an answer, its counts or a re-index.
+#[cfg(feature = "code-intel")]
+#[tokio::test]
+async fn call_graph_reads_only_the_callers_organization() {
+    let env = setup();
+    let default = ua_core::DEFAULT_ORG;
+    write(&env.ws, "src/lib.rs", "pub fn shared_fn() {}\npub fn ours() { shared_fn(); }\n");
+    env.ok(default, "fs_index_symbols", json!({})).await;
+    let ask = || env.ok(default, "fs_call_graph", json!({ "symbol": "shared_fn" }));
+    let before = ask().await;
+    assert_eq!(before["total"], 1, "{before}");
+
+    let ws = env.ws.to_string_lossy().into_owned();
+    env.hub
+        .db()
+        .write(move |tx| {
+            for (table, columns, values) in [
+                (
+                    "code_symbols",
+                    "workspace, file_path, language, symbol_name, qualified_name, symbol_type, symbol_kind, line_no",
+                    "?2, 'src/other.rs', 'rust', 'shared_fn', 'shared_fn', 'function', 'fn', 1",
+                ),
+                (
+                    "code_symbol_files",
+                    "workspace, file_path, language, size, mtime_ns, content_sha256, symbols_count, refs_count, indexed_at",
+                    "?2, 'src/other.rs', 'rust', 1, 1, 'x', 1, 0, '2026-01-01T00:00:00+00:00'",
+                ),
+                (
+                    "code_call_files",
+                    "id, workspace, file_path, language, content_sha256, extractor_version",
+                    "9000, ?2, 'src/other.rs', 'rust', 'x', 1",
+                ),
+                (
+                    "code_call_sites",
+                    "file_id, callee_name, form, style, caller_name, caller_line, line_no",
+                    "9000, 'shared_fn', 'call', 'bare', 'secret_caller', 1, 1",
+                ),
+                ("code_import_names", "file_id, local_name, module, name", "9000, 'alias', 'crate', 'shared_fn'"),
+            ] {
+                let sql = format!("INSERT INTO {table} (org_id, {columns}) VALUES (?1, {values})");
+                if values.contains("?2") {
+                    tx.execute(&sql, [OTHER, ws.as_str()])?;
+                } else {
+                    tx.execute(&sql, [OTHER])?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(ask().await, before);
+    std::fs::remove_file(env.ws.join("src/lib.rs")).unwrap();
+    write(&env.ws, "src/next.rs", "pub fn next_fn() {}\n");
+    env.ok(default, "fs_index_symbols", json!({})).await;
+    let kept: i64 = env
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM code_call_sites WHERE org_id = ?1", [OTHER], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(kept, 1);
 }

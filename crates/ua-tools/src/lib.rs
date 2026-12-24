@@ -518,6 +518,10 @@ pub fn schema_parts() -> Vec<Part> {
     // `docs/graph.md`, task #2717 Slice S1).
     parts.push(families::tasks::DEPENDS_ON_GRAPH_ALL_ORGS_PART.into());
     parts.push(families::tasks::SERVES_GOAL_GRAPH_ALL_ORGS.into());
+    // Call sites and import names of the code graph (`code.v3.calls`,
+    // `docs/code-intelligence.md`), then their organization triggers.
+    parts.push(families::code::V3_SCHEMA.into());
+    parts.push(families::code::V3_TENANT_PART.into());
     parts
 }
 
@@ -663,9 +667,11 @@ pub const BUILD_FEATURES: &[BuildFeature] = &[
             "fs_query_ast",
             "fs_index_status",
             "fs_reference_candidates",
+            "fs_call_graph",
         ],
         without: "no tree-sitter code tools (fs_index_symbols, fs_list_symbols, fs_search_symbols, \
-                  fs_repo_map, fs_query_ast, fs_index_status, fs_reference_candidates)",
+                  fs_repo_map, fs_query_ast, fs_index_status, fs_reference_candidates, \
+                  fs_call_graph)",
     },
     BuildFeature {
         feature: "readability",

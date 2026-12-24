@@ -124,6 +124,9 @@ enum Cmd {
     Memory(ops::memory_models::MemoryArgs),
     /// Knowledge-graph operations (`ingest`, `search`, `export`, `import`, `bench`).
     Kg(ops::kg::KgArgs),
+    /// Code-intelligence operations (`bench`).
+    #[cfg(feature = "code-intel")]
+    Code(ops::code::CodeArgs),
     /// Take a verified, consistent SQLite snapshot of the hub database (safe while serving).
     Backup(ops::backup::BackupArgs),
     /// Verify and atomically restore a hub database snapshot (requires hub to be stopped).
@@ -668,6 +671,9 @@ async fn run_cmd(
         Cmd::Kg(ops::kg::KgArgs {
             cmd: ops::kg::KgCmd::Bench { fixture, out, force, latency_100k }, ..
         }) => Ok(ops::kg::run_bench(fixture, out, force, latency_100k).await),
+        // `ua code bench` runs on a throwaway hub too.
+        #[cfg(feature = "code-intel")]
+        Cmd::Code(args) => Ok(ops::code::run(args).await),
         // Offline evidence commands never touch the hub database: no lock, no
         // open, no migration. A signing key must not require a hub to exist.
         Cmd::Evidence(ops::evidence::EvidenceArgs {
@@ -1078,6 +1084,8 @@ async fn run_cmd(
                         }
                         Cmd::Memory(args) => ops::memory_models::run_with_hub(&hub, args)?,
                         Cmd::Kg(args) => return ops::kg::run_with_hub(&state, args).await,
+                        #[cfg(feature = "code-intel")]
+                        Cmd::Code(_) => unreachable!("handled before the hub opens"),
                         Cmd::Init(_)
                         | Cmd::Doctor(_)
                         | Cmd::Org(_)

@@ -617,6 +617,180 @@ async fn reference_answers_say_how_sure_they_are() {
 }
 
 #[cfg(feature = "code-intel")]
+const CALLS_LIB: &str = r#"pub mod util;
+
+pub struct Till { cash: i64 }
+
+impl Till {
+    pub fn total(&self) -> i64 { util::round(self.cash) }
+}
+
+pub struct Shelf;
+
+impl Shelf {
+    pub fn total(&self) -> i64 { 0 }
+}
+
+pub fn close(till: &Till) -> i64 { till.total() }
+
+pub fn day(till: &Till) -> i64 { close(till) }
+
+pub fn week(till: &Till) -> i64 { day(till) }
+
+pub fn guess(list: &[i64]) -> i64 { unknown(list).total() }
+
+pub fn hook() -> fn(&Till) -> i64 { keep(close) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closes() { assert_eq!(close(&Till { cash: 1 }), 1); }
+}
+"#;
+
+#[cfg(feature = "code-intel")]
+fn names(v: &Value) -> Vec<&str> {
+    v["results"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap_or("-")).collect()
+}
+
+#[cfg(feature = "code-intel")]
+fn calls_env() -> Env {
+    let env = setup();
+    write(&env.ws, "till/src/lib.rs", CALLS_LIB);
+    write(&env.ws, "till/src/util.rs", "pub fn round(n: i64) -> i64 { n }\npub fn unused() {}\n");
+    env
+}
+
+#[cfg(feature = "code-intel")]
+#[tokio::test]
+async fn call_graph_answers_callers_callees_and_paths() {
+    let env = calls_env();
+    let ask = |args: Value| env.ok("fs_call_graph", args);
+
+    let none = ask(json!({ "symbol": "close" })).await;
+    assert_eq!(none["absence"], "nothing_indexed", "{none}");
+    let idx = env.ok("fs_index_symbols", json!({})).await;
+    assert!(idx["calls_indexed"].as_u64().unwrap() > 0, "{idx}");
+
+    // Callers: tests are included and marked, and a function handed over
+    // without a call says so.
+    let r = ask(json!({ "symbol": "close", "path": "till" })).await;
+    let got = names(&r);
+    assert_eq!(got.len(), 3, "{r}");
+    for (row, tail) in r["results"].as_array().unwrap().iter().zip(["day", "hook", "closes"]) {
+        assert!(row["name"].as_str().unwrap().ends_with(tail), "{r}");
+        assert_eq!(row["evidence"], "scoped", "{r}");
+        assert_eq!(row["in_test"], tail == "closes", "{r}");
+        assert_eq!(row["passed_as_value"] == true, tail == "hook", "{r}");
+    }
+    assert_eq!((&r["absence"], &r["degraded"]), (&Value::Null, &json!(false)), "{r}");
+    let r = ask(json!({ "symbol": "close", "path": "till", "include_tests": false })).await;
+    assert_eq!((names(&r).len(), &r["omitted"]["in_test"]), (2, &json!(1)), "{r}");
+    let r = ask(json!({ "symbol": "close", "path": "till", "limit": 1 })).await;
+    assert_eq!((names(&r).len(), &r["total"], &r["truncated"]), (1, &json!(3), &json!(true)), "{r}");
+    assert_eq!(r["omitted"]["over_limit"], 2, "{r}");
+
+    // Two methods share a name: a typed receiver picks one, an unknown one is
+    // only a name match, and the filter counts what it drops.
+    let r = ask(json!({ "symbol": "Till.total" })).await;
+    let rows = r["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{r}");
+    assert_eq!((&rows[0]["evidence"], &rows[1]["evidence"]), (&json!("scoped"), &json!("syntactic")), "{r}");
+    assert!(names(&r)[0].ends_with("close") && names(&r)[1].ends_with("guess"), "{r}");
+    assert_eq!(rows[1]["candidates"], 2, "{r}");
+    let r = ask(json!({ "symbol": "Till.total", "min_evidence": "scoped" })).await;
+    assert_eq!((names(&r).len(), &r["omitted"]["below_min_evidence"]), (1, &json!(1)), "{r}");
+    let r = ask(json!({ "symbol": "Shelf.total" })).await;
+    assert_eq!((names(&r).len(), &r["omitted"]["resolved_elsewhere"]), (1, &json!(1)), "{r}");
+
+    // Further away, in both directions.
+    let r = ask(json!({ "symbol": "Till.total", "depth": 3, "min_evidence": "scoped" })).await;
+    let depth = |n: &str| {
+        r["results"].as_array().unwrap().iter().find(|x| x["name"].as_str().unwrap().ends_with(n)).unwrap()
+            ["depth"]
+            .clone()
+    };
+    assert_eq!((depth("close"), depth("day"), depth("week")), (json!(1), json!(2), json!(3)), "{r}");
+    let r = ask(json!({ "symbol": "Till.total", "direction": "callees" })).await;
+    assert_eq!((names(&r).len(), &r["results"][0]["file_path"]), (1, &json!("till/src/util.rs")), "{r}");
+    let r = ask(json!({ "symbol": "week", "direction": "callees", "to": "round" })).await;
+    assert_eq!(r["call_path"].as_array().map(Vec::len), Some(5), "{r}");
+    let r = ask(json!({ "symbol": "round", "direction": "callees", "to": "week" })).await;
+    assert_eq!(r["call_path"], Value::Null, "{r}");
+
+    // Empty answers say why.
+    let r = ask(json!({ "symbol": "unused" })).await;
+    assert_eq!(r["absence"], "no_calls_found", "{r}");
+    assert!(r["note"].as_str().unwrap().contains("not proof"), "{r}");
+    assert_eq!(ask(json!({ "symbol": "nowhere" })).await["absence"], "name_not_indexed");
+
+    for bad in [
+        json!({ "symbol": " " }),
+        json!({ "symbol": "close", "depth": 0 }),
+        json!({ "symbol": "close", "depth": 6 }),
+        json!({ "symbol": "close", "to": "week" }),
+        json!({ "symbol": "close", "path": "../outside" }),
+        json!({ "symbol": "close", "min_evidence": "compiler" }),
+        json!({ "symbol": "close", "extra": 1 }),
+    ] {
+        assert!(env.call("fs_call_graph", bad.clone()).await.is_err(), "{bad}");
+    }
+}
+
+#[cfg(feature = "code-intel")]
+#[tokio::test]
+async fn call_graph_follows_reindexing() {
+    let env = calls_env();
+    env.ok("fs_index_symbols", json!({})).await;
+    let ask = || env.ok("fs_call_graph", json!({ "symbol": "round" }));
+    let count = |sql: &'static str| -> i64 {
+        env.hub.db().read(|c| Ok(c.query_row(sql, [], |r| r.get(0))?)).unwrap()
+    };
+    const OTHER_FILES: &str = "SELECT COUNT(*) FROM code_call_sites WHERE file_id NOT IN \
+         (SELECT id FROM code_call_files WHERE file_path = 'till/src/util.rs')";
+    assert_eq!(names(&ask().await).len(), 1);
+    let others = count(OTHER_FILES);
+
+    // An edit is noticed before the index knows it, and re-indexing one file
+    // replaces only that file's calls.
+    write(&env.ws, "till/src/util.rs", "pub fn round(n: i64) -> i64 { n }\npub fn twice() { round(2); }\n");
+    let stale = ask().await;
+    assert_eq!(stale["changed_files"], json!(["till/src/util.rs"]), "{stale}");
+    assert_eq!(stale["degraded_reasons"], json!(["files_changed"]), "{stale}");
+    let idx = env.ok("fs_index_symbols", json!({ "path": "till" })).await;
+    assert_eq!(idx["files_indexed"], 1, "{idx}");
+    assert_eq!(names(&ask().await).len(), 2);
+    assert_eq!(count(OTHER_FILES), others);
+
+    // An index written before calls were stored: the answer admits the gap,
+    // and the next run reads the unchanged files again, once.
+    env.hub
+        .db()
+        .write(|tx| {
+            for t in ["code_call_sites", "code_import_names", "code_call_files"] {
+                tx.execute(&format!("DELETE FROM {t}"), [])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let old = ask().await;
+    assert_eq!((&old["degraded"], names(&old).len()), (&json!(true), 0), "{old}");
+    assert_eq!(old["index"]["files_without_calls"], old["index"]["files_indexed"], "{old}");
+    let again = env.ok("fs_index_symbols", json!({})).await;
+    assert_eq!(again["files_unchanged"], 0, "{again}");
+    assert_eq!(names(&ask().await).len(), 2);
+    let settled = env.ok("fs_index_symbols", json!({})).await;
+    assert_eq!((&settled["files_indexed"], &settled["calls_indexed"]), (&json!(0), &json!(0)), "{settled}");
+
+    // A deleted file takes its calls with it.
+    std::fs::remove_file(env.ws.join("till/src/lib.rs")).unwrap();
+    env.ok("fs_index_symbols", json!({ "path": "till" })).await;
+    assert_eq!(names(&ask().await).len(), 1);
+}
+
+#[cfg(feature = "code-intel")]
 #[tokio::test]
 async fn index_failsafe_uses_whole_scope_and_preserves_unparsable_files() {
     let env = setup();

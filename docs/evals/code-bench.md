@@ -1,0 +1,79 @@
+# Code-graph bench
+
+`ua code bench` measures how well `fs_call_graph` finds the callers of a
+symbol, and what the index and the answers cost. The checked-in fixture is a
+CI gate (`crates/ua-tools/tests/code_bench.rs`): a run below
+`crates/ua-tools/bench/code/floor.json` in any language fails it.
+
+```text
+cd crates/ua-tools/bench/code
+ua code bench --workspace fixture --labels labels.json --floor floor.json
+ua code bench --workspace ~/src/my-repo --labels my-labels.json --out report.json
+```
+
+The JSON report goes to stdout and a summary to stderr. The exit code is 0
+when every floor holds (or none was given), 1 when one does not, and 2 on an
+error. The workspace is only read, the configured hub is never opened, and
+every call goes through `Registry::call` on a throwaway hub. The fixture is
+not compiled into `ua`.
+
+## Fixture
+
+A small shop written in Rust, Python, TypeScript with JavaScript, and Go. The
+same names are declared more than once on purpose (`count`, `limit`,
+`total`), and callers use imports, renamed imports, re-exports, typed
+receivers, untyped receivers, macros and functions passed as values.
+TypeScript and JavaScript share the label `web`, because the JavaScript file
+calls the TypeScript modules.
+
+`labels.json` lists, for each query, the symbol, the file that declares it and
+its true callers. A caller is a file and the name of the enclosing
+declaration; the name is absent for code outside any declaration. Passing a
+function as a value counts as a caller.
+
+## Metrics
+
+| Metric | Meaning |
+|---|---|
+| `recall` | True callers returned at any evidence tier |
+| `precision` | Returned rows that are true callers |
+| `scoped_recall`, `scoped_precision` | The same, for `scoped` rows only |
+| `tokens.answer` | Size of the default answers, at four characters a token |
+| `tokens.matching_lines` | Size of a word search for the short name |
+| `tokens.matching_files` | Size of the files with a match, which an agent would open to learn which function each line is in |
+| `index` | Files, calls, seconds, database growth and the slowest query |
+
+`differences` lists each caller missed, each `scoped` row that is wrong and
+each row found by name alone that is not a caller.
+
+## Results
+
+Fixture, 40 queries and 82 callers:
+
+| Language | Recall | Precision | Scoped recall | Scoped precision |
+|---|---|---|---|---|
+| Rust | 1.00 | 1.00 | 0.95 | 1.00 |
+| Python | 1.00 | 0.91 | 0.85 | 1.00 |
+| TypeScript and JavaScript | 1.00 | 0.83 | 0.70 | 1.00 |
+| Go | 1.00 | 1.00 | 0.90 | 1.00 |
+| All | 1.00 | 0.93 | 0.85 | 1.00 |
+
+codebase-memory-mcp 0.13.0 on the same labels scores 0.76 recall and 0.98
+precision with call edges only, and 0.84 and 0.95 with its usage and reference
+edges added. The fixture was written for this tool, so read that as a check
+that the floor is not too low rather than as a ranking.
+
+This repository, 10 queries and 59 callers labelled by hand: 1.00 on all four
+metrics. A debug build indexed 659 files and 286,020 calls in 45 s, into a
+110 MB database of which the call tables are about 45 MB. The slowest query
+took 0.12 s. The answers came to 4,340 tokens, the matching lines to 4,258 and
+the matching files to 922,711: an answer costs about what a text search does,
+and also names the calling function.
+
+## Limits
+
+- The labels cover calls that syntax can show. Calls through reflection,
+  generated code or macros that build names are not in them.
+- Scoped recall is lowest in TypeScript and JavaScript, where the type of a
+  receiver often comes from a function's result. Those callers are still
+  returned, as `syntactic`.

@@ -21,7 +21,7 @@ embeddings = ["ua-memory/embeddings"]
 embeddings-dynamic = ["ua-memory/embeddings-dynamic"]
 # Code intelligence with tree-sitter: `fs_index_symbols`, `fs_list_symbols`,
 # `fs_search_symbols`, `fs_repo_map`, `fs_query_ast`, `fs_index_status`,
-# `fs_reference_candidates`.
+# `fs_reference_candidates`, `fs_call_graph`.
 code-intel = [
     "dep:tree-sitter",
     "dep:tree-sitter-rust",

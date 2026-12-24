@@ -10,7 +10,9 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use serde::Serialize;
-use tree_sitter::{Language, Node, Parser};
+use tree_sitter::{Language, Node, Parser, Tree};
+
+use super::calls::{self, FileCalls, Span};
 
 /// Languages with a grammar compiled in.
 pub const SUPPORTED_LANGUAGES: &[&str] = &["go", "javascript", "python", "rust", "tsx", "typescript"];
@@ -157,17 +159,50 @@ pub fn parse_symbols(lang: Lang, src: &str) -> Result<Vec<Symbol>, ParseFailure>
 /// Parse `src` once for both the declaration table and the reference
 /// candidates.
 pub fn parse_indexed(lang: Lang, src: &str) -> Result<ParsedFile, ParseFailure> {
+    Ok(parse(lang, src)?.0)
+}
+
+/// [`parse_indexed`] plus the call sites and imports of the file at `rel`.
+pub(super) fn parse_with_calls(
+    lang: Lang,
+    rel: &str,
+    src: &str,
+) -> Result<(ParsedFile, FileCalls), ParseFailure> {
+    let (parsed, tree, spans) = parse(lang, src)?;
+    let prefix = module_prefix(lang, rel, src);
+    let spans: Vec<Span> = parsed
+        .symbols
+        .iter()
+        .zip(spans)
+        .map(|(s, (start, end))| Span {
+            start,
+            end,
+            line: s.line_no,
+            qualified_name: qualified_symbol_name(prefix.as_deref(), s),
+            parent: s.parent.clone(),
+        })
+        .collect();
+    let calls = calls::extract(lang, tree.root_node(), src, &spans, calls::is_test_path(lang, rel));
+    Ok((parsed, calls))
+}
+
+/// The parsed file, its tree, and the byte span of each symbol in order.
+type Parsed = (ParsedFile, Tree, Vec<(usize, usize)>);
+
+fn parse(lang: Lang, src: &str) -> Result<Parsed, ParseFailure> {
     let mut parser = Parser::new();
     parser.set_language(&lang.grammar()).map_err(|_| ParseFailure::GrammarUnavailable)?;
     let tree = parser.parse(src, None).ok_or(ParseFailure::ParseFailed)?;
     if tree.root_node().has_error() {
         return Err(ParseFailure::ParseFailed);
     }
-    let mut ex = Extractor { src: src.as_bytes(), lang, out: Vec::new() };
+    let mut ex = Extractor { src: src.as_bytes(), lang, out: Vec::new(), spans: Vec::new() };
     ex.walk_container(tree.root_node(), None, 0);
-    ex.out.sort_by_key(|s| s.line_no);
-    let (references, references_truncated) = collect_references(tree.root_node(), src, &ex.out);
-    Ok(ParsedFile { symbols: ex.out, references, references_truncated })
+    let mut found: Vec<(Symbol, (usize, usize))> = ex.out.into_iter().zip(ex.spans).collect();
+    found.sort_by_key(|(s, _)| s.line_no);
+    let (symbols, spans): (Vec<Symbol>, Vec<(usize, usize)>) = found.into_iter().unzip();
+    let (references, references_truncated) = collect_references(tree.root_node(), src, &symbols);
+    Ok((ParsedFile { symbols, references, references_truncated }, tree, spans))
 }
 
 fn is_reference_node(kind: &str) -> bool {
@@ -341,6 +376,8 @@ struct Extractor<'a> {
     src: &'a [u8],
     lang: Lang,
     out: Vec<Symbol>,
+    /// Bytes each symbol covers, in step with `out`.
+    spans: Vec<(usize, usize)>,
 }
 
 fn collapse(s: &str, cap: usize) -> String {
@@ -370,6 +407,7 @@ impl<'a> Extractor<'a> {
             _ => "class",
         };
         let kind = if kind == "function" && parent.is_some() { "method" } else { kind };
+        self.spans.push((n.start_byte(), n.end_byte()));
         self.out.push(Symbol {
             name,
             sym_type,
