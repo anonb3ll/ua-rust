@@ -12,6 +12,7 @@ use ua_core::{
     UaError,
 };
 use ua_store::evidence::CheckpointClass;
+use ua_store::evidence_bundle::egress::ledger_row_stub_class;
 use ua_store::evidence_bundle::export_schema::schema_stub_class;
 use ua_store::ledger::{self, EventQuery};
 use ua_tools::approvals::{self, with_caller_provenance, with_verified_session_anchor};
@@ -110,6 +111,62 @@ fn events(hub: &Hub, channel: &str) -> Vec<Value> {
         .into_iter()
         .map(|e| e.payload)
         .collect()
+}
+
+struct RawEventRow {
+    originator: Option<String>,
+    episode_id: Option<String>,
+    causal_parent_id: Option<String>,
+    dedupe_key: Option<String>,
+    payload: String,
+}
+
+fn raw_events(hub: &Hub, channel: &str) -> Vec<RawEventRow> {
+    let ch = channel.to_string();
+    hub.db()
+        .read(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT originator, episode_id, causal_parent_id, dedupe_key, payload \
+                 FROM event_log WHERE channel = ?1 ORDER BY seq ASC",
+            )?;
+            let rows = stmt
+                .query_map([&ch], |r| {
+                    Ok(RawEventRow {
+                        originator: r.get(0)?,
+                        episode_id: r.get(1)?,
+                        causal_parent_id: r.get(2)?,
+                        dedupe_key: r.get(3)?,
+                        payload: r.get(4)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap()
+}
+
+fn assert_row_exports_in_clear(channel: &str, row: &RawEventRow) {
+    let envelope = [
+        row.originator.as_deref(),
+        row.episode_id.as_deref(),
+        row.causal_parent_id.as_deref(),
+        row.dedupe_key.as_deref(),
+    ];
+    let parsed: Value = serde_json::from_str(&row.payload).unwrap();
+    for class in [CheckpointClass::Org, CheckpointClass::Hub] {
+        let schema_stub = schema_stub_class(channel, &parsed, class);
+        assert!(
+            schema_stub.is_none(),
+            "{channel} ({class:?}) schema-stubbed as {schema_stub:?}: {}",
+            row.payload
+        );
+        let full_stub = ledger_row_stub_class(class, channel, &row.payload, &envelope);
+        assert!(
+            full_stub.is_none(),
+            "{channel} ({class:?}) egress-stubbed as {full_stub:?}: {}",
+            row.payload
+        );
+    }
 }
 
 fn walk_rs(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
@@ -419,15 +476,124 @@ async fn provenance_events_export_in_clear_without_stubbing() {
     .unwrap();
 
     for ch in ["agent.approval.requested", "agent.approval.consumed"] {
-        let payloads = events(&hub, ch);
-        assert_eq!(payloads.len(), 1, "expected 1 {ch} event");
-        assert_eq!(payloads[0]["provenance_source"], "mcp_client_info");
-        assert_eq!(payloads[0]["client_name"], "Claude-Code");
-        assert_eq!(payloads[0]["client_version"], "2.1.0+rc1");
-        assert_eq!(payloads[0]["harness"], "claude-code");
-        for class in [CheckpointClass::Org, CheckpointClass::Hub] {
-            let stub = schema_stub_class(ch, &payloads[0], class);
-            assert!(stub.is_none(), "{ch} ({class:?}) was stubbed as {stub:?}: {}", payloads[0]);
-        }
+        let rows = raw_events(&hub, ch);
+        assert_eq!(rows.len(), 1, "expected 1 {ch} event");
+        let payload: Value = serde_json::from_str(&rows[0].payload).unwrap();
+        assert_eq!(payload["provenance_source"], "mcp_client_info");
+        assert_eq!(payload["client_name"], "Claude-Code");
+        assert_eq!(payload["client_version"], "2.1.0+rc1");
+        assert_eq!(payload["harness"], "claude-code");
+        assert_row_exports_in_clear(ch, &rows[0]);
+    }
+}
+
+/// Regression test for `#3186` Slice 1 egress alignment:
+/// a caller MUST NOT be able to cause its own `agent.approval.requested` or
+/// `agent.approval.consumed` row to be withheld from exported evidence by
+/// putting an egress-forbidden token shape (shorter than `redact_secrets`,
+/// or reconstructed after character stripping) in `client_name`,
+/// `client_version`, or `harness`.
+#[tokio::test]
+async fn egress_forbidden_token_shapes_cannot_hide_approval_events() {
+    let (hub, reg, _dir) = test_hub(false);
+    let dev = seed_agent(&hub, DEFAULT_ORG, "dev-egress", Profile::Developer);
+    let op = human_default("operator");
+
+    let short_ghp = "ghp_abcdefghijkl".to_string();
+    let split_ghp = format!("ghp_!{}", "a1b2c3".repeat(6));
+    let short_sk = format!("sk-{}", "a1b2c3".repeat(3));
+    let npm_tok = format!("npm_{}", "a1b2c3".repeat(3));
+
+    let probes: &[(&str, &str)] = &[
+        ("short_ghp", &short_ghp),
+        ("split_ghp", &split_ghp),
+        ("short_sk", &short_sk),
+        ("npm_tok", &npm_tok),
+    ];
+
+    for (idx, (label, probe)) in probes.iter().enumerate() {
+        // 1. Probe in `client_name`: whole provenance is dropped, approval still parks with NULL,
+        // and the full `ledger_row_stub_class` returns None.
+        let prov_name =
+            CallerProvenance::new(ProvenanceSource::HttpHeader, probe, Some("1.0.0"), Some("cursor"));
+        let title_name = format!("probe-name-{idx}-{label}");
+        let err = with_caller_provenance(
+            prov_name,
+            reg.call(&hub, &dev, "task_add", json!({ "title": title_name })),
+        )
+        .await
+        .unwrap_err();
+        let UaError::ApprovalRequired { approval_id: id_name, .. } = err else {
+            panic!("{label} client_name did not park: {err:?}");
+        };
+        let row = hub.db().read(|c| approvals::get(c, DEFAULT_ORG, id_name)).unwrap();
+        assert_eq!(row.caller_provenance, None, "{label}: client_name probe must park with null provenance");
+        let req_row = raw_events(&hub, "agent.approval.requested").pop().unwrap();
+        let req_json: Value = serde_json::from_str(&req_row.payload).unwrap();
+        assert_eq!(req_json["approval_id"], id_name);
+        assert!(req_json.get("provenance_source").is_none(), "{label}: {req_json}");
+        assert!(req_json.get("client_name").is_none(), "{label}: {req_json}");
+        assert_row_exports_in_clear("agent.approval.requested", &req_row);
+
+        // Approve and consume while presenting the same forbidden probe in `client_name`:
+        // `agent.approval.consumed` must drop provenance and still export in clear.
+        reg.call(&hub, &op, "approval_resolve", json!({ "id": id_name, "decision": "approve" }))
+            .await
+            .unwrap();
+        let prov_consume =
+            CallerProvenance::new(ProvenanceSource::HttpHeader, probe, Some("1.0.0"), Some("cursor"));
+        with_caller_provenance(
+            prov_consume,
+            reg.call(&hub, &dev, "task_add", json!({ "title": title_name })),
+        )
+        .await
+        .unwrap();
+        let cons_row = raw_events(&hub, "agent.approval.consumed").pop().unwrap();
+        let cons_json: Value = serde_json::from_str(&cons_row.payload).unwrap();
+        assert_eq!(cons_json["approval_id"], id_name);
+        assert!(cons_json.get("client_name").is_none(), "{label}: {cons_json}");
+        assert_row_exports_in_clear("agent.approval.consumed", &cons_row);
+
+        // 2. Probe in `client_version`: version dropped, `client_name` kept, full scanner returns None.
+        let prov_ver =
+            CallerProvenance::new(ProvenanceSource::HttpHeader, "safe-client", Some(probe), Some("cursor"));
+        let err = with_caller_provenance(
+            prov_ver,
+            reg.call(&hub, &dev, "task_add", json!({ "title": format!("probe-ver-{idx}-{label}") })),
+        )
+        .await
+        .unwrap_err();
+        let UaError::ApprovalRequired { approval_id: id_ver, .. } = err else { panic!("{err:?}") };
+        let row_ver = hub.db().read(|c| approvals::get(c, DEFAULT_ORG, id_ver)).unwrap();
+        let kept_ver = row_ver.caller_provenance.expect("safe client_name should remain");
+        assert_eq!(kept_ver.client_name, "safe-client");
+        assert_eq!(kept_ver.client_version, None, "{label}: forbidden client_version must be dropped");
+        assert_eq!(kept_ver.harness.as_deref(), Some("cursor"));
+        let req_ver = raw_events(&hub, "agent.approval.requested").pop().unwrap();
+        let req_ver_json: Value = serde_json::from_str(&req_ver.payload).unwrap();
+        assert_eq!(req_ver_json["approval_id"], id_ver);
+        assert!(req_ver_json.get("client_version").is_none(), "{label}: {req_ver_json}");
+        assert_row_exports_in_clear("agent.approval.requested", &req_ver);
+
+        // 3. Probe in `harness`: harness dropped, `client_name` kept, full scanner returns None.
+        let prov_har =
+            CallerProvenance::new(ProvenanceSource::HttpHeader, "safe-client", Some("2.0.0"), Some(probe));
+        let err = with_caller_provenance(
+            prov_har,
+            reg.call(&hub, &dev, "task_add", json!({ "title": format!("probe-har-{idx}-{label}") })),
+        )
+        .await
+        .unwrap_err();
+        let UaError::ApprovalRequired { approval_id: id_har, .. } = err else { panic!("{err:?}") };
+        let row_har = hub.db().read(|c| approvals::get(c, DEFAULT_ORG, id_har)).unwrap();
+        let kept_har = row_har.caller_provenance.expect("safe client_name should remain");
+        assert_eq!(kept_har.client_name, "safe-client");
+        assert_eq!(kept_har.client_version.as_deref(), Some("2.0.0"));
+        assert_eq!(kept_har.harness, None, "{label}: forbidden harness must be dropped");
+        let req_har = raw_events(&hub, "agent.approval.requested").pop().unwrap();
+        let req_har_json: Value = serde_json::from_str(&req_har.payload).unwrap();
+        assert_eq!(req_har_json["approval_id"], id_har);
+        assert!(req_har_json.get("harness").is_none(), "{label}: {req_har_json}");
+        assert_row_exports_in_clear("agent.approval.requested", &req_har);
     }
 }

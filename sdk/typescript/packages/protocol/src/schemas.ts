@@ -182,6 +182,26 @@ export const ApprovalStatus = z.enum([
 ]);
 export type ApprovalStatus = z.infer<typeof ApprovalStatus>;
 
+export const ProvenanceSource = z.enum([
+  "mcp_client_info",
+  "http_header",
+  "http_user_agent",
+  "cli",
+  "ui",
+  "slack",
+  "internal",
+]);
+export type ProvenanceSource = z.infer<typeof ProvenanceSource>;
+
+/** Client-asserted (unverified) caller provenance recorded on an approval. */
+export const CallerProvenance = z.object({
+  source: ProvenanceSource,
+  client_name: z.string().min(1),
+  client_version: z.string().min(1).nullable().optional(),
+  harness: z.string().min(1).nullable().optional(),
+});
+export type CallerProvenance = z.infer<typeof CallerProvenance>;
+
 export const Approval = z.object({
   id: z.number().int().positive(),
   tool: z.string().min(1),
@@ -196,6 +216,11 @@ export const Approval = z.object({
    * resolved or resolved before the hub recorded it; absent from older hubs.
    */
   resolved_transport: z.string().nullable().optional(),
+  /**
+   * Client-asserted (unverified) caller provenance recorded when the approval
+   * was parked. Null or absent when unrecorded or on older hubs.
+   */
+  caller_provenance: CallerProvenance.nullable().optional(),
   created_at: IsoDateTime,
   updated_at: IsoDateTime,
   resolved_at: IsoDateTime.nullable().optional(),

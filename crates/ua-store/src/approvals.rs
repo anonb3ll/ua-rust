@@ -52,15 +52,40 @@ ALTER TABLE approvals ADD COLUMN caller_harness TEXT;
 ",
 };
 
+/// Filter client-asserted caller provenance through the evidence-bundle egress
+/// scanner ([`crate::evidence_bundle::egress::find_forbidden_in_text`]) so
+/// neither the `approvals` row nor any approval ledger event can carry a token
+/// shape that would cause the exporter to withhold the row (`docs/approvals.md`
+/// §3.2, `#3186` Slice 1). If `client_name` matches, the whole provenance is
+/// dropped; `client_version` and `harness` drop individually.
+pub fn sanitize_provenance_for_storage(provenance: &CallerProvenance) -> Option<CallerProvenance> {
+    let clean = |s: &str| crate::evidence_bundle::egress::find_forbidden_in_text(s).is_none();
+    if !clean(&provenance.client_name) {
+        return None;
+    }
+    let client_version = provenance.client_version.as_deref().filter(|s| clean(s)).map(str::to_string);
+    let harness = provenance.harness.as_deref().filter(|s| clean(s)).map(str::to_string);
+    Some(CallerProvenance {
+        source: provenance.source,
+        client_name: provenance.client_name.clone(),
+        client_version,
+        harness,
+    })
+}
+
 /// Record client-asserted provenance on a newly parked approval row in `org`.
 /// Uses `caller_provenance_source IS NULL` so retries never overwrite an
-/// already-recorded row.
+/// already-recorded row, and runs [`sanitize_provenance_for_storage`] first so
+/// the row and the ledger event always agree.
 pub fn set_caller_provenance(
     tx: &mut WriteTx<'_>,
     org: &str,
     approval_id: i64,
     provenance: &CallerProvenance,
 ) -> UaResult<()> {
+    let Some(provenance) = sanitize_provenance_for_storage(provenance) else {
+        return Ok(());
+    };
     tx.execute(
         "UPDATE approvals \
          SET caller_provenance_source = ?1, caller_client_name = ?2, \
@@ -96,10 +121,12 @@ pub fn provenance_from_row(r: &Row<'_>) -> rusqlite::Result<Option<CallerProvena
     Ok(Some(CallerProvenance { source, client_name, client_version, harness }))
 }
 
-/// Attach optional normalized provenance fields onto an approval ledger event
-/// payload (`agent.approval.{requested,consumed,refused}`).
+/// Attach optional normalized, egress-safe provenance fields onto an approval
+/// ledger event payload (`agent.approval.{requested,consumed,refused}`). Uses
+/// [`sanitize_provenance_for_storage`] so the event and the `approvals` row
+/// always agree.
 pub fn put_provenance_event_fields(event: &mut Value, provenance: Option<&CallerProvenance>) {
-    let Some(p) = provenance else {
+    let Some(p) = provenance.and_then(sanitize_provenance_for_storage) else {
         return;
     };
     let Some(obj) = event.as_object_mut() else {

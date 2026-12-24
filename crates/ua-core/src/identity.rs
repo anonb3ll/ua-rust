@@ -134,7 +134,11 @@ pub fn normalize_provenance_token(raw: &str) -> Option<String> {
     }
     let capped = &trimmed_dashes[..trimmed_dashes.len().min(MAX_PROVENANCE_TOKEN_BYTES)];
     let final_str = capped.trim_end_matches('-');
-    if final_str.is_empty() { None } else { Some(final_str.to_string()) }
+    if final_str.is_empty() {
+        return None;
+    }
+    let (_, post_redacted) = crate::redact::redact_secrets(final_str);
+    if post_redacted > 0 { None } else { Some(final_str.to_string()) }
 }
 
 /// Client-asserted caller provenance recorded on approvals and approval ledger
@@ -362,11 +366,14 @@ mod tests {
         assert!(capped.len() <= MAX_PROVENANCE_TOKEN_BYTES, "len={}", capped.len());
         assert!(!capped.ends_with('-'), "trailing dash must be trimmed: {capped}");
 
-        // Secret-shaped values must be dropped completely (never persisted as [REDACTED_SECRET]).
+        // Secret-shaped values must be dropped completely (never persisted as [REDACTED_SECRET]),
+        // including when stripping disallowed characters reconstructs a secret token.
         let session_tok = format!("uas_{}", "A".repeat(43));
         let gh_tok = format!("ghp_{}", "a1b2c3".repeat(7));
+        let split_gh_tok = format!("ghp_!{}", "a1b2c3".repeat(6));
         assert_eq!(normalize_provenance_token(&session_tok), None);
         assert_eq!(normalize_provenance_token(&format!("client-{gh_tok}")), None);
+        assert_eq!(normalize_provenance_token(&split_gh_tok), None);
 
         assert_eq!(
             CallerProvenance::new(ProvenanceSource::HttpHeader, &session_tok, Some("1.0"), Some("cursor")),

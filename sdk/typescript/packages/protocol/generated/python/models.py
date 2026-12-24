@@ -25,6 +25,23 @@ class Status(Enum):
     expired = "expired"
 
 
+class Source(Enum):
+    mcp_client_info = "mcp_client_info"
+    http_header = "http_header"
+    http_user_agent = "http_user_agent"
+    cli = "cli"
+    ui = "ui"
+    slack = "slack"
+    internal = "internal"
+
+
+class CallerProvenance(BaseModel):
+    source: Source
+    client_name: constr(min_length=1)
+    client_version: constr(min_length=1) | None = None
+    harness: constr(min_length=1) | None = None
+
+
 class Approval(BaseModel):
     id: conint(le=9007199254740991, gt=0)
     tool: constr(min_length=1)
@@ -34,6 +51,7 @@ class Approval(BaseModel):
     reason: str | None = None
     resolved_by: str | None = None
     resolved_transport: str | None = None
+    caller_provenance: CallerProvenance | None = None
     created_at: constr(min_length=1)
     updated_at: constr(min_length=1)
     resolved_at: constr(min_length=1) | None = None
