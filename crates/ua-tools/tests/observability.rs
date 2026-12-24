@@ -94,6 +94,11 @@ async fn doctor_reports_every_capability_without_secrets() {
     assert_eq!(status("schema"), "LIVE");
     assert_eq!(status("notify_webhook"), "LIVE");
     assert_eq!(status("search_provider"), "DORMANT");
+    // These read the settings of whoever runs the tests, so any verdict is
+    // possible except a missing row or a hub misconfiguration.
+    for row in ["sandbox_codex", "sandbox_claude_code"] {
+        assert!(["LIVE", "DORMANT", "DEGRADED", "UNKNOWN"].contains(&status(row)), "{row}");
+    }
     assert_eq!(status("telemetry"), "DORMANT");
     assert_eq!(status("http_bind"), "LIVE");
     assert!(["LIVE", "DORMANT"].contains(&status("ledger_chain")));
@@ -794,7 +799,7 @@ async fn doctor_gives_another_organization_its_own_fleet_and_neutral_hub_lines()
     ] {
         assert!(!text.contains(hidden), "{hidden} in {text}");
     }
-    for cap in ["notify_webhook", "schema", "hub_auth"] {
+    for cap in ["notify_webhook", "schema", "hub_auth", "sandbox_codex", "sandbox_claude_code"] {
         let row = check(&b, cap);
         assert_eq!(row["status"], "DORMANT", "{row}");
         assert_eq!(row["detail"], "not available to this organization", "{row}");

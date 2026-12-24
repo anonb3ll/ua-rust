@@ -39,6 +39,7 @@ pub mod config_revisions;
 pub mod connect_probe;
 pub mod families;
 pub mod grant;
+pub mod harness_sandbox;
 pub mod hub;
 pub mod people;
 pub mod policy;

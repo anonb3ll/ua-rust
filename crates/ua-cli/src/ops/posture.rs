@@ -1,5 +1,6 @@
 //! `ua doctor` checks of the hub's process and exposure posture:
-//! `workspace_location`, `tailscale_exposure` and `exec_posture`.
+//! `workspace_location`, `tailscale_exposure`, `exec_posture`, and the
+//! `sandbox_*` row of each installed agent harness.
 //!
 //! Each check is a pure verdict over parsed inputs, so it is unit-tested
 //! without the filesystem or a Tailscale daemon; the functions that gather
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use ua_core::Config;
+use ua_tools::harness_sandbox::{self, HarnessSandbox, State};
 
 use super::doctor::{CheckResult, Status, check};
 use super::expand_tilde;
@@ -503,18 +505,31 @@ pub(crate) fn check_tailscale_exposure(cfg: &Config) -> CheckResult {
 // exec_posture
 // ---------------------------------------------------------------------------
 
-/// Checks that warn on every hub of this build, whatever its setup:
-/// reported, but not counted by `ua doctor --strict`.
-pub(crate) const STANDING_WARNINGS: &[&str] = &["exec_posture"];
+/// Checks whose warning is not about this hub's setup: `exec_posture` warns
+/// on every hub of this build, and the `sandbox_*` rows describe other
+/// programs' settings. Reported, but not counted by `ua doctor --strict`.
+pub(crate) const STANDING_WARNINGS: &[&str] =
+    &["exec_posture", harness_sandbox::CODEX_ROW, harness_sandbox::CLAUDE_CODE_ROW];
 
 /// This module's doctor checks, in report order.
 pub(crate) fn checks(cfg: &Config) -> Vec<CheckResult> {
-    vec![check_workspace_location(cfg), check_tailscale_exposure(cfg), check_exec_posture()]
+    let mut checks = vec![check_workspace_location(cfg), check_tailscale_exposure(cfg), check_exec_posture()];
+    checks.extend(harness_sandbox_rows(harness_sandbox::check(&harness_sandbox::Sources::for_this_user())));
+    checks
 }
 
-/// The warnings `ua doctor --strict` counts: every warning except a
-/// standing one, which describes the build rather than this hub's setup
-/// and would fail every hub alike.
+/// One row per harness installed for the user doctor runs as; a harness that
+/// was not found gets none.
+fn harness_sandbox_rows(found: impl IntoIterator<Item = HarnessSandbox>) -> Vec<CheckResult> {
+    let row = |h: HarnessSandbox| {
+        let status = if h.state? == State::On { Status::Pass } else { Status::Warn };
+        Some(check(h.row, status, h.detail))
+    };
+    found.into_iter().filter_map(row).collect()
+}
+
+/// The warnings `ua doctor --strict` counts: every warning except the
+/// [`STANDING_WARNINGS`], which this hub's setup cannot fix.
 pub(crate) fn strict_warnings(checks: &[CheckResult]) -> usize {
     checks
         .iter()
@@ -853,6 +868,24 @@ mod tests {
         assert_eq!(strict_warnings(&checks), 0);
         let checks = [exec_posture_verdict(None, false), check("permissions", Status::Warn, "")];
         assert_eq!(strict_warnings(&checks), 1);
+    }
+
+    #[test]
+    fn harness_sandbox_rows_warn_unless_on_and_never_fail_strict() {
+        let found = |row, state| HarnessSandbox { row, state, detail: "d".into() };
+        let status = |state| {
+            let rows = harness_sandbox_rows([found(harness_sandbox::CODEX_ROW, Some(state))]);
+            assert_eq!(strict_warnings(&rows), 0);
+            rows[0].status
+        };
+        assert_eq!(status(State::On), Status::Pass);
+        for state in [State::Partial, State::Off, State::Unknown] {
+            assert_eq!(status(state), Status::Warn, "{state:?}");
+        }
+        assert!(harness_sandbox_rows([found(harness_sandbox::CLAUDE_CODE_ROW, None)]).is_empty());
+        for (row, _) in harness_sandbox::ROWS {
+            assert!(STANDING_WARNINGS.contains(&row), "{row}");
+        }
     }
 
     #[test]
