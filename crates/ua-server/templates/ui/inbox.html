@@ -97,6 +97,30 @@
 {% endif %}
 </section>
 
+<section aria-labelledby="reusable-h">
+<h2 id="reusable-h">Active reusable passes <span class="chip">{{ q.reusable_passes.len() }}</span></h2>
+{% if q.reusable_passes.is_empty() %}
+<p class="muted">No reusable pass is active.</p>
+{% else %}
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Id</th><th scope="col">Tool</th><th scope="col">Scope</th><th scope="col">Requester</th><th scope="col">Uses</th><th scope="col">Approved by</th><th scope="col">Via</th><th scope="col">Expires</th><th scope="col"><span class="muted">Action</span></th></tr></thead>
+<tbody>
+{% for p in q.reusable_passes %}
+<tr id="reusable-pass-{{ p.id }}">
+  <td>#{{ p.id }} (<a href="/ui/approvals/{{ p.source_approval_id }}">#{{ p.source_approval_id }}</a>)</td><td><code>{{ p.tool }}</code></td><td><code>{{ p.scope_kind }}</code></td><td>{{ p.requester_label }}</td><td>{{ p.use_count }} / {{ p.max_uses }}</td><td>{{ p.approved_by }}</td><td>{{ p.approved_transport }}</td><td><time>{{ p.expires_at }}</time></td>
+  <td>
+    <form class="inline" method="post" action="/ui/approval-passes/{{ p.id }}/revoke">
+      <input type="hidden" name="_csrf" value="{{ page.csrf }}">
+      <button class="danger" type="submit">Revoke</button>
+    </form>
+  </td>
+</tr>
+{% endfor %}
+</tbody>
+</table></div>
+{% endif %}
+</section>
+
 <section aria-labelledby="expired-h">
 <h2 id="expired-h">Expired passes <span class="chip">{{ q.expired.len() }}</span></h2>
 {% if q.expired.is_empty() %}

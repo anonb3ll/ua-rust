@@ -419,7 +419,11 @@ async fn a_request_ahead_binds_the_standalone_name() {
     let got = e.reg.approval_request(&e.hub, &me, "plan_manage", args).await.unwrap();
     assert_eq!(
         got,
-        ApprovalRequest::Payload { tool: "plan_delete".into(), payload: json!({ "plan_id": a }) }
+        ApprovalRequest::Payload {
+            tool: "plan_delete".into(),
+            payload: json!({ "plan_id": a }),
+            reusable_eligible: false,
+        }
     );
     let ungated = json!({ "action": "list" });
     assert_eq!(
@@ -777,7 +781,14 @@ async fn an_own_key_the_registry_binds_is_requestable() {
     let a = e.plan(&me).await;
     let args = json!({ "action": "close", "params": { "plan_id": a, "reason": "r" } });
     let ahead = e.reg.approval_request(&e.hub, &me, "plan_manage", args.clone()).await.unwrap();
-    assert_eq!(ahead, ApprovalRequest::Payload { tool: "plan_manage:close".into(), payload: args });
+    assert_eq!(
+        ahead,
+        ApprovalRequest::Payload {
+            tool: "plan_manage:close".into(),
+            payload: args,
+            reusable_eligible: false,
+        }
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -24,6 +24,25 @@ use ua_store::{EventInput, Procedure, SchemaPart, WriteTx, ledger};
 use crate::hub::Hub;
 use crate::registry::{Registry, ToolCtx, blocking, tool};
 
+tokio::task_local! {
+    /// Server-verified session anchor bound to the current request transport
+    /// (`cred:<credential_id>` from a verified `uas_` session credential or
+    /// `mcp:<sid>` from `McpSessionRegistry::check_access`). Never populated
+    /// from caller-supplied headers such as `X-UA-Session`.
+    static VERIFIED_SESSION_ANCHOR: Option<String>;
+}
+
+/// Scope a server-verified session anchor over `f` for reusable approval passes
+/// (`docs/approvals.md` §2.3, `#3185` Slice 1).
+pub async fn with_verified_session_anchor<F: std::future::Future>(anchor: Option<String>, f: F) -> F::Output {
+    VERIFIED_SESSION_ANCHOR.scope(anchor, f).await
+}
+
+/// Read the server-verified session anchor for the current async task, if any.
+pub fn current_verified_session_anchor() -> Option<String> {
+    VERIFIED_SESSION_ANCHOR.try_with(Clone::clone).ok().flatten()
+}
+
 pub const SCHEMA: SchemaPart = SchemaPart {
     name: "approvals.v1",
     sql: "
@@ -546,6 +565,33 @@ pub fn gate_via(
     args: &Value,
     via: Option<&str>,
 ) -> UaResult<GateOutcome> {
+    gate_via_with_options(tx, cfg, caller, tool, args, via, false, None)
+}
+
+/// [`gate_via`] with explicit reusable-pass eligibility and server-verified
+/// session anchor (`docs/approvals.md` §2.3, `#3185` Slice 1).
+///
+/// Precedence:
+/// 1. Exact-args `denied` wins.
+/// 2. Exact-args live one-shot `approved` pass wins.
+/// 3. Active matching `session`-scoped reusable pass (only when
+///    `reusable_pass_allowed`, `cfg.approval_reusable_passes_enabled`,
+///    `session_anchor.is_some()`, resolved `(requester_kind, requester_id)`,
+///    tool in compiled eligible set AND org allow-list, and live session,
+///    requester, and approver re-checks all pass).
+/// 4. Existing identical `pending` request reuse, or park a new request
+///    (recording `requested_session_anchor` when verified).
+#[allow(clippy::too_many_arguments)]
+pub fn gate_via_with_options(
+    tx: &mut WriteTx<'_>,
+    cfg: &Config,
+    caller: &Caller,
+    tool: &str,
+    args: &Value,
+    via: Option<&str>,
+    reusable_pass_allowed: bool,
+    session_anchor: Option<&str>,
+) -> UaResult<GateOutcome> {
     let org = caller.org_id.as_str();
     require_org(tx, org)?;
     let canon = canonical_payload(args);
@@ -591,6 +637,9 @@ pub fn gate_via(
     // The newest pass found expired, if no live one covers the call.
     let mut lapsed: Option<(i64, Option<String>)> = None;
     for (id, resolved_at) in passes {
+        if ua_store::approvals::has_reusable_pass_for_approval(tx, org, id)? {
+            continue;
+        }
         if pass_expired(cfg, resolved_at.as_deref()) {
             tx.execute(
                 "UPDATE approvals SET status = 'expired', updated_at = ?2 WHERE org_id = ?3 AND id = ?1",
@@ -622,6 +671,80 @@ pub fn gate_via(
         refused(tx, org, &caller.label, &r, Some(format!("{REFUSED}:expired:{id}")))?;
     }
 
+    // Step 3: Scoped reusable approval pass (`session` only in Slice 1).
+    if reusable_pass_allowed
+        && cfg.approval_reusable_passes_enabled
+        && ua_store::approvals::is_reusable_pass_eligible_tool(tool)
+        && let Some(anchor) = session_anchor
+        && let (Some(rk), Some(rid)) = (requester_kind, requester_id.as_deref())
+    {
+        let org_tools = ua_store::org::OrgRead::approval_reusable_pass_tools(
+            &mut ua_store::org::SqliteOrg::new(tx),
+            org,
+        )?;
+        if org_tools.iter().any(|t| t == tool) {
+            let now_ts = ua_core::time::parse_ts(&now);
+            let candidates =
+                ua_store::approvals::find_matching_session_passes(tx, org, tool, rk, rid, anchor)?;
+            for pass in candidates {
+                let expired_by_time = match (now_ts, ua_core::time::parse_ts(&pass.expires_at)) {
+                    (Some(n), Some(exp)) => exp <= n,
+                    _ => true,
+                };
+                if expired_by_time || pass.use_count >= pass.max_uses {
+                    ua_store::approvals::expire_pass(tx, org, pass.id, &now)?;
+                    continue;
+                }
+                if !ua_store::approvals::session_anchor_is_live(tx, org, anchor, &now)? {
+                    let r = Refusal::new(tool, RefusalReason::NotEligible)
+                        .approval(pass.source_approval_id)
+                        .task(task_id)
+                        .hashes(None, Some(sha.clone()))
+                        .detail("session_anchor_revoked")
+                        .via(via);
+                    refused(tx, org, &caller.label, &r, None)?;
+                    continue;
+                }
+                if ua_org::authz::is_revoked_agent(cfg, &caller.label)
+                    || !ua_store::approvals::requester_is_live(
+                        tx,
+                        org,
+                        &pass.requester_kind,
+                        &pass.requester_id,
+                    )?
+                {
+                    let r = Refusal::new(tool, RefusalReason::NotEligible)
+                        .approval(pass.source_approval_id)
+                        .task(task_id)
+                        .hashes(None, Some(sha.clone()))
+                        .detail("requester_not_live")
+                        .via(via);
+                    refused(tx, org, &caller.label, &r, None)?;
+                    continue;
+                }
+                if !ua_org::authz::approver_still_eligible(
+                    tx,
+                    cfg,
+                    org,
+                    &pass.approved_by,
+                    pass.approved_by_kind.as_deref(),
+                    pass.approved_by_id.as_deref(),
+                )? {
+                    let r = Refusal::new(tool, RefusalReason::NotEligible)
+                        .approval(pass.source_approval_id)
+                        .task(task_id)
+                        .hashes(None, Some(sha.clone()))
+                        .detail("approver_no_longer_eligible")
+                        .via(via);
+                    refused(tx, org, &caller.label, &r, None)?;
+                    continue;
+                }
+                ua_store::approvals::consume_pass(tx, &pass, &sha, via, &caller.label, &now)?;
+                return Ok(GateOutcome::Pass { approval_id: pass.source_approval_id });
+            }
+        }
+    }
+
     // Reuse an identical pending request, or park a new one.
     let pending: Option<i64> = tx
         .query_row(
@@ -634,9 +757,13 @@ pub fn gate_via(
         )
         .optional()?;
     if let Some(approval_id) = pending {
+        if reusable_pass_allowed && let Some(anchor) = session_anchor {
+            ua_store::approvals::set_requested_session_anchor_if_empty(tx, org, approval_id, anchor)?;
+        }
         return Ok(GateOutcome::Pending { approval_id });
     }
-    park(tx, caller, tool, &canon, &now, via).map(|approval_id| GateOutcome::Pending { approval_id })
+    park(tx, caller, tool, &canon, &now, via, reusable_pass_allowed, session_anchor)
+        .map(|approval_id| GateOutcome::Pending { approval_id })
 }
 
 /// [`payload_sha256`] of a payload already in canonical text form.
@@ -649,6 +776,7 @@ fn canonical_sha256_of(tool: &str, canon: &str) -> String {
 
 /// Insert a pending request for `canon` in the caller's organization and
 /// ledger it.
+#[allow(clippy::too_many_arguments)]
 fn park(
     tx: &mut WriteTx<'_>,
     caller: &Caller,
@@ -656,6 +784,8 @@ fn park(
     canon: &str,
     now: &str,
     via: Option<&str>,
+    reusable_eligible: bool,
+    session_anchor: Option<&str>,
 ) -> UaResult<i64> {
     let org = caller.org_id.as_str();
     // The requester's verified pair (condition D1): the caller's own, or a
@@ -673,6 +803,9 @@ fn park(
         params![tool, canon, caller.label, now, org, kind, id, unbound_human],
     )?;
     let approval_id = tx.last_insert_rowid();
+    if reusable_eligible {
+        ua_store::approvals::mark_requested_reusable(tx, org, approval_id, session_anchor)?;
+    }
     let mut event = json!({
         "approval_id": approval_id,
         "tool": tool,
@@ -811,7 +944,17 @@ pub fn peek(
             Ok((r.get(0)?, r.get(1)?))
         })?
         .collect::<Result<_, _>>()?;
-    if let Some((approval_id, _)) = passes.into_iter().find(|(_, at)| !pass_expired(cfg, at.as_deref())) {
+    let mut live_one_shot = None;
+    for (approval_id, at) in passes {
+        if ua_store::approvals::has_reusable_pass_for_approval(c, org, approval_id)? {
+            continue;
+        }
+        if !pass_expired(cfg, at.as_deref()) {
+            live_one_shot = Some(approval_id);
+            break;
+        }
+    }
+    if let Some(approval_id) = live_one_shot {
         return Ok(Some(RequestState::Approved { approval_id }));
     }
     let pending: Option<i64> = c
@@ -831,6 +974,12 @@ pub fn peek(
 /// pass, denial or pending request that already exists, else park a new
 /// pending request. Never consumes a pass; [`gate`] does that when the call
 /// runs.
+///
+/// Direct callers (`harness_config`, `skill_registry`, and other handler-gated
+/// one-shot flows) are always strictly one-shot and never stamp a reusable-pass
+/// session anchor. Callers that have already evaluated registry/policy gates
+/// (such as `/api/approvals/request` via `Registry::approval_request`) use
+/// [`request_with_options`] with the exact `reusable_eligible` result.
 pub fn request(
     tx: &mut WriteTx<'_>,
     cfg: &Config,
@@ -838,13 +987,37 @@ pub fn request(
     tool: &str,
     args: &Value,
 ) -> UaResult<RequestState> {
+    request_with_options(tx, cfg, caller, tool, args, false)
+}
+
+/// Like [`request`], stamping the caller's verified session anchor onto a
+/// newly parked pending row **only** when `reusable_eligible` is `true`
+/// (`approval_tools`-gated, non-policy-gated, compiled opt-in tool).
+pub fn request_with_options(
+    tx: &mut WriteTx<'_>,
+    cfg: &Config,
+    caller: &Caller,
+    tool: &str,
+    args: &Value,
+    reusable_eligible: bool,
+) -> UaResult<RequestState> {
     require_org(tx, &caller.org_id)?;
     let (kind, id) = requester_pair(tx, caller)?;
     if let Some(state) = peek(tx, cfg, &caller.org_id, (&caller.label, kind, id.as_deref()), tool, args)? {
         return Ok(state);
     }
     let now = ua_core::time::now();
-    let approval_id = park(tx, caller, tool, &canonical_payload(args), &now, None)?;
+    let session_anchor = reusable_eligible.then(current_verified_session_anchor).flatten();
+    let approval_id = park(
+        tx,
+        caller,
+        tool,
+        &canonical_payload(args),
+        &now,
+        None,
+        reusable_eligible,
+        session_anchor.as_deref(),
+    )?;
     Ok(RequestState::Pending { approval_id })
 }
 
@@ -996,6 +1169,30 @@ pub struct ResolveArgs {
     /// Ignored when the caller is verified; the verified identity is used.
     pub resolved_by: Option<String>,
     pub reason: Option<String>,
+    /// Optional pass scope when `decision == "approve"`: `"once"` (default) or
+    /// `"session"` (reusable pass bound to the requester's verified session
+    /// anchor; requires `approval_reusable_passes_enabled`, tool in the compiled
+    /// eligible set and org allow-list, and an independent approver). `repo`
+    /// and `session_and_repo` are refused in Slice 1.
+    #[serde(default)]
+    pub pass_scope: Option<String>,
+    /// Optional duration in seconds for a reusable pass (`1..=min(approval_pass_ttl_hours, approval_reusable_pass_max_hours, 24h)`).
+    #[serde(default)]
+    pub pass_duration_secs: Option<i64>,
+    /// Optional maximum uses for a reusable pass (`>= 1`; defaults to
+    /// `approval_reusable_pass_default_max_uses`).
+    #[serde(default)]
+    pub pass_max_uses: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RevokePassArgs {
+    /// Reusable approval pass id to revoke immediately.
+    pub pass_id: i64,
+    /// Optional audit reason recorded on the pass and ledger event.
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 fn list_pending(ctx: &ToolCtx, args: PendingArgs) -> UaResult<Value> {
@@ -1030,23 +1227,39 @@ fn list_pending(ctx: &ToolCtx, args: PendingArgs) -> UaResult<Value> {
             params![tool_filter, org],
             |r| r.get(0),
         )?;
+        let mut approved_one_shot = Vec::with_capacity(approved.len());
+        let mut upgraded_count = 0usize;
+        for a in approved {
+            if ua_store::approvals::has_reusable_pass_for_approval(c, &org, a.id)? {
+                upgraded_count += 1;
+            } else {
+                approved_one_shot.push(a);
+            }
+        }
         let (mut live, mut expired): (Vec<_>, Vec<_>) =
-            approved.into_iter().partition(|a| !pass_expired(&cfg, a.resolved_at.as_deref()));
+            approved_one_shot.into_iter().partition(|a| !pass_expired(&cfg, a.resolved_at.as_deref()));
         for a in live.iter_mut().chain(expired.iter_mut()) {
             a.expires_at = pass_expires_at(&cfg, a.resolved_at.as_deref());
         }
         // Approved rows past the scan are old, so expired.
-        let expired_total = usize::try_from(approved_total).unwrap_or(0).saturating_sub(live.len());
+        let expired_total = usize::try_from(approved_total)
+            .unwrap_or(0)
+            .saturating_sub(upgraded_count)
+            .saturating_sub(live.len());
         live.truncate(limit);
         if args.newest_expired && expired.len() > limit {
             expired.drain(..expired.len() - limit);
         } else {
             expired.truncate(limit);
         }
+        let now = ua_core::time::now();
+        let reusable_passes =
+            ua_store::approvals::list_active_passes(c, &org, tool_filter.as_deref(), &now, limit as i64)?;
         let mut out = json!({
             "pending": pending,
             "approved_unconsumed": live,
             "expired_passes": expired,
+            "reusable_passes": reusable_passes,
             "gated_tools": cfg.approval_tools,
             "pass_ttl_hours": cfg.approval_pass_ttl_hours,
         });
@@ -1124,21 +1337,21 @@ fn approval_roles_of(c: &rusqlite::Connection, org: &str) -> UaResult<Vec<String
 /// organization: a verified session with a user principal whose live
 /// membership there is active and holds a role in that organization's
 /// configured approver roles (`approval_roles`, default `[org_owner]`).
-fn approver_refusal(
+fn approver_refusal_for_org(
     c: &rusqlite::Connection,
-    row: &ApprovalRow,
+    org_id: &str,
     caller: &Caller,
 ) -> UaResult<Option<UaError>> {
-    if caller.org_id != row.org_id {
+    if caller.org_id != org_id {
         return Ok(Some(UaError::denied(
             "org_mismatch",
             format!(
-                "refusing to decide an approval of organization {:?} as a caller in {:?}",
-                row.org_id, caller.org_id
+                "refusing to decide an approval of organization {org_id:?} as a caller in {:?}",
+                caller.org_id
             ),
         )));
     }
-    if row.org_id == ua_core::DEFAULT_ORG {
+    if org_id == ua_core::DEFAULT_ORG {
         if ua_org::authz::human(caller) {
             return Ok(None);
         }
@@ -1171,7 +1384,7 @@ fn approver_refusal(
             format!("organization {:?} is suspended; no member may decide its approvals", caller.org_id),
         )));
     }
-    let roles = approval_roles_of(c, &row.org_id)?;
+    let roles = approval_roles_of(c, org_id)?;
     if roles.iter().any(|r| r == m.role.as_str()) {
         return Ok(None);
     }
@@ -1183,6 +1396,14 @@ fn approver_refusal(
             m.role.as_str()
         ),
     )))
+}
+
+fn approver_refusal(
+    c: &rusqlite::Connection,
+    row: &ApprovalRow,
+    caller: &Caller,
+) -> UaResult<Option<UaError>> {
+    approver_refusal_for_org(c, &row.org_id, caller)
 }
 
 /// Whether `caller` is the verified `org_owner` of the non-default
@@ -1222,8 +1443,35 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
                 format!("resolved_by {claimed:?} does not match the caller {resolver:?}"),
             ));
         }
+        let want_reusable_scope: Option<&str> = match args.pass_scope.as_deref().map(str::trim) {
+            None | Some("") | Some("once") => {
+                if args.pass_duration_secs.is_some() || args.pass_max_uses.is_some() {
+                    return Err(UaError::invalid(
+                        "pass_duration_secs and pass_max_uses require pass_scope = \"session\"",
+                    ));
+                }
+                None
+            }
+            Some("session") => {
+                if args.decision != "approve" {
+                    return Err(UaError::invalid("pass_scope is only valid when decision is \"approve\""));
+                }
+                Some("session")
+            }
+            Some("repo") | Some("session_and_repo") => {
+                return Err(UaError::invalid(
+                    "only pass_scope = \"session\" is supported in Slice 1 (`repo` and `session_and_repo` are not enabled)",
+                ));
+            }
+            Some(other) => {
+                return Err(UaError::invalid(format!(
+                    "pass_scope must be \"once\" or \"session\", not {other:?}"
+                )));
+            }
+        };
         let now = ua_core::time::now();
         let mut self_approved = false;
+        let mut reusable_spec: Option<(String, String, String, String, i64)> = None;
         let new_status = match args.decision.as_str() {
             "approve" => {
                 if row.status != "pending" {
@@ -1236,9 +1484,17 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
                 // requesting agent's label never approves its request - except
                 // the organization's own org_owner inside its organization
                 // (owner decision 2026-12-16), recorded as self_approved.
+                // Reusable passes NEVER permit self-grant, even for non-default
+                // org_owner (`docs/approvals.md` §2.3, `#3185` Slice 1).
                 let requester = is_requester(tx, &row, &caller)?
                     || row.requested_by.as_deref() == Some(caller.label.as_str());
                 if requester {
+                    if want_reusable_scope.is_some() {
+                        return Err(UaError::denied(
+                            "self_approval",
+                            "a reusable approval pass cannot be self-granted; an independent approver is required",
+                        ));
+                    }
                     if is_org_owner_of(tx, &caller, &row.org_id)? {
                         self_approved = true;
                     } else {
@@ -1247,6 +1503,89 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
                             "the approver must differ from the requester",
                         ));
                     }
+                }
+                if let Some(_scope) = want_reusable_scope {
+                    if !cfg.approval_reusable_passes_enabled {
+                        return Err(UaError::denied(
+                            "reusable_passes_disabled",
+                            "reusable approval passes are disabled in hub configuration (approval_reusable_passes_enabled = false)",
+                        ));
+                    }
+                    if !ua_store::approvals::is_reusable_pass_eligible_tool(&row.tool) {
+                        return Err(UaError::denied(
+                            "tool_not_reusable_eligible",
+                            format!("tool {:?} is not eligible for reusable approval passes", row.tool),
+                        ));
+                    }
+                    let org_tools = ua_store::org::OrgRead::approval_reusable_pass_tools(
+                        &mut ua_store::org::SqliteOrg::new(tx),
+                        &row.org_id,
+                    )?;
+                    if !org_tools.iter().any(|t| t == &row.tool) {
+                        return Err(UaError::denied(
+                            "tool_not_in_org_allowlist",
+                            format!(
+                                "tool {:?} is not enabled in this organization's approval_reusable_pass_tools allow-list",
+                                row.tool
+                            ),
+                        ));
+                    }
+                    let (Some(rk), Some(rid)) =
+                        (row.requested_by_kind.clone(), row.requested_by_id.clone())
+                    else {
+                        return Err(UaError::denied(
+                            "reusable_pass_requester_unbound",
+                            "a reusable pass requires a verified requester principal (kind, id)",
+                        ));
+                    };
+                    let Some(anchor) = ua_store::approvals::requested_session_anchor(tx, &row.org_id, row.id)?
+                    else {
+                        return Err(UaError::denied(
+                            "reusable_pass_session_unbound",
+                            "this approval request has no server-verified session anchor (`cred:` or `mcp:`); only a one-shot pass can be granted",
+                        ));
+                    };
+                    let max_hours = cfg
+                        .approval_pass_ttl_hours
+                        .min(cfg.approval_reusable_pass_max_hours)
+                        .min(ua_store::approvals::REUSABLE_PASS_HARD_MAX_HOURS);
+                    if !max_hours.is_finite() || max_hours <= 0.0 {
+                        return Err(UaError::invalid(
+                            "hub reusable pass TTL ceiling is non-positive",
+                        ));
+                    }
+                    let max_secs = (max_hours * 3600.0).floor() as i64;
+                    let duration_secs = match args.pass_duration_secs {
+                        Some(d) if d < 1 => {
+                            return Err(UaError::invalid("pass_duration_secs must be at least 1"));
+                        }
+                        Some(d) if d > max_secs => {
+                            return Err(UaError::invalid(format!(
+                                "pass_duration_secs ({d}) exceeds the hub ceiling ({max_secs}s)"
+                            )));
+                        }
+                        Some(d) => d,
+                        None => max_secs,
+                    };
+                    let max_uses = match args.pass_max_uses {
+                        Some(m) if m < 1 => {
+                            return Err(UaError::invalid("pass_max_uses must be at least 1"));
+                        }
+                        Some(m) if m > ua_store::approvals::REUSABLE_PASS_HARD_MAX_USES => {
+                            return Err(UaError::invalid(format!(
+                                "pass_max_uses ({m}) exceeds the hard ceiling ({})",
+                                ua_store::approvals::REUSABLE_PASS_HARD_MAX_USES
+                            )));
+                        }
+                        Some(m) => m,
+                        None => i64::from(cfg.approval_reusable_pass_default_max_uses.max(1))
+                            .min(ua_store::approvals::REUSABLE_PASS_HARD_MAX_USES),
+                    };
+                    let expires_at = ua_core::time::parse_ts(&now)
+                        .and_then(|t| t.checked_add(jiff::SignedDuration::from_secs(duration_secs)).ok())
+                        .map(ua_core::time::format_ts)
+                        .ok_or_else(|| UaError::internal("failed to compute reusable pass expiry"))?;
+                    reusable_spec = Some((rk, rid, anchor, expires_at, max_uses));
                 }
                 if row.tool == crate::families::deliverables::RELEASE_TOOL {
                     crate::families::deliverables::require_independent_approver(
@@ -1323,6 +1662,19 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
              resolved_transport = ?6, resolved_by_kind = ?8, resolved_by_id = ?9 WHERE org_id = ?7 AND id = ?1",
             params![row.id, new_status, args.reason, resolver, now, transport, row.org_id, kind, id],
         )?;
+        if new_status == "revoked" {
+            for pass in ua_store::approvals::find_active_passes_for_approval(tx, &row.org_id, row.id)? {
+                ua_store::approvals::revoke_pass(
+                    tx,
+                    &pass,
+                    &resolver,
+                    kind,
+                    id,
+                    &now,
+                    args.reason.as_deref(),
+                )?;
+            }
+        }
         if row.tool == crate::families::relay::TOOL {
             // The relay keeps a message's text in its approval only while
             // the approval is pending, and drops a withdrawn draft's text.
@@ -1359,7 +1711,66 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
             tx,
             EventInput::new(&row.org_id, "agent.approval.resolved", event).by(&caller.label),
         )?;
-        Ok(json!({ "ok": true, "approval": get(tx, &row.org_id, row.id)? }))
+        let reusable_pass = if let Some((rk, rid, anchor, expires_at, max_uses)) = reusable_spec {
+            let req_label = row.requested_by.as_deref().unwrap_or_default();
+            Some(ua_store::approvals::insert_pass(
+                tx,
+                &ua_store::approvals::NewApprovalPass {
+                    org_id: &row.org_id,
+                    source_approval_id: row.id,
+                    tool: &row.tool,
+                    requester_kind: &rk,
+                    requester_id: &rid,
+                    requester_label: req_label,
+                    scope_kind: "session",
+                    scope_session_key: Some(&anchor),
+                    scope_repo: None,
+                    max_uses,
+                    created_at: &now,
+                    expires_at: &expires_at,
+                    approved_by: &resolver,
+                    approved_by_kind: kind,
+                    approved_by_id: id,
+                    approved_transport: &transport,
+                    reason: args.reason.as_deref(),
+                },
+            )?)
+        } else {
+            None
+        };
+        let mut out = json!({ "ok": true, "approval": get(tx, &row.org_id, row.id)? });
+        if let Some(pass) = reusable_pass {
+            out["reusable_pass"] = json!(pass);
+        }
+        Ok(out)
+    })
+}
+
+fn revoke_pass_tool(ctx: &ToolCtx, args: RevokePassArgs) -> UaResult<Value> {
+    let caller = ctx.caller.clone();
+    ctx.hub.db().write(|tx| {
+        let Some(pass) = ua_store::approvals::get_pass(tx, &caller.org_id, args.pass_id)? else {
+            return Err(UaError::not_found(format!("approval pass {}", args.pass_id)));
+        };
+        let (caller_kind, caller_id) = requester_pair(tx, &caller)?;
+        let is_pass_requester = caller_kind == Some(pass.requester_kind.as_str())
+            && caller_id.as_deref() == Some(pass.requester_id.as_str());
+        if !is_pass_requester && let Some(err) = approver_refusal_for_org(tx, &pass.org_id, &caller)? {
+            return Err(err);
+        }
+        let now = ua_core::time::now();
+        let (by_kind, by_id) =
+            if caller_id.is_some() { (caller_kind, caller_id.as_deref()) } else { (None, None) };
+        let revoked = ua_store::approvals::revoke_pass(
+            tx,
+            &pass,
+            &caller.label,
+            by_kind,
+            by_id,
+            &now,
+            args.reason.as_deref(),
+        )?;
+        Ok(json!({ "ok": true, "reusable_pass": revoked }))
     })
 }
 
@@ -1367,7 +1778,8 @@ pub fn register(r: &mut Registry) {
     r.add(
         tool(
             "approval_pending",
-            "List queued approval requests oldest-first, split into pending, live one-shot passes and expired passes.",
+            "List queued approval requests oldest-first, split into pending, live one-shot passes, \
+             expired passes and active reusable passes.",
             |ctx: ToolCtx, a: PendingArgs| blocking(move || list_pending(&ctx, a)),
         )
         .family("approvals")
@@ -1379,9 +1791,24 @@ pub fn register(r: &mut Registry) {
             "Approve, deny or revoke one approval. In `default` approve needs a verified human \
              approver different from the requester. In another organization approve needs a verified \
              person session whose active membership role is in the organization's configured \
-             approver roles (default org_owner); an org_owner may resolve its own request there \
-             (recorded self_approved: true).",
+             approver roles (default org_owner); an org_owner may resolve its own one-shot request \
+             there (recorded self_approved: true). Optional pass_scope=\"session\" (with \
+             pass_duration_secs and pass_max_uses) grants a scoped reusable pass for an \
+             approval_tools-gated opt-in allow-listed tool when enabled and approved by an \
+             independent approver; unlike a one-shot approval, a reusable pass matches \
+             (organization, tool, requester, session) and covers any arguments to that tool \
+             (not bound to the original request's payload).",
             |ctx: ToolCtx, a: ResolveArgs| blocking(move || resolve(&ctx, a)),
+        )
+        .family("approvals"),
+    );
+    r.add(
+        tool(
+            "approval_pass_revoke",
+            "Immediately revoke an active reusable approval pass in the caller's organization. \
+             May be called by an authorized approver or by the pass's own requester. Appends an \
+             agent.approval.pass_revoked ledger event.",
+            |ctx: ToolCtx, a: RevokePassArgs| blocking(move || revoke_pass_tool(&ctx, a)),
         )
         .family("approvals"),
     );

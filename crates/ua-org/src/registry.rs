@@ -586,6 +586,8 @@ pub struct OrgSettings {
     pub steering_halt_mode: String,
     /// Hourly circuit breaker cap on non-warn halt attempts (1..=20; default 3).
     pub steering_max_halts_per_hour: i64,
+    /// Per-org opt-in allow-list of tools eligible for reusable approval passes (`#3185`; default `[]`).
+    pub approval_reusable_pass_tools: Vec<String>,
 }
 
 /// Input for [`update_settings`]. A `None` field leaves that setting as it is.
@@ -604,6 +606,29 @@ pub struct UpdateOrgSettings {
     pub steering_duplicate_claim_guard: Option<bool>,
     pub steering_halt_mode: Option<String>,
     pub steering_max_halts_per_hour: Option<i64>,
+    pub approval_reusable_pass_tools: Option<Vec<String>>,
+}
+
+/// Validate and canonicalize an organization's reusable approval pass tool
+/// allow-list: every tool must belong to the compiled low-risk opt-in set
+/// (`ua_store::approvals::REUSABLE_PASS_ELIGIBLE_TOOLS`), deduplicated and sorted.
+pub fn validate_reusable_pass_tools(tools: &[String]) -> UaResult<Vec<String>> {
+    let mut chosen: Vec<String> = Vec::new();
+    for raw in tools {
+        let name = raw.trim();
+        if !ua_store::approvals::REUSABLE_PASS_ELIGIBLE_TOOLS.contains(&name) {
+            return Err(UaError::invalid(format!(
+                "approval_reusable_pass_tools: tool {raw:?} is not eligible for reusable passes; \
+                 allowed tools: {}",
+                ua_store::approvals::REUSABLE_PASS_ELIGIBLE_TOOLS.join(", ")
+            )));
+        }
+        if !chosen.iter().any(|t| t == name) {
+            chosen.push(name.to_string());
+        }
+    }
+    chosen.sort();
+    Ok(chosen)
 }
 
 /// Validate and canonicalize an organization's approver roles: at least one,
@@ -650,10 +675,12 @@ pub fn update_settings(
         && input.steering_duplicate_claim_guard.is_none()
         && input.steering_halt_mode.is_none()
         && input.steering_max_halts_per_hour.is_none()
+        && input.approval_reusable_pass_tools.is_none()
     {
         return Err(UaError::invalid(
-            "nothing to update: pass allow_remote_embedder, approval_roles, kg_model_extraction, \
-             kg_accept_threshold, or a steering_* setting",
+            "nothing to update: pass allow_remote_embedder, approval_roles, \
+             approval_reusable_pass_tools, kg_model_extraction, kg_accept_threshold, \
+             or a steering_* setting",
         ));
     }
     if let Some(t) = input.kg_accept_threshold
@@ -718,6 +745,7 @@ pub fn update_settings(
     };
     let old_embedder = repo.allow_remote_embedder(org_id)?;
     let old_roles = repo.approval_roles(org_id)?;
+    let old_reusable_tools = repo.approval_reusable_pass_tools(org_id)?;
     let old_kg_extract = repo.kg_model_extraction(org_id)?;
     let old_kg_threshold = repo.kg_accept_threshold(org_id)?;
     let old_steering = repo.steering_settings(org_id)?;
@@ -725,6 +753,10 @@ pub fn update_settings(
     let new_roles = match input.approval_roles {
         Some(roles) => validate_approver_roles(&roles)?,
         None => old_roles.clone(),
+    };
+    let new_reusable_tools = match input.approval_reusable_pass_tools {
+        Some(tools) => validate_reusable_pass_tools(&tools)?,
+        None => old_reusable_tools.clone(),
     };
     let new_kg_extract = input.kg_model_extraction.unwrap_or(old_kg_extract);
     let new_kg_threshold = input.kg_accept_threshold.or(old_kg_threshold);
@@ -745,6 +777,7 @@ pub fn update_settings(
     };
     if old_embedder == new_embedder
         && old_roles == new_roles
+        && old_reusable_tools == new_reusable_tools
         && old_kg_extract == new_kg_extract
         && old_kg_threshold == new_kg_threshold
         && old_steering == new_steering
@@ -765,6 +798,7 @@ pub fn update_settings(
                 steering_duplicate_claim_guard: old_steering.duplicate_claim_guard,
                 steering_halt_mode: old_steering.halt_mode.as_str().to_string(),
                 steering_max_halts_per_hour: old_steering.max_halts_per_hour,
+                approval_reusable_pass_tools: old_reusable_tools,
             },
         });
     }
@@ -773,6 +807,9 @@ pub fn update_settings(
     }
     if old_roles != new_roles {
         repo.set_approval_roles(org_id, &new_roles)?;
+    }
+    if old_reusable_tools != new_reusable_tools {
+        repo.set_approval_reusable_pass_tools(org_id, &new_reusable_tools)?;
     }
     if old_kg_extract != new_kg_extract {
         repo.set_kg_model_extraction(org_id, new_kg_extract)?;
@@ -801,6 +838,7 @@ pub fn update_settings(
             "steering_duplicate_claim_guard": { "old": old_steering.duplicate_claim_guard, "new": new_steering.duplicate_claim_guard },
             "steering_halt_mode": { "old": old_steering.halt_mode.as_str(), "new": new_steering.halt_mode.as_str() },
             "steering_max_halts_per_hour": { "old": old_steering.max_halts_per_hour, "new": new_steering.max_halts_per_hour },
+            "approval_reusable_pass_tools": { "old": old_reusable_tools, "new": new_reusable_tools },
         }),
         actor,
     )?;
@@ -820,6 +858,7 @@ pub fn update_settings(
             steering_duplicate_claim_guard: new_steering.duplicate_claim_guard,
             steering_halt_mode: new_steering.halt_mode.as_str().to_string(),
             steering_max_halts_per_hour: new_steering.max_halts_per_hour,
+            approval_reusable_pass_tools: new_reusable_tools,
         },
     })
 }

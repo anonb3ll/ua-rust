@@ -65,7 +65,8 @@ pub fn register(r: &mut Registry) {
              idempotency_key?), list (task_id) or get (comment_id). There is no update or delete.",
             |ctx: ToolCtx, a: CommentArgs| async move { comment(ctx, a).await },
         )
-        .family("tasks"),
+        .family("tasks")
+        .reusable_pass_allowed(),
     );
 }
 

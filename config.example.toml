@@ -124,6 +124,13 @@ node_max_per_agent = 8
 approval_tools = ["git_merge_task"]
 # Hours an approved, unconsumed one-shot pass stays valid.
 # approval_pass_ttl_hours = 24.0
+# Opt-in switch for session-scoped reusable approval passes (docs/approvals.md).
+# Off by default; each organization also starts with an empty tool allow-list.
+# approval_reusable_passes_enabled = false
+# Maximum duration in hours for a reusable pass (hard ceiling 8.0).
+# approval_reusable_pass_max_hours = 8.0
+# Default maximum uses for a reusable pass when not specified at approval time (hard ceiling 100).
+# approval_reusable_pass_default_max_uses = 10
 # YAML policy rules file (docs/policy.md).
 # policy_file = "~/.ua-rust/policy.yaml"
 # Agents revoked from every always-gated (prod) action.

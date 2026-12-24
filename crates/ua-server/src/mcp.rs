@@ -229,6 +229,23 @@ impl UaMcp {
             .map_err(ua_error_to_mcp)
     }
 
+    /// The server-verified session anchor (`cred:<id>` or `mcp:<sid>`) carried
+    /// by this HTTP MCP request. Never populated for stdio (`fixed_caller`) or
+    /// unverified callers.
+    fn session_anchor(&self, ctx: &RequestContext<RoleServer>) -> Option<String> {
+        if self.fixed_caller.is_some() {
+            return None;
+        }
+        let parts = ctx.extensions.get::<axum::http::request::Parts>()?;
+        if let Some(a) = parts.extensions.get::<VerifiedMcpSessionAnchor>() {
+            return Some(a.0.clone());
+        }
+        parts
+            .extensions
+            .get::<AuthIdentity>()
+            .and_then(|id| id.grant.as_ref().map(|g| format!("cred:{}", g.credential_id)))
+    }
+
     /// Invoke one governed registry tool under this request's caller and grant.
     async fn invoke(
         &self,
@@ -240,8 +257,10 @@ impl UaMcp {
         let (registry, hub, name) = (self.state.registry.clone(), self.state.hub.clone(), tool.to_string());
         // Its own tracked task: a shutdown waits for the call to finish (up
         // to its grace period) even if the session awaiting it is dropped.
-        let call =
-            grant::scope(self.grant(ctx), async move { registry.call(&hub, &caller, &name, args).await });
+        let call = ua_tools::approvals::with_verified_session_anchor(
+            self.session_anchor(ctx),
+            grant::scope(self.grant(ctx), async move { registry.call(&hub, &caller, &name, args).await }),
+        );
         let span = tracing::Span::current();
         #[cfg(feature = "otel")]
         let span = if ua_tools::telemetry::active() {
@@ -662,7 +681,7 @@ fn session_not_found_response() -> Response {
 /// digest for [`McpSessionRegistry`]'s `SessionStore` callbacks.
 async fn guard_mcp_session(
     State(registry): State<Arc<McpSessionRegistry>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     let identity = req
@@ -698,7 +717,17 @@ async fn guard_mcp_session(
     }
 
     let method = req.method().clone();
-    let resp = registry.scope_caller(owner.clone(), next.run(req)).await;
+    let mcp_anchor = identity.grant.as_ref().map(|g| format!("cred:{}", g.credential_id)).or_else(|| {
+        if identity.verified { req_sid.as_deref().map(ua_store::approvals::mcp_session_anchor) } else { None }
+    });
+    if let Some(ref anchor) = mcp_anchor {
+        req.extensions_mut().insert(VerifiedMcpSessionAnchor(anchor.clone()));
+    }
+    let resp = ua_tools::approvals::with_verified_session_anchor(
+        mcp_anchor,
+        registry.scope_caller(owner.clone(), next.run(req)),
+    )
+    .await;
 
     if let Some(resp_sid) = resp
         .headers()
@@ -719,6 +748,12 @@ async fn guard_mcp_session(
 
     resp
 }
+
+/// Server-verified session anchor attached to HTTP request extensions by
+/// [`guard_mcp_session`] so [`UaMcp::invoke`] can re-scope it across `rmcp`
+/// and `state.calls.spawn` task boundaries (`docs/approvals.md` §2.2, `#3185`).
+#[derive(Clone, Debug)]
+struct VerifiedMcpSessionAnchor(String);
 
 /// The Streamable HTTP service mounted at `/mcp`.
 pub fn http_service(state: AppState, ct: CancellationToken) -> Router {

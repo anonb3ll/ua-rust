@@ -880,8 +880,14 @@ async fn approval_request(
     // secret value is not parked in the approvals table.
     // A consolidated tool's action is requested under the name its gate binds
     // (the standalone tool, or `tool:action`), as the call itself would park it.
-    let (tool, payload) = match state.registry.approval_request(&state.hub, &caller, &tool, payload).await {
-        Ok(ApprovalRequest::Payload { tool, payload }) => (tool, payload),
+    let (tool, payload, reusable_eligible) = match state
+        .registry
+        .approval_request(&state.hub, &caller, &tool, payload)
+        .await
+    {
+        Ok(ApprovalRequest::Payload { tool, payload, reusable_eligible }) => {
+            (tool, payload, reusable_eligible)
+        }
         Err(e) if e.reason_code() == Some("secret_args_unprojected") => {
             return (
                 StatusCode::CONFLICT,
@@ -939,7 +945,14 @@ async fn approval_request(
                 return Ok(RequestOutcome::TooMany(Cap::Hourly));
             }
             // Never consumes a pass: this route runs nothing.
-            Ok(RequestOutcome::Recorded(approvals::request(tx, cfg, &c, &t, &p)?))
+            Ok(RequestOutcome::Recorded(approvals::request_with_options(
+                tx,
+                cfg,
+                &c,
+                &t,
+                &p,
+                reusable_eligible,
+            )?))
         })
         .await;
     let (status, approval_id, decision, reason) = match res {

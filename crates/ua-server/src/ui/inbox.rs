@@ -63,6 +63,37 @@ impl ApprovalView {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ReusablePassView {
+    pub id: i64,
+    pub source_approval_id: i64,
+    pub tool: String,
+    pub requester_label: String,
+    pub scope_kind: String,
+    pub use_count: i64,
+    pub max_uses: i64,
+    pub approved_by: String,
+    pub approved_transport: String,
+    pub expires_at: String,
+}
+
+impl ReusablePassView {
+    fn from(v: &Value) -> Self {
+        Self {
+            id: super::int(v, "id"),
+            source_approval_id: super::int(v, "source_approval_id"),
+            tool: text(v, "tool"),
+            requester_label: text(v, "requester_label"),
+            scope_kind: text(v, "scope_kind"),
+            use_count: super::int(v, "use_count"),
+            max_uses: super::int(v, "max_uses"),
+            approved_by: text(v, "approved_by"),
+            approved_transport: text(v, "approved_transport"),
+            expires_at: text(v, "expires_at"),
+        }
+    }
+}
+
 const INBOX_PENDING_LIMIT: usize = 100;
 
 pub struct Queue {
@@ -72,6 +103,7 @@ pub struct Queue {
     pub pending_attestation: Option<super::computations::InboxAttestation>,
     pub can_verify: bool,
     pub live: Vec<ApprovalView>,
+    pub reusable_passes: Vec<ReusablePassView>,
     pub expired: Vec<ApprovalView>,
     pub gated_tools: Vec<String>,
     pub ttl_hours: String,
@@ -102,12 +134,15 @@ async fn build(ui: &Ui, error: Option<String>) -> InboxPage {
             let pending_attestation =
                 super::computations::latest_for_metric(ui, "approval_queue_pending").await;
             let can_verify = ui.may("computation_verify");
+            let reusable_passes =
+                list(&v, "reusable_passes").iter().map(ReusablePassView::from).collect::<Vec<_>>();
             Ok(Queue {
                 pending,
                 pending_count,
                 pending_attestation,
                 can_verify,
                 live: rows("approved_unconsumed"),
+                reusable_passes,
                 expired,
                 gated_tools: list(&v, "gated_tools")
                     .iter()
@@ -207,6 +242,23 @@ pub async fn resolve(ui: Ui, Path(id): Path<i64>, Form(f): Form<ResolveForm>) ->
     }
     match outcome("approval_resolve", ui.call("approval_resolve", args).await) {
         Outcome::Done(_) => redirect("/ui/inbox", flash, None),
+        Outcome::Parked(a) => redirect("/ui/inbox", "parked", Some(a)),
+        Outcome::Failed(status, msg) => render(status, build(&ui, Some(msg)).await),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RevokePassForm {
+    pub reason: Option<String>,
+}
+
+pub async fn revoke_pass(ui: Ui, Path(id): Path<i64>, Form(f): Form<RevokePassForm>) -> Response {
+    let mut args = json!({ "pass_id": id });
+    if let Some(r) = non_empty(&f.reason) {
+        args["reason"] = json!(r);
+    }
+    match outcome("approval_pass_revoke", ui.call("approval_pass_revoke", args).await) {
+        Outcome::Done(_) => redirect("/ui/inbox", "pass_revoked", None),
         Outcome::Parked(a) => redirect("/ui/inbox", "parked", Some(a)),
         Outcome::Failed(status, msg) => render(status, build(&ui, Some(msg)).await),
     }

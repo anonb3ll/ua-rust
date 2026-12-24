@@ -142,6 +142,17 @@ pub const ORG_STEERING_HALT_PART: SchemaPart = SchemaPart {
           CHECK (steering_max_halts_per_hour >= 1 AND steering_max_halts_per_hour <= 20);",
 };
 
+/// `organization.v4.approval_reusable_passes` (`docs/approvals.md` §2.3,
+/// task #3185 Slice 1): per-organization opt-in allow-list of tools eligible
+/// for session-scoped reusable approval passes. Defaults to `'[]'` (empty);
+/// managed by `org_owner` via human-approved `org_settings_update` and bounded
+/// to the compiled low-risk opt-in tool set.
+pub const ORG_APPROVAL_REUSABLE_PASSES_PART: SchemaPart = SchemaPart {
+    name: "organization.v4.approval_reusable_passes",
+    sql: "ALTER TABLE orgs ADD COLUMN approval_reusable_pass_tools TEXT NOT NULL DEFAULT '[]' \
+          CHECK (json_valid(approval_reusable_pass_tools) AND json_type(approval_reusable_pass_tools) = 'array');",
+};
+
 /// The name of [`PEOPLE_PART`].
 pub const PEOPLE_PART_NAME: &str = "organization.v2.people";
 

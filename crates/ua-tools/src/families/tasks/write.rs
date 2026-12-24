@@ -128,7 +128,8 @@ pub fn register(r: &mut Registry) {
             |ctx: ToolCtx, a: AddArgs| async move { add(ctx, a).await },
         )
         .family("tasks")
-        .idempotency_arg("idempotency_key"),
+        .idempotency_arg("idempotency_key")
+        .reusable_pass_allowed(),
     );
     r.add(
         tool(
