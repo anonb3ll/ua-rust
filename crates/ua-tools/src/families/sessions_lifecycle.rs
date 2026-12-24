@@ -292,7 +292,7 @@ fn build_packet_base(conn: &Connection, a: &PacketArgs, ctx: &ToolCtx) -> UaResu
     };
 
     // Only the reader's organization's mail.
-    let prior_handoff: Value = match task_id.filter(|_| !ua_org::authz::ordinary_person(&ctx.caller)) {
+    let mut prior_handoff: Value = match task_id.filter(|_| !ua_org::authz::ordinary_person(&ctx.caller)) {
         Some(t) => conn
             .query_row(
                 &format!(
@@ -330,6 +330,18 @@ fn build_packet_base(conn: &Connection, a: &PacketArgs, ctx: &ToolCtx) -> UaResu
             .unwrap_or(Value::Null),
         None => Value::Null,
     };
+    if let (Some(reader), Some(mid)) = (who, prior_handoff["message_id"].as_str())
+        && let Some(binding_id) = super::continuity::visible_for_message_reader(
+            conn,
+            &ctx.caller.org_id,
+            reader,
+            ctx.caller.actor_agent_id(reader),
+            own_session,
+            mid,
+        )?
+    {
+        prior_handoff["handoff_binding"] = json!(binding_id);
+    }
 
     // The note follows the recovery tool's visibility rules. An inaccessible
     // or missing note leaves the section null.

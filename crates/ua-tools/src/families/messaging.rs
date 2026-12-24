@@ -519,6 +519,10 @@ struct Viewer {
     /// I7a, condition D1): the caller's own, beside its verified label only;
     /// both `None` (not recorded) for an unverified or in-process sender.
     sender_pair: (Option<&'static str>, Option<String>),
+    /// Verified agent principal id of the reader (only when `PrincipalKind::Agent`
+    /// matches the reader's verified label), used to verify `message_index.recipient_id`
+    /// when showing a bound handoff id.
+    agent_principal_id: Option<String>,
 }
 
 impl Viewer {
@@ -536,8 +540,11 @@ impl Viewer {
             Some((kind, id)) => (kind, id.map(str::to_string)),
             None => (None, None),
         };
+        let agent_principal_id =
+            identity.as_deref().and_then(|i| ctx.caller.actor_agent_id(i)).map(str::to_string);
         Ok(Self {
             sender_pair,
+            agent_principal_id,
             identity,
             unrestricted,
             own_local,
@@ -1698,6 +1705,29 @@ fn list_messages(conn: &Connection, v: &Viewer, q: ListArgs, mark: bool) -> UaRe
         json!({ "messages": [], "total": 0, "count": count_rows(conn, &filters)? })
     } else {
         let mut rows = query_rows(conn, &filters, q.limit.unwrap_or(50))?;
+        if let Some(reader) = v.identity.as_deref() {
+            for row in rows.iter_mut() {
+                if row["act"].as_str() != Some("handoff") {
+                    continue;
+                }
+                let Some(mid) = row["message_id"].as_str() else { continue };
+                if !continuity::same_label(row["to_agent"].as_str(), reader)
+                    || continuity::same_label(row["from_agent"].as_str(), reader)
+                {
+                    continue;
+                }
+                if let Some(binding_id) = continuity::visible_for_message_reader(
+                    conn,
+                    &v.org,
+                    reader,
+                    v.agent_principal_id.as_deref(),
+                    sid.as_deref(),
+                    mid,
+                )? {
+                    row["handoff_binding"] = json!(binding_id);
+                }
+            }
+        }
         let mut marked = 0;
         if mark
             && !board
@@ -1943,6 +1973,7 @@ pub(crate) fn send_system(
         humans: Vec::new(),
         org: org.into(),
         sender_pair: (None, None),
+        agent_principal_id: None,
     };
     send(
         tx,

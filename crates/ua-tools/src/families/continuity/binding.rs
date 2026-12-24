@@ -201,6 +201,55 @@ fn record(
     store::record(tx, org, by, json!({ "kind": kind, "state": state, "binding_id": binding_id }))
 }
 
+// --- read on the bound message ------------------------------------------------------
+
+/// The current valid (unreleased, non-superseded) handoff binding id for
+/// `message_id`, if and only if the verified `reader` is the exact recipient
+/// allowed to cite it (matching [`cite_in_tx`]'s recipient, session,
+/// non-sender, non-producer, and organization checks; task #3222). Returns
+/// `Ok(None)` for every other caller or state so non-recipients see no
+/// difference before and after a seal.
+pub(crate) fn visible_for_message_reader(
+    conn: &Connection,
+    org: &str,
+    reader: &str,
+    reader_principal_id: Option<&str>,
+    reader_session: Option<&str>,
+    message_id: &str,
+) -> UaResult<Option<String>> {
+    let Some((binding_id, revision_id)) = store::valid_binding_for_message(conn, org, message_id)? else {
+        return Ok(None);
+    };
+    let Some(msg) = store::message_facts(conn, org, message_id)? else {
+        return Ok(None);
+    };
+    if msg.act != "handoff"
+        || !same_label(Some(&msg.recipient), reader)
+        || same_label(Some(&msg.sender), reader)
+    {
+        return Ok(None);
+    }
+    if let (Some(rec_id), Some(me_id)) = (msg.recipient_id.as_deref(), reader_principal_id)
+        && rec_id != me_id
+    {
+        return Ok(None);
+    }
+    if let Some(target_session) = msg.target_session.as_deref() {
+        // When the message names a specific session, only a read through that
+        // exact session (still owned by `reader`) may see the binding.
+        if reader_session != Some(target_session) {
+            return Ok(None);
+        }
+        if !same_label(store::session_agent(conn, org, target_session)?.as_deref(), reader) {
+            return Ok(None);
+        }
+    }
+    if store::revision_facts(conn, org, revision_id)?.is_none_or(|r| same_label(Some(&r.producer), reader)) {
+        return Ok(None);
+    }
+    Ok(Some(binding_id))
+}
+
 // --- cite at review -----------------------------------------------------------------
 
 /// Tie the `review` check just stored for `task_id` at `head` to a binding.
