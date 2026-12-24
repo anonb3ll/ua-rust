@@ -2318,7 +2318,8 @@ async fn task_update_run_usage_records_cost_event_atomically_with_profile_fence_
 
     let roll = h.rollup(&dev_a, json!({ "group_by": "task", "task_id": task_id })).await;
     assert_eq!(roll["totals"]["events"], 1, "{roll}");
-    assert_eq!(roll["totals"]["total_tokens"], 2000, "{roll}");
+    assert_eq!(roll["totals"]["total_tokens"], 1500, "{roll}");
+    assert_eq!(roll["totals"]["cache_read_tokens"], 500, "{roll}");
     assert_eq!(roll["totals"]["priced_microusd"], 25_000, "{roll}");
 
     // 2. Idempotent replay returns the original cost_event_id and inserts no second row.

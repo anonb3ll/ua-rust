@@ -707,13 +707,14 @@ fn org_id(org: &str) -> &str {
 /// Open a hub, create the fixture's organizations and register a live agent
 /// (with an immutable id) for each actor outside the default organization.
 fn setup(fx: &Fixture, home: &std::path::Path) -> UaResult<(Hub, BTreeMap<String, Caller>)> {
-    setup_with_vault(fx, home, None)
+    setup_with_vault(fx, home, None, false)
 }
 
 fn setup_with_vault(
     fx: &Fixture,
     home: &std::path::Path,
     vault_path: Option<PathBuf>,
+    register_all_agents: bool,
 ) -> UaResult<(Hub, BTreeMap<String, Caller>)> {
     let mut cfg = Config {
         home: home.to_path_buf(),
@@ -740,7 +741,7 @@ fn setup_with_vault(
             principal_kind: None,
             principal_id: None,
         };
-        if org != DEFAULT_ORG {
+        if org != DEFAULT_ORG || register_all_agents {
             let agent_id = ua_store::principals::mint_agent_id().to_string();
             let label = a.label.clone();
             let (org2, id2) = (org.clone(), agent_id.clone());
@@ -888,9 +889,12 @@ pub async fn run(opts: Options) -> UaResult<Value> {
     if let Some(obj) = leaks.as_object_mut() {
         let prev_checks = obj.get("checks").and_then(Value::as_u64).unwrap_or(0) as usize;
         obj.insert("checks".into(), json!(prev_checks + ext_leak_checks));
-        if let Some(arr) = obj.get_mut("failed").and_then(Value::as_array_mut) {
+        let new_failures = obj.get_mut("failed").and_then(Value::as_array_mut).map(|arr| {
             arr.extend(ext_leak_failures);
-            obj.insert("failures".into(), json!(arr.len()));
+            arr.len()
+        });
+        if let Some(n) = new_failures {
+            obj.insert("failures".into(), json!(n));
         }
     }
     let latency = latency_section(&fx, &hub, &reg, &callers, &truth_to_entity, opts.latency_100k).await?;
@@ -2087,7 +2091,7 @@ async fn extraction_section(fx: &Fixture, reg: &Registry) -> UaResult<(Value, us
     let vault_root = scratch.0.join("vault");
     std::fs::create_dir_all(&vault_root)
         .map_err(|e| UaError::internal(format!("kg bench extraction vault dir: {e}")))?;
-    let (hub, callers) = setup_with_vault(fx, &scratch.0, Some(vault_root.clone()))?;
+    let (hub, callers) = setup_with_vault(fx, &scratch.0, Some(vault_root.clone()), true)?;
 
     struct IngestedDoc<'a> {
         doc: &'a ExtractionDoc,
@@ -2192,23 +2196,29 @@ async fn extraction_section(fx: &Fixture, reg: &Registry) -> UaResult<(Value, us
     // Score entities per visibility bucket `(org, private_owner_opt)` so shared
     // entities across org-visible docs resolve naturally while every unexpected
     // entity counts as a false positive and every missing entity as a false negative.
-    let mut expected_buckets: BTreeMap<(String, Option<String>), (String, BTreeSet<(String, String)>)> =
-        BTreeMap::new();
+    struct ExpectedBucket {
+        rep_actor: String,
+        entities: BTreeSet<(String, String)>,
+    }
+    let mut expected_buckets: BTreeMap<(String, Option<String>), ExpectedBucket> = BTreeMap::new();
     for item in &ingested {
         let key = (item.org.clone(), item.is_private.then(|| item.doc.actor.clone()));
-        let entry = expected_buckets.entry(key).or_insert_with(|| (item.doc.actor.clone(), BTreeSet::new()));
+        let entry = expected_buckets.entry(key).or_insert_with(|| ExpectedBucket {
+            rep_actor: item.doc.actor.clone(),
+            entities: BTreeSet::new(),
+        });
         for e in &item.doc.expect_entities {
-            entry.1.insert((e.class.clone(), ua_tools::families::kg::normalize_entity_name(&e.label)));
+            entry.entities.insert((e.class.clone(), ua_tools::families::kg::normalize_entity_name(&e.label)));
         }
     }
 
     let (mut ent_tp, mut ent_fp, mut ent_fn) = (0usize, 0usize, 0usize);
-    for ((_, private_owner), (rep_actor, exp_set)) in &expected_buckets {
-        let snap = &snapshots[rep_actor];
+    for ((_, private_owner), bucket) in &expected_buckets {
+        let snap = &snapshots[&bucket.rep_actor];
         let got_set = if private_owner.is_some() { &snap.private_entities } else { &snap.org_entities };
-        ent_tp += got_set.intersection(exp_set).count();
-        ent_fp += got_set.difference(exp_set).count();
-        ent_fn += exp_set.difference(got_set).count();
+        ent_tp += got_set.intersection(&bucket.entities).count();
+        ent_fp += got_set.difference(&bucket.entities).count();
+        ent_fn += bucket.entities.difference(got_set).count();
     }
 
     // Score episode-cited structural facts per document.
@@ -2408,6 +2418,9 @@ fn floor(report: &Value) -> UaResult<Value> {
     let mh = &report["sections"]["multi_hop"];
     at_least("multi_hop.recall_at_10", num(&mh["recall_at_10"]), f.multi_hop.recall_at_10);
     at_least("multi_hop.cited_path_rate", num(&mh["cited_path_rate"]), f.multi_hop.cited_path_rate);
+    let ext = &report["sections"]["extraction"];
+    at_least("extraction.precision", num(&ext["precision"]), f.extraction.precision);
+    at_least("extraction.recall", num(&ext["recall"]), f.extraction.recall);
     let cand_failed = res["candidates"]["failed"].as_u64().unwrap_or(u64::MAX) as usize;
     checks.push(json!({ "metric": "resolution.candidates.failed", "max": 0, "value": cand_failed, "ok": cand_failed == 0 }));
     let leaks = report["sections"]["leaks"]["failures"].as_u64().unwrap_or(u64::MAX) as usize;
@@ -2421,9 +2434,6 @@ fn floor(report: &Value) -> UaResult<Value> {
         "value": tq,
         "ok": tq + 1e-9 >= f.temporal_qa.accuracy,
     }));
-    let ext = &report["sections"]["extraction"];
-    at_least("extraction.precision", num(&ext["precision"]), f.extraction.precision);
-    at_least("extraction.recall", num(&ext["recall"]), f.extraction.recall);
     let ext_idem_failed = ext["idempotency"]["failures"].as_u64().unwrap_or(u64::MAX) as usize;
     checks.push(json!({
         "metric": "extraction.idempotency.failures",

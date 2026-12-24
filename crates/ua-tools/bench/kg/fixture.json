@@ -154,10 +154,10 @@
   "extraction_docs": [
     {
       "id": "e01",
-      "actor": "operator",
+      "actor": "builder-1",
       "source": "memory",
       "title": "Billing Service",
-      "content": "---\nclass: Service\ntitle: Billing Service\nowns: [[Ledger DB]]\ndepends_on_service: Auth API\nhomepage: https://billing.example/docs\n---\nShipped via https://github.com/acme/billing-svc/pull/104.\nTracks #3146 and branch feat/bitemporal-facts.\n```\n[[FencedDecoy]] #9999 PR #888 https://decoy.example/x\n```\n",
+      "content": "---\nclass: Service\ntitle: Billing Service\npart_of: [[Ledger DB]]\ndepends_on_service: Auth API\nhomepage: https://billing.example/docs\n---\nShipped via https://github.com/acme/billing-svc/pull/104.\nTracks #3146 and branch feat/bitemporal-facts.\n```\n[[FencedDecoy]] #9999 PR #888 https://decoy.example/x\n```\n",
       "expect_entities": [
         {"class": "Service", "label": "Billing Service"},
         {"class": "Thing", "label": "Ledger DB"},
@@ -168,14 +168,14 @@
         {"class": "Concept", "label": "feat/bitemporal-facts"}
       ],
       "expect_facts": [
-        {"subject": "Billing Service", "predicate": "owns", "object": "Ledger DB"},
+        {"subject": "Billing Service", "predicate": "part_of", "object": "Ledger DB"},
         {"subject": "Billing Service", "predicate": "depends_on_service", "object": "Auth API"},
         {"subject": "Billing Service", "predicate": "homepage", "literal": "https://billing.example/docs"}
       ]
     },
     {
       "id": "e02",
-      "actor": "operator",
+      "actor": "builder-2",
       "source": "memory",
       "title": "Release Plan",
       "content": "See [[Architecture#Overview|Arch]] and project:ua-rust with repo:acme/core-hub.\nReview PR #512 and task:901, docs at https://docs.example.org/spec.\nInline decoy `[[InlineDecoy]] #777 PR #666 https://inline.example/y` stays ignored.\n",
@@ -214,11 +214,11 @@
       "source": "memory",
       "visibility": "private",
       "title": "Shadow Indexer",
-      "content": "---\nclass: Service\ntitle: Shadow Indexer\ndepends_on_service:\n  - Private Queue\n---\nPrivate spike on branch exp/private-index.\n",
+      "content": "---\nclass: Service\ntitle: Shadow Indexer\ndepends_on_service:\n  - Private Queue\n---\nPrivate spike on branch wip/private-index.\n",
       "expect_entities": [
         {"class": "Service", "label": "Shadow Indexer"},
         {"class": "Service", "label": "Private Queue"},
-        {"class": "Concept", "label": "exp/private-index"}
+        {"class": "Concept", "label": "wip/private-index"}
       ],
       "expect_facts": [
         {"subject": "Shadow Indexer", "predicate": "depends_on_service", "object": "Private Queue"}
