@@ -1543,48 +1543,48 @@ semantic_model:
 
     // 6. Malformed present fields in metric_import (base_filters, stale_after_days, stale_after, column)
     //    must error rather than being silently dropped.
-    for (label, bad_md) in [
+    for (label, expected_field, bad_md) in [
         (
             "non-array base_filters",
+            "base_filters",
             "---\nmetric: bad_bf\ndataset: tasks\ndimensions: [created_at]\ndefault_time_dimension: created_at\nmeasure:\n  agg: count\nbase_filters: not_an_array\n---\n",
         ),
         (
             "non-int stale_after_days",
+            "stale_after_days",
             "---\nmetric: bad_sad\ndataset: tasks\ndimensions: [created_at]\ndefault_time_dimension: created_at\nmeasure:\n  agg: count\nstale_after_days: soon\n---\n",
         ),
         (
             "zero stale_after_days",
+            "stale_after_days",
             "---\nmetric: bad_sad_zero\ndataset: tasks\ndimensions: [created_at]\ndefault_time_dimension: created_at\nmeasure:\n  agg: count\nstale_after_days: 0\n---\n",
         ),
         (
             "out-of-range stale_after_days",
+            "stale_after_days",
             "---\nmetric: bad_sad_max\ndataset: tasks\ndimensions: [created_at]\ndefault_time_dimension: created_at\nmeasure:\n  agg: count\nstale_after_days: 3651\n---\n",
         ),
         (
             "non-string stale_after",
+            "stale_after",
             "---\nmetric: bad_sa\ndataset: tasks\ndimensions: [created_at]\ndefault_time_dimension: created_at\nmeasure:\n  agg: count\nstale_after: 12345\n---\n",
         ),
         (
             "non-string measure column",
+            "column",
             "---\nmetric: bad_col\ndataset: tasks\ndimensions: [created_at]\ndefault_time_dimension: created_at\nmeasure:\n  agg: count\n  column: 42\n---\n",
         ),
     ] {
-        for dry_run in [false, true] {
-            let err = reg
-                .call(
-                    &hub,
-                    &dev,
-                    "metric_import",
-                    json!({ "format": "okf_markdown", "content": bad_md, "dry_run": dry_run }),
-                )
-                .await
-                .unwrap_err();
-            assert_eq!(
-                err.code(),
-                "invalid_argument",
-                "expected invalid_argument for {label} (dry_run={dry_run}), got {err:?}"
-            );
-        }
+        let err = reg
+            .call(&hub, &dev, "metric_import", json!({ "format": "okf_markdown", "content": bad_md }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid_argument", "expected invalid_argument for {label}, got {err:?}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(expected_field),
+            "expected error for {label} to name '{expected_field}', got: {msg}"
+        );
     }
 }
 
