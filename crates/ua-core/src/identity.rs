@@ -49,6 +49,131 @@ pub enum Transport {
     Slack,
 }
 
+/// How client-asserted caller provenance was observed (`docs/approvals.md` §3,
+/// task `#3186` Slice 1). Strictly informational audit/display metadata: never
+/// used for authorization, pass matching, or policy evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProvenanceSource {
+    McpClientInfo,
+    HttpHeader,
+    HttpUserAgent,
+    Cli,
+    Ui,
+    Slack,
+    Internal,
+}
+
+impl ProvenanceSource {
+    pub const ALL: &'static [&'static str] =
+        &["mcp_client_info", "http_header", "http_user_agent", "cli", "ui", "slack", "internal"];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::McpClientInfo => "mcp_client_info",
+            Self::HttpHeader => "http_header",
+            Self::HttpUserAgent => "http_user_agent",
+            Self::Cli => "cli",
+            Self::Ui => "ui",
+            Self::Slack => "slack",
+            Self::Internal => "internal",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "mcp_client_info" => Some(Self::McpClientInfo),
+            "http_header" => Some(Self::HttpHeader),
+            "http_user_agent" => Some(Self::HttpUserAgent),
+            "cli" => Some(Self::Cli),
+            "ui" => Some(Self::Ui),
+            "slack" => Some(Self::Slack),
+            "internal" => Some(Self::Internal),
+            _ => None,
+        }
+    }
+}
+
+/// Maximum byte length of any normalized provenance token (`FieldType::Label`).
+pub const MAX_PROVENANCE_TOKEN_BYTES: usize = 64;
+
+/// Normalize one client-asserted provenance string at ingress before any DB or
+/// ledger write (`docs/approvals.md` §3.2):
+/// 1. Run `redact_secrets`; if any secret pattern matches, drop completely
+///    (never persist `[REDACTED_SECRET]`).
+/// 2. Collapse runs of whitespace to `-`, keep only ASCII `[A-Za-z0-9._:@/+-]`
+///    (matching `export_schema::is_safe_label`), trim leading/trailing `-`,
+///    truncate to 64 bytes, and drop if empty.
+pub fn normalize_provenance_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (_, redacted_count) = crate::redact::redact_secrets(trimmed);
+    if redacted_count > 0 {
+        return None;
+    }
+    let mut out = String::with_capacity(trimmed.len().min(MAX_PROVENANCE_TOKEN_BYTES));
+    let mut prev_ws = false;
+    for ch in trimmed.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws && !out.is_empty() && !out.ends_with('-') {
+                out.push('-');
+            }
+            prev_ws = true;
+            continue;
+        }
+        prev_ws = false;
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | ':' | '@' | '/' | '+' | '-') {
+            out.push(ch);
+        }
+    }
+    let trimmed_dashes = out.trim_matches('-');
+    if trimmed_dashes.is_empty() {
+        return None;
+    }
+    let capped = &trimmed_dashes[..trimmed_dashes.len().min(MAX_PROVENANCE_TOKEN_BYTES)];
+    let final_str = capped.trim_end_matches('-');
+    if final_str.is_empty() {
+        return None;
+    }
+    let (_, post_redacted) = crate::redact::redact_secrets(final_str);
+    if post_redacted > 0 { None } else { Some(final_str.to_string()) }
+}
+
+/// Client-asserted caller provenance recorded on approvals and approval ledger
+/// events (`docs/approvals.md` §3, task `#3186` Slice 1).
+///
+/// Strictly informational and non-authoritative: carried out-of-band via
+/// `task_local!` / `WriteTx` rather than `Caller`, and never read by gate
+/// decisions, pass matching, policy rules, or profile resolution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallerProvenance {
+    pub source: ProvenanceSource,
+    pub client_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+}
+
+impl CallerProvenance {
+    /// Construct a normalized [`CallerProvenance`] from raw transport inputs.
+    /// Returns `None` if `client_name` is empty, disallowed, or secret-shaped;
+    /// `client_version` and `harness` drop individually to `None` when invalid.
+    pub fn new(
+        source: ProvenanceSource,
+        client_name: &str,
+        client_version: Option<&str>,
+        harness: Option<&str>,
+    ) -> Option<Self> {
+        let client_name = normalize_provenance_token(client_name)?;
+        let client_version = client_version.and_then(normalize_provenance_token);
+        let harness = harness.and_then(normalize_provenance_token);
+        Some(Self { source, client_name, client_version, harness })
+    }
+}
+
 /// The verified caller of one tool invocation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Caller {
@@ -218,5 +343,51 @@ mod tests {
         v.as_object_mut().unwrap().remove("org_id");
         let back: Caller = serde_json::from_value(v).unwrap();
         assert_eq!(back.org_id, DEFAULT_ORG);
+    }
+
+    #[test]
+    fn provenance_source_round_trips_and_normalization_drops_secrets_and_caps_length() {
+        for &raw in ProvenanceSource::ALL {
+            let parsed = ProvenanceSource::parse(raw).expect(raw);
+            assert_eq!(parsed.as_str(), raw);
+        }
+        assert_eq!(ProvenanceSource::parse("unknown"), None);
+
+        assert_eq!(normalize_provenance_token("  Claude   Code  ").as_deref(), Some("Claude-Code"));
+        assert_eq!(normalize_provenance_token("foo ! bar (v1)").as_deref(), Some("foo-bar-v1"));
+        assert_eq!(normalize_provenance_token("   ---!!!---  "), None);
+        assert_eq!(
+            normalize_provenance_token("client@1.2.3+build/x:y_z").as_deref(),
+            Some("client@1.2.3+build/x:y_z")
+        );
+
+        let long = format!("{} {}!", "a".repeat(63), "b".repeat(20));
+        let capped = normalize_provenance_token(&long).unwrap();
+        assert!(capped.len() <= MAX_PROVENANCE_TOKEN_BYTES, "len={}", capped.len());
+        assert!(!capped.ends_with('-'), "trailing dash must be trimmed: {capped}");
+
+        // Secret-shaped values must be dropped completely (never persisted as [REDACTED_SECRET]),
+        // including when stripping disallowed characters reconstructs a secret token.
+        let session_tok = format!("uas_{}", "A".repeat(43));
+        let gh_tok = format!("ghp_{}", "a1b2c3".repeat(7));
+        let split_gh_tok = format!("ghp_!{}", "a1b2c3".repeat(6));
+        assert_eq!(normalize_provenance_token(&session_tok), None);
+        assert_eq!(normalize_provenance_token(&format!("client-{gh_tok}")), None);
+        assert_eq!(normalize_provenance_token(&split_gh_tok), None);
+
+        assert_eq!(
+            CallerProvenance::new(ProvenanceSource::HttpHeader, &session_tok, Some("1.0"), Some("cursor")),
+            None
+        );
+        let kept = CallerProvenance::new(
+            ProvenanceSource::HttpHeader,
+            "My Client",
+            Some(&gh_tok),
+            Some("  antigravity  "),
+        )
+        .unwrap();
+        assert_eq!(kept.client_name, "My-Client");
+        assert_eq!(kept.client_version, None);
+        assert_eq!(kept.harness.as_deref(), Some("antigravity"));
     }
 }

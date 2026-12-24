@@ -130,6 +130,17 @@ ALTER TABLE handoff_bindings ADD COLUMN merge_evidence TEXT
 ",
 };
 
+/// `handoff.bindings.v3.message_index`: org-scoped lookup index on
+/// `handoff_bindings (org_id, message_id)` for `valid_binding_for_message`
+/// (task `#3243`). Additive index, no rebuild.
+pub const MESSAGE_INDEX_SCHEMA: SchemaPart = SchemaPart {
+    name: "handoff.bindings.v3.message_index",
+    sql: "
+CREATE INDEX IF NOT EXISTS idx_handoff_bindings_message
+    ON handoff_bindings (org_id, message_id);
+",
+};
+
 /// One `handoff_bindings` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
@@ -843,4 +854,55 @@ pub fn forge_link_state(
         return Ok(true);
     }
     Ok(releasable(c, org, task_id, head, repo)?.is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_index_schema_indexes_org_and_message_id() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orgs (id TEXT PRIMARY KEY);
+             CREATE TABLE session_handoff_notes (
+                 id INTEGER PRIMARY KEY,
+                 org_id TEXT NOT NULL,
+                 state TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        let applied =
+            crate::schema::apply(&mut conn, &[SCHEMA, MERGE_EVIDENCE_SCHEMA, MESSAGE_INDEX_SCHEMA]).unwrap();
+        assert_eq!(applied, vec![SCHEMA.name, MERGE_EVIDENCE_SCHEMA.name, MESSAGE_INDEX_SCHEMA.name]);
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_handoff_bindings_message'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 1);
+
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN \
+                 SELECT b.binding_id, b.revision_id \
+                 FROM handoff_bindings b \
+                 JOIN session_handoff_notes n ON n.org_id = b.org_id AND n.id = b.note_id \
+                 WHERE b.org_id = ?1 AND b.message_id = ?2 AND b.released_at IS NULL \
+                   AND n.state IN ('sealed', 'assigned', 'delivered') \
+                 LIMIT 2",
+            )
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(params!["default", "msg-1"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|detail| detail.contains("idx_handoff_bindings_message")),
+            "expected query plan to use idx_handoff_bindings_message, got: {plan:?}"
+        );
+    }
 }

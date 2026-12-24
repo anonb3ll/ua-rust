@@ -93,6 +93,29 @@ describe("@unified-agent/protocol schemas", () => {
     assert.equal(PROTOCOL_SCHEMAS.Approval.safeParse({ ...base, resolved_transport: 7 }).success, false);
   });
 
+  it("keeps approval caller_provenance when set, null, or absent (older hubs)", () => {
+    const base = fixtures.Approval as Record<string, unknown>;
+    const prov = {
+      source: "mcp_client_info",
+      client_name: "Claude-Code",
+      client_version: "2.4.0",
+      harness: "claude-code",
+    };
+    assert.deepEqual(
+      PROTOCOL_SCHEMAS.Approval.parse({ ...base, caller_provenance: prov }).caller_provenance,
+      prov,
+    );
+    assert.equal(PROTOCOL_SCHEMAS.Approval.parse({ ...base, caller_provenance: null }).caller_provenance, null);
+    assert.equal(PROTOCOL_SCHEMAS.Approval.parse(base).caller_provenance, undefined);
+    assert.equal(
+      PROTOCOL_SCHEMAS.Approval.safeParse({
+        ...base,
+        caller_provenance: { source: "invalid", client_name: "x" },
+      }).success,
+      false,
+    );
+  });
+
   it("parses a valid Task and rejects an invalid status", () => {
     const task = Task.parse({
       id: 556,

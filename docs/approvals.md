@@ -1,6 +1,6 @@
 # Approvals — Scoped Reusable Passes (`#3185`) and Caller Provenance (`#3186`)
 
-**Status:** `#3185` Slice 1 (`session`-scoped reusable approval passes) implemented (`[tier: red]`); `#3186` (caller provenance) remains design-only (`[spec-first]`) pending owner scope.
+**Status:** `#3185` Slice 1 (`session`-scoped reusable approval passes) and `#3186` Slice 1 (client-asserted caller provenance) implemented (`[tier: red]`).
 
 ## 1. Current baseline
 
@@ -119,40 +119,41 @@ Caller provenance is **client-asserted, informational audit/display metadata onl
 - A behavioral test must prove that changing every provenance field on a presenting caller neither satisfies an unowned pass nor breaks a valid pass owned by that principal.
 - Every UI surface showing provenance (`/ui/inbox`, `/ui/approvals/{id}`) must label it **"Client-asserted (unverified)"**.
 
-### 3.2 Data type and ingress normalization
+### 3.2 Data type, out-of-band propagation, and ingress normalization
 
-Add an optional field to `Caller` (`crates/ua-core/src/identity.rs`, `#[serde(default)]`, defaulting to `None` in `Caller::local` / `Caller::system_for`, keeping `crates/ua-core/tests/principal_guard.rs` untouched):
+`CallerProvenance` (`crates/ua-core/src/identity.rs`) is carried out-of-band via `tokio::task_local!` (`ua_tools::approvals::with_caller_provenance` / `ua_store::approvals::current_caller_provenance`, mirrored onto `WriteTx::caller_provenance()` on entry to `Db::write` / `Db::write_async`), rather than as a field on `Caller`. A static guard test (`crates/ua-tools/tests/approval_provenance.rs`) confines every read of `current_caller_provenance()` and `.caller_provenance(` to the park/consume/refuse recording sites, `WriteTx` capture, and `Registry::call` spawn forwarding so authorization and policy code cannot depend on it. Missing provenance is stored as SQL `NULL`, omitted on API/tool rows, and displayed as `unknown` in the UI — never defaulted to `internal`.
 
 ```rust
 pub struct CallerProvenance {
-    pub source: ProvenanceSource,      // mcp_client_info | http_header | http_user_agent | cli | ui | slack | internal
-    pub client_name: String,           // normalized Label, 1..=64 chars
-    pub client_version: Option<String>,// normalized Label, 1..=64 chars
-    pub harness: Option<String>,       // normalized Label, 1..=64 chars (e.g. claude-code, codex, cursor, antigravity)
-    pub process_hint: Option<String>,  // normalized short token, 1..=64 chars (never raw argv/cwd/paths/usernames)
+    pub source: ProvenanceSource,       // mcp_client_info | http_header | http_user_agent | cli | ui | slack | internal
+    pub client_name: String,            // normalized Label, 1..=64 bytes
+    pub client_version: Option<String>, // normalized Label, 1..=64 bytes
+    pub harness: Option<String>,        // normalized Label, 1..=64 bytes (e.g. claude-code, codex, cursor, antigravity)
 }
 ```
 
+Slice 1 omits `process_hint` and never reads `X-UA-Process-Hint`.
+
 **Critical egress constraint (`export_schema.rs`):** `agent.approval.*` ledger events are exported in clear and verified offline (`verify.rs` Check 8a). Any unlisted key, whitespace-containing value on a `FieldType::Label` field (`[A-Za-z0-9._:@/+-]`), or secret-shaped token would stub the entire ledger row (`CLASS_UNLISTED_PAYLOAD` / `CLASS_SCANNER_WITHHELD`) and break receipt verification. Therefore, normalization runs **at ingress before DB or ledger persistence**:
 
-1. Run `ua_core::redact::redact_secrets` (reject/drop if redacted).
-2. Normalize to `[A-Za-z0-9._:@/+-]` (replacing runs of whitespace with `-`, stripping disallowed characters, truncating to `64` bytes, dropping empty strings).
+1. Run `ua_core::redact::redact_secrets` (reject/drop completely if redacted).
+2. Normalize to `[A-Za-z0-9._:@/+-]` (replacing runs of whitespace with `-`, stripping disallowed characters, trimming leading/trailing `-`, truncating to `64` bytes, dropping empty strings).
 3. Never capture raw `argv`, environment variables, absolute paths, usernames, or hostnames.
 
 ### 3.3 Adapter capture seams
 
 | Transport / surface | Capture seam | What is recorded |
 | --- | --- | --- |
-| **MCP (Streamable HTTP & stdio)** | `crates/ua-server/src/mcp.rs` (`UaMcp::caller`, including the `fixed_caller` stdio fast path) | `ctx.peer.peer_info()` -> `client_info.name` / `client_info.version` (`source = mcp_client_info`). Survives idle eviction and hub restart because `McpSessionRegistry` (`mcp_sessions.rs`) already persists `InitializeRequestParams`. |
-| **HTTP API** | `crates/ua-server/src/auth.rs` (`caller_for`) | Optional bounded headers `X-UA-Client`, `X-UA-Client-Version`, `X-UA-Harness` (`source = http_header`), falling back to normalized first product token of `User-Agent` (`source = http_user_agent`). |
-| **CLI** | `crates/ua-cli/src/main.rs` | `source = cli`, `client_name = "ua-cli"`, `client_version = env!("CARGO_PKG_VERSION")`. |
-| **UI / Slack / Internal** | `ui/mod.rs`, `slack_api.rs`, internal callers | `source = ui \| slack \| internal`, `client_name = "control-center" \| "slack" \| "hub"`. |
+| **MCP (Streamable HTTP & stdio)** | `crates/ua-server/src/mcp.rs` (`UaMcp::invoke` before `state.calls.spawn`, covering both Streamable HTTP and stdio `fixed_caller`) | `ctx.peer.peer_info()` -> `client_info.name` / `client_info.version` plus optional `X-UA-Harness` HTTP header (`source = mcp_client_info`), falling back to HTTP provenance headers if `clientInfo` is absent or rejected. Survives idle eviction and hub restart because `McpSessionRegistry` (`mcp_sessions.rs`) persists `InitializeRequestParams`. |
+| **HTTP API** | `crates/ua-server/src/auth.rs` (`authenticate` middleware via `provenance_from_headers`) | Optional bounded headers `X-UA-Client`, `X-UA-Client-Version`, `X-UA-Harness` (`source = http_header`), falling back to normalized first product token of `User-Agent` (`source = http_user_agent`). Ignores `X-UA-Process-Hint`. |
+| **CLI** | `crates/ua-cli/src/main.rs`, `crates/ua-cli/src/ops/kg.rs` | `source = cli`, `client_name = "ua-cli"`, `client_version = env!("CARGO_PKG_VERSION")`. |
+| **UI / Slack** | `crates/ua-server/src/ui/mod.rs` (`Ui::call`), `crates/ua-server/src/slack_api.rs` (`execute`) | `source = ui \| slack`, `client_name = "control-center" \| "slack"` (and `CARGO_PKG_VERSION` for Control Center). |
 
 ### 3.4 Storage, UI/API display, and ledger export
 
-- **Storage (`crates/ua-store/src/approvals.rs`):** Additive schema part (`approvals.v7.caller_provenance`, following `#3185`'s `approvals.v6.reusable_passes`) adding nullable columns on `approvals`: `caller_provenance_source`, `caller_client_name`, `caller_client_version`, `caller_harness`, `caller_process_hint`. Recorded on `park` via `ua-store` helpers (`sql_guard` stays `<= 16` in `ua-tools/src/approvals.rs`).
-- **API & UI:** Returned as an optional `caller_provenance` object on `ApprovalRow`, `GET /api/approvals/{id}`, `/ui/inbox`, and `/ui/approvals/{id}` (labeled *"Client-asserted (unverified)"*). Because approvals are strictly org-scoped, another organization's reader receives `404` / `not_found` (never sees another org's row or provenance).
-- **Ledger & `export_schema.rs`:** Add optional typed fields `provenance_source` (`Enum`), `client_name` (`Label`), `client_version` (`Label`), `harness` (`Label`), and `process_hint` (`Label`) to `agent.approval.requested` (and presenting-caller provenance on `agent.approval.consumed` / `agent.approval.refused`). Because approval events live in `row.org_id`'s ledger post-`#3106`, cross-org leaks cannot occur in org bundles; in hub bundles, provenance follows the same per-org redaction policy as `requested_by`.
+- **Storage (`crates/ua-store/src/approvals.rs`):** Additive schema part (`approvals.v7.caller_provenance`, following `#3185`'s `approvals.v6.reusable_passes`) adding 4 nullable columns on `approvals`: `caller_provenance_source`, `caller_client_name`, `caller_client_version`, `caller_harness` (no new indexes or triggers). Recorded on initial `park` via `ua-store` helpers (`AND caller_provenance_source IS NULL`, never overwritten on retry; `sql_guard` stays `<= 16` in `ua-tools/src/approvals.rs`).
+- **API & UI:** Returned as an optional `caller_provenance` object on `ApprovalRow`, `GET /api/approvals/{id}`, `/ui/inbox`, and `/ui/approvals/{id}` (labeled *"Client-asserted (unverified)"*, showing `unknown` when absent). Because approvals are strictly org-scoped, another organization's reader receives `404` / `not_found` (never sees another org's row or provenance).
+- **Ledger & `export_schema.rs`:** Add optional typed fields `provenance_source` (`Enum`), `client_name` (`Label`), `client_version` (`Label`), and `harness` (`Label`) to `agent.approval.requested` and `agent.approval.consumed` (`agent.approval.refused` also records presenting-caller provenance in the hub ledger and remains `stub_exact` in evidence exports). Because approval events live in `row.org_id`'s ledger post-`#3106`, cross-org leaks cannot occur in org bundles; in hub bundles, provenance follows the same per-org redaction policy as `requested_by`.
 - **Optional future follow-up (red tier, out of Slice 1 scope):** a per-harness policy flag (`always_ask_harnesses`) that disables `#3185` reusable passes for named harnesses (fail-closed if provenance is missing or matches the list).
 
 ---

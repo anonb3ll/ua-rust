@@ -502,6 +502,12 @@ pub fn schema_parts() -> Vec<Part> {
     // `organization.v1.metrics`, `docs/metrics.md` §8, task #3123 Slice 3).
     parts.push(ua_store::metrics_store::METRICS_SCHEMA.into());
     parts.push(ua_store::metrics_store::METRICS_TENANT_PART.into());
+    // Client-asserted caller provenance on approvals
+    // (`approvals.v7.caller_provenance`, `docs/approvals.md` §3, task #3186 Slice 1).
+    parts.push(ua_store::approvals::CALLER_PROVENANCE_SCHEMA.into());
+    // Org-scoped index on `handoff_bindings (org_id, message_id)`
+    // (`handoff.bindings.v3.message_index`, task #3243).
+    parts.push(ua_store::handoff_bindings::MESSAGE_INDEX_SCHEMA.into());
     parts
 }
 

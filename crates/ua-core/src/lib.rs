@@ -21,7 +21,7 @@ pub use config::{
     RetentionPolicy, SlackIdentity, SyncGuardConfig, TelemetryConfig, redact_url_origin,
 };
 pub use error::{UaError, UaResult};
-pub use identity::{ActorKind, Caller};
+pub use identity::{ActorKind, Caller, CallerProvenance, ProvenanceSource};
 pub use names::{AgentId, NameKind, NodeId, PrincipalKind, UserId};
 pub use org::DEFAULT_ORG;
 pub use profiles::{

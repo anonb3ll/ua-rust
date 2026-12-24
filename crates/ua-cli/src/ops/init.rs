@@ -336,10 +336,14 @@ fn run_inner(
     ensure_dir_private(&home)?;
     ensure_dir_private(&workspace)?;
 
-    if policy_path.is_some()
-        && let Err(e) = ua_tools::policy::parse_policy(starter_policy_yaml())
-    {
-        bail!("internal error validating starter policy: {e}");
+    if policy_path.is_some() {
+        match ua_tools::policy::parse_policy(starter_policy_yaml()) {
+            Ok(p) if p.unknown_keys.is_empty() => {}
+            Ok(p) => {
+                bail!("internal error validating starter policy: unknown keys {}", p.unknown_keys.join(", "))
+            }
+            Err(e) => bail!("internal error validating starter policy: {e}"),
+        }
     }
 
     let toml_text =
@@ -585,6 +589,7 @@ mod tests {
     #[test]
     fn starter_policy_gates_only_task_delete() {
         let policy = ua_tools::policy::parse_policy(starter_policy_yaml()).unwrap();
+        assert_eq!(policy.unknown_keys, Vec::<String>::new());
         assert_eq!(policy.rules.len(), 1);
         let rule = &policy.rules[0];
         assert_eq!(rule.name, "approve-task-delete");

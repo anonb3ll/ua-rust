@@ -784,6 +784,7 @@ async fn approval_detail(
         "run_id": row.run_id,
         "resolved_by": row.resolved_by,
         "resolved_transport": row.resolved_transport,
+        "caller_provenance": row.caller_provenance,
         "reason": row.reason,
         "created_at": row.created_at,
         "updated_at": row.updated_at,

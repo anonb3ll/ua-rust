@@ -143,7 +143,17 @@ impl FromRequestParts<AppState> for Ui {
 impl Ui {
     /// Call a tool as this request's caller.
     pub async fn call(&self, tool: &str, args: Value) -> UaResult<Value> {
-        self.state.registry.call(&self.state.hub, &self.caller, tool, args).await
+        let provenance = ua_core::CallerProvenance::new(
+            ua_core::ProvenanceSource::Ui,
+            "control-center",
+            Some(env!("CARGO_PKG_VERSION")),
+            None,
+        );
+        ua_tools::approvals::with_caller_provenance(
+            provenance,
+            self.state.registry.call(&self.state.hub, &self.caller, tool, args),
+        )
+        .await
     }
 
     /// Whether this request is a verified human's browser session, the only

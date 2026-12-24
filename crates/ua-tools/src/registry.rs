@@ -788,6 +788,7 @@ impl Registry {
             let crew = crate::families::messaging::current_crew_delivery();
             let ui_session = crate::people::current_ui_session();
             let session_anchor = approvals::current_verified_session_anchor();
+            let caller_provenance = approvals::current_caller_provenance();
             let hub_owned = hub.clone();
             let caller_owned = caller.clone();
             let tool_name = name.to_string();
@@ -837,11 +838,14 @@ impl Registry {
                         None => work.await,
                     }
                 };
-                approvals::with_verified_session_anchor(
-                    session_anchor,
-                    crate::people::scope_ui_session(
-                        ui_session,
-                        crate::grant::scope(grant, ua_store::ledger::scope_actor(actor, work)),
+                approvals::with_caller_provenance(
+                    caller_provenance,
+                    approvals::with_verified_session_anchor(
+                        session_anchor,
+                        crate::people::scope_ui_session(
+                            ui_session,
+                            crate::grant::scope(grant, ua_store::ledger::scope_actor(actor, work)),
+                        ),
                     ),
                 )
                 .await

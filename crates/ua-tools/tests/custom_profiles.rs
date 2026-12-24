@@ -685,3 +685,152 @@ async fn builtin_catalog_parity_and_deny_tools_blocks_routed_actions() {
         assert!(bad_spec.normalize("docs-mcp").is_err(), "{bad} must be refused by ServerSpec::normalize");
     }
 }
+
+#[tokio::test]
+async fn compiled_out_manager_allow_actions_parity_between_default_and_lean_builds() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = make_cfg(&dir);
+    let mcp_list = BTreeMap::from([("mcp_gateway".into(), vec!["list".into()])]);
+
+    // Every profile shape that admits `mcp_gateway` must compile cleanly on
+    // both default (`mcp-gateway` on) and lean (`--no-default-features`) builds.
+    cfg.profile_definitions.insert(
+        "mcp-allow-list".into(),
+        ProfileDef {
+            mode: Some(ProfileMode::AllowList),
+            allow_tools: vec!["task_list".into(), "mcp_gateway".into()],
+            allow_actions: mcp_list.clone(),
+            ..Default::default()
+        },
+    );
+    cfg.profile_definitions.insert(
+        "mcp-deny-list".into(),
+        ProfileDef {
+            mode: Some(ProfileMode::DenyList),
+            deny_tools: vec!["task_add".into()],
+            allow_actions: mcp_list.clone(),
+            ..Default::default()
+        },
+    );
+    cfg.profile_definitions.insert(
+        "mcp-extends-dev".into(),
+        ProfileDef {
+            extends: Some("developer".into()),
+            allow_actions: mcp_list.clone(),
+            ..Default::default()
+        },
+    );
+    cfg.profile_definitions.insert(
+        "mcp-extends-custom".into(),
+        ProfileDef {
+            extends: Some("mcp-allow-list".into()),
+            allow_actions: BTreeMap::from([("mcp_gateway".into(), vec!["call".into()])]),
+            ..Default::default()
+        },
+    );
+    cfg.profile_definitions.insert(
+        "mcp-extends-research-added".into(),
+        ProfileDef {
+            extends: Some("research".into()),
+            allow_tools: vec!["mcp_gateway".into()],
+            allow_actions: mcp_list.clone(),
+            ..Default::default()
+        },
+    );
+    cfg.profile_definitions.insert(
+        "mcp-extends-research-no-actions".into(),
+        ProfileDef {
+            extends: Some("research".into()),
+            allow_tools: vec!["mcp_gateway".into()],
+            ..Default::default()
+        },
+    );
+
+    let hub = Hub::in_memory(cfg).expect("admitted compiled-out manager allow_actions must compile");
+    let catalog = hub.profile_catalog();
+    let universe = catalog.universe();
+    let has_mcp_gateway = cfg!(feature = "mcp-gateway");
+
+    for (slug, expect_list, expect_call) in [
+        ("mcp-allow-list", true, false),
+        ("mcp-deny-list", true, false),
+        ("mcp-extends-dev", true, false),
+        ("mcp-extends-custom", false, true),
+        ("mcp-extends-research-added", true, false),
+        ("mcp-extends-research-no-actions", true, true),
+    ] {
+        let resolved = catalog.resolve(&Profile::Custom(slug.into())).expect(slug);
+        assert_eq!(resolved.allows_tool("mcp_gateway"), has_mcp_gateway, "{slug} allows_tool parity");
+        if has_mcp_gateway {
+            assert_eq!(
+                resolved.allows_action("mcp_gateway", "list", universe),
+                expect_list,
+                "{slug} mcp_gateway:list"
+            );
+            assert_eq!(
+                resolved.allows_action("mcp_gateway", "call", universe),
+                expect_call,
+                "{slug} mcp_gateway:call"
+            );
+        } else {
+            assert!(
+                !resolved.manager_actions.contains_key("mcp_gateway"),
+                "{slug} lean build must never leak compiled-out mcp_gateway into manager_actions"
+            );
+            assert!(!resolved.allows_action("mcp_gateway", "list", universe), "{slug} lean list");
+            assert!(!resolved.allows_action("mcp_gateway", "call", universe), "{slug} lean call");
+        }
+    }
+
+    // Fail-closed parity in both default and lean builds:
+    // 1. Typo in action name still fails closed even when manager is compiled out.
+    let mut cfg = make_cfg(&dir);
+    cfg.profile_definitions.insert(
+        "mcp-typo".into(),
+        ProfileDef {
+            mode: Some(ProfileMode::AllowList),
+            allow_tools: vec!["task_list".into(), "mcp_gateway".into()],
+            allow_actions: BTreeMap::from([("mcp_gateway".into(), vec!["bogus".into()])]),
+            ..Default::default()
+        },
+    );
+    let err = Hub::in_memory(cfg).err().expect("unknown mcp_gateway action must fail").to_string();
+    assert!(err.contains("bogus"), "{err}");
+
+    // 2. Explicitly denied manager still fails closed.
+    let mut cfg = make_cfg(&dir);
+    cfg.profile_definitions.insert(
+        "mcp-denied".into(),
+        ProfileDef {
+            extends: Some("developer".into()),
+            deny_tools: vec!["mcp_gateway".into()],
+            allow_actions: mcp_list.clone(),
+            ..Default::default()
+        },
+    );
+    let err = Hub::in_memory(cfg).err().expect("denied mcp_gateway in allow_actions must fail").to_string();
+    assert!(err.contains("mcp_gateway"), "{err}");
+
+    // 3. Omitted from allow_list still fails closed.
+    let mut cfg = make_cfg(&dir);
+    cfg.profile_definitions.insert(
+        "mcp-not-in-allow-list".into(),
+        ProfileDef {
+            mode: Some(ProfileMode::AllowList),
+            allow_tools: vec!["task_list".into()],
+            allow_actions: mcp_list.clone(),
+            ..Default::default()
+        },
+    );
+    let err = Hub::in_memory(cfg).err().expect("absent mcp_gateway in allow_list must fail").to_string();
+    assert!(err.contains("mcp_gateway"), "{err}");
+
+    // 4. Inherited parent (`research`) does not admit `mcp_gateway` -> still fails closed.
+    let mut cfg = make_cfg(&dir);
+    cfg.profile_definitions.insert(
+        "mcp-not-in-research".into(),
+        ProfileDef { extends: Some("research".into()), allow_actions: mcp_list, ..Default::default() },
+    );
+    let err = Hub::in_memory(cfg).err().expect("research without mcp_gateway must fail").to_string();
+    assert!(err.contains("mcp_gateway"), "{err}");
+}

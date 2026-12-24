@@ -246,6 +246,28 @@ impl UaMcp {
             .and_then(|id| id.grant.as_ref().map(|g| format!("cred:{}", g.credential_id)))
     }
 
+    /// Client-asserted caller provenance for this MCP request (`docs/approvals.md`
+    /// §3.3, task `#3186` Slice 1). Reads `ctx.peer.peer_info()` (available on
+    /// both Streamable HTTP — including resumed sessions — and stdio) plus any
+    /// optional `X-UA-Harness` HTTP header, falling back to HTTP provenance
+    /// headers when `clientInfo` is absent or rejected. Never used for
+    /// authorization, pass matching, or policy decisions.
+    fn provenance(&self, ctx: &RequestContext<RoleServer>) -> Option<ua_core::CallerProvenance> {
+        let parts = ctx.extensions.get::<axum::http::request::Parts>();
+        let harness = parts.and_then(|p| p.headers.get("x-ua-harness")).and_then(|v| v.to_str().ok());
+        if let Some(peer) = ctx.peer.peer_info()
+            && let Some(p) = ua_core::CallerProvenance::new(
+                ua_core::ProvenanceSource::McpClientInfo,
+                &peer.client_info.name,
+                Some(&peer.client_info.version),
+                harness,
+            )
+        {
+            return Some(p);
+        }
+        parts.and_then(|p| crate::auth::provenance_from_headers(&p.headers))
+    }
+
     /// Invoke one governed registry tool under this request's caller and grant.
     async fn invoke(
         &self,
@@ -257,9 +279,12 @@ impl UaMcp {
         let (registry, hub, name) = (self.state.registry.clone(), self.state.hub.clone(), tool.to_string());
         // Its own tracked task: a shutdown waits for the call to finish (up
         // to its grace period) even if the session awaiting it is dropped.
-        let call = ua_tools::approvals::with_verified_session_anchor(
-            self.session_anchor(ctx),
-            grant::scope(self.grant(ctx), async move { registry.call(&hub, &caller, &name, args).await }),
+        let call = ua_tools::approvals::with_caller_provenance(
+            self.provenance(ctx),
+            ua_tools::approvals::with_verified_session_anchor(
+                self.session_anchor(ctx),
+                grant::scope(self.grant(ctx), async move { registry.call(&hub, &caller, &name, args).await }),
+            ),
         );
         let span = tracing::Span::current();
         #[cfg(feature = "otel")]
