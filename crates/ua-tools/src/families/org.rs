@@ -360,10 +360,11 @@ async fn settings_update(ctx: ToolCtx, args: SettingsUpdateArgs) -> UaResult<Val
         .write_async(move |tx| {
             require_org_operator(tx, hub.cfg(), &caller, required_role, &org)?;
             if let Some(ref raw_allowed) = requested_allowed {
-                let new_allowed = ua_org::validate_allowed_profiles(raw_allowed)?;
                 let old_allowed = ua_store::org::OrgRead::allowed_profiles(&mut SqliteOrg::new(tx), &org)?;
+                let validated_requested = ua_org::validate_allowed_profiles(raw_allowed)?;
+                let new_allowed = ua_org::resolve_updated_allowed_profiles(&org, &old_allowed, raw_allowed)?;
                 let loaded_defs = ua_store::profiles::load_org_defs(tx, &org)?;
-                for name in &new_allowed {
+                for name in &validated_requested {
                     let parsed = ua_core::Profile::parse_org_assignable_id(name)
                         .map_err(ua_core::UaError::invalid)?;
                     if !parsed.is_builtin() {

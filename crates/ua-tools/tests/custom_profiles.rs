@@ -239,9 +239,37 @@ async fn custom_profile_subset_containment_and_visible_call_parity() {
         .unwrap_err();
     assert_eq!(unadmitted.reason_code(), Some("profile_not_allowed"), "{unadmitted:?}");
 
+    // Bind an existing human session to `operator` BEFORE updating `allowed_profiles`
+    // in the default org: admitting a custom profile must NOT drop `operator`, and
+    // existing + new `operator` activations must keep working afterwards.
+    let owner = Caller {
+        label: "operator".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: false,
+        session_key: Some("sess-op-existing".into()),
+        transport: Transport::Cli,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    reg.call(&hub, &owner, "profile_activate", json!({ "profile": "operator" })).await.unwrap();
+    assert_eq!(
+        ua_tools::sessions::resolve_profile_for_async(
+            &hub,
+            DEFAULT_ORG,
+            "operator",
+            None,
+            Some("sess-op-existing"),
+        )
+        .await,
+        Profile::Operator
+    );
+
     // Admit `triage-readonly` through the governed `org_settings_update` path
     // in the default org (accepts config.toml custom profile names; excludes
-    // reserved `acp-session` and `operator` per `validate_allowed_profiles`).
+    // reserved `acp-session` and `operator` from caller input per `validate_allowed_profiles`,
+    // while `update_settings` preserves already-stored default-org reserved names).
     let mut allowed: Vec<String> = hub
         .db()
         .read(|c| {
@@ -252,18 +280,7 @@ async fn custom_profile_subset_containment_and_visible_call_parity() {
         .filter(|p| p != "acp-session" && p != "operator")
         .collect();
     allowed.push("triage-readonly".into());
-    let owner = Caller {
-        label: "operator".into(),
-        kind: ActorKind::Human,
-        profile: Profile::Operator,
-        enforce_profile: false,
-        session_key: None,
-        transport: Transport::Cli,
-        org_id: DEFAULT_ORG.into(),
-        principal_kind: None,
-        principal_id: None,
-    };
-    let approver = Caller { label: "approver".into(), ..owner.clone() };
+    let approver = Caller { label: "approver".into(), session_key: None, ..owner.clone() };
     let update_args = json!({ "allowed_profiles": allowed });
     let parked = reg.call(&hub, &owner, "org_settings_update", update_args.clone()).await.unwrap_err();
     let ua_core::UaError::ApprovalRequired { approval_id, .. } = parked else {
@@ -273,6 +290,35 @@ async fn custom_profile_subset_containment_and_visible_call_parity() {
         .await
         .unwrap();
     reg.call(&hub, &owner, "org_settings_update", update_args).await.unwrap();
+
+    // Default org still retains `operator`: existing `operator` binding still resolves,
+    // and a human can still activate `operator` on a new session.
+    assert_eq!(
+        ua_tools::sessions::resolve_profile_for_async(
+            &hub,
+            DEFAULT_ORG,
+            "operator",
+            None,
+            Some("sess-op-existing"),
+        )
+        .await,
+        Profile::Operator
+    );
+    let owner_new = Caller { session_key: Some("sess-op-new".into()), ..owner.clone() };
+    let op_act =
+        reg.call(&hub, &owner_new, "profile_activate", json!({ "profile": "operator" })).await.unwrap();
+    assert_eq!(op_act["profile"], json!("operator"));
+    // Passing a reserved name directly in `allowed_profiles` is still refused after approval.
+    let bad_args = json!({ "allowed_profiles": ["developer", "operator"] });
+    let parked_bad = reg.call(&hub, &owner, "org_settings_update", bad_args.clone()).await.unwrap_err();
+    let ua_core::UaError::ApprovalRequired { approval_id: bad_aid, .. } = parked_bad else {
+        panic!("expected ApprovalRequired for org_settings_update, got {parked_bad:?}");
+    };
+    reg.call(&hub, &approver, "approval_resolve", json!({ "id": bad_aid, "decision": "approve" }))
+        .await
+        .unwrap();
+    let bad_reserved = reg.call(&hub, &owner, "org_settings_update", bad_args).await.unwrap_err();
+    assert_eq!(bad_reserved.code(), "invalid_argument", "{bad_reserved:?}");
 
     // Now `profile_activate` allows exact subset (`developer -> triage-readonly`),
     // and still refuses non-subset (`research -> remote-assistant`).
