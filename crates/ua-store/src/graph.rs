@@ -790,11 +790,12 @@ fn normalize_ts(raw: &str, field: &str) -> UaResult<String> {
 /// Provenance and temporal validity, ruling 2, moved to ids by slice I7e of
 /// `docs/identity-migration.md`) plus symmetric `'system'` consistency.
 ///
-/// Outside `'default'`, a non-system row must name its writer by the
-/// immutable id of a live agent or node of the row's organization: an open
-/// `principal_names` interval holding that id under that kind. A label, a
-/// forgotten principal's id, another organization's id and a person (no id
-/// until memberships exist) are refused (`principal_id_required`).
+/// Outside `'default'`, a non-system row must name its writer by an immutable
+/// principal id of the row's organization: an open `principal_names` interval
+/// holding that id under `'agent'` or `'node'`, or an active user with an
+/// `org_memberships` row in an active organization under `'person'` (`#3125`).
+/// A label, a forgotten or inactive principal's id, and another organization's
+/// id are refused (`principal_id_required`).
 fn check_provenance(
     conn: &Connection,
     org_id: &str,
