@@ -1,21 +1,16 @@
-//! The single goal a task serves (`docs/graph.md`, C2 slice b).
+//! The single goal a task serves (`docs/graph.md`, C2 slice b + `#2717` S1).
 //!
-//! **Default organization:** the link is a `serves_goal` edge (task node →
-//! goal node) in the shared graph store, written through `ua-graph`
-//! (`graph_node_ensure`, `assert_edge`, `retract_edge`) in the caller's
-//! write transaction. `idx_graph_edges_single_out_live` keeps at most one
-//! live edge per task; unlinking closes the edge (`valid_to = now`) and never
-//! deletes it. `goals.v3.serves_goal_graph` copied the legacy rows and
-//! `task_goal_links_default_frozen` refuses every new default-organization
-//! row there. Reads fall back to the old table only when the task has no
-//! live edge: a legacy row whose task and goal are both the default
-//! organization's but that was not copied (only on a database assembled
-//! without the part's prerequisites) answers until it is unlinked.
-//!
-//! **Every other organization:** `task_goal_links`, exactly as before,
-//! until #2790 supplies immutable principal IDs. A graph write there with a
-//! caller's label is refused (`principal_id_required`), and stamping
-//! `'system'` would lose who linked the task.
+//! **All organizations:** the link is a `serves_goal` edge (task node → goal
+//! node) in the shared graph store, written through `ua-graph`
+//! (`graph_node_ensure`, `assert_edge`, `retract_edge`) in the caller's write
+//! transaction. `idx_graph_edges_single_out_live` keeps at most one live edge
+//! per task; unlinking closes the edge (`valid_to = now`) and never deletes
+//! it. `goals.v3.serves_goal_graph` copied the default organization's legacy
+//! rows, and `goals.v4.serves_goal_graph_all_orgs` copies every remaining
+//! organization's rows and freezes `task_goal_links` across all organizations.
+//! Outside the default organization, writes require a verified immutable
+//! principal id (`AgentId`, `NodeId`, or active member `UserId` per I7e +
+//! `#3125`), else `principal_id_required`.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
@@ -59,31 +54,25 @@ impl GraphCaps {
 /// acting label cannot be one.
 pub(crate) type Actor = UaResult<(PrincipalId, AssertedByKind)>;
 
-/// The principal a default-organization graph write records: the acting
-/// label (provisional until #2790 backfills stable ids), as a person when the
-/// caller is a verified human, else as an agent (an unverified caller's
-/// claimed label included). Never `system`: a label `PrincipalId` refuses
-/// (the reserved `system`, an over-long one) is refused when a
-/// default-organization link or unlink would record it, as `dependency_add`
-/// refuses it. Other organizations never record a principal, so the result
-/// is only checked on the default organization's path.
+/// The principal a `serves_goal` graph write records: in the default
+/// organization, the acting label (provisional); in any other organization,
+/// the caller's verified immutable principal id (`AgentId`, `NodeId`, or
+/// active member `UserId` per I7e + `#3125`), refusing unverified or
+/// label-only callers with `principal_id_required`.
 pub(crate) fn graph_actor(caller: &Caller, who: &str) -> Actor {
-    let principal = PrincipalId::new(who)?;
-    let kind = if ua_org::authz::person(caller) { AssertedByKind::Person } else { AssertedByKind::Agent };
-    Ok((principal, kind))
+    super::graph::creator_principal_for_caller(caller, who)
 }
 
-/// The live `serves_goal` edge of task `task_id` in the default organization:
+/// The live `serves_goal` edge of task `task_id` in organization `org`:
 /// `(edge id, goal id)`.
-fn live_edge<R: GraphRead>(repo: &mut R, task_id: i64) -> UaResult<Option<(String, i64)>> {
+fn live_edge<R: GraphRead>(repo: &mut R, org: &str, task_id: i64) -> UaResult<Option<(String, i64)>> {
     let scope = VisibilityScope::org_only();
-    let Some(task) =
-        repo.get_node_by_external(DEFAULT_ORG, NodeKind::Task.as_str(), &task_id.to_string(), &scope)?
+    let Some(task) = repo.get_node_by_external(org, NodeKind::Task.as_str(), &task_id.to_string(), &scope)?
     else {
         return Ok(None);
     };
     let entries = repo.adjacent_edges(&AdjacencyQuery {
-        org_id: DEFAULT_ORG.to_string(),
+        org_id: org.to_string(),
         node_id: task.id,
         direction: EdgeDirection::Out,
         filter: EdgeFilter {
@@ -112,9 +101,7 @@ fn legacy_goal(conn: &Connection, org: &str, task_id: i64) -> UaResult<Option<i6
 
 /// The goal task `task_id` serves in organization `org`, inside a write.
 pub(crate) fn served_goal_tx(tx: &mut WriteTx<'_>, org: &str, task_id: i64) -> UaResult<Option<i64>> {
-    if org == DEFAULT_ORG
-        && let Some((_, g)) = live_edge(tx, task_id)?
-    {
+    if let Some((_, g)) = live_edge(tx, org, task_id)? {
         return Ok(Some(g));
     }
     legacy_goal(tx, org, task_id)
@@ -122,9 +109,7 @@ pub(crate) fn served_goal_tx(tx: &mut WriteTx<'_>, org: &str, task_id: i64) -> U
 
 /// The goal task `task_id` serves in organization `org`, on a reader.
 pub(crate) fn served_goal_read(conn: &mut Connection, org: &str, task_id: i64) -> UaResult<Option<i64>> {
-    if org == DEFAULT_ORG
-        && let Some((_, g)) = live_edge(&mut SqliteGraph::new(conn), task_id)?
-    {
+    if let Some((_, g)) = live_edge(&mut SqliteGraph::new(conn), org, task_id)? {
         return Ok(Some(g));
     }
     legacy_goal(conn, org, task_id)
@@ -137,17 +122,9 @@ pub(crate) fn link(
     org: &str,
     task_id: i64,
     goal_id: i64,
-    who: &str,
     actor: Actor,
     caps: GraphCaps,
 ) -> UaResult<()> {
-    if org != DEFAULT_ORG {
-        tx.execute(
-            "INSERT INTO task_goal_links (org_id, task_id, goal_id, linked_by, linked_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![org, task_id, goal_id, who, ua_core::time::now()],
-        )?;
-        return Ok(());
-    }
     let (asserted_by, asserted_by_kind) = actor?;
     let provenance = Provenance {
         asserted_by,
@@ -159,7 +136,7 @@ pub(crate) fn link(
         ua_graph::graph_node_ensure(
             tx,
             EnsureNodeRequest {
-                org_id: DEFAULT_ORG.to_string(),
+                org_id: org.to_string(),
                 kind,
                 external_id: id.to_string(),
                 display_label: None,
@@ -179,7 +156,7 @@ pub(crate) fn link(
     ua_graph::assert_edge(
         tx,
         AssertEdgeRequest {
-            org_id: DEFAULT_ORG.to_string(),
+            org_id: org.to_string(),
             src_id,
             dst_id,
             kind: EdgeKind::ServesGoal,
@@ -200,37 +177,36 @@ pub(crate) fn link(
     Ok(())
 }
 
-/// Stop task `task_id` serving its goal (the caller checked which one). In
-/// the default organization the live edge is closed, never deleted; a legacy
-/// row, in any organization, is removed as before.
+/// Stop task `task_id` serving its goal (the caller checked which one). The
+/// live edge is closed, never deleted; any legacy row is removed as before.
 pub(crate) fn unlink(tx: &mut WriteTx<'_>, org: &str, task_id: i64, actor: Actor) -> UaResult<()> {
-    if org == DEFAULT_ORG {
-        close_live(tx, task_id, actor?)?;
-    }
+    close_live(tx, org, task_id, actor?)?;
     tx.execute("DELETE FROM task_goal_links WHERE org_id = ?1 AND task_id = ?2", params![org, task_id])?;
     Ok(())
 }
 
-/// Close the live edges of default-organization tasks that are being
-/// deleted, as the old table's `ON DELETE CASCADE` removed their rows. A
-/// hub-internal projection of the delete, so the hub (`system`) retracts,
-/// as `task_delete` does for `depends_on`.
+/// Close the live edges of tasks that are being deleted, as the old table's
+/// `ON DELETE CASCADE` removed their rows. A hub-internal projection of the
+/// delete, so the hub (`system`) retracts, as `task_delete` does for
+/// `depends_on`.
 pub(crate) fn close_for_deleted_tasks(tx: &mut WriteTx<'_>, org: &str, task_ids: &[i64]) -> UaResult<()> {
-    if org != DEFAULT_ORG {
-        return Ok(());
-    }
     for &id in task_ids {
-        close_live(tx, id, (PrincipalId::system(), AssertedByKind::System))?;
+        close_live(tx, org, id, (PrincipalId::system(), AssertedByKind::System))?;
     }
     Ok(())
 }
 
-fn close_live(tx: &mut WriteTx<'_>, task_id: i64, actor: (PrincipalId, AssertedByKind)) -> UaResult<()> {
-    if let Some((edge_id, _)) = live_edge(tx, task_id)? {
+fn close_live(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    task_id: i64,
+    actor: (PrincipalId, AssertedByKind),
+) -> UaResult<()> {
+    if let Some((edge_id, _)) = live_edge(tx, org, task_id)? {
         ua_graph::retract_edge(
             tx,
             RetractEdgeRequest {
-                org_id: DEFAULT_ORG.to_string(),
+                org_id: org.to_string(),
                 edge_id,
                 retractor: actor.0,
                 retractor_kind: actor.1,
@@ -248,24 +224,10 @@ fn close_live(tx: &mut WriteTx<'_>, task_id: i64, actor: (PrincipalId, AssertedB
 
 const MIGRATION_PART_NAME: &str = "goals.v3.serves_goal_graph";
 const MIGRATION_SUMMARY_PREFIX: &str = "goals.v3.serves_goal_graph summary: ";
+const MIGRATION_V4_PART_NAME: &str = "goals.v4.serves_goal_graph_all_orgs";
+const MIGRATION_V4_SUMMARY_PREFIX: &str = "goals.v4.serves_goal_graph_all_orgs summary: ";
 
-/// Copy one default-organization task→goal link into the graph as an
-/// import, inside a migration or `ua import` transaction, through
-/// [`MigrationGraph`] (no ledger event: a schema part cannot append to the
-/// ledger, and `ua import` copies the source ledger as it is):
-/// `graph_node_ensure` for the task and goal nodes and `assert_edge` for a
-/// live `serves_goal` edge, all `asserted_by = 'system'`,
-/// `source_kind = 'import'` and `source_ref = source_ref`. The edge's
-/// `valid_from` is `linked_at` when it is a timestamp no later than now (an
-/// import may carry history), else the import time with the raw value kept
-/// in `meta_json.legacy_linked_at`; `linked_by` is kept in
-/// `meta_json.linked_by`. Caps are not applied (an upgrade copies what is
-/// there).
-///
-/// Returns `Ok(None)` when copied, or `Ok(Some(reason))` when skipped,
-/// writing nothing: `missing_task` / `missing_goal` (not the default
-/// organization's) or `already_linked` (the task already has a live
-/// `serves_goal` edge).
+/// Copy one default-organization task→goal link into the graph as an import.
 pub fn import_legacy_link(
     conn: &Connection,
     task_id: i64,
@@ -274,28 +236,36 @@ pub fn import_legacy_link(
     linked_at: Option<&str>,
     source_ref: &str,
 ) -> UaResult<Option<&'static str>> {
-    let exists = |table: &str, id: i64| -> UaResult<bool> {
-        Ok(conn
-            .query_row(
-                &format!("SELECT 1 FROM {table} WHERE org_id = ?1 AND id = ?2"),
-                params![DEFAULT_ORG, id],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some())
-    };
-    if !exists("tasks", task_id)? {
+    import_legacy_link_for_org(conn, DEFAULT_ORG, task_id, goal_id, linked_by, linked_at, source_ref)
+}
+
+fn import_legacy_link_for_org(
+    conn: &Connection,
+    org_id: &str,
+    task_id: i64,
+    goal_id: i64,
+    linked_by: Option<&str>,
+    linked_at: Option<&str>,
+    source_ref: &str,
+) -> UaResult<Option<&'static str>> {
+    let task_exists = conn
+        .query_row("SELECT 1 FROM tasks WHERE org_id = ?1 AND id = ?2", params![org_id, task_id], |_| Ok(()))
+        .optional()?
+        .is_some();
+    if !task_exists {
         return Ok(Some("missing_task"));
     }
-    if !exists("goals", goal_id)? {
+    let goal_exists = conn
+        .query_row("SELECT 1 FROM goals WHERE org_id = ?1 AND id = ?2", params![org_id, goal_id], |_| Ok(()))
+        .optional()?
+        .is_some();
+    if !goal_exists {
         return Ok(Some("missing_goal"));
     }
     let mut repo = MigrationGraph::new(conn);
     if let Some(task) =
-        repo.find_node_by_external_internal(DEFAULT_ORG, NodeKind::Task.as_str(), &task_id.to_string())?
-        && !repo
-            .outgoing_live_targets_of_kind(DEFAULT_ORG, &task.id, EdgeKind::ServesGoal.as_str(), 1)?
-            .is_empty()
+        repo.find_node_by_external_internal(org_id, NodeKind::Task.as_str(), &task_id.to_string())?
+        && !repo.outgoing_live_targets_of_kind(org_id, &task.id, EdgeKind::ServesGoal.as_str(), 1)?.is_empty()
     {
         return Ok(Some("already_linked"));
     }
@@ -309,7 +279,7 @@ pub fn import_legacy_link(
         ua_graph::graph_node_ensure(
             &mut repo,
             EnsureNodeRequest {
-                org_id: DEFAULT_ORG.to_string(),
+                org_id: org_id.to_string(),
                 kind,
                 external_id: id.to_string(),
                 display_label: None,
@@ -344,7 +314,7 @@ pub fn import_legacy_link(
     ua_graph::assert_edge(
         &mut repo,
         AssertEdgeRequest {
-            org_id: DEFAULT_ORG.to_string(),
+            org_id: org_id.to_string(),
             src_id,
             dst_id,
             kind: EdgeKind::ServesGoal,
@@ -370,19 +340,22 @@ pub fn import_legacy_link(
 /// `import:task_goal_links:<task_id>`, `valid_from` the row's `linked_at`)
 /// and install `task_goal_links_default_frozen` and
 /// `task_goal_links_default_frozen_update`, which refuse a new or changed
-/// default-organization row. The part deletes no row; a skipped row stays in
-/// the old table, where it is served to no one (its task or goal is not the
-/// default organization's) or hidden behind the task's live edge. Later,
-/// `unlink` removes a task's legacy row and deleting the task cascades it.
-/// The copied and skipped counts (by reason, with the skipped task ids) are
-/// recorded in this part's audit SQL (`schema_procedures`) and reported by
-/// `system_doctor` ([`serves_goal_migration_summary`]).
-///
-/// Applied after the graph parts. On a database whose `task_goal_links` has
-/// no `org_id` yet (only one assembled from a subset of the parts, as an
-/// upgrade test does) it copies nothing and installs nothing.
+/// default-organization row.
 pub const SERVES_GOAL_GRAPH: Procedure =
     Procedure { name: MIGRATION_PART_NAME, version: 1, standalone: false, run: copy_legacy_links, args: &[] };
+
+/// `goals.v4.serves_goal_graph_all_orgs` (`#2717` Slice S1): copy every
+/// remaining non-default-organization `task_goal_links` row into `graph_edges`
+/// (`serves_goal`, `asserted_by = 'system'`, `source_kind = 'import'`) and
+/// replace the default-only freeze triggers with all-organization freeze
+/// triggers (keeping `DELETE` allowed for `unlink` and `ON DELETE CASCADE`).
+pub const SERVES_GOAL_GRAPH_ALL_ORGS: Procedure = Procedure {
+    name: MIGRATION_V4_PART_NAME,
+    version: 1,
+    standalone: false,
+    run: copy_legacy_links_all_orgs,
+    args: &[],
+};
 
 const FREEZE_SQL: &str = "
 CREATE TRIGGER IF NOT EXISTS task_goal_links_default_frozen BEFORE INSERT ON task_goal_links
@@ -394,10 +367,28 @@ WHEN OLD.org_id = 'default' OR NEW.org_id = 'default'
 BEGIN SELECT RAISE(ABORT, 'the default organization''s task goal links are serves_goal graph edges'); END;
 ";
 
-/// A legacy link: task, goal, `linked_by`, `linked_at`.
-type LegacyRow = (i64, i64, Option<String>, Option<String>);
+const FREEZE_ALL_ORGS_SQL: &str = "
+DROP TRIGGER IF EXISTS task_goal_links_default_frozen;
+DROP TRIGGER IF EXISTS task_goal_links_default_frozen_update;
+CREATE TRIGGER task_goal_links_frozen BEFORE INSERT ON task_goal_links
+BEGIN SELECT RAISE(ABORT, 'task goal links are serves_goal graph edges'); END;
+CREATE TRIGGER task_goal_links_frozen_update
+BEFORE UPDATE OF task_id, goal_id, linked_by, linked_at ON task_goal_links
+BEGIN SELECT RAISE(ABORT, 'task goal links are serves_goal graph edges'); END;
+";
+
+/// A legacy link: org_id, task, goal, `linked_by`, `linked_at`.
+type LegacyRow = (String, i64, i64, Option<String>, Option<String>);
 
 fn copy_legacy_links(conn: &Connection, _: &'static [&'static str]) -> anyhow::Result<String> {
+    copy_legacy_links_inner(conn, false)
+}
+
+fn copy_legacy_links_all_orgs(conn: &Connection, _: &'static [&'static str]) -> anyhow::Result<String> {
+    copy_legacy_links_inner(conn, true)
+}
+
+fn copy_legacy_links_inner(conn: &Connection, all_orgs: bool) -> anyhow::Result<String> {
     let has_org: bool = conn
         .query_row(
             "SELECT COUNT(*) FROM pragma_table_info('task_goal_links') WHERE name = 'org_id'",
@@ -408,20 +399,32 @@ fn copy_legacy_links(conn: &Connection, _: &'static [&'static str]) -> anyhow::R
     if !has_org {
         return Ok("-- task_goal_links has no org_id: nothing copied, no trigger installed".to_string());
     }
+    let select_sql = if all_orgs {
+        "SELECT org_id, task_id, goal_id, CAST(linked_by AS TEXT), CAST(linked_at AS TEXT) \
+         FROM task_goal_links WHERE org_id != 'default' ORDER BY task_id"
+    } else {
+        "SELECT org_id, task_id, goal_id, CAST(linked_by AS TEXT), CAST(linked_at AS TEXT) \
+         FROM task_goal_links WHERE org_id = 'default' ORDER BY task_id"
+    };
     let rows: Vec<LegacyRow> = conn
-        .prepare(
-            "SELECT task_id, goal_id, CAST(linked_by AS TEXT), CAST(linked_at AS TEXT) \
-             FROM task_goal_links WHERE org_id = 'default' ORDER BY task_id",
-        )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .prepare(select_sql)?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
         .collect::<Result<_, _>>()?;
     let total = rows.len() as u64;
     let mut copied = 0u64;
     let mut skipped: BTreeMap<&'static str, u64> = BTreeMap::new();
     let mut skipped_rows: Vec<Value> = Vec::new();
-    for (task_id, goal_id, by, at) in rows {
+    for (org_id, task_id, goal_id, by, at) in rows {
         let source_ref = format!("{LEGACY_SOURCE_PREFIX}{task_id}");
-        match import_legacy_link(conn, task_id, goal_id, by.as_deref(), at.as_deref(), &source_ref)? {
+        match import_legacy_link_for_org(
+            conn,
+            &org_id,
+            task_id,
+            goal_id,
+            by.as_deref(),
+            at.as_deref(),
+            &source_ref,
+        )? {
             None => copied += 1,
             Some(reason) => {
                 *skipped.entry(reason).or_default() += 1;
@@ -430,7 +433,8 @@ fn copy_legacy_links(conn: &Connection, _: &'static [&'static str]) -> anyhow::R
             }
         }
     }
-    conn.execute_batch(FREEZE_SQL)?;
+    let freeze_sql = if all_orgs { FREEZE_ALL_ORGS_SQL } else { FREEZE_SQL };
+    conn.execute_batch(freeze_sql)?;
     let skipped_total: u64 = skipped.values().sum();
     let summary = json!({
         "total": total,
@@ -439,22 +443,29 @@ fn copy_legacy_links(conn: &Connection, _: &'static [&'static str]) -> anyhow::R
         "skipped": skipped,
         "skipped_rows": skipped_rows,
     });
-    Ok(format!("-- {MIGRATION_SUMMARY_PREFIX}{summary}\n{FREEZE_SQL}"))
+    let prefix = if all_orgs { MIGRATION_V4_SUMMARY_PREFIX } else { MIGRATION_SUMMARY_PREFIX };
+    Ok(format!("-- {prefix}{summary}\n{freeze_sql}"))
+}
+
+fn read_migration_summary(conn: &Connection, part_name: &str, prefix: &str) -> Option<Value> {
+    let sql: String = conn
+        .query_row("SELECT generated_sql FROM schema_procedures WHERE name = ?1", [part_name], |r| r.get(0))
+        .optional()
+        .ok()??;
+    sql.lines().find_map(|line| {
+        line.strip_prefix(&format!("-- {prefix}"))
+            .and_then(|rest| serde_json::from_str::<Value>(rest.trim()).ok())
+    })
 }
 
 /// The structured summary [`SERVES_GOAL_GRAPH`] recorded in
 /// `schema_procedures`, if it ran and copied (for `system_doctor`).
 pub fn serves_goal_migration_summary(conn: &Connection) -> Option<Value> {
-    let sql: String = conn
-        .query_row(
-            "SELECT generated_sql FROM schema_procedures WHERE name = ?1",
-            [MIGRATION_PART_NAME],
-            |r| r.get(0),
-        )
-        .optional()
-        .ok()??;
-    sql.lines().find_map(|line| {
-        line.strip_prefix(&format!("-- {MIGRATION_SUMMARY_PREFIX}"))
-            .and_then(|rest| serde_json::from_str::<Value>(rest.trim()).ok())
-    })
+    read_migration_summary(conn, MIGRATION_PART_NAME, MIGRATION_SUMMARY_PREFIX)
+}
+
+/// The structured summary [`SERVES_GOAL_GRAPH_ALL_ORGS`] recorded in
+/// `schema_procedures`, if it ran and copied (for `system_doctor`).
+pub fn serves_goal_all_orgs_migration_summary(conn: &Connection) -> Option<Value> {
+    read_migration_summary(conn, MIGRATION_V4_PART_NAME, MIGRATION_V4_SUMMARY_PREFIX)
 }

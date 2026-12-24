@@ -1,16 +1,18 @@
-//! C2 slice b (`docs/graph.md`): the default organization's task→goal link
-//! is a `serves_goal` graph edge (task node → goal node) written through
-//! `ua-graph`; `goal_manage` keeps its contract. Every other organization
-//! stays on `task_goal_links` until #2790. `goals.v3.serves_goal_graph`
-//! copies the default organization's legacy rows onto edges as imports and
-//! freezes the old table for that organization.
+//! C2 slice b (`docs/graph.md`): every organization's task→goal link is a
+//! `serves_goal` graph edge (task node → goal node) written through
+//! `ua-graph`; `goal_manage` keeps its contract. `goals.v3.serves_goal_graph`
+//! copied the default organization's legacy rows, and
+//! `goals.v4.serves_goal_graph_all_orgs` copies every remaining organization's
+//! legacy rows onto edges as imports and freezes `task_goal_links` across all
+//! organizations.
 
 use serde_json::{Value, json};
-use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, Profile, UaError, identity::Transport};
+use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, PrincipalKind, Profile, UaError, identity::Transport};
 use ua_tools::{Hub, Registry, builtin_registry};
 
 const ORG_B: &str = "org-b";
 const PART: &str = "goals.v3.serves_goal_graph";
+const PART_V4: &str = "goals.v4.serves_goal_graph_all_orgs";
 const OLD_LINKED_AT: &str = "2025-03-04T05:06:07+00:00";
 
 fn add_org(db: &ua_store::Db, id: &str) {
@@ -36,6 +38,27 @@ fn agent(org: &str) -> Caller {
         org_id: org.into(),
         principal_kind: None,
         principal_id: None,
+    }
+}
+
+fn seed_verified_agent(db: &ua_store::Db, label: &str, org: &str) -> Caller {
+    let id = ua_store::principals::mint_agent_id().to_string();
+    let now = ua_core::time::now();
+    db.write(|tx| {
+        tx.execute(
+            "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+             VALUES (?1, ?2, ?3, ?3, ?4)",
+            rusqlite::params![org, label, now, id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    Caller {
+        label: label.into(),
+        session_key: Some(format!("{label}-s")),
+        principal_kind: Some(PrincipalKind::Agent),
+        principal_id: Some(id),
+        ..agent(org)
     }
 }
 
@@ -134,9 +157,10 @@ impl H {
             .map_err(|e| e.to_string())
     }
 
-    /// `serves_goal` edges of task `task` as `goal:live` (`live` is 1 for a
-    /// live edge), oldest first.
-    fn edges(&self, task: i64) -> Vec<String> {
+    /// `serves_goal` edges of task `task` in `org` as `goal:live` (`live` is 1
+    /// for a live edge), oldest first.
+    fn edges_in(&self, org: &str, task: i64) -> Vec<String> {
+        let org = org.to_string();
         self.hub
             .db()
             .read(move |c| {
@@ -144,13 +168,17 @@ impl H {
                     "SELECT g.external_id || ':' || (e.valid_to IS NULL) FROM graph_edges e \
                      JOIN graph_nodes t ON t.org_id = e.org_id AND t.id = e.src_id \
                      JOIN graph_nodes g ON g.org_id = e.org_id AND g.id = e.dst_id \
-                     WHERE e.org_id = 'default' AND e.kind = 'serves_goal' AND t.kind = 'task' \
-                     AND t.external_id = ?1 ORDER BY e.rowid",
+                     WHERE e.org_id = ?1 AND e.kind = 'serves_goal' AND t.kind = 'task' \
+                     AND t.external_id = ?2 ORDER BY e.rowid",
                 )?
-                .query_map([task.to_string()], |r| r.get(0))?
+                .query_map(rusqlite::params![org, task.to_string()], |r| r.get(0))?
                 .collect::<Result<_, _>>()?)
             })
             .unwrap()
+    }
+
+    fn edges(&self, task: i64) -> Vec<String> {
+        self.edges_in(DEFAULT_ORG, task)
     }
 
     fn events(&self, channel: &str) -> i64 {
@@ -269,23 +297,36 @@ async fn a_task_has_at_most_one_live_serves_goal_edge() {
 }
 
 #[tokio::test]
-async fn another_organization_stays_on_task_goal_links() {
+async fn another_organization_writes_serves_goal_graph_edges_with_verified_principals() {
     let h = H::new();
-    let b = agent(ORG_B);
+    let b_unverified = agent(ORG_B);
+    let b = seed_verified_agent(h.hub.db(), "builder-1", ORG_B);
     let a = agent(DEFAULT_ORG);
     let gb = h.add_goal(&b, "B goal", None).await;
     let tb = h.task(&b, "B task").await;
     let ga = h.add_goal(&a, "A goal", None).await;
     let ta = h.task(&a, "A task").await;
 
+    // A label-only caller in a non-default organization is refused with
+    // principal_id_required and writes nothing.
+    let e_unverified =
+        h.goal(&b_unverified, "link", json!({ "task_id": tb, "goal_id": gb })).await.unwrap_err();
+    assert_eq!(e_unverified.reason_code(), Some("principal_id_required"), "{e_unverified}");
+    assert_eq!(h.count("SELECT COUNT(*) FROM graph_nodes"), 0);
+    assert_eq!(h.count("SELECT COUNT(*) FROM task_goal_links"), 0);
+
+    // A verified principal asserts a serves_goal edge in org-b with its immutable id.
     let v = h.goal_ok(&b, "link", json!({ "task_id": tb, "goal_id": gb })).await;
     assert_eq!(v["why_chain"]["goal_id"], gb, "{v}");
-    assert_eq!(
-        h.count(&format!("SELECT COUNT(*) FROM task_goal_links WHERE org_id = 'org-b' AND task_id = {tb}")),
-        1
-    );
-    assert_eq!(h.count("SELECT COUNT(*) FROM graph_nodes"), 0, "organization B never reaches the graph");
-    assert_eq!(h.count("SELECT COUNT(*) FROM event_log WHERE channel LIKE 'agent.graph.%'"), 0);
+    assert_eq!(h.count("SELECT COUNT(*) FROM task_goal_links"), 0, "no legacy row written");
+    assert_eq!(h.edges_in(ORG_B, tb), [format!("{gb}:1")]);
+    let row = h
+        .text(
+            "SELECT asserted_by || '|' || asserted_by_kind || '|' || source_kind \
+             FROM graph_edges WHERE org_id = 'org-b' AND kind = 'serves_goal'",
+        )
+        .unwrap();
+    assert_eq!(row, format!("{}|agent|event", b.principal_id.as_deref().unwrap()));
     let v = h.goal_ok(&b, "ancestry", json!({ "task_id": tb })).await;
     assert_eq!(v["goal_id"], gb, "{v}");
 
@@ -294,11 +335,22 @@ async fn another_organization_stays_on_task_goal_links() {
         let e = h.goal(who, "link", json!({ "task_id": task, "goal_id": goal })).await.unwrap_err();
         assert_eq!(e.code(), "not_found", "{e}");
     }
-    assert_eq!(h.count("SELECT COUNT(*) FROM graph_edges"), 0);
+    assert_eq!(h.count("SELECT COUNT(*) FROM graph_edges"), 1);
 
+    // Label-only unlink is refused; verified principal closes the edge without deleting it.
+    let e_unlink =
+        h.goal(&b_unverified, "unlink", json!({ "task_id": tb, "goal_id": gb })).await.unwrap_err();
+    assert_eq!(e_unlink.reason_code(), Some("principal_id_required"), "{e_unlink}");
     h.goal_ok(&b, "unlink", json!({ "task_id": tb, "goal_id": gb })).await;
+    assert_eq!(h.edges_in(ORG_B, tb), [format!("{gb}:0")]);
     assert_eq!(h.count("SELECT COUNT(*) FROM task_goal_links"), 0);
-    assert_eq!(h.count("SELECT COUNT(*) FROM graph_nodes"), 0);
+
+    // Deleting a linked task in org-b closes its live serves_goal edge as system.
+    h.goal_ok(&b, "link", json!({ "task_id": tb, "goal_id": gb })).await;
+    assert_eq!(h.edges_in(ORG_B, tb), [format!("{gb}:0"), format!("{gb}:1")]);
+    h.ok(&b, "task_delete", json!({ "id": tb })).await;
+    assert_eq!(h.edges_in(ORG_B, tb), [format!("{gb}:0"), format!("{gb}:0")]);
+
     // Organization B's goal link/unlink events land in organization B's own
     // ledger partition with the acting originator, never in `default`.
     assert_eq!(
@@ -315,7 +367,7 @@ async fn another_organization_stays_on_task_goal_links() {
              AND originator = '{}'",
             b.label
         )),
-        2
+        3
     );
 }
 
@@ -330,7 +382,7 @@ async fn the_upgrade_copies_default_links_onto_edges_and_freezes_the_table() {
     let cfg = cfg(dir.path());
     {
         let old: Vec<ua_store::Part> =
-            ua_tools::schema_parts().into_iter().filter(|p| p.name != PART).collect();
+            ua_tools::schema_parts().into_iter().filter(|p| p.name != PART && p.name != PART_V4).collect();
         let db = ua_store::Db::open(&cfg.db_path(), &old).unwrap();
         add_org(&db, ORG_B);
         db.write(|tx| {
@@ -389,7 +441,8 @@ async fn the_upgrade_copies_default_links_onto_edges_and_freezes_the_table() {
         e1,
         format!("system|system|import|import:task_goal_links:1|{OLD_LINKED_AT}|{{\"linked_by\":\"lead-1\"}}")
     );
-    assert_eq!(h.count("SELECT COUNT(*) FROM graph_nodes WHERE org_id <> 'default'"), 0);
+    assert_eq!(h.count("SELECT COUNT(*) FROM graph_nodes WHERE org_id = 'org-b'"), 2);
+    assert_eq!(h.edges_in(ORG_B, 3), ["3:1"]);
     assert_eq!(h.count("SELECT COUNT(*) FROM graph_nodes WHERE source_kind <> 'import'"), 0);
     assert_eq!(
         h.count("SELECT COUNT(*) FROM event_log WHERE channel LIKE 'agent.graph.%'"),
@@ -398,7 +451,7 @@ async fn the_upgrade_copies_default_links_onto_edges_and_freezes_the_table() {
     );
     // Nothing dropped: every legacy row is still there.
     assert_eq!(h.count("SELECT COUNT(*) FROM task_goal_links"), 5);
-    // The counts are recorded in the part's audit SQL and by the doctor.
+    // The counts are recorded in both parts' audit SQL and by the doctor.
     let want = json!({
         "total": 4,
         "copied": 2,
@@ -406,15 +459,31 @@ async fn the_upgrade_copies_default_links_onto_edges_and_freezes_the_table() {
         "skipped": { "already_linked": 1, "missing_task": 1 },
         "skipped_rows": [{ "task_id": 4, "reason": "missing_task" }, { "task_id": 5, "reason": "already_linked" }],
     });
+    let want_v4 = json!({
+        "total": 1,
+        "copied": 1,
+        "skipped_total": 0,
+        "skipped": {},
+        "skipped_rows": [],
+    });
     let audit =
         h.text(&format!("SELECT generated_sql FROM schema_procedures WHERE name = '{PART}'")).unwrap();
     assert!(audit.contains(&format!("goals.v3.serves_goal_graph summary: {want}")), "{audit}");
+    let audit_v4 =
+        h.text(&format!("SELECT generated_sql FROM schema_procedures WHERE name = '{PART_V4}'")).unwrap();
+    assert!(
+        audit_v4.contains(&format!("goals.v4.serves_goal_graph_all_orgs summary: {want_v4}")),
+        "{audit_v4}"
+    );
+    assert!(!audit_v4.contains("org-b") && !audit_v4.contains("b-agent"), "{audit_v4}");
     let doctor = h.ok(&operator(), "system_doctor", json!({})).await;
     assert_eq!(doctor["database"]["serves_goal_migration"], want, "{doctor}");
+    assert_eq!(doctor["database"]["serves_goal_all_orgs_migration"], want_v4, "{doctor}");
     let db_b =
         h.ok(&Caller { org_id: ORG_B.into(), ..operator() }, "system_doctor", json!({})).await["database"]
             .clone();
     assert!(db_b["serves_goal_migration"].is_null(), "{db_b}");
+    assert!(db_b["serves_goal_all_orgs_migration"].is_null(), "{db_b}");
 
     // The tools read the copied links.
     let a = agent(DEFAULT_ORG);
@@ -432,22 +501,26 @@ async fn the_upgrade_copies_default_links_onto_edges_and_freezes_the_table() {
     assert_eq!(h.edges(1), ["2:0", "1:1"]);
     assert_eq!(h.count("SELECT COUNT(*) FROM task_goal_links WHERE org_id = 'default' AND task_id = 1"), 0);
 
-    // Organization B's link is still its legacy row.
-    let v = h.goal_ok(&agent(ORG_B), "ancestry", json!({ "task_id": 3 })).await;
+    // Organization B's migrated link is served from graph_edges, and a verified
+    // principal can unlink it.
+    let b = seed_verified_agent(h.hub.db(), "builder-b", ORG_B);
+    let v = h.goal_ok(&b, "ancestry", json!({ "task_id": 3 })).await;
     assert_eq!(v["goal_id"], 3, "{v}");
+    h.goal_ok(&b, "unlink", json!({ "task_id": 3, "goal_id": 3 })).await;
+    assert_eq!(h.edges_in(ORG_B, 3), ["3:0"]);
+    assert_eq!(h.count("SELECT COUNT(*) FROM task_goal_links WHERE org_id = 'org-b' AND task_id = 3"), 0);
 
-    // The old table takes no new or changed default-organization link.
+    // The old table takes no new or changed link in ANY organization.
     for sql in [
         "INSERT INTO tasks (id, org_id, title, project, created_at, updated_at) VALUES (9, 'default', 'N', 'web', 'x', 'x');
          INSERT INTO task_goal_links (org_id, task_id, goal_id, linked_at) VALUES ('default', 9, 1, 'x')",
         "UPDATE task_goal_links SET goal_id = 1 WHERE task_id = 2",
         "UPDATE task_goal_links SET linked_by = 'x' WHERE task_id = 2",
+        "INSERT INTO task_goal_links (org_id, task_id, goal_id, linked_at) VALUES ('org-b', 3, 3, 'x')",
     ] {
         let e = h.sql(sql).unwrap_err();
         assert!(e.contains("serves_goal graph edges"), "{sql}: {e}");
     }
-    // Organization B's rows are not frozen.
-    h.sql("UPDATE task_goal_links SET linked_by = 'b-other' WHERE task_id = 3").unwrap();
 }
 
 /// An unverified caller's claimed label is recorded as an agent, never as

@@ -361,7 +361,15 @@ fn the_triggers_refuse_every_cross_organization_task_reference() {
     );
     refused("UPDATE tasks SET parent_id = 10 WHERE id = 21");
     refused("UPDATE tasks SET folded_into = 10 WHERE id = 21");
-    // Both ends of a dependency.
+    // Both ends of a dependency: first verify the all-org freeze trigger blocks
+    // writes, then drop the freeze triggers to confirm the underlying org_parent
+    // triggers still enforce same-organization references as defence in depth.
+    let frozen_err = h
+        .sql("INSERT INTO task_dependencies (org_id, task_id, depends_on_task_id, created_by, created_at) VALUES ('org-b', 21, 20, 'b', 'x')")
+        .unwrap_err();
+    assert!(frozen_err.contains("task_dependencies is frozen read-only"), "{frozen_err}");
+    h.sql("DROP TRIGGER task_dependencies_frozen_insert; DROP TRIGGER task_dependencies_frozen_update;")
+        .unwrap();
     refused(
         "INSERT INTO task_dependencies (org_id, task_id, depends_on_task_id, created_by, created_at) VALUES ('org-b', 20, 10, 'b', 'x')",
     );
@@ -441,7 +449,16 @@ async fn fixture(h: &H, who: &Caller) -> Fixture {
 async fn each_organization_sees_only_its_own_tasks_through_every_tool() {
     let h = H::new();
     let a = agent(DEFAULT_ORG);
-    let b = agent(ORG_B);
+    let b = {
+        let id = ua_store::principals::mint_agent_id().to_string();
+        let now = ua_core::time::now();
+        h.sql(&format!(
+            "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+             VALUES ('{ORG_B}', 'builder-1', '{now}', '{now}', '{id}')"
+        ))
+        .unwrap();
+        Caller { principal_kind: Some(ua_core::PrincipalKind::Agent), principal_id: Some(id), ..agent(ORG_B) }
+    };
     let fa = fixture(&h, &a).await;
     let fb = fixture(&h, &b).await;
     let absent = 999_999;
@@ -558,9 +575,13 @@ async fn each_organization_sees_only_its_own_tasks_through_every_tool() {
     let m = h.ok(&lead_a, "export_migration_manifest", json!({})).await;
     assert!(m["manifest"]["tasks"].as_array().is_some_and(|t| !t.is_empty()), "{m}");
 
-    // Every row stayed in its organization.
+    // Every row stayed in its organization (dependencies live in graph_edges).
     assert_eq!(h.count("SELECT COUNT(*) FROM tasks WHERE org_id = 'org-b'"), 3);
-    assert_eq!(h.count("SELECT COUNT(*) FROM task_dependencies WHERE org_id = 'org-b'"), 1);
+    assert_eq!(h.count("SELECT COUNT(*) FROM task_dependencies WHERE org_id = 'org-b'"), 0);
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM graph_edges WHERE org_id = 'org-b' AND kind = 'depends_on' AND valid_to IS NULL"),
+        1
+    );
     assert_eq!(h.count("SELECT COUNT(*) FROM task_comments WHERE org_id = 'org-b'"), 1);
     assert_eq!(h.count("SELECT COUNT(*) FROM task_comment_threads WHERE org_id = 'org-b'"), 1);
 }
@@ -852,7 +873,20 @@ async fn an_organization_b_contract_marker_is_checked_in_organization_b() {
 #[tokio::test]
 async fn organization_b_text_and_labels_never_reach_the_default_ledger() {
     let h = H::new();
-    let b = agent_named(B_AGENT, ORG_B);
+    let b = {
+        let id = ua_store::principals::mint_agent_id().to_string();
+        let now = ua_core::time::now();
+        h.sql(&format!(
+            "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+             VALUES ('{ORG_B}', '{B_AGENT}', '{now}', '{now}', '{id}')"
+        ))
+        .unwrap();
+        Caller {
+            principal_kind: Some(ua_core::PrincipalKind::Agent),
+            principal_id: Some(id),
+            ..agent_named(B_AGENT, ORG_B)
+        }
+    };
     let id = h.add(&b, json!({ "title": B_TITLE, "notes": format!("[project-spec] {B_NOTES}") })).await;
     let child = h.add(&b, json!({ "title": B_TITLE, "parent_id": id })).await;
     let other = h.add(&b, json!({ "title": B_TITLE })).await;

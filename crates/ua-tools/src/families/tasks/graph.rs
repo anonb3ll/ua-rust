@@ -1,14 +1,15 @@
 //! `dependency_add`, `dependency_list`, `dependency_remove`, `lineage` and
 //! `project_build`.
 //!
-//! C2a (`docs/graph.md`): in the default organization, `dependency_add`,
+//! C2a + `#2717` S1 (`docs/graph.md`): in every organization, `dependency_add`,
 //! `dependency_list` and `dependency_remove` read and write
-//! `graph_edges(kind = 'depends_on')` directly, and default-org rows of the
-//! legacy `task_dependencies` table are migrated once by
-//! [`DEPENDS_ON_GRAPH_PART`] (`tasks.v3.depends_on_graph`) and frozen
-//! read-only by default-org write-blocking triggers. Non-default organizations
-//! stay entirely on `task_dependencies` (add, list, remove, frontier, and
-//! readiness) until immutable principal IDs land in `#2790`.
+//! `graph_edges(kind = 'depends_on')` directly. Legacy `task_dependencies` rows
+//! are migrated by [`DEPENDS_ON_GRAPH_PART`] (`tasks.v3.depends_on_graph`,
+//! default organization) and [`DEPENDS_ON_GRAPH_ALL_ORGS_PART`]
+//! (`tasks.v4.depends_on_graph_all_orgs`, all remaining organizations) and
+//! frozen read-only across all organizations. Outside the default organization,
+//! writes require a verified immutable principal id (`AgentId`, `NodeId`, or
+//! active member `UserId` per I7e + `#3125`), else `principal_id_required`.
 
 use std::collections::BTreeMap;
 
@@ -16,12 +17,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use ua_core::{Caller, DEFAULT_ORG, UaError, UaResult};
+use ua_core::{Caller, DEFAULT_ORG, PrincipalKind, UaError, UaResult};
 use ua_graph::{
     AssertEdgeRequest, AssertedByKind, CycleCheckPolicy, EdgeKind, EdgeState, EnsureNodeRequest, NodeKind,
     PrincipalId, Provenance, RetractEdgeRequest, SourceKind, Visibility, normalize_timestamp,
 };
-use ua_org::authz::person;
+use ua_org::authz::{human, person};
 use ua_store::graph::{GraphRepo, MigrationGraph, VisibilityScope};
 use ua_store::{Procedure, WriteTx};
 
@@ -30,6 +31,8 @@ use crate::registry::{Registry, ToolCtx, tool};
 
 const MIGRATION_PART_NAME: &str = "tasks.v3.depends_on_graph";
 const MIGRATION_SUMMARY_PREFIX: &str = "tasks.v3.depends_on_graph summary: ";
+const MIGRATION_V4_PART_NAME: &str = "tasks.v4.depends_on_graph_all_orgs";
+const MIGRATION_V4_SUMMARY_PREFIX: &str = "tasks.v4.depends_on_graph_all_orgs summary: ";
 
 const DEPENDS_ON_INDEX_SQL: &str = "\
 CREATE UNIQUE INDEX IF NOT EXISTS idx_graph_edges_depends_on_dep_id
@@ -58,6 +61,28 @@ BEGIN
     SELECT RAISE(ABORT, 'task_dependencies is frozen read-only for default org; use graph_edges (depends_on)');
 END;";
 
+const TASK_DEPENDENCIES_ALL_ORGS_FREEZE_SQL: &str = "\
+DROP TRIGGER IF EXISTS task_dependencies_frozen_insert;
+DROP TRIGGER IF EXISTS task_dependencies_frozen_update;
+DROP TRIGGER IF EXISTS task_dependencies_frozen_delete;
+CREATE TRIGGER task_dependencies_frozen_insert
+BEFORE INSERT ON task_dependencies
+BEGIN
+    SELECT RAISE(ABORT, 'task_dependencies is frozen read-only; use graph_edges (depends_on)');
+END;
+CREATE TRIGGER task_dependencies_frozen_update
+BEFORE UPDATE ON task_dependencies
+BEGIN
+    SELECT RAISE(ABORT, 'task_dependencies is frozen read-only; use graph_edges (depends_on)');
+END;
+CREATE TRIGGER task_dependencies_frozen_delete
+BEFORE DELETE ON task_dependencies
+WHEN EXISTS (SELECT 1 FROM tasks WHERE id = OLD.task_id)
+  AND EXISTS (SELECT 1 FROM tasks WHERE id = OLD.depends_on_task_id)
+BEGIN
+    SELECT RAISE(ABORT, 'task_dependencies is frozen read-only; use graph_edges (depends_on)');
+END;";
+
 /// `tasks.v3.depends_on_graph` (C2a): additive migration that copies existing
 /// default-organization `task_dependencies` rows into
 /// `graph_edges(kind = 'depends_on')` (with task nodes ensured via
@@ -65,8 +90,7 @@ END;";
 /// installs the unique partial index on `dependency_id`, and freezes
 /// default-organization rows of `task_dependencies` read-only with triggers
 /// that block new writes, edits, and direct deletes while permitting
-/// `ON DELETE CASCADE` when a parent `tasks` row is deleted. Non-default
-/// organizations remain live on `task_dependencies` until `#2790` lands.
+/// `ON DELETE CASCADE` when a parent `tasks` row is deleted.
 ///
 /// Every copied and skipped row (with reason and row id) is counted and
 /// recorded atomically in `schema_procedures.generated_sql` and surfaced by
@@ -79,25 +103,46 @@ pub const DEPENDS_ON_GRAPH_PART: Procedure = Procedure {
     args: &["task_dependencies", "graph_edges"],
 };
 
-/// Parse the structured migration summary recorded by
-/// [`DEPENDS_ON_GRAPH_PART`] in `schema_procedures`, if present.
-pub fn depends_on_migration_summary(conn: &Connection) -> Option<Value> {
+/// `tasks.v4.depends_on_graph_all_orgs` (`#2717` Slice S1): additive migration
+/// that copies remaining non-default-organization `task_dependencies` rows
+/// into `graph_edges(kind = 'depends_on')` (with `asserted_by = 'system'`,
+/// `source_kind = 'import'`, and trimmed creator preserved in
+/// `meta_json.legacy_created_by`) and replaces the default-only freeze triggers
+/// with all-organization read-only triggers (still permitting `ON DELETE CASCADE`
+/// when a parent `tasks` row is deleted).
+pub const DEPENDS_ON_GRAPH_ALL_ORGS_PART: Procedure = Procedure {
+    name: MIGRATION_V4_PART_NAME,
+    version: 1,
+    standalone: false,
+    run: migrate_task_dependencies_all_orgs,
+    args: &["task_dependencies", "graph_edges"],
+};
+
+fn read_migration_summary(conn: &Connection, part_name: &str, prefix: &str) -> Option<Value> {
     let sql: String = conn
-        .query_row(
-            "SELECT generated_sql FROM schema_procedures WHERE name = ?1",
-            [MIGRATION_PART_NAME],
-            |r| r.get(0),
-        )
+        .query_row("SELECT generated_sql FROM schema_procedures WHERE name = ?1", [part_name], |r| r.get(0))
         .optional()
         .ok()??;
     for line in sql.lines() {
-        if let Some(rest) = line.strip_prefix(&format!("-- {MIGRATION_SUMMARY_PREFIX}"))
+        if let Some(rest) = line.strip_prefix(&format!("-- {prefix}"))
             && let Ok(v) = serde_json::from_str::<Value>(rest.trim())
         {
             return Some(v);
         }
     }
     None
+}
+
+/// Parse the structured migration summary recorded by
+/// [`DEPENDS_ON_GRAPH_PART`] in `schema_procedures`, if present.
+pub fn depends_on_migration_summary(conn: &Connection) -> Option<Value> {
+    read_migration_summary(conn, MIGRATION_PART_NAME, MIGRATION_SUMMARY_PREFIX)
+}
+
+/// Parse the structured migration summary recorded by
+/// [`DEPENDS_ON_GRAPH_ALL_ORGS_PART`] in `schema_procedures`, if present.
+pub fn depends_on_all_orgs_migration_summary(conn: &Connection) -> Option<Value> {
+    read_migration_summary(conn, MIGRATION_V4_PART_NAME, MIGRATION_V4_SUMMARY_PREFIX)
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -119,7 +164,38 @@ fn creator_principal_for_import(raw: &str) -> Result<(PrincipalId, AssertedByKin
     PrincipalId::new(trimmed).map(|p| (p, AssertedByKind::Agent)).map_err(|_| "invalid_creator")
 }
 
-fn creator_principal_for_caller(caller: &Caller, by: &str) -> UaResult<(PrincipalId, AssertedByKind)> {
+/// Resolve the graph writer principal recorded as `asserted_by` / retractor
+/// for task-domain graph edges (`depends_on` and `serves_goal`).
+///
+/// In the default organization, records the acting label (provisional per
+/// `docs/graph.md` ruling 2). Outside the default organization, requires a
+/// verified immutable principal id (`Caller::principal`: `AgentId`, `NodeId`,
+/// or active member `UserId` per I7e + `#3125`), refusing label-only or
+/// unverified callers with `principal_id_required`.
+pub(crate) fn creator_principal_for_caller(
+    caller: &Caller,
+    by: &str,
+) -> UaResult<(PrincipalId, AssertedByKind)> {
+    if caller.org_id != DEFAULT_ORG {
+        let by_id = match caller.principal() {
+            Some((PrincipalKind::Agent, id)) if !human(caller) => Some((id, AssertedByKind::Agent)),
+            Some((PrincipalKind::Node, id)) if !human(caller) => Some((id, AssertedByKind::Node)),
+            Some((PrincipalKind::User, id))
+                if person(caller) && id.parse::<ua_core::names::UserId>().is_ok() =>
+            {
+                Some((id, AssertedByKind::Person))
+            }
+            _ => None,
+        };
+        let (id, kind) = by_id.ok_or_else(|| {
+            UaError::denied(
+                "principal_id_required",
+                "non-default organization graph writes require a verified principal id \
+                 (agent, node, or organization member user)",
+            )
+        })?;
+        return Ok((PrincipalId::new(id)?, kind));
+    }
     let principal = PrincipalId::new(by)?;
     let kind = if person(caller) { AssertedByKind::Person } else { AssertedByKind::Agent };
     Ok((principal, kind))
@@ -213,6 +289,15 @@ fn advance_dependency_sequence(conn: &Connection, dep_id: i64) -> UaResult<()> {
     Ok(())
 }
 
+struct LegacyDepRow<'a> {
+    dep_id: i64,
+    org_id: &'a str,
+    task_id: i64,
+    depends_on_task_id: i64,
+    created_by: &'a str,
+    created_at: &'a str,
+}
+
 /// Copy one legacy `task_dependencies` row into `graph_edges(kind = 'depends_on')`
 /// inside an existing migration or `ua-import` transaction (no ledger append).
 ///
@@ -221,46 +306,51 @@ fn advance_dependency_sequence(conn: &Connection, dep_id: i64) -> UaResult<()> {
 /// skipped.
 fn copy_dependency_row_import(
     conn: &Connection,
-    dep_id: i64,
-    org_id: &str,
-    task_id: i64,
-    depends_on_task_id: i64,
-    created_by: &str,
-    created_at: &str,
+    row: LegacyDepRow<'_>,
+    allow_non_default: bool,
 ) -> UaResult<Result<u64, &'static str>> {
-    if org_id != DEFAULT_ORG {
+    let LegacyDepRow { dep_id, org_id, task_id, depends_on_task_id, created_by, created_at } = row;
+    if !allow_non_default && org_id != DEFAULT_ORG {
         return Ok(Err("non_default_org"));
     }
     if task_id == depends_on_task_id {
         return Ok(Err("self_loop"));
     }
     let src_title: Option<String> = conn
-        .query_row(
-            "SELECT title FROM tasks WHERE org_id = ?1 AND id = ?2",
-            params![DEFAULT_ORG, task_id],
-            |r| r.get(0),
-        )
+        .query_row("SELECT title FROM tasks WHERE org_id = ?1 AND id = ?2", params![org_id, task_id], |r| {
+            r.get(0)
+        })
         .optional()?;
     let dst_title: Option<String> = conn
         .query_row(
             "SELECT title FROM tasks WHERE org_id = ?1 AND id = ?2",
-            params![DEFAULT_ORG, depends_on_task_id],
+            params![org_id, depends_on_task_id],
             |r| r.get(0),
         )
         .optional()?;
     let (Some(src_title), Some(dst_title)) = (src_title, dst_title) else {
         return Ok(Err("missing_task"));
     };
-    let (creator, creator_kind) = match creator_principal_for_import(created_by) {
-        Ok(pair) => pair,
-        Err(reason) => return Ok(Err(reason)),
+    let (creator, creator_kind, store_legacy_creator) = if org_id == DEFAULT_ORG {
+        match creator_principal_for_import(created_by) {
+            Ok((p, k)) => {
+                let keep = created_by != p.as_str();
+                (p, k, keep)
+            }
+            Err(reason) => return Ok(Err(reason)),
+        }
+    } else {
+        if created_by.trim().is_empty() {
+            return Ok(Err("invalid_creator"));
+        }
+        (PrincipalId::system(), AssertedByKind::System, true)
     };
 
     let mut repo = MigrationGraph::new(conn);
     let mut nodes_created = 0u64;
     let (src_node, created_src) = ensure_task_node(
         &mut repo,
-        DEFAULT_ORG,
+        org_id,
         task_id,
         Some(&src_title),
         Provenance {
@@ -276,7 +366,7 @@ fn copy_dependency_row_import(
     }
     let (dst_node, created_dst) = ensure_task_node(
         &mut repo,
-        DEFAULT_ORG,
+        org_id,
         depends_on_task_id,
         Some(&dst_title),
         Provenance {
@@ -291,15 +381,15 @@ fn copy_dependency_row_import(
         nodes_created += 1;
     }
 
-    if live_depends_on_edge_id(conn, DEFAULT_ORG, &src_node.id, &dst_node.id)?.is_some() {
+    if live_depends_on_edge_id(conn, org_id, &src_node.id, &dst_node.id)?.is_some() {
         return Ok(Err("already_exists"));
     }
 
     let now_str = now();
     let mut meta = Map::new();
     meta.insert("dependency_id".into(), json!(dep_id));
-    if created_by != creator.as_str() {
-        meta.insert("legacy_created_by".into(), json!(created_by));
+    if store_legacy_creator {
+        meta.insert("legacy_created_by".into(), json!(truncate_utf8(created_by, 256)));
     }
     let valid_from = match normalize_timestamp(created_at, "valid_from") {
         Ok(ts) if ts <= now_str => Some(ts),
@@ -310,7 +400,7 @@ fn copy_dependency_row_import(
     };
 
     let req = AssertEdgeRequest {
-        org_id: DEFAULT_ORG.to_string(),
+        org_id: org_id.to_string(),
         src_id: src_node.id,
         dst_id: dst_node.id,
         kind: EdgeKind::DependsOn,
@@ -360,12 +450,8 @@ pub fn import_task_dependency(
 ) -> UaResult<Option<&'static str>> {
     match copy_dependency_row_import(
         conn,
-        dep_id,
-        DEFAULT_ORG,
-        task_id,
-        depends_on_task_id,
-        created_by,
-        created_at,
+        LegacyDepRow { dep_id, org_id: DEFAULT_ORG, task_id, depends_on_task_id, created_by, created_at },
+        false,
     )? {
         Ok(_) => Ok(None),
         Err(reason) => Ok(Some(reason)),
@@ -376,13 +462,30 @@ fn migrate_task_dependencies_to_graph(
     conn: &Connection,
     _args: &'static [&'static str],
 ) -> anyhow::Result<String> {
-    conn.execute_batch(DEPENDS_ON_INDEX_SQL)?;
+    migrate_task_dependencies_inner(conn, false)
+}
 
+fn migrate_task_dependencies_all_orgs(
+    conn: &Connection,
+    _args: &'static [&'static str],
+) -> anyhow::Result<String> {
+    migrate_task_dependencies_inner(conn, true)
+}
+
+fn migrate_task_dependencies_inner(conn: &Connection, all_orgs: bool) -> anyhow::Result<String> {
+    if !all_orgs {
+        conn.execute_batch(DEPENDS_ON_INDEX_SQL)?;
+    }
+
+    let select_sql = if all_orgs {
+        "SELECT id, org_id, task_id, depends_on_task_id, created_by, created_at \
+         FROM task_dependencies WHERE org_id != 'default' ORDER BY id ASC"
+    } else {
+        "SELECT id, org_id, task_id, depends_on_task_id, created_by, created_at \
+         FROM task_dependencies ORDER BY id ASC"
+    };
     let rows: Vec<(i64, String, i64, i64, String, String)> = {
-        let mut stmt = conn.prepare(
-            "SELECT id, org_id, task_id, depends_on_task_id, created_by, created_at \
-             FROM task_dependencies ORDER BY id ASC",
-        )?;
+        let mut stmt = conn.prepare(select_sql)?;
         stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
             .collect::<Result<_, _>>()?
     };
@@ -396,12 +499,15 @@ fn migrate_task_dependencies_to_graph(
     for (id, org_id, task_id, depends_on_task_id, created_by, created_at) in rows {
         match copy_dependency_row_import(
             conn,
-            id,
-            &org_id,
-            task_id,
-            depends_on_task_id,
-            &created_by,
-            &created_at,
+            LegacyDepRow {
+                dep_id: id,
+                org_id: &org_id,
+                task_id,
+                depends_on_task_id,
+                created_by: &created_by,
+                created_at: &created_at,
+            },
+            all_orgs,
         )? {
             Ok(n) => {
                 copied += 1;
@@ -415,7 +521,9 @@ fn migrate_task_dependencies_to_graph(
         }
     }
 
-    conn.execute_batch(TASK_DEPENDENCIES_FREEZE_SQL)?;
+    let freeze_sql =
+        if all_orgs { TASK_DEPENDENCIES_ALL_ORGS_FREEZE_SQL } else { TASK_DEPENDENCIES_FREEZE_SQL };
+    conn.execute_batch(freeze_sql)?;
 
     let skipped_total: u64 = skipped_by_reason.values().sum();
     let summary = json!({
@@ -427,9 +535,11 @@ fn migrate_task_dependencies_to_graph(
         "nodes_ensured": nodes_ensured,
     });
 
-    Ok(format!(
-        "-- {MIGRATION_SUMMARY_PREFIX}{summary}\n{DEPENDS_ON_INDEX_SQL}\n{TASK_DEPENDENCIES_FREEZE_SQL}"
-    ))
+    if all_orgs {
+        Ok(format!("-- {MIGRATION_V4_SUMMARY_PREFIX}{summary}\n{freeze_sql}"))
+    } else {
+        Ok(format!("-- {MIGRATION_SUMMARY_PREFIX}{summary}\n{DEPENDS_ON_INDEX_SQL}\n{freeze_sql}"))
+    }
 }
 
 /// Close (retract with `valid_to = now`) every live `depends_on` edge in `org`
@@ -440,7 +550,7 @@ pub(crate) fn retract_task_dependencies_for_subtree(
     org: &str,
     subtree: &[i64],
 ) -> UaResult<()> {
-    if org != DEFAULT_ORG || subtree.is_empty() {
+    if subtree.is_empty() {
         return Ok(());
     }
     let ids_json = serde_json::to_string(subtree)?;
@@ -571,32 +681,8 @@ pub fn register(r: &mut Registry) {
     );
 }
 
-/// Legacy `task_dependencies` edge lookup for non-default organizations (which
-/// stay on `task_dependencies` until `#2790` lands).
-fn legacy_edge(conn: &Connection, org: &str, id: i64) -> UaResult<Option<Map<String, Value>>> {
-    Ok(conn
-        .query_row(
-            "SELECT id, task_id, depends_on_task_id, created_by, created_at FROM task_dependencies \
-             WHERE org_id = ?1 AND id = ?2",
-            params![org, id],
-            row_object,
-        )
-        .optional()?)
-}
-
 fn dep_list(conn: &Connection, org: &str, a: DepListArgs) -> UaResult<Value> {
     let limit = a.limit.unwrap_or(500).clamp(1, 2000);
-    if org != DEFAULT_ORG {
-        let mut stmt = conn.prepare(
-            "SELECT id, task_id, depends_on_task_id, created_by, created_at FROM task_dependencies \
-             WHERE org_id = ?3 AND (?1 IS NULL OR task_id = ?1) ORDER BY id LIMIT ?2",
-        )?;
-        let mut rows: Vec<Map<String, Value>> =
-            stmt.query_map(params![a.task_id, limit + 1, org], row_object)?.collect::<Result<_, _>>()?;
-        let truncated = rows.len() as i64 > limit;
-        rows.truncate(limit as usize);
-        return Ok(json!({ "dependencies": rows, "truncated": truncated }));
-    }
     let mut stmt = conn.prepare(
         "SELECT COALESCE(json_extract(e.meta_json, '$.dependency_id'), e.rowid) AS id, \
                 CAST(src.external_id AS INTEGER) AS task_id, \
@@ -626,59 +712,6 @@ async fn dep_add(ctx: ToolCtx, a: DepAddArgs) -> UaResult<Value> {
     let by = acting_identity(&ctx.caller, a.agent.as_deref())?;
     if a.task_id == a.depends_on_task_id {
         return Err(UaError::invalid("a task cannot depend on itself"));
-    }
-    if org != DEFAULT_ORG {
-        return ctx
-            .hub
-            .db()
-            .write_async(move |tx| {
-                require_org(tx, &org)?;
-                require_task(tx, &org, a.task_id)?;
-                require_task(tx, &org, a.depends_on_task_id)?;
-                let cycle: Option<i64> = tx
-                    .query_row(
-                        "WITH RECURSIVE reachable(id) AS (
-                            SELECT depends_on_task_id FROM task_dependencies WHERE org_id = ?3 AND task_id = ?1
-                            UNION
-                            SELECT d.depends_on_task_id FROM task_dependencies d JOIN reachable r ON d.task_id = r.id
-                            WHERE d.org_id = ?3
-                        ) SELECT 1 FROM reachable WHERE id = ?2 LIMIT 1",
-                        params![a.depends_on_task_id, a.task_id, org],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if cycle.is_some() {
-                    return Err(UaError::invalid(format!(
-                        "dependency would create a cycle: task {} already depends on task {}",
-                        a.depends_on_task_id, a.task_id
-                    )));
-                }
-                let exists: Option<i64> = tx
-                    .query_row(
-                        "SELECT id FROM task_dependencies WHERE org_id = ?3 AND task_id = ?1 AND depends_on_task_id = ?2",
-                        params![a.task_id, a.depends_on_task_id, org],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if let Some(id) = exists {
-                    return Err(UaError::conflict(format!("dependency already exists (id {id})")));
-                }
-                tx.execute(
-                    "INSERT INTO task_dependencies (org_id, task_id, depends_on_task_id, created_by, created_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![org, a.task_id, a.depends_on_task_id, by, now()],
-                )?;
-                let id = tx.last_insert_rowid();
-                emit_for_org(
-                    tx,
-                    &org,
-                    "agent.task.dependency_added",
-                    json!({ "dependency_id": id, "task_id": a.task_id, "depends_on_task_id": a.depends_on_task_id }),
-                    &by,
-                )?;
-                Ok(json!({ "dependency": legacy_edge(tx, &org, id)? }))
-            })
-            .await;
     }
     let (principal, asserted_by_kind) = creator_principal_for_caller(&ctx.caller, &by)?;
     let max_nodes_per_org = ctx.hub.cfg().graph_max_nodes_per_org;
@@ -770,40 +803,6 @@ async fn dep_add(ctx: ToolCtx, a: DepAddArgs) -> UaResult<Value> {
 async fn dep_remove(ctx: ToolCtx, a: DepRemoveArgs) -> UaResult<Value> {
     let org = ctx.caller.org_id.clone();
     let by = acting_identity(&ctx.caller, a.agent.as_deref())?;
-    if org != DEFAULT_ORG {
-        return ctx
-            .hub
-            .db()
-            .write_async(move |tx| {
-                require_org(tx, &org)?;
-                let row = legacy_edge(tx, &org, a.dependency_id)?.ok_or_else(|| {
-                    UaError::not_found(format!("no dependency with id {}", a.dependency_id))
-                })?;
-                if str_field(&row, "created_by") != Some(by.as_str()) {
-                    return Err(UaError::denied(
-                        "not_dependency_creator",
-                        "only the dependency creator may remove this edge",
-                    ));
-                }
-                tx.execute(
-                    "DELETE FROM task_dependencies WHERE org_id = ?1 AND id = ?2",
-                    params![org, a.dependency_id],
-                )?;
-                emit_for_org(
-                    tx,
-                    &org,
-                    "agent.task.dependency_removed",
-                    json!({
-                        "dependency_id": a.dependency_id,
-                        "task_id": row["task_id"],
-                        "depends_on_task_id": row["depends_on_task_id"],
-                    }),
-                    &by,
-                )?;
-                Ok(json!({ "removed": true, "dependency_id": a.dependency_id }))
-            })
-            .await;
-    }
     let (retractor, retractor_kind) = creator_principal_for_caller(&ctx.caller, &by)?;
     ctx.hub
         .db()
@@ -830,8 +829,8 @@ async fn dep_remove(ctx: ToolCtx, a: DepRemoveArgs) -> UaResult<Value> {
                 .optional()?;
             let (edge_id, task_id, depends_on_task_id, created_by, legacy_created_by) = found
                 .ok_or_else(|| UaError::not_found(format!("no dependency with id {}", a.dependency_id)))?;
-            let matches_creator =
-                created_by == by || legacy_created_by.as_deref() == Some(by.as_str());
+            let matches_creator = created_by == retractor.as_str()
+                || legacy_created_by.as_deref().map(str::trim) == Some(by.as_str());
             if !matches_creator {
                 return Err(UaError::denied(
                     "not_dependency_creator",

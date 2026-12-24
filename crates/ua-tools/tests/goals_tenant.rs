@@ -438,11 +438,23 @@ fn the_triggers_refuse_every_cross_organization_reference() {
              (21, 'org-b', 'B2', 'web', 'x', 'x');
          INSERT INTO goals (id, org_id, title, project, created_at, updated_at) VALUES
              (1, 'default', 'GA', 'web', 'x', 'x'), (2, 'org-b', 'GB', 'web', 'x', 'x');
-         INSERT INTO task_goal_links (org_id, task_id, goal_id, linked_at) VALUES ('org-b', 20, 2, 'x');
          INSERT INTO work_proposals (id, org_id, title, proposer, created_at, updated_at) VALUES
              ('wp_aaaaaaaaaaaa', 'default', 'PA', 'a', 'x', 'x'), ('wp_bbbbbbbbbbbb', 'org-b', 'PB', 'b', 'x', 'x');
          INSERT INTO work_proposal_items (org_id, proposal_id, idx, title, filed_digest, contract_digest, task_id)
              VALUES ('org-b', 'wp_bbbbbbbbbbbb', 0, 'I', 'd', 'd', 20);",
+    )
+    .unwrap();
+    // task_goal_links is frozen across all organizations; verify that first,
+    // then drop the freeze triggers to confirm the underlying org_parent
+    // triggers still enforce same-organization references as defence in depth.
+    let frozen_err = h
+        .sql("INSERT INTO task_goal_links (org_id, task_id, goal_id, linked_at) VALUES ('org-b', 20, 2, 'x')")
+        .unwrap_err();
+    assert!(frozen_err.contains("serves_goal graph edges"), "{frozen_err}");
+    h.sql(
+        "DROP TRIGGER task_goal_links_frozen;
+         DROP TRIGGER task_goal_links_frozen_update;
+         INSERT INTO task_goal_links (org_id, task_id, goal_id, linked_at) VALUES ('org-b', 20, 2, 'x');",
     )
     .unwrap();
     let refused = |sql: &str| {
@@ -503,7 +515,18 @@ struct Side {
 }
 
 async fn side(h: &H, org: &str) -> Side {
-    let who = agent(org);
+    let who = if org == DEFAULT_ORG {
+        agent(org)
+    } else {
+        let id = ua_store::principals::mint_agent_id().to_string();
+        let now = ua_core::time::now();
+        h.sql(&format!(
+            "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+             VALUES ('{org}', 'builder-1', '{now}', '{now}', '{id}')"
+        ))
+        .unwrap();
+        Caller { principal_kind: Some(ua_core::PrincipalKind::Agent), principal_id: Some(id), ..agent(org) }
+    };
     let root = h.add_goal(&who, &format!("{org} root"), None).await;
     let child = h.add_goal(&who, &format!("{org} child"), Some(root)).await;
     let task = h.task(&who, &format!("{org} task"), "").await;
@@ -529,6 +552,12 @@ async fn each_organization_sees_only_its_own_goals_and_proposals() {
             "SELECT COUNT(*) FROM task_goal_links WHERE org_id = 'org-b' AND task_id = {}",
             b.task
         )),
+        0
+    );
+    assert_eq!(
+        h.count(
+            "SELECT COUNT(*) FROM graph_edges WHERE org_id = 'org-b' AND kind = 'serves_goal' AND valid_to IS NULL"
+        ),
         1
     );
     assert_eq!(
@@ -751,12 +780,22 @@ async fn an_approval_creates_its_task_in_the_proposals_organization() {
 #[tokio::test]
 async fn the_lookups_never_follow_a_row_into_another_organization() {
     let h = H::new();
-    let b = agent(ORG_B);
+    let b = {
+        let id = ua_store::principals::mint_agent_id().to_string();
+        let now = ua_core::time::now();
+        h.sql(&format!(
+            "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+             VALUES ('{ORG_B}', 'builder-1', '{now}', '{now}', '{id}')"
+        ))
+        .unwrap();
+        Caller { principal_kind: Some(ua_core::PrincipalKind::Agent), principal_id: Some(id), ..agent(ORG_B) }
+    };
     let ga = h.add_goal(&agent(DEFAULT_ORG), "A goal", None).await;
     let gb = h.add_goal(&b, "B goal", None).await;
     let tb = h.task(&b, "B task", "").await;
     h.sql(&format!(
-        "DROP TRIGGER task_goal_links_org_parent;
+        "DROP TRIGGER task_goal_links_frozen;
+         DROP TRIGGER task_goal_links_org_parent;
          DROP TRIGGER work_proposal_items_org_parent;
          INSERT INTO task_goal_links (org_id, task_id, goal_id, linked_at) VALUES ('default', {tb}, {ga}, 'x');
          INSERT INTO work_proposals (id, org_id, title, proposer, created_at, updated_at)
@@ -885,7 +924,20 @@ async fn an_unknown_organization_is_refused_before_any_write() {
 #[tokio::test]
 async fn organization_b_text_and_labels_never_reach_the_default_ledger() {
     let h = H::new();
-    let b = agent_named(B_AGENT, ORG_B);
+    let b = {
+        let id = ua_store::principals::mint_agent_id().to_string();
+        let now = ua_core::time::now();
+        h.sql(&format!(
+            "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+             VALUES ('{ORG_B}', '{B_AGENT}', '{now}', '{now}', '{id}')"
+        ))
+        .unwrap();
+        Caller {
+            principal_kind: Some(ua_core::PrincipalKind::Agent),
+            principal_id: Some(id),
+            ..agent_named(B_AGENT, ORG_B)
+        }
+    };
     let g = h
         .goal_ok(&b, "add", json!({ "title": B_GOAL, "statement": B_STATEMENT, "project": "web" }))
         .await["goal"]["id"]

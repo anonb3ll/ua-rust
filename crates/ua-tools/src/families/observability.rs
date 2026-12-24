@@ -1175,12 +1175,22 @@ struct DbFacts {
     /// (`families::tasks::depends_on_migration_summary`): copied and skipped
     /// `task_dependencies` rows. Default-organization readers only.
     depends_on_migration: Option<Value>,
+    /// Migration counts recorded by `tasks.v4.depends_on_graph_all_orgs`
+    /// (`families::tasks::depends_on_all_orgs_migration_summary`): copied and
+    /// skipped non-default-organization `task_dependencies` rows.
+    /// Default-organization readers only.
+    depends_on_all_orgs_migration: Option<Value>,
     /// Migration counts recorded by `goals.v3.serves_goal_graph`
     /// (`families::tasks::serves_goal_migration_summary`): copied and skipped
     /// default-organization `task_goal_links` rows. A schema part cannot
     /// append to the ledger, so the doctor reports them. Default-organization
     /// readers only.
     serves_goal_migration: Option<Value>,
+    /// Migration counts recorded by `goals.v4.serves_goal_graph_all_orgs`
+    /// (`families::tasks::serves_goal_all_orgs_migration_summary`): copied and
+    /// skipped non-default-organization `task_goal_links` rows.
+    /// Default-organization readers only.
+    serves_goal_all_orgs_migration: Option<Value>,
     /// What the identity backfill (`identity.v1.backfill`,
     /// `docs/identity-migration.md` slice I6) could not resolve, one counter
     /// per table, column and class, never summed
@@ -1270,8 +1280,14 @@ fn db_facts(c: &Connection, cfg: &Config, org: &str, deep: bool) -> UaResult<DbF
         depends_on_migration: (org == ua_core::DEFAULT_ORG)
             .then(|| crate::families::tasks::depends_on_migration_summary(c))
             .flatten(),
+        depends_on_all_orgs_migration: (org == ua_core::DEFAULT_ORG)
+            .then(|| crate::families::tasks::depends_on_all_orgs_migration_summary(c))
+            .flatten(),
         serves_goal_migration: (org == ua_core::DEFAULT_ORG)
             .then(|| crate::families::tasks::serves_goal_migration_summary(c))
+            .flatten(),
+        serves_goal_all_orgs_migration: (org == ua_core::DEFAULT_ORG)
+            .then(|| crate::families::tasks::serves_goal_all_orgs_migration_summary(c))
             .flatten(),
         identity_backfill: (org == ua_core::DEFAULT_ORG)
             .then(|| ua_store::principal_backfill::unresolved(c).ok().flatten())
@@ -1978,6 +1994,15 @@ fn database_check(facts: &DbFacts, path: Option<&Path>) -> (Value, Value) {
              (kept in task_dependencies)"
         ));
     }
+    if let Some(ref summary) = facts.depends_on_all_orgs_migration
+        && let Some(skipped) = summary.get("skipped_total").and_then(Value::as_u64).filter(|n| *n > 0)
+    {
+        let copied = summary.get("copied").and_then(Value::as_u64).unwrap_or(0);
+        detail.push_str(&format!(
+            "; tasks.v4.depends_on_graph_all_orgs migrated {copied} dependency edge(s) and skipped {skipped} \
+             row(s) (kept in task_dependencies)"
+        ));
+    }
     // Informational: a skipped legacy goal link stays in `task_goal_links`,
     // where no one is served it (its task or goal is not the default
     // organization's) or the task's live edge hides it.
@@ -1989,6 +2014,15 @@ fn database_check(facts: &DbFacts, path: Option<&Path>) -> (Value, Value) {
             "; goals.v3.serves_goal_graph copied {copied} task goal link(s) onto serves_goal edges and skipped \
              {skipped} (kept in task_goal_links, not served: task or goal outside the default organization, or \
              hidden behind the task's live edge)"
+        ));
+    }
+    if let Some(ref summary) = facts.serves_goal_all_orgs_migration
+        && let Some(skipped) = summary.get("skipped_total").and_then(Value::as_u64).filter(|n| *n > 0)
+    {
+        let copied = summary.get("copied").and_then(Value::as_u64).unwrap_or(0);
+        detail.push_str(&format!(
+            "; goals.v4.serves_goal_graph_all_orgs copied {copied} task goal link(s) onto serves_goal edges \
+             and skipped {skipped} (kept in task_goal_links, not served)"
         ));
     }
     // Informational: the identity backfill ran in a schema part, which cannot
@@ -2016,7 +2050,9 @@ fn database_check(facts: &DbFacts, path: Option<&Path>) -> (Value, Value) {
         "idempotency_keys_unplaced": facts.idempotency_unplaced,
         "harness_config_approvals_expired_at_upgrade": facts.harness_approvals_expired_at_upgrade,
         "depends_on_migration": facts.depends_on_migration,
+        "depends_on_all_orgs_migration": facts.depends_on_all_orgs_migration,
         "serves_goal_migration": facts.serves_goal_migration,
+        "serves_goal_all_orgs_migration": facts.serves_goal_all_orgs_migration,
         "identity_backfill_unresolved": facts.identity_backfill,
     });
     (finding("database", status, detail, "UA_DB_PATH"), stats)
