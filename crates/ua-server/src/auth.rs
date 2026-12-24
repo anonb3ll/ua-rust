@@ -568,10 +568,14 @@ pub async fn authenticate(State(state): State<AppState>, mut req: Request, next:
     identity.transport =
         transport_of(req.extensions().get::<ConnectInfo<UdsPeer>>().map(|ConnectInfo(peer)| *peer));
     let session_anchor = identity.grant.as_ref().map(|g| format!("cred:{}", g.credential_id));
+    let caller_provenance = provenance_from_headers(req.headers());
     req.extensions_mut().insert(identity);
-    ua_tools::approvals::with_verified_session_anchor(
-        session_anchor,
-        ua_tools::people::scope_ui_session(ui_fence, next.run(req)),
+    ua_tools::approvals::with_caller_provenance(
+        caller_provenance,
+        ua_tools::approvals::with_verified_session_anchor(
+            session_anchor,
+            ua_tools::people::scope_ui_session(ui_fence, next.run(req)),
+        ),
     )
     .await
 }
@@ -687,4 +691,33 @@ pub fn session_key(headers: &HeaderMap) -> Option<String> {
         .iter()
         .find_map(|h| headers.get(*h).and_then(|v| v.to_str().ok()))
         .map(|s| s.chars().take(128).collect())
+}
+
+/// Extract client-asserted caller provenance from HTTP headers (`docs/approvals.md`
+/// §3.3, task `#3186` Slice 1). Reads `X-UA-Client`, `X-UA-Client-Version`, and
+/// `X-UA-Harness` (`http_header`), else falls back to the first `User-Agent`
+/// `name[/version]` product token (`http_user_agent`). Never reads
+/// `X-UA-Process-Hint`, and returns `None` when absent or secret-shaped.
+pub fn provenance_from_headers(headers: &HeaderMap) -> Option<ua_core::CallerProvenance> {
+    let header_str = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let harness = header_str("x-ua-harness");
+    let client_version = header_str("x-ua-client-version");
+    if let Some(client) = header_str("x-ua-client")
+        && let Some(p) = ua_core::CallerProvenance::new(
+            ua_core::ProvenanceSource::HttpHeader,
+            client,
+            client_version,
+            harness,
+        )
+    {
+        return Some(p);
+    }
+    let ua = header_str("user-agent")?;
+    let first_token = ua.split_whitespace().next()?;
+    let (name, ua_ver) = match first_token.split_once('/') {
+        Some((n, v)) => (n, Some(v)),
+        None => (first_token, None),
+    };
+    let ver = ua_ver.or(client_version);
+    ua_core::CallerProvenance::new(ua_core::ProvenanceSource::HttpUserAgent, name, ver, harness)
 }

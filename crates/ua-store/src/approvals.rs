@@ -6,11 +6,114 @@
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use ua_core::{UaError, UaResult};
+use serde_json::{Value, json};
+use ua_core::{CallerProvenance, ProvenanceSource, UaError, UaResult};
 
 use crate::ledger::{self, EventInput};
 use crate::{Procedure, SchemaPart, WriteTx};
+
+tokio::task_local! {
+    /// Client-asserted, strictly non-authoritative caller provenance scoped
+    /// over the current async task (`docs/approvals.md` §3, `#3186` Slice 1).
+    /// Captured onto `WriteTx` by `Db::write` / `Db::write_async` for recording
+    /// on parked approvals and approval ledger events only; never read by
+    /// authorization, pass matching, policy rules, or profile resolution.
+    static CALLER_PROVENANCE: Option<CallerProvenance>;
+}
+
+/// Scope client-asserted caller provenance over `f` for audit/display recording
+/// on approvals (`docs/approvals.md` §3, `#3186` Slice 1).
+pub async fn with_caller_provenance<F: std::future::Future>(
+    provenance: Option<CallerProvenance>,
+    f: F,
+) -> F::Output {
+    CALLER_PROVENANCE.scope(provenance, f).await
+}
+
+/// Read the client-asserted caller provenance for the current async task, if any.
+/// Restricted by static guard to approval recording and task-spawn forwarding only.
+pub fn current_caller_provenance() -> Option<CallerProvenance> {
+    CALLER_PROVENANCE.try_with(Clone::clone).ok().flatten()
+}
+
+/// `approvals.v7.caller_provenance`: client-asserted caller provenance columns
+/// on `approvals` (`docs/approvals.md` §3.4, task `#3186` Slice 1). Strictly
+/// nullable informational audit/display columns; no new triggers or indexes.
+pub const CALLER_PROVENANCE_SCHEMA: SchemaPart = SchemaPart {
+    name: "approvals.v7.caller_provenance",
+    sql: "
+ALTER TABLE approvals ADD COLUMN caller_provenance_source TEXT
+    CHECK (caller_provenance_source IS NULL OR caller_provenance_source IN (
+        'mcp_client_info','http_header','http_user_agent','cli','ui','slack','internal'
+    ));
+ALTER TABLE approvals ADD COLUMN caller_client_name TEXT;
+ALTER TABLE approvals ADD COLUMN caller_client_version TEXT;
+ALTER TABLE approvals ADD COLUMN caller_harness TEXT;
+",
+};
+
+/// Record client-asserted provenance on a newly parked approval row in `org`.
+/// Uses `caller_provenance_source IS NULL` so retries never overwrite an
+/// already-recorded row.
+pub fn set_caller_provenance(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    approval_id: i64,
+    provenance: &CallerProvenance,
+) -> UaResult<()> {
+    tx.execute(
+        "UPDATE approvals \
+         SET caller_provenance_source = ?1, caller_client_name = ?2, \
+             caller_client_version = ?3, caller_harness = ?4 \
+         WHERE org_id = ?5 AND id = ?6 AND caller_provenance_source IS NULL",
+        params![
+            provenance.source.as_str(),
+            &provenance.client_name,
+            provenance.client_version.as_deref(),
+            provenance.harness.as_deref(),
+            org,
+            approval_id,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Decode optional client-asserted provenance columns from an `approvals` row.
+pub fn provenance_from_row(r: &Row<'_>) -> rusqlite::Result<Option<CallerProvenance>> {
+    let source: Option<String> = r.get("caller_provenance_source")?;
+    let client_name: Option<String> = r.get("caller_client_name")?;
+    let Some((src_str, client_name)) = source.zip(client_name) else {
+        return Ok(None);
+    };
+    let Some(source) = ProvenanceSource::parse(&src_str) else {
+        return Ok(None);
+    };
+    if client_name.is_empty() {
+        return Ok(None);
+    }
+    let client_version: Option<String> = r.get("caller_client_version")?;
+    let harness: Option<String> = r.get("caller_harness")?;
+    Ok(Some(CallerProvenance { source, client_name, client_version, harness }))
+}
+
+/// Attach optional normalized provenance fields onto an approval ledger event
+/// payload (`agent.approval.{requested,consumed,refused}`).
+pub fn put_provenance_event_fields(event: &mut Value, provenance: Option<&CallerProvenance>) {
+    let Some(p) = provenance else {
+        return;
+    };
+    let Some(obj) = event.as_object_mut() else {
+        return;
+    };
+    obj.insert("provenance_source".into(), json!(p.source.as_str()));
+    obj.insert("client_name".into(), json!(p.client_name));
+    if let Some(ref v) = p.client_version {
+        obj.insert("client_version".into(), json!(v));
+    }
+    if let Some(ref h) = p.harness {
+        obj.insert("harness".into(), json!(h));
+    }
+}
 
 /// `approvals.v6.reusable_passes`: server-verified `requested_session_anchor`
 /// on `approvals` and tenant-scoped `approval_passes` table for optional
@@ -456,6 +559,7 @@ pub fn consume_pass(
     if let Some(v) = via {
         event["via"] = json!(v);
     }
+    put_provenance_event_fields(&mut event, tx.caller_provenance());
     let org_id = pass.org_id.as_str();
     ledger::append(tx, EventInput::new(org_id, "agent.approval.consumed", event).by(caller_label))?;
     Ok(next_uses)
