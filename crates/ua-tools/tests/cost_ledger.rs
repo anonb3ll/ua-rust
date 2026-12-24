@@ -2421,3 +2421,165 @@ async fn task_update_run_usage_records_cost_event_atomically_with_profile_fence_
 
     h.verify_ledger();
 }
+
+#[tokio::test]
+async fn task_update_run_usage_inherits_current_run_id_only_for_claimant() {
+    let h = H::new();
+    let dev_a = agent("builder-1", DEFAULT_ORG, Some("agent-a-0001"));
+    let dev_c = agent("builder-2", DEFAULT_ORG, Some("agent-c-0002"));
+
+    let task_id =
+        h.ok(&dev_a, "task_add", json!({ "title": "Claimed run fence" })).await["id"].as_i64().unwrap();
+    h.ok(&dev_a, "task_claim", json!({ "id": task_id })).await;
+    let claimed_run_id = "run-claimant-1".to_string();
+    h.sql(&format!(
+        "UPDATE tasks SET current_run_id = '{claimed_run_id}', current_run_agent = 'builder-1' WHERE id = {task_id};"
+    ));
+
+    // Another permitted caller updating the claimed task without run_id must
+    // NOT inherit the claimant's current_run_id (so it cannot take the run
+    // fence or halt the claimant's run).
+    let other_upd = h
+        .ok(
+            &dev_c,
+            "task_update",
+            json!({
+                "id": task_id,
+                "append_note": "triaged by peer",
+                "run_usage": { "billing": "api", "input_tokens": 50, "cost_usd": "0.001" }
+            }),
+        )
+        .await;
+    let other_cost_id = other_upd["cost_event_id"].as_str().unwrap().to_string();
+    let other_run_id: Option<String> = h
+        .hub
+        .db()
+        .read(move |c| {
+            Ok(c.query_row("SELECT run_id FROM cost_events WHERE id = ?1", [&other_cost_id], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(other_run_id, None, "non-claimant must not inherit task's current_run_id");
+
+    // The claimant can still record directly against its own run_id without
+    // hitting run_fenced, and omitting run_id on task_update DOES inherit it.
+    let direct = h
+        .record(
+            &dev_a,
+            json!({
+                "source": "harness_reported",
+                "billing": "api",
+                "task_id": task_id,
+                "run_id": &claimed_run_id,
+                "input_tokens": 100,
+                "cost_usd": "0.002",
+                "idempotency_key": "claimant-direct-1"
+            }),
+        )
+        .await;
+    assert_eq!(direct["ok"], true);
+
+    let claimant_upd = h
+        .ok(
+            &dev_a,
+            "task_update",
+            json!({
+                "id": task_id,
+                "status": "done",
+                "run_usage": { "billing": "api", "input_tokens": 200, "cost_usd": "0.004" }
+            }),
+        )
+        .await;
+    let claimant_cost_id = claimant_upd["cost_event_id"].as_str().unwrap().to_string();
+    let claimant_run_id: Option<String> = h
+        .hub
+        .db()
+        .read(move |c| {
+            Ok(c.query_row("SELECT run_id FROM cost_events WHERE id = ?1", [&claimant_cost_id], |r| {
+                r.get(0)
+            })?)
+        })
+        .unwrap();
+    assert_eq!(
+        claimant_run_id.as_deref(),
+        Some(claimed_run_id.as_str()),
+        "claimant omitting run_id should inherit task's current_run_id"
+    );
+    h.verify_ledger();
+}
+
+#[tokio::test]
+async fn task_update_run_usage_enforces_cost_record_policy_deny_and_require_approval() {
+    // 1. policy.yaml deny on cost_record refuses task_update(run_usage) and leaves the task unchanged.
+    let deny_hub = PolicyHub::new(
+        r#"
+enabled: true
+rules:
+  - name: block-cost-record
+    type: tool
+    tool: cost_record
+    action: deny
+"#,
+    );
+    let dev = agent("builder-1", DEFAULT_ORG, Some("agent-a-0001"));
+    let t1 = deny_hub.h.ok(&dev, "task_add", json!({ "title": "Policy deny target" })).await["id"]
+        .as_i64()
+        .unwrap();
+    let denied = deny_hub
+        .h
+        .err(
+            &dev,
+            "task_update",
+            json!({
+                "id": t1,
+                "status": "done",
+                "run_usage": { "billing": "api", "input_tokens": 100, "cost_usd": "0.01" }
+            }),
+        )
+        .await;
+    assert_eq!(denied.code(), "denied", "{denied:?}");
+    assert_eq!(deny_hub.h.rows(), 0, "denied run_usage must insert no cost_events");
+    let t1_open = deny_hub.h.ok(&dev, "task_list", json!({ "status": "open" })).await;
+    assert!(
+        t1_open["tasks"].as_array().unwrap().iter().any(|t| t["id"] == t1),
+        "denied run_usage must leave task unchanged: {t1_open}"
+    );
+    // Normal task_update without run_usage is unaffected by the cost_record rule.
+    let t1_plain = deny_hub.h.ok(&dev, "task_update", json!({ "id": t1, "status": "done" })).await;
+    assert_eq!(t1_plain["status"], "done");
+
+    // 2. policy.yaml require_approval on cost_record refuses with approval_required
+    //    directing the caller to call cost_record itself, leaving the task unchanged.
+    let appr_hub = PolicyHub::new(
+        r#"
+enabled: true
+rules:
+  - name: gate-cost-record
+    type: tool
+    tool: cost_record
+    action: require_approval
+"#,
+    );
+    let t2 = appr_hub.h.ok(&dev, "task_add", json!({ "title": "Policy approval target" })).await["id"]
+        .as_i64()
+        .unwrap();
+    let gated = appr_hub
+        .h
+        .err(
+            &dev,
+            "task_update",
+            json!({
+                "id": t2,
+                "status": "done",
+                "run_usage": { "billing": "api", "input_tokens": 100, "cost_usd": "0.01" }
+            }),
+        )
+        .await;
+    assert_eq!(reason(&gated), "approval_required", "{gated:?}");
+    assert!(gated.to_string().contains("call cost_record itself"), "{gated}");
+    assert_eq!(appr_hub.h.rows(), 0, "approval-gated run_usage must insert no cost_events");
+    let t2_open = appr_hub.h.ok(&dev, "task_list", json!({ "status": "open" })).await;
+    assert!(
+        t2_open["tasks"].as_array().unwrap().iter().any(|t| t["id"] == t2),
+        "approval-gated run_usage must leave task unchanged: {t2_open}"
+    );
+}

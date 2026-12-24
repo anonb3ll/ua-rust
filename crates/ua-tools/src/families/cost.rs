@@ -492,8 +492,10 @@ async fn record(ctx: ToolCtx, a: RecordArgs) -> UaResult<Value> {
 
 /// Validate `task_update(run_usage = ...)` before opening the write
 /// transaction. Refuses callers whose profile does not allow `cost_record`
-/// (e.g. `reviewer`) so `task_update` never widens cost-ledger write access.
-pub(crate) fn prepare_task_run_usage(
+/// (e.g. `reviewer`) and evaluates any `policy.yaml` / `approval_tools` gate
+/// on `cost_record` (failing closed) so `task_update` never bypasses
+/// cost-ledger policy.
+pub(crate) async fn prepare_task_run_usage(
     ctx: &ToolCtx,
     task_id: i64,
     a: &TaskRunUsageArgs,
@@ -532,6 +534,63 @@ pub(crate) fn prepare_task_run_usage(
         cost_complete: a.cost_complete.unwrap_or(true),
     };
     ev.validate()?;
+
+    if let Some(path) = ctx.hub.cfg().policy_file.as_deref() {
+        let p = crate::policy::load(path).map_err(|reason| {
+            UaError::denied("policy_unavailable", format!("policy gate failed closed: {reason}"))
+        })?;
+        let mut cost_args = json!({
+            "task_id": task_id,
+            "billing": ev.billing.as_str(),
+            "provider": &ev.provider,
+            "model": &ev.model,
+            "input_tokens": ev.tokens.input,
+            "output_tokens": ev.tokens.output,
+            "cache_read_tokens": ev.tokens.cache_read,
+            "cache_write_tokens": ev.tokens.cache_write,
+            "reasoning_tokens": ev.tokens.reasoning,
+            "cost_complete": ev.cost_complete,
+            "attempt": ev.attempt,
+        });
+        if let Some(ref r) = ev.run_id {
+            cost_args["run_id"] = json!(r);
+        }
+        if let Some(ref s) = ev.session_id {
+            cost_args["session_id"] = json!(s);
+        }
+        if let Some(m) = ev.cost_microusd {
+            cost_args["cost_usd"] = json!(m as f64 / 1_000_000.0);
+        }
+        let c = ctx.caller.clone();
+        let verdict = ctx
+            .hub
+            .db()
+            .read_async(move |conn| {
+                Ok(crate::policy::evaluate_routed(conn, &p, &c, "cost_record", &cost_args))
+            })
+            .await
+            .map_err(|e| UaError::denied("policy_unavailable", format!("policy gate failed closed: {e}")))?;
+        match verdict {
+            Ok(crate::policy::Verdict::Allow) => {}
+            Ok(crate::policy::Verdict::RequireApproval(rules)) => {
+                return Err(UaError::denied(
+                    "approval_required",
+                    format!(
+                        "recording run_usage requires cost_record, which policy rule(s) {} send through approval; call cost_record itself",
+                        rules.join(", ")
+                    ),
+                ));
+            }
+            Err(refusal) => return Err(refusal.error),
+        }
+    }
+    if crate::routes::listed(ctx.hub.cfg(), "cost_record") {
+        return Err(UaError::denied(
+            "approval_required",
+            "recording run_usage requires cost_record, which is in approval_tools; call cost_record itself",
+        ));
+    }
+
     Ok(PreparedTaskUsage {
         ev,
         explicit_key,

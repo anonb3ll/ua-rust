@@ -522,11 +522,10 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
         opt_trim(a.actor.clone()).unwrap_or_else(|| caller.label.clone())
     };
 
-    let prepared_usage = a
-        .run_usage
-        .as_ref()
-        .map(|u| crate::families::cost::prepare_task_run_usage(&ctx, a.id, u))
-        .transpose()?;
+    let prepared_usage = match a.run_usage.as_ref() {
+        Some(u) => Some(crate::families::cost::prepare_task_run_usage(&ctx, a.id, u).await?),
+        None => None,
+    };
 
     let budgets = if a.status.as_deref() == Some("doing") || prepared_usage.is_some() {
         crate::policy::loaded_budgets(ctx.hub.cfg())?
@@ -896,13 +895,18 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
                     use sha2::{Digest, Sha256};
                     format!("task_update:{id}:sha256:{}", hex::encode(Sha256::digest(raw_fallback.as_bytes())))
                 };
+                // Inherit the task's active run_id only when the caller is the
+                // task's own claimant; another permitted caller updating the
+                // task without an explicit run_id must never hijack the
+                // claimant's run fence or halt their run under another budget.
+                let inherited_run_id = if mine { old_run_id.as_deref() } else { None };
                 let mut out = crate::families::cost::record_task_run_usage(
                     tx,
                     &cfg,
                     &caller,
                     &budgets,
                     prepared,
-                    (old_run_id.as_deref(), fallback_key),
+                    (inherited_run_id, fallback_key),
                 )?;
                 budget_warnings.extend(std::mem::take(&mut out.budget_warnings));
                 Some(out)
