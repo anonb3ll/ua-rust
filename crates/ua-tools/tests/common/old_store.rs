@@ -111,5 +111,9 @@ pub fn people_parts() -> Vec<&'static str> {
     names.push(ua_store::approvals::REUSABLE_PASSES_TENANT_PART.name);
     names.push(ua_store::metrics_store::METRICS_SCHEMA.name);
     names.push(ua_store::metrics_store::METRICS_TENANT_PART.name);
+    names.push(ua_store::approvals::CALLER_PROVENANCE_SCHEMA.name);
+    names.push(ua_store::handoff_bindings::MESSAGE_INDEX_SCHEMA.name);
+    names.push(ua_store::profiles::SCHEMA.name);
+    names.push(ua_store::profiles::TENANT_PART.name);
     names
 }

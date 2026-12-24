@@ -384,6 +384,12 @@ rules:
       project: example-project
 ```
 
+A key that is not a setting does nothing: a misspelled `action`, or a rule that
+lost its indentation, leaves the setting at its default. Such keys change no
+decision and do not fail the load, except inside `bind`, `budgets` and
+`sync_guard`, which refuse them. `ua doctor` warns and `system_doctor` reports
+`DEGRADED`, naming each key by position (`rules[0].aciton`), never its value.
+
 ### Rule kinds
 
 | `type` | Fields | Behaviour |

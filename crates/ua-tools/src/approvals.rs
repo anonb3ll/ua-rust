@@ -18,8 +18,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use ua_core::{Caller, Config, UaError, UaResult};
+use ua_core::{Caller, CallerProvenance, Config, UaError, UaResult};
 use ua_store::{EventInput, Procedure, SchemaPart, WriteTx, ledger};
+
+pub use ua_store::approvals::{current_caller_provenance, with_caller_provenance};
 
 use crate::hub::Hub;
 use crate::registry::{Registry, ToolCtx, blocking, tool};
@@ -408,7 +410,9 @@ pub fn refused(
     r: &Refusal,
     dedupe: Option<String>,
 ) -> UaResult<()> {
-    let mut input = EventInput::new(org, REFUSED, r.payload(requested_by)).by(requested_by);
+    let mut payload = r.payload(requested_by);
+    ua_store::approvals::put_provenance_event_fields(&mut payload, tx.caller_provenance());
+    let mut input = EventInput::new(org, REFUSED, payload).by(requested_by);
     if let Some(k) = dedupe {
         input = input.dedupe(k);
     }
@@ -656,6 +660,7 @@ pub fn gate_via_with_options(
         if let Some(v) = via {
             event["via"] = json!(v);
         }
+        ua_store::approvals::put_provenance_event_fields(&mut event, tx.caller_provenance());
         ledger::append(tx, EventInput::new(org, "agent.approval.consumed", event).by(&caller.label))?;
         return Ok(GateOutcome::Pass { approval_id: id });
     }
@@ -806,6 +811,9 @@ fn park(
     if reusable_eligible {
         ua_store::approvals::mark_requested_reusable(tx, org, approval_id, session_anchor)?;
     }
+    if let Some(p) = tx.caller_provenance().cloned() {
+        ua_store::approvals::set_caller_provenance(tx, org, approval_id, &p)?;
+    }
     let mut event = json!({
         "approval_id": approval_id,
         "tool": tool,
@@ -816,6 +824,7 @@ fn park(
         event["via"] = json!(v);
     }
     put_pair(&mut event, "requested_by", (kind, id.as_deref()));
+    ua_store::approvals::put_provenance_event_fields(&mut event, tx.caller_provenance());
     ledger::append(tx, EventInput::new(org, "agent.approval.requested", event).by(&caller.label))?;
     Ok(approval_id)
 }
@@ -1072,6 +1081,10 @@ pub struct ApprovalRow {
     /// binding.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display: Option<Value>,
+    /// Client-asserted (unverified) caller provenance recorded when the
+    /// approval was parked (`#3186` Slice 1); `None` when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller_provenance: Option<CallerProvenance>,
 }
 
 /// Display-only detail for a pending approval ([`ApprovalRow::display`]).
@@ -1112,6 +1125,7 @@ fn row_to_approval(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRow> {
         run_id: r.get("run_id")?,
         expires_at: None,
         display: None,
+        caller_provenance: ua_store::approvals::provenance_from_row(r)?,
     })
 }
 

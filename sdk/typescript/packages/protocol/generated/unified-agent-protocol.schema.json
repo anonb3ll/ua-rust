@@ -81,6 +81,60 @@
             "null"
           ]
         },
+        "caller_provenance": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "source": {
+                  "type": "string",
+                  "enum": [
+                    "mcp_client_info",
+                    "http_header",
+                    "http_user_agent",
+                    "cli",
+                    "ui",
+                    "slack",
+                    "internal"
+                  ]
+                },
+                "client_name": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "client_version": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "harness": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "source",
+                "client_name"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "created_at": {
           "type": "string",
           "minLength": 1

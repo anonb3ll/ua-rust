@@ -959,7 +959,18 @@ async fn run_cmd(
                                 }
                                 Some(s) => serde_json::from_str(s)?,
                             };
-                            match registry.call(&hub, &caller, &tool, args).await {
+                            let provenance = ua_core::CallerProvenance::new(
+                                ua_core::ProvenanceSource::Cli,
+                                "ua-cli",
+                                Some(env!("CARGO_PKG_VERSION")),
+                                None,
+                            );
+                            match ua_tools::approvals::with_caller_provenance(
+                                provenance,
+                                registry.call(&hub, &caller, &tool, args),
+                            )
+                            .await
+                            {
                                 Ok(v) => println!("{}", serde_json::to_string_pretty(&v)?),
                                 Err(e) => {
                                     eprintln!("{}", serde_json::to_string_pretty(&e.to_json())?);

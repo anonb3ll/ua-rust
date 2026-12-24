@@ -291,7 +291,16 @@ async fn execute(
             )),
         ),
         Ok(Some(call)) => {
-            (Some(call.tool), state.registry.call(&state.hub, &caller, call.tool, call.args).await)
+            let provenance =
+                ua_core::CallerProvenance::new(ua_core::ProvenanceSource::Slack, "slack", None, None);
+            (
+                Some(call.tool),
+                ua_tools::approvals::with_caller_provenance(
+                    provenance,
+                    state.registry.call(&state.hub, &caller, call.tool, call.args),
+                )
+                .await,
+            )
         }
         Ok(None) => (None, Ok(json!({ "identity": identity }))),
         Err(e) => (None, Err(e)),

@@ -243,5 +243,7 @@ approvals.v6.reusable_passes
 organization.v1.tools.approval_passes
 metrics.v1
 organization.v1.metrics
+approvals.v7.caller_provenance
+handoff.bindings.v3.message_index
 profiles.v1
 organization.v1.profiles
