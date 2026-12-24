@@ -17,6 +17,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+## [0.1.1] - 2026-12-24
+
+A patch release: 0.1.0 plus the fixes below. The other work on `main` since
+0.1.0 is not in it.
+
+### Fixed
+
+- `ua init --with-policy` wrote its starter rule without YAML indentation, so
+  the rule matched every tool and the hub refused every call with "requires a
+  valid episode_id" (task #3246). **If you ran it with v0.1.0**, indent the
+  lines under `rules:` in `policy.yaml` as in `docs/policy.md`, then restart
+  the hub.
+- Opening the hub's bare address in a browser now goes to `/ui` instead of
+  answering 401 (task #3245).
+- `ua backup`, `ua restore` and `ua doctor` accept the two tables Litestream
+  adds to a replicated database (task #3244).
+
 ## [0.1.0] - 2026-12-22
 
 The first release. The project is alpha: tools, schemas and configuration can
@@ -3871,5 +3888,6 @@ at this version, newest task first.
 - Deleted elements in a planning canvas are not parsed as live shapes, and
   canvas history is bounded by `graph_canvas_history_max_bytes` per board.
 
-[Unreleased]: https://github.com/anonb3ll/ua-rust/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/anonb3ll/ua-rust/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/anonb3ll/ua-rust/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/anonb3ll/ua-rust/releases/tag/v0.1.0

@@ -5080,7 +5080,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "ua-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -5113,7 +5113,7 @@ dependencies = [
 
 [[package]]
 name = "ua-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "figment",
@@ -5132,7 +5132,7 @@ dependencies = [
 
 [[package]]
 name = "ua-cost"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "globset",
  "jiff 1.0.1",
@@ -5144,7 +5144,7 @@ dependencies = [
 
 [[package]]
 name = "ua-deliverables"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "rusqlite",
@@ -5156,7 +5156,7 @@ dependencies = [
 
 [[package]]
 name = "ua-graph"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "jiff 1.0.1",
@@ -5174,7 +5174,7 @@ dependencies = [
 
 [[package]]
 name = "ua-import"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "hex",
@@ -5191,7 +5191,7 @@ dependencies = [
 
 [[package]]
 name = "ua-ingress"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "reqwest",
  "rusqlite",
@@ -5210,7 +5210,7 @@ dependencies = [
 
 [[package]]
 name = "ua-memory"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fastembed",
  "hex",
@@ -5231,7 +5231,7 @@ dependencies = [
 
 [[package]]
 name = "ua-org"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "rusqlite",
@@ -5245,7 +5245,7 @@ dependencies = [
 
 [[package]]
 name = "ua-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "askama",
@@ -5299,7 +5299,7 @@ dependencies = [
 
 [[package]]
 name = "ua-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5325,7 +5325,7 @@ dependencies = [
 
 [[package]]
 name = "ua-tools"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -5390,7 +5390,7 @@ dependencies = [
 
 [[package]]
 name = "ua-verify"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
