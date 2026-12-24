@@ -14,12 +14,18 @@ mod goals;
 mod graph;
 mod list;
 mod write;
-pub use graph::{DEPENDS_ON_GRAPH_PART, depends_on_migration_summary, import_task_dependency};
+pub use graph::{
+    DEPENDS_ON_GRAPH_ALL_ORGS_PART, DEPENDS_ON_GRAPH_PART, depends_on_all_orgs_migration_summary,
+    depends_on_migration_summary, import_task_dependency,
+};
 pub(crate) use write::{check_release_completion, complete_after_release};
 
 pub(crate) use write::{NewTask, fit_title, insert_task};
 
-pub use goal_links::{SERVES_GOAL_GRAPH, import_legacy_link, serves_goal_migration_summary};
+pub use goal_links::{
+    SERVES_GOAL_GRAPH, SERVES_GOAL_GRAPH_ALL_ORGS, import_legacy_link,
+    serves_goal_all_orgs_migration_summary, serves_goal_migration_summary,
+};
 
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, params};

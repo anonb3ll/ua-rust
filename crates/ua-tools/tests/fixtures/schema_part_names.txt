@@ -247,3 +247,5 @@ approvals.v7.caller_provenance
 handoff.bindings.v3.message_index
 profiles.v1
 organization.v1.profiles
+tasks.v4.depends_on_graph_all_orgs
+goals.v4.serves_goal_graph_all_orgs

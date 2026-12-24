@@ -115,5 +115,7 @@ pub fn people_parts() -> Vec<&'static str> {
     names.push(ua_store::handoff_bindings::MESSAGE_INDEX_SCHEMA.name);
     names.push(ua_store::profiles::SCHEMA.name);
     names.push(ua_store::profiles::TENANT_PART.name);
+    names.push(ua_tools::families::tasks::DEPENDS_ON_GRAPH_ALL_ORGS_PART.name);
+    names.push(ua_tools::families::tasks::SERVES_GOAL_GRAPH_ALL_ORGS.name);
     names
 }

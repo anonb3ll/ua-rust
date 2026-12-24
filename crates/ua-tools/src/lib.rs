@@ -513,6 +513,11 @@ pub fn schema_parts() -> Vec<Part> {
     // `organization.v1.profiles`, `docs/profiles.md` §5, task #2743 Slice 2).
     parts.push(ua_store::profiles::SCHEMA.into());
     parts.push(ua_store::profiles::TENANT_PART.into());
+    // All-organization C2a (`depends_on`) and C2b (`serves_goal`) graph cutover
+    // (`tasks.v4.depends_on_graph_all_orgs`, `goals.v4.serves_goal_graph_all_orgs`,
+    // `docs/graph.md`, task #2717 Slice S1).
+    parts.push(families::tasks::DEPENDS_ON_GRAPH_ALL_ORGS_PART.into());
+    parts.push(families::tasks::SERVES_GOAL_GRAPH_ALL_ORGS.into());
     parts
 }
 

@@ -71,7 +71,7 @@ fn the_rebuild_keeps_every_row_index_and_trigger_and_admits_the_knowledge_kinds(
         // Every part before the knowledge parts: the shared old-store filter
         // already leaves out the identity and post-M1 parts, K1's included.
         old_store::without(|name| KG_PARTS.contains(&name));
-    let (nodes_before, edges_before, triggers_before, indexes_before) = {
+    let (nodes_before, edges_before, mut triggers_before, indexes_before) = {
         let db = ua_store::Db::open(&cfg.db_path(), &old).unwrap();
         db.write(|tx| {
             tx.execute_batch(
@@ -106,6 +106,13 @@ fn the_rebuild_keeps_every_row_index_and_trigger_and_admits_the_knowledge_kinds(
         .unwrap()
     };
 
+    // `goals.v4.serves_goal_graph_all_orgs` replaces the default-only
+    // `task_goal_links` freeze triggers with all-organization triggers; every
+    // other trigger from the pre-upgrade store must stay intact.
+    for retired in ["task_goal_links_default_frozen", "task_goal_links_default_frozen_update"] {
+        assert!(triggers_before.remove(retired), "expected pre-v4 trigger {retired}");
+    }
+
     for round in 0..2 {
         let hub = Hub::open(cfg.clone()).unwrap();
         hub.db()
@@ -122,6 +129,15 @@ fn the_rebuild_keeps_every_row_index_and_trigger_and_admits_the_knowledge_kinds(
                 assert_eq!(edges, edges_before, "round {round}");
                 let triggers = schema_names(c, "trigger");
                 assert!(triggers.is_superset(&triggers_before), "round {round}: a trigger was lost");
+                for retired in ["task_goal_links_default_frozen", "task_goal_links_default_frozen_update"] {
+                    assert!(
+                        !triggers.contains(retired),
+                        "round {round}: retired trigger {retired} still present"
+                    );
+                }
+                for active in ["task_goal_links_frozen", "task_goal_links_frozen_update"] {
+                    assert!(triggers.contains(active), "round {round}: replacement trigger {active} missing");
+                }
                 let indexes = schema_names(c, "index");
                 assert!(indexes.is_superset(&indexes_before), "round {round}: an index was lost");
                 for new in

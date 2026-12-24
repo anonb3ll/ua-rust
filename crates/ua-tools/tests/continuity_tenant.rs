@@ -670,7 +670,22 @@ async fn an_unresolved_run_blocks_only_its_own_organizations_queue() {
     let h = H::new();
     let mut ids = Vec::new();
     for org in [DEFAULT_ORG, ORG_B] {
-        let who = agent(org);
+        let who = if org == DEFAULT_ORG {
+            agent(org)
+        } else {
+            let id = ua_store::principals::mint_agent_id().to_string();
+            let now = ua_core::time::now();
+            h.sql(&format!(
+                "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+                 VALUES ('{org}', 'builder-1', '{now}', '{now}', '{id}')"
+            ))
+            .unwrap();
+            Caller {
+                principal_kind: Some(ua_core::PrincipalKind::Agent),
+                principal_id: Some(id),
+                ..agent(org)
+            }
+        };
         let done = h.ok(&who, "task_add", json!({ "title": "Prerequisite" })).await["id"].as_i64().unwrap();
         let id = h.ok(&who, "task_add", json!({ "title": "Follow-up" })).await["id"].as_i64().unwrap();
         h.ok(&who, "dependency_add", json!({ "task_id": id, "depends_on_task_id": done })).await;

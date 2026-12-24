@@ -213,6 +213,8 @@ fn the_legacy_store_through_i6_takes_m1_and_keeps_every_row() {
             ua_store::handoff_bindings::MESSAGE_INDEX_SCHEMA.name,
             ua_store::profiles::SCHEMA.name,
             ua_store::profiles::TENANT_PART.name,
+            ua_tools::families::tasks::DEPENDS_ON_GRAPH_ALL_ORGS_PART.name,
+            ua_tools::families::tasks::SERVES_GOAL_GRAPH_ALL_ORGS.name,
         ])
         .collect();
     assert_eq!(applied, expected, "only the M1 and post-M1 parts were pending");

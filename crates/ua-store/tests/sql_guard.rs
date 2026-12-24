@@ -132,9 +132,9 @@ const SQL_BASELINE: &[(&str, &str, usize)] = &[
     ("ua-tools", "src/families/skill_registry.rs", 59),
     ("ua-tools", "src/families/skill_sources/mod.rs", 6),
     ("ua-tools", "src/families/slack.rs", 1),
-    ("ua-tools", "src/families/tasks/goal_links.rs", 10),
+    ("ua-tools", "src/families/tasks/goal_links.rs", 8),
     ("ua-tools", "src/families/tasks/goals.rs", 5),
-    ("ua-tools", "src/families/tasks/graph.rs", 20),
+    ("ua-tools", "src/families/tasks/graph.rs", 14),
     ("ua-tools", "src/families/tasks/list.rs", 3),
     ("ua-tools", "src/families/tasks/mod.rs", 9),
     ("ua-tools", "src/families/tasks/write.rs", 12),
@@ -206,7 +206,6 @@ const FROZEN_HELPERS: &[(&str, &str, &str)] = &[
     ("ua-tools", "src/families/sessions_lifecycle.rs", "query_rows"),
     ("ua-tools", "src/families/skill_registry.rs", "names"),
     ("ua-tools", "src/families/skill_registry.rs", "step"),
-    ("ua-tools", "src/families/tasks/goal_links.rs", "exists"),
     ("ua-tools", "src/families/tasks/list.rs", "ranked"),
 ];
 
@@ -226,8 +225,8 @@ const PROCEDURE_BASELINE: &[(&str, &str, usize)] = &[
     ("ua-tools", "src/families/node_queue/tenant_keys.rs", 1),
     ("ua-tools", "src/families/skill_registry.rs", 1),
     ("ua-tools", "src/families/slack.rs", 1),
-    ("ua-tools", "src/families/tasks/goal_links.rs", 1),
-    ("ua-tools", "src/families/tasks/graph.rs", 1),
+    ("ua-tools", "src/families/tasks/goal_links.rs", 2),
+    ("ua-tools", "src/families/tasks/graph.rs", 2),
     ("ua-tools", "src/families/web.rs", 1),
 ];
 

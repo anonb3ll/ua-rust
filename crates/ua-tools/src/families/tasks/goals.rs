@@ -1,9 +1,9 @@
 //! `goal_manage(action, params)`: goals as a why-chain.
 //!
 //! `parent_goal_id` is why-ancestry (root first). The single goal a task
-//! serves is a `serves_goal` graph edge in the default organization and a
-//! `task_goal_links` row in any other ([`super::goal_links`]). Neither is
-//! `tasks.parent_id` nesting nor the `task_dependencies` prerequisite graph.
+//! serves is a `serves_goal` graph edge across all organizations
+//! ([`super::goal_links`]). Neither is `tasks.parent_id` nesting nor the
+//! `depends_on` prerequisite graph.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -387,7 +387,7 @@ fn link(
             )));
         }
     } else {
-        goal_links::link(tx, org, p.task_id, p.goal_id, who, actor, caps)?;
+        goal_links::link(tx, org, p.task_id, p.goal_id, actor, caps)?;
         emit_for_org(
             tx,
             org,

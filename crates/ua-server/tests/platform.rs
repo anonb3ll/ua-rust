@@ -711,10 +711,12 @@ async fn api_board_dep_counts_are_exact_past_2000_edges_and_report_truncation() 
     let p1_card = open_cards.iter().find(|c| c["id"] == p1_id).unwrap();
     assert_eq!(p1_card["dep_count"], 0, "prereq has no outgoing dependencies: {p1_card}");
 
-    // Non-default org reads exact dep_count from task_dependencies.
+    // Non-default org reads exact dep_count from graph_edges(kind='depends_on').
     const ORG_B: &str = "org-b";
     const B_TOKEN: &str = "org-b-board-token-0123456789abcdef";
     let b_hash = ua_tools::families::tokens::digest(B_TOKEN);
+    let b_agent_id = ua_store::principals::mint_agent_id().to_string();
+    let b_agent_id_for_db = b_agent_id.clone();
     hub.state
         .hub
         .db()
@@ -723,6 +725,11 @@ async fn api_board_dep_counts_are_exact_past_2000_edges_and_report_truncation() 
                 "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
                  VALUES (?1, ?1, 'Org B', 'active', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
                 [ORG_B],
+            )?;
+            tx.execute(
+                "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+                 VALUES (?1, 'org-b-builder', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', ?2)",
+                rusqlite::params![ORG_B, b_agent_id_for_db],
             )?;
             tx.execute(
                 "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at) \
@@ -739,6 +746,8 @@ async fn api_board_dep_counts_are_exact_past_2000_edges_and_report_truncation() 
     let org_b_caller = ua_core::Caller {
         kind: ua_core::ActorKind::Agent,
         org_id: ORG_B.into(),
+        principal_kind: Some(ua_core::PrincipalKind::Agent),
+        principal_id: Some(b_agent_id),
         ..ua_core::Caller::local("org-b-builder", ua_core::identity::Transport::Cli)
     };
     hub.state
@@ -760,7 +769,7 @@ async fn api_board_dep_counts_are_exact_past_2000_edges_and_report_truncation() 
     let b_card = b_open.iter().find(|c| c["id"] == b_main_id).unwrap();
     assert_eq!(
         b_card["dep_count"], 1,
-        "non-default org dep_count should come from task_dependencies: {b_card}"
+        "non-default org dep_count should come from graph_edges(depends_on): {b_card}"
     );
 
     // Profile without dependency_list gets profile-denied error and 0 dep_counts,

@@ -324,8 +324,8 @@ fn tasks_with_other_action_path(
             }
         }
 
-        // Unfinished prerequisites (graph_edges in default org, task_dependencies elsewhere).
-        if org_id == DEFAULT_ORG {
+        // Unfinished prerequisites from `graph_edges(kind = 'depends_on')` across all orgs.
+        {
             let sql = format!(
                 "SELECT DISTINCT CAST(gn_src.external_id AS INTEGER) \
                  FROM graph_nodes gn_src \
@@ -341,20 +341,6 @@ fn tasks_with_other_action_path(
             );
             let args = std::iter::once(SqlValue::Text(org_id.to_string()))
                 .chain(chunk.iter().map(|id| SqlValue::Text(id.to_string())));
-            let mut stmt = conn.prepare(&sql)?;
-            for row in stmt.query_map(params_from_iter(args), |r| r.get::<_, i64>(0))? {
-                covered.insert(row?);
-            }
-        } else {
-            let sql = format!(
-                "SELECT DISTINCT d.task_id \
-                 FROM task_dependencies d \
-                 JOIN tasks pre ON pre.id = d.depends_on_task_id AND pre.org_id = d.org_id \
-                 WHERE d.org_id = ? AND d.task_id IN ({marks}) \
-                   AND pre.status NOT IN ('done', 'cancelled')"
-            );
-            let args = std::iter::once(SqlValue::Text(org_id.to_string()))
-                .chain(chunk.iter().map(|&id| SqlValue::Integer(id)));
             let mut stmt = conn.prepare(&sql)?;
             for row in stmt.query_map(params_from_iter(args), |r| r.get::<_, i64>(0))? {
                 covered.insert(row?);
