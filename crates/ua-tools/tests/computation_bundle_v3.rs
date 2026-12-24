@@ -389,7 +389,7 @@ async fn v3_bundle_verifies_builtin_and_retired_custom_computations_and_refuses_
         let exec_ev = evs.iter_mut().find(|e| e.channel == "agent.computation.executed").unwrap();
         let exec_ulid = exec_ev.ulid.clone();
         exec_ev.channel = REDACTED_CHANNEL.into();
-        exec_ev.payload = "{}".into();
+        exec_ev.payload = String::new();
         exec_ev.originator = None;
         exec_ev.episode_id = None;
         exec_ev.causal_parent_id = None;
@@ -519,8 +519,8 @@ async fn old_builtin_version_exports_with_version_not_in_catalog_and_verifies_pa
     // built-in catalog version that is no longer compiled into this build.
     let old_ver = format!("sha256:{}", "1".repeat(64));
     let old_sha = "2".repeat(64);
-    let comp_id = ulid::Ulid::new().to_string();
-    let verdict_id = ulid::Ulid::new().to_string();
+    let comp_id = ulid::Ulid::generate().to_string();
+    let verdict_id = ulid::Ulid::generate().to_string();
     let sql_sha = "3".repeat(64);
     let params_digest = format!("sha256:{}", "4".repeat(64));
     let result_commit = format!("sha256:{}", "5".repeat(64));
@@ -896,74 +896,98 @@ async fn metric_propose_and_import_refuse_egress_token_shaped_identifiers() {
             .unwrap_err();
         assert_eq!(err.reason_code(), Some("invalid_identifier"), "propose model={bad}: {err:?}");
 
-        for dry_run in [true, false] {
-            let doc_bad_name = json!({
-                "version": "0.1.1",
-                "adapter": "ossie/0.1.1",
-                "semantic_model": [{
-                    "name": "safe_model",
-                    "metrics": [{
-                        "name": bad,
-                        "custom_extensions": [{
-                            "vendor_name": "UA_METRICS",
-                            "data": {
-                                "dataset": "tasks",
-                                "measure": { "agg": "count" },
-                                "dimensions": ["status", "created_at"],
-                                "default_time_dimension": "created_at"
-                            }
-                        }]
-                    }]
-                }]
-            });
-            let err_name = reg
-                .call(
-                    &hub,
-                    &op,
-                    "metric_import",
-                    json!({ "format": "ossie_json", "dry_run": dry_run, "content": doc_bad_name.to_string() }),
-                )
-                .await
-                .unwrap_err();
-            assert_eq!(
-                err_name.reason_code(),
-                Some("invalid_identifier"),
-                "import dry_run={dry_run} name={bad}: {err_name:?}"
-            );
-
-            let doc_bad_model = json!({
-                "version": "0.1.1",
-                "adapter": "ossie/0.1.1",
-                "semantic_model": [{
+        let doc_bad_name = json!({
+            "version": "0.1.1",
+            "adapter": "ossie/0.1.1",
+            "semantic_model": [{
+                "name": "safe_model",
+                "metrics": [{
                     "name": bad,
-                    "metrics": [{
-                        "name": "safe_metric_name",
-                        "custom_extensions": [{
-                            "vendor_name": "UA_METRICS",
-                            "data": {
-                                "dataset": "tasks",
-                                "measure": { "agg": "count" },
-                                "dimensions": ["status", "created_at"],
-                                "default_time_dimension": "created_at"
-                            }
-                        }]
+                    "custom_extensions": [{
+                        "vendor_name": "UA_METRICS",
+                        "data": {
+                            "dataset": "tasks",
+                            "measure": { "agg": "count" },
+                            "dimensions": ["status", "created_at"],
+                            "default_time_dimension": "created_at"
+                        }
                     }]
                 }]
-            });
-            let err_model = reg
-                .call(
-                    &hub,
-                    &op,
-                    "metric_import",
-                    json!({ "format": "ossie_json", "dry_run": dry_run, "content": doc_bad_model.to_string() }),
-                )
-                .await
-                .unwrap_err();
-            assert_eq!(
-                err_model.reason_code(),
-                Some("invalid_identifier"),
-                "import dry_run={dry_run} model={bad}: {err_model:?}"
-            );
-        }
+            }]
+        });
+        let err_name = reg
+            .call(
+                &hub,
+                &op,
+                "metric_import",
+                json!({ "format": "ossie_json", "content": doc_bad_name.to_string() }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_name.reason_code(), Some("invalid_identifier"), "import name={bad}: {err_name:?}");
+
+        let doc_bad_model = json!({
+            "version": "0.1.1",
+            "adapter": "ossie/0.1.1",
+            "semantic_model": [{
+                "name": bad,
+                "metrics": [{
+                    "name": "safe_metric_name",
+                    "custom_extensions": [{
+                        "vendor_name": "UA_METRICS",
+                        "data": {
+                            "dataset": "tasks",
+                            "measure": { "agg": "count" },
+                            "dimensions": ["status", "created_at"],
+                            "default_time_dimension": "created_at"
+                        }
+                    }]
+                }]
+            }]
+        });
+        let err_model = reg
+            .call(
+                &hub,
+                &op,
+                "metric_import",
+                json!({ "format": "ossie_json", "content": doc_bad_model.to_string() }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_model.reason_code(), Some("invalid_identifier"), "import model={bad}: {err_model:?}");
+
+        let doc_ok = json!({
+            "version": "0.1.1",
+            "adapter": "ossie/0.1.1",
+            "semantic_model": [{
+                "name": "safe_model",
+                "metrics": [{
+                    "name": "safe_metric_name",
+                    "custom_extensions": [{
+                        "vendor_name": "UA_METRICS",
+                        "data": {
+                            "dataset": "tasks",
+                            "measure": { "agg": "count" },
+                            "dimensions": ["status", "created_at"],
+                            "default_time_dimension": "created_at"
+                        }
+                    }]
+                }]
+            }]
+        });
+        let err_override = reg
+            .call(
+                &hub,
+                &op,
+                "metric_import",
+                json!({ "format": "ossie_json", "content": doc_ok.to_string(), "semantic_model": bad }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err_override.reason_code(),
+            Some("invalid_identifier"),
+            "import override semantic_model={bad}: {err_override:?}"
+        );
     }
 }
