@@ -238,6 +238,57 @@ pub fn reference_candidates(
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+/// How many stored occurrences `symbol_name` has under the prefix, by kind,
+/// and whether the workspace declares the name anywhere.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CodeReferenceCounts {
+    pub definitions: i64,
+    pub references: i64,
+    pub declared_in_workspace: bool,
+}
+
+/// Count what [`reference_candidates`] selects from, without its row limit.
+pub fn reference_counts(
+    conn: &Connection,
+    org_id: &str,
+    workspace: &str,
+    symbol_name: &str,
+    prefix: &str,
+) -> UaResult<CodeReferenceCounts> {
+    let (definitions, references) = conn.query_row(
+        "SELECT COALESCE(SUM(occurrence = 'definition'), 0), COALESCE(SUM(occurrence = 'reference'), 0) \
+         FROM code_symbol_refs \
+         WHERE org_id = ?1 AND workspace = ?2 AND symbol_name = ?3 \
+         AND (?4 = '' OR file_path = ?4 OR substr(file_path, 1, length(?4) + 1) = ?4 || '/')",
+        params![org_id, workspace, symbol_name, prefix],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let declared_in_workspace = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM code_symbols \
+         WHERE org_id = ?1 AND workspace = ?2 AND symbol_name = ?3)",
+        params![org_id, workspace, symbol_name],
+        |r| r.get(0),
+    )?;
+    Ok(CodeReferenceCounts { definitions, references, declared_in_workspace })
+}
+
+/// The content hash one file had when it was indexed.
+pub fn indexed_sha256(
+    conn: &Connection,
+    org_id: &str,
+    workspace: &str,
+    file_path: &str,
+) -> UaResult<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT content_sha256 FROM code_symbol_files \
+             WHERE org_id = ?1 AND workspace = ?2 AND file_path = ?3",
+            params![org_id, workspace, file_path],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 /// Load the stored per-file records under `(org_id, workspace, prefix)`.
 pub fn load_file_records(
     conn: &Connection,

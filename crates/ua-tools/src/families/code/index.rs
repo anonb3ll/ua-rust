@@ -2,7 +2,7 @@
 //! `fs_index_status`, `fs_reference_candidates`.
 //! The structural query tool `fs_query_ast` lives in `query_ast`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
@@ -14,8 +14,8 @@ use ua_core::safety::{DEPENDENCY_DIRS, HOOK_DIRS, readable_entry, resolve_in_roo
 use ua_core::{UaError, UaResult};
 use ua_store::code_symbols::{
     FileRow, IndexedFile, ReferenceRow, ReplaceSymbolsParams, SymbolRow, index_status as store_index_status,
-    load_file_records, load_known_code_files, reference_candidates as store_reference_candidates,
-    replace_scoped,
+    indexed_sha256, load_file_records, load_known_code_files,
+    reference_candidates as store_reference_candidates, reference_counts, replace_scoped,
 };
 use ua_store::{EventInput, ledger};
 
@@ -45,6 +45,10 @@ pub(super) const INDEX_FILE_MAX_BYTES: u64 = 1024 * 1024;
 /// Upper bound on files one index run parses.
 pub(super) const INDEX_MAX_FILES: usize = 20_000;
 const SEARCH_LIMIT: i64 = 100;
+/// Evidence tier of a row matched by name in a syntax tree. Resolved tiers
+/// (`scoped`, `compiler`) are named in docs/code-intelligence.md and are not
+/// produced yet.
+const EVIDENCE_SYNTACTIC: &str = "syntactic";
 const SEMANTIC_NOTE: &str = "semantic symbol search is not available in this build (no symbol embeddings); \
                              these results are a lexical name match";
 
@@ -587,18 +591,76 @@ fn index_status(conn: &Connection, org: &str, ws: &str, prefix: &str) -> UaResul
     }))
 }
 
-fn reference_candidates(
-    conn: &Connection,
-    org: &str,
-    ws: &str,
-    symbol: &str,
-    prefix: &str,
-) -> UaResult<Value> {
-    let symbol = symbol.trim();
+/// Files among `indexed` whose bytes no longer hash to what was indexed. A
+/// file that is gone, or cannot be read beneath the root, counts as changed.
+fn changed_files(sb: &Sandbox, indexed: &[(String, Option<String>)]) -> Vec<String> {
+    indexed
+        .iter()
+        .filter(|(rel, sha)| {
+            let now = read_regular(&sb.root, &sb.root.join(rel), INDEX_FILE_MAX_BYTES)
+                .ok()
+                .map(|bytes| hex::encode(Sha256::digest(&bytes)));
+            // Rows without a file record are reported by `files_without_records`.
+            sha.is_some() && now != *sha
+        })
+        .map(|(rel, _)| rel.clone())
+        .collect()
+}
+
+async fn reference_candidates(ctx: ToolCtx, a: ReferenceArgs) -> UaResult<Value> {
+    let (sb, org) = (sandbox_default_only(&ctx)?, ctx.caller.org_id.clone());
+    let ws = workspace_key(&sb);
+    let target = resolve_in_root(&a.path, std::slice::from_ref(&sb.root), false)?;
+    target_kind(&sb, &target, &a.path)?;
+    let prefix = rel_slash(&sb.root, &target);
+    let symbol = a.symbol.trim().to_string();
     if symbol.is_empty() {
         return Err(UaError::invalid("symbol must not be empty"));
     }
-    let rows = store_reference_candidates(conn, org, ws, symbol, prefix)?;
+    let name = symbol.clone();
+    let (rows, counts, status, indexed) = ctx
+        .hub
+        .db()
+        .read_async(move |c| {
+            let rows = store_reference_candidates(c, &org, &ws, &name, &prefix)?;
+            let counts = reference_counts(c, &org, &ws, &name, &prefix)?;
+            let status = store_index_status(c, &org, &ws, &prefix)?;
+            let files: BTreeSet<&str> = rows.iter().map(|r| r.file_path.as_str()).collect();
+            let indexed = files
+                .into_iter()
+                .map(|f| Ok((f.to_string(), indexed_sha256(c, &org, &ws, f)?)))
+                .collect::<UaResult<Vec<_>>>()?;
+            Ok((rows, counts, status, indexed))
+        })
+        .await?;
+    let changed = blocking(move || Ok(changed_files(&sb, &indexed))).await?;
+
+    let nothing_indexed = status.files_indexed == 0 && status.symbols_indexed == 0;
+    let mut reasons: Vec<&str> = Vec::new();
+    if nothing_indexed {
+        reasons.push("nothing_indexed");
+    }
+    if status.files_with_truncated_refs > 0 {
+        reasons.push("references_truncated");
+    }
+    if status.files_without_records > 0 {
+        reasons.push("files_without_records");
+    }
+    if !changed.is_empty() {
+        reasons.push("files_changed");
+    }
+    // Why there is no reference row. Never a claim that the symbol is unused.
+    let absence = if counts.references > 0 {
+        Value::Null
+    } else if nothing_indexed {
+        json!("nothing_indexed")
+    } else if counts.definitions > 0 || counts.declared_in_workspace {
+        json!("declared_without_references")
+    } else {
+        json!("name_not_indexed")
+    };
+    let total = counts.definitions + counts.references;
+    let truncated = total > rows.len() as i64;
     let results: Vec<Value> = rows
         .into_iter()
         .map(|r| {
@@ -609,16 +671,37 @@ fn reference_candidates(
                 "occurrence": r.occurrence,
                 "line_no": r.line_no,
                 "column": r.column,
+                "evidence": EVIDENCE_SYNTACTIC,
             })
         })
         .collect();
+    let mut note = String::from(
+        "syntactic identifier candidates from the code index (first occurrence per file and \
+         occurrence kind); this is not a semantic reference query and does not list every occurrence",
+    );
+    if !absence.is_null() {
+        note.push_str(
+            ". No reference was found in the index: treat this as unknown, not as proof that the \
+             symbol is unused",
+        );
+    }
     Ok(json!({
         "symbol": symbol,
         "results": results,
-        "degraded": false,
+        "total": total,
+        "truncated": truncated,
+        "absence": absence,
+        "index": {
+            "files_indexed": status.files_indexed,
+            "files_with_truncated_refs": status.files_with_truncated_refs,
+            "files_without_records": status.files_without_records,
+            "latest_indexed_at": status.latest_indexed_at.filter(|s| !s.is_empty()),
+        },
+        "changed_files": changed,
+        "degraded": !reasons.is_empty(),
+        "degraded_reasons": reasons,
         "semantic": false,
-        "note": "syntactic identifier candidates from the code index (first occurrence per file and \
-                 occurrence kind); this is not a semantic reference query and does not list every occurrence",
+        "note": note,
     }))
 }
 
@@ -922,16 +1005,13 @@ pub fn register(r: &mut Registry) {
              (first occurrence per file and occurrence kind, definition before references, max 100). \
              Candidates are not resolved references and do not list every occurrence; use a \
              language-server backend for exact references. Optional path narrows the workspace subtree. \
-             Returns {symbol, results: [{file_path, language, name, occurrence, line_no, column}], \
-             degraded, semantic, note}.",
-            |ctx: ToolCtx, a: ReferenceArgs| async move {
-                let (sb, org) = (sandbox_default_only(&ctx)?, ctx.caller.org_id.clone());
-                let ws = workspace_key(&sb);
-                let target = resolve_in_root(&a.path, std::slice::from_ref(&sb.root), false)?;
-                target_kind(&sb, &target, &a.path)?;
-                let prefix = rel_slash(&sb.root, &target);
-                ctx.hub.db().read_async(move |c| reference_candidates(c, &org, &ws, &a.symbol, &prefix)).await
-            },
+             Returns {symbol, results: [{file_path, language, name, occurrence, line_no, column, \
+             evidence}], total, truncated, absence, index: {files_indexed, files_with_truncated_refs, \
+             files_without_records, latest_indexed_at}, changed_files, degraded, degraded_reasons, \
+             semantic, note}. absence says why no reference was found (nothing_indexed, \
+             name_not_indexed, declared_without_references) and never means unused; changed_files \
+             lists result files edited since they were indexed.",
+            reference_candidates,
         )
         .family("code")
         .read_only(),
