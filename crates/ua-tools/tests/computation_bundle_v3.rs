@@ -488,7 +488,12 @@ async fn authentic_failed_and_unattested_computations_keep_exit_zero_and_redacte
     let t = reg.call(&hub, &op, "task_add", json!({ "title": "will-mutate" })).await.unwrap();
     let tid = t["id"].as_i64().unwrap();
     let c_fail = reg
-        .call(&hub, &op, "computation_execute", json!({ "metric": "tasks_by_status", "verify": true }))
+        .call(
+            &hub,
+            &op,
+            "computation_execute",
+            json!({ "metric": "tasks_by_status", "dimensions": ["status"], "verify": true }),
+        )
         .await
         .unwrap();
     let cid_fail = c_fail["computation_id"].as_str().unwrap().to_string();
