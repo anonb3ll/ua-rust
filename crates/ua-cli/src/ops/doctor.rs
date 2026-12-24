@@ -23,7 +23,8 @@ pub struct DoctorArgs {
     #[arg(long)]
     pub json: bool,
     /// Treat warnings (`warn`) as failures for CI/ops scripts. The standing
-    /// `exec_posture` warning (no OS sandbox yet) is not counted.
+    /// `exec_posture` warning (no OS sandbox yet) and the `sandbox_*` rows
+    /// (other programs' settings) are not counted.
     #[arg(long)]
     pub strict: bool,
     /// Allow a non-loopback `bind` (for example `0.0.0.0:8765` in Docker) as long
