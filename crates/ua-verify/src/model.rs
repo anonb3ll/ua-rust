@@ -15,6 +15,11 @@ use crate::canonical::{PyField, py_object, sha256_hex, to_canonical_bytes};
 pub const BUNDLE_FORMAT_V1: &str = "ua.evidence.bundle.v1";
 /// Bundle format 2: receipts may carry principal pairs and their provenance.
 pub const BUNDLE_FORMAT_V2: &str = "ua.evidence.bundle.v2";
+/// Bundle format 3: adds `computations/definitions.json` and
+/// `counts.computation_definitions` alongside all v2 receipt-pair rules.
+pub const BUNDLE_FORMAT_V3: &str = "ua.evidence.bundle.v3";
+/// Relative path of the computation definition snapshot file in v3 bundles.
+pub const COMPUTATION_DEFINITIONS_FILE: &str = "computations/definitions.json";
 /// The checkpoint domain tag, inside every signed checkpoint digest.
 pub const CHECKPOINT_FORMAT: &str = "ua.evidence.checkpoint.v1";
 /// The one `artifact_content` mode.
@@ -30,7 +35,7 @@ pub const REDACTED_CHANNEL: &str = "[redacted]";
 /// Another organization's label in a `hub` bundle receipt.
 pub const LABEL_PLACEHOLDER: &str = "[redacted-label]";
 
-/// Files every bundle lists in `manifest.files`.
+/// Files every v1/v2 bundle lists in `manifest.files`.
 pub const REQUIRED_FILES: &[&str] = &[
     "artifacts/index.json",
     "evidence/rows.jsonl",
@@ -39,6 +44,22 @@ pub const REQUIRED_FILES: &[&str] = &[
     "policy/revisions.json",
     "withheld.json",
 ];
+
+/// Files every v3 bundle lists in `manifest.files`.
+pub const REQUIRED_FILES_V3: &[&str] = &[
+    "artifacts/index.json",
+    COMPUTATION_DEFINITIONS_FILE,
+    "evidence/rows.jsonl",
+    "ledger/checkpoint.json",
+    "ledger/events.jsonl",
+    "policy/revisions.json",
+    "withheld.json",
+];
+
+/// Required hashed files for `format`.
+pub fn required_files(format: &str) -> &'static [&'static str] {
+    if format == BUNDLE_FORMAT_V3 { REQUIRED_FILES_V3 } else { REQUIRED_FILES }
+}
 
 /// The raw anchor commit's path.
 pub const ANCHOR_COMMIT_FILE: &str = "anchor/commit";
@@ -91,6 +112,8 @@ pub struct Counts {
     pub policy_revisions: u64,
     pub artifacts: u64,
     pub withheld_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computation_definitions: Option<u64>,
 }
 
 /// `manifest.json`.
@@ -470,6 +493,28 @@ pub struct ArtifactEntry {
     pub approval_id: Option<i64>,
     pub release_status: String,
     pub recorded_at: String,
+}
+
+/// One `computations/definitions.json` entry (`ua.evidence.bundle.v3`, parsed for shape).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComputationDefinition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    pub semantic_model: String,
+    pub semantic_model_version: String,
+    pub metric: String,
+    pub computation_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_by_pair: Option<ReceiptPair>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_canonical_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
 }
 
 /// `withheld.json`.

@@ -360,3 +360,62 @@ fn shifted_task_ordinal_fails_closed_as_artifact_mismatch() {
     assert_eq!((v.exit_code, v.reason), (1, "artifact_mismatch"), "{v:?}");
     assert_eq!(v.artifact_index, Status::Refused);
 }
+
+#[test]
+fn v3_bundle_verifies_core_and_handoff_corroboration_and_enforces_format_rules() {
+    use ua_verify::model::{BUNDLE_FORMAT_V2, BUNDLE_FORMAT_V3, COMPUTATION_DEFINITIONS_FILE};
+
+    let (tmp, mut t) = bundle(Some(101));
+    let dir = tmp.path();
+
+    // Upgrade the org bundle to v3 with empty computations/definitions.json.
+    let defs_bytes = b"[]";
+    fs::create_dir_all(dir.join("computations")).unwrap();
+    fs::write(dir.join(COMPUTATION_DEFINITIONS_FILE), defs_bytes).unwrap();
+    let mp = dir.join("manifest.json");
+    let mut m: Manifest = serde_json::from_slice(&fs::read(&mp).unwrap()).unwrap();
+    m.format = BUNDLE_FORMAT_V3.into();
+    m.counts.computation_definitions = Some(0);
+    m.files.insert(COMPUTATION_DEFINITIONS_FILE.into(), sha256_hex(defs_bytes));
+    m.digest = m.compute_digest().unwrap();
+    fs::write(&mp, to_canonical_bytes(&m).unwrap()).unwrap();
+    fs::write(dir.join("manifest.sig"), sign(&m.digest)).unwrap();
+    t["manifest_digest"] = json!(m.digest);
+
+    // Core verifier accepts v3 and lists "computations" in not_checked.
+    let core = verify_bundle(dir, &trust());
+    assert_eq!((core.exit_code, core.reason.as_deref()), (0, None), "{core:?}");
+    assert!(core.not_checked.iter().any(|c| c == "computations"), "{:?}", core.not_checked);
+
+    // Handoff corroboration accepts v3 alongside v2 (never returns legacy_bundle).
+    let hv = verify_handoff(&bytes(&t), &receipt(&t), Some(dir), &trust());
+    assert_eq!((hv.exit_code, hv.reason), (0, "hub_attested"), "{hv:?}");
+
+    // v3 missing counts.computation_definitions is refused (count_mismatch).
+    let mut m_no_count = m.clone();
+    m_no_count.counts.computation_definitions = None;
+    m_no_count.digest = m_no_count.compute_digest().unwrap();
+    fs::write(&mp, to_canonical_bytes(&m_no_count).unwrap()).unwrap();
+    fs::write(dir.join("manifest.sig"), sign(&m_no_count.digest)).unwrap();
+    let v_no_count = verify_bundle(dir, &trust());
+    assert_eq!((v_no_count.exit_code, v_no_count.reason.as_deref()), (1, Some("count_mismatch")));
+
+    // v3 missing computations/definitions.json is refused (missing_required_file).
+    let mut m_no_file = m.clone();
+    m_no_file.files.remove(COMPUTATION_DEFINITIONS_FILE);
+    m_no_file.digest = m_no_file.compute_digest().unwrap();
+    fs::write(&mp, to_canonical_bytes(&m_no_file).unwrap()).unwrap();
+    fs::write(dir.join("manifest.sig"), sign(&m_no_file.digest)).unwrap();
+    let v_no_file = verify_bundle(dir, &trust());
+    assert_eq!((v_no_file.exit_code, v_no_file.reason.as_deref()), (1, Some("missing_required_file")));
+
+    // v2 carrying computations/definitions.json is refused (unexpected_bundle_file).
+    let mut m_v2 = m.clone();
+    m_v2.format = BUNDLE_FORMAT_V2.into();
+    m_v2.counts.computation_definitions = None;
+    m_v2.digest = m_v2.compute_digest().unwrap();
+    fs::write(&mp, to_canonical_bytes(&m_v2).unwrap()).unwrap();
+    fs::write(dir.join("manifest.sig"), sign(&m_v2.digest)).unwrap();
+    let v_v2 = verify_bundle(dir, &trust());
+    assert_eq!((v_v2.exit_code, v_v2.reason.as_deref()), (1, Some("unexpected_bundle_file")));
+}

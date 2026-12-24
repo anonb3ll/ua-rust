@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::canonical::{parse_strict, sha256_hex, to_canonical_bytes};
-use crate::model::{BUNDLE_FORMAT_V2, Class};
+use crate::model::{BUNDLE_FORMAT_V2, BUNDLE_FORMAT_V3, Class};
 use crate::verify::{CheckedBundle, checked_bundle};
 use crate::{MAX_FILE_BYTES, MAX_TOTAL_BYTES, Status, Trust, verify_ed25519};
 
@@ -184,7 +184,7 @@ fn corroborate(t: &Target, bundle: &CheckedBundle, v: &mut HandoffVerdict) -> (u
     if m.class != Class::Org || m.org_id.as_ref() != Some(&t.org_id) || m.digest != t.manifest_digest {
         return (1, "bundle_mismatch");
     }
-    if m.format != BUNDLE_FORMAT_V2 {
+    if !matches!(m.format.as_str(), BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3) {
         return (2, "legacy_bundle");
     }
     let id = format!("deliverable:{}", t.deliverable_id);

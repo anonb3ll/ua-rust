@@ -3,7 +3,8 @@
 - **Version:** 1.0
 - **Status:** published. It describes the bundles the reference exporter
   writes today (`ua evidence export-bundle`), bundle formats
-  `ua.evidence.bundle.v1` and `ua.evidence.bundle.v2`, checkpoint format
+  `ua.evidence.bundle.v1`, `ua.evidence.bundle.v2`, and
+  `ua.evidence.bundle.v3`, checkpoint format
   `ua.evidence.checkpoint.v1`.
 - **Test vectors:** [`vectors/`](vectors/README.md).
 - **Independent verifier:** `crates/ua-verify`, built from this document
@@ -136,6 +137,7 @@ A bundle is a directory. Paths below are relative to it and use `/`.
 | `ledger/checkpoint.json` | yes | The signed checkpoint the rows end at (§4). |
 | `policy/revisions.json` | yes | The policy revisions the rows cite. |
 | `artifacts/index.json` | yes | Hash-only index of the artifacts the rows cite. |
+| `computations/definitions.json` | v3 only | Canonical metric definitions referenced by exported computation receipts (`[]` when none). |
 | `evidence/rows.jsonl` | yes | One summary row per evidence-bearing ledger event. |
 | `withheld.json` | yes | Counts of what the producer withheld, by class. |
 | `approvals/<id>.json` | per approval | One receipt per resolved approval in clear (§8). |
@@ -185,6 +187,15 @@ them (they are not bound by any digest; §13).
   `sha256`, `size`, `media_type`, `task_id`, `run_id` (nullable), `attempt`
   (nullable), `policy_revision` (nullable), `approval_id` (nullable),
   `release_status`, `recorded_at`.
+- **`computations/definitions.json`** (array, format v3 only; forbidden in
+  v1/v2 with `unexpected_bundle_file`): `semantic_model`,
+  `semantic_model_version`, `metric`, `computation_sha256`, and optionally
+  `org_id` (omitted for built-in catalog definitions, set for org-governed
+  definitions), `published_at`, `published_by_pair` (`{kind, id}`),
+  `stale_after`, `definition_canonical_json`, `unavailable_reason`
+  (`version_not_in_catalog` | `withheld_by_egress` | `other_organization`,
+  mutually exclusive with `definition_canonical_json`). Mutable `lifecycle`
+  is omitted for deterministic re-export.
 - **`evidence/rows.jsonl`**: `id`, `kind`, `org_id`, `task_id` (nullable),
   `run_id` (nullable), `attempt` (nullable), `policy_revision` (nullable),
   `approval_id` (nullable), `labels` (array of strings), `created_at`.
@@ -192,9 +203,10 @@ them (they are not bound by any digest; §13).
   `host`, `tool_version`. A verifier MUST NOT refuse a bundle because
   `producer.json` does not parse; it SHOULD warn.
 
-A core verifier parses `policy/revisions.json`, `artifacts/index.json` and
-`evidence/rows.jsonl` to these shapes and checks their counts; their
-contents are checked only by the extended checks (§10).
+A core verifier parses `policy/revisions.json`, `artifacts/index.json`,
+`evidence/rows.jsonl`, and (in v3) `computations/definitions.json` to these
+shapes and checks their counts; their contents are checked only by the
+extended checks (§10).
 
 ## 3. Manifest
 
@@ -204,12 +216,12 @@ contents are checked only by the extended checks (§10).
 
 | Member | Value |
 |---|---|
-| `format` | `ua.evidence.bundle.v1` or `ua.evidence.bundle.v2` |
+| `format` | `ua.evidence.bundle.v1`, `ua.evidence.bundle.v2`, or `ua.evidence.bundle.v3` |
 | `class` | `hub` (the global ledger) or `org` (one organization's rows) |
 | `org_id` | nullable; `null` for `hub`, the organization for `org` |
 | `artifact_content` | `hash_only` |
 | `window` | `{start, end}` (§3.6) |
-| `counts` | `events`, `redacted_events`, `unhashed_legacy_prefix`, `approvals`, `evidence_rows`, `policy_revisions`, `artifacts`, `withheld_total` |
+| `counts` | `events`, `redacted_events`, `unhashed_legacy_prefix`, `approvals`, `evidence_rows`, `policy_revisions`, `artifacts`, `withheld_total`, and (format v3 only) `computation_definitions` |
 | `files` | object: path to SHA-256 of the file's bytes |
 | `digest` | the manifest digest (§3.3) |
 | `anchor` | optional; the external anchor (§7) |
@@ -234,7 +246,8 @@ whether or not the file spells it out. A producer MUST write it.
 The manifest digest is SHA-256 of the bundle canonical JSON of the manifest
 as parsed to the schema of §3.1 and written back out (§1.2): every §3.1
 member except `digest`, with `counts.redacted_events` present (0 when the
-file omits it), and `anchor` only when the file has one. The bytes of
+file omits it), `counts.computation_definitions` present only in format v3,
+and `anchor` only when the file has one. The bytes of
 `manifest.json` are not what is hashed. `digest` MUST equal it, trimmed and case-insensitively
 (`manifest_digest_mismatch`).
 
@@ -250,12 +263,14 @@ depth 16 or 100,000 entries (`bundle_too_large`).
 ### 3.5 Counts
 
 Each count MUST equal what the bundle holds (`count_mismatch`): `events`
-the rows of `ledger/events.jsonl`; `policy_revisions`, `artifacts` the
-array lengths; `evidence_rows` the lines of `evidence/rows.jsonl`;
-`approvals` the number of receipts; `redacted_events` the redacted rows;
-`unhashed_legacy_prefix` the rows before the first hashed row (§5.4).
-`withheld.json` `total` MUST equal the sum of its `classes` and
-`counts.withheld_total` (`withheld_count_mismatch`).
+the rows of `ledger/events.jsonl`; `policy_revisions`, `artifacts`, and (in
+format v3) `computation_definitions` the array lengths; `evidence_rows` the
+lines of `evidence/rows.jsonl`; `approvals` the number of receipts;
+`redacted_events` the redacted rows; `unhashed_legacy_prefix` the rows
+before the first hashed row (§5.4). `counts.computation_definitions` MUST
+be present in format v3 and MUST be absent in formats v1 and v2
+(`count_mismatch`). `withheld.json` `total` MUST equal the sum of its
+`classes` and `counts.withheld_total` (`withheld_count_mismatch`).
 
 ### 3.6 Window
 
@@ -530,7 +545,7 @@ else `receipt_id_filename_mismatch`), `org_id`, `tool`, `action_digest`,
 (nullable)}`, `resolver_is_requester`, `decision`, `decided_at`,
 `expires_at` (nullable), `ledger` `{seq | org_seq, hash}`, `run_id`
 (nullable), `attempt` (nullable), `covers` (array of `{id, revision,
-sha256}`), and in format v2 only the
+sha256}`), and in formats v2 and v3 only the
 optional `requester_pair`, `resolver_pair` (`{kind, id}`),
 `requester_pair_source` (`bundle` | `ledger` | `legacy_default`),
 `requester_pair_ref` (`{seq | org_seq, head_hash}`), `requested_id_source`
@@ -589,11 +604,11 @@ The *requested event* of an approval is the latest hash-verified
 Every approval whose latest resolved event is hash-verified MUST have a
 receipt (`cross_link_missing_receipt`).
 
-### 8.5 Format 2 provenance
+### 8.5 Format 2 and 3 provenance
 
-A format v1 bundle's receipts MUST NOT carry a v2-only member
-(`receipt_format_mismatch`). In format v2 (`receipt_event_mismatch` unless
-stated):
+A format v1 bundle's receipts MUST NOT carry a v2/v3-only member
+(`receipt_format_mismatch`). In formats v2 and v3 (`receipt_event_mismatch`
+unless stated):
 
 1. **Case A** — a receipt of an organization other than `default` whose
    bound resolved event `E` has `org_id` `default` (pre-migration
@@ -660,10 +675,11 @@ A verifier runs the checks in this order and stops at the first refusal:
 10. Parse `ledger/events.jsonl` (`invalid_event_json`),
     `policy/revisions.json` (`invalid_policy_revisions`),
     `artifacts/index.json` (`invalid_artifacts_index`),
-    `evidence/rows.jsonl` (`invalid_evidence_rows`), `withheld.json`
-    (`invalid_withheld`) and the receipts (`invalid_receipt_filename`,
-    `invalid_receipt_json`, `receipt_id_filename_mismatch`), checking each
-    count as it goes (§3.5).
+    `evidence/rows.jsonl` (`invalid_evidence_rows`), in format v3
+    `computations/definitions.json` (`invalid_computation_definitions`),
+    `withheld.json` (`invalid_withheld`) and the receipts
+    (`invalid_receipt_filename`, `invalid_receipt_json`,
+    `receipt_id_filename_mismatch`), checking each count as it goes (§3.5).
 11. Rows (§5, §6.2).
 12. Window (§3.6).
 13. Sequence and chain (§6.1 or §6.3).
@@ -721,9 +737,11 @@ verifier MAY run and MUST NOT claim to have run: policy revision digests,
 release status (`artifact_trace`); rebuilding `evidence/rows.jsonl` from
 the ledger (`evidence_rows`); the egress allow-list and private-content
 backstop over every file (`egress_allow_list`); the cross-check of an org
-bundle against a verified hub bundle (`hub_cross_check`); and an org
-bundle's pinned previous checkpoint (`org_pinned_checkpoint`). They are
-defined by `docs/evidence-export.md` and the reference code, not by this
+bundle against a verified hub bundle (`hub_cross_check`); an org
+bundle's pinned previous checkpoint (`org_pinned_checkpoint`); and attested
+computation definition hash binding and receipt-to-verdict linkage
+(`computations`). They are defined by `docs/evidence-export.md`,
+`docs/attested-computations.md`, and the reference code, not by this
 version of the spec.
 
 ## 11. Conformance and the boundary rule

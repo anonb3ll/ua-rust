@@ -46,16 +46,18 @@ use super::egress::{
 use super::export_schema::{CLASS_FREE_TEXT_PAYLOAD, CLASS_UNLISTED_PAYLOAD};
 use super::{
     ARTIFACT_CONTENT_HASH_ONLY, ApprovalHistory, ApprovalReceipt, ArtifactIndexEntry, BUNDLE_FORMAT,
-    BUNDLE_FORMAT_V1, BundleCheckpointFile, BundleLedgerEvent, BundleManifest, CONFIG_REVISION_CHANNEL,
-    EvidenceRow, LABEL_PLACEHOLDER, PolicyRevisionRecord, PolicyTimeline, ProducerInfo, REDACTED_CHANNEL,
-    RELEASE_NOT_IN_BUNDLE, RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE, RELEASE_RELEASED, RELEASE_REVOKED,
-    RELEASE_UNRELEASED, REQUESTED_ID_BY_APPROVAL_ID, REQUESTED_ID_BY_REF_ID, REQUESTER_PAIR_SOURCE_BUNDLE,
+    BUNDLE_FORMAT_V1, BUNDLE_FORMAT_V2, BUNDLE_FORMAT_V3, BundleCheckpointFile, BundleLedgerEvent,
+    BundleManifest, COMPUTATION_DEFINITIONS_FILE, CONFIG_REVISION_CHANNEL, ComputationDefinitionRecord,
+    DEF_UNAVAILABLE_OTHER_ORGANIZATION, DEF_UNAVAILABLE_REASONS, EvidenceRow, LABEL_PLACEHOLDER,
+    PolicyRevisionRecord, PolicyTimeline, ProducerInfo, REDACTED_CHANNEL, RELEASE_NOT_IN_BUNDLE,
+    RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE, RELEASE_RELEASED, RELEASE_REVOKED, RELEASE_UNRELEASED,
+    REQUESTED_ID_BY_APPROVAL_ID, REQUESTED_ID_BY_REF_ID, REQUESTER_PAIR_SOURCE_BUNDLE,
     REQUESTER_PAIR_SOURCE_LEDGER, REQUESTER_PAIR_SOURCE_LEGACY_DEFAULT, REQUESTER_PAIR_UNAVAILABLE,
-    REQUIRED_BUNDLE_FILES, RESOLVER_IS_REQUESTER_BY_LABEL, RESOLVER_IS_REQUESTER_BY_SNAPSHOT, ReceiptPair,
-    ReceiptPairRef, ReleaseEvent, ReleaseState, cmp_ts, derive_evidence_row, extract_sod_tools_from_doc,
-    is_evidence_channel, is_known_bundle_format, labels_equal, normalize_decision, normalize_signature_hex,
-    normalize_ts_utc, receipt_resolver_is_requester, receipt_resolver_is_requester_source,
-    receipts_carry_pairs, release_events, release_state, requested_approval_id_and_source,
+    RESOLVER_IS_REQUESTER_BY_LABEL, RESOLVER_IS_REQUESTER_BY_SNAPSHOT, ReceiptPair, ReceiptPairRef,
+    ReleaseEvent, ReleaseState, cmp_ts, derive_evidence_row, extract_sod_tools_from_doc, is_evidence_channel,
+    is_known_bundle_format, labels_equal, normalize_decision, normalize_signature_hex, normalize_ts_utc,
+    receipt_resolver_is_requester, receipt_resolver_is_requester_source, receipts_carry_pairs,
+    release_events, release_state, requested_approval_id_and_source, required_bundle_files,
 };
 use crate::evidence::Window;
 use ua_core::DEFAULT_ORG;
@@ -189,6 +191,18 @@ pub struct RedactedEventsReport {
     pub seqs: Vec<i64>,
 }
 
+/// Summary of attested computation receipts and deterministic verdicts checked
+/// offline (`docs/attested-computations.md` §5, `#3158` Slice 3b).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputationsReport {
+    pub receipt_count: u64,
+    pub verified_count: u64,
+    pub failed_count: u64,
+    pub unattested_count: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mismatch_codes: BTreeMap<String, u64>,
+}
+
 /// Complete machine-readable verdict from [`verify_bundle_dir`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BundleVerdict {
@@ -227,6 +241,13 @@ pub struct BundleVerdict {
     pub anchor: ClaimReport,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor_detail: Option<AnchorReport>,
+    /// Attested computations (`docs/attested-computations.md` §5, `#3158`
+    /// Slice 3b): receipt-to-verdict cryptographic linkage and v3 definition
+    /// hash binding.
+    #[serde(default = "ClaimReport::unchecked")]
+    pub computations: ClaimReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computations_detail: Option<ComputationsReport>,
     pub unhashed_legacy_prefix: LegacyPrefixReport,
     #[serde(default)]
     pub redacted_events: RedactedEventsReport,
@@ -260,6 +281,8 @@ impl BundleVerdict {
             artifacts: ClaimReport::unchecked(),
             anchor: ClaimReport::unchecked(),
             anchor_detail: None,
+            computations: ClaimReport::unchecked(),
+            computations_detail: None,
             unhashed_legacy_prefix: LegacyPrefixReport::default(),
             redacted_events: RedactedEventsReport::default(),
             withheld: None,
@@ -1089,8 +1112,8 @@ pub fn verify_bundle_dir_with_limits(
         return Ok(verdict.cannot_verify(
             "unsupported_format",
             format!(
-                "unsupported bundle format {:?} (expected {:?} or {:?})",
-                manifest.format, BUNDLE_FORMAT_V1, BUNDLE_FORMAT
+                "unsupported bundle format {:?} (expected {:?}, {:?}, or {:?})",
+                manifest.format, BUNDLE_FORMAT_V1, BUNDLE_FORMAT_V2, BUNDLE_FORMAT
             ),
             Some(json!({ "field": "format", "value": manifest.format })),
         ));
@@ -1143,7 +1166,7 @@ pub fn verify_bundle_dir_with_limits(
     }
     for rel in manifest.files.keys() {
         let anchor_file = manifest_anchor.is_some() && rel == ANCHOR_COMMIT_FILE;
-        if anchor_file || is_allowed_bundle_file(rel) {
+        if anchor_file || is_allowed_bundle_file(rel, &manifest.format) {
             continue;
         }
         // `approvals/` is this format's own namespace, never an anchor's.
@@ -1164,7 +1187,7 @@ pub fn verify_bundle_dir_with_limits(
             Some(json!({ "file": rel })),
         ));
     }
-    for &req in REQUIRED_BUNDLE_FILES {
+    for &req in required_bundle_files(&manifest.format) {
         if !manifest.files.contains_key(req) {
             verdict.integrity = ClaimReport::new(
                 ClaimStatus::Refused,
@@ -1606,7 +1629,7 @@ pub fn verify_bundle_dir_with_limits(
         }
         // A file of an anchor this verifier cannot check has no schema here:
         // it is scanned as text when it is UTF-8, never parsed.
-        if anchor_cannot_verify.is_some() && !is_allowed_bundle_file(rel) {
+        if anchor_cannot_verify.is_some() && !is_allowed_bundle_file(rel, &manifest.format) {
             if let Some(v) = std::str::from_utf8(bytes).ok().and_then(find_forbidden_in_text) {
                 verdict.integrity =
                     ClaimReport::new(ClaimStatus::Refused, format!("forbidden content: {}", v.detail));
@@ -1989,6 +2012,12 @@ pub fn verify_bundle_dir_with_limits(
         return Ok(verdict);
     }
 
+    // Check 10b: Attested computations (definition hash binding in v3 +
+    // receipt -> verdict linkage).
+    if verify_computations(&mut verdict, &manifest, &file_bytes, &events).is_err() {
+        return Ok(verdict);
+    }
+
     if verdict.redacted_events.count > 0 {
         let n = verdict.redacted_events.count;
         verdict.warnings.push(format!(
@@ -2003,6 +2032,7 @@ pub fn verify_bundle_dir_with_limits(
             &mut verdict.approvals,
             &mut verdict.separation_of_duties,
             &mut verdict.artifacts,
+            &mut verdict.computations,
         ] {
             if matches!(claim.status, ClaimStatus::Verified | ClaimStatus::NotApplicable) {
                 claim.status = ClaimStatus::Partial;
@@ -4807,16 +4837,670 @@ fn parse_jsonl_strict<T: DeserializeOwned>(bytes: &[u8]) -> Result<Vec<T>, Strin
     Ok(out)
 }
 
-/// Whether `rel` is one of the bundle's files: a required file, or
-/// `approvals/<id>.json` with a positive canonical decimal id.
-fn is_allowed_bundle_file(rel: &str) -> bool {
-    if REQUIRED_BUNDLE_FILES.contains(&rel) {
+/// Whether `rel` is one of the bundle's files for `format`: a required file,
+/// or `approvals/<id>.json` with a positive canonical decimal id.
+fn is_allowed_bundle_file(rel: &str, format: &str) -> bool {
+    if required_bundle_files(format).contains(&rel) {
         return true;
     }
     rel.strip_prefix("approvals/")
         .and_then(|r| r.strip_suffix(".json"))
         .and_then(|id| id.parse::<i64>().ok().filter(|n| *n > 0 && n.to_string() == id))
         .is_some()
+}
+
+/// Check 10b (`docs/attested-computations.md` §5, `#3158` Slice 3b):
+/// verify v3 `computations/definitions.json` + `counts.computation_definitions`
+/// (and forbid `counts.computation_definitions` in v1/v2), then verify
+/// hash-chained `agent.computation.{executed,verified,failed}` linkage.
+/// Tampering refuses (`Err(())`, exit 1); authentic failed or unattested
+/// computations stay `Ok(())` (exit 0) with `ClaimStatus::Unverified` and
+/// warnings.
+fn verify_computations(
+    verdict: &mut BundleVerdict,
+    manifest: &BundleManifest,
+    file_bytes: &BTreeMap<String, Vec<u8>>,
+    events: &[BundleLedgerEvent],
+) -> Result<(), ()> {
+    let is_v3 = manifest.format == BUNDLE_FORMAT_V3;
+    let is_hex_64 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+
+    let defs: Vec<ComputationDefinitionRecord> = if is_v3 {
+        let Some(expected_count) = manifest.counts.computation_definitions else {
+            verdict.integrity =
+                ClaimReport::new(ClaimStatus::Refused, "v3 manifest missing counts.computation_definitions");
+            verdict.computations = verdict.integrity.clone();
+            verdict.set_refuse(
+                "count_mismatch",
+                "v3 manifest is missing counts.computation_definitions",
+                Some(json!({ "field": "counts.computation_definitions" })),
+            );
+            return Err(());
+        };
+        let bytes = match file_bytes.get(COMPUTATION_DEFINITIONS_FILE) {
+            Some(b) => b,
+            None => {
+                verdict.integrity = ClaimReport::new(
+                    ClaimStatus::Refused,
+                    format!("{COMPUTATION_DEFINITIONS_FILE} missing from v3 bundle"),
+                );
+                verdict.computations = verdict.integrity.clone();
+                verdict.set_refuse(
+                    "invalid_computation_definitions",
+                    format!("{COMPUTATION_DEFINITIONS_FILE} missing from v3 bundle"),
+                    Some(json!({ "file": COMPUTATION_DEFINITIONS_FILE })),
+                );
+                return Err(());
+            }
+        };
+        let parsed: Vec<ComputationDefinitionRecord> = match parse_strict(bytes) {
+            Ok(d) => d,
+            Err(e) => {
+                verdict.integrity = ClaimReport::new(
+                    ClaimStatus::Refused,
+                    format!("invalid {COMPUTATION_DEFINITIONS_FILE}: {e}"),
+                );
+                verdict.computations = verdict.integrity.clone();
+                verdict.set_refuse(
+                    "invalid_computation_definitions",
+                    format!("invalid {COMPUTATION_DEFINITIONS_FILE}: {e}"),
+                    Some(json!({ "file": COMPUTATION_DEFINITIONS_FILE })),
+                );
+                return Err(());
+            }
+        };
+        if parsed.len() as u64 != expected_count {
+            verdict.integrity =
+                ClaimReport::new(ClaimStatus::Refused, "computation_definitions count mismatch");
+            verdict.computations = verdict.integrity.clone();
+            verdict.set_refuse(
+                "count_mismatch",
+                format!(
+                    "manifest counts.computation_definitions ({expected_count}) disagrees with \
+                     {COMPUTATION_DEFINITIONS_FILE} ({})",
+                    parsed.len()
+                ),
+                Some(json!({ "field": "counts.computation_definitions" })),
+            );
+            return Err(());
+        }
+        let mut seen = BTreeSet::new();
+        for d in &parsed {
+            if d.semantic_model.trim().is_empty()
+                || d.semantic_model_version.trim().is_empty()
+                || d.metric.trim().is_empty()
+                || !is_hex_64(&d.computation_sha256)
+            {
+                verdict.integrity = ClaimReport::new(
+                    ClaimStatus::Refused,
+                    "malformed entry in computations/definitions.json",
+                );
+                verdict.computations = verdict.integrity.clone();
+                verdict.set_refuse(
+                    "invalid_computation_definitions",
+                    format!(
+                        "{COMPUTATION_DEFINITIONS_FILE} entry for metric {:?} has missing field or non-hex computation_sha256",
+                        d.metric
+                    ),
+                    Some(json!({ "file": COMPUTATION_DEFINITIONS_FILE, "metric": d.metric })),
+                );
+                return Err(());
+            }
+            if manifest.class == CheckpointClass::Org
+                && d.org_id.as_deref().is_some_and(|o| manifest.org_id.as_deref() != Some(o))
+            {
+                verdict.computations =
+                    ClaimReport::new(ClaimStatus::Refused, "cross-org computation definition in org bundle");
+                verdict.set_refuse(
+                    "computation_definition_mismatch",
+                    format!(
+                        "{COMPUTATION_DEFINITIONS_FILE} carries org_id {:?} in an org bundle for {:?}",
+                        d.org_id, manifest.org_id
+                    ),
+                    Some(json!({ "file": COMPUTATION_DEFINITIONS_FILE, "metric": d.metric })),
+                );
+                return Err(());
+            }
+            for (field, ts) in
+                [("published_at", d.published_at.as_deref()), ("stale_after", d.stale_after.as_deref())]
+            {
+                if let Some(ts) = ts
+                    && !super::is_strict_rfc3339(ts)
+                {
+                    verdict.integrity = ClaimReport::new(
+                        ClaimStatus::Refused,
+                        format!("{COMPUTATION_DEFINITIONS_FILE} {field} is not strict RFC 3339"),
+                    );
+                    verdict.computations = verdict.integrity.clone();
+                    verdict.set_refuse(
+                        "invalid_computation_definitions",
+                        format!("{COMPUTATION_DEFINITIONS_FILE} metric {:?} {field} {ts:?} is not strict RFC 3339", d.metric),
+                        Some(json!({ "file": COMPUTATION_DEFINITIONS_FILE, "metric": d.metric, "field": field })),
+                    );
+                    return Err(());
+                }
+            }
+            let key = (
+                d.org_id.as_deref(),
+                d.semantic_model_version.as_str(),
+                d.metric.as_str(),
+                d.computation_sha256.to_ascii_lowercase(),
+            );
+            if !seen.insert(key) {
+                verdict.integrity = ClaimReport::new(
+                    ClaimStatus::Refused,
+                    "duplicate entry in computations/definitions.json",
+                );
+                verdict.computations = verdict.integrity.clone();
+                verdict.set_refuse(
+                    "invalid_computation_definitions",
+                    format!(
+                        "{COMPUTATION_DEFINITIONS_FILE} contains duplicate entry for metric {:?} version {:?}",
+                        d.metric, d.semantic_model_version
+                    ),
+                    Some(json!({ "file": COMPUTATION_DEFINITIONS_FILE, "metric": d.metric })),
+                );
+                return Err(());
+            }
+            match (&d.definition_canonical_json, &d.unavailable_reason) {
+                (Some(_), Some(_)) => {
+                    verdict.computations = ClaimReport::new(
+                        ClaimStatus::Refused,
+                        "computation definition carries both definition_canonical_json and unavailable_reason",
+                    );
+                    verdict.set_refuse(
+                        "invalid_computation_definitions",
+                        format!(
+                            "{COMPUTATION_DEFINITIONS_FILE} entry for metric {:?} carries both definition_canonical_json and unavailable_reason",
+                            d.metric
+                        ),
+                        Some(json!({ "file": COMPUTATION_DEFINITIONS_FILE, "metric": d.metric })),
+                    );
+                    return Err(());
+                }
+                (None, None) => {
+                    verdict.computations = ClaimReport::new(
+                        ClaimStatus::Refused,
+                        "computation definition missing definition_canonical_json and unavailable_reason",
+                    );
+                    verdict.set_refuse(
+                        "computation_definition_mismatch",
+                        format!(
+                            "{COMPUTATION_DEFINITIONS_FILE} entry for metric {:?} omits definition_canonical_json without an unavailable_reason",
+                            d.metric
+                        ),
+                        Some(json!({ "file": COMPUTATION_DEFINITIONS_FILE, "metric": d.metric })),
+                    );
+                    return Err(());
+                }
+                (None, Some(reason)) => {
+                    if !DEF_UNAVAILABLE_REASONS.contains(&reason.as_str()) {
+                        verdict.computations = ClaimReport::new(
+                            ClaimStatus::Refused,
+                            "computation definition has unknown unavailable_reason",
+                        );
+                        verdict.set_refuse(
+                            "invalid_computation_definitions",
+                            format!(
+                                "{COMPUTATION_DEFINITIONS_FILE} entry for metric {:?} has unknown unavailable_reason {reason:?}",
+                                d.metric
+                            ),
+                            Some(json!({ "file": COMPUTATION_DEFINITIONS_FILE, "metric": d.metric })),
+                        );
+                        return Err(());
+                    }
+                    if reason == DEF_UNAVAILABLE_OTHER_ORGANIZATION
+                        && (manifest.class != CheckpointClass::Hub
+                            || d.org_id.as_deref().is_none_or(|o| o == DEFAULT_ORG)
+                            || d.published_by_pair.is_some())
+                    {
+                        verdict.computations = ClaimReport::new(
+                            ClaimStatus::Refused,
+                            "invalid other_organization unavailable_reason on computation definition",
+                        );
+                        verdict.set_refuse(
+                            "computation_definition_mismatch",
+                            format!(
+                                "{COMPUTATION_DEFINITIONS_FILE} entry for metric {:?} uses other_organization outside a hub bundle non-default org or retains published_by_pair",
+                                d.metric
+                            ),
+                            Some(json!({ "file": COMPUTATION_DEFINITIONS_FILE, "metric": d.metric })),
+                        );
+                        return Err(());
+                    }
+                }
+                (Some(canon), None) => {
+                    if parse_strict_json(canon).is_err() {
+                        verdict.computations = ClaimReport::new(
+                            ClaimStatus::Refused,
+                            "computation definition_canonical_json is not strict JSON",
+                        );
+                        verdict.set_refuse(
+                            "computation_definition_mismatch",
+                            format!(
+                                "{COMPUTATION_DEFINITIONS_FILE} entry for metric {:?} definition_canonical_json is not strict JSON",
+                                d.metric
+                            ),
+                            Some(json!({ "file": COMPUTATION_DEFINITIONS_FILE, "metric": d.metric })),
+                        );
+                        return Err(());
+                    }
+                    let actual_sha = sha256_hex(canon.as_bytes());
+                    if !actual_sha.eq_ignore_ascii_case(&d.computation_sha256) {
+                        verdict.computations =
+                            ClaimReport::new(ClaimStatus::Refused, "computation definition hash mismatch");
+                        verdict.set_refuse(
+                            "computation_definition_mismatch",
+                            format!(
+                                "{COMPUTATION_DEFINITIONS_FILE} entry for metric {:?} sha256 ({actual_sha}) disagrees with computation_sha256 ({})",
+                                d.metric, d.computation_sha256
+                            ),
+                            Some(json!({ "file": COMPUTATION_DEFINITIONS_FILE, "metric": d.metric })),
+                        );
+                        return Err(());
+                    }
+                }
+            }
+        }
+        parsed
+    } else {
+        if manifest.counts.computation_definitions.is_some() {
+            verdict.integrity = ClaimReport::new(
+                ClaimStatus::Refused,
+                "v1/v2 manifest carries v3 counts.computation_definitions",
+            );
+            verdict.computations = verdict.integrity.clone();
+            verdict.set_refuse(
+                "count_mismatch",
+                "manifest counts.computation_definitions is only valid in ua.evidence.bundle.v3",
+                Some(json!({ "field": "counts.computation_definitions" })),
+            );
+            return Err(());
+        }
+        Vec::new()
+    };
+
+    struct ReceiptMeta {
+        pos: usize,
+        entry_hash: String,
+        computation_id: String,
+        computation_sha256: String,
+        semantic_model: String,
+        semantic_model_version: String,
+        params_digest: String,
+        compiled_sql_sha256: String,
+        result_commitment: String,
+        as_of: String,
+        org_id: String,
+    }
+
+    let mut stub_ulids: HashSet<&str> = HashSet::new();
+    let mut receipts: BTreeMap<String, ReceiptMeta> = BTreeMap::new();
+    let mut latest_verdict: BTreeMap<String, (bool, Option<String>)> = BTreeMap::new();
+    let mut out_of_window_verdicts: Vec<String> = Vec::new();
+    let mut unavailable_defs: BTreeSet<(String, String)> = BTreeSet::new();
+
+    for (pos, ev) in events.iter().enumerate() {
+        if ev.redacted {
+            stub_ulids.insert(ev.ulid.as_str());
+            continue;
+        }
+        if ev.entry_hash.is_none() || ev.channel != "agent.computation.executed" {
+            continue;
+        }
+        let parsed = match parse_strict_json(&ev.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                verdict.computations = ClaimReport::new(
+                    ClaimStatus::Refused,
+                    format!("invalid computation receipt payload: {e}"),
+                );
+                verdict.set_refuse(
+                    "invalid_computation_payload",
+                    format!("agent.computation.executed payload is not strict JSON: {e}"),
+                    Some(json!({ "ulid": ev.ulid })),
+                );
+                return Err(());
+            }
+        };
+        let req_str = |k: &str| parsed.get(k).and_then(Value::as_str);
+        let (
+            Some(computation_id),
+            Some(computation_sha256),
+            Some(semantic_model),
+            Some(semantic_model_version),
+            Some(metric),
+            Some(params_digest),
+            Some(compiled_sql_sha256),
+            Some(result_commitment),
+            Some(as_of),
+            Some(org_id),
+        ) = (
+            req_str("computation_id"),
+            req_str("computation_sha256"),
+            req_str("semantic_model"),
+            req_str("semantic_model_version"),
+            req_str("metric"),
+            req_str("params_digest"),
+            req_str("compiled_sql_sha256"),
+            req_str("result_commitment"),
+            req_str("as_of"),
+            req_str("org_id"),
+        )
+        else {
+            verdict.computations =
+                ClaimReport::new(ClaimStatus::Refused, "agent.computation.executed missing required fields");
+            verdict.set_refuse(
+                "invalid_computation_payload",
+                "agent.computation.executed payload is missing required fields",
+                Some(json!({ "ulid": ev.ulid })),
+            );
+            return Err(());
+        };
+        if ev.org_id != org_id {
+            verdict.computations = ClaimReport::new(
+                ClaimStatus::Refused,
+                "computation receipt envelope org_id disagrees with payload org_id",
+            );
+            verdict.set_refuse(
+                "computation_verdict_mismatch",
+                format!(
+                    "agent.computation.executed {} envelope org_id {:?} disagrees with payload org_id {:?}",
+                    ev.ulid, ev.org_id, org_id
+                ),
+                Some(json!({ "ulid": ev.ulid })),
+            );
+            return Err(());
+        }
+        if is_v3 {
+            let matched = defs.iter().find(|d| {
+                d.semantic_model == semantic_model
+                    && d.semantic_model_version == semantic_model_version
+                    && d.metric == metric
+                    && d.computation_sha256.eq_ignore_ascii_case(computation_sha256)
+                    && (d.org_id.is_none() || d.org_id.as_deref() == Some(ev.org_id.as_str()))
+            });
+            let Some(def) = matched else {
+                verdict.computations = ClaimReport::new(
+                    ClaimStatus::Refused,
+                    format!("computation definition missing for receipt {computation_id}"),
+                );
+                verdict.set_refuse(
+                    "computation_definition_missing",
+                    format!(
+                        "receipt {computation_id} references ({semantic_model}, {semantic_model_version}, {metric}, {computation_sha256}) which is missing from {COMPUTATION_DEFINITIONS_FILE}"
+                    ),
+                    Some(json!({ "ulid": ev.ulid, "computation_id": computation_id })),
+                );
+                return Err(());
+            };
+            if let Some(ref reason) = def.unavailable_reason {
+                unavailable_defs.insert((metric.to_string(), reason.clone()));
+            }
+        }
+        receipts.insert(
+            ev.ulid.clone(),
+            ReceiptMeta {
+                pos,
+                entry_hash: ev.entry_hash.clone().unwrap_or_default(),
+                computation_id: computation_id.to_string(),
+                computation_sha256: computation_sha256.to_string(),
+                semantic_model: semantic_model.to_string(),
+                semantic_model_version: semantic_model_version.to_string(),
+                params_digest: params_digest.to_string(),
+                compiled_sql_sha256: compiled_sql_sha256.to_string(),
+                result_commitment: result_commitment.to_string(),
+                as_of: as_of.to_string(),
+                org_id: org_id.to_string(),
+            },
+        );
+    }
+
+    for (pos, ev) in events.iter().enumerate() {
+        if ev.redacted || ev.entry_hash.is_none() {
+            continue;
+        }
+        if matches!(ev.channel.as_str(), "agent.computation.verified" | "agent.computation.failed") {
+            let is_verified = ev.channel == "agent.computation.verified";
+            let parsed = match parse_strict_json(&ev.payload) {
+                Ok(v) => v,
+                Err(e) => {
+                    verdict.computations = ClaimReport::new(
+                        ClaimStatus::Refused,
+                        format!("invalid computation verdict payload: {e}"),
+                    );
+                    verdict.set_refuse(
+                        "invalid_computation_payload",
+                        format!("{} payload is not strict JSON: {e}", ev.channel),
+                        Some(json!({ "ulid": ev.ulid })),
+                    );
+                    return Err(());
+                }
+            };
+            let req_str = |k: &str| parsed.get(k).and_then(Value::as_str);
+            let (
+                Some(receipt_ulid),
+                Some(receipt_entry_hash),
+                Some(computation_id),
+                Some(computation_sha256),
+                Some(semantic_model),
+                Some(semantic_model_version),
+                Some(params_digest),
+                Some(compiled_sql_sha256),
+                Some(result_commitment),
+                Some(as_of),
+                Some(org_id),
+            ) = (
+                req_str("receipt_ulid"),
+                req_str("receipt_entry_hash"),
+                req_str("computation_id"),
+                req_str("computation_sha256"),
+                req_str("semantic_model"),
+                req_str("semantic_model_version"),
+                req_str("params_digest"),
+                req_str("compiled_sql_sha256"),
+                req_str("result_commitment"),
+                req_str("as_of"),
+                req_str("org_id"),
+            )
+            else {
+                verdict.computations =
+                    ClaimReport::new(ClaimStatus::Refused, format!("{} missing required fields", ev.channel));
+                verdict.set_refuse(
+                    "invalid_computation_payload",
+                    format!("{} payload is missing required fields", ev.channel),
+                    Some(json!({ "ulid": ev.ulid })),
+                );
+                return Err(());
+            };
+            if ev.causal_parent_id.as_deref() != Some(receipt_ulid) || ev.org_id != org_id {
+                verdict.computations = ClaimReport::new(
+                    ClaimStatus::Refused,
+                    "computation verdict envelope disagrees with payload receipt_ulid or org_id",
+                );
+                verdict.set_refuse(
+                    "computation_verdict_mismatch",
+                    format!(
+                        "{} {} envelope (causal_parent_id={:?}, org_id={:?}) disagrees with payload (receipt_ulid={:?}, org_id={:?})",
+                        ev.channel, ev.ulid, ev.causal_parent_id, ev.org_id, receipt_ulid, org_id
+                    ),
+                    Some(json!({ "ulid": ev.ulid, "receipt_ulid": receipt_ulid })),
+                );
+                return Err(());
+            }
+            if is_verified {
+                let recompiled = req_str("recompiled_sql_sha256");
+                let recomputed = req_str("recomputed_result_commitment");
+                if !recompiled.is_some_and(|s| s.eq_ignore_ascii_case(compiled_sql_sha256))
+                    || recomputed != Some(result_commitment)
+                {
+                    verdict.computations = ClaimReport::new(
+                        ClaimStatus::Refused,
+                        "agent.computation.verified claims matching digests that disagree",
+                    );
+                    verdict.set_refuse(
+                        "computation_verdict_inconsistent",
+                        format!(
+                            "agent.computation.verified {} recompiled_sql_sha256 or recomputed_result_commitment disagrees with receipt digests",
+                            ev.ulid
+                        ),
+                        Some(json!({ "ulid": ev.ulid, "receipt_ulid": receipt_ulid })),
+                    );
+                    return Err(());
+                }
+            }
+            if stub_ulids.contains(receipt_ulid) {
+                verdict.computations = ClaimReport::new(
+                    ClaimStatus::Refused,
+                    "computation verdict references a redacted receipt stub",
+                );
+                verdict.set_refuse(
+                    "computation_receipt_redacted",
+                    format!(
+                        "{} {} references receipt_ulid {receipt_ulid} which appears as a redacted stub in this bundle",
+                        ev.channel, ev.ulid
+                    ),
+                    Some(json!({ "ulid": ev.ulid, "receipt_ulid": receipt_ulid })),
+                );
+                return Err(());
+            }
+            if let Some(r) = receipts.get(receipt_ulid) {
+                if r.pos >= pos {
+                    verdict.computations = ClaimReport::new(
+                        ClaimStatus::Refused,
+                        "computation verdict precedes its receipt in ledger order",
+                    );
+                    verdict.set_refuse(
+                        "computation_verdict_precedes_receipt",
+                        format!("{} {} precedes receipt {receipt_ulid} in ledger order", ev.channel, ev.ulid),
+                        Some(json!({ "ulid": ev.ulid, "receipt_ulid": receipt_ulid })),
+                    );
+                    return Err(());
+                }
+                let fields_match = ev.org_id == r.org_id
+                    && r.entry_hash.eq_ignore_ascii_case(receipt_entry_hash)
+                    && computation_id == r.computation_id
+                    && computation_sha256.eq_ignore_ascii_case(&r.computation_sha256)
+                    && semantic_model == r.semantic_model
+                    && semantic_model_version == r.semantic_model_version
+                    && params_digest == r.params_digest
+                    && compiled_sql_sha256.eq_ignore_ascii_case(&r.compiled_sql_sha256)
+                    && result_commitment == r.result_commitment
+                    && cmp_ts(as_of, &r.as_of) == std::cmp::Ordering::Equal;
+                if !fields_match {
+                    verdict.computations = ClaimReport::new(
+                        ClaimStatus::Refused,
+                        "computation verdict disagrees with its bound receipt",
+                    );
+                    verdict.set_refuse(
+                        "computation_verdict_mismatch",
+                        format!(
+                            "{} {} disagrees with bound receipt {receipt_ulid} (entry_hash, digests, or metadata mismatch)",
+                            ev.channel, ev.ulid
+                        ),
+                        Some(json!({ "ulid": ev.ulid, "receipt_ulid": receipt_ulid })),
+                    );
+                    return Err(());
+                }
+                let mismatch = if is_verified { None } else { req_str("mismatch_code").map(str::to_string) };
+                latest_verdict.insert(receipt_ulid.to_string(), (is_verified, mismatch));
+            } else {
+                out_of_window_verdicts.push(receipt_ulid.to_string());
+            }
+        }
+    }
+
+    if receipts.is_empty() && out_of_window_verdicts.is_empty() {
+        verdict.computations =
+            ClaimReport::new(ClaimStatus::NotApplicable, "no attested computation receipts in bundle");
+        verdict.computations_detail = None;
+        return Ok(());
+    }
+
+    let mut report =
+        ComputationsReport { receipt_count: receipts.len() as u64, ..ComputationsReport::default() };
+    let mut failed_ids = Vec::new();
+    let mut unattested_ids = Vec::new();
+
+    for (ulid, r) in &receipts {
+        match latest_verdict.get(ulid) {
+            Some((true, _)) => report.verified_count += 1,
+            Some((false, code)) => {
+                report.failed_count += 1;
+                let code_key = code.clone().unwrap_or_else(|| "unknown".into());
+                *report.mismatch_codes.entry(code_key).or_insert(0) += 1;
+                failed_ids.push(r.computation_id.clone());
+            }
+            None => {
+                report.unattested_count += 1;
+                unattested_ids.push(r.computation_id.clone());
+            }
+        }
+    }
+
+    if !failed_ids.is_empty() {
+        verdict.warnings.push(format!(
+            "authentic failed computation verdict(s) recorded in bundle: {}",
+            failed_ids.join(", ")
+        ));
+    }
+    if !unattested_ids.is_empty() {
+        verdict.warnings.push(format!(
+            "unattested computation receipt(s) with no verdict in bundle window: {}",
+            unattested_ids.join(", ")
+        ));
+    }
+    if !out_of_window_verdicts.is_empty() {
+        verdict.warnings.push(format!(
+            "computation verdict(s) reference out-of-window receipt(s) (hub-asserted): {}",
+            out_of_window_verdicts.join(", ")
+        ));
+    }
+    if !unavailable_defs.is_empty() {
+        let items: Vec<String> = unavailable_defs.iter().map(|(m, r)| format!("{m} ({r})")).collect();
+        verdict.warnings.push(format!(
+            "computation definition canonical JSON omitted for {} metric(s): {}",
+            items.len(),
+            items.join(", ")
+        ));
+    }
+
+    verdict.computations = if report.failed_count > 0
+        || report.unattested_count > 0
+        || !out_of_window_verdicts.is_empty()
+    {
+        ClaimReport::new(
+            ClaimStatus::Unverified,
+            format!(
+                "{} receipt(s): {} verified, {} failed, {} unattested ({} out-of-window verdict(s))",
+                report.receipt_count,
+                report.verified_count,
+                report.failed_count,
+                report.unattested_count,
+                out_of_window_verdicts.len()
+            ),
+        )
+    } else if !unavailable_defs.is_empty() {
+        ClaimReport::new(
+            ClaimStatus::Partial,
+            format!(
+                "all {} computation receipt(s) bound to hash-verified passing verdicts; {} definition snapshot(s) omitted with closed-enum unavailable_reason",
+                report.verified_count,
+                unavailable_defs.len()
+            ),
+        )
+    } else {
+        ClaimReport::new(
+            ClaimStatus::Verified,
+            format!(
+                "all {} computation receipt(s) bound to hash-verified passing verdicts{}",
+                report.verified_count,
+                if is_v3 { " and verified definitions" } else { "" }
+            ),
+        )
+    };
+    verdict.computations_detail = Some(report);
+    Ok(())
 }
 
 fn parse_jsonl<T: DeserializeOwned>(bytes: &[u8]) -> Result<Vec<T>, String> {

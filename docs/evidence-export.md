@@ -155,7 +155,7 @@ What an `org` bundle still exposes, because the ledger rows must hash:
   default-organization `org` bundle stubs, as `cross_org_events`, every row the
   allow-list would export that is not provably the default organization's.
 
-  Organizations may also export an unsigned `ua.evidence.bundle.v2` `org`
+  Organizations may also export an unsigned `ua.evidence.bundle.v3` `org`
   bundle directly over MCP/HTTP via the read-only `evidence_bundle_export`
   tool (`#3155`, capped at 2 MiB inline). Access is gated by the handler's
   `require_org_operator(..., OrgRole::Auditor, &org)` authority check (verified
@@ -436,7 +436,8 @@ The receipt's own `kind` fields are hub-asserted and speak their own vocabulary
 (`human`, `agent`, `service`); nothing in the bundle checks them. The *verified*
 pair — agent / node / user / system — is a different fact, recorded in the
 `agent.approval.requested` and `agent.approval.resolved` events, and check 7 is
-what reports it (S5 below). From bundle format `ua.evidence.bundle.v2` (#2889)
+what reports it (S5 below). From bundle format `ua.evidence.bundle.v2` (#2889;
+preserved unchanged in `ua.evidence.bundle.v3`)
 the receipt also carries both pairs, so the receipt's own
 `resolver_is_requester` is decided by them (see "Receipts carry the pairs"
 below).
@@ -684,7 +685,9 @@ hub refused that withdrawal so it would wait for a person instead.
 
 **What changed.**
 
-- The manifest's `format` is now `ua.evidence.bundle.v2`. A `v2` receipt may
+- The manifest's `format` moved to `ua.evidence.bundle.v2` (and now
+  `ua.evidence.bundle.v3` with `#3158` Slice 3b, which keeps all v2 receipt
+  pair rules and adds `computations/definitions.json`). A `v2`/`v3` receipt may
   carry `requester_pair` and `resolver_pair`, each `{kind, id}`, copied from
   the approval events (`requested_by_kind` / `_id`, `resolved_by_kind` /
   `_id`) and never from the `approvals` row. A pair the event does not record
@@ -762,18 +765,20 @@ and by the checkpoint's recorded fact. A disagreement is
 different principal. Pairs live inside the receipt body, so they are covered by
 `receipt_id` and by the manifest digest like every other field.
 
-**Older bundles still verify.** The verifier accepts both
-`ua.evidence.bundle.v1` and `ua.evidence.bundle.v2`. A `v1` bundle is checked
+**Older bundles still verify.** The verifier accepts
+`ua.evidence.bundle.v1`, `ua.evidence.bundle.v2`, and `ua.evidence.bundle.v3`
+(the current format written by the exporter). A `v1` bundle is checked
 exactly as before: its receipts must carry no pair and none of
 `requester_pair_source`, `requester_pair_ref` or `resolver_is_requester_source`
 (a `v1` receipt with one is refused, `receipt_format_mismatch`), and its `resolver_is_requester` is
 recomputed from the labels. A receipt without pairs serializes, and hashes to
 its `receipt_id`, exactly as a `v1` receipt did, so the receipt bytes of a
 pair-less approval do not change; the manifest's `format` does. A verifier
-built before `v2` reports a `v2` bundle as `unsupported_format` (exit `2`,
-cannot verify) once its format-independent checks hold, which is the designed
-path for a format it does not know. `ua evidence sign-bundle` signs either
-format.
+built before `v3` (`v0.1.x` and earlier) refuses a `v3` bundle fail-closed as
+`invalid_manifest` (exit `1`) during manifest parsing, because `ManifestCounts`
+uses `deny_unknown_fields` and rejects `counts.computation_definitions` before
+format dispatch.
+`ua evidence sign-bundle` signs any known format.
 
 ## What `ua evidence verify` checks
 

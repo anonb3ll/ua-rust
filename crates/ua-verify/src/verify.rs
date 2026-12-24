@@ -38,6 +38,7 @@ pub const NOT_CHECKED: &[&str] = &[
     "egress_allow_list",
     "hub_cross_check",
     "org_pinned_checkpoint",
+    "computations",
 ];
 
 /// A checkpoint key pinned out of band.
@@ -476,7 +477,8 @@ impl Run<'_> {
         self.v.scope(manifest.class, manifest.org_id.clone());
 
         // Step 3: a format or content mode this verifier does not know.
-        let known_format = manifest.format == BUNDLE_FORMAT_V1 || manifest.format == BUNDLE_FORMAT_V2;
+        let known_format =
+            matches!(manifest.format.as_str(), BUNDLE_FORMAT_V1 | BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3);
         if !known_format || manifest.artifact_content != ARTIFACT_CONTENT_HASH_ONLY {
             self.format_independent_gate(&manifest)?;
             return Err(if known_format {
@@ -515,7 +517,7 @@ impl Run<'_> {
         // Step 5: manifest paths and the file set.
         check_paths(&manifest)?;
         for rel in manifest.files.keys() {
-            if (anchor.is_some() && rel == ANCHOR_COMMIT_FILE) || is_bundle_file(rel) {
+            if (anchor.is_some() && rel == ANCHOR_COMMIT_FILE) || is_bundle_file(rel, &manifest.format) {
                 continue;
             }
             if anchor_unknown.is_some() && !rel.starts_with("approvals/") {
@@ -528,7 +530,7 @@ impl Run<'_> {
                 file(rel),
             ));
         }
-        for req in REQUIRED_FILES {
+        for req in required_files(&manifest.format) {
             if !manifest.files.contains_key(*req) {
                 return Err(integrity(
                     "missing_required_file",
@@ -626,6 +628,30 @@ impl Run<'_> {
             )
         })?;
         count("evidence_rows", manifest.counts.evidence_rows, rows.len())?;
+        if manifest.format == BUNDLE_FORMAT_V3 {
+            let expected = manifest.counts.computation_definitions.ok_or_else(|| {
+                integrity(
+                    "count_mismatch",
+                    "v3 manifest is missing counts.computation_definitions",
+                    Some(json!({ "field": "counts.computation_definitions" })),
+                )
+            })?;
+            let defs: Vec<ComputationDefinition> = parse_strict(&files[COMPUTATION_DEFINITIONS_FILE])
+                .map_err(|e| {
+                    integrity(
+                        "invalid_computation_definitions",
+                        format!("invalid {COMPUTATION_DEFINITIONS_FILE}: {e}"),
+                        file(COMPUTATION_DEFINITIONS_FILE),
+                    )
+                })?;
+            count("computation_definitions", expected, defs.len())?;
+        } else if manifest.counts.computation_definitions.is_some() {
+            return Err(integrity(
+                "count_mismatch",
+                "manifest counts.computation_definitions is only valid in ua.evidence.bundle.v3",
+                Some(json!({ "field": "counts.computation_definitions" })),
+            ));
+        }
         let withheld: Withheld = parse_strict(&files["withheld.json"]).map_err(|e| {
             integrity("invalid_withheld", format!("invalid withheld.json: {e}"), file("withheld.json"))
         })?;
@@ -1359,7 +1385,7 @@ impl Run<'_> {
         withheld: &Withheld,
     ) -> Step<()> {
         let class = manifest.class;
-        let v2 = manifest.format == BUNDLE_FORMAT_V2;
+        let v2 = matches!(manifest.format.as_str(), BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3);
         // The approval history over hash-verified rows.
         let mut payloads: HashMap<usize, Value> = HashMap::new();
         let mut resolved: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
@@ -1880,9 +1906,9 @@ fn check_paths(m: &Manifest) -> Step<()> {
     Ok(())
 }
 
-/// A required file, or `approvals/<id>.json` with a positive canonical id.
-fn is_bundle_file(rel: &str) -> bool {
-    REQUIRED_FILES.contains(&rel) || receipt_file_id(rel).is_some()
+/// A required file for `format`, or `approvals/<id>.json` with a positive canonical id.
+fn is_bundle_file(rel: &str, format: &str) -> bool {
+    required_files(format).contains(&rel) || receipt_file_id(rel).is_some()
 }
 
 fn receipt_file_id(rel: &str) -> Option<i64> {
