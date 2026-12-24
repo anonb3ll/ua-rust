@@ -391,14 +391,20 @@ async fn settings_update(ctx: ToolCtx, args: SettingsUpdateArgs) -> UaResult<Val
                         }
                     }
                 }
-                if !is_default && !loaded_defs.defs.is_empty() {
+                if !loaded_defs.defs.is_empty() || !loaded_defs.corrupt.is_empty() {
                     hub.profile_catalog()
-                        .validate_org_definitions(&org, &loaded_defs.defs, &new_allowed)
+                        .validate_org_allowed_profiles_change(
+                            &org,
+                            &loaded_defs.defs,
+                            &loaded_defs.corrupt,
+                            &old_allowed,
+                            &new_allowed,
+                        )
                         .map_err(|e| {
                             ua_core::UaError::conflict_code(
                                 "profile_ceiling_violation",
                                 format!(
-                                    "cannot narrow allowed_profiles because an active org profile would exceed the new ceiling: {e}"
+                                    "cannot update allowed_profiles because an active or newly admitted org profile fails validation against the new ceiling: {e}"
                                 ),
                             )
                         })?;

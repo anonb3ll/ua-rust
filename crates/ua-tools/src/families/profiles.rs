@@ -244,11 +244,17 @@ fn gate_profile_write(
 /// Display-only context shown beside a pending/historical profile definition
 /// approval in `ApprovalRow::display` (never affects the bound payload hash).
 ///
-/// Computes the full semantic capability diff (`tools_added`, `tools_removed`,
-/// `actions_added`, `actions_removed`, `constraint_changes`) against the
-/// organization's current effective profile (built-in or `config.toml` when no
-/// `org_profiles` row exists yet, or reverting to built-in/`config.toml` when
-/// deleting an override).
+/// Produces:
+/// - `diff`: a readable unified-style text diff (with `lines_added` /
+///   `lines_removed`) suitable for `ApprovalView` in `/ui/inbox` and
+///   `/ui/approvals/{id}`, covering both the target profile and every child
+///   profile whose effective capabilities change because it extends `name`.
+/// - `structured_diff`: the structured [`ProfileDiff`] for `name`.
+/// - `affected_children`: list of `{ name, diff }` for every inheriting profile
+///   whose effective tools, actions, or constraints change.
+/// - `note`: always populated whenever `diff` is `null` (for example, when
+///   `cfg` is absent for the default organization so `config.toml` definitions
+///   cannot be loaded) or when `stale` is `true`.
 pub fn approval_display(
     c: &Connection,
     cfg: Option<&Config>,
@@ -266,14 +272,26 @@ pub fn approval_display(
     let current_sha = current.as_ref().map(|r| r.definition_sha256.as_str());
     let stale = prev_sha != current_sha;
 
-    let diff_value = (|| -> Option<Value> {
-        let id = Profile::parse_id(name).ok()?;
+    let computed: Result<
+        (String, usize, usize, ua_core::profiles::ProfileDiff, Vec<(String, ua_core::profiles::ProfileDiff)>),
+        String,
+    > = (|| {
+        let is_default = org_id == DEFAULT_ORG;
+        if is_default && cfg.is_none() {
+            return Err(
+                "profile diff unavailable without hub config (default organization may define config.toml profiles)"
+                    .into(),
+            );
+        }
+        let id = Profile::parse_id(name)
+            .map_err(|e| format!("profile diff unavailable: invalid profile name {name:?}: {e}"))?;
         let config_defs = cfg.map(|c| c.profile_definitions.clone()).unwrap_or_default();
         let base_catalog =
             ProfileCatalog::compile(&config_defs, crate::tool_universe(crate::builtin_registry_shared()))
-                .ok()?;
-        let loaded = load_org_defs(c, org_id).ok()?;
-        let allowed = SqliteOrg::new(c).allowed_profiles(org_id).ok().unwrap_or_default();
+                .map_err(|e| format!("profile diff unavailable: failed to compile base catalog: {e}"))?;
+        let loaded = load_org_defs(c, org_id)
+            .map_err(|e| format!("profile diff unavailable: failed to read organization profiles: {e}"))?;
+        let allowed = SqliteOrg::new(c).allowed_profiles(org_id).unwrap_or_default();
         let current_cat = base_catalog.with_org_overlay(org_id, &loaded.defs, &loaded.corrupt, &allowed);
         let before = current_cat.resolve_for_org(org_id, &id);
 
@@ -282,22 +300,64 @@ pub fn approval_display(
         after_corrupt.remove(name);
         match op {
             "create" | "update" | "rollback" => {
-                let def_val = payload.get("definition")?;
-                let proposed_def: ProfileDef = serde_json::from_value(def_val.clone()).ok()?;
+                let Some(def_val) = payload.get("definition") else {
+                    return Err(
+                        "profile diff unavailable: approval payload does not carry the proposed definition"
+                            .into(),
+                    );
+                };
+                let proposed_def: ProfileDef = serde_json::from_value(def_val.clone()).map_err(|e| {
+                    format!("profile diff unavailable: could not parse proposed definition: {e}")
+                })?;
                 after_defs.insert(name.to_string(), proposed_def);
             }
             "delete" => {
                 after_defs.remove(name);
             }
-            _ => return None,
+            other => {
+                return Err(format!("profile diff unavailable: unrecognized operation {other:?}"));
+            }
         }
         let after_cat = base_catalog.with_org_overlay(org_id, &after_defs, &after_corrupt, &allowed);
         let after = after_cat.resolve_for_org(org_id, &id);
-        let diff = ResolvedProfile::diff(before, after);
-        serde_json::to_value(diff).ok()
+        let target_diff = ResolvedProfile::diff(before, after);
+
+        // Identify every other profile whose effective capabilities change
+        // (direct children and multi-level descendants extending `name`).
+        let mut candidate_children: std::collections::BTreeSet<String> =
+            loaded.defs.keys().cloned().collect();
+        if is_default {
+            candidate_children.extend(base_catalog.config_defs().keys().cloned());
+        }
+        candidate_children.remove(name);
+        let mut affected_children = Vec::new();
+        for child_name in candidate_children {
+            let Ok(child_id) = Profile::parse_id(&child_name) else { continue };
+            let c_before = current_cat.resolve_for_org(org_id, &child_id);
+            let c_after = after_cat.resolve_for_org(org_id, &child_id);
+            let c_diff = ResolvedProfile::diff(c_before, c_after);
+            if !c_diff.is_empty() {
+                affected_children.push((child_name, c_diff));
+            }
+        }
+
+        let mut lines = Vec::new();
+        lines.push(format!("--- profile: {name} ({op}) [org: {org_id}]"));
+        if target_diff.is_empty() {
+            lines.push("(no effective tool, action, or constraint changes)".to_string());
+        } else {
+            target_diff.render_lines(&mut lines);
+        }
+        for (child_name, c_diff) in &affected_children {
+            lines.push(format!("--- affected child profile: {child_name}"));
+            c_diff.render_lines(&mut lines);
+        }
+        let lines_added = lines.iter().filter(|l| l.starts_with("+ ")).count();
+        let lines_removed = lines.iter().filter(|l| l.starts_with("- ")).count();
+        Ok((lines.join("\n"), lines_added, lines_removed, target_diff, affected_children))
     })();
 
-    Ok(Some(json!({
+    let mut out = json!({
         "org_id": org_id,
         "name": name,
         "op": op,
@@ -308,8 +368,33 @@ pub fn approval_display(
         "current_definition_sha256": current_sha,
         "stale": stale,
         "definition": payload.get("definition"),
-        "diff": diff_value,
-    })))
+    });
+    match computed {
+        Ok((diff_text, lines_added, lines_removed, structured_diff, affected_children)) => {
+            out["diff"] = json!(diff_text);
+            out["lines_added"] = json!(lines_added);
+            out["lines_removed"] = json!(lines_removed);
+            out["structured_diff"] = serde_json::to_value(structured_diff).unwrap_or(Value::Null);
+            out["affected_children"] = json!(
+                affected_children
+                    .into_iter()
+                    .map(|(child, d)| json!({ "name": child, "diff": d }))
+                    .collect::<Vec<_>>()
+            );
+            if stale {
+                out["note"] = json!(
+                    "profile has changed since this approval was requested (prev_sha256 no longer matches current definition)"
+                );
+            }
+        }
+        Err(reason) => {
+            out["diff"] = Value::Null;
+            out["structured_diff"] = Value::Null;
+            out["affected_children"] = json!([]);
+            out["note"] = json!(reason);
+        }
+    }
+    Ok(Some(out))
 }
 
 fn check_expected_lock(current_sha: Option<&str>, expected: Option<&str>, name: &str) -> UaResult<()> {
@@ -499,11 +584,16 @@ async fn put(ctx: ToolCtx, args: PutArgs) -> UaResult<Value> {
 
             let allowed = SqliteOrg::new(tx).allowed_profiles(&org_for_tx)?;
             let loaded = load_org_defs(tx, &org_for_tx)?;
-            let mut candidate_defs = loaded.defs;
-            candidate_defs.insert(name.clone(), def.clone());
             hub_for_tx
                 .profile_catalog()
-                .validate_org_definitions(&org_for_tx, &candidate_defs, &allowed)
+                .validate_org_profile_change(
+                    &org_for_tx,
+                    &name,
+                    Some(&def),
+                    &loaded.defs,
+                    &loaded.corrupt,
+                    &allowed,
+                )
                 .map_err(UaError::invalid)?;
 
             let op = if existing.is_some() { "update" } else { "create" };
@@ -588,18 +678,22 @@ async fn delete(ctx: ToolCtx, args: DeleteArgs) -> UaResult<Value> {
                 }
             } else {
                 // Deleting an override reverts `name` to its built-in or
-                // config.toml definition; validate the remaining org_profiles
-                // so any child extending `name` still satisfies syntax and
-                // non-default organization ceiling rules.
+                // config.toml definition; reject only if doing so newly breaks
+                // a currently resolving profile (already broken unrelated rows
+                // must not block repair/cleanup).
                 let allowed = SqliteOrg::new(tx).allowed_profiles(&org_for_tx)?;
-                let mut remaining = load_org_defs(tx, &org_for_tx)?.defs;
-                remaining.remove(&name);
-                if !remaining.is_empty() {
-                    hub_for_tx
-                        .profile_catalog()
-                        .validate_org_definitions(&org_for_tx, &remaining, &allowed)
-                        .map_err(UaError::invalid)?;
-                }
+                let loaded = load_org_defs(tx, &org_for_tx)?;
+                hub_for_tx
+                    .profile_catalog()
+                    .validate_org_profile_change(
+                        &org_for_tx,
+                        &name,
+                        None,
+                        &loaded.defs,
+                        &loaded.corrupt,
+                        &allowed,
+                    )
+                    .map_err(UaError::invalid)?;
             }
 
             let bound_payload = json!({
@@ -683,11 +777,17 @@ async fn rollback(ctx: ToolCtx, args: RollbackArgs) -> UaResult<Value> {
             check_expected_lock(prev_sha.as_deref(), expected_sha.as_deref(), &name)?;
 
             let allowed = SqliteOrg::new(tx).allowed_profiles(&org_for_tx)?;
-            let mut candidate_defs = load_org_defs(tx, &org_for_tx)?.defs;
-            candidate_defs.insert(name.clone(), target_def);
+            let loaded = load_org_defs(tx, &org_for_tx)?;
             hub_for_tx
                 .profile_catalog()
-                .validate_org_definitions(&org_for_tx, &candidate_defs, &allowed)
+                .validate_org_profile_change(
+                    &org_for_tx,
+                    &name,
+                    Some(&target_def),
+                    &loaded.defs,
+                    &loaded.corrupt,
+                    &allowed,
+                )
                 .map_err(UaError::invalid)?;
 
             let bound_payload = json!({

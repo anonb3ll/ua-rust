@@ -1120,11 +1120,22 @@ fn row_to_approval(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRow> {
 /// approval sees what the approver saw. Another organization's approval
 /// answers exactly as a missing one.
 pub fn get(conn: &rusqlite::Connection, org: &str, id: i64) -> UaResult<ApprovalRow> {
+    get_inner(conn, None, org, id)
+}
+
+/// Like [`get`], passing the hub's live [`Config`] so default-organization
+/// `profile_definition_*` approval diffs compare against `config.toml`
+/// `[profile_definitions]` instead of omitting them.
+pub fn get_with_cfg(conn: &rusqlite::Connection, cfg: &Config, org: &str, id: i64) -> UaResult<ApprovalRow> {
+    get_inner(conn, Some(cfg), org, id)
+}
+
+fn get_inner(conn: &rusqlite::Connection, cfg: Option<&Config>, org: &str, id: i64) -> UaResult<ApprovalRow> {
     let mut row = conn
         .query_row("SELECT * FROM approvals WHERE org_id = ?1 AND id = ?2", params![org, id], row_to_approval)
         .optional()?
         .ok_or_else(|| UaError::not_found(format!("approval {id}")))?;
-    row.display = display(conn, None, &row)?;
+    row.display = display(conn, cfg, &row)?;
     Ok(row)
 }
 

@@ -895,6 +895,44 @@ pub struct ProfileDiff {
     pub constraint_changes: Vec<ConstraintDiff>,
 }
 
+impl ProfileDiff {
+    pub fn is_empty(&self) -> bool {
+        self.tools_added.is_empty()
+            && self.tools_removed.is_empty()
+            && self.actions_added.is_empty()
+            && self.actions_removed.is_empty()
+            && self.constraint_changes.is_empty()
+    }
+
+    /// Append human-readable `+ ` / `- ` lines for the approval inbox UI.
+    pub fn render_lines(&self, out: &mut Vec<String>) {
+        for tool in &self.tools_added {
+            out.push(format!("+ tool: {tool}"));
+        }
+        for tool in &self.tools_removed {
+            out.push(format!("- tool: {tool}"));
+        }
+        for (mgr, acts) in &self.actions_added {
+            for act in acts {
+                out.push(format!("+ action: {mgr}.{act}"));
+            }
+        }
+        for (mgr, acts) in &self.actions_removed {
+            for act in acts {
+                out.push(format!("- action: {mgr}.{act}"));
+            }
+        }
+        for c in &self.constraint_changes {
+            if let Some(before) = &c.before {
+                out.push(format!("- constraint: {} = {before}", c.field));
+            }
+            if let Some(after) = &c.after {
+                out.push(format!("+ constraint: {} = {after}", c.field));
+            }
+        }
+    }
+}
+
 fn compile_builtin(p: &Profile, universe: &ToolUniverse) -> ResolvedProfile {
     let effective_tools: BTreeSet<String> =
         universe.registered_tools.iter().filter(|t| p.allows_tool(t)).cloned().collect();
@@ -1261,6 +1299,212 @@ impl ProfileCatalog {
         Ok(compiled.profiles)
     }
 
+    /// Validate and resolve a single `org_profiles` entry together with its
+    /// ancestor chain (ignoring unrelated broken/corrupt rows).
+    fn resolve_single_org_def(
+        &self,
+        org_id: &str,
+        name: &str,
+        org_defs: &BTreeMap<String, ProfileDef>,
+        corrupt_names: &BTreeSet<String>,
+        allowed_profiles: &[String],
+    ) -> Result<ResolvedProfile, String> {
+        if corrupt_names.contains(name) {
+            return Err(format!("org_profiles.{name}: stored definition is corrupt"));
+        }
+        let Some(first) = org_defs.get(name) else {
+            return Err(format!("org_profiles.{name}: definition not found"));
+        };
+        let is_default = org_id == crate::DEFAULT_ORG;
+        let mut subset = BTreeMap::new();
+        let mut visited = BTreeSet::new();
+        let mut cur = name;
+        let mut cur_def = first;
+        let mut cur_in_org = true;
+        let mut depth = 0usize;
+        loop {
+            if !visited.insert(cur) {
+                return Err(format!("org_profiles.{name}: cyclic 'extends' chain involving {cur:?}"));
+            }
+            if cur_in_org {
+                subset.insert(cur.to_string(), cur_def.clone());
+            }
+            match cur_def.extends.as_deref() {
+                Some(parent) if corrupt_names.contains(parent) => {
+                    return Err(format!("org_profiles.{name}: extends corrupt profile {parent:?}"));
+                }
+                Some(parent) if parent == cur => {
+                    // Self-extension of a built-in (or invalid self-cycle for a custom
+                    // profile, which `validate_org_definitions` rejects cleanly).
+                    break;
+                }
+                Some(parent) => {
+                    depth += 1;
+                    if depth > MAX_EXTENDS_DEPTH {
+                        return Err(format!(
+                            "org_profiles.{name}: inheritance depth exceeds maximum of {MAX_EXTENDS_DEPTH}"
+                        ));
+                    }
+                    if let Some(pdef) = org_defs.get(parent) {
+                        cur = parent;
+                        cur_def = pdef;
+                        cur_in_org = true;
+                    } else if is_default && let Some(cdef) = self.config_defs.get(parent) {
+                        cur = parent;
+                        cur_def = cdef;
+                        cur_in_org = false;
+                    } else {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        let sub_profiles = self.validate_org_definitions(org_id, &subset, allowed_profiles)?;
+        sub_profiles.get(name).cloned().ok_or_else(|| format!("org_profiles.{name}: failed to resolve"))
+    }
+
+    /// Whether `config.toml` profile `name` transitively extends any profile in `failed`.
+    fn config_def_extends_any(
+        &self,
+        name: &str,
+        org_defs: &BTreeMap<String, ProfileDef>,
+        failed: &BTreeSet<String>,
+    ) -> bool {
+        let mut visited = BTreeSet::new();
+        let mut cur = name;
+        let mut depth = 0usize;
+        while visited.insert(cur) && depth <= MAX_EXTENDS_DEPTH {
+            let def = org_defs.get(cur).or_else(|| self.config_defs.get(cur));
+            let Some(parent) = def.and_then(|d| d.extends.as_deref()) else {
+                return false;
+            };
+            if failed.contains(parent) {
+                return true;
+            }
+            if parent == cur {
+                return false;
+            }
+            cur = parent;
+            depth += 1;
+        }
+        false
+    }
+
+    /// Validate a single-profile mutation (`put`, `rollback`, or `delete` of an
+    /// override) against `org_id`'s current stored definitions.
+    ///
+    /// - When `proposed` is `Some(def)` (`put` or `rollback`), validates `target`
+    ///   and its ancestor chain strictly under the post-change definitions (and
+    ///   under `allowed_profiles` ceiling for non-default organizations).
+    /// - For every other stored `org_profiles` row (and `config.toml` profile in
+    ///   `default`) that **currently resolves** before the change, verifies it
+    ///   still resolves after the change. Already broken unrelated rows do not
+    ///   block repairing or deleting `target`.
+    pub fn validate_org_profile_change(
+        &self,
+        org_id: &str,
+        target: &str,
+        proposed: Option<&ProfileDef>,
+        current_defs: &BTreeMap<String, ProfileDef>,
+        current_corrupt: &BTreeSet<String>,
+        allowed_profiles: &[String],
+    ) -> Result<(), String> {
+        let is_default = org_id == crate::DEFAULT_ORG;
+        let currently_valid: Vec<String> = current_defs
+            .keys()
+            .filter(|k| k.as_str() != target)
+            .filter(|k| {
+                self.resolve_single_org_def(org_id, k, current_defs, current_corrupt, allowed_profiles)
+                    .is_ok()
+            })
+            .cloned()
+            .collect();
+        let before_cat = is_default
+            .then(|| self.with_org_overlay(org_id, current_defs, current_corrupt, allowed_profiles));
+        let currently_valid_config: Vec<String> = if let Some(ref cat) = before_cat {
+            self.config_defs
+                .keys()
+                .filter(|k| {
+                    k.as_str() != target
+                        && !current_defs.contains_key(k.as_str())
+                        && !current_corrupt.contains(k.as_str())
+                        && cat.resolve_name_for_org(org_id, k).is_some()
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut after_defs = current_defs.clone();
+        let mut after_corrupt = current_corrupt.clone();
+        after_corrupt.remove(target);
+        match proposed {
+            Some(def) => {
+                after_defs.insert(target.to_string(), def.clone());
+                self.resolve_single_org_def(org_id, target, &after_defs, &after_corrupt, allowed_profiles)?;
+            }
+            None => {
+                after_defs.remove(target);
+            }
+        }
+
+        for other in &currently_valid {
+            if let Err(e) =
+                self.resolve_single_org_def(org_id, other, &after_defs, &after_corrupt, allowed_profiles)
+            {
+                return Err(format!("change to {target:?} breaks currently active profile {other:?}: {e}"));
+            }
+        }
+        if !currently_valid_config.is_empty() {
+            let after_cat = self.with_org_overlay(org_id, &after_defs, &after_corrupt, allowed_profiles);
+            for cfg_name in &currently_valid_config {
+                if after_cat.resolve_name_for_org(org_id, cfg_name).is_none() {
+                    return Err(format!(
+                        "change to {target:?} breaks currently active config profile {cfg_name:?}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate an `allowed_profiles` change for `org_id`.
+    ///
+    /// Refuses newly admitting a broken or over-ceiling custom profile, and for
+    /// non-default organizations refuses narrowing the ceiling if any **currently
+    /// resolving** `org_profiles` row would break. Already broken unrelated rows
+    /// do not block updating `allowed_profiles`.
+    pub fn validate_org_allowed_profiles_change(
+        &self,
+        org_id: &str,
+        current_defs: &BTreeMap<String, ProfileDef>,
+        current_corrupt: &BTreeSet<String>,
+        old_allowed: &[String],
+        new_allowed: &[String],
+    ) -> Result<(), String> {
+        for name in new_allowed {
+            let newly_added = !old_allowed.iter().any(|p| p == name);
+            if !newly_added {
+                continue;
+            }
+            let is_builtin = Profile::parse_id(name).is_ok_and(|p| p.is_builtin());
+            if !is_builtin && (current_defs.contains_key(name) || current_corrupt.contains(name)) {
+                self.resolve_single_org_def(org_id, name, current_defs, current_corrupt, new_allowed)?;
+            }
+        }
+        if org_id == crate::DEFAULT_ORG {
+            return Ok(());
+        }
+        for name in current_defs.keys() {
+            if self.resolve_single_org_def(org_id, name, current_defs, current_corrupt, old_allowed).is_ok() {
+                self.resolve_single_org_def(org_id, name, current_defs, current_corrupt, new_allowed)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Build a live runtime [`ProfileCatalog`] scoped to `org_id` by
     /// overlaying `org_defs`.
     ///
@@ -1306,45 +1550,31 @@ impl ProfileCatalog {
         // org_profiles row (and any profile extending it) is removed outright
         // from `profiles`, even when it shares a built-in or config.toml name.
         let is_default = org_id == crate::DEFAULT_ORG;
-        let mut profiles = if is_default { self.profiles.clone() } else { self.builtins.clone() };
-        for bad in corrupt_names {
+        let mut valid_org_defs = BTreeMap::new();
+        let mut failed_names: BTreeSet<String> = corrupt_names.clone();
+        for (name, def) in org_defs {
+            if self.resolve_single_org_def(org_id, name, org_defs, corrupt_names, allowed_profiles).is_ok() {
+                valid_org_defs.insert(name.clone(), def.clone());
+            } else {
+                failed_names.insert(name.clone());
+            }
+        }
+        let mut profiles = if valid_org_defs.is_empty() {
+            if is_default { self.profiles.clone() } else { self.builtins.clone() }
+        } else {
+            self.validate_org_definitions(org_id, &valid_org_defs, allowed_profiles)
+                .unwrap_or_else(|_| if is_default { self.profiles.clone() } else { self.builtins.clone() })
+        };
+        for bad in &failed_names {
             profiles.remove(bad);
         }
-        let ceiling = (!is_default).then(|| self.non_default_org_ceiling(allowed_profiles));
-        for name in org_defs.keys() {
-            if corrupt_names.contains(name) {
-                profiles.remove(name);
-                continue;
-            }
-            let mut subset = BTreeMap::new();
-            let mut cur = name.as_str();
-            let mut depth = 0usize;
-            let mut hits_corrupt = false;
-            while let Some(def) = org_defs.get(cur) {
-                subset.insert(cur.to_string(), def.clone());
-                depth += 1;
-                if depth > MAX_EXTENDS_DEPTH {
-                    break;
+        if is_default {
+            for cfg_name in self.config_defs.keys() {
+                if !failed_names.contains(cfg_name)
+                    && self.config_def_extends_any(cfg_name, org_defs, &failed_names)
+                {
+                    profiles.remove(cfg_name);
                 }
-                match def.extends.as_deref() {
-                    Some(parent) if corrupt_names.contains(parent) => {
-                        hits_corrupt = true;
-                        break;
-                    }
-                    Some(parent) if parent != cur && org_defs.contains_key(parent) => cur = parent,
-                    _ => break,
-                }
-            }
-            if !hits_corrupt
-                && let Ok(sub_profiles) = self.validate_org_definitions(org_id, &subset, allowed_profiles)
-                && let Some(prof) = sub_profiles.get(name)
-                && ceiling.as_ref().is_none_or(|c| prof.is_subset_of(c, &self.universe))
-            {
-                profiles.insert(name.clone(), prof.clone());
-            } else {
-                // Remove unconditionally so a broken override of a built-in or
-                // config.toml profile NEVER silently falls back to the wider base.
-                profiles.remove(name);
             }
         }
         ProfileCatalog {

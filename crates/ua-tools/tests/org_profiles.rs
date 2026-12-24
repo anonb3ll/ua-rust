@@ -485,13 +485,21 @@ async fn approval_diff_shows_widening_tools_and_override_delete_works_with_diff(
     let UaError::ApprovalRequired { approval_id: widen_aid, .. } = err else {
         panic!("expected ApprovalRequired, got {err:?}");
     };
-    let row = hub.db().read(|c| ua_tools::approvals::get(c, "org-diff", widen_aid)).unwrap();
+    let row =
+        hub.db().read(|c| ua_tools::approvals::get_with_cfg(c, hub.cfg(), "org-diff", widen_aid)).unwrap();
     assert!(row.payload.get("definition").is_some(), "bound payload must carry canonical definition");
     let display = row.display.expect("display must be populated");
-    let added = display["diff"]["tools_added"].as_array().unwrap();
+    let diff_text = display["diff"].as_str().expect("display.diff must be readable text");
+    assert!(
+        diff_text.contains("+ tool: task_claim"),
+        "widening approval text diff must name `+ tool: task_claim`: {display}"
+    );
+    assert_eq!(display["lines_added"], json!(1), "{display}");
+    assert_eq!(display["lines_removed"], json!(0), "{display}");
+    let added = display["structured_diff"]["tools_added"].as_array().unwrap();
     assert!(
         added.iter().any(|t| t == "task_claim"),
-        "widening approval diff must name added tool `task_claim`: {display}"
+        "widening approval structured_diff must name added tool `task_claim`: {display}"
     );
     reg.call(&hub, &bob, "approval_resolve", json!({ "id": widen_aid, "decision": "approve" }))
         .await
@@ -520,9 +528,15 @@ async fn approval_diff_shows_widening_tools_and_override_delete_works_with_diff(
     let UaError::ApprovalRequired { approval_id: del_aid, .. } = del_err else {
         panic!("deleting a built-in override must park approval (not profile_in_use): {del_err:?}");
     };
-    let del_row = hub.db().read(|c| ua_tools::approvals::get(c, "org-diff", del_aid)).unwrap();
+    let del_row =
+        hub.db().read(|c| ua_tools::approvals::get_with_cfg(c, hub.cfg(), "org-diff", del_aid)).unwrap();
     let del_disp = del_row.display.expect("delete display must be populated");
-    let del_added = del_disp["diff"]["tools_added"].as_array().unwrap();
+    let del_text = del_disp["diff"].as_str().expect("delete display.diff must be readable text");
+    assert!(
+        del_text.contains("+ tool: fs_write"),
+        "deleting a narrowing built-in override must show `+ tool: fs_write`: {del_disp}"
+    );
+    let del_added = del_disp["structured_diff"]["tools_added"].as_array().unwrap();
     assert!(
         del_added.iter().any(|t| t == "fs_write"),
         "deleting a narrowing built-in override must show re-added tool `fs_write`: {del_disp}"
@@ -531,6 +545,238 @@ async fn approval_diff_shows_widening_tools_and_override_delete_works_with_diff(
     let deleted =
         reg.call(&hub, &alice, "profile_definition_delete", json!({ "name": "developer" })).await.unwrap();
     assert_eq!(deleted["status"], "deleted");
+}
+
+#[tokio::test]
+async fn two_broken_profiles_can_be_repaired_individually_by_put_rollback_and_delete() {
+    let (hub, reg) = test_hub();
+    let (alice, bob) =
+        seed_org_with_two_owners(&hub, "org-repair", &["developer", "reviewer", "writer", "public"]);
+
+    // Create a valid v1 for `broken-a` and a valid v1 for `working-c` (needs `developer` tool `task_claim`).
+    approve_and_retry(
+        &hub,
+        &reg,
+        &alice,
+        &bob,
+        "profile_definition_put",
+        json!({
+            "name": "broken-a",
+            "definition": { "mode": "allow_list", "allow_tools": ["task_list"] }
+        }),
+    )
+    .await;
+    approve_and_retry(
+        &hub,
+        &reg,
+        &alice,
+        &bob,
+        "profile_definition_put",
+        json!({
+            "name": "working-c",
+            "definition": { "mode": "allow_list", "allow_tools": ["task_list", "task_claim"] }
+        }),
+    )
+    .await;
+
+    // Simulate a hub upgrade that removed a tool named by TWO stored rows (`broken-a` and `broken-b`
+    // overriding built-in `reviewer`).
+    let now = ua_core::time::now();
+    let broken_def = ProfileDef {
+        mode: Some(ProfileMode::AllowList),
+        allow_tools: vec!["task_list".into(), "removed_after_upgrade_tool".into()],
+        ..Default::default()
+    };
+    let (broken_json, broken_sha) = canonical_definition(&broken_def).unwrap();
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE org_profiles SET version = 2, definition_json = ?1, definition_sha256 = ?2 \
+                 WHERE org_id = 'org-repair' AND name = 'broken-a'",
+                params![broken_json, broken_sha],
+            )?;
+            tx.execute(
+                "INSERT INTO org_profiles (org_id, name, version, definition_json, definition_sha256, updated_by, updated_at) \
+                 VALUES ('org-repair', 'reviewer', 1, ?1, ?2, 'seed', ?3)",
+                params![broken_json, broken_sha, now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    hub.invalidate_org_profile_cache("org-repair");
+
+    // 1. Both broken rows fail closed, while unrelated `working-c` stays usable.
+    let cat = hub.org_profile_catalog("org-repair").unwrap();
+    assert!(cat.resolve_name_for_org("org-repair", "broken-a").is_none());
+    assert!(cat.resolve_name_for_org("org-repair", "reviewer").is_none());
+    assert!(cat.resolve_name_for_org("org-repair", "working-c").is_some());
+
+    // 2. `org_settings_update` removing `writer` (unused by `working-c`) MUST succeed even though
+    //    two unrelated rows (`broken-a`, `reviewer`) are broken.
+    approve_and_retry(
+        &hub,
+        &reg,
+        &alice,
+        &bob,
+        "org_settings_update",
+        json!({ "allowed_profiles": ["developer", "reviewer", "public"] }),
+    )
+    .await;
+
+    // 3. `org_settings_update` removing `developer` MUST STILL fail because working `working-c` needs `task_claim`.
+    let narrow_err = approve_and_retry_expect_err(
+        &hub,
+        &reg,
+        &alice,
+        &bob,
+        "org_settings_update",
+        json!({ "allowed_profiles": ["reviewer", "public"] }),
+    )
+    .await;
+    assert_eq!(narrow_err.reason_code(), Some("profile_ceiling_violation"), "{narrow_err:?}");
+
+    // 4. Repair `broken-a` via `profile_definition_put` while `reviewer` is still broken -> MUST succeed!
+    let fixed_a = approve_and_retry(
+        &hub,
+        &reg,
+        &alice,
+        &bob,
+        "profile_definition_put",
+        json!({
+            "name": "broken-a",
+            "definition": { "mode": "allow_list", "allow_tools": ["task_list", "profile_status"] }
+        }),
+    )
+    .await;
+    assert_eq!(fixed_a["status"], "committed");
+    assert!(
+        hub.org_profile_catalog("org-repair")
+            .unwrap()
+            .resolve_name_for_org("org-repair", "broken-a")
+            .is_some()
+    );
+
+    // 5. Rollback `broken-a` to v1 while `reviewer` is STILL broken -> MUST also succeed!
+    let rolled = approve_and_retry(
+        &hub,
+        &reg,
+        &alice,
+        &bob,
+        "profile_definition_rollback",
+        json!({ "name": "broken-a", "target_version": 1 }),
+    )
+    .await;
+    assert_eq!(rolled["status"], "rolled_back");
+
+    // 6. Repair the broken built-in `reviewer` override by deleting it -> MUST succeed!
+    let deleted = approve_and_retry(
+        &hub,
+        &reg,
+        &alice,
+        &bob,
+        "profile_definition_delete",
+        json!({ "name": "reviewer" }),
+    )
+    .await;
+    assert_eq!(deleted["status"], "deleted");
+    assert!(
+        hub.org_profile_catalog("org-repair")
+            .unwrap()
+            .resolve_name_for_org("org-repair", "reviewer")
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn default_org_config_profile_approval_diff_with_and_without_cfg_and_affected_children() {
+    let mut cfg = Config::for_home(std::env::temp_dir());
+    cfg.profile_definitions.insert(
+        "cfg-base".into(),
+        ProfileDef {
+            mode: Some(ProfileMode::AllowList),
+            allow_tools: vec!["task_list".into(), "profile_status".into()],
+            ..Default::default()
+        },
+    );
+    cfg.profile_definitions.insert(
+        "cfg-child".into(),
+        ProfileDef {
+            extends: Some("cfg-base".into()),
+            allow_tools: vec!["memory_search".into()],
+            ..Default::default()
+        },
+    );
+    let (hub, reg) = test_hub_with_cfg(cfg);
+    let owner = default_human(&hub, "hub-owner");
+    let approver = default_human(&hub, "hub-approver");
+
+    // Park a widening override on `cfg-base` adding ONLY `task_claim`.
+    let put_args = json!({
+        "name": "cfg-base",
+        "definition": {
+            "mode": "allow_list",
+            "allow_tools": ["task_list", "profile_status", "task_claim"]
+        }
+    });
+    let err = reg.call(&hub, &owner, "profile_definition_put", put_args.clone()).await.unwrap_err();
+    let UaError::ApprovalRequired { approval_id, .. } = err else {
+        panic!("expected ApprovalRequired, got {err:?}");
+    };
+
+    // 1. `approvals::get` without `cfg` MUST NOT fabricate a diff missing config.toml;
+    //    it returns `diff: null` and a human-readable `note`.
+    let row_no_cfg = hub.db().read(|c| ua_tools::approvals::get(c, DEFAULT_ORG, approval_id)).unwrap();
+    let disp_no_cfg = row_no_cfg.display.expect("display must be populated");
+    assert!(disp_no_cfg["diff"].is_null(), "without cfg in default org, diff must be null: {disp_no_cfg}");
+    assert!(
+        disp_no_cfg["note"].as_str().is_some_and(|n| n.contains("config")),
+        "missing diff must carry explanatory note: {disp_no_cfg}"
+    );
+
+    // 2. `approvals::get_with_cfg` sees config.toml `cfg-base` + `cfg-child`:
+    //    - target diff adds ONLY `task_claim` (NOT `task_list` or `profile_status`)
+    //    - `affected_children` lists `cfg-child` with `task_claim` added
+    //    - readable text `diff` names both `cfg-base` and `affected child profile: cfg-child`
+    let row_with_cfg =
+        hub.db().read(|c| ua_tools::approvals::get_with_cfg(c, hub.cfg(), DEFAULT_ORG, approval_id)).unwrap();
+    let disp = row_with_cfg.display.expect("display must be populated");
+    assert_eq!(disp["structured_diff"]["tools_added"], json!(["task_claim"]), "{disp}");
+    assert_eq!(disp["structured_diff"]["tools_removed"], json!([]), "{disp}");
+    let children = disp["affected_children"].as_array().expect("affected_children array");
+    assert_eq!(children.len(), 1, "{disp}");
+    assert_eq!(children[0]["name"], "cfg-child");
+    assert_eq!(children[0]["diff"]["tools_added"], json!(["task_claim"]));
+    let diff_text = disp["diff"].as_str().expect("diff text string");
+    assert!(diff_text.contains("+ tool: task_claim"), "{diff_text}");
+    assert!(diff_text.contains("--- affected child profile: cfg-child"), "{diff_text}");
+    assert!(
+        !diff_text.contains("+ tool: task_list"),
+        "existing config.toml tool must not appear added: {diff_text}"
+    );
+    assert_eq!(disp["lines_added"], json!(2), "{disp}");
+    assert_eq!(disp["lines_removed"], json!(0), "{disp}");
+
+    // Apply the override, then park a delete -> diff must show ONLY `task_claim` removed
+    // (reverting to config.toml `cfg-base`, NOT removing `task_list` / `profile_status`).
+    reg.call(&hub, &approver, "approval_resolve", json!({ "id": approval_id, "decision": "approve" }))
+        .await
+        .unwrap();
+    reg.call(&hub, &owner, "profile_definition_put", put_args).await.unwrap();
+
+    let del_err =
+        reg.call(&hub, &owner, "profile_definition_delete", json!({ "name": "cfg-base" })).await.unwrap_err();
+    let UaError::ApprovalRequired { approval_id: del_aid, .. } = del_err else {
+        panic!("expected ApprovalRequired, got {del_err:?}");
+    };
+    let del_row =
+        hub.db().read(|c| ua_tools::approvals::get_with_cfg(c, hub.cfg(), DEFAULT_ORG, del_aid)).unwrap();
+    let del_disp = del_row.display.expect("delete display");
+    assert_eq!(del_disp["structured_diff"]["tools_removed"], json!(["task_claim"]), "{del_disp}");
+    assert_eq!(del_disp["structured_diff"]["tools_added"], json!([]), "{del_disp}");
+    let del_children = del_disp["affected_children"].as_array().unwrap();
+    assert_eq!(del_children.len(), 1, "{del_disp}");
+    assert_eq!(del_children[0]["name"], "cfg-child");
+    assert_eq!(del_children[0]["diff"]["tools_removed"], json!(["task_claim"]));
 }
 
 #[tokio::test]

@@ -175,9 +175,10 @@ pub async fn detail(ui: Ui, Path(id): Path<i64>) -> Response {
     let row = match ui
         .run_read("approval_pending", json!({}), move |caller, _args| async move {
             let org = caller.org_id;
+            let cfg = hub.cfg().clone();
             hub.db()
                 .read_async(move |c| {
-                    ua_tools::approvals::get(c, &org, id).map(Some).or_else(|e| match e {
+                    ua_tools::approvals::get_with_cfg(c, &cfg, &org, id).map(Some).or_else(|e| match e {
                         UaError::NotFound(_) => Ok(None),
                         other => Err(other),
                     })
