@@ -1252,7 +1252,7 @@ pub fn register(r: &mut Registry) {
     r.add(
         tool(
             "evidence_bundle_export",
-            "Read-only, organization-scoped evidence bundle export (`ua.evidence.bundle.v2`, `org` class). \
+            "Read-only, organization-scoped evidence bundle export (`ua.evidence.bundle.v3`, `org` class). \
              Gated to verified humans holding OrgOwner, OrgAdmin, or Auditor in the caller's organization \
              (or hub Operator in `default`); all agents and cross-org callers are refused. Writes nothing \
              to the database or disk and never holds a signing key (inline payload capped at 2 MiB; sign \

@@ -60,9 +60,9 @@ pub use snapshot::{
     snapshot_checkpoint, snapshot_load,
 };
 pub use verify::{
-    BundleVerdict, BundleVerifyTrust, ClaimReport, ClaimStatus, HubCrossCheck, LegacyPrefixReport,
-    MAX_BUNDLE_FILE_BYTES, MAX_BUNDLE_TOTAL_BYTES, PinnedHubHead, PinnedOrgHead, RedactedEventsReport,
-    load_verified_hub_cross_check, verify_bundle_dir, verify_bundle_dir_with_limits,
+    BundleVerdict, BundleVerifyTrust, ClaimReport, ClaimStatus, ComputationsReport, HubCrossCheck,
+    LegacyPrefixReport, MAX_BUNDLE_FILE_BYTES, MAX_BUNDLE_TOTAL_BYTES, PinnedHubHead, PinnedOrgHead,
+    RedactedEventsReport, load_verified_hub_cross_check, verify_bundle_dir, verify_bundle_dir_with_limits,
 };
 
 /// The first bundle format: receipts carry no principal pairs, and
@@ -75,12 +75,18 @@ pub const BUNDLE_FORMAT_V1: &str = "ua.evidence.bundle.v1";
 /// `resolver_is_requester` is decided by those pairs when both are present.
 pub const BUNDLE_FORMAT_V2: &str = "ua.evidence.bundle.v2";
 
+/// The third bundle format (`#3158` Slice 3b): adds
+/// `computations/definitions.json` (and `counts.computation_definitions`) for
+/// offline verification of attested computation definitions alongside all v2
+/// receipt-pair rules.
+pub const BUNDLE_FORMAT_V3: &str = "ua.evidence.bundle.v3";
+
 /// Current bundle manifest format version: what the exporter writes.
-pub const BUNDLE_FORMAT: &str = BUNDLE_FORMAT_V2;
+pub const BUNDLE_FORMAT: &str = BUNDLE_FORMAT_V3;
 
 /// Whether this build can verify (and sign) a bundle of manifest `format`.
 pub fn is_known_bundle_format(format: &str) -> bool {
-    format == BUNDLE_FORMAT_V1 || format == BUNDLE_FORMAT_V2
+    matches!(format, BUNDLE_FORMAT_V1 | BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3)
 }
 
 /// Whether a receipt in a bundle of manifest `format` may carry principal
@@ -88,8 +94,12 @@ pub fn is_known_bundle_format(format: &str) -> bool {
 /// (`requester_pair_source`, `requester_pair_ref`,
 /// `resolver_is_requester_source`).
 pub fn receipts_carry_pairs(format: &str) -> bool {
-    format == BUNDLE_FORMAT_V2
+    matches!(format, BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3)
 }
+
+/// Relative path of the attested computation definition snapshot file in v3
+/// bundles (`docs/attested-computations.md` §5, `#3158` Slice 3b).
+pub const COMPUTATION_DEFINITIONS_FILE: &str = "computations/definitions.json";
 
 /// Default artifact content mode (hash-only per Decision 2).
 pub const ARTIFACT_CONTENT_HASH_ONLY: &str = "hash_only";
@@ -120,8 +130,8 @@ pub const RELEASE_REVOKED: &str = "release_revoked";
 /// Channel of the hub's policy, profile and approval-rule revision events.
 pub const CONFIG_REVISION_CHANNEL: &str = "agent.config.revision";
 
-/// Required hashed relative paths inside every bundle (in addition to any
-/// `approvals/<id>.json` files).
+/// Required hashed relative paths inside every v1/v2 bundle (in addition to
+/// any `approvals/<id>.json` files).
 pub const REQUIRED_BUNDLE_FILES: &[&str] = &[
     "artifacts/index.json",
     "evidence/rows.jsonl",
@@ -130,6 +140,22 @@ pub const REQUIRED_BUNDLE_FILES: &[&str] = &[
     "policy/revisions.json",
     "withheld.json",
 ];
+
+/// Required hashed relative paths inside every v3 bundle.
+pub const REQUIRED_BUNDLE_FILES_V3: &[&str] = &[
+    "artifacts/index.json",
+    COMPUTATION_DEFINITIONS_FILE,
+    "evidence/rows.jsonl",
+    "ledger/checkpoint.json",
+    "ledger/events.jsonl",
+    "policy/revisions.json",
+    "withheld.json",
+];
+
+/// Required hashed relative paths for a bundle of manifest `format`.
+pub fn required_bundle_files(format: &str) -> &'static [&'static str] {
+    if format == BUNDLE_FORMAT_V3 { REQUIRED_BUNDLE_FILES_V3 } else { REQUIRED_BUNDLE_FILES }
+}
 
 fn is_none_ref(v: &&Option<Value>) -> bool {
     v.is_none()
@@ -161,6 +187,7 @@ pub fn is_evidence_channel(channel: &str) -> bool {
     channel.starts_with("evidence.")
         || channel.starts_with("agent.approval.")
         || channel.starts_with("agent.deliverable.")
+        || channel.starts_with("agent.computation.")
         || channel.starts_with("sdk.")
 }
 
@@ -882,6 +909,11 @@ pub struct ManifestCounts {
     pub policy_revisions: u64,
     pub artifacts: u64,
     pub withheld_total: u64,
+    /// Number of entries in `computations/definitions.json` (format
+    /// [`BUNDLE_FORMAT_V3`] only; omitted on v1/v2 manifests so their digests
+    /// stay byte-identical).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computation_definitions: Option<u64>,
 }
 
 /// `manifest.json`: covers every hashed file in the bundle.
@@ -1354,6 +1386,34 @@ pub struct ArtifactIndexEntry {
     /// [`RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE`].
     pub release_status: String,
     pub recorded_at: String,
+}
+
+/// One entry in `computations/definitions.json` (`ua.evidence.bundle.v3`,
+/// `docs/attested-computations.md` §5, task `#3158` Slice 3b).
+///
+/// Omits mutable `lifecycle` so re-exporting an older window after a
+/// definition transitions (`published -> superseded | retired`) remains
+/// deterministic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComputationDefinitionRecord {
+    /// Owning organization (`None` for built-in catalog definitions,
+    /// `Some(org_id)` for org-governed custom definitions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    pub semantic_model: String,
+    pub semantic_model_version: String,
+    pub metric: String,
+    pub computation_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_by_pair: Option<ReceiptPair>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_after: Option<String>,
+    /// Canonical JSON definition whose SHA-256 equals `computation_sha256`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_canonical_json: Option<String>,
 }
 
 /// Validate that a hex signature is 64 bytes (128 hex chars) and return lowercase.

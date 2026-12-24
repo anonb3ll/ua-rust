@@ -35,17 +35,17 @@ use super::snapshot::{
 };
 use super::{
     ARTIFACT_CONTENT_HASH_ONLY, ApprovalHistory, ApprovalReceipt, ArtifactIndexEntry, BUNDLE_FORMAT,
-    BundleCheckpointFile, BundleLedgerEvent, BundleManifest, CoveredArtifact, EvidenceRow, LABEL_PLACEHOLDER,
-    ManifestCounts, PolicyRevisionRecord, PolicyTimeline, ProducerInfo, REDACTED_CHANNEL,
-    RELEASE_NOT_IN_BUNDLE, RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE, RELEASE_RELEASED, RELEASE_REVOKED,
-    RELEASE_UNRELEASED, REQUESTED_ID_BY_APPROVAL_ID, REQUESTER_PAIR_SOURCE_BUNDLE,
-    REQUESTER_PAIR_SOURCE_LEDGER, REQUESTER_PAIR_SOURCE_LEGACY_DEFAULT, REQUESTER_PAIR_UNAVAILABLE,
-    ReceiptActor, ReceiptLedgerRef, ReceiptPair, ReceiptPairRef, ReceiptResolver, ReleaseEvent, ReleaseState,
-    RowOwner, WithheldReport, bundle_complete_from_genesis, cmp_ts, config_policy_events,
-    derive_evidence_row, extract_sod_tools_from_doc, is_evidence_channel, is_strict_rfc3339,
-    normalize_decision, normalize_ts_utc, receipt_resolver_is_requester,
-    receipt_resolver_is_requester_source, release_events, release_state, requested_approval_id_and_source,
-    revised_event_positions, row_owner,
+    BundleCheckpointFile, BundleLedgerEvent, BundleManifest, COMPUTATION_DEFINITIONS_FILE,
+    ComputationDefinitionRecord, CoveredArtifact, EvidenceRow, LABEL_PLACEHOLDER, ManifestCounts,
+    PolicyRevisionRecord, PolicyTimeline, ProducerInfo, REDACTED_CHANNEL, RELEASE_NOT_IN_BUNDLE,
+    RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE, RELEASE_RELEASED, RELEASE_REVOKED, RELEASE_UNRELEASED,
+    REQUESTED_ID_BY_APPROVAL_ID, REQUESTER_PAIR_SOURCE_BUNDLE, REQUESTER_PAIR_SOURCE_LEDGER,
+    REQUESTER_PAIR_SOURCE_LEGACY_DEFAULT, REQUESTER_PAIR_UNAVAILABLE, ReceiptActor, ReceiptLedgerRef,
+    ReceiptPair, ReceiptPairRef, ReceiptResolver, ReleaseEvent, ReleaseState, RowOwner, WithheldReport,
+    bundle_complete_from_genesis, cmp_ts, config_policy_events, derive_evidence_row,
+    extract_sod_tools_from_doc, is_evidence_channel, is_strict_rfc3339, normalize_decision, normalize_ts_utc,
+    receipt_resolver_is_requester, receipt_resolver_is_requester_source, release_events, release_state,
+    requested_approval_id_and_source, revised_event_positions, row_owner,
 };
 
 /// Maximum total byte size of all UTF-8 files returned inline by
@@ -739,6 +739,13 @@ fn assemble_bundle_files(
         &id_mapper,
         &mut filter,
     )?;
+    let computation_definitions = collect_computation_definitions(
+        conn,
+        checkpoint.class,
+        checkpoint.org_id.as_deref(),
+        &ledger_data.events,
+        &mut filter,
+    )?;
     let config_revs: BTreeSet<i64> =
         config_policy_events(&ledger_data.events).into_iter().map(|(_, r, _)| r).collect();
     // `org` bundles carry the digest of each cited policy revision without its
@@ -848,6 +855,11 @@ fn assemble_bundle_files(
     charge_bytes(&mut budget, artifacts_bytes.len())?;
     staged.insert("artifacts/index.json".into(), artifacts_bytes);
 
+    // computations/definitions.json (ua.evidence.bundle.v3; always emitted, `[]` when empty)
+    let comp_defs_bytes = to_canonical_bytes(&computation_definitions)?;
+    charge_bytes(&mut budget, comp_defs_bytes.len())?;
+    staged.insert(COMPUTATION_DEFINITIONS_FILE.into(), comp_defs_bytes);
+
     // withheld.json
     let withheld_bytes = to_canonical_bytes(&withheld)?;
     charge_bytes(&mut budget, withheld_bytes.len())?;
@@ -874,6 +886,7 @@ fn assemble_bundle_files(
         policy_revisions: policy_revisions.len() as u64,
         artifacts: artifacts.len() as u64,
         withheld_total: withheld.total,
+        computation_definitions: Some(computation_definitions.len() as u64),
     };
 
     let mut manifest = BundleManifest {
@@ -2393,6 +2406,127 @@ fn collect_evidence_rows(
             out.push(row);
         }
     }
+    Ok(out)
+}
+
+/// Collect the deduplicated, deterministically sorted list of metric
+/// definitions referenced by clear `agent.computation.executed` events in
+/// `events` for `computations/definitions.json` (`ua.evidence.bundle.v3`,
+/// `docs/attested-computations.md` §5, `#3158` Slice 3b).
+fn collect_computation_definitions(
+    conn: &Connection,
+    class: CheckpointClass,
+    target_org: Option<&str>,
+    events: &[BundleLedgerEvent],
+    filter: &mut EgressFilter,
+) -> UaResult<Vec<ComputationDefinitionRecord>> {
+    let has_metric_defs = table_exists(conn, "metric_definitions")?;
+    let mut seen: BTreeSet<(Option<String>, String, String, String)> = BTreeSet::new();
+    let mut out = Vec::new();
+
+    for ev in events {
+        if ev.redacted || ev.channel != "agent.computation.executed" {
+            continue;
+        }
+        if class == CheckpointClass::Org && target_org.is_some_and(|o| o != ev.org_id) {
+            continue;
+        }
+        let Ok(parsed) = parse_strict_json(&ev.payload) else {
+            continue;
+        };
+        let (Some(semantic_model), Some(semantic_model_version), Some(metric), Some(comp_sha)) = (
+            parsed.get("semantic_model").and_then(Value::as_str),
+            parsed.get("semantic_model_version").and_then(Value::as_str),
+            parsed.get("metric").and_then(Value::as_str),
+            parsed.get("computation_sha256").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+
+        let mut resolved: Option<ComputationDefinitionRecord> = None;
+
+        // 1. Check org-governed `metric_definitions` first (published/superseded/retired).
+        if has_metric_defs
+            && let Ok(Some(row)) = crate::metrics_store::resolve_org_definition(
+                conn,
+                &ev.org_id,
+                metric,
+                Some(semantic_model_version),
+            )
+            && row.lifecycle != "draft"
+            && row.computation_sha256.eq_ignore_ascii_case(comp_sha)
+        {
+            let published_by_pair =
+                row.published_by_kind.zip(row.published_by_id).map(|(kind, id)| ReceiptPair { kind, id });
+            resolved = Some(ComputationDefinitionRecord {
+                org_id: Some(row.org_id),
+                semantic_model: row.semantic_model,
+                semantic_model_version: row.semantic_model_version,
+                metric: row.name,
+                computation_sha256: row.computation_sha256.to_ascii_lowercase(),
+                published_at: row.published_at.as_deref().map(normalize_ts_utc),
+                published_by_pair,
+                stale_after: row.stale_after.as_deref().map(normalize_ts_utc),
+                definition_canonical_json: Some(row.definition_json),
+            });
+        }
+
+        // 2. Fall back to the compiled built-in metric catalog.
+        if resolved.is_none()
+            && let Ok(summary) = crate::metrics::resolve_metric(metric, Some(semantic_model_version))
+            && let Some(canon) = crate::metrics::builtin_definition_canonical_json(metric)
+        {
+            let builtin_sha =
+                summary.computation_sha256.strip_prefix("sha256:").unwrap_or(&summary.computation_sha256);
+            if summary.semantic_model == semantic_model
+                && builtin_sha.eq_ignore_ascii_case(comp_sha)
+                && sha256_hex(canon.as_bytes()).eq_ignore_ascii_case(comp_sha)
+            {
+                resolved = Some(ComputationDefinitionRecord {
+                    org_id: None,
+                    semantic_model: summary.semantic_model.to_string(),
+                    semantic_model_version: summary.semantic_model_version,
+                    metric: summary.name.to_string(),
+                    computation_sha256: builtin_sha.to_ascii_lowercase(),
+                    published_at: None,
+                    published_by_pair: None,
+                    stale_after: None,
+                    definition_canonical_json: Some(canon),
+                });
+            }
+        }
+
+        let Some(rec) = resolved else {
+            continue;
+        };
+        let key = (
+            rec.org_id.clone(),
+            rec.semantic_model_version.clone(),
+            rec.metric.clone(),
+            rec.computation_sha256.clone(),
+        );
+        if !seen.insert(key) {
+            continue;
+        }
+        let val = serde_json::to_value(&rec).map_err(|e| UaError::internal(e.to_string()))?;
+        filter.check_structured_record(COMPUTATION_DEFINITIONS_FILE, &val)?;
+        out.push(rec);
+    }
+
+    out.sort_by(|a, b| {
+        (
+            a.org_id.as_deref().unwrap_or(""),
+            a.semantic_model_version.as_str(),
+            a.metric.as_str(),
+            a.computation_sha256.as_str(),
+        )
+            .cmp(&(
+                b.org_id.as_deref().unwrap_or(""),
+                b.semantic_model_version.as_str(),
+                b.metric.as_str(),
+                b.computation_sha256.as_str(),
+            ))
+    });
     Ok(out)
 }
 

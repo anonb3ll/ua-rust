@@ -1009,10 +1009,11 @@ pub fn run_sign_bundle(key_file: &Path, bundle_dir: &Path, out: Option<&Path>) -
         .with_context(|| format!("parsing bundle manifest {}", bundle_dir.join("manifest.json").display()))?;
     if !is_known_bundle_format(&manifest.format) {
         anyhow::bail!(
-            "unsupported bundle format {:?} in {} (expected {:?} or {:?})",
+            "unsupported bundle format {:?} in {} (expected {:?}, {:?}, or {:?})",
             manifest.format,
             bundle_dir.join("manifest.json").display(),
             BUNDLE_FORMAT_V1,
+            ua_store::evidence_bundle::BUNDLE_FORMAT_V2,
             BUNDLE_FORMAT
         );
     }
@@ -1086,6 +1087,9 @@ pub fn run_sign_bundle(key_file: &Path, bundle_dir: &Path, out: Option<&Path>) -
     eprintln!("  events:            {}", manifest.counts.events);
     eprintln!("  approvals:         {}", manifest.counts.approvals);
     eprintln!("  artifacts:         {}", manifest.counts.artifacts);
+    if let Some(defs) = manifest.counts.computation_definitions {
+        eprintln!("  comp_definitions:  {defs}");
+    }
     eprintln!("  withheld_total:    {}", manifest.counts.withheld_total);
     if let Some(anchor) = &manifest.anchor {
         eprintln!("  anchor:            {anchor}");

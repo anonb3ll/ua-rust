@@ -775,6 +775,7 @@ fn claim_from_verdict(v: &BundleVerdict, name: &str) -> Option<ClaimSummary> {
         "approvals" => &v.approvals,
         "artifacts" => &v.artifacts,
         "anchor" => &v.anchor,
+        "computations" => &v.computations,
         _ => return None,
     };
     Some(ClaimSummary { claim: name.to_string(), status: report.status, basis: report.basis.clone() })
