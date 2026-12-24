@@ -1515,6 +1515,175 @@ fn regenerate_vectors() {
         "A non-default org receipt omits requester_pair_source even though approvals_in_default_ledger is 1.",
     ));
 
+    // -----------------------------------------------------------------------
+    // Format v3 (`ua.evidence.bundle.v3`) and `computations/definitions.json`.
+    // -----------------------------------------------------------------------
+    let upgrade_to_v3 = |b: &B, defs_bytes: &[u8], count: Option<usize>| {
+        std::fs::create_dir_all(b.p("computations")).unwrap();
+        std::fs::write(b.p("computations/definitions.json"), defs_bytes).unwrap();
+        b.edit_manifest(|m| {
+            m["format"] = json!("ua.evidence.bundle.v3");
+            m["files"]["computations/definitions.json"] = json!(sha256_hex(defs_bytes));
+            match count {
+                Some(n) => m["counts"]["computation_definitions"] = json!(n),
+                None => {
+                    m["counts"].as_object_mut().unwrap().remove("computation_definitions");
+                }
+            }
+        });
+        b.seal(FIXTURE_SEED);
+    };
+
+    let hub_v3 = new("valid-hub-v3", &hub.0);
+    upgrade_to_v3(&hub_v3, b"[]", Some(0));
+    specs.push(ok(
+        "valid-hub-v3",
+        "Valid hub bundle in format ua.evidence.bundle.v3 with an empty computations/definitions.json.",
+        "§3.2",
+    ));
+
+    let org_v3 = new("valid-org-v3", &org.0);
+    upgrade_to_v3(&org_v3, b"[]", Some(0));
+    specs.push(ok(
+        "valid-org-v3",
+        "Valid organization bundle in format ua.evidence.bundle.v3 with an empty computations/definitions.json.",
+        "§3.2",
+    ));
+
+    let hub_v3_def = new("valid-hub-v3-definition", &hub.0);
+    let canon_def = r#"{"dataset":"tasks","measure":{"agg":"count"},"name":"tasks_by_status"}"#;
+    let canon_sha = sha256_hex(canon_def.as_bytes());
+    let defs_valid = to_canonical_bytes(&json!([
+        {
+            "semantic_model": "ua_core_ops",
+            "semantic_model_version": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+            "metric": "tasks_by_status",
+            "computation_sha256": canon_sha,
+            "definition_canonical_json": canon_def,
+        },
+        {
+            "org_id": "default",
+            "semantic_model": "custom_ops",
+            "semantic_model_version": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+            "metric": "filtered_tasks",
+            "computation_sha256": "0000000000000000000000000000000000000000000000000000000000000003",
+            "unavailable_reason": "withheld_by_egress",
+        },
+    ]))
+    .unwrap();
+    upgrade_to_v3(&hub_v3_def, &defs_valid, Some(2));
+    specs.push(ok(
+        "valid-hub-v3-definition",
+        "Valid hub v3 bundle with a canonical definition entry and an unavailable withheld_by_egress entry omitting published_by_pair.",
+        "§3.1",
+    ));
+
+    let b = new("v3-missing-definitions-file", &hub_v3.0);
+    std::fs::remove_file(b.p("computations/definitions.json")).unwrap();
+    let _ = std::fs::remove_dir(b.p("computations"));
+    b.edit_manifest(|m| {
+        m["files"].as_object_mut().unwrap().remove("computations/definitions.json");
+    });
+    b.seal(FIXTURE_SEED);
+    specs.push(bad(
+        "v3-missing-definitions-file",
+        1,
+        "missing_required_file",
+        "§2.1",
+        "A format v3 bundle omits the required computations/definitions.json file.",
+    ));
+
+    let b = new("v3-missing-definitions-count", &hub_v3.0);
+    b.edit_manifest(|m| {
+        m["counts"].as_object_mut().unwrap().remove("computation_definitions");
+    });
+    b.seal(FIXTURE_SEED);
+    specs.push(bad(
+        "v3-missing-definitions-count",
+        1,
+        "count_mismatch",
+        "§3.5",
+        "A format v3 manifest omits counts.computation_definitions.",
+    ));
+
+    let b = new("v3-definitions-count-mismatch", &hub_v3.0);
+    b.edit_manifest(|m| {
+        m["counts"]["computation_definitions"] = json!(1);
+    });
+    b.seal(FIXTURE_SEED);
+    specs.push(bad(
+        "v3-definitions-count-mismatch",
+        1,
+        "count_mismatch",
+        "§3.5",
+        "Manifest counts.computation_definitions (1) disagrees with computations/definitions.json length (0).",
+    ));
+
+    let b = new("v2-unexpected-definitions-file", &hub.0);
+    std::fs::create_dir_all(b.p("computations")).unwrap();
+    std::fs::write(b.p("computations/definitions.json"), b"[]").unwrap();
+    b.edit_manifest(|m| {
+        m["files"]["computations/definitions.json"] = json!(sha256_hex(b"[]"));
+    });
+    b.seal(FIXTURE_SEED);
+    specs.push(bad(
+        "v2-unexpected-definitions-file",
+        1,
+        "unexpected_bundle_file",
+        "§2.1",
+        "A format v2 bundle carries computations/definitions.json, which is only allowed in format v3.",
+    ));
+
+    let b = new("v2-unexpected-definitions-count", &hub.0);
+    b.edit_manifest(|m| {
+        m["counts"]["computation_definitions"] = json!(0);
+    });
+    b.seal(FIXTURE_SEED);
+    specs.push(bad(
+        "v2-unexpected-definitions-count",
+        1,
+        "count_mismatch",
+        "§3.5",
+        "A format v2 manifest carries counts.computation_definitions, which is only valid in format v3.",
+    ));
+
+    let b = new("v3-definitions-malformed-json", &hub_v3.0);
+    let malformed = b"{not-valid-json";
+    std::fs::write(b.p("computations/definitions.json"), malformed).unwrap();
+    b.edit_manifest(|m| {
+        m["files"]["computations/definitions.json"] = json!(sha256_hex(malformed));
+    });
+    b.seal(FIXTURE_SEED);
+    specs.push(bad(
+        "v3-definitions-malformed-json",
+        1,
+        "invalid_computation_definitions",
+        "§9.1",
+        "computations/definitions.json in a v3 bundle is not valid strict JSON.",
+    ));
+
+    let b = new("v3-unavailable-published-by-pair", &hub_v3.0);
+    let bad_defs = to_canonical_bytes(&json!([
+        {
+            "org_id": "default",
+            "semantic_model": "custom_ops",
+            "semantic_model_version": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+            "metric": "filtered_tasks",
+            "computation_sha256": "0000000000000000000000000000000000000000000000000000000000000003",
+            "published_by_pair": { "kind": "user", "id": "usr-fixture-1" },
+            "unavailable_reason": "withheld_by_egress",
+        },
+    ]))
+    .unwrap();
+    upgrade_to_v3(&b, &bad_defs, Some(1));
+    specs.push(bad(
+        "v3-unavailable-published-by-pair",
+        1,
+        "invalid_computation_definitions",
+        "§3.1",
+        "An unavailable computation definition entry (unavailable_reason set) retains published_by_pair.",
+    ));
+
     let vectors: Vec<Value> = specs
         .iter()
         .map(|s| {

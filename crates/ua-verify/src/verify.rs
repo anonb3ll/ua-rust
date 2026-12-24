@@ -645,6 +645,18 @@ impl Run<'_> {
                     )
                 })?;
             count("computation_definitions", expected, defs.len())?;
+            for d in &defs {
+                if d.unavailable_reason.is_some() && d.published_by_pair.is_some() {
+                    return Err(integrity(
+                        "invalid_computation_definitions",
+                        format!(
+                            "invalid {COMPUTATION_DEFINITIONS_FILE}: unavailable definition for metric {:?} must omit published_by_pair",
+                            d.metric
+                        ),
+                        file(COMPUTATION_DEFINITIONS_FILE),
+                    ));
+                }
+            }
         } else if manifest.counts.computation_definitions.is_some() {
             return Err(integrity(
                 "count_mismatch",
