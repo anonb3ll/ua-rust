@@ -15,15 +15,18 @@ use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use ua_core::profiles::{Profile, ProfileConstraintsPatch, ProfileDef, ProfileMode, VaultWriteScope};
+use ua_core::profiles::{
+    Profile, ProfileCatalog, ProfileConstraintsPatch, ProfileDef, ProfileMode, ResolvedProfile,
+    VaultWriteScope,
+};
 use ua_core::{Caller, Config, DEFAULT_ORG, UaError, UaResult};
 use ua_org::authz::{OrgRole, require_org_operator};
 use ua_store::WriteTx;
 use ua_store::org::{OrgRead, SqliteOrg};
 use ua_store::profiles::{
     DeleteOrgProfile, PutOrgProfile, RollbackOrgProfile, canonical_definition, delete_org_profile,
-    find_profile_references, get_org_profile, get_revision, list_org_profiles, list_revisions,
-    load_org_defs_map, put_org_profile, rollback_org_profile,
+    find_profile_references, get_org_profile, get_revision, list_org_profiles, list_revisions, load_org_defs,
+    put_org_profile, rollback_org_profile,
 };
 
 use crate::approvals::{self, GateOutcome};
@@ -240,7 +243,18 @@ fn gate_profile_write(
 
 /// Display-only context shown beside a pending/historical profile definition
 /// approval in `ApprovalRow::display` (never affects the bound payload hash).
-pub fn approval_display(c: &Connection, org_id: &str, payload: &Value) -> UaResult<Option<Value>> {
+///
+/// Computes the full semantic capability diff (`tools_added`, `tools_removed`,
+/// `actions_added`, `actions_removed`, `constraint_changes`) against the
+/// organization's current effective profile (built-in or `config.toml` when no
+/// `org_profiles` row exists yet, or reverting to built-in/`config.toml` when
+/// deleting an override).
+pub fn approval_display(
+    c: &Connection,
+    cfg: Option<&Config>,
+    org_id: &str,
+    payload: &Value,
+) -> UaResult<Option<Value>> {
     let Some(name) = payload.get("name").and_then(Value::as_str) else {
         return Ok(None);
     };
@@ -251,6 +265,38 @@ pub fn approval_display(c: &Connection, org_id: &str, payload: &Value) -> UaResu
     let current = get_org_profile(c, org_id, name)?;
     let current_sha = current.as_ref().map(|r| r.definition_sha256.as_str());
     let stale = prev_sha != current_sha;
+
+    let diff_value = (|| -> Option<Value> {
+        let id = Profile::parse_id(name).ok()?;
+        let config_defs = cfg.map(|c| c.profile_definitions.clone()).unwrap_or_default();
+        let base_catalog =
+            ProfileCatalog::compile(&config_defs, crate::tool_universe(crate::builtin_registry_shared()))
+                .ok()?;
+        let loaded = load_org_defs(c, org_id).ok()?;
+        let allowed = SqliteOrg::new(c).allowed_profiles(org_id).ok().unwrap_or_default();
+        let current_cat = base_catalog.with_org_overlay(org_id, &loaded.defs, &loaded.corrupt, &allowed);
+        let before = current_cat.resolve_for_org(org_id, &id);
+
+        let mut after_defs = loaded.defs.clone();
+        let mut after_corrupt = loaded.corrupt.clone();
+        after_corrupt.remove(name);
+        match op {
+            "create" | "update" | "rollback" => {
+                let def_val = payload.get("definition")?;
+                let proposed_def: ProfileDef = serde_json::from_value(def_val.clone()).ok()?;
+                after_defs.insert(name.to_string(), proposed_def);
+            }
+            "delete" => {
+                after_defs.remove(name);
+            }
+            _ => return None,
+        }
+        let after_cat = base_catalog.with_org_overlay(org_id, &after_defs, &after_corrupt, &allowed);
+        let after = after_cat.resolve_for_org(org_id, &id);
+        let diff = ResolvedProfile::diff(before, after);
+        serde_json::to_value(diff).ok()
+    })();
+
     Ok(Some(json!({
         "org_id": org_id,
         "name": name,
@@ -261,6 +307,8 @@ pub fn approval_display(c: &Connection, org_id: &str, payload: &Value) -> UaResu
         "current_version": current.as_ref().map(|r| r.version),
         "current_definition_sha256": current_sha,
         "stale": stale,
+        "definition": payload.get("definition"),
+        "diff": diff_value,
     })))
 }
 
@@ -283,7 +331,7 @@ fn check_expected_lock(current_sha: Option<&str>, expected: Option<&str>, name: 
 async fn list(ctx: ToolCtx, args: ListArgs) -> UaResult<Value> {
     let org = ctx.caller.org_id.clone();
     let base_catalog = ctx.hub.profile_catalog().clone();
-    let live_catalog = ctx.hub.org_profile_catalog(&org);
+    let live_catalog = ctx.hub.org_profile_catalog_async(&org).await?;
     let include_builtins = args.include_builtins;
     let (rows, allowed) = ctx
         .hub
@@ -360,7 +408,7 @@ async fn get(ctx: ToolCtx, args: GetArgs) -> UaResult<Value> {
     let id = Profile::parse_id(raw).map_err(UaError::invalid)?;
     let name = id.as_str().to_string();
     let org = ctx.caller.org_id.clone();
-    let live_catalog = ctx.hub.org_profile_catalog(&org);
+    let live_catalog = ctx.hub.org_profile_catalog_async(&org).await?;
     let base_catalog = ctx.hub.profile_catalog().clone();
     let include_revisions = args.include_revisions;
     let rev_limit = args.revision_limit.unwrap_or(20);
@@ -425,7 +473,9 @@ async fn get(ctx: ToolCtx, args: GetArgs) -> UaResult<Value> {
 async fn put(ctx: ToolCtx, args: PutArgs) -> UaResult<Value> {
     let name = clean_org_profile_name(&args.name)?;
     let def = args.definition.into_core()?;
-    let (_canon_json, def_sha) = canonical_definition(&def)?;
+    let (canon_json, def_sha) = canonical_definition(&def)?;
+    let canon_def_val: Value =
+        serde_json::from_str(&canon_json).map_err(|e| UaError::internal(e.to_string()))?;
     let org = ctx.caller.org_id.clone();
     let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
     let expected_sha = args.expected_sha256.clone();
@@ -448,7 +498,8 @@ async fn put(ctx: ToolCtx, args: PutArgs) -> UaResult<Value> {
             check_expected_lock(prev_sha.as_deref(), expected_sha.as_deref(), &name)?;
 
             let allowed = SqliteOrg::new(tx).allowed_profiles(&org_for_tx)?;
-            let mut candidate_defs = load_org_defs_map(tx, &org_for_tx)?;
+            let loaded = load_org_defs(tx, &org_for_tx)?;
+            let mut candidate_defs = loaded.defs;
             candidate_defs.insert(name.clone(), def.clone());
             hub_for_tx
                 .profile_catalog()
@@ -462,6 +513,7 @@ async fn put(ctx: ToolCtx, args: PutArgs) -> UaResult<Value> {
                 "op": op,
                 "prev_sha256": prev_sha,
                 "definition_sha256": def_sha,
+                "definition": canon_def_val,
             });
             let approval_id =
                 match gate_profile_write(tx, hub_for_tx.cfg(), &caller, PUT_TOOL, &bound_payload)? {
@@ -523,12 +575,31 @@ async fn delete(ctx: ToolCtx, args: DeleteArgs) -> UaResult<Value> {
             };
             check_expected_lock(Some(&existing.definition_sha256), expected_sha.as_deref(), &name)?;
 
-            let refs = find_profile_references(tx, &org_for_tx, &name, true)?;
-            if !refs.is_empty() {
-                return Err(UaError::conflict_code(
-                    "profile_in_use",
-                    format!("cannot delete profile {name:?} while referenced by: {}", refs.join(", ")),
-                ));
+            let fallback_remains = Profile::parse_id(&name).is_ok_and(|p| p.is_builtin())
+                || (org_for_tx == DEFAULT_ORG
+                    && hub_for_tx.profile_catalog().config_defs().contains_key(&name));
+            if !fallback_remains {
+                let refs = find_profile_references(tx, &org_for_tx, &name, true)?;
+                if !refs.is_empty() {
+                    return Err(UaError::conflict_code(
+                        "profile_in_use",
+                        format!("cannot delete profile {name:?} while referenced by: {}", refs.join(", ")),
+                    ));
+                }
+            } else {
+                // Deleting an override reverts `name` to its built-in or
+                // config.toml definition; validate the remaining org_profiles
+                // so any child extending `name` still satisfies syntax and
+                // non-default organization ceiling rules.
+                let allowed = SqliteOrg::new(tx).allowed_profiles(&org_for_tx)?;
+                let mut remaining = load_org_defs(tx, &org_for_tx)?.defs;
+                remaining.remove(&name);
+                if !remaining.is_empty() {
+                    hub_for_tx
+                        .profile_catalog()
+                        .validate_org_definitions(&org_for_tx, &remaining, &allowed)
+                        .map_err(UaError::invalid)?;
+                }
             }
 
             let bound_payload = json!({
@@ -604,13 +675,15 @@ async fn rollback(ctx: ToolCtx, args: RollbackArgs) -> UaResult<Value> {
             };
             let target_def: ProfileDef = serde_json::from_str(&target_json)
                 .map_err(|e| UaError::internal(format!("stored profile revision is corrupt: {e}")))?;
+            let target_def_val: Value = serde_json::from_str(&target_json)
+                .map_err(|e| UaError::internal(format!("stored profile revision is corrupt: {e}")))?;
 
             let existing = get_org_profile(tx, &org_for_tx, &name)?;
             let prev_sha = existing.as_ref().map(|r| r.definition_sha256.clone());
             check_expected_lock(prev_sha.as_deref(), expected_sha.as_deref(), &name)?;
 
             let allowed = SqliteOrg::new(tx).allowed_profiles(&org_for_tx)?;
-            let mut candidate_defs = load_org_defs_map(tx, &org_for_tx)?;
+            let mut candidate_defs = load_org_defs(tx, &org_for_tx)?.defs;
             candidate_defs.insert(name.clone(), target_def);
             hub_for_tx
                 .profile_catalog()
@@ -624,6 +697,7 @@ async fn rollback(ctx: ToolCtx, args: RollbackArgs) -> UaResult<Value> {
                 "target_version": target_version,
                 "prev_sha256": prev_sha,
                 "definition_sha256": target_sha,
+                "definition": target_def_val,
             });
             let approval_id =
                 match gate_profile_write(tx, hub_for_tx.cfg(), &caller, ROLLBACK_TOOL, &bound_payload)? {

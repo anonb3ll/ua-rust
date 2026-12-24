@@ -6,7 +6,7 @@
 //! (`tests/sql_guard.rs`). Every query scopes strictly to `org_id = ?1` and
 //! never keys on principal labels (`tests/label_key_guard.rs`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -168,12 +168,20 @@ pub fn canonical_definition(def: &ProfileDef) -> UaResult<(String, String)> {
     Ok((canon, sha))
 }
 
-fn table_exists(conn: &Connection, table: &str) -> bool {
-    conn.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |_| Ok(true))
-        .optional()
-        .ok()
-        .flatten()
-        .unwrap_or(false)
+/// Loaded `org_profiles` definitions for one organization, keeping unparseable
+/// rows in `corrupt` so callers fail closed on those names (and any children
+/// extending them) rather than falling back to wider built-ins.
+#[derive(Debug, Clone, Default)]
+pub struct OrgProfileDefs {
+    pub defs: BTreeMap<String, ProfileDef>,
+    pub corrupt: BTreeSet<String>,
+}
+
+fn table_exists(conn: &Connection, table: &str) -> UaResult<bool> {
+    Ok(conn
+        .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false))
 }
 
 fn map_profile_row(r: &Row<'_>) -> rusqlite::Result<OrgProfileRow> {
@@ -209,9 +217,9 @@ fn map_revision_row(r: &Row<'_>) -> rusqlite::Result<OrgProfileRevisionRow> {
 }
 
 /// Cache version key for `org_id`: `(max_revision_id, allowed_profiles_json)`.
-/// Returns `(0, String::new())` if the tables are not present on a minimal DB.
+/// Propagates SQLite errors (never masks a DB failure as an empty org).
 pub fn org_profile_cache_version(conn: &Connection, org_id: &str) -> UaResult<(i64, String)> {
-    let rev_id = if table_exists(conn, "org_profile_revisions") {
+    let rev_id = if table_exists(conn, "org_profile_revisions")? {
         conn.query_row(
             "SELECT COALESCE(MAX(id), 0) FROM org_profile_revisions WHERE org_id = ?1",
             [org_id],
@@ -220,7 +228,7 @@ pub fn org_profile_cache_version(conn: &Connection, org_id: &str) -> UaResult<(i
     } else {
         0
     };
-    let allowed = if table_exists(conn, "orgs") {
+    let allowed = if table_exists(conn, "orgs")? {
         conn.query_row("SELECT allowed_profiles FROM orgs WHERE id = ?1", [org_id], |r| r.get::<_, String>(0))
             .optional()?
             .unwrap_or_default()
@@ -232,7 +240,7 @@ pub fn org_profile_cache_version(conn: &Connection, org_id: &str) -> UaResult<(i
 
 /// List all live `org_profiles` rows for `org_id`, ordered by name.
 pub fn list_org_profiles(conn: &Connection, org_id: &str) -> UaResult<Vec<OrgProfileRow>> {
-    if !table_exists(conn, "org_profiles") {
+    if !table_exists(conn, "org_profiles")? {
         return Ok(Vec::new());
     }
     let mut stmt = conn.prepare(
@@ -244,23 +252,37 @@ pub fn list_org_profiles(conn: &Connection, org_id: &str) -> UaResult<Vec<OrgPro
     rows.collect::<Result<Vec<_>, _>>().map_err(UaError::from)
 }
 
-/// Load all live `org_profiles` definitions for `org_id` as a `BTreeMap`.
-/// Unparseable rows are skipped so one corrupt row never breaks the rest of
-/// the organization's catalog (callers fail closed on the missing name).
-pub fn load_org_defs_map(conn: &Connection, org_id: &str) -> UaResult<BTreeMap<String, ProfileDef>> {
+/// Load all live `org_profiles` definitions for `org_id`.
+///
+/// Any row whose `definition_json` fails to deserialize is recorded in
+/// [`OrgProfileDefs::corrupt`] (never silently skipped), so catalog resolution
+/// fails closed on that profile name and anything extending it instead of
+/// falling back to a wider built-in or `config.toml` definition.
+pub fn load_org_defs(conn: &Connection, org_id: &str) -> UaResult<OrgProfileDefs> {
     let rows = list_org_profiles(conn, org_id)?;
-    let mut defs = BTreeMap::new();
+    let mut out = OrgProfileDefs::default();
     for row in rows {
-        if let Ok(def) = serde_json::from_str::<ProfileDef>(&row.definition_json) {
-            defs.insert(row.name, def);
+        match serde_json::from_str::<ProfileDef>(&row.definition_json) {
+            Ok(def) => {
+                out.defs.insert(row.name, def);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    org_id = org_id,
+                    profile = %row.name,
+                    error = %err,
+                    "corrupt org_profiles row; failing closed on profile"
+                );
+                out.corrupt.insert(row.name);
+            }
         }
     }
-    Ok(defs)
+    Ok(out)
 }
 
 /// Read one live `org_profiles` row in `org_id`.
 pub fn get_org_profile(conn: &Connection, org_id: &str, name: &str) -> UaResult<Option<OrgProfileRow>> {
-    if !table_exists(conn, "org_profiles") {
+    if !table_exists(conn, "org_profiles")? {
         return Ok(None);
     }
     Ok(conn
@@ -281,7 +303,7 @@ pub fn list_revisions(
     name: &str,
     limit: usize,
 ) -> UaResult<Vec<OrgProfileRevisionRow>> {
-    if !table_exists(conn, "org_profile_revisions") {
+    if !table_exists(conn, "org_profile_revisions")? {
         return Ok(Vec::new());
     }
     let lim = limit.clamp(1, 200) as i64;
@@ -303,7 +325,7 @@ pub fn get_revision(
     name: &str,
     version: i64,
 ) -> UaResult<Option<OrgProfileRevisionRow>> {
-    if !table_exists(conn, "org_profile_revisions") {
+    if !table_exists(conn, "org_profile_revisions")? {
         return Ok(None);
     }
     Ok(conn
@@ -686,7 +708,7 @@ pub fn find_profile_references(
 ) -> UaResult<Vec<String>> {
     let mut refs = Vec::new();
 
-    if include_allowed_profiles && table_exists(conn, "orgs") {
+    if include_allowed_profiles && table_exists(conn, "orgs")? {
         let raw: Option<String> = conn
             .query_row("SELECT allowed_profiles FROM orgs WHERE id = ?1", [org_id], |r| r.get(0))
             .optional()?;
@@ -698,7 +720,7 @@ pub fn find_profile_references(
         }
     }
 
-    if table_exists(conn, "offices") {
+    if table_exists(conn, "offices")? {
         let mut stmt = conn.prepare("SELECT slug, profiles FROM offices WHERE org_id = ?1")?;
         let rows = stmt.query_map([org_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         for row in rows {
@@ -711,7 +733,7 @@ pub fn find_profile_references(
         }
     }
 
-    if table_exists(conn, "org_seats") {
+    if table_exists(conn, "org_seats")? {
         let mut stmt = conn.prepare("SELECT label, profile FROM org_seats WHERE org_id = ?1")?;
         let rows = stmt.query_map([org_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         for row in rows {
@@ -722,7 +744,7 @@ pub fn find_profile_references(
         }
     }
 
-    if table_exists(conn, "org_memberships") {
+    if table_exists(conn, "org_memberships")? {
         let mut stmt = conn.prepare(
             "SELECT user_id, profile FROM org_memberships WHERE org_id = ?1 AND profile IS NOT NULL",
         )?;
@@ -735,7 +757,7 @@ pub fn find_profile_references(
         }
     }
 
-    if table_exists(conn, "session_profiles") {
+    if table_exists(conn, "session_profiles")? {
         let mut stmt = conn.prepare("SELECT identity, profile FROM session_profiles WHERE org_id = ?1")?;
         let rows = stmt.query_map([org_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         for row in rows {
@@ -746,7 +768,7 @@ pub fn find_profile_references(
         }
     }
 
-    if table_exists(conn, "skill_assignments") {
+    if table_exists(conn, "skill_assignments")? {
         // Filter `target` in Rust (never in SQL WHERE) to preserve `label_key_guard`.
         let mut stmt = conn.prepare(
             "SELECT skill_name, target FROM skill_assignments WHERE org_id = ?1 AND target_type = 'profile'",
@@ -760,7 +782,7 @@ pub fn find_profile_references(
         }
     }
 
-    if org_id == DEFAULT_ORG && table_exists(conn, "mcp_servers") {
+    if org_id == DEFAULT_ORG && table_exists(conn, "mcp_servers")? {
         let mut stmt = conn.prepare("SELECT name, spec_json FROM mcp_servers")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         for row in rows {
@@ -774,7 +796,7 @@ pub fn find_profile_references(
         }
     }
 
-    if table_exists(conn, "org_profiles") {
+    if table_exists(conn, "org_profiles")? {
         let mut stmt =
             conn.prepare("SELECT name, definition_json FROM org_profiles WHERE org_id = ?1 AND name != ?2")?;
         let rows =

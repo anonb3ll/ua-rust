@@ -46,6 +46,29 @@ CREATE INDEX IF NOT EXISTS idx_agent_tokens_label ON agent_tokens(agent_label, s
 ",
 };
 
+/// Pure in-memory default profile lookup against a preloaded `catalog`
+/// (zero SQLite reads; safe inside DB closures and async admission paths).
+pub fn default_profile_with_catalog(
+    cfg: &ua_core::Config,
+    catalog: &ua_core::ProfileCatalog,
+    org: &str,
+    label: &str,
+) -> Profile {
+    if org != ua_core::DEFAULT_ORG {
+        return Profile::Developer;
+    }
+    let Some(raw) = cfg.profiles.get(label) else {
+        return Profile::Developer;
+    };
+    if let Some(resolved) = catalog.resolve_name_for_org(org, raw) {
+        if resolved.id.assignable() {
+            return resolved.id.clone();
+        }
+        return Profile::Public;
+    }
+    Profile::Custom(raw.trim().to_string())
+}
+
 /// The profile an identity of organization `org` gets when nothing is
 /// activated. The hub configuration's `[profiles]` map is the default
 /// organization's (`docs/organization.md`, Profiles); another
@@ -60,33 +83,25 @@ pub fn default_profile(hub: &Hub, org: &str, label: &str) -> Profile {
     let Some(raw) = hub.cfg().profiles.get(label) else {
         return Profile::Developer;
     };
-    if let Some(resolved) = hub.org_profile_catalog(org).resolve_name_for_org(org, raw) {
-        if resolved.id.assignable() {
-            return resolved.id.clone();
-        }
-        return Profile::Public;
+    match hub.org_profile_catalog(org) {
+        Ok(catalog) => default_profile_with_catalog(hub.cfg(), &catalog, org, label),
+        Err(_) => Profile::Custom(raw.trim().to_string()),
     }
-    Profile::Custom(raw.trim().to_string())
 }
 
-/// The profile that governs agent `label` of organization `org` now: the
-/// policy file's `profile_defaults` overlay when it names the label and may
-/// apply (exact subset of the code default), else [`default_profile`]. `None`
-/// when the policy file cannot be loaded or names an unknown profile; callers
-/// then fail closed.
-///
-/// The one lookup behind a run credential's tools beyond `acp-session`
-/// ([`crate::grant::DISPATCH_RUN_TOOLS`]): the mint and every verify
-/// (`node_queue::credentials::run_ceiling`, which also decides what the
-/// tool list shows) and the registry's admission all read it, so a demoted
-/// agent's run credential loses what the agent itself lost.
-pub fn effective_profile(hub: &Hub, org: &str, label: &str) -> Option<Profile> {
-    let code_default = default_profile(hub, org, label);
-    let catalog = hub.org_profile_catalog(org);
+/// Pure in-memory counterpart of [`effective_profile`] using a preloaded
+/// `catalog` (zero SQLite reads).
+pub fn effective_profile_with_catalog(
+    cfg: &ua_core::Config,
+    catalog: &ua_core::ProfileCatalog,
+    org: &str,
+    label: &str,
+) -> Option<Profile> {
+    let code_default = default_profile_with_catalog(cfg, catalog, org, label);
     catalog.resolve_for_org(org, &code_default)?;
-    match hub.cfg().policy_file.as_deref().map(crate::policy::load) {
+    match cfg.policy_file.as_deref().map(crate::policy::load) {
         None => Some(code_default),
-        Some(Ok(p)) => match crate::policy::overlay_profile(&catalog, org, &p, label, &code_default) {
+        Some(Ok(p)) => match crate::policy::overlay_profile(catalog, org, &p, label, &code_default) {
             Ok(Some(overlay)) => Some(overlay),
             Ok(None) => Some(code_default),
             Err(_) => None,
@@ -95,10 +110,38 @@ pub fn effective_profile(hub: &Hub, org: &str, label: &str) -> Option<Profile> {
     }
 }
 
+/// Pure in-memory counterpart of [`effective_resolved_profile`] using a
+/// preloaded `catalog` (zero SQLite reads).
+pub fn effective_resolved_profile_with_catalog(
+    cfg: &ua_core::Config,
+    catalog: &ua_core::ProfileCatalog,
+    org: &str,
+    label: &str,
+) -> Option<ua_core::ResolvedProfile> {
+    let id = effective_profile_with_catalog(cfg, catalog, org, label)?;
+    catalog.resolve_for_org(org, &id).cloned()
+}
+
+/// The profile that governs agent `label` of organization `org` now: the
+/// policy file's `profile_defaults` overlay when it names the label and may
+/// apply (exact subset of the code default), else [`default_profile`]. `None`
+/// when the policy file or org profile catalog cannot be loaded or names an
+/// unknown profile; callers then fail closed.
+///
+/// The one lookup behind a run credential's tools beyond `acp-session`
+/// ([`crate::grant::DISPATCH_RUN_TOOLS`]): the mint and every verify
+/// (`node_queue::credentials::run_ceiling`, which also decides what the
+/// tool list shows) and the registry's admission all read it, so a demoted
+/// agent's run credential loses what the agent itself lost.
+pub fn effective_profile(hub: &Hub, org: &str, label: &str) -> Option<Profile> {
+    let catalog = hub.org_profile_catalog(org).ok()?;
+    effective_profile_with_catalog(hub.cfg(), &catalog, org, label)
+}
+
 /// Resolved capability set for [`effective_profile`].
 pub fn effective_resolved_profile(hub: &Hub, org: &str, label: &str) -> Option<ua_core::ResolvedProfile> {
-    let id = effective_profile(hub, org, label)?;
-    hub.resolve_profile_for_org(org, &id)
+    let catalog = hub.org_profile_catalog(org).ok()?;
+    effective_resolved_profile_with_catalog(hub.cfg(), &catalog, org, label)
 }
 
 /// The profile currently bound to (identity, session) in organization
@@ -129,12 +172,30 @@ fn read_bound_profile(
     }
 }
 
-fn parse_bound_profile(hub: &Hub, org: &str, label: &str, bound: Option<String>) -> Profile {
-    bound
-        .and_then(|p| {
-            hub.org_profile_catalog(org).resolve_assignable_for_org(org, &p).ok().map(|r| r.id.clone())
-        })
-        .unwrap_or_else(|| default_profile(hub, org, label))
+/// Parse an explicit session profile binding against `catalog`.
+///
+/// **Fail closed on broken bound profiles:** when `bound` is `Some(raw)` and
+/// `raw` no longer resolves in `catalog`, keep the unresolvable profile id so
+/// admission denies (`UnknownProfile`) rather than silently falling back to
+/// the wider `default_profile`.
+fn parse_bound_profile_with_catalog(
+    cfg: &ua_core::Config,
+    catalog: &ua_core::ProfileCatalog,
+    org: &str,
+    label: &str,
+    bound: Option<String>,
+) -> Profile {
+    match bound {
+        None => default_profile_with_catalog(cfg, catalog, org, label),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if let Ok(resolved) = catalog.resolve_assignable_for_org(org, trimmed) {
+                resolved.id.clone()
+            } else {
+                Profile::parse_id(trimmed).unwrap_or_else(|_| Profile::Custom(trimmed.to_string()))
+            }
+        }
+    }
 }
 
 /// [`resolve_profile`] for a caller whose credential is bound to agent id
@@ -151,13 +212,22 @@ pub fn resolve_profile_for(
     agent_id: Option<&str>,
     session_key: Option<&str>,
 ) -> Profile {
-    let bound = session_key
-        .and_then(|key| hub.db().read(|c| read_bound_profile(c, org, label, agent_id, key)).ok().flatten());
-    parse_bound_profile(hub, org, label, bound)
+    let Ok((bound, catalog)) = hub.db().read(|c| {
+        let bound = match session_key {
+            Some(key) => read_bound_profile(c, org, label, agent_id, key)?,
+            None => None,
+        };
+        let catalog = hub.org_profile_catalog_on_conn(c, org)?;
+        Ok((bound, catalog))
+    }) else {
+        return Profile::Custom("__profile_catalog_unavailable".into());
+    };
+    parse_bound_profile_with_catalog(hub.cfg(), &catalog, org, label, bound)
 }
 
 /// Async counterpart of [`resolve_profile_for`] so async request paths run the
-/// SQLite lookup on the blocking pool instead of a Tokio worker thread.
+/// SQLite lookup (both binding and org profile catalog on one connection) on
+/// the blocking pool instead of a Tokio worker thread.
 pub async fn resolve_profile_for_async(
     hub: &Hub,
     org: &str,
@@ -165,21 +235,26 @@ pub async fn resolve_profile_for_async(
     agent_id: Option<&str>,
     session_key: Option<&str>,
 ) -> Profile {
-    let bound = match session_key {
-        Some(key) => {
-            let org = org.to_string();
-            let label = label.to_string();
-            let agent_id = agent_id.map(str::to_string);
-            let key = key.to_string();
-            hub.db()
-                .read_async(move |c| read_bound_profile(c, &org, &label, agent_id.as_deref(), &key))
-                .await
-                .ok()
-                .flatten()
-        }
-        None => None,
+    let hub_c = hub.clone();
+    let org_c = org.to_string();
+    let label_c = label.to_string();
+    let agent_id_c = agent_id.map(str::to_string);
+    let key_c = session_key.map(str::to_string);
+    let Ok((bound, catalog)) = hub
+        .db()
+        .read_async(move |c| {
+            let bound = match key_c.as_deref() {
+                Some(key) => read_bound_profile(c, &org_c, &label_c, agent_id_c.as_deref(), key)?,
+                None => None,
+            };
+            let catalog = hub_c.org_profile_catalog_on_conn(c, &org_c)?;
+            Ok((bound, catalog))
+        })
+        .await
+    else {
+        return Profile::Custom("__profile_catalog_unavailable".into());
     };
-    parse_bound_profile(hub, org, label, bound)
+    parse_bound_profile_with_catalog(hub.cfg(), &catalog, org, label, bound)
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -224,8 +299,9 @@ async fn bind(ctx: ToolCtx, target: Option<Profile>) -> UaResult<Value> {
     let label = ctx.caller.label.clone();
     let org = ctx.caller.org_id.clone();
     if let Some(ref p) = target {
-        let default = default_profile(&ctx.hub, &org, &label);
-        let escalates = !ctx.hub.org_profile_catalog(&org).is_subset_of_for_org(&org, p, &default);
+        let catalog = ctx.hub.org_profile_catalog_async(&org).await?;
+        let default = default_profile_with_catalog(ctx.hub.cfg(), &catalog, &org, &label);
+        let escalates = !catalog.is_subset_of_for_org(&org, p, &default);
         if escalates && ctx.caller.kind != ActorKind::Human {
             return Err(UaError::denied(
                 "profile_escalation",
@@ -324,7 +400,8 @@ pub fn register(r: &mut Registry) {
                         format!("profile {p} is reserved for session credentials and cannot be activated"),
                     ));
                 }
-                let Some(resolved) = ctx.hub.resolve_profile_for_org(&ctx.caller.org_id, &p) else {
+                let catalog = ctx.hub.org_profile_catalog_async(&ctx.caller.org_id).await?;
+                let Some(resolved) = catalog.resolve_for_org(&ctx.caller.org_id, &p) else {
                     return Err(UaError::invalid(format!("unknown profile {:?}", a.profile)));
                 };
                 let id = resolved.id.clone();

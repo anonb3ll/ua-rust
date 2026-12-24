@@ -289,29 +289,76 @@ impl Hub {
     }
 
     /// Live organization-scoped profile catalog overlaying `org_profiles` rows
-    /// for `org_id` (`org_profiles` > `config.toml` [`default` only] >
-    /// `profiles.json`), cached by `(max_revision_id, allowed_profiles_json)`.
-    pub fn org_profile_catalog(&self, org_id: &str) -> Arc<ua_core::ProfileCatalog> {
-        let Ok(version_key) =
-            self.inner.db.read(|c| ua_store::profiles::org_profile_cache_version(c, org_id))
-        else {
-            return Arc::clone(&self.inner.profiles);
+    /// for `org_id` using an already-open SQLite connection `conn` (avoiding
+    /// nested pool borrows / in-memory mutex deadlocks).
+    ///
+    /// Fails closed on any SQLite read error (logs and returns `Err`, never
+    /// falling back to the un-overlaid base catalog).
+    pub fn org_profile_catalog_on_conn(
+        &self,
+        conn: &rusqlite::Connection,
+        org_id: &str,
+    ) -> ua_core::UaResult<Arc<ua_core::ProfileCatalog>> {
+        let version_key = match ua_store::profiles::org_profile_cache_version(conn, org_id) {
+            Ok(k) => k,
+            Err(err) => {
+                tracing::error!(org_id = org_id, error = %err, "failed to read org profile cache version; failing closed");
+                return Err(err);
+            }
         };
         if let Ok(cache) = self.inner.org_profiles_cache.read()
             && let Some((cached_key, cached_cat)) = cache.get(org_id)
             && *cached_key == version_key
         {
-            return Arc::clone(cached_cat);
+            return Ok(Arc::clone(cached_cat));
         }
-        let Ok(org_defs) = self.inner.db.read(|c| ua_store::profiles::load_org_defs_map(c, org_id)) else {
-            return Arc::clone(&self.inner.profiles);
+        let loaded = match ua_store::profiles::load_org_defs(conn, org_id) {
+            Ok(d) => d,
+            Err(err) => {
+                tracing::error!(org_id = org_id, error = %err, "failed to load org_profiles; failing closed");
+                return Err(err);
+            }
         };
         let allowed: Vec<String> = serde_json::from_str(&version_key.1).unwrap_or_default();
-        let compiled = Arc::new(self.inner.profiles.with_org_overlay(org_id, &org_defs, &allowed));
+        let compiled =
+            Arc::new(self.inner.profiles.with_org_overlay(org_id, &loaded.defs, &loaded.corrupt, &allowed));
         if let Ok(mut cache) = self.inner.org_profiles_cache.write() {
             cache.insert(org_id.to_string(), (version_key, Arc::clone(&compiled)));
         }
-        compiled
+        Ok(compiled)
+    }
+
+    /// Live organization-scoped profile catalog overlaying `org_profiles` rows
+    /// for `org_id` (`org_profiles` > `config.toml` [`default` only] >
+    /// `profiles.json`), cached by `(max_revision_id, allowed_profiles_json)`.
+    ///
+    /// Never call inside an active `db.read` / `db.write` closure; use
+    /// [`Self::org_profile_catalog_on_conn`] instead.
+    pub fn org_profile_catalog(&self, org_id: &str) -> ua_core::UaResult<Arc<ua_core::ProfileCatalog>> {
+        match self.inner.db.read(|c| self.org_profile_catalog_on_conn(c, org_id)) {
+            Ok(cat) => Ok(cat),
+            Err(err) => {
+                tracing::error!(org_id = org_id, error = %err, "failed to read org_profile_catalog; failing closed");
+                Err(err)
+            }
+        }
+    }
+
+    /// Async counterpart of [`Self::org_profile_catalog`] that runs the SQLite
+    /// read on the blocking pool rather than a Tokio async worker thread.
+    pub async fn org_profile_catalog_async(
+        &self,
+        org_id: &str,
+    ) -> ua_core::UaResult<Arc<ua_core::ProfileCatalog>> {
+        let hub = self.clone();
+        let org = org_id.to_string();
+        match self.inner.db.read_async(move |c| hub.org_profile_catalog_on_conn(c, &org)).await {
+            Ok(cat) => Ok(cat),
+            Err(err) => {
+                tracing::error!(org_id = org_id, error = %err, "failed to read org_profile_catalog_async; failing closed");
+                Err(err)
+            }
+        }
     }
 
     /// Evict the cached compiled profile catalog for `org_id`.
@@ -327,14 +374,24 @@ impl Hub {
     }
 
     /// Resolve one profile id for organization `org_id` through its live
-    /// organization-scoped catalog (`org_profiles` > `config.toml` [`default`
-    /// only] > built-ins).
+    /// organization-scoped catalog (fails closed to `None` on DB error).
     pub fn resolve_profile_for_org(
         &self,
         org_id: &str,
         id: &ua_core::Profile,
     ) -> Option<ua_core::ResolvedProfile> {
-        self.org_profile_catalog(org_id).resolve_for_org(org_id, id).cloned()
+        self.org_profile_catalog(org_id).ok()?.resolve_for_org(org_id, id).cloned()
+    }
+
+    /// Resolve one profile id for organization `org_id` using an already-open
+    /// SQLite connection `conn`.
+    pub fn resolve_profile_for_org_on_conn(
+        &self,
+        conn: &rusqlite::Connection,
+        org_id: &str,
+        id: &ua_core::Profile,
+    ) -> ua_core::UaResult<Option<ua_core::ResolvedProfile>> {
+        Ok(self.org_profile_catalog_on_conn(conn, org_id)?.resolve_for_org(org_id, id).cloned())
     }
 
     /// Whether `caller`'s effective profile (after org scoping, policy overlay,

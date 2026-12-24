@@ -255,7 +255,8 @@ fn effective(
     agent: &str,
     bundle: &Bundle,
 ) -> UaResult<(Bundle, Vec<Value>)> {
-    let profile = crate::sessions::default_profile(hub, org, agent);
+    let catalog = hub.org_profile_catalog_on_conn(c, org)?;
+    let profile = crate::sessions::default_profile_with_catalog(hub.cfg(), &catalog, org, agent);
     let (resolved, skipped_attestation) =
         skill_registry::resolve_with_skips(c, org, agent, Some(profile.as_str()))?;
     let mut out = bundle.clone();

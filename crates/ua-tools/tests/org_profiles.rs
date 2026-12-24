@@ -289,7 +289,7 @@ async fn non_default_org_ceiling_enforced_at_commit_and_resolution_time() {
         .unwrap();
     hub.invalidate_org_profile_cache("org-c");
 
-    let live_cat = hub.org_profile_catalog("org-c");
+    let live_cat = hub.org_profile_catalog("org-c").unwrap();
     assert!(
         live_cat.resolve_for_org("org-c", &Profile::Custom("drifted-helper".into())).is_none(),
         "over-ceiling stored profile must fail closed at resolution time"
@@ -298,6 +298,264 @@ async fn non_default_org_ceiling_enforced_at_commit_and_resolution_time() {
         live_cat.resolve_for_org("org-c", &Profile::Custom("triage-dev".into())).is_some(),
         "valid sibling profile in same org must stay resolvable"
     );
+}
+
+#[tokio::test]
+async fn broken_override_corrupt_row_children_db_error_and_bound_session_all_fail_closed() {
+    let (hub, reg) = test_hub();
+    let (alice, bob) = seed_org_with_two_owners(&hub, "org-fc", &["developer", "reviewer", "public"]);
+    let now = ua_core::time::now();
+
+    // 1. Seed a valid child extending `developer` and a valid child extending `reviewer`,
+    //    plus a valid narrower custom profile `narrow-bound` that an agent activates.
+    approve_and_retry(
+        &hub,
+        &reg,
+        &alice,
+        &bob,
+        "profile_definition_put",
+        json!({
+            "name": "child-of-dev",
+            "definition": { "extends": "developer", "deny_tools": ["fs_write"] }
+        }),
+    )
+    .await;
+    approve_and_retry(
+        &hub,
+        &reg,
+        &alice,
+        &bob,
+        "profile_definition_put",
+        json!({
+            "name": "child-of-rev",
+            "definition": { "extends": "reviewer", "deny_tools": ["web_search"] }
+        }),
+    )
+    .await;
+    approve_and_retry(
+        &hub,
+        &reg,
+        &alice,
+        &bob,
+        "profile_definition_put",
+        json!({
+            "name": "narrow-bound",
+            "definition": { "mode": "allow_list", "allow_tools": ["task_list", "profile_status"] }
+        }),
+    )
+    .await;
+
+    // Bind an agent session to `narrow-bound`.
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO session_profiles (org_id, identity, session_key, profile, updated_at) \
+                 VALUES ('org-fc', 'worker-1', 'sess-1', 'narrow-bound', ?1)",
+                params![now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Now break (a) `developer` with a narrowed override referencing an unknown tool,
+    // (b) `reviewer` with a corrupt JSON row (valid JSON object, invalid ProfileDef shape),
+    // and (c) `narrow-bound` with an unknown tool.
+    let bad_dev_json =
+        r#"{"deny_tools":["fs_write"],"allow_tools":["removed_tool_v2"],"extends":"developer"}"#;
+    let bad_dev_sha = ua_store::evidence_bundle::sha256_hex(bad_dev_json.as_bytes());
+    let corrupt_rev_json = r#"{"unknown_field_that_fails_serde":true}"#;
+    let corrupt_rev_sha = ua_store::evidence_bundle::sha256_hex(corrupt_rev_json.as_bytes());
+    let bad_bound_json = r#"{"mode":"allow_list","allow_tools":["removed_tool_v2"]}"#;
+    let bad_bound_sha = ua_store::evidence_bundle::sha256_hex(bad_bound_json.as_bytes());
+    hub.db()
+        .write(|tx| {
+            for (name, body, sha) in [
+                ("developer", bad_dev_json, bad_dev_sha),
+                ("reviewer", corrupt_rev_json, corrupt_rev_sha),
+                ("narrow-bound", bad_bound_json, bad_bound_sha),
+            ] {
+                tx.execute(
+                    "INSERT INTO org_profiles (org_id, name, version, definition_json, definition_sha256, \
+                     updated_by, updated_by_kind, updated_by_id, updated_at) \
+                     VALUES ('org-fc', ?1, 9, ?2, ?3, 'alice', 'user', 'usr_org-fc_owner1', ?4) \
+                     ON CONFLICT(org_id, name) DO UPDATE SET version = 9, definition_json = excluded.definition_json, \
+                     definition_sha256 = excluded.definition_sha256",
+                    params![name, body, sha, now],
+                )?;
+                tx.execute(
+                    "INSERT INTO org_profile_revisions (org_id, name, version, action, prev_sha256, \
+                     definition_json, definition_sha256, actor_kind, actor_id, actor_label, approval_id, created_at) \
+                     VALUES ('org-fc', ?1, 9, 'update', NULL, ?2, ?3, 'user', 'usr_org-fc_owner1', 'alice', 1, ?4)",
+                    params![name, body, sha, now],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    hub.invalidate_org_profile_cache("org-fc");
+
+    let cat = hub.org_profile_catalog("org-fc").unwrap();
+    // Broken built-in override + child MUST be absent and denied (never widen back to built-in!).
+    assert!(cat.resolve_for_org("org-fc", &Profile::Developer).is_none());
+    assert!(cat.resolve_for_org("org-fc", &Profile::Custom("child-of-dev".into())).is_none());
+    // Corrupt built-in override + child MUST be absent and denied!
+    assert!(cat.resolve_for_org("org-fc", &Profile::Reviewer).is_none());
+    assert!(cat.resolve_for_org("org-fc", &Profile::Custom("child-of-rev".into())).is_none());
+    // Unrelated valid built-in (`public`) and reserved `coordinator` (for org_owner repair) stay usable!
+    assert!(cat.resolve_for_org("org-fc", &Profile::Public).is_some());
+    assert!(cat.resolve_for_org("org-fc", &Profile::Coordinator).is_some());
+
+    // Bound session whose custom profile broke MUST NOT fall back to wider default (`developer`).
+    let bound_p =
+        ua_tools::sessions::resolve_profile_for_async(&hub, "org-fc", "worker-1", None, Some("sess-1")).await;
+    assert_eq!(bound_p, Profile::Custom("narrow-bound".into()));
+    let bound_caller = Caller {
+        label: "worker-1".into(),
+        kind: ActorKind::Agent,
+        profile: bound_p,
+        enforce_profile: true,
+        session_key: Some("sess-1".into()),
+        transport: Transport::Http,
+        org_id: "org-fc".into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    assert!(!hub.allows_tool(&bound_caller, "task_list"), "broken bound profile must deny");
+
+    // DB read error MUST fail closed (never fall back to base catalog).
+    let (broken_hub, broken_reg) = test_hub();
+    broken_hub
+        .db()
+        .write(|tx| {
+            tx.execute_batch(
+                "DROP TABLE org_profiles; \
+                 CREATE TABLE org_profiles (broken_col INTEGER);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    broken_hub.invalidate_org_profile_cache(DEFAULT_ORG);
+    assert!(
+        broken_hub.org_profile_catalog(DEFAULT_ORG).is_err(),
+        "DB read error must return Err, never fall back to base catalog"
+    );
+    let dev_caller = Caller {
+        label: "dev-1".into(),
+        kind: ActorKind::Agent,
+        profile: Profile::Developer,
+        enforce_profile: true,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    assert!(!broken_hub.allows_tool(&dev_caller, "task_list"));
+    let denied = broken_reg.call(&broken_hub, &dev_caller, "task_list", json!({})).await.unwrap_err();
+    assert_eq!(denied.reason_code(), Some("profile_denied"), "{denied:?}");
+}
+
+#[tokio::test]
+async fn approval_diff_shows_widening_tools_and_override_delete_works_with_diff() {
+    let (hub, reg) = test_hub();
+    let (alice, bob) = seed_org_with_two_owners(&hub, "org-diff", &["developer", "reviewer", "public"]);
+
+    // 1. Create `scoped-dev` with only `task_list`.
+    let v1 = approve_and_retry(
+        &hub,
+        &reg,
+        &alice,
+        &bob,
+        "profile_definition_put",
+        json!({
+            "name": "scoped-dev",
+            "definition": { "mode": "allow_list", "allow_tools": ["task_list"] }
+        }),
+    )
+    .await;
+    let v1_sha = v1["profile"]["definition_sha256"].as_str().unwrap().to_string();
+
+    // 2. Widening put adds `task_claim`: bound payload carries definition and display diff names `task_claim`.
+    let widen_args = json!({
+        "name": "scoped-dev",
+        "expected_sha256": v1_sha,
+        "definition": { "mode": "allow_list", "allow_tools": ["task_list", "task_claim"] }
+    });
+    let err = reg.call(&hub, &alice, "profile_definition_put", widen_args.clone()).await.unwrap_err();
+    let UaError::ApprovalRequired { approval_id: widen_aid, .. } = err else {
+        panic!("expected ApprovalRequired, got {err:?}");
+    };
+    let row = hub.db().read(|c| ua_tools::approvals::get(c, "org-diff", widen_aid)).unwrap();
+    assert!(row.payload.get("definition").is_some(), "bound payload must carry canonical definition");
+    let display = row.display.expect("display must be populated");
+    let added = display["diff"]["tools_added"].as_array().unwrap();
+    assert!(
+        added.iter().any(|t| t == "task_claim"),
+        "widening approval diff must name added tool `task_claim`: {display}"
+    );
+    reg.call(&hub, &bob, "approval_resolve", json!({ "id": widen_aid, "decision": "approve" }))
+        .await
+        .unwrap();
+    reg.call(&hub, &alice, "profile_definition_put", widen_args).await.unwrap();
+
+    // 3. Narrow built-in `developer` (denying `fs_write`) even while `developer` is in allowed_profiles,
+    //    then delete the override -> must NOT fail with `profile_in_use`, and approval diff must show
+    //    `fs_write` in `tools_added` because reverting to built-in `developer` widens access!
+    approve_and_retry(
+        &hub,
+        &reg,
+        &alice,
+        &bob,
+        "profile_definition_put",
+        json!({
+            "name": "developer",
+            "definition": { "extends": "developer", "deny_tools": ["fs_write"] }
+        }),
+    )
+    .await;
+    let del_err = reg
+        .call(&hub, &alice, "profile_definition_delete", json!({ "name": "developer" }))
+        .await
+        .unwrap_err();
+    let UaError::ApprovalRequired { approval_id: del_aid, .. } = del_err else {
+        panic!("deleting a built-in override must park approval (not profile_in_use): {del_err:?}");
+    };
+    let del_row = hub.db().read(|c| ua_tools::approvals::get(c, "org-diff", del_aid)).unwrap();
+    let del_disp = del_row.display.expect("delete display must be populated");
+    let del_added = del_disp["diff"]["tools_added"].as_array().unwrap();
+    assert!(
+        del_added.iter().any(|t| t == "fs_write"),
+        "deleting a narrowing built-in override must show re-added tool `fs_write`: {del_disp}"
+    );
+    reg.call(&hub, &bob, "approval_resolve", json!({ "id": del_aid, "decision": "approve" })).await.unwrap();
+    let deleted =
+        reg.call(&hub, &alice, "profile_definition_delete", json!({ "name": "developer" })).await.unwrap();
+    assert_eq!(deleted["status"], "deleted");
+}
+
+#[tokio::test]
+async fn nested_db_caller_check_agent_capability_does_not_deadlock_on_in_memory_db() {
+    let mut cfg = Config::for_home(std::env::temp_dir());
+    cfg.profiles.insert("cap-agent".into(), "developer".into());
+    let (hub, reg) = test_hub_with_cfg(cfg);
+    let owner = default_human(&hub, "hub-owner");
+    let task = reg
+        .call(
+            &hub,
+            &owner,
+            "task_add",
+            json!({ "title": "cap-check-task", "notes": "[requires: task_list]" }),
+        )
+        .await
+        .unwrap();
+    let tid = task["id"].as_i64().unwrap();
+    // `check_agent_capability` runs inside `db.read_async` on an in-memory DB:
+    // calling `org_profile_catalog_on_conn` on the held connection must not deadlock.
+    let res = reg
+        .call(&hub, &owner, "check_agent_capability", json!({ "task_id": tid, "agent_label": "cap-agent" }))
+        .await
+        .unwrap();
+    assert_eq!(res["capable"], json!(true), "{res}");
 }
 
 #[tokio::test]

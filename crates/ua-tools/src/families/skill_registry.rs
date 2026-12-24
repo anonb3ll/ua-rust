@@ -506,7 +506,7 @@ fn check_target_type(raw: Option<&str>) -> UaResult<&'static str> {
 /// organization-defined profile in `org`).
 fn profile_target(hub: &Hub, org: &str, raw: &str) -> UaResult<String> {
     let trimmed = raw.trim();
-    if let Some(resolved) = hub.org_profile_catalog(org).resolve_name_for_org(org, trimmed) {
+    if let Some(resolved) = hub.org_profile_catalog(org)?.resolve_name_for_org(org, trimmed) {
         return Ok(resolved.id.as_str().to_string());
     }
     let names: Vec<&str> = Profile::ALL.iter().map(|p| p.as_str()).collect();

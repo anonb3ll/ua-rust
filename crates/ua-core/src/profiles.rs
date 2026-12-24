@@ -762,6 +762,137 @@ impl ResolvedProfile {
             constraints,
         }
     }
+
+    /// Semantic diff between `before` and `after` effective profiles for
+    /// human approval review (`ApprovalRow::display`): exact tools added/removed,
+    /// per-manager actions added/removed, and declarative constraint changes.
+    pub fn diff(before: Option<&ResolvedProfile>, after: Option<&ResolvedProfile>) -> ProfileDiff {
+        let empty_tools = BTreeSet::new();
+        let empty_actions = BTreeMap::new();
+        let b_tools = before.map(|p| &p.effective_tools).unwrap_or(&empty_tools);
+        let a_tools = after.map(|p| &p.effective_tools).unwrap_or(&empty_tools);
+        let tools_added: Vec<String> = a_tools.difference(b_tools).cloned().collect();
+        let tools_removed: Vec<String> = b_tools.difference(a_tools).cloned().collect();
+
+        let b_mgrs = before.map(|p| &p.manager_actions).unwrap_or(&empty_actions);
+        let a_mgrs = after.map(|p| &p.manager_actions).unwrap_or(&empty_actions);
+        let mut all_mgrs: BTreeSet<&String> = BTreeSet::new();
+        all_mgrs.extend(b_mgrs.keys());
+        all_mgrs.extend(a_mgrs.keys());
+        let mut actions_added: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut actions_removed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for mgr in all_mgrs {
+            let b_acts = b_mgrs.get(mgr).unwrap_or(&empty_tools);
+            let a_acts = a_mgrs.get(mgr).unwrap_or(&empty_tools);
+            let add: Vec<String> = a_acts.difference(b_acts).cloned().collect();
+            let rem: Vec<String> = b_acts.difference(a_acts).cloned().collect();
+            if !add.is_empty() {
+                actions_added.insert(mgr.clone(), add);
+            }
+            if !rem.is_empty() {
+                actions_removed.insert(mgr.clone(), rem);
+            }
+        }
+
+        let mut constraint_changes = Vec::new();
+        match (before, after) {
+            (Some(b), Some(a)) => {
+                if b.constraints.vault_write_scope != a.constraints.vault_write_scope {
+                    constraint_changes.push(ConstraintDiff {
+                        field: "vault_write_scope".into(),
+                        before: Some(format!("{:?}", b.constraints.vault_write_scope)),
+                        after: Some(format!("{:?}", a.constraints.vault_write_scope)),
+                    });
+                }
+                if b.constraints.vault_ingest_mark != a.constraints.vault_ingest_mark {
+                    constraint_changes.push(ConstraintDiff {
+                        field: "vault_ingest_mark".into(),
+                        before: Some(b.constraints.vault_ingest_mark.to_string()),
+                        after: Some(a.constraints.vault_ingest_mark.to_string()),
+                    });
+                }
+                if b.constraints.task_edit_other_claims != a.constraints.task_edit_other_claims {
+                    constraint_changes.push(ConstraintDiff {
+                        field: "task_edit_other_claims".into(),
+                        before: Some(b.constraints.task_edit_other_claims.to_string()),
+                        after: Some(a.constraints.task_edit_other_claims.to_string()),
+                    });
+                }
+                if b.constraints.read_only_only != a.constraints.read_only_only {
+                    constraint_changes.push(ConstraintDiff {
+                        field: "read_only_only".into(),
+                        before: Some(b.constraints.read_only_only.to_string()),
+                        after: Some(a.constraints.read_only_only.to_string()),
+                    });
+                }
+            }
+            (None, Some(a)) => {
+                constraint_changes.push(ConstraintDiff {
+                    field: "vault_write_scope".into(),
+                    before: None,
+                    after: Some(format!("{:?}", a.constraints.vault_write_scope)),
+                });
+                constraint_changes.push(ConstraintDiff {
+                    field: "vault_ingest_mark".into(),
+                    before: None,
+                    after: Some(a.constraints.vault_ingest_mark.to_string()),
+                });
+                constraint_changes.push(ConstraintDiff {
+                    field: "task_edit_other_claims".into(),
+                    before: None,
+                    after: Some(a.constraints.task_edit_other_claims.to_string()),
+                });
+                constraint_changes.push(ConstraintDiff {
+                    field: "read_only_only".into(),
+                    before: None,
+                    after: Some(a.constraints.read_only_only.to_string()),
+                });
+            }
+            (Some(b), None) => {
+                constraint_changes.push(ConstraintDiff {
+                    field: "vault_write_scope".into(),
+                    before: Some(format!("{:?}", b.constraints.vault_write_scope)),
+                    after: None,
+                });
+                constraint_changes.push(ConstraintDiff {
+                    field: "vault_ingest_mark".into(),
+                    before: Some(b.constraints.vault_ingest_mark.to_string()),
+                    after: None,
+                });
+                constraint_changes.push(ConstraintDiff {
+                    field: "task_edit_other_claims".into(),
+                    before: Some(b.constraints.task_edit_other_claims.to_string()),
+                    after: None,
+                });
+                constraint_changes.push(ConstraintDiff {
+                    field: "read_only_only".into(),
+                    before: Some(b.constraints.read_only_only.to_string()),
+                    after: None,
+                });
+            }
+            (None, None) => {}
+        }
+
+        ProfileDiff { tools_added, tools_removed, actions_added, actions_removed, constraint_changes }
+    }
+}
+
+/// One changed behavioral constraint in [`ProfileDiff`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConstraintDiff {
+    pub field: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+/// Semantic capability diff between two [`ResolvedProfile`] snapshots.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileDiff {
+    pub tools_added: Vec<String>,
+    pub tools_removed: Vec<String>,
+    pub actions_added: BTreeMap<String, Vec<String>>,
+    pub actions_removed: BTreeMap<String, Vec<String>>,
+    pub constraint_changes: Vec<ConstraintDiff>,
 }
 
 fn compile_builtin(p: &Profile, universe: &ToolUniverse) -> ResolvedProfile {
@@ -1079,6 +1210,11 @@ impl ProfileCatalog {
                     "org_profiles.{name}: {name:?} is reserved and cannot be defined or overridden in org_profiles"
                 ));
             }
+            if !is_default && name == "coordinator" {
+                return Err(format!(
+                    "org_profiles.{name}: non-default organizations cannot override 'coordinator' so org owners always retain a repair path"
+                ));
+            }
             if Profile::is_legacy_alias_name(name) {
                 return Err(format!(
                     "org_profiles.{name}: {name:?} is a reserved legacy alias and cannot be defined"
@@ -1128,19 +1264,21 @@ impl ProfileCatalog {
     /// Build a live runtime [`ProfileCatalog`] scoped to `org_id` by
     /// overlaying `org_defs`.
     ///
-    /// If a stored organization profile no longer validates or (for a
-    /// non-default organization) exceeds [`Self::non_default_org_ceiling`]
-    /// after a hub upgrade narrows a built-in, that profile fails closed (is
-    /// omitted from the runtime catalog for custom slugs, or reverts to the
-    /// built-in only when the built-in itself stays within the ceiling) while
-    /// all other valid profiles remain usable.
+    /// **Fail-closed on any broken or corrupt override:** if a stored
+    /// `org_profiles` row is unparseable (`corrupt_names`), fails validation,
+    /// exceeds [`Self::non_default_org_ceiling`] after a built-in narrows, or
+    /// transitively `extends` such a profile, that profile name is **removed**
+    /// from the runtime catalog (even when it shadows a built-in or
+    /// `config.toml` profile!) so access can never silently widen back to the
+    /// built-in default. Unrelated valid profiles remain usable.
     pub fn with_org_overlay(
         &self,
         org_id: &str,
         org_defs: &BTreeMap<String, ProfileDef>,
+        corrupt_names: &BTreeSet<String>,
         allowed_profiles: &[String],
     ) -> ProfileCatalog {
-        if org_defs.is_empty() {
+        if org_defs.is_empty() && corrupt_names.is_empty() {
             return ProfileCatalog {
                 universe: self.universe.clone(),
                 builtins: self.builtins.clone(),
@@ -1153,7 +1291,9 @@ impl ProfileCatalog {
                 },
             };
         }
-        if let Ok(profiles) = self.validate_org_definitions(org_id, org_defs, allowed_profiles) {
+        if corrupt_names.is_empty()
+            && let Ok(profiles) = self.validate_org_definitions(org_id, org_defs, allowed_profiles)
+        {
             return ProfileCatalog {
                 universe: self.universe.clone(),
                 builtins: self.builtins.clone(),
@@ -1162,16 +1302,24 @@ impl ProfileCatalog {
                 profiles,
             };
         }
-        // Fail-closed per-profile fallback: compile each org definition
-        // independently (with its transitive ancestors) so one stale or
-        // narrowed profile never breaks unrelated profiles in the org.
+        // Fail-closed per-profile fallback: any name with a corrupt or invalid
+        // org_profiles row (and any profile extending it) is removed outright
+        // from `profiles`, even when it shares a built-in or config.toml name.
         let is_default = org_id == crate::DEFAULT_ORG;
         let mut profiles = if is_default { self.profiles.clone() } else { self.builtins.clone() };
+        for bad in corrupt_names {
+            profiles.remove(bad);
+        }
         let ceiling = (!is_default).then(|| self.non_default_org_ceiling(allowed_profiles));
         for name in org_defs.keys() {
+            if corrupt_names.contains(name) {
+                profiles.remove(name);
+                continue;
+            }
             let mut subset = BTreeMap::new();
             let mut cur = name.as_str();
             let mut depth = 0usize;
+            let mut hits_corrupt = false;
             while let Some(def) = org_defs.get(cur) {
                 subset.insert(cur.to_string(), def.clone());
                 depth += 1;
@@ -1179,16 +1327,23 @@ impl ProfileCatalog {
                     break;
                 }
                 match def.extends.as_deref() {
+                    Some(parent) if corrupt_names.contains(parent) => {
+                        hits_corrupt = true;
+                        break;
+                    }
                     Some(parent) if parent != cur && org_defs.contains_key(parent) => cur = parent,
                     _ => break,
                 }
             }
-            if let Ok(sub_profiles) = self.validate_org_definitions(org_id, &subset, allowed_profiles)
+            if !hits_corrupt
+                && let Ok(sub_profiles) = self.validate_org_definitions(org_id, &subset, allowed_profiles)
                 && let Some(prof) = sub_profiles.get(name)
                 && ceiling.as_ref().is_none_or(|c| prof.is_subset_of(c, &self.universe))
             {
                 profiles.insert(name.clone(), prof.clone());
-            } else if !self.builtins.contains_key(name) {
+            } else {
+                // Remove unconditionally so a broken override of a built-in or
+                // config.toml profile NEVER silently falls back to the wider base.
                 profiles.remove(name);
             }
         }

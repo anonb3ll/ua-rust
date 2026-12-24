@@ -105,8 +105,12 @@ fn known_label(c: &Connection, cfg: &Config, org: &str, label: &str) -> UaResult
 }
 
 /// What one agent in organization `org` may call: `None` when its profile is unrestricted.
-fn allowed_tools(hub: &Hub, reg: &Registry, org: &str, id: &Profile) -> Option<BTreeSet<String>> {
-    let catalog = hub.org_profile_catalog(org);
+fn allowed_tools(
+    catalog: &ua_core::ProfileCatalog,
+    reg: &Registry,
+    org: &str,
+    id: &Profile,
+) -> Option<BTreeSet<String>> {
     let Some(resolved) = catalog.resolve_for_org(org, id) else {
         return Some(BTreeSet::new());
     };
@@ -134,8 +138,9 @@ fn check(c: &Connection, hub: &Hub, reg: &Registry, org: &str, task_id: i64, age
     let required = required_tools(notes.as_deref().unwrap_or(""));
     let registered: BTreeSet<String> = reg.all().map(|t| t.name.to_string()).collect();
     let unknown: Vec<&String> = required.iter().filter(|t| !registered.contains(*t)).collect();
-    let profile = crate::sessions::default_profile(hub, org, agent);
-    let allowed = allowed_tools(hub, reg, org, &profile);
+    let catalog = hub.org_profile_catalog_on_conn(c, org)?;
+    let profile = crate::sessions::default_profile_with_catalog(hub.cfg(), &catalog, org, agent);
+    let allowed = allowed_tools(&catalog, reg, org, &profile);
     let missing: Vec<&String> = match &allowed {
         None => Vec::new(),
         Some(a) => required.iter().filter(|t| registered.contains(*t) && !a.contains(*t)).collect(),

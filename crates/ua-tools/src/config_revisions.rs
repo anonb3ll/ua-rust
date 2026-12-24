@@ -909,7 +909,7 @@ fn commit_plan(
 
 async fn commit(ctx: &ToolCtx, kind: &'static str, document: Value) -> UaResult<Value> {
     let cfg = ctx.hub.cfg().clone();
-    let catalog = ctx.hub.org_profile_catalog(ua_core::DEFAULT_ORG);
+    let catalog = ctx.hub.org_profile_catalog_async(ua_core::DEFAULT_ORG).await?;
     let (cfg2, doc2) = (cfg.clone(), document.clone());
     let plan = blocking(move || commit_plan(&cfg2, &catalog, kind, &doc2)).await?;
     let Some(text) = plan else {
@@ -1003,7 +1003,7 @@ async fn rollback(ctx: &ToolCtx, kind: &'static str, revision: i64) -> UaResult<
     let c = ctx.clone();
     let prepared = blocking(move || {
         let cfg = c.hub.cfg().clone();
-        let catalog = c.hub.org_profile_catalog(ua_core::DEFAULT_ORG);
+        let catalog = c.hub.org_profile_catalog(ua_core::DEFAULT_ORG)?;
         let rows = c.hub.db().read(|conn| load_rows(conn, kind))?;
         let target = find(&rows, kind, revision)?;
         target.verified(kind)?;

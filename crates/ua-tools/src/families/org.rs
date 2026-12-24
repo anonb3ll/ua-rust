@@ -362,13 +362,13 @@ async fn settings_update(ctx: ToolCtx, args: SettingsUpdateArgs) -> UaResult<Val
             if let Some(ref raw_allowed) = requested_allowed {
                 let new_allowed = ua_org::validate_allowed_profiles(raw_allowed)?;
                 let old_allowed = ua_store::org::OrgRead::allowed_profiles(&mut SqliteOrg::new(tx), &org)?;
-                let org_defs = ua_store::profiles::load_org_defs_map(tx, &org)?;
+                let loaded_defs = ua_store::profiles::load_org_defs(tx, &org)?;
                 let is_default = org == ua_core::DEFAULT_ORG;
                 for name in &new_allowed {
                     let parsed = ua_core::Profile::parse_org_assignable_id(name)
                         .map_err(ua_core::UaError::invalid)?;
                     if !parsed.is_builtin() {
-                        let exists = org_defs.contains_key(name)
+                        let exists = loaded_defs.defs.contains_key(name)
                             || (is_default && hub.profile_catalog().config_defs().contains_key(name));
                         if !exists {
                             return Err(ua_core::UaError::invalid(format!(
@@ -391,9 +391,9 @@ async fn settings_update(ctx: ToolCtx, args: SettingsUpdateArgs) -> UaResult<Val
                         }
                     }
                 }
-                if !is_default && !org_defs.is_empty() {
+                if !is_default && !loaded_defs.defs.is_empty() {
                     hub.profile_catalog()
-                        .validate_org_definitions(&org, &org_defs, &new_allowed)
+                        .validate_org_definitions(&org, &loaded_defs.defs, &new_allowed)
                         .map_err(|e| {
                             ua_core::UaError::conflict_code(
                                 "profile_ceiling_violation",

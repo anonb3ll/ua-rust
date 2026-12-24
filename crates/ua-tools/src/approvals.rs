@@ -1075,7 +1075,7 @@ pub struct ApprovalRow {
 }
 
 /// Display-only detail for a pending approval ([`ApprovalRow::display`]).
-fn display(c: &rusqlite::Connection, row: &ApprovalRow) -> UaResult<Option<Value>> {
+fn display(c: &rusqlite::Connection, cfg: Option<&Config>, row: &ApprovalRow) -> UaResult<Option<Value>> {
     if row.tool == crate::families::harness_config::APPLY_TOOL {
         return crate::families::harness_config::approval_display(c, &row.org_id, row.id, &row.payload);
     }
@@ -1083,7 +1083,7 @@ fn display(c: &rusqlite::Connection, row: &ApprovalRow) -> UaResult<Option<Value
         return crate::families::skill_registry::approval_display(c, &row.org_id, &row.payload);
     }
     if crate::families::profiles::is_profile_definition_write_tool(&row.tool) {
-        return crate::families::profiles::approval_display(c, &row.org_id, &row.payload);
+        return crate::families::profiles::approval_display(c, cfg, &row.org_id, &row.payload);
     }
     Ok(None)
 }
@@ -1124,7 +1124,7 @@ pub fn get(conn: &rusqlite::Connection, org: &str, id: i64) -> UaResult<Approval
         .query_row("SELECT * FROM approvals WHERE org_id = ?1 AND id = ?2", params![org, id], row_to_approval)
         .optional()?
         .ok_or_else(|| UaError::not_found(format!("approval {id}")))?;
-    row.display = display(conn, &row)?;
+    row.display = display(conn, None, &row)?;
     Ok(row)
 }
 
@@ -1215,7 +1215,7 @@ fn list_pending(ctx: &ToolCtx, args: PendingArgs) -> UaResult<Value> {
             .query_map(params![tool_filter, limit as i64, org], row_to_approval)?
             .collect::<Result<_, _>>()?;
         for a in &mut pending {
-            a.display = display(c, a)?;
+            a.display = display(c, Some(&cfg), a)?;
         }
         let mut stmt = c.prepare(
             "SELECT * FROM approvals WHERE org_id = ?3 AND status = 'approved' AND (?1 IS NULL OR tool = ?1) \
