@@ -1,6 +1,6 @@
-# User-defined session profiles (design — #2743)
+# User-defined session profiles (#2743)
 
-**Status:** Design note (no code changes yet; implementation touches authorization surfaces and requires explicit owner scope approval before coding).
+**Status:** Slices 1 and 2 have landed (`[profile_definitions.<name>]` in `config.toml`, `ProfileCatalog`, declarative constraints/actions, tenant-scoped `org_profiles` / `org_profile_revisions`, `profile_definition_{list,get,put,delete,rollback}`, and `orgs.allowed_profiles`). Slice 3 (Control Center profile management UI and remaining follow-ups on `#2743` / `#3259`) is not yet built.
 
 ## 1. Problem and goal
 
