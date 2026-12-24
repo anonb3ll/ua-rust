@@ -299,26 +299,18 @@ impl Hub {
         conn: &rusqlite::Connection,
         org_id: &str,
     ) -> ua_core::UaResult<Arc<ua_core::ProfileCatalog>> {
-        let version_key = match ua_store::profiles::org_profile_cache_version(conn, org_id) {
-            Ok(k) => k,
-            Err(err) => {
-                tracing::error!(org_id = org_id, error = %err, "failed to read org profile cache version; failing closed");
-                return Err(err);
-            }
-        };
+        let version_key = ua_store::profiles::org_profile_cache_version(conn, org_id).inspect_err(|err| {
+            tracing::error!(org_id = org_id, error = %err, "failed to read org profile cache version; failing closed");
+        })?;
         if let Ok(cache) = self.inner.org_profiles_cache.read()
             && let Some((cached_key, cached_cat)) = cache.get(org_id)
             && *cached_key == version_key
         {
             return Ok(Arc::clone(cached_cat));
         }
-        let loaded = match ua_store::profiles::load_org_defs(conn, org_id) {
-            Ok(d) => d,
-            Err(err) => {
-                tracing::error!(org_id = org_id, error = %err, "failed to load org_profiles; failing closed");
-                return Err(err);
-            }
-        };
+        let loaded = ua_store::profiles::load_org_defs(conn, org_id).inspect_err(|err| {
+            tracing::error!(org_id = org_id, error = %err, "failed to load org_profiles; failing closed");
+        })?;
         let allowed: Vec<String> = serde_json::from_str(&version_key.1).unwrap_or_default();
         let (overlay, joint_err) =
             self.inner.profiles.with_org_overlay_checked(org_id, &loaded.defs, &loaded.corrupt, &allowed);
@@ -343,13 +335,9 @@ impl Hub {
     /// Never call inside an active `db.read` / `db.write` closure; use
     /// [`Self::org_profile_catalog_on_conn`] instead.
     pub fn org_profile_catalog(&self, org_id: &str) -> ua_core::UaResult<Arc<ua_core::ProfileCatalog>> {
-        match self.inner.db.read(|c| self.org_profile_catalog_on_conn(c, org_id)) {
-            Ok(cat) => Ok(cat),
-            Err(err) => {
-                tracing::error!(org_id = org_id, error = %err, "failed to read org_profile_catalog; failing closed");
-                Err(err)
-            }
-        }
+        self.inner.db.read(|c| self.org_profile_catalog_on_conn(c, org_id)).inspect_err(|err| {
+            tracing::error!(org_id = org_id, error = %err, "failed to read org_profile_catalog; failing closed");
+        })
     }
 
     /// Async counterpart of [`Self::org_profile_catalog`] that runs the SQLite
@@ -360,13 +348,13 @@ impl Hub {
     ) -> ua_core::UaResult<Arc<ua_core::ProfileCatalog>> {
         let hub = self.clone();
         let org = org_id.to_string();
-        match self.inner.db.read_async(move |c| hub.org_profile_catalog_on_conn(c, &org)).await {
-            Ok(cat) => Ok(cat),
-            Err(err) => {
+        self.inner
+            .db
+            .read_async(move |c| hub.org_profile_catalog_on_conn(c, &org))
+            .await
+            .inspect_err(|err| {
                 tracing::error!(org_id = org_id, error = %err, "failed to read org_profile_catalog_async; failing closed");
-                Err(err)
-            }
-        }
+            })
     }
 
     /// Evict the cached compiled profile catalog for `org_id`.

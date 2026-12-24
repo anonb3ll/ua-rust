@@ -554,7 +554,8 @@ pub fn resolve_effective_with_catalog(
 /// intersection when an activated profile and overlay are incomparable subsets
 /// of the identity's default). Fails closed if the org catalog cannot be loaded.
 pub fn resolve_effective(hub: &Hub, caller: &Caller) -> EffectiveProfile {
-    let catalog = match hub.org_profile_catalog(&caller.org_id) {
+    let catalog_res = hub.org_profile_catalog(&caller.org_id);
+    let catalog = match catalog_res {
         Ok(c) => c,
         Err(err) => {
             return EffectiveProfile::UnknownProfile(format!(
@@ -1262,7 +1263,8 @@ impl Registry {
 
         // Load the organization's profile catalog once on the blocking pool so
         // this admission uses one consistent snapshot with zero async-worker blocking.
-        let org_catalog = match hub.org_profile_catalog_async(&caller.org_id).await {
+        let catalog_res = hub.org_profile_catalog_async(&caller.org_id).await;
+        let org_catalog = match catalog_res {
             Ok(c) => c,
             Err(e) => {
                 if let Some(span) = span {

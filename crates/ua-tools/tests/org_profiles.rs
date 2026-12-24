@@ -596,8 +596,8 @@ async fn two_broken_profiles_can_be_repaired_individually_by_put_rollback_and_de
                 params![broken_json, broken_sha],
             )?;
             tx.execute(
-                "INSERT INTO org_profiles (org_id, name, version, definition_json, definition_sha256, updated_by, updated_at) \
-                 VALUES ('org-repair', 'reviewer', 1, ?1, ?2, 'seed', ?3)",
+                "INSERT INTO org_profiles (org_id, name, version, definition_json, definition_sha256, updated_by, updated_by_kind, updated_at) \
+                 VALUES ('org-repair', 'reviewer', 1, ?1, ?2, 'seed', 'system', ?3)",
                 params![broken_json, broken_sha, now],
             )?;
             Ok(())

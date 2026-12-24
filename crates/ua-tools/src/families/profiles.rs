@@ -605,11 +605,11 @@ async fn put(ctx: ToolCtx, args: PutArgs) -> UaResult<Value> {
                 "definition_sha256": def_sha,
                 "definition": canon_def_val,
             });
-            let approval_id =
-                match gate_profile_write(tx, hub_for_tx.cfg(), &caller, PUT_TOOL, &bound_payload)? {
-                    Ok(id) => id,
-                    Err(pending_or_denied) => return Ok(Err(pending_or_denied)),
-                };
+            let gated = gate_profile_write(tx, hub_for_tx.cfg(), &caller, PUT_TOOL, &bound_payload)?;
+            let approval_id = match gated {
+                Ok(id) => id,
+                Err(pending_or_denied) => return Ok(Err(pending_or_denied)),
+            };
 
             let (row, rev) = put_org_profile(
                 tx,
@@ -703,11 +703,11 @@ async fn delete(ctx: ToolCtx, args: DeleteArgs) -> UaResult<Value> {
                 "prev_sha256": existing.definition_sha256,
                 "definition_sha256": Value::Null,
             });
-            let approval_id =
-                match gate_profile_write(tx, hub_for_tx.cfg(), &caller, DELETE_TOOL, &bound_payload)? {
-                    Ok(id) => id,
-                    Err(pending_or_denied) => return Ok(Err(pending_or_denied)),
-                };
+            let gated = gate_profile_write(tx, hub_for_tx.cfg(), &caller, DELETE_TOOL, &bound_payload)?;
+            let approval_id = match gated {
+                Ok(id) => id,
+                Err(pending_or_denied) => return Ok(Err(pending_or_denied)),
+            };
 
             let rev = delete_org_profile(
                 tx,
@@ -799,11 +799,12 @@ async fn rollback(ctx: ToolCtx, args: RollbackArgs) -> UaResult<Value> {
                 "definition_sha256": target_sha,
                 "definition": target_def_val,
             });
-            let approval_id =
-                match gate_profile_write(tx, hub_for_tx.cfg(), &caller, ROLLBACK_TOOL, &bound_payload)? {
-                    Ok(id) => id,
-                    Err(pending_or_denied) => return Ok(Err(pending_or_denied)),
-                };
+            let gated =
+                gate_profile_write(tx, hub_for_tx.cfg(), &caller, ROLLBACK_TOOL, &bound_payload)?;
+            let approval_id = match gated {
+                Ok(id) => id,
+                Err(pending_or_denied) => return Ok(Err(pending_or_denied)),
+            };
 
             let (row, rev) = rollback_org_profile(
                 tx,

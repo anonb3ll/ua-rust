@@ -83,10 +83,9 @@ pub fn default_profile(hub: &Hub, org: &str, label: &str) -> Profile {
     let Some(raw) = hub.cfg().profiles.get(label) else {
         return Profile::Developer;
     };
-    match hub.org_profile_catalog(org) {
-        Ok(catalog) => default_profile_with_catalog(hub.cfg(), &catalog, org, label),
-        Err(_) => Profile::Custom(raw.trim().to_string()),
-    }
+    hub.org_profile_catalog(org)
+        .map(|catalog| default_profile_with_catalog(hub.cfg(), &catalog, org, label))
+        .unwrap_or_else(|_| Profile::Custom(raw.trim().to_string()))
 }
 
 /// Pure in-memory counterpart of [`effective_profile`] using a preloaded
