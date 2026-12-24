@@ -234,6 +234,9 @@ const TENANT: &[&str] = &[
     // Steering halt/warn audit log (`steering.v2.actions`, task #3226 Slice 1):
     // org_id from birth, generated triggers from `organization.v1.steering_actions`.
     "steering_actions",
+    // Org-governed declarative metric definitions (`metrics.v1`, task #3123 Slice 3):
+    // org_id from birth, generated triggers from `organization.v1.metrics`.
+    "metric_definitions",
 ];
 
 /// Tenant tables that do not yet pass the tenant check. May only shrink.
@@ -1027,6 +1030,7 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         "workflow_step_attempts",
         "computation_receipts",
         "steering_actions",
+        "metric_definitions",
     ];
     let without_people = |l: Lists<'static>| -> Vec<String> {
         problems(&conn, &l)

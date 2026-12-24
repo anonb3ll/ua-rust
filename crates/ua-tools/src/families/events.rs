@@ -155,6 +155,8 @@ impl EventReader {
             org_id: self.org.clone(),
             unrestricted: self.unrestricted,
             own_caller: self.own.clone(),
+            cost_operator: false,
+            own_principal: None,
         }
     }
 

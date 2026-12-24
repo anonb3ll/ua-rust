@@ -352,18 +352,41 @@ fn verify_and_extract_scope(
         return None;
     }
     match receipt.scope_mode.as_str() {
-        "all" => Some(MetricScope { org_id: receipt.org_id.clone(), unrestricted: true, own_caller: None }),
-        "own_calls" | "own_principal" | "note_reader" => {
+        "all" => Some(MetricScope {
+            org_id: receipt.org_id.clone(),
+            unrestricted: true,
+            own_caller: None,
+            cost_operator: true,
+            own_principal: None,
+        }),
+        "own_calls" | "note_reader" => {
             let bound = scope_obj.get("caller").and_then(Value::as_str).filter(|s| !s.is_empty())?;
             Some(MetricScope {
                 org_id: receipt.org_id.clone(),
                 unrestricted: false,
                 own_caller: Some(bound.to_string()),
+                cost_operator: false,
+                own_principal: None,
             })
         }
-        "org_only" => {
-            Some(MetricScope { org_id: receipt.org_id.clone(), unrestricted: true, own_caller: None })
+        "own_principal" => {
+            let kind = scope_obj.get("principal_kind").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+            let id = scope_obj.get("principal_id").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+            Some(MetricScope {
+                org_id: receipt.org_id.clone(),
+                unrestricted: false,
+                own_caller: None,
+                cost_operator: false,
+                own_principal: Some((kind.to_string(), id.to_string())),
+            })
         }
+        "org_only" => Some(MetricScope {
+            org_id: receipt.org_id.clone(),
+            unrestricted: true,
+            own_caller: None,
+            cost_operator: false,
+            own_principal: None,
+        }),
         _ => None,
     }
 }

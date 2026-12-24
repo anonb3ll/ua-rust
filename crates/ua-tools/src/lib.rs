@@ -492,6 +492,10 @@ pub fn schema_parts() -> Vec<Part> {
     parts.push(ua_store::steering::DISPATCH_OUTPUT_ACTIVITY_SCHEMA.into());
     parts.push(ua_store::steering::ACTIONS_SCHEMA.into());
     parts.push(ua_store::steering::ACTIONS_TENANT_PART.into());
+    // Org-governed declarative metric definitions (`metrics.v1`,
+    // `organization.v1.metrics`, `docs/metrics.md` §8, task #3123 Slice 3).
+    parts.push(ua_store::metrics_store::METRICS_SCHEMA.into());
+    parts.push(ua_store::metrics_store::METRICS_TENANT_PART.into());
     parts
 }
 
