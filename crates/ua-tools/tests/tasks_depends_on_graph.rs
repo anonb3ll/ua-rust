@@ -7,7 +7,7 @@
 mod support;
 
 use serde_json::{Value, json};
-use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, Profile, UaError, identity::Transport};
+use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, PrincipalKind, Profile, UaError, identity::Transport};
 use ua_tools::{Hub, Registry, builtin_registry};
 
 const ORG_B: &str = "org-b";
@@ -28,6 +28,60 @@ fn agent(label: &str, org: &str) -> Caller {
 
 fn coordinator(label: &str, org: &str) -> Caller {
     Caller { profile: Profile::Coordinator, ..agent(label, org) }
+}
+
+fn seed_verified_agent(db: &ua_store::Db, label: &str, org: &str) -> Caller {
+    let id = ua_store::principals::mint_agent_id().to_string();
+    let now = ua_core::time::now();
+    db.write(|tx| {
+        tx.execute(
+            "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+             VALUES (?1, ?2, ?3, ?3, ?4)",
+            rusqlite::params![org, label, now, id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    Caller { principal_kind: Some(PrincipalKind::Agent), principal_id: Some(id), ..agent(label, org) }
+}
+
+fn seed_verified_node(db: &ua_store::Db, node: &str, org: &str) -> Caller {
+    let id = ua_store::principals::mint_node_id().to_string();
+    let now = ua_core::time::now();
+    db.write(|tx| {
+        tx.execute(
+            "INSERT INTO nodes (org_id, node, agent, registered_at, updated_at, node_id) \
+             VALUES (?1, ?2, ?2, ?3, ?3, ?4)",
+            rusqlite::params![org, node, now, id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    Caller { principal_kind: Some(PrincipalKind::Node), principal_id: Some(id), ..agent(node, org) }
+}
+
+fn seed_verified_member(db: &ua_store::Db, label: &str, org: &str) -> Caller {
+    let uid = ua_store::people::mint_user_id().to_string();
+    let now = ua_core::time::now();
+    db.write(|tx| {
+        tx.execute(
+            "INSERT INTO users (id, status, created_at) VALUES (?1, 'active', ?2)",
+            rusqlite::params![uid, now],
+        )?;
+        tx.execute(
+            "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+             VALUES (?1, ?2, ?3, 'member', 'system', ?4)",
+            rusqlite::params![org, uid, label, now],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    Caller {
+        kind: ActorKind::Person,
+        principal_kind: Some(PrincipalKind::User),
+        principal_id: Some(uid),
+        ..agent(label, org)
+    }
 }
 
 fn add_org(hub: &Hub, id: &str) {
@@ -376,9 +430,12 @@ async fn migration_copies_counts_records_skips_freezes_table_and_surfaces_in_doc
     let dir = tempfile::tempdir().unwrap();
     let cfg = Config::for_home(dir.path());
 
-    // Build a pre-C2a database (every schema part except `tasks.v3.depends_on_graph`).
-    let pre_c2a: Vec<ua_store::Part> =
-        ua_tools::schema_parts().into_iter().filter(|p| p.name != "tasks.v3.depends_on_graph").collect();
+    // Build a pre-C2a database (every schema part except `tasks.v3.depends_on_graph`
+    // and `tasks.v4.depends_on_graph_all_orgs`).
+    let pre_c2a: Vec<ua_store::Part> = ua_tools::schema_parts()
+        .into_iter()
+        .filter(|p| p.name != "tasks.v3.depends_on_graph" && p.name != "tasks.v4.depends_on_graph_all_orgs")
+        .collect();
     {
         let db = ua_store::Db::open(&cfg.db_path(), &pre_c2a).unwrap();
         db.write(|tx| {
@@ -440,6 +497,18 @@ async fn migration_copies_counts_records_skips_freezes_table_and_surfaces_in_doc
         // Zero foreign org text or labels in schema_procedures.
         assert!(!summary.to_string().contains("org-b"));
         assert!(!summary.to_string().contains("orgb-agent"));
+
+        let v4_summary = hub
+            .db()
+            .read(|c| Ok(ua_tools::families::tasks::depends_on_all_orgs_migration_summary(c)))
+            .unwrap()
+            .expect("v4 all-orgs migration summary recorded in schema_procedures");
+        assert_eq!(v4_summary["total"], 1, "{v4_summary}");
+        assert_eq!(v4_summary["copied"], 1, "{v4_summary}");
+        assert_eq!(v4_summary["skipped_total"], 0, "{v4_summary}");
+        assert_eq!(v4_summary["nodes_ensured"], 2, "{v4_summary}");
+        assert!(!v4_summary.to_string().contains("org-b"));
+        assert!(!v4_summary.to_string().contains("orgb-agent"));
     }
 
     let hub = Hub::open(cfg).unwrap();
@@ -488,23 +557,45 @@ async fn migration_copies_counts_records_skips_freezes_table_and_surfaces_in_doc
     assert_eq!(node_sources, vec!["import"]);
     assert_eq!(edge_sources, vec!["import"]);
 
-    // system_doctor surfaces the migration counts for default org only.
+    // system_doctor surfaces both migration counts for default org only.
     let doc_default = reg.call(&hub, &coord_default, "system_doctor", json!({})).await.unwrap();
     assert_eq!(doc_default["database"]["depends_on_migration"]["copied"], 2, "{doc_default}");
     assert_eq!(doc_default["database"]["depends_on_migration"]["skipped_total"], 3, "{doc_default}");
+    assert_eq!(doc_default["database"]["depends_on_all_orgs_migration"]["copied"], 1, "{doc_default}");
+    assert_eq!(doc_default["database"]["depends_on_all_orgs_migration"]["skipped_total"], 0, "{doc_default}");
     let db_finding =
         doc_default["checks"].as_array().unwrap().iter().find(|f| f["capability"] == "database").unwrap();
     assert!(db_finding["detail"].as_str().unwrap().contains("skipped 3 row(s)"), "{db_finding}");
     let doc_b = reg.call(&hub, &coord_b, "system_doctor", json!({})).await.unwrap();
     assert!(doc_b["database"]["depends_on_migration"].is_null(), "{doc_b}");
+    assert!(doc_b["database"]["depends_on_all_orgs_migration"].is_null(), "{doc_b}");
 
-    // Freeze triggers block direct INSERT, UPDATE, and DELETE for default-org rows
-    // on task_dependencies, while leaving non-default-org rows writable until #2790.
+    // Non-default org's migrated row answers through dependency_list as well.
+    let list_b = reg.call(&hub, &agent("orgb-agent", ORG_B), "dependency_list", json!({})).await.unwrap();
+    assert_eq!(
+        list_b["dependencies"],
+        json!([
+            {
+                "id": 14,
+                "task_id": 21,
+                "depends_on_task_id": 20,
+                "created_by": "orgb-agent",
+                "created_at": "2026-01-03T12:07:00+00:00",
+            },
+        ])
+    );
+
+    // Freeze triggers block direct INSERT, UPDATE, and DELETE across ALL
+    // organizations on task_dependencies.
     for sql in [
         "INSERT INTO task_dependencies (org_id, task_id, depends_on_task_id, created_by, created_at) \
          VALUES ('default', 4, 2, 'builder-1', '2026-01-04T00:00:00+00:00')",
         "UPDATE task_dependencies SET created_by = 'tamper' WHERE id = 10",
         "DELETE FROM task_dependencies WHERE id = 10",
+        "INSERT INTO task_dependencies (org_id, task_id, depends_on_task_id, created_by, created_at) \
+         VALUES ('org-b', 20, 21, 'orgb-agent', '2026-01-04T00:00:00+00:00')",
+        "UPDATE task_dependencies SET created_by = 'tamper' WHERE id = 14",
+        "DELETE FROM task_dependencies WHERE id = 14",
     ] {
         let err = hub
             .db()
@@ -514,7 +605,7 @@ async fn migration_copies_counts_records_skips_freezes_table_and_surfaces_in_doc
             })
             .unwrap_err()
             .to_string();
-        assert!(err.contains("frozen read-only for default org"), "{sql}: {err}");
+        assert!(err.contains("task_dependencies is frozen read-only"), "{sql}: {err}");
     }
 
     // New dependency_add allocates an id strictly greater than max legacy id (14).
@@ -541,8 +632,10 @@ async fn upgraded_hub_never_reuses_deleted_legacy_dependency_ids_and_preserves_l
 
     // Pre-C2a database with legacy ids 5, 7, and a removed id 9 (so sqlite_sequence = 9),
     // plus legacy creators `"System"` and `" builder-1 "`.
-    let pre_c2a: Vec<ua_store::Part> =
-        ua_tools::schema_parts().into_iter().filter(|p| p.name != "tasks.v3.depends_on_graph").collect();
+    let pre_c2a: Vec<ua_store::Part> = ua_tools::schema_parts()
+        .into_iter()
+        .filter(|p| p.name != "tasks.v3.depends_on_graph" && p.name != "tasks.v4.depends_on_graph_all_orgs")
+        .collect();
     {
         let db = ua_store::Db::open(&cfg.db_path(), &pre_c2a).unwrap();
         db.write(|tx| {
@@ -595,13 +688,15 @@ async fn upgraded_hub_never_reuses_deleted_legacy_dependency_ids_and_preserves_l
 }
 
 #[tokio::test]
-async fn non_default_org_stays_on_task_dependencies_with_full_readiness_parity() {
+async fn non_default_org_migrates_to_graph_edges_with_readiness_parity_and_verified_principals() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = Config::for_home(dir.path());
 
     // Pre-C2a database with an existing org-b dependency: 21 depends on 20 (both open).
-    let pre_c2a: Vec<ua_store::Part> =
-        ua_tools::schema_parts().into_iter().filter(|p| p.name != "tasks.v3.depends_on_graph").collect();
+    let pre_c2a: Vec<ua_store::Part> = ua_tools::schema_parts()
+        .into_iter()
+        .filter(|p| p.name != "tasks.v3.depends_on_graph" && p.name != "tasks.v4.depends_on_graph_all_orgs")
+        .collect();
     {
         let db = ua_store::Db::open(&cfg.db_path(), &pre_c2a).unwrap();
         db.write(|tx| {
@@ -624,12 +719,28 @@ async fn non_default_org_stays_on_task_dependencies_with_full_readiness_parity()
     let hub = Hub::open(cfg).unwrap();
     let reg = builtin_registry();
     let a = agent("builder-1", DEFAULT_ORG);
-    let b = agent("builder-1", ORG_B);
-    let b2 = agent("builder-2", ORG_B);
+    let b_unverified = agent("builder-1", ORG_B);
+    let b = seed_verified_agent(hub.db(), "builder-1", ORG_B);
+    let b2 = seed_verified_agent(hub.db(), "builder-2", ORG_B);
+    let b_node = seed_verified_node(hub.db(), "worker-b", ORG_B);
+    let b_member = seed_verified_member(hub.db(), "member-b", ORG_B);
     let coord_b = coordinator("lead-1", ORG_B);
     let ghost = agent("builder-1", "missing-org");
 
-    // Pre-existing org-b dependency survives upgrade and blocks task 21 in the frontier.
+    // Pre-existing org-b dependency migrated onto graph_edges and blocks task 21 in the frontier.
+    let org_b_graph_edges: i64 = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM graph_edges WHERE org_id = 'org-b' AND kind = 'depends_on' \
+                 AND source_kind = 'import' AND valid_to IS NULL",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(org_b_graph_edges, 1, "v4 migration must copy org-b legacy row onto graph_edges");
+
     let list_b = reg.call(&hub, &b, "dependency_list", json!({})).await.unwrap();
     assert_eq!(list_b["dependencies"].as_array().unwrap().len(), 1, "{list_b}");
     assert_eq!(list_b["dependencies"][0]["id"], 14);
@@ -652,8 +763,7 @@ async fn non_default_org_stays_on_task_dependencies_with_full_readiness_parity()
         reg.call(&hub, &coord_b, "coordination_manage", json!({ "action": "queue_health" })).await.unwrap();
     assert_eq!(queue_b["ready_unowned"], 1, "unblocked task 21 must count in org-b ready_unowned: {queue_b}");
 
-    // Default org writes to graph_edges (id 15) and advances sqlite_sequence so org-b's
-    // next task_dependencies insert gets 16 (zero id collision across orgs).
+    // Default org writes to graph_edges (id 15) and org-b writes to graph_edges (id 16).
     let dep_a = reg
         .call(&hub, &a, "dependency_add", json!({ "task_id": 11, "depends_on_task_id": 10 }))
         .await
@@ -664,20 +774,83 @@ async fn non_default_org_stays_on_task_dependencies_with_full_readiness_parity()
 
     let tb3 =
         reg.call(&hub, &b, "task_add", json!({ "title": "OrgB 3" })).await.unwrap()["id"].as_i64().unwrap();
+
+    // Label-only non-default org caller is refused with principal_id_required and writes nothing.
+    let e_unverified = reg
+        .call(&hub, &b_unverified, "dependency_add", json!({ "task_id": tb3, "depends_on_task_id": 21 }))
+        .await
+        .unwrap_err();
+    assert_eq!(e_unverified.reason_code(), Some("principal_id_required"), "{e_unverified}");
+
     let dep_b2 = reg
         .call(&hub, &b, "dependency_add", json!({ "task_id": tb3, "depends_on_task_id": 21 }))
         .await
         .unwrap()["dependency"]["id"]
         .as_i64()
         .unwrap();
-    assert_eq!(dep_b2, 16, "org-b dependency_add must not collide with default-org dep_id 15");
+    assert_eq!(dep_b2, 16, "org-b dependency_add must allocate monotonic id 16");
+    let asserted_b2: (String, String) = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT asserted_by, asserted_by_kind FROM graph_edges \
+                 WHERE org_id = 'org-b' AND kind = 'depends_on' \
+                   AND json_extract(meta_json, '$.dependency_id') = 16",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(asserted_b2, (b.principal_id.clone().unwrap(), "agent".to_string()));
 
-    // Cycle check and creator-only remove still work for org-b on task_dependencies.
+    // Verified NodeId and active member UserId callers also succeed in org-b.
+    let tb4 =
+        reg.call(&hub, &b, "task_add", json!({ "title": "OrgB 4" })).await.unwrap()["id"].as_i64().unwrap();
+    let dep_node = reg
+        .call(&hub, &b_node, "dependency_add", json!({ "task_id": tb4, "depends_on_task_id": tb3 }))
+        .await
+        .unwrap()["dependency"]["id"]
+        .as_i64()
+        .unwrap();
+    let tb5 =
+        reg.call(&hub, &b, "task_add", json!({ "title": "OrgB 5" })).await.unwrap()["id"].as_i64().unwrap();
+    let dep_member = reg
+        .call(&hub, &b_member, "dependency_add", json!({ "task_id": tb5, "depends_on_task_id": tb4 }))
+        .await
+        .unwrap()["dependency"]["id"]
+        .as_i64()
+        .unwrap();
+    for (dep_id, expected_id, expected_kind) in [
+        (dep_node, b_node.principal_id.clone().unwrap(), "node"),
+        (dep_member, b_member.principal_id.clone().unwrap(), "person"),
+    ] {
+        let got: (String, String) = hub
+            .db()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT asserted_by, asserted_by_kind FROM graph_edges \
+                     WHERE org_id = 'org-b' AND kind = 'depends_on' \
+                       AND json_extract(meta_json, '$.dependency_id') = ?1",
+                    [dep_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(got, (expected_id, expected_kind.to_string()));
+    }
+
+    // Cycle check and creator-only remove (by PrincipalId) work for org-b on graph_edges.
     let cyc = reg
         .call(&hub, &b, "dependency_add", json!({ "task_id": 21, "depends_on_task_id": tb3 }))
         .await
         .unwrap_err();
     assert_eq!(cyc.code(), "invalid_argument");
+
+    let unverified_rem = reg
+        .call(&hub, &b_unverified, "dependency_remove", json!({ "dependency_id": dep_b2 }))
+        .await
+        .unwrap_err();
+    assert_eq!(unverified_rem.reason_code(), Some("principal_id_required"), "{unverified_rem}");
 
     let denied =
         reg.call(&hub, &b2, "dependency_remove", json!({ "dependency_id": dep_b2 })).await.unwrap_err();
@@ -685,6 +858,77 @@ async fn non_default_org_stays_on_task_dependencies_with_full_readiness_parity()
 
     let removed = reg.call(&hub, &b, "dependency_remove", json!({ "dependency_id": dep_b2 })).await.unwrap();
     assert_eq!(removed, json!({ "removed": true, "dependency_id": dep_b2 }));
+    // Migrated legacy row id=14 (legacy_created_by = 'builder-1') is removable by builder-1.
+    let removed_legacy =
+        reg.call(&hub, &b, "dependency_remove", json!({ "dependency_id": 14 })).await.unwrap();
+    assert_eq!(removed_legacy, json!({ "removed": true, "dependency_id": 14 }));
+
+    // A member deactivated (suspended user or removed membership) cannot remove
+    // even its own dependency (caught at the registry membership gate, and also
+    // enforced inside the write tx by require_active_retractor).
+    let member_uid = b_member.principal_id.clone().unwrap();
+    hub.db()
+        .write(|tx| {
+            tx.execute("UPDATE users SET status = 'suspended' WHERE id = ?1", [&member_uid])?;
+            Ok(())
+        })
+        .unwrap();
+    let suspended_rem = reg
+        .call(&hub, &b_member, "dependency_remove", json!({ "dependency_id": dep_member }))
+        .await
+        .unwrap_err();
+    assert_eq!(suspended_rem.reason_code(), Some("membership_required"), "{suspended_rem}");
+    hub.db()
+        .write(|tx| {
+            tx.execute("UPDATE users SET status = 'active' WHERE id = ?1", [&member_uid])?;
+            tx.execute(
+                "DELETE FROM org_memberships WHERE org_id = ?1 AND user_id = ?2",
+                rusqlite::params![ORG_B, &member_uid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let removed_membership_rem = reg
+        .call(&hub, &b_member, "dependency_remove", json!({ "dependency_id": dep_member }))
+        .await
+        .unwrap_err();
+    assert_eq!(removed_membership_rem.reason_code(), Some("membership_required"), "{removed_membership_rem}");
+    // A forgotten agent (whose principal_names interval closed after sign-in)
+    // reaches dependency_remove's in-write require_active_retractor and is
+    // refused with principal_id_required.
+    let b_forget = seed_verified_agent(hub.db(), "ephemeral-b", ORG_B);
+    let forget_aid = b_forget.principal_id.clone().unwrap();
+    let tb6 =
+        reg.call(&hub, &b, "task_add", json!({ "title": "OrgB 6" })).await.unwrap()["id"].as_i64().unwrap();
+    let dep_forget = reg
+        .call(&hub, &b_forget, "dependency_add", json!({ "task_id": tb6, "depends_on_task_id": tb5 }))
+        .await
+        .unwrap()["dependency"]["id"]
+        .as_i64()
+        .unwrap();
+    hub.db()
+        .write(|tx| {
+            tx.execute("DELETE FROM agents WHERE agent_id = ?1", [&forget_aid])?;
+            Ok(())
+        })
+        .unwrap();
+    let forgotten_rem = reg
+        .call(&hub, &b_forget, "dependency_remove", json!({ "dependency_id": dep_forget }))
+        .await
+        .unwrap_err();
+    assert_eq!(forgotten_rem.reason_code(), Some("principal_id_required"), "{forgotten_rem}");
+    let still_live: i64 = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM graph_edges WHERE org_id = 'org-b' AND kind = 'depends_on' \
+                 AND valid_to IS NULL AND json_extract(meta_json, '$.dependency_id') IN (?1, ?2)",
+                rusqlite::params![dep_member, dep_forget],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(still_live, 2, "deactivated member and forgotten agent must not close dependency edges");
 
     // Cross-org isolation: default org cannot see org-b edges or tasks, and unknown org is refused.
     let list_a = reg.call(&hub, &a, "dependency_list", json!({})).await.unwrap();
@@ -964,7 +1208,11 @@ fn every_graph_dependency_id_allocator_calls_advance_dependency_sequence() {
 async fn frontier_pages_keep_lineage_in_full_and_compact_on_both_stores() {
     let h = H::new();
     for org in [DEFAULT_ORG, ORG_B] {
-        let b = agent("builder-1", org);
+        let b = if org == DEFAULT_ORG {
+            agent("builder-1", org)
+        } else {
+            seed_verified_agent(h.hub.db(), "builder-1", org)
+        };
         let root =
             h.ok(&b, "task_add", json!({ "title": "Root", "notes": "plan ✓" })).await["id"].as_i64().unwrap();
         let first =

@@ -3,15 +3,14 @@
 //!
 //! Every query binds `org_id` explicitly and enforces the caller's edge
 //! `limit` in SQL (fetching `limit + 1` to report `truncated` without ever
-//! exceeding the admitted bound). The default organization stores active task
+//! exceeding the admitted bound). Every organization stores active task
 //! dependencies in `graph_nodes`/`graph_edges` (`kind = 'depends_on'`,
-//! `state = 'active'`, `valid_to IS NULL`), while non-default organizations
-//! use `task_dependencies`.
+//! `state = 'active'`, `valid_to IS NULL`).
 
 use std::collections::HashMap;
 
 use rusqlite::{Connection, params, types::Value as SqlValue};
-use ua_core::{DEFAULT_ORG, UaResult};
+use ua_core::UaResult;
 
 use crate::WriteTx;
 
@@ -87,8 +86,7 @@ fn list_edges_for_task_sql(
         return Ok(TaskDependencyEdges { edges: Vec::new(), truncated: false });
     }
     let fetch_limit = limit.saturating_add(1);
-    let sql = if org_id == DEFAULT_ORG {
-        "SELECT id, task_id, depends_on_task_id, created_by FROM ( \
+    let sql = "SELECT id, task_id, depends_on_task_id, created_by FROM ( \
              SELECT COALESCE(json_extract(e.meta_json, '$.dependency_id'), e.rowid) AS id, \
                     CAST(src.external_id AS INTEGER) AS task_id, \
                     CAST(dst.external_id AS INTEGER) AS depends_on_task_id, \
@@ -116,13 +114,7 @@ fn list_edges_for_task_sql(
                AND e.kind = 'depends_on' \
                AND e.state = 'active' \
                AND e.valid_to IS NULL \
-         ) ORDER BY id ASC LIMIT ?3"
-    } else {
-        "SELECT id, task_id, depends_on_task_id, created_by \
-         FROM task_dependencies \
-         WHERE org_id = ?1 AND (task_id = ?2 OR depends_on_task_id = ?2) \
-         ORDER BY id ASC LIMIT ?3"
-    };
+         ) ORDER BY id ASC LIMIT ?3";
     let mut stmt = c.prepare(sql)?;
     let mut edges: Vec<TaskDependencyEdge> = stmt
         .query_map(params![org_id, task_id, fetch_limit], |r| {
@@ -154,7 +146,7 @@ fn count_outgoing_sql(
     for chunk in task_ids.chunks(DEP_COUNT_CHUNK) {
         let fetch_limit = remaining.saturating_add(1);
         let placeholders = vec!["?"; chunk.len()].join(", ");
-        let rows_task_ids: Vec<i64> = if org_id == DEFAULT_ORG {
+        let rows_task_ids: Vec<i64> = {
             let sql = format!(
                 "SELECT CAST(src.external_id AS INTEGER) AS task_id \
                  FROM graph_nodes src \
@@ -171,19 +163,6 @@ fn count_outgoing_sql(
             let mut stmt = c.prepare(&sql)?;
             let args = std::iter::once(SqlValue::Text(org_id.to_string()))
                 .chain(chunk.iter().map(|id| SqlValue::Text(id.to_string())))
-                .chain(std::iter::once(SqlValue::Integer(fetch_limit)));
-            stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, i64>(0))?
-                .collect::<Result<_, _>>()?
-        } else {
-            let sql = format!(
-                "SELECT task_id \
-                 FROM task_dependencies \
-                 WHERE org_id = ? AND task_id IN ({placeholders}) \
-                 LIMIT ?"
-            );
-            let mut stmt = c.prepare(&sql)?;
-            let args = std::iter::once(SqlValue::Text(org_id.to_string()))
-                .chain(chunk.iter().map(|&id| SqlValue::Integer(id)))
                 .chain(std::iter::once(SqlValue::Integer(fetch_limit)));
             stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, i64>(0))?
                 .collect::<Result<_, _>>()?
@@ -248,28 +227,56 @@ mod tests {
     fn test_conn() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            "CREATE TABLE task_dependencies (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+            "CREATE TABLE graph_nodes (
+                id TEXT PRIMARY KEY,
                 org_id TEXT NOT NULL,
-                task_id INTEGER NOT NULL,
-                depends_on_task_id INTEGER NOT NULL,
-                created_by TEXT NOT NULL
+                kind TEXT NOT NULL,
+                external_id TEXT NOT NULL
+            );
+            CREATE TABLE graph_edges (
+                id TEXT PRIMARY KEY,
+                org_id TEXT NOT NULL,
+                src_id TEXT NOT NULL,
+                dst_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'active',
+                asserted_by TEXT NOT NULL,
+                valid_to TEXT,
+                meta_json TEXT
             );",
         )
         .unwrap();
         conn
     }
 
+    fn seed_dep(conn: &Connection, dep_id: i64, org_id: &str, task_id: i64, depends_on_task_id: i64) {
+        let src = format!("{org_id}:task:{task_id}");
+        let dst = format!("{org_id}:task:{depends_on_task_id}");
+        conn.execute(
+            "INSERT OR IGNORE INTO graph_nodes (id, org_id, kind, external_id) VALUES (?1, ?2, 'task', ?3)",
+            params![src, org_id, task_id.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO graph_nodes (id, org_id, kind, external_id) VALUES (?1, ?2, 'task', ?3)",
+            params![dst, org_id, depends_on_task_id.to_string()],
+        )
+        .unwrap();
+        let edge_id = format!("edge:{dep_id}");
+        let meta = format!(r#"{{"dependency_id":{dep_id}}}"#);
+        conn.execute(
+            "INSERT INTO graph_edges (id, org_id, src_id, dst_id, kind, state, asserted_by, valid_to, meta_json) \
+             VALUES (?1, ?2, ?3, ?4, 'depends_on', 'active', 'builder-1', NULL, ?5)",
+            params![edge_id, org_id, src, dst, meta],
+        )
+        .unwrap();
+    }
+
     #[test]
     fn task_edges_and_board_counts_strictly_enforce_sql_limit_and_report_truncation() {
         let conn = test_conn();
-        for (task_id, dep_id) in [(10, 1), (10, 2), (10, 3), (20, 1)] {
-            conn.execute(
-                "INSERT INTO task_dependencies (org_id, task_id, depends_on_task_id, created_by) \
-                 VALUES ('org-b', ?1, ?2, 'builder-1')",
-                params![task_id, dep_id],
-            )
-            .unwrap();
+        for (idx, (task_id, dep_id)) in [(10, 1), (10, 2), (10, 3), (20, 1)].into_iter().enumerate() {
+            seed_dep(&conn, (idx + 1) as i64, "org-b", task_id, dep_id);
         }
 
         let mut repo = SqliteTaskDependencies::new(&conn);
@@ -295,15 +302,12 @@ mod tests {
     #[test]
     fn non_default_org_queries_isolate_by_org_id() {
         let conn = test_conn();
-        for (org_id, task_id, dep_id) in
+        for (idx, (org_id, task_id, dep_id)) in
             [("org-b", 10, 1), ("org-b", 20, 10), ("org-c", 10, 2), ("org-c", 10, 3), ("org-c", 30, 10)]
+                .into_iter()
+                .enumerate()
         {
-            conn.execute(
-                "INSERT INTO task_dependencies (org_id, task_id, depends_on_task_id, created_by) \
-                 VALUES (?1, ?2, ?3, 'builder-1')",
-                params![org_id, task_id, dep_id],
-            )
-            .unwrap();
+            seed_dep(&conn, (idx + 1) as i64, org_id, task_id, dep_id);
         }
 
         let mut repo = SqliteTaskDependencies::new(&conn);
