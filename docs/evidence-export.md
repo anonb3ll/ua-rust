@@ -774,9 +774,10 @@ exactly as before: its receipts must carry no pair and none of
 recomputed from the labels. A receipt without pairs serializes, and hashes to
 its `receipt_id`, exactly as a `v1` receipt did, so the receipt bytes of a
 pair-less approval do not change; the manifest's `format` does. A verifier
-built before `v3` (`v0.1.x` and earlier) reports a `v3` bundle as
-`unsupported_format` (exit `2`, cannot verify) once its format-independent
-checks hold, which is the designed path for a format it does not know.
+built before `v3` (`v0.1.x` and earlier) refuses a `v3` bundle fail-closed as
+`invalid_manifest` (exit `1`) during manifest parsing, because `ManifestCounts`
+uses `deny_unknown_fields` and rejects `counts.computation_definitions` before
+format dispatch.
 `ua evidence sign-bundle` signs any known format.
 
 ## What `ua evidence verify` checks
