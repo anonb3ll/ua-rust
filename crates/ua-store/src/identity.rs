@@ -269,7 +269,8 @@ const NOT_A_PRINCIPAL: &[&str] = &["", "system"];
 /// Exempt on `message_index.sender` only — never on recipients, task claims,
 /// or any other principal reference.
 pub fn is_hub_reserved_sender(name: &str) -> bool {
-    name.eq_ignore_ascii_case("pr-watch") || (name.len() > 4 && name[..4].eq_ignore_ascii_case("hub-"))
+    name.eq_ignore_ascii_case("pr-watch")
+        || (name.len() > 4 && name.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("hub-")))
 }
 
 /// Whether a stored name passes the rule for a new name of `kind`
@@ -1091,16 +1092,21 @@ mod tests {
                  ('pr-watch', 'builder-1', 'default'),
                  ('HUB-github', 'builder-1', 'default'),
                  ('builder-1', 'hub-approvals', 'default'),
-                 ('hub-', 'builder-1', 'default');
+                 ('hub-', 'builder-1', 'default'),
+                 ('Ré—Bot', 'builder-1', 'default');
              INSERT INTO tasks VALUES ('pr-watch', 'default'), ('hub-approvals', 'default');",
         )
         .unwrap();
         let r = identity_preflight(&conn, &ConfiguredLabels::default(), true).unwrap();
         let sender =
             r.references.iter().find(|f| f.table == "message_index" && f.column == "sender").unwrap();
-        // Only bare `hub-` (len == 4) is dangling on sender; all valid hub-* and pr-watch are exempt.
-        assert_eq!(sender.dangling.count, 1, "{sender:?}");
-        assert_eq!(sender.dangling.names, ["hub-"]);
+        // Bare `hub-` (len == 4) and non-ASCII sender where byte 4 falls inside a
+        // multi-byte UTF-8 character (`Ré—Bot`) are dangling on sender (never panic);
+        // all valid hub-* and pr-watch are exempt.
+        assert_eq!(sender.dangling.count, 2, "{sender:?}");
+        let mut dangling = sender.dangling.names.clone();
+        dangling.sort();
+        assert_eq!(dangling, ["Ré—Bot", "hub-"]);
 
         // Reserved senders are NOT exempt on message_index.recipient or tasks.claimed_by.
         let recip =

@@ -2367,11 +2367,27 @@ fn identity_map_resolves_nonconforming_and_dangling_references_cleanly() {
     let mut label_map = std::collections::BTreeMap::new();
     label_map.insert("Legacy Operator (chat drill)".to_string(), "agent-1".to_string());
     label_map.insert("Spike Runner (integration drill)".to_string(), "spike-bot".to_string());
+    label_map.insert("Typo Ghost (unused key)".to_string(), "agent-1".to_string());
     let imap = ua_import::IdentityMap {
         label_map,
         register_retired: vec!["retired-cron".to_string()],
         register_agents: vec!["bench-agent".to_string()],
     };
+
+    // Dry-run validates the identity map and explicitly notes that it was not applied.
+    let dry = ua_import::dry_run_with_options(
+        &f.path,
+        &ua_import::Options { identity_map: Some(imap.clone()), ..opts() },
+    )
+    .unwrap();
+    assert!(
+        dry.notes
+            .iter()
+            .any(|n| n.contains("identity-map validated") && n.contains("not applied during dry run")),
+        "expected dry-run note for identity-map, got: {:?}",
+        dry.notes
+    );
+
     let dir_clean = tempfile::tempdir().unwrap();
     let clean_path = dir_clean.path().join("clean.db");
     let clean_db = ua_store::Db::open(&clean_path, &ua_import::pre_backfill_schema_parts()).unwrap();
@@ -2380,6 +2396,13 @@ fn identity_map_resolves_nonconforming_and_dangling_references_cleanly() {
             .unwrap();
     assert!(rep.target_ledger.as_ref().unwrap().ok);
     assert_eq!(table(&rep, "agents").skipped.get("mapped_to_existing_agent"), Some(&1));
+    assert!(
+        rep.notes.iter().any(|n| n.contains("1 label_map key(s) matched no copied source rows")
+            && n.contains("Typo Ghost (unused key)")
+            && !n.contains("Legacy Operator")),
+        "expected unmatched-key note naming only the unused key, got: {:?}",
+        rep.notes
+    );
 
     let clean_pre = ua_store::identity::identity_preflight_at(
         &clean_path,

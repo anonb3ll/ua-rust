@@ -747,7 +747,12 @@ async fn run_cmd(
                 Cmd::Import { cmd: ImportCmd::PythonHub { from, dry_run, drop_org_scope, identity_map } } => {
                     let loaded_map = identity_map.as_deref().map(ua_import::IdentityMap::load).transpose()?;
                     let report = if dry_run {
-                        ua_import::dry_run(&from)?
+                        let opts = ua_import::Options {
+                            drop_org_scope,
+                            identity_map: loaded_map,
+                            ..Default::default()
+                        };
+                        ua_import::dry_run_with_options(&from, &opts)?
                     } else {
                         // Held until the import ends: no hub may run on this database.
                         // As every hub open: never into a rehearsal copy (checked
