@@ -640,6 +640,22 @@ always-gated tool `budget_override_request`:
     so `Stop` followed by `SessionEnd` never double-counts messages. Live hook
     installation in agent config files is operator-managed (red tier) and not
     written automatically.
+- **Inline `task_update(run_usage)` convenience path (`#3249`):**
+  - `task_update` accepts an optional `run_usage` object (`billing`, `provider`,
+    `model`, token counts, `cost_usd`, `cost_complete`, optional `run_id` /
+    `session_id` / `attempt` / `idempotency_key`) and records it atomically into
+    `cost_events` (`source: "harness_reported"`) in the same write transaction
+    without any schema change. Requires a profile and `policy.yaml` verdict that
+    allow `cost_record` (`require_approval` rules on `cost_record` refuse and
+    direct the caller to call `cost_record` itself), inherits the task's
+    `current_run_id` only when the caller is the task's current claimant,
+    honors the run fence and matching budgets, and returns `cost_event_id` and
+    `cost_ledger_ulid` on the reply.
+  - **Idempotency and double-counting caution:** retrying `task_update` with
+    `run_usage` without an `idempotency_key` (on `task_update` or `run_usage`)
+    records a second `cost_events` row. Do not combine `task_update(run_usage)`
+    with `ua usage hook` or direct `cost_record` for the same run, or spend
+    will be counted twice.
 - **Read-only `/api/costs` and `/ui/costs`:**
   - `GET /api/costs` accepts `group_by` (`org`, `agent`, `task`, `session`,
     `run`, `provider`, `model`, `billing`), `since`, and `until`, routing

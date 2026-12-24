@@ -150,5 +150,95 @@
     {"id": "t21", "actor": "builder-2", "subject": "m24", "predicate": "started_on", "literal": "2026-02-01", "world_from": "2026-02-01T00:00:00Z", "expect_state": "proposed"},
     {"id": "t22", "actor": "operator", "subject": "m24", "predicate": "started_on", "literal": "2026-03-01", "world_from": "2026-03-01T00:00:00Z", "expect_state": "active"},
     {"id": "t23", "actor": "builder-b", "subject": "m29", "predicate": "linked_thing", "object": "m30", "world_from": "2026-01-01T00:00:00Z", "expect_state": "active"}
+  ],
+  "extraction_docs": [
+    {
+      "id": "e01",
+      "actor": "builder-1",
+      "source": "memory",
+      "title": "Billing Service",
+      "content": "---\nclass: Service\ntitle: Billing Service\npart_of: [[Ledger DB]]\ndepends_on_service: Auth API\nhomepage: https://billing.example/docs\n---\nShipped via https://github.com/acme/billing-svc/pull/104.\nTracks #3146 and branch feat/bitemporal-facts.\n```\n[[FencedDecoy]] #9999 PR #888 https://decoy.example/x\n```\n",
+      "expect_entities": [
+        {"class": "Service", "label": "Billing Service"},
+        {"class": "Thing", "label": "Ledger DB"},
+        {"class": "Service", "label": "Auth API"},
+        {"class": "Repository", "label": "billing-svc"},
+        {"class": "Deliverable", "label": "PR #104"},
+        {"class": "Task", "label": "task:3146"},
+        {"class": "Concept", "label": "feat/bitemporal-facts"}
+      ],
+      "expect_facts": [
+        {"subject": "Billing Service", "predicate": "part_of", "object": "Ledger DB"},
+        {"subject": "Billing Service", "predicate": "depends_on_service", "object": "Auth API"},
+        {"subject": "Billing Service", "predicate": "homepage", "literal": "https://billing.example/docs"}
+      ]
+    },
+    {
+      "id": "e02",
+      "actor": "builder-2",
+      "source": "memory",
+      "title": "Release Plan",
+      "content": "See [[Architecture#Overview|Arch]] and project:ua-rust with repo:acme/core-hub.\nReview PR #512 and task:901, docs at https://docs.example.org/spec.\nInline decoy `[[InlineDecoy]] #777 PR #666 https://inline.example/y` stays ignored.\n",
+      "expect_entities": [
+        {"class": "Concept", "label": "Architecture"},
+        {"class": "Document", "label": "docs.example.org/spec"},
+        {"class": "Deliverable", "label": "PR #512"},
+        {"class": "Task", "label": "task:901"},
+        {"class": "Repository", "label": "core-hub"},
+        {"class": "Project", "label": "ua-rust"}
+      ],
+      "expect_facts": []
+    },
+    {
+      "id": "e03",
+      "actor": "operator",
+      "source": "vault",
+      "title": "Edge Gateway",
+      "path": "Wiki/Gateway.md",
+      "content": "---\nclass: Service\ntitle: Edge Gateway\ndepends_on_service:\n  - Auth API\nuses:\n  - Redis Cache\n---\nFollows [[Routing Policy]] and tracks #410.\n",
+      "expect_entities": [
+        {"class": "Service", "label": "Edge Gateway"},
+        {"class": "Service", "label": "Auth API"},
+        {"class": "Tool", "label": "Redis Cache"},
+        {"class": "Concept", "label": "Routing Policy"},
+        {"class": "Task", "label": "task:410"}
+      ],
+      "expect_facts": [
+        {"subject": "Edge Gateway", "predicate": "depends_on_service", "object": "Auth API"},
+        {"subject": "Edge Gateway", "predicate": "uses", "object": "Redis Cache"}
+      ]
+    },
+    {
+      "id": "e04",
+      "actor": "builder-1",
+      "source": "memory",
+      "visibility": "private",
+      "title": "Shadow Indexer",
+      "content": "---\nclass: Service\ntitle: Shadow Indexer\ndepends_on_service:\n  - Private Queue\n---\nPrivate spike on branch wip/private-index.\n",
+      "expect_entities": [
+        {"class": "Service", "label": "Shadow Indexer"},
+        {"class": "Service", "label": "Private Queue"},
+        {"class": "Concept", "label": "wip/private-index"}
+      ],
+      "expect_facts": [
+        {"subject": "Shadow Indexer", "predicate": "depends_on_service", "object": "Private Queue"}
+      ]
+    },
+    {
+      "id": "e05",
+      "actor": "builder-b",
+      "source": "memory",
+      "title": "Tenant Ledger",
+      "content": "---\nclass: Service\ntitle: Tenant Ledger\ndepends_on_service:\n  - Tenant Cache\n---\nTracked in repo:beta/tenant-ledger and task:77.\n",
+      "expect_entities": [
+        {"class": "Service", "label": "Tenant Ledger"},
+        {"class": "Service", "label": "Tenant Cache"},
+        {"class": "Repository", "label": "tenant-ledger"},
+        {"class": "Task", "label": "task:77"}
+      ],
+      "expect_facts": [
+        {"subject": "Tenant Ledger", "predicate": "depends_on_service", "object": "Tenant Cache"}
+      ]
+    }
   ]
 }

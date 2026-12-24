@@ -89,6 +89,11 @@ pub struct UpdateArgs {
     pub waiting_on: Option<String>,
     /// Condition that ends the task; empty string clears.
     pub terminal_predicate: Option<String>,
+    /// Optional measured spend for this run, recorded atomically into
+    /// `cost_events` (`source = "harness_reported"`) in the same transaction.
+    /// Requires a profile that allows `cost_record`.
+    #[serde(default)]
+    pub run_usage: Option<crate::families::cost::TaskRunUsageArgs>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -517,7 +522,12 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
         opt_trim(a.actor.clone()).unwrap_or_else(|| caller.label.clone())
     };
 
-    let budgets = if a.status.as_deref() == Some("doing") {
+    let prepared_usage = match a.run_usage.as_ref() {
+        Some(u) => Some(crate::families::cost::prepare_task_run_usage(&ctx, a.id, u).await?),
+        None => None,
+    };
+
+    let budgets = if a.status.as_deref() == Some("doing") || prepared_usage.is_some() {
         crate::policy::loaded_budgets(ctx.hub.cfg())?
     } else {
         Vec::new()
@@ -550,6 +560,7 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
             let old_status = str_field(&old, "status").unwrap_or("open").to_string();
             let old_project = str_field(&old, "project").unwrap_or("default").to_string();
             let old_lane = str_field(&old, "lane").unwrap_or("default").to_string();
+            let old_run_id = str_field(&old, "current_run_id").map(String::from);
             let claimed_by = str_field(&old, "claimed_by").map(String::from);
             // Whether the claim is the caller's: by its id when it records
             // one, else by its label (slice I7c, as in `task_claim`).
@@ -838,7 +849,7 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
             }
 
             let revision = next_revision(str_field(&old, "updated_at"));
-            s.values.push(text(revision));
+            s.values.push(text(revision.clone()));
             s.clauses.push(format!("updated_at = ?{}", s.values.len()));
             s.values.push(Sql::Integer(id));
             s.values.push(text(org.clone()));
@@ -873,12 +884,51 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
             if clearing_quarantine {
                 emit_for_org(tx, &org, "agent.task.untrusted_cleared", json!({ "task_id": id }), &by)?;
             }
+            let usage_outcome = if let Some(prepared) = prepared_usage {
+                let raw_fallback = match &key {
+                    Some(k) => format!("task_update:{id}:{k}"),
+                    None => format!("task_update:{id}:{revision}"),
+                };
+                let fallback_key = if raw_fallback.chars().count() <= 256 {
+                    raw_fallback
+                } else {
+                    use sha2::{Digest, Sha256};
+                    format!("task_update:{id}:sha256:{}", hex::encode(Sha256::digest(raw_fallback.as_bytes())))
+                };
+                // Inherit the task's active run_id only when the caller is the
+                // task's own claimant; another permitted caller updating the
+                // task without an explicit run_id must never hijack the
+                // claimant's run fence or halt their run under another budget.
+                let inherited_run_id = if mine { old_run_id.as_deref() } else { None };
+                let mut out = crate::families::cost::record_task_run_usage(
+                    tx,
+                    &cfg,
+                    &caller,
+                    &budgets,
+                    prepared,
+                    (inherited_run_id, fallback_key),
+                )?;
+                budget_warnings.extend(std::mem::take(&mut out.budget_warnings));
+                Some(out)
+            } else {
+                None
+            };
             let mut reply = task_reply(tx, &org, id)?;
             if redacted > 0 {
                 reply["redacted"] = json!(redacted);
             }
             if !budget_warnings.is_empty() {
                 reply["budget_warnings"] = json!(budget_warnings);
+            }
+            if let Some(u) = usage_outcome {
+                reply["cost_event_id"] = json!(u.cost_event_id);
+                reply["cost_ledger_ulid"] = json!(u.ledger_ulid);
+                if u.duplicate {
+                    reply["cost_duplicate"] = json!(true);
+                }
+                if u.budget_stop {
+                    reply["budget_stop"] = json!(true);
+                }
             }
             if let Some(k) = &key {
                 idempotent_record(tx, &org, "task_update", k, &reply)?;

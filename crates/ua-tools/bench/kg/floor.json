@@ -1,1 +1,1 @@
-{"resolution": {"precision": 1.0, "recall": 1.0, "f1": 1.0}, "multi_hop": {"recall_at_10": 1.0, "cited_path_rate": 1.0}, "leaks": {"max_failures": 0}, "temporal_qa": {"accuracy": 1.0}, "latency": {"max_p95_ms": 150.0}}
+{"resolution": {"precision": 1.0, "recall": 1.0, "f1": 1.0}, "multi_hop": {"recall_at_10": 1.0, "cited_path_rate": 1.0}, "leaks": {"max_failures": 0}, "temporal_qa": {"accuracy": 1.0}, "extraction": {"precision": 1.0, "recall": 1.0}, "latency": {"max_p95_ms": 150.0}}

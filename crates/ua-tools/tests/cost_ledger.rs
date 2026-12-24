@@ -2275,3 +2275,311 @@ budgets:
     assert_eq!(x_bud.code(), "not_found", "{x_bud:?}");
     ph.h.verify_ledger();
 }
+
+#[tokio::test]
+async fn task_update_run_usage_records_cost_event_atomically_with_profile_fence_and_org_isolation() {
+    let h = H::new();
+    let dev_a = agent("builder-1", DEFAULT_ORG, Some("agent-a-0001"));
+    let dev_c = agent("builder-2", DEFAULT_ORG, Some("agent-c-0002"));
+    let reviewer =
+        Caller { profile: Profile::Reviewer, ..agent("reviewer-1", DEFAULT_ORG, Some("agent-r-0003")) };
+    let org_b = agent("builder-b", ORG_B, Some("agent-b-0001"));
+
+    let task_id =
+        h.ok(&dev_a, "task_add", json!({ "title": "Ship usage accounting" })).await["id"].as_i64().unwrap();
+
+    // 1. Finishing task_update with run_usage records a harness_reported cost_event
+    //    atomically in cost_events and surfaces it in cost_rollup.
+    let updated = h
+        .ok(
+            &dev_a,
+            "task_update",
+            json!({
+                "id": task_id,
+                "status": "done",
+                "idempotency_key": "finish-usage-1",
+                "run_usage": {
+                    "billing": "api",
+                    "provider": "anthropic",
+                    "model": "claude-opus-4-6",
+                    "input_tokens": 1200,
+                    "output_tokens": 300,
+                    "cache_read_tokens": 500,
+                    "cost_usd": "0.025",
+                    "run_id": "sp-run-1"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(updated["status"], "done");
+    let cost_id = updated["cost_event_id"].as_str().unwrap().to_string();
+    assert!(!cost_id.is_empty());
+    assert!(updated["cost_ledger_ulid"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let roll = h.rollup(&dev_a, json!({ "group_by": "task", "task_id": task_id })).await;
+    assert_eq!(roll["totals"]["events"], 1, "{roll}");
+    assert_eq!(roll["totals"]["total_tokens"], 1500, "{roll}");
+    assert_eq!(roll["totals"]["cache_read_tokens"], 500, "{roll}");
+    assert_eq!(roll["totals"]["priced_microusd"], 25_000, "{roll}");
+
+    // 2. Idempotent replay returns the original cost_event_id and inserts no second row.
+    let replayed = h
+        .ok(
+            &dev_a,
+            "task_update",
+            json!({
+                "id": task_id,
+                "status": "done",
+                "idempotency_key": "finish-usage-1",
+                "run_usage": {
+                    "billing": "api",
+                    "provider": "anthropic",
+                    "model": "claude-opus-4-6",
+                    "input_tokens": 1200,
+                    "output_tokens": 300,
+                    "cache_read_tokens": 500,
+                    "cost_usd": "0.025",
+                    "run_id": "sp-run-1"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(replayed["cost_event_id"], cost_id);
+    let roll_after = h.rollup(&dev_a, json!({ "group_by": "task", "task_id": task_id })).await;
+    assert_eq!(roll_after["totals"]["events"], 1, "{roll_after}");
+
+    // 3. Invalid run_usage fails before mutating the task.
+    let task2 =
+        h.ok(&dev_a, "task_add", json!({ "title": "Validation check" })).await["id"].as_i64().unwrap();
+    let bad = h
+        .err(
+            &dev_a,
+            "task_update",
+            json!({
+                "id": task2,
+                "status": "done",
+                "run_usage": { "billing": "api", "input_tokens": -5 }
+            }),
+        )
+        .await;
+    assert_eq!(bad.code(), "invalid_argument", "{bad:?}");
+
+    // 4. Reviewer profile (allows task_update, denies cost_record) is refused
+    //    profile_denied when passing run_usage and leaves the task unchanged.
+    let rev_err = h
+        .err(
+            &reviewer,
+            "task_update",
+            json!({
+                "id": task2,
+                "status": "blocked",
+                "run_usage": { "billing": "subscription", "input_tokens": 100 }
+            }),
+        )
+        .await;
+    assert_eq!(reason(&rev_err), "profile_denied", "{rev_err:?}");
+
+    // 5. Run fence: another non-operator agent cannot write into dev_a's run_id,
+    //    and the refusal rolls back the task status change.
+    let fence_err = h
+        .err(
+            &dev_c,
+            "task_update",
+            json!({
+                "id": task2,
+                "status": "done",
+                "run_usage": { "billing": "api", "cost_usd": "0.01", "run_id": "sp-run-1" }
+            }),
+        )
+        .await;
+    assert_eq!(reason(&fence_err), "run_fenced", "{fence_err:?}");
+    let still_open = h.ok(&dev_a, "task_list", json!({ "status": "open" })).await;
+    assert!(
+        still_open["tasks"].as_array().unwrap().iter().any(|t| t["id"] == task2),
+        "refused run_usage must leave task2 open: {still_open}"
+    );
+
+    // 6. Non-default org isolation: org-b's run_usage stays in org-b.
+    let org_b_task = h.ok(&org_b, "task_add", json!({ "title": "Org B work" })).await["id"].as_i64().unwrap();
+    let org_b_upd = h
+        .ok(
+            &org_b,
+            "task_update",
+            json!({
+                "id": org_b_task,
+                "status": "done",
+                "run_usage": { "billing": "subscription", "input_tokens": 400, "output_tokens": 100 }
+            }),
+        )
+        .await;
+    assert!(org_b_upd["cost_event_id"].as_str().is_some_and(|s| !s.is_empty()));
+    let org_b_roll = h.rollup(&org_b, json!({ "group_by": "task", "task_id": org_b_task })).await;
+    assert_eq!(org_b_roll["totals"]["events"], 1, "{org_b_roll}");
+    assert_eq!(org_b_roll["totals"]["total_tokens"], 500, "{org_b_roll}");
+    let default_all = h.rollup(&operator(), json!({ "group_by": "org" })).await;
+    assert_eq!(default_all["totals"]["events"], 1, "org-b usage must not leak into default: {default_all}");
+
+    h.verify_ledger();
+}
+
+#[tokio::test]
+async fn task_update_run_usage_inherits_current_run_id_only_for_claimant() {
+    let h = H::new();
+    let dev_a = agent("builder-1", DEFAULT_ORG, Some("agent-a-0001"));
+    let dev_c = agent("builder-2", DEFAULT_ORG, Some("agent-c-0002"));
+
+    let task_id =
+        h.ok(&dev_a, "task_add", json!({ "title": "Claimed run fence" })).await["id"].as_i64().unwrap();
+    h.ok(&dev_a, "task_claim", json!({ "id": task_id })).await;
+    let claimed_run_id = "run-claimant-1".to_string();
+    h.sql(&format!(
+        "UPDATE tasks SET current_run_id = '{claimed_run_id}', current_run_agent = 'builder-1' WHERE id = {task_id};"
+    ));
+
+    // Another permitted caller updating the claimed task without run_id must
+    // NOT inherit the claimant's current_run_id (so it cannot take the run
+    // fence or halt the claimant's run).
+    let other_upd = h
+        .ok(
+            &dev_c,
+            "task_update",
+            json!({
+                "id": task_id,
+                "append_note": "triaged by peer",
+                "run_usage": { "billing": "api", "input_tokens": 50, "cost_usd": "0.001" }
+            }),
+        )
+        .await;
+    let other_cost_id = other_upd["cost_event_id"].as_str().unwrap().to_string();
+    let other_run_id: Option<String> = h
+        .hub
+        .db()
+        .read(move |c| {
+            Ok(c.query_row("SELECT run_id FROM cost_events WHERE id = ?1", [&other_cost_id], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(other_run_id, None, "non-claimant must not inherit task's current_run_id");
+
+    // The claimant can still record directly against its own run_id without
+    // hitting run_fenced, and omitting run_id on task_update DOES inherit it.
+    let direct = h
+        .record(
+            &dev_a,
+            json!({
+                "source": "harness_reported",
+                "billing": "api",
+                "task_id": task_id,
+                "run_id": &claimed_run_id,
+                "input_tokens": 100,
+                "cost_usd": "0.002",
+                "idempotency_key": "claimant-direct-1"
+            }),
+        )
+        .await;
+    assert_eq!(direct["ok"], true);
+
+    let claimant_upd = h
+        .ok(
+            &dev_a,
+            "task_update",
+            json!({
+                "id": task_id,
+                "status": "done",
+                "run_usage": { "billing": "api", "input_tokens": 200, "cost_usd": "0.004" }
+            }),
+        )
+        .await;
+    let claimant_cost_id = claimant_upd["cost_event_id"].as_str().unwrap().to_string();
+    let claimant_run_id: Option<String> = h
+        .hub
+        .db()
+        .read(move |c| {
+            Ok(c.query_row("SELECT run_id FROM cost_events WHERE id = ?1", [&claimant_cost_id], |r| {
+                r.get(0)
+            })?)
+        })
+        .unwrap();
+    assert_eq!(
+        claimant_run_id.as_deref(),
+        Some(claimed_run_id.as_str()),
+        "claimant omitting run_id should inherit task's current_run_id"
+    );
+    h.verify_ledger();
+}
+
+#[tokio::test]
+async fn task_update_run_usage_enforces_cost_record_policy_deny_and_require_approval() {
+    // 1. policy.yaml deny on cost_record refuses task_update(run_usage) and leaves the task unchanged.
+    let deny_hub = PolicyHub::new(
+        r#"
+enabled: true
+rules:
+  - name: block-cost-record
+    type: tool
+    tool: cost_record
+    action: deny
+"#,
+    );
+    let dev = agent("builder-1", DEFAULT_ORG, Some("agent-a-0001"));
+    let t1 = deny_hub.h.ok(&dev, "task_add", json!({ "title": "Policy deny target" })).await["id"]
+        .as_i64()
+        .unwrap();
+    let denied = deny_hub
+        .h
+        .err(
+            &dev,
+            "task_update",
+            json!({
+                "id": t1,
+                "status": "done",
+                "run_usage": { "billing": "api", "input_tokens": 100, "cost_usd": "0.01" }
+            }),
+        )
+        .await;
+    assert_eq!(denied.code(), "denied", "{denied:?}");
+    assert_eq!(deny_hub.h.rows(), 0, "denied run_usage must insert no cost_events");
+    let t1_open = deny_hub.h.ok(&dev, "task_list", json!({ "status": "open" })).await;
+    assert!(
+        t1_open["tasks"].as_array().unwrap().iter().any(|t| t["id"] == t1),
+        "denied run_usage must leave task unchanged: {t1_open}"
+    );
+    // Normal task_update without run_usage is unaffected by the cost_record rule.
+    let t1_plain = deny_hub.h.ok(&dev, "task_update", json!({ "id": t1, "status": "done" })).await;
+    assert_eq!(t1_plain["status"], "done");
+
+    // 2. policy.yaml require_approval on cost_record refuses with approval_required
+    //    directing the caller to call cost_record itself, leaving the task unchanged.
+    let appr_hub = PolicyHub::new(
+        r#"
+enabled: true
+rules:
+  - name: gate-cost-record
+    type: tool
+    tool: cost_record
+    action: require_approval
+"#,
+    );
+    let t2 = appr_hub.h.ok(&dev, "task_add", json!({ "title": "Policy approval target" })).await["id"]
+        .as_i64()
+        .unwrap();
+    let gated = appr_hub
+        .h
+        .err(
+            &dev,
+            "task_update",
+            json!({
+                "id": t2,
+                "status": "done",
+                "run_usage": { "billing": "api", "input_tokens": 100, "cost_usd": "0.01" }
+            }),
+        )
+        .await;
+    assert_eq!(reason(&gated), "approval_required", "{gated:?}");
+    assert!(gated.to_string().contains("call cost_record itself"), "{gated}");
+    assert_eq!(appr_hub.h.rows(), 0, "approval-gated run_usage must insert no cost_events");
+    let t2_open = appr_hub.h.ok(&dev, "task_list", json!({ "status": "open" })).await;
+    assert!(
+        t2_open["tasks"].as_array().unwrap().iter().any(|t| t["id"] == t2),
+        "approval-gated run_usage must leave task unchanged: {t2_open}"
+    );
+}

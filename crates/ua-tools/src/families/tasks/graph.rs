@@ -682,29 +682,23 @@ pub fn register(r: &mut Registry) {
 }
 
 fn dep_list(conn: &Connection, org: &str, a: DepListArgs) -> UaResult<Value> {
+    use ua_store::task_dependencies::{SqliteTaskDependencies, TaskDependenciesRead};
     let limit = a.limit.unwrap_or(500).clamp(1, 2000);
-    let mut stmt = conn.prepare(
-        "SELECT COALESCE(json_extract(e.meta_json, '$.dependency_id'), e.rowid) AS id, \
-                CAST(src.external_id AS INTEGER) AS task_id, \
-                CAST(dst.external_id AS INTEGER) AS depends_on_task_id, \
-                COALESCE(json_extract(e.meta_json, '$.legacy_created_by'), e.asserted_by) AS created_by, \
-                COALESCE(json_extract(e.meta_json, '$.legacy_created_at'), e.valid_from) AS created_at \
-         FROM graph_edges e \
-         JOIN graph_nodes src ON src.org_id = e.org_id AND src.id = e.src_id AND src.kind = 'task' \
-         JOIN graph_nodes dst ON dst.org_id = e.org_id AND dst.id = e.dst_id AND dst.kind = 'task' \
-         WHERE e.org_id = ?3 \
-           AND e.kind = 'depends_on' \
-           AND e.state = 'active' \
-           AND e.valid_to IS NULL \
-           AND (?1 IS NULL OR src.external_id = CAST(?1 AS TEXT)) \
-         ORDER BY id ASC \
-         LIMIT ?2",
-    )?;
-    let mut rows: Vec<Map<String, Value>> =
-        stmt.query_map(params![a.task_id, limit + 1, org], row_object)?.collect::<Result<_, _>>()?;
-    let truncated = rows.len() as i64 > limit;
-    rows.truncate(limit as usize);
-    Ok(json!({ "dependencies": rows, "truncated": truncated }))
+    let list = SqliteTaskDependencies::new(conn).list_outgoing_task_dependencies(org, a.task_id, limit)?;
+    let rows: Vec<Value> = list
+        .dependencies
+        .into_iter()
+        .map(|row| {
+            json!({
+                "id": row.id,
+                "task_id": row.task_id,
+                "depends_on_task_id": row.depends_on_task_id,
+                "created_by": row.created_by,
+                "created_at": row.created_at,
+            })
+        })
+        .collect();
+    Ok(json!({ "dependencies": rows, "truncated": list.truncated }))
 }
 
 async fn dep_add(ctx: ToolCtx, a: DepAddArgs) -> UaResult<Value> {
@@ -787,12 +781,19 @@ async fn dep_add(ctx: ToolCtx, a: DepAddArgs) -> UaResult<Value> {
                 json!({ "dependency_id": dep_id, "task_id": a.task_id, "depends_on_task_id": a.depends_on_task_id }),
                 &by,
             )?;
+            let created_by = ua_store::task_dependencies::resolve_creator_display(
+                tx,
+                &org,
+                None,
+                &edge.asserted_by_kind,
+                &edge.asserted_by,
+            )?;
             Ok(json!({
                 "dependency": {
                     "id": dep_id,
                     "task_id": a.task_id,
                     "depends_on_task_id": a.depends_on_task_id,
-                    "created_by": edge.asserted_by,
+                    "created_by": created_by,
                     "created_at": edge.valid_from,
                 }
             }))

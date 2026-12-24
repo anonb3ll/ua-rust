@@ -3977,11 +3977,13 @@ pub mod bench_support {
         agent_id: &str,
         now: &str,
     ) -> UaResult<()> {
-        conn.execute(
-            "INSERT OR IGNORE INTO orgs (memory_default_visibility, id, slug, display_name, status, created_at) \
-             VALUES ('org', ?1, ?1, ?1, 'active', ?2)",
-            params![org_id, now],
-        )?;
+        if org_id != ua_core::DEFAULT_ORG {
+            conn.execute(
+                "INSERT OR IGNORE INTO orgs (memory_default_visibility, id, slug, display_name, status, created_at) \
+                 VALUES ('org', ?1, ?1, ?1, 'active', ?2)",
+                params![org_id, now],
+            )?;
+        }
         conn.execute(
             "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) VALUES (?1, ?2, ?3, ?3, ?4)",
             params![org_id, label, now, agent_id],

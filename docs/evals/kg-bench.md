@@ -68,6 +68,11 @@ for the `latency` section against the same `p95 <= 150 ms` floor.
 - `multi_hop_queries`: K6 multi-hop questions (`id`, `actor`, `query`,
   optional `classes`, `expected_truth`, `min_hops`) scored by the
   `multi_hop` section.
+- `extraction_docs`: K4 structural-extraction documents (`id`, `actor`,
+  `source` in `memory` or `vault`, `title`, optional vault-relative `path`,
+  `content`, optional `visibility`, `expect_entities`, and `expect_facts`)
+  ingested through `memory_save` / vault files and `kg_ingest` on a fresh
+  throwaway hub and scored by the `extraction` section.
 
 Besides the mention rules, the loader refuses duplicate fact or question ids,
 unknown actors, subjects, objects, predicates, episodes or fact references,
@@ -88,15 +93,11 @@ fields to the loader along with the data.
 | `multi_hop` | K6 | 2–3 hop recall@10 with a cited path |
 | `latency` | K6 | `kg_search` p95 |
 
-A section a later slice owns reports `{"status": "not_built", "slice": ...}`
-until that slice adds it. To add one:
+All six sections above are live (`status: "ok"`). To add a new section:
 
-1. Add its fixture arrays (for example `facts` and `questions`) to `Fixture`
-   and to `fixture.json`.
-2. Add a `*_section` function to `crates/ua-tools/bench/kg/harness.rs`. Run it
-   after resolution, so it can use the resolved entities.
-3. Remove the section from `NOT_BUILT`.
-4. Add its floor keys to `floor.json` and to `Floor`, and check them in
+1. Add its fixture arrays to `Fixture` and `fixture.json`.
+2. Add a `*_section` function to `crates/ua-tools/bench/kg/harness.rs`.
+3. Add its floor keys to `floor.json` and `Floor`, and check them in
    `floor()`.
 
 ### Resolution
@@ -131,6 +132,26 @@ entity) and hidden sources, contradictions (both a proposed `contradicts`
 edge and a literal note), and cross-organization facts. The `world_at` and
 `as_of` question sets expect exact fact keys both present and absent.
 
+### Extraction
+
+The `extraction` section runs `extraction_docs` on a dedicated throwaway hub
+seeded with the fixture's organizations and actors (with a scratch vault
+configured for `source = "vault"` documents). For each document, it saves the
+source note (`memory_save` or vault file), runs `kg_ingest` once to ingest it
+and a second time unchanged to verify hash-gate idempotency
+(`episodes_processed == 0`, `episodes_skipped_unchanged >= 1`), and reads back
+extracted entities and episode-cited structural facts through `kg_export`
+(`format = "jsonld"`, `include_proposed = true`).
+
+Entities are scored per visibility partition `(org, visibility, private_owner)`
+so shared organization entities resolve across documents while every spurious
+entity (including fenced or inline code decoys) counts as a false positive.
+Facts are scored per ingested episode (`sources[].episode` matching the
+episode's external id). Combined precision, recall and F1 are compared against
+the `extraction` floor in `floor.json` (minimum gate 0.98 precision / 0.95
+recall in [knowledge-graph.md](../knowledge-graph.md#evaluation), ratcheted to
+1.0 / 1.0 on the checked-in fixture).
+
 ### Leaks
 
 - Resolution never lands on an entity the caller cannot see, and never names
@@ -148,6 +169,9 @@ edge and a literal note), and cross-organization facts. The `world_at` and
   writes no contradicting edge naming it, touching its private endpoint or
   leaving a literal contradiction note that names it.
 - Cross-organization facts are never visible in either direction.
+- Ingested private and cross-organization episodes, their exclusive entities,
+  and their episode-cited facts remain invisible (`not_found` on
+  `graph_node_get`, absent from `kg_export`) to every unauthorized caller.
 
 ## First run (K2b)
 
