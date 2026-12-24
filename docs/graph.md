@@ -97,7 +97,7 @@ constraint and a Rust enum in `ua-graph`:
 | `agent` | Immutable agent ID (see [Identity transition](#provenance-and-temporal-validity)) | `org` | Never keyed by mutable agent label. |
 | `person` | Immutable user ID (`users.id`) | `org` | Never keyed by mutable human label. |
 | `skill` | Content-addressed skill version ID or `(name, version)` key | `org` | Feeds skill assignment and execution lineage. |
-| `memory_note` | `memory.id` | `private` / `team` / `org` | Authoritative visibility lives in `memory` ([memory.md](memory.md) §3, `memory.scope.v1` / `#2847`); `graph_nodes` visibility columns act as a pre-filter only (see [the ruling](#ruling--memory_note-visibility-is-read-from-memory-2026-11-30)). |
+| `memory_note` | `memory.id` | `private` / `team` / `org` | Authoritative visibility lives in `memory` ([memory.md](memory.md) §3, `memory.scope.v1` / `#2847`, which holds `private` and `org` today; `team` waits for `memory.scope.v2`); `graph_nodes` visibility columns act as a pre-filter only (see [the ruling](#ruling--memory_note-visibility-is-read-from-memory-2026-11-30)). |
 | `memory_entity` | `<entity_kind>:<normalized_value>` | Derived from referencing notes | `entity_kind` in `task`, `branch`, `project`, `service`, `agent`, `wikilink` ([memory.md](memory.md) §4). |
 | `task` | Decimal `tasks.id` | `org` (extensible) | Tasks stay org-local ([organization.md](organization.md), Decision 3). |
 | `goal` | Decimal `goals.id` | `org` | Supports `serves_goal` and `goal_parent` why-chains. |
@@ -1191,10 +1191,11 @@ lookups, which must see a row regardless of the caller's visibility.
 
 **What the join enforces (`memory.scope.v1` landed under `#2847`).** When C2c
 first landed, `memory` carried only `org_id` and lifecycle columns; since
-`memory.scope.v1` (`#2847`) added `visibility`, `team_id`, `owner_type`, and
-`owner_id`, `push_visibility_sql` (`crates/ua-store/src/graph.rs`) enforces
-both the original C2c predicates below and the `memory.scope.v1` visibility
-and non-deleted predicates via `push_memory_visibility_sql`:
+`memory.scope.v1` (`#2847`) added `visibility`, `owner_type`, `owner_id` and
+`owner_verified`, `push_visibility_sql` (`crates/ua-store/src/graph.rs`)
+enforces the original C2c predicates below, the not-deleted predicate
+(`MEMORY_NOT_DELETED_M`, the `meta:deleted` tag) and the note's own visibility
+(`push_memory_visibility_sql`):
 
 1. **Existence.** An inner join on `(org_id, id)`, so a `graph_nodes` row
    whose note has been deleted or never existed is not returned by
@@ -1215,12 +1216,13 @@ and non-deleted predicates via `push_memory_visibility_sql`:
    filters edges, not the note's validity. Adding a note-validity bracket is a
    later, deliberate slice, and it has to decide what a node-only read (which
    carries no `as_of` today) does at the same time.
-5. **Private / team / org visibility (`memory.scope.v1`, `#2847`).**
-   `push_memory_visibility_sql` evaluates `m.visibility`, `m.team_id`,
-   `m.owner_type`, `m.owner_id`, and `m.deleted_at IS NULL` in the same
-   innermost position before caps. `graph_nodes`'s own visibility columns are
-   therefore a pre-filter only for `memory_note` and can never widen what
-   `memory` allows.
+5. **Private / org visibility (`memory.scope.v1`, `#2847`).**
+   `push_memory_visibility_sql` admits a note that is `org`-visible, or
+   `private` and owned by the caller (`m.owner_type`, `m.owner_id`), in the
+   same innermost position before caps. The `team` tier does not exist on
+   `memory` yet; it waits for `memory.scope.v2` (see [memory.md](memory.md)).
+   The visibility columns on `graph_nodes` are therefore a pre-filter only for
+   `memory_note` and can never widen what `memory` allows.
 
 **Not decided here:** whether `graph_nodes` retains its four visibility columns
 for `memory_note` long-term or relies solely on the `memory` join. Today they
