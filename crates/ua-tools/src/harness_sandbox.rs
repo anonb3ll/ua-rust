@@ -174,6 +174,15 @@ fn codex(sources: &Sources) -> (State, String) {
         ("the user's Codex config.toml", sources.codex_home.as_ref().map(|h| h.join("config.toml"))),
         ("/etc/codex/config.toml", Some(sources.codex_system.join("config.toml"))),
     ];
+    // Machine requirements can narrow the modes or pick another default. They
+    // are not evaluated here, so with them present nothing below is certain.
+    if may_exist(&sources.codex_system.join("requirements.toml")) {
+        return (
+            State::Unknown,
+            "unknown: /etc/codex/requirements.toml sets machine requirements this check does not evaluate"
+                .into(),
+        );
+    }
     let mut layers = Vec::new();
     for (label, path) in files.iter().filter_map(|(l, p)| p.as_ref().map(|p| (l, p))) {
         match read_layer(label, path, toml) {
@@ -313,7 +322,14 @@ fn claude_code(sources: &Sources) -> (State, String) {
     if excludes_commands {
         weakened.push("`sandbox.excludedCommands` runs some commands outside it");
     }
-    let covers = "it covers shell commands, not file tools, hooks or MCP servers";
+    let mut covers = "it covers shell commands, not file tools, hooks or MCP servers".to_string();
+    // Allowed unless the setting is false: Claude Code can ask to run a
+    // command again outside the sandbox, and some modes approve that unasked.
+    if setting(&layers, "/sandbox/allowUnsandboxedCommands").map(|(_, v)| v) != Some(&Value::Bool(false)) {
+        covers.push_str(
+            ", and a command can be retried outside it because `sandbox.allowUnsandboxedCommands` is not false",
+        );
+    }
     if weakened.is_empty() {
         (State::On, format!("on: `sandbox.enabled` in {file} is true; {covers}"))
     } else {
@@ -420,6 +436,8 @@ mod tests {
         host.write(CODEX, "sandbox_mode = \"read-only\"").expect(CODEX_ROW, State::On, "the user's");
         host.write("etc-codex/managed_config.toml", "sandbox_mode = \"danger-full-access\"");
         host.expect(CODEX_ROW, State::Off, "managed_config.toml");
+        host.write("etc-codex/requirements.toml", "allowed_sandbox_modes = [\"read-only\"]");
+        host.expect(CODEX_ROW, State::Unknown, "requirements.toml");
     }
 
     #[test]
@@ -434,6 +452,17 @@ mod tests {
             (r#"{"sandbox":{"enabled":true,"filesystem":{"disabled":true}}}"#, State::Partial, "filesystem"),
             (r#"{"sandbox":{"enabled":true,"enableWeakerNestedSandbox":true}}"#, State::Partial, "weakens"),
             (r#"{"sandbox":{"enabled":"zz-secret"}}"#, State::Unknown, "not true or false"),
+            (r#"{"sandbox":{"enabled":true}}"#, State::On, "retried outside it"),
+            (
+                r#"{"sandbox":{"enabled":true,"allowUnsandboxedCommands":true}}"#,
+                State::On,
+                "retried outside it",
+            ),
+            (
+                r#"{"sandbox":{"enabled":true,"allowUnsandboxedCommands":false}}"#,
+                State::On,
+                "hooks or MCP servers. Read from",
+            ),
             ("zz-secret", State::Unknown, "cannot be parsed"),
             ("[]", State::Unknown, "cannot be parsed"),
         ] {
