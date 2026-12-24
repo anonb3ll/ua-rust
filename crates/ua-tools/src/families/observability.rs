@@ -2324,19 +2324,19 @@ fn policy_check(cfg: &Config) -> Value {
                 finding("policy_file", MISCONFIGURED, "configured policy file has no rules (deny-all)", gate)
             }
             Ok(policy) => {
-                let unknown = crate::policy::unknown_action_keys(&policy);
-                if !unknown.is_empty() {
-                    finding(
-                        "policy_file",
-                        DEGRADED,
-                        format!(
-                            "policy file present; rules name no known tool action: {}",
-                            unknown.join("; ")
-                        ),
-                        gate,
-                    )
-                } else {
+                let actions = crate::policy::unknown_action_keys(&policy);
+                let mut problems = Vec::new();
+                if !actions.is_empty() {
+                    problems.push(format!("rules name no known tool action: {}", actions.join("; ")));
+                }
+                if !policy.unknown_keys.is_empty() {
+                    problems.push(format!("keys that are not settings: {}", policy.unknown_keys.join(", ")));
+                }
+                if problems.is_empty() {
                     finding("policy_file", LIVE, "policy file present", gate)
+                } else {
+                    let detail = format!("policy file present; {}", problems.join("; "));
+                    finding("policy_file", DEGRADED, detail, gate)
                 }
             }
         },
