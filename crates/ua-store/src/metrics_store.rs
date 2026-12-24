@@ -26,6 +26,10 @@ use crate::{Procedure, SchemaPart, WriteTx};
 /// `metric_definitions` draft (`docs/attested-computations.md` §7.3).
 pub const DEFINITION_PUBLISHED_CHANNEL: &str = "agent.computation.definition_published";
 
+/// Ledger channel appended when a verified human `OrgAdmin` retires a
+/// published `metric_definitions` revision.
+pub const DEFINITION_RETIRED_CHANNEL: &str = "agent.computation.definition_retired";
+
 /// Maximum byte length of a stored canonical `definition_json`.
 const MAX_DEFINITION_JSON_BYTES: usize = 16_384;
 /// Maximum byte length of `description`.
@@ -357,12 +361,12 @@ impl MetricDefinitionRow {
     /// `false` (they are never executable).
     pub fn is_stale_at(&self, now: Timestamp) -> bool {
         if let Some(ts) = self.stale_after.as_deref().and_then(parse_ts) {
-            return now > ts;
+            return now >= ts;
         }
         if let Some(pub_ts) = self.published_at.as_deref().and_then(parse_ts) {
             let secs = i64::from(self.stale_after_days) * 86_400;
             if let Ok(deadline) = pub_ts.checked_add(jiff::SignedDuration::from_secs(secs)) {
-                return now > deadline;
+                return now >= deadline;
             }
         }
         false
@@ -941,14 +945,29 @@ pub fn publish_draft(
 
     // Supersede any currently published version of `(org_id, name)` first so the
     // partial unique index `(org_id, name) WHERE lifecycle = 'published'` holds.
-    let prior_published_version: Option<String> = tx
+    // Refuse publishing an older draft over a newer published version so
+    // rollbacks always mint an explicit new revision.
+    let prior_published: Option<(String, i64)> = tx
         .query_row(
-            "SELECT semantic_model_version FROM metric_definitions \
+            "SELECT semantic_model_version, version_num FROM metric_definitions \
              WHERE org_id = ?1 AND name = ?2 AND lifecycle = 'published' LIMIT 1",
             params![org_id, &row.name],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
+    if let Some((_, prior_num)) = &prior_published
+        && *prior_num > row.version_num
+    {
+        return Err(UaError::conflict_code(
+            "older_draft_version",
+            format!(
+                "cannot publish older draft version {} of '{}' while newer version {} is published; \
+                 propose a new version instead",
+                row.version_num, row.name, prior_num
+            ),
+        ));
+    }
+    let prior_published_version = prior_published.map(|(v, _)| v);
     tx.execute(
         "UPDATE metric_definitions SET lifecycle = 'superseded', updated_at = ?3 \
          WHERE org_id = ?1 AND name = ?2 AND lifecycle = 'published'",
@@ -999,12 +1018,18 @@ pub fn publish_draft(
     Ok(published)
 }
 
-/// Retire a `published` metric definition in `org_id`. Historical versions
-/// remain immutable and queryable by pinned `semantic_model_version`.
+/// Retire a `published` metric definition in `org_id` and append
+/// `agent.computation.definition_retired` to `org_id`'s ledger partition.
+/// Historical versions remain immutable and queryable by pinned
+/// `semantic_model_version`.
+#[allow(clippy::too_many_arguments)]
 pub fn retire_published(
     tx: &mut WriteTx<'_>,
     org_id: &str,
     definition_id: &str,
+    retired_by: &str,
+    retired_by_kind: &str,
+    retired_by_id: &str,
     now: &str,
 ) -> UaResult<MetricDefinitionRow> {
     let Some(row) = get_definition_by_id(tx, org_id, definition_id)? else {
@@ -1021,8 +1046,25 @@ pub fn retire_published(
          WHERE org_id = ?1 AND id = ?2 AND lifecycle = 'published'",
         params![org_id, &row.id, now],
     )?;
-    get_definition_by_id(tx, org_id, &row.id)?
-        .ok_or_else(|| UaError::internal(format!("metric definition {} missing after retire", row.id)))
+    let retired = get_definition_by_id(tx, org_id, &row.id)?
+        .ok_or_else(|| UaError::internal(format!("metric definition {} missing after retire", row.id)))?;
+
+    let mut ev = Map::new();
+    ev.insert("org_id".into(), json!(org_id));
+    ev.insert("semantic_model".into(), json!(retired.semantic_model));
+    ev.insert("semantic_model_version".into(), json!(retired.semantic_model_version));
+    ev.insert("metric".into(), json!(retired.name));
+    ev.insert("computation_sha256".into(), json!(retired.computation_sha256));
+    ev.insert("runtime".into(), json!("sqlite"));
+    ev.insert("retired_by_kind".into(), json!(retired_by_kind));
+    ev.insert("retired_by_id".into(), json!(retired_by_id));
+    ev.insert("retired_at".into(), json!(now));
+    ledger::append(
+        tx,
+        EventInput::new(org_id, DEFINITION_RETIRED_CHANNEL, Value::Object(ev)).by(retired_by),
+    )?;
+
+    Ok(retired)
 }
 
 pub fn get_definition_by_id(

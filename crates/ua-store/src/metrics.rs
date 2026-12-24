@@ -1620,6 +1620,12 @@ fn compile_plan(req: &MetricQueryRequest, scope: &MetricScope, now: Timestamp) -
             params.push(scope.own_caller.clone().map_or(SqlValue::Null, SqlValue::Text));
         }
         DatasetId::CostEvents => {
+            if !scope.cost_operator && scope.own_principal.is_none() {
+                return Err(UaError::denied(
+                    "cost_scope_required",
+                    "cost_events metrics require either cost_operator authority or a bound principal",
+                ));
+            }
             params.push(SqlValue::Text(scope.org_id.clone()));
             params.push(SqlValue::Integer(i64::from(scope.cost_operator)));
             match &scope.own_principal {
@@ -2304,6 +2310,12 @@ fn compile_custom_query(
             params.push(scope.own_caller.clone().map_or(SqlValue::Null, SqlValue::Text));
         }
         DatasetId::CostEvents => {
+            if !scope.cost_operator && scope.own_principal.is_none() {
+                return Err(UaError::denied(
+                    "cost_scope_required",
+                    "cost_events metrics require either cost_operator authority or a bound principal",
+                ));
+            }
             params.push(SqlValue::Text(scope.org_id.clone()));
             params.push(SqlValue::Integer(i64::from(scope.cost_operator)));
             match &scope.own_principal {

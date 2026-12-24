@@ -161,9 +161,10 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // `ua_store::computation::append_computation_event` (task #3158 Slice 1):
     // attested computation receipt and verdict events carry the receipt's organization.
     ("ua-store/src/computation.rs", "org_id", 1),
-    // `ua_store::metrics_store::publish_draft` (task #3123 Slice 3):
-    // `agent.computation.definition_published` carries the definition's organization.
-    ("ua-store/src/metrics_store.rs", "org_id", 1),
+    // `ua_store::metrics_store::{publish_draft, retire_published}` (task #3123 Slice 3):
+    // `agent.computation.definition_published` and `agent.computation.definition_retired`
+    // carry the definition's organization.
+    ("ua-store/src/metrics_store.rs", "org_id", 2),
     // `ua_store::sessions::append_rotated_event` (task #3194): `agent.session.rotated`
     // carries the affected session's organization.
     ("ua-store/src/sessions.rs", "org", 1),

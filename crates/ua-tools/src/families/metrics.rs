@@ -133,7 +133,7 @@ enum MeasureArg {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct MetricProposeArgs {
-    /// Lowercase ASCII identifier (1..=64 chars, must not shadow a built-in metric).
+    /// Lowercase ASCII identifier (2..=64 chars, must not shadow a built-in metric).
     name: String,
     /// Organization semantic model name (default `"org_metrics"`, must not be `"ua_hub_operations"` or `"ua_hub_cost"`).
     #[serde(default)]
@@ -546,8 +546,16 @@ fn parse_import_simple_measure(val: &Value) -> UaResult<SimpleMeasureSpec> {
         .and_then(Value::as_str)
         .ok_or_else(|| UaError::invalid("measure requires string 'agg'"))?;
     let agg = parse_custom_agg(agg_raw)?;
-    let column = obj.get("column").and_then(Value::as_str).map(str::to_string);
-    let expr = obj.get("expr").and_then(Value::as_str).map(parse_named_expr).transpose()?;
+    let column = match obj.get("column") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err(UaError::invalid("measure 'column' must be a string")),
+    };
+    let expr = match obj.get("expr") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(parse_named_expr(s)?),
+        Some(_) => return Err(UaError::invalid("measure 'expr' must be a string")),
+    };
     let filter = match obj.get("filter") {
         Some(f) if !f.is_null() => Some(parse_import_base_filter(f)?),
         _ => None,
@@ -619,9 +627,17 @@ fn build_draft_from_ast_obj(
         None => vec![TimeGrain::Hour, TimeGrain::Day, TimeGrain::Week, TimeGrain::Month],
     };
     let mut base_filters = Vec::new();
-    if let Some(arr) = ast.get("base_filters").and_then(Value::as_array) {
-        for bf in arr {
-            base_filters.push(parse_import_base_filter(bf)?);
+    match ast.get("base_filters") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(arr)) => {
+            for bf in arr {
+                base_filters.push(parse_import_base_filter(bf)?);
+            }
+        }
+        Some(_) => {
+            return Err(UaError::invalid(format!(
+                "imported metric '{name}' field 'base_filters' must be an array"
+            )));
         }
     }
     let owner = ast
@@ -631,9 +647,23 @@ fn build_draft_from_ast_obj(
         .filter(|s| !s.is_empty())
         .unwrap_or(default_owner)
         .to_string();
-    let stale_after_days =
-        ast.get("stale_after_days").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
-    let stale_after = ast.get("stale_after").and_then(Value::as_str).map(str::to_string);
+    let stale_after_days = match ast.get("stale_after_days") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().and_then(|u| u32::try_from(u).ok()).ok_or_else(|| {
+            UaError::invalid(format!(
+                "imported metric '{name}' field 'stale_after_days' must be a positive integer"
+            ))
+        })?),
+    };
+    let stale_after = match ast.get("stale_after") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return Err(UaError::invalid(format!(
+                "imported metric '{name}' field 'stale_after' must be an RFC 3339 timestamp string"
+            )));
+        }
+    };
 
     Ok(ParsedImportDraft {
         semantic_model,
@@ -926,6 +956,7 @@ async fn handle_metric_publish(ctx: ToolCtx, a: MetricPublishArgs) -> UaResult<V
 
 async fn handle_metric_retire(ctx: ToolCtx, a: MetricRetireArgs) -> UaResult<Value> {
     let org_id = ctx.caller.org_id.clone();
+    let (retired_by, retired_by_kind, retired_by_id) = publisher_identity(&ctx.caller);
     let now = format_ts(ctx.hub.cfg().clock.timestamp());
     let ctx2 = ctx.clone();
 
@@ -940,7 +971,7 @@ async fn handle_metric_retire(ctx: ToolCtx, a: MetricRetireArgs) -> UaResult<Val
                 OrgRole::OrgAdmin,
                 &org_id,
             )?;
-            retire_published(tx, &org_id, &a.id, &now)
+            retire_published(tx, &org_id, &a.id, &retired_by, retired_by_kind, &retired_by_id, &now)
         })
         .await?;
 

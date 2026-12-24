@@ -1540,4 +1540,149 @@ semantic_model:
         .await
         .unwrap_err();
     assert_eq!(raw_err.reason_code(), Some("raw_sql_not_allowed"));
+
+    // 6. Malformed present fields in metric_import (base_filters, stale_after_days, stale_after, column)
+    //    must error rather than being silently dropped.
+    for (label, bad_md) in [
+        (
+            "non-array base_filters",
+            "---\nmetric: bad_bf\ndataset: tasks\ndimensions: [created_at]\ndefault_time_dimension: created_at\nmeasure:\n  agg: count\nbase_filters: not_an_array\n---\n",
+        ),
+        (
+            "non-int stale_after_days",
+            "---\nmetric: bad_sad\ndataset: tasks\ndimensions: [created_at]\ndefault_time_dimension: created_at\nmeasure:\n  agg: count\nstale_after_days: soon\n---\n",
+        ),
+        (
+            "non-string stale_after",
+            "---\nmetric: bad_sa\ndataset: tasks\ndimensions: [created_at]\ndefault_time_dimension: created_at\nmeasure:\n  agg: count\nstale_after: 12345\n---\n",
+        ),
+        (
+            "non-string measure column",
+            "---\nmetric: bad_col\ndataset: tasks\ndimensions: [created_at]\ndefault_time_dimension: created_at\nmeasure:\n  agg: count\n  column: 42\n---\n",
+        ),
+    ] {
+        let err = reg
+            .call(&hub, &dev, "metric_import", json!({ "format": "okf_markdown", "content": bad_md }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid_argument", "expected invalid_argument for {label}, got {err:?}");
+    }
+}
+
+#[tokio::test]
+async fn cost_events_attestation_refused_and_compiler_requires_scope_and_retire_emits_event() {
+    let (hub, reg, _dir) = make_hub(true);
+    let op = operator(DEFAULT_ORG);
+    let dev = agent("builder-1", Profile::Developer, DEFAULT_ORG);
+
+    // 1. computation_execute refuses cost_events metrics fail-closed before writing any receipt.
+    let err = reg
+        .call(&hub, &op, "computation_execute", json!({ "metric": "cost_spend_microusd" }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.reason_code(), Some("cost_metric_attestation_unsupported"));
+    let receipt_count: i64 = hub
+        .db()
+        .read_async(|c| Ok(c.query_row("SELECT COUNT(*) FROM computation_receipts", [], |r| r.get(0))?))
+        .await
+        .unwrap();
+    assert_eq!(receipt_count, 0);
+
+    // 2. Compiler refuses a cost_events scope that has neither cost_operator nor own_principal.
+    let empty_scope = ua_store::metrics::MetricScope {
+        org_id: DEFAULT_ORG.into(),
+        unrestricted: false,
+        own_caller: Some("builder-1".into()),
+        cost_operator: false,
+        own_principal: None,
+    };
+    let req = ua_store::metrics::MetricQueryRequest {
+        metric: "cost_spend_microusd".into(),
+        semantic_model_version: None,
+        dimensions: vec![],
+        time_grain: None,
+        filters: vec![],
+        since: None,
+        as_of: None,
+        limit: None,
+        watermark: None,
+    };
+    let compile_err = match ua_store::metrics::compile_metric(&req, &empty_scope, hub.cfg().clock.timestamp())
+    {
+        Ok(_) => panic!("cost_events metric must refuse scope without cost_operator or own_principal"),
+        Err(e) => e,
+    };
+    assert_eq!(compile_err.reason_code(), Some("cost_scope_required"));
+
+    // 3. metric_retire emits agent.computation.definition_retired naming the actor;
+    //    publishing an older draft while a newer version is published is refused;
+    //    is_stale_at uses `>=` matching the attester.
+    let d1 = reg
+        .call(
+            &hub,
+            &dev,
+            "metric_propose",
+            json!({
+                "name": "retire_test_metric",
+                "dataset": "tasks",
+                "measure": { "agg": "count" },
+                "dimensions": ["created_at"],
+                "default_time_dimension": "created_at",
+                "stale_after": "2026-12-24T00:00:00Z"
+            }),
+        )
+        .await
+        .unwrap();
+    let d1_id = d1["definition"]["id"].as_str().unwrap().to_string();
+    let d2 = reg
+        .call(
+            &hub,
+            &dev,
+            "metric_propose",
+            json!({
+                "name": "retire_test_metric",
+                "dataset": "tasks",
+                "measure": { "agg": "count" },
+                "dimensions": ["status", "created_at"],
+                "default_time_dimension": "created_at",
+                "stale_after": "2026-12-24T00:00:00Z"
+            }),
+        )
+        .await
+        .unwrap();
+    let d2_id = d2["definition"]["id"].as_str().unwrap().to_string();
+
+    // Publish v2 first, then trying to publish older draft v1 must fail with older_draft_version.
+    reg.call(&hub, &op, "metric_publish", json!({ "id": d2_id })).await.unwrap();
+    let older_err = reg.call(&hub, &op, "metric_publish", json!({ "id": d1_id })).await.unwrap_err();
+    assert_eq!(older_err.reason_code(), Some("older_draft_version"));
+
+    // Exact boundary instant: is_stale_at(stale_after) == true (`>=`).
+    let row = hub
+        .db()
+        .read_async({
+            let id = d2_id.clone();
+            move |c| ua_store::metrics_store::get_definition_by_id(c, DEFAULT_ORG, &id)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let exact_ts = ua_core::time::parse_ts("2026-12-24T00:00:00+00:00").unwrap();
+    assert!(row.is_stale_at(exact_ts));
+
+    // Retire v2 and assert agent.computation.definition_retired was appended to the ledger.
+    reg.call(&hub, &op, "metric_retire", json!({ "id": d2_id })).await.unwrap();
+    let op_label = op.label.clone();
+    let retired_events: i64 = hub
+        .db()
+        .read_async(move |c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.computation.definition_retired' AND originator = ?1",
+                params![op_label],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(retired_events, 1);
 }
