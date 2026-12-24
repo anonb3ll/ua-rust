@@ -549,6 +549,75 @@ async fn qualified_index_v2_qualifies_references_and_increments() {
 
 #[cfg(feature = "code-intel")]
 #[tokio::test]
+async fn reference_answers_say_how_sure_they_are() {
+    let env = setup();
+    let ask = |symbol: &'static str| env.ok("fs_reference_candidates", json!({ "symbol": symbol }));
+
+    // Nothing indexed yet: unknown, not unused.
+    let none = ask("Greeter").await;
+    assert_eq!(none["results"], json!([]), "{none}");
+    assert_eq!(none["absence"], "nothing_indexed", "{none}");
+    assert_eq!(none["degraded_reasons"], json!(["nothing_indexed"]), "{none}");
+    assert_eq!(none["index"]["latest_indexed_at"], Value::Null, "{none}");
+
+    // A clean index with references.
+    env.ok("fs_index_symbols", json!({ "path": "." })).await;
+    let clean = ask("Greeter").await;
+    assert_eq!(clean["absence"], Value::Null, "{clean}");
+    assert_eq!(clean["degraded"], false, "{clean}");
+    assert_eq!(clean["degraded_reasons"], json!([]), "{clean}");
+    assert_eq!(clean["changed_files"], json!([]), "{clean}");
+    assert_eq!(clean["truncated"], false, "{clean}");
+    let rows = clean["results"].as_array().unwrap();
+    assert_eq!(clean["total"], rows.len(), "{clean}");
+    assert!(rows.iter().all(|r| r["evidence"] == "syntactic"), "{clean}");
+    assert_eq!(clean["index"]["files_indexed"], 5, "{clean}");
+    assert!(clean["index"]["latest_indexed_at"].is_string(), "{clean}");
+
+    // The two other empty cases.
+    let unused = ask("make_greeter").await;
+    assert_eq!(unused["absence"], "declared_without_references", "{unused}");
+    assert_eq!(unused["results"][0]["occurrence"], "definition", "{unused}");
+    assert!(unused["note"].as_str().unwrap().contains("not as proof"), "{unused}");
+    let unknown = ask("no_such_symbol").await;
+    assert_eq!(unknown["absence"], "name_not_indexed", "{unknown}");
+    assert_eq!(unknown["degraded"], false, "{unknown}");
+    // Declared elsewhere in the workspace, with no row under the asked path.
+    let elsewhere =
+        env.ok("fs_reference_candidates", json!({ "symbol": "make_greeter", "path": "app" })).await;
+    assert_eq!(elsewhere["results"], json!([]), "{elsewhere}");
+    assert_eq!(elsewhere["absence"], "declared_without_references", "{elsewhere}");
+
+    // More rows than one answer returns.
+    for i in 0..101 {
+        write(&env.ws, &format!("many/m{i}.py"), "shared_name()\n");
+    }
+    env.ok("fs_index_symbols", json!({ "path": "many" })).await;
+    let many = ask("shared_name").await;
+    assert_eq!(many["results"].as_array().unwrap().len(), 100, "{many}");
+    assert_eq!((&many["total"], &many["truncated"]), (&json!(101), &json!(true)), "{many}");
+
+    // An edit after indexing is noticed; so is a deleted file.
+    write(&env.ws, "src/lib.rs", format!("// moved down\n{RUST_SRC}"));
+    let edited = ask("Greeter").await;
+    assert_eq!(edited["changed_files"], json!(["src/lib.rs"]), "{edited}");
+    assert_eq!(edited["degraded_reasons"], json!(["files_changed"]), "{edited}");
+    std::fs::remove_file(env.ws.join("src/lib.rs")).unwrap();
+    assert_eq!(ask("Greeter").await["changed_files"], json!(["src/lib.rs"]));
+
+    // A file with more names than the map keeps limits every answer over it.
+    let wide: String = (0..2100).map(|i| format!("wide_{i} = {i}\n")).collect();
+    write(&env.ws, "wide/names.py", wide);
+    env.ok("fs_index_symbols", json!({ "path": "wide" })).await;
+    let cut = env.ok("fs_reference_candidates", json!({ "symbol": "wide_2099", "path": "wide" })).await;
+    assert_eq!(cut["absence"], "name_not_indexed", "{cut}");
+    assert_eq!(cut["degraded"], true, "{cut}");
+    assert_eq!(cut["degraded_reasons"], json!(["references_truncated"]), "{cut}");
+    assert_eq!(cut["index"]["files_with_truncated_refs"], 1, "{cut}");
+}
+
+#[cfg(feature = "code-intel")]
+#[tokio::test]
 async fn index_failsafe_uses_whole_scope_and_preserves_unparsable_files() {
     let env = setup();
     let mut many = String::new();

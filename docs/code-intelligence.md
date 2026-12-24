@@ -106,6 +106,16 @@ Version 2 adds:
   so moving or deleting one large file does not trip the fail-safe; a file
   with a syntax error keeps its last successfully indexed rows and is reported
   as degraded instead of being treated as deleted.
+- **Answers that say how sure they are.** `fs_reference_candidates` returns the
+  index facts that limit it (`index`), the row count before its limit (`total`,
+  `truncated`), the result files edited or removed since they were indexed
+  (`changed_files`), and an `evidence` tier per row. When no reference was
+  found, `absence` says why: `nothing_indexed`, `name_not_indexed` or
+  `declared_without_references`. None of them means "unused". `degraded` is
+  true, with `degraded_reasons`, when nothing is indexed, a reference map was
+  cut short, old rows lack a file record, or a result file changed. Files
+  added or edited outside the result are not detected here; a file that never
+  parsed is not recorded, so re-indexing is what reports it.
 - **Index status.** `fs_index_status` reports indexed files, stored symbols
   and reference candidates, files whose old rows lack a file record, files
   with truncated reference maps and the latest index time. It reads the
@@ -154,6 +164,95 @@ Semantic results include the model identity, chunk boundaries, index freshness
 and scores. Embeddings are derived data scoped to the organization and
 workspace; deleting the index returns the tool to `unavailable` until rebuilt.
 
+## Code graph
+
+The layers above answer "where is this name?". Agents also ask "what calls
+this?", "what breaks if I change it?" and "why is it like this?". Dedicated
+code-graph servers answer the first two well. None of them can answer the
+third, because they do not hold the work: the tasks, runs, decisions, memory
+and evidence behind a change. The hub does. The aim is to match them on the
+first two and to be the place where the third has an answer.
+
+### What is adopted
+
+Ideas are taken from public code-graph tools (Gortex, codebase-memory-mcp,
+Graft); no code is copied.
+
+| Strength seen elsewhere | Here |
+|---|---|
+| Evidence tier on every edge; empty answers that admit extraction gaps | Adopted. Rows have it now (CG0); call answers get it in CG1 |
+| Callers, callees and bounded call paths | Adopt (CG1) |
+| Diff to affected symbols, callers and tests | Adopt (CG2) |
+| Index that follows the working tree, and overlays for parallel worktrees | Adopt (CG3) |
+| Notes and decisions attached to symbols | Adopt and extend to tasks, runs, deliverables and facts (CG4) |
+| Compact, token-budgeted answers with a cursor | Adopt (CG5) |
+| Published accuracy and cost numbers | Adopt as a gate (CG6), not as marketing |
+| Cross-repository contracts (HTTP routes, topics, env vars) | Adopt later (CG7) |
+| Compiler-verified edges | Node only, through the language-server layer |
+| Search by meaning | The semantic layer |
+| Hundreds of grammars | Skip. Add a grammar when a workspace needs it, with fixtures |
+| Dozens of analyzers, health scores, clone detection | Skip until a consumer asks |
+| Editing, renaming and refactoring tools | Skip. These tools stay read-only |
+| Free-form graph query language | Skip, as in [knowledge-graph.md](knowledge-graph.md) |
+
+### Evidence tiers
+
+| Tier | Meaning | Produced by |
+|---|---|---|
+| `compiler` | A language server resolved it | Language-server layer (planned) |
+| `scoped` | One declaration fits the call's qualifier, receiver, import or file scope | CG1 |
+| `syntactic` | The name matches in a syntax tree and nothing more is known | Today |
+
+A caller may ask for a minimum tier. An answer that leaves rows out because of
+a tier, a limit or a test filter always returns how many it left out. Callers
+in test code are included by default and marked `in_test`.
+
+### Where the data lives
+
+Two stores, split by what the rows are:
+
+1. **Call sites are derived index rows**, in the code index beside
+   `code_symbol_refs`: file, line, enclosing symbol, callee name, and the
+   qualifier or receiver text as written. They are file-local, so re-indexing a
+   file replaces only that file's rows. Callees are resolved **when the question
+   is asked**, against the current symbols. No cross-file edge is stored, so none
+   can go stale. They are not `graph_edges`: a repository has hundreds of
+   thousands of them, they are rebuildable from source, and per-edge provenance
+   and validity would record nothing true.
+2. **Links between code and work are graph edges.** A symbol gets a
+   `graph_nodes` row of kind `code_symbol` only when something links to it, keyed
+   by repository, path and qualified name. The task, run, deliverable, memory note
+   or fact on the other end is already a node there, so the existing tenant fence,
+   visibility join, provenance, time axes and traversal bounds apply unchanged.
+   The new kinds need a ruling in [graph.md](graph.md) before CG4.
+
+### Slices
+
+Each slice is one PR with registry tests, a fixture in all five languages and
+the read-only audit entry for a new tool.
+
+| Slice | Status | Scope | Depends on |
+|---|---|---|---|
+| **CG0** | Implemented | `fs_reference_candidates` says how sure it is: evidence tier, `absence`, index facts, changed files, counts. | none |
+| **CG1** | Planned | Call-site rows (schema `code.v3`), `scoped` resolution at read time, `fs_call_graph` (callers, callees, bounded path, `min_evidence`, counts left out). | CG0 |
+| **CG2** | Planned | `fs_change_impact`: a diff or file list in; changed symbols, callers by distance, tests that reach them, and what could not be resolved out. | CG1 |
+| **CG3** | Planned | Freshness: cheap check of the working tree before an answer, bounded re-index of changed files, and an overlay so a worktree stores only its differences from the base. | CG1 |
+| **CG4** | Planned | `code_symbol` nodes and links to work and knowledge: which task, run or decision last changed this, which memory notes and facts are about it. Context pack gains a code section. | CG1, `graph.md` ruling |
+| **CG5** | Planned | Token budget, cursor and compact text form shared by the code tools. | CG1 |
+| **CG6** | Planned | `ua code bench`: caller recall and precision on a labelled fixture, index time and size, answer tokens against a text-search baseline. Lands with CG1's fixture and gates CG2 on. | CG1 |
+| **CG7** | Planned | Cross-repository contracts inside one organization: routes, topics and environment names, matched provider to consumer. | CG1, CG4 |
+
+### Done means
+
+- Caller recall and precision on the labelled fixture are at least those of
+  the best code-graph server measured on the same fixture, and no answer hides
+  a caller without counting it.
+- "What breaks if I change this?" and "why is it like this?" are one call
+  each, and the second cites the task, run or note it came from.
+- After an edit, the next answer reflects it or says it does not.
+- Another organization's symbols, call sites and links never appear, checked
+  before ranking and limits.
+
 ## Tool surface
 
 | Tool | Kind | Layer | Status |
@@ -164,7 +263,8 @@ workspace; deleting the index returns the tool to `unavailable` until rebuilt.
 | `fs_repo_map` | read-only (may build the index) | index | existing |
 | `fs_query_ast` | read-only | syntax | implemented |
 | `fs_index_status` | read-only | index | implemented (v2) |
-| `fs_reference_candidates` | read-only | index | implemented (v2; syntactic candidates) |
+| `fs_reference_candidates` | read-only | index | implemented (v2; syntactic candidates with stated limits) |
+| `fs_call_graph`, `fs_change_impact` | read-only | index | planned (code graph CG1, CG2) |
 | `fs_definition`, `fs_references`, `fs_implementations` | read-only | language server | planned |
 | `fs_symbol_info`, `fs_diagnostics` | read-only | language server | planned |
 | `fs_semantic_code_search` | read-only | embeddings | planned |
@@ -212,6 +312,8 @@ until it is registered and listed in this document as implemented.
    Never hub-side.
 4. **Semantic code search.** Feature-gated chunk embeddings over the local
    embedding stack, with an evaluation fixture and honest unavailability.
+5. **Code graph.** Slices CG0 to CG7 in [Code graph](#code-graph). CG0 is
+   implemented.
 
 ## Non-goals
 
