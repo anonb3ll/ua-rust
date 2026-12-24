@@ -131,6 +131,8 @@ const READ_ONLY: &[&str] = &[
     "platform_manifest",
     "platform_object_get",
     "policy_authorization_list",
+    "profile_definition_get",
+    "profile_definition_list",
     "profile_status",
     "provider_account_list",
     "provider_quota_status",

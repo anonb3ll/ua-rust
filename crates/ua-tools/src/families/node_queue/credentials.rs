@@ -200,13 +200,16 @@ pub(crate) fn label_refused(hub: &Hub, c: &Connection, org: &str, label: &str) -
         || ua_org::people::reserved_agent_subject(c, hub.cfg(), org, label).unwrap_or(true)
 }
 
-/// The `acp-session` list, narrowed by `label`'s own default profile in its
-/// organization `org`: a credential never reaches a tool its subject could
-/// not.
-pub(crate) fn ceiling(hub: &Hub, org: &str, label: &str) -> BTreeSet<String> {
-    let own = crate::sessions::default_profile(hub, org, label);
-    let own_res = hub.resolve_profile_for_org(org, &own);
-    let acp_res = hub.resolve_profile_for_org(org, &Profile::AcpSession);
+/// Pure in-memory ceiling calculation against a preloaded `catalog`.
+fn ceiling_with_catalog(
+    cfg: &ua_core::Config,
+    catalog: &ua_core::ProfileCatalog,
+    org: &str,
+    label: &str,
+) -> BTreeSet<String> {
+    let own = crate::sessions::default_profile_with_catalog(cfg, catalog, org, label);
+    let own_res = catalog.resolve_for_org(org, &own);
+    let acp_res = catalog.resolve_for_org(org, &Profile::AcpSession);
     crate::builtin_registry_shared()
         .all()
         .map(|t| t.name)
@@ -215,12 +218,59 @@ pub(crate) fn ceiling(hub: &Hub, org: &str, label: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// [`ceiling`] using an already-open SQLite connection `conn` (never opens a
+/// nested DB connection inside a write transaction).
+pub(crate) fn ceiling_on_conn(
+    conn: &Connection,
+    hub: &Hub,
+    org: &str,
+    label: &str,
+) -> UaResult<BTreeSet<String>> {
+    let catalog = hub.org_profile_catalog_on_conn(conn, org)?;
+    Ok(ceiling_with_catalog(hub.cfg(), &catalog, org, label))
+}
+
+/// [`run_ceiling`] using an already-open SQLite connection `conn` (never opens
+/// a nested DB connection inside a write transaction).
+pub(crate) fn run_ceiling_on_conn(
+    conn: &Connection,
+    hub: &Hub,
+    org: &str,
+    label: &str,
+) -> UaResult<BTreeSet<String>> {
+    let catalog = hub.org_profile_catalog_on_conn(conn, org)?;
+    let mut tools = ceiling_with_catalog(hub.cfg(), &catalog, org, label);
+    if let Some(own) =
+        crate::sessions::effective_resolved_profile_with_catalog(hub.cfg(), &catalog, org, label)
+    {
+        tools.extend(
+            crate::grant::DISPATCH_RUN_TOOLS.iter().filter(|t| own.allows_tool(t)).map(|t| t.to_string()),
+        );
+    }
+    Ok(tools)
+}
+
+/// The `acp-session` list, narrowed by `label`'s own default profile in its
+/// organization `org`: a credential never reaches a tool its subject could
+/// not. Fails closed to empty on a DB error.
+pub(crate) fn ceiling(hub: &Hub, org: &str, label: &str) -> BTreeSet<String> {
+    let Ok(catalog) = hub.org_profile_catalog(org) else {
+        return BTreeSet::new();
+    };
+    ceiling_with_catalog(hub.cfg(), &catalog, org, label)
+}
+
 /// The ceiling of a dispatch-run credential: [`ceiling`], plus the run's own
 /// report ([`crate::grant::DISPATCH_RUN_TOOLS`]) when the agent's effective
 /// profile ([`crate::sessions::effective_resolved_profile`]) allows it.
 pub(crate) fn run_ceiling(hub: &Hub, org: &str, label: &str) -> BTreeSet<String> {
-    let mut tools = ceiling(hub, org, label);
-    if let Some(own) = crate::sessions::effective_resolved_profile(hub, org, label) {
+    let Ok(catalog) = hub.org_profile_catalog(org) else {
+        return BTreeSet::new();
+    };
+    let mut tools = ceiling_with_catalog(hub.cfg(), &catalog, org, label);
+    if let Some(own) =
+        crate::sessions::effective_resolved_profile_with_catalog(hub.cfg(), &catalog, org, label)
+    {
         tools.extend(
             crate::grant::DISPATCH_RUN_TOOLS.iter().filter(|t| own.allows_tool(t)).map(|t| t.to_string()),
         );
@@ -512,7 +562,7 @@ fn mint_tx(
             return Err(conflict("task_closed", "the item's task is closed or missing"));
         }
     }
-    let tools: Vec<String> = ceiling(hub, org, &subject).into_iter().collect();
+    let tools: Vec<String> = ceiling_on_conn(tx, hub, org, &subject)?.into_iter().collect();
     let idle = plus(now, IDLE_WINDOW_S).min(expires);
 
     let mut raw = [0u8; 32];

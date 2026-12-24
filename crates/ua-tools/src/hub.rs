@@ -1,5 +1,6 @@
 //! Shared hub state handed to every tool.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -16,10 +17,13 @@ pub struct Hub {
     inner: Arc<HubInner>,
 }
 
+type OrgProfileCacheEntry = ((i64, String), Arc<ua_core::ProfileCatalog>);
+
 struct HubInner {
     cfg: Config,
     db: Db,
     profiles: Arc<ua_core::ProfileCatalog>,
+    org_profiles_cache: Arc<RwLock<BTreeMap<String, OrgProfileCacheEntry>>>,
     ci: Arc<dyn CiVerifier>,
     webhook_scan: Arc<WebhookScan>,
     ledger_status: Arc<RwLock<Option<LedgerStatus>>>,
@@ -257,7 +261,18 @@ impl Hub {
         let ci = Arc::new(GitHubCiVerifier::new(cfg.clone(), db.clone()));
         let webhook_scan = WebhookScan::new(cfg.clone(), db.clone());
         let ledger_status = Arc::new(RwLock::new(None));
-        Self { inner: Arc::new(HubInner { cfg, db, profiles, ci, webhook_scan, ledger_status }) }
+        let org_profiles_cache = Arc::new(RwLock::new(BTreeMap::new()));
+        Self {
+            inner: Arc::new(HubInner {
+                cfg,
+                db,
+                profiles,
+                org_profiles_cache,
+                ci,
+                webhook_scan,
+                ledger_status,
+            }),
+        }
     }
 
     /// A hub over `db`. It does not serve GitHub deliveries: its webhook
@@ -268,25 +283,111 @@ impl Hub {
         Self::from_parts(cfg, db, profiles)
     }
 
-    /// Compiled profile catalog (10 built-ins + `[profile_definitions.<name>]`).
+    /// Base hub profile catalog (10 built-ins + `[profile_definitions.<name>]`).
     pub fn profile_catalog(&self) -> &ua_core::ProfileCatalog {
         &self.inner.profiles
     }
 
-    /// Resolve one profile id in the default organization's compiled catalog.
-    pub fn resolve_profile(&self, id: &ua_core::Profile) -> Option<&ua_core::ResolvedProfile> {
-        self.inner.profiles.resolve(id)
+    /// Live organization-scoped profile catalog overlaying `org_profiles` rows
+    /// for `org_id` using an already-open SQLite connection `conn` (avoiding
+    /// nested pool borrows / in-memory mutex deadlocks).
+    ///
+    /// Fails closed on any SQLite read error (logs and returns `Err`, never
+    /// falling back to the un-overlaid base catalog).
+    pub fn org_profile_catalog_on_conn(
+        &self,
+        conn: &rusqlite::Connection,
+        org_id: &str,
+    ) -> ua_core::UaResult<Arc<ua_core::ProfileCatalog>> {
+        let version_key = ua_store::profiles::org_profile_cache_version(conn, org_id).inspect_err(|err| {
+            tracing::error!(org_id = org_id, error = %err, "failed to read org profile cache version; failing closed");
+        })?;
+        if let Ok(cache) = self.inner.org_profiles_cache.read()
+            && let Some((cached_key, cached_cat)) = cache.get(org_id)
+            && *cached_key == version_key
+        {
+            return Ok(Arc::clone(cached_cat));
+        }
+        let loaded = ua_store::profiles::load_org_defs(conn, org_id).inspect_err(|err| {
+            tracing::error!(org_id = org_id, error = %err, "failed to load org_profiles; failing closed");
+        })?;
+        let allowed: Vec<String> = serde_json::from_str(&version_key.1).unwrap_or_default();
+        let (overlay, joint_err) =
+            self.inner.profiles.with_org_overlay_checked(org_id, &loaded.defs, &loaded.corrupt, &allowed);
+        if let Some(err) = joint_err {
+            tracing::error!(
+                org_id = org_id,
+                error = %err,
+                "joint org_profiles overlay validation failed; failed closed for all org_profiles entries"
+            );
+        }
+        let compiled = Arc::new(overlay);
+        if let Ok(mut cache) = self.inner.org_profiles_cache.write() {
+            cache.insert(org_id.to_string(), (version_key, Arc::clone(&compiled)));
+        }
+        Ok(compiled)
     }
 
-    /// Resolve one profile id for organization `org_id` (default org sees
-    /// `[profile_definitions]`; non-default orgs see only the 10 compiled
-    /// built-ins).
+    /// Live organization-scoped profile catalog overlaying `org_profiles` rows
+    /// for `org_id` (`org_profiles` > `config.toml` [`default` only] >
+    /// `profiles.json`), cached by `(max_revision_id, allowed_profiles_json)`.
+    ///
+    /// Never call inside an active `db.read` / `db.write` closure; use
+    /// [`Self::org_profile_catalog_on_conn`] instead.
+    pub fn org_profile_catalog(&self, org_id: &str) -> ua_core::UaResult<Arc<ua_core::ProfileCatalog>> {
+        self.inner.db.read(|c| self.org_profile_catalog_on_conn(c, org_id)).inspect_err(|err| {
+            tracing::error!(org_id = org_id, error = %err, "failed to read org_profile_catalog; failing closed");
+        })
+    }
+
+    /// Async counterpart of [`Self::org_profile_catalog`] that runs the SQLite
+    /// read on the blocking pool rather than a Tokio async worker thread.
+    pub async fn org_profile_catalog_async(
+        &self,
+        org_id: &str,
+    ) -> ua_core::UaResult<Arc<ua_core::ProfileCatalog>> {
+        let hub = self.clone();
+        let org = org_id.to_string();
+        self.inner
+            .db
+            .read_async(move |c| hub.org_profile_catalog_on_conn(c, &org))
+            .await
+            .inspect_err(|err| {
+                tracing::error!(org_id = org_id, error = %err, "failed to read org_profile_catalog_async; failing closed");
+            })
+    }
+
+    /// Evict the cached compiled profile catalog for `org_id`.
+    pub fn invalidate_org_profile_cache(&self, org_id: &str) {
+        if let Ok(mut cache) = self.inner.org_profiles_cache.write() {
+            cache.remove(org_id);
+        }
+    }
+
+    /// Resolve one profile id in the default organization's compiled catalog.
+    pub fn resolve_profile(&self, id: &ua_core::Profile) -> Option<ua_core::ResolvedProfile> {
+        self.resolve_profile_for_org(ua_core::DEFAULT_ORG, id)
+    }
+
+    /// Resolve one profile id for organization `org_id` through its live
+    /// organization-scoped catalog (fails closed to `None` on DB error).
     pub fn resolve_profile_for_org(
         &self,
         org_id: &str,
         id: &ua_core::Profile,
-    ) -> Option<&ua_core::ResolvedProfile> {
-        self.inner.profiles.resolve_for_org(org_id, id)
+    ) -> Option<ua_core::ResolvedProfile> {
+        self.org_profile_catalog(org_id).ok()?.resolve_for_org(org_id, id).cloned()
+    }
+
+    /// Resolve one profile id for organization `org_id` using an already-open
+    /// SQLite connection `conn`.
+    pub fn resolve_profile_for_org_on_conn(
+        &self,
+        conn: &rusqlite::Connection,
+        org_id: &str,
+        id: &ua_core::Profile,
+    ) -> ua_core::UaResult<Option<ua_core::ResolvedProfile>> {
+        Ok(self.org_profile_catalog_on_conn(conn, org_id)?.resolve_for_org(org_id, id).cloned())
     }
 
     /// Whether `caller`'s effective profile (after org scoping, policy overlay,
@@ -347,7 +448,18 @@ impl Hub {
         let webhook_scan = self.inner.webhook_scan.clone();
         let ledger_status = self.inner.ledger_status.clone();
         let profiles = self.inner.profiles.clone();
-        Self { inner: Arc::new(HubInner { cfg, db, ci, webhook_scan, ledger_status, profiles }) }
+        let org_profiles_cache = self.inner.org_profiles_cache.clone();
+        Self {
+            inner: Arc::new(HubInner {
+                cfg,
+                db,
+                ci,
+                webhook_scan,
+                ledger_status,
+                profiles,
+                org_profiles_cache,
+            }),
+        }
     }
 
     /// Keep the outcome of a full ledger verify (`ua_store::ledger::verify`)

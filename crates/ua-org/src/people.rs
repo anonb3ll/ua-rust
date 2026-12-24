@@ -272,13 +272,12 @@ pub fn resolve_person_profile(c: &Connection, org_id: &str, user_id: &str) -> Ua
     let allowed: Vec<Profile> = SqliteOrg::new(c)
         .allowed_profiles(org_id)?
         .into_iter()
-        .filter_map(|p| p.parse::<Profile>().ok())
-        .filter(|p| p.org_assignable())
+        .filter_map(|p| Profile::parse_org_assignable_id(p.trim()).ok())
         .collect();
     let is_allowed = |p: &Profile| p.org_assignable() && allowed.contains(p);
 
     if let Some(raw) = m.profile.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        && let Ok(explicit) = raw.parse::<Profile>()
+        && let Ok(explicit) = Profile::parse_org_assignable_id(raw)
         && is_allowed(&explicit)
     {
         return Ok(explicit);

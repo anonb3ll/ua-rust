@@ -764,6 +764,22 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
     export("agent.computation.failed", COMPUTATION_FAILED_FIELDS),
     export("agent.computation.definition_published", COMPUTATION_DEFINITION_PUBLISHED_FIELDS),
     export("agent.computation.definition_retired", COMPUTATION_DEFINITION_RETIRED_FIELDS),
+    // Tenant-scoped organization session profile revisions (`ua-store/src/profiles.rs`,
+    // `docs/profiles.md` §5, task #2743 Slice 2): structured ids, hashes, enums,
+    // integer version and approval_id only; never free text or descriptions.
+    export(
+        "agent.profile.revision",
+        &[
+            ("org_id", Label),
+            ("profile", Label),
+            ("version", Int),
+            ("action", Enum(&["create", "update", "delete", "rollback"])),
+            ("prev_sha256", Hex),
+            ("definition_sha256", Hex),
+            ("approval_id", Int),
+            ("actor", Actor),
+        ],
+    ),
     // Evidence key store and checkpoints (`ua-store/src/evidence.rs`).
     export("evidence.key.added", &[("key_id", Label), ("algorithm", Label), ("actor", Actor)]),
     export("evidence.key.retired", &[("key_id", Label), ("retired_at", Timestamp), ("actor", Actor)]),

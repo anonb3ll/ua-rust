@@ -588,6 +588,8 @@ pub struct OrgSettings {
     pub steering_max_halts_per_hour: i64,
     /// Per-org opt-in allow-list of tools eligible for reusable approval passes (`#3185`; default `[]`).
     pub approval_reusable_pass_tools: Vec<String>,
+    /// Profiles sessions, offices, seats, and memberships in this organization may hold (`#2743` S2).
+    pub allowed_profiles: Vec<String>,
 }
 
 /// Input for [`update_settings`]. A `None` field leaves that setting as it is.
@@ -607,6 +609,27 @@ pub struct UpdateOrgSettings {
     pub steering_halt_mode: Option<String>,
     pub steering_max_halts_per_hour: Option<i64>,
     pub approval_reusable_pass_tools: Option<Vec<String>>,
+    pub allowed_profiles: Option<Vec<String>>,
+}
+
+/// Validate and canonicalize `orgs.allowed_profiles`: non-empty, deduplicated,
+/// sorted, every entry an org-assignable built-in, legacy alias, or valid
+/// custom profile slug (never `acp-session` or `operator`).
+pub fn validate_allowed_profiles(profiles: &[String]) -> UaResult<Vec<String>> {
+    let mut chosen: Vec<String> = Vec::new();
+    for raw in profiles {
+        let parsed = Profile::parse_org_assignable_id(raw.trim())
+            .map_err(|e| UaError::invalid(format!("allowed_profiles: {e}")))?;
+        let name = parsed.as_str().to_string();
+        if !chosen.iter().any(|p| p == &name) {
+            chosen.push(name);
+        }
+    }
+    if chosen.is_empty() {
+        return Err(UaError::invalid("allowed_profiles must name at least one profile"));
+    }
+    chosen.sort();
+    Ok(chosen)
 }
 
 /// Validate and canonicalize an organization's reusable approval pass tool
@@ -676,9 +699,10 @@ pub fn update_settings(
         && input.steering_halt_mode.is_none()
         && input.steering_max_halts_per_hour.is_none()
         && input.approval_reusable_pass_tools.is_none()
+        && input.allowed_profiles.is_none()
     {
         return Err(UaError::invalid(
-            "nothing to update: pass allow_remote_embedder, approval_roles, \
+            "nothing to update: pass allowed_profiles, allow_remote_embedder, approval_roles, \
              approval_reusable_pass_tools, kg_model_extraction, kg_accept_threshold, \
              or a steering_* setting",
         ));
@@ -746,6 +770,7 @@ pub fn update_settings(
     let old_embedder = repo.allow_remote_embedder(org_id)?;
     let old_roles = repo.approval_roles(org_id)?;
     let old_reusable_tools = repo.approval_reusable_pass_tools(org_id)?;
+    let old_allowed_profiles = repo.allowed_profiles(org_id)?;
     let old_kg_extract = repo.kg_model_extraction(org_id)?;
     let old_kg_threshold = repo.kg_accept_threshold(org_id)?;
     let old_steering = repo.steering_settings(org_id)?;
@@ -757,6 +782,10 @@ pub fn update_settings(
     let new_reusable_tools = match input.approval_reusable_pass_tools {
         Some(tools) => validate_reusable_pass_tools(&tools)?,
         None => old_reusable_tools.clone(),
+    };
+    let new_allowed_profiles = match input.allowed_profiles {
+        Some(profiles) => validate_allowed_profiles(&profiles)?,
+        None => old_allowed_profiles.clone(),
     };
     let new_kg_extract = input.kg_model_extraction.unwrap_or(old_kg_extract);
     let new_kg_threshold = input.kg_accept_threshold.or(old_kg_threshold);
@@ -778,6 +807,7 @@ pub fn update_settings(
     if old_embedder == new_embedder
         && old_roles == new_roles
         && old_reusable_tools == new_reusable_tools
+        && old_allowed_profiles == new_allowed_profiles
         && old_kg_extract == new_kg_extract
         && old_kg_threshold == new_kg_threshold
         && old_steering == new_steering
@@ -799,6 +829,7 @@ pub fn update_settings(
                 steering_halt_mode: old_steering.halt_mode.as_str().to_string(),
                 steering_max_halts_per_hour: old_steering.max_halts_per_hour,
                 approval_reusable_pass_tools: old_reusable_tools,
+                allowed_profiles: old_allowed_profiles,
             },
         });
     }
@@ -810,6 +841,9 @@ pub fn update_settings(
     }
     if old_reusable_tools != new_reusable_tools {
         repo.set_approval_reusable_pass_tools(org_id, &new_reusable_tools)?;
+    }
+    if old_allowed_profiles != new_allowed_profiles {
+        repo.set_allowed_profiles(org_id, &new_allowed_profiles)?;
     }
     if old_kg_extract != new_kg_extract {
         repo.set_kg_model_extraction(org_id, new_kg_extract)?;
@@ -839,6 +873,7 @@ pub fn update_settings(
             "steering_halt_mode": { "old": old_steering.halt_mode.as_str(), "new": new_steering.halt_mode.as_str() },
             "steering_max_halts_per_hour": { "old": old_steering.max_halts_per_hour, "new": new_steering.max_halts_per_hour },
             "approval_reusable_pass_tools": { "old": old_reusable_tools, "new": new_reusable_tools },
+            "allowed_profiles": { "old": old_allowed_profiles, "new": new_allowed_profiles },
         }),
         actor,
     )?;
@@ -859,6 +894,7 @@ pub fn update_settings(
             steering_halt_mode: new_steering.halt_mode.as_str().to_string(),
             steering_max_halts_per_hour: new_steering.max_halts_per_hour,
             approval_reusable_pass_tools: new_reusable_tools,
+            allowed_profiles: new_allowed_profiles,
         },
     })
 }
@@ -969,7 +1005,7 @@ fn clean_kind(raw: Option<&str>) -> UaResult<&'static str> {
 }
 
 fn one_profile<'a>(name: &str, allowed: &'a [String]) -> UaResult<&'a str> {
-    let profile = Profile::parse_org_assignable(name.trim()).map_err(UaError::invalid)?;
+    let profile = Profile::parse_org_assignable_id(name.trim()).map_err(UaError::invalid)?;
     allowed.iter().find(|p| p.as_str() == profile.as_str()).map(String::as_str).ok_or_else(|| {
         UaError::invalid(format!("profile {name:?} is outside this organization's allowed profiles"))
     })

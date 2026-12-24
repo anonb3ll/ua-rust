@@ -509,6 +509,10 @@ pub fn schema_parts() -> Vec<Part> {
     // Org-scoped index on `handoff_bindings (org_id, message_id)`
     // (`handoff.bindings.v3.message_index`, task #3243).
     parts.push(ua_store::handoff_bindings::MESSAGE_INDEX_SCHEMA.into());
+    // Tenant-scoped organization session profile definitions (`profiles.v1`,
+    // `organization.v1.profiles`, `docs/profiles.md` §5, task #2743 Slice 2).
+    parts.push(ua_store::profiles::SCHEMA.into());
+    parts.push(ua_store::profiles::TENANT_PART.into());
     parts
 }
 

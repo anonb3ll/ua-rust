@@ -296,13 +296,12 @@ fn label_ok(s: &str) -> bool {
 /// or narrows the identity's configured default by exact capability subset
 /// containment, and at least one identity holding `config_revision_manage`
 /// (and `approval_resolve` if previously held) remains (`docs/profiles.md` §3).
-fn validate_overlay(cfg: &Config, overlay: &Value) -> UaResult<Map<String, Value>> {
+fn validate_overlay(
+    cfg: &Config,
+    catalog: &ua_core::ProfileCatalog,
+    overlay: &Value,
+) -> UaResult<Map<String, Value>> {
     let Some(obj) = overlay.as_object() else { return Err(bad("profile overlay must be an object")) };
-    let catalog = ua_core::ProfileCatalog::compile(
-        &cfg.profile_definitions,
-        crate::tool_universe(crate::builtin_registry_shared()),
-    )
-    .map_err(|e| bad(format!("invalid profile_definitions: {e}")))?;
     let mut clean = Map::new();
     for (key, value) in obj {
         if !label_ok(key) {
@@ -322,7 +321,7 @@ fn validate_overlay(cfg: &Config, overlay: &Value) -> UaResult<Map<String, Value
             .get(key)
             .and_then(|p| catalog.resolve_name(p).map(|r| r.id.clone()))
             .unwrap_or(Profile::Developer);
-        if !policy::overlay_allowed(&catalog, &chosen, &code_default) {
+        if !policy::overlay_allowed(catalog, &chosen, &code_default) {
             return Err(UaError::denied(
                 "overlay_escalation",
                 format!(
@@ -836,14 +835,19 @@ async fn capture(ctx: &ToolCtx, kind: &'static str) -> UaResult<Value> {
 
 /// The file text a commit of `document` produces, or `None` when the commit
 /// matches the live document (recorded without a write).
-fn commit_plan(cfg: &Config, kind: &str, document: &Value) -> UaResult<Option<String>> {
+fn commit_plan(
+    cfg: &Config,
+    catalog: &ua_core::ProfileCatalog,
+    kind: &str,
+    document: &Value,
+) -> UaResult<Option<String>> {
     let path = policy_path(cfg)?;
     let Some(obj) = document.as_object() else { return Err(bad("document must be an object")) };
     refuse_secrets(document)?;
     match kind {
         "policy" => {
             if let Some(overlay) = obj.get("profile_defaults").filter(|v| !v.is_null()) {
-                validate_overlay(cfg, overlay)?;
+                validate_overlay(cfg, catalog, overlay)?;
             }
             if doc_sha(document) == doc_sha(&live(cfg, "policy")?.document) {
                 return Ok(None);
@@ -851,7 +855,8 @@ fn commit_plan(cfg: &Config, kind: &str, document: &Value) -> UaResult<Option<St
             Ok(Some(dump(obj)?))
         }
         "profile" => {
-            let overlay = validate_overlay(cfg, obj.get("overlay").unwrap_or(&Value::Object(Map::new())))?;
+            let overlay =
+                validate_overlay(cfg, catalog, obj.get("overlay").unwrap_or(&Value::Object(Map::new())))?;
             let mut map = base_mapping(&path)?;
             if overlay == overlay_of(&map) {
                 return Ok(None);
@@ -904,8 +909,9 @@ fn commit_plan(cfg: &Config, kind: &str, document: &Value) -> UaResult<Option<St
 
 async fn commit(ctx: &ToolCtx, kind: &'static str, document: Value) -> UaResult<Value> {
     let cfg = ctx.hub.cfg().clone();
+    let catalog = ctx.hub.org_profile_catalog_async(ua_core::DEFAULT_ORG).await?;
     let (cfg2, doc2) = (cfg.clone(), document.clone());
-    let plan = blocking(move || commit_plan(&cfg2, kind, &doc2)).await?;
+    let plan = blocking(move || commit_plan(&cfg2, &catalog, kind, &doc2)).await?;
     let Some(text) = plan else {
         let actor = ctx.caller.label.clone();
         return ctx.hub.db().write_async(move |tx| append_live(tx, &cfg, kind, "commit", &actor)).await;
@@ -922,7 +928,12 @@ async fn commit(ctx: &ToolCtx, kind: &'static str, document: Value) -> UaResult<
     gated_write(ctx, COMMIT_GATE, payload, kind, "commit", Plan { text, note: None }, None).await
 }
 
-fn restore_plan(cfg: &Config, kind: &str, target: &Row) -> UaResult<Option<Plan>> {
+fn restore_plan(
+    cfg: &Config,
+    catalog: &ua_core::ProfileCatalog,
+    kind: &str,
+    target: &Row,
+) -> UaResult<Option<Plan>> {
     let path = policy_path(cfg)?;
     match kind {
         "policy" => {
@@ -939,8 +950,11 @@ fn restore_plan(cfg: &Config, kind: &str, target: &Row) -> UaResult<Option<Plan>
             Ok(Some(Plan { text: target.raw.clone(), note: None }))
         }
         "profile" => {
-            let overlay =
-                validate_overlay(cfg, target.document.get("overlay").unwrap_or(&Value::Object(Map::new())))?;
+            let overlay = validate_overlay(
+                cfg,
+                catalog,
+                target.document.get("overlay").unwrap_or(&Value::Object(Map::new())),
+            )?;
             let mut map = base_mapping(&path)?;
             if overlay == overlay_of(&map) {
                 return Ok(None);
@@ -989,10 +1003,11 @@ async fn rollback(ctx: &ToolCtx, kind: &'static str, revision: i64) -> UaResult<
     let c = ctx.clone();
     let prepared = blocking(move || {
         let cfg = c.hub.cfg().clone();
+        let catalog = c.hub.org_profile_catalog(ua_core::DEFAULT_ORG)?;
         let rows = c.hub.db().read(|conn| load_rows(conn, kind))?;
         let target = find(&rows, kind, revision)?;
         target.verified(kind)?;
-        let plan = restore_plan(&cfg, kind, &target)?;
+        let plan = restore_plan(&cfg, &catalog, kind, &target)?;
         let base = raw_sha(&read_raw(&policy_path(&cfg)?)?.unwrap_or_default());
         Ok((target, plan, base))
     })

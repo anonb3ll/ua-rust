@@ -46,6 +46,7 @@ pub mod org;
 pub mod org_members;
 pub mod plans;
 pub mod platform;
+pub mod profiles;
 pub mod provider_accounts;
 pub mod relay;
 pub mod routines;
@@ -146,6 +147,7 @@ pub fn register(r: &mut Registry) {
     org::register(r);
     org_members::register(r);
     plans::register(r);
+    profiles::register(r);
     provider_accounts::register(r);
     platform::register(r);
     relay::register(r);

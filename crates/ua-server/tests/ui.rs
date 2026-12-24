@@ -2547,3 +2547,84 @@ async fn slice1_inbox_reusable_passes_render_and_csrf_revoke() {
     let after_html = body_text(send(&router, get("/ui/inbox", None)).await).await;
     assert!(!after_html.contains(&format!(r#"id="reusable-pass-{pass_id}""#)), "{after_html}");
 }
+
+#[tokio::test]
+async fn profile_definition_approval_page_renders_readable_diff_with_config_profile_and_children() {
+    let mut cfg = config();
+    cfg.profile_definitions.insert(
+        "cfg-base".into(),
+        ua_core::profiles::ProfileDef {
+            mode: Some(ua_core::profiles::ProfileMode::AllowList),
+            allow_tools: vec!["task_list".into(), "profile_status".into()],
+            ..Default::default()
+        },
+    );
+    cfg.profile_definitions.insert(
+        "cfg-child".into(),
+        ua_core::profiles::ProfileDef {
+            extends: Some("cfg-base".into()),
+            allow_tools: vec!["memory_search".into()],
+            ..Default::default()
+        },
+    );
+    let (router, state) = app(cfg);
+    let op_uid: String = state
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT user_id FROM org_memberships WHERE org_id = ?1 AND name = 'operator' LIMIT 1",
+                rusqlite::params![ua_core::DEFAULT_ORG],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let op = Caller {
+        label: "operator".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: true,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: Some(ua_core::PrincipalKind::User),
+        principal_id: Some(op_uid),
+    };
+
+    let err = call(
+        &state,
+        &op,
+        "profile_definition_put",
+        json!({
+            "name": "cfg-base",
+            "definition": {
+                "mode": "allow_list",
+                "allow_tools": ["task_list", "profile_status", "task_claim"]
+            }
+        }),
+    )
+    .await
+    .unwrap_err();
+    let UaError::ApprovalRequired { approval_id, .. } = err else {
+        panic!("expected ApprovalRequired, got {err:?}");
+    };
+
+    // `/ui/approvals/{id}` uses `approvals::get_with_cfg` and renders the readable diff
+    // with exact `+2 −0` counts (target + affected child), not raw JSON.
+    let detail_resp = send(&router, get(&format!("/ui/approvals/{approval_id}"), Some(OPERATOR_TOKEN))).await;
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let detail_html = body_text(detail_resp).await;
+    assert!(detail_html.contains("Change (+2 \u{2212}0 lines)"), "{detail_html}");
+    assert!(detail_html.contains("+ tool: task_claim"), "{detail_html}");
+    assert!(detail_html.contains("--- affected child profile: cfg-child"), "{detail_html}");
+    assert!(!detail_html.contains("+ tool: task_list"), "{detail_html}");
+    assert!(!detail_html.contains("Change ( lines)"), "{detail_html}");
+
+    // `/ui/inbox` also renders the same readable diff.
+    let inbox_resp = send(&router, get("/ui/inbox", Some(OPERATOR_TOKEN))).await;
+    assert_eq!(inbox_resp.status(), StatusCode::OK);
+    let inbox_html = body_text(inbox_resp).await;
+    assert!(inbox_html.contains("Change (+2 \u{2212}0 lines)"), "{inbox_html}");
+    assert!(inbox_html.contains("+ tool: task_claim"), "{inbox_html}");
+    assert!(inbox_html.contains("--- affected child profile: cfg-child"), "{inbox_html}");
+}

@@ -48,7 +48,8 @@ use ua_store::session_credentials::{
 
 use super::{load_run, states};
 use crate::families::node_queue::credentials::{
-    self, CHANNEL_MINTED, CHANNEL_REFUSED, CHANNEL_REVOKED, PREFIX, digest, label_refused, plus, run_ceiling,
+    self, CHANNEL_MINTED, CHANNEL_REFUSED, CHANNEL_REVOKED, PREFIX, digest, label_refused, plus,
+    run_ceiling_on_conn,
 };
 use crate::families::plans::ledger_text;
 use crate::families::{agents, governance};
@@ -148,7 +149,7 @@ fn mint_tx(
             return Ok(Refused("agent_retired"));
         }
     }
-    let tools: Vec<String> = run_ceiling(hub, org, &subject).into_iter().collect();
+    let tools: Vec<String> = run_ceiling_on_conn(tx, hub, org, &subject)?.into_iter().collect();
 
     let mut raw = [0u8; 32];
     rand::rng().fill_bytes(&mut raw);
