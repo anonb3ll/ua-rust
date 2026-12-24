@@ -317,7 +317,7 @@ fn client_asserted(rows: &[Map<String, Value>]) -> Value {
     })
 }
 
-fn build_report(
+pub(crate) fn build_report(
     c: &Connection,
     a: &ReportArgs,
     org: &str,

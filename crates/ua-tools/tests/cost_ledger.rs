@@ -2582,4 +2582,33 @@ rules:
         t2_open["tasks"].as_array().unwrap().iter().any(|t| t["id"] == t2),
         "approval-gated run_usage must leave task unchanged: {t2_open}"
     );
+
+    // 3. `cost_record` in `cfg.approval_tools` refuses `task_update(run_usage)` with
+    //    `approval_required`, inserts no `cost_events` row, and leaves the task unchanged.
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::for_home(dir.path());
+    cfg.approval_tools = vec!["cost_record".into()];
+    let tools_hub = H { hub: Hub::in_memory(cfg).unwrap(), reg: builtin_registry() };
+    let t3 = tools_hub.ok(&dev, "task_add", json!({ "title": "Approval-tools target" })).await["id"]
+        .as_i64()
+        .unwrap();
+    let gated_tools = tools_hub
+        .err(
+            &dev,
+            "task_update",
+            json!({
+                "id": t3,
+                "status": "done",
+                "run_usage": { "billing": "api", "input_tokens": 100, "cost_usd": "0.01" }
+            }),
+        )
+        .await;
+    assert_eq!(reason(&gated_tools), "approval_required", "{gated_tools:?}");
+    assert!(gated_tools.to_string().contains("call cost_record itself"), "{gated_tools}");
+    assert_eq!(tools_hub.rows(), 0, "approval_tools-gated run_usage must insert no cost_events");
+    let t3_open = tools_hub.ok(&dev, "task_list", json!({ "status": "open" })).await;
+    assert!(
+        t3_open["tasks"].as_array().unwrap().iter().any(|t| t["id"] == t3),
+        "approval_tools-gated run_usage must leave task unchanged: {t3_open}"
+    );
 }

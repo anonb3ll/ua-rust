@@ -160,13 +160,32 @@ inlined (`payload_inline: false`) and is read through its `platform`
 reference. `event_log_query` and `GET /api/events/stream` label `sdk.`
 events the same way.
 
+## Provenance graph
+
+`GET /api/platform/provenance-graph` derives a read-only provenance graph
+(`schema_version: "1.0"`) directly from the caller's organization's
+`evidence_report` without adding schema or write paths. It is governed through
+`event_log_query` (allowing `developer`, `lead`, `reviewer`, `coordinator`,
+`operator`, and `research`; refusing `public`, `remote-assistant`,
+`remote-vault-curator`, and `acp-session`) and respects `EventReader`
+visibility. Accepted modes: default task/project/time-window scope (`task_id`,
+`project_id`, `since`, `until`, `agent`, `pr`, `limit` clamped `1..=500`),
+`query=by_human` (`human` required, optional `since`, `until`, `limit`), and
+`query=by_release` (`task_id` or comma-separated `task_ids`, up to 100 IDs;
+reports `scope.gap = "no release record in ledger"`). Unknown query names or
+parameters fail closed with `400`. `canonical_hash` covers only the sorted
+graph content (`nodes` and `edges`, including ULID-unioned ledger
+`event_hashes` on `action` and `work_product` nodes), while `scope_hash` is
+query-identifying only (omitting organization, matching Python-hub parity).
+Reserved kinds `model` and `release` are never fabricated.
+
 ## Not supported
 
 | SDK method or route | Status |
 |---|---|
 | `submitWorkProduct`, `releaseWorkProduct` (`/api/work-products*`) | `501`: not ported (see below) |
 | `GET /api/evidence?format=csv\|markdown\|text\|pdf`, `cursor` | `400`: JSON only, no keyset paging |
-| `GET /api/evidence/export`, `GET /api/platform/provenance-graph` | `501` |
+| `GET /api/evidence/export` | `501` |
 | `org_unit`, `org_proposal`, `agent_token` platform objects | not declared |
 
 Work products (submit, named-reviewer approval, release) are not ported as

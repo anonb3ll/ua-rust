@@ -441,7 +441,7 @@ async fn cookie_writes_need_csrf_and_unported_routes_say_so() {
     assert!(v["message"].as_str().unwrap().contains("not ported"), "{v}");
     let (status, _) = post(&hub, "/api/work-products/3/release", Some(BUILDER), json!({})).await;
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-    for path in ["/api/platform/provenance-graph", "/api/evidence/export"] {
+    for path in ["/api/platform/other-view", "/api/evidence/export"] {
         let (status, v) = read(&hub, path, BUILDER).await;
         assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{path}: {v}");
         assert_eq!(v["error"], "not_implemented");
@@ -1084,4 +1084,303 @@ async fn approval_gated_control_center_routes_return_pending_envelope() {
     assert_eq!(resolve_body["status"], "pending", "{resolve_body}");
     assert_eq!(resolve_body["tool"], "approval_resolve", "{resolve_body}");
     assert!(resolve_body["payload"].is_object(), "{resolve_body}");
+}
+
+/// `#3257` S2: `GET /api/platform/provenance-graph` requires authentication
+/// (`401`) and enforces the `event_log_query` profile gate across all allowed
+/// profiles (`developer`, `lead`, `reviewer`, `coordinator`, `operator`,
+/// `research`) and all four denied profiles (`public`, `remote-assistant`,
+/// `remote-vault-curator`, `acp-session`).
+#[tokio::test]
+async fn provenance_graph_enforces_auth_and_profile_matrix() {
+    const LEAD_TOK: &str = "lead-pg-token-0001";
+    const REV_TOK: &str = "rev-pg-token-0002";
+    const COORD_TOK: &str = "coord-pg-token-0003";
+    const RES_TOK: &str = "res-pg-token-0004";
+    const RA_TOK: &str = "ra-pg-token-0005";
+    const RVC_TOK: &str = "rvc-pg-token-0006";
+
+    let mut cfg = config();
+    cfg.agent_tokens = Some(SecretString::from(format!(
+        "builder-1:{BUILDER},operator:{OPERATOR},viewer-1:{PUBLIC},\
+         lead-1:{LEAD_TOK},rev-1:{REV_TOK},coord-1:{COORD_TOK},res-1:{RES_TOK},\
+         ra-1:{RA_TOK},rvc-1:{RVC_TOK}"
+    )));
+    cfg.profiles.insert("lead-1".into(), "lead".into());
+    cfg.profiles.insert("rev-1".into(), "reviewer".into());
+    cfg.profiles.insert("coord-1".into(), "coordinator".into());
+    cfg.profiles.insert("res-1".into(), "research".into());
+    cfg.profiles.insert("ra-1".into(), "remote-assistant".into());
+    cfg.profiles.insert("rvc-1".into(), "remote-vault-curator".into());
+    let hub = TestHub::new(cfg);
+
+    // Unauthenticated -> 401.
+    let unauth = hub.send(get("/api/platform/provenance-graph", None, None)).await;
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // All allowed profiles -> 200 with schema_version 1.0.
+    for (name, tok) in [
+        ("developer", BUILDER),
+        ("lead", LEAD_TOK),
+        ("reviewer", REV_TOK),
+        ("coordinator", COORD_TOK),
+        ("operator", OPERATOR),
+        ("research", RES_TOK),
+    ] {
+        let (status, v) = read(&hub, "/api/platform/provenance-graph", tok).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {v}");
+        assert_eq!(v["schema_version"], "1.0", "{name}: {v}");
+    }
+
+    // All denied bearer profiles -> 403.
+    for (name, tok) in [("public", PUBLIC), ("remote-assistant", RA_TOK), ("remote-vault-curator", RVC_TOK)] {
+        let (status, v) = read(&hub, "/api/platform/provenance-graph", tok).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{name}: {v}");
+    }
+
+    // `acp-session` profile is also denied at the `event_log_query` gate.
+    let acp_caller = ua_core::Caller {
+        label: "acp-worker".into(),
+        kind: ua_core::ActorKind::Agent,
+        profile: ua_core::Profile::AcpSession,
+        enforce_profile: true,
+        session_key: None,
+        transport: ua_core::identity::Transport::Http,
+        org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    let acp_err = hub
+        .state
+        .registry
+        .run_read(&hub.state.hub, &acp_caller, "event_log_query", json!({}), |_, _| async {
+            Ok::<Value, ua_core::UaError>(json!({}))
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(acp_err.reason_code(), Some("profile_denied"), "{acp_err:?}");
+}
+
+/// `#3257` S2: parameter validation (`400`), limit clamping, `by_release`
+/// dedupe/sort/gap honesty, no reserved `model`/`release` nodes, and `501`
+/// preserved on other `/api/platform/*` paths.
+#[tokio::test]
+async fn provenance_graph_validates_params_clamps_limits_and_reports_release_gap() {
+    let hub = TestHub::new(config());
+    let (_, t1) = post(&hub, "/api/tasks", Some(BUILDER), json!({ "title": "Release part 1" })).await;
+    let (_, t2) = post(&hub, "/api/tasks", Some(BUILDER), json!({ "title": "Release part 2" })).await;
+    let id1 = t1["id"].as_i64().unwrap();
+    let id2 = t2["id"].as_i64().unwrap();
+
+    let too_many: String = (1..=101).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+    for bad in [
+        "/api/platform/provenance-graph?query=nonsense",
+        "/api/platform/provenance-graph?bogus=1",
+        "/api/platform/provenance-graph?query=by_human",
+        "/api/platform/provenance-graph?query=by_human&human=",
+        "/api/platform/provenance-graph?task_id=not-a-number",
+        "/api/platform/provenance-graph?task_id=0",
+        "/api/platform/provenance-graph?query=by_release",
+        "/api/platform/provenance-graph?query=by_release&task_ids=1,bad",
+        &format!("/api/platform/provenance-graph?query=by_release&task_ids={too_many}"),
+    ] {
+        let (status, v) = read(&hub, bad, BUILDER).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+
+    // `limit` clamps cleanly to 500 on `by_human`.
+    let (status, v) =
+        read(&hub, "/api/platform/provenance-graph?query=by_human&human=operator&limit=9999", BUILDER).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["scope"]["limit"], 500, "{v}");
+
+    // `by_release` deduplicates and sorts task_ids and reports the honest gap.
+    let (status, rel) = read(
+        &hub,
+        &format!("/api/platform/provenance-graph?query=by_release&task_ids={id2},{id1},{id2}"),
+        BUILDER,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rel}");
+    assert_eq!(rel["scope"]["kind"], "by_release");
+    assert_eq!(rel["scope"]["task_ids"], json!([id1, id2]));
+    assert_eq!(rel["scope"]["gap"], "no release record in ledger");
+    let nodes = rel["nodes"].as_array().unwrap();
+    assert!(!nodes.iter().any(|n| matches!(n["kind"].as_str(), Some("model" | "release"))));
+    assert!(
+        !nodes.iter().any(|n| matches!(n["label"].as_str(), Some("unattributed" | "unknown" | "conflict")))
+    );
+
+    // Other `/api/platform/*` paths still answer 501.
+    let (status, other) = read(&hub, "/api/platform/other-future-view", BUILDER).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{other}");
+}
+
+/// `#3257` S2: tamper sensitivity, `EventReader` visibility of restricted
+/// events, cross-org isolation, and `by_human` approval/classification rules.
+#[tokio::test]
+async fn provenance_graph_tamper_visibility_cross_org_and_by_human_rules() {
+    let mut cfg = config();
+    cfg.human_identities = vec!["operator".into()];
+    let hub = TestHub::new(cfg);
+
+    let (_, t_def) = post(&hub, "/api/tasks", Some(BUILDER), json!({ "title": "Default work" })).await;
+    let tid_def = t_def["id"].as_i64().unwrap();
+
+    // Seed: (a) accepted approval by verified human `operator`,
+    //       (b) accepted approval by unverified label-only `legacy-human`,
+    //       (c) accepted approval by registered agent `builder-1` (must NOT become human node),
+    //       (d) denied approval by `operator` (must be ignored by `by_human`),
+    //       (e) malformed JSON and non-positive task_id approval payloads (ignored, never fail),
+    //       (f) private message event mentioning tid_def between `other-a` and `other-b` (hidden from builder-1).
+    let b_agent_id = ua_store::principals::mint_agent_id().to_string();
+    const ORG_B: &str = "org-b";
+    const B_TOKEN: &str = "org-b-pg-token-0123456789abcdef";
+    let b_hash = ua_tools::families::tokens::digest(B_TOKEN);
+    let orgb_agent_id = ua_store::principals::mint_agent_id().to_string();
+    hub.state
+        .hub
+        .db()
+        .write(move |tx| {
+            let now = ua_core::time::now();
+            tx.execute(
+                "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+                 VALUES ('default', 'builder-1', ?1, ?1, ?2)",
+                rusqlite::params![now, b_agent_id],
+            )?;
+            // Accepted approvals for tid_def + malformed/non-positive rows for `operator`.
+            let payload_ok = format!(r#"{{"task_id":{tid_def}}}"#);
+            for (who, st, pl) in [
+                ("operator", "approved", payload_ok.as_str()),
+                ("legacy-human", "consumed", payload_ok.as_str()),
+                ("builder-1", "approved", payload_ok.as_str()),
+                ("operator", "denied", r#"{"task_id":99999}"#),
+                ("operator", "approved", "not-valid-json"),
+                ("operator", "approved", r#"{"task_id":-5}"#),
+                ("operator", "approved", r#"{"task_id":"42"}"#),
+            ] {
+                tx.execute(
+                    "INSERT INTO approvals (org_id, tool, payload, status, requested_by, resolved_by, \
+                     created_at, updated_at, resolved_at) \
+                     VALUES ('default', 'task_update', ?1, ?2, 'builder-1', ?3, ?4, ?4, ?4)",
+                    rusqlite::params![pl, st, who, now],
+                )?;
+            }
+            // Non-default org-b with its own agent token.
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
+                 VALUES (?1, ?1, 'Org B', 'active', '[\"developer\"]', ?2)",
+                rusqlite::params![ORG_B, now],
+            )?;
+            tx.execute(
+                "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+                 VALUES (?1, 'org-b-builder', ?2, ?2, ?3)",
+                rusqlite::params![ORG_B, now, orgb_agent_id],
+            )?;
+            tx.execute(
+                "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at) \
+                 VALUES (?1, 'org-b-builder', ?2, ?3)",
+                rusqlite::params![ORG_B, b_hash, now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Baseline graph for builder-1 before adding a restricted private event.
+    let (st, g_before) =
+        read(&hub, &format!("/api/platform/provenance-graph?task_id={tid_def}"), BUILDER).await;
+    assert_eq!(st, StatusCode::OK, "{g_before}");
+    let hash_before = g_before["canonical_hash"].as_str().unwrap().to_string();
+
+    // Verify human node classification: `operator` verified=true, `legacy-human` verified=false,
+    // `builder-1` (registered agent) NEVER emitted as a `human` node.
+    let nodes = g_before["nodes"].as_array().unwrap();
+    let op_node = nodes.iter().find(|n| n["id"] == "human:operator").expect("operator human node");
+    assert_eq!(op_node["attrs"]["verified"], true, "{op_node}");
+    let legacy_node = nodes.iter().find(|n| n["id"] == "human:legacy-human").expect("legacy-human node");
+    assert_eq!(legacy_node["attrs"]["verified"], false, "{legacy_node}");
+    assert!(!nodes.iter().any(|n| n["id"] == "human:builder-1"), "agent must not become human: {nodes:?}");
+
+    // Add a restricted private message event mentioning tid_def between two other agents.
+    // `EventReader` hides it from `builder-1`, so `canonical_hash` must stay unchanged!
+    hub.state
+        .hub
+        .db()
+        .write(move |tx| {
+            ledger::append(
+                tx,
+                EventInput::new(
+                    ua_core::DEFAULT_ORG,
+                    "agent.message.sent",
+                    json!({ "task_id": tid_def, "from_agent": "alice-priv", "to_agent": "bob-priv" }),
+                )
+                .by("alice-priv"),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (st, g_after_priv) =
+        read(&hub, &format!("/api/platform/provenance-graph?task_id={tid_def}"), BUILDER).await;
+    assert_eq!(st, StatusCode::OK, "{g_after_priv}");
+    assert_eq!(
+        g_after_priv["canonical_hash"].as_str().unwrap(),
+        hash_before,
+        "restricted event hidden by EventReader must not affect canonical_hash"
+    );
+
+    // Tamper with a visible ledger event's entry_hash -> canonical_hash MUST change.
+    hub.state
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute_batch(
+                "DROP TRIGGER IF EXISTS event_log_no_update; \
+                 DROP TRIGGER IF EXISTS event_log_append_only_update;",
+            )?;
+            let updated = tx.execute(
+                "UPDATE event_log SET entry_hash = 'tampered-hash-0001' \
+                 WHERE channel = 'agent.task.created' AND org_id = 'default'",
+                [],
+            )?;
+            assert!(updated >= 1, "expected at least one visible task.created event");
+            Ok(())
+        })
+        .unwrap();
+    let (st, g_tampered) =
+        read(&hub, &format!("/api/platform/provenance-graph?task_id={tid_def}"), BUILDER).await;
+    assert_eq!(st, StatusCode::OK, "{g_tampered}");
+    assert_ne!(
+        g_tampered["canonical_hash"].as_str().unwrap(),
+        hash_before,
+        "tampering with a visible ledger event hash must change canonical_hash"
+    );
+
+    // `by_human` for `operator` succeeds despite malformed/non-positive approval rows
+    // and excludes the denied approval and other resolvers' approvals.
+    let (st, by_h) =
+        read(&hub, "/api/platform/provenance-graph?query=by_human&human=operator", BUILDER).await;
+    assert_eq!(st, StatusCode::OK, "{by_h}");
+    assert_eq!(by_h["scope"]["kind"], "by_human");
+    assert_eq!(by_h["scope"]["truncated"], false);
+    let h_nodes = by_h["nodes"].as_array().unwrap();
+    assert!(h_nodes.iter().any(|n| n["id"] == format!("task:{tid_def}")), "{h_nodes:?}");
+    assert!(!h_nodes.iter().any(|n| n["id"] == "human:legacy-human"), "{h_nodes:?}");
+    assert!(!h_nodes.iter().any(|n| n["id"] == "task:99999"), "{h_nodes:?}");
+
+    // Cross-org isolation: org-b creates its own task and sees zero default-org tasks/approvals.
+    let (_, t_orgb) = post(&hub, "/api/tasks", Some(B_TOKEN), json!({ "title": "Org B only" })).await;
+    let tid_orgb = t_orgb["id"].as_i64().unwrap();
+    for path in [
+        format!("/api/platform/provenance-graph?task_id={tid_def}"),
+        "/api/platform/provenance-graph?query=by_human&human=operator".to_string(),
+        format!("/api/platform/provenance-graph?query=by_release&task_ids={tid_def}"),
+    ] {
+        let (st, x) = read(&hub, &path, B_TOKEN).await;
+        assert_eq!(st, StatusCode::OK, "{path}: {x}");
+        assert_eq!(x["node_count"], 0, "org-b must never see default data on {path}: {x}");
+    }
+    let (st, own_b) =
+        read(&hub, &format!("/api/platform/provenance-graph?task_id={tid_orgb}"), B_TOKEN).await;
+    assert_eq!(st, StatusCode::OK, "{own_b}");
+    assert!(own_b["nodes"].as_array().unwrap().iter().any(|n| n["id"] == format!("task:{tid_orgb}")));
 }

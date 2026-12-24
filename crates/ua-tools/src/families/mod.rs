@@ -47,6 +47,7 @@ pub mod org_members;
 pub mod plans;
 pub mod platform;
 pub mod profiles;
+pub mod provenance_graph;
 pub mod provider_accounts;
 pub mod relay;
 pub mod routines;
