@@ -3,6 +3,7 @@
 <p><a href="/ui/inbox">Inbox</a></p>
 <h1>#{{ a.id }} <code>{{ a.tool }}</code></h1>
 <p class="muted">Status <strong>{{ a.status }}</strong>. Requested by <strong>{{ a.requested_by }}</strong> at <time>{{ a.created_at }}</time></p>
+<p class="muted">Client-asserted (unverified): <code>{{ a.caller_provenance }}</code></p>
 {% if !a.resolved_by.is_empty() %}
 <p class="muted">Decided by <strong>{{ a.resolved_by }}</strong> via {{ a.resolved_via }} at <time>{{ a.resolved_at }}</time>{% if !a.expires_at.is_empty() %}, expires <time>{{ a.expires_at }}</time>{% endif %}.</p>
 {% endif %}

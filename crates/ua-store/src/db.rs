@@ -350,19 +350,21 @@ impl Db {
     /// The transaction carries the [`crate::ledger::LedgerActor`] scoped over
     /// the calling task, if any ([`crate::ledger::scope_actor`]).
     pub fn write<T>(&self, f: impl FnOnce(&mut WriteTx<'_>) -> UaResult<T>) -> UaResult<T> {
-        self.write_as(crate::ledger::current_actor(), f)
+        self.write_as(crate::ledger::current_actor(), crate::approvals::current_caller_provenance(), f)
     }
 
-    /// [`Db::write`] with an explicit actor: the one [`Db::write_async`]
-    /// captured on the calling task before moving to a blocking thread.
+    /// [`Db::write`] with an explicit actor and optional client-asserted caller
+    /// provenance: the ones [`Db::write_async`] captured on the calling task
+    /// before moving to a blocking thread.
     fn write_as<T>(
         &self,
         actor: Option<crate::ledger::LedgerActor>,
+        provenance: Option<ua_core::CallerProvenance>,
         f: impl FnOnce(&mut WriteTx<'_>) -> UaResult<T>,
     ) -> UaResult<T> {
         let (out, pending) = {
             let mut conn = self.inner.writer.lock().map_err(|_| UaError::internal("writer lock poisoned"))?;
-            run_write(&mut conn, Some(&self.inner.writer_deadline), actor, f)
+            run_write(&mut conn, Some(&self.inner.writer_deadline), actor, provenance, f)
         };
         for ev in pending {
             let _ = self.inner.events.send(ev);
@@ -508,7 +510,8 @@ impl Db {
     ) -> UaResult<T> {
         let db = self.clone();
         let actor = crate::ledger::current_actor();
-        tokio::task::spawn_blocking(move || db.write_as(actor, f))
+        let provenance = crate::approvals::current_caller_provenance();
+        tokio::task::spawn_blocking(move || db.write_as(actor, provenance, f))
             .await
             .map_err(|e| UaError::internal(format!("blocking task failed: {e}")))?
     }
@@ -549,6 +552,10 @@ pub struct WriteTx<'c> {
     /// stamped by [`crate::ledger::append`] on the events it attributes to
     /// that caller (slice I7e).
     pub(crate) actor: Option<crate::ledger::LedgerActor>,
+    /// Client-asserted, strictly non-authoritative caller provenance captured
+    /// from the calling task (`#3186` Slice 1) for recording on parked
+    /// approvals and approval ledger events only.
+    pub(crate) provenance: Option<ua_core::CallerProvenance>,
     /// The stamping boundary once this transaction has looked it up or
     /// written it (`crate::ledger`, `ACTOR_MARKER_CHANNEL`), so later
     /// appends in the same transaction skip the lookup.
@@ -564,6 +571,13 @@ pub struct WriteTx<'c> {
 impl WriteTx<'_> {
     pub(crate) fn deadline_slot(&self) -> Option<Arc<AtomicU64>> {
         self.deadline.as_ref().map(Arc::clone)
+    }
+
+    /// Client-asserted caller provenance scoped on the task that opened this
+    /// write transaction (`#3186` Slice 1). Restricted by static guard to
+    /// approval park/consume/refuse recording sites only.
+    pub fn caller_provenance(&self) -> Option<&ua_core::CallerProvenance> {
+        self.provenance.as_ref()
     }
 
     /// Run `f` inside a named SQLite savepoint of this transaction (task #3094).
@@ -623,7 +637,7 @@ pub(crate) fn write_on_connection<T>(
     conn: &mut Connection,
     f: impl FnOnce(&mut WriteTx<'_>) -> UaResult<T>,
 ) -> UaResult<T> {
-    run_write(conn, None, None, f).0
+    run_write(conn, None, None, None, f).0
 }
 
 /// One write transaction on `conn`: the result of `f` (or of the commit)
@@ -633,6 +647,7 @@ fn run_write<T>(
     conn: &mut Connection,
     deadline: Option<&Arc<AtomicU64>>,
     actor: Option<crate::ledger::LedgerActor>,
+    provenance: Option<ua_core::CallerProvenance>,
     f: impl FnOnce(&mut WriteTx<'_>) -> UaResult<T>,
 ) -> (UaResult<T>, Vec<Event>) {
     let (failure, surviving) = {
@@ -646,6 +661,7 @@ fn run_write<T>(
             pending: Vec::new(),
             surviving: Vec::new(),
             actor: actor.clone(),
+            provenance,
             actor_marker: None,
             savepoint_depth: 0,
             poisoned: None,
@@ -692,6 +708,7 @@ fn record_surviving(
             pending: Vec::new(),
             surviving: Vec::new(),
             actor,
+            provenance: None,
             actor_marker: None,
             savepoint_depth: 0,
             poisoned: None,

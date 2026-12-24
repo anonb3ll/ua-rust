@@ -417,7 +417,18 @@ pub async fn run_with_hub(state: &AppState, args: KgArgs) -> anyhow::Result<Exit
             if let Some(n) = max_log_entries {
                 payload.insert("max_log_entries".into(), json!(n));
             }
-            let value = match registry.call(hub, &caller, "kg_export", Value::Object(payload)).await {
+            let provenance = ua_core::CallerProvenance::new(
+                ua_core::ProvenanceSource::Cli,
+                "ua-cli",
+                Some(env!("CARGO_PKG_VERSION")),
+                None,
+            );
+            let value = match ua_tools::approvals::with_caller_provenance(
+                provenance,
+                registry.call(hub, &caller, "kg_export", Value::Object(payload)),
+            )
+            .await
+            {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("{}", serde_json::to_string_pretty(&e.to_json())?);
@@ -489,7 +500,15 @@ async fn call_and_print(
     tool: &str,
     args: Value,
 ) -> anyhow::Result<ExitCode> {
-    match registry.call(hub, caller, tool, args).await {
+    let provenance = ua_core::CallerProvenance::new(
+        ua_core::ProvenanceSource::Cli,
+        "ua-cli",
+        Some(env!("CARGO_PKG_VERSION")),
+        None,
+    );
+    match ua_tools::approvals::with_caller_provenance(provenance, registry.call(hub, caller, tool, args))
+        .await
+    {
         Ok(v) => {
             println!("{}", serde_json::to_string_pretty(&v)?);
             Ok(ExitCode::SUCCESS)

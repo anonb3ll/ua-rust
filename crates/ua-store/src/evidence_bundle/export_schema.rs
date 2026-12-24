@@ -431,6 +431,12 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
             // an unlisted key would stub the whole row, so both are here.
             ("requested_by_kind", Enum(PRINCIPAL_KINDS)),
             ("requested_by_id", Id),
+            // #3186 Slice 1: client-asserted caller provenance (optional,
+            // normalized at ingress to safe Label tokens / closed Enum).
+            ("provenance_source", Enum(ua_core::identity::ProvenanceSource::ALL)),
+            ("client_name", Label),
+            ("client_version", Label),
+            ("harness", Label),
             ("actor", Actor),
         ],
     ),
@@ -465,6 +471,11 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
             ("tool", Label),
             ("payload_sha256", Hex),
             ("via", Label),
+            // #3186 Slice 1: presenting caller's client-asserted provenance.
+            ("provenance_source", Enum(ua_core::identity::ProvenanceSource::ALL)),
+            ("client_name", Label),
+            ("client_version", Label),
+            ("harness", Label),
             ("actor", Actor),
         ],
     ),

@@ -24,6 +24,8 @@ pub struct ApprovalView {
     /// The adapter the decision came through (`ui`, `slack`, ...); `unknown`
     /// for a row resolved before it was recorded.
     pub resolved_via: String,
+    /// Formatted client-asserted caller provenance (`unknown` when absent).
+    pub caller_provenance: String,
     pub expires_at: String,
     pub payload: String,
     /// The change the approval is for, as the approver reads it (a
@@ -50,6 +52,7 @@ impl ApprovalView {
                 Some(t) if !t.is_empty() => t.to_string(),
                 _ => "unknown".into(),
             },
+            caller_provenance: format_caller_provenance(v.get("caller_provenance")),
             expires_at: text(v, "expires_at"),
             payload: pretty(v.get("payload").unwrap_or(&Value::Null)),
             change: v.get("display").map(|d| text(d, "diff")).unwrap_or_default(),
@@ -61,6 +64,30 @@ impl ApprovalView {
                 .unwrap_or_default(),
         }
     }
+}
+
+fn format_caller_provenance(v: Option<&Value>) -> String {
+    let Some(obj) = v.and_then(Value::as_object) else {
+        return "unknown".into();
+    };
+    let Some(name) = obj.get("client_name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return "unknown".into();
+    };
+    let mut out = name.to_string();
+    if let Some(ver) = obj.get("client_version").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        out.push('/');
+        out.push_str(ver);
+    }
+    if let Some(harness) = obj.get("harness").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        out.push_str(" (harness: ");
+        out.push_str(harness);
+        out.push(')');
+    }
+    if let Some(src) = obj.get("source").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        out.push_str(" via ");
+        out.push_str(src);
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
