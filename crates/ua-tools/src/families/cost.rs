@@ -187,6 +187,80 @@ pub struct RecordArgs {
     pub agent_label: Option<String>,
 }
 
+/// Optional measured spend passed on `task_update(run_usage = ...)`
+/// (`#3249` item (b)): recorded atomically into `cost_events`
+/// (`source = "harness_reported"`) in the same write transaction, with no
+/// schema change.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskRunUsageArgs {
+    /// `api`, `subscription`, `local`, or `unknown` (default `unknown`;
+    /// billing is never inferred).
+    #[serde(default)]
+    pub billing: Option<BillingArg>,
+    /// Optional provider name (letters, digits and `. _ : @ / + -`).
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// Optional model name (letters, digits and `. _ : @ / + -`).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Input tokens (default 0, never negative).
+    #[serde(default)]
+    pub input_tokens: Option<i64>,
+    /// Output tokens (default 0, never negative).
+    #[serde(default)]
+    pub output_tokens: Option<i64>,
+    /// Cache-read tokens (default 0, never negative).
+    #[serde(default)]
+    pub cache_read_tokens: Option<i64>,
+    /// Cache-write tokens (default 0, never negative).
+    #[serde(default)]
+    pub cache_write_tokens: Option<i64>,
+    /// Reasoning tokens (default 0, never negative).
+    #[serde(default)]
+    pub reasoning_tokens: Option<i64>,
+    /// Spend in US dollars: a decimal string (exact) or a finite non-negative
+    /// number. Stored as integer micro-USD; omitted records incomplete on
+    /// `api` or `unknown` billing.
+    #[serde(default)]
+    pub cost_usd: Option<UsdAmount>,
+    /// `false` when the dollar figure may be partial. Default `true`.
+    #[serde(default)]
+    pub cost_complete: Option<bool>,
+    /// Optional run id; falls back to the task's `current_run_id` when omitted.
+    #[serde(default)]
+    pub run_id: Option<String>,
+    /// Optional session id.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Attempt within the run (default 1).
+    #[serde(default)]
+    pub attempt: Option<i64>,
+    /// Optional idempotency key unique per organization; defaults to a key
+    /// derived from `task_update`'s `idempotency_key` or the task revision.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+/// Validated `task_update(run_usage = ...)` payload ready to record inside the
+/// task update's write transaction.
+pub(crate) struct PreparedTaskUsage {
+    ev: NewEvent,
+    explicit_key: bool,
+    is_operator: bool,
+    originator: String,
+    now: jiff::Timestamp,
+}
+
+/// Result of recording `run_usage` inside `task_update`.
+pub(crate) struct TaskUsageOutcome {
+    pub cost_event_id: String,
+    pub ledger_ulid: String,
+    pub duplicate: bool,
+    pub budget_warnings: Vec<Value>,
+    pub budget_stop: bool,
+}
+
 /// The rollup dimension.
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -414,6 +488,125 @@ async fn record(ctx: ToolCtx, a: RecordArgs) -> UaResult<Value> {
         "budget_warnings": budget_warnings,
         "budget_stop": if budget_stop { json!(true) } else { Value::Null },
     }))
+}
+
+/// Validate `task_update(run_usage = ...)` before opening the write
+/// transaction. Refuses callers whose profile does not allow `cost_record`
+/// (e.g. `reviewer`) so `task_update` never widens cost-ledger write access.
+pub(crate) fn prepare_task_run_usage(
+    ctx: &ToolCtx,
+    task_id: i64,
+    a: &TaskRunUsageArgs,
+) -> UaResult<PreparedTaskUsage> {
+    if !ctx.allows_tool("cost_record") {
+        return Err(UaError::denied(
+            "profile_denied",
+            "recording run_usage on task_update requires a profile that allows cost_record",
+        ));
+    }
+    let is_operator = operator(ctx)?;
+    let cost_microusd = a.cost_usd.as_ref().map(|c| c.microusd(Rounding::Up)).transpose()?;
+    let explicit_key = a.idempotency_key.is_some();
+    let idempotency_key =
+        a.idempotency_key.clone().unwrap_or_else(|| format!("task_update:{task_id}:pending"));
+    let ev = NewEvent {
+        org_id: ctx.caller.org_id.clone(),
+        principal: own_principal(&ctx.caller),
+        run_id: trimmed(a.run_id.clone()),
+        task_id: Some(task_id),
+        session_id: trimmed(a.session_id.clone()),
+        attempt: a.attempt.unwrap_or(1),
+        idempotency_key,
+        source: Source::HarnessReported,
+        billing: a.billing.map(Into::into).unwrap_or(Billing::Unknown),
+        provider: a.provider.as_deref().unwrap_or("").trim().to_string(),
+        model: a.model.as_deref().unwrap_or("").trim().to_string(),
+        tokens: Tokens {
+            input: a.input_tokens.unwrap_or(0),
+            output: a.output_tokens.unwrap_or(0),
+            cache_read: a.cache_read_tokens.unwrap_or(0),
+            cache_write: a.cache_write_tokens.unwrap_or(0),
+            reasoning: a.reasoning_tokens.unwrap_or(0),
+        },
+        cost_microusd,
+        cost_complete: a.cost_complete.unwrap_or(true),
+    };
+    ev.validate()?;
+    Ok(PreparedTaskUsage {
+        ev,
+        explicit_key,
+        is_operator,
+        originator: ctx.caller.label.clone(),
+        now: jiff::Timestamp::now(),
+    })
+}
+
+/// Record a prepared `task_update(run_usage = ...)` event into `cost_events`
+/// inside `task_update`'s write transaction, honoring the run fence, operator
+/// membership re-check, and matching budgets.
+pub(crate) fn record_task_run_usage(
+    tx: &mut WriteTx<'_>,
+    cfg: &ua_core::Config,
+    caller: &Caller,
+    budgets: &[ua_cost::BudgetRule],
+    mut prepared: PreparedTaskUsage,
+    fallback_run_and_key: (Option<&str>, String),
+) -> UaResult<TaskUsageOutcome> {
+    let (fallback_run_id, fallback_key) = fallback_run_and_key;
+    if prepared.is_operator {
+        still_operator(tx, cfg, caller, "recording spend with operator authority")?;
+    }
+    if prepared.ev.run_id.is_none() {
+        prepared.ev.run_id = fallback_run_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    }
+    if !prepared.explicit_key {
+        prepared.ev.idempotency_key = fallback_key;
+    }
+    prepared.ev.validate()?;
+    let fence = if prepared.is_operator { RunFence::Waived } else { RunFence::Enforced };
+    let rec = ua_cost::record(tx, &prepared.ev, &prepared.originator, fence)?;
+    let mut warnings = Vec::new();
+    let mut stopped = false;
+    if !rec.duplicate && !budgets.is_empty() {
+        let evals = ua_cost::evaluate_matching_budgets(
+            tx,
+            budgets,
+            &prepared.ev.org_id,
+            &prepared.ev.principal.id,
+            &prepared.ev.principal.label,
+            prepared.ev.task_id,
+            prepared.now,
+        )?;
+        for eval in &evals {
+            if eval.state != ua_cost::BudgetState::Ok {
+                let ulid = ua_cost::emit_warning_if_needed(tx, eval, &prepared.originator)?;
+                warnings.push(eval.to_warning_json(ulid.as_deref()));
+            }
+        }
+        if let Some(ref run_id) = prepared.ev.run_id {
+            let crossed: Vec<&ua_cost::BudgetEvaluation> = evals
+                .iter()
+                .filter(|e| e.action == ua_cost::BudgetAction::Block && e.is_exhausted())
+                .collect();
+            if !crossed.is_empty() {
+                stopped = halt_run_for_budget(
+                    tx,
+                    &prepared.ev.org_id,
+                    run_id,
+                    &crossed,
+                    prepared.now,
+                    &prepared.originator,
+                )?;
+            }
+        }
+    }
+    Ok(TaskUsageOutcome {
+        cost_event_id: rec.cost_event_id,
+        ledger_ulid: rec.ledger_ulid,
+        duplicate: rec.duplicate,
+        budget_warnings: warnings,
+        budget_stop: stopped,
+    })
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
