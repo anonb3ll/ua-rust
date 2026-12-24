@@ -82,6 +82,7 @@ use super::harness_config::render::{content_hash, py_dumps};
 use super::skills::hidden_chars;
 use crate::approvals::{self, GateOutcome};
 use crate::families::plans::ledger_text;
+use crate::hub::Hub;
 use crate::registry::{Registry, ToolCtx, blocking, tool};
 use ua_org::authz::{Authority, Authz};
 

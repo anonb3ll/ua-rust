@@ -16,7 +16,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use ua_core::profiles::{
-    Profile, ProfileCatalog, ProfileConstraintsPatch, ProfileDef, ProfileMode, ResolvedProfile,
+    Profile, ProfileCatalog, ProfileConstraintsPatch, ProfileDef, ProfileDiff, ProfileMode, ResolvedProfile,
     VaultWriteScope,
 };
 use ua_core::{Caller, Config, DEFAULT_ORG, UaError, UaResult};
@@ -272,10 +272,7 @@ pub fn approval_display(
     let current_sha = current.as_ref().map(|r| r.definition_sha256.as_str());
     let stale = prev_sha != current_sha;
 
-    let computed: Result<
-        (String, usize, usize, ua_core::profiles::ProfileDiff, Vec<(String, ua_core::profiles::ProfileDiff)>),
-        String,
-    > = (|| {
+    let computed: Result<(String, usize, usize, ProfileDiff, Vec<(String, ProfileDiff)>), String> = (|| {
         let is_default = org_id == DEFAULT_ORG;
         if is_default && cfg.is_none() {
             return Err(
