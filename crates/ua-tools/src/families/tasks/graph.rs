@@ -808,6 +808,7 @@ async fn dep_remove(ctx: ToolCtx, a: DepRemoveArgs) -> UaResult<Value> {
         .db()
         .write_async(move |tx| {
             require_org(tx, &org)?;
+            crate::families::graph_store::require_active_retractor(tx, &org, &retractor, retractor_kind)?;
             let found: Option<(String, i64, i64, String, Option<String>)> = tx
                 .query_row(
                     "SELECT e.id, \

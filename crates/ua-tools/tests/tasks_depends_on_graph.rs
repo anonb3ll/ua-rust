@@ -863,6 +863,73 @@ async fn non_default_org_migrates_to_graph_edges_with_readiness_parity_and_verif
         reg.call(&hub, &b, "dependency_remove", json!({ "dependency_id": 14 })).await.unwrap();
     assert_eq!(removed_legacy, json!({ "removed": true, "dependency_id": 14 }));
 
+    // A member deactivated (suspended user or removed membership) cannot remove
+    // even its own dependency (caught at the registry membership gate, and also
+    // enforced inside the write tx by require_active_retractor).
+    let member_uid = b_member.principal_id.clone().unwrap();
+    hub.db()
+        .write(|tx| {
+            tx.execute("UPDATE users SET status = 'suspended' WHERE id = ?1", [&member_uid])?;
+            Ok(())
+        })
+        .unwrap();
+    let suspended_rem = reg
+        .call(&hub, &b_member, "dependency_remove", json!({ "dependency_id": dep_member }))
+        .await
+        .unwrap_err();
+    assert_eq!(suspended_rem.reason_code(), Some("membership_required"), "{suspended_rem}");
+    hub.db()
+        .write(|tx| {
+            tx.execute("UPDATE users SET status = 'active' WHERE id = ?1", [&member_uid])?;
+            tx.execute(
+                "DELETE FROM org_memberships WHERE org_id = ?1 AND user_id = ?2",
+                rusqlite::params![ORG_B, &member_uid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let removed_membership_rem = reg
+        .call(&hub, &b_member, "dependency_remove", json!({ "dependency_id": dep_member }))
+        .await
+        .unwrap_err();
+    assert_eq!(removed_membership_rem.reason_code(), Some("membership_required"), "{removed_membership_rem}");
+    // A forgotten agent (whose principal_names interval closed after sign-in)
+    // reaches dependency_remove's in-write require_active_retractor and is
+    // refused with principal_id_required.
+    let b_forget = seed_verified_agent(hub.db(), "ephemeral-b", ORG_B);
+    let forget_aid = b_forget.principal_id.clone().unwrap();
+    let tb6 =
+        reg.call(&hub, &b, "task_add", json!({ "title": "OrgB 6" })).await.unwrap()["id"].as_i64().unwrap();
+    let dep_forget = reg
+        .call(&hub, &b_forget, "dependency_add", json!({ "task_id": tb6, "depends_on_task_id": tb5 }))
+        .await
+        .unwrap()["dependency"]["id"]
+        .as_i64()
+        .unwrap();
+    hub.db()
+        .write(|tx| {
+            tx.execute("DELETE FROM agents WHERE agent_id = ?1", [&forget_aid])?;
+            Ok(())
+        })
+        .unwrap();
+    let forgotten_rem = reg
+        .call(&hub, &b_forget, "dependency_remove", json!({ "dependency_id": dep_forget }))
+        .await
+        .unwrap_err();
+    assert_eq!(forgotten_rem.reason_code(), Some("principal_id_required"), "{forgotten_rem}");
+    let still_live: i64 = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM graph_edges WHERE org_id = 'org-b' AND kind = 'depends_on' \
+                 AND valid_to IS NULL AND json_extract(meta_json, '$.dependency_id') IN (?1, ?2)",
+                rusqlite::params![dep_member, dep_forget],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(still_live, 2, "deactivated member and forgotten agent must not close dependency edges");
+
     // Cross-org isolation: default org cannot see org-b edges or tasks, and unknown org is refused.
     let list_a = reg.call(&hub, &a, "dependency_list", json!({})).await.unwrap();
     let a_ids: Vec<i64> =

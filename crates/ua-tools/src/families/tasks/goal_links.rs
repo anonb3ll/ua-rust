@@ -180,7 +180,9 @@ pub(crate) fn link(
 /// Stop task `task_id` serving its goal (the caller checked which one). The
 /// live edge is closed, never deleted; any legacy row is removed as before.
 pub(crate) fn unlink(tx: &mut WriteTx<'_>, org: &str, task_id: i64, actor: Actor) -> UaResult<()> {
-    close_live(tx, org, task_id, actor?)?;
+    let (retractor, retractor_kind) = actor?;
+    crate::families::graph_store::require_active_retractor(tx, org, &retractor, retractor_kind)?;
+    close_live(tx, org, task_id, (retractor, retractor_kind))?;
     tx.execute("DELETE FROM task_goal_links WHERE org_id = ?1 AND task_id = ?2", params![org, task_id])?;
     Ok(())
 }

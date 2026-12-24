@@ -3,10 +3,9 @@
 //!
 //! Every query binds `org_id` explicitly and enforces the caller's edge
 //! `limit` in SQL (fetching `limit + 1` to report `truncated` without ever
-//! exceeding the admitted bound). The default organization stores active task
+//! exceeding the admitted bound). Every organization stores active task
 //! dependencies in `graph_nodes`/`graph_edges` (`kind = 'depends_on'`,
-//! `state = 'active'`, `valid_to IS NULL`), while non-default organizations
-//! use `task_dependencies`.
+//! `state = 'active'`, `valid_to IS NULL`).
 
 use std::collections::HashMap;
 

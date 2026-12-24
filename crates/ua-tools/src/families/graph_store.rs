@@ -526,6 +526,34 @@ async fn handle_edge_assert(ctx: ToolCtx, a: EdgeAssertArgs) -> UaResult<Value> 
         .await
 }
 
+/// Enforce inside the write transaction that a non-system retractor in a
+/// non-default organization is still a live principal of that organization
+/// (open `principal_names` interval for an agent or node, or active user +
+/// active organization membership for a person). Shared across
+/// `graph_edge_retract`, `dependency_remove`, and `goal_manage(unlink)` so a
+/// principal deactivated between sign-in resolution and the write transaction
+/// cannot close an edge.
+pub(crate) fn require_active_retractor(
+    conn: &rusqlite::Connection,
+    org_id: &str,
+    retractor: &PrincipalId,
+    retractor_kind: AssertedByKind,
+) -> UaResult<()> {
+    if org_id != DEFAULT_ORG
+        && retractor_kind != AssertedByKind::System
+        && !ua_store::graph::holds_principal_id(conn, org_id, retractor_kind.as_str(), retractor.as_str())?
+    {
+        return Err(UaError::denied(
+            "principal_id_required",
+            format!(
+                "graph edge retractions in non-default organization {org_id:?} require an active \
+                 principal or organization membership for the caller's id"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 async fn handle_edge_retract(ctx: ToolCtx, a: EdgeRetractArgs) -> UaResult<Value> {
     let (retractor, retractor_kind) = verified_writer(&ctx)?;
     let org_id = ctx.caller.org_id.clone();
@@ -537,19 +565,7 @@ async fn handle_edge_retract(ctx: ToolCtx, a: EdgeRetractArgs) -> UaResult<Value
     ctx.hub
         .db()
         .write_async(move |tx| {
-            if org_id != DEFAULT_ORG && retractor_kind == AssertedByKind::Person {
-                let active = ua_store::people::membership_of(tx, &org_id, retractor.as_str())?
-                    .is_some_and(|m| m.user_active && m.org_active);
-                if !active {
-                    return Err(UaError::denied(
-                        "principal_id_required",
-                        format!(
-                            "graph edge retractions in non-default organization {org_id:?} require an \
-                             active organization membership for the caller's user id"
-                        ),
-                    ));
-                }
-            }
+            require_active_retractor(tx, &org_id, &retractor, retractor_kind)?;
             let edge = tx
                 .get_edge_by_id(&org_id, &edge_id)?
                 .ok_or_else(|| UaError::not_found("graph edge not found"))?;
@@ -670,4 +686,70 @@ pub fn register(r: &mut Registry) {
         )
         .family(FAMILY),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn require_active_retractor_refuses_deactivated_member_and_forgotten_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = crate::Hub::in_memory(ua_core::Config::for_home(dir.path())).unwrap();
+        let uid = ua_store::people::mint_user_id().to_string();
+        let aid = ua_store::principals::mint_agent_id().to_string();
+        let now = ua_core::time::now();
+        hub.db()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
+                     VALUES ('org-b', 'org-b', 'Org B', 'active', '[\"developer\"]', ?1)",
+                    [&now],
+                )?;
+                tx.execute(
+                    "INSERT INTO users (id, status, created_at) VALUES (?1, 'active', ?2)",
+                    rusqlite::params![&uid, &now],
+                )?;
+                tx.execute(
+                    "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+                     VALUES ('org-b', ?1, 'member-b', 'member', 'system', ?2)",
+                    rusqlite::params![&uid, &now],
+                )?;
+                tx.execute(
+                    "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+                     VALUES ('org-b', 'agent-b', ?1, ?1, ?2)",
+                    rusqlite::params![&now, &aid],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let p_user = PrincipalId::new(&uid).unwrap();
+        let p_agent = PrincipalId::new(&aid).unwrap();
+        hub.db()
+            .read(|c| {
+                require_active_retractor(c, "org-b", &p_user, AssertedByKind::Person)?;
+                require_active_retractor(c, "org-b", &p_agent, AssertedByKind::Agent)?;
+                require_active_retractor(c, "org-b", &PrincipalId::system(), AssertedByKind::System)?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Suspended user is refused inside the write transaction.
+        hub.db()
+            .write(|tx| {
+                tx.execute("UPDATE users SET status = 'suspended' WHERE id = ?1", [&uid])?;
+                let err = require_active_retractor(tx, "org-b", &p_user, AssertedByKind::Person).unwrap_err();
+                assert_eq!(err.reason_code(), Some("principal_id_required"), "{err}");
+                tx.execute("UPDATE users SET status = 'active' WHERE id = ?1", [&uid])?;
+                tx.execute("DELETE FROM org_memberships WHERE org_id = 'org-b' AND user_id = ?1", [&uid])?;
+                let err = require_active_retractor(tx, "org-b", &p_user, AssertedByKind::Person).unwrap_err();
+                assert_eq!(err.reason_code(), Some("principal_id_required"), "{err}");
+                tx.execute("DELETE FROM agents WHERE agent_id = ?1", [&aid])?;
+                let err = require_active_retractor(tx, "org-b", &p_agent, AssertedByKind::Agent).unwrap_err();
+                assert_eq!(err.reason_code(), Some("principal_id_required"), "{err}");
+                Ok(())
+            })
+            .unwrap();
+    }
 }

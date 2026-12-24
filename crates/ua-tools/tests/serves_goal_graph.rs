@@ -62,6 +62,32 @@ fn seed_verified_agent(db: &ua_store::Db, label: &str, org: &str) -> Caller {
     }
 }
 
+fn seed_verified_member(db: &ua_store::Db, label: &str, org: &str) -> Caller {
+    let uid = ua_store::people::mint_user_id().to_string();
+    let now = ua_core::time::now();
+    db.write(|tx| {
+        tx.execute(
+            "INSERT INTO users (id, status, created_at) VALUES (?1, 'active', ?2)",
+            rusqlite::params![uid, now],
+        )?;
+        tx.execute(
+            "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+             VALUES (?1, ?2, ?3, 'member', 'system', ?4)",
+            rusqlite::params![org, uid, label, now],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    Caller {
+        label: label.into(),
+        kind: ActorKind::Person,
+        session_key: Some(format!("{label}-s")),
+        principal_kind: Some(PrincipalKind::User),
+        principal_id: Some(uid),
+        ..agent(org)
+    }
+}
+
 fn operator() -> Caller {
     Caller {
         label: "operator".into(),
@@ -350,6 +376,37 @@ async fn another_organization_writes_serves_goal_graph_edges_with_verified_princ
     assert_eq!(h.edges_in(ORG_B, tb), [format!("{gb}:0"), format!("{gb}:1")]);
     h.ok(&b, "task_delete", json!({ "id": tb })).await;
     assert_eq!(h.edges_in(ORG_B, tb), [format!("{gb}:0"), format!("{gb}:0")]);
+
+    // A member deactivated (suspended user or removed membership) cannot unlink
+    // a task from a goal (caught at the registry membership gate, and also
+    // enforced inside the write tx by require_active_retractor).
+    let b_member = seed_verified_member(h.hub.db(), "member-b", ORG_B);
+    let member_uid = b_member.principal_id.clone().unwrap();
+    let tb2 = h.task(&b_member, "B member task").await;
+    h.goal_ok(&b_member, "link", json!({ "task_id": tb2, "goal_id": gb })).await;
+    assert_eq!(h.edges_in(ORG_B, tb2), [format!("{gb}:1")]);
+    h.sql(&format!("UPDATE users SET status = 'suspended' WHERE id = '{member_uid}'")).unwrap();
+    let e_suspended =
+        h.goal(&b_member, "unlink", json!({ "task_id": tb2, "goal_id": gb })).await.unwrap_err();
+    assert_eq!(e_suspended.reason_code(), Some("membership_required"), "{e_suspended}");
+    h.sql(&format!(
+        "UPDATE users SET status = 'active' WHERE id = '{member_uid}'; \
+         DELETE FROM org_memberships WHERE org_id = '{ORG_B}' AND user_id = '{member_uid}'"
+    ))
+    .unwrap();
+    let e_removed = h.goal(&b_member, "unlink", json!({ "task_id": tb2, "goal_id": gb })).await.unwrap_err();
+    assert_eq!(e_removed.reason_code(), Some("membership_required"), "{e_removed}");
+    assert_eq!(h.edges_in(ORG_B, tb2), [format!("{gb}:1")], "deactivated member must not close serves_goal");
+
+    // A forgotten agent reaches goal_links::unlink's in-write require_active_retractor
+    // and is refused with principal_id_required without closing the edge.
+    let b_forget = seed_verified_agent(h.hub.db(), "ephemeral-b", ORG_B);
+    let forget_aid = b_forget.principal_id.clone().unwrap();
+    h.sql(&format!("DELETE FROM agents WHERE agent_id = '{forget_aid}'")).unwrap();
+    let e_forgotten =
+        h.goal(&b_forget, "unlink", json!({ "task_id": tb2, "goal_id": gb })).await.unwrap_err();
+    assert_eq!(e_forgotten.reason_code(), Some("principal_id_required"), "{e_forgotten}");
+    assert_eq!(h.edges_in(ORG_B, tb2), [format!("{gb}:1")], "forgotten agent must not close serves_goal");
 
     // Organization B's goal link/unlink events land in organization B's own
     // ledger partition with the acting originator, never in `default`.
