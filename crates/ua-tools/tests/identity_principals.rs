@@ -153,7 +153,7 @@ const M1_PARTS: [&str; 5] = [
 ];
 
 /// Additive schema parts registered after M1.
-const POST_M1_PARTS: [&str; 65] = [
+const POST_M1_PARTS: [&str; 66] = [
     "oauth.v3.grant_approver_user_id",
     "memory.scope.v1",
     "memory.scope.v1.backfill",
@@ -219,6 +219,7 @@ const POST_M1_PARTS: [&str; 65] = [
     ua_store::metrics_store::METRICS_SCHEMA.name,
     ua_store::metrics_store::METRICS_TENANT_PART.name,
     ua_store::approvals::CALLER_PROVENANCE_SCHEMA.name,
+    ua_store::handoff_bindings::MESSAGE_INDEX_SCHEMA.name,
 ];
 
 #[test]
