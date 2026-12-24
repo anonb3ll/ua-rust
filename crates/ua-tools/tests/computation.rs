@@ -1260,7 +1260,7 @@ async fn slice3a_store_definition_resolver_lifecycle_and_attested_cost_events() 
     let coord = caller("operator", ActorKind::Human, Profile::Coordinator, DEFAULT_ORG);
     let b1 = agent("builder-1", Profile::Developer, DEFAULT_ORG);
     let b2 = agent("builder-2", Profile::Developer, DEFAULT_ORG);
-    let human_same_id = caller("builder-1", ActorKind::Human, Profile::Developer, DEFAULT_ORG);
+    let human_same_id = caller("builder-1", ActorKind::Person, Profile::Developer, DEFAULT_ORG);
     let org_b_dev = agent("orgb-dev", Profile::Developer, "org-b");
 
     // Seed tasks, tool calls, and cost_events across principals & orgs.
