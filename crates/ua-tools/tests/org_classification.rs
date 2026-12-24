@@ -237,6 +237,9 @@ const TENANT: &[&str] = &[
     // Scoped reusable approval passes (`approvals.v6.reusable_passes`, task #3185 Slice 1):
     // org_id from birth, generated triggers from `organization.v1.tools.approval_passes`.
     "approval_passes",
+    // Org-governed declarative metric definitions (`metrics.v1`, task #3123 Slice 3):
+    // org_id from birth, generated triggers from `organization.v1.metrics`.
+    "metric_definitions",
 ];
 
 /// Tenant tables that do not yet pass the tenant check. May only shrink.
@@ -1031,6 +1034,7 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         "computation_receipts",
         "steering_actions",
         "approval_passes",
+        "metric_definitions",
     ];
     let without_people = |l: Lists<'static>| -> Vec<String> {
         problems(&conn, &l)

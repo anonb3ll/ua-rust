@@ -352,18 +352,41 @@ fn verify_and_extract_scope(
         return None;
     }
     match receipt.scope_mode.as_str() {
-        "all" => Some(MetricScope { org_id: receipt.org_id.clone(), unrestricted: true, own_caller: None }),
-        "own_calls" | "own_principal" | "note_reader" => {
+        "all" => Some(MetricScope {
+            org_id: receipt.org_id.clone(),
+            unrestricted: true,
+            own_caller: None,
+            cost_operator: false,
+            own_principal: None,
+        }),
+        "own_calls" | "note_reader" => {
             let bound = scope_obj.get("caller").and_then(Value::as_str).filter(|s| !s.is_empty())?;
             Some(MetricScope {
                 org_id: receipt.org_id.clone(),
                 unrestricted: false,
                 own_caller: Some(bound.to_string()),
+                cost_operator: false,
+                own_principal: None,
             })
         }
-        "org_only" => {
-            Some(MetricScope { org_id: receipt.org_id.clone(), unrestricted: true, own_caller: None })
+        "own_principal" => {
+            let kind = scope_obj.get("principal_kind").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+            let id = scope_obj.get("principal_id").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+            Some(MetricScope {
+                org_id: receipt.org_id.clone(),
+                unrestricted: false,
+                own_caller: None,
+                cost_operator: false,
+                own_principal: Some((kind.to_string(), id.to_string())),
+            })
         }
+        "org_only" => Some(MetricScope {
+            org_id: receipt.org_id.clone(),
+            unrestricted: true,
+            own_caller: None,
+            cost_operator: false,
+            own_principal: None,
+        }),
         _ => None,
     }
 }
@@ -618,5 +641,90 @@ impl ComputationAttester for SqliteAttester {
             recompiled_sql_sha256,
             recomputed_commitment,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tool_calls_all_receipt_never_reconstructs_cost_operator_scope() {
+        let receipt = StoredComputationReceipt {
+            computation_id: "01TESTCOMPUTATION000000000".into(),
+            org_id: ua_core::DEFAULT_ORG.into(),
+            source_query_id: "q_01TESTQUERY0000000000000".into(),
+            receipt_seq: 1,
+            receipt_ulid: "01TESTLEDGERULID0000000000".into(),
+            receipt_entry_hash: "d".repeat(64),
+            semantic_model: "ua_hub_operations".into(),
+            semantic_model_version: "ua_hub_operations@1".into(),
+            computation_sha256: "a".repeat(64),
+            metric: "tool_call_error_rate".into(),
+            runtime: RUNTIME_SQLITE.into(),
+            params_canonical_json: json!({
+                "scope": {
+                    "org_id": ua_core::DEFAULT_ORG,
+                    "scope_mode": "all",
+                    "caller": null
+                }
+            })
+            .to_string(),
+            params_digest: "sha256:abc".into(),
+            compiled_sql: "SELECT 1".into(),
+            compiled_sql_sha256: "b".repeat(64),
+            result_salt: "c".repeat(64),
+            result_json: "[]".into(),
+            result_commitment: "sha256:def".into(),
+            as_of: "2026-12-24T00:00:00+00:00".into(),
+            watermark_table: None,
+            watermark_max_id: None,
+            scope_mode: "all".into(),
+            point_in_time: "append_only".into(),
+            created_at: "2026-12-24T00:00:00+00:00".into(),
+        };
+        let ledger_event = Event {
+            seq: 1,
+            ulid: receipt.receipt_ulid.clone(),
+            channel: "agent.computation.executed".into(),
+            payload: json!({}),
+            originator: Some("op-1".into()),
+            episode_id: None,
+            causal_parent_id: None,
+            created_at: receipt.created_at.clone(),
+            dedupe_key: None,
+            prev_hash: None,
+            entry_hash: Some(receipt.receipt_entry_hash.clone()),
+            org_id: ua_core::DEFAULT_ORG.into(),
+        };
+        let caller_scope = ResolvedAttestationScope {
+            org_id: ua_core::DEFAULT_ORG.into(),
+            unrestricted: true,
+            own_caller: None,
+        };
+        let params_val: Value = serde_json::from_str(&receipt.params_canonical_json).unwrap();
+        let scope = verify_and_extract_scope(&receipt, &ledger_event, &params_val, &caller_scope)
+            .expect("tool_calls all receipt must reconstruct for unrestricted caller");
+        assert!(scope.unrestricted);
+        assert!(!scope.cost_operator, "tool_calls 'all' receipt must never widen to cost_operator");
+        assert!(scope.own_principal.is_none());
+
+        let cost_req = MetricQueryRequest {
+            metric: "cost_spend_microusd".into(),
+            semantic_model_version: None,
+            dimensions: vec![],
+            time_grain: None,
+            filters: vec![],
+            since: None,
+            as_of: Some(receipt.as_of.clone()),
+            limit: None,
+            watermark: None,
+        };
+        let err = match compile_metric(&cost_req, &scope, parse_ts(&receipt.as_of).unwrap()) {
+            Ok(_) => panic!("cost_events metric must refuse tool_calls 'all' reconstructed scope"),
+            Err(e) => e,
+        };
+        assert_eq!(err.reason_code(), Some("cost_scope_required"));
     }
 }

@@ -498,6 +498,10 @@ pub fn schema_parts() -> Vec<Part> {
     parts.push(ua_org::schema::ORG_APPROVAL_REUSABLE_PASSES_PART.into());
     parts.push(ua_store::approvals::REUSABLE_PASSES_SCHEMA.into());
     parts.push(ua_store::approvals::REUSABLE_PASSES_TENANT_PART.into());
+    // Org-governed declarative metric definitions (`metrics.v1`,
+    // `organization.v1.metrics`, `docs/metrics.md` §8, task #3123 Slice 3).
+    parts.push(ua_store::metrics_store::METRICS_SCHEMA.into());
+    parts.push(ua_store::metrics_store::METRICS_TENANT_PART.into());
     parts
 }
 

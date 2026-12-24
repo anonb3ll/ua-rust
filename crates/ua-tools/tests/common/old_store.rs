@@ -109,5 +109,7 @@ pub fn people_parts() -> Vec<&'static str> {
     names.push(ua_org::schema::ORG_APPROVAL_REUSABLE_PASSES_PART.name);
     names.push(ua_store::approvals::REUSABLE_PASSES_SCHEMA.name);
     names.push(ua_store::approvals::REUSABLE_PASSES_TENANT_PART.name);
+    names.push(ua_store::metrics_store::METRICS_SCHEMA.name);
+    names.push(ua_store::metrics_store::METRICS_TENANT_PART.name);
     names
 }

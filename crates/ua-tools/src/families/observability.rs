@@ -891,7 +891,13 @@ fn delegation_stats(c: &Connection, org: &str, a: DelegationStatsArgs, now: Time
             operand: Some(json!(ag)),
         });
     }
-    let del_scope = MetricScope { org_id: org.to_string(), unrestricted: true, own_caller: None };
+    let del_scope = MetricScope {
+        org_id: org.to_string(),
+        unrestricted: true,
+        own_caller: None,
+        cost_operator: false,
+        own_principal: None,
+    };
     let rate_res = execute_metric(
         c,
         &MetricQueryRequest {

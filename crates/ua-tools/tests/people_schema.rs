@@ -207,6 +207,8 @@ fn the_legacy_store_through_i6_takes_m1_and_keeps_every_row() {
             ua_org::schema::ORG_APPROVAL_REUSABLE_PASSES_PART.name,
             ua_store::approvals::REUSABLE_PASSES_SCHEMA.name,
             ua_store::approvals::REUSABLE_PASSES_TENANT_PART.name,
+            ua_store::metrics_store::METRICS_SCHEMA.name,
+            ua_store::metrics_store::METRICS_TENANT_PART.name,
         ])
         .collect();
     assert_eq!(applied, expected, "only the M1 and post-M1 parts were pending");

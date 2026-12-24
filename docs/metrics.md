@@ -1,6 +1,6 @@
 # Declarative Metric Definitions (`#3123`)
 
-> **Status:** Slice 0 design note (target implementation: Slices 1–3 below).
+> **Status:** Slices 1–3 implemented (`ua_hub_operations`, `ua_hub_cost`, and org-governed `metric_definitions` lifecycle).
 > **Related:** [knowledge-graph.md](knowledge-graph.md) (Apache Ossie `0.1.1` adapter & OKF v0.3 bundle export), [evidence-export.md](evidence-export.md) (offline ledger verification), [cost-ledger.md](cost-ledger.md) (`cost_rollup`), [software-factory.md](software-factory.md) (scorecards), and task `#3158` (attested computations, built on this registry).
 
 ## 1. Problem and Goal
@@ -40,7 +40,7 @@ Do not build a registry nothing reads. Slice 1 ships only metrics backed by conf
 | `delegation_completion_rate` | `ratio` (`completed / terminal`) | `delegations` | `delegation_stats` | `org_id = ?` |
 | `approval_queue_pending` | `simple` (`COUNT`) | `approvals` | `check_anomalies`, `/ui/inbox` | `org_id = ?` |
 
-**Deferred cost metric (`cost_spend_microusd`):** Intentionally excluded from Slice 1's first wave. `cost_rollup`'s money total (`priced_microusd`) counts only rows whose run is effectively billed `Billing::Api`, determined across the run's full event history (`crates/ua-cost/src/rollup.rs:134-147`). A per-row `SUM(cost_microusd)` over `cost_events` would also sum `subscription` and `local` runs and would disagree with `cost_rollup`, `/ui/costs`, and `ua usage`. `cost_spend_microusd` therefore waits for Slice 3 (or a dedicated run-effective-billing projection over `cost_events`, backed by a parity test spanning `api`, `subscription`, and `local` runs).
+**Cost metric (`cost_spend_microusd`, Slice 3):** Ships in its own built-in semantic model `ua_hub_cost` (keeping `ua_hub_operations`'s `semantic_model_version` unchanged for existing attested receipts). It computes run-effective sticky-API spend over `cost_events` (`SUM(CASE WHEN EXISTS (SELECT 1 FROM cost_events r WHERE r.org_id = cost_events.org_id AND r.principal_kind = cost_events.principal_kind AND r.principal_id = cost_events.principal_id AND r.run_id = cost_events.run_id AND r.billing = 'api' AND r.recorded_at <= ?) OR (cost_events.run_id IS NULL AND cost_events.billing = 'api') THEN cost_microusd ELSE 0 END)`), matching `cost_rollup`'s `priced_microusd` across `api`, `subscription`, `local`, and mixed-billing runs, with `point_in_time = "created_at_snapshot"` (no watermark column mutation on append-only `cost_events`) and the same operator / own-principal visibility fence as `cost_rollup`. Attested `computation_execute` over `cost_events` metrics is refused fail-closed (`cost_metric_attestation_unsupported`) until cost receipt access rules land in `#3158` Slice 3.
 
 Cumulative and multi-hop derived metrics are also deferred until a concrete consumer requires them.
 
@@ -130,7 +130,7 @@ Hidden rows must never leak through counts, sums, or averages, so **every datase
 - **Dataset & restricted-reader fences:**
   - `tool_calls`: unconditionally injects **both** `page = 0` (excluding `page = 1` rows written inside page compositions whose successful siblings are unrecorded, matching `metrics_snapshot` and `perf_summary`) **and** `EventReader`'s `CALL_SCOPE` predicate (`(org_id = ? AND (? OR caller = ?))`) bound via `EventReader::call_bindings()` so restricted callers aggregate only their own calls (`scope_mode = "own_calls"` vs `"all"`).
   - `event_log`: unconditionally injects `VISIBLE_EVENT` bound strictly with `EventReader::bindings()` (preserving its `active_message_index` liveness joins, handoff/session ownership checks, org isolation, and restricted-channel hiding) and obeys the same contract enforced by `crates/ua-core/tests/event_log_reader_guard.rs`.
-  - `cost_events` (deferred until Slice 3 effective-billing projection): unconditionally injects the exact organization + `(principal_kind, principal_id)` / operator visibility fence used by `cost_rollup` (`ua_org::authz::holds_org_operator`; non-operators aggregate only rows matching their own `(principal_kind, principal_id)`).
+  - `cost_events` (Slice 3): unconditionally injects the exact organization + `(principal_kind, principal_id)` / operator visibility fence used by `cost_rollup` (`ua_org::authz::holds_org_operator`; non-operators aggregate only rows matching their own `(principal_kind, principal_id)`).
   - Any future dataset over `memory` or `graph_nodes` must inject `ReadScope` / `VisibilityScope` inside the compiled SQL.
 
 ### `as_of` Reproducibility
@@ -149,11 +149,12 @@ Both tools are read-only, execute on `hub.db().read_async(...)`, and go through 
 
 Lists published metrics visible to `ctx.caller.org_id`.
 
-- **Inputs:** `{ dataset?: string, format?: "summary" | "ossie_yaml" | "ossie_json" }`
+- **Inputs:** `{ dataset?: string, format?: "summary" | "ossie_yaml" | "ossie_json", include_drafts?: bool, include_retired?: bool }`
 - **Output (`summary`):**
-  - `semantic_model`: model name (`"ua_hub_operations"`)
-  - `semantic_model_version`: `"sha256:<hex>"`
-  - `metrics[]`: `{ name, metric_type, dataset, description, owner, version, semantic_model_version, dimensions, default_time_dimension, allowed_grains, point_in_time, stale_after, lifecycle }`
+  - `semantic_model`: primary built-in model name (`"ua_hub_operations"`)
+  - `semantic_model_version`: `"sha256:<hex>"` (unchanged for `ua_hub_operations`)
+  - `cost_semantic_model`: `"ua_hub_cost"` and `cost_semantic_model_version`: `"sha256:<hex>"`
+  - `metrics[]`: `{ name, metric_type, dataset, description, owner, version, semantic_model, semantic_model_version, dimensions, default_time_dimension, allowed_grains, point_in_time, stale_after, lifecycle }` (plus `id` and `version_num` for org-governed definitions)
 - **Output (`ossie_yaml` / `ossie_json`):** Lossless Apache Ossie `0.1.1` export matching `kg_export`'s `ossie/0.1.1` adapter conventions (`render_yaml`).
 
 ### `metric_query`
@@ -179,7 +180,16 @@ Compiles and optionally executes one registered metric.
   - `truncated`: `bool`
   - `stale`: `bool` (true when definition's `stale_after` has passed)
 
-### Profile Access (Red Tier in Slice 1)
+### Organization-Governed Lifecycle Tools (`metric_propose`, `metric_import`, `metric_publish`, `metric_retire` — Slice 3)
+
+Organization-governed custom metrics live in the tenant-scoped `metric_definitions` table (`metrics.v1` + `organization.v1.metrics`) with immutable published history (SQLite triggers block deletes and any update to published rows other than `published -> superseded | retired`):
+
+- **`metric_propose`:** Validates a structured `CustomMetricSpec` against the closed hub dataset/column catalog (refusing built-in name shadowing, reserved model names `ua_hub_operations` / `ua_hub_cost`, and raw SQL) and inserts a `draft` revision (`version_num = MAX + 1`).
+- **`metric_import`:** Parses Apache Ossie `0.1.1` YAML/JSON (`ossie_yaml`, `ossie_json`) or OKF stage-2 Markdown frontmatter (`okf_markdown`), refuses non-`sqlite` runtimes (`unsupported_runtime`) and raw-SQL-only definitions (`raw_sql_not_allowed`), strips/ignores untrusted `status: stable`/`published` and `verified:` claims, and always inserts `lifecycle = "draft"`.
+- **`metric_publish`:** Enforces `ua_org::authz::require_org_operator(..., OrgRole::OrgAdmin, &org)` inside the write transaction (verified human `OrgAdmin`, `OrgOwner`, or default-org `Operator`; agents and unverified callers are refused), atomically supersedes any prior published revision of `(org_id, name)`, computes `stale_after` (`published_at + stale_after_days` if omitted), and appends `agent.computation.definition_published` to the org's ledger partition.
+- **`metric_retire`:** Same `OrgAdmin` verified-human gate; transitions `published -> retired`, appends `agent.computation.definition_retired` to the org's ledger partition naming the retiring actor, and keeps the historical `semantic_model_version` immutable and queryable/explainable when explicitly pinned.
+
+### Profile Access (Red Tier in Slice 1 & Slice 3)
 
 `metric_list` and `metric_query` are read-only tools registered in `crates/ua-core/src/profiles.json` with the same allow/deny placement as `cost_rollup` and `kg_export`:
 
@@ -187,7 +197,7 @@ Compiles and optionally executes one registered metric.
 - **Not added to deny lists:** `DEVELOPER_DENIED_TOOLS` (`developer`) and `REVIEWER_DENIED_TOOLS` (`reviewer`), so `coordinator`, `lead`, `developer`, and `reviewer` profiles retain access through the existing default-allow rules.
 - **Omitted from restricted allow-lists:** `PUBLIC_ALLOWED_TOOLS` (`public`), `REMOTE_ASSISTANT_ALLOWED_TOOLS` (`remote-assistant`), `REMOTE_VAULT_CURATOR_ALLOWED_TOOLS` (`remote-vault-curator`), and `ACP_SESSION_ALLOWED_TOOLS` (`acp-session`).
 
-Registering these tools in `crates/ua-core/src/profiles.json` is red-tier and requires its own explicit approval when Slice 1 opens.
+`metric_propose`, `metric_import`, `metric_publish`, and `metric_retire` are write tools added to `OPERATOR_ALLOWED_TOOLS` and `REVIEWER_DENIED_TOOLS`, omitted from `DEVELOPER_DENIED_TOOLS` (so signed-in Control Center human sessions retain access and `Developer ⊇ Reviewer` holds; `metric_publish` and `metric_retire` enforce `require_org_operator(..., OrgRole::OrgAdmin, &org)` in their handlers) and omitted from `RESEARCH_ALLOWED_TOOLS` and all restricted allow-lists (`PUBLIC`, `REMOTE_*`, `ACP_SESSION`).
 
 ## 7. Boundary With Attested Computations (`#3158`)
 

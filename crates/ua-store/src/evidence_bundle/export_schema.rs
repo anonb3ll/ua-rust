@@ -356,6 +356,34 @@ const COMPUTATION_VERIFIED_FIELDS: &[(&str, FieldType)] = &[
     ("actor", Actor),
 ];
 
+const COMPUTATION_DEFINITION_PUBLISHED_FIELDS: &[(&str, FieldType)] = &[
+    ("org_id", Label),
+    ("semantic_model", Label),
+    ("semantic_model_version", Id),
+    ("metric", Label),
+    ("computation_sha256", Hex),
+    ("runtime", Enum(COMPUTATION_RUNTIMES)),
+    ("previous_version", Id),
+    ("stale_after", Timestamp),
+    ("published_by_kind", Enum(&["user", "agent", "node", "system"])),
+    ("published_by_id", Id),
+    ("published_at", Timestamp),
+    ("actor", Actor),
+];
+
+const COMPUTATION_DEFINITION_RETIRED_FIELDS: &[(&str, FieldType)] = &[
+    ("org_id", Label),
+    ("semantic_model", Label),
+    ("semantic_model_version", Id),
+    ("metric", Label),
+    ("computation_sha256", Hex),
+    ("runtime", Enum(COMPUTATION_RUNTIMES)),
+    ("retired_by_kind", Enum(&["user", "agent", "node", "system"])),
+    ("retired_by_id", Id),
+    ("retired_at", Timestamp),
+    ("actor", Actor),
+];
+
 const COMPUTATION_FAILED_FIELDS: &[(&str, FieldType)] = &[
     ("verdict_id", FieldType::Ulid),
     ("computation_id", FieldType::Ulid),
@@ -723,6 +751,8 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
     export("agent.computation.executed", COMPUTATION_EXECUTED_FIELDS),
     export("agent.computation.verified", COMPUTATION_VERIFIED_FIELDS),
     export("agent.computation.failed", COMPUTATION_FAILED_FIELDS),
+    export("agent.computation.definition_published", COMPUTATION_DEFINITION_PUBLISHED_FIELDS),
+    export("agent.computation.definition_retired", COMPUTATION_DEFINITION_RETIRED_FIELDS),
     // Evidence key store and checkpoints (`ua-store/src/evidence.rs`).
     export("evidence.key.added", &[("key_id", Label), ("algorithm", Label), ("actor", Actor)]),
     export("evidence.key.retired", &[("key_id", Label), ("retired_at", Timestamp), ("actor", Actor)]),
@@ -1490,5 +1520,35 @@ mod tests {
             schema_stub_class("agent.computation.failed", &bad_code, ORG),
             Some(CLASS_UNLISTED_PAYLOAD)
         );
+
+        let def_pub = json!({
+            "org_id": "default",
+            "semantic_model": "org_ops",
+            "semantic_model_version": prefixed,
+            "metric": "open_high_tasks",
+            "computation_sha256": hex64,
+            "runtime": "sqlite",
+            "previous_version": Value::Null,
+            "stale_after": "2027-03-01T00:00:00+00:00",
+            "published_by_kind": "user",
+            "published_by_id": ulid1,
+            "published_at": "2026-12-23T00:00:00+00:00",
+            "actor": actor,
+        });
+        assert_eq!(schema_stub_class("agent.computation.definition_published", &def_pub, ORG), None);
+
+        let def_ret = json!({
+            "org_id": "default",
+            "semantic_model": "org_ops",
+            "semantic_model_version": prefixed,
+            "metric": "open_high_tasks",
+            "computation_sha256": hex64,
+            "runtime": "sqlite",
+            "retired_by_kind": "user",
+            "retired_by_id": ulid1,
+            "retired_at": "2026-12-23T00:00:00+00:00",
+            "actor": actor,
+        });
+        assert_eq!(schema_stub_class("agent.computation.definition_retired", &def_ret, ORG), None);
     }
 }

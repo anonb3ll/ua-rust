@@ -500,6 +500,12 @@ async fn handle_computation_execute(ctx: ToolCtx, a: ComputationExecuteArgs) -> 
     }
     let verify_now = a.verify.unwrap_or(true);
     let summary = resolve_metric(&a.metric, a.semantic_model_version.as_deref())?;
+    if summary.dataset == ua_store::metrics::DatasetId::CostEvents {
+        return Err(UaError::invalid_code(
+            "cost_metric_attestation_unsupported",
+            "attested computation_execute over cost_events metrics is not yet enabled (cost receipt access rules land in #3158 Slice 3); use metric_query",
+        ));
+    }
     let base_req = MetricQueryRequest {
         metric: a.metric,
         semantic_model_version: a.semantic_model_version,
