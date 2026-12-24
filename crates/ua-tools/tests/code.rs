@@ -741,6 +741,38 @@ async fn call_graph_answers_callers_callees_and_paths() {
 
 #[cfg(feature = "code-intel")]
 #[tokio::test]
+async fn call_graph_handles_recursion_and_crowded_aliases() {
+    let env = setup();
+    write(
+        &env.ws,
+        "rec/a.py",
+        "def once():\n    pass\n\n\ndef down(n):\n    down(n - 1)\n\n\ndef ping():\n    pong()\n\n\ndef pong():\n    ping()\n",
+    );
+    // `al` is a common name; only the last file imports it from `target`.
+    write(&env.ws, "rec/target.py", "def wanted():\n    pass\n");
+    write(&env.ws, "rec/crowd.py", "al()\n".repeat(20_000));
+    write(&env.ws, "rec/z.py", "from rec.target import wanted as al\n\n\ndef user():\n    al()\n");
+    env.ok("fs_index_symbols", json!({ "path": "rec" })).await;
+
+    let chain = |name: &'static str| {
+        env.ok("fs_call_graph", json!({ "symbol": name, "direction": "callees", "to": name }))
+    };
+    let lines = |v: &Value| -> Vec<Value> {
+        v["call_path"].as_array().unwrap().iter().map(|s| s["called_at"].clone()).collect()
+    };
+    let down = chain("down").await;
+    assert_eq!(lines(&down), [Value::Null, json!(6)], "{down}");
+    let ping = chain("ping").await;
+    assert_eq!(lines(&ping), [Value::Null, json!(10), json!(14)], "{ping}");
+    assert_eq!(chain("once").await["call_path"], Value::Null);
+
+    let r = env.ok("fs_call_graph", json!({ "symbol": "wanted" })).await;
+    assert_eq!((names(&r).len(), &r["results"][0]["file_path"]), (1, &json!("rec/z.py")), "{r}");
+    assert_eq!(r["results"][0]["evidence"], "scoped", "{r}");
+}
+
+#[cfg(feature = "code-intel")]
+#[tokio::test]
 async fn call_graph_follows_reindexing() {
     let env = calls_env();
     env.ok("fs_index_symbols", json!({})).await;

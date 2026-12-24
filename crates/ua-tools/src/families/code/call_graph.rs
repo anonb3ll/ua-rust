@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use ua_core::safety::resolve_in_root;
 use ua_core::{UaError, UaResult};
 use ua_store::code_calls::{
-    CallIndexStatus, CallSiteRow, Declaration, ImportRow, StoredCall, call_index_status, calls_inside,
-    calls_naming, declaration_at, declarations_named, imports_of,
+    CallIndexStatus, CallSiteRow, Declaration, ImportRow, StoredCall, bare_calls_in_file, call_index_status,
+    calls_inside, calls_naming, declaration_at, declarations_named, imports_of,
 };
 use ua_store::code_symbols::indexed_sha256;
 
@@ -621,11 +621,7 @@ impl<'c> Graph<'c> {
 fn renamed_calls(conn: &Connection, org: &str, ws: &str, name: &str) -> UaResult<Vec<StoredCall>> {
     let mut out = Vec::new();
     for (file, local) in ua_store::code_calls::renamed_imports(conn, org, ws, name)? {
-        out.extend(
-            calls_naming(conn, org, ws, &local, MAX_SITES_PER_NAME)?
-                .into_iter()
-                .filter(|c| c.file_id == file && c.site.style == "bare"),
-        );
+        out.extend(bare_calls_in_file(conn, org, file, &local)?);
     }
     Ok(out)
 }
@@ -859,17 +855,10 @@ fn path_between(
                 }
                 let (Meaning::Scoped(i), decls) = g.resolve(&call)? else { continue };
                 let d = &decls[i];
-                if known.contains_key(&d.id) {
-                    continue;
-                }
-                if known.len() >= MAX_EXPANDED {
-                    return Ok((None, true));
-                }
-                known.insert(d.id, d.clone());
-                from.insert(d.id, (id, call.site.line_no));
+                // Checked before `known`: a recursive chain ends where it began.
                 if goals.contains(&d.id) {
-                    let mut chain = vec![];
-                    let mut cur = d.id;
+                    let mut chain = vec![step(d, Some(call.site.line_no))];
+                    let mut cur = id;
                     loop {
                         let prev = from.get(&cur).copied();
                         chain.push(step(&known[&cur], prev.map(|(_, l)| l)));
@@ -881,6 +870,14 @@ fn path_between(
                     chain.reverse();
                     return Ok((Some(chain), false));
                 }
+                if known.contains_key(&d.id) {
+                    continue;
+                }
+                if known.len() >= MAX_EXPANDED {
+                    return Ok((None, true));
+                }
+                known.insert(d.id, d.clone());
+                from.insert(d.id, (id, call.site.line_no));
                 next.push(d.id);
             }
         }

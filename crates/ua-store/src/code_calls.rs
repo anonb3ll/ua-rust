@@ -256,6 +256,21 @@ pub fn calls_inside(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Bare calls of `callee` in one file.
+pub fn bare_calls_in_file(
+    conn: &Connection,
+    org_id: &str,
+    file_id: i64,
+    callee: &str,
+) -> UaResult<Vec<StoredCall>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "{CALL_COLUMNS} WHERE s.org_id = ?1 AND s.file_id = ?2 AND +s.callee_name = ?3 \
+         AND s.style = 'bare' ORDER BY s.line_no, s.id"
+    ))?;
+    let rows = stmt.query_map(params![org_id, file_id, callee], stored_call)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// The imports of one file.
 pub fn imports_of(conn: &Connection, org_id: &str, file_id: i64) -> UaResult<Vec<ImportRow>> {
     let mut stmt = conn.prepare_cached(
