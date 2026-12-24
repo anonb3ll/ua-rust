@@ -468,7 +468,8 @@ pub fn register(r: &mut Registry) {
             "Append a typed, length-capped gist (FACT, OBSERVED, FAIL, CLAIM, PATCH_SUMMARY, SUGGESTION, ONBOARD, RETIRE) to a mission or task board in your organization. Deterministically rejects placeholder evidence= on PATCH_SUMMARY and SUGGESTION, enforces TTL on CLAIM entries, and appends a hash-chained agent.board.posted ledger event.",
             board_post,
         )
-        .family("board"),
+        .family("board")
+        .reusable_pass_allowed(),
     );
     r.add(
         tool(

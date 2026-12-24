@@ -473,3 +473,366 @@ async fn resume_ttl_zero_disables_resumption_and_idle_timeout_zero_disables_evic
         mcp_call_raw_on(&hub_no_evict.app, TOKEN_A1, &sid2, 4, "profile_status", json!({})).await;
     assert_eq!(st, StatusCode::OK, "expected live session to survive with idle_timeout=0: {body}");
 }
+
+#[tokio::test]
+async fn reusable_session_pass_works_end_to_end_over_http_mcp_and_isolates_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = build_cfg(dir.path().to_path_buf(), 60, 0);
+    cfg.agent_tokens = None;
+    cfg.human_identities = vec!["operator".into()];
+    cfg.approval_tools = vec!["task_add".into()];
+    cfg.approval_reusable_passes_enabled = true;
+    let hub = TestHub::new(cfg);
+
+    // Seed verified agent (`agents` + `agent_tokens`) so `/mcp` resolves a verified
+    // `(Agent, agent_id)` principal, and opt `task_add` into the org's reusable-pass allow-list.
+    let now = ua_core::time::now();
+    let agent_id = ua_store::principals::mint_agent_id().as_str().to_string();
+    hub.state
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE orgs SET approval_reusable_pass_tools = '[\"task_add\"]' WHERE id = 'default'",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO agents (org_id, label, agent_id, created_at, updated_at) \
+                 VALUES ('default', 'builder-1', ?1, ?2, ?2)",
+                rusqlite::params![agent_id.as_str(), now],
+            )?;
+            tx.execute(
+                "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at) \
+                 VALUES ('default', 'builder-1', ?1, ?2)",
+                rusqlite::params![digest(TOKEN_A1), now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // 1. Open HTTP `/mcp` session 1 and call gated `task_add` -> parks with `mcp:<sid1>`.
+    let sid1 = mcp_open_on(&hub.app, TOKEN_A1).await;
+    let (st1, body1) =
+        mcp_call_raw_on(&hub.app, TOKEN_A1, &sid1, 10, "task_add", json!({ "title": "MCP First" })).await;
+    assert_eq!(st1, StatusCode::OK, "{body1}");
+    let rpc1 = parse_mcp_body(&body1);
+    assert_eq!(rpc1["result"]["isError"], json!(true), "expected parked approval error: {rpc1}");
+    let text1 = rpc1["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(text1.contains("approval_required"), "{rpc1}");
+
+    let (aid, stored_anchor): (i64, Option<String>) = hub
+        .state
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT id, requested_session_anchor FROM approvals WHERE tool = 'task_add' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    let expected_anchor = ua_store::approvals::mcp_session_anchor(&sid1);
+    assert_eq!(stored_anchor.as_deref(), Some(expected_anchor.as_str()));
+    assert!(
+        !stored_anchor.as_deref().unwrap_or("").contains(&sid1),
+        "raw MCP session id must never be stored in clear"
+    );
+
+    // 2. Human resolves `aid` with `pass_scope = "session"`.
+    let op = human_caller();
+    let resolved = hub
+        .state
+        .registry
+        .call(
+            &hub.state.hub,
+            &op,
+            "approval_resolve",
+            json!({ "id": aid, "decision": "approve", "pass_scope": "session", "pass_max_uses": 3 }),
+        )
+        .await
+        .unwrap();
+    assert!(resolved["reusable_pass"]["id"].as_i64().is_some(), "{resolved}");
+    assert!(!resolved.to_string().contains("scope_session_key"), "{resolved}");
+    assert!(!resolved.to_string().contains(&sid1), "{resolved}");
+    assert!(!resolved.to_string().contains(&expected_anchor), "{resolved}");
+
+    // 3. Session 1 calls `task_add` with DIFFERENT arguments over real HTTP `/mcp` -> PASSES!
+    let (st2, body2) =
+        mcp_call_raw_on(&hub.app, TOKEN_A1, &sid1, 11, "task_add", json!({ "title": "MCP Second Args" }))
+            .await;
+    assert_eq!(st2, StatusCode::OK, "{body2}");
+    let rpc2 = parse_mcp_body(&body2);
+    assert!(
+        rpc2["result"]["isError"].as_bool() != Some(true),
+        "second call on same /mcp session must spend reusable pass: {rpc2}"
+    );
+    let text2 = rpc2["result"]["content"][0]["text"].as_str().unwrap_or("");
+    let task_res: Value = serde_json::from_str(text2).expect("task_add JSON output");
+    assert!(task_res["id"].as_i64().is_some(), "{task_res}");
+
+    // 4. Separate HTTP `/mcp` session 2 for the SAME agent MUST NOT spend session 1's pass -> PARKS!
+    let sid2 = mcp_open_on(&hub.app, TOKEN_A1).await;
+    assert_ne!(sid1, sid2);
+    let (st3, body3) =
+        mcp_call_raw_on(&hub.app, TOKEN_A1, &sid2, 12, "task_add", json!({ "title": "MCP Other Session" }))
+            .await;
+    assert_eq!(st3, StatusCode::OK, "{body3}");
+    let rpc3 = parse_mcp_body(&body3);
+    assert_eq!(
+        rpc3["result"]["isError"],
+        json!(true),
+        "different /mcp session must park a new approval: {rpc3}"
+    );
+    let text3 = rpc3["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(text3.contains("approval_required"), "{rpc3}");
+}
+
+#[tokio::test]
+async fn http_approvals_request_with_session_credential_keeps_policy_threshold_one_shot() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy_path = dir.path().join("policy.yaml");
+    std::fs::write(
+        &policy_path,
+        "rules:\n  - {name: high_task_comment, type: threshold, tool: task_comment, field: params.task_id, max: 1, action: require_approval}\n",
+    )
+    .unwrap();
+    let mut cfg = build_cfg(dir.path().to_path_buf(), 60, 3600);
+    cfg.approval_reusable_passes_enabled = true;
+    cfg.approval_tools = vec!["task_comment".into(), "computation_execute".into()];
+    cfg.policy_file = Some(policy_path);
+    let hub = TestHub::new(cfg);
+
+    let agent_id = ua_store::principals::mint_agent_id();
+    let now = ua_core::time::now();
+    hub.state
+        .hub
+        .db()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE orgs SET approval_reusable_pass_tools = '[\"task_comment\",\"computation_execute\"]' \
+                 WHERE id = 'default'",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO agents (org_id, label, agent_id, created_at, updated_at) \
+                 VALUES ('default', 'builder-1', ?1, ?2, ?2)",
+                rusqlite::params![agent_id.as_str(), now],
+            )?;
+            tx.execute(
+                "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at) \
+                 VALUES ('default', 'builder-1', ?1, ?2)",
+                rusqlite::params![digest(TOKEN_A1), now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Create task 1 (under threshold: id == 1 <= 1) and task 2 (over threshold: id == 2 > 1).
+    let op = human_caller();
+    let t1 = hub
+        .state
+        .registry
+        .call(&hub.state.hub, &op, "task_add", json!({ "title": "Under Threshold Task" }))
+        .await
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let t2 = hub
+        .state
+        .registry
+        .call(&hub.state.hub, &op, "task_add", json!({ "title": "Over Threshold Task" }))
+        .await
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(t1, 1);
+    assert_eq!(t2, 2);
+
+    // Register node once, then mint two real `uas_` session credentials bound to `t2` (over
+    // threshold) and `t1` (under threshold).
+    let post = |path: &str, token: &str, body: Value| {
+        let auth = format!("Bearer {token}");
+        let req = post_json(path, &body, &[("authorization", &auth)]);
+        let hub_ref = &hub;
+        async move {
+            let resp = hub_ref.send(req).await;
+            let status = resp.status();
+            (status, json_body(resp).await)
+        }
+    };
+    let facts = json!({
+        "backends": ["acp:claude"],
+        "worktree_roots": [{ "path": "/srv/work", "realpath": "/srv/work" }],
+        "node_features": ["acp_session_mcp", "session_settings"],
+    });
+    let (st, v) = post("/api/node/register", TOKEN_A1, json!({ "node": "node-a", "facts": facts })).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    let mut creds = Vec::new();
+    for tid in [t2, t1] {
+        let ask = json!({
+            "node": "node-a",
+            "backend": "acp:claude",
+            "prompt": format!("work on {tid}"),
+            "cwd": "/srv/work/repo",
+            "task_id": tid,
+        });
+        let (st, v) = post("/api/node/dispatch", TOKEN_A2, ask.clone()).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{v}");
+        hub.state
+            .registry
+            .call(
+                &hub.state.hub,
+                &op,
+                "approval_resolve",
+                json!({ "id": v["approval_id"], "decision": "approve" }),
+            )
+            .await
+            .unwrap();
+        let (st, v) = post("/api/node/dispatch", TOKEN_A2, ask).await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+        let item_id = v["item_id"].as_str().unwrap().to_string();
+        let (st, v) = post("/api/node/claim", TOKEN_A1, json!({ "node": "node-a" })).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let (st, v) = post(
+            "/api/node/session_credential",
+            TOKEN_A1,
+            json!({ "node": "node-a", "item_id": item_id, "attempt": 1 }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+        creds.push(v["credential"].as_str().unwrap().to_string());
+    }
+    let cred_over = creds[0].clone();
+    let cred_under = creds[1].clone();
+
+    // 1. Session credentials cannot hit `/api/approvals/request` (`session_credential_path`).
+    let cred_over_auth = format!("Bearer {cred_over}");
+    let resp_cred_api = hub
+        .send(post_json(
+            "/api/approvals/request",
+            &json!({
+                "tool": "task_comment",
+                "payload": { "action": "append", "params": { "task_id": t2, "body": "over threshold" } },
+            }),
+            &[("authorization", &cred_over_auth)],
+        ))
+        .await;
+    assert_eq!(resp_cred_api.status(), StatusCode::FORBIDDEN);
+    assert_eq!(json_body(resp_cred_api).await["reason_code"], "session_credential_path");
+
+    // 2. Over-threshold policy-gated call (`params.task_id = 2 > 1`) via POST /api/approvals/request
+    //    as verified agent `builder-1` parks as strictly one-shot (`requested_reusable_eligible = 0`,
+    //    no anchor) even when wrapped in a verified session anchor scope, and refuses upgrade.
+    let agent_auth = format!("Bearer {TOKEN_A1}");
+    let fake_anchor = ua_store::approvals::mcp_session_anchor("compat-route-probe");
+    let resp_over_api = ua_tools::approvals::with_verified_session_anchor(
+        Some(fake_anchor),
+        hub.send(post_json(
+            "/api/approvals/request",
+            &json!({
+                "tool": "task_comment",
+                "payload": { "action": "append", "params": { "task_id": t2, "body": "over via api" } },
+            }),
+            &[("authorization", &agent_auth)],
+        )),
+    )
+    .await;
+    assert_eq!(resp_over_api.status(), StatusCode::ACCEPTED);
+    let aid_over_api = json_body(resp_over_api).await["approval_id"].as_i64().unwrap();
+    let err_over_api = hub
+        .state
+        .registry
+        .call(
+            &hub.state.hub,
+            &op,
+            "approval_resolve",
+            json!({ "id": aid_over_api, "decision": "approve", "pass_scope": "session", "pass_max_uses": 3 }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_over_api.reason_code(), Some("reusable_pass_session_unbound"), "{err_over_api:?}");
+
+    // 3. Real `uas_` session credential over HTTP `/mcp`:
+    //    - Over-threshold (`task_id = 2 > 1`, policy-gated) parks with NO anchor and refuses
+    //      `pass_scope = "session"`.
+    //    - Under-threshold (`task_id = 1 <= 1`, `approval_tools`-only) parks with `cred:<id>` and
+    //      upgrades cleanly to a reusable session pass (omitting `scope_session_key` from response).
+    let sid_over = mcp_open_on(&hub.app, &cred_over).await;
+    let (st_over, body_over) = mcp_call_raw_on(
+        &hub.app,
+        &cred_over,
+        &sid_over,
+        20,
+        "task_comment",
+        json!({ "action": "append", "params": { "task_id": t2, "body": "over via mcp cred" } }),
+    )
+    .await;
+    assert_eq!(st_over, StatusCode::OK, "{body_over}");
+    let rpc_over = parse_mcp_body(&body_over);
+    assert_eq!(rpc_over["result"]["isError"], json!(true), "{rpc_over}");
+    let aid_over_mcp: i64 = hub
+        .state
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT id FROM approvals WHERE tool = 'task_comment' AND status = 'pending' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let err_over_mcp = hub
+        .state
+        .registry
+        .call(
+            &hub.state.hub,
+            &op,
+            "approval_resolve",
+            json!({ "id": aid_over_mcp, "decision": "approve", "pass_scope": "session", "pass_max_uses": 3 }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_over_mcp.reason_code(), Some("reusable_pass_session_unbound"), "{err_over_mcp:?}");
+
+    let sid_under = mcp_open_on(&hub.app, &cred_under).await;
+    let (st_under, body_under) = mcp_call_raw_on(
+        &hub.app,
+        &cred_under,
+        &sid_under,
+        21,
+        "task_comment",
+        json!({ "action": "append", "params": { "task_id": t1, "body": "under via mcp cred" } }),
+    )
+    .await;
+    assert_eq!(st_under, StatusCode::OK, "{body_under}");
+    let rpc_under = parse_mcp_body(&body_under);
+    assert_eq!(rpc_under["result"]["isError"], json!(true), "{rpc_under}");
+    let aid_under_mcp: i64 = hub
+        .state
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT id FROM approvals WHERE tool = 'task_comment' AND status = 'pending' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let ok_under = hub
+        .state
+        .registry
+        .call(
+            &hub.state.hub,
+            &op,
+            "approval_resolve",
+            json!({ "id": aid_under_mcp, "decision": "approve", "pass_scope": "session", "pass_max_uses": 3 }),
+        )
+        .await
+        .unwrap();
+    assert!(ok_under["reusable_pass"]["id"].as_i64().is_some(), "{ok_under}");
+    assert!(!ok_under.to_string().contains("scope_session_key"), "{ok_under}");
+}

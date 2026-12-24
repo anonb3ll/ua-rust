@@ -566,8 +566,13 @@ pub async fn authenticate(State(state): State<AppState>, mut req: Request, next:
     let mut identity = identity;
     identity.transport =
         transport_of(req.extensions().get::<ConnectInfo<UdsPeer>>().map(|ConnectInfo(peer)| *peer));
+    let session_anchor = identity.grant.as_ref().map(|g| format!("cred:{}", g.credential_id));
     req.extensions_mut().insert(identity);
-    ua_tools::people::scope_ui_session(ui_fence, next.run(req)).await
+    ua_tools::approvals::with_verified_session_anchor(
+        session_anchor,
+        ua_tools::people::scope_ui_session(ui_fence, next.run(req)),
+    )
+    .await
 }
 
 /// The identity a Control Center session acts as: the person (`('user',

@@ -1058,7 +1058,8 @@ pub fn register(r: &mut Registry) {
              hashed) and the counts from ruff's summary lines.",
             python_lint_and_format,
         )
-        .family("code"),
+        .family("code")
+        .reusable_pass_allowed(),
     );
 }
 

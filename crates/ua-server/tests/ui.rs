@@ -2389,3 +2389,143 @@ async fn slice2_inbox_headline_display_gates_and_post_verify_tamper() {
     assert!(html_tampered_detail.contains("Attestation failed (tampered_receipt)"), "{html_tampered_detail}");
     assert!(!html_tampered_detail.contains("88888"), "tampered value leaked on /ui/computations/{{id}}");
 }
+
+#[tokio::test]
+async fn slice1_inbox_reusable_passes_render_and_csrf_revoke() {
+    let mut cfg = local_config();
+    cfg.approval_tools = vec!["task_add".into()];
+    cfg.approval_reusable_passes_enabled = true;
+    cfg.human_identities = vec!["operator".into()];
+    cfg.agent_tokens = Some(SecretString::from("operator:op-tok-0001".to_string()));
+    let (router, state) = app(cfg);
+
+    // Enable `task_add` in default org allow-list and seed an active agent + live cred.
+    let now = ua_core::time::now();
+    let agent_id = ua_store::principals::mint_agent_id().as_str().to_string();
+    let aid_for_db = agent_id.clone();
+    state
+        .hub
+        .db()
+        .write_async(move |tx| {
+            tx.execute(
+                "UPDATE orgs SET approval_reusable_pass_tools = '[\"task_add\"]' WHERE id = 'default'",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO agents (org_id, label, agent_id, created_at, updated_at) \
+                 VALUES ('default', 'builder-ui', ?1, ?2, ?2)",
+                [&aid_for_db, &now],
+            )?;
+            tx.execute(
+                "INSERT INTO session_credentials \
+                 (org_id, credential_id, token_sha256, agent_label, node, item_id, attempt, \
+                  tools_json, issued_by, issued_at, idle_expires_at, expires_at, kind) \
+                 VALUES ('default', 'cred-ui-1', 'hash-ui-1', 'builder-ui', 'node-ui', 'item-ui', 1, \
+                         '[\"task_add\"]', 'operator', ?1, '2099-01-01T00:00:00+00:00', \
+                         '2099-01-01T00:00:00+00:00', 'node')",
+                [&now],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let dev = Caller {
+        label: "builder-ui".into(),
+        kind: ua_core::ActorKind::Agent,
+        profile: ua_core::Profile::Developer,
+        enforce_profile: true,
+        session_key: None,
+        transport: ua_core::identity::Transport::Http,
+        org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: Some(ua_core::PrincipalKind::Agent),
+        principal_id: Some(agent_id),
+    };
+    let op = Caller {
+        label: "operator".into(),
+        kind: ua_core::ActorKind::Human,
+        profile: ua_core::Profile::Operator,
+        enforce_profile: true,
+        session_key: None,
+        transport: ua_core::identity::Transport::Ui,
+        org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+
+    // 1. Park with verified session anchor and approve as `session`-scoped reusable pass.
+    let err = ua_tools::approvals::with_verified_session_anchor(
+        Some("cred:cred-ui-1".into()),
+        state.registry.call(&state.hub, &dev, "task_add", json!({ "title": "UI reusable" })),
+    )
+    .await
+    .unwrap_err();
+    let ua_core::UaError::ApprovalRequired { approval_id, .. } = err else { panic!("{err:?}") };
+
+    let resolved = state
+        .registry
+        .call(
+            &state.hub,
+            &op,
+            "approval_resolve",
+            json!({ "id": approval_id, "decision": "approve", "pass_scope": "session", "pass_max_uses": 5 }),
+        )
+        .await
+        .unwrap();
+    let pass_id = resolved["reusable_pass"]["id"].as_i64().unwrap();
+
+    // 2. `/ui/inbox` lists the active reusable pass and its Revoke button.
+    let inbox_html = body_text(send(&router, get("/ui/inbox", None)).await).await;
+    assert!(inbox_html.contains(&format!(r#"id="reusable-pass-{pass_id}""#)), "{inbox_html}");
+    assert!(inbox_html.contains("0 / 5"), "{inbox_html}");
+    assert!(inbox_html.contains(&format!("/ui/approval-passes/{pass_id}/revoke")), "{inbox_html}");
+
+    // 3. `POST /ui/approval-passes/{id}/revoke` enforces CSRF (403 without token) and
+    //    requires an authorized approver (unverified local caller is 403; verified human is 303).
+    let csrf_tok = csrf_cookie(&router, Some("op-tok-0001")).await;
+    let no_csrf = send(
+        &router,
+        form(
+            &format!("/ui/approval-passes/{pass_id}/revoke"),
+            Some("op-tok-0001"),
+            Some(&csrf_tok),
+            None,
+            "",
+        ),
+    )
+    .await;
+    assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+    let anon_csrf = csrf_cookie(&router, None).await;
+    let anon_rev = send(
+        &router,
+        form(
+            &format!("/ui/approval-passes/{pass_id}/revoke"),
+            None,
+            Some(&anon_csrf),
+            None,
+            &format!("_csrf={anon_csrf}"),
+        ),
+    )
+    .await;
+    assert_eq!(anon_rev.status(), StatusCode::FORBIDDEN);
+
+    let ok_rev = send(
+        &router,
+        form(
+            &format!("/ui/approval-passes/{pass_id}/revoke"),
+            Some("op-tok-0001"),
+            Some(&csrf_tok),
+            None,
+            &format!("_csrf={csrf_tok}"),
+        ),
+    )
+    .await;
+    assert_eq!(ok_rev.status(), StatusCode::SEE_OTHER);
+    let loc = ok_rev.headers().get(header::LOCATION).unwrap().to_str().unwrap();
+    assert!(loc.contains("flash=pass_revoked"), "got location {loc}");
+
+    // 4. After revoke, `/ui/inbox` no longer lists the pass as active.
+    let after_html = body_text(send(&router, get("/ui/inbox", None)).await).await;
+    assert!(!after_html.contains(&format!(r#"id="reusable-pass-{pass_id}""#)), "{after_html}");
+}

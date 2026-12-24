@@ -217,6 +217,7 @@
   "agent_token_issue",
   "agent_token_list",
   "agent_token_rotate",
+  "approval_pass_revoke",
   "approval_pending",
   "approval_resolve",
   "board_grep",

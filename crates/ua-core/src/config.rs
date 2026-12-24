@@ -219,6 +219,15 @@ pub struct Config {
     pub approval_tools: Vec<String>,
     /// Hours an approved, unconsumed one-shot pass stays valid.
     pub approval_pass_ttl_hours: f64,
+    /// Opt-in hub switch for session-scoped reusable approval passes (`#3185`).
+    /// Off by default; even when true, each organization must also opt tools in
+    /// via `org_settings_update(approval_reusable_pass_tools = [...])`.
+    pub approval_reusable_passes_enabled: bool,
+    /// Maximum duration (hours, hard ceiling 8.0, default 8.0) of a reusable approval pass.
+    pub approval_reusable_pass_max_hours: f64,
+    /// Default use cap (default 10, 1..=100) when an approver grants a reusable pass
+    /// without specifying `pass_max_uses`.
+    pub approval_reusable_pass_default_max_uses: u32,
     /// Policy rules file (YAML).
     pub policy_file: Option<PathBuf>,
     /// Agents revoked from every always-gated (prod) action, whatever approvals they hold.
@@ -1153,6 +1162,9 @@ impl Default for Config {
             trusted_cargo_configs: Vec::new(),
             approval_tools: Vec::new(),
             approval_pass_ttl_hours: 24.0,
+            approval_reusable_passes_enabled: false,
+            approval_reusable_pass_max_hours: 8.0,
+            approval_reusable_pass_default_max_uses: 10,
             policy_file: None,
             revoked_agents: Vec::new(),
             agent_scopes: BTreeMap::new(),

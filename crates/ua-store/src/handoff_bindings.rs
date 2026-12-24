@@ -179,6 +179,7 @@ pub struct MessageFacts {
     pub task_id: Option<i64>,
     pub target_session: Option<String>,
     pub sender_id: Option<String>,
+    pub recipient_id: Option<String>,
     /// The full payload, or `None` once retention removed it.
     pub payload: Option<String>,
 }
@@ -227,7 +228,7 @@ fn grant_row(r: &Row<'_>) -> rusqlite::Result<Grant> {
 /// Message `message_id` of organization `org`.
 pub fn message_facts(c: &Connection, org: &str, message_id: &str) -> UaResult<Option<MessageFacts>> {
     Ok(c.query_row(
-        "SELECT i.sender, i.recipient, i.act, i.task_id, i.target_session, i.sender_id, \
+        "SELECT i.sender, i.recipient, i.act, i.task_id, i.target_session, i.sender_id, i.recipient_id, \
          COALESCE(i.org_payload, e.payload) \
          FROM message_index i LEFT JOIN event_log e ON e.ulid = i.event_ulid \
          WHERE i.org_id = ?1 AND i.message_id = ?2 AND i.legacy_person_address = 0",
@@ -240,7 +241,8 @@ pub fn message_facts(c: &Connection, org: &str, message_id: &str) -> UaResult<Op
                 task_id: r.get(3)?,
                 target_session: r.get(4)?,
                 sender_id: r.get(5)?,
-                payload: r.get(6)?,
+                recipient_id: r.get(6)?,
+                payload: r.get(7)?,
             })
         },
     )
@@ -305,6 +307,30 @@ pub fn binding_of_note(c: &Connection, org: &str, note_id: i64) -> UaResult<Opti
         binding_row,
     )
     .optional()?)
+}
+
+/// The current valid (unreleased, non-superseded) binding for `message_id` in
+/// organization `org`, if exactly one stands. Returns `Ok(None)` when none
+/// stands or when more than one active seal binds the same message (fail
+/// closed rather than guessing).
+pub fn valid_binding_for_message(
+    c: &Connection,
+    org: &str,
+    message_id: &str,
+) -> UaResult<Option<(String, i64)>> {
+    let mut stmt = c.prepare(
+        "SELECT b.binding_id, b.revision_id \
+         FROM handoff_bindings b \
+         JOIN session_handoff_notes n ON n.org_id = b.org_id AND n.id = b.note_id \
+         WHERE b.org_id = ?1 AND b.message_id = ?2 AND b.released_at IS NULL \
+           AND n.state IN ('sealed', 'assigned', 'delivered') \
+         LIMIT 2",
+    )?;
+    let rows: Vec<(String, i64)> = stmt
+        .query_map(params![org, message_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let [one] = rows.as_slice() else { return Ok(None) };
+    Ok(Some(one.clone()))
 }
 
 /// The binding frozen for `task_id`'s merge commit, if one was.

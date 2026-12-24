@@ -953,6 +953,8 @@ pub trait OrgRead {
     fn allow_remote_embedder(&mut self, org_id: &str) -> UaResult<bool>;
     /// The organization's configured approver roles (`approval_roles`).
     fn approval_roles(&mut self, org_id: &str) -> UaResult<Vec<String>>;
+    /// Per-organization opt-in allow-list of tools eligible for reusable approval passes (`#3185`).
+    fn approval_reusable_pass_tools(&mut self, org_id: &str) -> UaResult<Vec<String>>;
     /// Whether the organization opted into model-assisted KG extraction.
     fn kg_model_extraction(&mut self, org_id: &str) -> UaResult<bool>;
     /// Optional organization-specific KG auto-accept confidence floor.
@@ -988,6 +990,7 @@ pub trait OrgWrite: OrgRead {
     fn insert_service(&mut self, org_id: &str, label: &str) -> UaResult<()>;
     fn set_allow_remote_embedder(&mut self, org_id: &str, allow: bool) -> UaResult<()>;
     fn set_approval_roles(&mut self, org_id: &str, roles: &[String]) -> UaResult<()>;
+    fn set_approval_reusable_pass_tools(&mut self, org_id: &str, tools: &[String]) -> UaResult<()>;
     fn set_kg_model_extraction(&mut self, org_id: &str, enabled: bool) -> UaResult<()>;
     fn set_kg_accept_threshold(&mut self, org_id: &str, threshold: Option<f64>) -> UaResult<()>;
     fn set_steering_settings(&mut self, org_id: &str, settings: SteeringOrgSettings) -> UaResult<()>;
@@ -1032,6 +1035,16 @@ fn allow_remote_embedder_sql(c: &Connection, org_id: &str) -> UaResult<bool> {
 fn approval_roles_sql(c: &Connection, org_id: &str) -> UaResult<Vec<String>> {
     let raw: Option<String> =
         c.query_row("SELECT approval_roles FROM orgs WHERE id = ?1", [org_id], |r| r.get(0)).optional()?;
+    let Some(raw) = raw else {
+        return Err(UaError::not_found(format!("unknown organization {org_id}")));
+    };
+    decode_profiles(&raw)
+}
+
+fn approval_reusable_pass_tools_sql(c: &Connection, org_id: &str) -> UaResult<Vec<String>> {
+    let raw: Option<String> = c
+        .query_row("SELECT approval_reusable_pass_tools FROM orgs WHERE id = ?1", [org_id], |r| r.get(0))
+        .optional()?;
     let Some(raw) = raw else {
         return Err(UaError::not_found(format!("unknown organization {org_id}")));
     };
@@ -1197,6 +1210,9 @@ impl OrgRead for SqliteOrg<'_> {
     fn approval_roles(&mut self, org_id: &str) -> UaResult<Vec<String>> {
         approval_roles_sql(self.conn, org_id)
     }
+    fn approval_reusable_pass_tools(&mut self, org_id: &str) -> UaResult<Vec<String>> {
+        approval_reusable_pass_tools_sql(self.conn, org_id)
+    }
     fn kg_model_extraction(&mut self, org_id: &str) -> UaResult<bool> {
         kg_model_extraction_sql(self.conn, org_id)
     }
@@ -1229,6 +1245,9 @@ impl OrgRead for WriteTx<'_> {
     }
     fn approval_roles(&mut self, org_id: &str) -> UaResult<Vec<String>> {
         approval_roles_sql(self, org_id)
+    }
+    fn approval_reusable_pass_tools(&mut self, org_id: &str) -> UaResult<Vec<String>> {
+        approval_reusable_pass_tools_sql(self, org_id)
     }
     fn kg_model_extraction(&mut self, org_id: &str) -> UaResult<bool> {
         kg_model_extraction_sql(self, org_id)
@@ -1373,6 +1392,18 @@ impl OrgWrite for WriteTx<'_> {
     fn set_approval_roles(&mut self, org_id: &str, roles: &[String]) -> UaResult<()> {
         let raw = serde_json::to_string(roles)?;
         let n = self.execute("UPDATE orgs SET approval_roles = ?1 WHERE id = ?2", params![raw, org_id])?;
+        if n == 0 {
+            return Err(UaError::not_found(format!("unknown organization {org_id}")));
+        }
+        Ok(())
+    }
+
+    fn set_approval_reusable_pass_tools(&mut self, org_id: &str, tools: &[String]) -> UaResult<()> {
+        let raw = serde_json::to_string(tools)?;
+        let n = self.execute(
+            "UPDATE orgs SET approval_reusable_pass_tools = ?1 WHERE id = ?2",
+            params![raw, org_id],
+        )?;
         if n == 0 {
             return Err(UaError::not_found(format!("unknown organization {org_id}")));
         }

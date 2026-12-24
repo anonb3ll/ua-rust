@@ -37,7 +37,7 @@ use ua_store::{Procedure, SchemaPart};
 
 pub(crate) use binding::{
     UNLINKED_WARNING, freeze_in_tx, handoff_receipt, handoff_receipt_grant, handoff_receipt_revoke,
-    handoff_receipt_sign, would_link,
+    handoff_receipt_sign, visible_for_message_reader, would_link,
 };
 pub(crate) use conversation::{HANDOFF_KEY_PREFIX, conversation_handoff, conversation_handoffs};
 pub(crate) use handoff::{

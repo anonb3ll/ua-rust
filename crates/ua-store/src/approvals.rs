@@ -1,9 +1,94 @@
-//! Approval-row marks the hub keeps beyond the queue itself.
+//! Approval-row marks and scoped reusable approval passes (`docs/approvals.md`
+//! §2, task `#3185` Slice 1).
+//!
+//! Every SQL predicate over `approval_passes` keys on `(org_id, requester_kind,
+//! requester_id)` — never on agent or person labels (`label_key_guard.rs`).
 
-use rusqlite::params;
-use ua_core::UaResult;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use ua_core::{UaError, UaResult};
 
-use crate::WriteTx;
+use crate::ledger::{self, EventInput};
+use crate::{Procedure, SchemaPart, WriteTx};
+
+/// `approvals.v6.reusable_passes`: server-verified `requested_session_anchor`
+/// on `approvals` and tenant-scoped `approval_passes` table for optional
+/// session-scoped reusable approval passes (`docs/approvals.md` §2.3, `#3185`).
+pub const REUSABLE_PASSES_SCHEMA: SchemaPart = SchemaPart {
+    name: "approvals.v6.reusable_passes",
+    sql: "
+ALTER TABLE approvals ADD COLUMN requested_session_anchor TEXT;
+ALTER TABLE approvals ADD COLUMN requested_reusable_eligible INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS approval_passes (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    org_id             TEXT NOT NULL REFERENCES orgs(id),
+    source_approval_id INTEGER NOT NULL,
+    tool               TEXT NOT NULL,
+    requester_kind     TEXT NOT NULL CHECK (requester_kind IN ('agent','user','node')),
+    requester_id       TEXT NOT NULL,
+    requester_label    TEXT NOT NULL,
+    scope_kind         TEXT NOT NULL CHECK (scope_kind IN ('session','repo','session_and_repo')),
+    scope_session_key  TEXT,
+    scope_repo         TEXT,
+    status             TEXT NOT NULL DEFAULT 'active'
+                       CHECK (status IN ('active','revoked','expired')),
+    use_count          INTEGER NOT NULL DEFAULT 0 CHECK (use_count >= 0),
+    max_uses           INTEGER NOT NULL CHECK (max_uses >= 1),
+    created_at         TEXT NOT NULL,
+    expires_at         TEXT NOT NULL,
+    approved_by        TEXT NOT NULL,
+    approved_by_kind   TEXT,
+    approved_by_id     TEXT,
+    approved_transport TEXT NOT NULL,
+    revoked_by         TEXT,
+    revoked_by_kind    TEXT,
+    revoked_by_id      TEXT,
+    revoked_at         TEXT,
+    reason             TEXT
+);
+
+CREATE TRIGGER IF NOT EXISTS approval_passes_same_org_approval
+BEFORE INSERT ON approval_passes
+WHEN NOT EXISTS (
+    SELECT 1 FROM approvals WHERE id = NEW.source_approval_id AND org_id = NEW.org_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'source_approval_id must belong to the same organization');
+END;
+
+CREATE INDEX IF NOT EXISTS idx_approval_passes_lookup
+    ON approval_passes(org_id, status, tool, requester_kind, requester_id);
+CREATE INDEX IF NOT EXISTS idx_approval_passes_source
+    ON approval_passes(org_id, source_approval_id);
+",
+};
+
+/// `organization.v1.tools.approval_passes`: generated org-existence,
+/// org-immutability, and no-move triggers on `approval_passes`.
+pub const REUSABLE_PASSES_TENANT_PART: Procedure =
+    crate::org::tenant_part("organization.v1.tools.approval_passes", &["approval_passes"]);
+
+/// Exact compiled set of low-risk tools eligible for per-org opt-in to
+/// session-scoped reusable approval passes (owner decision 2026-12-23, `#3185`).
+/// Sorted alphabetically. Neither `task_update` nor `memory_save` is eligible.
+pub const REUSABLE_PASS_ELIGIBLE_TOOLS: &[&str] = &[
+    "board_post",
+    "computation_execute",
+    "git_worktree_add",
+    "python_lint_and_format",
+    "task_add",
+    "task_comment",
+    "vault_journal",
+];
+
+/// Hard ceiling (hours) on reusable pass duration (`docs/approvals.md` §2.3,
+/// owner decision: 8 h maximum).
+pub const REUSABLE_PASS_HARD_MAX_HOURS: f64 = 8.0;
+
+/// Hard ceiling on reusable pass uses per grant (`docs/approvals.md` §2.3).
+pub const REUSABLE_PASS_HARD_MAX_USES: i64 = 100;
 
 /// Mark approval `id` of organization `org` as having queued its notify-only
 /// chat notice at `now`. Returns `true` only for the call that set the mark
@@ -16,4 +101,480 @@ pub fn claim_notice(tx: &mut WriteTx<'_>, org: &str, id: i64, now: &str) -> UaRe
         params![now, org, id],
     )?;
     Ok(n == 1)
+}
+
+/// Build the non-clear session anchor for a server-verified Streamable HTTP
+/// `Mcp-Session-Id` by hashing it with SHA-256 (`"mcp:<64-hex>"`) so raw
+/// session IDs are never persisted in clear in SQLite.
+pub fn mcp_session_anchor(session_id: &str) -> String {
+    format!("mcp:{}", crate::evidence_bundle::canonical::sha256_hex(session_id.as_bytes()))
+}
+
+/// Mark a newly parked `approval_tools`-gated, non-policy-gated, opt-in
+/// approval row as reusable-pass eligible and record its verified session
+/// anchor (without overwriting any anchor already stored).
+pub fn mark_requested_reusable(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    approval_id: i64,
+    anchor: Option<&str>,
+) -> UaResult<()> {
+    tx.execute(
+        "UPDATE approvals \
+         SET requested_reusable_eligible = 1, \
+             requested_session_anchor = COALESCE(requested_session_anchor, ?1) \
+         WHERE org_id = ?2 AND id = ?3",
+        params![anchor, org, approval_id],
+    )?;
+    Ok(())
+}
+
+/// Record the server-verified session anchor (`"cred:<id>"` or
+/// `"mcp:<sha256>"`) on an already-pending reusable-eligible approval row
+/// **only** when its anchor is still empty, so a second session retrying an
+/// identical pending request cannot hijack or overwrite the original session's
+/// anchor, and a non-eligible (e.g. policy-gated) row can never be promoted.
+pub fn set_requested_session_anchor_if_empty(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    approval_id: i64,
+    anchor: &str,
+) -> UaResult<()> {
+    tx.execute(
+        "UPDATE approvals SET requested_session_anchor = ?1 \
+         WHERE org_id = ?2 AND id = ?3 AND requested_reusable_eligible = 1 AND requested_session_anchor IS NULL",
+        params![anchor, org, approval_id],
+    )?;
+    Ok(())
+}
+
+/// Read the server-verified session anchor recorded when `approval_id` was
+/// parked, returning `None` (fail closed) unless the row was explicitly marked
+/// reusable-eligible (`approval_tools`-gated, non-policy-gated).
+pub fn requested_session_anchor(conn: &Connection, org: &str, approval_id: i64) -> UaResult<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT requested_session_anchor FROM approvals \
+             WHERE org_id = ?1 AND id = ?2 AND requested_reusable_eligible = 1",
+            params![org, approval_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// Whether `tool` is in the compiled Slice 1 opt-in eligible set.
+pub fn is_reusable_pass_eligible_tool(tool: &str) -> bool {
+    REUSABLE_PASS_ELIGIBLE_TOOLS.contains(&tool)
+}
+
+/// One row from `approval_passes`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalPassRow {
+    pub id: i64,
+    pub org_id: String,
+    pub source_approval_id: i64,
+    pub tool: String,
+    pub requester_kind: String,
+    pub requester_id: String,
+    pub requester_label: String,
+    pub scope_kind: String,
+    /// Server-verified session anchor (`cred:<id>` or `mcp:<sha256>`). Never
+    /// serialized into tool or API responses so session identifiers never leave
+    /// the hub.
+    #[serde(skip_serializing)]
+    pub scope_session_key: Option<String>,
+    pub scope_repo: Option<String>,
+    pub status: String,
+    pub use_count: i64,
+    pub max_uses: i64,
+    pub created_at: String,
+    pub expires_at: String,
+    pub approved_by: String,
+    pub approved_by_kind: Option<String>,
+    pub approved_by_id: Option<String>,
+    pub approved_transport: String,
+    pub revoked_by: Option<String>,
+    pub revoked_by_kind: Option<String>,
+    pub revoked_by_id: Option<String>,
+    pub revoked_at: Option<String>,
+    pub reason: Option<String>,
+}
+
+const PASS_COLUMNS: &str = "id, org_id, source_approval_id, tool, requester_kind, requester_id, \
+    requester_label, scope_kind, scope_session_key, scope_repo, status, use_count, max_uses, \
+    created_at, expires_at, approved_by, approved_by_kind, approved_by_id, approved_transport, \
+    revoked_by, revoked_by_kind, revoked_by_id, revoked_at, reason";
+
+fn row_to_pass(r: &Row<'_>) -> rusqlite::Result<ApprovalPassRow> {
+    Ok(ApprovalPassRow {
+        id: r.get(0)?,
+        org_id: r.get(1)?,
+        source_approval_id: r.get(2)?,
+        tool: r.get(3)?,
+        requester_kind: r.get(4)?,
+        requester_id: r.get(5)?,
+        requester_label: r.get(6)?,
+        scope_kind: r.get(7)?,
+        scope_session_key: r.get(8)?,
+        scope_repo: r.get(9)?,
+        status: r.get(10)?,
+        use_count: r.get(11)?,
+        max_uses: r.get(12)?,
+        created_at: r.get(13)?,
+        expires_at: r.get(14)?,
+        approved_by: r.get(15)?,
+        approved_by_kind: r.get(16)?,
+        approved_by_id: r.get(17)?,
+        approved_transport: r.get(18)?,
+        revoked_by: r.get(19)?,
+        revoked_by_kind: r.get(20)?,
+        revoked_by_id: r.get(21)?,
+        revoked_at: r.get(22)?,
+        reason: r.get(23)?,
+    })
+}
+
+/// Parameters for creating one scoped reusable approval pass.
+pub struct NewApprovalPass<'a> {
+    pub org_id: &'a str,
+    pub source_approval_id: i64,
+    pub tool: &'a str,
+    pub requester_kind: &'a str,
+    pub requester_id: &'a str,
+    pub requester_label: &'a str,
+    pub scope_kind: &'a str,
+    pub scope_session_key: Option<&'a str>,
+    pub scope_repo: Option<&'a str>,
+    pub max_uses: i64,
+    pub created_at: &'a str,
+    pub expires_at: &'a str,
+    pub approved_by: &'a str,
+    pub approved_by_kind: Option<&'a str>,
+    pub approved_by_id: Option<&'a str>,
+    pub approved_transport: &'a str,
+    pub reason: Option<&'a str>,
+}
+
+/// Insert a new reusable approval pass and append `agent.approval.pass_granted`
+/// to the pass's organization ledger in the same transaction.
+pub fn insert_pass(tx: &mut WriteTx<'_>, pass: &NewApprovalPass<'_>) -> UaResult<ApprovalPassRow> {
+    tx.execute(
+        "INSERT INTO approval_passes (
+            org_id, source_approval_id, tool, requester_kind, requester_id, requester_label,
+            scope_kind, scope_session_key, scope_repo, status, use_count, max_uses,
+            created_at, expires_at, approved_by, approved_by_kind, approved_by_id,
+            approved_transport, reason
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'active', 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+        params![
+            pass.org_id,
+            pass.source_approval_id,
+            pass.tool,
+            pass.requester_kind,
+            pass.requester_id,
+            pass.requester_label,
+            pass.scope_kind,
+            pass.scope_session_key,
+            pass.scope_repo,
+            pass.max_uses,
+            pass.created_at,
+            pass.expires_at,
+            pass.approved_by,
+            pass.approved_by_kind,
+            pass.approved_by_id,
+            pass.approved_transport,
+            pass.reason,
+        ],
+    )?;
+    let pass_id = tx.last_insert_rowid();
+    let mut ev = json!({
+        "pass_id": pass_id,
+        "source_approval_id": pass.source_approval_id,
+        "tool": pass.tool,
+        "scope_kind": pass.scope_kind,
+        "max_uses": pass.max_uses,
+        "expires_at": pass.expires_at,
+        "requester_kind": pass.requester_kind,
+        "requester_id": pass.requester_id,
+        "approved_by": pass.approved_by,
+        "transport": pass.approved_transport,
+    });
+    if let (Some(k), Some(id)) = (pass.approved_by_kind, pass.approved_by_id) {
+        ev["approved_by_kind"] = json!(k);
+        ev["approved_by_id"] = json!(id);
+    }
+    let org_id = pass.org_id;
+    ledger::append(tx, EventInput::new(org_id, "agent.approval.pass_granted", ev).by(pass.approved_by))?;
+    get_pass(tx, org_id, pass_id)?
+        .ok_or_else(|| UaError::internal(format!("approval pass {pass_id} missing after insert")))
+}
+
+/// Read one pass scoped strictly to `org_id`.
+pub fn get_pass(conn: &Connection, org_id: &str, pass_id: i64) -> UaResult<Option<ApprovalPassRow>> {
+    let sql = format!("SELECT {PASS_COLUMNS} FROM approval_passes WHERE org_id = ?1 AND id = ?2");
+    Ok(conn.query_row(&sql, params![org_id, pass_id], row_to_pass).optional()?)
+}
+
+/// List active, unexpired, under-cap reusable passes for `org_id`.
+pub fn list_active_passes(
+    conn: &Connection,
+    org_id: &str,
+    tool: Option<&str>,
+    now: &str,
+    limit: i64,
+) -> UaResult<Vec<ApprovalPassRow>> {
+    let sql = format!(
+        "SELECT {PASS_COLUMNS} FROM approval_passes \
+         WHERE org_id = ?1 AND status = 'active' AND use_count < max_uses AND expires_at > ?2 \
+           AND (?3 IS NULL OR tool = ?3) \
+         ORDER BY id DESC LIMIT ?4"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows =
+        stmt.query_map(params![org_id, now, tool, limit], row_to_pass)?.collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Active `session`-scoped passes matching `(org_id, tool, requester_kind,
+/// requester_id, session_anchor)`, oldest first.
+pub fn find_matching_session_passes(
+    conn: &Connection,
+    org_id: &str,
+    tool: &str,
+    requester_kind: &str,
+    requester_id: &str,
+    session_anchor: &str,
+) -> UaResult<Vec<ApprovalPassRow>> {
+    let sql = format!(
+        "SELECT {PASS_COLUMNS} FROM approval_passes \
+         WHERE org_id = ?1 AND status = 'active' AND tool = ?2 \
+           AND requester_kind = ?3 AND requester_id = ?4 \
+           AND scope_kind = 'session' AND scope_session_key = ?5 \
+         ORDER BY id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params![org_id, tool, requester_kind, requester_id, session_anchor], row_to_pass)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Whether `source_approval_id` was resolved into a scoped reusable pass.
+/// Used by the gate's one-shot step, `peek`, and `list_pending` so a source
+/// approval upgraded to a reusable pass is always governed by the reusable
+/// pass's cap, live re-checks, and revocation state rather than appearing or
+/// double-counting as a separate one-shot pass.
+pub fn has_reusable_pass_for_approval(
+    conn: &Connection,
+    org_id: &str,
+    source_approval_id: i64,
+) -> UaResult<bool> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM approval_passes WHERE org_id = ?1 AND source_approval_id = ?2 \
+         )",
+        params![org_id, source_approval_id],
+        |r| r.get(0),
+    )?;
+    Ok(exists)
+}
+
+/// Active reusable passes linked to `source_approval_id` in `org_id`.
+pub fn find_active_passes_for_approval(
+    conn: &Connection,
+    org_id: &str,
+    source_approval_id: i64,
+) -> UaResult<Vec<ApprovalPassRow>> {
+    let sql = format!(
+        "SELECT {PASS_COLUMNS} FROM approval_passes \
+         WHERE org_id = ?1 AND source_approval_id = ?2 AND status = 'active' \
+         ORDER BY id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows =
+        stmt.query_map(params![org_id, source_approval_id], row_to_pass)?.collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Mark a reusable pass expired (and retire its source approval row if still
+/// unconsumed `approved`).
+pub fn expire_pass(tx: &mut WriteTx<'_>, org_id: &str, pass_id: i64, now: &str) -> UaResult<()> {
+    let source_id: Option<i64> = tx
+        .query_row(
+            "SELECT source_approval_id FROM approval_passes WHERE org_id = ?1 AND id = ?2",
+            params![org_id, pass_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    tx.execute(
+        "UPDATE approval_passes SET status = 'expired' WHERE org_id = ?1 AND id = ?2 AND status = 'active'",
+        params![org_id, pass_id],
+    )?;
+    if let Some(aid) = source_id {
+        tx.execute(
+            "UPDATE approvals SET status = 'expired', updated_at = ?3 \
+             WHERE org_id = ?1 AND id = ?2 AND status = 'approved'",
+            params![org_id, aid, now],
+        )?;
+    }
+    Ok(())
+}
+
+/// Spend one use of `pass`, updating `use_count` (and marking `expired` once
+/// `use_count >= max_uses`) and appending one `agent.approval.consumed` event
+/// carrying `pass_id`, `pass_scope`, and this call's `payload_sha256`.
+pub fn consume_pass(
+    tx: &mut WriteTx<'_>,
+    pass: &ApprovalPassRow,
+    payload_sha256: &str,
+    via: Option<&str>,
+    caller_label: &str,
+    now: &str,
+) -> UaResult<i64> {
+    let next_uses = pass.use_count + 1;
+    let next_status = if next_uses >= pass.max_uses { "expired" } else { "active" };
+    let n = tx.execute(
+        "UPDATE approval_passes SET use_count = ?3, status = ?4 \
+         WHERE org_id = ?1 AND id = ?2 AND status = 'active' AND use_count = ?5",
+        params![pass.org_id, pass.id, next_uses, next_status, pass.use_count],
+    )?;
+    if n != 1 {
+        return Err(UaError::conflict(format!("approval pass {} is no longer active", pass.id)));
+    }
+    tx.execute(
+        "UPDATE approvals SET status = 'consumed', consumed_at = ?3, updated_at = ?3 \
+         WHERE org_id = ?1 AND id = ?2 AND status = 'approved'",
+        params![pass.org_id, pass.source_approval_id, now],
+    )?;
+    let mut event = json!({
+        "approval_id": pass.source_approval_id,
+        "pass_id": pass.id,
+        "pass_scope": pass.scope_kind,
+        "tool": pass.tool,
+        "payload_sha256": payload_sha256,
+    });
+    if let Some(v) = via {
+        event["via"] = json!(v);
+    }
+    let org_id = pass.org_id.as_str();
+    ledger::append(tx, EventInput::new(org_id, "agent.approval.consumed", event).by(caller_label))?;
+    Ok(next_uses)
+}
+
+/// Revoke an active reusable pass immediately and append
+/// `agent.approval.pass_revoked` to its organization ledger.
+pub fn revoke_pass(
+    tx: &mut WriteTx<'_>,
+    pass: &ApprovalPassRow,
+    by_label: &str,
+    by_kind: Option<&str>,
+    by_id: Option<&str>,
+    now: &str,
+    reason: Option<&str>,
+) -> UaResult<ApprovalPassRow> {
+    if pass.status != "active" {
+        return Err(UaError::conflict(format!(
+            "only an active reusable pass can be revoked; pass {} is {}",
+            pass.id, pass.status
+        )));
+    }
+    tx.execute(
+        "UPDATE approval_passes \
+         SET status = 'revoked', revoked_by = ?3, revoked_by_kind = ?4, revoked_by_id = ?5, \
+             revoked_at = ?6, reason = COALESCE(?7, reason) \
+         WHERE org_id = ?1 AND id = ?2 AND status = 'active'",
+        params![pass.org_id, pass.id, by_label, by_kind, by_id, now, reason],
+    )?;
+    tx.execute(
+        "UPDATE approvals SET status = 'revoked', updated_at = ?3 \
+         WHERE org_id = ?1 AND id = ?2 AND status = 'approved'",
+        params![pass.org_id, pass.source_approval_id, now],
+    )?;
+    let mut ev = json!({
+        "pass_id": pass.id,
+        "source_approval_id": pass.source_approval_id,
+        "tool": pass.tool,
+        "revoked_by": by_label,
+    });
+    if let (Some(k), Some(id)) = (by_kind, by_id) {
+        ev["revoked_by_kind"] = json!(k);
+        ev["revoked_by_id"] = json!(id);
+    }
+    let org_id = pass.org_id.as_str();
+    ledger::append(tx, EventInput::new(org_id, "agent.approval.pass_revoked", ev).by(by_label))?;
+    get_pass(tx, org_id, pass.id)?
+        .ok_or_else(|| UaError::internal(format!("approval pass {} missing after revoke", pass.id)))
+}
+
+/// Verify at spend time that the server-verified session anchor is still live.
+/// - `cred:<credential_id>` checks `session_credentials` (`revoked_at IS NULL` and `expires_at > now`).
+/// - `mcp:<sid>` is verified per-request by `guard_mcp_session` (`McpSessionRegistry::check_access`).
+/// - Anything else fails closed.
+pub fn session_anchor_is_live(conn: &Connection, org_id: &str, anchor: &str, now: &str) -> UaResult<bool> {
+    if let Some(cred_id) = anchor.strip_prefix("cred:") {
+        if cred_id.is_empty() {
+            return Ok(false);
+        }
+        let live: bool = conn.query_row(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM session_credentials \
+                 WHERE org_id = ?1 AND credential_id = ?2 \
+                   AND revoked_at IS NULL AND expires_at > ?3 AND idle_expires_at > ?3 \
+             )",
+            params![org_id, cred_id, now],
+            |r| r.get(0),
+        )?;
+        return Ok(live);
+    }
+    if let Some(digest) = anchor.strip_prefix("mcp:") {
+        return Ok(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+    Ok(false)
+}
+
+/// Verify at spend time that the pass's requester principal is still active
+/// (not forgotten/deleted, paused, terminated, retired, or suspended).
+/// Keyed strictly by `(org_id, requester_kind, requester_id)` — never by label.
+pub fn requester_is_live(
+    conn: &Connection,
+    org_id: &str,
+    requester_kind: &str,
+    requester_id: &str,
+) -> UaResult<bool> {
+    match requester_kind {
+        "agent" => {
+            let live: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM agents WHERE org_id = ?1 AND agent_id = ?2) \
+                 AND NOT EXISTS ( \
+                     SELECT 1 FROM agent_lifecycle \
+                     WHERE org_id = ?1 AND agent_id = ?2 AND state IN ('paused','terminated','retired') \
+                 )",
+                params![org_id, requester_id],
+                |r| r.get(0),
+            )?;
+            Ok(live)
+        }
+        "user" => {
+            let live: bool = conn.query_row(
+                "SELECT EXISTS ( \
+                     SELECT 1 FROM users u \
+                     JOIN org_memberships m ON m.user_id = u.id \
+                     JOIN orgs o ON o.id = m.org_id \
+                     WHERE m.org_id = ?1 AND u.id = ?2 AND u.status = 'active' AND o.status = 'active' \
+                 )",
+                params![org_id, requester_id],
+                |r| r.get(0),
+            )?;
+            Ok(live)
+        }
+        "node" => {
+            let live: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM nodes WHERE org_id = ?1 AND node_id = ?2 AND retired_at IS NULL)",
+                params![org_id, requester_id],
+                |r| r.get(0),
+            )?;
+            Ok(live)
+        }
+        _ => Ok(false),
+    }
 }

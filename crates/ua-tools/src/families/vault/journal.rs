@@ -281,7 +281,8 @@ pub fn register(r: &mut Registry) {
                 Ok(out)
             },
         )
-        .family("vault"),
+        .family("vault")
+        .reusable_pass_allowed(),
     );
     r.add(
         tool(

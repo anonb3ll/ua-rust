@@ -114,6 +114,10 @@ pub struct ToolDef {
     /// True when the tool always needs a one-time human approval, whatever
     /// the configuration says (merges, deletes, restarts).
     pub always_gated: bool,
+    /// True when this tool explicitly opts in to reusable approval passes
+    /// (`docs/approvals.md` §2.3, `#3185` Slice 1). Default `false`; never
+    /// combinable with `always_gated`, `secret_args`, or `gates_in_handler`.
+    pub reusable_pass_allowed: bool,
     /// True when the tool is an emergency safety control (such as
     /// `dispatch_kill_switch`) that must never be parked behind an approval
     /// gate — neither `approval_tools` nor a policy `require_approval` rule
@@ -214,7 +218,25 @@ impl ToolDef {
     }
 
     pub fn always_gated(mut self) -> Self {
+        assert!(
+            !self.reusable_pass_allowed,
+            "tool {} cannot combine always_gated with reusable_pass_allowed",
+            self.name
+        );
         self.always_gated = true;
+        self
+    }
+
+    /// Opt this tool into scoped reusable approval passes (`docs/approvals.md`
+    /// §2.3, `#3185` Slice 1). Never combinable with `always_gated`,
+    /// `secret_args`, or `gates_in_handler`.
+    pub fn reusable_pass_allowed(mut self) -> Self {
+        assert!(
+            !self.always_gated && !self.secret_args && !self.gates_in_handler,
+            "tool {} cannot enable reusable_pass_allowed alongside always_gated, secret_args, or gates_in_handler",
+            self.name
+        );
+        self.reusable_pass_allowed = true;
         self
     }
 
@@ -230,6 +252,11 @@ impl ToolDef {
     /// The handler calls `approvals::gate` itself with a resolved payload.
     /// It can then refuse a call bound to fail before a human is asked.
     pub fn gates_in_handler(mut self) -> Self {
+        assert!(
+            !self.reusable_pass_allowed,
+            "tool {} cannot combine gates_in_handler with reusable_pass_allowed",
+            self.name
+        );
         self.gates_in_handler = true;
         self
     }
@@ -254,6 +281,11 @@ impl ToolDef {
 
     /// An argument carries a secret (see [`ToolDef::secret_args`]).
     pub fn secret_args(mut self) -> Self {
+        assert!(
+            !self.reusable_pass_allowed,
+            "tool {} cannot combine secret_args with reusable_pass_allowed",
+            self.name
+        );
         self.secret_args = true;
         self
     }
@@ -339,6 +371,7 @@ where
         read_only: false,
         idempotency_arg: None,
         always_gated: false,
+        reusable_pass_allowed: false,
         never_gated: false,
         gates_in_handler: false,
         handler_gate_arg: None,
@@ -684,10 +717,23 @@ impl Registry {
             };
             let gate_tool = bind.name.clone();
             let via = (gate_tool != name).then(|| name.to_string());
+            let reusable_allowed = bind.reusable_eligible();
+            let session_anchor = reusable_allowed.then(approvals::current_verified_session_anchor).flatten();
             let (h, c, n, a) = (hub.clone(), caller.clone(), gate_tool.clone(), gate_args);
             let outcome = match hub
                 .db()
-                .write_async(move |tx| approvals::gate_via(tx, h.cfg(), &c, &n, &a, via.as_deref()))
+                .write_async(move |tx| {
+                    approvals::gate_via_with_options(
+                        tx,
+                        h.cfg(),
+                        &c,
+                        &n,
+                        &a,
+                        via.as_deref(),
+                        reusable_allowed,
+                        session_anchor.as_deref(),
+                    )
+                })
                 .await
             {
                 Ok(o) => o,
@@ -741,6 +787,7 @@ impl Registry {
             let grant = crate::grant::current();
             let crew = crate::families::messaging::current_crew_delivery();
             let ui_session = crate::people::current_ui_session();
+            let session_anchor = approvals::current_verified_session_anchor();
             let hub_owned = hub.clone();
             let caller_owned = caller.clone();
             let tool_name = name.to_string();
@@ -790,9 +837,12 @@ impl Registry {
                         None => work.await,
                     }
                 };
-                crate::people::scope_ui_session(
-                    ui_session,
-                    crate::grant::scope(grant, ua_store::ledger::scope_actor(actor, work)),
+                approvals::with_verified_session_anchor(
+                    session_anchor,
+                    crate::people::scope_ui_session(
+                        ui_session,
+                        crate::grant::scope(grant, ua_store::ledger::scope_actor(actor, work)),
+                    ),
                 )
                 .await
             };
@@ -898,11 +948,21 @@ impl Registry {
             // An own action whose handler always asks a human itself takes
             // that one approval only.
             if key_gated && !bdef.handler_gates(bargs) && !r.handler_gated() {
-                bind = Some(Bind { name: key, def: bdef, args: bargs });
+                bind = Some(Bind {
+                    name: key,
+                    def: bdef,
+                    args: bargs,
+                    policy_gated: policy_gated || route_policy_gated,
+                });
             }
         }
         if bind.is_none() && door_gated && !def.handler_gates(args) {
-            bind = Some(Bind { name: name.to_string(), def, args });
+            bind = Some(Bind {
+                name: name.to_string(),
+                def,
+                args,
+                policy_gated: policy_gated || route_policy_gated,
+            });
         }
         GatePlan { gated: door_gated || key_gated, bind }
     }
@@ -963,7 +1023,11 @@ impl Registry {
             d.check_args(&r.args)?;
         }
         let Some(bind) = plan.bind else { return Ok(ApprovalRequest::GatesInHandler) };
-        Ok(ApprovalRequest::Payload { tool: bind.name.clone(), payload: bind.payload(hub.cfg())? })
+        Ok(ApprovalRequest::Payload {
+            tool: bind.name.clone(),
+            payload: bind.payload(hub.cfg())?,
+            reusable_eligible: bind.reusable_eligible(),
+        })
     }
 
     /// Run a read-only repository query `run` under `name`'s full registry
@@ -1443,6 +1507,9 @@ struct Bind<'a> {
     name: String,
     def: &'a ToolDef,
     args: &'a Value,
+    /// True when any policy `require_approval` rule fired for this call.
+    /// Policy-gated calls stay strictly one-shot (`#3185` Slice 1).
+    policy_gated: bool,
 }
 
 impl Bind<'_> {
@@ -1452,6 +1519,18 @@ impl Bind<'_> {
             None if self.def.secret_args => Err(unprojected_secret(&self.name)),
             None => Ok(self.args.clone()),
         }
+    }
+
+    /// Whether this binding is eligible for a scoped reusable pass (`#3185`
+    /// Slice 1): policy `require_approval` rules stay strictly one-shot, and
+    /// only compiled opt-in non-`always_gated`, non-`secret_args`,
+    /// non-`gates_in_handler` tools participate.
+    fn reusable_eligible(&self) -> bool {
+        !self.policy_gated
+            && self.def.reusable_pass_allowed
+            && !self.def.always_gated
+            && !self.def.secret_args
+            && !self.def.gates_in_handler
     }
 }
 
@@ -1502,8 +1581,10 @@ struct Admitted {
 pub enum ApprovalRequest {
     /// The approval would bind this payload under this tool name (the tool
     /// called, or the standalone tool or `tool:action` key a consolidated
-    /// tool's action is gated as).
-    Payload { tool: String, payload: Value },
+    /// tool's action is gated as). `reusable_eligible` is `true` only when
+    /// the call is gated by `approval_tools` (not a policy `require_approval`
+    /// rule) on a compiled opt-in tool.
+    Payload { tool: String, payload: Value, reusable_eligible: bool },
     /// No rule gates the call, so there is nothing to approve.
     NotGated,
     /// The tool evaluates its gate in its handler on values it resolves;

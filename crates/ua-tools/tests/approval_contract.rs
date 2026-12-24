@@ -322,3 +322,43 @@ fn every_tool_that_gates_in_its_handler_is_marked() {
         assert!(!reg.get(tool).unwrap().handler_decides(&json!({})), "{tool}");
     }
 }
+
+#[test]
+fn reusable_pass_opt_in_is_exact_and_excludes_dangerous_tools() {
+    let reg = builtin_registry();
+    let mut opted_in: Vec<&str> = Vec::new();
+    for def in reg.all() {
+        if def.reusable_pass_allowed {
+            assert!(!def.always_gated, "always_gated tool {} must never opt into reusable passes", def.name);
+            assert!(!def.secret_args, "secret_args tool {} must never opt into reusable passes", def.name);
+            assert!(
+                !def.gates_in_handler,
+                "gates_in_handler tool {} must never opt into reusable passes",
+                def.name
+            );
+            opted_in.push(def.name);
+        }
+    }
+    opted_in.sort_unstable();
+    assert_eq!(
+        opted_in.as_slice(),
+        ua_store::approvals::REUSABLE_PASS_ELIGIBLE_TOOLS,
+        "compiled reusable_pass_allowed tools must exactly match REUSABLE_PASS_ELIGIBLE_TOOLS"
+    );
+    for forbidden in [
+        "run_cmd",
+        "fs_write",
+        "vault_write",
+        "task_update",
+        "memory_save",
+        "git_merge_task",
+        "org_settings_update",
+        "deliverable_release",
+    ] {
+        let def = reg.get(forbidden).unwrap_or_else(|| panic!("missing tool {forbidden}"));
+        assert!(
+            !def.reusable_pass_allowed,
+            "forbidden tool {forbidden} must keep reusable_pass_allowed = false"
+        );
+    }
+}
