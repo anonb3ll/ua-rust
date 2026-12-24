@@ -261,6 +261,17 @@ const REFERENCES: &[Reference] = &[
 /// reference.
 const NOT_A_PRINCIPAL: &[&str] = &["", "system"];
 
+/// Hub-internal service sender labels (`docs/organization.md` §"Reserved
+/// senders", `ua-tools/src/families/messaging.rs`: `RESERVED_SENDERS` and
+/// `RESERVED_SENDER_PREFIX`): the hub writes these directly into
+/// `message_index.sender` via `send_system` without an `agents` row.
+///
+/// Exempt on `message_index.sender` only — never on recipients, task claims,
+/// or any other principal reference.
+pub fn is_hub_reserved_sender(name: &str) -> bool {
+    name.eq_ignore_ascii_case("pr-watch") || (name.len() > 4 && name[..4].eq_ignore_ascii_case("hub-"))
+}
+
 /// Whether a stored name passes the rule for a new name of `kind`
 /// ([`ua_core::names::clean_name`]: §3 for agents, the node rule for nodes)
 /// exactly as stored. `clean_name` trims surrounding whitespace, so a stored
@@ -585,7 +596,9 @@ pub fn identity_preflight(
                     continue;
                 }
             };
-            if NOT_A_PRINCIPAL.contains(&name.as_str()) {
+            if NOT_A_PRINCIPAL.contains(&name.as_str())
+                || (r.table == "message_index" && r.column == "sender" && is_hub_reserved_sender(&name))
+            {
                 continue;
             }
             findings.rows += n;
@@ -842,6 +855,76 @@ pub fn identity_preflight_at(
     identity_preflight(&conn, labels, with_names)
 }
 
+/// Return the ASCII-lowercased set of text `label` values in `agents` (empty
+/// if the table does not exist). Reads the whole column with no label
+/// predicate, for `ua-import`'s `--identity-map` duplicate folding.
+pub fn collect_agent_labels_folded(conn: &Connection) -> rusqlite::Result<BTreeSet<String>> {
+    if !table_exists(conn, "agents")? {
+        return Ok(BTreeSet::new());
+    }
+    let mut stmt = conn.prepare("SELECT label FROM agents WHERE label IS NOT NULL")?;
+    let mut out = BTreeSet::new();
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        if let Value::Text(s) = r.get::<_, Value>(0)? {
+            out.insert(s.to_ascii_lowercase());
+        }
+    }
+    Ok(out)
+}
+
+/// Counts of agents pre-seeded during `ua import python-hub --identity-map`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeedImportAgentsReport {
+    pub retired_agents_inserted: usize,
+    pub retired_lifecycle_inserted: usize,
+    pub roster_agents_inserted: usize,
+}
+
+/// Seed pre-registered retired labels (`agents` + `agent_lifecycle` in state
+/// `'retired'`) and dormant roster labels (`agents`, `known = 1`) into
+/// `org_id` before `identity.v1.backfill` runs. Uses `INSERT OR IGNORE` with
+/// explicit `org_id` so existing rows (in any letter case) are preserved and
+/// no label-keyed predicate is introduced.
+pub fn seed_import_agents(
+    tx: &mut crate::WriteTx<'_>,
+    org_id: &str,
+    register_retired: &[String],
+    register_agents: &[String],
+    now: &str,
+) -> rusqlite::Result<SeedImportAgentsReport> {
+    let mut rep = SeedImportAgentsReport::default();
+    let has_lifecycle = table_exists(tx, "agent_lifecycle")?;
+    for label in register_retired {
+        let n = tx.execute(
+            "INSERT OR IGNORE INTO agents \
+             (org_id, label, kind, known, first_seen, last_seen, last_seen_via, created_at, updated_at) \
+             VALUES (?1, ?2, 'retired', 0, ?3, ?3, 'import_retired', ?3, ?3)",
+            rusqlite::params![org_id, label, now],
+        )?;
+        rep.retired_agents_inserted += n;
+        if has_lifecycle {
+            let ln = tx.execute(
+                "INSERT OR IGNORE INTO agent_lifecycle \
+                 (org_id, agent, state, action, reason, actor, since) \
+                 VALUES (?1, ?2, 'retired', 'retire', 'registered retired label via import identity-map', 'system', ?3)",
+                rusqlite::params![org_id, label, now],
+            )?;
+            rep.retired_lifecycle_inserted += ln;
+        }
+    }
+    for label in register_agents {
+        let n = tx.execute(
+            "INSERT OR IGNORE INTO agents \
+             (org_id, label, kind, known, first_seen, last_seen, last_seen_via, created_at, updated_at) \
+             VALUES (?1, ?2, 'unknown', 1, ?3, ?3, 'import_seed', ?3, ?3)",
+            rusqlite::params![org_id, label, now],
+        )?;
+        rep.roster_agents_inserted += n;
+    }
+    Ok(rep)
+}
+
 // --- census ------------------------------------------------------------------
 
 /// Row count and organization distribution of one table. The distribution is
@@ -990,6 +1073,41 @@ mod tests {
         let named = identity_preflight(&conn, &labels, true).unwrap();
         let names = serde_json::to_string(&named).unwrap();
         assert!(names.contains("<blob of 2 bytes>") && !names.contains("00ff"), "{names}");
+    }
+
+    #[test]
+    fn hub_reserved_senders_are_exempt_on_message_sender_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agents (label PRIMARY KEY, org_id TEXT NOT NULL, created_at TEXT);
+             CREATE TABLE message_index (sender TEXT, recipient TEXT, org_id TEXT NOT NULL);
+             CREATE TABLE tasks (claimed_by TEXT, org_id TEXT NOT NULL);
+             INSERT INTO agents VALUES ('builder-1', 'default', 't');
+             INSERT INTO message_index VALUES
+                 ('hub-node', 'builder-1', 'default'),
+                 ('hub-approvals', 'builder-1', 'default'),
+                 ('hub-delivery', 'builder-1', 'default'),
+                 ('hub-mailbox', 'builder-1', 'default'),
+                 ('pr-watch', 'builder-1', 'default'),
+                 ('HUB-github', 'builder-1', 'default'),
+                 ('builder-1', 'hub-approvals', 'default'),
+                 ('hub-', 'builder-1', 'default');
+             INSERT INTO tasks VALUES ('pr-watch', 'default'), ('hub-approvals', 'default');",
+        )
+        .unwrap();
+        let r = identity_preflight(&conn, &ConfiguredLabels::default(), true).unwrap();
+        let sender =
+            r.references.iter().find(|f| f.table == "message_index" && f.column == "sender").unwrap();
+        // Only bare `hub-` (len == 4) is dangling on sender; all valid hub-* and pr-watch are exempt.
+        assert_eq!(sender.dangling.count, 1, "{sender:?}");
+        assert_eq!(sender.dangling.names, ["hub-"]);
+
+        // Reserved senders are NOT exempt on message_index.recipient or tasks.claimed_by.
+        let recip =
+            r.references.iter().find(|f| f.table == "message_index" && f.column == "recipient").unwrap();
+        assert_eq!(recip.dangling.names, ["hub-approvals"]);
+        let claimed = r.references.iter().find(|f| f.table == "tasks" && f.column == "claimed_by").unwrap();
+        assert_eq!(claimed.dangling.names, ["hub-approvals", "pr-watch"]);
     }
 
     /// A store with `agents` and the ledger, for the forget-and-reuse and

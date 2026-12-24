@@ -48,9 +48,11 @@ use std::path::Path;
 use anyhow::{Context, anyhow, bail};
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params, params_from_iter};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use ua_core::names::{NameKind, clean_name};
 use ua_core::{UaError, UaResult};
+use ua_store::identity::{collect_agent_labels_folded, is_hub_reserved_sender, seed_import_agents};
 use ua_store::ledger::{self, GENESIS_HASH, VerifyReport};
 use ua_store::{Db, Part, SchemaPart};
 use ua_tools::families::governance::{check_default_branch, normalize_repo};
@@ -95,6 +97,113 @@ pub fn import_schema_parts(db_path: &Path) -> anyhow::Result<Vec<Part>> {
     }
 }
 
+/// Operator-supplied identity normalization and pre-registration rules for
+/// `ua import python-hub --identity-map <path>`.
+///
+/// Kept strictly outside the public repository so real deployment labels stay
+/// private. Never modifies `event_log` (the hash chain stays byte-exact).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityMap {
+    /// Exact legacy stored agent label -> conforming target agent label.
+    /// Folds legacy `agents` rows into existing canonical rows and rewrites
+    /// matching non-ledger agent-reference columns during import.
+    #[serde(default)]
+    pub label_map: BTreeMap<String, String>,
+    /// Conforming agent labels to pre-register as retired (`agents` +
+    /// `agent_lifecycle(state='retired')`) before `identity.v1.backfill`.
+    #[serde(default)]
+    pub register_retired: Vec<String>,
+    /// Conforming dormant roster agent labels to pre-register in `agents`
+    /// (`known = 1`, active) before `identity.v1.backfill`.
+    #[serde(default)]
+    pub register_agents: Vec<String>,
+}
+
+fn check_valid_agent_target(field: &str, label: &str) -> anyhow::Result<()> {
+    let clean = clean_name(NameKind::Agent, field, label)
+        .map_err(|e| anyhow!("{field} target {label:?} is not a valid agent label: {e}"))?;
+    if clean != label {
+        bail!("{field} target {label:?} must not have surrounding whitespace");
+    }
+    if label.eq_ignore_ascii_case("system") || is_hub_reserved_sender(label) {
+        bail!("{field} target {label:?} is a reserved hub sender and cannot be registered as an agent");
+    }
+    Ok(())
+}
+
+impl IdentityMap {
+    /// Load and validate an [`IdentityMap`] from a JSON file on disk.
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading identity map {}", path.display()))?;
+        let map: Self = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing identity map JSON {}", path.display()))?;
+        map.validate()?;
+        Ok(map)
+    }
+
+    /// Validate every target label, forbid self-maps / multi-hop chains, and
+    /// forbid case-variant collisions among targets and seeded agents.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let mut target_spellings: BTreeMap<String, String> = BTreeMap::new();
+        for (src, dst) in &self.label_map {
+            if src.is_empty() {
+                bail!("label_map key must not be empty");
+            }
+            check_valid_agent_target("label_map", dst)?;
+            if src == dst {
+                bail!("label_map entry {src:?} maps to itself");
+            }
+            if self.label_map.contains_key(dst) {
+                bail!("label_map target {dst:?} is also a source key; use single-hop canonical mappings");
+            }
+            let folded = dst.to_ascii_lowercase();
+            if let Some(prev) = target_spellings.insert(folded, dst.clone())
+                && prev != *dst
+            {
+                bail!("label_map targets {prev:?} and {dst:?} collide ignoring letter case");
+            }
+        }
+        let mut retired_folded: BTreeMap<String, String> = BTreeMap::new();
+        for label in &self.register_retired {
+            check_valid_agent_target("register_retired", label)?;
+            let folded = label.to_ascii_lowercase();
+            if let Some(prev) = retired_folded.insert(folded.clone(), label.clone()) {
+                bail!("duplicate register_retired entry {label:?} (conflicts with {prev:?})");
+            }
+            if let Some(prev) = target_spellings.get(&folded)
+                && prev != label
+            {
+                bail!("register_retired {label:?} collides in letter case with label_map target {prev:?}");
+            }
+        }
+        let mut roster_folded: BTreeMap<String, String> = BTreeMap::new();
+        for label in &self.register_agents {
+            check_valid_agent_target("register_agents", label)?;
+            let folded = label.to_ascii_lowercase();
+            if let Some(prev) = retired_folded.get(&folded) {
+                bail!(
+                    "label {label:?} cannot appear in both register_agents and register_retired ({prev:?})"
+                );
+            }
+            if let Some(prev) = roster_folded.insert(folded.clone(), label.clone()) {
+                bail!("duplicate register_agents entry {label:?} (conflicts with {prev:?})");
+            }
+            if let Some(prev) = target_spellings.get(&folded)
+                && prev != label
+            {
+                bail!("register_agents {label:?} collides in letter case with label_map target {prev:?}");
+            }
+        }
+        Ok(())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.label_map.is_empty() && self.register_retired.is_empty() && self.register_agents.is_empty()
+    }
+}
+
 /// Tuning for a run.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -104,11 +213,13 @@ pub struct Options {
     /// tenant scope, so those rows lose their boundary. Without this flag a
     /// real import refuses.
     pub drop_org_scope: bool,
+    /// Optional operator-supplied legacy label normalization and agent seeding.
+    pub identity_map: Option<IdentityMap>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { batch_size: 500, drop_org_scope: false }
+        Self { batch_size: 500, drop_org_scope: false, identity_map: None }
     }
 }
 
@@ -281,6 +392,9 @@ pub fn dry_run(source: &Path) -> anyhow::Result<Report> {
 /// previously imported before `#2941`, the supported migration is a fresh
 /// re-import into a new database rather than healing in place.
 pub fn import(db: &Db, source: &Path, opts: &Options) -> anyhow::Result<Report> {
+    if let Some(ref imap) = opts.identity_map {
+        imap.validate()?;
+    }
     let batch = opts.batch_size.max(1);
     let src = open_source(source)?;
     src.execute_batch("BEGIN")?;
@@ -294,7 +408,16 @@ pub fn import(db: &Db, source: &Path, opts: &Options) -> anyhow::Result<Report> 
             l.reason.as_deref().unwrap_or("unknown")
         );
     }
-    check_target(&src, db, &report, opts)?;
+    let existing_source_agents = if opts.identity_map.as_ref().is_some_and(|m| !m.label_map.is_empty()) {
+        collect_agent_labels_folded(&src)?
+    } else {
+        BTreeSet::new()
+    };
+    let imap_ctx = IdentityMapCtx {
+        map: opts.identity_map.as_ref().filter(|m| !m.is_empty()),
+        existing_source_agents: &existing_source_agents,
+    };
+    check_target(&src, db, &report, opts, &imap_ctx)?;
     if !report.org_scoped_rows.is_empty() {
         report.notes.push("org_id dropped (--drop-org-scope): tenant boundaries are not kept".into());
     }
@@ -302,6 +425,7 @@ pub fn import(db: &Db, source: &Path, opts: &Options) -> anyhow::Result<Report> 
     let mut cleared_runs = 0u64;
     let mut cleared_run_ids = Vec::new();
     let mut cleared_branches = 0u64;
+    let mut labels_remapped = 0u64;
     let src_has_sqlite_sequence = has_sqlite_sequence(&src)?;
     for map in MAPS {
         let idx = report
@@ -317,7 +441,7 @@ pub fn import(db: &Db, source: &Path, opts: &Options) -> anyhow::Result<Report> 
             copy_ledger(&src, db, &hash, batch, rep)?;
         } else {
             let plan = plan_table(&src, db, map)?;
-            let eff = copy_table(&src, db, &hash, &plan, batch, rep)?;
+            let eff = copy_table(&src, db, &hash, &plan, batch, rep, &imap_ctx)?;
             cleared_runs += eff.task_runs_cleared;
             for id in eff.task_runs_cleared_ids {
                 if cleared_run_ids.len() < MAX_REPORTED_TASK_RUN_IDS {
@@ -325,6 +449,7 @@ pub fn import(db: &Db, source: &Path, opts: &Options) -> anyhow::Result<Report> 
                 }
             }
             cleared_branches += eff.binding_branches_cleared;
+            labels_remapped += eff.labels_remapped;
             if let Some(sr) = map.self_ref
                 && plan.cols.iter().any(|c| c == sr.col)
                 && plan.cols.iter().any(|c| c == sr.key)
@@ -343,6 +468,11 @@ pub fn import(db: &Db, source: &Path, opts: &Options) -> anyhow::Result<Report> 
     report.task_runs_cleared_ids = cleared_run_ids;
     report.binding_branches_cleared = cleared_branches;
     append_clear_notes(&mut report);
+    if labels_remapped > 0 {
+        report
+            .notes
+            .push(format!("identity-map remapped {labels_remapped} legacy non-ledger label value(s)"));
+    }
 
     let parked = translate_parked(db)?;
     if parked > 0 {
@@ -382,6 +512,31 @@ pub fn import(db: &Db, source: &Path, opts: &Options) -> anyhow::Result<Report> 
             rebuilt_links.contradicts,
             rebuilt_links.evidence,
         ));
+    }
+    if let Some(imap) = imap_ctx.map
+        && (!imap.register_retired.is_empty() || !imap.register_agents.is_empty())
+    {
+        let now = ua_core::time::now();
+        let seeded = db.write(|tx| {
+            Ok(seed_import_agents(
+                tx,
+                ua_core::DEFAULT_ORG,
+                &imap.register_retired,
+                &imap.register_agents,
+                &now,
+            )?)
+        })?;
+        if seeded.retired_agents_inserted > 0
+            || seeded.retired_lifecycle_inserted > 0
+            || seeded.roster_agents_inserted > 0
+        {
+            report.notes.push(format!(
+                "identity-map seeded agents before backfill (retired_agents={}, retired_lifecycle={}, roster_agents={})",
+                seeded.retired_agents_inserted,
+                seeded.retired_lifecycle_inserted,
+                seeded.roster_agents_inserted,
+            ));
+        }
     }
     let identity = ua_store::principal_backfill::finalize_post_import(db)?;
     if identity.applied_backfill_part {
@@ -867,10 +1022,92 @@ fn bump(map: &mut BTreeMap<String, u64>, reason: impl Into<String>) {
     *map.entry(reason.into()).or_default() += 1;
 }
 
+struct IdentityMapCtx<'a> {
+    map: Option<&'a IdentityMap>,
+    existing_source_agents: &'a BTreeSet<String>,
+}
+
+/// Non-ledger columns that hold an agent label subject to `IdentityMap.label_map`.
+/// `Kind::Ledger` (`event_log`) is intentionally absent: the hash chain is immutable.
+fn agent_label_columns(kind: Kind, source_table: &str) -> &'static [&'static str] {
+    match kind {
+        Kind::Agents => &["label"],
+        Kind::Tokens => &["agent_label"],
+        Kind::Tasks => &["claimed_by"],
+        Kind::HandoffNotes => &["agent"],
+        Kind::Plans if source_table == "plan_steps" => &["owner"],
+        Kind::Delegations => &["from_agent", "to_agent"],
+        Kind::Memory if source_table == "memory" => &["author"],
+        Kind::Approvals => &["requested_by", "resolved_by"],
+        Kind::Nodes => &["agent"],
+        Kind::SkillRegistry if source_table == "skill_assignments" => &["target"],
+        Kind::MessageIndex => &["recipient", "sender"],
+        _ => &[],
+    }
+}
+
+enum RowMapOutcome {
+    Keep(u64),
+    SkipMappedAgent,
+}
+
+fn apply_identity_map(
+    imap_ctx: &IdentityMapCtx<'_>,
+    kind: Kind,
+    source_table: &str,
+    cols: &[String],
+    vals: &mut [SqlValue],
+    seen_mapped_agents: &mut BTreeSet<String>,
+) -> RowMapOutcome {
+    let Some(imap) = imap_ctx.map else {
+        return RowMapOutcome::Keep(0);
+    };
+    if imap.label_map.is_empty() {
+        return RowMapOutcome::Keep(0);
+    }
+    if kind == Kind::Agents {
+        if let Some(i) = cols.iter().position(|c| c == "label")
+            && let Some(raw) = as_text(vals.get(i))
+            && let Some(target) = imap.label_map.get(raw)
+        {
+            let folded = target.to_ascii_lowercase();
+            if imap_ctx.existing_source_agents.contains(&folded) || !seen_mapped_agents.insert(folded) {
+                return RowMapOutcome::SkipMappedAgent;
+            }
+            vals[i] = SqlValue::Text(target.clone());
+            return RowMapOutcome::Keep(1);
+        }
+        return RowMapOutcome::Keep(0);
+    }
+    if kind == Kind::SkillRegistry
+        && source_table == "skill_assignments"
+        && as_text(col_value(cols, vals, "target_type")) != Some("agent")
+    {
+        return RowMapOutcome::Keep(0);
+    }
+    let mut remapped = 0u64;
+    for &col in agent_label_columns(kind, source_table) {
+        if let Some(i) = cols.iter().position(|c| c == col)
+            && let Some(raw) = as_text(vals.get(i))
+            && let Some(target) = imap.label_map.get(raw)
+        {
+            vals[i] = SqlValue::Text(target.clone());
+            remapped += 1;
+        }
+    }
+    RowMapOutcome::Keep(remapped)
+}
+
 /// Every refusal that depends only on the source and the target as they are
 /// now. It runs before the first write, so a refused import leaves the target
 /// untouched.
-fn check_target(src: &Connection, db: &Db, report: &Report, opts: &Options) -> anyhow::Result<()> {
+fn check_target(
+    src: &Connection,
+    db: &Db,
+    report: &Report,
+    opts: &Options,
+    imap_ctx: &IdentityMapCtx<'_>,
+) -> anyhow::Result<()> {
     if !report.org_scoped_rows.is_empty() && !opts.drop_org_scope {
         let per_table: Vec<String> =
             report.org_scoped_rows.iter().map(|(t, n)| format!("{t}: {n}")).collect();
@@ -888,15 +1125,15 @@ fn check_target(src: &Connection, db: &Db, report: &Report, opts: &Options) -> a
             Kind::Ledger => check_ledger_target(src, db, rep.last_key)?,
             Kind::TaskHolds => {
                 check_source_active_holds(src, rep.last_key)?;
-                check_key_overlap(src, db, map, rep.last_key)?;
+                check_key_overlap(src, db, map, rep.last_key, imap_ctx)?;
             }
             Kind::ProjectRepoBindings => {
                 check_source_bindings_overlap(src, db, map, rep.last_key)?;
-                check_key_overlap(src, db, map, rep.last_key)?;
+                check_key_overlap(src, db, map, rep.last_key, imap_ctx)?;
             }
             Kind::TaskDependencies => check_task_dependencies_overlap(src, db, map, rep.last_key)?,
             Kind::GoalLinks => check_goal_links_overlap(src, db, map, rep.last_key)?,
-            _ => check_key_overlap(src, db, map, rep.last_key)?,
+            _ => check_key_overlap(src, db, map, rep.last_key, imap_ctx)?,
         }
     }
     Ok(())
@@ -1169,7 +1406,13 @@ impl NameClash {
 /// here, before anything is written, naming the side that holds it. Those
 /// tables are scanned from the start so that a clash with a row this importer
 /// already copied (a catch-up) is attributed to the source.
-fn check_key_overlap(src: &Connection, db: &Db, map: &TableMap, last: i64) -> anyhow::Result<()> {
+fn check_key_overlap(
+    src: &Connection,
+    db: &Db,
+    map: &TableMap,
+    last: i64,
+    imap_ctx: &IdentityMapCtx<'_>,
+) -> anyhow::Result<()> {
     let plan = plan_table(src, db, map)?;
     // Target primary key columns, and the source column that feeds each.
     let pk: Vec<String> = db.read(|c| {
@@ -1231,14 +1474,28 @@ fn check_key_overlap(src: &Connection, db: &Db, map: &TableMap, last: i64) -> an
     // folded as `NOCASE` folds: `(rowid, name)`.
     let mut copied_names: BTreeMap<String, i64> = BTreeMap::new();
     let mut seen_names: BTreeMap<String, (i64, String)> = BTreeMap::new();
+    let mut seen_mapped_agents: BTreeSet<String> = BTreeSet::new();
     let mut name_clash: Option<NameClash> = None;
     db.read(|c| {
         let mut prepared = probes.iter().map(|p| c.prepare(p)).collect::<Result<Vec<_>, _>>()?;
         let mut active_hold_probe = active_hold_probe_sql.map(|p| c.prepare(p)).transpose()?;
         'rows: while let Some(r) = rows.next()? {
             let rowid: i64 = r.get(0)?;
-            let vals = row_values(r, 1, plan.cols.len())?;
+            let mut vals = row_values(r, 1, plan.cols.len())?;
             if filter(map.kind, &plan.cols, &vals).is_some() {
+                continue;
+            }
+            if matches!(
+                apply_identity_map(
+                    imap_ctx,
+                    map.kind,
+                    map.source,
+                    &plan.cols,
+                    &mut vals,
+                    &mut seen_mapped_agents,
+                ),
+                RowMapOutcome::SkipMappedAgent
+            ) {
                 continue;
             }
             // A name that is not text is not compared here; the unique
@@ -1354,6 +1611,7 @@ struct CopyEffects {
     task_runs_cleared: u64,
     task_runs_cleared_ids: Vec<i64>,
     binding_branches_cleared: u64,
+    labels_remapped: u64,
 }
 
 fn copy_table(
@@ -1363,6 +1621,7 @@ fn copy_table(
     plan: &Plan<'_>,
     batch: usize,
     rep: &mut TableReport,
+    imap_ctx: &IdentityMapCtx<'_>,
 ) -> anyhow::Result<CopyEffects> {
     let map = plan.map;
     let select = format!(
@@ -1383,6 +1642,7 @@ fn copy_table(
     let branch_idx = plan.cols.iter().position(|c| c == "default_branch");
     let mut last_key = rep.last_key;
     let mut effects = CopyEffects::default();
+    let mut seen_mapped_agents: BTreeSet<String> = BTreeSet::new();
     loop {
         let rows: Vec<(i64, Vec<SqlValue>)> = {
             let mut stmt = src.prepare_cached(&select)?;
@@ -1392,7 +1652,15 @@ fn copy_table(
             rows.collect::<Result<_, _>>()?
         };
         let Some(&(batch_last, _)) = rows.last() else { break };
-        let (copied, skipped, nulled, batch_runs_cleared, batch_run_ids, batch_branches_cleared) = db
+        let (
+            copied,
+            skipped,
+            nulled,
+            batch_runs_cleared,
+            batch_run_ids,
+            batch_branches_cleared,
+            batch_labels_remapped,
+        ) = db
             .write(|tx| {
                 tx.execute_batch("PRAGMA defer_foreign_keys = ON")?;
                 let mut copied = 0u64;
@@ -1401,10 +1669,27 @@ fn copy_table(
                 let mut batch_runs_cleared = 0u64;
                 let mut batch_run_ids = Vec::new();
                 let mut batch_branches_cleared = 0u64;
+                let mut batch_labels_remapped = 0u64;
                 'rows: for (rowid, mut vals) in rows {
                     if let Some(reason) = filter(map.kind, &plan.cols, &vals) {
                         bump(&mut skipped, reason);
                         continue;
+                    }
+                    match apply_identity_map(
+                        imap_ctx,
+                        map.kind,
+                        map.source,
+                        &plan.cols,
+                        &mut vals,
+                        &mut seen_mapped_agents,
+                    ) {
+                        RowMapOutcome::SkipMappedAgent => {
+                            bump(&mut skipped, "mapped_to_existing_agent");
+                            continue;
+                        }
+                        RowMapOutcome::Keep(n) => {
+                            batch_labels_remapped += n;
+                        }
                     }
                     for r in map.refs {
                         if let Some(v) = col_value(&plan.cols, &vals, r.col).filter(|v| **v != SqlValue::Null)
@@ -1618,7 +1903,15 @@ fn copy_table(
                 }
                 let n_skipped: u64 = skipped.values().sum();
                 save_state(tx, source_hash, map.source, batch_last, copied, n_skipped)?;
-                Ok((copied, skipped, nulled, batch_runs_cleared, batch_run_ids, batch_branches_cleared))
+                Ok((
+                    copied,
+                    skipped,
+                    nulled,
+                    batch_runs_cleared,
+                    batch_run_ids,
+                    batch_branches_cleared,
+                    batch_labels_remapped,
+                ))
             })
             .with_context(|| format!("importing {}", map.source))?;
         rep.copied += copied;
@@ -1632,6 +1925,7 @@ fn copy_table(
             }
         }
         effects.binding_branches_cleared += batch_branches_cleared;
+        effects.labels_remapped += batch_labels_remapped;
         for (k, v) in skipped {
             *rep.skipped.entry(k).or_default() += v;
         }

@@ -2267,3 +2267,169 @@ async fn measure_imported_entity_pack() {
         eprintln!("indexed={indexed} median={}us p95={}us", times[10], times[19]);
     }
 }
+
+/// `#3241`: `--identity-map` folds legacy nonconforming agent labels into
+/// conforming targets across `agents` and non-ledger references (keeping
+/// `event_log` byte-identical), seeds retired automation and dormant roster
+/// labels before `identity.v1.backfill`, and works together with
+/// `identity-preflight`'s exemption for hub-reserved system senders
+/// (`hub-*`, `pr-watch`) on `message_index.sender` so preflight reaches
+/// `ready: true` with 0 unresolved backfill rows.
+#[test]
+fn identity_map_resolves_nonconforming_and_dangling_references_cleanly() {
+    let f = fixture();
+    // Add synthetic nonconforming prose labels, retired-cron tasks, a dormant
+    // roster recipient, and hub-reserved system message senders to the Python
+    // fixture (strictly synthetic names, zero real names).
+    {
+        let c = Connection::open(&f.path).unwrap();
+        // Legacy prose agent row whose target (`agent-1`) already exists, plus
+        // another prose agent row whose target (`spike-bot`) does NOT yet exist.
+        c.execute_batch(&format!(
+            "INSERT INTO agents (label, kind, known, created_at, updated_at) VALUES
+                ('Legacy Operator (chat drill)', 'unknown', 0, '{T0}', '{T0}'),
+                ('Spike Runner (integration drill)', 'unknown', 0, '{T0}', '{T0}');
+             INSERT INTO approvals (id, tool, payload, requested_by, status, resolved_by, created_at, updated_at, resolved_at) VALUES
+                (901, 'run_cmd', '{{}}', 'agent-1', 'consumed', 'Legacy Operator (chat drill)', '{T0}', '{T0}', '{T0}'),
+                (902, 'run_cmd', '{{}}', 'agent-1', 'consumed', 'Spike Runner (integration drill)', '{T0}', '{T0}', '{T0}');
+             INSERT INTO tasks (id, title, status, claimed_by, created_at, updated_at) VALUES
+                (901, 'Cron closed task', 'done', 'retired-cron', '{T0}', '{T0}');"
+        ))
+        .unwrap();
+        // Append valid chained ledger events for system-sender and dormant-recipient messages.
+        let mut prev: String = c
+            .query_row("SELECT entry_hash FROM event_log ORDER BY rowid DESC LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        for (idx, (ulid, sender, recip)) in [
+            ("01J0000000000000000000901A", "hub-approvals", "agent-1"),
+            ("01J0000000000000000000902A", "pr-watch", "agent-1"),
+            ("01J0000000000000000000903A", "agent-1", "bench-agent"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let payload = json!({
+                "message_id": format!("msg-3241-{idx}"),
+                "from_agent": sender,
+                "to_agent": recip,
+                "act": "inform",
+                "body": "synthetic"
+            })
+            .to_string();
+            let entry_hash = ua_store::ledger::compute_entry_hash(
+                Some(&prev),
+                ulid,
+                "agent.message.inform",
+                &payload,
+                Some(sender),
+                None,
+                None,
+                T0,
+                None,
+            );
+            c.execute(
+                "INSERT INTO event_log (ulid, channel, payload, originator, created_at, prev_hash, entry_hash) \
+                 VALUES (?1, 'agent.message.inform', ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![ulid, &payload, sender, T0, &prev, &entry_hash],
+            )
+            .unwrap();
+            let seq = c.last_insert_rowid();
+            c.execute(
+                "INSERT INTO message_index (message_id, recipient, sender, act, conversation_id, event_ulid, event_seq, created_at) \
+                 VALUES (?1, ?2, ?3, 'inform', ?1, ?4, ?5, ?6)",
+                rusqlite::params![format!("msg-3241-{idx}"), recip, sender, ulid, seq, T0],
+            )
+            .unwrap();
+            prev = entry_hash;
+        }
+    }
+
+    // 1. Without an identity map: hub-reserved senders (`hub-approvals`, `pr-watch`)
+    //    are ALREADY exempt on `message_index.sender`, while the 2 nonconforming
+    //    agents and 2 dangling refs (`retired-cron`, `bench-agent`) still fail preflight.
+    let dir_plain = tempfile::tempdir().unwrap();
+    let plain_path = dir_plain.path().join("plain.db");
+    let plain_db = ua_store::Db::open(&plain_path, &ua_import::pre_backfill_schema_parts()).unwrap();
+    ua_import::import(&plain_db, &f.path, &opts()).unwrap();
+    let plain_pre = ua_store::identity::identity_preflight_at(
+        &plain_path,
+        &ua_store::identity::ConfiguredLabels::default(),
+        true,
+    )
+    .unwrap();
+    assert!(!plain_pre.ready);
+    assert_eq!(plain_pre.classes["nonconforming"].count, 2);
+    assert_eq!(plain_pre.classes["dangling"].count, 2);
+
+    // 2. With a valid IdentityMap: preflight is 100% `ready: true`, ledger verifies,
+    //    nonconforming agents are folded/renamed, approvals are remapped, `retired-cron`
+    //    is retired in `agent_lifecycle`, and `identity_backfill_unresolved` is 0!
+    let mut label_map = std::collections::BTreeMap::new();
+    label_map.insert("Legacy Operator (chat drill)".to_string(), "agent-1".to_string());
+    label_map.insert("Spike Runner (integration drill)".to_string(), "spike-bot".to_string());
+    let imap = ua_import::IdentityMap {
+        label_map,
+        register_retired: vec!["retired-cron".to_string()],
+        register_agents: vec!["bench-agent".to_string()],
+    };
+    let dir_clean = tempfile::tempdir().unwrap();
+    let clean_path = dir_clean.path().join("clean.db");
+    let clean_db = ua_store::Db::open(&clean_path, &ua_import::pre_backfill_schema_parts()).unwrap();
+    let rep =
+        ua_import::import(&clean_db, &f.path, &ua_import::Options { identity_map: Some(imap), ..opts() })
+            .unwrap();
+    assert!(rep.target_ledger.as_ref().unwrap().ok);
+    assert_eq!(table(&rep, "agents").skipped.get("mapped_to_existing_agent"), Some(&1));
+
+    let clean_pre = ua_store::identity::identity_preflight_at(
+        &clean_path,
+        &ua_store::identity::ConfiguredLabels::default(),
+        true,
+    )
+    .unwrap();
+    assert!(clean_pre.ready, "expected clean preflight, got: {clean_pre:#?}");
+    assert_eq!(clean_pre.classes["nonconforming"].count, 0);
+    assert_eq!(clean_pre.classes["dangling"].count, 0);
+
+    // Canonical `agent-1` preserved its original `known = 1`; `approvals.resolved_by` remapped;
+    // `retired-cron` is retired in `agent_lifecycle`; `identity_backfill_unresolved` is empty!
+    assert_eq!(n(&clean_db, "SELECT known FROM agents WHERE label = 'agent-1'"), 1);
+    assert_eq!(n(&clean_db, "SELECT COUNT(*) FROM agents WHERE label = 'spike-bot'"), 1);
+    assert_eq!(n(&clean_db, "SELECT COUNT(*) FROM approvals WHERE id = 901 AND resolved_by = 'agent-1'"), 1);
+    assert_eq!(
+        n(&clean_db, "SELECT COUNT(*) FROM approvals WHERE id = 902 AND resolved_by = 'spike-bot'"),
+        1
+    );
+    assert_eq!(
+        n(
+            &clean_db,
+            "SELECT COUNT(*) FROM agent_lifecycle WHERE agent = 'retired-cron' AND state = 'retired'"
+        ),
+        1
+    );
+    assert_eq!(n(&clean_db, "SELECT COUNT(*) FROM agents WHERE label = 'bench-agent' AND known = 1"), 1);
+    assert_eq!(n(&clean_db, "SELECT COUNT(*) FROM identity_backfill_unresolved"), 0);
+
+    // 3. Invalid IdentityMap fails closed before touching the target database.
+    for bad in [
+        ua_import::IdentityMap {
+            label_map: [("bad".into(), "has spaces".into())].into(),
+            ..Default::default()
+        },
+        ua_import::IdentityMap {
+            label_map: [("bad".into(), "hub-approvals".into())].into(),
+            ..Default::default()
+        },
+        ua_import::IdentityMap {
+            label_map: [("a".into(), "b".into()), ("b".into(), "c".into())].into(),
+            ..Default::default()
+        },
+        ua_import::IdentityMap {
+            register_retired: vec!["dup-agent".into()],
+            register_agents: vec!["DUP-AGENT".into()],
+            ..Default::default()
+        },
+    ] {
+        assert!(bad.validate().is_err(), "expected invalid identity map to fail: {bad:?}");
+    }
+}
