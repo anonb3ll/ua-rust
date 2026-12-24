@@ -266,6 +266,26 @@ pub(crate) fn parse_operator(json: &str) -> Result<Option<String>, String> {
     }
 }
 
+/// Whether `tailscale status --json` grants the `funnel` node attribute in
+/// `Self.CapMap`. Missing or non-object `Self` / `CapMap` returns `Err` so the
+/// caller fails closed.
+pub(crate) fn parse_funnel_allowed(json: &str) -> Result<bool, String> {
+    let v: Value = serde_json::from_str(json.trim()).map_err(|e| format!("status is not JSON: {e}"))?;
+    let self_obj = v
+        .get("Self")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "status Self is missing or not an object".to_string())?;
+    let cap_map = self_obj
+        .get("CapMap")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "status Self.CapMap is missing or not an object".to_string())?;
+    Ok(cap_map.contains_key("funnel"))
+}
+
+fn operator_matches_me(op: &str, me: &Me) -> bool {
+    me.name.as_deref() == Some(op) || op == me.uid.to_string()
+}
+
 /// Whether a failed tailscale command says the daemon is not running.
 pub(crate) fn says_not_running(stderr: &str) -> bool {
     let s = stderr.to_ascii_lowercase();
@@ -296,6 +316,7 @@ pub(crate) struct Me {
 pub(crate) fn tailscale_verdict(
     serve: Probe<ServeExposure>,
     operator: Probe<Option<String>>,
+    funnel_allowed: Probe<bool>,
     me: &Me,
     hub_port: u16,
 ) -> CheckResult {
@@ -328,17 +349,52 @@ pub(crate) fn tailscale_verdict(
         }
     }
     match &operator {
-        Probe::Read(Some(op)) if me.name.as_deref() == Some(op.as_str()) || *op == me.uid.to_string() => {
-            if status == Status::Pass {
-                status = Status::Warn;
+        Probe::Read(Some(op)) if operator_matches_me(op, me) => match &funnel_allowed {
+            Probe::Read(false) => {
+                parts.push(format!(
+                    "the tailscale operator is `{op}`, the user this hub runs as, but this tailnet \
+                     does not allow Funnel on this machine (no `funnel` attribute in Self.CapMap)"
+                ));
             }
-            parts.push(format!(
-                "the tailscale operator is `{op}`, the user this hub runs as: any process of that user, \
-                 including every agent command and harness the hub starts, can run `tailscale funnel` \
-                 and publish a local port to the internet; clear it (`tailscale set --operator=`) or \
-                 run the hub as another user"
-            ));
-        }
+            Probe::Read(true) => {
+                if status == Status::Pass {
+                    status = Status::Warn;
+                }
+                parts.push(format!(
+                    "the tailscale operator is `{op}`, the user this hub runs as, and this tailnet \
+                     allows Funnel on this machine: any process of that user, including every agent \
+                     command and harness the hub starts, can run `tailscale funnel` and publish a \
+                     local port to the internet; remove the `funnel` attribute in the tailnet \
+                     policy, clear the operator (`tailscale set --operator=`), or run the hub as \
+                     another user"
+                ));
+            }
+            Probe::Unreadable(why) => {
+                if status == Status::Pass {
+                    status = Status::Warn;
+                }
+                parts.push(format!(
+                    "the tailscale operator is `{op}`, the user this hub runs as, and could not \
+                     read `tailscale status --json` to verify Funnel policy ({why}): any process of \
+                     that user, including every agent command and harness the hub starts, may be \
+                     able to run `tailscale funnel` and publish a local port to the internet; \
+                     remove the `funnel` attribute in the tailnet policy, clear the operator \
+                     (`tailscale set --operator=`), or run the hub as another user"
+                ));
+            }
+            Probe::NotRunning => {
+                if status == Status::Pass {
+                    status = Status::Warn;
+                }
+                parts.push(format!(
+                    "the tailscale operator is `{op}`, the user this hub runs as, and tailscaled \
+                     stopped responding while checking Funnel policy: verify `tailscale status \
+                     --json` (Self.CapMap), remove any `funnel` attribute in the tailnet policy, \
+                     clear the operator (`tailscale set --operator=`), or run the hub as another \
+                     user"
+                ));
+            }
+        },
         Probe::Read(_) => {}
         Probe::NotRunning => {}
         Probe::Unreadable(why) => {
@@ -493,12 +549,20 @@ pub(crate) fn check_tailscale_exposure(cfg: &Config) -> CheckResult {
         return check("tailscale_exposure", Status::Pass, "no `tailscale` on PATH; skipped");
     };
     let port = cfg.bind.port();
+    let current = me();
     let serve = probe(&bin, &["serve", "status", "--json"], |s| parse_serve_status(s, port));
     let operator = match serve {
         Probe::NotRunning => Probe::NotRunning,
         _ => probe(&bin, &["debug", "prefs"], parse_operator),
     };
-    tailscale_verdict(serve, operator, &me(), port)
+    let funnel_allowed = match &operator {
+        Probe::Read(Some(op)) if operator_matches_me(op, &current) => {
+            probe(&bin, &["status", "--json"], parse_funnel_allowed)
+        }
+        Probe::NotRunning => Probe::NotRunning,
+        _ => Probe::Read(false),
+    };
+    tailscale_verdict(serve, operator, funnel_allowed, &current, port)
 }
 
 // ---------------------------------------------------------------------------
@@ -714,7 +778,13 @@ mod tests {
             matches!(serve, Probe::Unreadable(_)),
             "timed-out stdout pipe must be Unreadable, not empty Pass: {serve:?}"
         );
-        let verdict = tailscale_verdict(serve, Probe::Read(None), &Me { uid: 1000, name: None }, 8765);
+        let verdict = tailscale_verdict(
+            serve,
+            Probe::Read(None),
+            Probe::Read(false),
+            &Me { uid: 1000, name: None },
+            8765,
+        );
         assert_eq!(verdict.status, Status::Warn, "{}", verdict.detail);
         assert!(verdict.detail.contains("timed out"), "{}", verdict.detail);
     }
@@ -782,6 +852,27 @@ mod tests {
     }
 
     #[test]
+    fn funnel_attribute_is_read_from_status_cap_map() {
+        // Present with null value (Tailscale's NodeCapMap shape for boolean node attrs)
+        // or an array value -> allowed.
+        assert!(parse_funnel_allowed(r#"{"Self": {"CapMap": {"https": null, "funnel": null}}}"#).unwrap());
+        assert!(parse_funnel_allowed(r#"{"Self": {"CapMap": {"funnel": []}}}"#).unwrap());
+        // Absent -> not allowed.
+        assert!(
+            !parse_funnel_allowed(
+                r#"{"Self": {"CapMap": {"https": null, "https://tailscale.com/cap/file-sharing": null}}}"#
+            )
+            .unwrap()
+        );
+        assert!(!parse_funnel_allowed(r#"{"Self": {"CapMap": {}}}"#).unwrap());
+        // Missing Self / CapMap or invalid JSON -> Err (caller fails closed).
+        assert!(parse_funnel_allowed(r#"{"Self": {}}"#).is_err());
+        assert!(parse_funnel_allowed(r#"{"Self": {"CapMap": null}}"#).is_err());
+        assert!(parse_funnel_allowed(r#"{}"#).is_err());
+        assert!(parse_funnel_allowed("not json").is_err());
+    }
+
+    #[test]
     fn not_running_is_recognised() {
         assert!(says_not_running(
             "failed to connect to local tailscaled; it doesn't appear to be running (sudo systemctl start tailscaled ?)"
@@ -800,28 +891,79 @@ mod tests {
             tailnet: vec![],
         };
 
-        let v = tailscale_verdict(Probe::Read(funnel()), Probe::Read(None), &me, 8765);
+        let v = tailscale_verdict(Probe::Read(funnel()), Probe::Read(None), Probe::Read(false), &me, 8765);
         assert_eq!(v.status, Status::Fail);
         assert!(v.detail.contains("Funnel"), "{}", v.detail);
 
-        // Operator equal to the hub user: warn, by name or by uid.
+        // Operator equal to the hub user with `funnel` granted in CapMap: warn,
+        // by name or by uid, naming tailnet policy removal as the first fix.
         let v = tailscale_verdict(
             Probe::Read(ServeExposure::default()),
             Probe::Read(Some("hubuser".into())),
+            Probe::Read(true),
             &me,
             8765,
         );
         assert_eq!(v.status, Status::Warn);
-        assert!(v.detail.contains("operator"), "{}", v.detail);
+        assert!(v.detail.contains("operator") && v.detail.contains("tailnet policy"), "{}", v.detail);
         let v = tailscale_verdict(
             Probe::Read(ServeExposure::default()),
             Probe::Read(Some("1000".into())),
+            Probe::Read(true),
             &me,
             8765,
         );
         assert_eq!(v.status, Status::Warn);
-        // Both: the failure stands and both are named.
-        let v = tailscale_verdict(Probe::Read(funnel()), Probe::Read(Some("hubuser".into())), &me, 8765);
+
+        // Operator equal to the hub user when tailnet does NOT allow Funnel:
+        // pass, note the policy, and still report tailnet-only serve entries.
+        let v = tailscale_verdict(
+            Probe::Read(ServeExposure::default()),
+            Probe::Read(Some("hubuser".into())),
+            Probe::Read(false),
+            &me,
+            8765,
+        );
+        assert_eq!(v.status, Status::Pass, "{}", v.detail);
+        assert!(v.detail.contains("does not allow Funnel"), "{}", v.detail);
+
+        let tailnet_with_op =
+            ServeExposure { funnel: vec![], tailnet: vec!["tcp :1 -> 127.0.0.1:8765".into()] };
+        let v = tailscale_verdict(
+            Probe::Read(tailnet_with_op),
+            Probe::Read(Some("hubuser".into())),
+            Probe::Read(false),
+            &me,
+            8765,
+        );
+        assert_eq!(v.status, Status::Pass, "{}", v.detail);
+        assert!(
+            v.detail.contains("tailnet only") && v.detail.contains("does not allow Funnel"),
+            "{}",
+            v.detail
+        );
+
+        // Operator equal to the hub user when `tailscale status --json` cannot
+        // be read: fail closed (warn).
+        let v = tailscale_verdict(
+            Probe::Read(ServeExposure::default()),
+            Probe::Read(Some("hubuser".into())),
+            Probe::Unreadable("status denied".into()),
+            &me,
+            8765,
+        );
+        assert_eq!(v.status, Status::Warn, "{}", v.detail);
+        assert!(v.detail.contains("status denied"), "{}", v.detail);
+
+        // Both active funnel and operator with funnel capability: Fail stands
+        // and both are named.
+        let v = tailscale_verdict(
+            Probe::Read(funnel()),
+            Probe::Read(Some("hubuser".into())),
+            Probe::Read(true),
+            &me,
+            8765,
+        );
         assert_eq!(v.status, Status::Fail);
         assert!(v.detail.contains("Funnel") && v.detail.contains("operator"), "{}", v.detail);
 
@@ -829,20 +971,22 @@ mod tests {
         let v = tailscale_verdict(
             Probe::Read(ServeExposure::default()),
             Probe::Read(Some("admin".into())),
+            Probe::Read(true),
             &me,
             8765,
         );
         assert_eq!(v.status, Status::Pass);
         // Tailnet-only serve of the hub: pass, and said.
         let tailnet = ServeExposure { funnel: vec![], tailnet: vec!["tcp :1 -> 127.0.0.1:8765".into()] };
-        let v = tailscale_verdict(Probe::Read(tailnet), Probe::Read(None), &me, 8765);
+        let v = tailscale_verdict(Probe::Read(tailnet), Probe::Read(None), Probe::Read(false), &me, 8765);
         assert_eq!(v.status, Status::Pass);
         assert!(v.detail.contains("tailnet only"), "{}", v.detail);
 
         // Not running: pass. Unreadable: warn, never fail.
-        let v = tailscale_verdict(Probe::NotRunning, Probe::NotRunning, &me, 8765);
+        let v = tailscale_verdict(Probe::NotRunning, Probe::NotRunning, Probe::NotRunning, &me, 8765);
         assert_eq!(v.status, Status::Pass);
         let v = tailscale_verdict(
+            Probe::Unreadable("denied".into()),
             Probe::Unreadable("denied".into()),
             Probe::Unreadable("denied".into()),
             &me,
@@ -852,6 +996,7 @@ mod tests {
         let v = tailscale_verdict(
             Probe::Read(ServeExposure::default()),
             Probe::Unreadable("denied".into()),
+            Probe::Read(false),
             &me,
             8765,
         );
