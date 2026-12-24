@@ -76,7 +76,7 @@ Checks performed:
 9. `cargo_config`: runs `cargo_config_warning` across configured workspace roots.
 10. `policy_file`: validates the fail-closed YAML policy via `policy::load`.
 11. `workspace_location`: fails when the workspace (or an `agent_workspaces` root) is inside `$UA_HOME` or contains it, comparing resolved paths where they exist and lexical paths otherwise; warns when a non-empty old default `<home>/workspace` remains while the workspace is elsewhere. `ua serve` logs the same finding at startup.
-12. `tailscale_exposure`: when `tailscale` is on `PATH`, runs `tailscale serve status --json` and `tailscale debug prefs` (read-only, 3-second timeout, no stdin, only `PATH` and `HOME` in the environment). Fails when Funnel is on for a serve entry (web proxy or TCP forward) that targets the hub's bind port; warns when the Tailscale `OperatorUser` is the user doctor runs as (any child of the hub could run `tailscale funnel`). Passes when tailscale is absent or not running; warns, never fails, when its state cannot be read.
+12. `tailscale_exposure`: when `tailscale` is on `PATH`, runs `tailscale serve status --json` and `tailscale debug prefs` (read-only, 3-second timeout, no stdin, only `PATH` and `HOME` in the environment). Fails when Funnel is on for a serve entry (web proxy or TCP forward) that targets the hub's bind port. When the Tailscale `OperatorUser` is the user doctor runs as, also reads `tailscale status --json` (`Self.CapMap`) to check whether the tailnet grants the `funnel` node attribute to this machine: warns when `funnel` is granted or when `status` cannot be read (fail closed), and passes with a note (while still reporting any tailnet-only serve entries for the hub's port) when the tailnet does not allow Funnel. Passes when tailscale is absent or not running; warns, never fails, when its state cannot be read.
 13. `exec_posture`: always warns: children run as the hub's uid with the host's network and filesystem and no OS sandbox. Says whether `ua serve` and `ua mcp` make themselves non-dumpable on this platform (Linux: yes; macOS and others: no). This is a standing warning about the build, the same on every hub, so `--strict` does not count it.
 14. `sandbox_codex`, `sandbox_claude_code`: one row per agent harness installed for the user doctor runs as, saying whether that harness's own sandbox is on, partly on, off or unknown, and which setting says so. Reads only user-level and machine-level settings files (`~/.codex/config.toml` or `$CODEX_HOME`, `/etc/codex`; `~/.claude/settings.json` or `$CLAUDE_CONFIG_DIR`, and Claude Code's managed settings), changes nothing and never prints their contents. A launch flag, a project's own settings or a cloud-managed policy can still change what one session runs with. Codex is on when nothing is set; Claude Code is off. A file that cannot be read, a value the check does not recognize, a Codex `requirements.toml`, or a sandbox whose programs (`bwrap`, `socat`) are missing is unknown, never on. An on row for Claude Code also says when a command can be retried outside the sandbox (`sandbox.allowUnsandboxedCommands` is not false). Anything but on warns; `--strict` does not count it, because it is another program's setting. `system_doctor` reports the same rows for the user the hub runs as (on `LIVE`, partly on `DEGRADED`, off or not installed `DORMANT`).
 15. `database`: opens the DB strictly read-only (`query_only = ON`) and checks `PRAGMA quick_check`, `PRAGMA foreign_key_check`, `journal_mode=wal`, and WAL size (`> 64 MiB` warns).
@@ -795,6 +795,43 @@ I4 adds the per-class `blocking` / `allowed_remaining` report shape.
 
 Without `--names` the report holds counts only, so it can go into evidence.
 With `--names` it lists the values behind each count, for the terminal only.
+
+**Importing a legacy Python hub with `--identity-map`.** When migrating a
+Python-hub database that contains non-conforming legacy agent labels or
+retired/dormant roster entries that would block `identity-preflight`, pass
+`--identity-map <json-path>` to `ua import python-hub`:
+
+```json
+{
+  "label_map": {
+    "legacy-agent-name": "canonical-agent"
+  },
+  "register_retired": [
+    "retired-automation"
+  ],
+  "register_agents": [
+    "dormant-roster-agent"
+  ]
+}
+```
+
+- `label_map`: exact stored legacy agent label → conforming target agent label.
+  Folds legacy `agents` rows into existing canonical rows (keeping an existing
+  canonical row) and rewrites matching non-ledger agent-reference columns during
+  import. `event_log` is never modified.
+- `register_retired`: conforming agent labels pre-registered in `agents` and
+  `agent_lifecycle` (`state = 'retired'`) before `identity.v1.backfill` runs.
+- `register_agents`: conforming dormant roster agent labels pre-registered in
+  `agents` (`known = 1`, active) before `identity.v1.backfill` runs.
+- **Default organization only:** `ua import python-hub --identity-map` seeds
+  and rewrites the default organization only; it never populates non-default
+  organizations.
+- All target labels are validated before any write (reserved hub senders such
+  as `system`, `pr-watch`, and `hub-*` are refused). Under `--dry-run`, the map
+  is validated and a report note records that it was not applied; on a real
+  import, any `label_map` key that matched no source value is reported in a
+  note. Keep the map file outside version control if it contains private
+  deployment labels.
 
 **`rehearsal-check`** refuses a store without the marker, because it migrates
 the store it checks, and refuses the configured hub database outright. Run

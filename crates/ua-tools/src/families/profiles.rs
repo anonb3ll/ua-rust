@@ -890,10 +890,13 @@ pub fn register(r: &mut Registry) {
         tool(
             DELETE_TOOL,
             "Delete an organization-scoped session profile definition from org_profiles (recording \
-             an append-only delete tombstone revision). Refuses while referenced by \
-             orgs.allowed_profiles, offices, seats, memberships, session_profiles, \
-             skill_assignments, mcp_servers, or another profile's extends. Requires org_owner \
-             authority and an unconditional independent human approval.",
+             an append-only delete tombstone revision). For a custom profile with no built-in or \
+             default-org config fallback, refuses while referenced by orgs.allowed_profiles, \
+             offices, seats, memberships, session_profiles, skill_assignments, mcp_servers, or \
+             another profile's extends. For an override of a built-in (or default-org config.toml) \
+             profile, removes the override and reverts to the underlying definition (refusing only \
+             if reverting newly breaks a currently resolving profile). Requires org_owner authority \
+             and an unconditional independent human approval.",
             delete,
         )
         .family("profiles")

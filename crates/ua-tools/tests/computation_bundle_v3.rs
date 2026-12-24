@@ -1040,3 +1040,90 @@ async fn metric_propose_and_import_refuse_egress_token_shaped_identifiers() {
         );
     }
 }
+
+#[tokio::test]
+async fn malformed_definitions_json_reports_invalid_computation_definitions_and_unavailable_published_by_pair_is_refused()
+ {
+    let (hub, reg) = test_hub();
+    let op = operator_caller(&hub);
+
+    reg.call(&hub, &op, "task_add", json!({ "title": "Seed task", "project": "pat_secret_project_01" }))
+        .await
+        .unwrap();
+
+    // Publish a custom metric whose filter literal triggers egress withholding.
+    let prop = reg
+        .call(
+            &hub,
+            &op,
+            "metric_propose",
+            json!({
+                "semantic_model": "ops_egress_3259",
+                "name": "filtered_tasks_egress_3259",
+                "description": "Count tasks filtered on a literal that triggers egress withholding",
+                "dataset": "tasks",
+                "measure": { "agg": "count" },
+                "base_filters": [{ "column": "project", "op": "eq", "operand": "pat_secret_project_01" }],
+                "dimensions": ["status", "created_at"],
+                "default_time_dimension": "created_at"
+            }),
+        )
+        .await
+        .unwrap();
+    let def_id = prop["definition"]["id"].as_str().unwrap().to_string();
+    reg.call(&hub, &op, "metric_publish", json!({ "id": def_id })).await.unwrap();
+    reg.call(&hub, &op, "computation_execute", json!({ "metric": "filtered_tasks_egress_3259" }))
+        .await
+        .unwrap();
+
+    let exported =
+        reg.call(&hub, &op, "evidence_bundle_export", json!({ "key_id": TEST_KEY_ID })).await.unwrap();
+    let sk = signing_key();
+    let trust = trust_for(&sk);
+
+    // 1. Malformed JSON in computations/definitions.json must report
+    //    `invalid_computation_definitions` (matching SPEC.md and ua-verify),
+    //    not generic `invalid_bundle_json`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        materialize_and_sign(dir.path(), exported["files"].as_object().unwrap(), &sk);
+        let defs_path = dir.path().join(COMPUTATION_DEFINITIONS_FILE);
+        std::fs::write(&defs_path, b"{not-valid-json").unwrap();
+        let mp = dir.path().join("manifest.json");
+        let mut m: BundleManifest = serde_json::from_slice(&std::fs::read(&mp).unwrap()).unwrap();
+        m.files.insert(COMPUTATION_DEFINITIONS_FILE.into(), sha256_hex(b"{not-valid-json"));
+        m.digest = m.recompute_digest().unwrap();
+        std::fs::write(&mp, to_canonical_bytes(&m).unwrap()).unwrap();
+        std::fs::write(dir.path().join("manifest.sig"), sign_hex(&sk, &m.digest)).unwrap();
+
+        let v = verify_bundle_dir(dir.path(), &trust).unwrap();
+        assert_eq!(
+            (v.exit_code, v.reason.as_deref()),
+            (1, Some("invalid_computation_definitions")),
+            "malformed definitions JSON must report invalid_computation_definitions: {v:?}"
+        );
+    }
+
+    // 2. Non-null `published_by_pair` on `withheld_by_egress` or
+    //    `version_not_in_catalog` entries must be refused.
+    for unavailable_reason in [DEF_UNAVAILABLE_WITHHELD_BY_EGRESS, DEF_UNAVAILABLE_VERSION_NOT_IN_CATALOG] {
+        let dir = tempfile::tempdir().unwrap();
+        materialize_and_sign(dir.path(), exported["files"].as_object().unwrap(), &sk);
+        let defs_path = dir.path().join(COMPUTATION_DEFINITIONS_FILE);
+        let mut defs: Vec<ComputationDefinitionRecord> =
+            serde_json::from_slice(&std::fs::read(&defs_path).unwrap()).unwrap();
+        defs[0].definition_canonical_json = None;
+        defs[0].unavailable_reason = Some(unavailable_reason.to_string());
+        defs[0].published_by_pair =
+            Some(ua_store::evidence_bundle::ReceiptPair { kind: "user".into(), id: "usr-injected".into() });
+        std::fs::write(&defs_path, to_canonical_bytes(&defs).unwrap()).unwrap();
+        resign_bundle(dir.path(), &sk, false);
+
+        let v = verify_bundle_dir(dir.path(), &trust).unwrap();
+        assert_eq!(
+            (v.exit_code, v.reason.as_deref()),
+            (1, Some("computation_definition_mismatch")),
+            "unavailable_reason={unavailable_reason} with published_by_pair must be refused: {v:?}"
+        );
+    }
+}

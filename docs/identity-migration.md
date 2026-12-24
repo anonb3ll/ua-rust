@@ -544,7 +544,10 @@ before the insert (ruling d4), and the refusal names the stored spelling and
 says to fix the configured label or token that sends the other one.
 `ua import python-hub` refuses a source that spells one agent label or node
 name two ways, also `name_taken`, naming the table and source rowid and
-pointing at `ua org identity-preflight --db <source> --names`. So an agent
+pointing at `ua org identity-preflight --db <source> --names` (operators can
+also pass `--identity-map <json-path>` to fold non-conforming legacy labels and
+pre-register retired or dormant default-organization agents; see
+`docs/operations.md`). So an agent
 heartbeat or session start, or a node daemon that registers under a name cased
 differently from the stored one (a hostname, for example), now gets
 `name_taken` where before it silently got a second row. That is intended. The mapping of the org-local key's constraint

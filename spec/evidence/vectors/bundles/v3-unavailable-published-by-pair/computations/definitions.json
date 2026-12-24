@@ -1,0 +1,1 @@
+[{"computation_sha256":"0000000000000000000000000000000000000000000000000000000000000003","metric":"filtered_tasks","org_id":"default","published_by_pair":{"id":"usr-fixture-1","kind":"user"},"semantic_model":"custom_ops","semantic_model_version":"sha256:0000000000000000000000000000000000000000000000000000000000000002","unavailable_reason":"withheld_by_egress"}]

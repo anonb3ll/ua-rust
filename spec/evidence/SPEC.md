@@ -191,7 +191,8 @@ them (they are not bound by any digest; §13).
   v1/v2 with `unexpected_bundle_file`): `semantic_model`,
   `semantic_model_version`, `metric`, `computation_sha256`, and optionally
   `org_id` (omitted for built-in catalog definitions, set for org-governed
-  definitions), `published_at`, `published_by_pair` (`{kind, id}`),
+  definitions), `published_at`, `published_by_pair` (`{kind, id}`; must be
+  omitted when `unavailable_reason` is set),
   `stale_after`, `definition_canonical_json`, `unavailable_reason`
   (`version_not_in_catalog` | `withheld_by_egress` | `other_organization`,
   mutually exclusive with `definition_canonical_json`). Mutable `lifecycle`

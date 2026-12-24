@@ -40,7 +40,7 @@ are instructions for the assistants, not a policy enforcement mechanism.
 
 | Page | Path | What it shows and does |
 |---|---|---|
-| Inbox | `/ui/inbox` | Pending approvals with approve, deny and revoke; live one-shot passes; expired passes. |
+| Inbox | `/ui/inbox` | Pending approvals with approve, deny and revoke; live one-shot passes; reusable approval passes (`approval_pass_list`, with CSRF-protected revoke via `POST /ui/approvals/passes/{id}/revoke` → `approval_pass_revoke`); expired passes. |
 | Work | `/ui/work` | Task board grouped by status, filtered by project, priority and search; a form to create a task. |
 | Task | `/ui/tasks/{id}` | Detail with notes, comments and dependencies; update fields, append a note, comment, add or remove a dependency. |
 | Plans | `/ui/plans`, `/ui/plans/{id}` | Plans and delegations filtered by status; a plan's steps, next actionable step and checkpoint count. |
@@ -49,7 +49,10 @@ are instructions for the assistants, not a policy enforcement mechanism.
 | Messages | `/ui/messages` | Messages, filtered by recipient and unread. |
 | Runs | `/ui/runs`, `/ui/runs/{id}` | Runs from every run store (`run_list`), newest first, filtered by agent and kind (the tool's filters) and by status (matched on the newest 200 runs, as `run_list` has no status filter); one run's fields (`run_get`) with links to its task, delegation and dispatch run. |
 | Routines | `/ui/routines` | Every routine (`routine_list`) with its trigger, schedule and paused state, and its five newest fire receipts: status, reason, the task the fire created and the workflow run. |
+| Costs | `/ui/costs` | Read-only cost ledger rollup (`cost_rollup`) grouped by org, agent, task, session, run, provider, model or billing, with time-range filters and incomplete/unknown-cost indicators. |
 | Memory | `/ui/memory`, `/ui/memory/{id}` | Search memory notes and read one. |
+| Knowledge Graph | `/ui/kg`, `/ui/kg/entities/{id}`, `/ui/kg/review`, `/ui/kg/graph` | Local and global search (`kg_search`), entity detail and world-time timeline, governed review queue for proposed facts, `same_as` merges, contradictions and draft ontology publication (`kg_fact_review`, `kg_entity_merge`, `kg_ontology_publish`), and bounded inline-SVG `kg_path` / `graph_traverse` graph views. |
+| Computations | `/ui/computations`, `/ui/computations/{id}` | Attested computation list and detail views (`computation_list`, `computation_get`) with explicit attestation gates (`Attested`, `Stale definition`, `Unattested`, and failure refusal banners that hide unverified headline figures), plus CSRF-protected `POST /ui/computations/{id}/verify` (`computation_verify`). |
 | Activity | `/ui/activity` | The event ledger as a live feed (server-sent events), filtered by channel prefix. The hash-chain check (`event_log_verify`, which recomputes every entry) runs only when asked: the Verify the hash chain button (`?verify=1`). |
 
 Every read and write runs a registered tool through the same call wrapper as
