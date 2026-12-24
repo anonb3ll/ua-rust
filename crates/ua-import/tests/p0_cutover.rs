@@ -931,7 +931,7 @@ fn p0_tables_resume_across_small_batches_without_false_refusals() {
     .unwrap();
 
     let db = target();
-    let small = Options { batch_size: 1, drop_org_scope: true };
+    let small = Options { batch_size: 1, drop_org_scope: true, ..Default::default() };
     let first = ua_import::import(&db, &f.path, &small).unwrap();
     for tbl in
         ["work_proposals", "work_proposal_items", "task_holds", "task_hold_members", "project_repo_bindings"]

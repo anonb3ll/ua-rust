@@ -155,6 +155,11 @@ enum ImportCmd {
         /// tenant scope, so those rows lose their boundary.
         #[arg(long)]
         drop_org_scope: bool,
+        /// Optional JSON file mapping legacy nonconforming agent labels and
+        /// pre-registering retired or dormant roster labels before identity
+        /// backfill (never modifies `event_log`).
+        #[arg(long)]
+        identity_map: Option<std::path::PathBuf>,
     },
 }
 
@@ -739,9 +744,15 @@ async fn run_cmd(
                     ops::memory_models::run(&cfg, args).await?;
                     Ok(ExitCode::SUCCESS)
                 }
-                Cmd::Import { cmd: ImportCmd::PythonHub { from, dry_run, drop_org_scope } } => {
+                Cmd::Import { cmd: ImportCmd::PythonHub { from, dry_run, drop_org_scope, identity_map } } => {
+                    let loaded_map = identity_map.as_deref().map(ua_import::IdentityMap::load).transpose()?;
                     let report = if dry_run {
-                        ua_import::dry_run(&from)?
+                        let opts = ua_import::Options {
+                            drop_org_scope,
+                            identity_map: loaded_map,
+                            ..Default::default()
+                        };
+                        ua_import::dry_run_with_options(&from, &opts)?
                     } else {
                         // Held until the import ends: no hub may run on this database.
                         // As every hub open: never into a rehearsal copy (checked
@@ -750,7 +761,11 @@ async fn run_cmd(
                         let _lock = ua_import::HubLock::acquire(&cfg.db_path(), "import")?;
                         let parts = ua_import::import_schema_parts(&cfg.db_path())?;
                         let db = ua_tools::hub::open_db(&cfg.db_path(), &parts, allow_newer()?, None)?;
-                        let opts = ua_import::Options { drop_org_scope, ..Default::default() };
+                        let opts = ua_import::Options {
+                            drop_org_scope,
+                            identity_map: loaded_map,
+                            ..Default::default()
+                        };
                         ua_import::import(&db, &from, &opts)?
                     };
                     println!("{}", serde_json::to_string_pretty(&report)?);
