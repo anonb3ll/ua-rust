@@ -263,6 +263,51 @@ pub struct MetricSummary {
     pub lifecycle: &'static str,
 }
 
+/// Owned metadata summary returned by [`resolve_metric_for_org`] for both
+/// built-in and org-governed custom metric definitions (`#3158` Slice 3a).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedMetricSummary {
+    pub name: String,
+    pub metric_type: String,
+    pub dataset: DatasetId,
+    pub description: String,
+    pub owner: String,
+    pub semantic_model: String,
+    pub semantic_model_version: String,
+    pub computation_sha256: String,
+    pub dimensions: Vec<String>,
+    pub default_time_dimension: String,
+    pub allowed_grains: Vec<TimeGrain>,
+    pub point_in_time: &'static str,
+    pub stale_after_days: u32,
+    pub stale_after: Option<String>,
+    pub published_at: Option<String>,
+    pub lifecycle: String,
+}
+
+impl From<MetricSummary> for ResolvedMetricSummary {
+    fn from(s: MetricSummary) -> Self {
+        Self {
+            name: s.name.to_string(),
+            metric_type: s.metric_type.to_string(),
+            dataset: s.dataset,
+            description: s.description.to_string(),
+            owner: s.owner.to_string(),
+            semantic_model: s.semantic_model.to_string(),
+            semantic_model_version: s.semantic_model_version,
+            computation_sha256: s.computation_sha256,
+            dimensions: s.dimensions.into_iter().map(str::to_string).collect(),
+            default_time_dimension: s.default_time_dimension.to_string(),
+            allowed_grains: s.allowed_grains,
+            point_in_time: s.point_in_time,
+            stale_after_days: s.stale_after_days,
+            stale_after: None,
+            published_at: None,
+            lifecycle: s.lifecycle.to_string(),
+        }
+    }
+}
+
 /// Closed catalog of hub SQLite tables supported by governed metrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DatasetId {
@@ -1089,6 +1134,49 @@ fn find_metric(name: &str) -> UaResult<BuiltinLookup> {
     find_builtin_optional(name).ok_or_else(|| UaError::not_found(format!("unknown metric '{name}'")))
 }
 
+/// Canonical JSON AST of a built-in metric whose SHA-256 equals
+/// `strip_sha256_prefix(summary.computation_sha256)` (`#3158` Slice 3a/3b).
+pub fn builtin_definition_canonical_json(metric: &str) -> Option<String> {
+    let found = find_builtin_optional(metric)?;
+    Some(ua_core::canonical::to_string(&metric_extension_json(found.metric)))
+}
+
+/// Resolve one built-in OR org-governed metric definition for `org_id` (`#3158` Slice 3a).
+/// Built-ins delegate to [`resolve_metric`]; org definitions refuse `draft` rows and
+/// allow pinned `superseded`/`retired` revisions when `version` is specified.
+pub fn resolve_metric_for_org(
+    conn: &Connection,
+    org_id: &str,
+    metric: &str,
+    version: Option<&str>,
+) -> UaResult<ResolvedMetricSummary> {
+    if find_builtin_optional(metric).is_some() {
+        return Ok(resolve_metric(metric, version)?.into());
+    }
+    let Some(row) = resolve_org_definition(conn, org_id, metric, version)? else {
+        return Err(UaError::not_found(format!("unknown metric '{metric}'")));
+    };
+    let spec = row.validated_spec()?;
+    Ok(ResolvedMetricSummary {
+        name: row.name,
+        metric_type: row.metric_type,
+        dataset: spec.dataset,
+        description: row.description,
+        owner: row.owner,
+        semantic_model: row.semantic_model,
+        semantic_model_version: row.semantic_model_version,
+        computation_sha256: format!("sha256:{}", row.computation_sha256),
+        dimensions: spec.dimensions.iter().map(|c| c.sql_name().to_string()).collect(),
+        default_time_dimension: spec.default_time_dimension.sql_name().to_string(),
+        allowed_grains: spec.allowed_grains,
+        point_in_time: spec.dataset.point_in_time(),
+        stale_after_days: row.stale_after_days,
+        stale_after: row.stale_after,
+        published_at: row.published_at,
+        lifecycle: row.lifecycle,
+    })
+}
+
 /// Resolve one built-in metric definition, enforcing OKF stage-1 version pinning
 /// (`metric_version_mismatch` when `version` disagrees with the published hash).
 pub fn resolve_metric(metric: &str, version: Option<&str>) -> UaResult<MetricSummary> {
@@ -1343,6 +1431,36 @@ pub struct CompiledMetric {
 /// Result of executing a [`CompiledMetric`] against a SQLite connection.
 pub struct ExecutedMetric {
     pub compiled: CompiledMetric,
+    pub rows: Vec<Value>,
+    pub truncated: bool,
+    pub result_digest: String,
+}
+
+enum OrgSqlPlan {
+    Builtin(SqlPlan),
+    Custom(CustomMetricSqlPlan),
+}
+
+/// Compiled deterministic SQLite metric plan for either a built-in OR an
+/// org-governed custom metric (`#3158` Slice 3a).
+pub struct CompiledOrgMetric {
+    pub summary: ResolvedMetricSummary,
+    pub as_of: String,
+    pub scope_mode: &'static str,
+    pub compiled_sql: String,
+    pub compiled_sql_sha256: String,
+    pub params_canonical: Value,
+    pub params_digest: String,
+    pub watermark: Option<MetricWatermark>,
+    pub stale: bool,
+    plan: OrgSqlPlan,
+    params: Vec<SqlValue>,
+    grouped_limit: Option<usize>,
+}
+
+/// Result of executing a [`CompiledOrgMetric`] against a SQLite connection.
+pub struct ExecutedOrgMetric {
+    pub compiled: CompiledOrgMetric,
     pub rows: Vec<Value>,
     pub truncated: bool,
     pub result_digest: String,
@@ -1869,20 +1987,32 @@ pub fn compile_metric(
 
 /// Execute a pre-compiled deterministic [`CompiledMetric`] on the supplied SQLite connection.
 pub fn run_compiled_metric(conn: &Connection, compiled: CompiledMetric) -> UaResult<ExecutedMetric> {
-    let sql = render_metric_sql(&compiled.plan);
+    let (rows, truncated) =
+        run_builtin_sql_plan(conn, &compiled.plan, &compiled.params, compiled.grouped_limit)?;
+    let result_digest = canonical_sha256(&Value::Array(rows.clone()));
+    Ok(ExecutedMetric { compiled, rows, truncated, result_digest })
+}
+
+fn run_builtin_sql_plan(
+    conn: &Connection,
+    plan: &SqlPlan,
+    params: &[SqlValue],
+    grouped_limit: Option<usize>,
+) -> UaResult<(Vec<Value>, bool)> {
+    let sql = render_metric_sql(plan);
     let mut stmt = conn.prepare(&sql)?;
-    let has_bucket = compiled.plan.time_grain.is_some();
+    let has_bucket = plan.time_grain.is_some();
     let dim_offset = usize::from(has_bucket);
-    let measure_offset = dim_offset + compiled.plan.selected_dims.len();
-    let is_ratio = compiled.plan.metric.measure.is_ratio();
+    let measure_offset = dim_offset + plan.selected_dims.len();
+    let is_ratio = plan.metric.measure.is_ratio();
 
     let mut rows: Vec<Value> = stmt
-        .query_map(rusqlite::params_from_iter(compiled.params.iter()), |row| {
+        .query_map(rusqlite::params_from_iter(params.iter()), |row| {
             let mut dims = Map::new();
             if has_bucket {
                 dims.insert("time_bucket".into(), value_ref_to_json(row.get_ref(0)?));
             }
-            for (i, col) in compiled.plan.selected_dims.iter().enumerate() {
+            for (i, col) in plan.selected_dims.iter().enumerate() {
                 dims.insert(col.sql_name().into(), value_ref_to_json(row.get_ref(dim_offset + i)?));
             }
             let mut item = Map::new();
@@ -1902,7 +2032,7 @@ pub fn run_compiled_metric(conn: &Connection, compiled: CompiledMetric) -> UaRes
         })?
         .collect::<Result<_, _>>()?;
 
-    let truncated = match compiled.grouped_limit {
+    let truncated = match grouped_limit {
         Some(lim) if rows.len() > lim => {
             rows.truncate(lim);
             true
@@ -1910,8 +2040,7 @@ pub fn run_compiled_metric(conn: &Connection, compiled: CompiledMetric) -> UaRes
         _ => false,
     };
 
-    let result_digest = canonical_sha256(&Value::Array(rows.clone()));
-    Ok(ExecutedMetric { compiled, rows, truncated, result_digest })
+    Ok((rows, truncated))
 }
 
 /// Compile a metric query without executing it (`metric_query` with `explain = true`).
@@ -1992,6 +2121,7 @@ struct CustomMetricSqlPlan {
     default_time_dimension: ColumnId,
     base_filter_shapes: Vec<(ColumnId, CompiledFilterShape)>,
     has_since: bool,
+    watermark_col: Option<ColumnId>,
     caller_filter_shapes: Vec<(ColumnId, CompiledFilterShape)>,
     has_limit: bool,
 }
@@ -2212,6 +2342,10 @@ fn render_custom_metric_sql(plan: &CustomMetricSqlPlan) -> String {
     if plan.has_since {
         where_clauses.push(format!("{time_col} >= ?"));
     }
+    if let Some(wm_col) = plan.watermark_col {
+        let wcol = col_sql_lit(wm_col);
+        where_clauses.push(format!("{wcol} <= ?"));
+    }
 
     for &(col, shape) in &plan.caller_filter_shapes {
         where_clauses.push(render_filter_shape_sql(col, shape));
@@ -2238,7 +2372,9 @@ struct CompiledCustomQuery {
     params: Vec<SqlValue>,
     as_of: String,
     scope_mode: &'static str,
+    params_canonical: Value,
     params_digest: String,
+    watermark: Option<MetricWatermark>,
     grouped_limit: Option<usize>,
     stale: bool,
 }
@@ -2343,6 +2479,28 @@ fn compile_custom_query(
     params.push(SqlValue::Text(as_of.clone()));
     if let Some(ref s) = since {
         params.push(SqlValue::Text(s.clone()));
+    }
+
+    // Optional append-only monotonic watermark (`#3158` replay boundary).
+    let mut canonical_watermark = Value::Null;
+    let mut watermark_col = None;
+    if let Some(ref wm) = req.watermark {
+        let wm_col = spec.dataset.watermark_col().ok_or_else(|| {
+            UaError::invalid(format!(
+                "dataset '{}' does not support a monotonic integer watermark",
+                spec.dataset.as_str()
+            ))
+        })?;
+        if wm.table != spec.dataset.as_str() {
+            return Err(UaError::invalid(format!(
+                "watermark table '{}' does not match metric dataset '{}'",
+                wm.table,
+                spec.dataset.as_str()
+            )));
+        }
+        params.push(SqlValue::Integer(wm.max_id));
+        watermark_col = Some(wm_col);
+        canonical_watermark = json!({ "table": wm.table, "max_id": wm.max_id });
     }
 
     let mut caller_filter_shapes = Vec::with_capacity(req.filters.len());
@@ -2453,7 +2611,7 @@ fn compile_custom_query(
         "since": since,
         "as_of": as_of,
         "limit": grouped_limit,
-        "watermark": Value::Null,
+        "watermark": canonical_watermark,
         "scope": scope_canon,
     });
     let params_digest = canonical_sha256(&params_canon);
@@ -2467,11 +2625,109 @@ fn compile_custom_query(
         default_time_dimension: spec.default_time_dimension,
         base_filter_shapes,
         has_since: since.is_some(),
+        watermark_col,
         caller_filter_shapes,
         has_limit: grouped_limit.is_some(),
     };
 
-    Ok(CompiledCustomQuery { plan, params, as_of, scope_mode, params_digest, grouped_limit, stale })
+    Ok(CompiledCustomQuery {
+        plan,
+        params,
+        as_of,
+        scope_mode,
+        params_canonical: params_canon,
+        params_digest,
+        watermark: req.watermark.clone(),
+        grouped_limit,
+        stale,
+    })
+}
+
+/// Compile a built-in OR org-governed metric into a deterministic
+/// [`CompiledOrgMetric`] without executing it (`#3158` Slice 3a).
+pub fn compile_metric_for_org(
+    conn: &Connection,
+    req: &MetricQueryRequest,
+    scope: &MetricScope,
+    now: Timestamp,
+) -> UaResult<CompiledOrgMetric> {
+    if find_builtin_optional(&req.metric).is_some() {
+        let compiled = compile_metric(req, scope, now)?;
+        return Ok(CompiledOrgMetric {
+            summary: compiled.summary.into(),
+            as_of: compiled.as_of,
+            scope_mode: compiled.scope_mode,
+            compiled_sql: compiled.compiled_sql,
+            compiled_sql_sha256: compiled.compiled_sql_sha256,
+            params_canonical: compiled.params_canonical,
+            params_digest: compiled.params_digest,
+            watermark: compiled.watermark,
+            stale: false,
+            plan: OrgSqlPlan::Builtin(compiled.plan),
+            params: compiled.params,
+            grouped_limit: compiled.grouped_limit,
+        });
+    }
+    let Some(row) =
+        resolve_org_definition(conn, &scope.org_id, &req.metric, req.semantic_model_version.as_deref())?
+    else {
+        return Err(UaError::not_found(format!("unknown metric '{}'", req.metric)));
+    };
+    let spec = row.validated_spec()?;
+    let compiled = compile_custom_query(&row, &spec, req, scope, now)?;
+    let compiled_sql = render_custom_metric_sql(&compiled.plan);
+    let compiled_sql_sha256 = hex::encode(Sha256::digest(compiled_sql.as_bytes()));
+    let summary = ResolvedMetricSummary {
+        name: row.name,
+        metric_type: row.metric_type,
+        dataset: spec.dataset,
+        description: row.description,
+        owner: row.owner,
+        semantic_model: row.semantic_model,
+        semantic_model_version: row.semantic_model_version,
+        computation_sha256: format!("sha256:{}", row.computation_sha256),
+        dimensions: spec.dimensions.iter().map(|c| c.sql_name().to_string()).collect(),
+        default_time_dimension: spec.default_time_dimension.sql_name().to_string(),
+        allowed_grains: spec.allowed_grains,
+        point_in_time: spec.dataset.point_in_time(),
+        stale_after_days: row.stale_after_days,
+        stale_after: row.stale_after,
+        published_at: row.published_at,
+        lifecycle: row.lifecycle,
+    };
+    Ok(CompiledOrgMetric {
+        summary,
+        as_of: compiled.as_of,
+        scope_mode: compiled.scope_mode,
+        compiled_sql,
+        compiled_sql_sha256,
+        params_canonical: compiled.params_canonical,
+        params_digest: compiled.params_digest,
+        watermark: compiled.watermark,
+        stale: compiled.stale,
+        plan: OrgSqlPlan::Custom(compiled.plan),
+        params: compiled.params,
+        grouped_limit: compiled.grouped_limit,
+    })
+}
+
+/// Execute a pre-compiled deterministic [`CompiledOrgMetric`] on `conn` (`#3158` Slice 3a).
+pub fn run_compiled_metric_for_org(
+    conn: &Connection,
+    compiled: CompiledOrgMetric,
+) -> UaResult<ExecutedOrgMetric> {
+    let (rows, truncated) = match &compiled.plan {
+        OrgSqlPlan::Builtin(plan) => {
+            run_builtin_sql_plan(conn, plan, &compiled.params, compiled.grouped_limit)?
+        }
+        OrgSqlPlan::Custom(plan) => {
+            let (_sql, rows, truncated) =
+                run_custom_metric_plan(conn, plan, &compiled.params, compiled.grouped_limit)?;
+            (rows, truncated)
+        }
+    };
+    let result_digest = canonical_sha256(&Value::Array(rows.clone()));
+    Ok(ExecutedOrgMetric { compiled, rows, truncated, result_digest })
 }
 
 /// Compile a built-in OR org-governed metric without executing it (`metric_query(explain=true)`).

@@ -286,13 +286,27 @@ fn convert_measure(arg: MeasureArg) -> UaResult<CustomMeasureSpec> {
 }
 
 /// Caller's `(principal_kind, principal_id)` matching `families/cost.rs::own_principal`.
-fn cost_own_principal(caller: &Caller) -> (String, String) {
+pub(crate) fn cost_own_principal(caller: &Caller) -> (String, String) {
     match caller.principal() {
         Some((kind, id)) => (kind.as_str().to_string(), id.to_string()),
         None => {
             (if ua_org::authz::person(caller) { "user" } else { "agent" }.to_string(), caller.label.clone())
         }
     }
+}
+
+/// Build a full [`MetricScope`] inside an existing SQLite connection/transaction
+/// (TOCTOU-free for Path B `WriteTx` and read snapshots), carrying both
+/// `EventReader` `CALL_SCOPE` and `cost_events` operator / own-principal visibility.
+pub(crate) fn metric_scope_on_conn(
+    conn: &rusqlite::Connection,
+    cfg: &ua_core::Config,
+    caller: &Caller,
+) -> UaResult<MetricScope> {
+    let mut scope = EventReader::new(cfg, caller).metric_scope();
+    scope.cost_operator = ua_org::authz::holds_org_operator(conn, cfg, caller, &caller.org_id)?;
+    scope.own_principal = Some(cost_own_principal(caller));
+    Ok(scope)
 }
 
 /// Build a full [`MetricScope`] carrying both `EventReader` `CALL_SCOPE` and
@@ -649,11 +663,16 @@ fn build_draft_from_ast_obj(
         .to_string();
     let stale_after_days = match ast.get("stale_after_days") {
         None | Some(Value::Null) => None,
-        Some(v) => Some(v.as_u64().and_then(|u| u32::try_from(u).ok()).ok_or_else(|| {
-            UaError::invalid(format!(
-                "imported metric '{name}' field 'stale_after_days' must be a positive integer"
-            ))
-        })?),
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|u| u32::try_from(u).ok())
+                .filter(|&u| (1..=3650).contains(&u))
+                .ok_or_else(|| {
+                    UaError::invalid(format!(
+                        "imported metric '{name}' field 'stale_after_days' must be an integer in 1..=3650"
+                    ))
+                })?,
+        ),
     };
     let stale_after = match ast.get("stale_after") {
         None | Some(Value::Null) => None,

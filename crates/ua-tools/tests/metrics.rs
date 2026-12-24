@@ -1553,6 +1553,14 @@ semantic_model:
             "---\nmetric: bad_sad\ndataset: tasks\ndimensions: [created_at]\ndefault_time_dimension: created_at\nmeasure:\n  agg: count\nstale_after_days: soon\n---\n",
         ),
         (
+            "zero stale_after_days",
+            "---\nmetric: bad_sad_zero\ndataset: tasks\ndimensions: [created_at]\ndefault_time_dimension: created_at\nmeasure:\n  agg: count\nstale_after_days: 0\n---\n",
+        ),
+        (
+            "out-of-range stale_after_days",
+            "---\nmetric: bad_sad_max\ndataset: tasks\ndimensions: [created_at]\ndefault_time_dimension: created_at\nmeasure:\n  agg: count\nstale_after_days: 3651\n---\n",
+        ),
+        (
             "non-string stale_after",
             "---\nmetric: bad_sa\ndataset: tasks\ndimensions: [created_at]\ndefault_time_dimension: created_at\nmeasure:\n  agg: count\nstale_after: 12345\n---\n",
         ),
@@ -1561,32 +1569,38 @@ semantic_model:
             "---\nmetric: bad_col\ndataset: tasks\ndimensions: [created_at]\ndefault_time_dimension: created_at\nmeasure:\n  agg: count\n  column: 42\n---\n",
         ),
     ] {
-        let err = reg
-            .call(&hub, &dev, "metric_import", json!({ "format": "okf_markdown", "content": bad_md }))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), "invalid_argument", "expected invalid_argument for {label}, got {err:?}");
+        for dry_run in [false, true] {
+            let err = reg
+                .call(
+                    &hub,
+                    &dev,
+                    "metric_import",
+                    json!({ "format": "okf_markdown", "content": bad_md, "dry_run": dry_run }),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code(),
+                "invalid_argument",
+                "expected invalid_argument for {label} (dry_run={dry_run}), got {err:?}"
+            );
+        }
     }
 }
 
 #[tokio::test]
-async fn cost_events_attestation_refused_and_compiler_requires_scope_and_retire_emits_event() {
+async fn cost_events_attestation_and_compiler_scope_and_retire_event() {
     let (hub, reg, _dir) = make_hub(true);
     let op = operator(DEFAULT_ORG);
     let dev = agent("builder-1", Profile::Developer, DEFAULT_ORG);
 
-    // 1. computation_execute refuses cost_events metrics fail-closed before writing any receipt.
-    let err = reg
+    // 1. computation_execute succeeds for cost_spend_microusd with full operator scope (#3158 Slice 3a).
+    let cost_exec = reg
         .call(&hub, &op, "computation_execute", json!({ "metric": "cost_spend_microusd" }))
         .await
-        .unwrap_err();
-    assert_eq!(err.reason_code(), Some("cost_metric_attestation_unsupported"));
-    let receipt_count: i64 = hub
-        .db()
-        .read_async(|c| Ok(c.query_row("SELECT COUNT(*) FROM computation_receipts", [], |r| r.get(0))?))
-        .await
         .unwrap();
-    assert_eq!(receipt_count, 0);
+    assert_eq!(cost_exec["attestation_status"], json!("verified"), "{cost_exec}");
+    assert_eq!(cost_exec["scope_mode"], json!("all"), "{cost_exec}");
 
     // 2. Compiler refuses a cost_events scope that has neither cost_operator nor own_principal.
     let empty_scope = ua_store::metrics::MetricScope {
@@ -1685,4 +1699,9 @@ async fn cost_events_attestation_refused_and_compiler_requires_scope_and_retire_
         .await
         .unwrap();
     assert_eq!(retired_events, 1);
+
+    // Even after retiring v2, publishing older draft v1 must still fail with older_draft_version.
+    let older_after_retire =
+        reg.call(&hub, &op, "metric_publish", json!({ "id": d1_id })).await.unwrap_err();
+    assert_eq!(older_after_retire.reason_code(), Some("older_draft_version"));
 }

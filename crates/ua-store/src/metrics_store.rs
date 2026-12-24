@@ -943,31 +943,38 @@ pub fn publish_draft(
         },
     };
 
-    // Supersede any currently published version of `(org_id, name)` first so the
-    // partial unique index `(org_id, name) WHERE lifecycle = 'published'` holds.
-    // Refuse publishing an older draft over a newer published version so
+    // Refuse publishing an older draft after a newer version has already been
+    // published (even if that newer version was later superseded or retired) so
     // rollbacks always mint an explicit new revision.
-    let prior_published: Option<(String, i64)> = tx
-        .query_row(
-            "SELECT semantic_model_version, version_num FROM metric_definitions \
-             WHERE org_id = ?1 AND name = ?2 AND lifecycle = 'published' LIMIT 1",
-            params![org_id, &row.name],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    if let Some((_, prior_num)) = &prior_published
-        && *prior_num > row.version_num
+    let max_released: Option<i64> = tx.query_row(
+        "SELECT MAX(version_num) FROM metric_definitions \
+         WHERE org_id = ?1 AND name = ?2 AND lifecycle IN ('published', 'superseded', 'retired')",
+        params![org_id, &row.name],
+        |r| r.get(0),
+    )?;
+    if let Some(max_num) = max_released
+        && max_num > row.version_num
     {
         return Err(UaError::conflict_code(
             "older_draft_version",
             format!(
-                "cannot publish older draft version {} of '{}' while newer version {} is published; \
+                "cannot publish older draft version {} of '{}' after newer version {} was already published; \
                  propose a new version instead",
-                row.version_num, row.name, prior_num
+                row.version_num, row.name, max_num
             ),
         ));
     }
-    let prior_published_version = prior_published.map(|(v, _)| v);
+
+    // Supersede any currently published version of `(org_id, name)` first so the
+    // partial unique index `(org_id, name) WHERE lifecycle = 'published'` holds.
+    let prior_published_version: Option<String> = tx
+        .query_row(
+            "SELECT semantic_model_version FROM metric_definitions \
+             WHERE org_id = ?1 AND name = ?2 AND lifecycle = 'published' LIMIT 1",
+            params![org_id, &row.name],
+            |r| r.get(0),
+        )
+        .optional()?;
     tx.execute(
         "UPDATE metric_definitions SET lifecycle = 'superseded', updated_at = ?3 \
          WHERE org_id = ?1 AND name = ?2 AND lifecycle = 'published'",
@@ -1176,5 +1183,21 @@ pub fn list_org_definitions(
             stmt.query_map(params![org_id], row_to_def)?.collect::<Result<Vec<_>, _>>()?
         }
     };
+    Ok(rows)
+}
+
+/// List all non-draft (`published`, `superseded`, `retired`) metric definitions
+/// in `org_id` for `StoreDefinitionResolver` snapshotting (`#3158` Slice 3a).
+/// Excludes `draft` rows while keeping pinned superseded/retired versions verifiable.
+pub fn list_org_definitions_for_resolver(
+    conn: &Connection,
+    org_id: &str,
+) -> UaResult<Vec<MetricDefinitionRow>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {DEF_COLUMNS} FROM metric_definitions \
+         WHERE org_id = ?1 AND lifecycle IN ('published', 'superseded', 'retired') \
+         ORDER BY name ASC, version_num DESC"
+    ))?;
+    let rows = stmt.query_map(params![org_id], row_to_def)?.collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
