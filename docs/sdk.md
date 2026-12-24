@@ -170,10 +170,14 @@ without adding schema or write paths. It is governed through `event_log_query`
 `research`; refusing `public`, `remote-assistant`, `remote-vault-curator`, and
 `acp-session`) and respects `EventReader` visibility. Accepted modes: default
 task/project/time-window scope (`task_id`, `project_id`, `since`, `until`,
-`agent`, `pr`, `limit` clamped `1..=500`, echoed in `scope.limit`),
-`query=by_human` (`human` required, optional `since`, `until`, `limit`; exact
-historical `approvals.resolved_by` lookup bounded to 2,000 accepted approvals
-for that resolver), and `query=by_release` (`task_id` or comma-separated
+`agent`, `pr`, `limit` clamped `1..=500`, echoed in `scope.limit`; `since` and
+`until` filter tasks whose `created_at`, `updated_at`, or `completed_at` falls
+in the window), `query=by_human` (`human` required, optional `since`, `until`,
+`limit`; exact historical `approvals.resolved_by` lookup filtered by
+`COALESCE(resolved_at, updated_at, created_at)` within `[since, until]` before
+applying the 2,000-row cap — rather than by task timestamps — and accepting
+positive integer `task_id` / `parent_task_id` payloads whether stored as JSON
+numbers or numeric strings, matching `evidence_report`), and `query=by_release` (`task_id` or comma-separated
 `task_ids`, up to 100 IDs; reports `scope.omitted_task_count` for unknown or
 invisible IDs without naming them, and `scope.gap = "no release record in
 ledger"`). Unknown query names, unknown parameters, and parameters that do not
