@@ -1020,8 +1020,8 @@ async fn context_pack(ctx: ToolCtx, a: PackArgs) -> UaResult<Value> {
     }
     if !all_comp_ids.is_empty() {
         let (attested, unattested) = if caller_allows_computation_get(&ctx.hub, &ctx.caller) {
-            let m_scope = super::events::EventReader::new(ctx.hub.cfg(), &ctx.caller).metric_scope();
-            let att_scope = crate::families::computation::attestation_scope_from_metric_scope(&m_scope);
+            let cfg = ctx.hub.cfg().clone();
+            let caller = ctx.caller.clone();
             let eval_at = out
                 .get("as_of")
                 .and_then(Value::as_str)
@@ -1030,6 +1030,9 @@ async fn context_pack(ctx: ToolCtx, a: PackArgs) -> UaResult<Value> {
             ctx.hub
                 .db()
                 .read_async(move |c| {
+                    let m_scope = super::metrics::metric_scope_on_conn(c, &cfg, &caller)?;
+                    let att_scope =
+                        crate::families::computation::attestation_scope_from_metric_scope(&m_scope);
                     crate::families::computation::resolve_pack_computations(
                         c,
                         &att_scope,

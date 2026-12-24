@@ -212,7 +212,14 @@ jobs:
       # binaries, and the two sets together filled the 109 GB the runner has
       # free (os error 28, #3202), so the default mode's are deleted before
       # the lean mode builds. Cargo rebuilds any that both modes share.
+      #
+      # A failing test must not hide the rest of the shard (#3254): both runs
+      # use `--no-fail-fast`, and the lean steps and the list upload still run
+      # after a failed test step, so one CI run reports every failure and the
+      # coverage job always has the lists. They are skipped when listing (which
+      # builds the tests) failed. The failed step still fails the shard.
       - name: List this shard's default tests
+        id: default-list
         run: |
           mkdir -p shard-lists
           cargo nextest list --workspace --partition count:${{ matrix.shard }}/4 \
@@ -220,13 +227,16 @@ jobs:
           if [ "${{ matrix.shard }}" = 1 ]; then
             cargo nextest list --workspace --message-format oneline --color never > shard-lists/default-all.txt
           fi
-      - run: cargo nextest run --workspace --no-tests=pass --partition count:${{ matrix.shard }}/4
+      - run: cargo nextest run --workspace --no-tests=pass --no-fail-fast --partition count:${{ matrix.shard }}/4
       - name: Delete the default mode's test binaries
+        if: ${{ !cancelled() && steps.default-list.outcome == 'success' }}
         run: |
           df -h /
           find target/debug -type f -perm -u+x -size +1M ! -name '*.so' ! -name 'build?script?build*' -delete
           df -h /
       - name: List this shard's lean tests
+        id: lean-list
+        if: ${{ !cancelled() && steps.default-list.outcome == 'success' }}
         run: |
           cargo nextest list --workspace --no-default-features --partition count:${{ matrix.shard }}/4 \
             --message-format oneline --color never > "shard-lists/lean-${{ matrix.shard }}.txt"
@@ -234,10 +244,12 @@ jobs:
             cargo nextest list --workspace --no-default-features --message-format oneline --color never > shard-lists/lean-all.txt
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.lean-list.outcome == 'success' }}
         with:
           name: shard-lists-${{ matrix.shard }}
           path: shard-lists/
-      - run: cargo nextest run --workspace --no-tests=pass --no-default-features --partition count:${{ matrix.shard }}/4
+      - run: cargo nextest run --workspace --no-tests=pass --no-fail-fast --no-default-features --partition count:${{ matrix.shard }}/4
+        if: ${{ !cancelled() && steps.lean-list.outcome == 'success' }}
       - name: Report disk use
         if: always()
         run: df -h /

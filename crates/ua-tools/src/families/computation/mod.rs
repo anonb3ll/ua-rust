@@ -21,16 +21,16 @@ use ua_store::computation::{
 };
 use ua_store::ledger::Event;
 use ua_store::metrics::{
-    FilterOp, MetricFilter, MetricQueryRequest, MetricScope, TimeGrain, compile_metric,
-    read_dataset_watermark, resolve_metric, run_compiled_metric, strip_sha256_prefix,
+    FilterOp, MetricFilter, MetricQueryRequest, MetricScope, TimeGrain, compile_metric_for_org,
+    read_dataset_watermark, resolve_metric_for_org, run_compiled_metric_for_org, strip_sha256_prefix,
 };
 use ulid::Ulid;
 
 use self::attester::{
-    AttestationVerdict, AttesterRegistry, BuiltinDefinitionResolver, DefinitionResolver,
-    ResolvedAttestationScope, caller_can_access_receipt,
+    AttestationVerdict, AttesterRegistry, DefinitionResolver, ResolvedAttestationScope,
+    StoreDefinitionResolver, caller_can_access_receipt, parse_receipt_scope_spec,
 };
-use super::events::EventReader;
+use super::metrics::metric_scope_on_conn;
 use crate::registry::{Registry, ToolCtx, tool};
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -137,6 +137,8 @@ pub(crate) fn attestation_scope_from_metric_scope(scope: &MetricScope) -> Resolv
         org_id: scope.org_id.clone(),
         unrestricted: scope.unrestricted,
         own_caller: scope.own_caller.clone(),
+        cost_operator: scope.cost_operator,
+        own_principal: scope.own_principal.clone(),
     }
 }
 
@@ -154,16 +156,23 @@ pub struct EvaluatedAttestation {
     pub warning: Option<&'static str>,
     pub verdict_id: Option<String>,
     pub mismatch_code: Option<String>,
+    /// Lifecycle of the pinned definition (`"published"`, `"superseded"`, or `"retired"`).
+    pub definition_lifecycle: Option<String>,
 }
 
 /// Evaluate the effective attestation status (including staleness) of a stored
-/// receipt from its ledger verdicts and definition resolver (`#3158` Slice 2).
+/// receipt from its ledger verdicts and definition resolver (`#3158` Slice 2/3a).
 pub fn evaluate_receipt_attestation(
     receipt: &StoredComputationReceipt,
     verdicts: &[Event],
     eval_at: Timestamp,
     defs: &dyn DefinitionResolver,
 ) -> EvaluatedAttestation {
+    let resolved_non_draft_lifecycle = || {
+        defs.resolve(&receipt.semantic_model, &receipt.semantic_model_version, &receipt.metric)
+            .filter(|d| matches!(d.lifecycle.as_str(), "published" | "superseded" | "retired"))
+            .map(|d| d.lifecycle)
+    };
     let Some(latest) = verdicts.last() else {
         return EvaluatedAttestation {
             status: "pending",
@@ -172,6 +181,7 @@ pub fn evaluate_receipt_attestation(
             warning: None,
             verdict_id: None,
             mismatch_code: None,
+            definition_lifecycle: resolved_non_draft_lifecycle(),
         };
     };
     let verdict_id = latest.payload.get("verdict_id").and_then(Value::as_str).map(str::to_string);
@@ -184,6 +194,7 @@ pub fn evaluate_receipt_attestation(
             warning: None,
             verdict_id,
             mismatch_code,
+            definition_lifecycle: resolved_non_draft_lifecycle(),
         };
     }
     // Re-check mutable `computation_receipts` columns (`result_json`, `as_of`,
@@ -216,6 +227,7 @@ pub fn evaluate_receipt_attestation(
             warning: None,
             verdict_id,
             mismatch_code: Some("tampered_receipt".into()),
+            definition_lifecycle: None,
         };
     }
     let Some(def) = defs.resolve(&receipt.semantic_model, &receipt.semantic_model_version, &receipt.metric)
@@ -227,8 +239,32 @@ pub fn evaluate_receipt_attestation(
             warning: None,
             verdict_id,
             mismatch_code: Some("definition_not_found".into()),
+            definition_lifecycle: None,
         };
     };
+    if !matches!(def.lifecycle.as_str(), "published" | "superseded" | "retired") {
+        return EvaluatedAttestation {
+            status: "failed",
+            stale: false,
+            stale_after: None,
+            warning: None,
+            verdict_id,
+            mismatch_code: Some("definition_not_found".into()),
+            definition_lifecycle: None,
+        };
+    }
+    let def_lifecycle = Some(def.lifecycle.clone());
+    if !parse_receipt_scope_spec(receipt).is_some_and(|spec| spec.matches_dataset(def.dataset)) {
+        return EvaluatedAttestation {
+            status: "failed",
+            stale: false,
+            stale_after: None,
+            warning: None,
+            verdict_id,
+            mismatch_code: Some("scope_violation".into()),
+            definition_lifecycle: def_lifecycle,
+        };
+    }
     if def.metric != receipt.metric || def.computation_sha256 != receipt.computation_sha256 {
         return EvaluatedAttestation {
             status: "failed",
@@ -237,16 +273,7 @@ pub fn evaluate_receipt_attestation(
             warning: None,
             verdict_id,
             mismatch_code: Some("tampered_receipt".into()),
-        };
-    }
-    if def.lifecycle != "published" {
-        return EvaluatedAttestation {
-            status: "failed",
-            stale: false,
-            stale_after: None,
-            warning: None,
-            verdict_id,
-            mismatch_code: Some("definition_not_found".into()),
+            definition_lifecycle: def_lifecycle,
         };
     }
     let stale_limit = def.effective_stale_after().or_else(|| {
@@ -263,6 +290,7 @@ pub fn evaluate_receipt_attestation(
             warning: Some(STALE_DEFINITION_WARNING),
             verdict_id,
             mismatch_code: None,
+            definition_lifecycle: def_lifecycle,
         }
     } else {
         EvaluatedAttestation {
@@ -272,6 +300,7 @@ pub fn evaluate_receipt_attestation(
             warning: None,
             verdict_id,
             mismatch_code: None,
+            definition_lifecycle: def_lifecycle,
         }
     }
 }
@@ -327,6 +356,9 @@ pub fn resolve_pack_computations_with(
             if let Some(w) = eval.warning {
                 item["warning"] = json!(w);
             }
+            if let Some(lc) = eval.definition_lifecycle {
+                item["definition_lifecycle"] = json!(lc);
+            }
             attested.push(item);
         } else {
             let mut item = json!({
@@ -338,20 +370,24 @@ pub fn resolve_pack_computations_with(
             if let Some(code) = eval.mismatch_code {
                 item["mismatch_code"] = json!(code);
             }
+            if let Some(lc) = eval.definition_lifecycle {
+                item["definition_lifecycle"] = json!(lc);
+            }
             unattested.push(item);
         }
     }
     Ok((attested, unattested))
 }
 
-/// Default `context_pack` computation resolver using `BuiltinDefinitionResolver`.
+/// Default `context_pack` computation resolver backed by [`StoreDefinitionResolver`].
 pub fn resolve_pack_computations(
     conn: &rusqlite::Connection,
     scope: &ResolvedAttestationScope,
     computation_ids: &[String],
     eval_at: Timestamp,
 ) -> UaResult<(Vec<Value>, Vec<Value>)> {
-    resolve_pack_computations_with(conn, scope, computation_ids, eval_at, &BuiltinDefinitionResolver)
+    let defs = StoreDefinitionResolver::load_for_org(conn, &scope.org_id)?;
+    resolve_pack_computations_with(conn, scope, computation_ids, eval_at, &defs)
 }
 
 fn verdict_event_to_json(ev: &Event) -> Value {
@@ -480,12 +516,17 @@ pub async fn verify_computation_with(
         }
     };
 
+    let definition_lifecycle = verdict.definition_lifecycle.clone();
     let verdict_ev = hub
         .db()
         .write_async(move |tx| persist_verdict(tx, &receipt, &verdict, &attested_at, &originator))
         .await?;
 
-    Ok(verdict_event_to_json(&verdict_ev))
+    let mut out = verdict_event_to_json(&verdict_ev);
+    if let Some(lc) = definition_lifecycle {
+        out["definition_lifecycle"] = json!(lc);
+    }
+    Ok(out)
 }
 
 async fn handle_computation_execute(ctx: ToolCtx, a: ComputationExecuteArgs) -> UaResult<Value> {
@@ -499,13 +540,6 @@ async fn handle_computation_execute(ctx: ToolCtx, a: ComputationExecuteArgs) -> 
         });
     }
     let verify_now = a.verify.unwrap_or(true);
-    let summary = resolve_metric(&a.metric, a.semantic_model_version.as_deref())?;
-    if summary.dataset == ua_store::metrics::DatasetId::CostEvents {
-        return Err(UaError::invalid_code(
-            "cost_metric_attestation_unsupported",
-            "attested computation_execute over cost_events metrics is not yet enabled (cost receipt access rules land in #3158 Slice 3); use metric_query",
-        ));
-    }
     let base_req = MetricQueryRequest {
         metric: a.metric,
         semantic_model_version: a.semantic_model_version,
@@ -518,14 +552,32 @@ async fn handle_computation_execute(ctx: ToolCtx, a: ComputationExecuteArgs) -> 
         watermark: None,
     };
 
-    let scope = EventReader::new(ctx.hub.cfg(), &ctx.caller).metric_scope();
-    let att_scope = attestation_scope_from_metric_scope(&scope);
     let now = ctx.hub.cfg().clock.timestamp();
     let created_at = format_ts(now);
     let originator = ctx.caller.label.clone();
 
-    // Validate parameters up front before acquiring any write lock or generating salts.
-    let _preflight = compile_metric(&base_req, &scope, now)?;
+    // Validate definition, caller scope, and query parameters up front before
+    // acquiring any write lock or generating salts.
+    let summary = ctx
+        .hub
+        .db()
+        .read_async({
+            let cfg = ctx.hub.cfg().clone();
+            let caller = ctx.caller.clone();
+            let req = base_req.clone();
+            move |conn| {
+                let scope = metric_scope_on_conn(conn, &cfg, &caller)?;
+                let summary = resolve_metric_for_org(
+                    conn,
+                    &scope.org_id,
+                    &req.metric,
+                    req.semantic_model_version.as_deref(),
+                )?;
+                let _preflight = compile_metric_for_org(conn, &req, &scope, now)?;
+                Ok(summary)
+            }
+        })
+        .await?;
 
     let computation_id = Ulid::generate().to_string();
     let source_query_id = format!("q_{}", Ulid::generate());
@@ -538,198 +590,197 @@ async fn handle_computation_execute(ctx: ToolCtx, a: ComputationExecuteArgs) -> 
     // `point_in_time = "created_at_snapshot"`) instead of promising replay.
     let path_a_exec = if summary.point_in_time == "append_only" {
         let req_read = base_req.clone();
-        let scope_read = scope.clone();
+        let cfg_read = ctx.hub.cfg().clone();
+        let caller_read = ctx.caller.clone();
         let dataset = summary.dataset;
         ctx.hub
             .db()
             .read_mut_async(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+                let scope_read = metric_scope_on_conn(&tx, &cfg_read, &caller_read)?;
                 let Some(wm) = read_dataset_watermark(&tx, &scope_read.org_id, dataset)? else {
                     return Ok(None);
                 };
                 let mut pinned = req_read;
                 pinned.watermark = Some(wm);
-                let compiled = compile_metric(&pinned, &scope_read, now)?;
-                let out = run_compiled_metric(&tx, compiled)?;
-                Ok(Some(out))
+                let compiled = compile_metric_for_org(&tx, &pinned, &scope_read, now)?;
+                let out = run_compiled_metric_for_org(&tx, compiled)?;
+                Ok(Some((out, scope_read)))
             })
             .await?
     } else {
         None
     };
 
-    let (receipt, rows, truncated, verdict_ev) = if let Some(exec) = path_a_exec {
-        let rows_val = Value::Array(exec.rows.clone());
-        let result_json = ua_core::canonical::to_string(&rows_val);
-        let result_commitment = compute_result_commitment(&result_salt, &rows_val);
-        let params_canonical_json = ua_core::canonical::to_string(&exec.compiled.params_canonical);
-        let comp_sha_hex = strip_sha256_prefix(&exec.compiled.summary.computation_sha256).to_string();
+    let (receipt, rows, truncated, is_stale, definition_lifecycle, verdict_ev) =
+        if let Some((exec, scope_read)) = path_a_exec {
+            let att_scope = attestation_scope_from_metric_scope(&scope_read);
+            let rows_val = Value::Array(exec.rows.clone());
+            let result_json = ua_core::canonical::to_string(&rows_val);
+            let result_commitment = compute_result_commitment(&result_salt, &rows_val);
+            let params_canonical_json = ua_core::canonical::to_string(&exec.compiled.params_canonical);
+            let comp_sha_hex = strip_sha256_prefix(&exec.compiled.summary.computation_sha256).to_string();
+            let is_stale = exec.compiled.stale;
+            let def_lifecycle = exec.compiled.summary.lifecycle.clone();
 
-        let receipt = ctx
-            .hub
-            .db()
-            .write_async({
-                let computation_id = computation_id.clone();
-                let source_query_id = source_query_id.clone();
-                let org_id = scope.org_id.clone();
-                let created_at = created_at.clone();
-                let originator = originator.clone();
-                let result_salt = result_salt.clone();
-                let result_json = result_json.clone();
-                let result_commitment = result_commitment.clone();
-                let params_canonical_json = params_canonical_json.clone();
-                let comp_sha_hex = comp_sha_hex.clone();
-                let compiled = exec.compiled;
-                move |tx| {
-                    record_receipt(
-                        tx,
-                        &NewComputationReceipt {
-                            computation_id: &computation_id,
-                            org_id: &org_id,
-                            source_query_id: &source_query_id,
-                            semantic_model: compiled.summary.semantic_model,
-                            semantic_model_version: &compiled.summary.semantic_model_version,
-                            computation_sha256: &comp_sha_hex,
-                            metric: compiled.summary.name,
-                            runtime: RUNTIME_SQLITE,
-                            params_canonical_json: &params_canonical_json,
-                            params_digest: &compiled.params_digest,
-                            compiled_sql: &compiled.compiled_sql,
-                            compiled_sql_sha256: &compiled.compiled_sql_sha256,
-                            result_salt: &result_salt,
-                            result_json: &result_json,
-                            result_commitment: &result_commitment,
-                            as_of: &compiled.as_of,
-                            watermark: compiled.watermark.as_ref(),
-                            scope_mode: compiled.scope_mode,
-                            point_in_time: "append_only",
-                            created_at: &created_at,
-                            originator: &originator,
-                        },
-                    )
-                }
-            })
-            .await?;
-
-        let verdict_ev = if verify_now {
-            let reg = AttesterRegistry::builtin();
-            let attester = reg.get(RUNTIME_SQLITE)?.clone();
-            let rec_read = receipt.clone();
-            let scope_read = att_scope.clone();
-            let verdict = ctx
+            let receipt = ctx
                 .hub
                 .db()
-                .read_async(move |conn| {
-                    let store = SqliteComputationStore::new(conn);
-                    let ev = get_receipt_event(conn, &rec_read.org_id, &rec_read.receipt_ulid)?.ok_or_else(
-                        || UaError::internal("missing just-recorded computation receipt event"),
-                    )?;
-                    attester.attest(
-                        &store,
-                        &BuiltinDefinitionResolver,
-                        &rec_read,
-                        &ev,
-                        &scope_read,
-                        now,
-                        false,
-                    )
+                .write_async({
+                    let computation_id = computation_id.clone();
+                    let source_query_id = source_query_id.clone();
+                    let org_id = scope_read.org_id.clone();
+                    let created_at = created_at.clone();
+                    let originator = originator.clone();
+                    let result_salt = result_salt.clone();
+                    let result_json = result_json.clone();
+                    let result_commitment = result_commitment.clone();
+                    let params_canonical_json = params_canonical_json.clone();
+                    let comp_sha_hex = comp_sha_hex.clone();
+                    let compiled = exec.compiled;
+                    move |tx| {
+                        record_receipt(
+                            tx,
+                            &NewComputationReceipt {
+                                computation_id: &computation_id,
+                                org_id: &org_id,
+                                source_query_id: &source_query_id,
+                                semantic_model: &compiled.summary.semantic_model,
+                                semantic_model_version: &compiled.summary.semantic_model_version,
+                                computation_sha256: &comp_sha_hex,
+                                metric: &compiled.summary.name,
+                                runtime: RUNTIME_SQLITE,
+                                params_canonical_json: &params_canonical_json,
+                                params_digest: &compiled.params_digest,
+                                compiled_sql: &compiled.compiled_sql,
+                                compiled_sql_sha256: &compiled.compiled_sql_sha256,
+                                result_salt: &result_salt,
+                                result_json: &result_json,
+                                result_commitment: &result_commitment,
+                                as_of: &compiled.as_of,
+                                watermark: compiled.watermark.as_ref(),
+                                scope_mode: compiled.scope_mode,
+                                point_in_time: "append_only",
+                                created_at: &created_at,
+                                originator: &originator,
+                            },
+                        )
+                    }
                 })
                 .await?;
-            let rec_write = receipt.clone();
-            let attested_at = created_at.clone();
-            let orig = originator.clone();
-            let ev = ctx
-                .hub
-                .db()
-                .write_async(move |tx| persist_verdict(tx, &rec_write, &verdict, &attested_at, &orig))
-                .await?;
-            Some(ev)
+
+            let verdict_ev = if verify_now {
+                let reg = AttesterRegistry::builtin();
+                let attester = reg.get(RUNTIME_SQLITE)?.clone();
+                let rec_read = receipt.clone();
+                let scope_ver = att_scope.clone();
+                let verdict = ctx
+                    .hub
+                    .db()
+                    .read_async(move |conn| {
+                        let store = SqliteComputationStore::new(conn);
+                        let defs = StoreDefinitionResolver::load_for_org(conn, &rec_read.org_id)?;
+                        let ev = get_receipt_event(conn, &rec_read.org_id, &rec_read.receipt_ulid)?
+                            .ok_or_else(|| {
+                                UaError::internal("missing just-recorded computation receipt event")
+                            })?;
+                        attester.attest(&store, &defs, &rec_read, &ev, &scope_ver, now, false)
+                    })
+                    .await?;
+                let rec_write = receipt.clone();
+                let attested_at = created_at.clone();
+                let orig = originator.clone();
+                let ev = ctx
+                    .hub
+                    .db()
+                    .write_async(move |tx| persist_verdict(tx, &rec_write, &verdict, &attested_at, &orig))
+                    .await?;
+                Some(ev)
+            } else {
+                None
+            };
+
+            (receipt, exec.rows, exec.truncated, is_stale, def_lifecycle, verdict_ev)
         } else {
-            None
-        };
+            // Path B (`docs/attested-computations.md` §3): mutable-state datasets,
+            // `cost_events`, or `tool_calls` while an in-flight `'running'` reservation
+            // exists in the org. Re-computes caller scope (`holds_org_operator`) inside
+            // the same `BEGIN IMMEDIATE` transaction so authorization and execution are
+            // TOCTOU-free and no concurrent write can interleave before attestation.
+            let req_write = base_req;
+            let cfg_write = ctx.hub.cfg().clone();
+            let caller_write = ctx.caller.clone();
+            let computation_id_w = computation_id.clone();
+            let source_query_id_w = source_query_id.clone();
+            let created_at_w = created_at.clone();
+            let originator_w = originator.clone();
+            let result_salt_w = result_salt.clone();
 
-        (receipt, exec.rows, exec.truncated, verdict_ev)
-    } else {
-        // Path B (`docs/attested-computations.md` §3): mutable-state datasets (or
-        // `tool_calls` while an in-flight `'running'` reservation exists in the org)
-        // execute, record the receipt with `watermark = null` and
-        // `point_in_time = "created_at_snapshot"`, and (when `verify == true`) verify
-        // inside one `BEGIN IMMEDIATE` transaction so no concurrent write can interleave
-        // before attestation.
-        let req_write = base_req;
-        let scope_write = scope.clone();
-        let att_scope_write = att_scope.clone();
-        let computation_id_w = computation_id.clone();
-        let source_query_id_w = source_query_id.clone();
-        let created_at_w = created_at.clone();
-        let originator_w = originator.clone();
-        let result_salt_w = result_salt.clone();
+            ctx.hub
+                .db()
+                .write_async(move |tx| {
+                    let scope_write = metric_scope_on_conn(tx, &cfg_write, &caller_write)?;
+                    let att_scope_write = attestation_scope_from_metric_scope(&scope_write);
+                    let compiled = compile_metric_for_org(tx, &req_write, &scope_write, now)?;
+                    let exec = run_compiled_metric_for_org(tx, compiled)?;
+                    let rows_val = Value::Array(exec.rows.clone());
+                    let result_json = ua_core::canonical::to_string(&rows_val);
+                    let result_commitment = compute_result_commitment(&result_salt_w, &rows_val);
+                    let params_canonical_json =
+                        ua_core::canonical::to_string(&exec.compiled.params_canonical);
+                    let comp_sha_hex =
+                        strip_sha256_prefix(&exec.compiled.summary.computation_sha256).to_string();
+                    let is_stale = exec.compiled.stale;
+                    let def_lifecycle = exec.compiled.summary.lifecycle.clone();
 
-        ctx.hub
-            .db()
-            .write_async(move |tx| {
-                let compiled = compile_metric(&req_write, &scope_write, now)?;
-                let exec = run_compiled_metric(tx, compiled)?;
-                let rows_val = Value::Array(exec.rows.clone());
-                let result_json = ua_core::canonical::to_string(&rows_val);
-                let result_commitment = compute_result_commitment(&result_salt_w, &rows_val);
-                let params_canonical_json = ua_core::canonical::to_string(&exec.compiled.params_canonical);
-                let comp_sha_hex = strip_sha256_prefix(&exec.compiled.summary.computation_sha256).to_string();
+                    let receipt = record_receipt(
+                        tx,
+                        &NewComputationReceipt {
+                            computation_id: &computation_id_w,
+                            org_id: &scope_write.org_id,
+                            source_query_id: &source_query_id_w,
+                            semantic_model: &exec.compiled.summary.semantic_model,
+                            semantic_model_version: &exec.compiled.summary.semantic_model_version,
+                            computation_sha256: &comp_sha_hex,
+                            metric: &exec.compiled.summary.name,
+                            runtime: RUNTIME_SQLITE,
+                            params_canonical_json: &params_canonical_json,
+                            params_digest: &exec.compiled.params_digest,
+                            compiled_sql: &exec.compiled.compiled_sql,
+                            compiled_sql_sha256: &exec.compiled.compiled_sql_sha256,
+                            result_salt: &result_salt_w,
+                            result_json: &result_json,
+                            result_commitment: &result_commitment,
+                            as_of: &exec.compiled.as_of,
+                            watermark: None,
+                            scope_mode: exec.compiled.scope_mode,
+                            point_in_time: "created_at_snapshot",
+                            created_at: &created_at_w,
+                            originator: &originator_w,
+                        },
+                    )?;
 
-                let receipt = record_receipt(
-                    tx,
-                    &NewComputationReceipt {
-                        computation_id: &computation_id_w,
-                        org_id: &scope_write.org_id,
-                        source_query_id: &source_query_id_w,
-                        semantic_model: exec.compiled.summary.semantic_model,
-                        semantic_model_version: &exec.compiled.summary.semantic_model_version,
-                        computation_sha256: &comp_sha_hex,
-                        metric: exec.compiled.summary.name,
-                        runtime: RUNTIME_SQLITE,
-                        params_canonical_json: &params_canonical_json,
-                        params_digest: &exec.compiled.params_digest,
-                        compiled_sql: &exec.compiled.compiled_sql,
-                        compiled_sql_sha256: &exec.compiled.compiled_sql_sha256,
-                        result_salt: &result_salt_w,
-                        result_json: &result_json,
-                        result_commitment: &result_commitment,
-                        as_of: &exec.compiled.as_of,
-                        watermark: None,
-                        scope_mode: exec.compiled.scope_mode,
-                        point_in_time: "created_at_snapshot",
-                        created_at: &created_at_w,
-                        originator: &originator_w,
-                    },
-                )?;
-
-                let verdict_ev = if verify_now {
-                    let reg = AttesterRegistry::builtin();
-                    let attester = reg.get(RUNTIME_SQLITE)?;
-                    let verdict = {
-                        let store = SqliteComputationStore::new(tx);
-                        let ev = get_receipt_event(tx, &receipt.org_id, &receipt.receipt_ulid)?.ok_or_else(
-                            || UaError::internal("missing just-recorded computation receipt event"),
-                        )?;
-                        attester.attest(
-                            &store,
-                            &BuiltinDefinitionResolver,
-                            &receipt,
-                            &ev,
-                            &att_scope_write,
-                            now,
-                            false,
-                        )?
+                    let verdict_ev = if verify_now {
+                        let reg = AttesterRegistry::builtin();
+                        let attester = reg.get(RUNTIME_SQLITE)?;
+                        let verdict = {
+                            let store = SqliteComputationStore::new(tx);
+                            let defs = StoreDefinitionResolver::load_for_org(tx, &receipt.org_id)?;
+                            let ev = get_receipt_event(tx, &receipt.org_id, &receipt.receipt_ulid)?
+                                .ok_or_else(|| {
+                                    UaError::internal("missing just-recorded computation receipt event")
+                                })?;
+                            attester.attest(&store, &defs, &receipt, &ev, &att_scope_write, now, false)?
+                        };
+                        Some(persist_verdict(tx, &receipt, &verdict, &created_at_w, &originator_w)?)
+                    } else {
+                        None
                     };
-                    Some(persist_verdict(tx, &receipt, &verdict, &created_at_w, &originator_w)?)
-                } else {
-                    None
-                };
 
-                Ok((receipt, exec.rows, exec.truncated, verdict_ev))
-            })
-            .await?
-    };
+                    Ok((receipt, exec.rows, exec.truncated, is_stale, def_lifecycle, verdict_ev))
+                })
+                .await?
+        };
 
     let attestation_status = match &verdict_ev {
         None => "pending",
@@ -758,57 +809,66 @@ async fn handle_computation_execute(ctx: ToolCtx, a: ComputationExecuteArgs) -> 
         "result_commitment": receipt.result_commitment,
         "rows": rows,
         "truncated": truncated,
-        "stale": false,
+        "stale": is_stale,
+        "definition_lifecycle": definition_lifecycle,
         "attestation_status": attestation_status,
         "verdict": verdict_ev.as_ref().map(verdict_event_to_json),
     }))
 }
 
 async fn handle_computation_verify(ctx: ToolCtx, a: ComputationVerifyArgs) -> UaResult<Value> {
-    let scope = EventReader::new(ctx.hub.cfg(), &ctx.caller).metric_scope();
-    let att_scope = attestation_scope_from_metric_scope(&scope);
+    let cfg = ctx.hub.cfg().clone();
+    let caller = ctx.caller.clone();
+    let (att_scope, defs) = ctx
+        .hub
+        .db()
+        .read_async(move |conn| {
+            let scope = metric_scope_on_conn(conn, &cfg, &caller)?;
+            let defs = StoreDefinitionResolver::load_for_org(conn, &scope.org_id)?;
+            Ok((attestation_scope_from_metric_scope(&scope), defs))
+        })
+        .await?;
     verify_computation_with(
         &ctx.hub,
         att_scope,
         ctx.caller.label.clone(),
         a.computation_id,
         a.strict_freshness,
-        std::sync::Arc::new(BuiltinDefinitionResolver),
+        std::sync::Arc::new(defs),
     )
     .await
 }
 
 async fn handle_computation_get(ctx: ToolCtx, a: ComputationGetArgs) -> UaResult<Value> {
-    let scope = EventReader::new(ctx.hub.cfg(), &ctx.caller).metric_scope();
-    let att_scope = attestation_scope_from_metric_scope(&scope);
-    let org_id = att_scope.org_id.clone();
+    let cfg = ctx.hub.cfg().clone();
+    let caller = ctx.caller.clone();
     let computation_id = a.computation_id;
     let include_rows = a.include_rows.unwrap_or(true);
+    let eval_at = ctx.hub.cfg().clock.timestamp();
 
-    let (receipt, verdicts) = ctx
+    let (receipt, verdicts, eval) = ctx
         .hub
         .db()
         .read_async({
-            let org_id = org_id.clone();
             let computation_id = computation_id.clone();
             move |conn| {
-                let Some(rec) = get_receipt(conn, &org_id, &computation_id)? else {
+                let scope = metric_scope_on_conn(conn, &cfg, &caller)?;
+                let att_scope = attestation_scope_from_metric_scope(&scope);
+                let Some(rec) = get_receipt(conn, &att_scope.org_id, &computation_id)? else {
                     return Ok(None);
                 };
-                let vs = list_verdicts(conn, &org_id, &rec.receipt_ulid)?;
-                Ok(Some((rec, vs)))
+                if !caller_can_access_receipt(&rec, &att_scope) {
+                    return Ok(None);
+                }
+                let vs = list_verdicts(conn, &att_scope.org_id, &rec.receipt_ulid)?;
+                let defs = StoreDefinitionResolver::load_for_org(conn, &att_scope.org_id)?;
+                let eval = evaluate_receipt_attestation(&rec, &vs, eval_at, &defs);
+                Ok(Some((rec, vs, eval)))
             }
         })
         .await?
-        .filter(|(rec, _)| caller_can_access_receipt(rec, &att_scope))
         .ok_or_else(|| UaError::not_found(format!("computation '{computation_id}' not found")))?;
 
-    let eval = evaluate_receipt_attestation(
-        &receipt,
-        &verdicts,
-        ctx.hub.cfg().clock.timestamp(),
-        &BuiltinDefinitionResolver,
-    );
     let verdict_values: Vec<Value> = verdicts.iter().map(verdict_event_to_json).collect();
     let latest_verdict = verdict_values.last().cloned().unwrap_or(Value::Null);
     let params_canonical: Value = serde_json::from_str(&receipt.params_canonical_json).unwrap_or(Value::Null);
@@ -846,15 +906,15 @@ async fn handle_computation_get(ctx: ToolCtx, a: ComputationGetArgs) -> UaResult
         "stale_after": eval.stale_after,
         "warning": eval.warning,
         "mismatch_code": eval.mismatch_code,
+        "definition_lifecycle": eval.definition_lifecycle,
         "latest_verdict": latest_verdict,
         "verdicts": verdict_values,
     }))
 }
 
 async fn handle_computation_list(ctx: ToolCtx, a: ComputationListArgs) -> UaResult<Value> {
-    let scope = EventReader::new(ctx.hub.cfg(), &ctx.caller).metric_scope();
-    let att_scope = attestation_scope_from_metric_scope(&scope);
-    let org_id = att_scope.org_id.clone();
+    let cfg = ctx.hub.cfg().clone();
+    let caller = ctx.caller.clone();
     let limit = a.limit.unwrap_or(50).clamp(1, 200);
     let metric = a.metric;
     let eval_at = ctx.hub.cfg().clock.timestamp();
@@ -863,6 +923,10 @@ async fn handle_computation_list(ctx: ToolCtx, a: ComputationListArgs) -> UaResu
         .hub
         .db()
         .read_async(move |conn| {
+            let scope = metric_scope_on_conn(conn, &cfg, &caller)?;
+            let att_scope = attestation_scope_from_metric_scope(&scope);
+            let org_id = att_scope.org_id.clone();
+            let defs = StoreDefinitionResolver::load_for_org(conn, &org_id)?;
             // Keyset-paginate org receipts in Rust and filter by caller visibility
             // (never filter by caller in SQL per `label_key_guard.rs`) until we collect
             // `limit` visible rows or exhaust the org's receipts.
@@ -882,8 +946,7 @@ async fn handle_computation_list(ctx: ToolCtx, a: ComputationListArgs) -> UaResu
                         continue;
                     }
                     let verdicts = list_verdicts(conn, &org_id, &rec.receipt_ulid)?;
-                    let eval =
-                        evaluate_receipt_attestation(&rec, &verdicts, eval_at, &BuiltinDefinitionResolver);
+                    let eval = evaluate_receipt_attestation(&rec, &verdicts, eval_at, &defs);
                     out.push(json!({
                         "computation_id": rec.computation_id,
                         "source_query_id": rec.source_query_id,
@@ -906,6 +969,7 @@ async fn handle_computation_list(ctx: ToolCtx, a: ComputationListArgs) -> UaResu
                         "warning": eval.warning,
                         "latest_verdict_id": eval.verdict_id,
                         "mismatch_code": eval.mismatch_code,
+                        "definition_lifecycle": eval.definition_lifecycle,
                     }));
                     if out.len() >= limit {
                         return Ok(out);
