@@ -2628,3 +2628,161 @@ async fn profile_definition_approval_page_renders_readable_diff_with_config_prof
     assert!(inbox_html.contains("+ tool: task_claim"), "{inbox_html}");
     assert!(inbox_html.contains("--- affected child profile: cfg-child"), "{inbox_html}");
 }
+
+/// `#3260`: on `/ui/tasks/{id}` in a non-default organization, dependency
+/// `created_by` renders the creator's human-readable name (including after an
+/// agent rename and for a person member) instead of the raw immutable
+/// `PrincipalId`, falling back to the raw id when no `principal_names` row
+/// exists.
+#[tokio::test]
+async fn non_default_org_task_detail_displays_resolved_dependency_creator_names() {
+    let mut cfg = common::config();
+    cfg.profiles.insert("operator".into(), "operator".into());
+    let hub = common::TestHub::new(cfg);
+    let cookie = hub.sign_in("operator").await;
+
+    let owner_uid: String = hub
+        .state
+        .hub
+        .db()
+        .read(|c| Ok(c.query_row("SELECT user_id FROM org_bootstrap", [], |r| r.get(0))?))
+        .unwrap();
+    let agent_id = ua_store::principals::mint_agent_id().to_string();
+    let orphan_id = ua_store::principals::mint_agent_id().to_string();
+    let owner_uid_seed = owner_uid.clone();
+    let agent_id_seed = agent_id.clone();
+    hub.state
+        .hub
+        .db()
+        .write(move |tx| {
+            let now = ua_core::time::now();
+            tx.execute(
+                "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at) \
+                 VALUES ('org', 'org-b', 'org-b', 'Org B', '[\"developer\",\"operator\"]', ?1)",
+                [&now],
+            )?;
+            tx.execute(
+                "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+                 VALUES ('org-b', ?1, 'orgb-owner', 'org_owner', 'system', ?2)",
+                rusqlite::params![owner_uid_seed, now],
+            )?;
+            tx.execute(
+                "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+                 VALUES ('org-b', 'orgb-builder', ?1, ?1, ?2)",
+                rusqlite::params![now, agent_id_seed],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let orgb_agent = Caller {
+        label: "orgb-builder".into(),
+        kind: ActorKind::Agent,
+        profile: Profile::Developer,
+        enforce_profile: true,
+        session_key: Some("orgb-s".into()),
+        transport: Transport::Mcp,
+        org_id: "org-b".into(),
+        principal_kind: Some(ua_core::PrincipalKind::Agent),
+        principal_id: Some(agent_id.clone()),
+    };
+    let orgb_owner = Caller {
+        label: "orgb-owner".into(),
+        kind: ActorKind::Person,
+        profile: Profile::Developer,
+        enforce_profile: true,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: "org-b".into(),
+        principal_kind: Some(ua_core::PrincipalKind::User),
+        principal_id: Some(owner_uid.clone()),
+    };
+
+    let prereq = call(&hub.state, &orgb_agent, "task_add", json!({ "title": "OrgB prereq" })).await.unwrap()
+        ["id"]
+        .as_i64()
+        .unwrap();
+    let middle = call(&hub.state, &orgb_agent, "task_add", json!({ "title": "OrgB middle" })).await.unwrap()
+        ["id"]
+        .as_i64()
+        .unwrap();
+    let downstream =
+        call(&hub.state, &orgb_agent, "task_add", json!({ "title": "OrgB downstream" })).await.unwrap()["id"]
+            .as_i64()
+            .unwrap();
+    let orphan_dep =
+        call(&hub.state, &orgb_agent, "task_add", json!({ "title": "OrgB orphan dep" })).await.unwrap()["id"]
+            .as_i64()
+            .unwrap();
+
+    call(
+        &hub.state,
+        &orgb_agent,
+        "dependency_add",
+        json!({ "task_id": middle, "depends_on_task_id": prereq }),
+    )
+    .await
+    .unwrap();
+    call(
+        &hub.state,
+        &orgb_owner,
+        "dependency_add",
+        json!({ "task_id": downstream, "depends_on_task_id": middle }),
+    )
+    .await
+    .unwrap();
+
+    // Rename orgb-builder -> orgb-builder-renamed and attach one edge with an
+    // unmapped principal id to confirm raw-id fallback on the task detail page.
+    let agent_id_rename = agent_id.clone();
+    let orphan_id_write = orphan_id.clone();
+    hub.state
+        .hub
+        .db()
+        .write(move |tx| {
+            ua_store::principal_ids::rename_agent(tx, "org-b", &agent_id_rename, "orgb-builder-renamed")?;
+            let mid_node: String = tx.query_row(
+                "SELECT id FROM graph_nodes WHERE org_id = 'org-b' AND kind = 'task' AND external_id = ?1",
+                [middle.to_string()],
+                |r| r.get(0),
+            )?;
+            let now = ua_core::time::now();
+            let orphan_node = format!("gn-ui-orphan-{orphan_dep}");
+            tx.execute(
+                "INSERT INTO graph_nodes (id, org_id, kind, external_id, visibility, asserted_by, \
+                 asserted_by_kind, source_kind, source_ref, created_at, updated_at) \
+                 VALUES (?1, 'org-b', 'task', ?2, 'org', 'system', 'system', 'event', 'test', ?3, ?3)",
+                rusqlite::params![orphan_node, orphan_dep.to_string(), now],
+            )?;
+            tx.execute(
+                "INSERT INTO graph_edges (id, org_id, src_id, dst_id, kind, assertion_scope, state, \
+                 weight, asserted_by, asserted_by_kind, asserted_at, source_kind, source_ref, \
+                 valid_from, meta_json) \
+                 VALUES ('ge-ui-orphan', 'org-b', ?1, ?2, 'depends_on', '', 'active', 1.0, ?3, 'agent', ?4, \
+                         'event', 'test', ?4, '{\"dependency_id\":998}')",
+                rusqlite::params![mid_node, orphan_node, orphan_id_write, now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let csrf = hub.csrf(&cookie).await;
+    let sw =
+        hub.send(common::form("/login/switch", &[("org", "org-b"), ("csrf", &csrf)], Some(&cookie))).await;
+    assert_eq!(sw.status(), StatusCode::OK);
+    let orgb_cookie = common::session_cookie(&sw).unwrap();
+
+    let resp = hub.send(common::get(&format!("/ui/tasks/{middle}"), Some(&orgb_cookie), None)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = common::text_body(resp).await;
+    assert!(html.contains("added by orgb-builder-renamed"), "expected renamed agent display: {html}");
+    assert!(html.contains(&format!("added by {orphan_id}")), "expected raw-id fallback: {html}");
+    assert!(!html.contains(&agent_id), "raw agent id must not appear when resolved: {html}");
+
+    // `downstream` waits on `middle` (added by person member `orgb-owner`).
+    let down_resp = hub.send(common::get(&format!("/ui/tasks/{downstream}"), Some(&orgb_cookie), None)).await;
+    assert_eq!(down_resp.status(), StatusCode::OK);
+    let down_html = common::text_body(down_resp).await;
+    assert!(down_html.contains("added by orgb-owner"), "expected member display: {down_html}");
+    assert!(!down_html.contains(&owner_uid), "raw user id must not appear when resolved: {down_html}");
+}

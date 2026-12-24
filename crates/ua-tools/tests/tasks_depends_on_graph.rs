@@ -1246,3 +1246,118 @@ async fn frontier_pages_keep_lineage_in_full_and_compact_on_both_stores() {
         assert_eq!(full["next_cursor"], compact["next_cursor"], "{org}");
     }
 }
+
+/// `#3260`: non-default organization dependency `created_by` resolves immutable
+/// principal ids (`AgentId`, `NodeId`, `UserId`) to human-readable names across
+/// `dependency_add` and `dependency_list` (including rename, forget + label
+/// reuse, and membership removal), preserves migrated `legacy_created_by`, and
+/// falls back safely to the raw id when no `principal_names` row exists.
+#[tokio::test]
+async fn non_default_org_dependency_created_by_resolves_principal_names_with_fallback() {
+    let h = H::new();
+    let org_b_agent = seed_verified_agent(h.hub.db(), "orgb-alpha", ORG_B);
+    let org_b_forgotten = seed_verified_agent(h.hub.db(), "orgb-ephemeral", ORG_B);
+    let org_b_node = seed_verified_node(h.hub.db(), "orgb-node-1", ORG_B);
+    let org_b_member = seed_verified_member(h.hub.db(), "orgb-person", ORG_B);
+
+    let t1 = h.ok(&org_b_agent, "task_add", json!({ "title": "Base" })).await["id"].as_i64().unwrap();
+    let t2 = h.ok(&org_b_agent, "task_add", json!({ "title": "By agent" })).await["id"].as_i64().unwrap();
+    let t3 = h.ok(&org_b_agent, "task_add", json!({ "title": "By forgotten" })).await["id"].as_i64().unwrap();
+    let t4 = h.ok(&org_b_agent, "task_add", json!({ "title": "By node" })).await["id"].as_i64().unwrap();
+    let t5 = h.ok(&org_b_agent, "task_add", json!({ "title": "By member" })).await["id"].as_i64().unwrap();
+    let t6 = h.ok(&org_b_agent, "task_add", json!({ "title": "Orphan id" })).await["id"].as_i64().unwrap();
+
+    // dependency_add immediately returns resolved display names, not raw principal ids.
+    let add_agent =
+        h.ok(&org_b_agent, "dependency_add", json!({ "task_id": t2, "depends_on_task_id": t1 })).await;
+    assert_eq!(add_agent["dependency"]["created_by"], "orgb-alpha");
+    let dep_agent_id = add_agent["dependency"]["id"].as_i64().unwrap();
+
+    let add_forgotten =
+        h.ok(&org_b_forgotten, "dependency_add", json!({ "task_id": t3, "depends_on_task_id": t1 })).await;
+    assert_eq!(add_forgotten["dependency"]["created_by"], "orgb-ephemeral");
+    let dep_forgotten_id = add_forgotten["dependency"]["id"].as_i64().unwrap();
+
+    let add_node =
+        h.ok(&org_b_node, "dependency_add", json!({ "task_id": t4, "depends_on_task_id": t1 })).await;
+    assert_eq!(add_node["dependency"]["created_by"], "orgb-node-1");
+    let dep_node_id = add_node["dependency"]["id"].as_i64().unwrap();
+
+    let add_member =
+        h.ok(&org_b_member, "dependency_add", json!({ "task_id": t5, "depends_on_task_id": t1 })).await;
+    assert_eq!(add_member["dependency"]["created_by"], "orgb-person");
+    let dep_member_id = add_member["dependency"]["id"].as_i64().unwrap();
+
+    // Rename orgb-alpha -> orgb-alpha-v2, forget orgb-ephemeral (and reuse its
+    // name on a fresh agent id), rename then remove orgb-person, and seed an
+    // edge whose asserted_by has no principal_names row in org-b.
+    let alpha_id = org_b_agent.principal_id.clone().unwrap();
+    let forgotten_id = org_b_forgotten.principal_id.clone().unwrap();
+    let member_id = org_b_member.principal_id.clone().unwrap();
+    let orphan_id = ua_store::principals::mint_agent_id().to_string();
+    let orphan_id_for_write = orphan_id.clone();
+    h.hub
+        .db()
+        .write(move |tx| {
+            ua_store::principal_ids::rename_agent(tx, ORG_B, &alpha_id, "orgb-alpha-v2")?;
+            tx.execute(
+                "DELETE FROM agents WHERE org_id = ?1 AND agent_id = ?2",
+                rusqlite::params![ORG_B, forgotten_id],
+            )?;
+            let new_holder = ua_store::principals::mint_agent_id().to_string();
+            let now = ua_core::time::now();
+            tx.execute(
+                "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+                 VALUES (?1, 'orgb-ephemeral', ?2, ?2, ?3)",
+                rusqlite::params![ORG_B, now, new_holder],
+            )?;
+            ua_store::people::rename_membership(tx, ORG_B, &member_id, "orgb-person-v2")?;
+            ua_store::people::delete_membership(tx, ORG_B, &member_id)?;
+
+            // Seed a task node and an edge pointing to an unknown principal id
+            // (bypassing graph write fence via direct SQL to simulate an
+            // orphaned principal_names timeline for the fallback test).
+            let src_node: String = tx.query_row(
+                "SELECT id FROM graph_nodes WHERE org_id = ?1 AND kind = 'task' AND external_id = ?2",
+                rusqlite::params![ORG_B, t1.to_string()],
+                |r| r.get(0),
+            )?;
+            let orphan_node = format!("gn-orphan-{t6}");
+            tx.execute(
+                "INSERT INTO graph_nodes (id, org_id, kind, external_id, visibility, asserted_by, \
+                 asserted_by_kind, source_kind, source_ref, created_at, updated_at) \
+                 VALUES (?1, ?2, 'task', ?3, 'org', 'system', 'system', 'event', 'test', ?4, ?4)",
+                rusqlite::params![orphan_node, ORG_B, t6.to_string(), now],
+            )?;
+            tx.execute(
+                "INSERT INTO graph_edges (id, org_id, src_id, dst_id, kind, assertion_scope, state, \
+                 weight, asserted_by, asserted_by_kind, asserted_at, source_kind, source_ref, \
+                 valid_from, meta_json) \
+                 VALUES ('ge-orphan', ?1, ?2, ?3, 'depends_on', '', 'active', 1.0, ?4, 'agent', ?5, \
+                         'event', 'test', ?5, '{\"dependency_id\":999}')",
+                rusqlite::params![ORG_B, orphan_node, src_node, orphan_id_for_write, now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let listed = h.ok(&org_b_agent, "dependency_list", json!({})).await;
+    let deps = listed["dependencies"].as_array().unwrap();
+    let created_by = |id: i64| -> String {
+        deps.iter()
+            .find(|d| d["id"].as_i64() == Some(id))
+            .unwrap_or_else(|| panic!("missing dep {id} in {deps:?}"))["created_by"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(created_by(dep_agent_id), "orgb-alpha-v2", "renamed agent shows current name");
+    assert_eq!(created_by(dep_forgotten_id), "orgb-ephemeral", "forgotten agent shows its last held name");
+    assert_eq!(created_by(dep_node_id), "orgb-node-1", "active node shows its name");
+    assert_eq!(
+        created_by(dep_member_id),
+        "orgb-person-v2",
+        "renamed then removed member shows its last held name"
+    );
+    assert_eq!(created_by(999), orphan_id, "missing principal_names row falls back to raw id");
+}
