@@ -403,6 +403,19 @@ fn normalize_sql(sql: &str) -> String {
     sql.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The two bookkeeping tables Litestream creates in every database it
+/// replicates, as [`normalize_sql`] returns their DDL.
+const LITESTREAM_TABLES: [(&str, &str); 2] = [
+    ("_litestream_seq", "CREATE TABLE _litestream_seq (id INTEGER PRIMARY KEY, seq INTEGER)"),
+    ("_litestream_lock", "CREATE TABLE _litestream_lock (id INTEGER)"),
+];
+
+/// Whether this is one of Litestream's own tables, by exact name and DDL. The
+/// caller still reports a trigger or index planted on one.
+fn is_litestream_table(obj_type: &str, name: &str, sql: &str) -> bool {
+    obj_type == "table" && LITESTREAM_TABLES.contains(&(name, sql))
+}
+
 type MasterObjectMap = BTreeMap<(String, String), (String, String, String)>;
 
 /// Read every table, view, index, and trigger from `sqlite_master`.
@@ -568,6 +581,9 @@ pub fn check_schema_compatibility<E: Into<Part> + Copy>(
             }
         } else {
             let name_collides = known_object_names.contains(name_lc);
+            if !name_collides && is_litestream_table(obj_type, orig_name, sql) {
+                continue;
+            }
             let tbl_is_known = known_table_names.contains(&tbl_name.to_ascii_lowercase());
             match obj_type.as_str() {
                 "table" | "view" => {
@@ -2489,6 +2505,42 @@ mod tests {
         assert_eq!(after.journal_mode.as_deref(), Some("wal"));
         assert!(after.ledger.as_ref().unwrap().ok);
         assert_eq!(after.ledger.as_ref().unwrap().checked, 7);
+    }
+
+    #[test]
+    fn litestream_tables_are_accepted_only_with_their_own_ddl() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_src_dir, src_path, db) = test_db();
+        let sql = |stmt: &str| {
+            db.write(|tx| {
+                tx.execute_batch(stmt)?;
+                Ok(())
+            })
+            .unwrap();
+        };
+        let check = || {
+            let conn = open_read_only(&src_path).unwrap();
+            check_schema_compatibility(&conn, &[LEDGER_SCHEMA, META_SCHEMA, EXTRA], &[]).unwrap()
+        };
+        // The statements Litestream 0.3 and 0.5 run.
+        sql("CREATE TABLE IF NOT EXISTS _litestream_seq (id INTEGER PRIMARY KEY, seq INTEGER);
+             CREATE TABLE IF NOT EXISTS _litestream_lock (id INTEGER);");
+        assert!(check().ok, "{:?}", check());
+
+        let copy = dir.path().join("copy.db");
+        backup_database(&src_path, &copy, false).unwrap();
+        let conn = open_read_only(&copy).unwrap();
+        let copied = check_schema_compatibility(&conn, &[LEDGER_SCHEMA, META_SCHEMA, EXTRA], &[]).unwrap();
+        assert!(copied.ok, "{copied:?}");
+
+        // A trigger on one of them is still refused.
+        sql("CREATE TRIGGER planted AFTER INSERT ON _litestream_seq BEGIN SELECT 1; END;");
+        assert_eq!(check().unexpected_triggers, ["planted on _litestream_seq"]);
+        sql("DROP TRIGGER planted;");
+
+        // So is a table that only borrows the name.
+        sql("DROP TABLE _litestream_lock; CREATE TABLE _litestream_lock (id INTEGER, extra TEXT);");
+        assert_eq!(check().unexpected_tables, ["table:_litestream_lock"]);
     }
 
     #[test]

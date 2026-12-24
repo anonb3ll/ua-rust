@@ -142,18 +142,22 @@ fn render_config_toml(
     out
 }
 
+/// Written with `concat!`, not `\` line continuations: a continuation strips the
+/// next line's leading spaces, which are the YAML nesting.
 fn starter_policy_yaml() -> &'static str {
-    "# Starter policy for ua-rust (see docs/policy.md).\n\
-version: 1\n\
-enabled: true\n\
-default_action: allow\n\
-\n\
-rules:\n\
-  - name: approve-task-delete\n\
-    type: tool\n\
-    tool: \"task_delete\"\n\
-    action: require_approval\n\
-    description: Deleting tasks requires human approval.\n"
+    concat!(
+        "# Starter policy for ua-rust (see docs/policy.md).\n",
+        "version: 1\n",
+        "enabled: true\n",
+        "default_action: allow\n",
+        "\n",
+        "rules:\n",
+        "  - name: approve-task-delete\n",
+        "    type: tool\n",
+        "    tool: \"task_delete\"\n",
+        "    action: require_approval\n",
+        "    description: Deleting tasks requires human approval.\n",
+    )
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -574,6 +578,19 @@ mod tests {
         run_inner(test_args(&home, None, true, false), None, None, false).unwrap();
         assert!(home.join("policy.yaml").is_file());
         assert!(home.join("config.toml").is_file());
+    }
+
+    /// v0.1.0 wrote the starter rule without its indentation. It still parsed,
+    /// as a rule with no type or tool, and refused every tool call.
+    #[test]
+    fn starter_policy_gates_only_task_delete() {
+        let policy = ua_tools::policy::parse_policy(starter_policy_yaml()).unwrap();
+        assert_eq!(policy.rules.len(), 1);
+        let rule = &policy.rules[0];
+        assert_eq!(rule.name, "approve-task-delete");
+        assert_eq!(rule.kind, ua_tools::policy::RuleKind::Tool);
+        assert_eq!(rule.tool, "task_delete");
+        assert_eq!(rule.action, ua_tools::policy::RuleAction::RequireApproval);
     }
 
     #[test]
