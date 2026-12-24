@@ -476,7 +476,7 @@ fn mem_available_percent() -> Option<(f64, u64, u64)> {
     };
     let total = field("MemTotal:")?;
     let avail = field("MemAvailable:")?;
-    (total > 0).then(|| (avail as f64 * 100.0 / total as f64, avail, total))
+    (total > 0).then_some((avail as f64 * 100.0 / total as f64, avail, total))
 }
 
 /// How old a kept full ledger verify ([`crate::Hub::record_ledger_verify`])
