@@ -2010,12 +2010,14 @@ async fn control_center_summary_cards_match_metric_registry_and_work_chips_exclu
         .unwrap();
     let _aid = park(&state, "Gate me").await;
 
-    // /ui/inbox pending chip matches `metric_query(approval_queue_pending)` = 1.
+    // /ui/inbox pending chip reflects the live `approval_pending` queue count (= 1)
+    // with no attestation strip when no computation exists yet.
     let inbox_html = body_text(send(&router, get("/ui/inbox", None)).await).await;
     assert!(
         inbox_html.contains(r#"<h2 id="pending-h">Pending approvals <span class="chip">1</span></h2>"#),
         "{inbox_html}"
     );
+    assert!(!inbox_html.contains("att-banner"), "{inbox_html}");
 
     // /ui/work unfiltered and filtered column chips match visible `task_list` cards
     // (excluding archived and parked tasks).
@@ -2053,6 +2055,339 @@ async fn control_center_summary_cards_match_metric_registry_and_work_chips_exclu
     let (auth_router, _auth_state) = app(cfg);
     let resp = send(&auth_router, get("/ui/inbox", Some("pub-tok-0001"))).await;
     assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn slice2_control_center_computation_attestation_badges_refusal_and_csrf_verify() {
+    let mut cfg = local_config();
+    cfg.profiles.insert("rev-1".into(), "reviewer".into());
+    cfg.agent_tokens = Some(SecretString::from("rev-1:rev-tok-0001".to_string()));
+    let (router, state) = app(cfg);
+    let op = local();
+
+    // Seed tasks + execute verified, stale, pending, and failed (tampered sentinel 99999) computations.
+    state.registry.call(&state.hub, &op, "task_add", json!({ "title": "T1" })).await.unwrap();
+    let v_exec = state
+        .registry
+        .call(&state.hub, &op, "computation_execute", json!({ "metric": "tasks_by_status" }))
+        .await
+        .unwrap();
+    let cid_verified = v_exec["computation_id"].as_str().unwrap().to_string();
+
+    // Execute a verified receipt with an old `as_of` (> 90 days before now) so
+    // BuiltinDefinitionResolver legitimately classifies it as `stale` without mutating SQLite.
+    let _s_exec = state
+        .registry
+        .call(
+            &state.hub,
+            &op,
+            "computation_execute",
+            json!({ "metric": "approval_queue_pending", "as_of": "2020-01-01T00:00:00+00:00" }),
+        )
+        .await
+        .unwrap();
+
+    let p_exec = state
+        .registry
+        .call(&state.hub, &op, "computation_execute", json!({ "metric": "tasks_by_status", "verify": false }))
+        .await
+        .unwrap();
+    let cid_pending = p_exec["computation_id"].as_str().unwrap().to_string();
+
+    let f_exec = state
+        .registry
+        .call(
+            &state.hub,
+            &op,
+            "computation_execute",
+            json!({ "metric": "approval_queue_pending", "verify": false }),
+        )
+        .await
+        .unwrap();
+    let cid_failed = f_exec["computation_id"].as_str().unwrap().to_string();
+    state
+        .hub
+        .db()
+        .write_async({
+            let cid_failed = cid_failed.clone();
+            move |tx| {
+                tx.execute(
+                    "UPDATE computation_receipts SET result_json = '[{\"dimensions\":{},\"value\":99999}]' \
+                     WHERE computation_id = ?1",
+                    [cid_failed],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+    let f_verdict = state
+        .registry
+        .call(&state.hub, &op, "computation_verify", json!({ "computation_id": cid_failed }))
+        .await
+        .unwrap();
+    assert_eq!(f_verdict["status"], json!("failed"));
+
+    // Save a memory note citing the verified computation so /ui/memory/{id} renders the link.
+    let note = state
+        .registry
+        .call(
+            &state.hub,
+            &op,
+            "memory_save",
+            json!({
+                "title": "Metric note",
+                "content": "See computation.",
+                "evidence": [format!("computation:{cid_verified}")],
+            }),
+        )
+        .await
+        .unwrap();
+    let note_id = note["id"].as_str().unwrap().to_string();
+
+    let csrf_tok = csrf_cookie(&router, None).await;
+
+    // 1. /ui/computations renders all 4 states cleanly and NEVER renders tampered sentinel 99999.
+    let resp = send(&router, get("/ui/computations", None)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_text(resp).await;
+    assert!(body.contains(&format!("/ui/computations/{cid_verified}")), "{body}");
+    assert!(body.contains("Attested"), "{body}");
+    assert!(body.contains("Stale definition"), "{body}");
+    assert!(body.contains("Not yet attested"), "{body}");
+    assert!(body.contains("Attestation failed (tampered_receipt)"), "{body}");
+    assert!(!body.contains("99999"), "failed tampered value must NEVER appear in /ui/computations: {body}");
+
+    // 2. /ui/computations/{failed} refuses value and never leaks sentinel or result_salt.
+    let f_resp = send(&router, get(&format!("/ui/computations/{cid_failed}"), None)).await;
+    assert_eq!(f_resp.status(), StatusCode::OK);
+    let f_body = body_text(f_resp).await;
+    assert!(f_body.contains("Attestation failed (tampered_receipt)"), "{f_body}");
+    assert!(!f_body.contains("99999"), "failed detail page must not render tampered value: {f_body}");
+    assert!(!f_body.contains("result_salt"), "detail page must never leak result_salt: {f_body}");
+
+    // 3. Unknown computation -> 404.
+    let miss = send(&router, get("/ui/computations/01MISSING000000000000000000", None)).await;
+    assert_eq!(miss.status(), StatusCode::NOT_FOUND);
+
+    // 4. /ui/memory/{id} renders clickable computation link.
+    let m_body = body_text(send(&router, get(&format!("/ui/memory/{note_id}"), None)).await).await;
+    assert!(m_body.contains(&format!("/ui/computations/{cid_verified}")), "{m_body}");
+
+    // 5. /ui/inbox shows attestation failure banner for latest approval_queue_pending computation.
+    let inbox_body = body_text(send(&router, get("/ui/inbox", None)).await).await;
+    assert!(inbox_body.contains("Attestation failed (tampered_receipt)"), "{inbox_body}");
+
+    // 6. Reviewer profile does not see Verify now button; POST /verify enforces CSRF and succeeds with token.
+    let mut rev_cfg = config();
+    rev_cfg.enforce_auth = true;
+    rev_cfg.profiles.insert("rev-1".into(), "reviewer".into());
+    rev_cfg.agent_tokens = Some(SecretString::from("rev-1:rev-tok-0001".to_string()));
+    let (rev_router, _) = app(rev_cfg);
+    let rev_body = body_text(send(&rev_router, get("/ui/computations", Some("rev-tok-0001"))).await).await;
+    assert!(!rev_body.contains("Verify now"), "reviewer must not be shown Verify now button");
+
+    let no_csrf = send(
+        &router,
+        form(
+            &format!("/ui/computations/{cid_pending}/verify"),
+            None,
+            Some(&csrf_tok),
+            None,
+            "return_to=/ui/computations",
+        ),
+    )
+    .await;
+    assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+    let ok_verify = send(
+        &router,
+        form(
+            &format!("/ui/computations/{cid_pending}/verify"),
+            None,
+            Some(&csrf_tok),
+            None,
+            &format!("_csrf={csrf_tok}&return_to=/ui/computations/{cid_pending}"),
+        ),
+    )
+    .await;
+    assert_eq!(ok_verify.status(), StatusCode::SEE_OTHER);
+    let loc = ok_verify.headers().get(header::LOCATION).unwrap().to_str().unwrap();
+    assert!(loc.contains("flash=computation_verified"), "got location {loc}");
+
+    let verified_after =
+        body_text(send(&router, get(&format!("/ui/computations/{cid_pending}"), None)).await).await;
+    assert!(verified_after.contains(r#"<span class="chip ok">Attested</span>"#), "{verified_after}");
+}
+
+#[tokio::test]
+async fn slice2_inbox_headline_display_gates_and_post_verify_tamper() {
+    let mut cfg = local_config();
+    cfg.approval_tools = vec!["task_add".into()];
+    cfg.human_identities = vec!["operator".into()];
+    let (router, state) = app(cfg);
+    let op = local();
+    let human = Caller {
+        label: "operator".into(),
+        kind: ua_core::ActorKind::Human,
+        profile: ua_core::Profile::Operator,
+        enforce_profile: true,
+        session_key: None,
+        transport: ua_core::identity::Transport::Ui,
+        org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+
+    let pending_heading = |html: &str| -> String {
+        let start = html.find(r#"<h2 id="pending-h">"#).expect("pending-h heading");
+        let rest = &html[start..];
+        let end = rest.find("</h2>").expect("closing h2") + 5;
+        rest[..end].to_string()
+    };
+
+    // Seed a NONZERO live pending approval count (3 parked approvals).
+    let a1 = park(&state, "Inbox gate one").await;
+    let _a2 = park(&state, "Inbox gate two").await;
+    let _a3 = park(&state, "Inbox gate three").await;
+
+    // 1. No receipt yet: heading shows live count (`3`), NO receipt strip rendered.
+    let html_none = body_text(send(&router, get("/ui/inbox", None)).await).await;
+    assert_eq!(
+        pending_heading(&html_none),
+        r#"<h2 id="pending-h">Pending approvals <span class="chip">3</span></h2>"#
+    );
+    assert!(!html_none.contains("att-banner"), "no receipt means no strip: {html_none}");
+
+    // 2. Pending (unverified) receipt with a sentinel value (`42424`) distinct from live count `3`:
+    //    heading still shows live `3`, strip shows Unattested + Verify now, and NEVER renders `42424`.
+    let p_exec = state
+        .registry
+        .call(
+            &state.hub,
+            &op,
+            "computation_execute",
+            json!({ "metric": "approval_queue_pending", "verify": false }),
+        )
+        .await
+        .unwrap();
+    let cid_pending = p_exec["computation_id"].as_str().unwrap().to_string();
+    state
+        .hub
+        .db()
+        .write_async({
+            let cid = cid_pending.clone();
+            move |tx| {
+                tx.execute(
+                    "UPDATE computation_receipts SET result_json = '[{\"dimensions\":{},\"value\":42424}]' \
+                     WHERE computation_id = ?1",
+                    [cid],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+    let html_pending = body_text(send(&router, get("/ui/inbox", None)).await).await;
+    assert_eq!(
+        pending_heading(&html_pending),
+        r#"<h2 id="pending-h">Pending approvals <span class="chip">3</span></h2>"#
+    );
+    assert!(html_pending.contains("Unattested") && html_pending.contains("Verify now"), "{html_pending}");
+    assert!(!html_pending.contains("42424"), "pending receipt must withhold its value: {html_pending}");
+
+    // 3. Verified receipt at live count = 3, THEN resolve one approval so live count becomes 2:
+    //    heading updates immediately to `2`, while the separate verified receipt strip still shows
+    //    its own attested snapshot value (`3`) and `as_of`.
+    let v_exec = state
+        .registry
+        .call(&state.hub, &op, "computation_execute", json!({ "metric": "approval_queue_pending" }))
+        .await
+        .unwrap();
+    let cid_verified = v_exec["computation_id"].as_str().unwrap().to_string();
+    state
+        .registry
+        .call(&state.hub, &human, "approval_resolve", json!({ "id": a1, "decision": "deny" }))
+        .await
+        .unwrap();
+    let html_verified = body_text(send(&router, get("/ui/inbox", None)).await).await;
+    assert_eq!(
+        pending_heading(&html_verified),
+        r#"<h2 id="pending-h">Pending approvals <span class="chip">2</span></h2>"#
+    );
+    assert!(html_verified.contains(&format!("/ui/computations/{cid_verified}")), "{html_verified}");
+    assert!(
+        html_verified.contains("<code>approval_queue_pending</code>: <strong>3</strong>"),
+        "verified receipt strip must show its attested snapshot value (3): {html_verified}"
+    );
+
+    // 4. Stale receipt (executed with `as_of` > 90 days ago, verified without SQLite mutation):
+    //    strip renders `Stale definition` + dimmed value, heading stays live `2`.
+    let _stale_exec = state
+        .registry
+        .call(
+            &state.hub,
+            &op,
+            "computation_execute",
+            json!({ "metric": "approval_queue_pending", "as_of": "2020-01-01T00:00:00+00:00" }),
+        )
+        .await
+        .unwrap();
+    let html_stale = body_text(send(&router, get("/ui/inbox", None)).await).await;
+    assert_eq!(
+        pending_heading(&html_stale),
+        r#"<h2 id="pending-h">Pending approvals <span class="chip">2</span></h2>"#
+    );
+    assert!(
+        html_stale.contains("Stale definition")
+            && html_stale
+                .contains(r#"<span class="att-dimmed"><code>approval_queue_pending</code>: <strong>"#),
+        "{html_stale}"
+    );
+
+    // 5. Post-verify tamper (mutating `result_json` AFTER a verified verdict without re-verifying):
+    //    /ui/inbox strip, /ui/computations, and /ui/computations/{id} all fail closed as
+    //    `tampered_receipt` and NEVER render sentinel `88888`, while /ui/inbox heading stays live `2`.
+    let t_exec = state
+        .registry
+        .call(&state.hub, &op, "computation_execute", json!({ "metric": "approval_queue_pending" }))
+        .await
+        .unwrap();
+    let cid_tampered = t_exec["computation_id"].as_str().unwrap().to_string();
+    state
+        .hub
+        .db()
+        .write_async({
+            let cid = cid_tampered.clone();
+            move |tx| {
+                tx.execute(
+                    "UPDATE computation_receipts SET result_json = '[{\"dimensions\":{},\"value\":88888}]' \
+                     WHERE computation_id = ?1",
+                    [cid],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    let html_tampered_inbox = body_text(send(&router, get("/ui/inbox", None)).await).await;
+    assert_eq!(
+        pending_heading(&html_tampered_inbox),
+        r#"<h2 id="pending-h">Pending approvals <span class="chip">2</span></h2>"#
+    );
+    assert!(html_tampered_inbox.contains("Attestation failed (tampered_receipt)"), "{html_tampered_inbox}");
+    assert!(html_tampered_inbox.contains("failed figure withheld"), "{html_tampered_inbox}");
+    assert!(!html_tampered_inbox.contains("88888"), "tampered value leaked on /ui/inbox");
+
+    let html_tampered_list = body_text(send(&router, get("/ui/computations", None)).await).await;
+    assert!(html_tampered_list.contains("Attestation failed (tampered_receipt)"), "{html_tampered_list}");
+    assert!(!html_tampered_list.contains("88888"), "tampered value leaked on /ui/computations");
+
+    let html_tampered_detail =
+        body_text(send(&router, get(&format!("/ui/computations/{cid_tampered}"), None)).await).await;
+    assert!(html_tampered_detail.contains("Attestation failed (tampered_receipt)"), "{html_tampered_detail}");
+    assert!(!html_tampered_detail.contains("88888"), "tampered value leaked on /ui/computations/{{id}}");
 }
 
 #[tokio::test]

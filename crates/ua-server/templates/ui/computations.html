@@ -1,0 +1,70 @@
+{% extends "ui/base.html" %}
+{% block content %}
+<h1>Attested computations</h1>
+<p class="muted">Governed metric executions and deterministic attestation verdicts. Values are shown only when attested; failed computations refuse to display figures.</p>
+
+<form class="inline" method="get" action="/ui/computations">
+  <label>Metric <input type="text" name="metric" value="{{ metric_filter }}" placeholder="e.g. tasks_by_status" maxlength="100"></label>
+  <button type="submit">Filter</button>
+  {% if !metric_filter.is_empty() %}<a href="/ui/computations">Clear</a>{% endif %}
+</form>
+
+{% match cards %}
+{% when Err(e) %}
+<p class="error" role="alert">{{ e }}</p>
+{% when Ok(list) %}
+{% if list.is_empty() %}
+<p class="muted">No computations recorded yet.</p>
+{% else %}
+<div class="grid2">
+{% for c in list %}
+<article class="panel" id="comp-{{ c.id }}" aria-labelledby="comp-{{ c.id }}-h">
+  <h2 id="comp-{{ c.id }}-h"><a href="/ui/computations/{{ c.id }}"><code>{{ c.metric }}</code></a></h2>
+  {% if c.status == "verified" %}
+  <p class="att-banner att-verified">
+    <a class="chip ok" href="/ui/computations/{{ c.id }}">Attested</a>
+    <span class="mono">{{ c.short_version }}</span> · <time>{{ c.as_of }}</time>
+  </p>
+  <p class="att-value"><strong>{{ c.headline_value }}</strong></p>
+  {% else if c.status == "stale" %}
+  <p class="att-banner att-stale" role="status">
+    <a class="chip warn" href="/ui/computations/{{ c.id }}">Stale definition</a>
+    {% if !c.stale_after.is_empty() %}past <time>{{ c.stale_after }}</time>{% endif %}
+  </p>
+  {% if !c.warning.is_empty() %}<p class="muted">{{ c.warning }}</p>{% endif %}
+  <p class="att-value att-dimmed"><strong>{{ c.headline_value }}</strong> <span class="muted">(stale — re-verify before acting)</span></p>
+  {% if can_verify %}
+  <form class="inline" method="post" action="/ui/computations/{{ c.id }}/verify">
+    <input type="hidden" name="_csrf" value="{{ page.csrf }}">
+    <input type="hidden" name="return_to" value="/ui/computations">
+    <button type="submit">Verify now</button>
+  </form>
+  {% endif %}
+  {% else if c.status == "pending" %}
+  <p class="att-banner att-pending" role="status">
+    <span class="chip warn">Unattested</span>
+    <span class="att-dimmed">Not yet attested</span>
+  </p>
+  {% if can_verify %}
+  <form class="inline" method="post" action="/ui/computations/{{ c.id }}/verify">
+    <input type="hidden" name="_csrf" value="{{ page.csrf }}">
+    <input type="hidden" name="return_to" value="/ui/computations">
+    <button class="primary" type="submit">Verify now</button>
+  </form>
+  {% endif %}
+  {% else %}
+  <p class="att-banner att-failed" role="alert">
+    <span class="chip bad">Attestation failed{% if !c.mismatch_code.is_empty() %} ({{ c.mismatch_code }}){% endif %}</span>
+    Value withheld because attestation failed.
+  </p>
+  <p class="muted mono">receipt {{ c.receipt_ulid }}{% if !c.verdict_id.is_empty() %} · verdict {{ c.verdict_id }}{% endif %}</p>
+  {% endif %}
+  <p class="muted">
+    <span class="mono">{{ c.id }}</span> · {{ c.scope_mode }}{% if !c.point_in_time.is_empty() %} · {{ c.point_in_time }}{% endif %}
+  </p>
+</article>
+{% endfor %}
+</div>
+{% endif %}
+{% endmatch %}
+{% endblock %}

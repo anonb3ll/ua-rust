@@ -83,12 +83,19 @@ pub async fn search(ui: Ui, Query(sq): Query<SearchQuery>) -> MemoryPage {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct EvidenceLink {
+    pub raw: String,
+    pub computation_id: Option<String>,
+}
+
 #[derive(Template, WebTemplate)]
 #[template(path = "ui/memory_note.html")]
 pub struct NotePage {
     pub page: PageCtx,
     pub note: NoteRow,
     pub content: String,
+    pub evidence: Vec<EvidenceLink>,
     pub revision: String,
     pub created_at: String,
     pub superseded_by: String,
@@ -116,9 +123,18 @@ pub async fn note(ui: Ui, Path(id): Path<String>) -> Response {
         author: text(&v, "author"),
         updated_at: text(&v, "updated_at"),
     };
+    let evidence = list(&v, "evidence")
+        .iter()
+        .filter_map(|e| e.as_str())
+        .map(|raw| EvidenceLink {
+            computation_id: raw.strip_prefix("computation:").map(str::to_string),
+            raw: raw.to_string(),
+        })
+        .collect();
     let page = NotePage {
         page: ui.page("memory", note.title.clone(), None),
         content: text(&v, "content"),
+        evidence,
         revision: text(&v, "revision"),
         created_at: text(&v, "created_at"),
         superseded_by: text(&v, "superseded_by"),

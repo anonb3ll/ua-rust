@@ -74,7 +74,7 @@ pub struct ResolvedDefinition {
 }
 
 impl ResolvedDefinition {
-    fn effective_stale_after(&self) -> Option<Timestamp> {
+    pub fn effective_stale_after(&self) -> Option<Timestamp> {
         if let Some(ts) = self.stale_after {
             return Some(ts);
         }

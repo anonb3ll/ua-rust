@@ -16,6 +16,7 @@
 pub mod csrf;
 
 mod activity;
+mod computations;
 mod coord;
 mod costs;
 mod inbox;
@@ -79,6 +80,9 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/kg/review/merges", post(kg::review_merge))
         .route("/ui/kg/review/ontology/publish", post(kg::publish_ontology))
         .route("/ui/kg/graph", get(kg::graph))
+        .route("/ui/computations", get(computations::index))
+        .route("/ui/computations/{id}", get(computations::detail))
+        .route("/ui/computations/{id}/verify", post(computations::verify))
         .route("/ui/activity", get(activity::page))
         .route("/ui/activity/stream", get(activity::stream))
         .nest("/ui/static", assets)
@@ -219,6 +223,8 @@ fn flash_text(code: &str, approval: Option<i64>) -> Option<String> {
         "kg_fact_rejected" => "Proposed fact rejected.",
         "kg_entity_merged" => "Entities merged.",
         "kg_ontology_published" => "Draft ontology definition published.",
+        "computation_verified" => "Computation attested: verdict verified.",
+        "computation_failed" => "Computation attestation failed; value withheld.",
         "parked" => {
             return Some(match approval {
                 Some(id) => {
