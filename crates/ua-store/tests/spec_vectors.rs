@@ -41,6 +41,11 @@ const EXTENDED_FIRST: &[(&str, &str)] = &[
     // The egress rule refuses any row in clear whose payload is not strict
     // JSON (it must be a stub) before receipts are checked.
     ("resolved-payload-not-json", "forbidden_private_content"),
+    // The reference verifier's extended computation check reports
+    // `computation_definition_mismatch` when an unavailable definition entry
+    // retains `published_by_pair`, whereas core `ua-verify` reports
+    // `invalid_computation_definitions`.
+    ("v3-unavailable-published-by-pair", "computation_definition_mismatch"),
 ];
 
 #[test]
