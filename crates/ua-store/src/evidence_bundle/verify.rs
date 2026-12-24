@@ -1669,15 +1669,17 @@ pub fn verify_bundle_dir_with_limits(
             match parse_strict_json_bytes(bytes) {
                 Ok(v) => vec![v],
                 Err(e) => {
-                    let code = if rel == COMPUTATION_DEFINITIONS_FILE {
-                        "invalid_computation_definitions"
-                    } else {
-                        "invalid_bundle_json"
-                    };
                     verdict.integrity =
                         ClaimReport::new(ClaimStatus::Refused, format!("{rel} is not strict JSON"));
+                    if rel == COMPUTATION_DEFINITIONS_FILE {
+                        return Ok(verdict.refuse(
+                            "invalid_computation_definitions",
+                            format!("{rel} is not strict JSON: {e}"),
+                            Some(json!({ "file": rel })),
+                        ));
+                    }
                     return Ok(verdict.refuse(
-                        code,
+                        "invalid_bundle_json",
                         format!("{rel} is not strict JSON: {e}"),
                         Some(json!({ "file": rel })),
                     ));

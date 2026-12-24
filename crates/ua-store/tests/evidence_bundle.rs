@@ -10267,6 +10267,7 @@ const ROWS_REGION_REFUSALS: &[(&str, usize)] = &[
     ("hash_v_downgrade", 1),
     ("invalid_artifacts_index", 1),
     ("invalid_bundle_json", 2),
+    ("invalid_computation_definitions", 1),
     ("invalid_event_json", 1),
     ("invalid_evidence_rows", 1),
     ("invalid_org_id", 1),
