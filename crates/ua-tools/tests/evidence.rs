@@ -1686,7 +1686,7 @@ async fn evidence_bundle_export_authority_scoping_and_pure_read() {
         ),
     ] {
         let out = call(&reg, &hub, who, "evidence_bundle_export", json!({ "key_id": "test-key" })).await;
-        assert_eq!(out["format"], "ua.evidence.bundle.v2", "{name}");
+        assert_eq!(out["format"], "ua.evidence.bundle.v3", "{name}");
         assert_eq!(out["class"], "org", "{name}");
         assert_eq!(out["org_id"], want_org, "{name}");
         let files = out["files"].as_object().unwrap();

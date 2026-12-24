@@ -2746,7 +2746,7 @@ async fn verify_independently(s: &Scenario, card: &mut Card, cx: &Ctx) {
         .ok(&s.auditor(), "evidence_bundle_export", json!({ "key_id": TEST_KEY_ID }))
         .await
         .unwrap_or_else(|e| panic!("scenario setup failed: {e}"));
-    assert_eq!(exported["format"], "ua.evidence.bundle.v2", "{exported}");
+    assert_eq!(exported["format"], "ua.evidence.bundle.v3", "{exported}");
     assert_eq!(exported["class"], "org", "{exported}");
     assert_eq!(exported["org_id"], s.org.as_str(), "{exported}");
     let files = exported["files"].as_object().expect("evidence_bundle_export must return files map");

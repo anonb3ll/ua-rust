@@ -147,6 +147,14 @@ fn remanifest_and_resign(bundle_dir: &Path, sk: &SigningKey, resign_checkpoint: 
     manifest.counts.artifacts = arts.len() as u64;
     let rows_text = std::fs::read_to_string(bundle_dir.join("evidence/rows.jsonl")).unwrap();
     manifest.counts.evidence_rows = rows_text.lines().filter(|l| !l.trim().is_empty()).count() as u64;
+    if manifest.format == ua_store::evidence_bundle::BUNDLE_FORMAT_V3 {
+        let defs_path = bundle_dir.join(ua_store::evidence_bundle::COMPUTATION_DEFINITIONS_FILE);
+        if defs_path.exists() {
+            let defs: Vec<ua_store::evidence_bundle::ComputationDefinitionRecord> =
+                serde_json::from_slice(&std::fs::read(&defs_path).unwrap()).unwrap();
+            manifest.counts.computation_definitions = Some(defs.len() as u64);
+        }
+    }
 
     // Refresh files map (keeping all existing listed files plus any approvals/*.json on disk).
     let mut new_files = BTreeMap::new();
@@ -3367,10 +3375,10 @@ fn check_seven_is_not_applicable_without_an_approve() {
 // --- #2889: receipts carry the principal pairs ----------------------------------------------------
 
 use ua_store::evidence_bundle::{
-    BUNDLE_FORMAT, BUNDLE_FORMAT_V1, BUNDLE_FORMAT_V2, REQUESTED_ID_BY_APPROVAL_ID, REQUESTED_ID_BY_REF_ID,
-    REQUESTER_PAIR_SOURCE_BUNDLE, REQUESTER_PAIR_SOURCE_LEDGER, REQUESTER_PAIR_UNAVAILABLE,
-    RESOLVER_IS_REQUESTER_BY_LABEL, RESOLVER_IS_REQUESTER_BY_PAIR, RESOLVER_IS_REQUESTER_BY_SNAPSHOT,
-    ReceiptPair, ReceiptPairRef,
+    BUNDLE_FORMAT, BUNDLE_FORMAT_V1, BUNDLE_FORMAT_V3, COMPUTATION_DEFINITIONS_FILE,
+    REQUESTED_ID_BY_APPROVAL_ID, REQUESTED_ID_BY_REF_ID, REQUESTER_PAIR_SOURCE_BUNDLE,
+    REQUESTER_PAIR_SOURCE_LEDGER, REQUESTER_PAIR_UNAVAILABLE, RESOLVER_IS_REQUESTER_BY_LABEL,
+    RESOLVER_IS_REQUESTER_BY_PAIR, RESOLVER_IS_REQUESTER_BY_SNAPSHOT, ReceiptPair, ReceiptPairRef,
 };
 
 /// #2889: a hub bundle with one withdrawal (`deny`) of approval 10, written as
@@ -3474,8 +3482,8 @@ fn a_renamed_agents_withdrawal_is_exported_as_the_agents_and_verifies() {
     );
     assert!(v.ok, "{v:?}");
     let manifest: BundleManifest = read_json(&dir.join("manifest.json"));
-    assert_eq!(manifest.format, BUNDLE_FORMAT_V2);
-    assert_eq!(BUNDLE_FORMAT, BUNDLE_FORMAT_V2);
+    assert_eq!(manifest.format, BUNDLE_FORMAT_V3);
+    assert_eq!(BUNDLE_FORMAT, BUNDLE_FORMAT_V3);
     assert_eq!(r.requester.label, "builder-1");
     assert_eq!(r.resolver.label, "builder-9");
     assert_eq!(r.requester_pair, pair("agent", AGENT_X));
@@ -3606,6 +3614,9 @@ fn a_pre_upgrade_v1_bundle_verifies_by_its_labels() {
         let mp = dir.join("manifest.json");
         let mut m: BundleManifest = read_json(&mp);
         m.format = BUNDLE_FORMAT_V1.into();
+        m.counts.computation_definitions = None;
+        m.files.remove(COMPUTATION_DEFINITIONS_FILE);
+        let _ = std::fs::remove_file(dir.join(COMPUTATION_DEFINITIONS_FILE));
         write_json(&mp, &m);
         remanifest_and_resign(dir, &sk, false);
     };
@@ -5575,6 +5586,7 @@ fn verification_is_linear_on_large_unsigned_bundles() {
             policy_revisions: 0,
             artifacts: n as u64,
             withheld_total: 0,
+            computation_definitions: None,
         },
         files,
         digest: String::new(),
@@ -6151,6 +6163,7 @@ fn synthetic_hub_bundle(
             policy_revisions: policies.len() as u64,
             artifacts: artifacts.len() as u64,
             withheld_total: 0,
+            computation_definitions: None,
         },
         files,
         digest: String::new(),
@@ -10283,6 +10296,7 @@ const ROW_CHECKS: &[&str] = &[
     "refuse_receipt",
     "refuse_trace",
     "verify_artifact_traces",
+    "verify_computations",
     "verify_evidence_rows",
     "verify_hub_chain",
     "verify_org_chain",

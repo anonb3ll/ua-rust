@@ -46,8 +46,16 @@ pub const MAX_SAMPLE_CITATIONS: usize = 10;
 /// Built-in pack identifiers.
 pub const BUILTIN_PACK_IDS: &[&str] = &["soc2-cc6-cc7-cc8", "eu-ai-act-art12", "iso-42001"];
 
-const VALID_CLAIMS: &[&str] =
-    &["integrity", "authorship", "completeness", "separation_of_duties", "approvals", "artifacts", "anchor"];
+const VALID_CLAIMS: &[&str] = &[
+    "integrity",
+    "authorship",
+    "completeness",
+    "separation_of_duties",
+    "approvals",
+    "artifacts",
+    "anchor",
+    "computations",
+];
 
 static BUILTIN_PACKS_CACHE: OnceLock<Vec<CompliancePack>> = OnceLock::new();
 
@@ -775,6 +783,7 @@ fn claim_from_verdict(v: &BundleVerdict, name: &str) -> Option<ClaimSummary> {
         "approvals" => &v.approvals,
         "artifacts" => &v.artifacts,
         "anchor" => &v.anchor,
+        "computations" => &v.computations,
         _ => return None,
     };
     Some(ClaimSummary { claim: name.to_string(), status: report.status, basis: report.basis.clone() })
