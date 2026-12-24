@@ -1305,6 +1305,7 @@ async fn slice3a_store_definition_resolver_lifecycle_and_attested_cost_events() 
                 "measure": { "agg": "count" },
                 "dimensions": ["tool", "outcome", "started_at"],
                 "default_time_dimension": "started_at",
+                "base_filters": [{ "column": "tool", "op": "eq", "operand": "task_list" }],
                 "stale_after": "2027-06-01T00:00:00Z"
             }),
         )
@@ -1358,6 +1359,7 @@ async fn slice3a_store_definition_resolver_lifecycle_and_attested_cost_events() 
                 "measure": { "agg": "count" },
                 "dimensions": ["tool", "started_at"],
                 "default_time_dimension": "started_at",
+                "base_filters": [{ "column": "tool", "op": "eq", "operand": "task_list" }],
                 "stale_after": "2027-06-01T00:00:00Z"
             }),
         )
@@ -1388,6 +1390,7 @@ async fn slice3a_store_definition_resolver_lifecycle_and_attested_cost_events() 
     let v2_exec =
         reg.call(&hub, &op, "computation_execute", json!({ "metric": "custom_calls_ok" })).await.unwrap();
     assert_eq!(v2_exec["attestation_status"], json!("verified"), "{v2_exec}");
+    assert_eq!(v2_exec["rows"][0]["value"], json!(3), "{v2_exec}");
     let v2_cid = v2_exec["computation_id"].as_str().unwrap().to_string();
     reg.call(&hub, &op, "metric_retire", json!({ "id": v2_id })).await.unwrap();
 
