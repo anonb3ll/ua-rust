@@ -113,7 +113,7 @@ At load time (Slice 1) and on commit/load (Slice 2), every `ProfileDef` compiles
    - Applying `deny_tools` always wins over `allow_tools` (subtraction runs last).
    - If `constraints.read_only_only == true`, any effective tool with `ToolDef::read_only == false` causes validation to fail closed rather than silently stripping it (explicit errors prevent misconfiguration).
 3. **Consolidated-tool action alignment:**
-   - Every key in `allow_actions` must name a consolidated manager tool present in the profile's effective tool set; every listed action must be valid for that tool.
+   - Every key in `allow_actions` must name a consolidated manager tool present in the profile's effective tool set (or admitted by the profile as a compiled-out feature tool in a lean build, in which case every listed action is still validated and then ignored without exposing the manager); every listed action must be valid for that tool.
    - `allows_routed(standalone)` checks whether `standalone` is in the profile's effective tool set **or** is the standalone target of an allowed `(manager_tool, action)` pair (generalizing `Profile::allows_routed` cleanly without hardcoded profile checks).
 4. **Tool-universe validation:** Every tool name in `allow_tools` and `deny_tools` must exist in `builtin_registry() ∪ compiled_out_tools()`. Unknown names return a typed validation error naming the profile and unknown tool(s).
 5. **Non-default organization upper bound (commit-time and resolution-time):**
