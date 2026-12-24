@@ -1811,9 +1811,9 @@ async fn evidence_bundle_export_authority_scoping_and_pure_read() {
     }
 }
 
-/// `#3257` item 4: batched `tool_call_windows` keeps per-record counts exact
-/// across multiple tasks with distinct windows, overlapping participants,
-/// errors, paged rows (`page != 0` excluded), and cross-org rows excluded.
+/// `#3257`: `tool_call_window` keeps per-record counts exact across multiple
+/// tasks with distinct windows, overlapping participants, errors, paged rows
+/// (`page != 0` excluded), and cross-org rows excluded.
 #[tokio::test]
 async fn evidence_tool_call_windows_match_distinct_windows_and_overlapping_callers() {
     let hub = hub();

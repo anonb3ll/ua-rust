@@ -232,103 +232,61 @@ fn grouped(
     Ok(out)
 }
 
-struct ToolCallWindowSpec<'a> {
-    callers: &'a BTreeSet<String>,
-    since: &'a str,
-    until: &'a str,
-}
-
-/// Governed-call counts for a batch of task windows in ONE SQLite query, in the
-/// reader's organization only (another organization's calls never count,
-/// whatever their caller label). A mail-unrestricted reader counts every
+/// Governed-call counts for `callers` in the window, in the reader's
+/// organization only (another organization's calls never count, whatever
+/// their caller label). A mail-unrestricted reader counts every
 /// participant's calls (`scope: "all"`); anyone else counts only their own
-/// (`scope: "own_calls"`), so another agent's private activity never moves the
-/// numbers. `callers` still lists the participants.
-fn tool_call_windows(
+/// (`scope: "own_calls"`), so another agent's private activity never moves
+/// the numbers. `callers` still lists the participants.
+fn tool_call_window(
     c: &Connection,
     reader: &EventReader,
-    specs: &[ToolCallWindowSpec<'_>],
-) -> UaResult<Vec<Value>> {
+    callers: &BTreeSet<String>,
+    since: &str,
+    until: &str,
+) -> UaResult<Value> {
     let scope = if reader.unrestricted() { "all" } else { "own_calls" };
-    let mut counted_per_task: Vec<Vec<&String>> = Vec::with_capacity(specs.len());
-    let mut req_rows: Vec<Value> = Vec::new();
-    let mut min_since: Option<&str> = None;
-    let mut max_until: Option<&str> = None;
-
-    for (idx, spec) in specs.iter().enumerate() {
-        let counted: Vec<&String> = spec.callers.iter().filter(|l| reader.counts_calls_of(l)).collect();
-        if !counted.is_empty() {
-            min_since = Some(min_since.map_or(spec.since, |cur| cur.min(spec.since)));
-            max_until = Some(max_until.map_or(spec.until, |cur| cur.max(spec.until)));
-            for who in &counted {
-                req_rows.push(json!({
-                    "idx": idx as i64,
-                    "since": spec.since,
-                    "until": spec.until,
-                    "who": *who,
-                }));
-            }
-        }
-        counted_per_task.push(counted);
+    let counted: Vec<&String> = callers.iter().filter(|l| reader.counts_calls_of(l)).collect();
+    if counted.is_empty() {
+        return Ok(json!({
+            "attribution": "caller_and_window",
+            "window": { "since": since, "until": until },
+            "callers": callers, "counted_callers": [], "scope": scope,
+            "total": 0, "errors": 0, "by_tool": {},
+        }));
     }
-
-    let mut per_task: BTreeMap<usize, (i64, i64, Map<String, Value>)> = BTreeMap::new();
-    if let (Some(global_since), Some(global_until)) = (min_since, max_until) {
-        let req_json = serde_json::to_string(&req_rows)?;
-        let mut stmt = c.prepare(
-            "WITH req(idx, since, until, who) AS MATERIALIZED ( \
-                 SELECT \
-                     CAST(json_extract(value, '$.idx') AS INTEGER), \
-                     CAST(json_extract(value, '$.since') AS TEXT), \
-                     CAST(json_extract(value, '$.until') AS TEXT), \
-                     CAST(json_extract(value, '$.who') AS TEXT) \
-                 FROM json_each(?2) \
-             ) \
-             SELECT req.idx, tc.tool, COUNT(*), SUM(tc.outcome != 'ok') \
-             FROM tool_calls tc \
-             JOIN req \
-               ON tc.caller = req.who \
-              AND tc.started_at >= req.since \
-              AND tc.started_at <= req.until \
-             WHERE tc.org_id = ?1 \
-               AND tc.page = 0 \
-               AND tc.started_at >= ?3 \
-               AND tc.started_at <= ?4 \
-             GROUP BY req.idx, tc.tool \
-             ORDER BY req.idx, tc.tool",
-        )?;
-        let rows = stmt
-            .query_map(rusqlite::params![reader.org(), req_json, global_since, global_until], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
-            })?;
-        for row in rows {
-            let (idx, tool_name, n, e) = row?;
-            let Ok(idx) = usize::try_from(idx) else { continue };
-            let entry = per_task.entry(idx).or_insert_with(|| (0, 0, Map::new()));
-            entry.0 += n;
-            entry.1 += e;
-            entry.2.insert(tool_name, json!({ "calls": n, "errors": e }));
-        }
+    let marks = vec!["?"; counted.len()].join(",");
+    let sql = format!(
+        "SELECT tool, COUNT(*), SUM(outcome != 'ok') FROM tool_calls \
+         WHERE org_id = ? AND caller IN ({marks}) AND started_at >= ? AND started_at <= ? AND page = 0 \
+         GROUP BY tool ORDER BY tool"
+    );
+    let mut args: Vec<String> = vec![reader.org().to_string()];
+    args.extend(counted.iter().map(|l| (*l).clone()));
+    args.push(since.to_string());
+    args.push(until.to_string());
+    let mut stmt = c.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(args.iter()), |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+    })?;
+    let (mut total, mut errors) = (0i64, 0i64);
+    let mut by_tool = Map::new();
+    for row in rows {
+        let (t, n, e) = row?;
+        total += n;
+        errors += e;
+        by_tool.insert(t, json!({ "calls": n, "errors": e }));
     }
-
-    Ok(specs
-        .iter()
-        .zip(counted_per_task)
-        .enumerate()
-        .map(|(idx, (spec, counted))| {
-            let (total, errors, by_tool) = per_task.remove(&idx).unwrap_or_else(|| (0, 0, Map::new()));
-            json!({
-                "attribution": "caller_and_window",
-                "window": { "since": spec.since, "until": spec.until },
-                "callers": spec.callers,
-                "counted_callers": counted,
-                "scope": scope,
-                "total": total,
-                "errors": errors,
-                "by_tool": by_tool,
-            })
-        })
-        .collect())
+    Ok(json!({
+        "attribution": "caller_and_window",
+        "window": { "since": since, "until": until },
+        "callers": callers,
+        "counted_callers": counted,
+        "scope": scope,
+        "total": total,
+        "errors": errors,
+        "by_tool": by_tool,
+    }))
 }
 
 /// The `client_asserted` section of one record: `sdk.` events whose
@@ -565,21 +523,8 @@ pub(crate) fn build_report_with_task_ids(
         )
     };
 
-    struct PreparedRecord<'a> {
-        task: &'a Map<String, Value>,
-        id: i64,
-        evs: Vec<Value>,
-        apps: Vec<Map<String, Value>>,
-        asserted: Value,
-        dels: Vec<Map<String, Value>>,
-        agent: String,
-        participants: BTreeSet<String>,
-        window_since: String,
-        window_until: String,
-    }
-
     let now = ua_core::time::now();
-    let mut prepared = Vec::with_capacity(tasks.len());
+    let mut records = Vec::new();
     for task in &tasks {
         let id = task.get("id").and_then(Value::as_i64).unwrap_or_default();
         let s = |k: &str| task.get(k).and_then(Value::as_str).map(str::to_string);
@@ -613,40 +558,14 @@ pub(crate) fn build_report_with_task_ids(
         }
         let window_since = s("created_at").unwrap_or_default();
         let window_until = s("completed_at").unwrap_or_else(|| now.clone());
-        prepared.push(PreparedRecord {
-            task,
-            id,
-            evs,
-            apps,
-            asserted,
-            dels,
-            agent,
-            participants,
-            window_since,
-            window_until,
-        });
-    }
+        let calls = tool_call_window(c, reader, &participants, &window_since, &window_until)?;
 
-    let window_specs: Vec<ToolCallWindowSpec<'_>> = prepared
-        .iter()
-        .map(|p| ToolCallWindowSpec {
-            callers: &p.participants,
-            since: &p.window_since,
-            until: &p.window_until,
-        })
-        .collect();
-    let all_calls = tool_call_windows(c, reader, &window_specs)?;
-
-    let mut records = Vec::with_capacity(prepared.len());
-    for (p, calls) in prepared.into_iter().zip(all_calls) {
-        let s = |k: &str| p.task.get(k).and_then(Value::as_str).map(str::to_string);
-        let human = p
-            .apps
+        let human = apps
             .iter()
             .filter(|a| matches!(a.get("status").and_then(Value::as_str), Some("approved" | "consumed")))
             .find_map(|a| a.get("resolved_by").and_then(Value::as_str).map(str::to_string));
         records.push(json!({
-            "task_id": p.id,
+            "task_id": id,
             "project": s("project"),
             "human": human,
             "human_provenance": {
@@ -655,22 +574,22 @@ pub(crate) fn build_report_with_task_ids(
                 "verified": false,
             },
             "device": s("source_host").unwrap_or_else(|| UNATTRIBUTED.to_string()),
-            "agent": p.agent,
-            "participants": p.participants,
+            "agent": agent,
+            "participants": participants,
             "action": {
                 "type": "task",
                 "title": s("title"),
                 "status": s("status"),
                 "priority": s("priority"),
                 "lane": s("lane"),
-                "parent_id": p.task.get("parent_id"),
-                "project_depth": p.task.get("project_depth"),
-                "approvals": p.apps,
+                "parent_id": task.get("parent_id"),
+                "project_depth": task.get("project_depth"),
+                "approvals": apps,
             },
-            "delegations": p.dels,
-            "proof": proof(p.task, &p.evs, chain_ok),
-            "events": p.evs,
-            "client_asserted": p.asserted,
+            "delegations": dels,
+            "proof": proof(task, &evs, chain_ok),
+            "events": evs,
+            "client_asserted": asserted,
             "tool_calls": calls,
         }));
     }
