@@ -396,6 +396,16 @@ pub fn validate_identifier(kind: &str, raw: &str) -> UaResult<String> {
             "{kind} may contain only lowercase ASCII letters, digits, and '_', got '{s}'"
         )));
     }
+    if let Some(v) = crate::evidence_bundle::egress::find_forbidden_in_text(s) {
+        return Err(UaError::invalid_code(
+            "invalid_identifier",
+            format!(
+                "{kind} '{s}' matches an evidence-egress credential/token shape ({}) and would cause \
+                 computation receipts to be redacted on export; choose a different identifier",
+                v.class
+            ),
+        ));
+    }
     Ok(s.to_string())
 }
 

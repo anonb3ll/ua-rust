@@ -192,8 +192,10 @@ them (they are not bound by any digest; §13).
   `semantic_model_version`, `metric`, `computation_sha256`, and optionally
   `org_id` (omitted for built-in catalog definitions, set for org-governed
   definitions), `published_at`, `published_by_pair` (`{kind, id}`),
-  `stale_after`, `definition_canonical_json`. Mutable `lifecycle` is omitted
-  for deterministic re-export.
+  `stale_after`, `definition_canonical_json`, `unavailable_reason`
+  (`version_not_in_catalog` | `withheld_by_egress` | `other_organization`,
+  mutually exclusive with `definition_canonical_json`). Mutable `lifecycle`
+  is omitted for deterministic re-export.
 - **`evidence/rows.jsonl`**: `id`, `kind`, `org_id`, `task_id` (nullable),
   `run_id` (nullable), `attempt` (nullable), `policy_revision` (nullable),
   `approval_id` (nullable), `labels` (array of strings), `created_at`.

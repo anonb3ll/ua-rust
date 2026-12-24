@@ -36,16 +36,18 @@ use super::snapshot::{
 use super::{
     ARTIFACT_CONTENT_HASH_ONLY, ApprovalHistory, ApprovalReceipt, ArtifactIndexEntry, BUNDLE_FORMAT,
     BundleCheckpointFile, BundleLedgerEvent, BundleManifest, COMPUTATION_DEFINITIONS_FILE,
-    ComputationDefinitionRecord, CoveredArtifact, EvidenceRow, LABEL_PLACEHOLDER, ManifestCounts,
-    PolicyRevisionRecord, PolicyTimeline, ProducerInfo, REDACTED_CHANNEL, RELEASE_NOT_IN_BUNDLE,
-    RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE, RELEASE_RELEASED, RELEASE_REVOKED, RELEASE_UNRELEASED,
-    REQUESTED_ID_BY_APPROVAL_ID, REQUESTER_PAIR_SOURCE_BUNDLE, REQUESTER_PAIR_SOURCE_LEDGER,
-    REQUESTER_PAIR_SOURCE_LEGACY_DEFAULT, REQUESTER_PAIR_UNAVAILABLE, ReceiptActor, ReceiptLedgerRef,
-    ReceiptPair, ReceiptPairRef, ReceiptResolver, ReleaseEvent, ReleaseState, RowOwner, WithheldReport,
-    bundle_complete_from_genesis, cmp_ts, config_policy_events, derive_evidence_row,
-    extract_sod_tools_from_doc, is_evidence_channel, is_strict_rfc3339, normalize_decision, normalize_ts_utc,
-    receipt_resolver_is_requester, receipt_resolver_is_requester_source, release_events, release_state,
-    requested_approval_id_and_source, revised_event_positions, row_owner,
+    ComputationDefinitionRecord, CoveredArtifact, DEF_UNAVAILABLE_OTHER_ORGANIZATION,
+    DEF_UNAVAILABLE_VERSION_NOT_IN_CATALOG, DEF_UNAVAILABLE_WITHHELD_BY_EGRESS, EvidenceRow,
+    LABEL_PLACEHOLDER, ManifestCounts, PolicyRevisionRecord, PolicyTimeline, ProducerInfo, REDACTED_CHANNEL,
+    RELEASE_NOT_IN_BUNDLE, RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE, RELEASE_RELEASED, RELEASE_REVOKED,
+    RELEASE_UNRELEASED, REQUESTED_ID_BY_APPROVAL_ID, REQUESTER_PAIR_SOURCE_BUNDLE,
+    REQUESTER_PAIR_SOURCE_LEDGER, REQUESTER_PAIR_SOURCE_LEGACY_DEFAULT, REQUESTER_PAIR_UNAVAILABLE,
+    ReceiptActor, ReceiptLedgerRef, ReceiptPair, ReceiptPairRef, ReceiptResolver, ReleaseEvent, ReleaseState,
+    RowOwner, WithheldReport, bundle_complete_from_genesis, cmp_ts, config_policy_events,
+    derive_evidence_row, extract_sod_tools_from_doc, is_evidence_channel, is_strict_rfc3339,
+    normalize_decision, normalize_ts_utc, receipt_resolver_is_requester,
+    receipt_resolver_is_requester_source, release_events, release_state, requested_approval_id_and_source,
+    revised_event_positions, row_owner,
 };
 
 /// Maximum total byte size of all UTF-8 files returned inline by
@@ -2413,6 +2415,18 @@ fn collect_evidence_rows(
 /// definitions referenced by clear `agent.computation.executed` events in
 /// `events` for `computations/definitions.json` (`ua.evidence.bundle.v3`,
 /// `docs/attested-computations.md` §5, `#3158` Slice 3b).
+///
+/// Never skips an exported receipt's definition and never lets one
+/// egress-flagged definition abort the whole bundle export:
+/// - Another organization's custom definition in a `hub` bundle omits
+///   `definition_canonical_json` and `published_by_pair` with
+///   `unavailable_reason = "other_organization"`.
+/// - A definition whose content matches the egress scanner records its
+///   withheld class and omits `definition_canonical_json` / `published_by_pair`
+///   with `unavailable_reason = "withheld_by_egress"`.
+/// - An older catalog version no longer compiled into this build emits a
+///   metadata entry from the receipt's own fields with
+///   `unavailable_reason = "version_not_in_catalog"`.
 fn collect_computation_definitions(
     conn: &Connection,
     class: CheckpointClass,
@@ -2443,6 +2457,7 @@ fn collect_computation_definitions(
             continue;
         };
 
+        let is_foreign_hub_org = class == CheckpointClass::Hub && ev.org_id != DEFAULT_ORG;
         let mut resolved: Option<ComputationDefinitionRecord> = None;
 
         // 1. Check org-governed `metric_definitions` first (published/superseded/retired).
@@ -2456,22 +2471,41 @@ fn collect_computation_definitions(
             && row.lifecycle != "draft"
             && row.computation_sha256.eq_ignore_ascii_case(comp_sha)
         {
-            let published_by_pair =
-                row.published_by_kind.zip(row.published_by_id).map(|(kind, id)| ReceiptPair { kind, id });
-            resolved = Some(ComputationDefinitionRecord {
-                org_id: Some(row.org_id),
-                semantic_model: row.semantic_model,
-                semantic_model_version: row.semantic_model_version,
-                metric: row.name,
-                computation_sha256: row.computation_sha256.to_ascii_lowercase(),
-                published_at: row.published_at.as_deref().map(normalize_ts_utc),
-                published_by_pair,
-                stale_after: row.stale_after.as_deref().map(normalize_ts_utc),
-                definition_canonical_json: Some(row.definition_json),
-            });
+            if is_foreign_hub_org {
+                // Hub bundles never carry another organization's custom filter
+                // literals or published_by_pair (matching label redaction on
+                // receipts); org bundles keep everything.
+                resolved = Some(ComputationDefinitionRecord {
+                    org_id: Some(row.org_id),
+                    semantic_model: row.semantic_model,
+                    semantic_model_version: row.semantic_model_version,
+                    metric: row.name,
+                    computation_sha256: row.computation_sha256.to_ascii_lowercase(),
+                    published_at: row.published_at.as_deref().map(normalize_ts_utc),
+                    published_by_pair: None,
+                    stale_after: row.stale_after.as_deref().map(normalize_ts_utc),
+                    definition_canonical_json: None,
+                    unavailable_reason: Some(DEF_UNAVAILABLE_OTHER_ORGANIZATION.to_string()),
+                });
+            } else {
+                let published_by_pair =
+                    row.published_by_kind.zip(row.published_by_id).map(|(kind, id)| ReceiptPair { kind, id });
+                resolved = Some(ComputationDefinitionRecord {
+                    org_id: Some(row.org_id),
+                    semantic_model: row.semantic_model,
+                    semantic_model_version: row.semantic_model_version,
+                    metric: row.name,
+                    computation_sha256: row.computation_sha256.to_ascii_lowercase(),
+                    published_at: row.published_at.as_deref().map(normalize_ts_utc),
+                    published_by_pair,
+                    stale_after: row.stale_after.as_deref().map(normalize_ts_utc),
+                    definition_canonical_json: Some(row.definition_json),
+                    unavailable_reason: None,
+                });
+            }
         }
 
-        // 2. Fall back to the compiled built-in metric catalog.
+        // 2. Fall back to the compiled built-in metric catalog (public hub definitions).
         if resolved.is_none()
             && let Ok(summary) = crate::metrics::resolve_metric(metric, Some(semantic_model_version))
             && let Some(canon) = crate::metrics::builtin_definition_canonical_json(metric)
@@ -2492,13 +2526,35 @@ fn collect_computation_definitions(
                     published_by_pair: None,
                     stale_after: None,
                     definition_canonical_json: Some(canon),
+                    unavailable_reason: None,
                 });
             }
         }
 
-        let Some(rec) = resolved else {
-            continue;
-        };
+        // 3. Never skip an unresolved definition (e.g. an older built-in catalog
+        // version no longer compiled in this build, or a non-default org custom
+        // definition whose row is absent): emit an honest unavailable entry
+        // built from the receipt's own fields.
+        let mut rec = resolved.unwrap_or_else(|| {
+            let (org_id, reason) = if is_foreign_hub_org && !crate::metrics::is_builtin_metric_name(metric) {
+                (Some(ev.org_id.clone()), DEF_UNAVAILABLE_OTHER_ORGANIZATION)
+            } else {
+                (None, DEF_UNAVAILABLE_VERSION_NOT_IN_CATALOG)
+            };
+            ComputationDefinitionRecord {
+                org_id,
+                semantic_model: semantic_model.to_string(),
+                semantic_model_version: semantic_model_version.to_string(),
+                metric: metric.to_string(),
+                computation_sha256: comp_sha.to_ascii_lowercase(),
+                published_at: None,
+                published_by_pair: None,
+                stale_after: None,
+                definition_canonical_json: None,
+                unavailable_reason: Some(reason.to_string()),
+            }
+        });
+
         let key = (
             rec.org_id.clone(),
             rec.semantic_model_version.clone(),
@@ -2508,8 +2564,19 @@ fn collect_computation_definitions(
         if !seen.insert(key) {
             continue;
         }
+
+        // Egress-check without letting one definition's filter literal abort
+        // the entire bundle export: if the full record matches the scanner,
+        // withhold its canonical JSON and pair and record the withheld class.
         let val = serde_json::to_value(&rec).map_err(|e| UaError::internal(e.to_string()))?;
-        filter.check_structured_record(COMPUTATION_DEFINITIONS_FILE, &val)?;
+        if let Some(violation) = find_forbidden_in_value(&val) {
+            filter.record_withheld(violation.class, 1);
+            rec.definition_canonical_json = None;
+            rec.published_by_pair = None;
+            rec.unavailable_reason = Some(DEF_UNAVAILABLE_WITHHELD_BY_EGRESS.to_string());
+            let downgraded = serde_json::to_value(&rec).map_err(|e| UaError::internal(e.to_string()))?;
+            filter.check_structured_record(COMPUTATION_DEFINITIONS_FILE, &downgraded)?;
+        }
         out.push(rec);
     }
 

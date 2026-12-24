@@ -101,6 +101,17 @@ pub fn receipts_carry_pairs(format: &str) -> bool {
 /// bundles (`docs/attested-computations.md` §5, `#3158` Slice 3b).
 pub const COMPUTATION_DEFINITIONS_FILE: &str = "computations/definitions.json";
 
+/// Closed-enum `unavailable_reason` values on [`ComputationDefinitionRecord`]
+/// when `definition_canonical_json` is honestly omitted (`#3158` Slice 3b).
+pub const DEF_UNAVAILABLE_VERSION_NOT_IN_CATALOG: &str = "version_not_in_catalog";
+pub const DEF_UNAVAILABLE_WITHHELD_BY_EGRESS: &str = "withheld_by_egress";
+pub const DEF_UNAVAILABLE_OTHER_ORGANIZATION: &str = "other_organization";
+pub const DEF_UNAVAILABLE_REASONS: &[&str] = &[
+    DEF_UNAVAILABLE_VERSION_NOT_IN_CATALOG,
+    DEF_UNAVAILABLE_WITHHELD_BY_EGRESS,
+    DEF_UNAVAILABLE_OTHER_ORGANIZATION,
+];
+
 /// Default artifact content mode (hash-only per Decision 2).
 pub const ARTIFACT_CONTENT_HASH_ONLY: &str = "hash_only";
 
@@ -1412,8 +1423,14 @@ pub struct ComputationDefinitionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale_after: Option<String>,
     /// Canonical JSON definition whose SHA-256 equals `computation_sha256`.
+    /// Mutually exclusive with [`Self::unavailable_reason`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub definition_canonical_json: Option<String>,
+    /// Closed-enum reason why `definition_canonical_json` is omitted
+    /// (`version_not_in_catalog`, `withheld_by_egress`, or `other_organization`).
+    /// Mutually exclusive with [`Self::definition_canonical_json`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
 }
 
 /// Validate that a hex signature is 64 bytes (128 hex chars) and return lowercase.

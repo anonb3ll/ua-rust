@@ -191,8 +191,8 @@ for redacted `sdk.*` ledger rows whose channel passes `FieldType::Label`:
     `.read_only()` tools, `evidence_bundle_export` opens a read transaction
     only (`db.read_async`), writes nothing to `evidence_checkpoint`,
     `export_snapshot`, or `event_log`, and never holds a signing key.
-  - Builds the canonical `ua.evidence.bundle.v2` UTF-8 file map
-    (`manifest.json` + all `REQUIRED_BUNDLE_FILES` + `approvals/*.json`) in
+  - Builds the canonical `ua.evidence.bundle.v3` UTF-8 file map
+    (`manifest.json` + all `required_bundle_files` + `approvals/*.json`) in
     memory (or a private scratch directory removed before return).
   - **Size cap:** Define a new named constant
     `INLINE_BUNDLE_MAX_BYTES: usize = 2 * 1024 * 1024` (2 MiB) in
@@ -204,7 +204,7 @@ for redacted `sdk.*` ledger rows whose channel passes `FieldType::Label`:
     `UaError::invalid_code("bundle_too_large", ...)` instructing the caller to
     narrow `window_from`/`window_to` or use CLI `ua evidence export`.
   - **Return shape:**
-    `{ "format": "ua.evidence.bundle.v2", "class": "org", "org_id": <org>, "manifest_digest": <sha256>, "bytes": <usize>, "files": { "<relpath>": "<utf8-content>", ... } }`.
+    `{ "format": "ua.evidence.bundle.v3", "class": "org", "org_id": <org>, "manifest_digest": <sha256>, "bytes": <usize>, "files": { "<relpath>": "<utf8-content>", ... } }`.
     Every relative path is validated against the bundle path rules before
     returning.
 
@@ -326,4 +326,4 @@ Before writing implementation code for `#3155`, owner sign-off is required on:
 1. **Authority & profile placement:** Adding `.read_only()` `evidence_bundle_export` to `OPERATOR_ALLOWED_TOOLS` in `profiles.json` (omitted from `DEVELOPER_DENIED_TOOLS` and `REVIEWER_DENIED_TOOLS` to preserve the `Developer ⊇ Reviewer` ladder, omitted from `PUBLIC_ALLOWED_TOOLS`), pinning it in `read_only_audit.rs`, and enforcing access via the handler authority check `require_org_operator(..., OrgRole::Auditor, &caller.org_id)` (verified humans holding `OrgOwner`/`OrgAdmin`/`Auditor` only; all agents refused).
 2. **Export egress allow-list additions (`export_schema.rs`):** Exporting strictly typed fields of `agent.git.merged` (`cleanup_skipped`/`branch_retained` as `FreeText`), `agent.github.policy_authorization.{recorded,consumed}`, and `agent.task.workflow` (`kind` in `["check", "verify"]`, exact `verdict` Enum `verified|mismatch|insufficient|unverifiable`) in clear in v2 bundles (each accepting the ledger-stamped `actor: Actor` field), plus server-derived metadata-only `sdk.*` provenance rows in `evidence/rows.jsonl` (keeping `sdk.*` payloads stubbed in `ledger/events.jsonl`).
 3. **Per-org event migration:** Moving `agent.github.policy_authorization.*` (4 sites) and `agent.task.workflow` (5 sites, including `review_ready.checks`) out of `DEFAULT_ORG` into each organization's own ledger partition.
-4. **Offline signing custody preserved:** `evidence_bundle_export` returns an unsigned `ua.evidence.bundle.v2` bundle with zero hub signing key (capped at `INLINE_BUNDLE_MAX_BYTES = 2 MiB`); signing (`ledger/checkpoint.json` + `manifest.sig`) happens strictly offline.
+4. **Offline signing custody preserved:** `evidence_bundle_export` returns an unsigned `ua.evidence.bundle.v3` bundle with zero hub signing key (capped at `INLINE_BUNDLE_MAX_BYTES = 2 MiB`); signing (`ledger/checkpoint.json` + `manifest.sig`) happens strictly offline.

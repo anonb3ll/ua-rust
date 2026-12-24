@@ -10,14 +10,17 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
 use ua_core::identity::Transport;
 use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, PrincipalKind, Profile};
-use ua_store::evidence::TrustAnchor;
+use ua_store::evidence::{
+    Checkpoint, CheckpointClass, TrustAnchor, checkpoint_attach, checkpoint_write, key_add,
+};
 use ua_store::evidence_bundle::{
     BUNDLE_FORMAT_V2, BUNDLE_FORMAT_V3, BundleCheckpointFile, BundleLedgerEvent, BundleManifest,
-    BundleVerifyTrust, COMPUTATION_DEFINITIONS_FILE, ClaimStatus, ComputationDefinitionRecord, EvidenceRow,
-    REDACTED_CHANNEL, WithheldReport, empty_org_chain_hash, org_chain_fold, sha256_hex, to_canonical_bytes,
-    verify_bundle_dir,
+    BundleVerifyTrust, COMPUTATION_DEFINITIONS_FILE, ClaimStatus, ComputationDefinitionRecord,
+    DEF_UNAVAILABLE_OTHER_ORGANIZATION, DEF_UNAVAILABLE_VERSION_NOT_IN_CATALOG,
+    DEF_UNAVAILABLE_WITHHELD_BY_EGRESS, EvidenceRow, ExportBundleOptions, REDACTED_CHANNEL, WithheldReport,
+    empty_org_chain_hash, export_bundle, org_chain_fold, sha256_hex, to_canonical_bytes, verify_bundle_dir,
 };
-use ua_store::ledger::compute_entry_hash_for_version;
+use ua_store::ledger::{self, EventInput, compute_entry_hash_for_version};
 use ua_tools::{Hub, Registry, builtin_registry};
 
 const TEST_KEY_ID: &str = "comp-v3-test-key";
@@ -505,4 +508,462 @@ async fn authentic_failed_and_unattested_computations_keep_exit_zero_and_redacte
         ClaimStatus::Partial,
         "redacted stubs must downgrade computations to Partial: {v2:?}"
     );
+}
+
+#[tokio::test]
+async fn old_builtin_version_exports_with_version_not_in_catalog_and_verifies_partial() {
+    let (hub, reg) = test_hub();
+    let op = operator_caller(&hub);
+
+    // Append an authentic hash-chained receipt + passing verdict pinned to an older
+    // built-in catalog version that is no longer compiled into this build.
+    let old_ver = format!("sha256:{}", "1".repeat(64));
+    let old_sha = "2".repeat(64);
+    let comp_id = ulid::Ulid::new().to_string();
+    let verdict_id = ulid::Ulid::new().to_string();
+    let sql_sha = "3".repeat(64);
+    let params_digest = format!("sha256:{}", "4".repeat(64));
+    let result_commit = format!("sha256:{}", "5".repeat(64));
+    let as_of = "2026-11-01T12:00:00+00:00";
+
+    hub.db()
+        .write(|tx| {
+            let exec_ev = ledger::append(
+                tx,
+                EventInput::new(
+                    DEFAULT_ORG,
+                    "agent.computation.executed",
+                    json!({
+                        "computation_id": comp_id,
+                        "computation_sha256": old_sha,
+                        "semantic_model": "ua_hub_operations",
+                        "semantic_model_version": old_ver,
+                        "runtime": "sqlite",
+                        "metric": "tasks_by_status",
+                        "params_digest": params_digest,
+                        "compiled_sql_sha256": sql_sha,
+                        "result_commitment": result_commit,
+                        "as_of": as_of,
+                        "source_query_id": format!("q-{comp_id}"),
+                        "scope_mode": "all",
+                        "org_id": DEFAULT_ORG,
+                    }),
+                )
+                .by("operator"),
+            )?
+            .expect("executed inserted");
+            let receipt_ulid = exec_ev.ulid.clone();
+            let receipt_hash = exec_ev.entry_hash.expect("hashed");
+            let mut verified_ev = EventInput::new(
+                DEFAULT_ORG,
+                "agent.computation.verified",
+                json!({
+                    "verdict_id": verdict_id,
+                    "computation_id": comp_id,
+                    "receipt_ulid": receipt_ulid,
+                    "receipt_entry_hash": receipt_hash,
+                    "computation_sha256": old_sha,
+                    "semantic_model": "ua_hub_operations",
+                    "semantic_model_version": old_ver,
+                    "runtime": "sqlite",
+                    "attester_version": "ua-sqlite-attester/1",
+                    "params_digest": params_digest,
+                    "compiled_sql_sha256": sql_sha,
+                    "recompiled_sql_sha256": sql_sha,
+                    "result_commitment": result_commit,
+                    "recomputed_result_commitment": result_commit,
+                    "as_of": as_of,
+                    "attested_at": as_of,
+                    "org_id": DEFAULT_ORG,
+                }),
+            )
+            .by("system");
+            verified_ev.causal_parent_id = Some(receipt_ulid);
+            ledger::append(tx, verified_ev)?;
+            Ok(())
+        })
+        .unwrap();
+
+    let exported =
+        reg.call(&hub, &op, "evidence_bundle_export", json!({ "key_id": TEST_KEY_ID })).await.unwrap();
+    let sk = signing_key();
+    let trust = trust_for(&sk);
+    let dir = tempfile::tempdir().unwrap();
+    materialize_and_sign(dir.path(), exported["files"].as_object().unwrap(), &sk);
+
+    let verdict = verify_bundle_dir(dir.path(), &trust).unwrap();
+    assert!(verdict.ok, "older catalog version must export and verify as Partial: {verdict:?}");
+    assert_eq!(verdict.exit_code, 0);
+    assert_eq!(verdict.computations.status, ClaimStatus::Partial, "{verdict:?}");
+    assert!(
+        verdict
+            .warnings
+            .iter()
+            .any(|w| w.contains("tasks_by_status") && w.contains(DEF_UNAVAILABLE_VERSION_NOT_IN_CATALOG)),
+        "expected warning naming metric and reason: {:?}",
+        verdict.warnings
+    );
+
+    let defs_path = dir.path().join(COMPUTATION_DEFINITIONS_FILE);
+    let defs: Vec<ComputationDefinitionRecord> =
+        serde_json::from_slice(&std::fs::read(&defs_path).unwrap()).unwrap();
+    assert_eq!(defs.len(), 1);
+    assert_eq!(defs[0].metric, "tasks_by_status");
+    assert_eq!(defs[0].definition_canonical_json, None);
+    assert_eq!(defs[0].unavailable_reason.as_deref(), Some(DEF_UNAVAILABLE_VERSION_NOT_IN_CATALOG));
+
+    // Omitting JSON with NO unavailable_reason must still be refused as computation_definition_mismatch.
+    let mut bad_defs = defs;
+    bad_defs[0].unavailable_reason = None;
+    std::fs::write(&defs_path, to_canonical_bytes(&bad_defs).unwrap()).unwrap();
+    resign_bundle(dir.path(), &sk, false);
+    let refused = verify_bundle_dir(dir.path(), &trust).unwrap();
+    assert_eq!(
+        (refused.exit_code, refused.reason.as_deref()),
+        (1, Some("computation_definition_mismatch")),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn egress_flagged_definition_filter_does_not_block_export_and_verifies_partial() {
+    let (hub, reg) = test_hub();
+    let op = operator_caller(&hub);
+
+    // Filter literal matches egress scanner (`pat_` + 12+ chars), while metric name is clean.
+    let draft = reg
+        .call(
+            &hub,
+            &op,
+            "metric_propose",
+            json!({
+                "name": "filtered_tasks_egress",
+                "dataset": "tasks",
+                "measure": { "agg": "count" },
+                "dimensions": ["status", "created_at"],
+                "default_time_dimension": "created_at",
+                "base_filters": [{ "column": "project", "op": "eq", "operand": "pat_secret_project_01" }],
+                "stale_after": "2028-01-01T00:00:00Z"
+            }),
+        )
+        .await
+        .unwrap();
+    let def_id = draft["definition"]["id"].as_str().unwrap().to_string();
+    reg.call(&hub, &op, "metric_publish", json!({ "id": def_id })).await.unwrap();
+    let exec = reg
+        .call(&hub, &op, "computation_execute", json!({ "metric": "filtered_tasks_egress" }))
+        .await
+        .unwrap();
+    assert_eq!(exec["attestation_status"], "verified");
+
+    // Export MUST succeed rather than aborting on the filter literal.
+    let exported =
+        reg.call(&hub, &op, "evidence_bundle_export", json!({ "key_id": TEST_KEY_ID })).await.unwrap();
+    let sk = signing_key();
+    let trust = trust_for(&sk);
+    let dir = tempfile::tempdir().unwrap();
+    materialize_and_sign(dir.path(), exported["files"].as_object().unwrap(), &sk);
+
+    let verdict = verify_bundle_dir(dir.path(), &trust).unwrap();
+    assert!(verdict.ok, "egress-withheld definition must verify as Partial: {verdict:?}");
+    assert_eq!(verdict.exit_code, 0);
+    assert_eq!(verdict.computations.status, ClaimStatus::Partial, "{verdict:?}");
+    assert!(
+        verdict
+            .warnings
+            .iter()
+            .any(|w| w.contains("filtered_tasks_egress") && w.contains(DEF_UNAVAILABLE_WITHHELD_BY_EGRESS)),
+        "{:?}",
+        verdict.warnings
+    );
+
+    let defs_raw = std::fs::read_to_string(dir.path().join(COMPUTATION_DEFINITIONS_FILE)).unwrap();
+    assert!(!defs_raw.contains("pat_secret_project_01"), "flagged filter literal leaked: {defs_raw}");
+    let defs: Vec<ComputationDefinitionRecord> = serde_json::from_str(&defs_raw).unwrap();
+    assert_eq!(defs.len(), 1);
+    assert_eq!(defs[0].definition_canonical_json, None);
+    assert_eq!(defs[0].published_by_pair, None);
+    assert_eq!(defs[0].unavailable_reason.as_deref(), Some(DEF_UNAVAILABLE_WITHHELD_BY_EGRESS));
+}
+
+#[tokio::test]
+async fn hub_bundle_withholds_non_default_org_custom_definition_while_org_bundle_keeps_it() {
+    let (hub, reg) = test_hub();
+    let now = ua_core::time::now();
+    let org_b = "org-b";
+    let user_b = "usr_orgb_owner";
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
+                 VALUES (?1, ?1, 'Org B', 'active', '[\"coordinator\",\"operator\",\"developer\"]', ?2)",
+                rusqlite::params![org_b, now],
+            )?;
+            tx.execute(
+                "INSERT INTO users (id, status, created_at) VALUES (?1, 'active', ?2)",
+                rusqlite::params![user_b, now],
+            )?;
+            tx.execute(
+                "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+                 VALUES (?1, ?2, 'alice-b', 'org_owner', 'operator', ?3)",
+                rusqlite::params![org_b, user_b, now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let owner_b = Caller {
+        label: "alice-b".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Coordinator,
+        enforce_profile: true,
+        session_key: None,
+        transport: Transport::Ui,
+        org_id: org_b.into(),
+        principal_kind: Some(PrincipalKind::User),
+        principal_id: Some(user_b.into()),
+    };
+
+    let draft = reg
+        .call(
+            &hub,
+            &owner_b,
+            "metric_propose",
+            json!({
+                "name": "orgb_custom_count",
+                "dataset": "tasks",
+                "measure": { "agg": "count" },
+                "dimensions": ["status", "created_at"],
+                "default_time_dimension": "created_at",
+                "base_filters": [{ "column": "project", "op": "eq", "operand": "org-b-private-filter" }],
+                "stale_after": "2028-01-01T00:00:00Z"
+            }),
+        )
+        .await
+        .unwrap();
+    let def_id = draft["definition"]["id"].as_str().unwrap().to_string();
+    reg.call(&hub, &owner_b, "metric_publish", json!({ "id": def_id })).await.unwrap();
+    let exec = reg
+        .call(&hub, &owner_b, "computation_execute", json!({ "metric": "orgb_custom_count" }))
+        .await
+        .unwrap();
+    assert_eq!(exec["attestation_status"], "verified");
+
+    // 1. Export a HUB bundle: org-b's custom definition must omit JSON and published_by_pair
+    //    with unavailable_reason = "other_organization" and verify as Partial (exit 0).
+    let sk = signing_key();
+    let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+    let trust = trust_for(&sk);
+    let (head_seq, head_hash): (i64, String) = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT seq, entry_hash FROM event_log WHERE entry_hash IS NOT NULL ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    let cp = Checkpoint {
+        checkpoint_id: "cp-hub-v3-orgb".into(),
+        class: CheckpointClass::Hub,
+        org_id: None,
+        seq: Some(head_seq),
+        hash: Some(head_hash),
+        window: None,
+        global_from_hash: None,
+        global_head_hash: None,
+        org_row_count: None,
+        org_chain_hash: None,
+        key_id: TEST_KEY_ID.into(),
+        signed_at: "2026-12-24T00:00:00Z".into(),
+    };
+    let cp_digest = cp.digest();
+    let cp_sig = sign_hex(&sk, &cp_digest);
+    hub.db()
+        .write(|tx| {
+            key_add(tx, TEST_KEY_ID, &pk_hex, "2026-12-24T00:00:00Z", Some("test"))?;
+            checkpoint_write(tx, &cp, "2026-12-24T00:00:00Z")?;
+            checkpoint_attach(tx, &cp.checkpoint_id, &cp_sig)?;
+            Ok(())
+        })
+        .unwrap();
+
+    let hub_dir = tempfile::tempdir().unwrap();
+    hub.db()
+        .read(|c| {
+            export_bundle(
+                c,
+                hub_dir.path(),
+                &ExportBundleOptions {
+                    checkpoint_id: cp.checkpoint_id.clone(),
+                    from_seq: None,
+                    from_org_seq: None,
+                    exported_at: "2026-12-24T00:00:01Z".into(),
+                    host: "test-host".into(),
+                    tool_version: "0.1.1-test".into(),
+                },
+            )
+        })
+        .unwrap();
+    let hub_manifest: BundleManifest =
+        serde_json::from_slice(&std::fs::read(hub_dir.path().join("manifest.json")).unwrap()).unwrap();
+    std::fs::write(hub_dir.path().join("manifest.sig"), sign_hex(&sk, &hub_manifest.digest)).unwrap();
+
+    let hub_verdict = verify_bundle_dir(hub_dir.path(), &trust).unwrap();
+    assert!(hub_verdict.ok, "hub bundle with other_organization def must verify: {hub_verdict:?}");
+    assert_eq!(hub_verdict.exit_code, 0);
+    assert_eq!(hub_verdict.computations.status, ClaimStatus::Partial, "{hub_verdict:?}");
+    assert!(
+        hub_verdict
+            .warnings
+            .iter()
+            .any(|w| w.contains("orgb_custom_count") && w.contains(DEF_UNAVAILABLE_OTHER_ORGANIZATION)),
+        "{:?}",
+        hub_verdict.warnings
+    );
+
+    let hub_defs_raw = std::fs::read_to_string(hub_dir.path().join(COMPUTATION_DEFINITIONS_FILE)).unwrap();
+    assert!(
+        !hub_defs_raw.contains("org-b-private-filter"),
+        "org-b filter leaked into hub bundle: {hub_defs_raw}"
+    );
+    assert!(!hub_defs_raw.contains(user_b), "org-b published_by_pair leaked into hub bundle: {hub_defs_raw}");
+    let hub_defs: Vec<ComputationDefinitionRecord> = serde_json::from_str(&hub_defs_raw).unwrap();
+    assert_eq!(hub_defs.len(), 1);
+    assert_eq!(hub_defs[0].org_id.as_deref(), Some(org_b));
+    assert_eq!(hub_defs[0].definition_canonical_json, None);
+    assert_eq!(hub_defs[0].published_by_pair, None);
+    assert_eq!(hub_defs[0].unavailable_reason.as_deref(), Some(DEF_UNAVAILABLE_OTHER_ORGANIZATION));
+
+    // 2. Org-b's own ORG bundle keeps full definition JSON and published_by_pair, verifying Verified!
+    let org_exported =
+        reg.call(&hub, &owner_b, "evidence_bundle_export", json!({ "key_id": TEST_KEY_ID })).await.unwrap();
+    let org_dir = tempfile::tempdir().unwrap();
+    materialize_and_sign(org_dir.path(), org_exported["files"].as_object().unwrap(), &sk);
+    let org_verdict = verify_bundle_dir(org_dir.path(), &trust).unwrap();
+    assert!(org_verdict.ok, "{org_verdict:?}");
+    assert_eq!(org_verdict.exit_code, 0);
+    assert_eq!(org_verdict.computations.status, ClaimStatus::Verified, "{org_verdict:?}");
+    let org_defs_raw = std::fs::read_to_string(org_dir.path().join(COMPUTATION_DEFINITIONS_FILE)).unwrap();
+    assert!(
+        org_defs_raw.contains("org-b-private-filter"),
+        "org bundle should keep own filter: {org_defs_raw}"
+    );
+    let org_defs: Vec<ComputationDefinitionRecord> = serde_json::from_str(&org_defs_raw).unwrap();
+    assert_eq!(org_defs[0].unavailable_reason, None);
+    assert!(org_defs[0].definition_canonical_json.is_some());
+    assert!(org_defs[0].published_by_pair.is_some());
+}
+
+#[tokio::test]
+async fn metric_propose_and_import_refuse_egress_token_shaped_identifiers() {
+    let (hub, reg) = test_hub();
+    let op = operator_caller(&hub);
+
+    for bad in ["pat_approval_volume", "npm_package_install_count"] {
+        let err = reg
+            .call(
+                &hub,
+                &op,
+                "metric_propose",
+                json!({
+                    "name": bad,
+                    "dataset": "tasks",
+                    "measure": { "agg": "count" },
+                    "dimensions": ["status", "created_at"],
+                    "default_time_dimension": "created_at"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.reason_code(), Some("invalid_identifier"), "propose name={bad}: {err:?}");
+
+        let err = reg
+            .call(
+                &hub,
+                &op,
+                "metric_propose",
+                json!({
+                    "name": "safe_metric_name",
+                    "semantic_model": bad,
+                    "dataset": "tasks",
+                    "measure": { "agg": "count" },
+                    "dimensions": ["status", "created_at"],
+                    "default_time_dimension": "created_at"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.reason_code(), Some("invalid_identifier"), "propose model={bad}: {err:?}");
+
+        for dry_run in [true, false] {
+            let doc_bad_name = json!({
+                "version": "0.1.1",
+                "adapter": "ossie/0.1.1",
+                "semantic_model": [{
+                    "name": "safe_model",
+                    "metrics": [{
+                        "name": bad,
+                        "custom_extensions": [{
+                            "vendor_name": "UA_METRICS",
+                            "data": {
+                                "dataset": "tasks",
+                                "measure": { "agg": "count" },
+                                "dimensions": ["status", "created_at"],
+                                "default_time_dimension": "created_at"
+                            }
+                        }]
+                    }]
+                }]
+            });
+            let err_name = reg
+                .call(
+                    &hub,
+                    &op,
+                    "metric_import",
+                    json!({ "format": "ossie_json", "dry_run": dry_run, "content": doc_bad_name.to_string() }),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err_name.reason_code(),
+                Some("invalid_identifier"),
+                "import dry_run={dry_run} name={bad}: {err_name:?}"
+            );
+
+            let doc_bad_model = json!({
+                "version": "0.1.1",
+                "adapter": "ossie/0.1.1",
+                "semantic_model": [{
+                    "name": bad,
+                    "metrics": [{
+                        "name": "safe_metric_name",
+                        "custom_extensions": [{
+                            "vendor_name": "UA_METRICS",
+                            "data": {
+                                "dataset": "tasks",
+                                "measure": { "agg": "count" },
+                                "dimensions": ["status", "created_at"],
+                                "default_time_dimension": "created_at"
+                            }
+                        }]
+                    }]
+                }]
+            });
+            let err_model = reg
+                .call(
+                    &hub,
+                    &op,
+                    "metric_import",
+                    json!({ "format": "ossie_json", "dry_run": dry_run, "content": doc_bad_model.to_string() }),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err_model.reason_code(),
+                Some("invalid_identifier"),
+                "import dry_run={dry_run} model={bad}: {err_model:?}"
+            );
+        }
+    }
 }
