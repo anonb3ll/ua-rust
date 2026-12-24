@@ -1202,6 +1202,13 @@ impl ProfileCatalog {
         &self.config_defs
     }
 
+    /// Whether `name` is defined in `config.toml` `[profile_definitions]` and
+    /// visible to `org_id` (only the default organization inherits `config.toml`
+    /// profile definitions).
+    pub fn has_config_def_for_org(&self, org_id: &str, name: &str) -> bool {
+        org_id == crate::DEFAULT_ORG && self.config_defs.contains_key(name)
+    }
+
     /// Explicit upper-bound ceiling for custom profiles in a non-default
     /// organization: the capability union of the organization's allowed
     /// built-in profiles **excluding `coordinator`, `operator`, and
@@ -2279,5 +2286,29 @@ mod tests {
                 assert!(err.contains(needle), "{label} (full={include_mcp_gateway}): {err}");
             }
         }
+    }
+
+    #[test]
+    fn has_config_def_for_org_scopes_config_toml_defs_to_default_org() {
+        let universe = ToolUniverse {
+            registered_tools: ["task_list"].into_iter().map(String::from).collect(),
+            compiled_out_tools: BTreeSet::new(),
+            read_only_tools: ["task_list"].into_iter().map(String::from).collect(),
+            vault_tools: BTreeSet::new(),
+            managers: BTreeMap::new(),
+        };
+        let mut defs = BTreeMap::new();
+        defs.insert(
+            "cfg-only".into(),
+            ProfileDef {
+                mode: Some(ProfileMode::AllowList),
+                allow_tools: vec!["task_list".into()],
+                ..Default::default()
+            },
+        );
+        let cat = ProfileCatalog::compile(&defs, universe).expect("compile");
+        assert!(cat.has_config_def_for_org(crate::DEFAULT_ORG, "cfg-only"));
+        assert!(!cat.has_config_def_for_org(crate::DEFAULT_ORG, "missing"));
+        assert!(!cat.has_config_def_for_org("org-b", "cfg-only"));
     }
 }

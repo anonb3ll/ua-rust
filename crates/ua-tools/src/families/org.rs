@@ -363,13 +363,12 @@ async fn settings_update(ctx: ToolCtx, args: SettingsUpdateArgs) -> UaResult<Val
                 let new_allowed = ua_org::validate_allowed_profiles(raw_allowed)?;
                 let old_allowed = ua_store::org::OrgRead::allowed_profiles(&mut SqliteOrg::new(tx), &org)?;
                 let loaded_defs = ua_store::profiles::load_org_defs(tx, &org)?;
-                let is_default = org == ua_core::DEFAULT_ORG;
                 for name in &new_allowed {
                     let parsed = ua_core::Profile::parse_org_assignable_id(name)
                         .map_err(ua_core::UaError::invalid)?;
                     if !parsed.is_builtin() {
                         let exists = loaded_defs.defs.contains_key(name)
-                            || (is_default && hub.profile_catalog().config_defs().contains_key(name));
+                            || hub.profile_catalog().has_config_def_for_org(&org, name);
                         if !exists {
                             return Err(ua_core::UaError::invalid(format!(
                                 "allowed_profiles: custom profile {name:?} is not defined in organization {org:?}"
