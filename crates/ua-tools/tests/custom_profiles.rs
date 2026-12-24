@@ -200,6 +200,7 @@ async fn custom_profile_subset_containment_and_visible_call_parity() {
     cfg.profiles.insert("incomp-agent".into(), "developer".into());
     cfg.profiles.insert("res-agent".into(), "research".into());
 
+    cfg.human_identities.push("approver".into());
     let hub = Hub::in_memory(cfg).unwrap();
     let reg = builtin_registry();
 
@@ -229,9 +230,52 @@ async fn custom_profile_subset_containment_and_visible_call_parity() {
     );
     assert!(reg.call(&hub, &triager, "task_add", json!({ "title": "x" })).await.is_err());
 
-    // `profile_activate` allows exact subset (`developer -> triage-readonly`),
-    // refuses non-subset (`research -> remote-assistant`, `research -> triage-plus-write`).
+    // `#3259`: `profile_activate` enforces `orgs.allowed_profiles` uniformly,
+    // including default-org `config.toml` custom profiles (no escape hatch).
     let lead_caller = Caller { profile: Profile::Coordinator, ..agent("dev-agent", Profile::Developer) };
+    let unadmitted = reg
+        .call(&hub, &lead_caller, "profile_activate", json!({ "profile": "triage-readonly" }))
+        .await
+        .unwrap_err();
+    assert_eq!(unadmitted.reason_code(), Some("profile_not_allowed"), "{unadmitted:?}");
+
+    // Admit `triage-readonly` through the governed `org_settings_update` path
+    // in the default org (accepts config.toml custom profile names; excludes
+    // reserved `acp-session` and `operator` per `validate_allowed_profiles`).
+    let mut allowed: Vec<String> = hub
+        .db()
+        .read(|c| {
+            ua_store::org::OrgRead::allowed_profiles(&mut ua_store::org::SqliteOrg::new(c), DEFAULT_ORG)
+        })
+        .unwrap()
+        .into_iter()
+        .filter(|p| p != "acp-session" && p != "operator")
+        .collect();
+    allowed.push("triage-readonly".into());
+    let owner = Caller {
+        label: "operator".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: false,
+        session_key: None,
+        transport: Transport::Cli,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    let approver = Caller { label: "approver".into(), ..owner.clone() };
+    let update_args = json!({ "allowed_profiles": allowed });
+    let parked = reg.call(&hub, &owner, "org_settings_update", update_args.clone()).await.unwrap_err();
+    let ua_core::UaError::ApprovalRequired { approval_id, .. } = parked else {
+        panic!("expected ApprovalRequired for org_settings_update, got {parked:?}");
+    };
+    reg.call(&hub, &approver, "approval_resolve", json!({ "id": approval_id, "decision": "approve" }))
+        .await
+        .unwrap();
+    reg.call(&hub, &owner, "org_settings_update", update_args).await.unwrap();
+
+    // Now `profile_activate` allows exact subset (`developer -> triage-readonly`),
+    // and still refuses non-subset (`research -> remote-assistant`).
     let ok = reg
         .call(&hub, &lead_caller, "profile_activate", json!({ "profile": "triage-readonly" }))
         .await

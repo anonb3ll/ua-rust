@@ -344,6 +344,15 @@ async fn broken_override_corrupt_row_children_db_error_and_bound_session_all_fai
         }),
     )
     .await;
+    approve_and_retry(
+        &hub,
+        &reg,
+        &alice,
+        &bob,
+        "org_settings_update",
+        json!({ "allowed_profiles": ["developer", "reviewer", "public", "narrow-bound"] }),
+    )
+    .await;
 
     // Bind an agent session to `narrow-bound`.
     hub.db()
@@ -1132,4 +1141,200 @@ async fn skill_assign_refuses_profile_deleted_before_commit_and_delete_descripti
         })
         .unwrap();
     assert_eq!(count, 0, "deleted profile must not receive a dangling skill_assignments row");
+}
+
+#[tokio::test]
+async fn task_3259_definition_read_denies_and_session_bind_enforces_allowed_profiles() {
+    let (hub, reg) = test_hub();
+    let (alice, bob) = seed_org_with_two_owners(&hub, "org-3259", &["developer", "reviewer", "public"]);
+
+    // 1. Item 1: `developer`, `lead`, and `reviewer` are denied `profile_definition_list`
+    //    and `profile_definition_get` (`profile_denied`), while keeping `profile_status`.
+    //    `coordinator` and `operator` retain read access.
+    for (label, profile) in
+        [("dev-1", Profile::Developer), ("lead-1", Profile::Lead), ("rev-1", Profile::Reviewer)]
+    {
+        let caller = Caller {
+            label: label.into(),
+            kind: ActorKind::Agent,
+            profile,
+            enforce_profile: true,
+            session_key: Some(format!("sess-{label}")),
+            transport: Transport::Mcp,
+            org_id: DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
+        };
+        let list_err = reg.call(&hub, &caller, "profile_definition_list", json!({})).await.unwrap_err();
+        assert_eq!(list_err.reason_code(), Some("profile_denied"), "{label}: {list_err:?}");
+        let get_err = reg
+            .call(&hub, &caller, "profile_definition_get", json!({ "name": "developer" }))
+            .await
+            .unwrap_err();
+        assert_eq!(get_err.reason_code(), Some("profile_denied"), "{label}: {get_err:?}");
+        let st = reg.call(&hub, &caller, "profile_status", json!({})).await.unwrap();
+        assert_eq!(st["identity"], label);
+    }
+
+    for (label, profile) in [("coord-1", Profile::Coordinator), ("op-1", Profile::Operator)] {
+        let caller = Caller {
+            label: label.into(),
+            kind: ActorKind::Agent,
+            profile,
+            enforce_profile: true,
+            session_key: None,
+            transport: Transport::Mcp,
+            org_id: DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
+        };
+        assert!(reg.call(&hub, &caller, "profile_definition_list", json!({})).await.is_ok());
+        assert!(
+            reg.call(&hub, &caller, "profile_definition_get", json!({ "name": "developer" })).await.is_ok()
+        );
+    }
+
+    // 2. Item 2 (non-default org): `profile_activate` refuses both a built-in outside
+    //    `orgs.allowed_profiles` (`research`) and an unadmitted custom profile (`triage-narrow`),
+    //    writing nothing to `session_profiles`.
+    approve_and_retry(
+        &hub,
+        &reg,
+        &alice,
+        &bob,
+        "profile_definition_put",
+        json!({
+            "name": "triage-narrow",
+            "definition": { "mode": "allow_list", "allow_tools": ["task_list", "profile_status"] }
+        }),
+    )
+    .await;
+
+    let org_agent = Caller {
+        label: "org3259-worker".into(),
+        kind: ActorKind::Agent,
+        profile: Profile::Coordinator,
+        enforce_profile: true,
+        session_key: Some("sess-a".into()),
+        transport: Transport::Mcp,
+        org_id: "org-3259".into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    for target in ["research", "triage-narrow"] {
+        let err =
+            reg.call(&hub, &org_agent, "profile_activate", json!({ "profile": target })).await.unwrap_err();
+        assert_eq!(err.reason_code(), Some("profile_not_allowed"), "{target}: {err:?}");
+    }
+    let count: i64 = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM session_profiles WHERE org_id = 'org-3259'", [], |r| {
+                r.get(0)
+            })?)
+        })
+        .unwrap();
+    assert_eq!(count, 0, "refused profile_activate must write nothing to session_profiles");
+
+    // Admitting `triage-narrow` via governed `org_settings_update` lets `profile_activate` succeed.
+    approve_and_retry(
+        &hub,
+        &reg,
+        &alice,
+        &bob,
+        "org_settings_update",
+        json!({ "allowed_profiles": ["developer", "reviewer", "public", "triage-narrow"] }),
+    )
+    .await;
+    let ok =
+        reg.call(&hub, &org_agent, "profile_activate", json!({ "profile": "triage-narrow" })).await.unwrap();
+    assert_eq!(ok["profile"], "triage-narrow");
+
+    // 3. Existing `session_profiles` row whose profile is no longer in `orgs.allowed_profiles`
+    //    must fail closed on resolve (no silent fallback to `developer`) AND refuse re-activate.
+    let now = ua_core::time::now();
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO session_profiles (org_id, identity, session_key, profile, updated_at) \
+                 VALUES ('org-3259', 'legacy-worker', 'sess-legacy', 'research', ?1)",
+                params![now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let resolved_sync =
+        ua_tools::sessions::resolve_profile_for(&hub, "org-3259", "legacy-worker", None, Some("sess-legacy"));
+    let resolved_async = ua_tools::sessions::resolve_profile_for_async(
+        &hub,
+        "org-3259",
+        "legacy-worker",
+        None,
+        Some("sess-legacy"),
+    )
+    .await;
+    assert_eq!(resolved_sync, Profile::Custom("__profile_not_allowed".into()));
+    assert_eq!(resolved_async, Profile::Custom("__profile_not_allowed".into()));
+    let stale_caller = Caller {
+        label: "legacy-worker".into(),
+        kind: ActorKind::Agent,
+        profile: resolved_async,
+        enforce_profile: true,
+        session_key: Some("sess-legacy".into()),
+        transport: Transport::Mcp,
+        org_id: "org-3259".into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    assert!(!hub.allows_tool(&stale_caller, "task_list"), "disallowed bound row must fail closed");
+    let call_err = reg.call(&hub, &stale_caller, "task_list", json!({})).await.unwrap_err();
+    assert_eq!(call_err.reason_code(), Some("profile_denied"), "{call_err:?}");
+    let legacy_coord = Caller { profile: Profile::Coordinator, ..stale_caller };
+    let rebind_err = reg
+        .call(&hub, &legacy_coord, "profile_activate", json!({ "profile": "research" }))
+        .await
+        .unwrap_err();
+    assert_eq!(rebind_err.reason_code(), Some("profile_not_allowed"), "{rebind_err:?}");
+
+    // 4. Corrupt `orgs.allowed_profiles` JSON (passes SQLite CHECK as JSON array, fails
+    //    `Vec<String>` decode) or missing org fails closed on bind/resolve and writes nothing.
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
+                 VALUES ('org-badjson', 'org-badjson', 'Bad JSON Org', 'active', '[123]', ?1)",
+                params![now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let bad_caller = Caller {
+        label: "bad-worker".into(),
+        kind: ActorKind::Agent,
+        profile: Profile::Coordinator,
+        enforce_profile: true,
+        session_key: Some("sess-bad".into()),
+        transport: Transport::Mcp,
+        org_id: "org-badjson".into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    assert!(
+        reg.call(&hub, &bad_caller, "profile_activate", json!({ "profile": "developer" })).await.is_err()
+    );
+    let missing_caller = Caller { org_id: "org-does-not-exist".into(), ..bad_caller };
+    assert!(
+        reg.call(&hub, &missing_caller, "profile_activate", json!({ "profile": "developer" })).await.is_err()
+    );
+    let bad_rows: i64 = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM session_profiles WHERE org_id IN ('org-badjson', 'org-does-not-exist')",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(bad_rows, 0, "corrupt or missing org must write nothing to session_profiles");
 }

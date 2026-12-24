@@ -646,3 +646,36 @@ async fn renamed_agent_credential_survives_old_label_reuse_and_retirement() {
         h.verify(&value).expect("renamed agent's bound credential must not lapse on old label retirement");
     assert_eq!(v.subject, "builder-renamed");
 }
+
+#[tokio::test]
+async fn acp_session_credential_works_even_when_not_in_orgs_allowed_profiles() {
+    let h = H::new();
+    // Narrow `orgs.allowed_profiles` so `acp-session` is absent (matching any org
+    // updated via `org_settings_update`, where `acp-session` is reserved).
+    h.sql(
+        "UPDATE orgs SET allowed_profiles = '[\"developer\",\"reviewer\",\"public\"]' \
+         WHERE id = 'default'",
+    );
+    let allowed = h
+        .hub
+        .db()
+        .read(|c| {
+            ua_store::org::OrgRead::allowed_profiles(
+                &mut ua_store::org::SqliteOrg::new(c),
+                ua_core::DEFAULT_ORG,
+            )
+        })
+        .unwrap();
+    assert!(!allowed.iter().any(|p| p == "acp-session"), "acp-session must be absent from allowed_profiles");
+
+    // Hub-issued ACP session credential still binds and executes its granted tools cleanly.
+    h.register(json!(["acp_session_mcp", "session_settings"])).await;
+    let task = h.task("acp bind check").await;
+    let item = h.running("acp:claude", Some(task)).await;
+    let value = h.mint(&item, 1).await.unwrap()["credential"].as_str().unwrap().to_string();
+    let v = h.verify(&value).unwrap();
+    let status = h.as_session(&v, "profile_status", json!({})).await.unwrap();
+    assert_eq!(status["profile"], "acp-session");
+    let list = h.as_session(&v, "task_list", json!({ "status": "all" })).await.unwrap();
+    assert_eq!(list["tasks"].as_array().unwrap().len(), 1);
+}

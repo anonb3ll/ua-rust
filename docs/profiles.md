@@ -144,7 +144,7 @@ Today, `Registry::admit` applies `policy::overlay_profile` (`crates/ua-tools/src
 
 ## 7. Governance, approvals, and ledger events
 
-- **Read tools** (Slice 2, `read_only = true`):
+- **Read tools** (Slice 2, `read_only = true`; owner/coordinator/operator-read only — denied for `developer`, `lead`, and `reviewer`, while agents keep `profile_status`):
   - `profile_definition_list`: lists effective profiles visible to the caller's organization (built-in + org overrides + custom profiles, with `source`, `version`, `definition_sha256`, tool count, and constraints).
   - `profile_definition_get`: returns one effective profile definition and optional revision history in the caller's organization.
 - **Write tools** (Slice 2, `.always_gated()`, `require_org_operator` for `OrgRole::OrgOwner` re-checked inside the `BEGIN IMMEDIATE` write transaction):

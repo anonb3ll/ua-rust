@@ -120,7 +120,7 @@ fn add_org(db: &ua_store::Db, id: &str, status: &str) {
     db.write(move |tx| {
         tx.execute(
             "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at)
-             VALUES (?1, ?1, 'Org', ?2, '[\"developer\",\"coordinator\",\"operator\"]', '2026-01-01T00:00:00+00:00')",
+             VALUES (?1, ?1, 'Org', ?2, '[\"developer\",\"coordinator\",\"operator\",\"research\"]', '2026-01-01T00:00:00+00:00')",
             [&id, &status],
         )?;
         Ok(())
