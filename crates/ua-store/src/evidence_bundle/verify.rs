@@ -1669,10 +1669,15 @@ pub fn verify_bundle_dir_with_limits(
             match parse_strict_json_bytes(bytes) {
                 Ok(v) => vec![v],
                 Err(e) => {
+                    let code = if rel == COMPUTATION_DEFINITIONS_FILE {
+                        "invalid_computation_definitions"
+                    } else {
+                        "invalid_bundle_json"
+                    };
                     verdict.integrity =
                         ClaimReport::new(ClaimStatus::Refused, format!("{rel} is not strict JSON"));
                     return Ok(verdict.refuse(
-                        "invalid_bundle_json",
+                        code,
                         format!("{rel} is not strict JSON: {e}"),
                         Some(json!({ "file": rel })),
                     ));
@@ -5049,10 +5054,24 @@ fn verify_computations(
                         );
                         return Err(());
                     }
+                    if d.published_by_pair.is_some() {
+                        verdict.computations = ClaimReport::new(
+                            ClaimStatus::Refused,
+                            "unavailable computation definition must omit published_by_pair",
+                        );
+                        verdict.set_refuse(
+                            "computation_definition_mismatch",
+                            format!(
+                                "{COMPUTATION_DEFINITIONS_FILE} entry for metric {:?} has unavailable_reason {reason:?} and must omit published_by_pair",
+                                d.metric
+                            ),
+                            Some(json!({ "file": COMPUTATION_DEFINITIONS_FILE, "metric": d.metric })),
+                        );
+                        return Err(());
+                    }
                     if reason == DEF_UNAVAILABLE_OTHER_ORGANIZATION
                         && (manifest.class != CheckpointClass::Hub
-                            || d.org_id.as_deref().is_none_or(|o| o == DEFAULT_ORG)
-                            || d.published_by_pair.is_some())
+                            || d.org_id.as_deref().is_none_or(|o| o == DEFAULT_ORG))
                     {
                         verdict.computations = ClaimReport::new(
                             ClaimStatus::Refused,
@@ -5061,7 +5080,7 @@ fn verify_computations(
                         verdict.set_refuse(
                             "computation_definition_mismatch",
                             format!(
-                                "{COMPUTATION_DEFINITIONS_FILE} entry for metric {:?} uses other_organization outside a hub bundle non-default org or retains published_by_pair",
+                                "{COMPUTATION_DEFINITIONS_FILE} entry for metric {:?} uses other_organization outside a hub bundle non-default org",
                                 d.metric
                             ),
                             Some(json!({ "file": COMPUTATION_DEFINITIONS_FILE, "metric": d.metric })),

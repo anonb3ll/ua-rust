@@ -504,10 +504,12 @@ fn check_target_type(raw: Option<&str>) -> UaResult<&'static str> {
 }
 
 /// A profile target in its current name (built-in, legacy alias, or live
-/// organization-defined profile in `org`).
-fn profile_target(hub: &Hub, org: &str, raw: &str) -> UaResult<String> {
+/// organization-defined profile in `org`), resolved on the caller's existing
+/// SQLite connection so write paths re-check under the write lock without a
+/// nested pool borrow.
+fn profile_target_on_conn(hub: &Hub, conn: &Connection, org: &str, raw: &str) -> UaResult<String> {
     let trimmed = raw.trim();
-    if let Some(resolved) = hub.org_profile_catalog(org)?.resolve_name_for_org(org, trimmed) {
+    if let Some(resolved) = hub.org_profile_catalog_on_conn(conn, org)?.resolve_name_for_org(org, trimmed) {
         return Ok(resolved.id.as_str().to_string());
     }
     let names: Vec<&str> = Profile::ALL.iter().map(|p| p.as_str()).collect();
@@ -515,6 +517,18 @@ fn profile_target(hub: &Hub, org: &str, raw: &str) -> UaResult<String> {
         "unknown profile {raw:?} in organization {org:?}; built-ins: {}",
         names.join(", ")
     )))
+}
+
+fn default_profile_on_conn(hub: &Hub, conn: &Connection, org: &str, label: &str) -> Profile {
+    if org != ua_core::DEFAULT_ORG {
+        return Profile::Developer;
+    }
+    let Some(raw) = hub.cfg().profiles.get(label) else {
+        return Profile::Developer;
+    };
+    hub.org_profile_catalog_on_conn(conn, org)
+        .map(|catalog| crate::sessions::default_profile_with_catalog(hub.cfg(), &catalog, org, label))
+        .unwrap_or_else(|_| Profile::Custom(raw.trim().to_string()))
 }
 
 /// The names a profile's assignments may be stored under: its current name
@@ -2402,16 +2416,21 @@ fn assign(ctx: &ToolCtx, p: AssignParams) -> UaResult<Value> {
 fn assign_as(ctx: &ToolCtx, who: String, p: AssignParams) -> UaResult<Value> {
     let name = check_name(p.skill_name.as_deref().or(p.name.as_deref()).unwrap_or_default())?;
     let ttype = check_target_type(p.target_type.as_deref())?;
-    let mut target = p.target.trim().to_string();
-    if target.is_empty() {
+    let raw_target = p.target.trim().to_string();
+    if raw_target.is_empty() {
         return Err(UaError::invalid("target is required"));
-    }
-    if ttype == "profile" {
-        target = profile_target(&ctx.hub, &ctx.caller.org_id, &target)?;
     }
     let pin = positive(p.version)?;
     let org = ctx.caller.org_id.as_str();
     ctx.hub.db().write(|tx| {
+        // Resolve the target profile inside the write transaction so a
+        // concurrent `profile_definition_delete` (including between approval
+        // parking and commit) cannot leave a dangling profile assignment.
+        let target = if ttype == "profile" {
+            profile_target_on_conn(&ctx.hub, tx, org, &raw_target)?
+        } else {
+            raw_target.clone()
+        };
         // The approved version is always the pin: a later version reaches
         // nobody until it is assigned (and approved) itself.
         let found: Option<(i64, String)> = match pin {
@@ -2582,14 +2601,17 @@ fn resolve_action(ctx: &ToolCtx, p: ResolveParams) -> UaResult<Value> {
             "resolve shows the caller's own skills; an operator may resolve any agent's",
         ));
     }
-    let profile = match p.profile.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => Some(profile_target(&ctx.hub, &ctx.caller.org_id, raw)?),
-        None if label.is_empty() => None,
-        None => {
-            Some(crate::sessions::default_profile(&ctx.hub, &ctx.caller.org_id, &label).as_str().to_string())
-        }
-    };
-    let skills = ctx.hub.db().read(|c| resolve(c, &ctx.caller.org_id, &label, profile.as_deref()))?;
+    let raw_profile = p.profile.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let org = ctx.caller.org_id.as_str();
+    let (profile, skills) = ctx.hub.db().read(|c| {
+        let profile = match raw_profile.as_deref() {
+            Some(raw) => Some(profile_target_on_conn(&ctx.hub, c, org, raw)?),
+            None if label.is_empty() => None,
+            None => Some(default_profile_on_conn(&ctx.hub, c, org, &label).as_str().to_string()),
+        };
+        let skills = resolve(c, org, &label, profile.as_deref())?;
+        Ok((profile, skills))
+    })?;
     let skills: Vec<Value> = skills
         .into_iter()
         .map(|s| {
@@ -2655,19 +2677,20 @@ fn drift(ctx: &ToolCtx, p: DriftParams) -> UaResult<Value> {
     }
     let (sb_root, parts) = workspace_relative(ctx, &p.surface_dir)?;
     let on_disk = install_fs::scan_workspace_drift(&sb_root, &parts, &p.surface_dir)?;
-    let profile = match (p.profile.as_deref().map(str::trim).filter(|s| !s.is_empty()), &label) {
-        (Some(raw), _) => Some(profile_target(&ctx.hub, &ctx.caller.org_id, raw)?),
-        (None, Some(l)) => {
-            Some(crate::sessions::default_profile(&ctx.hub, &ctx.caller.org_id, l).as_str().to_string())
-        }
-        (None, None) => None,
-    };
+    let raw_profile = p.profile.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     // The registry side: every skill's latest non-yanked version (excluding
     // both exact `(name, version)` yanks and hash-yanked twins), any yanked
     // versions (so installed-but-yanked skills are flagged rather than called
     // unregistered), and with an agent the versions it resolves to (pins honoured).
     let org = ctx.caller.org_id.as_str();
     let (all_latest, yanked_rows, resolved) = ctx.hub.db().read(|c| {
+        let profile = match (raw_profile.as_deref(), &label) {
+            (Some(raw), _) => Some(profile_target_on_conn(&ctx.hub, c, org, raw)?),
+            (None, Some(l)) => {
+                Some(default_profile_on_conn(&ctx.hub, c, org, l).as_str().to_string())
+            }
+            (None, None) => None,
+        };
         let mut stmt = c.prepare(
             "SELECT sv.name, sv.version, sv.content_hash, sv.package_manifest \
              FROM skill_versions sv \
