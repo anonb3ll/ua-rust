@@ -83,11 +83,32 @@ picks the test files you edited, tests that load a helper or fixture you
 changed, tests that read a source file you changed, the `*_guard` tests, and
 the unit tests of the modules you changed. It is a hint, not a gate: a green
 `likely-tests` does not mean the pull request passes, and `check-shards` still
-runs everything. To see what it would pick for your branch:
+runs everything. A red one still stops a landing, which needs every check run to
+pass: fix the test, or rerun the job if the runner failed. To see what it would pick for your branch:
 
 ```sh
 scripts/likely-tests.py "$(git merge-base origin/main HEAD)" HEAD >/dev/null
 scripts/likely-tests-selftest.sh   # the picker's tests
+```
+
+## Rust version
+
+CI and the release builds use one exact Rust version, named in every
+`dtolnay/rust-toolchain` step, so a new Rust release changes nothing until a
+pull request raises it. The `msrv` job is separate: it builds on the
+`rust-version` in `Cargo.toml`. To raise the version, change these in one pull
+request, together with any lint fixes the new clippy asks for:
+
+- `toolchain:` in every workflow under `.github/workflows/`;
+- the `rust:` images in `deploy/docker/Dockerfile` and
+  `deploy/cloudbuild/ci.yaml` (wait until they are published).
+
+`scripts/check-rust-version.py` fails when they disagree or a step names no
+exact version. To see the lints CI sees, install the same version:
+
+```sh
+rustup toolchain install 1.100.1 --component clippy,rustfmt
+cargo +1.100.1 clippy --workspace --all-targets
 ```
 
 ## Cloud Build CI

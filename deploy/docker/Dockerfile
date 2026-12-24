@@ -18,7 +18,8 @@
 # Verified local embedding models are loaded offline from
 # $UA_HOME/models/<slug>/<revision>/ (never downloaded at runtime).
 
-# The toolchain CI builds with (dtolnay/rust-toolchain@stable). Cargo 1.88
+# The Rust release CI builds with (scripts/check-rust-version.py compares them;
+# raise them together, see CONTRIBUTING.md). Cargo 1.88
 # refuses the workspace: crates/ua-cli turns off `default-features` of a
 # workspace dependency, which older Cargo rejects.
 #

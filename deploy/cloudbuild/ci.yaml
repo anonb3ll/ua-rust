@@ -9,8 +9,8 @@
 # build unless all three passed. There is no cargo cache: every build compiles
 # from scratch, which keeps the build free of state from earlier runs.
 substitutions:
-  # Pinned by digest to the stable toolchain the GitHub workflow's
-  # dtolnay/rust-toolchain resolves to; bump both together. The workspace needs
+  # Pinned by digest to the Rust release the GitHub workflows name
+  # (scripts/check-rust-version.py compares them); bump both together. The workspace needs
   # >= 1.88. Resolve a new digest with
   #   docker buildx imagetools inspect rust:<version>-trixie
   _RUST_IMAGE: rust:1.100.0-trixie@sha256:223cc32ddca8f3ee90c436dbc94b6b5f052ea7f9653c5201e9612f08ad7d21b8
