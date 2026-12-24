@@ -16,7 +16,8 @@ use ua_core::{UaError, UaResult};
 use crate::db::WriteTx;
 use crate::ledger::{self, Event, EventInput};
 use crate::metrics::{
-    ExecutedMetric, MetricQueryRequest, MetricScope, MetricWatermark, compile_metric, run_compiled_metric,
+    CompiledOrgMetric, ExecutedOrgMetric, MetricQueryRequest, MetricScope, MetricWatermark,
+    compile_metric_for_org, run_compiled_metric_for_org,
 };
 use crate::schema::{Procedure, SchemaPart};
 
@@ -527,12 +528,18 @@ pub fn list_verdicts(conn: &Connection, org_id: &str, receipt_ulid: &str) -> UaR
 /// Read-only storage surface passed to deterministic attesters (`#3158` §4).
 /// Never accepts raw SQL strings from outside `ua-store`.
 pub trait ComputationStore {
+    fn compile_metric_plan(
+        &self,
+        req: &MetricQueryRequest,
+        scope: &MetricScope,
+        now: Timestamp,
+    ) -> UaResult<CompiledOrgMetric>;
     fn execute_metric_plan(
         &self,
         req: &MetricQueryRequest,
         scope: &MetricScope,
         now: Timestamp,
-    ) -> UaResult<ExecutedMetric>;
+    ) -> UaResult<ExecutedOrgMetric>;
     fn get_receipt(&self, org_id: &str, computation_id: &str) -> UaResult<Option<StoredComputationReceipt>>;
     fn get_receipt_event(&self, org_id: &str, receipt_ulid: &str) -> UaResult<Option<Event>>;
     fn list_verdicts(&self, org_id: &str, receipt_ulid: &str) -> UaResult<Vec<Event>>;
@@ -550,14 +557,23 @@ impl<'a> SqliteComputationStore<'a> {
 }
 
 impl ComputationStore for SqliteComputationStore<'_> {
+    fn compile_metric_plan(
+        &self,
+        req: &MetricQueryRequest,
+        scope: &MetricScope,
+        now: Timestamp,
+    ) -> UaResult<CompiledOrgMetric> {
+        compile_metric_for_org(self.conn, req, scope, now)
+    }
+
     fn execute_metric_plan(
         &self,
         req: &MetricQueryRequest,
         scope: &MetricScope,
         now: Timestamp,
-    ) -> UaResult<ExecutedMetric> {
-        let compiled = compile_metric(req, scope, now)?;
-        run_compiled_metric(self.conn, compiled)
+    ) -> UaResult<ExecutedOrgMetric> {
+        let compiled = compile_metric_for_org(self.conn, req, scope, now)?;
+        run_compiled_metric_for_org(self.conn, compiled)
     }
 
     fn get_receipt(&self, org_id: &str, computation_id: &str) -> UaResult<Option<StoredComputationReceipt>> {

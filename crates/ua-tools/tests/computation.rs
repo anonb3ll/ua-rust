@@ -289,8 +289,13 @@ async fn tampering_rewritten_sql_unlisted_dimension_swapped_def_and_staleness_fa
         .await
         .unwrap();
     let cid2 = exec2["computation_id"].as_str().unwrap().to_string();
-    let scope_all =
-        ResolvedAttestationScope { org_id: DEFAULT_ORG.into(), unrestricted: true, own_caller: None };
+    let scope_all = ResolvedAttestationScope {
+        org_id: DEFAULT_ORG.into(),
+        unrestricted: true,
+        own_caller: None,
+        cost_operator: false,
+        own_principal: None,
+    };
     let now_ts = parse_ts(NOW).unwrap();
 
     let (mut rec2, mut ev2) = hub
@@ -1241,4 +1246,351 @@ async fn slice2_post_verify_tamper_profile_gating_and_combined_id_cap() {
         let id = format!("explicit-comp-{i:02}");
         assert!(cap_un.iter().any(|u| u["computation_id"] == id), "missing explicit {id}: {cap_pack}");
     }
+}
+
+#[tokio::test]
+async fn slice3a_store_definition_resolver_lifecycle_and_attested_cost_events() {
+    use ua_store::computation::list_verdicts;
+    use ua_tools::families::computation::attester::StoreDefinitionResolver;
+    use ua_tools::families::computation::evaluate_receipt_attestation;
+
+    let (hub, reg, _dir) = make_hub(true);
+    seed_org(&hub, "org-b").await;
+    let op = operator(DEFAULT_ORG);
+    let coord = caller("operator", ActorKind::Human, Profile::Coordinator, DEFAULT_ORG);
+    let b1 = agent("builder-1", Profile::Developer, DEFAULT_ORG);
+    let b2 = agent("builder-2", Profile::Developer, DEFAULT_ORG);
+    let human_same_id = caller("builder-1", ActorKind::Person, Profile::Developer, DEFAULT_ORG);
+    let org_b_dev = agent("orgb-dev", Profile::Developer, "org-b");
+
+    // Seed tasks, tool calls, and cost_events across principals & orgs.
+    reg.call(&hub, &b1, "task_add", json!({ "title": "s3a-t1" })).await.unwrap();
+    reg.call(&hub, &b1, "task_add", json!({ "title": "s3a-t2" })).await.unwrap();
+    seed_tool_call(&hub, DEFAULT_ORG, "builder-1", "task_list", "ok", "2026-12-22T17:00:00+00:00").await;
+    seed_tool_call(&hub, DEFAULT_ORG, "builder-2", "task_list", "ok", "2026-12-22T17:05:00+00:00").await;
+
+    hub.db()
+        .write_async(|tx| {
+            let rows = [
+                ("s3a-c1", DEFAULT_ORG, "agent", "builder-1", "builder-1", Some("r1"), "api", 2500_i64),
+                ("s3a-c2", DEFAULT_ORG, "agent", "builder-1", "builder-1", Some("r1"), "subscription", 500_i64),
+                ("s3a-c3", DEFAULT_ORG, "agent", "builder-2", "builder-2", Some("r2"), "api", 4000_i64),
+                ("s3a-c4", "org-b", "agent", "orgb-dev", "orgb-dev", Some("r3"), "api", 99999_i64),
+            ];
+            for (id, org, pk, pid, al, rid, bill, cost) in rows {
+                tx.execute(
+                    "INSERT INTO cost_events ( \
+                        id, org_id, idempotency_key, ledger_ulid, \
+                        principal_kind, principal_id, agent_label, run_id, \
+                        provider, model, billing, source, cost_microusd, recorded_at \
+                    ) VALUES (?1, ?2, ?1, ?1, ?3, ?4, ?5, ?6, 'openai', 'gpt', ?7, 'executor_parsed', ?8, '2026-12-22T15:00:00+00:00')",
+                    params![id, org, pk, pid, al, rid, bill, cost],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // 1. Custom org metric: draft refused; published executes + verifies + watermarks;
+    //    superseded & retired pinned receipts remain verifiable and surface definition_lifecycle.
+    let v1_draft = reg
+        .call(
+            &hub,
+            &b1,
+            "metric_propose",
+            json!({
+                "name": "custom_calls_ok",
+                "dataset": "tool_calls",
+                "measure": { "agg": "count" },
+                "dimensions": ["tool", "outcome", "started_at"],
+                "default_time_dimension": "started_at",
+                "base_filters": [{ "column": "tool", "op": "eq", "operand": "task_list" }],
+                "stale_after": "2027-06-01T00:00:00Z"
+            }),
+        )
+        .await
+        .unwrap();
+    let v1_id = v1_draft["definition"]["id"].as_str().unwrap().to_string();
+    let v1_ver = v1_draft["definition"]["semantic_model_version"].as_str().unwrap().to_string();
+
+    // Draft must be refused by computation_execute (both unpinned and pinned).
+    assert!(
+        reg.call(&hub, &op, "computation_execute", json!({ "metric": "custom_calls_ok" })).await.is_err()
+    );
+    let draft_err = reg
+        .call(
+            &hub,
+            &op,
+            "computation_execute",
+            json!({ "metric": "custom_calls_ok", "semantic_model_version": v1_ver }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(draft_err.reason_code(), Some("metric_version_not_found"));
+
+    // Publish v1 -> execute & verify (append_only with monotonic watermark on tool_calls).
+    reg.call(&hub, &op, "metric_publish", json!({ "id": v1_id })).await.unwrap();
+    let v1_exec =
+        reg.call(&hub, &op, "computation_execute", json!({ "metric": "custom_calls_ok" })).await.unwrap();
+    assert_eq!(v1_exec["attestation_status"], json!("verified"), "{v1_exec}");
+    assert_eq!(v1_exec["definition_lifecycle"], json!("published"), "{v1_exec}");
+    assert_eq!(v1_exec["point_in_time"], json!("append_only"), "{v1_exec}");
+    assert!(v1_exec["watermark"]["max_id_or_seq"].as_i64().is_some(), "{v1_exec}");
+    assert_eq!(v1_exec["rows"][0]["value"], json!(2), "{v1_exec}");
+    let v1_cid = v1_exec["computation_id"].as_str().unwrap().to_string();
+
+    // Insert a newer tool_call after v1's watermark -> v1 receipt must still replay identically.
+    seed_tool_call(&hub, DEFAULT_ORG, "builder-1", "task_list", "ok", "2026-12-22T17:10:00+00:00").await;
+    let v1_reverify =
+        reg.call(&hub, &op, "computation_verify", json!({ "computation_id": v1_cid })).await.unwrap();
+    assert_eq!(v1_reverify["status"], json!("verified"), "{v1_reverify}");
+    assert_eq!(v1_reverify["definition_lifecycle"], json!("published"), "{v1_reverify}");
+
+    // Propose & publish v2 (superseding v1) -> v1 receipt STILL verifies and surfaces lifecycle="superseded".
+    let v2_draft = reg
+        .call(
+            &hub,
+            &b1,
+            "metric_propose",
+            json!({
+                "name": "custom_calls_ok",
+                "dataset": "tool_calls",
+                "measure": { "agg": "count" },
+                "dimensions": ["tool", "started_at"],
+                "default_time_dimension": "started_at",
+                "base_filters": [{ "column": "tool", "op": "eq", "operand": "task_list" }],
+                "stale_after": "2027-06-01T00:00:00Z"
+            }),
+        )
+        .await
+        .unwrap();
+    let v2_id = v2_draft["definition"]["id"].as_str().unwrap().to_string();
+    reg.call(&hub, &op, "metric_publish", json!({ "id": v2_id })).await.unwrap();
+
+    let v1_sup_verify =
+        reg.call(&hub, &op, "computation_verify", json!({ "computation_id": v1_cid })).await.unwrap();
+    assert_eq!(v1_sup_verify["status"], json!("verified"), "{v1_sup_verify}");
+    assert_eq!(v1_sup_verify["definition_lifecycle"], json!("superseded"), "{v1_sup_verify}");
+    let v1_sup_get =
+        reg.call(&hub, &op, "computation_get", json!({ "computation_id": v1_cid })).await.unwrap();
+    assert_eq!(v1_sup_get["attestation_status"], json!("verified"), "{v1_sup_get}");
+    assert_eq!(v1_sup_get["definition_lifecycle"], json!("superseded"), "{v1_sup_get}");
+
+    let v1_pack = reg
+        .call(&hub, &coord, "context_pack", json!({ "budget": 4000, "computation_ids": [v1_cid.clone()] }))
+        .await
+        .unwrap();
+    let att_v1 = v1_pack["attested_computations"].as_array().unwrap();
+    assert_eq!(att_v1.len(), 1, "{v1_pack}");
+    assert_eq!(att_v1[0]["attestation_status"], json!("verified"));
+    assert_eq!(att_v1[0]["definition_lifecycle"], json!("superseded"));
+
+    // Execute v2, then retire v2 -> v2 receipt STILL verifies and surfaces lifecycle="retired".
+    let v2_exec =
+        reg.call(&hub, &op, "computation_execute", json!({ "metric": "custom_calls_ok" })).await.unwrap();
+    assert_eq!(v2_exec["attestation_status"], json!("verified"), "{v2_exec}");
+    assert_eq!(v2_exec["rows"][0]["value"], json!(3), "{v2_exec}");
+    let v2_cid = v2_exec["computation_id"].as_str().unwrap().to_string();
+    reg.call(&hub, &op, "metric_retire", json!({ "id": v2_id })).await.unwrap();
+
+    let v2_ret_verify =
+        reg.call(&hub, &op, "computation_verify", json!({ "computation_id": v2_cid })).await.unwrap();
+    assert_eq!(v2_ret_verify["status"], json!("verified"), "{v2_ret_verify}");
+    assert_eq!(v2_ret_verify["definition_lifecycle"], json!("retired"), "{v2_ret_verify}");
+    let v2_ret_get =
+        reg.call(&hub, &op, "computation_get", json!({ "computation_id": v2_cid })).await.unwrap();
+    assert_eq!(v2_ret_get["attestation_status"], json!("verified"), "{v2_ret_get}");
+    assert_eq!(v2_ret_get["definition_lifecycle"], json!("retired"), "{v2_ret_get}");
+
+    // Cross-org isolation: org-b cannot execute default org's custom metric or view its receipts.
+    assert!(
+        reg.call(&hub, &org_b_dev, "computation_execute", json!({ "metric": "custom_calls_ok" }))
+            .await
+            .is_err()
+    );
+    assert!(
+        reg.call(&hub, &org_b_dev, "computation_get", json!({ "computation_id": v1_cid })).await.is_err()
+    );
+
+    // 2. Staleness boundary on custom metric: stale_after == NOW fails with stale_definition (`>=`).
+    let stale_draft = reg
+        .call(
+            &hub,
+            &b1,
+            "metric_propose",
+            json!({
+                "name": "boundary_stale_tasks",
+                "dataset": "tasks",
+                "measure": { "agg": "count" },
+                "dimensions": ["created_at"],
+                "default_time_dimension": "created_at",
+                "stale_after": NOW
+            }),
+        )
+        .await
+        .unwrap();
+    let stale_id = stale_draft["definition"]["id"].as_str().unwrap().to_string();
+    reg.call(&hub, &op, "metric_publish", json!({ "id": stale_id })).await.unwrap();
+    let stale_exec = reg
+        .call(&hub, &op, "computation_execute", json!({ "metric": "boundary_stale_tasks" }))
+        .await
+        .unwrap();
+    assert_eq!(stale_exec["stale"], json!(true), "{stale_exec}");
+    assert_eq!(stale_exec["attestation_status"], json!("failed"), "{stale_exec}");
+    assert_eq!(stale_exec["verdict"]["mismatch_code"], json!("stale_definition"), "{stale_exec}");
+
+    // 3. Attested `cost_spend_microusd` (built-in) & strict cost receipt access separation.
+    let op_cost =
+        reg.call(&hub, &op, "computation_execute", json!({ "metric": "cost_spend_microusd" })).await.unwrap();
+    assert_eq!(op_cost["attestation_status"], json!("verified"), "{op_cost}");
+    assert_eq!(op_cost["scope_mode"], json!("all"), "{op_cost}");
+    assert_eq!(op_cost["point_in_time"], json!("created_at_snapshot"), "{op_cost}");
+    // Sticky-API run r1 (2500 + 500) + api run r2 (4000) = 7000 (excludes org-b 99999).
+    assert_eq!(op_cost["rows"][0]["value"], json!(7000), "{op_cost}");
+    let op_cost_cid = op_cost["computation_id"].as_str().unwrap().to_string();
+
+    let b1_cost =
+        reg.call(&hub, &b1, "computation_execute", json!({ "metric": "cost_spend_microusd" })).await.unwrap();
+    assert_eq!(b1_cost["attestation_status"], json!("verified"), "{b1_cost}");
+    assert_eq!(b1_cost["scope_mode"], json!("own_principal"), "{b1_cost}");
+    assert_eq!(b1_cost["rows"][0]["value"], json!(3000), "{b1_cost}");
+    let b1_cost_cid = b1_cost["computation_id"].as_str().unwrap().to_string();
+
+    // Non-operator `b1` cannot read/verify/pack operator's "all" cost receipt.
+    assert!(reg.call(&hub, &b1, "computation_get", json!({ "computation_id": op_cost_cid })).await.is_err());
+    let b1_ver_op = reg
+        .call(&hub, &b1, "computation_verify", json!({ "computation_id": op_cost_cid }))
+        .await
+        .unwrap_err();
+    assert_eq!(b1_ver_op.reason_code(), Some("scope_violation"));
+
+    // Peer non-operator `b2` AND wrong-kind `human_same_id` (user:builder-1 vs agent:builder-1)
+    // cannot read/list/verify/pack `b1`'s own_principal cost receipt.
+    for peer in [&b2, &human_same_id] {
+        assert!(
+            reg.call(&hub, peer, "computation_get", json!({ "computation_id": b1_cost_cid })).await.is_err()
+        );
+        let peer_ver = reg
+            .call(&hub, peer, "computation_verify", json!({ "computation_id": b1_cost_cid }))
+            .await
+            .unwrap_err();
+        assert_eq!(peer_ver.reason_code(), Some("scope_violation"));
+        let peer_list = reg
+            .call(&hub, peer, "computation_list", json!({ "metric": "cost_spend_microusd" }))
+            .await
+            .unwrap();
+        assert_eq!(peer_list["count"], json!(0), "peer must not list other cost receipts: {peer_list}");
+        let peer_pack = reg
+            .call(
+                &hub,
+                peer,
+                "context_pack",
+                json!({ "budget": 4000, "computation_ids": [op_cost_cid.clone(), b1_cost_cid.clone()] }),
+            )
+            .await
+            .unwrap();
+        assert!(peer_pack.get("attested_computations").is_none(), "{peer_pack}");
+        for u in peer_pack["unattested_computations"].as_array().unwrap() {
+            assert_eq!(u["status"], json!("missing"), "oracle leak in {u}");
+        }
+    }
+
+    // Operator (`cost_operator = true`) CAN inspect & verify `b1`'s own_principal cost receipt.
+    let op_reads_b1 =
+        reg.call(&hub, &op, "computation_get", json!({ "computation_id": b1_cost_cid })).await.unwrap();
+    assert_eq!(op_reads_b1["attestation_status"], json!("verified"), "{op_reads_b1}");
+    let op_verifies_b1 =
+        reg.call(&hub, &op, "computation_verify", json!({ "computation_id": b1_cost_cid })).await.unwrap();
+    assert_eq!(op_verifies_b1["status"], json!("verified"), "{op_verifies_b1}");
+
+    // 4. Custom org-governed `cost_events` metric works with StoreDefinitionResolver for both roles.
+    let custom_cost_draft = reg
+        .call(
+            &hub,
+            &b1,
+            "metric_propose",
+            json!({
+                "name": "custom_cost_row_count",
+                "dataset": "cost_events",
+                "measure": { "agg": "count" },
+                "dimensions": ["billing", "recorded_at"],
+                "default_time_dimension": "recorded_at",
+                "stale_after": "2027-06-01T00:00:00Z"
+            }),
+        )
+        .await
+        .unwrap();
+    let cc_id = custom_cost_draft["definition"]["id"].as_str().unwrap().to_string();
+    reg.call(&hub, &op, "metric_publish", json!({ "id": cc_id })).await.unwrap();
+
+    let cc_op = reg
+        .call(&hub, &op, "computation_execute", json!({ "metric": "custom_cost_row_count" }))
+        .await
+        .unwrap();
+    assert_eq!(cc_op["attestation_status"], json!("verified"), "{cc_op}");
+    assert_eq!(cc_op["scope_mode"], json!("all"));
+    assert_eq!(cc_op["rows"][0]["value"], json!(3), "{cc_op}");
+
+    let cc_b1 = reg
+        .call(&hub, &b1, "computation_execute", json!({ "metric": "custom_cost_row_count" }))
+        .await
+        .unwrap();
+    assert_eq!(cc_b1["attestation_status"], json!("verified"), "{cc_b1}");
+    assert_eq!(cc_b1["scope_mode"], json!("own_principal"));
+    assert_eq!(cc_b1["rows"][0]["value"], json!(2), "{cc_b1}");
+
+    // 5. Cross-domain dataset/scope forgery fails closed with ScopeViolation in BOTH
+    //    `SqliteAttester::attest` and `evaluate_receipt_attestation`.
+    let (mut forged_rec, mut forged_ev, forged_verdicts) = hub
+        .db()
+        .read_async({
+            let cid = op_cost_cid.clone();
+            move |c| {
+                let rec = get_receipt(c, DEFAULT_ORG, &cid)?.unwrap();
+                let ev = get_receipt_event(c, DEFAULT_ORG, &rec.receipt_ulid)?.unwrap();
+                let vs = list_verdicts(c, DEFAULT_ORG, &rec.receipt_ulid)?;
+                Ok((rec, ev, vs))
+            }
+        })
+        .await
+        .unwrap();
+    let mut pv: Value = serde_json::from_str(&forged_rec.params_canonical_json).unwrap();
+    pv["scope"] = json!({ "org_id": DEFAULT_ORG, "scope_mode": "all", "caller": null });
+    let pv_str = ua_core::canonical::to_string(&pv);
+    let pv_digest = format!("sha256:{}", hex::encode(Sha256::digest(pv_str.as_bytes())));
+    forged_rec.params_canonical_json = pv_str;
+    forged_rec.params_digest = pv_digest.clone();
+    forged_ev.payload["params_digest"] = json!(pv_digest);
+
+    let now_ts = parse_ts(NOW).unwrap();
+    let unrestricted_scope = ResolvedAttestationScope {
+        org_id: DEFAULT_ORG.into(),
+        unrestricted: true,
+        own_caller: None,
+        cost_operator: false,
+        own_principal: None,
+    };
+    let (verdict_cross, eval_cross) = hub
+        .db()
+        .read_async(move |c| {
+            let store = SqliteComputationStore::new(c);
+            let defs = StoreDefinitionResolver::load_for_org(c, DEFAULT_ORG)?;
+            let v = SqliteAttester.attest(
+                &store,
+                &defs,
+                &forged_rec,
+                &forged_ev,
+                &unrestricted_scope,
+                now_ts,
+                false,
+            )?;
+            let e = evaluate_receipt_attestation(&forged_rec, &forged_verdicts, now_ts, &defs);
+            Ok((v, e))
+        })
+        .await
+        .unwrap();
+    assert_eq!(verdict_cross.mismatch_code, Some(MismatchCode::ScopeViolation));
+    assert_eq!(eval_cross.status, "failed");
+    assert_eq!(eval_cross.mismatch_code.as_deref(), Some("scope_violation"));
 }
