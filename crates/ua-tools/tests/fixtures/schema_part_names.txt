@@ -243,3 +243,5 @@ approvals.v6.reusable_passes
 organization.v1.tools.approval_passes
 metrics.v1
 organization.v1.metrics
+profiles.v1
+organization.v1.profiles

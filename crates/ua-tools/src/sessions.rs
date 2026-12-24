@@ -60,7 +60,7 @@ pub fn default_profile(hub: &Hub, org: &str, label: &str) -> Profile {
     let Some(raw) = hub.cfg().profiles.get(label) else {
         return Profile::Developer;
     };
-    if let Some(resolved) = hub.profile_catalog().resolve_name_for_org(org, raw) {
+    if let Some(resolved) = hub.org_profile_catalog(org).resolve_name_for_org(org, raw) {
         if resolved.id.assignable() {
             return resolved.id.clone();
         }
@@ -82,11 +82,11 @@ pub fn default_profile(hub: &Hub, org: &str, label: &str) -> Profile {
 /// agent's run credential loses what the agent itself lost.
 pub fn effective_profile(hub: &Hub, org: &str, label: &str) -> Option<Profile> {
     let code_default = default_profile(hub, org, label);
-    let catalog = hub.profile_catalog();
+    let catalog = hub.org_profile_catalog(org);
     catalog.resolve_for_org(org, &code_default)?;
     match hub.cfg().policy_file.as_deref().map(crate::policy::load) {
         None => Some(code_default),
-        Some(Ok(p)) => match crate::policy::overlay_profile(catalog, org, &p, label, &code_default) {
+        Some(Ok(p)) => match crate::policy::overlay_profile(&catalog, org, &p, label, &code_default) {
             Ok(Some(overlay)) => Some(overlay),
             Ok(None) => Some(code_default),
             Err(_) => None,
@@ -98,7 +98,7 @@ pub fn effective_profile(hub: &Hub, org: &str, label: &str) -> Option<Profile> {
 /// Resolved capability set for [`effective_profile`].
 pub fn effective_resolved_profile(hub: &Hub, org: &str, label: &str) -> Option<ua_core::ResolvedProfile> {
     let id = effective_profile(hub, org, label)?;
-    hub.resolve_profile_for_org(org, &id).cloned()
+    hub.resolve_profile_for_org(org, &id)
 }
 
 /// The profile currently bound to (identity, session) in organization
@@ -131,7 +131,9 @@ fn read_bound_profile(
 
 fn parse_bound_profile(hub: &Hub, org: &str, label: &str, bound: Option<String>) -> Profile {
     bound
-        .and_then(|p| hub.profile_catalog().resolve_assignable_for_org(org, &p).ok().map(|r| r.id.clone()))
+        .and_then(|p| {
+            hub.org_profile_catalog(org).resolve_assignable_for_org(org, &p).ok().map(|r| r.id.clone())
+        })
         .unwrap_or_else(|| default_profile(hub, org, label))
 }
 
@@ -223,7 +225,7 @@ async fn bind(ctx: ToolCtx, target: Option<Profile>) -> UaResult<Value> {
     let org = ctx.caller.org_id.clone();
     if let Some(ref p) = target {
         let default = default_profile(&ctx.hub, &org, &label);
-        let escalates = !ctx.hub.profile_catalog().is_subset_of_for_org(&org, p, &default);
+        let escalates = !ctx.hub.org_profile_catalog(&org).is_subset_of_for_org(&org, p, &default);
         if escalates && ctx.caller.kind != ActorKind::Human {
             return Err(UaError::denied(
                 "profile_escalation",

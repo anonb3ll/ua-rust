@@ -508,7 +508,7 @@ pub fn resolve_effective(hub: &Hub, caller: &Caller) -> EffectiveProfile {
         Some(Ok(p)) => Some(p),
         Some(Err(reason)) => return EffectiveProfile::PolicyUnavailable(reason),
     };
-    let catalog = hub.profile_catalog();
+    let catalog = hub.org_profile_catalog(&caller.org_id);
     let Some(caller_res) = catalog.resolve_for_org(&caller.org_id, &caller.profile) else {
         return EffectiveProfile::UnknownProfile(format!(
             "profile {} is not defined in this hub's profile catalog",
@@ -523,7 +523,7 @@ pub fn resolve_effective(hub: &Hub, caller: &Caller) -> EffectiveProfile {
         && let Some(ref p) = loaded_policy
     {
         let code_default = crate::sessions::default_profile(hub, &caller.org_id, &caller.label);
-        let overlay_res = policy::overlay_profile(catalog, &caller.org_id, p, &caller.label, &code_default);
+        let overlay_res = policy::overlay_profile(&catalog, &caller.org_id, p, &caller.label, &code_default);
         match overlay_res {
             Err(reason) => return EffectiveProfile::UnknownProfile(reason),
             Ok(Some(overlay_id)) => {

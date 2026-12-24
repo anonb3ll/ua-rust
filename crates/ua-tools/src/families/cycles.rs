@@ -414,7 +414,7 @@ async fn start(ctx: ToolCtx, a: StartArgs) -> UaResult<Value> {
     let denied: Vec<String> = requested
         .iter()
         .flatten()
-        .filter(|c| registry.get(c).is_none() || !resolved.is_some_and(|p| p.allows_tool(c)))
+        .filter(|c| registry.get(c).is_none() || !resolved.as_ref().is_some_and(|p| p.allows_tool(c)))
         .cloned()
         .collect();
     let (state, stop_reason) = if denied.is_empty() {

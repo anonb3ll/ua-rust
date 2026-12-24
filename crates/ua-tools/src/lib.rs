@@ -502,6 +502,10 @@ pub fn schema_parts() -> Vec<Part> {
     // `organization.v1.metrics`, `docs/metrics.md` §8, task #3123 Slice 3).
     parts.push(ua_store::metrics_store::METRICS_SCHEMA.into());
     parts.push(ua_store::metrics_store::METRICS_TENANT_PART.into());
+    // Tenant-scoped organization session profile definitions (`profiles.v1`,
+    // `organization.v1.profiles`, `docs/profiles.md` §5, task #2743 Slice 2).
+    parts.push(ua_store::profiles::SCHEMA.into());
+    parts.push(ua_store::profiles::TENANT_PART.into());
     parts
 }
 

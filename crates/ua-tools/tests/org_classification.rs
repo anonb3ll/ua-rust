@@ -240,6 +240,10 @@ const TENANT: &[&str] = &[
     // Org-governed declarative metric definitions (`metrics.v1`, task #3123 Slice 3):
     // org_id from birth, generated triggers from `organization.v1.metrics`.
     "metric_definitions",
+    // Tenant-scoped organization session profiles (`profiles.v1`, task #2743 Slice 2):
+    // org_id from birth, generated triggers from `organization.v1.profiles`.
+    "org_profiles",
+    "org_profile_revisions",
 ];
 
 /// Tenant tables that do not yet pass the tenant check. May only shrink.
@@ -1035,6 +1039,8 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         "steering_actions",
         "approval_passes",
         "metric_definitions",
+        "org_profiles",
+        "org_profile_revisions",
     ];
     let without_people = |l: Lists<'static>| -> Vec<String> {
         problems(&conn, &l)

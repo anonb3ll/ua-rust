@@ -165,6 +165,9 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // `agent.computation.definition_published` and `agent.computation.definition_retired`
     // carry the definition's organization.
     ("ua-store/src/metrics_store.rs", "org_id", 2),
+    // `ua_store::profiles::append_revision_event` (task #2743 Slice 2):
+    // `agent.profile.revision` carries the profile's organization.
+    ("ua-store/src/profiles.rs", "org_id", 1),
     // `ua_store::sessions::append_rotated_event` (task #3194): `agent.session.rotated`
     // carries the affected session's organization.
     ("ua-store/src/sessions.rs", "org", 1),

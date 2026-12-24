@@ -235,6 +235,17 @@ fn handler_gate_sites() -> BTreeMap<&'static str, (usize, Vec<GatedCall>)> {
             "families/node_queue/relay.rs",
             (2, vec![("node_followup", json!({})), ("node_permission", json!({}))]),
         ),
+        (
+            "families/profiles.rs",
+            (
+                1,
+                vec![
+                    ("profile_definition_put", json!({})),
+                    ("profile_definition_delete", json!({})),
+                    ("profile_definition_rollback", json!({})),
+                ],
+            ),
+        ),
         ("families/relay/mod.rs", (2, vec![("relay_manage", action("send"))])),
         (
             "families/skill_registry.rs",

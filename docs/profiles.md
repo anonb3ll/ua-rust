@@ -151,10 +151,14 @@ Today, `Registry::admit` applies `policy::overlay_profile` (`crates/ua-tools/src
   - `profile_definition_put`: create or update a custom profile or org override (`expected_sha256` optimistic lock, strict registry validation before parking approval, full diff + `definition_sha256` in approval payload, separation of duties).
   - `profile_definition_delete`: delete a custom profile or revert an org override to its built-in default (refused if referenced).
   - `profile_definition_rollback`: restore a prior version from `org_profile_revisions` as a new monotonically increasing version.
-- **Ledger events (written to the affected `org_id`, `hash_v = 2`, never setting `"actor"`):**
-  - `agent.profile.definition_committed` (`org_id`, `profile`, `version`, `prev_sha256`, `definition_sha256`, `action`, `approval_id`)
-  - `agent.profile.definition_deleted` (`org_id`, `profile`, `version`, `prev_sha256`, `approval_id`)
-  - Both channels registered with strict clear-export allow-lists in `crates/ua-store/src/evidence_bundle/export_schema.rs` (zero free text) and `has_ownership_arm()` in `crates/ua-store/src/evidence_bundle/mod.rs`.
+- **Governance (Slice 2 — shipped):**
+  - Non-default organization upper bound = explicit capability union of the organization's allowed built-in profiles **excluding `coordinator`, `operator`, and `acp-session`** (never `allow_all`; never a subtract-list, so newly added hub-only tools fail closed automatically). Enforced both at commit time and at resolution time (failing closed per profile if a future hub upgrade narrows a built-in).
+  - `acp-session` and `operator` are both reserved against `org_profiles` in every organization.
+  - All write tools (`profile_definition_put`, `profile_definition_delete`, `profile_definition_rollback`) require `org_owner` authority (checked pre-gate and again inside the commit transaction) and unconditional one-time human approval (`gates_in_handler` even when `approval_tools` is empty, `reusable_pass_allowed = false`, strict separation of duties refusing self-approval even for non-default `org_owner`), bound to `{org_id, name, op, prev_sha256, definition_sha256}`.
+  - Creating a profile does **not** auto-admit it to `orgs.allowed_profiles`; `org_owner` admits or removes profiles explicitly via always-gated `org_settings_update`, which refuses undefined custom slugs, refuses removal while referenced, and refuses narrowing below an active non-default custom profile's ceiling.
+- **Ledger event (written to the affected `org_id`, `hash_v = 2`, never setting `"actor"`):**
+  - `agent.profile.revision` (`org_id`, `profile`, `version`, `action` in `create|update|delete|rollback`, `prev_sha256`, `definition_sha256`, `approval_id`)
+  - Registered with a strict clear-export allow-list in `crates/ua-store/src/evidence_bundle/export_schema.rs` (zero free text), `has_ownership_arm()` in `crates/ua-store/src/evidence_bundle/mod.rs`, and `AUTH_CHANNELS` in `crates/ua-server/src/events.rs`.
 
 ## 8. Slice plan and red-tier approval boundaries
 

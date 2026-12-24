@@ -1082,6 +1082,9 @@ fn display(c: &rusqlite::Connection, row: &ApprovalRow) -> UaResult<Option<Value
     if row.tool == crate::families::skill_registry::GATE {
         return crate::families::skill_registry::approval_display(c, &row.org_id, &row.payload);
     }
+    if crate::families::profiles::is_profile_definition_write_tool(&row.tool) {
+        return crate::families::profiles::approval_display(c, &row.org_id, &row.payload);
+    }
     Ok(None)
 }
 
@@ -1493,6 +1496,12 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
                         return Err(UaError::denied(
                             "self_approval",
                             "a reusable approval pass cannot be self-granted; an independent approver is required",
+                        ));
+                    }
+                    if crate::families::profiles::is_profile_definition_write_tool(&row.tool) {
+                        return Err(UaError::denied(
+                            "self_approval",
+                            "profile definition changes require an independent approver and cannot be self-approved",
                         ));
                     }
                     if is_org_owner_of(tx, &caller, &row.org_id)? {

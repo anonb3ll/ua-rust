@@ -106,7 +106,7 @@ fn known_label(c: &Connection, cfg: &Config, org: &str, label: &str) -> UaResult
 
 /// What one agent in organization `org` may call: `None` when its profile is unrestricted.
 fn allowed_tools(hub: &Hub, reg: &Registry, org: &str, id: &Profile) -> Option<BTreeSet<String>> {
-    let catalog = hub.profile_catalog();
+    let catalog = hub.org_profile_catalog(org);
     let Some(resolved) = catalog.resolve_for_org(org, id) else {
         return Some(BTreeSet::new());
     };

@@ -1,5 +1,6 @@
 //! Shared hub state handed to every tool.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -16,10 +17,13 @@ pub struct Hub {
     inner: Arc<HubInner>,
 }
 
+type OrgProfileCacheEntry = ((i64, String), Arc<ua_core::ProfileCatalog>);
+
 struct HubInner {
     cfg: Config,
     db: Db,
     profiles: Arc<ua_core::ProfileCatalog>,
+    org_profiles_cache: Arc<RwLock<BTreeMap<String, OrgProfileCacheEntry>>>,
     ci: Arc<dyn CiVerifier>,
     webhook_scan: Arc<WebhookScan>,
     ledger_status: Arc<RwLock<Option<LedgerStatus>>>,
@@ -257,7 +261,18 @@ impl Hub {
         let ci = Arc::new(GitHubCiVerifier::new(cfg.clone(), db.clone()));
         let webhook_scan = WebhookScan::new(cfg.clone(), db.clone());
         let ledger_status = Arc::new(RwLock::new(None));
-        Self { inner: Arc::new(HubInner { cfg, db, profiles, ci, webhook_scan, ledger_status }) }
+        let org_profiles_cache = Arc::new(RwLock::new(BTreeMap::new()));
+        Self {
+            inner: Arc::new(HubInner {
+                cfg,
+                db,
+                profiles,
+                org_profiles_cache,
+                ci,
+                webhook_scan,
+                ledger_status,
+            }),
+        }
     }
 
     /// A hub over `db`. It does not serve GitHub deliveries: its webhook
@@ -268,25 +283,58 @@ impl Hub {
         Self::from_parts(cfg, db, profiles)
     }
 
-    /// Compiled profile catalog (10 built-ins + `[profile_definitions.<name>]`).
+    /// Base hub profile catalog (10 built-ins + `[profile_definitions.<name>]`).
     pub fn profile_catalog(&self) -> &ua_core::ProfileCatalog {
         &self.inner.profiles
     }
 
-    /// Resolve one profile id in the default organization's compiled catalog.
-    pub fn resolve_profile(&self, id: &ua_core::Profile) -> Option<&ua_core::ResolvedProfile> {
-        self.inner.profiles.resolve(id)
+    /// Live organization-scoped profile catalog overlaying `org_profiles` rows
+    /// for `org_id` (`org_profiles` > `config.toml` [`default` only] >
+    /// `profiles.json`), cached by `(max_revision_id, allowed_profiles_json)`.
+    pub fn org_profile_catalog(&self, org_id: &str) -> Arc<ua_core::ProfileCatalog> {
+        let Ok(version_key) =
+            self.inner.db.read(|c| ua_store::profiles::org_profile_cache_version(c, org_id))
+        else {
+            return Arc::clone(&self.inner.profiles);
+        };
+        if let Ok(cache) = self.inner.org_profiles_cache.read()
+            && let Some((cached_key, cached_cat)) = cache.get(org_id)
+            && *cached_key == version_key
+        {
+            return Arc::clone(cached_cat);
+        }
+        let Ok(org_defs) = self.inner.db.read(|c| ua_store::profiles::load_org_defs_map(c, org_id)) else {
+            return Arc::clone(&self.inner.profiles);
+        };
+        let allowed: Vec<String> = serde_json::from_str(&version_key.1).unwrap_or_default();
+        let compiled = Arc::new(self.inner.profiles.with_org_overlay(org_id, &org_defs, &allowed));
+        if let Ok(mut cache) = self.inner.org_profiles_cache.write() {
+            cache.insert(org_id.to_string(), (version_key, Arc::clone(&compiled)));
+        }
+        compiled
     }
 
-    /// Resolve one profile id for organization `org_id` (default org sees
-    /// `[profile_definitions]`; non-default orgs see only the 10 compiled
-    /// built-ins).
+    /// Evict the cached compiled profile catalog for `org_id`.
+    pub fn invalidate_org_profile_cache(&self, org_id: &str) {
+        if let Ok(mut cache) = self.inner.org_profiles_cache.write() {
+            cache.remove(org_id);
+        }
+    }
+
+    /// Resolve one profile id in the default organization's compiled catalog.
+    pub fn resolve_profile(&self, id: &ua_core::Profile) -> Option<ua_core::ResolvedProfile> {
+        self.resolve_profile_for_org(ua_core::DEFAULT_ORG, id)
+    }
+
+    /// Resolve one profile id for organization `org_id` through its live
+    /// organization-scoped catalog (`org_profiles` > `config.toml` [`default`
+    /// only] > built-ins).
     pub fn resolve_profile_for_org(
         &self,
         org_id: &str,
         id: &ua_core::Profile,
-    ) -> Option<&ua_core::ResolvedProfile> {
-        self.inner.profiles.resolve_for_org(org_id, id)
+    ) -> Option<ua_core::ResolvedProfile> {
+        self.org_profile_catalog(org_id).resolve_for_org(org_id, id).cloned()
     }
 
     /// Whether `caller`'s effective profile (after org scoping, policy overlay,
@@ -347,7 +395,18 @@ impl Hub {
         let webhook_scan = self.inner.webhook_scan.clone();
         let ledger_status = self.inner.ledger_status.clone();
         let profiles = self.inner.profiles.clone();
-        Self { inner: Arc::new(HubInner { cfg, db, ci, webhook_scan, ledger_status, profiles }) }
+        let org_profiles_cache = self.inner.org_profiles_cache.clone();
+        Self {
+            inner: Arc::new(HubInner {
+                cfg,
+                db,
+                ci,
+                webhook_scan,
+                ledger_status,
+                profiles,
+                org_profiles_cache,
+            }),
+        }
     }
 
     /// Keep the outcome of a full ledger verify (`ua_store::ledger::verify`)

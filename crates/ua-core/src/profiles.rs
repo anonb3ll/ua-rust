@@ -113,6 +113,13 @@ impl Profile {
         !matches!(self, Profile::Custom(_))
     }
 
+    /// True iff this built-in profile contributes to a non-default
+    /// organization's custom-profile upper-bound ceiling (every built-in
+    /// except `coordinator`, `operator`, and `acp-session`).
+    pub fn is_non_default_ceiling_builtin(&self) -> bool {
+        !matches!(self, Profile::Coordinator | Profile::Operator | Profile::AcpSession | Profile::Custom(_))
+    }
+
     /// True iff `name` is one of the 5 reserved legacy compatibility aliases.
     pub fn is_legacy_alias_name(name: &str) -> bool {
         Self::LEGACY_ALIASES.iter().any(|(alias, _)| *alias == name)
@@ -199,9 +206,21 @@ impl Profile {
     }
 
     /// Parse `name` as a profile an organization, member, office, or seat may
-    /// hold (see [`Profile::org_assignable`]).
+    /// hold (built-in or legacy alias; see [`Profile::org_assignable`]).
     pub fn parse_org_assignable(name: &str) -> Result<Profile, String> {
         let p = Self::parse_assignable(name)?;
+        if !p.org_assignable() {
+            return Err(format!(
+                "profile {p} is reserved for hub owners and cannot be assigned to an organization"
+            ));
+        }
+        Ok(p)
+    }
+
+    /// Parse `name` as an organization-assignable built-in, legacy alias, or
+    /// custom profile slug (refuses `acp-session` and hub-owner-only `operator`).
+    pub fn parse_org_assignable_id(name: &str) -> Result<ProfileId, String> {
+        let p = Self::parse_assignable_id(name)?;
         if !p.org_assignable() {
             return Err(format!(
                 "profile {p} is reserved for hub owners and cannot be assigned to an organization"
@@ -451,6 +470,30 @@ impl ProfileConstraints {
         }
     }
 
+    fn looser(a: Self, b: Self) -> Self {
+        Self {
+            vault_write_scope: if a.vault_write_scope == VaultWriteScope::Unrestricted
+                || b.vault_write_scope == VaultWriteScope::Unrestricted
+            {
+                VaultWriteScope::Unrestricted
+            } else {
+                VaultWriteScope::CuratedOnly
+            },
+            vault_ingest_mark: a.vault_ingest_mark || b.vault_ingest_mark,
+            task_edit_other_claims: a.task_edit_other_claims || b.task_edit_other_claims,
+            read_only_only: a.read_only_only && b.read_only_only,
+        }
+    }
+
+    fn strictest_empty() -> Self {
+        Self {
+            vault_write_scope: VaultWriteScope::CuratedOnly,
+            vault_ingest_mark: false,
+            task_edit_other_claims: false,
+            read_only_only: true,
+        }
+    }
+
     fn is_unrestricted(&self) -> bool {
         self.vault_write_scope == VaultWriteScope::Unrestricted
             && self.vault_ingest_mark
@@ -685,6 +728,40 @@ impl ResolvedProfile {
             constraints: ProfileConstraints::stricter(self.constraints, other.constraints),
         }
     }
+
+    /// Explicit capability union (`⋃ profiles`, loosest constraints) used to
+    /// build a non-default organization's upper-bound ceiling from its allowed
+    /// non-coordinator built-in profiles (`docs/profiles.md` §5, `#2743` S2).
+    /// When `profiles` is empty, returns an empty, maximally strict ceiling.
+    pub fn union(profiles: &[&ResolvedProfile], universe: &ToolUniverse) -> ResolvedProfile {
+        let mut effective_tools = BTreeSet::new();
+        let mut manager_actions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut routed_standalone = BTreeSet::new();
+        let mut constraints = ProfileConstraints::strictest_empty();
+
+        for p in profiles {
+            effective_tools.extend(p.effective_tools.iter().cloned());
+            for (mgr, acts) in &p.manager_actions {
+                if universe.managers.contains_key(mgr.as_str()) {
+                    manager_actions.entry(mgr.clone()).or_default().extend(acts.iter().cloned());
+                }
+            }
+            routed_standalone.extend(p.routed_standalone.iter().cloned());
+            constraints = ProfileConstraints::looser(constraints, p.constraints);
+        }
+        routed_standalone.retain(|s| !effective_tools.contains(s));
+        manager_actions.retain(|mgr, _| effective_tools.contains(mgr));
+
+        ResolvedProfile {
+            id: Profile::Custom("org-ceiling".into()),
+            description: None,
+            builtin: false,
+            effective_tools,
+            manager_actions,
+            routed_standalone,
+            constraints,
+        }
+    }
 }
 
 fn compile_builtin(p: &Profile, universe: &ToolUniverse) -> ResolvedProfile {
@@ -740,17 +817,20 @@ fn compile_builtin(p: &Profile, universe: &ToolUniverse) -> ResolvedProfile {
 
 const MAX_EXTENDS_DEPTH: usize = 4;
 
-/// Compiled catalog of all built-in + deployment-defined session profiles.
+/// Compiled catalog of all built-in + deployment-defined (and optional
+/// organization-scoped) session profiles.
 ///
-/// `builtins` holds the 10 untouched compiled built-ins; `profiles` holds the
-/// default organization's view (built-ins overlaid with `[profile_definitions]`
-/// from `config.toml`). Non-default organizations resolve strictly through
-/// `builtins` in Slice 1 so default-org overrides and custom profiles never
-/// cross organization boundaries (`docs/profiles.md` §5, §8).
+/// `builtins` holds the 10 untouched compiled built-ins; `config_defs` holds
+/// the default organization's `[profile_definitions]` from `config.toml`;
+/// `profiles` holds the resolved view for `org_id` (or the default
+/// organization when `org_id` is `None`). Any request for another
+/// organization fails closed to `builtins` (`docs/profiles.md` §5, §8).
 #[derive(Debug, Clone)]
 pub struct ProfileCatalog {
     universe: ToolUniverse,
     builtins: BTreeMap<String, ResolvedProfile>,
+    config_defs: BTreeMap<String, ProfileDef>,
+    org_id: Option<String>,
     profiles: BTreeMap<String, ResolvedProfile>,
 }
 
@@ -940,11 +1020,185 @@ impl ProfileCatalog {
         for (name, prof) in resolved_custom {
             profiles.insert(name, prof);
         }
-        Ok(Self { universe, builtins, profiles })
+        Ok(Self { universe, builtins, config_defs: defs.clone(), org_id: None, profiles })
     }
 
     pub fn universe(&self) -> &ToolUniverse {
         &self.universe
+    }
+
+    /// The hub's `config.toml` `[profile_definitions]` map (applies to the
+    /// default organization only).
+    pub fn config_defs(&self) -> &BTreeMap<String, ProfileDef> {
+        &self.config_defs
+    }
+
+    /// Explicit upper-bound ceiling for custom profiles in a non-default
+    /// organization: the capability union of the organization's allowed
+    /// built-in profiles **excluding `coordinator`, `operator`, and
+    /// `acp-session`** (never `allow_all`; never a subtract-list, so newly
+    /// added hub-only tools fail closed automatically).
+    pub fn non_default_org_ceiling(&self, allowed_profiles: &[String]) -> ResolvedProfile {
+        let mut caps: Vec<&ResolvedProfile> = Vec::new();
+        for raw in allowed_profiles {
+            let Ok(p) = raw.trim().parse::<Profile>() else { continue };
+            if !p.is_non_default_ceiling_builtin() {
+                continue;
+            }
+            if let Some(res) = self.builtins.get(p.as_str()) {
+                caps.push(res);
+            }
+        }
+        ResolvedProfile::union(&caps, &self.universe)
+    }
+
+    /// Validate and compile organization-scoped `org_profiles` definitions for
+    /// `org_id` (`#2743` Slice 2).
+    ///
+    /// - Reserves BOTH `acp-session` and `operator` against `org_profiles`
+    ///   (neither may be defined or extended in `org_profiles`).
+    /// - For `default`: overlays `org_defs` on top of `config.toml`
+    ///   `[profile_definitions]` on top of compiled built-ins (`org_profiles`
+    ///   > `config.toml` > `profiles.json`).
+    /// - For any non-default organization: compiles strictly on top of the
+    ///   compiled built-ins (zero `config.toml` leakage), refuses `mode =
+    ///   "allow_all"` and `extends = "coordinator"`, and enforces exact
+    ///   capability subset containment against [`Self::non_default_org_ceiling`]
+    ///   for every defined profile.
+    pub fn validate_org_definitions(
+        &self,
+        org_id: &str,
+        org_defs: &BTreeMap<String, ProfileDef>,
+        allowed_profiles: &[String],
+    ) -> Result<BTreeMap<String, ResolvedProfile>, String> {
+        let is_default = org_id == crate::DEFAULT_ORG;
+        for (name, def) in org_defs {
+            Profile::validate_slug(name)?;
+            if name == "acp-session" || name == "operator" {
+                return Err(format!(
+                    "org_profiles.{name}: {name:?} is reserved and cannot be defined or overridden in org_profiles"
+                ));
+            }
+            if Profile::is_legacy_alias_name(name) {
+                return Err(format!(
+                    "org_profiles.{name}: {name:?} is a reserved legacy alias and cannot be defined"
+                ));
+            }
+            if let Some(parent) = def.extends.as_deref() {
+                if parent == "acp-session" || parent == "operator" {
+                    return Err(format!("org_profiles.{name}: cannot extend reserved profile {parent:?}"));
+                }
+                if !is_default && parent == "coordinator" {
+                    return Err(format!(
+                        "org_profiles.{name}: non-default organizations cannot extend 'coordinator'"
+                    ));
+                }
+            }
+            if !is_default && def.mode == Some(ProfileMode::AllowAll) {
+                return Err(format!(
+                    "org_profiles.{name}: non-default organizations cannot use mode = 'allow_all'"
+                ));
+            }
+        }
+
+        if is_default {
+            let mut merged = self.config_defs.clone();
+            for (k, v) in org_defs {
+                merged.insert(k.clone(), v.clone());
+            }
+            let compiled = Self::compile(&merged, self.universe.clone())?;
+            return Ok(compiled.profiles);
+        }
+
+        let compiled = Self::compile(org_defs, self.universe.clone())?;
+        let ceiling = self.non_default_org_ceiling(allowed_profiles);
+        for name in org_defs.keys() {
+            let Some(prof) = compiled.profiles.get(name) else {
+                return Err(format!("org_profiles.{name}: failed to compile"));
+            };
+            if !prof.is_subset_of(&ceiling, &self.universe) {
+                return Err(format!(
+                    "org_profiles.{name}: exceeds organization ceiling (union of allowed non-coordinator built-in profiles)"
+                ));
+            }
+        }
+        Ok(compiled.profiles)
+    }
+
+    /// Build a live runtime [`ProfileCatalog`] scoped to `org_id` by
+    /// overlaying `org_defs`.
+    ///
+    /// If a stored organization profile no longer validates or (for a
+    /// non-default organization) exceeds [`Self::non_default_org_ceiling`]
+    /// after a hub upgrade narrows a built-in, that profile fails closed (is
+    /// omitted from the runtime catalog for custom slugs, or reverts to the
+    /// built-in only when the built-in itself stays within the ceiling) while
+    /// all other valid profiles remain usable.
+    pub fn with_org_overlay(
+        &self,
+        org_id: &str,
+        org_defs: &BTreeMap<String, ProfileDef>,
+        allowed_profiles: &[String],
+    ) -> ProfileCatalog {
+        if org_defs.is_empty() {
+            return ProfileCatalog {
+                universe: self.universe.clone(),
+                builtins: self.builtins.clone(),
+                config_defs: self.config_defs.clone(),
+                org_id: Some(org_id.to_string()),
+                profiles: if org_id == crate::DEFAULT_ORG {
+                    self.profiles.clone()
+                } else {
+                    self.builtins.clone()
+                },
+            };
+        }
+        if let Ok(profiles) = self.validate_org_definitions(org_id, org_defs, allowed_profiles) {
+            return ProfileCatalog {
+                universe: self.universe.clone(),
+                builtins: self.builtins.clone(),
+                config_defs: self.config_defs.clone(),
+                org_id: Some(org_id.to_string()),
+                profiles,
+            };
+        }
+        // Fail-closed per-profile fallback: compile each org definition
+        // independently (with its transitive ancestors) so one stale or
+        // narrowed profile never breaks unrelated profiles in the org.
+        let is_default = org_id == crate::DEFAULT_ORG;
+        let mut profiles = if is_default { self.profiles.clone() } else { self.builtins.clone() };
+        let ceiling = (!is_default).then(|| self.non_default_org_ceiling(allowed_profiles));
+        for name in org_defs.keys() {
+            let mut subset = BTreeMap::new();
+            let mut cur = name.as_str();
+            let mut depth = 0usize;
+            while let Some(def) = org_defs.get(cur) {
+                subset.insert(cur.to_string(), def.clone());
+                depth += 1;
+                if depth > MAX_EXTENDS_DEPTH {
+                    break;
+                }
+                match def.extends.as_deref() {
+                    Some(parent) if parent != cur && org_defs.contains_key(parent) => cur = parent,
+                    _ => break,
+                }
+            }
+            if let Ok(sub_profiles) = self.validate_org_definitions(org_id, &subset, allowed_profiles)
+                && let Some(prof) = sub_profiles.get(name)
+                && ceiling.as_ref().is_none_or(|c| prof.is_subset_of(c, &self.universe))
+            {
+                profiles.insert(name.clone(), prof.clone());
+            } else if !self.builtins.contains_key(name) {
+                profiles.remove(name);
+            }
+        }
+        ProfileCatalog {
+            universe: self.universe.clone(),
+            builtins: self.builtins.clone(),
+            config_defs: self.config_defs.clone(),
+            org_id: Some(org_id.to_string()),
+            profiles,
+        }
     }
 
     /// Resolve one profile in the default organization's catalog.
@@ -959,12 +1213,12 @@ impl ProfileCatalog {
 
     /// Resolve one profile for organization `org_id`.
     ///
-    /// Default organization sees `[profile_definitions]` overrides and custom
-    /// profiles; any non-default organization sees only the 10 compiled
-    /// built-ins (custom profiles fail closed and default-org built-in
-    /// overrides never leak to other organizations).
+    /// When this catalog was built via [`Self::with_org_overlay`] for `org_id`,
+    /// resolves against that organization's overlaid profiles; when this is the
+    /// hub base catalog, default organization sees `[profile_definitions]` and
+    /// any non-default organization sees only the 10 compiled built-ins.
     pub fn resolve_for_org(&self, org_id: &str, id: &ProfileId) -> Option<&ResolvedProfile> {
-        if org_id == crate::DEFAULT_ORG {
+        if self.org_id.as_deref() == Some(org_id) || (self.org_id.is_none() && org_id == crate::DEFAULT_ORG) {
             self.profiles.get(id.as_str())
         } else {
             self.builtins.get(id.as_str())

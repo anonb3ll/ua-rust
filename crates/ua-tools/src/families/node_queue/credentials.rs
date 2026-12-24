@@ -210,7 +210,10 @@ pub(crate) fn ceiling(hub: &Hub, org: &str, label: &str) -> BTreeSet<String> {
     crate::builtin_registry_shared()
         .all()
         .map(|t| t.name)
-        .filter(|t| acp_res.is_some_and(|a| a.allows_tool(t)) && own_res.is_some_and(|o| o.allows_tool(t)))
+        .filter(|t| {
+            acp_res.as_ref().is_some_and(|a| a.allows_tool(t))
+                && own_res.as_ref().is_some_and(|o| o.allows_tool(t))
+        })
         .map(str::to_string)
         .collect()
 }
