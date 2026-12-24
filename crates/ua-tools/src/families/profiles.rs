@@ -241,6 +241,14 @@ fn gate_profile_write(
     }
 }
 
+struct ComputedApprovalDiff {
+    diff_text: String,
+    lines_added: usize,
+    lines_removed: usize,
+    structured_diff: ProfileDiff,
+    affected_children: Vec<(String, ProfileDiff)>,
+}
+
 /// Display-only context shown beside a pending/historical profile definition
 /// approval in `ApprovalRow::display` (never affects the bound payload hash).
 ///
@@ -272,7 +280,7 @@ pub fn approval_display(
     let current_sha = current.as_ref().map(|r| r.definition_sha256.as_str());
     let stale = prev_sha != current_sha;
 
-    let computed: Result<(String, usize, usize, ProfileDiff, Vec<(String, ProfileDiff)>), String> = (|| {
+    let computed: Result<ComputedApprovalDiff, String> = (|| {
         let is_default = org_id == DEFAULT_ORG;
         if is_default && cfg.is_none() {
             return Err(
@@ -338,8 +346,7 @@ pub fn approval_display(
             }
         }
 
-        let mut lines = Vec::new();
-        lines.push(format!("--- profile: {name} ({op}) [org: {org_id}]"));
+        let mut lines = vec![format!("--- profile: {name} ({op}) [org: {org_id}]")];
         if target_diff.is_empty() {
             lines.push("(no effective tool, action, or constraint changes)".to_string());
         } else {
@@ -351,7 +358,13 @@ pub fn approval_display(
         }
         let lines_added = lines.iter().filter(|l| l.starts_with("+ ")).count();
         let lines_removed = lines.iter().filter(|l| l.starts_with("- ")).count();
-        Ok((lines.join("\n"), lines_added, lines_removed, target_diff, affected_children))
+        Ok(ComputedApprovalDiff {
+            diff_text: lines.join("\n"),
+            lines_added,
+            lines_removed,
+            structured_diff: target_diff,
+            affected_children,
+        })
     })();
 
     let mut out = json!({
@@ -367,7 +380,13 @@ pub fn approval_display(
         "definition": payload.get("definition"),
     });
     match computed {
-        Ok((diff_text, lines_added, lines_removed, structured_diff, affected_children)) => {
+        Ok(ComputedApprovalDiff {
+            diff_text,
+            lines_added,
+            lines_removed,
+            structured_diff,
+            affected_children,
+        }) => {
             out["diff"] = json!(diff_text);
             out["lines_added"] = json!(lines_added);
             out["lines_removed"] = json!(lines_removed);
