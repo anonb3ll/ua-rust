@@ -249,7 +249,16 @@ async fn mcp_http_captures_client_info_survives_resumption_and_isolates_per_requ
         ))
         .await;
     assert_eq!(r1.status(), StatusCode::OK);
-    let id1 = latest_approval_id_for_title(&hub.state.hub, "mcp-http-call-1");
+    let rpc1 = parse_mcp_body(&text_body(r1).await);
+    assert!(rpc1.get("error").is_none(), "call 1 JSON-RPC error: {rpc1}");
+    assert_eq!(rpc1["result"]["isError"], json!(true), "call 1 expected tool error: {rpc1}");
+    assert_eq!(
+        rpc1["result"]["structuredContent"]["error"],
+        json!("approval_required"),
+        "call 1 expected approval_required: {rpc1}"
+    );
+    let id1 = rpc1["result"]["structuredContent"]["approval_id"].as_i64().expect("call 1 approval_id");
+    assert_eq!(id1, latest_approval_id_for_title(&hub.state.hub, "mcp-http-call-1"));
     let row1 = hub.state.hub.db().read(|c| ua_tools::approvals::get(c, DEFAULT_ORG, id1)).unwrap();
     let p1 = row1.caller_provenance.expect("call 1 provenance");
     assert_eq!(p1.source, ProvenanceSource::McpClientInfo);
@@ -277,7 +286,16 @@ async fn mcp_http_captures_client_info_survives_resumption_and_isolates_per_requ
         ))
         .await;
     assert_eq!(r2.status(), StatusCode::OK);
-    let id2 = latest_approval_id_for_title(&hub.state.hub, "mcp-http-call-2");
+    let rpc2 = parse_mcp_body(&text_body(r2).await);
+    assert!(rpc2.get("error").is_none(), "call 2 JSON-RPC error: {rpc2}");
+    assert_eq!(rpc2["result"]["isError"], json!(true), "call 2 expected tool error: {rpc2}");
+    assert_eq!(
+        rpc2["result"]["structuredContent"]["error"],
+        json!("approval_required"),
+        "call 2 expected approval_required: {rpc2}"
+    );
+    let id2 = rpc2["result"]["structuredContent"]["approval_id"].as_i64().expect("call 2 approval_id");
+    assert_eq!(id2, latest_approval_id_for_title(&hub.state.hub, "mcp-http-call-2"));
     let row2 = hub.state.hub.db().read(|c| ua_tools::approvals::get(c, DEFAULT_ORG, id2)).unwrap();
     let p2 = row2.caller_provenance.expect("call 2 provenance");
     assert_eq!(p2.source, ProvenanceSource::McpClientInfo);
@@ -307,7 +325,16 @@ async fn mcp_http_captures_client_info_survives_resumption_and_isolates_per_requ
         ))
         .await;
     assert_eq!(r3.status(), StatusCode::OK);
-    let id3 = latest_approval_id_for_title(&hub.state.hub, "mcp-http-resumed-call-3");
+    let rpc3 = parse_mcp_body(&text_body(r3).await);
+    assert!(rpc3.get("error").is_none(), "call 3 JSON-RPC error: {rpc3}");
+    assert_eq!(rpc3["result"]["isError"], json!(true), "call 3 expected tool error: {rpc3}");
+    assert_eq!(
+        rpc3["result"]["structuredContent"]["error"],
+        json!("approval_required"),
+        "call 3 expected approval_required: {rpc3}"
+    );
+    let id3 = rpc3["result"]["structuredContent"]["approval_id"].as_i64().expect("call 3 approval_id");
+    assert_eq!(id3, latest_approval_id_for_title(&hub.state.hub, "mcp-http-resumed-call-3"));
     let row3 = hub.state.hub.db().read(|c| ua_tools::approvals::get(c, DEFAULT_ORG, id3)).unwrap();
     let p3 = row3.caller_provenance.expect("resumed session must preserve clientInfo provenance");
     assert_eq!(p3.source, ProvenanceSource::McpClientInfo);
@@ -323,7 +350,8 @@ async fn mcp_stdio_captures_client_info_and_leaves_missing_peer_info_null() {
 
     use rmcp::ServerHandler;
     use rmcp::model::{
-        CallToolRequestParams, ClientCapabilities, Implementation, InitializeRequestParams, NumberOrString,
+        CallToolRequestParams, CallToolResponse, ClientCapabilities, Implementation, InitializeRequestParams,
+        NumberOrString,
     };
     use rmcp::service::{RequestContext, serve_directly};
     use ua_core::{DEFAULT_ORG, ProvenanceSource};
@@ -345,14 +373,22 @@ async fn mcp_stdio_captures_client_info_and_leaves_missing_peer_info_null() {
     let service =
         serve_directly(UaMcp::stdio(state.clone(), Some("local-dev".into())), transport, Some(peer_info));
     let args = json!({ "title": "stdio-with-peer-info" }).as_object().unwrap().clone();
-    let _ = service
+    let res1 = service
         .service()
         .call_tool(
             CallToolRequestParams::new("task_add").with_arguments(args),
             RequestContext::new(NumberOrString::Number(1), service.peer().clone()),
         )
-        .await;
-    let id1 = latest_approval_id_for_title(&hub, "stdio-with-peer-info");
+        .await
+        .expect("stdio call 1 returned Err");
+    let CallToolResponse::Complete(r1) = res1 else {
+        panic!("stdio call 1 expected Complete response, got {res1:?}");
+    };
+    assert_eq!(r1.is_error, Some(true), "stdio call 1 expected tool error: {r1:?}");
+    let sc1 = r1.structured_content.as_ref().expect("stdio call 1 structured_content");
+    assert_eq!(sc1["error"], json!("approval_required"), "stdio call 1 expected approval_required: {sc1}");
+    let id1 = sc1["approval_id"].as_i64().expect("stdio call 1 approval_id");
+    assert_eq!(id1, latest_approval_id_for_title(&hub, "stdio-with-peer-info"));
     let row1 = hub.db().read(|c| ua_tools::approvals::get(c, DEFAULT_ORG, id1)).unwrap();
     let p1 = row1.caller_provenance.expect("stdio clientInfo provenance");
     assert_eq!(p1.source, ProvenanceSource::McpClientInfo);
@@ -365,14 +401,22 @@ async fn mcp_stdio_captures_client_info_and_leaves_missing_peer_info_null() {
     let (transport2, _client2) = tokio::io::duplex(4096);
     let service2 = serve_directly(UaMcp::stdio(state, Some("local-dev".into())), transport2, None);
     let args2 = json!({ "title": "stdio-without-peer-info" }).as_object().unwrap().clone();
-    let _ = service2
+    let res2 = service2
         .service()
         .call_tool(
             CallToolRequestParams::new("task_add").with_arguments(args2),
             RequestContext::new(NumberOrString::Number(2), service2.peer().clone()),
         )
-        .await;
-    let id2 = latest_approval_id_for_title(&hub, "stdio-without-peer-info");
+        .await
+        .expect("stdio call 2 returned Err");
+    let CallToolResponse::Complete(r2) = res2 else {
+        panic!("stdio call 2 expected Complete response, got {res2:?}");
+    };
+    assert_eq!(r2.is_error, Some(true), "stdio call 2 expected tool error: {r2:?}");
+    let sc2 = r2.structured_content.as_ref().expect("stdio call 2 structured_content");
+    assert_eq!(sc2["error"], json!("approval_required"), "stdio call 2 expected approval_required: {sc2}");
+    let id2 = sc2["approval_id"].as_i64().expect("stdio call 2 approval_id");
+    assert_eq!(id2, latest_approval_id_for_title(&hub, "stdio-without-peer-info"));
     let row2 = hub.db().read(|c| ua_tools::approvals::get(c, DEFAULT_ORG, id2)).unwrap();
     assert_eq!(row2.caller_provenance, None, "missing stdio peerInfo must stay None, never internal");
     service2.cancel().await.unwrap();
