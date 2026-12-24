@@ -664,14 +664,13 @@ fn build_draft_from_ast_obj(
     let stale_after_days = match ast.get("stale_after_days") {
         None | Some(Value::Null) => None,
         Some(v) => Some(
-            v.as_u64()
-                .and_then(|u| u32::try_from(u).ok())
-                .filter(|&u| (1..=3650).contains(&u))
-                .ok_or_else(|| {
+            v.as_u64().and_then(|u| u32::try_from(u).ok()).filter(|&u| (1..=3650).contains(&u)).ok_or_else(
+                || {
                     UaError::invalid(format!(
                         "imported metric '{name}' field 'stale_after_days' must be an integer in 1..=3650"
                     ))
-                })?,
+                },
+            )?,
         ),
     };
     let stale_after = match ast.get("stale_after") {

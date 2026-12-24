@@ -1595,10 +1595,8 @@ async fn cost_events_attestation_and_compiler_scope_and_retire_event() {
     let dev = agent("builder-1", Profile::Developer, DEFAULT_ORG);
 
     // 1. computation_execute succeeds for cost_spend_microusd with full operator scope (#3158 Slice 3a).
-    let cost_exec = reg
-        .call(&hub, &op, "computation_execute", json!({ "metric": "cost_spend_microusd" }))
-        .await
-        .unwrap();
+    let cost_exec =
+        reg.call(&hub, &op, "computation_execute", json!({ "metric": "cost_spend_microusd" })).await.unwrap();
     assert_eq!(cost_exec["attestation_status"], json!("verified"), "{cost_exec}");
     assert_eq!(cost_exec["scope_mode"], json!("all"), "{cost_exec}");
 
@@ -1701,7 +1699,6 @@ async fn cost_events_attestation_and_compiler_scope_and_retire_event() {
     assert_eq!(retired_events, 1);
 
     // Even after retiring v2, publishing older draft v1 must still fail with older_draft_version.
-    let older_after_retire =
-        reg.call(&hub, &op, "metric_publish", json!({ "id": d1_id })).await.unwrap_err();
+    let older_after_retire = reg.call(&hub, &op, "metric_publish", json!({ "id": d1_id })).await.unwrap_err();
     assert_eq!(older_after_retire.reason_code(), Some("older_draft_version"));
 }

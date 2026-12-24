@@ -788,10 +788,8 @@ impl ComputationAttester for SqliteAttester {
                     }
                     _ => MismatchCode::SqlMismatch,
                 };
-                return Ok(
-                    AttestationVerdict::failed(ATTESTER_VERSION_SQLITE, code, None, None)
-                        .with_lifecycle(lifecycle),
-                );
+                return Ok(AttestationVerdict::failed(ATTESTER_VERSION_SQLITE, code, None, None)
+                    .with_lifecycle(lifecycle));
             }
         };
         if recompiled.compiled_sql_sha256 != receipt.compiled_sql_sha256
@@ -1000,10 +998,8 @@ mod tests {
         assert!(!caller_can_access_receipt(&cost_own, &peer_agent));
 
         // 3. org_only reconstructs with neither unrestricted nor cost_operator.
-        let org_only = sample_receipt(
-            "org_only",
-            json!({ "org_id": ua_core::DEFAULT_ORG, "scope_mode": "org_only" }),
-        );
+        let org_only =
+            sample_receipt("org_only", json!({ "org_id": ua_core::DEFAULT_ORG, "scope_mode": "org_only" }));
         let spec_org = parse_receipt_scope_spec(&org_only).expect("org_only parses");
         assert!(spec_org.matches_dataset(DatasetId::Tasks));
         assert!(!spec_org.matches_dataset(DatasetId::ToolCalls));

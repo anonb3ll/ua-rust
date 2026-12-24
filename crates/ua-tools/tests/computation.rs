@@ -1314,7 +1314,9 @@ async fn slice3a_store_definition_resolver_lifecycle_and_attested_cost_events() 
     let v1_ver = v1_draft["definition"]["semantic_model_version"].as_str().unwrap().to_string();
 
     // Draft must be refused by computation_execute (both unpinned and pinned).
-    assert!(reg.call(&hub, &op, "computation_execute", json!({ "metric": "custom_calls_ok" })).await.is_err());
+    assert!(
+        reg.call(&hub, &op, "computation_execute", json!({ "metric": "custom_calls_ok" })).await.is_err()
+    );
     let draft_err = reg
         .call(
             &hub,
@@ -1328,10 +1330,8 @@ async fn slice3a_store_definition_resolver_lifecycle_and_attested_cost_events() 
 
     // Publish v1 -> execute & verify (append_only with monotonic watermark on tool_calls).
     reg.call(&hub, &op, "metric_publish", json!({ "id": v1_id })).await.unwrap();
-    let v1_exec = reg
-        .call(&hub, &op, "computation_execute", json!({ "metric": "custom_calls_ok" }))
-        .await
-        .unwrap();
+    let v1_exec =
+        reg.call(&hub, &op, "computation_execute", json!({ "metric": "custom_calls_ok" })).await.unwrap();
     assert_eq!(v1_exec["attestation_status"], json!("verified"), "{v1_exec}");
     assert_eq!(v1_exec["definition_lifecycle"], json!("published"), "{v1_exec}");
     assert_eq!(v1_exec["point_in_time"], json!("append_only"), "{v1_exec}");
@@ -1385,10 +1385,8 @@ async fn slice3a_store_definition_resolver_lifecycle_and_attested_cost_events() 
     assert_eq!(att_v1[0]["definition_lifecycle"], json!("superseded"));
 
     // Execute v2, then retire v2 -> v2 receipt STILL verifies and surfaces lifecycle="retired".
-    let v2_exec = reg
-        .call(&hub, &op, "computation_execute", json!({ "metric": "custom_calls_ok" }))
-        .await
-        .unwrap();
+    let v2_exec =
+        reg.call(&hub, &op, "computation_execute", json!({ "metric": "custom_calls_ok" })).await.unwrap();
     assert_eq!(v2_exec["attestation_status"], json!("verified"), "{v2_exec}");
     let v2_cid = v2_exec["computation_id"].as_str().unwrap().to_string();
     reg.call(&hub, &op, "metric_retire", json!({ "id": v2_id })).await.unwrap();
@@ -1440,10 +1438,8 @@ async fn slice3a_store_definition_resolver_lifecycle_and_attested_cost_events() 
     assert_eq!(stale_exec["verdict"]["mismatch_code"], json!("stale_definition"), "{stale_exec}");
 
     // 3. Attested `cost_spend_microusd` (built-in) & strict cost receipt access separation.
-    let op_cost = reg
-        .call(&hub, &op, "computation_execute", json!({ "metric": "cost_spend_microusd" }))
-        .await
-        .unwrap();
+    let op_cost =
+        reg.call(&hub, &op, "computation_execute", json!({ "metric": "cost_spend_microusd" })).await.unwrap();
     assert_eq!(op_cost["attestation_status"], json!("verified"), "{op_cost}");
     assert_eq!(op_cost["scope_mode"], json!("all"), "{op_cost}");
     assert_eq!(op_cost["point_in_time"], json!("created_at_snapshot"), "{op_cost}");
@@ -1451,10 +1447,8 @@ async fn slice3a_store_definition_resolver_lifecycle_and_attested_cost_events() 
     assert_eq!(op_cost["rows"][0]["value"], json!(7000), "{op_cost}");
     let op_cost_cid = op_cost["computation_id"].as_str().unwrap().to_string();
 
-    let b1_cost = reg
-        .call(&hub, &b1, "computation_execute", json!({ "metric": "cost_spend_microusd" }))
-        .await
-        .unwrap();
+    let b1_cost =
+        reg.call(&hub, &b1, "computation_execute", json!({ "metric": "cost_spend_microusd" })).await.unwrap();
     assert_eq!(b1_cost["attestation_status"], json!("verified"), "{b1_cost}");
     assert_eq!(b1_cost["scope_mode"], json!("own_principal"), "{b1_cost}");
     assert_eq!(b1_cost["rows"][0]["value"], json!(3000), "{b1_cost}");
