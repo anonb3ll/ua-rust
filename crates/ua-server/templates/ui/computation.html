@@ -1,0 +1,84 @@
+{% extends "ui/base.html" %}
+{% block content %}
+<p><a href="/ui/computations">← Computations</a></p>
+<h1><code>{{ card.metric }}</code> <span class="muted mono">{{ card.id }}</span></h1>
+
+{% if card.status == "verified" %}
+<p class="att-banner att-verified">
+  <span class="chip ok">Attested</span>
+  verdict <span class="mono">{{ card.verdict_id }}</span> · version <span class="mono">{{ card.short_version }}</span> · <time>{{ card.as_of }}</time>
+</p>
+{% else if card.status == "stale" %}
+<p class="att-banner att-stale" role="status">
+  <span class="chip warn">Stale definition</span>
+  {% if !card.stale_after.is_empty() %}stale after <time>{{ card.stale_after }}</time>{% endif %}
+  {% if !card.warning.is_empty() %}· {{ card.warning }}{% endif %}
+</p>
+{% else if card.status == "pending" %}
+<p class="att-banner att-pending" role="status">
+  <span class="chip warn">Unattested</span>
+  Not yet attested — headline value withheld until verified.
+</p>
+{% else %}
+<p class="att-banner att-failed" role="alert">
+  <span class="chip bad">Attestation failed{% if !card.mismatch_code.is_empty() %} ({{ card.mismatch_code }}){% endif %}</span>
+  Value refused: receipt <span class="mono">{{ card.receipt_ulid }}</span>{% if !card.verdict_id.is_empty() %} · verdict <span class="mono">{{ card.verdict_id }}</span>{% endif %}.
+</p>
+{% endif %}
+
+{% if can_verify %}
+<form class="inline" method="post" action="/ui/computations/{{ card.id }}/verify">
+  <input type="hidden" name="_csrf" value="{{ page.csrf }}">
+  <input type="hidden" name="return_to" value="/ui/computations/{{ card.id }}">
+  <button class="primary" type="submit">Verify now</button>
+</form>
+{% endif %}
+
+{% if card.status == "verified" || card.status == "stale" %}
+<section class="panel" aria-labelledby="result-h">
+  <h2 id="result-h">Attested result{% if card.status == "stale" %} <span class="chip warn">Stale</span>{% endif %}</h2>
+  {% if !card.headline_value.is_empty() %}<p class="att-value"><strong>{{ card.headline_value }}</strong></p>{% endif %}
+  <pre>{{ rows_pretty }}</pre>
+</section>
+{% endif %}
+
+<section class="panel" aria-labelledby="meta-h">
+  <h2 id="meta-h">Receipt</h2>
+  <dl class="fields">
+    <dt>Computation ID</dt><dd class="mono">{{ card.id }}</dd>
+    <dt>Receipt ULID</dt><dd class="mono">{{ card.receipt_ulid }}</dd>
+    <dt>Semantic model</dt><dd>{{ card.semantic_model }}</dd>
+    <dt>Model version</dt><dd class="mono">{{ semantic_model_version }}</dd>
+    <dt>Computation SHA-256</dt><dd class="mono">{{ computation_sha256 }}</dd>
+    <dt>Compiled SQL SHA-256</dt><dd class="mono">{{ compiled_sql_sha256 }}</dd>
+    <dt>Params digest</dt><dd class="mono">{{ params_digest }}</dd>
+    <dt>Result commitment</dt><dd class="mono">{{ result_commitment }}</dd>
+    <dt>As of</dt><dd><time>{{ card.as_of }}</time></dd>
+    <dt>Created</dt><dd><time>{{ created_at }}</time></dd>
+    <dt>Scope</dt><dd>{{ card.scope_mode }}{% if !card.point_in_time.is_empty() %} ({{ card.point_in_time }}){% endif %}</dd>
+    <dt>Watermark</dt><dd><pre>{{ watermark }}</pre></dd>
+  </dl>
+</section>
+
+<section aria-labelledby="verdicts-h">
+  <h2 id="verdicts-h">Verdicts <span class="chip">{{ verdicts.len() }}</span></h2>
+  {% if verdicts.is_empty() %}
+  <p class="muted">No verdicts recorded yet.</p>
+  {% else %}
+  <div class="table-wrap"><table>
+    <thead><tr><th scope="col">Verdict ID</th><th scope="col">Status</th><th scope="col">Mismatch</th><th scope="col">Attested at</th><th scope="col">Attester</th></tr></thead>
+    <tbody>
+    {% for v in verdicts %}
+    <tr>
+      <td class="mono">{{ v.verdict_id }}</td>
+      <td><span class="chip {% if v.status == "verified" %}ok{% else %}bad{% endif %}">{{ v.status }}</span></td>
+      <td class="mono">{{ v.mismatch_code }}</td>
+      <td><time>{{ v.attested_at }}</time></td>
+      <td>{{ v.attester_version }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% endif %}
+</section>
+{% endblock %}
