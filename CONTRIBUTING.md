@@ -75,6 +75,21 @@ fragments arrived; remove an entry once its pull request lands). Fragments
 are folded into `CHANGELOG.md` only when a release is cut
 ([docs/operations.md](docs/operations.md), section 9).
 
+## Likely tests
+
+On a pull request, the `likely-tests` CI job runs a small set of tests beside
+the full ones, so the usual failure shows up early. `scripts/likely-tests.py`
+picks the test files you edited, tests that load a helper or fixture you
+changed, tests that read a source file you changed, the `*_guard` tests, and
+the unit tests of the modules you changed. It is a hint, not a gate: a green
+`likely-tests` does not mean the pull request passes, and `check-shards` still
+runs everything. To see what it would pick for your branch:
+
+```sh
+scripts/likely-tests.py "$(git merge-base origin/main HEAD)" HEAD >/dev/null
+scripts/likely-tests-selftest.sh   # the picker's tests
+```
+
 ## Cloud Build CI
 
 `scripts/cloud-ci.sh` runs the `check` and `vocab` jobs of

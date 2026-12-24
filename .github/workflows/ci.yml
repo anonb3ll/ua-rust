@@ -88,7 +88,7 @@ jobs:
           persist-credentials: false
       - run: shellcheck --version
       - run: shellcheck --shell=sh install.sh
-      - run: shellcheck scripts/check-workflow-pins.sh scripts/check-deploy-templates.sh
+      - run: shellcheck scripts/check-workflow-pins.sh scripts/check-deploy-templates.sh scripts/likely-tests-selftest.sh
 
   # Supply-chain & template verification (#2736 / #3213):
   # - cargo-deny (advisories, licenses, bans, sources via deny.toml)
@@ -148,6 +148,75 @@ jobs:
       - run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
       - run: cargo check -p ua-memory --features embeddings
       - run: cargo test --workspace --doc
+
+  # Early warning, not a gate (#3270): the tests this pull request most likely
+  # breaks, picked by scripts/likely-tests.py, so an author hears about the
+  # usual failure without waiting for a whole shard. `check-shard` still runs
+  # every test, and `check-shards` stays the gate whatever this job says.
+  # One feature mode only; it reads the shards' build cache and never saves it.
+  likely-tests:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/likely-tests-selftest.sh
+      # The checkout is the PR's merge commit; its first parent is the base, so
+      # the two differ by exactly what the PR changes (as in `vocab`).
+      - name: Pick the likely tests
+        id: pick
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=2 origin "$(git rev-parse HEAD)"
+          if ! git rev-parse --verify --quiet HEAD^2 >/dev/null; then
+            echo "expected the PR's merge commit to be checked out" >&2
+            exit 1
+          fi
+          scripts/likely-tests.py HEAD^1 HEAD >"$RUNNER_TEMP/likely-args" 2>"$RUNNER_TEMP/likely-why"
+          cat "$RUNNER_TEMP/likely-why"
+          {
+            echo "### Likely tests"
+            echo '```'
+            cat "$RUNNER_TEMP/likely-why"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -s "$RUNNER_TEMP/likely-args" ]; then echo "any=true" >> "$GITHUB_OUTPUT"; fi
+      - name: Free runner disk
+        if: steps.pick.outputs.any == 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.pick.outputs.any == 'true'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.pick.outputs.any == 'true'
+        with:
+          shared-key: check-shard
+          save-if: false
+      - name: Install pinned cargo-nextest
+        if: steps.pick.outputs.any == 'true'
+        env:
+          NEXTEST_VERSION: "0.9.152"
+          NEXTEST_SHA256: "d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a"
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/nextest-bin"
+          mkdir -p "$bin"
+          curl -fsSL -o "$RUNNER_TEMP/nextest.tar.gz" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${NEXTEST_SHA256}  $RUNNER_TEMP/nextest.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$bin"
+          echo "$bin" >> "$GITHUB_PATH"
+      # ingress_guard needs every platform's crates on disk (see check-shard).
+      - run: cargo fetch
+        if: steps.pick.outputs.any == 'true'
+      - name: Run the likely tests
+        if: steps.pick.outputs.any == 'true'
+        run: |
+          set -euo pipefail
+          mapfile -t args <"$RUNNER_TEMP/likely-args"
+          cargo nextest run --workspace --no-tests=pass --no-fail-fast "${args[@]}"
 
   # Workspace test gate (#2879, promoted by #3182): the nextest passes are
   # split four ways (`--partition count:K/4`) for both feature modes in every
