@@ -86,7 +86,18 @@ async fn fixture_bench_is_deterministic_and_meets_its_floor() {
         p50.is_finite() && p95.is_finite() && max.is_finite() && 0.0 <= p50 && p50 <= p95 && p95 <= max,
         "invalid latency percentiles p50={p50} p95={p95} max={max}: {raw_a}"
     );
-    assert_eq!(a["sections"]["extraction"]["status"], json!("not_built"), "{raw_a}");
+    assert_eq!(a["sections"]["extraction"]["status"], json!("ok"), "{raw_a}");
+    let ext = &a["sections"]["extraction"];
+    assert_eq!(ext["docs"], a["fixture"]["extraction_docs"], "{raw_a}");
+    assert_eq!(ext["docs"], json!(5), "{raw_a}");
+    assert!(ext["precision"].as_f64().unwrap() >= 0.98, "{raw_a}");
+    assert!(ext["recall"].as_f64().unwrap() >= 0.95, "{raw_a}");
+    assert_eq!(ext["precision"], json!(1.0), "{raw_a}");
+    assert_eq!(ext["recall"], json!(1.0), "{raw_a}");
+    assert_eq!(ext["fp"], json!(0), "{raw_a}");
+    assert_eq!(ext["fn"], json!(0), "{raw_a}");
+    assert_eq!(ext["idempotency"]["checks"], json!(5), "{raw_a}");
+    assert_eq!(ext["idempotency"]["failures"], json!(0), "{raw_a}");
 }
 
 #[test]
@@ -161,5 +172,47 @@ fn fixtures_that_contradict_themselves_are_refused() {
             r#"{ "id": "q1", "kind": "as_of", "reader": "a", "subject": "m1", "predicate": "started_on", "expect": ["f1"] }"#
         ))
         .contains("as_of")
+    );
+
+    let ext_doc = |docs: &str| {
+        format!(
+            r#"{{ "version": 1, "description": "", {actors}, "mentions": {mentions}, "extraction_docs": [{docs}] }}"#
+        )
+    };
+    let good_ext = r#"{ "id": "e1", "actor": "a", "title": "Doc", "content": "hello" }"#;
+    assert!(bad(&ext_doc(&format!("{good_ext},{good_ext}"))).contains("twice"));
+    assert!(
+        bad(&ext_doc(r#"{ "id": "e1", "actor": "nobody", "title": "Doc", "content": "hello" }"#))
+            .contains("unknown actor")
+    );
+    assert!(
+        bad(&ext_doc(
+            r#"{ "id": "e1", "actor": "a", "source": "other", "title": "Doc", "content": "hello" }"#
+        ))
+        .contains("source")
+    );
+    assert!(
+        bad(&ext_doc(
+            r#"{ "id": "e1", "actor": "a", "source": "vault", "title": "Doc", "content": "hello" }"#
+        ))
+        .contains("requires path")
+    );
+    assert!(
+        bad(&ext_doc(
+            r#"{ "id": "e1", "actor": "b", "source": "vault", "title": "Doc", "path": "Wiki/X.md", "content": "hello" }"#
+        ))
+        .contains("default organization")
+    );
+    assert!(
+        bad(&ext_doc(
+            r#"{ "id": "e1", "actor": "a", "source": "vault", "title": "Doc", "path": "../escape.md", "content": "hello" }"#
+        ))
+        .contains("relative")
+    );
+    assert!(
+        bad(&ext_doc(
+            r#"{ "id": "e1", "actor": "a", "title": "Doc", "content": "hello", "expect_facts": [{"subject": "S", "predicate": "homepage", "object": "O"}] }"#
+        ))
+        .contains("literal predicate")
     );
 }

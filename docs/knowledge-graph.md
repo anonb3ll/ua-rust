@@ -36,7 +36,7 @@ communities, interchange, or quality floors. Checked against `main` at
 | Graph retrieval in recall | Shipped: memory §5 graph leg over `memory_entities`/`memory_links` + `refers_to` (K5), plus `kg_search`, `kg_path`, `kg_entity_timeline`, and the `context_pack` facts section (K6). |
 | Global questions ("what are the main themes across this org?") | Shipped in K8 (`ua_graph::communities` deterministic seeded Leiden communities, summaries, and `kg_search mode="global"`). |
 | Interchange | Shipped in K9 (`kg_export` / `kg_import` for JSON-LD with PROV-O, JSONL, Apache Ossie 0.1.1, and Turtle export) and `#3157` (OKF v0.3 Markdown + YAML bundles). |
-| A quality bar | Shipped in `ua kg bench` (`crates/ua-tools/bench/kg/`): deterministic fixture and 100k latency mode covering resolution, leaks, temporal QA, multi-hop QA, and latency (`extraction` bench section remains `not_built`). |
+| A quality bar | Shipped in `ua kg bench` (`crates/ua-tools/bench/kg/`): deterministic fixture and 100k latency mode covering resolution, extraction, leaks, temporal QA, multi-hop QA, and latency (all six sections live). |
 
 Peers have parts of this. Temporal knowledge-graph memory (Zep / Graphiti)
 separates world time from record time and invalidates facts instead of

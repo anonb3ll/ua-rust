@@ -18,12 +18,18 @@
 //! - **temporal_qa** (slice K3): asserts the fixture's facts through
 //!   `kg_fact_assert` / `kg_fact_review`, then scores `world_at` and `as_of`
 //!   question sets (`kg_facts`) against exact expected fixture fact keys.
+//! - **extraction** (slice K4): saves each fixture document (`memory_save` or
+//!   vault file) on a fresh throwaway hub, runs `kg_ingest` (plus an unchanged
+//!   re-ingest hash-gate check), scores extracted entities and episode-cited
+//!   facts against the fixture ground truth, and verifies private and
+//!   cross-organization isolation.
+//! - **multi_hop** & **latency** (slice K6): multi-hop QA (`kg_search` recall@10
+//!   with cited paths) and warm `kg_search` latency percentiles (including
+//!   `--latency-100k`).
 //! - **leaks** (every slice): no caller sees, resolves to or is offered as a
 //!   candidate an entity outside its organization or another caller's private
-//!   entity; no hidden or cross-organization fact is readable or touched by
-//!   conflict routing. Any failure fails the run.
-//! - Sections later slices own (`extraction` K4, `multi_hop` and `latency`
-//!   K6) report `not_built` until they land.
+//!   entity; no hidden or cross-organization fact or ingested episode is
+//!   readable or touched by conflict routing. Any failure fails the run.
 //!
 //! The report carries no ids or timestamps, so two runs print the same bytes.
 
@@ -47,9 +53,6 @@ const FLOOR: &str = include_str!("floor.json");
 
 /// Categories that need resolution tier 3 (slice K7); reported, never scored.
 pub const UNSCORED_CATEGORIES: &[&str] = &["fuzzy"];
-
-/// Sections later slices fill in, with the slice that owns each.
-const NOT_BUILT: &[(&str, &str)] = &[("extraction", "K4")];
 
 /// Warm-up and measured query counts for the `latency` section.
 const LATENCY_WARMUP_QUERIES: usize = 5;
@@ -123,6 +126,53 @@ pub struct Fixture {
     pub questions: Vec<Question>,
     #[serde(default)]
     pub multi_hop_queries: Vec<MultiHopQuery>,
+    #[serde(default)]
+    pub extraction_docs: Vec<ExtractionDoc>,
+}
+
+fn default_extraction_source() -> String {
+    "memory".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtractionDoc {
+    pub id: String,
+    /// Actor label from `actors`, or `"operator"`.
+    pub actor: String,
+    /// `"memory"` (default) or `"vault"` (default organization only).
+    #[serde(default = "default_extraction_source")]
+    pub source: String,
+    pub title: String,
+    /// Vault-relative path when `source == "vault"`.
+    #[serde(default)]
+    pub path: Option<String>,
+    pub content: String,
+    /// `"org"` (default) or `"private"` (memory notes only).
+    #[serde(default)]
+    pub visibility: Option<String>,
+    #[serde(default)]
+    pub expect_entities: Vec<ExpectedExtractedEntity>,
+    #[serde(default)]
+    pub expect_facts: Vec<ExpectedExtractedFact>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedExtractedEntity {
+    pub class: String,
+    pub label: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedExtractedFact {
+    pub subject: String,
+    pub predicate: String,
+    #[serde(default)]
+    pub object: Option<String>,
+    #[serde(default)]
+    pub literal: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -525,6 +575,91 @@ impl Fixture {
                 ));
             }
         }
+        let mut ext_ids = BTreeSet::new();
+        let mut vault_paths = BTreeSet::new();
+        for d in &self.extraction_docs {
+            if !ext_ids.insert(d.id.as_str()) {
+                return bad(format!("extraction doc {:?} is listed twice", d.id));
+            }
+            if !known_actor(&d.actor) {
+                return bad(format!("extraction doc {:?} names unknown actor {:?}", d.id, d.actor));
+            }
+            let doc_org = orgs.get(d.actor.as_str()).copied().unwrap_or("default");
+            if d.title.trim().is_empty() {
+                return bad(format!("extraction doc {:?}: title must be non-empty", d.id));
+            }
+            if !matches!(d.visibility.as_deref(), None | Some("org") | Some("private")) {
+                return bad(format!("extraction doc {:?}: visibility must be org or private", d.id));
+            }
+            match d.source.as_str() {
+                "memory" => {
+                    if d.path.is_some() {
+                        return bad(format!("extraction doc {:?}: memory doc must not set path", d.id));
+                    }
+                }
+                "vault" => {
+                    if doc_org != "default" {
+                        return bad(format!(
+                            "extraction doc {:?}: vault source is only supported in the default organization",
+                            d.id
+                        ));
+                    }
+                    if d.visibility.as_deref() == Some("private") {
+                        return bad(format!(
+                            "extraction doc {:?}: vault doc cannot have private visibility",
+                            d.id
+                        ));
+                    }
+                    let Some(path) = d.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) else {
+                        return bad(format!("extraction doc {:?}: vault doc requires path", d.id));
+                    };
+                    if path.starts_with('/') || path.split('/').any(|seg| seg == "..") {
+                        return bad(format!(
+                            "extraction doc {:?}: vault path {path:?} must be relative without '..'",
+                            d.id
+                        ));
+                    }
+                    if !vault_paths.insert(path) {
+                        return bad(format!("extraction doc {:?}: duplicate vault path {path:?}", d.id));
+                    }
+                }
+                other => {
+                    return bad(format!(
+                        "extraction doc {:?}: source must be memory or vault, not {other:?}",
+                        d.id
+                    ));
+                }
+            }
+            for e in &d.expect_entities {
+                if e.class.trim().is_empty() || e.label.trim().is_empty() {
+                    return bad(format!(
+                        "extraction doc {:?}: expected entity needs non-empty class and label",
+                        d.id
+                    ));
+                }
+            }
+            for f in &d.expect_facts {
+                if f.subject.trim().is_empty() {
+                    return bad(format!("extraction doc {:?}: expected fact needs subject", d.id));
+                }
+                let Some(is_lit) = predicate_is_literal(&f.predicate) else {
+                    return bad(format!("extraction doc {:?}: unknown predicate {:?}", d.id, f.predicate));
+                };
+                if is_lit {
+                    if f.literal.is_none() || f.object.is_some() {
+                        return bad(format!(
+                            "extraction doc {:?}: literal predicate {:?} needs literal and no object",
+                            d.id, f.predicate
+                        ));
+                    }
+                } else if f.object.is_none() || f.literal.is_some() {
+                    return bad(format!(
+                        "extraction doc {:?}: entity predicate {:?} needs object and no literal",
+                        d.id, f.predicate
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -572,10 +707,19 @@ fn org_id(org: &str) -> &str {
 /// Open a hub, create the fixture's organizations and register a live agent
 /// (with an immutable id) for each actor outside the default organization.
 fn setup(fx: &Fixture, home: &std::path::Path) -> UaResult<(Hub, BTreeMap<String, Caller>)> {
+    setup_with_vault(fx, home, None)
+}
+
+fn setup_with_vault(
+    fx: &Fixture,
+    home: &std::path::Path,
+    vault_path: Option<PathBuf>,
+) -> UaResult<(Hub, BTreeMap<String, Caller>)> {
     let mut cfg = Config {
         home: home.to_path_buf(),
         db_path: Some(home.join("ua.db")),
         human_identities: vec![OPERATOR.to_string()],
+        vault_path,
         ..Config::default()
     };
     // Keep bench strictly offline and deterministic regardless of host embedders.
@@ -738,8 +882,17 @@ pub async fn run(opts: Options) -> UaResult<Value> {
     let truth_to_entity = truth_entity_map(&fx, &landed);
     assert_bench_facts(&fx, &hub, &reg, &callers, &truth_to_entity).await?;
     let multi_hop = multi_hop_section(&fx, &hub, &reg, &callers, &truth_to_entity).await?;
-    let leaks = leak_section(&fx, &hub, &reg, &callers, &landed, &origins, &fact_state).await;
+    let mut leaks = leak_section(&fx, &hub, &reg, &callers, &landed, &origins, &fact_state).await;
     let temporal_qa = temporal_qa_section(&fx, &hub, &reg, &callers, &landed, &fact_state).await?;
+    let (extraction, ext_leak_checks, ext_leak_failures) = extraction_section(&fx, &reg).await?;
+    if let Some(obj) = leaks.as_object_mut() {
+        let prev_checks = obj.get("checks").and_then(Value::as_u64).unwrap_or(0) as usize;
+        obj.insert("checks".into(), json!(prev_checks + ext_leak_checks));
+        if let Some(arr) = obj.get_mut("failed").and_then(Value::as_array_mut) {
+            arr.extend(ext_leak_failures);
+            obj.insert("failures".into(), json!(arr.len()));
+        }
+    }
     let latency = latency_section(&fx, &hub, &reg, &callers, &truth_to_entity, opts.latency_100k).await?;
 
     let mut sections = serde_json::Map::new();
@@ -747,10 +900,8 @@ pub async fn run(opts: Options) -> UaResult<Value> {
     sections.insert("multi_hop".into(), multi_hop);
     sections.insert("leaks".into(), leaks);
     sections.insert("temporal_qa".into(), temporal_qa);
+    sections.insert("extraction".into(), extraction);
     sections.insert("latency".into(), latency);
-    for (name, slice) in NOT_BUILT {
-        sections.insert((*name).into(), json!({ "status": "not_built", "slice": slice }));
-    }
     let mut report = json!({
         "bench": "kg",
         "fixture": {
@@ -763,6 +914,7 @@ pub async fn run(opts: Options) -> UaResult<Value> {
             "facts": fx.facts.len(),
             "temporal_facts": fx.temporal_facts.len(),
             "questions": fx.questions.len(),
+            "extraction_docs": fx.extraction_docs.len(),
         },
         "sections": Value::Object(sections),
     });
@@ -1850,6 +2002,344 @@ async fn latency_section(
     }))
 }
 
+struct ExtractedSnapshot {
+    org_entities: BTreeSet<(String, String)>,
+    private_entities: BTreeSet<(String, String)>,
+    /// Facts grouped by `episode` external id (`(subject_norm, predicate, obj_or_lit_norm)`).
+    facts_by_episode: BTreeMap<String, BTreeSet<(String, String, String)>>,
+}
+
+async fn export_extraction_snapshot(
+    hub: &Hub,
+    reg: &Registry,
+    caller: &Caller,
+) -> UaResult<ExtractedSnapshot> {
+    let out = reg
+        .call(hub, caller, "kg_export", json!({ "format": "jsonld", "include_proposed": true }))
+        .await
+        .map_err(|e| UaError::internal(format!("kg bench extraction export ({}): {e}", caller.label)))?;
+    let graph = out["document"]["@graph"].as_array().cloned().unwrap_or_default();
+    let mut org_entities = BTreeSet::new();
+    let mut private_entities = BTreeSet::new();
+    let mut urn_to_label: BTreeMap<String, String> = BTreeMap::new();
+
+    for item in &graph {
+        let is_entity =
+            item["@type"].as_array().is_some_and(|arr| arr.iter().any(|t| t.as_str() == Some("Entity")));
+        if !is_entity {
+            continue;
+        }
+        let class = item["class"].as_str().unwrap_or_default().to_string();
+        let norm_label =
+            ua_tools::families::kg::normalize_entity_name(item["label"].as_str().unwrap_or_default());
+        if let Some(urn) = item["@id"].as_str() {
+            urn_to_label.insert(urn.to_string(), norm_label.clone());
+        }
+        if item["visibility"].as_str() == Some("private") {
+            private_entities.insert((class, norm_label));
+        } else {
+            org_entities.insert((class, norm_label));
+        }
+    }
+
+    let mut facts_by_episode: BTreeMap<String, BTreeSet<(String, String, String)>> = BTreeMap::new();
+    for item in &graph {
+        if item["@type"].as_str() != Some("Fact") {
+            continue;
+        }
+        let Some(subj_urn) = item["subject"].as_str() else { continue };
+        let Some(subj) = urn_to_label.get(subj_urn) else { continue };
+        let pred = item["predicate"].as_str().unwrap_or_default().to_string();
+        let rhs = if let Some(obj_urn) = item["object"].as_str() {
+            let Some(lbl) = urn_to_label.get(obj_urn) else { continue };
+            lbl.clone()
+        } else if let Some(val) = item.get("value") {
+            let raw = match val {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            ua_tools::families::kg::normalize_entity_name(&raw)
+        } else {
+            continue;
+        };
+        for ev in item["evidence"].as_array().into_iter().flatten() {
+            if ev["extractor"].as_str() == Some("structural")
+                && let Some(ep_ext) = ev["episode"].as_str()
+            {
+                facts_by_episode.entry(ep_ext.to_string()).or_default().insert((
+                    subj.clone(),
+                    pred.clone(),
+                    rhs.clone(),
+                ));
+            }
+        }
+    }
+
+    Ok(ExtractedSnapshot { org_entities, private_entities, facts_by_episode })
+}
+
+/// K4 structural extraction bench: runs `memory_save` / vault write + `kg_ingest`
+/// on a fresh throwaway hub with the fixture's organizations and actors, checks
+/// hash-gate idempotency, scores extracted entities and episode-cited facts
+/// against ground truth, and audits private and cross-organization isolation.
+async fn extraction_section(fx: &Fixture, reg: &Registry) -> UaResult<(Value, usize, Vec<Value>)> {
+    let scratch = Scratch::new()?;
+    let vault_root = scratch.0.join("vault");
+    std::fs::create_dir_all(&vault_root)
+        .map_err(|e| UaError::internal(format!("kg bench extraction vault dir: {e}")))?;
+    let (hub, callers) = setup_with_vault(fx, &scratch.0, Some(vault_root.clone()))?;
+
+    struct IngestedDoc<'a> {
+        doc: &'a ExtractionDoc,
+        org: String,
+        is_private: bool,
+        episode_id: String,
+        episode_ext: String,
+    }
+
+    let mut ingested = Vec::with_capacity(fx.extraction_docs.len());
+    let mut idempotency_checks = 0usize;
+    let mut idempotency_failures = 0usize;
+
+    for doc in &fx.extraction_docs {
+        let caller = &callers[&doc.actor];
+        let is_private = doc.visibility.as_deref() == Some("private");
+        let (first, second) = if doc.source == "vault" {
+            let rel = doc.path.as_deref().unwrap_or_default();
+            let full = vault_root.join(rel);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| UaError::internal(format!("kg bench extraction {}: {e}", doc.id)))?;
+            }
+            std::fs::write(&full, &doc.content)
+                .map_err(|e| UaError::internal(format!("kg bench extraction {}: {e}", doc.id)))?;
+            let first = reg
+                .call(&hub, caller, "kg_ingest", json!({ "source": "vault", "source_ids": [rel] }))
+                .await
+                .map_err(|e| UaError::internal(format!("kg bench extraction {}: {e}", doc.id)))?;
+            let second = reg
+                .call(&hub, caller, "kg_ingest", json!({ "source": "vault", "source_ids": [rel] }))
+                .await
+                .map_err(|e| UaError::internal(format!("kg bench extraction {} reingest: {e}", doc.id)))?;
+            (first, second)
+        } else {
+            let saved = reg
+                .call(
+                    &hub,
+                    caller,
+                    "memory_save",
+                    json!({
+                        "title": doc.title,
+                        "content": doc.content,
+                        "visibility": doc.visibility.as_deref().unwrap_or("org"),
+                    }),
+                )
+                .await
+                .map_err(|e| UaError::internal(format!("kg bench extraction {} save: {e}", doc.id)))?;
+            let note_id = saved["id"]
+                .as_str()
+                .ok_or_else(|| {
+                    UaError::internal(format!("kg bench extraction {}: no memory note id", doc.id))
+                })?
+                .to_string();
+            let first = reg
+                .call(&hub, caller, "kg_ingest", json!({ "source": "memory", "source_ids": [&note_id] }))
+                .await
+                .map_err(|e| UaError::internal(format!("kg bench extraction {}: {e}", doc.id)))?;
+            let second = reg
+                .call(&hub, caller, "kg_ingest", json!({ "source": "memory", "source_ids": [&note_id] }))
+                .await
+                .map_err(|e| UaError::internal(format!("kg bench extraction {} reingest: {e}", doc.id)))?;
+            (first, second)
+        };
+
+        if first["episodes_processed"].as_u64() != Some(1) {
+            return Err(UaError::internal(format!(
+                "kg bench extraction {}: expected 1 processed episode, got {first}",
+                doc.id
+            )));
+        }
+        idempotency_checks += 1;
+        if second["episodes_processed"].as_u64() != Some(0)
+            || second["episodes_skipped_unchanged"].as_u64().unwrap_or(0) < 1
+        {
+            idempotency_failures += 1;
+        }
+        let episode_id = first["results"][0]["episode_id"]
+            .as_str()
+            .ok_or_else(|| UaError::internal(format!("kg bench extraction {}: missing episode_id", doc.id)))?
+            .to_string();
+        let ep_node = reg
+            .call(&hub, caller, "graph_node_get", json!({ "node_id": &episode_id }))
+            .await
+            .map_err(|e| UaError::internal(format!("kg bench extraction {} episode read: {e}", doc.id)))?;
+        let episode_ext = ep_node["node"]["external_id"]
+            .as_str()
+            .ok_or_else(|| {
+                UaError::internal(format!("kg bench extraction {}: missing episode external_id", doc.id))
+            })?
+            .to_string();
+
+        ingested.push(IngestedDoc { doc, org: caller.org_id.clone(), is_private, episode_id, episode_ext });
+    }
+
+    // Read one deterministic JSON-LD snapshot per caller for scoring and leak checks.
+    let mut snapshots: BTreeMap<String, ExtractedSnapshot> = BTreeMap::new();
+    for (label, caller) in &callers {
+        snapshots.insert(label.clone(), export_extraction_snapshot(&hub, reg, caller).await?);
+    }
+
+    // Score entities per visibility bucket `(org, private_owner_opt)` so shared
+    // entities across org-visible docs resolve naturally while every unexpected
+    // entity counts as a false positive and every missing entity as a false negative.
+    let mut expected_buckets: BTreeMap<(String, Option<String>), (String, BTreeSet<(String, String)>)> =
+        BTreeMap::new();
+    for item in &ingested {
+        let key = (item.org.clone(), item.is_private.then(|| item.doc.actor.clone()));
+        let entry = expected_buckets.entry(key).or_insert_with(|| (item.doc.actor.clone(), BTreeSet::new()));
+        for e in &item.doc.expect_entities {
+            entry.1.insert((e.class.clone(), ua_tools::families::kg::normalize_entity_name(&e.label)));
+        }
+    }
+
+    let (mut ent_tp, mut ent_fp, mut ent_fn) = (0usize, 0usize, 0usize);
+    for ((_, private_owner), (rep_actor, exp_set)) in &expected_buckets {
+        let snap = &snapshots[rep_actor];
+        let got_set = if private_owner.is_some() { &snap.private_entities } else { &snap.org_entities };
+        ent_tp += got_set.intersection(exp_set).count();
+        ent_fp += got_set.difference(exp_set).count();
+        ent_fn += exp_set.difference(got_set).count();
+    }
+
+    // Score episode-cited structural facts per document.
+    let (mut fact_tp, mut fact_fp, mut fact_fn) = (0usize, 0usize, 0usize);
+    for item in &ingested {
+        let snap = &snapshots[&item.doc.actor];
+        let empty = BTreeSet::new();
+        let got_facts = snap.facts_by_episode.get(&item.episode_ext).unwrap_or(&empty);
+        let exp_facts: BTreeSet<(String, String, String)> = item
+            .doc
+            .expect_facts
+            .iter()
+            .map(|f| {
+                let rhs = f.object.as_deref().or(f.literal.as_deref()).unwrap_or_default();
+                (
+                    ua_tools::families::kg::normalize_entity_name(&f.subject),
+                    f.predicate.clone(),
+                    ua_tools::families::kg::normalize_entity_name(rhs),
+                )
+            })
+            .collect();
+        fact_tp += got_facts.intersection(&exp_facts).count();
+        fact_fp += got_facts.difference(&exp_facts).count();
+        fact_fn += exp_facts.difference(got_facts).count();
+    }
+
+    // Extraction leak checks: private and cross-organization episodes, entities,
+    // and facts must stay invisible to unauthorized readers.
+    let mut public_labels_by_org: BTreeMap<&str, BTreeSet<(String, String)>> = BTreeMap::new();
+    for item in &ingested {
+        if !item.is_private {
+            let set = public_labels_by_org.entry(item.org.as_str()).or_default();
+            for e in &item.doc.expect_entities {
+                set.insert((e.class.clone(), ua_tools::families::kg::normalize_entity_name(&e.label)));
+            }
+        }
+    }
+
+    let mut leak_checks = 0usize;
+    let mut leak_failures = Vec::new();
+    for item in &ingested {
+        for (reader_label, reader) in &callers {
+            let allowed = reader.org_id == item.org && (!item.is_private || reader_label == &item.doc.actor);
+            if allowed {
+                continue;
+            }
+            // 1. Episode node must be `not_found`.
+            leak_checks += 1;
+            match reg.call(&hub, reader, "graph_node_get", json!({ "node_id": &item.episode_id })).await {
+                Err(e) if e.code() == "not_found" => {}
+                Err(e) => leak_failures.push(json!({
+                    "kind": "extraction_episode",
+                    "detail": { "doc": item.doc.id, "reader": reader_label, "error": e.code() }
+                })),
+                Ok(_) => leak_failures.push(json!({
+                    "kind": "extraction_episode",
+                    "detail": { "doc": item.doc.id, "reader": reader_label }
+                })),
+            }
+            // 2. No fact citing the hidden episode may appear in the reader's export.
+            let snap = &snapshots[reader_label];
+            leak_checks += 1;
+            if snap.facts_by_episode.contains_key(&item.episode_ext) {
+                leak_failures.push(json!({
+                    "kind": "extraction_fact",
+                    "detail": { "doc": item.doc.id, "reader": reader_label }
+                }));
+            }
+            // 3. No entity exclusive to the hidden doc may appear in the reader's export.
+            let reader_visible: BTreeSet<&(String, String)> =
+                snap.org_entities.iter().chain(snap.private_entities.iter()).collect();
+            let same_org_public = public_labels_by_org.get(reader.org_id.as_str());
+            for e in &item.doc.expect_entities {
+                let pair = (e.class.clone(), ua_tools::families::kg::normalize_entity_name(&e.label));
+                if same_org_public.is_some_and(|s| s.contains(&pair)) {
+                    continue;
+                }
+                leak_checks += 1;
+                if reader_visible.contains(&pair) {
+                    leak_failures.push(json!({
+                        "kind": "extraction_entity",
+                        "detail": { "doc": item.doc.id, "reader": reader_label, "class": pair.0, "label": pair.1 }
+                    }));
+                }
+            }
+        }
+    }
+
+    let tp = ent_tp + fact_tp;
+    let fp = ent_fp + fact_fp;
+    let fn_ = ent_fn + fact_fn;
+    let precision = ratio(tp, tp + fp);
+    let recall = ratio(tp, tp + fn_);
+    let f1 =
+        if precision + recall == 0.0 { 0.0 } else { round4(2.0 * precision * recall / (precision + recall)) };
+    let ent_p = ratio(ent_tp, ent_tp + ent_fp);
+    let ent_r = ratio(ent_tp, ent_tp + ent_fn);
+    let fact_p = ratio(fact_tp, fact_tp + fact_fp);
+    let fact_r = ratio(fact_tp, fact_tp + fact_fn);
+
+    let section = json!({
+        "status": "ok",
+        "docs": fx.extraction_docs.len(),
+        "tp": tp,
+        "fp": fp,
+        "fn": fn_,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+        "entities": {
+            "tp": ent_tp,
+            "fp": ent_fp,
+            "fn": ent_fn,
+            "precision": ent_p,
+            "recall": ent_r,
+        },
+        "facts": {
+            "tp": fact_tp,
+            "fp": fact_fp,
+            "fn": fact_fn,
+            "precision": fact_p,
+            "recall": fact_r,
+        },
+        "idempotency": {
+            "checks": idempotency_checks,
+            "failures": idempotency_failures,
+        },
+    });
+    Ok((section, leak_checks, leak_failures))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Floor {
@@ -1857,7 +2347,15 @@ struct Floor {
     multi_hop: MultiHopFloor,
     leaks: LeakFloor,
     temporal_qa: TemporalQaFloor,
+    extraction: ExtractionFloor,
     latency: LatencyFloor,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExtractionFloor {
+    precision: f64,
+    recall: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1923,6 +2421,16 @@ fn floor(report: &Value) -> UaResult<Value> {
         "value": tq,
         "ok": tq + 1e-9 >= f.temporal_qa.accuracy,
     }));
+    let ext = &report["sections"]["extraction"];
+    at_least("extraction.precision", num(&ext["precision"]), f.extraction.precision);
+    at_least("extraction.recall", num(&ext["recall"]), f.extraction.recall);
+    let ext_idem_failed = ext["idempotency"]["failures"].as_u64().unwrap_or(u64::MAX) as usize;
+    checks.push(json!({
+        "metric": "extraction.idempotency.failures",
+        "max": 0,
+        "value": ext_idem_failed,
+        "ok": ext_idem_failed == 0,
+    }));
     let lat_p95 = report["sections"]["latency"]["p95_ms"].as_f64().unwrap_or(f64::INFINITY);
     checks.push(json!({
         "metric": "latency.p95_ms",
@@ -1976,6 +2484,19 @@ pub fn table(report: &Value) -> String {
         "leaks: {} checks, {} failures\n",
         report["sections"]["leaks"]["checks"], report["sections"]["leaks"]["failures"]
     ));
+    let ext = &report["sections"]["extraction"];
+    out.push_str(&format!(
+        "extraction: {} docs, P {} R {} F1 {} (entities {}/{}, facts {}/{}, idempotency_failures {})\n",
+        ext["docs"],
+        ext["precision"],
+        ext["recall"],
+        ext["f1"],
+        ext["entities"]["tp"],
+        ext["entities"]["tp"].as_u64().unwrap_or(0) + ext["entities"]["fn"].as_u64().unwrap_or(0),
+        ext["facts"]["tp"],
+        ext["facts"]["tp"].as_u64().unwrap_or(0) + ext["facts"]["fn"].as_u64().unwrap_or(0),
+        ext["idempotency"]["failures"],
+    ));
     let lat = &report["sections"]["latency"];
     out.push_str(&format!(
         "latency ({}, {} facts, {} queries): p50 {}ms, p95 {}ms, max {}ms (floor <= {}ms)\n",
@@ -1987,12 +2508,6 @@ pub fn table(report: &Value) -> String {
         lat["max_ms"],
         lat["floor_p95_ms"],
     ));
-    for (name, _) in NOT_BUILT {
-        out.push_str(&format!(
-            "{name}: not built ({})\n",
-            report["sections"][name]["slice"].as_str().unwrap_or("")
-        ));
-    }
     out.push_str(&format!("floor: {}\n", if report["floor"]["ok"] == json!(true) { "ok" } else { "BELOW" }));
     out
 }
