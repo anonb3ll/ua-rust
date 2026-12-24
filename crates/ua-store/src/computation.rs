@@ -411,15 +411,6 @@ pub fn get_receipt(
     Ok(conn.query_row(&sql, (org_id, computation_id), receipt_from_row).optional()?)
 }
 
-pub fn list_receipts(
-    conn: &Connection,
-    org_id: &str,
-    metric: Option<&str>,
-    limit: usize,
-) -> UaResult<Vec<StoredComputationReceipt>> {
-    list_receipts_page(conn, org_id, metric, None, limit)
-}
-
 /// Keyset-paginated receipt listing ordered newest-first by
 /// `(created_at DESC, computation_id DESC)`. `before` is the last seen
 /// `(created_at, computation_id)` tuple from the previous page.

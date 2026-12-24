@@ -796,6 +796,43 @@ I4 adds the per-class `blocking` / `allowed_remaining` report shape.
 Without `--names` the report holds counts only, so it can go into evidence.
 With `--names` it lists the values behind each count, for the terminal only.
 
+**Importing a legacy Python hub with `--identity-map`.** When migrating a
+Python-hub database that contains non-conforming legacy agent labels or
+retired/dormant roster entries that would block `identity-preflight`, pass
+`--identity-map <json-path>` to `ua import python-hub`:
+
+```json
+{
+  "label_map": {
+    "legacy-agent-name": "canonical-agent"
+  },
+  "register_retired": [
+    "retired-automation"
+  ],
+  "register_agents": [
+    "dormant-roster-agent"
+  ]
+}
+```
+
+- `label_map`: exact stored legacy agent label → conforming target agent label.
+  Folds legacy `agents` rows into existing canonical rows (keeping an existing
+  canonical row) and rewrites matching non-ledger agent-reference columns during
+  import. `event_log` is never modified.
+- `register_retired`: conforming agent labels pre-registered in `agents` and
+  `agent_lifecycle` (`state = 'retired'`) before `identity.v1.backfill` runs.
+- `register_agents`: conforming dormant roster agent labels pre-registered in
+  `agents` (`known = 1`, active) before `identity.v1.backfill` runs.
+- **Default organization only:** `ua import python-hub --identity-map` seeds
+  and rewrites the default organization only; it never populates non-default
+  organizations.
+- All target labels are validated before any write (reserved hub senders such
+  as `system`, `pr-watch`, and `hub-*` are refused). Under `--dry-run`, the map
+  is validated and a report note records that it was not applied; on a real
+  import, any `label_map` key that matched no source value is reported in a
+  note. Keep the map file outside version control if it contains private
+  deployment labels.
+
 **`rehearsal-check`** refuses a store without the marker, because it migrates
 the store it checks, and refuses the configured hub database outright. Run
 it, like every `ua org` command, with the hub's own configuration (`UA_HOME`

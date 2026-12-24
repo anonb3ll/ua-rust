@@ -512,14 +512,6 @@ pub fn parse_receipt_scope_spec(receipt: &StoredComputationReceipt) -> Option<Re
     Some(spec)
 }
 
-/// Extract the bound restricted caller label from `params_canonical.scope.caller`.
-pub fn receipt_bound_caller(receipt: &StoredComputationReceipt) -> Option<String> {
-    match parse_receipt_scope_spec(receipt)? {
-        ReceiptScopeSpec::ToolCallsOwn { caller, .. } => Some(caller),
-        _ => None,
-    }
-}
-
 /// Check whether `caller_scope` is authorized to view/verify `receipt` without
 /// crossing org, `tool_calls` caller, or `cost_events` operator/principal boundaries.
 pub fn caller_can_access_receipt(

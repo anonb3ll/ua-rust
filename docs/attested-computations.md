@@ -1,6 +1,6 @@
 # Attested Computations (`#3158`)
 
-> **Status:** Slice 0 design note (target implementation: Slices 1–3 below).
+> **Status:** Landed (Slices 0, 1, 2, 3a, and 3b are all on `main`: `computation.v1`, `SqliteAttester`, `context_pack` and Control Center display gates, `StoreDefinitionResolver` + attested `cost_events`, and `ua.evidence.bundle.v3` offline verification).
 > **Related:** `docs/metrics.md` (`#3123`, declarative metric definitions and deterministic SQLite compiler), [evidence-export.md](evidence-export.md) (signed evidence bundles and offline verification), [knowledge-graph.md](knowledge-graph.md) (Apache Ossie `0.1.1` & OKF v0.3 interchange), [memory.md](memory.md) (`#3118` canonical knowledge tier & `#3156` OKF profile), [organization.md](organization.md) (tenant isolation and ledger partitioning), [store.md](store.md) (store SQL boundary), and [policy.md](policy.md) (profiles and `event_log` reader guard).
 
 ## 1. Problem, Positioning, and Scope Boundary
