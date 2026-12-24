@@ -560,6 +560,86 @@
       "reason": "receipt_event_mismatch",
       "rule": "§8.5",
       "trust": "trust/trust.json"
+    },
+    {
+      "description": "Valid hub bundle in format ua.evidence.bundle.v3 with an empty computations/definitions.json.",
+      "exit": 0,
+      "name": "valid-hub-v3",
+      "reason": null,
+      "rule": "§3.2",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "Valid organization bundle in format ua.evidence.bundle.v3 with an empty computations/definitions.json.",
+      "exit": 0,
+      "name": "valid-org-v3",
+      "reason": null,
+      "rule": "§3.2",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "Valid hub v3 bundle with a canonical definition entry and an unavailable withheld_by_egress entry omitting published_by_pair.",
+      "exit": 0,
+      "name": "valid-hub-v3-definition",
+      "reason": null,
+      "rule": "§3.1",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A format v3 bundle omits the required computations/definitions.json file.",
+      "exit": 1,
+      "name": "v3-missing-definitions-file",
+      "reason": "missing_required_file",
+      "rule": "§2.1",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A format v3 manifest omits counts.computation_definitions.",
+      "exit": 1,
+      "name": "v3-missing-definitions-count",
+      "reason": "count_mismatch",
+      "rule": "§3.5",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "Manifest counts.computation_definitions (1) disagrees with computations/definitions.json length (0).",
+      "exit": 1,
+      "name": "v3-definitions-count-mismatch",
+      "reason": "count_mismatch",
+      "rule": "§3.5",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A format v2 bundle carries computations/definitions.json, which is only allowed in format v3.",
+      "exit": 1,
+      "name": "v2-unexpected-definitions-file",
+      "reason": "unexpected_bundle_file",
+      "rule": "§2.1",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A format v2 manifest carries counts.computation_definitions, which is only valid in format v3.",
+      "exit": 1,
+      "name": "v2-unexpected-definitions-count",
+      "reason": "count_mismatch",
+      "rule": "§3.5",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "computations/definitions.json in a v3 bundle is not valid strict JSON.",
+      "exit": 1,
+      "name": "v3-definitions-malformed-json",
+      "reason": "invalid_computation_definitions",
+      "rule": "§9.1",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "An unavailable computation definition entry (unavailable_reason set) retains published_by_pair.",
+      "exit": 1,
+      "name": "v3-unavailable-published-by-pair",
+      "reason": "invalid_computation_definitions",
+      "rule": "§3.1",
+      "trust": "trust/trust.json"
     }
   ]
 }

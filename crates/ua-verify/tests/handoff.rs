@@ -418,4 +418,48 @@ fn v3_bundle_verifies_core_and_handoff_corroboration_and_enforces_format_rules()
     fs::write(dir.join("manifest.sig"), sign(&m_v2.digest)).unwrap();
     let v_v2 = verify_bundle(dir, &trust());
     assert_eq!((v_v2.exit_code, v_v2.reason.as_deref()), (1, Some("unexpected_bundle_file")));
+
+    // Unavailable definition entry omitting published_by_pair verifies (exit 0),
+    // while any unavailable entry carrying published_by_pair is refused
+    // (`invalid_computation_definitions`, exit 1).
+    for reason in ["withheld_by_egress", "version_not_in_catalog", "other_organization"] {
+        let ok_defs = bytes(&json!([{
+            "semantic_model": "ops",
+            "semantic_model_version": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+            "metric": "tasks_by_status",
+            "computation_sha256": "0000000000000000000000000000000000000000000000000000000000000002",
+            "unavailable_reason": reason
+        }]));
+        fs::write(dir.join(COMPUTATION_DEFINITIONS_FILE), &ok_defs).unwrap();
+        let mut m_ok = m.clone();
+        m_ok.counts.computation_definitions = Some(1);
+        m_ok.files.insert(COMPUTATION_DEFINITIONS_FILE.into(), sha256_hex(&ok_defs));
+        m_ok.digest = m_ok.compute_digest().unwrap();
+        fs::write(&mp, to_canonical_bytes(&m_ok).unwrap()).unwrap();
+        fs::write(dir.join("manifest.sig"), sign(&m_ok.digest)).unwrap();
+        let v_ok = verify_bundle(dir, &trust());
+        assert_eq!((v_ok.exit_code, v_ok.reason.as_deref()), (0, None), "reason={reason}: {v_ok:?}");
+
+        let bad_defs = bytes(&json!([{
+            "semantic_model": "ops",
+            "semantic_model_version": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+            "metric": "tasks_by_status",
+            "computation_sha256": "0000000000000000000000000000000000000000000000000000000000000002",
+            "published_by_pair": { "kind": "user", "id": "usr-1" },
+            "unavailable_reason": reason
+        }]));
+        fs::write(dir.join(COMPUTATION_DEFINITIONS_FILE), &bad_defs).unwrap();
+        let mut m_bad = m.clone();
+        m_bad.counts.computation_definitions = Some(1);
+        m_bad.files.insert(COMPUTATION_DEFINITIONS_FILE.into(), sha256_hex(&bad_defs));
+        m_bad.digest = m_bad.compute_digest().unwrap();
+        fs::write(&mp, to_canonical_bytes(&m_bad).unwrap()).unwrap();
+        fs::write(dir.join("manifest.sig"), sign(&m_bad.digest)).unwrap();
+        let v_bad = verify_bundle(dir, &trust());
+        assert_eq!(
+            (v_bad.exit_code, v_bad.reason.as_deref()),
+            (1, Some("invalid_computation_definitions")),
+            "reason={reason} with published_by_pair must be refused: {v_bad:?}"
+        );
+    }
 }

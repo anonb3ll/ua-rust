@@ -1,6 +1,6 @@
-# Steering halt and cancellation rules (design — #3226)
+# Steering halt and cancellation rules (#3226)
 
-**Status:** Design note (no code changes yet; automated cancellation of another agent's run is a red-tier safety boundary and requires explicit owner scope approval before coding).
+**Status:** Slice 1 has landed (telemetry, schema, `dispatch.v7.output_activity`, `organization.v3.steering_halt`, `steering.v2.actions`, `agent.steering.halt` egress schema, and `warn`-only `silence_watchdog` / `duplicate_claim_guard` detectors with zero cancellations). Slice 2 (`enforce` mode automated cancellation / halt execution) has not landed yet and requires explicit owner scope approval before coding.
 
 ## 1. Purpose and boundary with v1 steering
 

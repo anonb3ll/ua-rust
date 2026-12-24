@@ -47,7 +47,7 @@ The repository runs every vector against both verifiers:
 
 The vectors are built from the reference exporter's fixtures
 (`crates/ua-store/tests/fixtures/evidence_bundles/`, `good_hub` and
-`good_org`), converted to bundle format v2, by an ignored test:
+`good_org`), converted to bundle formats v2 and v3, by an ignored test:
 
 ```sh
 cargo test -p ua-verify --test vectors regenerate_vectors -- --ignored

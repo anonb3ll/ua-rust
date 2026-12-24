@@ -1044,3 +1044,92 @@ async fn approve_and_retry_expect_err(
         .unwrap();
     reg.call(hub, requester, tool, args).await.unwrap_err()
 }
+
+#[tokio::test]
+async fn skill_assign_refuses_profile_deleted_before_commit_and_delete_description_matches_overrides() {
+    let (hub, reg) = test_hub();
+    let owner = default_human(&hub, "hub-owner");
+    let approver = default_human(&hub, "hub-approver");
+
+    // Verify profile_definition_delete tool description states override revert behaviour.
+    let del_meta = reg.get("profile_definition_delete").expect("profile_definition_delete registered");
+    assert!(
+        del_meta.description.contains("override") && del_meta.description.contains("reverts"),
+        "profile_definition_delete description should cover override revert behaviour: {}",
+        del_meta.description
+    );
+
+    // Create a custom profile and a published skill version in the default org.
+    approve_and_retry(
+        &hub,
+        &reg,
+        &owner,
+        &approver,
+        "profile_definition_put",
+        json!({
+            "name": "skill-prof",
+            "definition": {
+                "description": "temporary profile for skill assign race check",
+                "mode": "allow_list",
+                "allow_tools": ["task_list"]
+            }
+        }),
+    )
+    .await;
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO skill_versions (org_id, name, version, content_hash, source, content, published_by, published_at) \
+                 VALUES ('default', 'review-diff', 1, 'deadbeef', 'manual', '# review', 'hub-owner', '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Park skill assignment against `skill-prof` and approve it.
+    let assign_args = json!({
+        "action": "assign",
+        "params": {
+            "skill_name": "review-diff",
+            "target_type": "profile",
+            "target": "skill-prof"
+        }
+    });
+    let parked = reg.call(&hub, &owner, "skill_registry", assign_args.clone()).await.unwrap_err();
+    let UaError::ApprovalRequired { approval_id, .. } = parked else {
+        panic!("expected ApprovalRequired for skill assign, got {parked:?}");
+    };
+    reg.call(&hub, &approver, "approval_resolve", json!({ "id": approval_id, "decision": "approve" }))
+        .await
+        .unwrap();
+
+    // Delete `skill-prof` before the approved assignment commits.
+    approve_and_retry(
+        &hub,
+        &reg,
+        &owner,
+        &approver,
+        "profile_definition_delete",
+        json!({ "name": "skill-prof" }),
+    )
+    .await;
+
+    // Re-invoking `skill_registry(assign)` resolves the target inside the write
+    // transaction (`profile_target_on_conn`) and refuses the deleted profile.
+    let err = reg.call(&hub, &owner, "skill_registry", assign_args).await.unwrap_err();
+    assert_eq!(err.code(), "invalid_argument", "{err:?}");
+    assert!(err.to_string().contains("unknown profile"), "{err:?}");
+
+    let count: i64 = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM skill_assignments WHERE org_id = 'default' AND target = 'skill-prof'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(count, 0, "deleted profile must not receive a dangling skill_assignments row");
+}
