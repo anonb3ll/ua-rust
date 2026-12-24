@@ -928,14 +928,17 @@ async fn allowed_profiles_admission_referential_safety_and_rollback() {
     assert_eq!(rem_in_use.reason_code(), Some("profile_in_use"), "{rem_in_use:?}");
 
     // 6. Remove office reference -> remove from allowed_profiles -> delete succeeds with tombstone v4!
-    reg.call(
-        &hub,
-        &alice,
-        "org_office_register",
-        json!({ "slug": "triage", "name": "Triage", "profiles": ["reviewer"] }),
-    )
-    .await
-    .unwrap();
+    // `org_office_register` refuses an existing office slug and there is no office edit/delete
+    // tool yet, so this test clears the office's profile reference directly in SQL.
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE offices SET profiles = '[\"reviewer\"]' WHERE org_id = 'org-d' AND slug = 'triage'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     approve_and_retry(
         &hub,
         &reg,
