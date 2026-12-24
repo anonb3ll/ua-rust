@@ -1522,29 +1522,48 @@ impl ProfileCatalog {
         corrupt_names: &BTreeSet<String>,
         allowed_profiles: &[String],
     ) -> ProfileCatalog {
+        self.with_org_overlay_checked(org_id, org_defs, corrupt_names, allowed_profiles).0
+    }
+
+    /// Like [`Self::with_org_overlay`], also returning an error string if the
+    /// defensive joint-validation fallback ever fired (so callers with a
+    /// structured logger can emit `tracing::error!`).
+    pub fn with_org_overlay_checked(
+        &self,
+        org_id: &str,
+        org_defs: &BTreeMap<String, ProfileDef>,
+        corrupt_names: &BTreeSet<String>,
+        allowed_profiles: &[String],
+    ) -> (ProfileCatalog, Option<String>) {
         if org_defs.is_empty() && corrupt_names.is_empty() {
-            return ProfileCatalog {
-                universe: self.universe.clone(),
-                builtins: self.builtins.clone(),
-                config_defs: self.config_defs.clone(),
-                org_id: Some(org_id.to_string()),
-                profiles: if org_id == crate::DEFAULT_ORG {
-                    self.profiles.clone()
-                } else {
-                    self.builtins.clone()
+            return (
+                ProfileCatalog {
+                    universe: self.universe.clone(),
+                    builtins: self.builtins.clone(),
+                    config_defs: self.config_defs.clone(),
+                    org_id: Some(org_id.to_string()),
+                    profiles: if org_id == crate::DEFAULT_ORG {
+                        self.profiles.clone()
+                    } else {
+                        self.builtins.clone()
+                    },
                 },
-            };
+                None,
+            );
         }
         if corrupt_names.is_empty()
             && let Ok(profiles) = self.validate_org_definitions(org_id, org_defs, allowed_profiles)
         {
-            return ProfileCatalog {
-                universe: self.universe.clone(),
-                builtins: self.builtins.clone(),
-                config_defs: self.config_defs.clone(),
-                org_id: Some(org_id.to_string()),
-                profiles,
-            };
+            return (
+                ProfileCatalog {
+                    universe: self.universe.clone(),
+                    builtins: self.builtins.clone(),
+                    config_defs: self.config_defs.clone(),
+                    org_id: Some(org_id.to_string()),
+                    profiles,
+                },
+                None,
+            );
         }
         // Fail-closed per-profile fallback: any name with a corrupt or invalid
         // org_profiles row (and any profile extending it) is removed outright
@@ -1559,11 +1578,20 @@ impl ProfileCatalog {
                 failed_names.insert(name.clone());
             }
         }
+        let mut joint_error: Option<String> = None;
         let mut profiles = if valid_org_defs.is_empty() {
             if is_default { self.profiles.clone() } else { self.builtins.clone() }
         } else {
-            self.validate_org_definitions(org_id, &valid_org_defs, allowed_profiles)
-                .unwrap_or_else(|_| if is_default { self.profiles.clone() } else { self.builtins.clone() })
+            match self.validate_org_definitions(org_id, &valid_org_defs, allowed_profiles) {
+                Ok(p) => p,
+                Err(err) => {
+                    // Fail closed: never let individually valid narrowing overrides
+                    // silently revert to their wider base profiles.
+                    joint_error = Some(err);
+                    failed_names.extend(valid_org_defs.keys().cloned());
+                    if is_default { self.profiles.clone() } else { self.builtins.clone() }
+                }
+            }
         };
         for bad in &failed_names {
             profiles.remove(bad);
@@ -1577,13 +1605,16 @@ impl ProfileCatalog {
                 }
             }
         }
-        ProfileCatalog {
-            universe: self.universe.clone(),
-            builtins: self.builtins.clone(),
-            config_defs: self.config_defs.clone(),
-            org_id: Some(org_id.to_string()),
-            profiles,
-        }
+        (
+            ProfileCatalog {
+                universe: self.universe.clone(),
+                builtins: self.builtins.clone(),
+                config_defs: self.config_defs.clone(),
+                org_id: Some(org_id.to_string()),
+                profiles,
+            },
+            joint_error,
+        )
     }
 
     /// Resolve one profile in the default organization's catalog.

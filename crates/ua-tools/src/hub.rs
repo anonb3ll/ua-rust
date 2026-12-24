@@ -320,8 +320,16 @@ impl Hub {
             }
         };
         let allowed: Vec<String> = serde_json::from_str(&version_key.1).unwrap_or_default();
-        let compiled =
-            Arc::new(self.inner.profiles.with_org_overlay(org_id, &loaded.defs, &loaded.corrupt, &allowed));
+        let (overlay, joint_err) =
+            self.inner.profiles.with_org_overlay_checked(org_id, &loaded.defs, &loaded.corrupt, &allowed);
+        if let Some(err) = joint_err {
+            tracing::error!(
+                org_id = org_id,
+                error = %err,
+                "joint org_profiles overlay validation failed; failed closed for all org_profiles entries"
+            );
+        }
+        let compiled = Arc::new(overlay);
         if let Ok(mut cache) = self.inner.org_profiles_cache.write() {
             cache.insert(org_id.to_string(), (version_key, Arc::clone(&compiled)));
         }
