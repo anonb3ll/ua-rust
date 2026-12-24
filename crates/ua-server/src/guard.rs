@@ -1,4 +1,4 @@
-//! Browser-facing request guard for `/api`, `/ui`, `/login`, `/logout` and `/oauth`.
+//! Browser-facing request guard for `/`, `/api`, `/ui`, `/login`, `/logout` and `/oauth`.
 //!
 //! - DNS rebinding: a request naming a host that is neither in
 //!   `allowed_hosts` nor the host of `public_url` is refused, and each
@@ -201,7 +201,9 @@ pub async fn protect(State(state): State<AppState>, req: Request, next: Next) ->
         || path == "/logout"
         || path == "/oauth"
         || path.starts_with("/oauth/");
-    if !(api || ui || auth_flow) {
+    // `/` only redirects to `/ui`, but it answers before authentication.
+    let bare = path == "/";
+    if !(api || ui || auth_flow || bare) {
         return next.run(req).await;
     }
     let cfg = state.hub.cfg();
