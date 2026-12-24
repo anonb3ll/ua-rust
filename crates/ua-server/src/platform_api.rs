@@ -238,8 +238,25 @@ async fn object(
     read_object(&state, &caller, kind, Some(object_id)).await
 }
 
-const PROVENANCE_PARAMS: [&str; 10] =
-    ["query", "task_id", "task_ids", "project_id", "since", "until", "human", "agent", "pr", "limit"];
+const TASK_SCOPE_PARAMS: [&str; 7] = ["task_id", "project_id", "since", "until", "agent", "pr", "limit"];
+const BY_HUMAN_PARAMS: [&str; 5] = ["query", "human", "since", "until", "limit"];
+const BY_RELEASE_PARAMS: [&str; 3] = ["query", "task_id", "task_ids"];
+
+fn reject_disallowed_params(
+    q: &HashMap<String, String>,
+    mode: &str,
+    allowed: &[&str],
+) -> Result<(), Box<Response>> {
+    let mut disallowed: Vec<&str> = q.keys().map(String::as_str).filter(|k| !allowed.contains(k)).collect();
+    if !disallowed.is_empty() {
+        disallowed.sort();
+        return Err(Box::new(err(
+            StatusCode::BAD_REQUEST,
+            format!("disallowed or unknown parameter(s) for {mode}: {}", disallowed.join(", ")),
+        )));
+    }
+    Ok(())
+}
 
 fn parse_int_list(q: &HashMap<String, String>, name: &str) -> Result<Option<Vec<i64>>, Box<Response>> {
     let Some(raw) = q.get(name).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
@@ -274,42 +291,45 @@ fn parse_int_list(q: &HashMap<String, String>, name: &str) -> Result<Option<Vec<
 }
 
 fn parse_provenance_query(q: &HashMap<String, String>) -> Result<(ProvenanceQuery, Value), Box<Response>> {
-    let mut unknown: Vec<&str> =
-        q.keys().map(String::as_str).filter(|k| !PROVENANCE_PARAMS.contains(k)).collect();
-    if !unknown.is_empty() {
-        unknown.sort();
-        return Err(Box::new(err(
-            StatusCode::BAD_REQUEST,
-            format!("unknown provenance-graph parameter(s): {}", unknown.join(", ")),
-        )));
-    }
-    let task_id = int_param(q, "task_id")?;
-    let task_ids = parse_int_list(q, "task_ids")?;
-    let project_id = int_param(q, "project_id")?;
-    let limit = int_param(q, "limit")?;
-    let since = text_param(q, "since");
-    let until = text_param(q, "until");
-    let human = text_param(q, "human");
-    let agent = text_param(q, "agent");
-    let pr = text_param(q, "pr");
-
     let mut gate_args = Map::new();
-    if let Some(ref s) = since {
-        gate_args.insert("since".into(), json!(s));
-    }
-    if let Some(l) = limit {
-        gate_args.insert("limit".into(), json!(l.clamp(1, PROVENANCE_MAX_LIMIT) as usize));
-    }
-
-    let query = match text_param(q, "query").as_deref() {
-        None => ProvenanceQuery::TaskScope { task_id, project_id, since, until, agent, pr, limit },
+    let query = match q.get("query").map(|s| s.trim()) {
+        None => {
+            reject_disallowed_params(q, "task_scope", &TASK_SCOPE_PARAMS)?;
+            let task_id = int_param(q, "task_id")?;
+            let project_id = int_param(q, "project_id")?;
+            let limit = int_param(q, "limit")?;
+            let since = text_param(q, "since");
+            let until = text_param(q, "until");
+            let agent = text_param(q, "agent");
+            let pr = text_param(q, "pr");
+            if let Some(ref s) = since {
+                gate_args.insert("since".into(), json!(s));
+            }
+            if let Some(l) = limit {
+                gate_args.insert("limit".into(), json!(l.clamp(1, PROVENANCE_MAX_LIMIT) as usize));
+            }
+            ProvenanceQuery::TaskScope { task_id, project_id, since, until, agent, pr, limit }
+        }
         Some("by_human") => {
-            let Some(human) = human else {
+            reject_disallowed_params(q, "by_human", &BY_HUMAN_PARAMS)?;
+            let Some(human) = text_param(q, "human") else {
                 return Err(Box::new(err(StatusCode::BAD_REQUEST, "query=by_human requires human")));
             };
+            let limit = int_param(q, "limit")?;
+            let since = text_param(q, "since");
+            let until = text_param(q, "until");
+            if let Some(ref s) = since {
+                gate_args.insert("since".into(), json!(s));
+            }
+            if let Some(l) = limit {
+                gate_args.insert("limit".into(), json!(l.clamp(1, PROVENANCE_MAX_LIMIT) as usize));
+            }
             ProvenanceQuery::ByHuman { human, since, until, limit }
         }
         Some("by_release") => {
+            reject_disallowed_params(q, "by_release", &BY_RELEASE_PARAMS)?;
+            let task_id = int_param(q, "task_id")?;
+            let task_ids = parse_int_list(q, "task_ids")?;
             let mut ids = task_ids.unwrap_or_default();
             if let Some(tid) = task_id {
                 ids.push(tid);

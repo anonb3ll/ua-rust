@@ -21,8 +21,7 @@ use ua_store::approvals::{HumanResolverClass, approved_task_ids_for_resolver, cl
 
 use crate::Hub;
 use crate::families::events::EventReader;
-use crate::families::evidence::{ReportArgs, build_report};
-use crate::families::observability::{normalize_since, normalize_until};
+use crate::families::evidence::{ReportArgs, ReportRequest, build_report_with_task_ids};
 
 /// Provenance graph payload schema version (matches Python hub `1.0`).
 pub const GRAPH_SCHEMA_VERSION: &str = "1.0";
@@ -220,14 +219,15 @@ fn insert_opt(map: &mut Map<String, Value>, key: &str, value: Option<&Value>) {
 
 /// Pure derivation from `evidence_report` records to a sorted `(nodes, edges)`
 /// pair. `classify_human` decides whether an identity string may become a
-/// `human` node and whether `verified` is `true` or `false`.
+/// `human` node and whether `verified` is `true` or `false`; any lookup error
+/// fails closed and aborts the derivation.
 pub fn nodes_and_edges_from_records<F>(
     records: &[Value],
     human_scope: Option<&str>,
     mut classify_human: F,
-) -> (Vec<Value>, Vec<Value>)
+) -> UaResult<(Vec<Value>, Vec<Value>)>
 where
-    F: FnMut(&str) -> HumanResolverClass,
+    F: FnMut(&str) -> UaResult<HumanResolverClass>,
 {
     let mut builder = GraphBuilder::new();
 
@@ -286,7 +286,7 @@ where
             && let Some(h) = primary_human
             && is_identity_str(h)
         {
-            match classify_human(h) {
+            match classify_human(h)? {
                 HumanResolverClass::AgentOrNode => {}
                 class => {
                     let verified = class == HumanResolverClass::VerifiedHuman;
@@ -374,7 +374,7 @@ where
                 if let Some(who) = resolved_by
                     && is_identity_str(who)
                 {
-                    match classify_human(who) {
+                    match classify_human(who)? {
                         HumanResolverClass::AgentOrNode => {}
                         class => {
                             let mut attrs = Map::new();
@@ -395,7 +395,7 @@ where
         }
     }
 
-    builder.build()
+    Ok(builder.build())
 }
 
 /// Pure derivation: evidence records in, full provenance graph payload out.
@@ -404,11 +404,11 @@ pub fn build_graph_from_records<F>(
     scope: Value,
     human_scope: Option<&str>,
     classify_human: F,
-) -> Value
+) -> UaResult<Value>
 where
-    F: FnMut(&str) -> HumanResolverClass,
+    F: FnMut(&str) -> UaResult<HumanResolverClass>,
 {
-    let (nodes, edges) = nodes_and_edges_from_records(records, human_scope, classify_human);
+    let (nodes, edges) = nodes_and_edges_from_records(records, human_scope, classify_human)?;
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for node in &nodes {
         if let Some(kind) = node.get("kind").and_then(Value::as_str) {
@@ -417,7 +417,7 @@ where
     }
     let s_hash = scope_hash(&scope);
     let c_hash = canonical_hash(&nodes, &edges);
-    json!({
+    Ok(json!({
         "schema_version": GRAPH_SCHEMA_VERSION,
         "scope": scope,
         "scope_hash": s_hash,
@@ -427,34 +427,18 @@ where
         "nodes": nodes,
         "edges": edges,
         "canonical_hash": c_hash,
-    })
-}
-
-fn record_in_window(record: &Value, since: Option<&str>, until: Option<&str>) -> bool {
-    if since.is_none() && until.is_none() {
-        return true;
-    }
-    let Some(proof) = record.get("proof").and_then(Value::as_object) else { return false };
-    for key in ["created_at", "updated_at", "completed_at"] {
-        let Some(ts) = proof.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
-        if let Some(s) = since
-            && ts < s
-        {
-            continue;
-        }
-        if let Some(u) = until
-            && ts > u
-        {
-            continue;
-        }
-        return true;
-    }
-    false
+    }))
 }
 
 /// Execute a validated [`ProvenanceQuery`] over the caller's organization's
-/// evidence report on one read-only SQLite connection.
-pub async fn query_provenance_graph(hub: &Hub, caller: &Caller, query: ProvenanceQuery) -> UaResult<Value> {
+/// evidence report on one read-only SQLite connection, returning both the graph
+/// payload and the number of ledger chain verifications performed (always 1).
+#[doc(hidden)]
+pub async fn query_provenance_graph_with_verify_count(
+    hub: &Hub,
+    caller: &Caller,
+    query: ProvenanceQuery,
+) -> UaResult<(Value, usize)> {
     let org = caller.org_id.clone();
     let label = caller.label.clone();
     let verified_caller = ua_org::authz::agent(caller) || ua_org::authz::human(caller);
@@ -464,20 +448,22 @@ pub async fn query_provenance_graph(hub: &Hub, caller: &Caller, query: Provenanc
 
     hub.db()
         .read_async(move |c| {
+            let mut verify_count = 0usize;
             let mut class_cache: BTreeMap<String, HumanResolverClass> = BTreeMap::new();
-            let classify = |who: &str| -> HumanResolverClass {
+            let classify = |who: &str| -> UaResult<HumanResolverClass> {
                 if let Some(&cached) = class_cache.get(who) {
-                    return cached;
+                    return Ok(cached);
                 }
-                let class = classify_human_resolver(c, &org, who, &configured_humans)
-                    .unwrap_or(HumanResolverClass::UnverifiedLabel);
+                let class = classify_human_resolver(c, &org, who, &configured_humans)?;
                 class_cache.insert(who.to_string(), class);
-                class
+                Ok(class)
             };
 
-            match query {
+            let graph = match query {
                 ProvenanceQuery::TaskScope { task_id, project_id, since, until, agent, pr, limit } => {
-                    let clamped = limit.map(|n| n.clamp(1, MAX_LIMIT));
+                    let applied_limit = limit
+                        .unwrap_or(if project_id.is_some() { MAX_LIMIT } else { DEFAULT_LIMIT })
+                        .clamp(1, MAX_LIMIT);
                     let args = ReportArgs {
                         task_id,
                         project_id,
@@ -486,10 +472,21 @@ pub async fn query_provenance_graph(hub: &Hub, caller: &Caller, query: Provenanc
                         agent: agent.clone(),
                         project: None,
                         pr: pr.clone(),
-                        limit: clamped,
+                        limit: Some(applied_limit),
                         item: None,
                     };
-                    let report = build_report(c, &args, &org, &label, verified_caller, &reader)?;
+                    let report = build_report_with_task_ids(
+                        c,
+                        &ReportRequest {
+                            args: &args,
+                            task_ids: None,
+                            org: &org,
+                            caller_label: &label,
+                            verified_caller,
+                            reader: &reader,
+                        },
+                        Some(&mut verify_count),
+                    )?;
                     let records =
                         report.get("records").and_then(Value::as_array).cloned().unwrap_or_default();
                     let truncated = report.get("truncated").and_then(Value::as_bool).unwrap_or(false);
@@ -501,81 +498,37 @@ pub async fn query_provenance_graph(hub: &Hub, caller: &Caller, query: Provenanc
                         "until": until,
                         "agent": agent,
                         "pr": pr,
+                        "limit": applied_limit,
                         "truncated": truncated,
                     });
-                    Ok(build_graph_from_records(&records, scope, None, classify))
+                    build_graph_from_records(&records, scope, None, classify)?
                 }
                 ProvenanceQuery::ByHuman { human, since, until, limit } => {
-                    let norm_since = since.as_deref().map(|s| normalize_since("since", s)).transpose()?;
-                    let norm_until = until.as_deref().map(|s| normalize_until("until", s)).transpose()?;
-                    let requested_limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize;
-
-                    let from_approvals = approved_task_ids_for_resolver(
-                        c,
-                        &org,
-                        &human,
-                        norm_since.as_deref(),
-                        norm_until.as_deref(),
-                        HUMAN_QUERY_TASK_CAP,
-                    )?;
-                    let mut truncated = from_approvals.truncated;
-                    let mut task_ids: BTreeSet<i64> = from_approvals.task_ids.into_iter().collect();
-
-                    let capped_args = ReportArgs {
+                    let requested_limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+                    let from_approvals =
+                        approved_task_ids_for_resolver(c, &org, &human, HUMAN_QUERY_TASK_CAP)?;
+                    let args = ReportArgs {
                         since: since.clone(),
                         until: until.clone(),
-                        limit: Some(MAX_LIMIT),
+                        limit: Some(requested_limit),
                         ..ReportArgs::default()
                     };
-                    let capped = build_report(c, &capped_args, &org, &label, verified_caller, &reader)?;
-                    if let Some(recs) = capped.get("records").and_then(Value::as_array) {
-                        for rec in recs {
-                            if rec.get("human").and_then(Value::as_str) == Some(human.as_str())
-                                && let Some(tid) = rec.get("task_id").and_then(Value::as_i64)
-                            {
-                                task_ids.insert(tid);
-                            }
-                        }
-                    }
-
-                    let mut matched = Vec::new();
-                    for tid in task_ids {
-                        let one_args = ReportArgs { task_id: Some(tid), ..ReportArgs::default() };
-                        let sub = build_report(c, &one_args, &org, &label, verified_caller, &reader)?;
-                        if let Some(recs) = sub.get("records").and_then(Value::as_array) {
-                            for rec in recs {
-                                let matches_primary =
-                                    rec.get("human").and_then(Value::as_str) == Some(human.as_str());
-                                let matches_approval = rec
-                                    .get("action")
-                                    .and_then(|a| a.get("approvals"))
-                                    .and_then(Value::as_array)
-                                    .is_some_and(|apps| {
-                                        apps.iter().any(|ap| {
-                                            ap.get("resolved_by").and_then(Value::as_str)
-                                                == Some(human.as_str())
-                                                && is_accepted_approval_status(
-                                                    ap.get("status").and_then(Value::as_str),
-                                                )
-                                        })
-                                    });
-                                if (matches_primary || matches_approval)
-                                    && record_in_window(rec, norm_since.as_deref(), norm_until.as_deref())
-                                {
-                                    matched.push(rec.clone());
-                                }
-                            }
-                        }
-                    }
-                    matched.sort_by(|a, b| {
-                        let ta = a.get("task_id").and_then(Value::as_i64).unwrap_or_default();
-                        let tb = b.get("task_id").and_then(Value::as_i64).unwrap_or_default();
-                        tb.cmp(&ta)
-                    });
-                    if matched.len() > requested_limit {
-                        truncated = true;
-                        matched.truncate(requested_limit);
-                    }
+                    let report = build_report_with_task_ids(
+                        c,
+                        &ReportRequest {
+                            args: &args,
+                            task_ids: Some(&from_approvals.task_ids),
+                            org: &org,
+                            caller_label: &label,
+                            verified_caller,
+                            reader: &reader,
+                        },
+                        Some(&mut verify_count),
+                    )?;
+                    let records =
+                        report.get("records").and_then(Value::as_array).cloned().unwrap_or_default();
+                    let report_truncated = report.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+                    let truncated = from_approvals.truncated || report_truncated;
                     let scope = json!({
                         "kind": "by_human",
                         "human": human,
@@ -584,29 +537,46 @@ pub async fn query_provenance_graph(hub: &Hub, caller: &Caller, query: Provenanc
                         "limit": requested_limit,
                         "truncated": truncated,
                     });
-                    Ok(build_graph_from_records(&matched, scope, Some(&human), classify))
+                    build_graph_from_records(&records, scope, Some(&human), classify)?
                 }
                 ProvenanceQuery::ByRelease { task_ids } => {
                     let unique: Vec<i64> =
                         task_ids.into_iter().collect::<BTreeSet<_>>().into_iter().collect();
-                    let mut records = Vec::new();
-                    for tid in &unique {
-                        let one_args = ReportArgs { task_id: Some(*tid), ..ReportArgs::default() };
-                        let sub = build_report(c, &one_args, &org, &label, verified_caller, &reader)?;
-                        if let Some(recs) = sub.get("records").and_then(Value::as_array) {
-                            records.extend(recs.iter().cloned());
-                        }
-                    }
+                    let args =
+                        ReportArgs { limit: Some(RELEASE_MAX_TASK_IDS as i64), ..ReportArgs::default() };
+                    let report = build_report_with_task_ids(
+                        c,
+                        &ReportRequest {
+                            args: &args,
+                            task_ids: Some(&unique),
+                            org: &org,
+                            caller_label: &label,
+                            verified_caller,
+                            reader: &reader,
+                        },
+                        Some(&mut verify_count),
+                    )?;
+                    let records =
+                        report.get("records").and_then(Value::as_array).cloned().unwrap_or_default();
+                    let omitted_task_count = unique.len().saturating_sub(records.len());
                     let scope = json!({
                         "kind": "by_release",
                         "task_ids": unique,
+                        "omitted_task_count": omitted_task_count,
                         "gap": "no release record in ledger",
                     });
-                    Ok(build_graph_from_records(&records, scope, None, classify))
+                    build_graph_from_records(&records, scope, None, classify)?
                 }
-            }
+            };
+            Ok((graph, verify_count))
         })
         .await
+}
+
+/// Execute a validated [`ProvenanceQuery`] over the caller's organization's
+/// evidence report on one read-only SQLite connection.
+pub async fn query_provenance_graph(hub: &Hub, caller: &Caller, query: ProvenanceQuery) -> UaResult<Value> {
+    Ok(query_provenance_graph_with_verify_count(hub, caller, query).await?.0)
 }
 
 #[cfg(test)]
@@ -671,8 +641,10 @@ mod tests {
             "pr": null,
             "truncated": false
         });
-        let graph =
-            build_graph_from_records(&[sample_record()], scope, None, |_| HumanResolverClass::VerifiedHuman);
+        let graph = build_graph_from_records(&[sample_record()], scope, None, |_| {
+            Ok(HumanResolverClass::VerifiedHuman)
+        })
+        .unwrap();
         assert_eq!(graph["schema_version"], "1.0");
         assert_eq!(
             graph["canonical_hash"],
@@ -697,8 +669,9 @@ mod tests {
             &[sample_record()],
             json!({ "kind": "by_release", "task_ids": [42], "gap": "no release record in ledger" }),
             None,
-            |_| HumanResolverClass::VerifiedHuman,
-        );
+            |_| Ok(HumanResolverClass::VerifiedHuman),
+        )
+        .unwrap();
         assert_eq!(other["canonical_hash"], graph["canonical_hash"]);
         assert_ne!(other["scope_hash"], graph["scope_hash"]);
     }
@@ -723,9 +696,10 @@ mod tests {
                 ]
             }
         });
-        let g1 = build_graph_from_records(&[rec.clone()], json!({}), None, |_| {
-            HumanResolverClass::UnverifiedLabel
-        });
+        let g1 = build_graph_from_records(std::slice::from_ref(&rec), json!({}), None, |_| {
+            Ok(HumanResolverClass::UnverifiedLabel)
+        })
+        .unwrap();
         let kinds: Vec<&str> =
             g1["nodes"].as_array().unwrap().iter().map(|n| n["kind"].as_str().unwrap()).collect();
         assert_eq!(kinds, vec!["action", "task"]);
@@ -735,8 +709,10 @@ mod tests {
         // Tampering with an event hash on an artifactless task still moves canonical_hash.
         let mut tampered = rec;
         tampered["proof"]["event_hashes"][0]["entry_hash"] = json!("h9-tampered");
-        let g2 =
-            build_graph_from_records(&[tampered], json!({}), None, |_| HumanResolverClass::UnverifiedLabel);
+        let g2 = build_graph_from_records(&[tampered], json!({}), None, |_| {
+            Ok(HumanResolverClass::UnverifiedLabel)
+        })
+        .unwrap();
         assert_ne!(g1["canonical_hash"], g2["canonical_hash"]);
     }
 
@@ -773,10 +749,13 @@ mod tests {
                 ]
             }
         });
-        let g = build_graph_from_records(&[r1, r2], json!({}), None, |who| match who {
-            "bot-resolver" => HumanResolverClass::AgentOrNode,
-            _ => HumanResolverClass::UnverifiedLabel,
-        });
+        let g = build_graph_from_records(&[r1, r2], json!({}), None, |who| {
+            Ok(match who {
+                "bot-resolver" => HumanResolverClass::AgentOrNode,
+                _ => HumanResolverClass::UnverifiedLabel,
+            })
+        })
+        .unwrap();
         let nodes = g["nodes"].as_array().unwrap();
         assert!(!nodes.iter().any(|n| n["id"] == "human:bot-resolver"), "{nodes:?}");
         let legacy = nodes.iter().find(|n| n["id"] == "human:legacy-reviewer").unwrap();
@@ -790,5 +769,14 @@ mod tests {
             .map(|e| e["ulid"].as_str().unwrap())
             .collect();
         assert_eq!(ulids, vec!["01A", "01B"]);
+    }
+
+    #[test]
+    fn classify_human_errors_fail_closed_instead_of_emitting_unverified_human() {
+        let err = build_graph_from_records(&[sample_record()], json!({}), None, |_| {
+            Err(ua_core::UaError::internal("simulated db failure"))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated db failure"), "{err}");
     }
 }

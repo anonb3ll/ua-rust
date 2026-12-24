@@ -1138,7 +1138,10 @@ async fn provenance_graph_enforces_auth_and_profile_matrix() {
         assert_eq!(status, StatusCode::FORBIDDEN, "{name}: {v}");
     }
 
-    // `acp-session` profile is also denied at the `event_log_query` gate.
+    // `acp-session` profile cannot call `event_log_query`: without a verified
+    // session credential it is refused `session_grant_required`, and its
+    // capability allow-list excludes `event_log_query`.
+    assert!(!ua_core::Profile::AcpSession.allows_tool("event_log_query"));
     let acp_caller = ua_core::Caller {
         label: "acp-worker".into(),
         kind: ua_core::ActorKind::Agent,
@@ -1158,7 +1161,7 @@ async fn provenance_graph_enforces_auth_and_profile_matrix() {
         })
         .await
         .unwrap_err();
-    assert_eq!(acp_err.reason_code(), Some("profile_denied"), "{acp_err:?}");
+    assert_eq!(acp_err.reason_code(), Some("session_grant_required"), "{acp_err:?}");
 }
 
 /// `#3257` S2: parameter validation (`400`), limit clamping, `by_release`
@@ -1174,13 +1177,20 @@ async fn provenance_graph_validates_params_clamps_limits_and_reports_release_gap
 
     let too_many: String = (1..=101).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
     for bad in [
+        "/api/platform/provenance-graph?query=",
         "/api/platform/provenance-graph?query=nonsense",
         "/api/platform/provenance-graph?bogus=1",
+        "/api/platform/provenance-graph?human=operator",
+        "/api/platform/provenance-graph?task_ids=1,2",
         "/api/platform/provenance-graph?query=by_human",
         "/api/platform/provenance-graph?query=by_human&human=",
+        "/api/platform/provenance-graph?query=by_human&human=operator&task_id=1",
+        "/api/platform/provenance-graph?query=by_human&human=operator&agent=builder-1",
         "/api/platform/provenance-graph?task_id=not-a-number",
         "/api/platform/provenance-graph?task_id=0",
         "/api/platform/provenance-graph?query=by_release",
+        "/api/platform/provenance-graph?query=by_release&task_ids=1&limit=10",
+        "/api/platform/provenance-graph?query=by_release&task_ids=1&human=operator",
         "/api/platform/provenance-graph?query=by_release&task_ids=1,bad",
         &format!("/api/platform/provenance-graph?query=by_release&task_ids={too_many}"),
     ] {
@@ -1188,22 +1198,30 @@ async fn provenance_graph_validates_params_clamps_limits_and_reports_release_gap
         assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {v}");
     }
 
+    // `task_scope` includes the applied `limit` (clamped to 500) in `scope`.
+    let (status, ts) = read(&hub, "/api/platform/provenance-graph?limit=9999", BUILDER).await;
+    assert_eq!(status, StatusCode::OK, "{ts}");
+    assert_eq!(ts["scope"]["kind"], "task_scope");
+    assert_eq!(ts["scope"]["limit"], 500, "{ts}");
+
     // `limit` clamps cleanly to 500 on `by_human`.
     let (status, v) =
         read(&hub, "/api/platform/provenance-graph?query=by_human&human=operator&limit=9999", BUILDER).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["scope"]["limit"], 500, "{v}");
 
-    // `by_release` deduplicates and sorts task_ids and reports the honest gap.
+    // `by_release` deduplicates and sorts task_ids, reports `omitted_task_count`
+    // without naming which ids were omitted, and reports the honest gap.
     let (status, rel) = read(
         &hub,
-        &format!("/api/platform/provenance-graph?query=by_release&task_ids={id2},{id1},{id2}"),
+        &format!("/api/platform/provenance-graph?query=by_release&task_ids={id2},{id1},{id2},999999"),
         BUILDER,
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{rel}");
     assert_eq!(rel["scope"]["kind"], "by_release");
-    assert_eq!(rel["scope"]["task_ids"], json!([id1, id2]));
+    assert_eq!(rel["scope"]["task_ids"], json!([id1, id2, 999_999]));
+    assert_eq!(rel["scope"]["omitted_task_count"], 1, "{rel}");
     assert_eq!(rel["scope"]["gap"], "no release record in ledger");
     let nodes = rel["nodes"].as_array().unwrap();
     assert!(!nodes.iter().any(|n| matches!(n["kind"].as_str(), Some("model" | "release"))));
@@ -1383,4 +1401,150 @@ async fn provenance_graph_tamper_visibility_cross_org_and_by_human_rules() {
         read(&hub, &format!("/api/platform/provenance-graph?task_id={tid_orgb}"), B_TOKEN).await;
     assert_eq!(st, StatusCode::OK, "{own_b}");
     assert!(own_b["nodes"].as_array().unwrap().iter().any(|n| n["id"] == format!("task:{tid_orgb}")));
+
+    // Cross-org `by_release` counts another org's task id in `omitted_task_count` without naming it.
+    let (st, rel_b) = read(
+        &hub,
+        &format!("/api/platform/provenance-graph?query=by_release&task_ids={tid_orgb},{tid_def}"),
+        B_TOKEN,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rel_b}");
+    assert_eq!(rel_b["scope"]["omitted_task_count"], 1, "{rel_b}");
+    assert!(rel_b["scope"].get("omitted_task_ids").is_none(), "{rel_b}");
+}
+
+/// `#3257` S2: `by_human` (including `limit=1`) and `by_release` perform
+/// exactly ONE ledger chain verification per request, a label colliding with
+/// both a human and an agent fails safe as `AgentOrNode`, and a DB failure in
+/// `classify_human_resolver` propagates fail-closed.
+#[tokio::test]
+async fn provenance_graph_single_pass_verify_collision_and_db_error_fail_closed() {
+    let mut cfg = config();
+    cfg.human_identities = vec!["operator".into(), "shadow-label".into()];
+    let hub = TestHub::new(cfg);
+
+    let mut tids = Vec::new();
+    for i in 1..=4 {
+        let (_, t) = post(&hub, "/api/tasks", Some(BUILDER), json!({ "title": format!("Batch {i}") })).await;
+        tids.push(t["id"].as_i64().unwrap());
+    }
+    let tids_seed = tids.clone();
+    let shadow_agent_id = ua_store::principals::mint_agent_id().to_string();
+    hub.state
+        .hub
+        .db()
+        .write(move |tx| {
+            let now = ua_core::time::now();
+            // Register `shadow-label` as an agent even though it is also in `human_identities`.
+            tx.execute(
+                "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+                 VALUES ('default', 'shadow-label', ?1, ?1, ?2)",
+                rusqlite::params![now, shadow_agent_id],
+            )?;
+            for &tid in &tids_seed {
+                let pl = format!(r#"{{"task_id":{tid}}}"#);
+                tx.execute(
+                    "INSERT INTO approvals (org_id, tool, payload, status, requested_by, resolved_by, \
+                     created_at, updated_at, resolved_at) \
+                     VALUES ('default', 'task_update', ?1, 'approved', 'builder-1', 'operator', ?2, ?2, ?2)",
+                    rusqlite::params![pl, now],
+                )?;
+            }
+            let pl0 = format!(r#"{{"task_id":{}}}"#, tids_seed[0]);
+            tx.execute(
+                "INSERT INTO approvals (org_id, tool, payload, status, requested_by, resolved_by, \
+                 created_at, updated_at, resolved_at) \
+                 VALUES ('default', 'task_update', ?1, 'approved', 'builder-1', 'shadow-label', ?2, ?2, ?2)",
+                rusqlite::params![pl0, now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let caller = ua_core::Caller::local("builder-1", ua_core::identity::Transport::Http);
+
+    // 1. `by_human` with 4 matching tasks and `limit=1` verifies chain ONCE and returns 1 task.
+    let (g_h1, v_h1) = ua_tools::families::provenance_graph::query_provenance_graph_with_verify_count(
+        &hub.state.hub,
+        &caller,
+        ua_tools::families::provenance_graph::ProvenanceQuery::ByHuman {
+            human: "operator".into(),
+            since: None,
+            until: None,
+            limit: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(v_h1, 1, "by_human(limit=1) must verify ledger chain exactly once");
+    assert_eq!(g_h1["scope"]["truncated"], true, "{g_h1}");
+    assert_eq!(g_h1["node_counts_by_kind"]["task"], 1, "{g_h1}");
+
+    // 2. `by_human` with 4 matching tasks and default limit verifies chain ONCE and returns all 4.
+    let (g_hall, v_hall) = ua_tools::families::provenance_graph::query_provenance_graph_with_verify_count(
+        &hub.state.hub,
+        &caller,
+        ua_tools::families::provenance_graph::ProvenanceQuery::ByHuman {
+            human: "operator".into(),
+            since: None,
+            until: None,
+            limit: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(v_hall, 1, "by_human(all) must verify ledger chain exactly once");
+    assert_eq!(g_hall["node_counts_by_kind"]["task"], 4, "{g_hall}");
+
+    // 3. `by_release` with 4 valid tasks + 1 unknown task verifies chain ONCE and reports omitted_task_count=1.
+    let mut rel_ids = tids.clone();
+    rel_ids.push(888_888);
+    let (g_rel, v_rel) = ua_tools::families::provenance_graph::query_provenance_graph_with_verify_count(
+        &hub.state.hub,
+        &caller,
+        ua_tools::families::provenance_graph::ProvenanceQuery::ByRelease { task_ids: rel_ids },
+    )
+    .await
+    .unwrap();
+    assert_eq!(v_rel, 1, "by_release must verify ledger chain exactly once");
+    assert_eq!(g_rel["node_counts_by_kind"]["task"], 4, "{g_rel}");
+    assert_eq!(g_rel["scope"]["omitted_task_count"], 1, "{g_rel}");
+
+    // 4. Collision precedence: `shadow-label` is both in `human_identities` and in `agents` ->
+    //    fails safe as `AgentOrNode` (never emitted as a `human` node).
+    let (st, g_col) =
+        read(&hub, &format!("/api/platform/provenance-graph?task_id={}", tids[0]), BUILDER).await;
+    assert_eq!(st, StatusCode::OK, "{g_col}");
+    let col_nodes = g_col["nodes"].as_array().unwrap();
+    assert!(
+        !col_nodes.iter().any(|n| n["id"] == "human:shadow-label"),
+        "label colliding with registered agent must never be emitted as human: {col_nodes:?}"
+    );
+
+    // 5. DB failure during `classify_human_resolver` fails closed instead of downgrading to UnverifiedLabel.
+    hub.state
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute_batch("DROP TABLE agents; CREATE TABLE agents (org_id TEXT);")?;
+            Ok(())
+        })
+        .unwrap();
+    let err = ua_tools::families::provenance_graph::query_provenance_graph(
+        &hub.state.hub,
+        &caller,
+        ua_tools::families::provenance_graph::ProvenanceQuery::TaskScope {
+            task_id: Some(tids[0]),
+            project_id: None,
+            since: None,
+            until: None,
+            agent: None,
+            pr: None,
+            limit: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("no such column") || err.to_string().contains("label"), "{err}");
 }
