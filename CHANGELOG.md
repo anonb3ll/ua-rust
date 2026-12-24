@@ -11,15 +11,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `ua init --with-policy` wrote its starter rule without YAML indentation, so
-  the rule matched every tool and the hub refused every call with "requires a
-  valid episode_id". **If you ran it with v0.1.0**, indent the lines under
-  `rules:` in `policy.yaml` as in `docs/policy.md`, then restart the hub (task #3246).
-- Opening the hub's bare address in a browser now goes to `/ui` instead of
-  answering 401 (task #3245).
-- `ua backup`, `ua restore` and `ua doctor` accept the two tables Litestream
-  adds to a replicated database (task #3244).
-
 ### Changed
 
 ### Behaviour changes
