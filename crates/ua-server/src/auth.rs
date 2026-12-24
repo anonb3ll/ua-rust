@@ -367,7 +367,8 @@ async fn resolve_session_credential(
 }
 
 fn is_public_path(path: &str) -> bool {
-    path == "/healthz"
+    path == "/"
+        || path == "/healthz"
         || path == "/readyz"
         || path.starts_with("/.well-known/")
         || path_is(path, "/oauth")

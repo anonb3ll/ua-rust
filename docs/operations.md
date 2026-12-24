@@ -211,6 +211,9 @@ trust (the summary in the timer's log, or the offsite manifest checked
 against it). Litestream ([`deploy/litestream/litestream.yml`](../deploy/litestream/litestream.yml))
 remains the option for continuous WAL replication to S3-compatible storage;
 the scheduled snapshot is the verified point-in-time copy a restore drill uses.
+Litestream adds two tables of its own (`_litestream_seq` and
+`_litestream_lock`) to `ua.db`. The schema check accepts exactly those two;
+v0.1.0 refused `ua backup` and `ua restore` for any database that had them.
 
 ## 4. Verified restore (`ua restore`)
 

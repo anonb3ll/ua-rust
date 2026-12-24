@@ -862,6 +862,24 @@ async fn api_writes_refuse_cross_site_and_non_json_bodies() {
     assert!(send(&app, req).await.status().is_success());
 }
 
+/// The bare address opens the Control Center, signed in or not; other unknown
+/// paths still need a token.
+#[tokio::test]
+async fn the_bare_address_redirects_to_the_ui() {
+    let mut cfg = config();
+    cfg.enforce_auth = true;
+    let (app, _) = app(cfg);
+    for token in [None, Some(OPERATOR_TOKEN)] {
+        let resp = send(&app, get("/", token)).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(resp.headers()[header::LOCATION], "/ui");
+    }
+    assert_eq!(send(&app, get("/dashboard", None)).await.status(), StatusCode::UNAUTHORIZED);
+    let mut req = get("/", None);
+    req.headers_mut().insert(header::HOST, "rebound.example.com".parse().unwrap());
+    assert_eq!(send(&app, req).await.status(), StatusCode::FORBIDDEN);
+}
+
 #[tokio::test]
 async fn unknown_hosts_are_refused_for_api_and_ui() {
     let (app, _state) = app(local_config());

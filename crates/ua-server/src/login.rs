@@ -131,6 +131,9 @@ pub fn csrf_token(ext: &axum::http::Extensions) -> Option<&str> {
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        // The hub's bare address, typed into a browser. `/ui` sends a
+        // signed-out visitor on to `/login`.
+        .route("/", get(|| async { Redirect::to(DEFAULT_NEXT) }))
         .route("/login", get(login_page))
         .route("/login/passkey/start", post(passkey_login_start))
         .route("/login/passkey/finish", post(passkey_login_finish))
