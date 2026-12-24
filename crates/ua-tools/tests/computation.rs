@@ -1336,7 +1336,7 @@ async fn slice3a_store_definition_resolver_lifecycle_and_attested_cost_events() 
     assert_eq!(v1_exec["attestation_status"], json!("verified"), "{v1_exec}");
     assert_eq!(v1_exec["definition_lifecycle"], json!("published"), "{v1_exec}");
     assert_eq!(v1_exec["point_in_time"], json!("append_only"), "{v1_exec}");
-    assert!(v1_exec["watermark"]["max_id"].as_i64().is_some(), "{v1_exec}");
+    assert!(v1_exec["watermark"]["max_id_or_seq"].as_i64().is_some(), "{v1_exec}");
     assert_eq!(v1_exec["rows"][0]["value"], json!(2), "{v1_exec}");
     let v1_cid = v1_exec["computation_id"].as_str().unwrap().to_string();
 
