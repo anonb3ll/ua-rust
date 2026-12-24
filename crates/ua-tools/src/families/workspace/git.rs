@@ -747,7 +747,8 @@ pub fn register(r: &mut Registry) {
              Returns {path, branch, stdout}.",
             git_worktree_add,
         )
-        .family("workspace"),
+        .family("workspace")
+        .reusable_pass_allowed(),
     );
     r.add(
         tool(

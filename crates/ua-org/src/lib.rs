@@ -41,8 +41,10 @@ pub use registry::{
     SETTINGS_CHANNEL, Seat, UpdateOrgSettings, find_office, health, holds, load, office_for_identity,
     offices_for_identity, register_office, register_role, register_role_by, register_seat, register_seat_by,
     register_service, role_for_identity, update_settings, validate_approver_roles,
+    validate_reusable_pass_tools,
 };
 pub use schema::{
-    ORG_APPROVAL_ROLES_PART, ORG_KG_EXTRACTION_PART, ORG_STEERING_HALT_PART, ORG_STEERING_PART, PEOPLE_PART,
-    PEOPLE_PART_NAME, PEOPLE_TENANT_PART, PEOPLE_TENANT_PART_NAME, SCHEMA, people_parts, schema_parts,
+    ORG_APPROVAL_REUSABLE_PASSES_PART, ORG_APPROVAL_ROLES_PART, ORG_KG_EXTRACTION_PART,
+    ORG_STEERING_HALT_PART, ORG_STEERING_PART, PEOPLE_PART, PEOPLE_PART_NAME, PEOPLE_TENANT_PART,
+    PEOPLE_TENANT_PART_NAME, SCHEMA, people_parts, schema_parts,
 };

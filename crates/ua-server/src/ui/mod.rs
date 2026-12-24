@@ -53,6 +53,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/inbox", get(inbox::page))
         .route("/ui/approvals/{id}", get(inbox::detail))
         .route("/ui/approvals/{id}/resolve", post(inbox::resolve))
+        .route("/ui/approval-passes/{id}/revoke", post(inbox::revoke_pass))
         .route("/ui/work", get(work::board))
         .route("/ui/tasks", post(work::create))
         .route("/ui/tasks/{id}", get(work::detail))
@@ -211,6 +212,7 @@ fn flash_text(code: &str, approval: Option<i64>) -> Option<String> {
         "approved" => "Approved. The requester can retry the call once.",
         "denied" => "Denied.",
         "revoked" => "Pass revoked.",
+        "pass_revoked" => "Reusable pass revoked.",
         "task_created" => "Task created.",
         "task_updated" => "Task updated.",
         "note_added" => "Note appended.",

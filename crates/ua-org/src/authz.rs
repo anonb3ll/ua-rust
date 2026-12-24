@@ -503,6 +503,58 @@ pub fn human_kind(kind: ActorKind) -> bool {
     kind == ActorKind::Human
 }
 
+/// Whether `label` appears in `cfg.revoked_agents` (exact match, mirroring
+/// bearer-token revocation checks).
+pub fn is_revoked_agent(cfg: &Config, label: &str) -> bool {
+    cfg.revoked_agents.iter().any(|r| r == label)
+}
+
+/// Live re-check of a reusable approval pass's approver eligibility at spend
+/// time (`docs/approvals.md` §2.3, `#3185` Slice 1).
+/// - In `default`: a bound user (`('user', user_id)`) must still have an active
+///   membership in `default` whose name is in `cfg.human_identities`; an
+///   unbound human approver (bearer token / local CLI) must still be listed in
+///   `cfg.human_identities` and not in `cfg.revoked_agents`.
+/// - In any non-default organization: the approver must be a bound user
+///   (`('user', user_id)`) with an active user row in an active organization
+///   whose live role is still listed in `orgs.approval_roles`.
+pub fn approver_still_eligible(
+    c: &Connection,
+    cfg: &Config,
+    org_id: &str,
+    approved_by: &str,
+    approved_by_kind: Option<&str>,
+    approved_by_id: Option<&str>,
+) -> UaResult<bool> {
+    if org_id == DEFAULT_ORG {
+        if approved_by_kind == Some("user")
+            && let Some(uid) = approved_by_id
+        {
+            let Some(m) = ua_store::people::membership_of(c, org_id, uid)? else {
+                return Ok(false);
+            };
+            return Ok(m.org_active
+                && m.user_active
+                && cfg.human_identities.iter().any(|h| h == &m.name)
+                && !is_revoked_agent(cfg, &m.name));
+        }
+        return Ok(
+            cfg.human_identities.iter().any(|h| h == approved_by) && !is_revoked_agent(cfg, approved_by)
+        );
+    }
+    let (Some("user"), Some(uid)) = (approved_by_kind, approved_by_id) else {
+        return Ok(false);
+    };
+    let Some(m) = ua_store::people::membership_of(c, org_id, uid)? else {
+        return Ok(false);
+    };
+    if !m.org_active || !m.user_active {
+        return Ok(false);
+    }
+    let roles = ua_store::org::OrgRead::approval_roles(&mut ua_store::org::SqliteOrg::new(c), org_id)?;
+    Ok(roles.iter().any(|r| r == &m.role))
+}
+
 /// The organization half of every authority check that is not an
 /// [`Authority`]: refuse a caller acting on a row of `target_org` unless both
 /// are the same organization. Equal organizations other than [`DEFAULT_ORG`]

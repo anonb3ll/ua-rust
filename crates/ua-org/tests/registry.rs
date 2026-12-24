@@ -35,6 +35,7 @@ fn db() -> Db {
         Part::from(ua_org::ORG_KG_EXTRACTION_PART),
         Part::from(ua_org::ORG_STEERING_PART),
         Part::from(ua_org::ORG_STEERING_HALT_PART),
+        Part::from(ua_org::ORG_APPROVAL_REUSABLE_PASSES_PART),
         Part::from(PAIR_COLUMNS),
     ])
     .unwrap()
