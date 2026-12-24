@@ -12,11 +12,17 @@ extraction and graph retrieval) is designed in
 [knowledge-graph.md](knowledge-graph.md).
 
 C2 progress: slice 1 (domain-only node and edge-weight updates), C2a
-(`task_dependencies` on `depends_on` edges), C2b (the default organization's
-`task_goal_links` on `serves_goal` edges,
-[C2 slice b](#c2-slice-b-task_goal_links--serves_goal)), and vault `links_to`
-indexing (`vault_note` / `links_to` projection + `vault_query` over the
-mirrored links, with disk-walk fallback; task #3146 Slice 1) have landed.
+(`task_dependencies` on `depends_on` edges, default organization), C2b (the
+default organization's `task_goal_links` on `serves_goal` edges,
+[C2 slice b](#c2-slice-b-task_goal_links--serves_goal)), C2c (`memory_note`
+live visibility join on `memory.scope.v1`), vault `links_to` indexing
+(`vault_note` / `links_to` projection + `vault_query` over mirrored links with
+disk-walk fallback; task #3146 Slice 1), the knowledge layer (`kg.v1`–`kg.v4`
+and K5 Slice 2 `memory_entity` -> `refers_to` projection; #3142/#3147), and
+C3 (`docs/workflow-graph.md`, C3a–C3d workflow graph runner) have landed on
+`main`. Remaining under `#2717`: S1 all-organization C2a/C2b cutover.
+Follow-ups (lineage mirrors, derived `/api/platform/provenance-graph`,
+`ua kg bench` extraction, `team_specs` topology) are tracked under `#3257`.
 
 ## Why one graph store
 
@@ -37,15 +43,17 @@ ad-hoc code paths:
 - `vault_query` (`crates/ua-tools/src/families/vault/query.rs`) reads every
   markdown note under the vault path from disk on every query, extracts
   `[[wikilinks]]`, and runs Personalized PageRank in memory.
-- `memory_entities` and `memory_links` are referenced in
-  `crates/ua-tools/src/families/export.rs` (`GRAPH_TABLES`) for Python-hub
-  migration manifest parity and designed in [memory.md](memory.md) §4–§5, but do
-  not yet exist in `ua-memory` (`crates/ua-memory/src/search.rs` currently
-  reports that memory notes have no topical link graph).
-- Upcoming consumers — team-spec topology edges ([organization.md](organization.md)),
-  the compliance provenance graph ([evidence-export.md](evidence-export.md),
-  track G3), and a dependency-driven workflow runner (track C3) — each need
-  tenant-scoped, provenance-carrying relationships.
+- `memory_entities` and `memory_links` landed in `ua-memory` under
+  `memory.links.v1` (#3055) for Memory v2's entity/link store and are
+  projected into `ua-graph` (`memory_entity` nodes + `refers_to` edges) by
+  K5 Slice 2 (`crates/ua-graph/src/projection.rs`, #3147); see amended
+  [Ruling 1](#architectural-rulings-with-memorymd-resolved-in-c0) below.
+- Landed and follow-up consumers: the dependency-driven workflow runner
+  (track C3, [workflow-graph.md](workflow-graph.md)) has landed; team-spec
+  topology edges ([organization.md](organization.md), blocked on
+  `organization.v3`) and derived provenance graph / operational lineage
+  mirrors ([evidence-export.md](evidence-export.md), track G3) are tracked
+  under `#3257`.
 
 Adding another bespoke edge table per subsystem would duplicate tenant fencing,
 visibility enforcement, traversal bounds, and provenance rules. This design
@@ -89,7 +97,7 @@ constraint and a Rust enum in `ua-graph`:
 | `agent` | Immutable agent ID (see [Identity transition](#provenance-and-temporal-validity)) | `org` | Never keyed by mutable agent label. |
 | `person` | Immutable user ID (`users.id`) | `org` | Never keyed by mutable human label. |
 | `skill` | Content-addressed skill version ID or `(name, version)` key | `org` | Feeds skill assignment and execution lineage. |
-| `memory_note` | `memory.id` | `private` / `team` / `org` | Authoritative visibility lives in `memory` ([memory.md](memory.md) §3) once `#2799` adds the columns; until then these columns are the source for this kind (see [the ruling](#ruling--memory_note-visibility-is-read-from-memory-2026-11-30)). |
+| `memory_note` | `memory.id` | `private` / `team` / `org` | Authoritative visibility lives in `memory` ([memory.md](memory.md) §3, `memory.scope.v1` / `#2847`, which holds `private` and `org` today; `team` waits for `memory.scope.v2`); `graph_nodes` visibility columns act as a pre-filter only (see [the ruling](#ruling--memory_note-visibility-is-read-from-memory-2026-11-30)). |
 | `memory_entity` | `<entity_kind>:<normalized_value>` | Derived from referencing notes | `entity_kind` in `task`, `branch`, `project`, `service`, `agent`, `wikilink` ([memory.md](memory.md) §4). |
 | `task` | Decimal `tasks.id` | `org` (extensible) | Tasks stay org-local ([organization.md](organization.md), Decision 3). |
 | `goal` | Decimal `goals.id` | `org` | Supports `serves_goal` and `goal_parent` why-chains. |
@@ -256,12 +264,12 @@ wrapper without blocking on #2790, under two strict rules:
    in the `graph.v1` DDL below) that **#2790's migration backfills** to stable
    principal IDs. Later readers must not treat pre-#2790 `'default'` values as
    permanent identities until that backfill completes.
-2. **Non-default organizations (`org_id != 'default'`) before #2790:** any
-   non-`'system'` `asserted_by` write (`asserted_by_kind` in `'agent'`,
-   `'person'`, `'node'`) for an organization other than `'default'` is
-   **refused** (`principal_id_required`) until #2790 supplies immutable
-   principal IDs, so mutable labels never enter multi-org rows. Deterministic
-   hub-internal `'system'` projections (`asserted_by = 'system'`,
+2. **Non-default organizations (`org_id != 'default'`) before I7e:** originally
+   in C1, any non-`'system'` `asserted_by` write (`asserted_by_kind` in
+   `'agent'`, `'person'`, `'node'`) for an organization other than `'default'`
+   was refused (`principal_id_required`) while immutable principal IDs were
+   pending under `#2790`, so mutable labels never entered multi-org rows.
+   Deterministic hub-internal `'system'` projections (`asserted_by = 'system'`,
    `asserted_by_kind = 'system'`, `source_kind` in `'mirror'`, `'import'`,
    including the C1 benchmark's org-B fixture seeded inside the bench harness)
    are permitted because `'system'` is a fixed hub constant, not a mutable
@@ -269,21 +277,23 @@ wrapper without blocking on #2790, under two strict rules:
    (`families/graph_store.rs`) before opening a write transaction, and as a
    defense-in-depth invariant inside `GraphRepo` in `ua-store` on every insert.
 
-   **As moved to ids (slice I7e of [identity-migration.md](identity-migration.md)):**
-   outside `'default'` the fence now takes ids. `graph_edge_assert` and
-   `graph_edge_retract` record the caller's verified principal id
-   (`Caller::principal`, set only by the credential resolver; an agent's, or a
-   node's for a session credential naming no agent) with `asserted_by_kind`
-   `'agent'` or `'node'`, never its label. A caller without one (a person until
-   memberships exist, a legacy credential, an anonymous caller) is still
-   refused `principal_id_required`. `ua-graph` accepts a non-system writer
-   there only when its value has the id shape of its kind, and `ua-store`
-   accepts the row only when an open `principal_names` interval of the row's
-   organization holds that id under that kind, so a label, a forgotten
-   principal's id and another organization's id are refused. The default
-   organization keeps the provisional label of rule 1, and the domain paths
-   that stay on their legacy tables outside `'default'` (`task_dependencies`,
-   `task_goal_links`) are unchanged.
+   **As moved to ids (slice I7e of [identity-migration.md](identity-migration.md),
+   extended to people by `#3125`):** outside `'default'` the fence now takes
+   immutable principal ids. `graph_edge_assert` and `graph_edge_retract` record
+   the caller's verified principal id (`Caller::principal`, set only by the
+   credential resolver: an agent's `AgentId`, a node's `NodeId`, or a person's
+   `UserId` for an active organization member) with `asserted_by_kind` `'agent'`,
+   `'node'`, or `'person'`, never a mutable label. A caller without a verified
+   principal id (a legacy credential, an anonymous caller, or a non-member
+   label) is refused `principal_id_required`. `ua-graph` accepts a non-system
+   writer there only when its value has the id shape of its kind, and
+   `ua-store` (`holds_principal_id`) accepts the row only when an open
+   `principal_names` interval of the row's organization holds that id under
+   `'agent'`/`'node'`, or an active `users` + `orgs` + `org_memberships` row
+   holds that `UserId` under `'person'`, so a label, a forgotten/inactive
+   principal's id, and another organization's id are refused. The default
+   organization keeps the provisional label of rule 1; non-default
+   `task_dependencies` and `task_goal_links` cut over in `#2717` Slice S1.
 
 **Ledger linkage.** Every node creation, node update, edge assertion, edge
 weight update, and edge retraction appends an `agent.graph.node_created`,
@@ -732,11 +742,11 @@ tables, tool contracts, and tests remain untouched until C2.
 
 | Existing surface | Location | Current role | C1 | C2+ disposition |
 | --- | --- | --- | --- | --- |
-| `task_dependencies` | `crates/ua-tools/src/families/core_schema.rs:46`, `tasks/graph.rs` | Explicit task prerequisite DAG (`dependency_add`, `dependency_list`, `dependency_remove`), `task_list(frontier=true)`, and `continuity` queue readiness. | Unchanged | **Moved in C2a (`tasks.v3.depends_on_graph`)** for the default organization to `graph_edges(kind = 'depends_on')`, written directly (not mirrored) behind `dependency_*`. Default-org rows of `task_dependencies` are kept **frozen read-only** (not dropped) with default-org write-blocking triggers (`task_dependencies_frozen_insert`, `task_dependencies_frozen_update`, `task_dependencies_frozen_delete`, permitting `ON DELETE CASCADE` when a parent task is deleted). Existing default-org rows are copied into `graph_edges` with task nodes ensured through `graph_node_ensure` and `source_kind = 'import'` (lifting the wall-clock backstop during migration/import while keeping deterministic node/edge caps); copied and skipped counts (with row IDs and reasons) are recorded in `schema_procedures` and surfaced by `system_doctor`. `dependency_remove` closes live edges with `valid_to = now` (never deletes) and enforces creator-only retraction against `asserted_by`. `dependency_id` allocation honors `task_dependencies`, `graph_edges`, and `sqlite_sequence` so deleted legacy ids are never reused. **Explicit contract change:** JSON shapes and `cycle_detected` stay identical, while a default-org dependency subgraph exceeding `1,000` reachable nodes / `5,000` reachable edges / `2,000 ms` backstop (`CycleCheckPolicy`) returns `invalid_argument` (`cycle_check_bound_exceeded`). **Sequencing:** non-default organizations stay entirely on `task_dependencies` (add, list, remove, frontier, and readiness) until `#2790` supplies immutable principal IDs. |
-| `task_goal_links` | `crates/ua-tools/src/families/tasks/mod.rs:93`, `tasks/goals.rs`, `tasks/goal_links.rs` | Single goal a task serves (`goal_manage` `link`/`unlink`/`ancestry`). | Unchanged | **Moved in C2 slice b (default organization only)** to `graph_edges(kind = 'serves_goal')`, written directly (not mirrored), keeping N:1 uniqueness via `idx_graph_edges_single_out_live` and the `goal_manage` contract. `goals.v3.serves_goal_graph` copies the default organization's rows as imports and freezes the table for that organization. **Explicit contract change:** replies and errors stay identical, but linking now honours `graph_max_live_edges_per_node` (default `5,000`, counted on the goal node), so a goal with 5,000 live tasks refuses another link (`node_edge_limit_exceeded`) where the old table had no limit; the upgrade copy ignores every cap, so a goal already over 5,000 linked tasks after the upgrade refuses new links until some are unlinked (`graph_max_nodes_per_org` / `graph_max_edges_per_org` apply too, with closed edges counting toward the latter; see the known limit under [Bounded traversal against DoS](#bounded-traversal-against-dos)). **Non-default organizations stay on `task_goal_links` until #2790** (same reason as `dependency_*`: no immutable principal ID, and `'system'` would lose who linked the task). See [C2 slice b](#c2-slice-b-task_goal_links--serves_goal). |
+| `task_dependencies` | `crates/ua-tools/src/families/core_schema.rs:46`, `tasks/graph.rs` | Explicit task prerequisite DAG (`dependency_add`, `dependency_list`, `dependency_remove`), `task_list(frontier=true)`, and `continuity` queue readiness. | Unchanged | **Moved in C2a (`tasks.v3.depends_on_graph`)** for the default organization to `graph_edges(kind = 'depends_on')`, written directly (not mirrored) behind `dependency_*`. Default-org rows of `task_dependencies` are kept **frozen read-only** (not dropped) with default-org write-blocking triggers (`task_dependencies_frozen_insert`, `task_dependencies_frozen_update`, `task_dependencies_frozen_delete`, permitting `ON DELETE CASCADE` when a parent task is deleted). Existing default-org rows are copied into `graph_edges` with task nodes ensured through `graph_node_ensure` and `source_kind = 'import'` (lifting the wall-clock backstop during migration/import while keeping deterministic node/edge caps); copied and skipped counts (with row IDs and reasons) are recorded in `schema_procedures` and surfaced by `system_doctor`. `dependency_remove` closes live edges with `valid_to = now` (never deletes) and enforces creator-only retraction against `asserted_by`. `dependency_id` allocation honors `task_dependencies`, `graph_edges`, and `sqlite_sequence` so deleted legacy ids are never reused. **Explicit contract change:** JSON shapes and `cycle_detected` stay identical, while a default-org dependency subgraph exceeding `1,000` reachable nodes / `5,000` reachable edges / `2,000 ms` backstop (`CycleCheckPolicy`) returns `invalid_argument` (`cycle_check_bound_exceeded`). **Sequencing:** non-default organizations stay on `task_dependencies` until `#2717` Slice S1 cuts them over using I7e/`#3125` immutable principal IDs. |
+| `task_goal_links` | `crates/ua-tools/src/families/tasks/mod.rs:93`, `tasks/goals.rs`, `tasks/goal_links.rs` | Single goal a task serves (`goal_manage` `link`/`unlink`/`ancestry`). | Unchanged | **Moved in C2 slice b (default organization only)** to `graph_edges(kind = 'serves_goal')`, written directly (not mirrored), keeping N:1 uniqueness via `idx_graph_edges_single_out_live` and the `goal_manage` contract. `goals.v3.serves_goal_graph` copies the default organization's rows as imports and freezes the table for that organization. **Explicit contract change:** replies and errors stay identical, but linking now honours `graph_max_live_edges_per_node` (default `5,000`, counted on the goal node), so a goal with 5,000 live tasks refuses another link (`node_edge_limit_exceeded`) where the old table had no limit; the upgrade copy ignores every cap, so a goal already over 5,000 linked tasks after the upgrade refuses new links until some are unlinked (`graph_max_nodes_per_org` / `graph_max_edges_per_org` apply too, with closed edges counting toward the latter; see the known limit under [Bounded traversal against DoS](#bounded-traversal-against-dos)). **Non-default organizations stay on `task_goal_links` until `#2717` Slice S1** cuts them over using I7e/`#3125` immutable principal IDs. See [C2 slice b](#c2-slice-b-task_goal_links--serves_goal). |
 | `goals.parent_goal_id` | `crates/ua-tools/src/families/tasks/mod.rs:84` | Why-chain tree column (max depth 8). | Unchanged | **Stays** authoritative on `goals`; optional read-only mirror to `goal_parent` in C2 if cross-domain traversals need it. |
 | `graph_canvas_scenes`, `graph_canvas_revisions` | `crates/ua-tools/src/families/graph.rs` | Excalidraw scene blob store + deterministic parser emitting `task_suggestions` and `dependency_suggestions` (**proposals only**). | Unchanged | **Stays as-is.** Canvas scenes are visual documents, never an authoritative edge store. Post-C2 UI/tools may render a `ua-graph` subgraph onto a board, while human-approved proposals still create real edges through domain tools. |
-| `memory_entities`, `memory_links` | `crates/ua-tools/src/families/export.rs:586` (`GRAPH_TABLES`), [memory.md](memory.md) §4–§5 | Do not exist in `crates/` today; `export.rs` checks `has_table()` for Python-hub migration manifests. | Unchanged | **No separate tables (`graph.v1` is the only edge store).** `memory.md` §4's model stands while its storage section is superseded by `graph_nodes` / `graph_edges` (amended in Memory v2 `#2799`, not C2). Memory §4 entity/link writes go through `GraphRepo` once C1 lands; `export.rs::GRAPH_TABLES` reads from `ua-graph` (or a compatibility view). |
+| `memory_entities`, `memory_links` | `crates/ua-memory/src/schema.rs` (`memory.links.v1`), `crates/ua-graph/src/projection.rs` | Authoritative Memory v2 entity/link store (`#3055`), projected into `ua-graph` (`memory_entity` nodes + `refers_to` edges) by K5 Slice 2 (`#3147`). | Unchanged | **Permanently accepted split (CTO D2 ruling on `#2717`, 2026-12-24):** `memory.links.v1` stays as Memory v2's entity/link store and bridges into `ua-graph` through K5 Slice 2 `projection.rs`, avoiding high-churn storage migration with no new user capability. |
 | `vault_query` (`[[wikilink]]` PPR) | `crates/ua-tools/src/families/vault/query.rs` | On-the-fly disk walk + undirected Personalized PageRank over markdown files. | Unchanged | **Stays disk-authoritative in C1.** In C2+ (with track B9 content-hash vault ingest), `vault_query` reads its links from the indexed `links_to` rows the vault sync mirrored (`assertion_scope = 'vault:wikilink'`) and ranks them with its own walk, keeping the disk walk as fallback for unindexed vaults. |
 | Relational FKs (`tasks.parent_id`, `deliverables.task_id`, `delegations.task_id`, `task_hold_members`, `plan_steps.plan_id`) | Their owning families | Core relational invariants enforced by owning tables. | Unchanged | **Stay authoritative** on their owning tables; projected into `graph_edges` (`subtask_of`, `produces`, `delegated_to`) in the same write transaction only where cross-domain traversal or G3 provenance needs them. For acyclic mirrors (`subtask_of`), a `cycle_check_bound_exceeded` refusal rolls back the enclosing transaction (retryable only on the 2,000 ms wall-clock backstop; node/edge caps are deterministic). |
 | Team-spec topology (`delegates_to`, `reviews`, `escalates_to`, `can_observe`) | [organization.md](organization.md) (`team_specs`) | Enforced seat interaction rules inside append-only canonical JSON specs. | Unchanged | **Authoritative in `team_specs`**; projected into `graph_edges` on spec commit in C2+ in the same write transaction for graph queries and visualization, never editable directly via `graph_edge_assert`. For acyclic mirrors (`delegates_to`, `escalates_to`), a `cycle_check_bound_exceeded` refusal rolls back the spec commit (retryable only on the 2,000 ms wall-clock backstop; node/edge caps are deterministic). |
@@ -818,8 +828,11 @@ Landed. The decisions, as built (`crates/ua-tools/src/families/tasks/goal_links.
   `ua import python-hub` writes legacy links the same way
   (`source_ref = 'import:<source hash>'`) instead of rows, and refuses up
   front a target where a task it would link already has a live edge.
-- **No node updates.** Nothing here calls `graph_node_update`, so
-  `DOMAIN_UPDATE_CALL_ALLOWLIST` stays empty.
+- **No node updates.** Nothing in C2 slice b calls `graph_node_update`, so
+  C2b adds no entry to `DOMAIN_UPDATE_CALL_ALLOWLIST` (later consumers
+  `crates/ua-graph/src/projection.rs` and
+  `crates/ua-tools/src/families/vault/graph_index.rs` are allowlisted for
+  their own domain projections).
 
 ## Alignment with `memory.md` step 5
 
@@ -853,18 +866,21 @@ follows:
 
 ### Architectural rulings with `memory.md` (resolved in C0)
 
-1. **One edge store, not two:** `graph.v1` is the **only** edge store. Do not
-   create `memory.links.v1`, `memory_entities`, or `memory_links` tables.
-   [memory.md](memory.md) §4's *model* stands while its *storage section* is
-   superseded by `graph_nodes` / `graph_edges` (that doc amendment belongs with
-   Memory v2 `#2799`, not C2). Sequencing: the Memory §4 entity/link slice
-   waits for C1 or writes directly against `GraphRepo`.
+1. **One shared graph store with accepted Memory v2 bridge (amended 2026-12-24,
+   CTO D2 ruling on `#2717`):** `graph.v1` is the shared cross-domain edge
+   store. `memory.links.v1` (`memory_entities` / `memory_links`, `#3055`)
+   landed in `ua-memory` for Memory v2 and bridges into `ua-graph` via K5
+   Slice 2 (`crates/ua-graph/src/projection.rs`, `#3147`, `memory_entity`
+   nodes + `refers_to` edges). That split is accepted permanently — no
+   separate migration of `memory.links.v1` into `graph_edges` is planned
+   without new user capability.
 2. **`asserted_by` means only the principal:** `asserted_by` is always the
    asserting principal (`PrincipalId`); memory's per-note assertion ownership
    ("keep live until every asserting note retires") lives in
-   `assertion_scope = 'note:<note_id>'`. Pre-#2790, `'default'` rows store a
-   provisional label backfilled by #2790, and non-default org `asserted_by`
-   writes are refused until #2790 lands.
+   `assertion_scope = 'note:<note_id>'`. `'default'` rows store a provisional
+   label; outside `'default'`, non-system writes require a verified immutable
+   principal id (`AgentId`, `NodeId`, or active member `UserId` per I7e +
+   `#3125`), else `principal_id_required`.
 3. **Close with `valid_to`, never delete (with mirror-close carve-out):**
    `graph_edges_no_delete` stands. When an authoritative domain column changes
    (for example `memory_restore` clearing `superseded_by`), the owning domain
@@ -1016,7 +1032,8 @@ session profile:
      workspace source-scan guard (`crates/ua-graph/tests/update_guard.rs`)
      enforces:
      - an explicit file allowlist (`DOMAIN_UPDATE_CALL_ALLOWLIST`, empty in C2
-       slice 1; each C2 domain consumer adds itself in its own PR, and
+       slice 1; currently holding `crates/ua-graph/src/projection.rs` and
+       `crates/ua-tools/src/families/vault/graph_index.rs`, while
        `families/graph_store.rs` and `ua-server` are permanently forbidden) for
        calling `graph_node_update` / `graph_edge_update_weight`;
      - no direct calls to `GraphRepo::update_node_mutable` /
@@ -1063,10 +1080,11 @@ session profile:
      tests create nodes via internal `graph_node_ensure`.
    - Require a verified caller (`ActorKind::Human` or `ActorKind::Agent`) in
      the target organization; anonymous callers cannot write.
-   - Until #2790 supplies immutable principal IDs, non-`'system'` writes for any
-     organization other than `'default'` are refused (`principal_id_required`)
-     in both `ua-tools` (`families/graph_store.rs`) and `GraphRepo` in
-     `ua-store`.
+   - Outside `'default'`, non-`'system'` writes require a verified immutable
+     principal id (`AgentId`, `NodeId`, or active member `UserId` per I7e +
+     `#3125`), enforced in both `ua-tools` (`families/graph_store.rs`) and
+     `GraphRepo` in `ua-store`; callers without one are refused
+     (`principal_id_required`).
    - Require read visibility on **both** endpoint nodes (prevents linking to or
      probing hidden records), and validate endpoint node kinds against the typed
      edge table (`invalid_endpoint_kind`).
@@ -1097,8 +1115,8 @@ session profile:
 | --- | --- | --- |
 | **C0** | This document (`docs/graph.md`). | CTO design read + independent diff read. No code. |
 | **C1** | `GraphRepo` (SQLite) in `ua-store`, `crates/ua-graph`, `graph.v1` + `organization.v1.graph`, `org_classification.rs` entry, governed tools (`graph_node_get`, `graph_neighbors`, `graph_traverse`, `graph_shortest_path`, `graph_expand`, `graph_edge_assert`, `graph_edge_retract`), internal `graph_node_ensure`, isolation & DoS tests, benchmark harness meeting [Benchmark floor](#benchmark-floor-c1-acceptance-gate). | Independent review + benchmark floor + CI/Cloud Build green. |
-| **C2** | Consumer migrations, one PR per consumer: C2 slice 1 (landed: `graph_node_update`, `graph_edge_update_weight`, workspace update guard), **C2a (landed: `task_dependencies` → `depends_on`, frozen legacy table)**, **C2b (landed: `task_goal_links` → `serves_goal`, default organization only)**, Memory §4/§5 graph leg on `GraphRepo`, optional `vault_query` indexed PPR, `team_specs` topology projection. | Per-consumer parity + isolation tests. |
-| **C3** | Dependency-driven workflow graph runner replacing YAML workflow engine and LangGraph surface. | Separate design amendment before code. |
+| **C2** | Consumer migrations, one PR per consumer: C2 slice 1 (landed: `graph_node_update`, `graph_edge_update_weight`, workspace update guard), **C2a (landed for default org: `task_dependencies` → `depends_on`, frozen legacy table)**, **C2b (landed for default org: `task_goal_links` → `serves_goal`)**, **C2c (landed: `memory_note` live visibility join)**, **vault `links_to` indexed PPR (landed: `#3146`)**, **KG K1–K8 + K5 S2 `memory_entity` projection (landed: `#3142`/`#3147`)**, **S1 (all-org C2a/C2b cutover, closes `#2717`)**. Lineage mirrors, derived `/api/platform/provenance-graph`, `ua kg bench` extraction, and `team_specs` topology (blocked on `organization.v3`) are tracked in `#3257`. | Per-consumer parity + isolation tests. |
+| **C3** | **Landed (`docs/workflow-graph.md`, C3a–C3d):** dependency-driven workflow graph runner, skips, and step-attempt journal. | Complete on `main`. |
 
 **What C1 must not do:** no consumer rewrites, no `graph.links.v1`, no
 `memory_links` / `memory_entities` tables, no `graph_node_upsert` public tool,
@@ -1135,11 +1153,10 @@ retrofitted.
 **Mechanically:**
 
 - `graph_nodes.visibility` / `team_id` / `owner_type` / `owner_id` stay
-  authoritative for every non-`memory_note` kind. For `memory_note`, once the
-  visibility columns exist on `memory` (`#2799`), they are a **pre-filter
-  only**: a narrowing that must never be able to *widen* what `memory` allows.
-  Until then they are the only visibility source for that kind (see *What the
-  join enforces until `#2799` lands* below).
+  authoritative for every non-`memory_note` kind. For `memory_note`, now that
+  `memory.scope.v1` (`#2847`) has landed the visibility columns on `memory`,
+  the `graph_nodes` columns are a **pre-filter only**: a narrowing that can
+  never *widen* what `memory` allows (see *What the join enforces* below).
 - Every read that can return a `memory_note` joins `memory` on
   `(org_id, id)` and applies §5's eligibility list there, inside the innermost
   query, before caps — the part of that list the columns can support today,
@@ -1172,12 +1189,13 @@ without repeating it. A source-scan test fails if a `FROM graph_nodes` reader
 skips it; the only exempt sites are the `find_node_by_*_internal_sql` writer
 lookups, which must see a row regardless of the caller's visibility.
 
-**What the join enforces until `#2799` lands.** `memory` today carries
-`org_id` (`organization.v1.memory`; `memory.v2.org_scope` only recreates the
-version-capture trigger) and the lifecycle columns, and none of the
-four visibility columns (`visibility`, `team_id`, `owner_type`, `owner_id`),
-which arrive with the Memory §4/§5 storage amendment. Until they do, the
-C2c join enforces exactly four things and nothing more:
+**What the join enforces (`memory.scope.v1` landed under `#2847`).** When C2c
+first landed, `memory` carried only `org_id` and lifecycle columns; since
+`memory.scope.v1` (`#2847`) added `visibility`, `owner_type`, `owner_id` and
+`owner_verified`, `push_visibility_sql` (`crates/ua-store/src/graph.rs`)
+enforces the original C2c predicates below, the not-deleted predicate
+(`MEMORY_NOT_DELETED_M`, the `meta:deleted` tag) and the note's own visibility
+(`push_memory_visibility_sql`):
 
 1. **Existence.** An inner join on `(org_id, id)`, so a `graph_nodes` row
    whose note has been deleted or never existed is not returned by
@@ -1198,21 +1216,17 @@ C2c join enforces exactly four things and nothing more:
    filters edges, not the note's validity. Adding a note-validity bracket is a
    later, deliberate slice, and it has to decide what a node-only read (which
    carries no `as_of` today) does at the same time.
+5. **Private / org visibility (`memory.scope.v1`, `#2847`).**
+   `push_memory_visibility_sql` admits a note that is `org`-visible, or
+   `private` and owned by the caller (`m.owner_type`, `m.owner_id`), in the
+   same innermost position before caps. The `team` tier does not exist on
+   `memory` yet; it waits for `memory.scope.v2` (see [memory.md](memory.md)).
+   The visibility columns on `graph_nodes` are therefore a pre-filter only for
+   `memory_note` and can never widen what `memory` allows.
 
-It does **not** enforce private / team / org visibility, because there is no
-column to enforce it from. In that window the `graph_nodes` visibility
-columns are therefore the *only* visibility source for `memory_note` — not a
-pre-filter — and the "must never widen" property is vacuous rather than
-satisfied: there is nothing yet for it to widen. The doc says so rather than
-claiming a guarantee it does not have, and C2c's PR description states the
-same limit. When `#2799` lands the columns, the join gains the §5 visibility
-predicate in the same innermost position and `graph_nodes` drops to the
-pre-filter role described above; that is the follow-up, not this slice.
-
-**Not decided here:** whether `graph_nodes` keeps the four visibility columns
-for `memory_note` once the Memory §4/§5 storage amendment lands (gated with
-`#2799`). Until then they are the visibility source for that kind, and are
-documented as one.
+**Not decided here:** whether `graph_nodes` retains its four visibility columns
+for `memory_note` long-term or relies solely on the `memory` join. Today they
+remain populated as a pre-filter that never widens `memory` visibility.
 
 ## Remaining open questions (C2 / CI details)
 
