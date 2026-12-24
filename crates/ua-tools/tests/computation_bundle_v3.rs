@@ -34,6 +34,49 @@ fn test_hub() -> (Hub, Registry) {
     (hub, builtin_registry())
 }
 
+/// Hub initialized with an active `operator` membership in `DEFAULT_ORG` via SQL
+/// (no `agent.org.bootstrap` redacted stub), so clean v3 export tests start with
+/// `redacted_events.count == 0`.
+fn clean_default_hub() -> (Hub, Registry) {
+    let mut cfg = Config::for_home(std::env::temp_dir());
+    cfg.enforce_auth = true;
+    cfg.human_identities = vec!["operator".into()];
+    let hub = Hub::in_memory(cfg).unwrap();
+    let now = ua_core::time::now();
+    let user_id = "usr_clean_operator";
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO users (id, status, created_at) VALUES (?1, 'active', ?2)",
+                rusqlite::params![user_id, now],
+            )?;
+            tx.execute(
+                "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+                 VALUES (?1, ?2, 'operator', 'org_owner', 'system', ?3)",
+                rusqlite::params![DEFAULT_ORG, user_id, now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    (hub, builtin_registry())
+}
+
+/// Insert a task directly via SQL without emitting a redacted `agent.task.created`
+/// free-text ledger stub.
+fn seed_task_sql(hub: &Hub, org_id: &str, title: &str) {
+    let now = ua_core::time::now();
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO tasks (title, status, priority, project, domain, lane, org_id, created_at, updated_at) \
+                 VALUES (?1, 'open', 'med', 'default', 'general', 'default', ?2, ?3, ?3)",
+                rusqlite::params![title, org_id, now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
 fn operator_caller(hub: &Hub) -> Caller {
     let user_id: String = hub
         .db()
@@ -138,7 +181,7 @@ fn resign_bundle(dir: &Path, sk: &SigningKey, resign_checkpoint: bool) {
 /// tests pass Check 5/6 and hit Check 10b directly.
 fn rechain_org_events(dir: &Path, events: &mut [BundleLedgerEvent]) {
     let mut prev: Option<String> = events.first().and_then(|e| e.prev_hash.clone());
-    let mut chain = empty_org_chain_hash(DEFAULT_ORG);
+    let mut chain = String::new();
     let mut last_hash = String::new();
     for (idx, ev) in events.iter_mut().enumerate() {
         let org_seq = (idx + 1) as i64;
@@ -161,12 +204,12 @@ fn rechain_org_events(dir: &Path, events: &mut [BundleLedgerEvent]) {
             .expect("entry hash");
             ev.entry_hash = Some(h.clone());
             prev = Some(h.clone());
-            chain = org_chain_fold(&chain, org_seq, &h);
+            chain = org_chain_fold(&chain, &h);
             last_hash = h;
         } else {
             let h = ev.entry_hash.clone().expect("redacted stub keeps entry_hash");
             prev = Some(h.clone());
-            chain = org_chain_fold(&chain, org_seq, &h);
+            chain = org_chain_fold(&chain, &h);
             last_hash = h;
         }
     }
@@ -180,7 +223,7 @@ fn rechain_org_events(dir: &Path, events: &mut [BundleLedgerEvent]) {
     let cp_path = dir.join("ledger/checkpoint.json");
     let mut cp: BundleCheckpointFile = serde_json::from_slice(&std::fs::read(&cp_path).unwrap()).unwrap();
     cp.checkpoint.org_row_count = Some(events.len() as i64);
-    cp.checkpoint.org_chain_hash = Some(chain);
+    cp.checkpoint.org_chain_hash = Some(if events.is_empty() { empty_org_chain_hash() } else { chain });
     if !last_hash.is_empty() {
         cp.checkpoint.global_head_hash = Some(last_hash);
     }
@@ -202,11 +245,12 @@ fn copy_dir(src: &Path, dst: &Path) {
 
 #[tokio::test]
 async fn v3_bundle_verifies_builtin_and_retired_custom_computations_and_refuses_tampering() {
-    let (hub, reg) = test_hub();
+    let (hub, reg) = clean_default_hub();
     let op = operator_caller(&hub);
 
-    // Seed a task so metrics return a real row.
-    reg.call(&hub, &op, "task_add", json!({ "title": "bundle v3 task" })).await.unwrap();
+    // Seed a task directly via SQL so metrics return a real row without emitting a
+    // redacted `agent.task.created` stub (keeping `redacted_events.count == 0`).
+    seed_task_sql(&hub, DEFAULT_ORG, "bundle v3 task");
 
     // Propose and publish a custom metric, execute BOTH built-in and custom metrics,
     // then retire the custom metric BEFORE export (proving deterministic lifecycle-free snapshot).
@@ -481,9 +525,9 @@ async fn authentic_failed_and_unattested_computations_keep_exit_zero_and_redacte
     assert!(verdict.warnings.iter().any(|w| w.contains(&cid_unattested)), "{:?}", verdict.warnings);
 
     // 2. Passing computation in a bundle containing a redacted stub downgrades `computations` to `Partial`.
-    let (hub2, reg2) = test_hub();
+    let (hub2, reg2) = clean_default_hub();
     let op2 = operator_caller(&hub2);
-    reg2.call(&hub2, &op2, "task_add", json!({ "title": "partial-check" })).await.unwrap();
+    seed_task_sql(&hub2, DEFAULT_ORG, "partial-check");
     reg2.call(
         &hub2,
         &op2,
@@ -502,7 +546,7 @@ async fn authentic_failed_and_unattested_computations_keep_exit_zero_and_redacte
     let v2 = verify_bundle_dir(dir2.path(), &trust).unwrap();
     assert!(v2.ok, "{v2:?}");
     assert_eq!(v2.exit_code, 0);
-    assert!(v2.redacted_events.count >= 1);
+    assert_eq!(v2.redacted_events.count, 1);
     assert_eq!(
         v2.computations.status,
         ClaimStatus::Partial,
@@ -696,7 +740,7 @@ async fn hub_bundle_withholds_non_default_org_custom_definition_while_org_bundle
         .write(|tx| {
             tx.execute(
                 "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
-                 VALUES (?1, ?1, 'Org B', 'active', '[\"coordinator\",\"operator\",\"developer\"]', ?2)",
+                 VALUES (?1, ?1, 'Org B', 'active', '[\"coordinator\",\"developer\"]', ?2)",
                 rusqlite::params![org_b, now],
             )?;
             tx.execute(
@@ -713,7 +757,7 @@ async fn hub_bundle_withholds_non_default_org_custom_definition_while_org_bundle
         .unwrap();
     let owner_b = Caller {
         label: "alice-b".into(),
-        kind: ActorKind::Human,
+        kind: ActorKind::Person,
         profile: Profile::Coordinator,
         enforce_profile: true,
         session_key: None,

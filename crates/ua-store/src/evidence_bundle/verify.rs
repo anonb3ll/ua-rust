@@ -1112,8 +1112,8 @@ pub fn verify_bundle_dir_with_limits(
         return Ok(verdict.cannot_verify(
             "unsupported_format",
             format!(
-                "unsupported bundle format {:?} (expected {:?} or {:?})",
-                manifest.format, BUNDLE_FORMAT_V1, BUNDLE_FORMAT
+                "unsupported bundle format {:?} (expected {:?}, {:?}, or {:?})",
+                manifest.format, BUNDLE_FORMAT_V1, BUNDLE_FORMAT_V2, BUNDLE_FORMAT
             ),
             Some(json!({ "field": "format", "value": manifest.format })),
         ));
