@@ -182,7 +182,9 @@ fn push_components(path: &Path, resolved: &mut PathBuf, todo: &mut VecDeque<OsSt
 /// Open (creating, owner-only on Unix) a lock file, creating its directory.
 fn open_lock_file(path: &Path) -> anyhow::Result<File> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        // Usually the hub home, created here on a first run: owner-only.
+        crate::private_fs::create_private_dir_all(dir)
+            .with_context(|| format!("creating {}", dir.display()))?;
     }
     let mut opts = OpenOptions::new();
     opts.create(true).truncate(false).write(true);

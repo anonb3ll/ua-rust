@@ -264,10 +264,16 @@ impl Db {
         parts: &[P],
         fence: Fence<'_>,
     ) -> anyhow::Result<Self> {
+        // A new database is owner-only from its first byte: its directory is
+        // created 0700 and the file 0600 before SQLite opens it, and SQLite
+        // gives the -wal and -shm files the database file's mode.
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            crate::private_fs::create_private_dir_all(dir)?;
         }
         let literal = literal_sqlite_path(path);
+        if literal.as_os_str() != ":memory:" {
+            crate::private_fs::precreate_private_file(literal.as_ref())?;
+        }
         let mut writer = Connection::open(literal.as_ref())?;
         configure(&writer)?;
         let mut ignored = Vec::new();

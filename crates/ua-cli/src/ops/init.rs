@@ -90,6 +90,10 @@ pub struct InitReport {
     pub issued_token: Option<IssuedToken>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_fetch: Option<String>,
+    /// Group and other access removed from an existing home, config or
+    /// database (`path from -> to`), for a home an older build created.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tightened_permissions: Vec<String>,
 }
 
 fn toml_string(s: &str) -> String {
@@ -457,8 +461,17 @@ fn run_inner(
         return Err(err.context(format!("installing hub configuration files{revoke_note}")));
     }
 
+    // `ua serve` (or any command) run before `ua init` created the home and
+    // database; an older build left them 0755 and 0644. Make them owner-only.
+    let tightening = super::tighten_hub_permissions(&home, &config_path, &cfg.db_path());
+    for f in &tightening.failed {
+        eprintln!("warning: could not remove group and other access from {f}; see `ua doctor`");
+    }
+    let tightened_permissions: Vec<String> = tightening.changed.iter().map(ToString::to_string).collect();
+
     let detected_harnesses = detect_harnesses();
-    let mcp_snippets = build_snippets(cfg.bind, agent.as_deref().unwrap_or("builder-1"));
+    let agent_label = agent.as_deref().unwrap_or(FIRST_AGENT);
+    let mcp_snippets = build_snippets(cfg.bind, agent_label);
     let report = InitReport {
         home: home.display().to_string(),
         config_path: config_path.display().to_string(),
@@ -470,6 +483,7 @@ fn run_inner(
         mcp_snippets,
         issued_token,
         model_fetch: None,
+        tightened_permissions,
     };
 
     if args.json {
@@ -484,6 +498,9 @@ fn run_inner(
         for b in &report.backed_up_files {
             println!("  backup:    {b}");
         }
+        for t in &report.tightened_permissions {
+            println!("  made owner-only: {t}");
+        }
         if let Some(tok) = &report.issued_token {
             println!("  token ({}, shown once): {}", tok.agent, tok.token);
         }
@@ -493,20 +510,42 @@ fn run_inner(
             let names: Vec<&str> = report.detected_harnesses.iter().map(|h| h.name.as_str()).collect();
             println!("  harnesses: {}", names.join(", "));
         }
-        println!("\nNext steps:");
-        println!("  1. ua doctor");
-        if report.issued_token.is_none() {
-            println!("  2. ua token issue builder-1");
-            println!("  3. ua serve");
-            println!("  4. ua login-link {}", report.operator);
-        } else {
-            println!("  2. ua serve");
-            println!("  3. ua login-link {}", report.operator);
-        }
+        print!("{}", next_steps(&report, agent_label));
         println!("\nMCP Streamable HTTP: {}", report.mcp_snippets.http_url);
         println!("MCP stdio:           {}", report.mcp_snippets.stdio_command);
     }
     Ok(InitOutcome { home: report.home, json_printed: args.json })
+}
+
+/// The agent label the next steps and snippets use when `--agent` is not
+/// given. The README's First run uses the same label.
+const FIRST_AGENT: &str = "builder-1";
+
+/// The next steps `ua init` prints: the README's First run, same commands,
+/// same order, same agent label.
+fn next_steps(report: &InitReport, agent: &str) -> String {
+    let mut rows: Vec<(String, &str)> =
+        vec![("ua serve".into(), "restart a hub that is already running, so it reads this config")];
+    if report.issued_token.is_none() {
+        rows.push((format!("ua token issue {agent}"), "in a second shell; prints the token once"));
+    }
+    rows.push(("export UA_TOKEN='<the token>'".into(), ""));
+    rows.push(("ua connect claude".into(), "or codex, cursor, gemini, opencode, ...: docs/connect.md"));
+    rows.push((
+        "ua connect claude --check".into(),
+        "lists tools, makes a governed call, finds it in the ledger",
+    ));
+    rows.push((format!("ua login-link {}", report.operator), "on the hub host, at an interactive terminal"));
+    let mut out = String::from("\nNext steps (the README's First run):\n");
+    for (cmd, note) in rows {
+        if note.is_empty() {
+            let _ = writeln!(out, "  {cmd}");
+        } else {
+            let _ = writeln!(out, "  {cmd:<30} # {note}");
+        }
+    }
+    out.push_str("Check the setup at any time with `ua doctor`.\n");
+    out
 }
 
 #[cfg(test)]
@@ -582,6 +621,56 @@ mod tests {
         run_inner(test_args(&home, None, true, false), None, None, false).unwrap();
         assert!(home.join("policy.yaml").is_file());
         assert!(home.join("config.toml").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_makes_an_existing_wider_home_and_database_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("hub-home");
+        // What `ua serve` of an older build left behind: a 0755 home with a
+        // 0644 database.
+        drop(Hub::open(Config::for_home(&home)).unwrap());
+        let db = home.join("ua.db");
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o644)).unwrap();
+
+        run_inner(test_args(&home, None, false, false), None, None, false).unwrap();
+
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&home), 0o700, "home");
+        assert_eq!(mode(&db), 0o600, "database");
+        assert_eq!(mode(&home.join("config.toml")), 0o600, "config");
+    }
+
+    /// The README's Quick start and First run name the commands `ua init`
+    /// prints as next steps, in the same order and with the same agent label.
+    #[test]
+    fn next_steps_match_the_readme_first_run() {
+        let readme = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"));
+        let start = readme.find("## Quick start").expect("README has a Quick start");
+        let mut rest = &readme[start..];
+        let report = InitReport {
+            home: String::new(),
+            config_path: String::new(),
+            workspace: String::new(),
+            policy_path: None,
+            operator: "operator".into(),
+            backed_up_files: Vec::new(),
+            detected_harnesses: Vec::new(),
+            mcp_snippets: build_snippets("127.0.0.1:8765".parse().unwrap(), FIRST_AGENT),
+            issued_token: None,
+            model_fetch: None,
+            tightened_permissions: Vec::new(),
+        };
+        let steps = next_steps(&report, FIRST_AGENT);
+        for line in steps.lines().skip(2).filter(|l| l.starts_with("  ")) {
+            let cmd = line.split(" # ").next().unwrap().trim();
+            let at =
+                rest.find(cmd).unwrap_or_else(|| panic!("README misses `{cmd}` after the previous step"));
+            rest = &rest[at + cmd.len()..];
+        }
     }
 
     /// v0.1.0 wrote the starter rule without its indentation. It still parsed,

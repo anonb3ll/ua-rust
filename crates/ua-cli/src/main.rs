@@ -334,6 +334,7 @@ fn parse_log_format(value: Option<&std::ffi::OsStr>) -> anyhow::Result<LogFormat
 fn log_layer<S, W>(
     filter: tracing_subscriber::EnvFilter,
     format: LogFormat,
+    ansi: bool,
     writer: W,
 ) -> Box<dyn tracing_subscriber::Layer<S> + Send + Sync + 'static>
 where
@@ -344,11 +345,54 @@ where
     use tracing_subscriber::filter::{FilterExt, filter_fn};
     let combined = filter.and(filter_fn(|meta| !capped(meta.target(), meta.level())));
     match format {
-        LogFormat::Text => tracing_subscriber::fmt::layer().with_writer(writer).with_filter(combined).boxed(),
-        LogFormat::Json => {
-            tracing_subscriber::fmt::layer().json().with_writer(writer).with_filter(combined).boxed()
+        LogFormat::Text => {
+            tracing_subscriber::fmt::layer().with_ansi(ansi).with_writer(writer).with_filter(combined).boxed()
         }
+        LogFormat::Json => tracing_subscriber::fmt::layer()
+            .json()
+            .with_ansi(ansi)
+            .with_writer(writer)
+            .with_filter(combined)
+            .boxed(),
     }
+}
+
+/// Whether log lines on stderr get ANSI colour: only when stderr is a
+/// terminal and `NO_COLOR` is unset or empty (<https://no-color.org>). A log
+/// file, a pipe or the journal gets plain text.
+fn stderr_wants_color(stderr_is_terminal: bool, no_color: Option<&std::ffi::OsStr>) -> bool {
+    stderr_is_terminal && no_color.is_none_or(|v| v.is_empty())
+}
+
+/// `ua tools --names | head`: when the reader of stdout goes away, the next
+/// `println!` panics with "failed printing to stdout: Broken pipe". Rust
+/// ignores SIGPIPE, and restoring the default signal would let a closed pipe
+/// to a child process kill a running hub, so the CLI instead treats that one
+/// panic as the end of its output and exits quietly with status 141 (128 +
+/// SIGPIPE), the status a shell reports for a process killed by SIGPIPE. It
+/// is not 0, so a failing `ua doctor`, `ua evidence verify` or backup piped
+/// into `head` under `set -o pipefail` still fails.
+fn exit_quietly_on_closed_stdout() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if is_closed_stdout_panic(info.payload()) {
+            std::process::exit(141);
+        }
+        default_hook(info);
+    }));
+}
+
+/// Whether a panic payload is the standard library's "failed printing to
+/// stdout" panic for a closed pipe.
+fn is_closed_stdout_panic(payload: &(dyn std::any::Any + Send)) -> bool {
+    let msg = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied());
+    msg.is_some_and(|m| {
+        m.starts_with("failed printing to stdout")
+            && (m.contains("Broken pipe") || m.contains("(os error 32)") || m.contains("(os error 232)"))
+    })
 }
 
 /// Ask the operator to type `label` on an interactive terminal.
@@ -605,7 +649,15 @@ async fn run(held: &mut Held, inherited: ua_server::listen::Inherited) -> anyhow
         let subscriber = tracing_subscriber::registry();
         #[cfg(feature = "otel")]
         let subscriber = subscriber.with(telemetry_layer);
-        subscriber.with(log_layer(filter, log_format, std::io::stderr)).init();
+        use std::io::IsTerminal;
+        let ansi =
+            stderr_wants_color(std::io::stderr().is_terminal(), std::env::var_os("NO_COLOR").as_deref());
+        subscriber.with(log_layer(filter, log_format, ansi, std::io::stderr)).init();
+    }
+    // The long-running servers keep the default: their stdout is not output
+    // a reader pipes into `head`.
+    if !matches!(cli.cmd, Cmd::Serve | Cmd::Mcp { .. }) {
+        exit_quietly_on_closed_stdout();
     }
     // The long-lived processes that hold the managed-secret key and bearer
     // tokens: hide their memory and environment from same-user children
@@ -812,6 +864,25 @@ async fn run_cmd(
                             // Fail closed before starting background loops or binding any port:
                             // `enforce_auth = false` is single-organization mode only.
                             ua_server::auth::check_auth_policy(&hub)?;
+                            // A home an older build (or a lax umask) left readable by other
+                            // local accounts: make it owner-only and say what changed.
+                            let config_path =
+                                ops::doctor::resolved_config_path(&cfg, explicit_config.as_deref());
+                            let tightened =
+                                ops::tighten_hub_permissions(&cfg.home, &config_path, &cfg.db_path());
+                            for t in &tightened.changed {
+                                tracing::warn!(
+                                    path = %t.path.display(),
+                                    from = %format!("{:03o}", t.from),
+                                    to = %format!("{:03o}", t.to),
+                                    "removed group and other access from a hub file"
+                                );
+                            }
+                            for f in &tightened.failed {
+                                tracing::warn!(
+                                    "could not remove group and other access from {f}; see `ua doctor`"
+                                );
+                            }
                             warn_if_locked_out(&state).await;
                             // One token for the server and every background loop: a signal
                             // cancels it, then `serve_until_shutdown` drains them.
@@ -1179,7 +1250,7 @@ async fn warn_if_locked_out(state: &ua_server::AppState) {
     if issued == 0 {
         tracing::warn!(
             "enforce_auth is on and no tokens are configured, so every request except /healthz and /readyz will get 401; \
-             run `ua token issue <label>`"
+             run `ua token issue <label>`: a token issued while the hub runs is accepted at once, without a restart"
         );
     }
 }
@@ -1187,6 +1258,30 @@ async fn warn_if_locked_out(state: &ua_server::AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_closed_stdout_panic_exits_quietly() {
+        let closed: Box<dyn std::any::Any + Send> =
+            Box::new("failed printing to stdout: Broken pipe (os error 32)".to_string());
+        assert!(is_closed_stdout_panic(closed.as_ref()));
+        for other in [
+            "failed printing to stderr: Broken pipe (os error 32)",
+            "failed printing to stdout: No space left on device (os error 28)",
+            "called `Option::unwrap()` on a `None` value",
+        ] {
+            let payload: Box<dyn std::any::Any + Send> = Box::new(other.to_string());
+            assert!(!is_closed_stdout_panic(payload.as_ref()), "{other}");
+        }
+    }
+
+    #[test]
+    fn log_colour_only_on_a_terminal_without_no_color() {
+        use std::ffi::OsStr;
+        assert!(stderr_wants_color(true, None));
+        assert!(stderr_wants_color(true, Some(OsStr::new(""))));
+        assert!(!stderr_wants_color(true, Some(OsStr::new("1"))));
+        assert!(!stderr_wants_color(false, None));
+    }
 
     #[derive(Clone, Default)]
     struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
@@ -1217,7 +1312,8 @@ mod tests {
         for directive in ["trace", "info,tungstenite=trace,tokio_tungstenite=trace", "debug"] {
             let buf = Buf::default();
             let filter = tracing_subscriber::EnvFilter::new(directive);
-            let sub = tracing_subscriber::registry().with(log_layer(filter, LogFormat::Text, buf.clone()));
+            let sub =
+                tracing_subscriber::registry().with(log_layer(filter, LogFormat::Text, false, buf.clone()));
             tracing::subscriber::with_default(sub, || {
                 tracing::trace!(target: "tungstenite::handshake::client", "GET /link/?ticket=SECRET-TICKET");
                 tracing::debug!(target: "tungstenite::protocol", "SECRET-FRAME");
@@ -1250,7 +1346,8 @@ mod tests {
             let buf = Buf::default();
             let filter = tracing_subscriber::EnvFilter::new(directive);
             use tracing_subscriber::layer::SubscriberExt;
-            let sub = tracing_subscriber::registry().with(log_layer(filter, LogFormat::Text, buf.clone()));
+            let sub =
+                tracing_subscriber::registry().with(log_layer(filter, LogFormat::Text, false, buf.clone()));
             tracing::subscriber::with_default(sub, || {
                 tracing::debug!(target: "rmcp::service::server", "body uas_secret_debug");
                 tracing::trace!(target: "rmcp::service", "body uas_secret_trace");
@@ -1314,8 +1411,8 @@ mod tests {
         let buf = Buf::default();
         let out = buf.clone();
         let filter = tracing_subscriber::EnvFilter::new("debug,rmcp=trace,rmcp::service=debug");
-        let sub =
-            tracing_subscriber::registry().with(log_layer(filter, LogFormat::Text, move || buf.clone()));
+        let sub = tracing_subscriber::registry()
+            .with(log_layer(filter, LogFormat::Text, false, move || buf.clone()));
         tracing::subscriber::with_default(sub, || {
             tracing::debug!(target: "rmcp::service", "SECRET-REQUEST-BODY");
             tracing::trace!(target: "rmcp", "SECRET-TRACE");
@@ -1361,7 +1458,7 @@ mod tests {
         let filter = tracing_subscriber::EnvFilter::new(
             "trace,rmcp=trace,rmcp::service=trace,tungstenite=trace,tokio_tungstenite=trace",
         );
-        let sub = tracing_subscriber::registry().with(log_layer(filter, LogFormat::Json, buf.clone()));
+        let sub = tracing_subscriber::registry().with(log_layer(filter, LogFormat::Json, false, buf.clone()));
         tracing::subscriber::with_default(sub, || {
             tracing::debug!(target: "rmcp::service", "SECRET-RMCP-DEBUG");
             tracing::trace!(target: "tungstenite::handshake::client", "SECRET-WS-TICKET");
