@@ -224,8 +224,7 @@ fn is_reference_node(kind: &str) -> bool {
 fn collect_references(root: Node, src: &str, symbols: &[Symbol]) -> (Vec<ReferenceCand>, bool) {
     // Each declaration's line and name. The first matching identifier in
     // source order is the declared name and takes the entry, so a later use
-    // of the same name on that line (one-line recursion, `x = x + 1`) is a
-    // reference.
+    // of the same name on that line (one-line recursion) is a reference.
     let mut definitions: HashMap<usize, Vec<&str>> = HashMap::new();
     for s in symbols {
         definitions.entry(s.line_no).or_default().push(s.name.as_str());
