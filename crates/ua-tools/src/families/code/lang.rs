@@ -6,7 +6,7 @@
 //! traits, impls, interfaces, namespaces and modules; it does not descend into
 //! function bodies.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde::Serialize;
@@ -222,18 +222,24 @@ fn is_reference_node(kind: &str) -> bool {
 }
 
 fn collect_references(root: Node, src: &str, symbols: &[Symbol]) -> (Vec<ReferenceCand>, bool) {
-    let definitions: HashSet<(usize, &str)> = symbols.iter().map(|s| (s.line_no, s.name.as_str())).collect();
+    // Each declaration's line and name. The first matching identifier in
+    // source order is the declared name and takes the entry, so a later use
+    // of the same name on that line (one-line recursion) is a reference.
+    let mut definitions: HashMap<usize, Vec<&str>> = HashMap::new();
+    for s in symbols {
+        definitions.entry(s.line_no).or_default().push(s.name.as_str());
+    }
     let mut seen: HashSet<(String, &'static str)> = HashSet::new();
     let mut out = Vec::new();
     let mut truncated = false;
-    walk_references(root, src, &definitions, &mut seen, &mut out, &mut truncated, 0);
+    walk_references(root, src, &mut definitions, &mut seen, &mut out, &mut truncated, 0);
     (out, truncated)
 }
 
 fn walk_references(
     node: Node,
     src: &str,
-    definitions: &HashSet<(usize, &str)>,
+    definitions: &mut HashMap<usize, Vec<&str>>,
     seen: &mut HashSet<(String, &'static str)>,
     out: &mut Vec<ReferenceCand>,
     truncated: &mut bool,
@@ -250,7 +256,11 @@ fn walk_references(
         if (2..=128).contains(&chars) && text.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
             let pos = node.start_position();
             let line_no = pos.row + 1;
-            let occurrence = if definitions.contains(&(line_no, text)) { "definition" } else { "reference" };
+            let declared = definitions
+                .get_mut(&line_no)
+                .and_then(|names| names.iter().position(|n| *n == text).map(|i| names.swap_remove(i)))
+                .is_some();
+            let occurrence = if declared { "definition" } else { "reference" };
             let key = (text.to_string(), occurrence);
             if !seen.contains(&key) {
                 let line_start = node.start_byte().saturating_sub(pos.column);

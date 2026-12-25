@@ -272,19 +272,27 @@ pub fn reference_counts(
     Ok(CodeReferenceCounts { definitions, references, declared_in_workspace })
 }
 
-/// The content hash one file had when it was indexed.
-pub fn indexed_sha256(
+/// The size and content hash one file had when it was indexed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedContent {
+    pub size: i64,
+    pub sha256: String,
+}
+
+/// The size and content hash one file had when it was indexed, so a caller
+/// can rule a file changed from its size alone and hash only on a size match.
+pub fn indexed_content(
     conn: &Connection,
     org_id: &str,
     workspace: &str,
     file_path: &str,
-) -> UaResult<Option<String>> {
+) -> UaResult<Option<IndexedContent>> {
     Ok(conn
         .query_row(
-            "SELECT content_sha256 FROM code_symbol_files \
+            "SELECT size, content_sha256 FROM code_symbol_files \
              WHERE org_id = ?1 AND workspace = ?2 AND file_path = ?3",
             params![org_id, workspace, file_path],
-            |r| r.get(0),
+            |r| Ok(IndexedContent { size: r.get(0)?, sha256: r.get(1)? }),
         )
         .optional()?)
 }

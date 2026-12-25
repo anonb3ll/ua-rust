@@ -427,7 +427,7 @@ async fn call_graph_reads_only_the_callers_organization() {
                 (
                     "code_call_files",
                     "id, workspace, file_path, language, content_sha256, extractor_version",
-                    "9000, ?2, 'src/other.rs', 'rust', 'x', 1",
+                    "9000, ?2, 'src/other.rs', 'rust', 'x', 2",
                 ),
                 (
                     "code_call_sites",

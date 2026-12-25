@@ -292,6 +292,27 @@ impl Db {
         Ok(Self::from_parts(None, writer, Vec::new(), Vec::new()))
     }
 
+    /// Build an in-memory database with `parts` applied and return its
+    /// serialized SQLite image for fast, lock-free cloning via
+    /// [`Db::open_in_memory_template`] (tests).
+    pub fn serialize_in_memory<P: Into<Part> + Copy>(parts: &[P]) -> anyhow::Result<Vec<u8>> {
+        let mut writer = Connection::open_in_memory()?;
+        writer.execute_batch("PRAGMA foreign_keys = ON;")?;
+        schema::apply(&mut writer, parts)?;
+        crate::ledger::check_hash_form(&writer)?;
+        let data = writer.serialize(rusqlite::MAIN_DB)?;
+        Ok(data.to_vec())
+    }
+
+    /// Open a fresh writable in-memory [`Db`] initialized from serialized
+    /// template bytes produced by [`Db::serialize_in_memory`] (tests).
+    pub fn open_in_memory_template(bytes: &[u8]) -> anyhow::Result<Self> {
+        let mut writer = Connection::open_in_memory()?;
+        writer.deserialize_read_exact(rusqlite::MAIN_DB, bytes, bytes.len(), false)?;
+        writer.execute_batch("PRAGMA foreign_keys = ON;")?;
+        Ok(Self::from_parts(None, writer, Vec::new(), Vec::new()))
+    }
+
     /// The recorded parts this build does not know that the open ignored
     /// because [`Fence::allow_newer`] was set. Empty for a fenced open.
     pub fn ignored_newer_parts(&self) -> &[String] {
@@ -1215,5 +1236,65 @@ mod tests {
         assert!(err.to_string().contains("savepoint ua_tx_sp_0 rollback failed"), "{err}");
         let count: i64 = db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))?)).unwrap();
         assert_eq!(count, 0, "poisoned outer tx must roll back completely");
+    }
+
+    #[test]
+    fn open_in_memory_template_clones_isolated_writable_dbs_with_foreign_keys() {
+        const TEMPLATE_PART: SchemaPart = SchemaPart {
+            name: "test.template.v1",
+            sql: "
+                CREATE TABLE parents (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+                CREATE TABLE children (
+                    id INTEGER PRIMARY KEY,
+                    parent_id INTEGER NOT NULL REFERENCES parents(id)
+                );
+                CREATE VIRTUAL TABLE docs_fts USING fts5(body);
+            ",
+        };
+        let bytes = Db::serialize_in_memory(&[crate::ledger::SCHEMA, TEMPLATE_PART]).unwrap();
+        assert!(!bytes.is_empty());
+
+        let db_a = Db::open_in_memory_template(&bytes).unwrap();
+        let db_b = Db::open_in_memory_template(&bytes).unwrap();
+        assert_ne!(db_a.instance_id(), db_b.instance_id());
+
+        // Foreign keys must be enforced on restored template connections.
+        for db in [&db_a, &db_b] {
+            let fk: i64 = db.read(|c| Ok(c.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?)).unwrap();
+            assert_eq!(fk, 1);
+        }
+        assert!(
+            db_a.write(|tx| Ok(tx.execute("INSERT INTO children (parent_id) VALUES (999)", [])?)).is_err()
+        );
+
+        // Writes (including FTS5 virtual tables) in copy A stay isolated from copy B.
+        db_a.write(|tx| {
+            tx.execute("INSERT INTO parents (id, name) VALUES (1, 'alpha')", [])?;
+            tx.execute("INSERT INTO children (parent_id) VALUES (1)", [])?;
+            tx.execute("INSERT INTO docs_fts (body) VALUES ('template isolation test')", [])?;
+            Ok(())
+        })
+        .unwrap();
+
+        let fts_a: i64 = db_a
+            .read(|c| {
+                Ok(c.query_row("SELECT COUNT(*) FROM docs_fts WHERE docs_fts MATCH 'isolation'", [], |r| {
+                    r.get(0)
+                })?)
+            })
+            .unwrap();
+        assert_eq!(fts_a, 1);
+
+        let parents_b: i64 =
+            db_b.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM parents", [], |r| r.get(0))?)).unwrap();
+        let fts_b: i64 = db_b
+            .read(|c| {
+                Ok(c.query_row("SELECT COUNT(*) FROM docs_fts WHERE docs_fts MATCH 'isolation'", [], |r| {
+                    r.get(0)
+                })?)
+            })
+            .unwrap();
+        assert_eq!(parents_b, 0);
+        assert_eq!(fts_b, 0);
     }
 }

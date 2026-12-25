@@ -20,7 +20,7 @@ use ua_store::code_calls::{
     CallIndexStatus, CallSiteRow, Declaration, ImportRow, StoredCall, bare_calls_in_file, call_index_status,
     calls_inside, calls_naming, declaration_at, declarations_named, imports_of,
 };
-use ua_store::code_symbols::indexed_sha256;
+use ua_store::code_symbols::{IndexedContent, indexed_content};
 
 use super::calls::EXTRACTOR_VERSION;
 use super::compact::{
@@ -904,7 +904,7 @@ fn path_between(
 struct Answer {
     body: Value,
     /// Files the answer rests on, with the hash each had when indexed.
-    files: Vec<(String, Option<String>)>,
+    files: Vec<(String, Option<IndexedContent>)>,
     reasons: Vec<&'static str>,
 }
 
@@ -1054,7 +1054,7 @@ fn answer(conn: &Connection, org: &str, ws: &str, a: &CallGraphArgs, prefix: &st
     }
     let files = files
         .into_iter()
-        .map(|f| Ok((f.clone(), indexed_sha256(conn, org, ws, &f)?)))
+        .map(|f| Ok((f.clone(), indexed_content(conn, org, ws, &f)?)))
         .collect::<UaResult<Vec<_>>>()?;
     Ok(Answer { body, files, reasons })
 }
