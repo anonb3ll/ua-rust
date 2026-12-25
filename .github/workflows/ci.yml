@@ -163,6 +163,9 @@ jobs:
   likely-tests:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    # Same profile as `test-archive`, whose build cache this job reads.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: none
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -240,6 +243,14 @@ jobs:
   # (`cargo nextest archive`), and the shards only download and run them.
   test-archive:
     runs-on: ubuntu-latest
+    # The archived tests are built without debug info (the dev profile keeps
+    # line tables; with debug off Cargo also strips the standard library's),
+    # which shrinks what every shard downloads and extracts. Nothing in the
+    # workspace reads backtraces or debug info.
+    # `likely-tests` sets the same value, because it reuses this job's cache
+    # and a different profile would rebuild everything.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: none
     strategy:
       # Both archives are built even when one mode fails to compile, so the
       # shards still run the other mode and report its failures.
