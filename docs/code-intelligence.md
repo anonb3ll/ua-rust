@@ -224,7 +224,7 @@ Two stores, split by what the rows are:
    by repository, path and qualified name. The task, run, deliverable, memory note
    or fact on the other end is already a node there, so the existing tenant fence,
    visibility join, provenance, time axes and traversal bounds apply unchanged.
-   The new kinds need a ruling in [graph.md](graph.md) before CG4.
+   The kinds and their rules are in [graph.md](graph.md), "Code symbols".
 
 ### What a call answer covers
 
@@ -290,7 +290,7 @@ the read-only audit entry for a new tool.
 | **CG1** | Implemented | Call-site rows (schema `code.v3`), `scoped` resolution at read time, `fs_call_graph` (callers, callees, bounded path, `min_evidence`, counts left out). | CG0 |
 | **CG2** | Planned | `fs_change_impact`: a diff or file list in; changed symbols, callers by distance, tests that reach them, and what could not be resolved out. | CG1 |
 | **CG3** | Planned | Freshness: cheap check of the working tree before an answer, bounded re-index of changed files, and an overlay so a worktree stores only its differences from the base. | CG1 |
-| **CG4** | Planned | `code_symbol` nodes and links to work and knowledge: which task, run or decision last changed this, which memory notes and facts are about it. Context pack gains a code section. | CG1, `graph.md` ruling |
+| **CG4** | Built (#3286) | `fs_symbol_history`: which tasks, runs and approvals changed this symbol or file, and which memory notes and facts are about it, from `code_symbol` nodes and `changes` edges. The context pack gains `code_history`. | CG1, `graph.md` ruling |
 | **CG5** | Implemented | Token budget (`max_tokens`), stateless index-bound `cursor` and lossless `compact` tabular form shared by `fs_call_graph`, `fs_reference_candidates`, `fs_search_symbols` and `fs_list_symbols`. | CG1 |
 | **CG6** | Implemented | `ua code bench` ([evals/code-bench.md](evals/code-bench.md)): caller recall and precision on a labelled fixture, index time and size, answer tokens against a text-search baseline. Gates CG2 on. | CG1 |
 | **CG7** | Planned | Cross-repository contracts inside one organization: routes, topics and environment names, matched provider to consumer. | CG1, CG4 |
