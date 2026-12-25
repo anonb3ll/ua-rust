@@ -1398,6 +1398,8 @@ impl Registry {
                 let hub_owned = hub.clone();
                 let org_owned = caller.org_id.clone();
                 tokio::task::spawn_blocking(move || {
+                    #[cfg(test)]
+                    notify_reserving_write_entered(&n);
                     let res = hub_owned.db().write(move |tx| match eval(tx) {
                         Ok(v) => {
                             let id = reserve_call(tx, &c, &n, rec.as_deref())?;
@@ -2071,6 +2073,20 @@ async fn release_reservation(reservation: &mut ReservationGuard) {
 }
 
 #[cfg(test)]
+static RESERVING_WRITE_HOOK: std::sync::Mutex<Option<(String, tokio::sync::oneshot::Sender<()>)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn notify_reserving_write_entered(tool_name: &str) {
+    if let Ok(mut slot) = RESERVING_WRITE_HOOK.lock()
+        && slot.as_ref().is_some_and(|(name, _)| name == tool_name)
+        && let Some((_, tx)) = slot.take()
+    {
+        let _ = tx.send(());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use serde_json::json;
     use ua_core::Profile;
@@ -2303,6 +2319,15 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_admit_while_reserving_write_is_in_flight_does_not_leak_row() {
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                if let Ok(mut slot) = super::RESERVING_WRITE_HOOK.lock() {
+                    *slot = None;
+                }
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let policy_path = dir.path().join("policy.yaml");
         std::fs::write(
@@ -2353,6 +2378,13 @@ mod tests {
         });
         locked_rx.recv().unwrap();
 
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        {
+            let mut slot = super::RESERVING_WRITE_HOOK.lock().unwrap();
+            *slot = Some(("cancel_admit_tool".to_string(), entered_tx));
+        }
+        let _hook_guard = HookGuard;
+
         let admit_task = {
             let reg = reg.clone();
             let hub = hub.clone();
@@ -2361,9 +2393,14 @@ mod tests {
                 async move { reg.admit(&hub, &caller, "cancel_admit_tool", json!({}), true, None).await },
             )
         };
-        // Give `admit_task` time to finish its reader checks and block on the
-        // writer mutex inside `spawn_blocking`, then cancel it while in flight.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // Wait until `admit`'s `spawn_blocking` closure is actively running (and
+        // about to block on the held writer mutex) before aborting `admit_task`.
+        // Once the blocking closure has started, Tokio cannot cancel it, so it
+        // is guaranteed to commit and then drop its `ReservationGuard` when detached.
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered_rx)
+            .await
+            .expect("admit did not enter reserving write within 10s")
+            .expect("reserving write hook dropped before signalling");
         admit_task.abort();
         let _ = admit_task.await;
 
