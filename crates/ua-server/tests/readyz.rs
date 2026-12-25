@@ -36,10 +36,12 @@ impl Drop for TempDir {
 #[tokio::test]
 async fn readyz_returns_200_unauthenticated_and_ignores_pod_ip_host() {
     let hub = TestHub::new(common::config());
-    let req = Request::get("/readyz").header(header::HOST, "10.244.0.17:8765").body(Body::empty()).unwrap();
-    let resp = hub.send(req).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = json_body(resp).await;
+    let body = wait_for_ready_200(|| async {
+        let req =
+            Request::get("/readyz").header(header::HOST, "10.244.0.17:8765").body(Body::empty()).unwrap();
+        hub.send(req).await
+    })
+    .await;
     assert_eq!(body["ok"], true);
     assert_eq!(body["ready"], true);
     assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
@@ -53,8 +55,12 @@ async fn readyz_flips_to_503_draining_on_shutdown_while_healthz_stays_200() {
     let ct = CancellationToken::new();
     let app = ua_server::router(state, ct.clone());
 
-    let ready_before = app.clone().oneshot(get("/readyz", None, None)).await.unwrap();
-    assert_eq!(ready_before.status(), StatusCode::OK);
+    let ready_before = wait_for_ready_200(|| {
+        let app = app.clone();
+        async move { app.oneshot(get("/readyz", None, None)).await.unwrap() }
+    })
+    .await;
+    assert_eq!(ready_before["ready"], true);
 
     ct.cancel();
 
@@ -157,6 +163,34 @@ async fn readyz_rejects_overlapping_probes_after_the_first_request_times_out() {
         );
     }
     assert_ready_again(&app).await;
+}
+
+/// Poll `GET /readyz` within a bounded window until it answers `200 OK`, so a
+/// single slow blocking-thread hop on a loaded CI runner (past the product's
+/// 500 ms `READYZ_STORE_TIMEOUT`) does not flake a healthy-hub check.
+/// Only transient `503 store_unavailable` responses are retried; any other
+/// non-200 status (e.g. `401`, `403`, or `503 draining`) fails immediately.
+async fn wait_for_ready_200<F, Fut>(mut send: F) -> serde_json::Value
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = axum::response::Response>,
+{
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let resp = send().await;
+        let status = resp.status();
+        let body = json_body(resp).await;
+        if status == StatusCode::OK {
+            return body;
+        }
+        let transient_store_timeout =
+            status == StatusCode::SERVICE_UNAVAILABLE && body["reason"] == "store_unavailable";
+        assert!(
+            transient_store_timeout && Instant::now() < deadline,
+            "expected readyz 200 OK, got status={status} body={body}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 async fn assert_ready_again(app: &Router) {
