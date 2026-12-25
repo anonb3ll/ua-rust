@@ -190,10 +190,11 @@ pub(crate) fn unlink(tx: &mut WriteTx<'_>, org: &str, task_id: i64, actor: Actor
 /// Close the live edges of tasks that are being deleted, as the old table's
 /// `ON DELETE CASCADE` removed their rows. A hub-internal projection of the
 /// delete, so the hub (`system`) retracts, as `task_delete` does for
-/// `depends_on`.
+/// `depends_on`. The task's links to the code it changed close with them.
 pub(crate) fn close_for_deleted_tasks(tx: &mut WriteTx<'_>, org: &str, task_ids: &[i64]) -> UaResult<()> {
     for &id in task_ids {
         close_live(tx, org, id, (PrincipalId::system(), AssertedByKind::System))?;
+        ua_graph::code_links::close_for_deleted_task(tx, org, id)?;
     }
     Ok(())
 }

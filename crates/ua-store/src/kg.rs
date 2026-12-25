@@ -152,11 +152,39 @@ const NEW_INDEXES: &[&str] = &[
 
 const GRAPH_TABLES: [&str; 2] = ["graph_nodes", "graph_edges"];
 
+/// What one rebuild of the two graph tables creates and copies. The DDL names
+/// the new tables `graph_nodes_kg` and `graph_edges_kg`; the column lists are
+/// the ones copied from the old tables.
+struct Rebuild {
+    part: &'static str,
+    nodes_ddl: String,
+    edges_ddl: String,
+    node_columns: String,
+    edge_columns: String,
+    new_indexes: &'static [&'static str],
+}
+
 fn rebuild_knowledge_columns(conn: &Connection, _args: &'static [&'static str]) -> anyhow::Result<String> {
     anyhow::ensure!(conn.is_autocommit(), "graph.v4.knowledge_columns must run outside a transaction");
     if has_column(conn, "graph_nodes", "class_id")? && has_column(conn, "graph_edges", "predicate_id")? {
         return Ok("-- graph tables already carry the knowledge columns; nothing to do".to_string());
     }
+    rebuild_graph_tables(
+        conn,
+        &Rebuild {
+            part: "graph.v4.knowledge_columns",
+            nodes_ddl: NODES_DDL.to_string(),
+            edges_ddl: EDGES_DDL.to_string(),
+            node_columns: NODE_COLUMNS.to_string(),
+            edge_columns: EDGE_COLUMNS.to_string(),
+            new_indexes: NEW_INDEXES,
+        },
+    )
+}
+
+/// Run one [`Rebuild`]: foreign keys off, one transaction, foreign keys on.
+fn rebuild_graph_tables(conn: &Connection, spec: &Rebuild) -> anyhow::Result<String> {
+    anyhow::ensure!(conn.is_autocommit(), "{} must run outside a transaction", spec.part);
     let mut log = Vec::new();
     conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
     log.push("PRAGMA foreign_keys = OFF;".to_string());
@@ -164,7 +192,7 @@ fn rebuild_knowledge_columns(conn: &Connection, _args: &'static [&'static str]) 
     let res = (|| -> anyhow::Result<()> {
         conn.execute_batch("BEGIN IMMEDIATE;")?;
         log.push("BEGIN IMMEDIATE;".to_string());
-        rebuild_body(conn, &mut log)?;
+        rebuild_body(conn, spec, &mut log)?;
         conn.execute_batch("COMMIT;")?;
         log.push("COMMIT;".to_string());
         Ok(())
@@ -180,7 +208,7 @@ fn rebuild_knowledge_columns(conn: &Connection, _args: &'static [&'static str]) 
     Ok(log.join("\n"))
 }
 
-fn rebuild_body(conn: &Connection, log: &mut Vec<String>) -> anyhow::Result<()> {
+fn rebuild_body(conn: &Connection, spec: &Rebuild, log: &mut Vec<String>) -> anyhow::Result<()> {
     for t in GRAPH_TABLES {
         let exists: bool = conn
             .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", [t], |_| Ok(true))
@@ -220,18 +248,23 @@ fn rebuild_body(conn: &Connection, log: &mut Vec<String>) -> anyhow::Result<()> 
     let triggers_before = names(conn, "SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name")?;
     let views_before = names(conn, "SELECT name FROM sqlite_master WHERE type = 'view' ORDER BY name")?;
 
-    run(conn, log, NODES_DDL.to_string())?;
-    run(conn, log, EDGES_DDL.to_string())?;
-    run(
-        conn,
-        log,
-        format!("INSERT INTO graph_nodes_kg ({NODE_COLUMNS}) SELECT {NODE_COLUMNS} FROM graph_nodes;"),
-    )?;
-    run(
-        conn,
-        log,
-        format!("INSERT INTO graph_edges_kg ({EDGE_COLUMNS}) SELECT {EDGE_COLUMNS} FROM graph_edges;"),
-    )?;
+    // A column neither list names would be lost with the old table.
+    for (table, columns) in [("graph_nodes", &spec.node_columns), ("graph_edges", &spec.edge_columns)] {
+        let copied: BTreeSet<String> = columns.split(',').map(|c| c.trim().to_string()).collect();
+        let present = names(conn, &format!("SELECT name FROM pragma_table_info('{table}')"))?;
+        anyhow::ensure!(
+            present == copied,
+            "{table} does not have the columns {} copies (has {present:?})",
+            spec.part
+        );
+    }
+
+    run(conn, log, spec.nodes_ddl.clone())?;
+    run(conn, log, spec.edges_ddl.clone())?;
+    let cols = &spec.node_columns;
+    run(conn, log, format!("INSERT INTO graph_nodes_kg ({cols}) SELECT {cols} FROM graph_nodes;"))?;
+    let cols = &spec.edge_columns;
+    run(conn, log, format!("INSERT INTO graph_edges_kg ({cols}) SELECT {cols} FROM graph_edges;"))?;
 
     for (name, _) in &views {
         run(conn, log, format!("DROP VIEW \"{}\";", name.replace('"', "\"\"")))?;
@@ -247,7 +280,7 @@ fn rebuild_body(conn: &Connection, log: &mut Vec<String>) -> anyhow::Result<()> 
     for (_, sql) in own_indexes.iter().chain(&own_triggers).chain(&other_triggers).chain(&views) {
         run(conn, log, format!("{};", sql.trim_end_matches(';')))?;
     }
-    for sql in NEW_INDEXES {
+    for sql in spec.new_indexes {
         run(conn, log, (*sql).to_string())?;
     }
 
@@ -258,15 +291,26 @@ fn rebuild_body(conn: &Connection, log: &mut Vec<String>) -> anyhow::Result<()> 
         "row counts changed across the graph rebuild (nodes {node_count} -> {nodes_after}, \
          edges {edge_count} -> {edges_after})"
     );
-    let fk: Vec<(String, Option<i64>, String, i64)> = conn
-        .prepare("PRAGMA foreign_key_check(graph_edges)")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-        .collect::<Result<_, _>>()?;
-    anyhow::ensure!(
-        fk.is_empty(),
-        "PRAGMA foreign_key_check(graph_edges) reported {} violation(s)",
-        fk.len()
-    );
+    // The edges, and every other table whose rows name a graph row.
+    let children = names(
+        conn,
+        "SELECT m.name FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) f \
+         WHERE m.type = 'table' AND f.\"table\" IN ('graph_nodes', 'graph_edges')",
+    )?;
+    anyhow::ensure!(children.contains("graph_edges"), "graph_edges lost its foreign keys in the rebuild");
+    for child in &children {
+        let violations = conn
+            .prepare(&format!("PRAGMA foreign_key_check(\"{}\")", child.replace('"', "\"\"")))?
+            .query_map([], |r| r.get::<_, String>(2))?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|parent| GRAPH_TABLES.contains(&parent.as_str()))
+            .count();
+        anyhow::ensure!(
+            violations == 0,
+            "PRAGMA foreign_key_check({child}) reported {violations} violation(s)"
+        );
+    }
     let indexes_after = names(
         conn,
         "SELECT name FROM sqlite_master WHERE type = 'index' \
@@ -305,6 +349,62 @@ fn has_column(conn: &Connection, table: &str, col: &str) -> anyhow::Result<bool>
         .query_row("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2", [table, col], |_| Ok(true))
         .optional()?
         .unwrap_or(false))
+}
+
+// ---------------------------------------------------------------------------
+// graph.v5.code_symbols
+// ---------------------------------------------------------------------------
+
+/// `graph.v5.code_symbols`: rebuild `graph_nodes` and `graph_edges` once more
+/// so their closed `kind` lists admit `code_symbol` nodes and `changes` edges
+/// (`docs/graph.md`, "Code symbols"). No column changes. Adds the two partial
+/// indexes a symbol lookup uses.
+///
+/// The same procedure as [`KNOWLEDGE_COLUMNS`], with the same guarantees.
+/// Safe to re-run: tables that already admit both kinds are left alone.
+pub const CODE_SYMBOLS: Procedure = Procedure {
+    name: "graph.v5.code_symbols",
+    version: 1,
+    standalone: true,
+    run: rebuild_code_symbols,
+    args: &["graph_nodes", "graph_edges"],
+};
+
+const CODE_SYMBOL_INDEXES: &[&str] = &[
+    "CREATE INDEX IF NOT EXISTS idx_graph_nodes_code_name \
+     ON graph_nodes (org_id, json_extract(meta_json, '$.name')) WHERE kind = 'code_symbol';",
+    "CREATE INDEX IF NOT EXISTS idx_graph_nodes_code_path \
+     ON graph_nodes (org_id, json_extract(meta_json, '$.path')) WHERE kind = 'code_symbol';",
+];
+
+fn rebuild_code_symbols(conn: &Connection, _args: &'static [&'static str]) -> anyhow::Result<String> {
+    let admits = |table: &str, kind: &str| -> anyhow::Result<bool> {
+        let sql: Option<String> = conn
+            .query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(sql.is_some_and(|s| s.contains(&format!("'{kind}'"))))
+    };
+    if admits("graph_nodes", "code_symbol")? && admits("graph_edges", "changes")? {
+        return Ok("-- graph tables already admit code symbols; nothing to do".to_string());
+    }
+    // The v4 tables with one more kind each, so the two shapes cannot drift.
+    let widen = |ddl: &str, last: &str, added: &str| -> anyhow::Result<String> {
+        anyhow::ensure!(ddl.matches(last).count() == 1, "the graph.v4 kind list no longer ends in {last}");
+        Ok(ddl.replace(last, &format!("{last},{added}")))
+    };
+    rebuild_graph_tables(
+        conn,
+        &Rebuild {
+            part: "graph.v5.code_symbols",
+            nodes_ddl: widen(NODES_DDL, "'episode','community'", "'code_symbol'")?,
+            edges_ddl: widen(EDGES_DDL, "'derived_from','member_of'", "'changes'")?,
+            node_columns: format!("{NODE_COLUMNS}, class_id, merged_into"),
+            edge_columns: format!("{EDGE_COLUMNS}, predicate_id, world_from, world_to, confidence"),
+            new_indexes: CODE_SYMBOL_INDEXES,
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1250,7 +1350,7 @@ const ORG_LIVE_NOTE_M: &str = "m.visibility = 'org' \
      AND (m.expires_at IS NULL OR m.expires_at > ?)";
 
 /// Distinct live `(kind, value)` mention keys of one live, `org`-visible note
-/// in `org_id`. Returns empty if the note is private, deleted, superseded,
+/// in `org_id`, code names left out. Returns empty if the note is private, deleted, superseded,
 /// expired, or absent.
 pub fn live_org_note_mentions(
     conn: &Connection,
@@ -1262,7 +1362,8 @@ pub fn live_org_note_mentions(
         "SELECT DISTINCT e.kind, e.value \
          FROM memory_entities e \
          JOIN memory m ON m.org_id = e.org_id AND m.id = e.note_id \
-         WHERE e.org_id = ? AND e.note_id = ? AND e.retired_at IS NULL AND {ORG_LIVE_NOTE_M} \
+         WHERE e.org_id = ? AND e.note_id = ? AND e.kind != 'code' AND e.retired_at IS NULL \
+           AND {ORG_LIVE_NOTE_M} \
          ORDER BY e.kind ASC, e.value ASC"
     ))?;
     let rows = stmt
@@ -1282,7 +1383,7 @@ pub fn distinct_live_org_mentions(
         "SELECT DISTINCT e.kind, e.value \
          FROM memory_entities e \
          JOIN memory m ON m.org_id = e.org_id AND m.id = e.note_id \
-         WHERE e.org_id = ? AND e.retired_at IS NULL AND {ORG_LIVE_NOTE_M} \
+         WHERE e.org_id = ? AND e.kind != 'code' AND e.retired_at IS NULL AND {ORG_LIVE_NOTE_M} \
          ORDER BY e.kind ASC, e.value ASC LIMIT ?"
     ))?;
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
@@ -1310,7 +1411,7 @@ pub fn live_org_mentions_matching_values(
         "SELECT DISTINCT e.kind, e.value \
          FROM memory_entities e \
          JOIN memory m ON m.org_id = e.org_id AND m.id = e.note_id \
-         WHERE e.org_id = ? AND e.retired_at IS NULL AND {ORG_LIVE_NOTE_M} \
+         WHERE e.org_id = ? AND e.kind != 'code' AND e.retired_at IS NULL AND {ORG_LIVE_NOTE_M} \
            AND (e.value IN (SELECT value FROM json_each(?)) \
                 OR (e.kind || ':' || e.value) IN (SELECT value FROM json_each(?))) \
          ORDER BY e.kind ASC, e.value ASC LIMIT ?"

@@ -526,6 +526,9 @@ pub fn schema_parts() -> Vec<Part> {
     // (`approvals.v8.resolver_index`, task #3297 item 2). Additive index only;
     // keeps `idx_approvals_org_status`.
     parts.push(ua_store::approvals::RESOLVER_INDEX_SCHEMA.into());
+    // Code symbols and the tasks that changed them, in the graph store
+    // (`graph.v5.code_symbols`, `docs/graph.md` "Code symbols", task #3286).
+    parts.push(ua_store::kg::CODE_SYMBOLS.into());
     parts
 }
 

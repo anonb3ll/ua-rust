@@ -9,6 +9,7 @@ pub mod audit;
 pub mod board;
 pub mod capability;
 pub mod code;
+pub mod code_links;
 pub mod compliance_packs;
 pub mod computation;
 pub mod continuity;
@@ -118,6 +119,7 @@ pub fn register(r: &mut Registry) {
     board::register(r);
     capability::register(r);
     code::register(r);
+    code_links::register(r);
     computation::register(r);
     cost::register(r);
     cycles::register(r);

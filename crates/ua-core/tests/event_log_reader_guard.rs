@@ -123,6 +123,12 @@ const ALLOWED_READERS: &[AllowedReader] = &[
         reason: "store-level backup and restore chain-tip verification; no tenant caller",
     },
     AllowedReader {
+        path: "ua-store/src/code_links.rs",
+        count: 2,
+        kinds: &[ReaderKind::Scoped],
+        reason: "merge_records and recording_since bind org_id = ?1 and read only the code-link channels",
+    },
+    AllowedReader {
         path: "ua-store/src/computation.rs",
         count: 2,
         kinds: &[ReaderKind::Scoped],

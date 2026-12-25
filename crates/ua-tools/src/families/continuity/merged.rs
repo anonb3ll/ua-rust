@@ -368,6 +368,9 @@ pub(crate) async fn close_merged(
         .db()
         .read_async(move |c| prs2.iter().map(|pr| resolve_merge_task(c, &o2, pr, &forge_rules)).collect())
         .await?;
+    if !dry_run {
+        queue_code_links(hub, actor, &forge_prs).await;
+    }
     let (mut ambiguous, mut blocked, mut would_close, mut closed, mut skipped) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut off_branch = Vec::new();
@@ -544,6 +547,44 @@ pub(crate) async fn close_merged(
         "blocked": blocked,
         "merged_to_non_default": off_branch,
     }))
+}
+
+/// Queue each merge for every task that links it, by the link rules alone: a
+/// task that is done, ambiguous or cannot close still gets the links to the
+/// code its pull request changed (`docs/graph.md`, "Code symbols"). Runs
+/// before the close loop, which replaces `evidence_ref`. A failure is logged
+/// and never stops a close.
+async fn queue_code_links(hub: &Hub, actor: &Caller, prs: &[MergedPr]) {
+    let (cfg, caller, prs) = (hub.cfg().clone(), actor.clone(), prs.to_vec());
+    let queued = hub
+        .db()
+        .write_async(move |tx| {
+            let org = caller.org_id.as_str();
+            if ua_org::authz::ordinary_person(&caller)
+                && !ua_org::authz::holds_org_operator(tx, &cfg, &caller, org)?
+            {
+                return Ok(0);
+            }
+            let host = cfg.github_web_host();
+            let mut matches = Vec::new();
+            for pr in &prs {
+                let Some(commit) = full_sha(&pr.merge_sha) else { continue };
+                for row in handoff::project_tasks_for_repo(tx, org, &pr.repo)? {
+                    let (evidence, markers) =
+                        links_of(row.evidence_ref.as_deref(), row.notes.as_deref(), &host);
+                    if evidence.union(&markers).any(|(r, n)| *r == pr.repo && *n == pr.number) {
+                        matches.push((row.id, commit.clone(), pr.number));
+                    }
+                }
+            }
+            crate::families::code_links::queue(tx, org, &matches)
+        })
+        .await;
+    match queued {
+        Ok(0) => {}
+        Ok(_) => crate::families::code_links::spawn_recording(hub, &actor.org_id),
+        Err(e) => tracing::warn!(error = %e, "merges were not queued for code links"),
+    }
 }
 
 /// A text field of a match as an event of organization `org` carries it:

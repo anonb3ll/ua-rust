@@ -184,6 +184,8 @@ pub const MANAGERS: &[Manager] = &[
             ("agent_unretire", Own),
             ("approval_ledger_poll", Refused),
             ("approval_ledger_rerequest", Refused),
+            ("code_links_retry", Own),
+            ("code_links_withdraw", Own),
             ("conversation_handoff", Own),
             ("conversation_handoffs", Own),
             // The Python hub's spellings of tools this hub registers on their

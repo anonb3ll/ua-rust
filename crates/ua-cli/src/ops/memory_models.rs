@@ -14,7 +14,7 @@ pub struct MemoryArgs {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum MemoryCmd {
-    /// Index task, branch, project and wiki references on older notes in one organization.
+    /// Index task, branch, project, wiki and code references on older notes in one organization.
     BackfillEntities {
         #[arg(long)]
         org: String,

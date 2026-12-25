@@ -74,6 +74,7 @@ const READ_ONLY: &[&str] = &[
     "fs_reference_candidates",
     "fs_search",
     "fs_search_symbols",
+    "fs_symbol_history",
     "git_diff_staged",
     "github_credential_status",
     "git_worktree_list",

@@ -758,6 +758,29 @@ pub fn fact_visible_by_id(
     Ok(false)
 }
 
+/// The fact with `fact_id` as `scope` sees it, when it is current (its record
+/// interval is open) and visible under [`fact_visible_by_id`]'s rule.
+pub fn visible_live_fact(
+    conn: &Connection,
+    org_id: &str,
+    fact_id: &str,
+    scope: &VisibilityScope,
+) -> UaResult<Option<FactView>> {
+    if let Some(edge) = kg::fetch_fact_edge(conn, org_id, fact_id)? {
+        if edge.valid_to.is_some() || !fact_visible(conn, org_id, Some(&edge), None, scope)? {
+            return Ok(None);
+        }
+        return Ok(Some(edge_view(conn, org_id, &edge, None, scope)?.0));
+    }
+    if let Some(literal) = kg::fetch_literal(conn, org_id, fact_id)? {
+        if literal.valid_to.is_some() || !fact_visible(conn, org_id, None, Some(&literal), scope)? {
+            return Ok(None);
+        }
+        return Ok(Some(literal_view(conn, org_id, &literal, None, scope)?.0));
+    }
+    Ok(None)
+}
+
 /// Assert a fact, its sources, and its invalidation or contradiction routes,
 /// inside the caller's write transaction.
 pub fn assert_fact(tx: &mut WriteTx<'_>, req: AssertFactRequest) -> UaResult<AssertOutcome> {
