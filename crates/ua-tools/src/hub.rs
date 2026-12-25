@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use ua_core::Config;
@@ -240,11 +240,24 @@ impl Hub {
         Ok(Self::from_parts(cfg, db, profiles).serving())
     }
 
+    /// Process-wide serialized template of the full hub schema for
+    /// [`Hub::in_memory`], built once per process so repeated in-memory opens
+    /// copy the template instead of re-applying every schema migration.
+    fn open_in_memory_db() -> anyhow::Result<Db> {
+        static IN_MEMORY_TEMPLATE: OnceLock<Vec<u8>> = OnceLock::new();
+        if let Some(bytes) = IN_MEMORY_TEMPLATE.get() {
+            return Db::open_in_memory_template(bytes);
+        }
+        let bytes = Db::serialize_in_memory(&crate::schema_parts())?;
+        let stored = IN_MEMORY_TEMPLATE.get_or_init(|| bytes);
+        Db::open_in_memory_template(stored)
+    }
+
     /// An in-memory hub for tests. It stands for a serving hub: it checks
     /// the webhook secrets for sharing, as [`Hub::open_serving`] does.
     pub fn in_memory(cfg: Config) -> anyhow::Result<Self> {
         let profiles = Self::compile_profiles(&cfg)?;
-        let db = Db::open_in_memory(&crate::schema_parts())?;
+        let db = Self::open_in_memory_db()?;
         Ok(Self::from_parts(cfg, db, profiles).serving())
     }
 
@@ -544,5 +557,97 @@ impl Hub {
 
     pub fn db(&self) -> &Db {
         &self.inner.db
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_memory_template_produces_isolated_full_schema_hubs() {
+        let reference = Db::open_in_memory(&crate::schema_parts()).unwrap();
+        let hub_a = Hub::in_memory(Config::default()).unwrap();
+        let hub_b = Hub::in_memory(Config::default()).unwrap();
+        assert_ne!(hub_a.db().instance_id(), hub_b.db().instance_id());
+
+        let snapshot = |db: &Db| -> (i64, i64, i64, Vec<(String, String)>) {
+            db.read(|c| {
+                let fk: i64 = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+                let parts: i64 = c.query_row("SELECT COUNT(*) FROM schema_parts", [], |r| r.get(0))?;
+                let procs: i64 = c.query_row("SELECT COUNT(*) FROM schema_procedures", [], |r| r.get(0))?;
+                let mut stmt = c.prepare(
+                    "SELECT type, name FROM sqlite_master \
+                     WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+                )?;
+                let objects: Vec<(String, String)> =
+                    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+                Ok((fk, parts, procs, objects))
+            })
+            .unwrap()
+        };
+        let want = snapshot(&reference);
+        assert_eq!(want.0, 1);
+        assert_eq!(snapshot(hub_a.db()), want);
+        assert_eq!(snapshot(hub_b.db()), want);
+
+        // Triggers must stay live on restored template hubs.
+        assert!(
+            hub_a
+                .db()
+                .write(|tx| {
+                    let now = ua_core::time::now();
+                    tx.execute(
+                        "INSERT INTO memory (id, org_id, content, tags, visibility, created_at, updated_at) \
+                         VALUES ('mem-bad', 'default', 'no owner', '[]', 'private', ?1, ?1)",
+                        [&now],
+                    )?;
+                    Ok(())
+                })
+                .is_err()
+        );
+
+        // Write into hub_a (including memory FTS5 and tasks) and verify hub_b stays clean.
+        hub_a
+            .db()
+            .write(|tx| {
+                let now = ua_core::time::now();
+                tx.execute(
+                    "INSERT INTO tasks (org_id, title, status, priority, created_at, updated_at) \
+                     VALUES ('default', 'template isolation task', 'open', 'med', ?1, ?1)",
+                    [&now],
+                )?;
+                tx.execute(
+                    "INSERT INTO memory (id, org_id, content, tags, visibility, created_at, updated_at) \
+                     VALUES ('mem-1', 'default', 'template fts isolation check', '[]', 'org', ?1, ?1)",
+                    [&now],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let (tasks_a, fts_a): (i64, i64) = hub_a
+            .db()
+            .read(|c| {
+                let t: i64 = c.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))?;
+                let f: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM memory_fts WHERE memory_fts MATCH 'isolation'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((t, f))
+            })
+            .unwrap();
+        assert_eq!((tasks_a, fts_a), (1, 1));
+
+        let (tasks_b, mem_b): (i64, i64) = hub_b
+            .db()
+            .read(|c| {
+                let t: i64 = c.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))?;
+                let m: i64 = c.query_row("SELECT COUNT(*) FROM memory", [], |r| r.get(0))?;
+                Ok((t, m))
+            })
+            .unwrap();
+        assert_eq!((tasks_b, mem_b), (0, 0));
     }
 }
