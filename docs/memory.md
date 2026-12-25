@@ -686,7 +686,7 @@ the Python checks:
 CREATE TABLE IF NOT EXISTS memory_entities (
     org_id  TEXT NOT NULL,
     note_id TEXT NOT NULL REFERENCES memory(id) ON DELETE CASCADE,
-    kind    TEXT NOT NULL,   -- task, branch, project, service, agent, wikilink
+    kind    TEXT NOT NULL,   -- task, branch, project, service, agent, wikilink, code
     value   TEXT NOT NULL,
     retired_at TEXT,
     PRIMARY KEY (note_id, kind, value)
@@ -791,6 +791,15 @@ keep it alive until both retire.
 branches, projects, services, agent labels, and `[[wikilinks]]` in the content,
 at most 64 per note (`MAX_NOTE_ENTITIES`), so a note that names a vault page
 joins the same graph as the vault.
+
+**Code names (kind `code`, task #3286).** A name in single backticks that is
+plainly code: it has `_`, `::`, a dot or an inner capital, or ends in `()`. One
+plain word such as `status` is not enough, and fenced blocks are skipped. `::`
+is stored as `.`. These rows are extracted last, so they never take a place
+from another kind, and only the code history lookup reads them
+([graph.md](graph.md), "Code symbols"): search, the graph leg, the pack's
+entity section and the mention projection leave them out. Notes saved before
+this kind existed get their rows from `ua memory backfill-entities --org <id>`.
 
 #### Consolidation
 

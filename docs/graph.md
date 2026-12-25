@@ -245,10 +245,10 @@ nodes a call) for keys whose notes expired or whose prune failed.
 
 ### Code symbols (`graph.v5.code_symbols`, slice CG4)
 
-**Status: proposed.** No schema part, kind or writer for this section exists
-yet. Building it needs this ruling accepted and a red-tier approval for the
-schema part. It answers "why is this code the way it is?" for the code graph
-([code-intelligence.md](code-intelligence.md), "Code graph").
+**Status: built (task #3286).** It answers "why is this code the way it is?"
+for the code graph ([code-intelligence.md](code-intelligence.md), "Code
+graph"). The writer is `ua_graph::code_links`; the recorder and the read are
+`families/code_links` in `ua-tools`.
 
 **What is stored.** One node kind and one edge kind:
 
@@ -270,8 +270,8 @@ between symbols stay in the code index and are never graph rows.
   through the memory visibility predicate. No `memory_note` edge is written.
   Values are lower-cased and carry no repository, so a match is a `candidate`
   unless the note also names the path.
-- **Vault notes.** The existing `mentions` edge to a `memory_entity` node of
-  kind `code`.
+- **Vault notes.** Not covered yet: no vault page's code names are extracted, so
+  the answer lists memory notes only.
 - **Facts.** Reached through the task or note that a fact cites as evidence.
   A symbol is not an ontology entity.
 
@@ -294,6 +294,19 @@ a symbol.
 4. Reading and parsing happen outside the write transaction. A failure never
    blocks or undoes closing the task; it is recorded and can be retried.
 
+A matched merge is first queued, in a transaction of its own before the task is
+closed, and recorded in the background. `commit_unavailable` and `forge_error`
+are tried up to three times, on later merges and polls. Every other reason
+(`merge_too_large`, `graph_quota`, `repo_unbound`, `no_parent`) waits for
+`coordination_manage(action="code_links_retry")`.
+
+A local repository is used only when it is the organization's workspace root, or
+a directory in it named `<name>` or `<owner>/<name>`, and keeps its objects
+inside that root without alternates. Only plumbing commands run, without replace
+refs or lazy fetches. A forge read parses at most 60 files of one merge and
+links the rest whole. A merge landed by rebase is known by its last commit only,
+so earlier commits of that pull request are not linked.
+
 **Moves and renames.** Identity is repository, path and name, so a moved symbol
 is a new node: the merge that moved it links the old one as `removed` and the
 new one as `added`. The read reports a same-commit pair with the same name as a
@@ -309,13 +322,23 @@ only by the mirror-close carve-out: its task was deleted, or an operator
 withdrew a wrong task match. A later change to the same symbol adds an edge and
 closes nothing.
 
+**A withdrawn match stays withdrawn.** `code_links_withdraw` closes the links of
+one task and commit and appends `agent.code.changes_withdrawn`. The writer looks
+for that event, or for closed links, before it writes, so neither the same merge
+arriving again nor an operator's retry restores them. Nothing undoes a
+withdrawal.
+
 **One ledger event per merge (a deviation to accept).** The rule above appends
 one event for each node and each edge. A median merge would then append more
 than 50 events that say one thing. The batch writer appends one
 `agent.code.changes_recorded` event with the task id, commit, counts and a
 SHA-256 over the sorted edge ids, in the same transaction as the rows. Outside
 the default organization it carries ids and counts only: no path, name,
-repository or label.
+repository or label. Three smaller events carry the state around it, with ids
+and a reason: `agent.code.changes_queued` once per task and merge,
+`agent.code.changes_skipped` for each attempt that wrote nothing, and
+`agent.code.changes_withdrawn`. A merge's state is read from these events; there
+is no second table.
 
 **Bounds.** Measured on the last 200 merges of this repository: 27 changed
 symbols at the median, 148 at the 95th percentile, 240 at most (approximate,
@@ -339,12 +362,15 @@ and change existing `graph_neighbors`, `graph_traverse`, `graph_shortest_path`,
 `graph_expand`, `kg_search` and memory results. Tests hold those results identical before and after code
 links are written.
 
-**Read.** One read-only tool takes a symbol and returns the tasks that changed
-it, newest first, each with its commit, goal, runs and approvals, then the
-notes and facts, each with a citation. Visibility is applied before ranking,
-counts and limits. "No recorded change" is reported with the date recording
-began and is never shown as "never changed". The context pack's code section
-calls the same function and stays inside the pack's token budget.
+**Read.** One read-only tool, `fs_symbol_history`, takes a symbol, a path or
+both and returns the tasks that changed it, newest first, each with its commit,
+goal, runs and approvals, then the notes and facts, each with a citation. Runs,
+approvals, notes and facts appear only for a caller whose own tools could read
+them; `not_permitted` names the ones left out. Visibility is applied before
+ranking, counts and limits. "No recorded change" is reported with the date recording
+began and is never shown as "never changed". The context pack's `code_history`
+calls the same function for up to three names that the task title or the query
+holds in backticks, and stays inside the pack's token budget.
 
 **Tenancy.** Organization triggers and the endpoint fence apply as for every
 graph row. Two organizations that bind the same repository get separate nodes,
@@ -377,7 +403,8 @@ pull request.
   added later as a separate, lower evidence tier.
 
 **Acceptance tests.** A replayed merge writes nothing. A private note about a
-symbol changes neither the rows nor the counts another reader sees. Two
+symbol changes neither the rows nor the counts another reader sees. A withdrawn
+match stays withdrawn. Two
 organizations on one repository see only their own tasks. A merge above each
 bound takes the stated path. A moved function keeps both histories. Every
 existing traversal result is unchanged.

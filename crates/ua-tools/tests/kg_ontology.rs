@@ -207,6 +207,115 @@ fn the_rebuild_keeps_every_row_index_and_trigger_and_admits_the_knowledge_kinds(
 }
 
 // ---------------------------------------------------------------------------
+// graph.v5.code_symbols
+// ---------------------------------------------------------------------------
+
+/// Every row of `table`, each as one JSON-like line, in id order.
+fn rows(c: &rusqlite::Connection, table: &str) -> Vec<String> {
+    let mut stmt = c.prepare(&format!("SELECT * FROM {table} ORDER BY id")).unwrap();
+    let n = stmt.column_count();
+    stmt.query_map([], |r| {
+        (0..n).map(|i| r.get_ref(i).map(|v| format!("{v:?}"))).collect::<Result<Vec<_>, _>>()
+    })
+    .unwrap()
+    .map(|r| r.unwrap().join("|"))
+    .collect()
+}
+
+#[test]
+fn the_code_symbol_rebuild_keeps_facts_and_their_sources_and_admits_the_code_kinds() {
+    const PART: &str = "graph.v5.code_symbols";
+    const TABLES: [&str; 4] = ["graph_nodes", "graph_edges", "kg_literals", "graph_edge_sources"];
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::for_home(dir.path());
+    // The part is registered last, so the store before it is every other part.
+    let old: Vec<ua_store::Part> = ua_tools::schema_parts()
+        .into_iter()
+        .take_while(|p| p.name != PART)
+        .map(ua_store::Part::as_released)
+        .collect();
+    let node = |id: &str, kind: &str, class: &str| {
+        format!(
+            "INSERT INTO graph_nodes (id, org_id, kind, external_id, asserted_by, asserted_by_kind, source_kind,
+                 source_ref, created_at, updated_at, class_id)
+             VALUES ('{id}', 'default', '{kind}', '{id}', 'builder-1', 'agent', 'tool', 'tool:t',
+                     '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', {class});"
+        )
+    };
+    let edge = |id: &str, src: &str, dst: &str, kind: &str, fact: &str| {
+        format!(
+            "INSERT INTO graph_edges (id, org_id, src_id, dst_id, kind, asserted_by, asserted_by_kind,
+                 asserted_at, source_kind, source_ref, valid_from, predicate_id, world_from, confidence)
+             VALUES ('{id}', 'default', '{src}', '{dst}', '{kind}', 'builder-1', 'agent',
+                     '2026-01-01T00:00:00+00:00', 'tool', 'tool:t', '2026-01-01T00:00:00+00:00', {fact});"
+        )
+    };
+    let (before, triggers, indexes) = {
+        let db = ua_store::Db::open(&cfg.db_path(), &old).unwrap();
+        db.write(|tx| {
+            for sql in [
+                node("P1", "entity", "'core:Person'"),
+                node("P2", "entity", "'core:Project'"),
+                node("EP", "episode", "NULL"),
+                node("NOTE", "memory_note", "NULL"),
+                edge("F1", "P1", "P2", "fact", "'core:works_on', '2025-01-01T00:00:00+00:00', 0.5"),
+                edge("D1", "EP", "NOTE", "derived_from", "NULL, NULL, NULL"),
+            ] {
+                tx.execute_batch(&sql)?;
+            }
+            tx.execute_batch(
+                "INSERT INTO kg_literals (id, org_id, node_id, predicate_id, value_json, valid_from, confidence,
+                     state, asserted_by, asserted_by_kind, source_kind, source_ref, created_at, updated_at)
+                 VALUES ('L1', 'default', 'P1', 'core:homepage', '\"https://example.com\"',
+                         '2026-01-01T00:00:00+00:00', 1.0, 'active', 'builder-1', 'agent', 'tool', 'tool:t',
+                         '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');
+                 INSERT INTO graph_edge_sources (id, org_id, edge_id, literal_id, episode_id, extractor,
+                     extractor_version, confidence, created_at)
+                 VALUES ('S1', 'default', 'F1', NULL, 'EP', 'structural', '1', 0.5, '2026-01-01T00:00:00+00:00'),
+                        ('S2', 'default', NULL, 'L1', 'EP', 'structural', '1', 1.0, '2026-01-01T00:00:00+00:00');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(db.write(|tx| Ok(tx.execute_batch(&node("C0", "code_symbol", "NULL"))?)).is_err());
+        db.read(|c| {
+            let all: Vec<_> = TABLES.iter().map(|t| rows(c, t)).collect();
+            Ok((all, schema_names(c, "trigger"), schema_names(c, "index")))
+        })
+        .unwrap()
+    };
+    for round in 0..2 {
+        let hub = Hub::open(cfg.clone()).unwrap();
+        hub.db()
+            .read(|c| {
+                for (table, was) in TABLES.iter().zip(&before) {
+                    assert_eq!(&rows(c, table), was, "round {round}: {table}");
+                }
+                assert!(
+                    schema_names(c, "trigger").is_superset(&triggers),
+                    "round {round}: a trigger was lost"
+                );
+                let after = schema_names(c, "index");
+                assert!(after.is_superset(&indexes), "round {round}: an index was lost");
+                for new in ["idx_graph_nodes_code_name", "idx_graph_nodes_code_path"] {
+                    assert!(after.contains(new), "{new}");
+                }
+                let broken: i64 =
+                    c.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+                assert_eq!(broken, 0, "round {round}");
+                Ok(())
+            })
+            .unwrap();
+    }
+    let hub = Hub::open(cfg).unwrap();
+    let run = |sql: &str| hub.db().write(|tx| Ok(tx.execute_batch(sql)?));
+    run(&node("T1", "task", "NULL")).unwrap();
+    run(&node("C1", "code_symbol", "NULL")).unwrap();
+    run(&edge("X1", "T1", "C1", "changes", "NULL, NULL, NULL")).unwrap();
+    assert!(run("DELETE FROM graph_edges WHERE id = 'X1';").is_err(), "edges are still never deleted");
+}
+
+// ---------------------------------------------------------------------------
 // Ontology tools
 // ---------------------------------------------------------------------------
 

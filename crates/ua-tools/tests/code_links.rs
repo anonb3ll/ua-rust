@@ -1,0 +1,568 @@
+//! Links between code and the tasks whose merges changed it
+//! (`docs/graph.md`, "Code symbols"): recording from a real local repository
+//! and from a mock forge, each bound, withdrawal, tenancy, and the
+//! `fs_symbol_history` answer. Nothing here reaches the real GitHub.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use serde_json::{Value, json};
+use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, Profile, UaError, identity::Transport};
+use ua_tools::families::code_links::{Retry, record_pending};
+use ua_tools::{Hub, Registry, builtin_registry};
+
+const REPO: &str = "example/repo";
+const ORG_B: &str = "org-b";
+const BEFORE: &str = "pub fn keep() -> u32 {\n    1\n}\n\npub fn change() -> u32 {\n    1\n}\n";
+const AFTER: &str = "pub fn keep() -> u32 {\n    1\n}\n\npub fn change() -> u32 {\n    2\n}\n";
+
+// --- a repository ---------------------------------------------------------------
+
+struct Repo(PathBuf);
+
+impl Repo {
+    fn new(dir: &Path) -> Self {
+        std::fs::create_dir_all(dir).unwrap();
+        let r = Self(dir.to_path_buf());
+        r.git(&["init", "-q", "-b", "main"]);
+        r.commit(&[("README.md", Some("start\n"))]);
+        r
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(["-c", "user.name=builder-1", "-c", "user.email=builder-1@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(&self.0)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// Write or delete `files`, commit them, and return the commit.
+    fn commit(&self, files: &[(&str, Option<&str>)]) -> String {
+        for (path, text) in files {
+            let at = self.0.join(path);
+            match text {
+                Some(t) => {
+                    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+                    std::fs::write(at, t).unwrap();
+                }
+                None => std::fs::remove_file(at).unwrap(),
+            }
+        }
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", "change"]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+}
+
+// --- the forge ------------------------------------------------------------------
+
+#[derive(Default)]
+struct Mock {
+    /// Answers by path and query below `/repos/example/repo/`.
+    answers: BTreeMap<String, Value>,
+    broken: bool,
+}
+
+type Shared = Arc<Mutex<Mock>>;
+
+async fn serve_mock(State(m): State<Shared>, req: Request) -> Response {
+    let pq = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
+    let m = m.lock().unwrap();
+    if m.broken {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    match pq.strip_prefix("/repos/example/repo/").and_then(|k| m.answers.get(k)) {
+        Some(v) => axum::Json(v.clone()).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn merged_pull(number: u64, merge: &str) -> Value {
+    let now = jiff::Timestamp::now().to_string();
+    json!({
+        "number": number, "state": "closed", "merged": true, "merged_at": now, "updated_at": now,
+        "merge_commit_sha": merge,
+        "head": { "ref": "feature", "sha": "abcdef1234567abcdef1234567abcdef12345678" },
+        "base": { "ref": "main", "repo": { "full_name": REPO, "default_branch": "main" } },
+        "html_url": format!("https://github.com/{REPO}/pull/{number}"),
+    })
+}
+
+// --- the hub --------------------------------------------------------------------
+
+fn caller(label: &str, kind: ActorKind, profile: Profile, org: &str) -> Caller {
+    Caller {
+        label: label.into(),
+        kind,
+        profile,
+        enforce_profile: kind == ActorKind::Agent,
+        session_key: Some(format!("{label}-s")),
+        transport: Transport::Mcp,
+        org_id: org.into(),
+        principal_kind: None,
+        principal_id: None,
+    }
+}
+
+fn agent(org: &str) -> Caller {
+    caller("builder-1", ActorKind::Agent, Profile::Developer, org)
+}
+
+fn human() -> Caller {
+    caller("operator", ActorKind::Human, Profile::Operator, DEFAULT_ORG)
+}
+
+struct H {
+    hub: Hub,
+    reg: Registry,
+    mock: Shared,
+    repo: Repo,
+    dir: tempfile::TempDir,
+}
+
+impl H {
+    async fn new() -> Self {
+        Self::with(|_| {}).await
+    }
+
+    async fn with(tweak: impl FnOnce(&mut Config)) -> Self {
+        let mock: Shared = Arc::default();
+        let app = Router::new().fallback(serve_mock).with_state(mock.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ws, ws_b) = (dir.path().join("ws"), dir.path().join("ws-b"));
+        std::fs::create_dir_all(&ws_b).unwrap();
+        let repo = Repo::new(&ws.join("repo"));
+        let mut cfg = Config::for_home(dir.path().join("home"));
+        cfg.human_identities = vec!["operator".into()];
+        cfg.workspace = Some(ws);
+        cfg.org_workspaces.insert(ORG_B.into(), ws_b);
+        cfg.fetch_allow_loopback = true;
+        cfg.github_api_url = format!("http://{addr}");
+        cfg.github_token_value = Some("test-token".to_string().into());
+        cfg.github_web_host = Some("github.com".into());
+        tweak(&mut cfg);
+        let hub = Hub::in_memory(cfg).unwrap();
+        ua_tools::people::bootstrap(&hub).unwrap();
+        hub.db()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at)
+                     VALUES (?1, ?1, 'Org B', '[\"developer\",\"operator\"]', '2026-01-01T00:00:00+00:00')",
+                    [ORG_B],
+                )?;
+                for org in [DEFAULT_ORG, ORG_B] {
+                    tx.execute(
+                        "INSERT INTO project_repo_bindings (org_id, project, repo, default_branch, bound_by, bound_at)
+                         VALUES (?1, 'default', ?2, 'main', 'operator', '2026-01-02T00:00:00+00:00')",
+                        [org, REPO],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        Self { hub, reg: builtin_registry(), mock, repo, dir }
+    }
+
+    async fn call(&self, who: &Caller, tool: &str, args: Value) -> Result<Value, UaError> {
+        self.reg.call(&self.hub, who, tool, args).await
+    }
+
+    async fn ok(&self, who: &Caller, tool: &str, args: Value) -> Value {
+        match self.call(who, tool, args.clone()).await {
+            Ok(v) => v,
+            Err(e) => panic!("{tool}({args}) failed: {e:?}"),
+        }
+    }
+
+    async fn act(&self, who: &Caller, action: &str, params: Value) -> Result<Value, UaError> {
+        self.call(who, "coordination_manage", json!({ "action": action, "params": params })).await
+    }
+
+    async fn task(&self, org: &str, title: &str) -> i64 {
+        self.ok(&agent(org), "task_add", json!({ "title": title })).await["id"].as_i64().unwrap()
+    }
+
+    fn queue(&self, org: &str, task: i64, commit: &str) {
+        self.hub
+            .db()
+            .write(|tx| ua_graph::code_links::queue_merge(tx, org, task, commit, 1).map(|_| ()))
+            .unwrap();
+    }
+
+    /// Queue one merge and record it; what became of it.
+    async fn record(&self, org: &str, task: i64, commit: &str) -> Value {
+        self.queue(org, task, commit);
+        let out = record_pending(&self.hub, org, None).await.unwrap();
+        out["merges"].as_array().unwrap().iter().find(|m| m["commit"] == commit).cloned().unwrap_or(out)
+    }
+
+    async fn history(&self, who: &Caller, args: Value) -> Value {
+        self.ok(who, "fs_symbol_history", args).await
+    }
+
+    fn count(&self, sql: &str) -> i64 {
+        self.hub.db().read(|c| Ok(c.query_row(sql, [], |r| r.get(0))?)).unwrap()
+    }
+
+    fn links(&self, org: &str) -> i64 {
+        self.count(&format!(
+            "SELECT count(*) FROM graph_edges WHERE kind = 'changes' AND valid_to IS NULL AND org_id = '{org}'"
+        ))
+    }
+}
+
+/// Each change's task, and its code as `name:change:certainty`.
+fn told(v: &Value) -> Vec<(i64, Vec<String>)> {
+    v["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            let code = c["code"].as_array().unwrap().iter().map(|l| {
+                format!(
+                    "{}:{}:{}",
+                    l["symbol"].as_str().unwrap_or("-"),
+                    l["change"].as_str().unwrap(),
+                    l["certainty"].as_str().unwrap()
+                )
+            });
+            (c["task"]["id"].as_i64().unwrap(), code.collect())
+        })
+        .collect()
+}
+
+// --- recording --------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_merge_links_the_changed_symbol_to_its_task_and_a_replay_writes_nothing() {
+    let h = H::new().await;
+    h.repo.commit(&[("src/lib.rs", Some(BEFORE))]);
+    let merge = h.repo.commit(&[("src/lib.rs", Some(AFTER))]);
+    let (t, also) = (h.task(DEFAULT_ORG, "why it is two").await, h.task(DEFAULT_ORG, "done already").await);
+    for id in [t, also] {
+        h.ok(&agent(DEFAULT_ORG), "task_update", json!({ "id": id, "evidence_ref": format!("{REPO}#7") }))
+            .await;
+    }
+    h.hub
+        .db()
+        .write(|tx| {
+            tx.execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [also])?;
+            Ok(())
+        })
+        .unwrap();
+    h.mock.lock().unwrap().answers.insert("pulls/7".into(), merged_pull(7, &merge));
+
+    // A dry run queues nothing.
+    h.act(&human(), "queue_close_merged", json!({})).await.unwrap();
+    assert_eq!(h.count("SELECT count(*) FROM event_log WHERE channel LIKE 'agent.code.changes_%'"), 0);
+    h.act(&human(), "queue_close_merged", json!({ "dry_run": false })).await.unwrap();
+    record_pending(&h.hub, DEFAULT_ORG, None).await.unwrap();
+
+    let got = h.history(&agent(DEFAULT_ORG), json!({ "symbol": "change" })).await;
+    let mut tasks: Vec<i64> = told(&got).iter().map(|(t, _)| *t).collect();
+    tasks.sort_unstable();
+    assert_eq!(tasks, [t, also], "the closed task and the one that was done already: {got}");
+    assert!(told(&got)[0].1[0].ends_with("change:modified:symbol"), "{got}");
+    assert_eq!(got["changes"][0]["commit"], merge.as_str());
+    assert_eq!(got["changes"][0]["evidence"], "git");
+    assert!(got["recording_since"].is_string());
+
+    // The function beside it did not change, and the answer says only that.
+    let none = h.history(&agent(DEFAULT_ORG), json!({ "symbol": "keep" })).await;
+    assert_eq!(none["total"], 0);
+    assert!(none["note"].as_str().unwrap().starts_with("No recorded change. Recording began at"), "{none}");
+
+    let size = "SELECT (SELECT count(*) FROM graph_nodes) + (SELECT count(*) FROM graph_edges)
+                     + (SELECT count(*) FROM event_log WHERE channel LIKE 'agent.code.changes_%')";
+    let before = h.count(size);
+    h.queue(DEFAULT_ORG, t, &merge);
+    record_pending(&h.hub, DEFAULT_ORG, None).await.unwrap();
+    record_pending(&h.hub, DEFAULT_ORG, Some(Retry { task_id: None })).await.unwrap();
+    assert_eq!(h.count(size), before);
+}
+
+#[tokio::test]
+async fn a_moved_function_keeps_both_histories_and_names_the_possible_move() {
+    let h = H::new().await;
+    h.repo.commit(&[("src/old.rs", Some(BEFORE))]);
+    let edit = h.repo.commit(&[("src/old.rs", Some(AFTER))]);
+    let moved = h.repo.commit(&[("src/old.rs", None), ("src/new.rs", Some(AFTER))]);
+    let (first, second) = (h.task(DEFAULT_ORG, "edit").await, h.task(DEFAULT_ORG, "move").await);
+    h.record(DEFAULT_ORG, first, &edit).await;
+    h.record(DEFAULT_ORG, second, &moved).await;
+
+    let who = agent(DEFAULT_ORG);
+    let new = h.history(&who, json!({ "symbol": "change", "path": "src/new.rs" })).await;
+    assert_eq!(told(&new).iter().map(|(t, _)| *t).collect::<Vec<_>>(), [second], "{new}");
+    assert_eq!(new["possible_moves"][0]["from"]["path"], "src/old.rs", "{new}");
+    assert_eq!(new["possible_moves"][0]["to"]["path"], "src/new.rs");
+    let old = h.history(&who, json!({ "symbol": "change", "path": "src/old.rs" })).await;
+    let mut tasks: Vec<i64> = told(&old).iter().map(|(t, _)| *t).collect();
+    tasks.sort_unstable();
+    assert_eq!(tasks, [first, second], "{old}");
+}
+
+#[tokio::test]
+async fn each_bound_takes_its_path() {
+    let h = H::new().await;
+    let who = agent(DEFAULT_ORG);
+    let t = h.task(DEFAULT_ORG, "bounds").await;
+
+    // Over 250 symbols: one whole-file link per file.
+    let many: String = (0..300).map(|i| format!("pub fn f{i}() {{}}\n")).collect();
+    let commit = h.repo.commit(&[("src/many.rs", Some(&many))]);
+    assert_eq!(h.record(DEFAULT_ORG, t, &commit).await["links"], 1);
+    let got = h.history(&who, json!({ "path": "src/many.rs" })).await;
+    assert_eq!(told(&got)[0].1, ["-:added:file"], "{got}");
+
+    // Over 1 MiB: the file is linked whole, the one beside it by symbol.
+    let big = format!("pub fn big() {{}}\n// {}\n", "x".repeat(1024 * 1024));
+    let commit = h.repo.commit(&[("src/big.rs", Some(&big)), ("src/small.rs", Some("pub fn small() {}\n"))]);
+    h.record(DEFAULT_ORG, t, &commit).await;
+    let got = h.history(&who, json!({ "path": "src/big.rs" })).await;
+    assert_eq!(told(&got)[0].1, ["-:added:file"], "{got}");
+    let got = h.history(&who, json!({ "symbol": "small" })).await;
+    assert!(told(&got)[0].1[0].ends_with("small:added:symbol"), "{got}");
+
+    // Over 500 files: skipped, named, and not tried again on its own.
+    let names: Vec<String> = (0..501).map(|i| format!("data/{i}.txt")).collect();
+    let files: Vec<(&str, Option<&str>)> = names.iter().map(|n| (n.as_str(), Some("x\n"))).collect();
+    let commit = h.repo.commit(&files);
+    assert_eq!(h.record(DEFAULT_ORG, t, &commit).await["reason"], "merge_too_large");
+    let again = record_pending(&h.hub, DEFAULT_ORG, None).await.unwrap();
+    assert_eq!(again["merges"], json!([]));
+
+    let doctor = h.ok(&human(), "system_doctor", json!({})).await.to_string();
+    assert!(doctor.contains("code_links") && doctor.contains("merge_too_large 1"), "{doctor}");
+
+    // More than 20 tasks: the total is told and the rest cut.
+    h.repo.commit(&[("src/hot.rs", Some("pub fn hot() -> u32 {\n    0\n}\n"))]);
+    for i in 1..=22 {
+        let commit =
+            h.repo.commit(&[("src/hot.rs", Some(&format!("pub fn hot() -> u32 {{\n    {i}\n}}\n")))]);
+        let t = h.task(DEFAULT_ORG, &format!("hot {i}")).await;
+        h.record(DEFAULT_ORG, t, &commit).await;
+    }
+    let got = h.history(&who, json!({ "symbol": "hot", "limit": 99 })).await;
+    assert_eq!(got["changes"].as_array().unwrap().len(), 20);
+    assert_eq!((&got["total"], &got["truncated"]), (&json!(22), &json!(true)));
+}
+
+#[tokio::test]
+async fn a_full_graph_skips_the_whole_merge() {
+    let h = H::with(|c| c.graph_max_live_edges_per_node = 2).await;
+    let t = h.task(DEFAULT_ORG, "no room").await;
+    let commit = h.repo.commit(&[("src/lib.rs", Some("pub fn a() {}\npub fn b() {}\npub fn c() {}\n"))]);
+    let got = h.record(DEFAULT_ORG, t, &commit).await;
+    assert_eq!((&got["outcome"], &got["reason"]), (&json!("skipped"), &json!("graph_quota")), "{got}");
+    assert_eq!(h.links(DEFAULT_ORG), 0);
+}
+
+#[tokio::test]
+async fn a_withdrawn_match_stays_withdrawn() {
+    let h = H::new().await;
+    h.repo.commit(&[("src/lib.rs", Some(BEFORE))]);
+    let merge = h.repo.commit(&[("src/lib.rs", Some(AFTER))]);
+    let t = h.task(DEFAULT_ORG, "wrong match").await;
+    h.record(DEFAULT_ORG, t, &merge).await;
+    assert_eq!(h.links(DEFAULT_ORG), 1);
+
+    let params = json!({ "task_id": t, "commit": merge, "reason": "another task did this" });
+    let e = h.act(&agent(DEFAULT_ORG), "code_links_withdraw", params.clone()).await.unwrap_err();
+    assert_eq!(h.links(DEFAULT_ORG), 1, "{e:?}");
+    let out = h.act(&human(), "code_links_withdraw", params.clone()).await.unwrap();
+    assert_eq!((&out["links_closed"], &out["already_withdrawn"]), (&json!(1), &json!(false)));
+
+    // Neither the same merge arriving again nor an operator's retry restores it.
+    h.queue(DEFAULT_ORG, t, &merge);
+    record_pending(&h.hub, DEFAULT_ORG, None).await.unwrap();
+    let out = h.act(&human(), "code_links_retry", json!({ "task_id": t })).await.unwrap();
+    assert_eq!(out["merges"], json!([]));
+    assert_eq!(h.links(DEFAULT_ORG), 0);
+    let got = h.history(&agent(DEFAULT_ORG), json!({ "symbol": "change" })).await;
+    assert_eq!(got["total"], 0, "{got}");
+    let out = h.act(&human(), "code_links_withdraw", params).await.unwrap();
+    assert_eq!(out["already_withdrawn"], true);
+}
+
+// --- the forge -----------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_merge_no_local_repository_holds_is_read_from_the_forge() {
+    let h = H::new().await;
+    let t = h.task(DEFAULT_ORG, "remote").await;
+    let (merge, parent) = ("a".repeat(40), "b".repeat(40));
+    let file = |text: &str| {
+        json!({ "type": "file", "encoding": "base64", "size": text.len(),
+                "content": base64::engine::general_purpose::STANDARD.encode(text) })
+    };
+    h.mock.lock().unwrap().broken = true;
+    assert_eq!(h.record(DEFAULT_ORG, t, &merge).await["reason"], "forge_error");
+    {
+        let mut m = h.mock.lock().unwrap();
+        m.broken = false;
+        m.answers.insert(
+            format!("commits/{merge}?per_page=100&page=1"),
+            json!({ "sha": merge, "parents": [{ "sha": parent }],
+                    "commit": { "committer": { "date": "2026-02-01T00:00:00Z" } },
+                    "files": [{ "filename": "src/lib.rs", "status": "modified" }] }),
+        );
+        m.answers.insert(format!("contents/src/lib.rs?ref={parent}"), file(BEFORE));
+        m.answers.insert(format!("contents/src/lib.rs?ref={merge}"), file(AFTER));
+    }
+    // A failure that may pass is tried again without an operator.
+    let again = record_pending(&h.hub, DEFAULT_ORG, None).await.unwrap();
+    assert_eq!(again["merges"][0]["outcome"], "recorded", "{again}");
+    let got = h.history(&agent(DEFAULT_ORG), json!({ "symbol": "change" })).await;
+    assert_eq!(got["changes"][0]["evidence"], "forge", "{got}");
+    assert!(told(&got)[0].1[0].ends_with("change:modified:symbol"), "{got}");
+}
+
+// --- reading ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn two_organizations_on_one_repository_see_only_their_own_links() {
+    let h = H::new().await;
+    h.repo.commit(&[("src/lib.rs", Some(BEFORE))]);
+    let merge = h.repo.commit(&[("src/lib.rs", Some(AFTER))]);
+    let (a, b) = (h.task(DEFAULT_ORG, "ours").await, h.task(ORG_B, "theirs").await);
+    h.record(DEFAULT_ORG, a, &merge).await;
+
+    // The other organization has no repository and no token of its own, so
+    // nothing is read for it from this one's.
+    assert_eq!(h.record(ORG_B, b, &merge).await["reason"], "commit_unavailable");
+    let got = h.history(&agent(ORG_B), json!({ "symbol": "change" })).await;
+    assert_eq!((&got["total"], &got["matched_total"]), (&json!(0), &json!(0)), "{got}");
+    assert!(got["recording_since"].is_null());
+
+    // A link to the first organization's repository gives nothing either.
+    let theirs = h.dir.path().join("ws-b/repo");
+    std::os::unix::fs::symlink(&h.repo.0, &theirs).unwrap();
+    record_pending(&h.hub, ORG_B, None).await.unwrap();
+    assert_eq!(h.links(ORG_B), 0);
+    std::fs::remove_file(&theirs).unwrap();
+
+    h.repo.git(&["clone", "-q", "--no-hardlinks", ".", theirs.to_str().unwrap()]);
+    record_pending(&h.hub, ORG_B, Some(Retry { task_id: None })).await.unwrap();
+    for (org, task) in [(DEFAULT_ORG, a), (ORG_B, b)] {
+        let got = h.history(&agent(org), json!({ "symbol": "change" })).await;
+        assert_eq!(told(&got).iter().map(|(t, _)| *t).collect::<Vec<_>>(), [task], "{org}: {got}");
+    }
+    // Outside the default organization the ledger carries ids and counts only.
+    let leaked = h.count(
+        "SELECT count(*) FROM event_log WHERE org_id = 'org-b' AND channel LIKE 'agent.code.changes_%'
+           AND (payload LIKE '%lib.rs%' OR payload LIKE '%example/repo%')",
+    );
+    assert_eq!(leaked, 0);
+}
+
+#[tokio::test]
+async fn notes_are_found_by_name_and_a_private_one_changes_nothing_for_others() {
+    let h = H::new().await;
+    h.repo.commit(&[("src/lib.rs", Some(BEFORE))]);
+    let merge = h.repo.commit(&[("src/lib.rs", Some(AFTER))]);
+    let t = h.task(DEFAULT_ORG, "noted").await;
+    h.record(DEFAULT_ORG, t, &merge).await;
+    let (me, other) =
+        (agent(DEFAULT_ORG), caller("builder-2", ActorKind::Agent, Profile::Developer, DEFAULT_ORG));
+    for (title, content) in [
+        ("sure", "The answer in src/lib.rs comes from `change()`."),
+        ("unsure", "Call `change()` less often."),
+        ("prose", "Please `change` the wording."),
+    ] {
+        h.ok(&me, "memory_save", json!({ "title": title, "content": content })).await;
+    }
+    let ask = json!({ "symbol": "change" });
+    let before = h.history(&other, ask.clone()).await;
+    let mut found: Vec<(&str, &str)> = before["notes"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| (n["title"].as_str().unwrap(), n["match"].as_str().unwrap()))
+        .collect();
+    found.sort_unstable();
+    assert_eq!(found, [("sure", "named"), ("unsure", "candidate")], "{before}");
+    assert_eq!(before["notes"]["total"], 2);
+
+    let private = json!({ "title": "mine", "content": "`change()` hides a secret", "visibility": "private" });
+    h.ok(&human(), "memory_save", private).await;
+    assert_eq!(h.history(&other, ask.clone()).await, before);
+    assert_eq!(h.history(&human(), ask).await["notes"]["total"], 3);
+}
+
+#[tokio::test]
+async fn the_context_pack_adds_the_history_of_code_the_task_names() {
+    let h = H::new().await;
+    h.repo.commit(&[("src/lib.rs", Some(BEFORE))]);
+    let merge = h.repo.commit(&[("src/lib.rs", Some(AFTER))]);
+    let t = h.task(DEFAULT_ORG, "made it two").await;
+    h.record(DEFAULT_ORG, t, &merge).await;
+    let who = agent(DEFAULT_ORG);
+    let next = h.task(DEFAULT_ORG, "Speed up `change()`").await;
+    let pack = h.ok(&who, "context_pack", json!({ "task_id": next, "budget": 2000 })).await;
+    assert_eq!(pack["code_history"][0]["changes"][0]["task"]["id"], t, "{pack}");
+    assert!(pack["tokens_used"].as_i64().unwrap() <= 2000);
+    let small = h.ok(&who, "context_pack", json!({ "task_id": next, "budget": 20 })).await;
+    assert!(small["code_history"].is_null(), "{small}");
+    assert!(small["tokens_used"].as_i64().unwrap() <= 20);
+}
+
+#[tokio::test]
+async fn traversals_answer_the_same_before_and_after_links_exist() {
+    let h = H::new().await;
+    let who = agent(DEFAULT_ORG);
+    let (a, b) = (h.task(DEFAULT_ORG, "first").await, h.task(DEFAULT_ORG, "second").await);
+    h.ok(&who, "dependency_add", json!({ "task_id": b, "depends_on_task_id": a })).await;
+    let node = |id: i64| {
+        h.hub
+            .db()
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT id FROM graph_nodes WHERE kind = 'task' AND external_id = ?1",
+                    [id.to_string()],
+                    |r| r.get::<_, String>(0),
+                )?)
+            })
+            .unwrap()
+    };
+    let (na, nb) = (node(a), node(b));
+    let asks = [
+        ("graph_neighbors", json!({ "node_id": nb })),
+        ("graph_neighbors", json!({ "node_id": na, "limit": 1 })),
+        ("graph_traverse", json!({ "seed_ids": [nb], "max_hops": 3 })),
+        ("graph_shortest_path", json!({ "from_id": nb, "to_id": na })),
+        ("graph_expand", json!({ "seeds": [{ "node_id": nb, "weight": 1.0 }] })),
+    ];
+    let mut before = Vec::new();
+    for (tool, args) in &asks {
+        before.push(h.ok(&who, tool, args.clone()).await);
+    }
+    h.repo.commit(&[("src/lib.rs", Some(BEFORE))]);
+    let merge = h.repo.commit(&[("src/lib.rs", Some(AFTER))]);
+    h.record(DEFAULT_ORG, a, &merge).await;
+    h.record(DEFAULT_ORG, b, &merge).await;
+    assert_eq!(h.links(DEFAULT_ORG), 2);
+    for ((tool, args), was) in asks.iter().zip(before) {
+        assert_eq!(h.ok(&who, tool, args.clone()).await, was, "{tool}");
+    }
+    let named = h.ok(&who, "graph_neighbors", json!({ "node_id": nb, "edge_kinds": ["changes"] })).await;
+    assert!(named.to_string().contains("code_symbol"), "{named}");
+}

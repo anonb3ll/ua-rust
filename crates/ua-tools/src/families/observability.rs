@@ -1145,6 +1145,8 @@ struct DbFacts {
     notes: i64,
     embedded: i64,
     stale_embedded: i64,
+    /// The caller's organization's own code links.
+    code_links: super::code_links::DoctorFacts,
     embedder_availability: super::memory::doctor::DoctorEmbedderAvailability,
     allow_remote_embedder: bool,
     kg_model_extraction: bool,
@@ -1251,6 +1253,7 @@ fn db_facts(c: &Connection, cfg: &Config, org: &str, deep: bool) -> UaResult<DbF
         notes: mem_counts.live_notes,
         embedded: mem_counts.fresh_embedded,
         stale_embedded: mem_counts.stale_embedded,
+        code_links: super::code_links::doctor_facts(c, org)?,
         embedder_availability: embedder_state.availability,
         allow_remote_embedder,
         kg_model_extraction,
@@ -1719,6 +1722,19 @@ fn telemetry_check(cfg: &Config) -> Value {
     row["dropped_batches"] = json!(dropped);
     row["dropped_queue_messages"] = json!(queue_drops);
     row
+}
+
+/// Links from merged tasks to the code they changed (`docs/graph.md`).
+fn code_links_check(facts: &DbFacts) -> Value {
+    let f = &facts.code_links;
+    let status = if f.recorded == 0 && f.skipped.is_empty() {
+        DORMANT
+    } else if f.skipped.is_empty() {
+        LIVE
+    } else {
+        DEGRADED
+    };
+    finding("code_links", status, f.detail(), "project_repo_bind, GitHub webhook or poll")
 }
 
 fn embeddings_check(cfg: &Config, facts: &DbFacts) -> Value {
@@ -2575,6 +2591,7 @@ async fn system_doctor(ctx: ToolCtx, a: DoctorArgs) -> UaResult<Value> {
         hub_resource_check(&ctx.caller, "search_provider", SEARCH_GATE, || search_check(reg)),
         build_features_check(),
         embeddings_check(cfg, &facts),
+        code_links_check(&facts),
         kg_model_extractor_check(cfg, &facts),
         hub_resource_check(&ctx.caller, "telemetry", TELEMETRY_GATE, || telemetry_check(cfg)),
         ledger_row,

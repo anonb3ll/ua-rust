@@ -176,6 +176,7 @@
   "fs_repo_map",
   "fs_search",
   "fs_search_symbols",
+  "fs_symbol_history",
   "git_diff_staged",
   "git_worktree_list",
   "graph_expand",

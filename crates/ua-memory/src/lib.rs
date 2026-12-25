@@ -32,6 +32,7 @@
 
 pub mod bench;
 pub mod chunks;
+pub mod code_notes;
 pub mod distill;
 pub mod embed;
 pub mod entities;

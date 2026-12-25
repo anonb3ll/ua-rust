@@ -597,6 +597,28 @@ fn list(c: &Connection, viewer: &Viewer, a: &ListArgs) -> UaResult<Value> {
     }))
 }
 
+/// The newest `limit` runs of task `task_id` the caller may see, as references.
+pub(crate) fn brief_for_task(
+    c: &Connection,
+    hub: &Hub,
+    caller: &Caller,
+    task_id: i64,
+    limit: usize,
+) -> UaResult<Vec<Value>> {
+    let args = ListArgs { task_id: Some(task_id), limit: i64::try_from(limit).ok(), ..Default::default() };
+    let page = list(c, &Viewer::of(c, hub, caller)?, &args)?;
+    let rows = page["runs"].as_array().map(Vec::as_slice).unwrap_or_default();
+    Ok(rows
+        .iter()
+        .map(|r| {
+            json!({
+                "run_id": r["run_id"], "kind": r["kind"], "agent": r["agent"], "status": r["status"],
+                "started_at": r["started_at"], "citation": r["links"]["self"],
+            })
+        })
+        .collect())
+}
+
 /// One run row by id from the first of `kinds`' stores that holds it, else
 /// `None`.
 fn get(c: &Connection, viewer: &Viewer, run_id: &str, kinds: &[String]) -> UaResult<Option<Value>> {

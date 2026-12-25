@@ -115,6 +115,8 @@ async fn poll_org(hub: &Hub, gh: &GitHub) -> UaResult<Vec<Value>> {
     for repo in repos {
         reports.push(poll_repo(hub, gh, &repo).await?);
     }
+    // Merges whose last read failed get another attempt.
+    crate::families::code_links::spawn_recording(hub, gh.org());
     Ok(reports)
 }
 

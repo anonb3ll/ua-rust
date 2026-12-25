@@ -1,14 +1,19 @@
 //! Deterministic entity extraction and persistence for `memory_entities`
 //! (`docs/memory.md` §4 & §6, task #3113).
 //!
-//! Extracts task ids, branch names, `project:<name>` identifiers, and
-//! `[[wikilinks]]` from a note's title, content and tags — no model call,
-//! bounded at [`MAX_NOTE_ENTITIES`] distinct `(kind, value)` pairs per note,
-//! lowercased for exact equality matching.
+//! Extracts task ids, branch names, `project:<name>` identifiers,
+//! `[[wikilinks]]` and code names from a note's title, content and tags — no
+//! model call, bounded at [`MAX_NOTE_ENTITIES`] distinct `(kind, value)` pairs
+//! per note, lowercased for exact equality matching.
+//!
+//! Code names (kind [`CODE_KIND`]) come last, so they never take a place from
+//! another kind. Only the code history lookup reads them (`docs/graph.md`,
+//! "Code symbols"): search, the graph leg and the mention projection skip them.
 
 use std::collections::HashSet;
 
 use ua_core::UaResult;
+use ua_store::memory_entities::CODE_KIND;
 use ua_store::{WriteTx, memory_entities};
 
 /// Maximum entity rows persisted per note (`docs/memory.md` §4).
@@ -56,8 +61,61 @@ pub fn extract(title: Option<&str>, content: &str, tags: &[String]) -> Vec<(Stri
         extract_branches(tag, &mut push);
         extract_projects(tag, &mut push);
     }
+    for text in sources {
+        extract_code(text, &mut push);
+    }
 
     out
+}
+
+/// The code names in `text`, as written (`::` as `.`), first occurrence first.
+pub fn code_names(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    extract_code(text, &mut |_, name| {
+        if !out.iter().any(|n| n == name) {
+            out.push(name.to_string());
+        }
+    });
+    out
+}
+
+/// Extract `code` entities: names in single backticks that are plainly code.
+/// One word such as `status` is not enough; the name must carry `_`, `::`, a
+/// dot between names, an inner capital after a small letter, or end in `()`.
+/// Paths count as names with a dot. `::` is stored as `.`, as the code index
+/// writes qualified names.
+fn extract_code(text: &str, push: &mut impl FnMut(&str, &str)) {
+    let mut fenced = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        for (i, span) in line.split('`').enumerate() {
+            if i % 2 == 1
+                && let Some(name) = code_name(span)
+            {
+                push(CODE_KIND, &name);
+            }
+        }
+    }
+}
+
+/// `raw` as a stored code name, or `None` when it does not look like one.
+fn code_name(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let called = raw.ends_with("()");
+    let name = raw.strip_suffix("()").unwrap_or(raw).replace("::", ".");
+    let starts = name.starts_with(|c: char| c.is_alphabetic() || c == '_');
+    let clean = name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '/' | '-' | '$'));
+    if !starts || !clean || name.contains("..") || name.ends_with(['.', '/', '-']) {
+        return None;
+    }
+    let camel = name.chars().zip(name.chars().skip(1)).any(|(a, b)| a.is_lowercase() && b.is_uppercase());
+    (called || camel || name.contains(['_', '.'])).then_some(name)
 }
 
 fn is_word_byte(b: u8) -> bool {
@@ -297,6 +355,31 @@ pub fn backfill_entities(db: &ua_store::Db, org: &str) -> UaResult<usize> {
             Ok((page.last().map(|n| n.seq), added))
         })?;
         total += added;
+        let Some(seq) = last else { break };
+        after = seq;
+    }
+    // Notes whose rows were derived before code names were extracted.
+    after = 0;
+    loop {
+        let (last, added) = db.write(|tx| {
+            let page = memory_entities::without_code_page(tx, org, after, &now)?;
+            let mut added = 0;
+            for note in &page {
+                let Ok(tags) = serde_json::from_str::<Vec<String>>(&note.tags) else {
+                    continue;
+                };
+                if tags.iter().any(|tag| tag == crate::note::DELETED_TAG) {
+                    continue;
+                }
+                let rows: Vec<_> = extract(note.title.as_deref(), &note.content, &tags)
+                    .into_iter()
+                    .filter(|(kind, _)| kind == CODE_KIND)
+                    .collect();
+                added += memory_entities::add_for_note(tx, org, &note.id, &rows)?;
+            }
+            Ok((page.last().map(|n| n.seq), added))
+        })?;
+        total += added;
         let Some(seq) = last else { return Ok(total) };
         after = seq;
     }
@@ -325,6 +408,25 @@ mod tests {
         assert!(got.contains(&("project".into(), "web-app".into())), "{got:?}");
         assert!(got.contains(&("project".into(), "api".into())), "{got:?}");
         assert!(got.contains(&("wikilink".into(), "runbook/sync".into())), "{got:?}");
+    }
+
+    #[test]
+    fn code_names_are_backticked_identifiers_and_come_last() {
+        let got = extract(
+            None,
+            "`close_merged` calls `Hub::open()` and `ledger.append`, see `src/Main.rs`, `parseTable`, `run()`. \
+             Not code: `status`, `a b_c`, `--flag_x`, `x..y_z`, plain close_other.\n\
+             ```\n`fenced_name`\n```\n#7",
+            &["project:api".into()],
+        );
+        let code: Vec<&str> = got.iter().filter(|(k, _)| k == "code").map(|(_, v)| v.as_str()).collect();
+        assert_eq!(
+            code,
+            ["close_merged", "hub.open", "ledger.append", "src/main.rs", "parsetable", "run"],
+            "{got:?}"
+        );
+        assert_eq!(got[0], ("task".into(), "7".into()));
+        assert_eq!(got[1], ("project".into(), "api".into()), "code names follow every other kind");
     }
 
     #[test]

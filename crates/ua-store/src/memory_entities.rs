@@ -9,12 +9,18 @@ use ua_core::UaResult;
 
 use crate::WriteTx;
 
-/// Every `(kind, value)` key of `(org_id, note_id)`, retired or not. A retired
-/// row still names a key the note used to back, so projection cleanup reads
-/// both.
+/// The kind of a code name in a note. Only the code history lookup reads it
+/// (`docs/graph.md`, "Code symbols"); it is never projected into the graph and
+/// never joins two notes in search.
+pub const CODE_KIND: &str = "code";
+
+/// Every projected `(kind, value)` key of `(org_id, note_id)`, retired or not:
+/// all but [`CODE_KIND`]. A retired row still names a key the note used to
+/// back, so projection cleanup reads both.
 pub fn keys_for_note(conn: &Connection, org_id: &str, note_id: &str) -> UaResult<Vec<(String, String)>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT kind, value FROM memory_entities WHERE org_id = ?1 AND note_id = ?2 ORDER BY kind, value",
+        "SELECT kind, value FROM memory_entities \
+         WHERE org_id = ?1 AND note_id = ?2 AND kind != 'code' ORDER BY kind, value",
     )?;
     let rows = stmt.query_map(params![org_id, note_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -87,4 +93,48 @@ pub fn missing_page(tx: &WriteTx<'_>, org: &str, after: i64, now: &str) -> UaRes
             })
         })?
         .collect::<Result<_, _>>()?)
+}
+
+/// Live notes with no [`CODE_KIND`] row whose text holds a backtick. A note
+/// with a retired row was narrowed on purpose and is left alone, as in
+/// [`missing_page`].
+pub fn without_code_page(tx: &WriteTx<'_>, org: &str, after: i64, now: &str) -> UaResult<Vec<EntitySource>> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT m.seq, m.id, m.title, m.content, m.tags FROM memory m
+         WHERE m.org_id = ?1 AND m.seq > ?2 AND m.superseded_by IS NULL
+           AND (m.expires_at IS NULL OR m.expires_at > ?3)
+           AND (instr(m.content, '`') > 0 OR instr(COALESCE(m.title, ''), '`') > 0)
+           AND NOT EXISTS (SELECT 1 FROM memory_entities e
+                           WHERE e.org_id = m.org_id AND e.note_id = m.id
+                             AND (e.kind = 'code' OR e.retired_at IS NOT NULL))
+         ORDER BY m.seq LIMIT 128",
+    )?;
+    Ok(stmt
+        .query_map(params![org, after, now], |r| {
+            Ok(EntitySource {
+                seq: r.get(0)?,
+                id: r.get(1)?,
+                title: r.get(2)?,
+                content: r.get(3)?,
+                tags: r.get(4)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?)
+}
+
+/// Add live rows to `(org_id, note_id)` beside the ones it has.
+pub fn add_for_note(
+    tx: &WriteTx<'_>,
+    org_id: &str,
+    note_id: &str,
+    rows: &[(String, String)],
+) -> UaResult<usize> {
+    let mut stmt = tx.prepare_cached(
+        "INSERT OR IGNORE INTO memory_entities (org_id, note_id, kind, value) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    let mut added = 0;
+    for (kind, value) in rows {
+        added += stmt.execute(params![org_id, note_id, kind, value])?;
+    }
+    Ok(added)
 }
