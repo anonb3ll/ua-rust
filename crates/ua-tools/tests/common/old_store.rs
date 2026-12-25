@@ -119,6 +119,7 @@ pub fn people_parts() -> Vec<&'static str> {
     names.push(ua_tools::families::tasks::SERVES_GOAL_GRAPH_ALL_ORGS.name);
     names.push(ua_tools::families::code::V3_SCHEMA.name);
     names.push(ua_tools::families::code::V3_TENANT_PART.name);
+    names.push(ua_store::approvals::RESOLVER_INDEX_SCHEMA.name);
     names.push(ua_store::kg::CODE_SYMBOLS.name);
     names
 }

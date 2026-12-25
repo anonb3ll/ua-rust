@@ -1114,11 +1114,37 @@ async fn provenance_graph_enforces_auth_and_profile_matrix() {
     cfg.profiles.insert("rvc-1".into(), "remote-vault-curator".into());
     let hub = TestHub::new(cfg);
 
+    // Seed a task (`source_host` -> `device`) and an approved approval (`reason`)
+    // so we pin the documented fields intentionally visible to `research` and
+    // `operator` under `event_log_query` (`#3297` item 1).
+    let (_, seeded_task) =
+        post(&hub, "/api/tasks", Some(BUILDER), json!({ "title": "Exposed parity task" })).await;
+    let tid = seeded_task["id"].as_i64().unwrap();
+    hub.state
+        .hub
+        .db()
+        .write(move |tx| {
+            let now = ua_core::time::now();
+            tx.execute("UPDATE tasks SET source_host = 'worker-host' WHERE id = ?1", [tid])?;
+            let payload = format!(r#"{{"task_id":{tid}}}"#);
+            tx.execute(
+                "INSERT INTO approvals (org_id, tool, payload, status, requested_by, resolved_by, \
+                 reason, created_at, updated_at, resolved_at) \
+                 VALUES ('default', 'task_update', ?1, 'approved', 'builder-1', 'operator', \
+                         'reviewed for parity', ?2, ?2, ?2)",
+                rusqlite::params![payload, now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
     // Unauthenticated -> 401.
     let unauth = hub.send(get("/api/platform/provenance-graph", None, None)).await;
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-    // All allowed profiles -> 200 with schema_version 1.0.
+    // All allowed profiles -> 200 with schema_version 1.0, and `research` /
+    // `operator` receive the documented evidence-derived fields.
+    let task_url = format!("/api/platform/provenance-graph?task_id={tid}");
     for (name, tok) in [
         ("developer", BUILDER),
         ("lead", LEAD_TOK),
@@ -1127,14 +1153,31 @@ async fn provenance_graph_enforces_auth_and_profile_matrix() {
         ("operator", OPERATOR),
         ("research", RES_TOK),
     ] {
-        let (status, v) = read(&hub, "/api/platform/provenance-graph", tok).await;
+        let (status, v) = read(&hub, &task_url, tok).await;
         assert_eq!(status, StatusCode::OK, "{name}: {v}");
         assert_eq!(v["schema_version"], "1.0", "{name}: {v}");
+        if matches!(name, "research" | "operator") {
+            let nodes = v["nodes"].as_array().unwrap();
+            assert!(
+                nodes.iter().any(|n| n["kind"] == "task" && n["attrs"]["title"] == "Exposed parity task"),
+                "{name} missing task title: {v}"
+            );
+            assert!(
+                nodes.iter().any(|n| n["kind"] == "device" && n["id"] == "device:worker-host"),
+                "{name} missing device from source_host: {v}"
+            );
+            assert!(
+                nodes
+                    .iter()
+                    .any(|n| n["kind"] == "approval" && n["attrs"]["reason"] == "reviewed for parity"),
+                "{name} missing approval reason: {v}"
+            );
+        }
     }
 
     // All denied bearer profiles -> 403.
     for (name, tok) in [("public", PUBLIC), ("remote-assistant", RA_TOK), ("remote-vault-curator", RVC_TOK)] {
-        let (status, v) = read(&hub, "/api/platform/provenance-graph", tok).await;
+        let (status, v) = read(&hub, &task_url, tok).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{name}: {v}");
     }
 
