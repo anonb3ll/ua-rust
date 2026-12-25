@@ -368,12 +368,15 @@ fn stderr_wants_color(stderr_is_terminal: bool, no_color: Option<&std::ffi::OsSt
 /// `println!` panics with "failed printing to stdout: Broken pipe". Rust
 /// ignores SIGPIPE, and restoring the default signal would let a closed pipe
 /// to a child process kill a running hub, so the CLI instead treats that one
-/// panic as the end of its output and exits 0, quietly.
+/// panic as the end of its output and exits quietly with status 141 (128 +
+/// SIGPIPE), the status a shell reports for a process killed by SIGPIPE. It
+/// is not 0, so a failing `ua doctor`, `ua evidence verify` or backup piped
+/// into `head` under `set -o pipefail` still fails.
 fn exit_quietly_on_closed_stdout() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if is_closed_stdout_panic(info.payload()) {
-            std::process::exit(0);
+            std::process::exit(141);
         }
         default_hook(info);
     }));

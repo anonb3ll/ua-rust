@@ -134,16 +134,19 @@ pub fn database_files(db: &Path) -> Vec<PathBuf> {
     out
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
 
+    #[cfg(unix)]
     fn mode(p: &Path) -> u32 {
         fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
     }
 
+    #[cfg(unix)]
     #[test]
     fn creates_dirs_0700_and_files_0600_and_tightens_wider_ones() {
         let dir = tempfile::tempdir().unwrap();
@@ -180,6 +183,7 @@ mod tests {
         assert_eq!(mode(&target), 0o644);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_new_database_and_its_wal_and_shm_are_owner_only() {
         use crate::ledger::{EventInput, META_SCHEMA, SCHEMA as LEDGER_SCHEMA};

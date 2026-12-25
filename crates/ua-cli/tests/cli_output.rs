@@ -34,7 +34,9 @@ fn a_closed_stdout_pipe_ends_the_command_quietly() {
     drop(reader);
     let out = ua(&home).args(["tools", "--names"]).stdout(writer).stderr(Stdio::piped()).output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "status={:?} stderr={stderr}", out.status);
+    // 141 = 128 + SIGPIPE, as a shell reports it: quiet, but not success,
+    // so a failing command under `set -o pipefail` is still seen.
+    assert_eq!(out.status.code(), Some(141), "status={:?} stderr={stderr}", out.status);
     assert!(!stderr.contains("panicked") && !stderr.contains("Broken pipe"), "{stderr}");
 }
 
