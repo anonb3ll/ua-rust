@@ -318,7 +318,12 @@ async fn a_legacy_database_upgrades_into_the_default_organization() {
                 );
                 assert_eq!(
                     names(c, "index"),
-                    ["idx_approvals_lookup", "idx_approvals_org_lookup", "idx_approvals_org_status"]
+                    [
+                        "idx_approvals_lookup",
+                        "idx_approvals_org_lookup",
+                        "idx_approvals_org_resolver",
+                        "idx_approvals_org_status",
+                    ]
                 );
                 let parts: i64 = c.query_row(
                     "SELECT COUNT(*) FROM schema_parts WHERE name IN (?1, ?2)",

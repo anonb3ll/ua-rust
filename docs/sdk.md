@@ -168,7 +168,11 @@ events the same way.
 without adding schema or write paths. It is governed through `event_log_query`
 (allowing `developer`, `lead`, `reviewer`, `coordinator`, `operator`, and
 `research`; refusing `public`, `remote-assistant`, `remote-vault-curator`, and
-`acp-session`) and respects `EventReader` visibility. Accepted modes: default
+`acp-session`) and respects `EventReader` visibility. The response intentionally
+exposes evidence-derived task titles, approvals with `reason`, PR URLs and
+commits, and `device` (from `tasks.source_host`) to those profiles, including
+`research` and `operator`, for parity with the legacy hub rather than requiring
+`evidence_report`. Accepted modes: default
 task/project/time-window scope (`task_id`, `project_id`, `since`, `until`,
 `agent`, `pr`, `limit` clamped `1..=500`, echoed in `scope.limit`; `since` and
 `until` filter tasks whose `created_at`, `updated_at`, or `completed_at` falls

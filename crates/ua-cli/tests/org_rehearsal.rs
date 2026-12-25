@@ -111,6 +111,7 @@ const POST_M1: [&str; 72] = [
     "goals.v4.serves_goal_graph_all_orgs",
     "code.v3.calls",
     "organization.v1.tools.code_v3",
+    "approvals.v8.resolver_index",
 ];
 
 use std::os::unix::fs::PermissionsExt;
