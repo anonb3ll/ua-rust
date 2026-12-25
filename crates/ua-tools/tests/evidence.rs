@@ -1810,3 +1810,106 @@ async fn evidence_bundle_export_authority_scoping_and_pure_read() {
         assert_eq!(err.code(), "invalid_argument", "{bad_args}: {err:?}");
     }
 }
+
+/// `#3257`: `tool_call_window` keeps per-record counts exact across multiple
+/// tasks with distinct windows, overlapping participants, errors, paged rows
+/// (`page != 0` excluded), and cross-org rows excluded.
+#[tokio::test]
+async fn evidence_tool_call_windows_match_distinct_windows_and_overlapping_callers() {
+    let hub = hub();
+    let reg = builtin_registry();
+    let (a, b, outsider) = (agent("builder-1"), agent("builder-2"), agent("builder-3"));
+    let board = Caller {
+        label: "operator".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Coordinator,
+        enforce_profile: true,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+
+    let t1 = call(&reg, &hub, &a, "task_add", json!({ "title": "Window 1" })).await["id"].as_i64().unwrap();
+    call(&reg, &hub, &b, "task_update", json!({ "id": t1, "append_note": "b helped" })).await;
+    let t2 = call(&reg, &hub, &a, "task_add", json!({ "title": "Window 2" })).await["id"].as_i64().unwrap();
+
+    hub.db()
+        .write(move |tx| {
+            // Pin disjoint historical windows on t1 and t2 so real registry calls don't overlap them.
+            tx.execute(
+                "UPDATE tasks SET created_at = '2026-05-01T00:00:00+00:00', \
+                 completed_at = '2026-05-01T23:59:59+00:00', status = 'done' WHERE id = ?1",
+                rusqlite::params![t1],
+            )?;
+            tx.execute(
+                "UPDATE tasks SET created_at = '2026-06-01T00:00:00+00:00', \
+                 completed_at = '2026-06-01T23:59:59+00:00', status = 'done' WHERE id = ?1",
+                rusqlite::params![t2],
+            )?;
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
+                 VALUES ('org-other', 'org-other', 'Other Org', 'active', '[\"developer\"]', '2026-05-01T00:00:00+00:00')",
+                [],
+            )?;
+            // Seed calls in May (t1), June (t2), outside both, page=1, and other org.
+            for (org, tool, caller, ts, outcome, page) in [
+                ("default", "alpha_tool", "builder-1", "2026-05-01T10:00:00+00:00", "ok", 0),
+                ("default", "alpha_tool", "builder-1", "2026-05-01T11:00:00+00:00", "internal", 0),
+                ("default", "beta_tool", "builder-2", "2026-05-01T12:00:00+00:00", "ok", 0),
+                // Paged continuation row must be ignored.
+                ("default", "alpha_tool", "builder-1", "2026-05-01T13:00:00+00:00", "ok", 1),
+                // Other org row must be ignored.
+                ("org-other", "alpha_tool", "builder-1", "2026-05-01T14:00:00+00:00", "ok", 0),
+                // Between windows: ignored by both.
+                ("default", "alpha_tool", "builder-1", "2026-05-15T10:00:00+00:00", "ok", 0),
+                // Window 2 (t2): only builder-1 is a participant on t2.
+                ("default", "gamma_tool", "builder-1", "2026-06-01T10:00:00+00:00", "ok", 0),
+                ("default", "beta_tool", "builder-2", "2026-06-01T11:00:00+00:00", "ok", 0),
+            ] {
+                tx.execute(
+                    "INSERT INTO tool_calls (org_id, tool, caller, profile, transport, started_at, duration_ms, outcome, page) \
+                     VALUES (?1, ?2, ?3, 'developer', 'mcp', ?4, 10, ?5, ?6)",
+                    rusqlite::params![org, tool, caller, ts, outcome, page],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // Unrestricted reader sees both participants on t1 and only builder-1 on t2.
+    let rep_all = call(&reg, &hub, &board, "evidence_report", json!({ "limit": 10 })).await;
+    let recs = rep_all["records"].as_array().unwrap();
+    let r1 = recs.iter().find(|r| r["task_id"] == t1).unwrap();
+    let r2 = recs.iter().find(|r| r["task_id"] == t2).unwrap();
+    assert_eq!(r1["tool_calls"]["scope"], "all");
+    assert_eq!(r1["tool_calls"]["total"], 3, "{r1}");
+    assert_eq!(r1["tool_calls"]["errors"], 1, "{r1}");
+    assert_eq!(
+        r1["tool_calls"]["by_tool"],
+        json!({ "alpha_tool": { "calls": 2, "errors": 1 }, "beta_tool": { "calls": 1, "errors": 0 } })
+    );
+    assert_eq!(r2["tool_calls"]["total"], 1, "{r2}");
+    assert_eq!(r2["tool_calls"]["errors"], 0, "{r2}");
+    assert_eq!(r2["tool_calls"]["by_tool"], json!({ "gamma_tool": { "calls": 1, "errors": 0 } }));
+
+    // Restricted participant `a` counts only its own calls on both tasks.
+    let rep_a = call(&reg, &hub, &a, "evidence_report", json!({ "limit": 10 })).await;
+    let recs_a = rep_a["records"].as_array().unwrap();
+    let ra1 = recs_a.iter().find(|r| r["task_id"] == t1).unwrap();
+    let ra2 = recs_a.iter().find(|r| r["task_id"] == t2).unwrap();
+    assert_eq!(ra1["tool_calls"]["scope"], "own_calls");
+    assert_eq!(ra1["tool_calls"]["counted_callers"], json!(["builder-1"]));
+    assert_eq!(ra1["tool_calls"]["total"], 2, "{ra1}");
+    assert_eq!(ra1["tool_calls"]["errors"], 1, "{ra1}");
+    assert_eq!(ra2["tool_calls"]["total"], 1, "{ra2}");
+
+    // Outsider counts zero calls on both tasks (takes the empty fast path).
+    let rep_out = call(&reg, &hub, &outsider, "evidence_report", json!({ "limit": 10 })).await;
+    for r in rep_out["records"].as_array().unwrap() {
+        assert_eq!(r["tool_calls"]["total"], 0);
+        assert_eq!(r["tool_calls"]["counted_callers"], json!([]));
+        assert_eq!(r["tool_calls"]["by_tool"], json!({}));
+    }
+}

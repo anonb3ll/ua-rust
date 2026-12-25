@@ -22,6 +22,7 @@ use ua_store::approvals::{HumanResolverClass, approved_task_ids_for_resolver, cl
 use crate::Hub;
 use crate::families::events::EventReader;
 use crate::families::evidence::{ReportArgs, ReportRequest, build_report_with_task_ids};
+use crate::families::observability::{normalize_since, normalize_until};
 
 /// Provenance graph payload schema version (matches Python hub `1.0`).
 pub const GRAPH_SCHEMA_VERSION: &str = "1.0";
@@ -505,14 +506,17 @@ pub async fn query_provenance_graph_with_verify_count(
                 }
                 ProvenanceQuery::ByHuman { human, since, until, limit } => {
                     let requested_limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-                    let from_approvals =
-                        approved_task_ids_for_resolver(c, &org, &human, HUMAN_QUERY_TASK_CAP)?;
-                    let args = ReportArgs {
-                        since: since.clone(),
-                        until: until.clone(),
-                        limit: Some(requested_limit),
-                        ..ReportArgs::default()
-                    };
+                    let norm_since = since.as_deref().map(|s| normalize_since("since", s)).transpose()?;
+                    let norm_until = until.as_deref().map(|u| normalize_until("until", u)).transpose()?;
+                    let from_approvals = approved_task_ids_for_resolver(
+                        c,
+                        &org,
+                        &human,
+                        norm_since.as_deref(),
+                        norm_until.as_deref(),
+                        HUMAN_QUERY_TASK_CAP,
+                    )?;
+                    let args = ReportArgs { limit: Some(requested_limit), ..ReportArgs::default() };
                     let report = build_report_with_task_ids(
                         c,
                         &ReportRequest {

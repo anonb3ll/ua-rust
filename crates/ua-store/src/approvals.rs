@@ -740,23 +740,39 @@ fn table_exists(conn: &Connection, name: &str) -> UaResult<bool> {
         .unwrap_or(false))
 }
 
+fn parse_positive_task_id(value: &Value) -> Option<i64> {
+    let id = match value {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }?;
+    (id > 0).then_some(id)
+}
+
 /// Collect unique positive `COALESCE(task_id, parent_task_id)` values from
 /// accepted (`approved` / `consumed`) approvals in `org_id` whose `resolved_by`
-/// matches `resolver` exactly, bounded to at most `cap` matching rows.
+/// matches `resolver` exactly and whose effective timestamp
+/// `COALESCE(resolved_at, updated_at, created_at)` falls within the optional
+/// inclusive `[since, until]` window, bounded to at most `cap` matching rows.
 ///
 /// Reviewed `label_key_guard` exception (`#3257` S2, CTO Option B): this is an
 /// org-scoped, display-only historical lookup over `approvals.resolved_by` for
 /// `GET /api/platform/provenance-graph?query=by_human` — never admission,
-/// ownership, or authorization. Filtering in SQL with `LIMIT (cap + 1)` keeps
-/// other resolvers from crowding out the target resolver in a busy org.
+/// ownership, or authorization. Filtering by `resolved_by` and the optional
+/// time window in SQL before `LIMIT (cap + 1)` keeps other resolvers and
+/// out-of-window approvals from crowding out the requested slice.
 ///
-/// Payload JSON parsing stays in Rust: malformed JSON payloads and
-/// non-positive or non-integer task IDs are ignored without failing the query;
-/// a missing `approvals` table is treated as empty.
+/// Payload JSON parsing stays in Rust: positive integer task IDs are accepted
+/// whether stored as JSON numbers or numeric strings (matching `evidence_report`
+/// and `inbox_owed`), while malformed JSON payloads and non-positive or
+/// non-integer task IDs are ignored without failing the query; a missing
+/// `approvals` table is treated as empty.
 pub fn approved_task_ids_for_resolver(
     conn: &Connection,
     org_id: &str,
     resolver: &str,
+    since: Option<&str>,
+    until: Option<&str>,
     cap: usize,
 ) -> UaResult<ApprovedTaskIds> {
     if !table_exists(conn, "approvals")? {
@@ -768,10 +784,12 @@ pub fn approved_task_ids_for_resolver(
          WHERE org_id = ?1 \
            AND status IN ('approved', 'consumed') \
            AND resolved_by = ?2 \
+           AND (?3 IS NULL OR COALESCE(resolved_at, updated_at, created_at) >= ?3) \
+           AND (?4 IS NULL OR COALESCE(resolved_at, updated_at, created_at) <= ?4) \
          ORDER BY id DESC \
-         LIMIT ?3",
+         LIMIT ?5",
     )?;
-    let mut rows = stmt.query(params![org_id, resolver, limit])?;
+    let mut rows = stmt.query(params![org_id, resolver, since, until, limit])?;
     let mut matched = 0usize;
     let mut truncated = false;
     let mut task_ids = BTreeSet::new();
@@ -788,7 +806,7 @@ pub fn approved_task_ids_for_resolver(
             .get("task_id")
             .filter(|v| !v.is_null())
             .or_else(|| parsed.get("parent_task_id").filter(|v| !v.is_null()));
-        if let Some(tid) = raw_id.and_then(Value::as_i64).filter(|&id| id > 0) {
+        if let Some(tid) = raw_id.and_then(parse_positive_task_id) {
             task_ids.insert(tid);
         }
     }
@@ -875,11 +893,31 @@ mod provenance_resolver_tests {
                 org_id TEXT NOT NULL, \
                 status TEXT NOT NULL, \
                 resolved_by TEXT, \
-                payload TEXT \
+                payload TEXT, \
+                created_at TEXT NOT NULL, \
+                updated_at TEXT NOT NULL, \
+                resolved_at TEXT \
              );",
         )
         .unwrap();
         conn
+    }
+
+    fn insert_approval_at(
+        conn: &Connection,
+        org_id: &str,
+        status: &str,
+        resolved_by: Option<&str>,
+        payload: Option<&str>,
+        times: (&str, &str, Option<&str>),
+    ) {
+        let (created_at, updated_at, resolved_at) = times;
+        conn.execute(
+            "INSERT INTO approvals (org_id, status, resolved_by, payload, created_at, updated_at, resolved_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![org_id, status, resolved_by, payload, created_at, updated_at, resolved_at],
+        )
+        .unwrap();
     }
 
     fn insert_approval(
@@ -889,24 +927,28 @@ mod provenance_resolver_tests {
         resolved_by: Option<&str>,
         payload: Option<&str>,
     ) {
-        conn.execute(
-            "INSERT INTO approvals (org_id, status, resolved_by, payload) VALUES (?1, ?2, ?3, ?4)",
-            params![org_id, status, resolved_by, payload],
-        )
-        .unwrap();
+        let ts = "2026-12-24T12:00:00+00:00";
+        insert_approval_at(conn, org_id, status, resolved_by, payload, (ts, ts, Some(ts)));
     }
 
     #[test]
     fn approved_task_ids_non_crowding_exact_match_truncation_and_malformed_payloads() {
         let conn = mem_approvals_db();
 
-        // Older accepted approvals for `alice`, including parent_task_id fallback and malformed payloads.
+        // Older accepted approvals for `alice`, including parent_task_id fallback,
+        // numeric string IDs (matching `evidence_report`), and malformed payloads.
         insert_approval(&conn, "default", "approved", Some("alice"), Some(r#"{"task_id":10}"#));
         insert_approval(&conn, "default", "consumed", Some("alice"), Some(r#"{"parent_task_id":11}"#));
+        insert_approval(&conn, "default", "approved", Some("alice"), Some(r#"{"task_id":"42"}"#));
+        insert_approval(&conn, "default", "consumed", Some("alice"), Some(r#"{"parent_task_id":" 43 "}"#));
         insert_approval(&conn, "default", "approved", Some("alice"), Some("not-json"));
         insert_approval(&conn, "default", "approved", Some("alice"), Some(r#"{"task_id":0}"#));
         insert_approval(&conn, "default", "approved", Some("alice"), Some(r#"{"task_id":-5}"#));
-        insert_approval(&conn, "default", "approved", Some("alice"), Some(r#"{"task_id":"42"}"#));
+        insert_approval(&conn, "default", "approved", Some("alice"), Some(r#"{"task_id":"0"}"#));
+        insert_approval(&conn, "default", "approved", Some("alice"), Some(r#"{"task_id":"-5"}"#));
+        insert_approval(&conn, "default", "approved", Some("alice"), Some(r#"{"task_id":"42abc"}"#));
+        insert_approval(&conn, "default", "approved", Some("alice"), Some(r#"{"task_id":"not-a-number"}"#));
+        insert_approval(&conn, "default", "approved", Some("alice"), Some(r#"{"task_id":42.5}"#));
         insert_approval(&conn, "default", "approved", Some("alice"), None);
 
         // Non-exact matches, denied rows, and other-org rows must never match `alice`.
@@ -921,8 +963,8 @@ mod provenance_resolver_tests {
             insert_approval(&conn, "default", "approved", Some("busy-other"), Some(&pl));
         }
 
-        let got = approved_task_ids_for_resolver(&conn, "default", "alice", 10).unwrap();
-        assert_eq!(got.task_ids, vec![10, 11]);
+        let got = approved_task_ids_for_resolver(&conn, "default", "alice", None, None, 20).unwrap();
+        assert_eq!(got.task_ids, vec![10, 11, 42, 43]);
         assert!(!got.truncated);
 
         // Own matches > cap truncate cleanly to the newest `cap` matching rows.
@@ -931,8 +973,71 @@ mod provenance_resolver_tests {
             let pl = format!(r#"{{"task_id":{tid}}}"#);
             insert_approval(&conn2, "default", "approved", Some("alice"), Some(&pl));
         }
-        let capped = approved_task_ids_for_resolver(&conn2, "default", "alice", 3).unwrap();
+        let capped = approved_task_ids_for_resolver(&conn2, "default", "alice", None, None, 3).unwrap();
         assert_eq!(capped.task_ids, vec![102, 103, 104]);
         assert!(capped.truncated);
+    }
+
+    #[test]
+    fn approved_task_ids_window_filters_before_cap_and_falls_back_when_resolved_at_is_null() {
+        let conn = mem_approvals_db();
+
+        // Too old (before window).
+        insert_approval_at(
+            &conn,
+            "default",
+            "approved",
+            Some("alice"),
+            Some(r#"{"task_id":1}"#),
+            ("2026-10-01T00:00:00+00:00", "2026-10-01T00:00:00+00:00", Some("2026-10-15T12:00:00+00:00")),
+        );
+        // Inside November window by `resolved_at` (even though created in October).
+        insert_approval_at(
+            &conn,
+            "default",
+            "approved",
+            Some("alice"),
+            Some(r#"{"task_id":2}"#),
+            ("2026-10-01T00:00:00+00:00", "2026-11-10T09:00:00+00:00", Some("2026-11-10T09:00:00+00:00")),
+        );
+        // Inside November window via COALESCE fallback to `updated_at` when `resolved_at` is NULL.
+        insert_approval_at(
+            &conn,
+            "default",
+            "consumed",
+            Some("alice"),
+            Some(r#"{"task_id":3}"#),
+            ("2026-10-01T00:00:00+00:00", "2026-11-20T18:00:00+00:00", None),
+        );
+        // >cap newer approvals in December must NOT crowd out November's window.
+        for tid in 10..15 {
+            let pl = format!(r#"{{"task_id":{tid}}}"#);
+            insert_approval_at(
+                &conn,
+                "default",
+                "approved",
+                Some("alice"),
+                Some(&pl),
+                ("2026-12-05T00:00:00+00:00", "2026-12-05T00:00:00+00:00", Some("2026-12-05T00:00:00+00:00")),
+            );
+        }
+
+        // Unbounded query with cap=3 sees only the 3 newest December rows and truncates.
+        let unbounded = approved_task_ids_for_resolver(&conn, "default", "alice", None, None, 3).unwrap();
+        assert_eq!(unbounded.task_ids, vec![12, 13, 14]);
+        assert!(unbounded.truncated);
+
+        // Windowed query over November applies the window before the cap and finds [2, 3] untruncated.
+        let nov = approved_task_ids_for_resolver(
+            &conn,
+            "default",
+            "alice",
+            Some("2026-11-01T00:00:00+00:00"),
+            Some("2026-11-30T23:59:59+00:00"),
+            3,
+        )
+        .unwrap();
+        assert_eq!(nov.task_ids, vec![2, 3]);
+        assert!(!nov.truncated);
     }
 }

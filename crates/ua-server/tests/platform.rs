@@ -1275,7 +1275,7 @@ async fn provenance_graph_tamper_visibility_cross_org_and_by_human_rules() {
                 ("operator", "denied", r#"{"task_id":99999}"#),
                 ("operator", "approved", "not-valid-json"),
                 ("operator", "approved", r#"{"task_id":-5}"#),
-                ("operator", "approved", r#"{"task_id":"42"}"#),
+                ("operator", "approved", r#"{"task_id":"not-a-number"}"#),
             ] {
                 tx.execute(
                     "INSERT INTO approvals (org_id, tool, payload, status, requested_by, resolved_by, \
@@ -1547,4 +1547,102 @@ async fn provenance_graph_single_pass_verify_collision_and_db_error_fail_closed(
     .await
     .unwrap_err();
     assert!(err.to_string().contains("no such column") || err.to_string().contains("label"), "{err}");
+}
+
+/// `#3257` follow-ups: `by_human` applies `since`/`until` to approval
+/// `COALESCE(resolved_at, updated_at, created_at)` (not task timestamps),
+/// rejects invalid dates with `400`, and accepts numeric string `task_id`
+/// payloads to match `evidence_report`.
+#[tokio::test]
+async fn provenance_graph_by_human_window_and_string_task_id() {
+    let mut cfg = config();
+    cfg.human_identities = vec!["operator".into()];
+    let hub = TestHub::new(cfg);
+
+    let (_, t_nov) = post(&hub, "/api/tasks", Some(BUILDER), json!({ "title": "Approved in Nov" })).await;
+    let (_, t_oct) = post(&hub, "/api/tasks", Some(BUILDER), json!({ "title": "Approved in Oct" })).await;
+    let (_, t_str) = post(&hub, "/api/tasks", Some(BUILDER), json!({ "title": "String task id" })).await;
+    let tid_nov = t_nov["id"].as_i64().unwrap();
+    let tid_oct = t_oct["id"].as_i64().unwrap();
+    let tid_str = t_str["id"].as_i64().unwrap();
+
+    hub.state
+        .hub
+        .db()
+        .write(move |tx| {
+            // Task `tid_nov` has old task timestamps (October), but its approval resolved in November.
+            tx.execute(
+                "UPDATE tasks SET created_at = '2026-10-01T00:00:00+00:00', \
+                 updated_at = '2026-10-01T00:00:00+00:00' WHERE id = ?1",
+                rusqlite::params![tid_nov],
+            )?;
+            // Task `tid_oct` was updated in November, but its approval resolved in October.
+            tx.execute(
+                "UPDATE tasks SET created_at = '2026-10-01T00:00:00+00:00', \
+                 updated_at = '2026-11-15T12:00:00+00:00' WHERE id = ?1",
+                rusqlite::params![tid_oct],
+            )?;
+            let pl_nov = format!(r#"{{"task_id":{tid_nov}}}"#);
+            let pl_oct = format!(r#"{{"task_id":{tid_oct}}}"#);
+            // String `task_id` payload must be matched identically by `by_human` and `evidence_report`.
+            let pl_str = format!(r#"{{"task_id":"{tid_str}"}}"#);
+            for (pl, created, updated, resolved) in [
+                (
+                    pl_nov.as_str(),
+                    "2026-10-01T00:00:00+00:00",
+                    "2026-11-15T12:00:00+00:00",
+                    Some("2026-11-15T12:00:00+00:00"),
+                ),
+                (
+                    pl_oct.as_str(),
+                    "2026-10-01T00:00:00+00:00",
+                    "2026-10-15T12:00:00+00:00",
+                    Some("2026-10-15T12:00:00+00:00"),
+                ),
+                (
+                    pl_str.as_str(),
+                    "2026-11-20T00:00:00+00:00",
+                    "2026-11-20T00:00:00+00:00",
+                    None, // falls back to `updated_at`
+                ),
+                (
+                    r#"{"task_id":"42abc"}"#,
+                    "2026-11-21T00:00:00+00:00",
+                    "2026-11-21T00:00:00+00:00",
+                    Some("2026-11-21T00:00:00+00:00"),
+                ),
+            ] {
+                tx.execute(
+                    "INSERT INTO approvals (org_id, tool, payload, status, requested_by, resolved_by, \
+                     created_at, updated_at, resolved_at) \
+                     VALUES ('default', 'task_update', ?1, 'approved', 'builder-1', 'operator', ?2, ?3, ?4)",
+                    rusqlite::params![pl, created, updated, resolved],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // Invalid `since` fails closed with 400.
+    let (st, bad) =
+        read(&hub, "/api/platform/provenance-graph?query=by_human&human=operator&since=not-a-date", BUILDER)
+            .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}");
+
+    // November window includes `tid_nov` (old task, Nov `resolved_at`) and `tid_str`
+    // (string `task_id`, NULL `resolved_at` falling back to Nov `updated_at`),
+    // and excludes `tid_oct` (Nov task `updated_at`, Oct `resolved_at`).
+    let (st, nov) = read(
+        &hub,
+        "/api/platform/provenance-graph?query=by_human&human=operator&since=2026-11-01&until=2026-11-30",
+        BUILDER,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{nov}");
+    let node_ids: Vec<&str> =
+        nov["nodes"].as_array().unwrap().iter().filter_map(|n| n["id"].as_str()).collect();
+    assert!(node_ids.contains(&format!("task:{tid_nov}").as_str()), "{node_ids:?}");
+    assert!(node_ids.contains(&format!("task:{tid_str}").as_str()), "{node_ids:?}");
+    assert!(!node_ids.contains(&format!("task:{tid_oct}").as_str()), "{node_ids:?}");
+    assert!(node_ids.contains(&"human:operator"), "{node_ids:?}");
 }
