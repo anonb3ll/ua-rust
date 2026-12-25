@@ -192,7 +192,9 @@ safe without emitting a `human` node, and database lookup errors fail closed.
 including ULID-unioned ledger `event_hashes` on `action` and `work_product`
 nodes), while `scope_hash` is query-identifying only (omitting organization,
 matching Python-hub parity). Reserved kinds `model` and `release` are never
-fabricated.
+fabricated. Each read runs under a 30-second SQLite wall-clock deadline
+(`progress_handler`); queries that exceed it abort cleanly and return `503`
+with `code: "query_deadline_exceeded"`.
 
 ## Not supported
 
