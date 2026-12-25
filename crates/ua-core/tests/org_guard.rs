@@ -148,6 +148,9 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // `ua_store::board::insert_with_event` (task #3192): `agent.board.posted`
     // carries the organization of the `board_entries` row it pairs with.
     ("ua-store/src/board.rs", "org", 1),
+    // `ua_graph::code_links` (task #3286): the `agent.code.changes_*` events
+    // carry the organization of the task and of the links they pair with.
+    ("ua-graph/src/code_links.rs", "org", 5),
     // `ua_store::approvals` (task #3185 Slice 1): `agent.approval.pass_granted`,
     // `agent.approval.consumed`, and `agent.approval.pass_revoked` land on the
     // approval pass's own organization ledger.
