@@ -759,6 +759,17 @@ fn parse_positive_task_id(value: &Value) -> Option<i64> {
     (id > 0).then_some(id)
 }
 
+/// SQL query shared by [`approved_task_ids_for_resolver`] and its
+/// `EXPLAIN QUERY PLAN` unit test (`#3297` item 2).
+const APPROVED_TASK_IDS_FOR_RESOLVER_SQL: &str = "SELECT payload FROM approvals \
+     WHERE org_id = ?1 \
+       AND status IN ('approved', 'consumed') \
+       AND resolved_by = ?2 \
+       AND (?3 IS NULL OR COALESCE(resolved_at, updated_at, created_at) >= ?3) \
+       AND (?4 IS NULL OR COALESCE(resolved_at, updated_at, created_at) <= ?4) \
+     ORDER BY id DESC \
+     LIMIT ?5";
+
 /// Collect unique positive `COALESCE(task_id, parent_task_id)` values from
 /// accepted (`approved` / `consumed`) approvals in `org_id` whose `resolved_by`
 /// matches `resolver` exactly and whose effective timestamp
@@ -777,15 +788,6 @@ fn parse_positive_task_id(value: &Value) -> Option<i64> {
 /// and `inbox_owed`), while malformed JSON payloads and non-positive or
 /// non-integer task IDs are ignored without failing the query; a missing
 /// `approvals` table is treated as empty.
-const APPROVED_TASK_IDS_FOR_RESOLVER_SQL: &str = "SELECT payload FROM approvals \
-     WHERE org_id = ?1 \
-       AND status IN ('approved', 'consumed') \
-       AND resolved_by = ?2 \
-       AND (?3 IS NULL OR COALESCE(resolved_at, updated_at, created_at) >= ?3) \
-       AND (?4 IS NULL OR COALESCE(resolved_at, updated_at, created_at) <= ?4) \
-     ORDER BY id DESC \
-     LIMIT ?5";
-
 pub fn approved_task_ids_for_resolver(
     conn: &Connection,
     org_id: &str,
