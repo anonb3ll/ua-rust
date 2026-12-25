@@ -185,7 +185,7 @@ Graft); no code is copied.
 | Diff to affected symbols, callers and tests | Adopt (CG2) |
 | Index that follows the working tree, and overlays for parallel worktrees | Adopt (CG3) |
 | Notes and decisions attached to symbols | Adopt and extend to tasks, runs, deliverables and facts (CG4) |
-| Compact, token-budgeted answers with a cursor | Adopt (CG5) |
+| Compact, token-budgeted answers with a cursor | Adopted (CG5) |
 | Published accuracy and cost numbers | Adopted as a gate (CG6), not as marketing |
 | Cross-repository contracts (HTTP routes, topics, env vars) | Adopt later (CG7) |
 | Compiler-verified edges | Node only, through the language-server layer |
@@ -244,6 +244,41 @@ Two stores, split by what the rows are:
   (`files_without_calls`), and the next `fs_index_symbols` reads those files
   again.
 
+### Budgeting, cursors and compact form (CG5)
+
+`fs_call_graph`, `fs_reference_candidates`, `fs_search_symbols` and
+`fs_list_symbols` share three optional arguments:
+
+- `max_tokens`: positive integer token budget for the whole serialized answer,
+  measured with the code family's token estimator (`(chars + 3) / 4`, the same
+  estimator `fs_repo_map` uses). Only whole rows are trimmed; counts (`total`,
+  `omitted`, `declarations_total`), `degraded_reasons` and `absence` are never
+  cut. When rows remain, `truncated` is `true` and `next_cursor` holds the
+  continuation token (otherwise `next_cursor` is `null`). If `max_tokens` is
+  too small to fit even one row plus the fixed metadata, the tool refuses with
+  `invalid_argument` and names the exact `minimum needed`.
+- `cursor`: stateless opaque URL-safe base64 token returned by `next_cursor`. It
+  binds the tool name, a canonical hash of the query arguments, and an index
+  state fingerprint (`latest_indexed_at`, index counts and indexed file records,
+  or the file content hash for unindexed `fs_list_symbols`). A malformed cursor,
+  a cursor from another tool or different query arguments, or a cursor issued
+  before a re-index (or file edit in parse mode) is refused with
+  `invalid_argument` and an explicit reason. `fs_call_graph` refuses `cursor`
+  together with `to` (`invalid_argument`).
+- `format`: `json` (default) or `compact`. In `compact` mode the row array
+  (`results`, `symbols`, or `call_path`) is replaced by `"format": "compact"`
+  and `"compact"` containing a tab-separated header line followed by one line
+  per row. Optional columns (`passed_as_value`, `candidates`, `calls_symbol`,
+  `called_by`) appear in the header only when present on at least one row. String
+  cells escape `\\`, `\t`, `\n`, `\r` (and `\,` inside string lists; literal
+  `"-"` on nullable/optional columns escapes as `\-`, while `"-"` represents
+  null/absent), so every compact answer round-trips losslessly back to the JSON
+  rows.
+
+When none of `max_tokens`, `cursor` or `format` is set, the response is
+unchanged byte for byte (no `format`, `compact` or `next_cursor` keys are
+added).
+
 ### Slices
 
 Each slice is one PR with registry tests, a fixture in all five languages and
@@ -256,7 +291,7 @@ the read-only audit entry for a new tool.
 | **CG2** | Planned | `fs_change_impact`: a diff or file list in; changed symbols, callers by distance, tests that reach them, and what could not be resolved out. | CG1 |
 | **CG3** | Planned | Freshness: cheap check of the working tree before an answer, bounded re-index of changed files, and an overlay so a worktree stores only its differences from the base. | CG1 |
 | **CG4** | Planned | `code_symbol` nodes and links to work and knowledge: which task, run or decision last changed this, which memory notes and facts are about it. Context pack gains a code section. | CG1, `graph.md` ruling |
-| **CG5** | Planned | Token budget, cursor and compact text form shared by the code tools. | CG1 |
+| **CG5** | Implemented | Token budget (`max_tokens`), stateless index-bound `cursor` and lossless `compact` tabular form shared by `fs_call_graph`, `fs_reference_candidates`, `fs_search_symbols` and `fs_list_symbols`. | CG1 |
 | **CG6** | Implemented | `ua code bench` ([evals/code-bench.md](evals/code-bench.md)): caller recall and precision on a labelled fixture, index time and size, answer tokens against a text-search baseline. Gates CG2 on. | CG1 |
 | **CG7** | Planned | Cross-repository contracts inside one organization: routes, topics and environment names, matched provider to consumer. | CG1, CG4 |
 
@@ -331,8 +366,8 @@ until it is registered and listed in this document as implemented.
    Never hub-side.
 4. **Semantic code search.** Feature-gated chunk embeddings over the local
    embedding stack, with an evaluation fixture and honest unavailability.
-5. **Code graph.** Slices CG0 to CG7 in [Code graph](#code-graph). CG0 is
-   implemented.
+5. **Code graph.** Slices CG0 to CG7 in [Code graph](#code-graph). CG0, CG1,
+   CG5 and CG6 are implemented.
 
 ## Non-goals
 

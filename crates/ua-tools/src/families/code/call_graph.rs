@@ -23,6 +23,10 @@ use ua_store::code_calls::{
 use ua_store::code_symbols::indexed_sha256;
 
 use super::calls::EXTRACTOR_VERSION;
+use super::compact::{
+    OutputFormat, PageArgs, RowSchema, apply_call_path_format, apply_paging, index_state_fingerprint,
+    query_fingerprint,
+};
 use super::index::{changed_files, dot, rel_slash, target_kind, workspace_key};
 use crate::families::workspace::sandbox_default_only;
 use crate::registry::{Registry, ToolCtx, blocking, tool};
@@ -138,6 +142,17 @@ pub struct CallGraphArgs {
     /// instead of a list. `direction` must be `callees`.
     #[serde(default)]
     pub to: Option<String>,
+    /// Token budget for the whole serialized answer (~4 chars/token); trims
+    /// whole rows and returns `next_cursor` when more remain.
+    #[serde(default)]
+    pub max_tokens: Option<i64>,
+    /// Opaque continuation cursor returned by a previous budgeted call. Not
+    /// supported together with `to`.
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Output representation: `json` (default) or `compact` (tab-separated text).
+    #[serde(default)]
+    pub format: Option<OutputFormat>,
 }
 
 fn one() -> u32 {
@@ -1045,6 +1060,8 @@ fn answer(conn: &Connection, org: &str, ws: &str, a: &CallGraphArgs, prefix: &st
 }
 
 async fn call_graph(ctx: ToolCtx, mut a: CallGraphArgs) -> UaResult<Value> {
+    let page = PageArgs::new(a.max_tokens, a.cursor.clone(), a.format);
+    page.validate()?;
     if a.symbol.trim().is_empty() {
         return Err(UaError::invalid("symbol must not be empty"));
     }
@@ -1058,6 +1075,9 @@ async fn call_graph(ctx: ToolCtx, mut a: CallGraphArgs) -> UaResult<Value> {
         if a.direction != Direction::Callees {
             return Err(UaError::invalid("to needs direction=callees: the chain runs from symbol to it"));
         }
+        if a.cursor.is_some() {
+            return Err(UaError::invalid("cursor is not supported with to (call chain)"));
+        }
         if a.depth == 1 {
             a.depth = MAX_DEPTH;
         }
@@ -1067,8 +1087,39 @@ async fn call_graph(ctx: ToolCtx, mut a: CallGraphArgs) -> UaResult<Value> {
     let target = resolve_in_root(&a.path, std::slice::from_ref(&sb.root), false)?;
     target_kind(&sb, &target, &a.path)?;
     let prefix = rel_slash(Path::new(&sb.root), &target);
-    let Answer { mut body, files, mut reasons } =
-        ctx.hub.db().read_async(move |c| answer(c, &org, &ws, &a, &prefix)).await?;
+    let is_path = a.to.is_some();
+    let need_cursor_state = !is_path && (page.max_tokens.is_some() || page.cursor.is_some());
+    let q_hash = if !is_path && page.is_active() {
+        query_fingerprint(&json!({
+            "symbol": a.symbol.trim(),
+            "direction": if a.direction == Direction::Callers { "callers" } else { "callees" },
+            "path": prefix,
+            "depth": a.depth,
+            "min_evidence": if a.min_evidence == MinEvidence::Scoped { "scoped" } else { "syntactic" },
+            "include_tests": a.include_tests,
+            "limit": a.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT),
+        }))
+    } else {
+        String::new()
+    };
+    let (Answer { mut body, files, mut reasons }, index_hash) = ctx
+        .hub
+        .db()
+        .read_async(move |c| {
+            // One read snapshot over the call-graph walk and the cursor's index
+            // fingerprint so a concurrent re-index cannot mix old rows with a new cursor.
+            let _snapshot =
+                if need_cursor_state && c.is_autocommit() { Some(c.unchecked_transaction()?) } else { None };
+            let ans = answer(c, &org, &ws, &a, &prefix)?;
+            let index_hash = if need_cursor_state {
+                let latest = ans.body["index"]["latest_indexed_at"].as_str();
+                index_state_fingerprint(c, &org, &ws, "", latest)?
+            } else {
+                String::new()
+            };
+            Ok((ans, index_hash))
+        })
+        .await?;
     let changed = blocking(move || Ok(changed_files(&sb, &files))).await?;
     if !changed.is_empty() {
         reasons.push("files_changed");
@@ -1076,7 +1127,14 @@ async fn call_graph(ctx: ToolCtx, mut a: CallGraphArgs) -> UaResult<Value> {
     body["changed_files"] = json!(changed);
     body["degraded"] = json!(!reasons.is_empty());
     body["degraded_reasons"] = json!(reasons);
-    Ok(body)
+    if !page.is_active() {
+        return Ok(body);
+    }
+    if is_path {
+        apply_call_path_format(body, &page)
+    } else {
+        apply_paging(body, "results", RowSchema::CallGraph, "fs_call_graph", &q_hash, &index_hash, &page)
+    }
 }
 
 pub fn register(r: &mut Registry) {
@@ -1088,10 +1146,12 @@ pub fn register(r: &mut Registry) {
              Each row is a declaration with evidence: scoped (its receiver, path, import or file fits one \
              declaration) or syntactic (only the name matches; candidates says how many). Callers in tests \
              are included and marked in_test. Everything left out is counted in omitted. absence says why \
-             nothing was found and never means unused. Returns {symbol, direction, depth, declarations, \
+             nothing was found and never means unused. Supports optional max_tokens, cursor (not with to), \
+             and format=json|compact. Returns {symbol, direction, depth, declarations, \
              declarations_total, results: [{name, file_path, line_no, depth, evidence, in_test, call_lines, \
              calls, [passed_as_value], [candidates], [calls_symbol|called_by]}], total, truncated, omitted, \
-             absence, index, changed_files, degraded, degraded_reasons, [note]}, or call_path with to.",
+             absence, index, changed_files, degraded, degraded_reasons, [note]} (or format/compact when \
+             compact, and next_cursor when budgeted), or call_path with to.",
             call_graph,
         )
         .family("code")

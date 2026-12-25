@@ -1121,6 +1121,437 @@ async fn repo_map_ranks_and_budgets() {
     assert!(empty["repo_map"].as_str().unwrap().contains("No indexed symbols"));
 }
 
+#[cfg(feature = "code-intel")]
+fn cg5_tokens(v: &Value) -> i64 {
+    (v.to_string().chars().count() as i64 + 3) / 4
+}
+
+#[cfg(feature = "code-intel")]
+fn cg5_extract_min_needed(err: &UaError) -> i64 {
+    let msg = err.to_string();
+    let marker = "minimum needed: ";
+    let rest = msg.split_once(marker).unwrap_or_else(|| panic!("expected {marker:?} in error: {msg}")).1;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<i64>().unwrap_or_else(|_| panic!("bad minimum needed in error: {msg}"))
+}
+
+#[cfg(feature = "code-intel")]
+async fn cg5_setup_rich_workspace() -> Env {
+    let env = setup();
+    write(
+        &env.ws,
+        "cg5/core.py",
+        r#"def target_fn(x: int) -> int:
+    """Core target function."""
+    return x + 1
+
+
+def mid_one(a: int) -> int:
+    """First intermediate."""
+    return target_fn(a)
+
+
+def mid_two(b: int) -> int:
+    """Second intermediate."""
+    return target_fn(b)
+
+
+def entry_alpha(v: int) -> int:
+    """Entry point alpha."""
+    return mid_one(v)
+
+
+def entry_beta(v: int) -> int:
+    """Entry point beta."""
+    return mid_two(v)
+
+
+def entry_gamma(v: int) -> int:
+    """Entry point gamma."""
+    return target_fn(v)
+
+
+def entry_delta(v: int) -> int:
+    """Entry point delta."""
+    return target_fn(v)
+
+
+def entry_epsilon(v: int) -> int:
+    """Entry point epsilon."""
+    return target_fn(v)
+"#,
+    );
+    write(
+        &env.ws,
+        "cg5/caller_a.py",
+        "from cg5.core import target_fn\n\ndef call_a(x):\n    return target_fn(x)\n",
+    );
+    write(
+        &env.ws,
+        "cg5/caller_b.py",
+        "from cg5.core import target_fn\n\ndef call_b(x):\n    return target_fn(x)\n",
+    );
+    write(
+        &env.ws,
+        "cg5/caller_c.py",
+        "from cg5.core import target_fn\n\ndef call_c(x):\n    return target_fn(x)\n",
+    );
+    write(
+        &env.ws,
+        "cg5/test_calls.py",
+        "from cg5.core import target_fn\n\ndef test_target():\n    return target_fn(1)\n",
+    );
+    env.ok("fs_index_symbols", json!({ "path": "." })).await;
+    // Leave one extra Python file unindexed for parse-mode `fs_list_symbols`.
+    write(
+        &env.ws,
+        "cg5/unindexed.py",
+        "def u_one(a):\n    '''Doc one.'''\n    return a\n\n\
+         def u_two(b):\n    '''Doc two.'''\n    return b\n\n\
+         def u_three(c):\n    '''Doc three.'''\n    return c\n\n\
+         def u_four(d):\n    '''Doc four.'''\n    return d\n",
+    );
+    env
+}
+
+#[cfg(feature = "code-intel")]
+#[tokio::test]
+async fn cg5_default_answers_stay_unchanged() {
+    let env = cg5_setup_rich_workspace().await;
+    let cases = [
+        ("fs_call_graph", json!({ "symbol": "target_fn", "path": "cg5/core.py" }), "results"),
+        ("fs_reference_candidates", json!({ "symbol": "target_fn", "path": "cg5" }), "results"),
+        ("fs_search_symbols", json!({ "query": "entry_" }), "results"),
+        ("fs_list_symbols", json!({ "file_path": "cg5/core.py" }), "symbols"),
+        ("fs_list_symbols", json!({ "file_path": "cg5/unindexed.py" }), "symbols"),
+    ];
+    for (tool_name, args, rows_key) in cases {
+        let out = env.ok(tool_name, args).await;
+        let obj = out.as_object().unwrap();
+        assert!(obj.get(rows_key).and_then(Value::as_array).is_some(), "{tool_name}: {out}");
+        assert!(!obj.contains_key("format"), "{tool_name} leaked format: {out}");
+        assert!(!obj.contains_key("compact"), "{tool_name} leaked compact: {out}");
+        assert!(!obj.contains_key("next_cursor"), "{tool_name} leaked next_cursor: {out}");
+    }
+}
+
+#[cfg(feature = "code-intel")]
+#[tokio::test]
+async fn cg5_paging_and_compact_round_trip_across_all_four_tools() {
+    use ua_tools::families::code::compact::{RowSchema, parse_compact_rows};
+
+    let env = cg5_setup_rich_workspace().await;
+    let cases = [
+        (
+            "fs_call_graph",
+            json!({ "symbol": "target_fn", "path": "cg5/core.py", "depth": 2 }),
+            "results",
+            RowSchema::CallGraph,
+        ),
+        (
+            "fs_reference_candidates",
+            json!({ "symbol": "target_fn", "path": "cg5" }),
+            "results",
+            RowSchema::ReferenceCandidates,
+        ),
+        ("fs_search_symbols", json!({ "query": "entry_" }), "results", RowSchema::SearchSymbols),
+        ("fs_list_symbols", json!({ "file_path": "cg5/core.py" }), "symbols", RowSchema::ListSymbols),
+        ("fs_list_symbols", json!({ "file_path": "cg5/unindexed.py" }), "symbols", RowSchema::ListSymbols),
+    ];
+
+    for (tool_name, base_args, rows_key, schema) in cases {
+        let full_json = env.ok(tool_name, base_args.clone()).await;
+        let expected_rows = full_json[rows_key].as_array().unwrap().clone();
+        assert!(expected_rows.len() >= 4, "{tool_name} needs >=4 rows to page: {full_json}");
+
+        // Full compact form: lossless round-trip and smaller than JSON.
+        let mut compact_args = base_args.clone();
+        compact_args["format"] = json!("compact");
+        let full_compact = env.ok(tool_name, compact_args).await;
+        assert_eq!(full_compact["format"], "compact", "{tool_name}: {full_compact}");
+        assert!(full_compact.get(rows_key).is_none(), "{tool_name}: {full_compact}");
+        let parsed = parse_compact_rows(full_compact["compact"].as_str().unwrap(), schema).unwrap();
+        assert_eq!(parsed, expected_rows, "{tool_name} compact round-trip mismatch");
+        assert!(
+            cg5_tokens(&full_compact) < cg5_tokens(&full_json),
+            "{tool_name} compact ({}) should be smaller than json ({})",
+            cg5_tokens(&full_compact),
+            cg5_tokens(&full_json)
+        );
+
+        // Too-small budget returns invalid_argument with exact minimum that succeeds on retry.
+        for fmt in [None, Some("compact")] {
+            let mut tiny = base_args.clone();
+            tiny["max_tokens"] = json!(1);
+            if let Some(f) = fmt {
+                tiny["format"] = json!(f);
+            }
+            let err = env.call(tool_name, tiny).await.unwrap_err();
+            assert_eq!(err.code(), "invalid_argument", "{tool_name} ({fmt:?}): {err}");
+            let min_needed = cg5_extract_min_needed(&err);
+            assert!(min_needed > 1, "{tool_name}: {err}");
+
+            // Page all the way through using a budget that forces at least 2 pages.
+            let full_size = if fmt.is_some() { cg5_tokens(&full_compact) } else { cg5_tokens(&full_json) };
+            let budget = (min_needed + 20).min(full_size - 1).max(min_needed);
+            let mut collected: Vec<Value> = Vec::new();
+            let mut cursor: Option<String> = None;
+            let mut pages = 0usize;
+            loop {
+                let mut req = base_args.clone();
+                req["max_tokens"] = json!(budget);
+                if let Some(f) = fmt {
+                    req["format"] = json!(f);
+                }
+                if let Some(ref c) = cursor {
+                    req["cursor"] = json!(c);
+                }
+                let page = env.ok(tool_name, req).await;
+                pages += 1;
+                assert!(pages <= expected_rows.len(), "{tool_name} ({fmt:?}) infinite paging loop");
+                assert!(
+                    cg5_tokens(&page) <= budget,
+                    "{tool_name} ({fmt:?}) page {pages} exceeded max_tokens {budget}: got {}",
+                    cg5_tokens(&page)
+                );
+                // Metadata/counts/degraded_reasons/absence are never cut.
+                for key in ["total", "omitted", "declarations_total", "degraded_reasons", "absence"] {
+                    if let Some(expected_val) = full_json.get(key) {
+                        assert_eq!(
+                            page.get(key),
+                            Some(expected_val),
+                            "{tool_name} ({fmt:?}) page {pages} altered {key}"
+                        );
+                    }
+                }
+                let page_rows = if fmt.is_some() {
+                    parse_compact_rows(page["compact"].as_str().unwrap(), schema).unwrap()
+                } else {
+                    page[rows_key].as_array().unwrap().clone()
+                };
+                assert!(!page_rows.is_empty(), "{tool_name} ({fmt:?}) empty page {pages}");
+                collected.extend(page_rows);
+                match page["next_cursor"].as_str() {
+                    Some(next) => {
+                        assert_eq!(page["truncated"], true, "{tool_name} ({fmt:?}) page {pages}");
+                        cursor = Some(next.to_string());
+                    }
+                    None => {
+                        assert!(page["next_cursor"].is_null(), "{tool_name}: {page}");
+                        break;
+                    }
+                }
+            }
+            assert!(pages >= 2, "{tool_name} ({fmt:?}) expected multi-page walk, got {pages}");
+            assert_eq!(collected, expected_rows, "{tool_name} ({fmt:?}) joined pages mismatch");
+        }
+    }
+}
+
+#[cfg(feature = "code-intel")]
+#[tokio::test]
+async fn cg5_cursor_refusals_and_to_restriction() {
+    use ua_tools::families::code::compact::{RowSchema, parse_compact_rows};
+
+    let env = cg5_setup_rich_workspace().await;
+
+    // `to` + `cursor` is explicitly refused; `to` + `format: compact` round-trips cleanly.
+    let err = env
+        .call(
+            "fs_call_graph",
+            json!({
+                "symbol": "entry_alpha",
+                "direction": "callees",
+                "to": "target_fn",
+                "cursor": "abc",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_argument");
+    assert!(err.to_string().contains("cursor is not supported with to"), "{err}");
+
+    let path_json = env
+        .ok("fs_call_graph", json!({ "symbol": "entry_alpha", "direction": "callees", "to": "target_fn" }))
+        .await;
+    let path_compact = env
+        .ok(
+            "fs_call_graph",
+            json!({
+                "symbol": "entry_alpha",
+                "direction": "callees",
+                "to": "target_fn",
+                "format": "compact",
+            }),
+        )
+        .await;
+    assert_eq!(path_compact["format"], "compact");
+    assert_eq!(
+        parse_compact_rows(path_compact["compact"].as_str().unwrap(), RowSchema::CallPath).unwrap(),
+        path_json["call_path"].as_array().unwrap().clone()
+    );
+
+    // Invalid max_tokens and malformed/empty cursors are refused.
+    for bad in [
+        json!({ "query": "entry_", "max_tokens": 0 }),
+        json!({ "query": "entry_", "max_tokens": -10 }),
+        json!({ "query": "entry_", "cursor": "   " }),
+        json!({ "query": "entry_", "cursor": "not-valid-cursor!!!" }),
+    ] {
+        let err = env.call("fs_search_symbols", bad).await.unwrap_err();
+        assert_eq!(err.code(), "invalid_argument", "{err}");
+    }
+
+    // Mint valid cursors on all four tools.
+    let mint = |tool_name: &'static str, args: Value| {
+        let env_ref = &env;
+        async move {
+            let err = env_ref
+                .call(tool_name, {
+                    let mut a = args.clone();
+                    a["max_tokens"] = json!(1);
+                    a
+                })
+                .await
+                .unwrap_err();
+            let min_needed = cg5_extract_min_needed(&err);
+            let mut a = args;
+            a["max_tokens"] = json!(min_needed);
+            let p1 = env_ref.ok(tool_name, a).await;
+            p1["next_cursor"].as_str().expect("expected next_cursor").to_string()
+        }
+    };
+
+    let search_cur = mint("fs_search_symbols", json!({ "query": "entry_" })).await;
+    let cg_cur = mint("fs_call_graph", json!({ "symbol": "target_fn", "path": "cg5/core.py" })).await;
+    let ref_cur = mint("fs_reference_candidates", json!({ "symbol": "target_fn", "path": "cg5" })).await;
+    let list_cur = mint("fs_list_symbols", json!({ "file_path": "cg5/core.py" })).await;
+    let parse_cur = mint("fs_list_symbols", json!({ "file_path": "cg5/unindexed.py" })).await;
+
+    // Cross-tool refusal.
+    let err = env
+        .call("fs_call_graph", json!({ "symbol": "target_fn", "path": "cg5/core.py", "cursor": search_cur }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_argument");
+    assert!(err.to_string().contains("belongs to tool"), "{err}");
+
+    let err = env
+        .call("fs_reference_candidates", json!({ "symbol": "target_fn", "path": "cg5", "cursor": cg_cur }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_argument");
+    assert!(err.to_string().contains("belongs to tool"), "{err}");
+
+    // Query-argument mismatch refusal.
+    let err =
+        env.call("fs_search_symbols", json!({ "query": "mid_", "cursor": search_cur })).await.unwrap_err();
+    assert_eq!(err.code(), "invalid_argument");
+    assert!(err.to_string().contains("query arguments"), "{err}");
+
+    let err = env
+        .call(
+            "fs_call_graph",
+            json!({ "symbol": "target_fn", "path": "cg5/core.py", "depth": 2, "cursor": cg_cur }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_argument");
+    assert!(err.to_string().contains("query arguments"), "{err}");
+
+    // Parse-mode cursor invalidated when the file changes on disk.
+    write(
+        &env.ws,
+        "cg5/unindexed.py",
+        "def u_one(a):\n    '''Updated doc one.'''\n    return a + 1\n\n\
+         def u_two(b):\n    '''Updated doc two.'''\n    return b\n\n\
+         def u_three(c):\n    '''Updated doc three.'''\n    return c\n\n\
+         def u_four(d):\n    '''Updated doc four.'''\n    return d\n",
+    );
+    let err = env
+        .call("fs_list_symbols", json!({ "file_path": "cg5/unindexed.py", "cursor": parse_cur }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_argument");
+    assert!(err.to_string().contains("stale cursor"), "{err}");
+
+    // Parse-mode cursor is also refused as a stale cursor (not mismatched query
+    // arguments) if the file gets indexed between pages without edits.
+    let parse_cur_before_index = mint("fs_list_symbols", json!({ "file_path": "cg5/unindexed.py" })).await;
+    env.ok("fs_index_symbols", json!({ "path": "cg5/unindexed.py" })).await;
+    let err = env
+        .call("fs_list_symbols", json!({ "file_path": "cg5/unindexed.py", "cursor": parse_cur_before_index }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_argument");
+    assert!(err.to_string().contains("stale cursor"), "{err}");
+
+    // Re-index invalidates indexed cursors across all four tools (even within the same second).
+    write(
+        &env.ws,
+        "cg5/core.py",
+        "def target_fn(x: int) -> int:\n    return x + 2\n\
+         def entry_alpha(v: int) -> int:\n    return target_fn(v)\n\
+         def entry_beta(v: int) -> int:\n    return target_fn(v)\n\
+         def entry_gamma(v: int) -> int:\n    return target_fn(v)\n\
+         def entry_delta(v: int) -> int:\n    return target_fn(v)\n",
+    );
+    env.ok("fs_index_symbols", json!({ "path": "cg5" })).await;
+
+    for (tool_name, args) in [
+        ("fs_search_symbols", json!({ "query": "entry_", "cursor": search_cur })),
+        ("fs_call_graph", json!({ "symbol": "target_fn", "path": "cg5/core.py", "cursor": cg_cur })),
+        ("fs_reference_candidates", json!({ "symbol": "target_fn", "path": "cg5", "cursor": ref_cur })),
+        ("fs_list_symbols", json!({ "file_path": "cg5/core.py", "cursor": list_cur })),
+    ] {
+        let err = env.call(tool_name, args).await.unwrap_err();
+        assert_eq!(err.code(), "invalid_argument", "{tool_name}: {err}");
+        assert!(err.to_string().contains("stale cursor"), "{tool_name}: {err}");
+    }
+}
+
+#[cfg(feature = "code-intel")]
+#[tokio::test]
+async fn cg5_compact_escaping_handles_spaces_tabs_quotes_and_unicode() {
+    use ua_tools::families::code::compact::{RowSchema, parse_compact_rows};
+
+    let env = setup();
+    let rel = "dir with spaces/café_日本語/special_mod.py";
+    write(
+        &env.ws,
+        rel,
+        "def déjà_vu(a: str = \"hi\\tthere\", b: str = 'x\\\\y') -> str:\n\
+         \t\"\"\"Line one\\n\\t\"quoted\" and \\\\-dash café.\"\"\"\n\
+         \treturn a + b\n\n\
+         def caller_unicode():\n\
+         \treturn déjà_vu(\"a\\tb\", 'c')\n",
+    );
+    env.ok("fs_index_symbols", json!({ "path": "dir with spaces" })).await;
+
+    let checks = [
+        ("fs_list_symbols", json!({ "file_path": rel }), "symbols", RowSchema::ListSymbols),
+        ("fs_search_symbols", json!({ "query": "déjà" }), "results", RowSchema::SearchSymbols),
+        (
+            "fs_reference_candidates",
+            json!({ "symbol": "déjà_vu", "path": "dir with spaces" }),
+            "results",
+            RowSchema::ReferenceCandidates,
+        ),
+        ("fs_call_graph", json!({ "symbol": "déjà_vu", "path": rel }), "results", RowSchema::CallGraph),
+    ];
+
+    for (tool_name, args, rows_key, schema) in checks {
+        let j = env.ok(tool_name, args.clone()).await;
+        let expected = j[rows_key].as_array().unwrap().clone();
+        assert!(!expected.is_empty(), "{tool_name}: {j}");
+        let mut c_args = args;
+        c_args["format"] = json!("compact");
+        let c = env.ok(tool_name, c_args).await;
+        let parsed = parse_compact_rows(c["compact"].as_str().unwrap(), schema).unwrap();
+        assert_eq!(parsed, expected, "{tool_name} special-char round-trip failed");
+    }
+}
+
 #[tokio::test]
 async fn reads_images() {
     let env = setup();

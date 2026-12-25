@@ -101,6 +101,7 @@ struct Score {
     scoped: usize,
     scoped_right: usize,
     answer_tokens: usize,
+    compact_tokens: usize,
     match_line_tokens: usize,
     matching_file_tokens: usize,
 }
@@ -119,6 +120,7 @@ impl Score {
         self.scoped += o.scoped;
         self.scoped_right += o.scoped_right;
         self.answer_tokens += o.answer_tokens;
+        self.compact_tokens += o.compact_tokens;
         self.match_line_tokens += o.match_line_tokens;
         self.matching_file_tokens += o.matching_file_tokens;
     }
@@ -133,6 +135,8 @@ impl Score {
             "scoped_precision": ratio(self.scoped_right, self.scoped),
             "tokens": {
                 "answer": self.answer_tokens,
+                "compact": self.compact_tokens,
+                "compact_ratio": ratio(self.compact_tokens, self.answer_tokens),
                 "matching_lines": self.match_line_tokens,
                 "matching_files": self.matching_file_tokens,
             },
@@ -220,6 +224,8 @@ async fn score(
     // An agent asks with the default limit; that answer is what it pays for.
     let asked = json!({ "symbol": q.symbol, "path": q.path });
     let short = reg.call(hub, &caller(), "fs_call_graph", asked).await?;
+    let asked_compact = json!({ "symbol": q.symbol, "path": q.path, "format": "compact" });
+    let short_compact = reg.call(hub, &caller(), "fs_call_graph", asked_compact).await?;
     let name = q.symbol.rsplit('.').next().unwrap_or(&q.symbol);
     let (match_line_tokens, matching_file_tokens) = text_search(sources, name);
 
@@ -228,6 +234,7 @@ async fn score(
         truth: q.callers.len(),
         rows: rows.len(),
         answer_tokens: tokens(&short.to_string()),
+        compact_tokens: tokens(&short_compact.to_string()),
         match_line_tokens,
         matching_file_tokens,
         ..Score::default()
@@ -303,7 +310,7 @@ pub async fn run(opts: Options) -> UaResult<Value> {
     for q in &labels.queries {
         let t = Instant::now();
         let (s, wrong) = score(&hub, &reg, q, &sources).await?;
-        slowest = slowest.max(t.elapsed().as_secs_f64() * 1000.0 / 2.0);
+        slowest = slowest.max(t.elapsed().as_secs_f64() * 1000.0 / 3.0);
         total.add(&s);
         by_language.entry(q.language.clone()).or_default().add(&s);
         misses.extend(wrong);
@@ -363,8 +370,12 @@ pub fn table(r: &Value) -> String {
     out.push_str(&line("all", &r["callers"]));
     let (t, i) = (&r["callers"]["tokens"], &r["index"]);
     out.push_str(&format!(
-        "tokens: answers {}, matching lines {}, matching files {}\n",
-        t["answer"], t["matching_lines"], t["matching_files"]
+        "tokens: answers {}, compact {} ({:.2}x), matching lines {}, matching files {}\n",
+        t["answer"],
+        t["compact"],
+        t["compact_ratio"].as_f64().unwrap_or(0.0),
+        t["matching_lines"],
+        t["matching_files"]
     ));
     out.push_str(&format!(
         "index: {} files, {} calls, {} s, {} bytes; slowest query {} ms\n",
