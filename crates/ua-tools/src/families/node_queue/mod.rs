@@ -389,24 +389,12 @@ pub(crate) struct Dedupe {
     pub hub: String,
 }
 
-/// Refuse an organization `orgs` does not hold, or holds as suspended,
+/// Refuse an organization `orgs` does not hold or holds as suspended, or holds as suspended,
 /// before anything is read for a write or written. The `org_exists`
 /// triggers fire only on insert and do not read the status, so an update
 /// (a heartbeat, a cancel, a receipt) would otherwise pass.
 pub(crate) fn require_org(c: &Connection, org: &str) -> UaResult<()> {
-    let status: Option<String> =
-        c.query_row("SELECT status FROM orgs WHERE id = ?1", [org], |r| r.get(0)).optional()?;
-    match status.as_deref() {
-        Some("active") => Ok(()),
-        None => Err(UaError::denied(
-            "unknown_organization",
-            format!("unknown organization {org:?}; no node, node work or dispatch run was changed"),
-        )),
-        Some(_) => Err(UaError::denied(
-            "organization_suspended",
-            format!("organization {org:?} is suspended; no node, node work or dispatch run was changed"),
-        )),
-    }
+    ua_store::org::require_active_org(c, org, "no node, node work or dispatch run was changed")
 }
 
 /// The verified agent a device-plane call acts for (the node's owner).

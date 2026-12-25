@@ -843,14 +843,7 @@ pub(crate) fn is_secret_admin(cfg: &Config, caller: &Caller) -> bool {
 /// read, and again first in every write transaction: the `org_exists`
 /// trigger only sees inserts, so a delete would otherwise pass.
 pub(crate) fn require_org(c: &Connection, org: &str) -> UaResult<()> {
-    let known = c.query_row("SELECT 1 FROM orgs WHERE id = ?1", [org], |_| Ok(())).optional()?.is_some();
-    if !known {
-        return Err(UaError::denied(
-            "unknown_organization",
-            format!("unknown organization {org:?}; no secret was changed"),
-        ));
-    }
-    Ok(())
+    ua_store::org::require_active_org(c, org, "no secret was changed")
 }
 
 /// Refuse an anonymous caller: every secret or credential write needs an

@@ -1270,7 +1270,9 @@ async fn evidence_bundle_export(ctx: ToolCtx, a: EvidenceBundleExportArgs) -> Ua
         .hub
         .db()
         .read_async(move |c| {
-            crate::families::tasks::require_org(c, &org)?;
+            // A read: whether a suspended organization still exports is the role
+            // check's to say, not the write gate's.
+            ua_store::org::require_known_org(c, &org, "nothing was exported")?;
             require_org_operator(c, &cfg, &caller, OrgRole::Auditor, &org)?;
             export_org_bundle_in_memory(c, &opts)
         })
