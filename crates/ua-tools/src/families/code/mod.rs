@@ -13,6 +13,8 @@
 mod call_graph;
 #[cfg(feature = "code-intel")]
 mod calls;
+#[cfg(feature = "code-intel")]
+pub mod compact;
 mod dash;
 mod devservers;
 mod format;

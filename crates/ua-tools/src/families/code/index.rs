@@ -21,6 +21,10 @@ use ua_store::code_symbols::{
 use ua_store::{EventInput, ledger};
 
 use super::calls::EXTRACTOR_VERSION;
+use super::compact::{
+    OutputFormat, PageArgs, RowSchema, apply_paging, index_state_fingerprint, parse_state_fingerprint,
+    query_fingerprint,
+};
 use super::lang::{
     Lang, ParseFailure, SUPPORTED_LANGUAGES, function_keyword, module_prefix, parse_indexed,
     parse_with_calls, qualified_symbol_name,
@@ -73,6 +77,16 @@ pub struct IndexArgs {
 pub struct ListArgs {
     /// Source file, relative to the workspace root.
     pub file_path: String,
+    /// Token budget for the whole serialized answer (~4 chars/token); trims
+    /// whole rows and returns `next_cursor` when more remain.
+    #[serde(default)]
+    pub max_tokens: Option<i64>,
+    /// Opaque continuation cursor returned by a previous budgeted call.
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Output representation: `json` (default) or `compact` (tab-separated text).
+    #[serde(default)]
+    pub format: Option<OutputFormat>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -83,6 +97,16 @@ pub struct SearchArgs {
     /// Ask for a semantic match. This build answers with a name match and says so.
     #[serde(default)]
     pub semantic: bool,
+    /// Token budget for the whole serialized answer (~4 chars/token); trims
+    /// whole rows and returns `next_cursor` when more remain.
+    #[serde(default)]
+    pub max_tokens: Option<i64>,
+    /// Opaque continuation cursor returned by a previous budgeted call.
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Output representation: `json` (default) or `compact` (tab-separated text).
+    #[serde(default)]
+    pub format: Option<OutputFormat>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -112,6 +136,16 @@ pub struct ReferenceArgs {
     /// Directory or file to search (default ".").
     #[serde(default = "dot")]
     pub path: String,
+    /// Token budget for the whole serialized answer (~4 chars/token); trims
+    /// whole rows and returns `next_cursor` when more remain.
+    #[serde(default)]
+    pub max_tokens: Option<i64>,
+    /// Opaque continuation cursor returned by a previous budgeted call.
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Output representation: `json` (default) or `compact` (tab-separated text).
+    #[serde(default)]
+    pub format: Option<OutputFormat>,
 }
 
 pub(super) fn dot() -> String {
@@ -479,30 +513,80 @@ pub(super) fn target_kind(sb: &Sandbox, target: &Path, shown: &str) -> UaResult<
     }
 }
 
-fn list_symbols(conn: &Connection, org: &str, sb: &Sandbox, file_path: &str) -> UaResult<Value> {
+fn list_symbols(
+    conn: &Connection,
+    org: &str,
+    sb: &Sandbox,
+    file_path: &str,
+    page: &PageArgs,
+) -> UaResult<Value> {
+    page.validate()?;
     let p = resolve_in_root(file_path, std::slice::from_ref(&sb.root), false)?;
     if target_kind(sb, &p, file_path)? != Kind::File {
         return Err(UaError::not_found(format!("file {file_path:?} does not exist")));
     }
+    let ws = workspace_key(sb);
     let rel = rel_slash(&sb.root, &p);
+    let need_cursor_state = page.max_tokens.is_some() || page.cursor.is_some();
+    // One read snapshot over the rows and the cursor's index fingerprint so a
+    // concurrent re-index cannot mix old rows with a new cursor.
+    let _snapshot =
+        if need_cursor_state && conn.is_autocommit() { Some(conn.unchecked_transaction()?) } else { None };
     let mut stmt = conn.prepare(
         "SELECT * FROM code_symbols WHERE org_id = ?1 AND workspace = ?2 AND file_path = ?3 \
          ORDER BY line_no, id",
     )?;
     let rows: Vec<Value> = stmt
-        .query_map([org.to_string(), workspace_key(sb), rel.clone()], |r| row_json(r, false))?
+        .query_map([org.to_string(), ws.clone(), rel.clone()], |r| row_json(r, false))?
         .collect::<Result<_, _>>()?;
     if !rows.is_empty() {
-        return Ok(json!({ "symbols": rows, "degraded": false, "source": "index" }));
+        let body = json!({ "symbols": rows, "degraded": false, "source": "index" });
+        if !page.is_active() {
+            return Ok(body);
+        }
+        let q_hash = query_fingerprint(&json!({ "file_path": rel }));
+        let i_hash = if need_cursor_state {
+            index_state_fingerprint(conn, org, &ws, &rel, None)?
+        } else {
+            String::new()
+        };
+        return apply_paging(
+            body,
+            "symbols",
+            RowSchema::ListSymbols,
+            "fs_list_symbols",
+            &q_hash,
+            &i_hash,
+            page,
+        );
     }
     // Not indexed yet: parse on the fly.
     let Some(lang) = Lang::from_path(&p) else {
-        return Ok(json!({
+        let body = json!({
             "symbols": [],
             "degraded": false,
             "source": "parse",
             "note": format!("no grammar for this file type; supported: {}", SUPPORTED_LANGUAGES.join(", ")),
-        }));
+        });
+        if !page.is_active() {
+            return Ok(body);
+        }
+        let q_hash = query_fingerprint(&json!({ "file_path": rel }));
+        let i_hash = if need_cursor_state {
+            let status = store_index_status(conn, org, &ws, &rel)?;
+            parse_state_fingerprint(status.latest_indexed_at.as_deref(), &[])
+        } else {
+            String::new()
+        };
+        return apply_paging(
+            body,
+            "symbols",
+            RowSchema::ListSymbols,
+            "fs_list_symbols",
+            &q_hash,
+            &i_hash,
+            page,
+        );
     };
     // Read beneath the root from the opened descriptor: a link swapped in is
     // refused and a FIFO swapped in is not blocked on (this runs while a
@@ -518,7 +602,7 @@ fn list_symbols(conn: &Connection, org: &str, sb: &Sandbox, file_path: &str) -> 
         ReadRefusal::Io(e) => UaError::invalid(format!("cannot read {file_path}: {e}")),
     })?;
     let text = String::from_utf8_lossy(&bytes);
-    match parse_indexed(lang, &text) {
+    let body = match parse_indexed(lang, &text) {
         Ok(parsed) => {
             let prefix = module_prefix(lang, &rel, &text);
             let symbols: Vec<Value> = parsed
@@ -537,21 +621,32 @@ fn list_symbols(conn: &Connection, org: &str, sb: &Sandbox, file_path: &str) -> 
                     })
                 })
                 .collect();
-            Ok(json!({ "symbols": symbols, "degraded": false, "source": "parse" }))
+            json!({ "symbols": symbols, "degraded": false, "source": "parse" })
         }
         Err(f) => {
             let mut failures = BTreeMap::new();
             failures.insert(f.code(), 1);
-            let detail = degraded_detail(&failures, &[rel]);
-            Ok(json!({
+            let detail = degraded_detail(&failures, std::slice::from_ref(&rel));
+            json!({
                 "symbols": [],
                 "degraded": true,
                 "source": "parse",
                 "warning": detail["warning"].clone(),
                 "degraded_detail": detail,
-            }))
+            })
         }
+    };
+    if !page.is_active() {
+        return Ok(body);
     }
+    let q_hash = query_fingerprint(&json!({ "file_path": rel }));
+    let i_hash = if need_cursor_state {
+        let status = store_index_status(conn, org, &ws, &rel)?;
+        parse_state_fingerprint(status.latest_indexed_at.as_deref(), &bytes)
+    } else {
+        String::new()
+    };
+    apply_paging(body, "symbols", RowSchema::ListSymbols, "fs_list_symbols", &q_hash, &i_hash, page)
 }
 
 fn like_escape(q: &str) -> String {
@@ -567,7 +662,20 @@ fn like_escape(q: &str) -> String {
     s
 }
 
-fn search_symbols(conn: &Connection, org: &str, ws: &str, query: &str, semantic: bool) -> UaResult<Value> {
+fn search_symbols(
+    conn: &Connection,
+    org: &str,
+    ws: &str,
+    query: &str,
+    semantic: bool,
+    page: &PageArgs,
+) -> UaResult<Value> {
+    page.validate()?;
+    let need_cursor_state = page.max_tokens.is_some() || page.cursor.is_some();
+    // One read snapshot over the rows and the cursor's index fingerprint so a
+    // concurrent re-index cannot mix old rows with a new cursor.
+    let _snapshot =
+        if need_cursor_state && conn.is_autocommit() { Some(conn.unchecked_transaction()?) } else { None };
     let q = query.trim();
     let mut stmt = conn.prepare(
         "SELECT * FROM code_symbols WHERE org_id = ?1 AND workspace = ?2 \
@@ -587,7 +695,13 @@ fn search_symbols(conn: &Connection, org: &str, ws: &str, query: &str, semantic:
         out["semantic"] = json!(false);
         out["note"] = json!(SEMANTIC_NOTE);
     }
-    Ok(out)
+    if !page.is_active() {
+        return Ok(out);
+    }
+    let q_hash = query_fingerprint(&json!({ "query": q, "semantic": semantic }));
+    let i_hash =
+        if need_cursor_state { index_state_fingerprint(conn, org, ws, "", None)? } else { String::new() };
+    apply_paging(out, "results", RowSchema::SearchSymbols, "fs_search_symbols", &q_hash, &i_hash, page)
 }
 
 fn index_status(conn: &Connection, org: &str, ws: &str, prefix: &str) -> UaResult<Value> {
@@ -628,6 +742,8 @@ pub(super) fn changed_files(sb: &Sandbox, indexed: &[(String, Option<String>)]) 
 }
 
 async fn reference_candidates(ctx: ToolCtx, a: ReferenceArgs) -> UaResult<Value> {
+    let page = PageArgs::new(a.max_tokens, a.cursor, a.format);
+    page.validate()?;
     let (sb, org) = (sandbox_default_only(&ctx)?, ctx.caller.org_id.clone());
     let ws = workspace_key(&sb);
     let target = resolve_in_root(&a.path, std::slice::from_ref(&sb.root), false)?;
@@ -637,20 +753,30 @@ async fn reference_candidates(ctx: ToolCtx, a: ReferenceArgs) -> UaResult<Value>
     if symbol.is_empty() {
         return Err(UaError::invalid("symbol must not be empty"));
     }
-    let name = symbol.clone();
-    let (rows, counts, status, indexed) = ctx
+    let need_cursor_state = page.max_tokens.is_some() || page.cursor.is_some();
+    let (name, prefix_db) = (symbol.clone(), prefix.clone());
+    let (rows, counts, status, indexed, index_hash) = ctx
         .hub
         .db()
         .read_async(move |c| {
-            let rows = store_reference_candidates(c, &org, &ws, &name, &prefix)?;
-            let counts = reference_counts(c, &org, &ws, &name, &prefix)?;
-            let status = store_index_status(c, &org, &ws, &prefix)?;
+            // One read snapshot over the rows and the cursor's index fingerprint
+            // so a concurrent re-index cannot mix old rows with a new cursor.
+            let _snapshot =
+                if need_cursor_state && c.is_autocommit() { Some(c.unchecked_transaction()?) } else { None };
+            let rows = store_reference_candidates(c, &org, &ws, &name, &prefix_db)?;
+            let counts = reference_counts(c, &org, &ws, &name, &prefix_db)?;
+            let status = store_index_status(c, &org, &ws, &prefix_db)?;
             let files: BTreeSet<&str> = rows.iter().map(|r| r.file_path.as_str()).collect();
             let indexed = files
                 .into_iter()
                 .map(|f| Ok((f.to_string(), indexed_sha256(c, &org, &ws, f)?)))
                 .collect::<UaResult<Vec<_>>>()?;
-            Ok((rows, counts, status, indexed))
+            let index_hash = if need_cursor_state {
+                index_state_fingerprint(c, &org, &ws, &prefix_db, status.latest_indexed_at.as_deref())?
+            } else {
+                String::new()
+            };
+            Ok((rows, counts, status, indexed, index_hash))
         })
         .await?;
     let changed = blocking(move || Ok(changed_files(&sb, &indexed))).await?;
@@ -705,7 +831,7 @@ async fn reference_candidates(ctx: ToolCtx, a: ReferenceArgs) -> UaResult<Value>
              symbol is unused",
         );
     }
-    Ok(json!({
+    let out = json!({
         "symbol": symbol,
         "results": results,
         "total": total,
@@ -722,7 +848,20 @@ async fn reference_candidates(ctx: ToolCtx, a: ReferenceArgs) -> UaResult<Value>
         "degraded_reasons": reasons,
         "semantic": false,
         "note": note,
-    }))
+    });
+    if !page.is_active() {
+        return Ok(out);
+    }
+    let q_hash = query_fingerprint(&json!({ "symbol": symbol, "path": prefix }));
+    apply_paging(
+        out,
+        "results",
+        RowSchema::ReferenceCandidates,
+        "fs_reference_candidates",
+        &q_hash,
+        &index_hash,
+        &page,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -764,7 +903,7 @@ fn load_map_symbols(conn: &Connection, org: &str, ws: &str) -> UaResult<Vec<MapS
     Ok(rows)
 }
 
-fn estimate_tokens(text: &str) -> i64 {
+pub(super) fn estimate_tokens(text: &str) -> i64 {
     (text.chars().count() as i64 + 3) / 4
 }
 
@@ -960,11 +1099,15 @@ pub fn register(r: &mut Registry) {
         tool(
             "fs_list_symbols",
             "List the symbols of one workspace file in line order, from the index or, when the file is \
-             not indexed yet, by parsing it now. Returns {symbols: [{name, qualified_name, type, kind, \
-             parent, signature, docstring, line_no}], degraded}.",
+             not indexed yet, by parsing it now. Supports optional max_tokens, cursor, and \
+             format=json|compact. Returns {symbols: [{name, qualified_name, type, kind, \
+             parent, signature, docstring, line_no}], degraded} (or format/compact when compact, and \
+             next_cursor when budgeted).",
             |ctx: ToolCtx, a: ListArgs| async move {
+                let page = PageArgs::new(a.max_tokens, a.cursor, a.format);
+                page.validate()?;
                 let (sb, org) = (sandbox_default_only(&ctx)?, ctx.caller.org_id.clone());
-                ctx.hub.db().read_async(move |c| list_symbols(c, &org, &sb, &a.file_path)).await
+                ctx.hub.db().read_async(move |c| list_symbols(c, &org, &sb, &a.file_path, &page)).await
             },
         )
         .family("code")
@@ -975,12 +1118,18 @@ pub fn register(r: &mut Registry) {
             "fs_search_symbols",
             "Search indexed symbols of this workspace by short name or qualified name substring \
              (exact and prefix matches first, max 100). semantic=true is accepted but answered with \
-             the name match and a note. Returns {results: [{file_path, language, name, \
+             the name match and a note. Supports optional max_tokens, cursor, and format=json|compact. \
+             Returns {results: [{file_path, language, name, \
              qualified_name, type, kind, parent, signature, docstring, line_no}], degraded, \
-             [semantic, note]}.",
+             [semantic, note]} (or format/compact when compact, and next_cursor when budgeted).",
             |ctx: ToolCtx, a: SearchArgs| async move {
+                let page = PageArgs::new(a.max_tokens, a.cursor, a.format);
+                page.validate()?;
                 let (ws, org) = (workspace_key(&sandbox_default_only(&ctx)?), ctx.caller.org_id.clone());
-                ctx.hub.db().read_async(move |c| search_symbols(c, &org, &ws, &a.query, a.semantic)).await
+                ctx.hub
+                    .db()
+                    .read_async(move |c| search_symbols(c, &org, &ws, &a.query, a.semantic, &page))
+                    .await
             },
         )
         .family("code")
@@ -1025,10 +1174,12 @@ pub fn register(r: &mut Registry) {
              (first occurrence per file and occurrence kind, definition before references, max 100). \
              Candidates are not resolved references and do not list every occurrence; use a \
              language-server backend for exact references. Optional path narrows the workspace subtree. \
+             Supports optional max_tokens, cursor, and format=json|compact. \
              Returns {symbol, results: [{file_path, language, name, occurrence, line_no, column, \
              evidence}], total, truncated, absence, index: {files_indexed, files_with_truncated_refs, \
              files_without_records, latest_indexed_at}, changed_files, degraded, degraded_reasons, \
-             semantic, note}. absence says why no reference was found (nothing_indexed, \
+             semantic, note} (or format/compact when compact, and next_cursor when budgeted). absence \
+             says why no reference was found (nothing_indexed, \
              name_not_indexed, declared_without_references) and never means unused; changed_files \
              lists result files edited since they were indexed.",
             reference_candidates,

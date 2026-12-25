@@ -38,7 +38,9 @@ function as a value counts as a caller.
 | `recall` | True callers returned at any evidence tier |
 | `precision` | Returned rows that are true callers |
 | `scoped_recall`, `scoped_precision` | The same, for `scoped` rows only |
-| `tokens.answer` | Size of the default answers, at four characters a token |
+| `tokens.answer` | Size of the default JSON answers, at four characters a token |
+| `tokens.compact` | Size of the same answers with `format: "compact"`, at four characters a token |
+| `tokens.compact_ratio` | `tokens.compact / tokens.answer` |
 | `tokens.matching_lines` | Size of a word search for the short name |
 | `tokens.matching_files` | Size of the files with a match, which an agent would open to learn which function each line is in |
 | `index` | Files, calls, seconds, database growth and the slowest query |
@@ -57,6 +59,15 @@ Fixture, 40 queries and 82 callers:
 | TypeScript and JavaScript | 1.00 | 0.83 | 0.70 | 1.00 |
 | Go | 1.00 | 1.00 | 0.90 | 1.00 |
 | All | 1.00 | 0.93 | 0.85 | 1.00 |
+
+Fixture answer tokens (40 queries, averaging ~2 callers per query): default JSON
+answers total 8,955 tokens, `format: "compact"` answers total 8,038 tokens
+(`0.90x`; Go 1,943 -> 1,740, Python 2,448 -> 2,241, Rust 2,236 -> 2,012,
+TypeScript and JavaScript 2,328 -> 2,045), matching lines total 4,500 tokens,
+and matching files total 16,107 tokens. Because the fixture averages ~2 rows per
+query and compact mode keeps the fixed metadata envelope (`declarations`,
+`omitted`, `index`, `changed_files`, `degraded_reasons`) intact, envelope bytes
+dominate small answers; compact savings grow as row count increases.
 
 codebase-memory-mcp 0.13.0 on the same labels scores 0.76 recall and 0.98
 precision with call edges only, and 0.84 and 0.95 with its usage and reference
