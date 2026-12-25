@@ -124,9 +124,9 @@ const ALLOWED_READERS: &[AllowedReader] = &[
     },
     AllowedReader {
         path: "ua-store/src/code_links.rs",
-        count: 1,
+        count: 2,
         kinds: &[ReaderKind::Scoped],
-        reason: "merge_records binds org_id = ?1 and reads only the code-link channels",
+        reason: "merge_records and recording_since bind org_id = ?1 and read only the code-link channels",
     },
     AllowedReader {
         path: "ua-store/src/computation.rs",

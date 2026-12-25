@@ -16,6 +16,7 @@ mod collect;
 pub mod history;
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rusqlite::Connection;
 use schemars::JsonSchema;
@@ -41,6 +42,8 @@ const REPO_UNBOUND: &str = "repo_unbound";
 const TASK_DELETED: &str = "task_deleted";
 /// A graph limit has no room for the whole merge.
 const GRAPH_QUOTA: &str = "graph_quota";
+/// The database refused the read or the write; the log has the error.
+const WRITE_FAILED: &str = "write_failed";
 
 pub fn register(r: &mut Registry) {
     history::register(r);
@@ -84,17 +87,28 @@ fn eligible(r: &MergeRecord, retry: Option<Retry>) -> bool {
         MergeState::Skipped if retry.is_some() => true,
         MergeState::Skipped => {
             r.attempts < MAX_ATTEMPTS
-                && matches!(r.reason.as_deref(), Some(collect::UNAVAILABLE | collect::FORGE_ERROR))
+                && matches!(
+                    r.reason.as_deref(),
+                    Some(collect::UNAVAILABLE | collect::FORGE_ERROR | WRITE_FAILED)
+                )
         }
     }
 }
 
-/// Record organization `org`'s unrecorded merges, one after another. Passes
-/// never overlap, so two triggers cannot read the same merge twice at once.
+/// The lock that keeps `org`'s passes apart. One organization's slow merges
+/// never hold up another's.
+fn pass_lock(org: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static PASSES: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    PASSES.lock().unwrap_or_else(PoisonError::into_inner).entry(org.to_string()).or_default().clone()
+}
+
+/// Record organization `org`'s unrecorded merges, one after another. Its
+/// passes never overlap, so two triggers cannot read the same merge twice at
+/// once. A merge that fails is recorded as skipped and the pass goes on.
 /// Returns each merge taken and what became of it.
 pub async fn record_pending(hub: &Hub, org: &str, retry: Option<Retry>) -> UaResult<Value> {
-    static ONE_PASS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _pass = ONE_PASS.lock().await;
+    let lock = pass_lock(org);
+    let _pass = lock.lock().await;
     let (o, only) = (org.to_string(), retry.and_then(|r| r.task_id));
     let records = hub.db().read_async(move |c| store::merge_records(c, &o, only)).await?;
     let mut wanted: Vec<MergeRecord> = records.into_iter().filter(|r| eligible(r, retry)).collect();
@@ -102,7 +116,22 @@ pub async fn record_pending(hub: &Hub, org: &str, retry: Option<Retry>) -> UaRes
     wanted.truncate(MAX_PER_PASS);
     let mut merges = Vec::with_capacity(wanted.len());
     for r in wanted {
-        let outcome = record_one(hub, org, r.task_id, &r.commit).await?;
+        let outcome = match record_one(hub, org, r.task_id, &r.commit).await {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                tracing::warn!(org = %org, task_id = r.task_id, commit = %r.commit, error = %e,
+                               "a merge's code links were not written");
+                let (o, sha) = (org.to_string(), r.commit.clone());
+                let noted = hub
+                    .db()
+                    .write_async(move |tx| graph::skip_merge(tx, &o, r.task_id, &sha, WRITE_FAILED))
+                    .await;
+                if let Err(e) = noted {
+                    tracing::warn!(org = %org, task_id = r.task_id, error = %e, "nor was the failure recorded");
+                }
+                Err(WRITE_FAILED)
+            }
+        };
         let mut entry = json!({ "task_id": r.task_id, "commit": r.commit });
         match outcome {
             Ok(Outcome::Recorded { edges }) => {

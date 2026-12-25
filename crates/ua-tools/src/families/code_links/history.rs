@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use ua_core::{UaError, UaResult};
 use ua_memory::scope::ReadScope;
-use ua_store::code_links::{self as store, LinkRow, MergeState, SymbolNode};
+use ua_store::code_links::{self as store, LinkRow, SymbolNode};
 use ua_store::graph::VisibilityScope;
 
 use crate::registry::{Registry, ToolCtx, tool};
@@ -23,7 +23,12 @@ const MAX_LINKS: usize = 5000;
 /// Most symbols listed for one merge, and most runs and approvals for a task.
 const MAX_DETAIL: usize = 10;
 const MAX_PER_TASK: usize = 5;
-const MAX_FACTS_SCANNED: usize = 500;
+/// Most facts counted for one answer, and most rows read to find them. Past
+/// either, the total is a lower bound and `truncated` says so.
+const MAX_FACTS_COUNTED: usize = 500;
+const MAX_FACT_ROWS: usize = 5000;
+/// Most symbols of one name read before a qualified name narrows them.
+const MAX_NAMED: usize = 5000;
 
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -115,11 +120,11 @@ fn matched(c: &Connection, org: &str, q: &Ask) -> UaResult<(Vec<SymbolNode>, Vec
         return Ok((all, Vec::new(), cut));
     };
     let last = asked.rsplit('.').next().unwrap_or(asked);
-    let mut symbols: Vec<SymbolNode> = store::symbol_nodes(c, org, Some(last), path, repo, 5000)?
-        .into_iter()
-        .filter(|n| names(text(&n.meta, "qualified_name"), asked))
-        .collect();
-    let cut = symbols.len() > MAX_MATCHES;
+    let named = store::symbol_nodes(c, org, Some(last), path, repo, MAX_NAMED + 1)?;
+    let mut cut = named.len() > MAX_NAMED;
+    let mut symbols: Vec<SymbolNode> =
+        named.into_iter().filter(|n| names(text(&n.meta, "qualified_name"), asked)).collect();
+    cut |= symbols.len() > MAX_MATCHES;
     symbols.truncate(MAX_MATCHES);
     let mut paths: BTreeSet<(Option<String>, String)> = symbols
         .iter()
@@ -128,6 +133,7 @@ fn matched(c: &Connection, org: &str, q: &Ask) -> UaResult<(Vec<SymbolNode>, Vec
     if let Some(p) = path {
         paths.insert((q.repo.clone(), p.to_string()));
     }
+    cut |= paths.len() > MAX_ITEMS;
     let mut files: BTreeMap<String, SymbolNode> = BTreeMap::new();
     for (repo, path) in paths.into_iter().take(MAX_ITEMS) {
         for n in store::symbol_nodes(c, org, None, Some(&path), repo.as_deref(), 5000)? {
@@ -254,11 +260,7 @@ pub(crate) fn answer(
     if !moves.is_empty() {
         out["possible_moves"] = json!(moves);
     }
-    let since = store::merge_records(c, org, None)?
-        .into_iter()
-        .filter(|r| r.state == MergeState::Recorded)
-        .map(|r| r.at)
-        .min();
+    let since = store::recording_since(c, org)?;
     if total == 0 {
         out["note"] = json!(match &since {
             Some(at) => format!(
@@ -276,20 +278,28 @@ pub(crate) fn answer(
         out["notes"] = json!({ "total": count, "truncated": count > notes.len(), "items": notes });
     }
     if may.facts {
-        let mut seen = BTreeSet::new();
-        let mut facts = Vec::new();
-        for (id, kind, origin) in store::facts_derived_from(c, org, &origins, MAX_FACTS_SCANNED)? {
-            if seen.contains(&id) {
-                continue;
+        // Each fact is checked as it is read, so one the caller may not see
+        // takes no place from one they may.
+        let (mut last, mut count, mut facts) = (String::new(), 0, Vec::new());
+        let all = store::facts_derived_from(c, org, &origins, MAX_FACT_ROWS, |id, kind, origin| {
+            // Rows come in fact order, one for each origin.
+            if id == last {
+                return Ok(true);
             }
-            if let Some(f) = ua_graph::facts::visible_live_fact(c, org, &id, graph_scope)? {
-                seen.insert(id);
-                facts.push(json!({ "fact": f, "citation": format!("{kind}:{origin}") }));
+            let fact = ua_graph::facts::visible_live_fact(c, org, &id, graph_scope)?;
+            last = id;
+            if let Some(f) = fact {
+                if count == MAX_FACTS_COUNTED {
+                    return Ok(false);
+                }
+                count += 1;
+                if facts.len() < q.limit {
+                    facts.push(json!({ "fact": f, "citation": format!("{kind}:{origin}") }));
+                }
             }
-        }
-        let count = facts.len();
-        facts.truncate(q.limit);
-        out["facts"] = json!({ "total": count, "truncated": count > facts.len(), "items": facts });
+            Ok(true)
+        })?;
+        out["facts"] = json!({ "total": count, "truncated": !all || count > facts.len(), "items": facts });
     }
     let hidden: Vec<&str> =
         [("notes", may.notes), ("facts", may.facts), ("runs", may.runs), ("approvals", may.approvals)]

@@ -295,8 +295,10 @@ a symbol.
    blocks or undoes closing the task; it is recorded and can be retried.
 
 A matched merge is first queued, in a transaction of its own before the task is
-closed, and recorded in the background. `commit_unavailable` and `forge_error`
-are tried up to three times, on later merges and polls. Every other reason
+closed, and recorded in the background. `commit_unavailable`, `forge_error`
+and `write_failed` are tried up to three times, on later merges and polls. A
+merge that fails never holds up the ones behind it, nor one organization's
+merges another's. Every other reason
 (`merge_too_large`, `graph_quota`, `repo_unbound`, `no_parent`) waits for
 `coordination_manage(action="code_links_retry")`.
 
@@ -349,7 +351,9 @@ from diff hunks).
 | Symbols per merge | 250 | The whole merge is recorded as file links, `granularity: "file"` |
 | Files per merge | 500 | Nothing is linked; recorded as skipped (`merge_too_large`) |
 | Bytes parsed per file | The code index's file limit | That file is linked as a whole |
-| Tasks and notes per answer | 20 each | Cut, with the total and `truncated` stated |
+| Live `changes` edges per task | Half of `graph_max_live_edges_per_node` | The whole merge is skipped (`graph_quota`), so a dependency, goal link or source can still be added to the task |
+| Tasks, notes and facts per answer | 20 each | Cut, with the total and `truncated` stated |
+| Facts counted, and rows read to find them | 500 and 5,000 | The total is a lower bound and `truncated` is set, also when only facts the caller cannot see lie past the row bound |
 
 At about 43 symbols a merge, 1,000 merges add about 43,000 edges, 2% of the
 default organization edge cap. The existing node, edge and per-node caps apply;

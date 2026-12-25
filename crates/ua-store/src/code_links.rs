@@ -118,6 +118,18 @@ pub fn merge_records(conn: &Connection, org: &str, task_id: Option<i64>) -> UaRe
     Ok(order.into_iter().filter_map(|k| by_key.remove(&k)).collect())
 }
 
+/// When `org`'s first merge was recorded: the date its history starts.
+pub fn recording_since(conn: &Connection, org: &str) -> UaResult<Option<String>> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .prepare_cached(
+            "SELECT created_at FROM event_log \
+             WHERE org_id = ?1 AND channel = 'agent.code.changes_recorded' ORDER BY seq LIMIT 1",
+        )?
+        .query_row([org], |r| r.get(0))
+        .optional()?)
+}
+
 /// Whether task `task_id` still exists in `org`, and the repository its
 /// project is bound to.
 pub fn task_repo(conn: &Connection, org: &str, task_id: i64) -> UaResult<(bool, Option<String>)> {
@@ -328,15 +340,20 @@ pub fn approvals_for_tasks(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Fact ids (edge or literal) with an open source whose episode was derived
-/// from one of `origins`, given as `(node kind, external id)`. Visibility is
-/// the caller's to apply, fact by fact, before it counts or limits.
+/// Hands `each` the facts (edge or literal) with an open source whose episode
+/// was derived from one of `origins`, given as `(node kind, external id)`, as
+/// `(fact id, origin kind, origin id)` in fact order. Visibility is the
+/// caller's to apply, fact by fact, before it counts or limits.
+///
+/// Returns whether every row was seen: `false` once `each` returns `false` or
+/// `max_rows` rows were read with more behind them.
 pub fn facts_derived_from(
     conn: &Connection,
     org: &str,
     origins: &[(&str, String)],
-    limit: usize,
-) -> UaResult<Vec<(String, String, String)>> {
+    max_rows: usize,
+    mut each: impl FnMut(String, String, String) -> UaResult<bool>,
+) -> UaResult<bool> {
     let keys: Vec<String> = origins.iter().map(|(k, id)| format!("{k}:{id}")).collect();
     let mut stmt = conn.prepare_cached(
         "SELECT DISTINCT COALESCE(s.edge_id, s.literal_id), o.kind, o.external_id \
@@ -348,13 +365,18 @@ pub fn facts_derived_from(
            AND o.kind IN ('task', 'memory_note') \
            AND o.external_id IN (SELECT substr(value, instr(value, ':') + 1) FROM json_each(?2)) \
            AND (o.kind || ':' || o.external_id) IN (SELECT value FROM json_each(?2)) \
-         ORDER BY 1 LIMIT ?3",
+         ORDER BY 1, 2, 3 LIMIT ?3",
     )?;
-    let rows = stmt.query_map(
-        params![org, serde_json::to_string(&keys)?, i64::try_from(limit).unwrap_or(i64::MAX)],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let limit = i64::try_from(max_rows.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut rows = stmt.query(params![org, serde_json::to_string(&keys)?, limit])?;
+    let mut read = 0;
+    while let Some(r) = rows.next()? {
+        if read == max_rows || !each(r.get(0)?, r.get(1)?, r.get(2)?)? {
+            return Ok(false);
+        }
+        read += 1;
+    }
+    Ok(true)
 }
 
 /// The goal each of `task_ids` serves, as `(task id, goal id, goal title)`.

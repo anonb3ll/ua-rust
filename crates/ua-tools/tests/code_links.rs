@@ -379,6 +379,46 @@ async fn a_full_graph_skips_the_whole_merge() {
 }
 
 #[tokio::test]
+async fn full_code_links_leave_room_for_a_dependency() {
+    let h = H::with(|c| c.graph_max_live_edges_per_node = 4).await;
+    let (t, other) = (h.task(DEFAULT_ORG, "umbrella").await, h.task(DEFAULT_ORG, "blocker").await);
+    let first = h.repo.commit(&[("src/a.rs", Some("pub fn a() {}\npub fn b() {}\n"))]);
+    let second = h.repo.commit(&[("src/b.rs", Some("pub fn c() {}\npub fn d() {}\n"))]);
+    assert_eq!(h.record(DEFAULT_ORG, t, &first).await["links"], 2);
+    // Code links stop at half the allowance; the merge past it is skipped whole.
+    assert_eq!(h.record(DEFAULT_ORG, t, &second).await["reason"], "graph_quota");
+    assert_eq!(h.links(DEFAULT_ORG), 2);
+    let depends = json!({ "task_id": t, "depends_on_task_id": other });
+    h.ok(&agent(DEFAULT_ORG), "dependency_add", depends).await;
+}
+
+#[tokio::test]
+async fn a_merge_the_database_refuses_does_not_hold_up_the_next() {
+    let h = H::new().await;
+    let t = h.task(DEFAULT_ORG, "refused").await;
+    let bad = h.repo.commit(&[("src/a.rs", Some("pub fn a() {}\n"))]);
+    let good = h.repo.commit(&[("src/b.rs", Some("pub fn b() {}\n"))]);
+    let run = |sql: String| h.hub.db().write(move |tx| Ok(tx.execute_batch(&sql)?)).unwrap();
+    run(format!(
+        "CREATE TRIGGER refuse BEFORE INSERT ON graph_edges WHEN NEW.assertion_scope = 'commit:{bad}'
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+    ));
+    h.queue(DEFAULT_ORG, t, &bad);
+    h.queue(DEFAULT_ORG, t, &good);
+    let out = record_pending(&h.hub, DEFAULT_ORG, None).await.unwrap();
+    let said: Vec<_> =
+        out["merges"].as_array().unwrap().iter().map(|m| (&m["outcome"], &m["reason"])).collect();
+    assert_eq!(said, [(&json!("skipped"), &json!("write_failed")), (&json!("recorded"), &Value::Null)]);
+
+    run("DROP TRIGGER refuse;".into());
+    let out = record_pending(&h.hub, DEFAULT_ORG, None).await.unwrap();
+    assert_eq!(
+        (&out["merges"][0]["commit"], &out["merges"][0]["outcome"]),
+        (&json!(bad), &json!("recorded"))
+    );
+}
+
+#[tokio::test]
 async fn a_withdrawn_match_stays_withdrawn() {
     let h = H::new().await;
     h.repo.commit(&[("src/lib.rs", Some(BEFORE))]);
@@ -508,6 +548,68 @@ async fn notes_are_found_by_name_and_a_private_one_changes_nothing_for_others() 
     h.ok(&human(), "memory_save", private).await;
     assert_eq!(h.history(&other, ask.clone()).await, before);
     assert_eq!(h.history(&human(), ask).await["notes"]["total"], 3);
+}
+
+#[tokio::test]
+async fn facts_the_caller_cannot_see_take_no_place_from_those_they_can() {
+    let h = H::new().await;
+    h.repo.commit(&[("src/lib.rs", Some(BEFORE))]);
+    let merge = h.repo.commit(&[("src/lib.rs", Some(AFTER))]);
+    let t = h.task(DEFAULT_ORG, "stated").await;
+    h.record(DEFAULT_ORG, t, &merge).await;
+    let content = "---\nclass: Service\ntitle: Gateway\ndepends_on_service:\n  - Postgres\n  - Redis\n---\n\n\
+                   `change()` decides the backend.\n";
+    let note = h.ok(&human(), "memory_save", json!({ "title": "Gateway", "content": content })).await;
+    let ingest = json!({ "source": "memory", "source_ids": [note["id"]] });
+    let episode = h.ok(&human(), "kg_ingest", ingest).await["results"][0]["episode_id"].clone();
+    let episode = episode.as_str().unwrap().to_string();
+
+    let who = agent(DEFAULT_ORG);
+    let ask = json!({ "symbol": "change" });
+    let before = h.history(&who, ask.clone()).await["facts"].clone();
+    assert_eq!((&before["total"], &before["truncated"]), (&json!(2), &json!(false)), "{before}");
+
+    // Facts about another person's private entity, all read before the two above.
+    let hide = |from: i64, to: i64| {
+        let episode = episode.clone();
+        h.hub
+            .db()
+            .write(move |tx| {
+                let at = "2026-01-01T00:00:00+00:00";
+                tx.execute(
+                    "INSERT INTO graph_nodes (id, org_id, kind, external_id, visibility, owner_type, owner_id,
+                         asserted_by, asserted_by_kind, source_kind, source_ref, created_at, updated_at, class_id)
+                     VALUES ('hidden', 'default', 'entity', 'Service:hidden', 'private', 'agent', 'builder-9',
+                         'builder-9', 'agent', 'tool', 'test', ?1, ?1, 'Service') ON CONFLICT (id) DO NOTHING",
+                    [at],
+                )?;
+                for i in from..to {
+                    let id = format!("0-{i:05}");
+                    tx.execute(
+                        "INSERT INTO kg_literals (id, org_id, node_id, predicate_id, value_json, valid_from, confidence,
+                             state, asserted_by, asserted_by_kind, source_kind, source_ref, created_at, updated_at)
+                         VALUES (?1, 'default', 'hidden', 'diagram_url', '\"x\"', ?2, 1.0,
+                             'active', 'builder-9', 'agent', 'tool', 'test', ?2, ?2)",
+                        [id.as_str(), at],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO graph_edge_sources (id, org_id, literal_id, episode_id, extractor,
+                             extractor_version, confidence, created_at)
+                         VALUES (?1, 'default', ?1, ?2, 'structural', '1', 1.0, ?3)",
+                        [id.as_str(), &episode, at],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    };
+    hide(0, 600);
+    assert_eq!(h.history(&who, ask.clone()).await["facts"], before);
+
+    // Past the row bound the answer says it is incomplete.
+    hide(600, 5000);
+    let got = h.history(&who, ask).await["facts"].clone();
+    assert_eq!((&got["total"], &got["truncated"]), (&json!(0), &json!(true)), "{got}");
 }
 
 #[tokio::test]

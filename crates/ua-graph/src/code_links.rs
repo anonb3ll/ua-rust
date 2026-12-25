@@ -109,6 +109,15 @@ pub struct Caps {
     pub max_live_edges_per_node: u64,
 }
 
+impl Caps {
+    /// Most live `changes` edges one task may hold: half its edge allowance.
+    /// The rest stays free for what people write on a task (dependencies, its
+    /// goal, sources), which a background recorder must never crowd out.
+    fn max_changes_per_task(&self) -> u64 {
+        self.max_live_edges_per_node.div_ceil(2)
+    }
+}
+
 /// What [`record_changes`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -231,9 +240,12 @@ pub fn record_changes(tx: &mut WriteTx<'_>, set: &ChangeSet, caps: Caps) -> UaRe
         targets.push((id, change));
     }
     let new_nodes = new_symbols.len() + usize::from(task_node.is_none());
-    let task_edges = match &task_node {
-        Some(row) => tx.count_node_live_edges_capped(org, &row.id, cap(caps.max_live_edges_per_node))?,
-        None => 0,
+    let (task_edges, task_changes) = match &task_node {
+        Some(row) => (
+            tx.count_node_live_edges_capped(org, &row.id, cap(caps.max_live_edges_per_node))?,
+            store::live_change_edges(tx, org, set.task_id, None)?.len(),
+        ),
+        None => (0, 0),
     };
     if over(
         usize::try_from(tx.count_org_nodes(org)?).unwrap_or(usize::MAX),
@@ -244,6 +256,7 @@ pub fn record_changes(tx: &mut WriteTx<'_>, set: &ChangeSet, caps: Caps) -> UaRe
         targets.len(),
         caps.max_edges_per_org,
     ) || over(task_edges, targets.len(), caps.max_live_edges_per_node)
+        || over(task_changes, targets.len(), caps.max_changes_per_task())
     {
         return Ok(Outcome::Quota);
     }
