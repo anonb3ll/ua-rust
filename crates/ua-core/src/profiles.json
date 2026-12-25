@@ -162,6 +162,7 @@
   "event_log_query",
   "event_log_verify",
   "format_render",
+  "fs_call_graph",
   "fs_index_status",
   "fs_list",
   "fs_list_symbols",

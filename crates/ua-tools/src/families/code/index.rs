@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use ua_core::safety::{DEPENDENCY_DIRS, HOOK_DIRS, readable_entry, resolve_in_root};
 use ua_core::{UaError, UaResult};
+use ua_store::code_calls::{CallFile, current_files, replace_files};
 use ua_store::code_symbols::{
     FileRow, IndexedFile, ReferenceRow, ReplaceSymbolsParams, SymbolRow, index_status as store_index_status,
     indexed_sha256, load_file_records, load_known_code_files,
@@ -19,9 +20,10 @@ use ua_store::code_symbols::{
 };
 use ua_store::{EventInput, ledger};
 
+use super::calls::EXTRACTOR_VERSION;
 use super::lang::{
     Lang, ParseFailure, SUPPORTED_LANGUAGES, function_keyword, module_prefix, parse_indexed,
-    qualified_symbol_name,
+    parse_with_calls, qualified_symbol_name,
 };
 use crate::families::workspace::beneath::{self, Kind};
 use crate::families::workspace::{ReadRefusal, Sandbox, read_regular, sandbox_default_only};
@@ -46,8 +48,8 @@ pub(super) const INDEX_FILE_MAX_BYTES: u64 = 1024 * 1024;
 pub(super) const INDEX_MAX_FILES: usize = 20_000;
 const SEARCH_LIMIT: i64 = 100;
 /// Evidence tier of a row matched by name in a syntax tree. Resolved tiers
-/// (`scoped`, `compiler`) are named in docs/code-intelligence.md and are not
-/// produced yet.
+/// (`scoped` in `call_graph`, `compiler`) are named in
+/// docs/code-intelligence.md.
 const EVIDENCE_SYNTACTIC: &str = "syntactic";
 const SEMANTIC_NOTE: &str = "semantic symbol search is not available in this build (no symbol embeddings); \
                              these results are a lexical name match";
@@ -143,6 +145,7 @@ struct Scan {
     files: Vec<IndexedFile>,
     unchanged: usize,
     removed: Vec<String>,
+    calls: Vec<CallFile>,
     failures: BTreeMap<&'static str, usize>,
     failed_files: Vec<String>,
     skipped_large: usize,
@@ -172,6 +175,7 @@ fn scan(
     force: bool,
     records: &HashMap<String, ua_store::code_symbols::StoredFile>,
     known: &HashSet<String>,
+    with_calls: &HashMap<String, String>,
     recorded_at: &str,
 ) -> UaResult<Scan> {
     let roots = std::slice::from_ref(&sb.root);
@@ -184,6 +188,7 @@ fn scan(
         files: Vec::new(),
         unchanged: 0,
         removed: Vec::new(),
+        calls: Vec::new(),
         failures: BTreeMap::new(),
         failed_files: Vec::new(),
         skipped_large: 0,
@@ -229,13 +234,14 @@ fn scan(
             && rec.language == lang.name()
             && rec.size == meta.len as i64
             && rec.content_sha256 == sha256
+            && with_calls.get(&rel) == Some(&sha256)
         {
             scan.unchanged += 1;
             seen.insert(rel);
             continue;
         }
         let text = String::from_utf8_lossy(&bytes);
-        let parsed = match parse_indexed(lang, &text) {
+        let (parsed, calls) = match parse_with_calls(lang, &rel, &text) {
             Ok(parsed) => parsed,
             Err(f) => {
                 // Keep the file in `seen`: a parse failure must not look like a
@@ -281,6 +287,15 @@ fn scan(
                 column_no: r.column as i64,
             })
             .collect();
+        scan.calls.push(CallFile {
+            file_path: rel.clone(),
+            language: lang.name().to_string(),
+            content_sha256: sha256.clone(),
+            extractor_version: EXTRACTOR_VERSION,
+            truncated: calls.truncated,
+            sites: calls.sites,
+            imports: calls.imports,
+        });
         let file = FileRow {
             file_path: rel.clone(),
             language: lang.name().to_string(),
@@ -332,18 +347,20 @@ pub(super) async fn index(ctx: &ToolCtx, path: String, force: bool) -> UaResult<
     let prefix = rel_slash(&sb.root, &target);
     let org = ctx.caller.org_id.clone();
     let (ws_load, prefix_load, org_load) = (ws.clone(), prefix.clone(), org.clone());
-    let (records, known) = ctx
+    let (records, known, with_calls) = ctx
         .hub
         .db()
         .read_async(move |c| {
             let records = load_file_records(c, &org_load, &ws_load, &prefix_load)?;
             let known = load_known_code_files(c, &org_load, &ws_load, &prefix_load)?;
-            Ok((records, known))
+            let with_calls = current_files(c, &org_load, &ws_load, &prefix_load, EXTRACTOR_VERSION)?;
+            Ok((records, known, with_calls))
         })
         .await?;
     let recorded_at = ctx.hub.cfg().clock.now();
     let (sb2, path2, recorded_at_scan) = (sb.clone(), path.clone(), recorded_at.clone());
-    let mut scan = blocking(move || scan(&sb2, &path2, force, &records, &known, &recorded_at_scan)).await?;
+    let mut scan =
+        blocking(move || scan(&sb2, &path2, force, &records, &known, &with_calls, &recorded_at_scan)).await?;
 
     let count =
         |t: &str| scan.files.iter().flat_map(|f| f.symbols.iter()).filter(|s| s.symbol_type == t).count();
@@ -368,7 +385,8 @@ pub(super) async fn index(ctx: &ToolCtx, path: String, force: bool) -> UaResult<
     let (ws2, prefix_prefix, shown2) = (ws.clone(), scan.prefix.clone(), shown_path.clone());
     let files = std::mem::take(&mut scan.files);
     let removed = std::mem::take(&mut scan.removed);
-    let outcome = ctx
+    let calls = std::mem::take(&mut scan.calls);
+    let (outcome, calls_written) = ctx
         .hub
         .db()
         .write_async(move |tx| {
@@ -387,6 +405,7 @@ pub(super) async fn index(ctx: &ToolCtx, path: String, force: bool) -> UaResult<
                 &files,
                 &removed,
             )?;
+            let calls_written = replace_files(tx, &org, &ws2, &calls, &removed)?;
             // ORG-EVENT-DEFAULT: the rows are the caller's organization's. The
             // event names DEFAULT_ORG, which is that organization for every
             // caller until memberships exist (the org_guard test holds every
@@ -396,7 +415,7 @@ pub(super) async fn index(ctx: &ToolCtx, path: String, force: bool) -> UaResult<
                 tx,
                 EventInput::new(ua_core::DEFAULT_ORG, "agent.code.indexed", event).by(by_event),
             )?;
-            Ok(outcome)
+            Ok((outcome, calls_written))
         })
         .await?;
 
@@ -406,6 +425,7 @@ pub(super) async fn index(ctx: &ToolCtx, path: String, force: bool) -> UaResult<
         "files_indexed": outcome.files_written,
         "symbols_indexed": outcome.written,
         "references_indexed": outcome.references_written,
+        "calls_indexed": calls_written,
         "files_unchanged": files_unchanged,
         "files_removed": outcome.files_removed,
         "classes": classes,
@@ -593,7 +613,7 @@ fn index_status(conn: &Connection, org: &str, ws: &str, prefix: &str) -> UaResul
 
 /// Files among `indexed` whose bytes no longer hash to what was indexed. A
 /// file that is gone, or cannot be read beneath the root, counts as changed.
-fn changed_files(sb: &Sandbox, indexed: &[(String, Option<String>)]) -> Vec<String> {
+pub(super) fn changed_files(sb: &Sandbox, indexed: &[(String, Option<String>)]) -> Vec<String> {
     indexed
         .iter()
         .filter(|(rel, sha)| {
@@ -927,10 +947,10 @@ pub fn register(r: &mut Registry) {
              in). Skips VCS, dependency and build directories, gitignored paths and files over 1 MB. \
              Changed files are reparsed and replaced individually using per-file content hashes; \
              unchanged files and deleted-file cleanup are reported. Adds qualified names and bounded \
-             syntactic reference candidates (guarded by the sync fail-safe: refuses if >10 symbols \
+             syntactic reference candidates and call sites for fs_call_graph (guarded by the sync fail-safe: refuses if >10 symbols \
              and >75% of the indexed scope's current symbols would be removed unless force=true). \
              Returns {workspace, path, files_indexed, symbols_indexed, references_indexed, \
-             files_unchanged, files_removed, classes, functions, methods, languages, degraded, \
+             calls_indexed, files_unchanged, files_removed, classes, functions, methods, languages, degraded, \
              [warning], [failsafe_overridden], [override_event_ulid]}.",
             |ctx: ToolCtx, a: IndexArgs| async move { index(&ctx, a.path, a.force).await },
         )

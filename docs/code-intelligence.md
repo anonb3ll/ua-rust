@@ -180,13 +180,13 @@ Graft); no code is copied.
 
 | Strength seen elsewhere | Here |
 |---|---|
-| Evidence tier on every edge; empty answers that admit extraction gaps | Adopted. Rows have it now (CG0); call answers get it in CG1 |
-| Callers, callees and bounded call paths | Adopt (CG1) |
+| Evidence tier on every edge; empty answers that admit extraction gaps | Adopted (CG0, CG1) |
+| Callers, callees and bounded call paths | Adopted (CG1) |
 | Diff to affected symbols, callers and tests | Adopt (CG2) |
 | Index that follows the working tree, and overlays for parallel worktrees | Adopt (CG3) |
 | Notes and decisions attached to symbols | Adopt and extend to tasks, runs, deliverables and facts (CG4) |
 | Compact, token-budgeted answers with a cursor | Adopt (CG5) |
-| Published accuracy and cost numbers | Adopt as a gate (CG6), not as marketing |
+| Published accuracy and cost numbers | Adopted as a gate (CG6), not as marketing |
 | Cross-repository contracts (HTTP routes, topics, env vars) | Adopt later (CG7) |
 | Compiler-verified edges | Node only, through the language-server layer |
 | Search by meaning | The semantic layer |
@@ -200,8 +200,8 @@ Graft); no code is copied.
 | Tier | Meaning | Produced by |
 |---|---|---|
 | `compiler` | A language server resolved it | Language-server layer (planned) |
-| `scoped` | One declaration fits the call's qualifier, receiver, import or file scope | CG1 |
-| `syntactic` | The name matches in a syntax tree and nothing more is known | Today |
+| `scoped` | One declaration fits the call's qualifier, receiver, import or file scope | `fs_call_graph` |
+| `syntactic` | The name matches in a syntax tree and nothing more is known | `fs_reference_candidates`, `fs_call_graph` |
 
 A caller may ask for a minimum tier. An answer that leaves rows out because of
 a tier, a limit or a test filter always returns how many it left out. Callers
@@ -226,6 +226,24 @@ Two stores, split by what the rows are:
    visibility join, provenance, time axes and traversal bounds apply unchanged.
    The new kinds need a ruling in [graph.md](graph.md) before CG4.
 
+### What a call answer covers
+
+- A call is `scoped` when a typed receiver, a path, an import or the file
+  leaves exactly one declaration. The receiver's type has to be stated in the
+  file: a parameter, an annotation, a constructor call or `self`. A result
+  type is not followed across files, so such a call stays `syntactic`.
+- Calls resolved to another declaration, names below `min_evidence`, test
+  callers left out and rows over the limit are counted in `omitted`.
+- Only `scoped` calls are followed past the first step. One answer expands at
+  most 2,000 declarations and reads at most 20,000 call sites per name; a cut
+  is named in `degraded_reasons`.
+- `changed_files` covers the files an answer read from. A new caller in a file
+  not indexed since is not seen until `fs_index_symbols` runs (CG3). A file
+  over the 1 MiB read cap counts as changed.
+- An index from before CG1 has no call rows. Answers say so
+  (`files_without_calls`), and the next `fs_index_symbols` reads those files
+  again.
+
 ### Slices
 
 Each slice is one PR with registry tests, a fixture in all five languages and
@@ -234,12 +252,12 @@ the read-only audit entry for a new tool.
 | Slice | Status | Scope | Depends on |
 |---|---|---|---|
 | **CG0** | Implemented | `fs_reference_candidates` says how sure it is: evidence tier, `absence`, index facts, changed files, counts. | none |
-| **CG1** | Planned | Call-site rows (schema `code.v3`), `scoped` resolution at read time, `fs_call_graph` (callers, callees, bounded path, `min_evidence`, counts left out). | CG0 |
+| **CG1** | Implemented | Call-site rows (schema `code.v3`), `scoped` resolution at read time, `fs_call_graph` (callers, callees, bounded path, `min_evidence`, counts left out). | CG0 |
 | **CG2** | Planned | `fs_change_impact`: a diff or file list in; changed symbols, callers by distance, tests that reach them, and what could not be resolved out. | CG1 |
 | **CG3** | Planned | Freshness: cheap check of the working tree before an answer, bounded re-index of changed files, and an overlay so a worktree stores only its differences from the base. | CG1 |
 | **CG4** | Planned | `code_symbol` nodes and links to work and knowledge: which task, run or decision last changed this, which memory notes and facts are about it. Context pack gains a code section. | CG1, `graph.md` ruling |
 | **CG5** | Planned | Token budget, cursor and compact text form shared by the code tools. | CG1 |
-| **CG6** | Planned | `ua code bench`: caller recall and precision on a labelled fixture, index time and size, answer tokens against a text-search baseline. Lands with CG1's fixture and gates CG2 on. | CG1 |
+| **CG6** | Implemented | `ua code bench` ([evals/code-bench.md](evals/code-bench.md)): caller recall and precision on a labelled fixture, index time and size, answer tokens against a text-search baseline. Gates CG2 on. | CG1 |
 | **CG7** | Planned | Cross-repository contracts inside one organization: routes, topics and environment names, matched provider to consumer. | CG1, CG4 |
 
 ### Done means
@@ -264,7 +282,8 @@ the read-only audit entry for a new tool.
 | `fs_query_ast` | read-only | syntax | implemented |
 | `fs_index_status` | read-only | index | implemented (v2) |
 | `fs_reference_candidates` | read-only | index | implemented (v2; syntactic candidates with stated limits) |
-| `fs_call_graph`, `fs_change_impact` | read-only | index | planned (code graph CG1, CG2) |
+| `fs_call_graph` | read-only | index | implemented (code graph CG1) |
+| `fs_change_impact` | read-only | index | planned (code graph CG2) |
 | `fs_definition`, `fs_references`, `fs_implementations` | read-only | language server | planned |
 | `fs_symbol_info`, `fs_diagnostics` | read-only | language server | planned |
 | `fs_semantic_code_search` | read-only | embeddings | planned |

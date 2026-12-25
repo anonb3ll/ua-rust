@@ -1,5 +1,6 @@
 //! Code family: symbol indexing and repository maps (`fs_*_symbols`,
-//! `fs_repo_map`, `fs_index_status`, `fs_reference_candidates`), structural
+//! `fs_repo_map`, `fs_index_status`, `fs_reference_candidates`), the call graph
+//! (`fs_call_graph`), structural
 //! source queries (`fs_query_ast`), `read_image`, `format_render`,
 //! `detect_dev_servers`, `python_lint_and_format` and the offline docset tools
 //! (`dash_*`).
@@ -8,6 +9,10 @@
 //! structural queries and images stay inside the workspace root;
 //! `detect_dev_servers` may also read an absolute path inside a read root.
 
+#[cfg(feature = "code-intel")]
+mod call_graph;
+#[cfg(feature = "code-intel")]
+mod calls;
 mod dash;
 mod devservers;
 mod format;
@@ -104,6 +109,60 @@ pub const V2_QUALIFIED: Procedure = ua_store::code_symbols::QUALIFIED_NAMES_PART
 pub const V2_TENANT_PART: Procedure =
     ua_store::org::tenant_part("organization.v1.tools.code_v2", &["code_symbol_files", "code_symbol_refs"]);
 
+/// `code.v3.calls`: call sites and import names of the code graph
+/// (`docs/code-intelligence.md`, "Code graph"). Rows hang off a per-file row,
+/// so a repository's hundreds of thousands of sites do not repeat its path.
+/// `org_id NOT NULL` from birth; the triggers follow in [`V3_TENANT_PART`].
+pub const V3_SCHEMA: SchemaPart = SchemaPart {
+    name: "code.v3.calls",
+    sql: "
+CREATE TABLE IF NOT EXISTS code_call_files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    org_id TEXT NOT NULL,
+    workspace TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    language TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL,
+    extractor_version INTEGER NOT NULL,
+    calls_truncated INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (org_id, workspace, file_path)
+);
+CREATE TABLE IF NOT EXISTS code_call_sites (
+    id INTEGER PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    file_id INTEGER NOT NULL,
+    callee_name TEXT NOT NULL,
+    form TEXT NOT NULL CHECK (form IN ('call', 'new', 'macro', 'value')),
+    style TEXT NOT NULL CHECK (style IN ('bare', 'path', 'member')),
+    qualifier TEXT,
+    receiver_type TEXT,
+    caller_name TEXT,
+    caller_line INTEGER,
+    line_no INTEGER NOT NULL,
+    in_test INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_code_call_sites_callee ON code_call_sites(org_id, callee_name);
+CREATE INDEX IF NOT EXISTS idx_code_call_sites_file ON code_call_sites(file_id, caller_line);
+CREATE TABLE IF NOT EXISTS code_import_names (
+    id INTEGER PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    file_id INTEGER NOT NULL,
+    local_name TEXT NOT NULL,
+    module TEXT NOT NULL,
+    name TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_code_import_names_file ON code_import_names(file_id);
+CREATE INDEX IF NOT EXISTS idx_code_import_names_name ON code_import_names(org_id, name);
+",
+};
+
+/// `organization.v1.tools.code_v3`: the generated tenant triggers of
+/// [`V3_SCHEMA`]'s tables. Applied after `code.v3.calls`.
+pub const V3_TENANT_PART: Procedure = ua_store::org::tenant_part(
+    "organization.v1.tools.code_v3",
+    &["code_call_files", "code_call_sites", "code_import_names"],
+);
+
 pub fn schema_parts() -> Vec<SchemaPart> {
     vec![SCHEMA]
 }
@@ -114,6 +173,8 @@ pub fn register(r: &mut Registry) {
     format::register(r);
     #[cfg(feature = "code-intel")]
     index::register(r);
+    #[cfg(feature = "code-intel")]
+    call_graph::register(r);
     #[cfg(feature = "code-intel")]
     query_ast::register(r);
     lint::register(r);
