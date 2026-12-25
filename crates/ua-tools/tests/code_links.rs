@@ -2,6 +2,8 @@
 //! (`docs/graph.md`, "Code symbols"): recording from a real local repository
 //! and from a mock forge, each bound, withdrawal, tenancy, and the
 //! `fs_symbol_history` answer. Nothing here reaches the real GitHub.
+//! Without the parser every file is linked whole, so these need `code-intel`.
+#![cfg(feature = "code-intel")]
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

@@ -5,7 +5,7 @@
 //! Nothing here writes. Every failure is a reason code the recorder stores.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -121,7 +121,7 @@ fn file_link(f: &FileChange, whole_file: bool) -> SymbolChange {
 
 #[cfg(feature = "code-intel")]
 fn language(path: &str) -> Option<&'static str> {
-    crate::families::code::lang::Lang::from_path(Path::new(path)).map(|l| l.name())
+    crate::families::code::lang::Lang::from_path(std::path::Path::new(path)).map(|l| l.name())
 }
 
 #[cfg(not(feature = "code-intel"))]
@@ -147,6 +147,7 @@ struct Declaration {
 
 /// Lines without trailing space, blank lines dropped: moving code down a line
 /// is not a change to it.
+#[cfg(feature = "code-intel")]
 fn significant(text: &str) -> String {
     text.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n")
 }
@@ -160,7 +161,7 @@ fn declared(path: &str, side: &Side) -> Option<Declared> {
         Side::Opaque => return None,
         Side::Text(t) => t,
     };
-    let mut found = spanned_symbols(Lang::from_path(Path::new(path))?, path, text).ok()?;
+    let mut found = spanned_symbols(Lang::from_path(std::path::Path::new(path))?, path, text).ok()?;
     if found.iter().any(|s| s.qualified_name.len() > MAX_NAME_BYTES) {
         return None;
     }
