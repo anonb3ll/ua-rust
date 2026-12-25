@@ -62,14 +62,51 @@ pub(crate) fn ensure_dir_private(path: &Path) -> anyhow::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| format!("inspecting directory {}", path.display())),
     }
-    fs::create_dir_all(path).with_context(|| format!("creating directory {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("setting 0700 permissions on {}", path.display()))?;
-    }
+    // Missing parents are created 0700 too, not left to the umask.
+    ua_store::private_fs::create_private_dir_all(path)
+        .with_context(|| format!("creating directory {} (mode 0700)", path.display()))?;
     Ok(())
+}
+
+/// What [`tighten_hub_permissions`] changed and what it could not change.
+#[derive(Debug, Default)]
+pub(crate) struct Tightening {
+    pub changed: Vec<ua_store::private_fs::Tightened>,
+    pub failed: Vec<String>,
+}
+
+/// Remove group and other access from the hub home directory, the config
+/// file and the database with its SQLite side files, where any of them is
+/// wider than owner-only (the config only when it lives in the home). A home
+/// created by an older build, or under a lax umask, is `0755` with a `0644`
+/// database; this brings it to `0700` and `0600`. Owner bits are kept. Best effort: a path another account owns is
+/// reported in `failed`, never fatal. The home is left alone when it is the
+/// account's own home directory or `/`, where a `0700` would surprise.
+pub(crate) fn tighten_hub_permissions(home: &Path, config: &Path, db: &Path) -> Tightening {
+    let mut out = Tightening::default();
+    let mut try_one = |path: &Path| match ua_store::private_fs::tighten_private(path) {
+        Ok(Some(t)) => out.changed.push(t),
+        Ok(None) => {}
+        Err(e) => out.failed.push(format!("{}: {e}", path.display())),
+    };
+    let account_home = std::env::var_os("HOME").map(PathBuf::from);
+    let same = |a: &Path, b: &Path| match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    let is_account_home = account_home.as_deref().is_some_and(|h| same(home, h));
+    if !is_account_home && !same(home, Path::new("/")) {
+        try_one(home);
+    }
+    // A config outside the home (`--config`, `UA_CONFIG`) may be shared and
+    // owned by another account on purpose: `ua doctor` reports it instead.
+    if config.starts_with(home) {
+        try_one(config);
+    }
+    for f in ua_store::private_fs::database_files(db) {
+        try_one(&f);
+    }
+    out
 }
 
 pub(crate) fn set_owner_only_file(path: &Path) -> anyhow::Result<()> {
