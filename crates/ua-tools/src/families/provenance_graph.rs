@@ -13,10 +13,14 @@
 //!   never fabricated.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
+use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use ua_core::{Caller, UaResult};
+use ua_core::{Caller, UaError, UaResult};
 use ua_store::approvals::{HumanResolverClass, approved_task_ids_for_resolver, classify_human_resolver};
 
 use crate::Hub;
@@ -38,6 +42,56 @@ pub const HUMAN_QUERY_TASK_CAP: usize = 2000;
 
 /// Hard ceiling on distinct task IDs accepted by `query=by_release`.
 pub const RELEASE_MAX_TASK_IDS: usize = 100;
+
+/// Default wall-clock deadline for one `GET /api/platform/provenance-graph` read.
+pub const PROVENANCE_GRAPH_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Reason code returned when a provenance graph read is interrupted at its
+/// wall-clock deadline (matches `ua_store::graph::DEADLINE_REASON_CODE`).
+pub const DEADLINE_REASON_CODE: &str = "query_deadline_exceeded";
+
+fn deadline_error() -> UaError {
+    UaError::invalid_code(DEADLINE_REASON_CODE, "provenance graph query exceeded wall-clock deadline")
+}
+
+/// Run `f` under a SQLite `progress_handler` wired to `deadline`, always
+/// clearing the handler on return, error, or panic so pooled read connections
+/// never retain a stale hook.
+fn run_with_read_deadline<T>(
+    conn: &mut Connection,
+    deadline: Instant,
+    f: impl FnOnce(&Connection, &AtomicBool) -> UaResult<T>,
+) -> UaResult<T> {
+    if Instant::now() >= deadline {
+        return Err(deadline_error());
+    }
+    let tripped = Arc::new(AtomicBool::new(false));
+    let tripped_cb = Arc::clone(&tripped);
+    conn.progress_handler(
+        2_000,
+        Some(move || {
+            if Instant::now() >= deadline {
+                tripped_cb.store(true, Ordering::Release);
+                true
+            } else {
+                false
+            }
+        }),
+    )?;
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(conn, &tripped)));
+    let _ = conn.progress_handler(0, None::<fn() -> bool>);
+    match res {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(e)) => {
+            if tripped.load(Ordering::Acquire) {
+                Err(deadline_error())
+            } else {
+                Err(e)
+            }
+        }
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
 
 /// Declared node kinds (`model` and `release` are reserved and never emitted).
 pub const NODE_KINDS: [&str; 9] =
@@ -432,14 +486,20 @@ where
 }
 
 /// Execute a validated [`ProvenanceQuery`] over the caller's organization's
-/// evidence report on one read-only SQLite connection, returning both the graph
-/// payload and the number of ledger chain verifications performed (always 1).
+/// evidence report on one read-only SQLite connection under an explicit
+/// wall-clock `timeout`, returning both the graph payload and the number of
+/// ledger chain verifications performed (always 1).
 #[doc(hidden)]
-pub async fn query_provenance_graph_with_verify_count(
+pub async fn query_provenance_graph_with_deadline(
     hub: &Hub,
     caller: &Caller,
     query: ProvenanceQuery,
+    timeout: Duration,
 ) -> UaResult<(Value, usize)> {
+    if timeout.is_zero() {
+        return Err(deadline_error());
+    }
+    let deadline = Instant::now() + timeout;
     let org = caller.org_id.clone();
     let label = caller.label.clone();
     let verified_caller = ua_org::authz::agent(caller) || ua_org::authz::human(caller);
@@ -448,137 +508,158 @@ pub async fn query_provenance_graph_with_verify_count(
         ua_org::authz::person_labels(hub.cfg()).map(str::to_string).collect();
 
     hub.db()
-        .read_async(move |c| {
-            let mut verify_count = 0usize;
-            let mut class_cache: BTreeMap<String, HumanResolverClass> = BTreeMap::new();
-            let classify = |who: &str| -> UaResult<HumanResolverClass> {
-                if let Some(&cached) = class_cache.get(who) {
-                    return Ok(cached);
-                }
-                let class = classify_human_resolver(c, &org, who, &configured_humans)?;
-                class_cache.insert(who.to_string(), class);
-                Ok(class)
-            };
+        .read_mut_async(move |c| {
+            run_with_read_deadline(c, deadline, |c, tripped| {
+                let mut verify_count = 0usize;
+                let mut class_cache: BTreeMap<String, HumanResolverClass> = BTreeMap::new();
+                let classify = |who: &str| -> UaResult<HumanResolverClass> {
+                    if Instant::now() >= deadline {
+                        tripped.store(true, Ordering::Release);
+                        return Err(deadline_error());
+                    }
+                    if let Some(&cached) = class_cache.get(who) {
+                        return Ok(cached);
+                    }
+                    let class = classify_human_resolver(c, &org, who, &configured_humans)?;
+                    class_cache.insert(who.to_string(), class);
+                    Ok(class)
+                };
 
-            let graph = match query {
-                ProvenanceQuery::TaskScope { task_id, project_id, since, until, agent, pr, limit } => {
-                    let applied_limit = limit
-                        .unwrap_or(if project_id.is_some() { MAX_LIMIT } else { DEFAULT_LIMIT })
-                        .clamp(1, MAX_LIMIT);
-                    let args = ReportArgs {
-                        task_id,
-                        project_id,
-                        since: since.clone(),
-                        until: until.clone(),
-                        agent: agent.clone(),
-                        project: None,
-                        pr: pr.clone(),
-                        limit: Some(applied_limit),
-                        item: None,
-                    };
-                    let report = build_report_with_task_ids(
-                        c,
-                        &ReportRequest {
-                            args: &args,
-                            task_ids: None,
-                            org: &org,
-                            caller_label: &label,
-                            verified_caller,
-                            reader: &reader,
-                        },
-                        Some(&mut verify_count),
-                    )?;
-                    let records =
-                        report.get("records").and_then(Value::as_array).cloned().unwrap_or_default();
-                    let truncated = report.get("truncated").and_then(Value::as_bool).unwrap_or(false);
-                    let scope = json!({
-                        "kind": "task_scope",
-                        "task_id": task_id,
-                        "project_id": project_id,
-                        "since": since,
-                        "until": until,
-                        "agent": agent,
-                        "pr": pr,
-                        "limit": applied_limit,
-                        "truncated": truncated,
-                    });
-                    build_graph_from_records(&records, scope, None, classify)?
-                }
-                ProvenanceQuery::ByHuman { human, since, until, limit } => {
-                    let requested_limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-                    let norm_since = since.as_deref().map(|s| normalize_since("since", s)).transpose()?;
-                    let norm_until = until.as_deref().map(|u| normalize_until("until", u)).transpose()?;
-                    let from_approvals = approved_task_ids_for_resolver(
-                        c,
-                        &org,
-                        &human,
-                        norm_since.as_deref(),
-                        norm_until.as_deref(),
-                        HUMAN_QUERY_TASK_CAP,
-                    )?;
-                    let args = ReportArgs { limit: Some(requested_limit), ..ReportArgs::default() };
-                    let report = build_report_with_task_ids(
-                        c,
-                        &ReportRequest {
-                            args: &args,
-                            task_ids: Some(&from_approvals.task_ids),
-                            org: &org,
-                            caller_label: &label,
-                            verified_caller,
-                            reader: &reader,
-                        },
-                        Some(&mut verify_count),
-                    )?;
-                    let records =
-                        report.get("records").and_then(Value::as_array).cloned().unwrap_or_default();
-                    let report_truncated = report.get("truncated").and_then(Value::as_bool).unwrap_or(false);
-                    let truncated = from_approvals.truncated || report_truncated;
-                    let scope = json!({
-                        "kind": "by_human",
-                        "human": human,
-                        "since": since,
-                        "until": until,
-                        "limit": requested_limit,
-                        "truncated": truncated,
-                    });
-                    build_graph_from_records(&records, scope, Some(&human), classify)?
-                }
-                ProvenanceQuery::ByRelease { task_ids } => {
-                    let unique: Vec<i64> =
-                        task_ids.into_iter().collect::<BTreeSet<_>>().into_iter().collect();
-                    let args =
-                        ReportArgs { limit: Some(RELEASE_MAX_TASK_IDS as i64), ..ReportArgs::default() };
-                    let report = build_report_with_task_ids(
-                        c,
-                        &ReportRequest {
-                            args: &args,
-                            task_ids: Some(&unique),
-                            org: &org,
-                            caller_label: &label,
-                            verified_caller,
-                            reader: &reader,
-                        },
-                        Some(&mut verify_count),
-                    )?;
-                    let records =
-                        report.get("records").and_then(Value::as_array).cloned().unwrap_or_default();
-                    let omitted_task_count = unique.len().saturating_sub(records.len());
-                    let scope = json!({
-                        "kind": "by_release",
-                        "task_ids": unique,
-                        "omitted_task_count": omitted_task_count,
-                        "gap": "no release record in ledger",
-                    });
-                    build_graph_from_records(&records, scope, None, classify)?
-                }
-            };
-            Ok((graph, verify_count))
+                let graph = match query {
+                    ProvenanceQuery::TaskScope { task_id, project_id, since, until, agent, pr, limit } => {
+                        let applied_limit = limit
+                            .unwrap_or(if project_id.is_some() { MAX_LIMIT } else { DEFAULT_LIMIT })
+                            .clamp(1, MAX_LIMIT);
+                        let args = ReportArgs {
+                            task_id,
+                            project_id,
+                            since: since.clone(),
+                            until: until.clone(),
+                            agent: agent.clone(),
+                            project: None,
+                            pr: pr.clone(),
+                            limit: Some(applied_limit),
+                            item: None,
+                        };
+                        let report = build_report_with_task_ids(
+                            c,
+                            &ReportRequest {
+                                args: &args,
+                                task_ids: None,
+                                org: &org,
+                                caller_label: &label,
+                                verified_caller,
+                                reader: &reader,
+                            },
+                            Some(&mut verify_count),
+                        )?;
+                        let records =
+                            report.get("records").and_then(Value::as_array).cloned().unwrap_or_default();
+                        let truncated = report.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+                        let scope = json!({
+                            "kind": "task_scope",
+                            "task_id": task_id,
+                            "project_id": project_id,
+                            "since": since,
+                            "until": until,
+                            "agent": agent,
+                            "pr": pr,
+                            "limit": applied_limit,
+                            "truncated": truncated,
+                        });
+                        build_graph_from_records(&records, scope, None, classify)?
+                    }
+                    ProvenanceQuery::ByHuman { human, since, until, limit } => {
+                        let requested_limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+                        let norm_since = since.as_deref().map(|s| normalize_since("since", s)).transpose()?;
+                        let norm_until = until.as_deref().map(|u| normalize_until("until", u)).transpose()?;
+                        let from_approvals = approved_task_ids_for_resolver(
+                            c,
+                            &org,
+                            &human,
+                            norm_since.as_deref(),
+                            norm_until.as_deref(),
+                            HUMAN_QUERY_TASK_CAP,
+                        )?;
+                        let args = ReportArgs { limit: Some(requested_limit), ..ReportArgs::default() };
+                        let report = build_report_with_task_ids(
+                            c,
+                            &ReportRequest {
+                                args: &args,
+                                task_ids: Some(&from_approvals.task_ids),
+                                org: &org,
+                                caller_label: &label,
+                                verified_caller,
+                                reader: &reader,
+                            },
+                            Some(&mut verify_count),
+                        )?;
+                        let records =
+                            report.get("records").and_then(Value::as_array).cloned().unwrap_or_default();
+                        let report_truncated =
+                            report.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+                        let truncated = from_approvals.truncated || report_truncated;
+                        let scope = json!({
+                            "kind": "by_human",
+                            "human": human,
+                            "since": since,
+                            "until": until,
+                            "limit": requested_limit,
+                            "truncated": truncated,
+                        });
+                        build_graph_from_records(&records, scope, Some(&human), classify)?
+                    }
+                    ProvenanceQuery::ByRelease { task_ids } => {
+                        let unique: Vec<i64> =
+                            task_ids.into_iter().collect::<BTreeSet<_>>().into_iter().collect();
+                        let args =
+                            ReportArgs { limit: Some(RELEASE_MAX_TASK_IDS as i64), ..ReportArgs::default() };
+                        let report = build_report_with_task_ids(
+                            c,
+                            &ReportRequest {
+                                args: &args,
+                                task_ids: Some(&unique),
+                                org: &org,
+                                caller_label: &label,
+                                verified_caller,
+                                reader: &reader,
+                            },
+                            Some(&mut verify_count),
+                        )?;
+                        let records =
+                            report.get("records").and_then(Value::as_array).cloned().unwrap_or_default();
+                        let omitted_task_count = unique.len().saturating_sub(records.len());
+                        let scope = json!({
+                            "kind": "by_release",
+                            "task_ids": unique,
+                            "omitted_task_count": omitted_task_count,
+                            "gap": "no release record in ledger",
+                        });
+                        build_graph_from_records(&records, scope, None, classify)?
+                    }
+                };
+                Ok((graph, verify_count))
+            })
         })
         .await
 }
 
 /// Execute a validated [`ProvenanceQuery`] over the caller's organization's
-/// evidence report on one read-only SQLite connection.
+/// evidence report on one read-only SQLite connection under
+/// [`PROVENANCE_GRAPH_DEADLINE`], returning both the graph payload and the
+/// number of ledger chain verifications performed (always 1).
+#[doc(hidden)]
+pub async fn query_provenance_graph_with_verify_count(
+    hub: &Hub,
+    caller: &Caller,
+    query: ProvenanceQuery,
+) -> UaResult<(Value, usize)> {
+    query_provenance_graph_with_deadline(hub, caller, query, PROVENANCE_GRAPH_DEADLINE).await
+}
+
+/// Execute a validated [`ProvenanceQuery`] over the caller's organization's
+/// evidence report on one read-only SQLite connection under
+/// [`PROVENANCE_GRAPH_DEADLINE`].
 pub async fn query_provenance_graph(hub: &Hub, caller: &Caller, query: ProvenanceQuery) -> UaResult<Value> {
     Ok(query_provenance_graph_with_verify_count(hub, caller, query).await?.0)
 }
@@ -782,5 +863,61 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains("simulated db failure"), "{err}");
+    }
+
+    #[test]
+    fn read_deadline_interrupts_long_sqlite_query_and_clears_progress_handler() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let soon = Instant::now() + Duration::from_millis(5);
+        let err = run_with_read_deadline(&mut conn, soon, |c, _| {
+            let n: i64 = c.query_row(
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 50000000) \
+                 SELECT COUNT(*) FROM cnt",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(n)
+        })
+        .unwrap_err();
+        assert_eq!(err.reason_code(), Some(DEADLINE_REASON_CODE), "{err:?}");
+
+        // The progress_handler must be cleared so subsequent reads on the same
+        // connection succeed even after the earlier deadline passed.
+        let one: i64 = conn.query_row("SELECT 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(one, 1);
+    }
+
+    #[tokio::test]
+    async fn query_provenance_graph_enforces_deadline_and_keeps_hub_healthy() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(ua_core::Config::for_home(dir.path())).unwrap();
+        let caller = Caller {
+            label: "builder-1".into(),
+            kind: ua_core::ActorKind::Agent,
+            profile: ua_core::Profile::Developer,
+            enforce_profile: true,
+            session_key: None,
+            transport: ua_core::identity::Transport::Http,
+            org_id: ua_core::DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
+        };
+        let q = ProvenanceQuery::TaskScope {
+            task_id: None,
+            project_id: None,
+            since: None,
+            until: None,
+            agent: None,
+            pr: None,
+            limit: None,
+        };
+        let err =
+            query_provenance_graph_with_deadline(&hub, &caller, q.clone(), Duration::ZERO).await.unwrap_err();
+        assert_eq!(err.reason_code(), Some(DEADLINE_REASON_CODE), "{err:?}");
+
+        // Pooled reader stays clean and serves the next normal query.
+        let (ok, verify_count) = query_provenance_graph_with_verify_count(&hub, &caller, q).await.unwrap();
+        assert_eq!(ok["schema_version"], GRAPH_SCHEMA_VERSION);
+        assert_eq!(verify_count, 1);
     }
 }
