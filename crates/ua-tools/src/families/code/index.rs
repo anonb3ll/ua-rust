@@ -14,8 +14,8 @@ use ua_core::safety::{DEPENDENCY_DIRS, HOOK_DIRS, readable_entry, resolve_in_roo
 use ua_core::{UaError, UaResult};
 use ua_store::code_calls::{CallFile, current_files, replace_files};
 use ua_store::code_symbols::{
-    FileRow, IndexedFile, ReferenceRow, ReplaceSymbolsParams, SymbolRow, index_status as store_index_status,
-    indexed_sha256, load_file_records, load_known_code_files,
+    FileRow, IndexedContent, IndexedFile, ReferenceRow, ReplaceSymbolsParams, SymbolRow,
+    index_status as store_index_status, indexed_content, load_file_records, load_known_code_files,
     reference_candidates as store_reference_candidates, reference_counts, replace_scoped,
 };
 use ua_store::{EventInput, ledger};
@@ -727,15 +727,23 @@ fn index_status(conn: &Connection, org: &str, ws: &str, prefix: &str) -> UaResul
 
 /// Files among `indexed` whose bytes no longer hash to what was indexed. A
 /// file that is gone, or cannot be read beneath the root, counts as changed.
-pub(super) fn changed_files(sb: &Sandbox, indexed: &[(String, Option<String>)]) -> Vec<String> {
+/// The size is compared first, so a file is read and hashed only when its
+/// size still matches the record.
+pub(super) fn changed_files(sb: &Sandbox, indexed: &[(String, Option<IndexedContent>)]) -> Vec<String> {
     indexed
         .iter()
-        .filter(|(rel, sha)| {
-            let now = read_regular(&sb.root, &sb.root.join(rel), INDEX_FILE_MAX_BYTES)
+        .filter(|(rel, rec)| {
+            // Rows without a file record are reported by `files_without_records`.
+            let Some(rec) = rec else { return false };
+            let path = sb.root.join(rel);
+            match beneath::stat(&sb.root, &path) {
+                Ok(meta) if meta.kind == Kind::File && i64::try_from(meta.len).ok() == Some(rec.size) => {}
+                _ => return true,
+            }
+            let now = read_regular(&sb.root, &path, INDEX_FILE_MAX_BYTES)
                 .ok()
                 .map(|bytes| hex::encode(Sha256::digest(&bytes)));
-            // Rows without a file record are reported by `files_without_records`.
-            sha.is_some() && now != *sha
+            now.as_deref() != Some(rec.sha256.as_str())
         })
         .map(|(rel, _)| rel.clone())
         .collect()
@@ -759,17 +767,17 @@ async fn reference_candidates(ctx: ToolCtx, a: ReferenceArgs) -> UaResult<Value>
         .hub
         .db()
         .read_async(move |c| {
-            // One read snapshot over the rows and the cursor's index fingerprint
-            // so a concurrent re-index cannot mix old rows with a new cursor.
-            let _snapshot =
-                if need_cursor_state && c.is_autocommit() { Some(c.unchecked_transaction()?) } else { None };
+            // One read snapshot over the rows, counts, status, file records and
+            // the cursor's index fingerprint, so a concurrent re-index cannot
+            // mix old rows with new counts or a new cursor.
+            let _snapshot = if c.is_autocommit() { Some(c.unchecked_transaction()?) } else { None };
             let rows = store_reference_candidates(c, &org, &ws, &name, &prefix_db)?;
             let counts = reference_counts(c, &org, &ws, &name, &prefix_db)?;
             let status = store_index_status(c, &org, &ws, &prefix_db)?;
             let files: BTreeSet<&str> = rows.iter().map(|r| r.file_path.as_str()).collect();
             let indexed = files
                 .into_iter()
-                .map(|f| Ok((f.to_string(), indexed_sha256(c, &org, &ws, f)?)))
+                .map(|f| Ok((f.to_string(), indexed_content(c, &org, &ws, f)?)))
                 .collect::<UaResult<Vec<_>>>()?;
             let index_hash = if need_cursor_state {
                 index_state_fingerprint(c, &org, &ws, &prefix_db, status.latest_indexed_at.as_deref())?
@@ -796,7 +804,8 @@ async fn reference_candidates(ctx: ToolCtx, a: ReferenceArgs) -> UaResult<Value>
         reasons.push("files_changed");
     }
     // Why there is no reference row. Never a claim that the symbol is unused.
-    let absence = if counts.references > 0 {
+    let has_reference_row = rows.iter().any(|r| r.occurrence == "reference");
+    let absence = if counts.references > 0 || has_reference_row {
         Value::Null
     } else if nothing_indexed {
         json!("nothing_indexed")
@@ -805,7 +814,7 @@ async fn reference_candidates(ctx: ToolCtx, a: ReferenceArgs) -> UaResult<Value>
     } else {
         json!("name_not_indexed")
     };
-    let total = counts.definitions + counts.references;
+    let total = (counts.definitions + counts.references).max(rows.len() as i64);
     let truncated = total > rows.len() as i64;
     let results: Vec<Value> = rows
         .into_iter()

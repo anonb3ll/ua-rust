@@ -77,7 +77,7 @@ pub(crate) fn check(name: &str, status: Status, detail: impl Into<String>) -> Ch
     CheckResult { name: name.to_string(), status, detail: detail.into() }
 }
 
-fn resolved_config_path(cfg: &Config, explicit_config: Option<&Path>) -> PathBuf {
+pub(crate) fn resolved_config_path(cfg: &Config, explicit_config: Option<&Path>) -> PathBuf {
     explicit_config
         .map(expand_tilde)
         .or_else(|| std::env::var_os("UA_CONFIG").map(PathBuf::from).map(|p| expand_tilde(&p)))

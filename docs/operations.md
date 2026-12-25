@@ -22,6 +22,12 @@ CLIs available on `PATH`, and prints ready-to-paste MCP snippets:
 ua init --home /var/lib/ua-rust --with-policy --agent builder-1
 ```
 
+Any command that creates the home first (`ua serve`, `ua call`, ...) creates
+it `0700` too, with the database (and SQLite's `-wal` and `-shm` files)
+`0600`. On a home that already exists, `ua init` and `ua serve` remove group
+and other access from the home, a config file inside it and the database
+files, and print or log each change; `ua doctor` reports what is still wider.
+
 Options:
 
 - `--home <PATH>`: target `$UA_HOME` directory (defaults to `$UA_HOME`, else

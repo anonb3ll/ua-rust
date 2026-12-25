@@ -47,6 +47,7 @@ pub mod principal_backfill;
 pub mod principal_ids;
 pub mod principal_refs;
 pub mod principals;
+pub mod private_fs;
 pub mod profiles;
 pub mod retention;
 pub mod schema;

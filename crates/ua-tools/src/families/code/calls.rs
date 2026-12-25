@@ -12,8 +12,10 @@ use ua_store::code_calls::{CallSiteRow, ImportRow};
 
 use super::lang::Lang;
 
-/// Raised whenever extraction changes, so unchanged files are read again.
-pub(super) const EXTRACTOR_VERSION: i64 = 1;
+/// Raised whenever call or reference extraction changes, so unchanged files
+/// are read again. 2: a use of a name on its own declaring line is a
+/// reference, not part of the definition (#3296).
+pub(super) const EXTRACTOR_VERSION: i64 = 2;
 /// Most call sites kept for one file.
 pub(super) const MAX_CALLS_PER_FILE: usize = 20_000;
 const MAX_WALK_DEPTH: usize = 512;

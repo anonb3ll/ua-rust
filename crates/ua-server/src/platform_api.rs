@@ -43,7 +43,8 @@ use serde_json::{Map, Value, json};
 use ua_core::identity::Transport;
 use ua_core::{Caller, UaError};
 use ua_tools::families::provenance_graph::{
-    MAX_LIMIT as PROVENANCE_MAX_LIMIT, ProvenanceQuery, RELEASE_MAX_TASK_IDS, query_provenance_graph,
+    DEADLINE_REASON_CODE as PROVENANCE_DEADLINE_REASON_CODE, MAX_LIMIT as PROVENANCE_MAX_LIMIT,
+    ProvenanceQuery, RELEASE_MAX_TASK_IDS, query_provenance_graph,
 };
 use ua_tools::families::runs::{KINDS, SDK_KINDS};
 
@@ -358,6 +359,21 @@ fn parse_provenance_query(q: &HashMap<String, String>) -> Result<(ProvenanceQuer
     Ok((query, Value::Object(gate_args)))
 }
 
+fn provenance_graph_error_response(e: &UaError) -> Response {
+    if e.reason_code() == Some(PROVENANCE_DEADLINE_REASON_CODE) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": e.to_string(),
+                "code": PROVENANCE_DEADLINE_REASON_CODE,
+                "reason_code": PROVENANCE_DEADLINE_REASON_CODE,
+            })),
+        )
+            .into_response();
+    }
+    tool_err(e)
+}
+
 async fn provenance_graph(
     State(state): State<AppState>,
     Extension(id): Extension<AuthIdentity>,
@@ -379,7 +395,7 @@ async fn provenance_graph(
     .await;
     match res {
         Ok(v) => Json(v).into_response(),
-        Err(e) => tool_err(&e),
+        Err(e) => provenance_graph_error_response(&e),
     }
 }
 
@@ -521,5 +537,24 @@ async fn evidence_append(
             (status, Json(v)).into_response()
         }
         Err(r) => *r,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn provenance_graph_deadline_maps_to_503_with_reason_code() {
+        let err = UaError::invalid_code(
+            PROVENANCE_DEADLINE_REASON_CODE,
+            "provenance graph query exceeded wall-clock deadline",
+        );
+        let resp = provenance_graph_error_response(&err);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(body["code"], PROVENANCE_DEADLINE_REASON_CODE);
+        assert_eq!(body["reason_code"], PROVENANCE_DEADLINE_REASON_CODE);
     }
 }
