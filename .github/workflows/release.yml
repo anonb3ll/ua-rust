@@ -519,10 +519,14 @@ jobs:
           gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "ua $VERSION" --generate-notes
 
-  # PUBLISH ONLY: the npm packages, after the GitHub release exists.
+  # PUBLISH ONLY: the npm packages, after the GitHub release exists. Off
+  # until the repository variable NPM_PUBLISH is `true` (Settings, Secrets and
+  # variables, Actions, Variables): the SDK is not published to npm yet, and
+  # without the variable this job is skipped, so a publish run stays green.
+  # docs/operations.md, "Releasing", has the setup.
   publish-npm:
     needs: [plan, sdk, release]
-    if: ${{ !cancelled() && !failure() && needs.plan.outputs.publish == 'true' }}
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.publish == 'true' && vars.NPM_PUBLISH == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: release
