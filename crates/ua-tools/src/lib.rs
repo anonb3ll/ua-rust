@@ -522,6 +522,10 @@ pub fn schema_parts() -> Vec<Part> {
     // `docs/code-intelligence.md`), then their organization triggers.
     parts.push(families::code::V3_SCHEMA.into());
     parts.push(families::code::V3_TENANT_PART.into());
+    // Org-scoped resolver index on `approvals(org_id, resolved_by, id)`
+    // (`approvals.v8.resolver_index`, task #3297 item 2). Additive index only;
+    // keeps `idx_approvals_org_status`.
+    parts.push(ua_store::approvals::RESOLVER_INDEX_SCHEMA.into());
     parts
 }
 

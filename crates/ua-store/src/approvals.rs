@@ -54,6 +54,16 @@ ALTER TABLE approvals ADD COLUMN caller_harness TEXT;
 ",
 };
 
+/// `approvals.v8.resolver_index`: org-scoped resolver lookup index for
+/// `GET /api/platform/provenance-graph?query=by_human` (task `#3297` item 2).
+/// Keeps `idx_approvals_org_status` intact and lets
+/// [`approved_task_ids_for_resolver`] read one resolver's rows newest-first
+/// without a temporary B-tree.
+pub const RESOLVER_INDEX_SCHEMA: SchemaPart = SchemaPart {
+    name: "approvals.v8.resolver_index",
+    sql: "CREATE INDEX IF NOT EXISTS idx_approvals_org_resolver ON approvals(org_id, resolved_by, id);",
+};
+
 /// Filter client-asserted caller provenance through the evidence-bundle egress
 /// scanner ([`crate::evidence_bundle::egress::find_forbidden_in_text`]) so
 /// neither the `approvals` row nor any approval ledger event can carry a token
@@ -749,6 +759,17 @@ fn parse_positive_task_id(value: &Value) -> Option<i64> {
     (id > 0).then_some(id)
 }
 
+/// SQL query shared by [`approved_task_ids_for_resolver`] and its
+/// `EXPLAIN QUERY PLAN` unit test (`#3297` item 2).
+const APPROVED_TASK_IDS_FOR_RESOLVER_SQL: &str = "SELECT payload FROM approvals \
+     WHERE org_id = ?1 \
+       AND status IN ('approved', 'consumed') \
+       AND resolved_by = ?2 \
+       AND (?3 IS NULL OR COALESCE(resolved_at, updated_at, created_at) >= ?3) \
+       AND (?4 IS NULL OR COALESCE(resolved_at, updated_at, created_at) <= ?4) \
+     ORDER BY id DESC \
+     LIMIT ?5";
+
 /// Collect unique positive `COALESCE(task_id, parent_task_id)` values from
 /// accepted (`approved` / `consumed`) approvals in `org_id` whose `resolved_by`
 /// matches `resolver` exactly and whose effective timestamp
@@ -779,16 +800,7 @@ pub fn approved_task_ids_for_resolver(
         return Ok(ApprovedTaskIds { task_ids: Vec::new(), truncated: false });
     }
     let limit = cap.saturating_add(1) as i64;
-    let mut stmt = conn.prepare(
-        "SELECT payload FROM approvals \
-         WHERE org_id = ?1 \
-           AND status IN ('approved', 'consumed') \
-           AND resolved_by = ?2 \
-           AND (?3 IS NULL OR COALESCE(resolved_at, updated_at, created_at) >= ?3) \
-           AND (?4 IS NULL OR COALESCE(resolved_at, updated_at, created_at) <= ?4) \
-         ORDER BY id DESC \
-         LIMIT ?5",
-    )?;
+    let mut stmt = conn.prepare(APPROVED_TASK_IDS_FOR_RESOLVER_SQL)?;
     let mut rows = stmt.query(params![org_id, resolver, since, until, limit])?;
     let mut matched = 0usize;
     let mut truncated = false;
@@ -1039,5 +1051,50 @@ mod provenance_resolver_tests {
         .unwrap();
         assert_eq!(nov.task_ids, vec![2, 3]);
         assert!(!nov.truncated);
+    }
+
+    #[test]
+    fn approved_task_ids_uses_resolver_index_without_temp_btree() {
+        let mut conn = mem_approvals_db();
+        conn.execute_batch("CREATE INDEX idx_approvals_org_status ON approvals(org_id, status, id);")
+            .unwrap();
+        let applied = crate::schema::apply(&mut conn, &[RESOLVER_INDEX_SCHEMA]).unwrap();
+        assert_eq!(applied, vec![RESOLVER_INDEX_SCHEMA.name]);
+        // Re-applying is a no-op and keeps `idx_approvals_org_status`.
+        let again = crate::schema::apply(&mut conn, &[RESOLVER_INDEX_SCHEMA]).unwrap();
+        assert!(again.is_empty());
+
+        let indexes: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'approvals' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(indexes.iter().any(|n| n == "idx_approvals_org_status"), "{indexes:?}");
+        assert!(indexes.iter().any(|n| n == "idx_approvals_org_resolver"), "{indexes:?}");
+
+        let explain_sql = format!("EXPLAIN QUERY PLAN {APPROVED_TASK_IDS_FOR_RESOLVER_SQL}");
+        for (label, since, until) in [
+            ("unbounded", None, None),
+            ("windowed", Some("2026-11-01T00:00:00+00:00"), Some("2026-11-30T23:59:59+00:00")),
+        ] {
+            let details: Vec<String> = conn
+                .prepare(&explain_sql)
+                .unwrap()
+                .query_map(params!["default", "alice", since, until, 2001i64], |r| r.get(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let joined = details.join(" | ");
+            assert!(
+                joined.contains("USING INDEX idx_approvals_org_resolver"),
+                "{label} plan did not use idx_approvals_org_resolver: {joined}"
+            );
+            assert!(
+                !joined.contains("TEMP B-TREE"),
+                "{label} plan unexpectedly used a temp B-tree: {joined}"
+            );
+        }
     }
 }
