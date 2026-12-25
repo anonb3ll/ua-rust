@@ -617,6 +617,40 @@ async fn reference_answers_say_how_sure_they_are() {
 }
 
 #[cfg(feature = "code-intel")]
+#[tokio::test]
+async fn reference_rows_split_the_declaring_line_and_notice_same_size_edits() {
+    let env = setup();
+    let src = "def spin(n): return spin(n - 1)\n";
+    write(&env.ws, "rec/one.py", src);
+    env.ok("fs_index_symbols", json!({ "path": "rec" })).await;
+    let ask = || env.ok("fs_reference_candidates", json!({ "symbol": "spin", "path": "rec" }));
+
+    // A use of the name on its own declaring line is a reference (#3296).
+    let rec = ask().await;
+    assert_eq!(rec["absence"], Value::Null, "{rec}");
+    let kinds: Vec<(&str, i64)> = rec["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["occurrence"].as_str().unwrap(), r["column"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(kinds, vec![("definition", 5), ("reference", 21)], "{rec}");
+    assert_eq!((&rec["total"], &rec["truncated"]), (&json!(2), &json!(false)), "{rec}");
+
+    // An edit that keeps the size is still found by its hash; putting the
+    // bytes back makes the file current again.
+    let same_size = src.replace("n - 1", "n - 2");
+    assert_eq!(same_size.len(), src.len());
+    write(&env.ws, "rec/one.py", &same_size);
+    let edited = ask().await;
+    assert_eq!(edited["changed_files"], json!(["rec/one.py"]), "{edited}");
+    write(&env.ws, "rec/one.py", src);
+    let back = ask().await;
+    assert_eq!(back["changed_files"], json!([]), "{back}");
+    assert_eq!(back["degraded_reasons"], json!([]), "{back}");
+}
+
+#[cfg(feature = "code-intel")]
 const CALLS_LIB: &str = r#"pub mod util;
 
 pub struct Till { cash: i64 }
