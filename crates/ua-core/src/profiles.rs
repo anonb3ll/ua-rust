@@ -1932,6 +1932,25 @@ mod tests {
         assert!(Profile::Developer.allows_tool("some_tool_added_later"));
         assert!(Profile::Lead.allows_tool("event_log_verify"));
         assert!(!Profile::Developer.allows_tool("profile_activate"));
+        for p in [
+            Profile::Developer,
+            Profile::Lead,
+            Profile::Reviewer,
+            Profile::Research,
+            Profile::Public,
+            Profile::RemoteAssistant,
+            Profile::RemoteVaultCurator,
+            Profile::AcpSession,
+        ] {
+            assert!(!p.allows_tool("profile_definition_list"), "{p} must deny profile_definition_list");
+            assert!(!p.allows_tool("profile_definition_get"), "{p} must deny profile_definition_get");
+            assert!(p.allows_tool("profile_status"), "{p} must keep profile_status");
+        }
+        for p in [Profile::Coordinator, Profile::Operator] {
+            assert!(p.allows_tool("profile_definition_list"), "{p} must allow profile_definition_list");
+            assert!(p.allows_tool("profile_definition_get"), "{p} must allow profile_definition_get");
+            assert!(p.allows_tool("profile_status"), "{p} must keep profile_status");
+        }
         assert!(Profile::Lead.allows_tool("some_tool_added_later"));
         assert!(!Profile::Lead.allows_tool("approval_resolve"));
         assert!(!Profile::Reviewer.allows_tool("fs_write"));

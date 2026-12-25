@@ -632,6 +632,30 @@ pub fn validate_allowed_profiles(profiles: &[String]) -> UaResult<Vec<String>> {
     Ok(chosen)
 }
 
+/// Validate a requested `orgs.allowed_profiles` update and, for the default
+/// organization only, preserve any reserved non-org-assignable built-ins (such
+/// as `operator` or `acp-session`) that were already present in `old_allowed`.
+/// Callers still cannot pass or add reserved names, and non-default
+/// organizations are unchanged.
+pub fn resolve_updated_allowed_profiles(
+    org_id: &str,
+    old_allowed: &[String],
+    requested: &[String],
+) -> UaResult<Vec<String>> {
+    let mut merged = validate_allowed_profiles(requested)?;
+    if org_id == ua_core::DEFAULT_ORG {
+        for existing in old_allowed {
+            if Profile::parse_id(existing).is_ok_and(|p| !p.org_assignable())
+                && !merged.iter().any(|p| p == existing)
+            {
+                merged.push(existing.clone());
+            }
+        }
+        merged.sort();
+    }
+    Ok(merged)
+}
+
 /// Validate and canonicalize an organization's reusable approval pass tool
 /// allow-list: every tool must belong to the compiled low-risk opt-in set
 /// (`ua_store::approvals::REUSABLE_PASS_ELIGIBLE_TOOLS`), deduplicated and sorted.
@@ -784,7 +808,7 @@ pub fn update_settings(
         None => old_reusable_tools.clone(),
     };
     let new_allowed_profiles = match input.allowed_profiles {
-        Some(profiles) => validate_allowed_profiles(&profiles)?,
+        Some(profiles) => resolve_updated_allowed_profiles(org_id, &old_allowed_profiles, &profiles)?,
         None => old_allowed_profiles.clone(),
     };
     let new_kg_extract = input.kg_model_extraction.unwrap_or(old_kg_extract);

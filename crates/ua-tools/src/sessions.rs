@@ -171,25 +171,29 @@ fn read_bound_profile(
     }
 }
 
-/// Parse an explicit session profile binding against `catalog`.
+/// Parse an explicit session profile binding against `catalog` and the
+/// organization's `orgs.allowed_profiles` admission list.
 ///
-/// **Fail closed on broken bound profiles:** when `bound` is `Some(raw)` and
-/// `raw` no longer resolves in `catalog`, keep the unresolvable profile id so
-/// admission denies (`UnknownProfile`) rather than silently falling back to
-/// the wider `default_profile`.
+/// **Fail closed on broken or disallowed bound profiles:** when `bound` is
+/// `Some(raw)` and `raw` no longer resolves in `catalog`, or is no longer in
+/// `orgs.allowed_profiles`, keep an unresolvable profile id so admission denies
+/// (`UnknownProfile`) rather than silently falling back to the wider
+/// `default_profile`.
 fn parse_bound_profile_with_catalog(
     cfg: &ua_core::Config,
     catalog: &ua_core::ProfileCatalog,
     org: &str,
     label: &str,
     bound: Option<String>,
+    allowed: Option<&[String]>,
 ) -> Profile {
     match bound {
         None => default_profile_with_catalog(cfg, catalog, org, label),
         Some(raw) => {
             let trimmed = raw.trim();
             if let Ok(resolved) = catalog.resolve_assignable_for_org(org, trimmed) {
-                resolved.id.clone()
+                let admitted = allowed.is_some_and(|list| list.iter().any(|a| a == resolved.id.as_str()));
+                if admitted { resolved.id.clone() } else { Profile::Custom("__profile_not_allowed".into()) }
             } else {
                 Profile::parse_id(trimmed).unwrap_or_else(|_| Profile::Custom(trimmed.to_string()))
             }
@@ -211,22 +215,28 @@ pub fn resolve_profile_for(
     agent_id: Option<&str>,
     session_key: Option<&str>,
 ) -> Profile {
-    let Ok((bound, catalog)) = hub.db().read(|c| {
+    let Ok((bound, allowed, catalog)) = hub.db().read(|c| {
         let bound = match session_key {
             Some(key) => read_bound_profile(c, org, label, agent_id, key)?,
             None => None,
         };
+        let allowed = match bound.as_deref() {
+            Some(_) => {
+                Some(ua_store::org::OrgRead::allowed_profiles(&mut ua_store::org::SqliteOrg::new(c), org)?)
+            }
+            None => None,
+        };
         let catalog = hub.org_profile_catalog_on_conn(c, org)?;
-        Ok((bound, catalog))
+        Ok((bound, allowed, catalog))
     }) else {
         return Profile::Custom("__profile_catalog_unavailable".into());
     };
-    parse_bound_profile_with_catalog(hub.cfg(), &catalog, org, label, bound)
+    parse_bound_profile_with_catalog(hub.cfg(), &catalog, org, label, bound, allowed.as_deref())
 }
 
 /// Async counterpart of [`resolve_profile_for`] so async request paths run the
-/// SQLite lookup (both binding and org profile catalog on one connection) on
-/// the blocking pool instead of a Tokio worker thread.
+/// SQLite lookup (binding, `orgs.allowed_profiles`, and org profile catalog on
+/// one connection) on the blocking pool instead of a Tokio worker thread.
 pub async fn resolve_profile_for_async(
     hub: &Hub,
     org: &str,
@@ -239,21 +249,28 @@ pub async fn resolve_profile_for_async(
     let label_c = label.to_string();
     let agent_id_c = agent_id.map(str::to_string);
     let key_c = session_key.map(str::to_string);
-    let Ok((bound, catalog)) = hub
+    let Ok((bound, allowed, catalog)) = hub
         .db()
         .read_async(move |c| {
             let bound = match key_c.as_deref() {
                 Some(key) => read_bound_profile(c, &org_c, &label_c, agent_id_c.as_deref(), key)?,
                 None => None,
             };
+            let allowed = match bound.as_deref() {
+                Some(_) => Some(ua_store::org::OrgRead::allowed_profiles(
+                    &mut ua_store::org::SqliteOrg::new(c),
+                    &org_c,
+                )?),
+                None => None,
+            };
             let catalog = hub_c.org_profile_catalog_on_conn(c, &org_c)?;
-            Ok((bound, catalog))
+            Ok((bound, allowed, catalog))
         })
         .await
     else {
         return Profile::Custom("__profile_catalog_unavailable".into());
     };
-    parse_bound_profile_with_catalog(hub.cfg(), &catalog, org, label, bound)
+    parse_bound_profile_with_catalog(hub.cfg(), &catalog, org, label, bound, allowed.as_deref())
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -297,19 +314,7 @@ async fn bind(ctx: ToolCtx, target: Option<Profile>) -> UaResult<Value> {
     };
     let label = ctx.caller.label.clone();
     let org = ctx.caller.org_id.clone();
-    if let Some(ref p) = target {
-        let catalog = ctx.hub.org_profile_catalog_async(&org).await?;
-        let default = default_profile_with_catalog(ctx.hub.cfg(), &catalog, &org, &label);
-        let escalates = !catalog.is_subset_of_for_org(&org, p, &default);
-        if escalates && ctx.caller.kind != ActorKind::Human {
-            return Err(UaError::denied(
-                "profile_escalation",
-                format!(
-                    "only a human may activate {p}, which is not a capability subset of the default {default}"
-                ),
-            ));
-        }
-    }
+    let is_human = ctx.caller.kind == ActorKind::Human;
     let now = ua_core::time::now();
     let (label2, org2) = (label.clone(), org.clone());
     // A reset clears this principal's bindings for the session by its id
@@ -320,12 +325,43 @@ async fn bind(ctx: ToolCtx, target: Option<Profile>) -> UaResult<Value> {
     };
     let reserved = crate::families::agents::Reserved::of(ctx.hub.cfg());
     let target_for_tx = target.clone();
+    let hub_for_tx = ctx.hub.clone();
     ctx.hub
         .db()
         .write_async(move |tx| {
             let org = org2;
             crate::families::agents::require_org(tx, &org)?;
             crate::families::agents::require_label_free(tx, &reserved, &org, &label2)?;
+            if let Some(p) = target_for_tx.as_ref() {
+                if !p.assignable() {
+                    return Err(UaError::denied(
+                        "profile_reserved",
+                        format!("profile {p} is reserved for session credentials and cannot be activated"),
+                    ));
+                }
+                let allowed =
+                    ua_store::org::OrgRead::allowed_profiles(&mut ua_store::org::SqliteOrg::new(tx), &org)?;
+                if !allowed.iter().any(|a| a == p.as_str()) {
+                    return Err(UaError::denied(
+                        "profile_not_allowed",
+                        format!("profile {p} is not admitted in organization {org}'s allowed_profiles"),
+                    ));
+                }
+                let catalog = hub_for_tx.org_profile_catalog_on_conn(tx, &org)?;
+                if catalog.resolve_for_org(&org, p).is_none() {
+                    return Err(UaError::invalid(format!("unknown profile {:?}", p.as_str())));
+                }
+                let default = default_profile_with_catalog(hub_for_tx.cfg(), &catalog, &org, &label2);
+                let escalates = !catalog.is_subset_of_for_org(&org, p, &default);
+                if escalates && !is_human {
+                    return Err(UaError::denied(
+                        "profile_escalation",
+                        format!(
+                            "only a human may activate {p}, which is not a capability subset of the default {default}"
+                        ),
+                    ));
+                }
+            }
             // Another organization's binding of this label and key is never
             // changed. The `session_profiles_org_no_move` guard aborts the
             // upsert's insert before its conflict branch can no-op, and a
