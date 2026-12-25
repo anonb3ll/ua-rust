@@ -3,8 +3,8 @@
 This page records which libraries ua-rust uses and why. Each pick was checked on
 2026-11-19 against crates.io, GitHub and the upstream docs (sources at the end).
 Re-check a row before relying on it after a few months. The Decisions table
-lists only crates that the workspace `Cargo.toml` files declare; libraries that
-were considered and are not used are under [Planned or not adopted](#planned-or-not-adopted).
+lists only crates that the workspace `Cargo.toml` files declare, plus the web
+app in `web/`; libraries that were considered and are not used are under [Planned or not adopted](#planned-or-not-adopted).
 
 ## Decisions
 
@@ -14,11 +14,12 @@ were considered and are not used are under [Planned or not adopted](#planned-or-
 | HTTP framework | axum 0.8 + tower-http 0.7 (`trace`); tower 0.5 in tests | actix-web 4.20 | rmcp's Streamable HTTP service is a Tower service and mounts with `nest_service("/mcp", …)`. The single call wrapper (auth → profile → policy → approval → ledger) is one in-process dispatcher, `Registry::call`, that every adapter goes through. |
 | MCP | rmcp 3.11 (official SDK); its client features power `mcp_gateway` | rust-mcp-sdk 2.0 | Implements spec revision 2026-07-28 (stateless, no `initialize`), with a legacy session mode for 2025-11-25 clients. We implement `list_tools`/`call_tool` by hand so the tool list is filtered per profile. rmcp has no OAuth authorization server. The server side is behind the `mcp-server` cargo feature (ua-server, ua-cli) and the client side behind `mcp-gateway` (ua-tools); both are on by default. |
 | SQLite | rusqlite 0.43 (bundled SQLite 3.54, FTS5 on) | sqlx 0.9 | Full control over WAL, `BEGIN IMMEDIATE`, custom functions and virtual tables. One writer connection plus a pool of four readers, lent through an RAII guard; when all are busy a read opens a short-lived extra reader (up to four) and then waits, never taking the writer. Blocking work runs on `spawn_blocking`. `ua serve` runs `PRAGMA wal_checkpoint(TRUNCATE)` on shutdown. |
-| Migrations | Named schema parts (own code, about 50 lines) | rusqlite_migration 2.7 | Each feature module contributes idempotent parts recorded by name and checksum, so modules add tables without coordinating version numbers. |
+| Migrations | Named schema parts (own code, about 400 lines in `ua-store/src/schema.rs`) | rusqlite_migration 2.7 | Each feature module contributes idempotent parts recorded by name and checksum, so modules add tables without coordinating version numbers. |
 | Full-text search | SQLite FTS5 | tantivy 0.27 | Same transaction as the row write; no second index to keep in sync. |
 | Vector search | Vectors stored as BLOBs, brute-force cosine behind a `VectorIndex` trait in `ua-memory` | sqlite-vec 0.1.9 (not used) | sqlite-vec has had no release since 2026-05 and has open bugs; a brute-force scan is fast enough at 10⁵ notes and carries no dependency risk. |
 | Embeddings | fastembed 7.7 (`BAAI/bge-small-en-v1.5`), behind the `embeddings` cargo feature of `ua-memory` (`ua-tools/embeddings` forwards to it) | model2vec-rs 0.4 | Same model catalog as the Python fastembed, so vectors stay comparable. Off by default to keep the build small; lexical search works without it. |
 | Ledger hashing | sha2 0.11 | aws-lc-rs 1.19 | Pure Rust. Each event row stores the hash of its predecessor. |
+| Signatures | ed25519-dalek 2 (`zeroize`, `verify_strict`) | — | Evidence checkpoint signatures and anchors: `ua-store` verifies them, `ua-cli` signs, and `ua-verify` checks bundles offline. |
 | Constant-time compare | subtle 2.6 | — | Token checks. |
 | Secrets at rest | aes-gcm 0.10 (AES-256-GCM) + hmac 0.13 (RustCrypto) | chacha20poly1305 0.10 | Both were already in the tree (cookie, webauthn-rs), so managed secrets add no new crate. aes-gcm 0.10 is the audited RustCrypto line (NCC Group, 2020); the 0.11 line in the tree is newer and less deployed. |
 | OAuth 2.1 server | Hand-written on axum (PKCE S256, client ID metadata documents, dynamic registration, RFC 8414 and RFC 9728 metadata, RFC 8707 resource indicators, refresh rotation, revocation) | oauth-as 1.1 | No mature crate exists; we own the code and its conformance tests. |
@@ -27,13 +28,14 @@ were considered and are not used are under [Planned or not adopted](#planned-or-
 | Tool schemas | schemars 1.2 (`deny_unknown_fields`) | — | Every tool argument struct rejects unknown fields, as in the original. |
 | SSE | axum `response::sse` | — | Built in. |
 | HTML templates | askama 0.16 (+ askama_web) | minijinja 3.1 | Compile-time checked templates. |
-| Interactivity | htmx 2.0.11 + htmx-ext-sse 2.2, vendored | Datastar 1.0 | No Node toolchain. htmx 4 is released but is not `latest` until 2027. |
+| Interactivity | htmx 2.0.11 + htmx-ext-sse 2.2, vendored | Datastar 1.0 | For the server-rendered pages; no Node toolchain. htmx 4 is released but is not `latest` until 2027. |
+| Web app | React 19 + Vite, Tailwind, TanStack Router, Query and Table, in `web/` | — | The newer Control Center at `/ui/app` ([ui.md](ui.md#the-react-app)). Its build is committed in `crates/ua-server/static/app`, so building the hub needs no Node; changing `web/` needs Node 22 or later. |
 | Static assets | memory-serve 2.4 | rust-embed 8.14 | Embedded, compressed at build time, ETags. |
 | CLI | clap 4.6 (derive) | bpaf | Standard. |
 | Config | figment 0.10 (defaults → TOML → `UA_*` env) | confique 0.4 | Layered with source-aware errors. |
 | Secrets in memory | secrecy 0.10 | — | Redacted `Debug`, zeroized on drop. |
 | `.env` | dotenvy 0.15 | — | Local development only. |
-| Logging | tracing + tracing-subscriber | — | Plain-text output. There is no JSON layer. Trace export is behind the `otel` cargo feature (off by default; see [telemetry.md](telemetry.md)). |
+| Logging | tracing + tracing-subscriber | — | Plain text by default; `UA_LOG_FORMAT=json` writes JSON lines (tracing-subscriber's `json` layer) to stderr. Trace export is behind the `otel` cargo feature (off by default; see [telemetry.md](telemetry.md)). |
 | Git | The `git` CLI, run through the workspace command runner | gix 0.90, git2 0.21 | gix cannot yet remove worktrees or run merges. |
 | HTTP client | reqwest 0.13 (rustls) | ureq 3 | rustls is now the default backend. |
 | Content extraction | dom_smoothie 0.19 + htmd 0.6 | trafilatura 0.6 | Readability-style main content, then Markdown. dom_smoothie is behind the `readability` cargo feature (on by default); without it the whole page is converted and results say `extraction: "full-page"`. |
@@ -45,7 +47,7 @@ were considered and are not used are under [Planned or not adopted](#planned-or-
 | Sandboxing | Path resolvers in `ua-core` confine file and command tools to a workspace root (default `<home>-workspace`, outside `UA_HOME`) | landlock 0.4, nono | No kernel sandbox is used: children run as the hub user. On Linux `ua serve` and `ua mcp` set `PR_SET_DUMPABLE` 0 so those children cannot read the hub's `/proc` environment or memory; macOS is not covered. |
 | Cron | croner 4.0 | cron 0.17 | |
 | GitHub, Slack | Own REST client on reqwest for GitHub; own Slack code (signature check, parser, Socket Mode on tokio-tungstenite) | octocrab 0.54, slack-morphism 2.34 | The GitHub client is bound to configured repositories. No Slack SDK: the hub needs only request signing, `apps.connections.open` and the Socket Mode envelope protocol. |
-| IDs | ulid 3 and uuid 1.29 (v4) | — | ULIDs are time-ordered; the code generates only v4 UUIDs, though the `v7` feature is enabled. Existing integer task ids stay integers. |
+| IDs | ulid 3 and uuid 1.29 (v4 and v7) | — | ULIDs are time-ordered. Agent, node, user and organization ids are v7 UUIDs (time-ordered); short random ids use v4. Existing integer task ids stay integers. |
 | Time | jiff 1.0 (`ua-tools` also uses chrono 0.4 for cron) | time 0.3 | |
 | Tests and CI | cargo-nextest, Swatinem/rust-cache | cargo-audit | `cargo fmt`, `clippy` and `nextest` run in CI, with and without default features, plus a macOS dispatch job. |
 
@@ -57,7 +59,6 @@ workspace crate today. Treat each as a candidate, not a decision.
 | Area | Candidate | Note |
 |---|---|---|
 | Storage backends | Repository traits over SQLite | `OrgRead`/`OrgWrite` and `GraphRead`/`GraphRepo` live in `ua-store`, while most tool families still call `rusqlite` directly. See [store.md](store.md) for the per-aggregate trait boundary and raw-SQL ratchet. |
-| Ledger signing | ed25519-dalek (`verify_strict`) | Signed producer events. |
 | Timestamp anchors | sigstore-tsa (RFC 3161) | Optional anchor backend. |
 | JWT | jsonwebtoken | Bearer tokens are opaque and stored hashed; add it only where a spec needs one. |
 | Password hashing | argon2 | For human-chosen secrets, if passwords are ever added. Sign-in uses passkeys and links. |

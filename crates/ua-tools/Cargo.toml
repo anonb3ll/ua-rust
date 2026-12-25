@@ -74,13 +74,13 @@ rand.workspace = true
 jiff.workspace = true
 tokio.workspace = true
 # CancellationToken: `ua serve` stops the background loops with one token.
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
-globset = "0.4"
+globset.workspace = true
 ignore = "0.4"
-regex = "1.12"
+regex.workspace = true
 # Policy file (YAML) and config revision diffs.
-serde-saphyr = "2.2"
+serde-saphyr.workspace = true
 similar = "3.2"
 # Routines: cron schedules (five-field, UTC).
 croner = "4.0"
@@ -96,13 +96,13 @@ uuid = { workspace = true, features = ["v4"] }
 # web and code families
 # Shared HTTP client (web, vault/Obsidian, notify webhooks). ring as the rustls provider: no C
 # toolchain (aws-lc-sys) needed.
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "query", "charset", "http2"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+reqwest = { workspace = true, features = ["rustls-no-provider", "json", "query", "charset", "http2"] }
+rustls.workspace = true
 dom_smoothie = { version = "0.19", optional = true }
 htmd = "0.6"
 dom_query = "0.29"
-base64 = "0.22"
-url = "2.5"
+base64.workspace = true
+url.workspace = true
 # Relay gates: Unicode properties (default-ignorable, unassigned, private
 # use), NFKC, and HTML entity decoding. All three were already in the tree
 # (url's IDNA support and dom_smoothie).
@@ -124,14 +124,14 @@ aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "al
 hmac = "0.13"
 # MCP gateway: the client side of the official SDK (the server side is in
 # ua-server), over a child's stdio or Streamable HTTP through our reqwest.
-rmcp = { version = "=3.11.0", optional = true, default-features = false, features = [
+rmcp = { workspace = true, optional = true, features = [
     "client",
     "transport-async-rw",
     "transport-streamable-http-client-reqwest",
 ] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
 rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
@@ -139,9 +139,9 @@ tempfile.workspace = true
 tracing-subscriber.workspace = true
 # Signs checkpoints and bundles in the evidence export corpus test.
 ed25519-dalek.workspace = true
-axum = "0.8.9"
+axum.workspace = true
 # The fake downstream MCP server in tests/mcp_gateway.rs.
-rmcp = { version = "=3.11.0", features = ["server", "transport-io", "transport-streamable-http-server"] }
+rmcp = { workspace = true, default-features = true, features = ["server", "transport-io", "transport-streamable-http-server"] }
 
 # Runs its own small harness so the test binary can double as the fake stdio
 # MCP server it spawns (libtest would write to the child's stdout first). It

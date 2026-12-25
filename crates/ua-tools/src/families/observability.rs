@@ -2413,9 +2413,6 @@ fn policy_check(cfg: &Config) -> Value {
                 if !actions.is_empty() {
                     problems.push(format!("rules name no known tool action: {}", actions.join("; ")));
                 }
-                if !policy.unknown_keys.is_empty() {
-                    problems.push(format!("keys that are not settings: {}", policy.unknown_keys.join(", ")));
-                }
                 if problems.is_empty() {
                     finding("policy_file", LIVE, "policy file present", gate)
                 } else {

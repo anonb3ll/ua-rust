@@ -431,6 +431,40 @@ async fn session_registration_validation_idempotency_and_wake_opt_in() {
     assert_eq!(wake_status["requested"], false, "{wake_status}");
 }
 
+/// The hook registers non-Claude harnesses as `<harness>:<id>`; their
+/// sessions take the harness as their kind (#3308). Bare ids, and prefixes
+/// that name no known harness, stay `claude_code`.
+#[tokio::test]
+async fn session_kind_follows_the_harness_prefix_of_the_external_id() {
+    let hub = TestHub::new(config());
+    let cases = [
+        ("codex:0199-session", "codex"),
+        ("devin:run-7", "devin"),
+        ("cursor:abc", "cursor"),
+        ("agy:abc", "agy"),
+        ("hermes:abc", "hermes"),
+        ("4f9c2a7e-claude-session", "claude_code"),
+        ("other:abc", "claude_code"),
+        ("Codex:abc", "claude_code"),
+    ];
+    for (external, kind) in cases {
+        let (st, reg) =
+            post_inbox(&hub, "/api/inbox/session", Some(BUILDER), json!({ "external_session_id": external }))
+                .await;
+        assert_eq!(st, StatusCode::OK, "{external}: {reg}");
+        let sid = reg["session_id"].as_str().unwrap().to_string();
+        let stored: String = hub
+            .state
+            .hub
+            .db()
+            .read(move |c| {
+                Ok(c.query_row("SELECT kind FROM agent_sessions WHERE id = ?1", [&sid], |r| r.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(stored, kind, "{external}");
+    }
+}
+
 #[tokio::test]
 async fn summary_is_read_only_newest_first_bounded_and_session_scoped() {
     let hub = TestHub::new(config());

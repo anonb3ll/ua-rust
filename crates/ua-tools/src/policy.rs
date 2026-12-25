@@ -48,8 +48,7 @@ pub const MAX_CALLS: i64 = 1000;
 /// Keys a `bind` block may use.
 pub const BIND_KEYS: [&str; 4] = ["company", "agent", "project", "task"];
 /// Keys the top level of the file may use. Keep in step with
-/// [`parse_policy_value`]: any other key is reported in
-/// [`Policy::unknown_keys`].
+/// [`parse_policy_value`]: any other key fails the load.
 const POLICY_KEYS: [&str; 8] =
     ["version", "enabled", "preset", "default_action", "rules", "profile_defaults", "budgets", "sync_guard"];
 /// Keys a rule may use. Keep in step with `parse_rule`.
@@ -311,11 +310,6 @@ pub struct Policy {
     pub budgets: Vec<ua_cost::BudgetRule>,
     /// Optional sync fail-safe threshold overrides (`docs/policy.md`, task #3119).
     pub sync_guard: Option<SyncGuardPolicy>,
-    /// Keys the file uses that mean nothing here (`tol`, `rules[0].aciton`),
-    /// by position and name, never with a value. They change no decision: the
-    /// setting that was meant is simply absent, so `ua doctor` and
-    /// `system_doctor` name them. The list is capped and ends with a count.
-    pub unknown_keys: Vec<String>,
 }
 
 impl Policy {
@@ -338,7 +332,6 @@ impl Default for Policy {
             profile_defaults: BTreeMap::new(),
             budgets: Vec::new(),
             sync_guard: None,
-            unknown_keys: Vec::new(),
         }
     }
 }
@@ -467,6 +460,22 @@ pub fn parse_policy_value(data: &Value) -> Result<Policy, String> {
     let Some(map) = data.as_object() else {
         return Err("the policy file must be a YAML mapping".into());
     };
+    // A key that is not a setting (`aciton`, or a rule that lost its
+    // indentation) would leave the meant setting at its default, so it fails
+    // the load instead of being ignored.
+    let unknown_keys = find_unknown_keys(
+        map,
+        map.get("rules").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default(),
+    );
+    if !unknown_keys.is_empty() {
+        return Err(format!(
+            "unknown key(s) {}: not a setting; check the spelling and indentation \
+             (top-level keys: {}; rule keys: {})",
+            unknown_keys.join(", "),
+            POLICY_KEYS.join(", "),
+            RULE_KEYS.join(", ")
+        ));
+    }
     let enabled = match map.get("enabled") {
         None | Some(Value::Null) => true,
         Some(Value::Bool(b)) => *b,
@@ -559,22 +568,13 @@ pub fn parse_policy_value(data: &Value) -> Result<Policy, String> {
     let rules = preset_rules.into_iter().chain(rules).collect::<Vec<_>>();
     let budgets = ua_cost::parse_budgets_value(map.get("budgets"))?;
     let sync_guard = parse_sync_guard_value(map.get("sync_guard"))?;
-    let unknown_keys = find_unknown_keys(map, &raw_rules);
-    Ok(Policy {
-        version,
-        enabled,
-        default_deny,
-        preset,
-        rules,
-        profile_defaults,
-        budgets,
-        sync_guard,
-        unknown_keys,
-    })
+    Ok(Policy { version, enabled, default_deny, preset, rules, profile_defaults, budgets, sync_guard })
 }
 
-/// The keys [`parse_policy_value`] and [`parse_rule`] do not read. `bind`,
-/// `budgets` and `sync_guard` refuse an unknown key themselves.
+/// The keys [`parse_policy_value`] and [`parse_rule`] do not read, by
+/// position and name, never with a value (`tol`, `rules[0].aciton`). The list
+/// is capped and ends with a count. `bind`, `budgets` and `sync_guard` refuse
+/// an unknown key themselves.
 fn find_unknown_keys(map: &serde_json::Map<String, Value>, rules: &[Value]) -> Vec<String> {
     let shown = |key: &str| {
         let mut text: String = key.escape_debug().take(MAX_UNKNOWN_KEY_CHARS).collect();
@@ -985,13 +985,6 @@ pub fn load(path: &Path) -> Result<Arc<Policy>, String> {
                 path = %path.display(),
                 "policy rules name no known tool action, so they match nothing: {}",
                 unknown.join("; ")
-            );
-        }
-        if !p.unknown_keys.is_empty() {
-            tracing::warn!(
-                path = %path.display(),
-                "policy file has keys that are not settings, so they do nothing: {}",
-                p.unknown_keys.join(", ")
             );
         }
     }
