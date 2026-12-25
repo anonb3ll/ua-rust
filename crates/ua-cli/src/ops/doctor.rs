@@ -717,16 +717,6 @@ fn check_policy(cfg: &Config) -> CheckResult {
                 path.display()
             ),
         ),
-        Ok(policy) if !policy.unknown_keys.is_empty() => check(
-            "policy_file",
-            Status::Warn,
-            format!(
-                "{} loaded, but these keys are not settings and do nothing: {}. \
-                 Check their spelling and indentation (docs/policy.md)",
-                path.display(),
-                policy.unknown_keys.join(", ")
-            ),
-        ),
         Ok(policy) => check(
             "policy_file",
             Status::Pass,
@@ -1287,13 +1277,13 @@ mod tests {
         let res = check_policy(&cfg);
         assert_eq!(res.status, Status::Pass, "{}", res.detail);
 
-        // 6. A key that is not a setting -> Warn, naming the key, not its value.
+        // 6. A key that is not a setting -> Fail, naming the key, not its value.
         let typo = dir.path().join("typo.yaml");
-        fs::write(&typo, "rules:\n  - {name: a, type: tool, tool: x, aciton: allow}\n").unwrap();
+        fs::write(&typo, "rules:\n  - {name: a, type: tool, tool: x, aciton: secret-value}\n").unwrap();
         cfg.policy_file = Some(typo);
         let res = check_policy(&cfg);
-        assert_eq!(res.status, Status::Warn, "{}", res.detail);
+        assert_eq!(res.status, Status::Fail, "{}", res.detail);
         assert!(res.detail.contains("rules[0].aciton"), "{}", res.detail);
-        assert!(!res.detail.contains("allow"), "{}", res.detail);
+        assert!(!res.detail.contains("secret-value"), "{}", res.detail);
     }
 }

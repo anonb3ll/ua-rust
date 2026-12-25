@@ -18,15 +18,15 @@
 # Verified local embedding models are loaded offline from
 # $UA_HOME/models/<slug>/<revision>/ (never downloaded at runtime).
 
-# The Rust release CI builds with (scripts/check-rust-version.py compares them;
-# raise them together, see CONTRIBUTING.md). Cargo 1.88
-# refuses the workspace: crates/ua-cli turns off `default-features` of a
-# workspace dependency, which older Cargo rejects.
+# The exact Rust release CI builds with, as X.Y.Z, never a floating X.Y tag
+# (scripts/check-rust-version.py compares them; raise them together, see
+# CONTRIBUTING.md). Cargo 1.88 refuses the workspace: crates/ua-cli turns off
+# `default-features` of a workspace dependency, which older Cargo rejects.
 #
 # Debian 13 (trixie) for both stages: the prebuilt ONNX Runtime the default
 # `embeddings` feature links needs glibc 2.38 and GCC 13's libstdc++, which
 # Debian 12 (bookworm) does not have.
-FROM rust:1.100-trixie AS builder
+FROM rust:1.100.1-trixie AS builder
 
 ARG UA_FEATURES=embeddings
 WORKDIR /src

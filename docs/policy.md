@@ -384,11 +384,15 @@ rules:
       project: example-project
 ```
 
-A key that is not a setting does nothing: a misspelled `action`, or a rule that
-lost its indentation, leaves the setting at its default. Such keys change no
-decision and do not fail the load, except inside `bind`, `budgets` and
-`sync_guard`, which refuse them. `ua doctor` warns and `system_doctor` reports
-`DEGRADED`, naming each key by position (`rules[0].aciton`), never its value.
+A key that is not a setting fails the load: a misspelled `action`, or a rule
+that lost its indentation, would otherwise leave the meant setting at its
+default. The error names each key by position (`rules[0].aciton`), never its
+value, and lists the keys the file and a rule may use. As with any invalid
+file, every governed call is refused with `policy_unavailable` until the file
+is fixed; `ua doctor` fails the `policy_file` check with that error, and
+`system_doctor` reports `MISCONFIGURED`. `bind`, `budgets` and `sync_guard`
+refuse unknown keys the same way. Keys under `profile_defaults` and `bands`
+are names you choose, not settings.
 
 ### Rule kinds
 

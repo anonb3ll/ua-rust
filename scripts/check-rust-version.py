@@ -5,7 +5,8 @@ Every `dtolnay/rust-toolchain` step in .github/workflows/ must set `toolchain:`
 to one X.Y.Z version, the same in every step. Without it the action installs
 the newest stable, so a Rust release changes CI and the release compiler with no
 commit. Only the `msrv` step may differ: it takes its version from Cargo.toml.
-The container images that build ua must be on the same X.Y.
+The container images that build ua must name the same X.Y.Z: a floating tag
+such as `rust:1.100-trixie` moves to a new patch release with no commit.
 
     scripts/check-rust-version.py              # check this repository
     scripts/check-rust-version.py --self-test
@@ -19,8 +20,8 @@ ACTION = re.compile(r"^(\s*)-?\s*uses:\s*['\"]?dtolnay/rust-toolchain@")
 TOOLCHAIN = re.compile(r"^\s+toolchain:\s*(.+?)\s*(?:#.*)?$")
 MSRV = "${{ steps.msrv.outputs.toolchain }}"
 IMAGES = {
-    "deploy/docker/Dockerfile": re.compile(r"^FROM rust:(\d+\.\d+)", re.M),
-    "deploy/cloudbuild/ci.yaml": re.compile(r"^\s*_RUST_IMAGE: rust:(\d+\.\d+)", re.M),
+    "deploy/docker/Dockerfile": re.compile(r"^FROM rust:(\d+(?:\.\d+)*)", re.M),
+    "deploy/cloudbuild/ci.yaml": re.compile(r"^\s*_RUST_IMAGE: rust:(\d+(?:\.\d+)*)", re.M),
 }
 
 
@@ -67,7 +68,7 @@ def problems(workflows, images):
     version = next(iter(versions))
     for path, text in images.items():
         found = IMAGES[path].search(text)
-        if not found or found[1] != version.rsplit(".", 1)[0]:
+        if not found or found[1] != version:
             errors.append(f"{path}: Rust image is {found and found[1]}, CI uses {version}")
     return errors, version
 
@@ -78,7 +79,9 @@ def self_test():
         return f"      - uses: dtolnay/rust-toolchain@abc # stable\n{with_block}      - run: x\n"
 
     docker, build = IMAGES
-    images = {docker: "FROM rust:1.90-trixie AS b\n", build: "  _RUST_IMAGE: rust:1.90.0-trixie@x\n"}
+    images = {docker: "FROM rust:1.90.1-trixie AS b\n", build: "  _RUST_IMAGE: rust:1.90.1-trixie@x\n"}
+    floating = {**images, docker: "FROM rust:1.90-trixie AS b\n"}
+    old_patch = {**images, build: "  _RUST_IMAGE: rust:1.90.0-trixie@x\n"}
     later = "      - uses: dtolnay/rust-toolchain@abc\n      - uses: other@x\n        with:\n          toolchain: 1.90.1\n"
     named = "      - name: Rust\n        uses: dtolnay/rust-toolchain@abc\n        with:\n          toolchain: 1.90.1\n"
     cases = [
@@ -90,6 +93,8 @@ def self_test():
         ("floating", step("stable"), images, False),
         ("two versions", step("1.90.1") + step("1.91.0"), images, False),
         ("old image", step("1.91.0"), images, False),
+        ("floating image tag", step("1.90.1"), floating, False),
+        ("image on an older patch", step("1.90.1"), old_patch, False),
         ("no steps", "      - run: x\n", images, False),
     ]
     failed = [n for n, text, img, ok in cases if (not problems({"w.yml": text}, img)[0]) != ok]
