@@ -414,7 +414,7 @@ mod tests {
     fn code_names_are_backticked_identifiers_and_come_last() {
         let got = extract(
             None,
-            "`close_merged` calls `Hub::open()` and `ledger.append`, see `src/Main.rs`, `parseTable`, `run()`. \
+            "`close_merged` calls `Store::open()` and `ledger.append`, see `src/Main.rs`, `parseTable`, `run()`. \
              Not code: `status`, `a b_c`, `--flag_x`, `x..y_z`, plain close_other.\n\
              ```\n`fenced_name`\n```\n#7",
             &["project:api".into()],
@@ -422,7 +422,7 @@ mod tests {
         let code: Vec<&str> = got.iter().filter(|(k, _)| k == "code").map(|(_, v)| v.as_str()).collect();
         assert_eq!(
             code,
-            ["close_merged", "hub.open", "ledger.append", "src/main.rs", "parsetable", "run"],
+            ["close_merged", "store.open", "ledger.append", "src/main.rs", "parsetable", "run"],
             "{got:?}"
         );
         assert_eq!(got[0], ("task".into(), "7".into()));
