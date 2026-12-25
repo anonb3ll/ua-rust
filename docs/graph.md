@@ -243,6 +243,145 @@ steps run after the note commits and log a failure at `warn` without failing
 the save. `recall_maintenance` sweeps the whole organization (up to 4,096
 nodes a call) for keys whose notes expired or whose prune failed.
 
+### Code symbols (`graph.v5.code_symbols`, slice CG4)
+
+**Status: proposed.** No schema part, kind or writer for this section exists
+yet. Building it needs this ruling accepted and a red-tier approval for the
+schema part. It answers "why is this code the way it is?" for the code graph
+([code-intelligence.md](code-intelligence.md), "Code graph").
+
+**What is stored.** One node kind and one edge kind:
+
+| Kind | Shape | Rules |
+| --- | --- | --- |
+| `code_symbol` (node) | `external_id` = `cs1:<sha256>` of the canonical JSON array `[repo, path, qualified_name]` | `visibility = 'org'`. `repo` is the normalized `owner/name` of a `project_repo_bindings` row, never a workspace path. An empty `qualified_name` means the whole file. The hash keeps long paths inside the 256-character limit; the three parts, the language and the symbol kind are in `meta_json`. `display_label` is the qualified name, or the path for a file. |
+| `changes` (edge) | `task → code_symbol` | Directed, M:N, lineage, domain-owned by `continuity` (never generic). `assertion_scope = 'commit:<merge sha>'`, so two merges of one task are two edges and a replay is a no-op. |
+
+A node exists only when a `changes` edge points at it. Calls and references
+between symbols stay in the code index and are never graph rows.
+
+**What is not stored, and where the answer comes from instead.**
+
+- **Runs, approvals, goals, deliverables.** They already hang off the task. A
+  second edge from each to every symbol would repeat what one more hop reads.
+- **Memory notes.** Ruling 1 below keeps `memory_entities` as the home of note
+  mentions. A note that names a symbol gets a `memory_entities` row of kind
+  `code` (the column is open text, so no schema change). The read joins it
+  through the memory visibility predicate. No `memory_note` edge is written.
+  Values are lower-cased and carry no repository, so a match is a `candidate`
+  unless the note also names the path.
+- **Vault notes.** The existing `mentions` edge to a `memory_entity` node of
+  kind `code`.
+- **Facts.** Reached through the task or note that a fact cites as evidence.
+  A symbol is not an ontology entity.
+
+**Where changes come from.** Only from a merge the hub has matched to a task by
+the explicit-link rules of close-on-merge
+(`families/continuity/merged.rs`), in that organization, for a bound
+repository. Only the link rules apply, not the conditions for closing: a task that
+is already done still gets its links. An agent cannot assert that a task changed
+a symbol.
+
+1. The changed files come from the merge commit against its first parent, read
+   from a local repository that holds both commits, else from the forge with
+   the organization's own token. `meta_json.evidence` is `git` or `forge`.
+2. Symbols come from parsing the file **at the merge commit** and its parent,
+   never from the current index, which may be older or newer than the merge.
+   A changed line belongs to its innermost declaration. `meta_json.change` is
+   `added`, `modified` or `removed`.
+3. A file that cannot be parsed, or whose content is not available, is linked
+   as a whole file. The answer says so.
+4. Reading and parsing happen outside the write transaction. A failure never
+   blocks or undoes closing the task; it is recorded and can be retried.
+
+**Moves and renames.** Identity is repository, path and name, so a moved symbol
+is a new node: the merge that moved it links the old one as `removed` and the
+new one as `added`. The read reports a same-commit pair with the same name as a
+possible earlier location. It does not merge the histories.
+
+**Provenance and time.** `asserted_by = 'system'`, `source_kind = 'mirror'`,
+`source_ref = 'event:<seq>'` of the enclosing `agent.code.changes_recorded`
+event. The system writer is allowed in every organization, so this needs no
+new principal rule. `valid_from` is the time of recording, as for every mirror;
+the commit's own time is `meta_json.committed_at` and orders "last changed". A
+backfill therefore never rewrites an earlier `as_of` answer. An edge is closed
+only by the mirror-close carve-out: its task was deleted, or an operator
+withdrew a wrong task match. A later change to the same symbol adds an edge and
+closes nothing.
+
+**One ledger event per merge (a deviation to accept).** The rule above appends
+one event for each node and each edge. A median merge would then append more
+than 50 events that say one thing. The batch writer appends one
+`agent.code.changes_recorded` event with the task id, commit, counts and a
+SHA-256 over the sorted edge ids, in the same transaction as the rows. Outside
+the default organization it carries ids and counts only: no path, name,
+repository or label.
+
+**Bounds.** Measured on the last 200 merges of this repository: 27 changed
+symbols at the median, 148 at the 95th percentile, 240 at most (approximate,
+from diff hunks).
+
+| Bound | Value | When exceeded |
+| --- | --- | --- |
+| Symbols per merge | 250 | The whole merge is recorded as file links, `granularity: "file"` |
+| Files per merge | 500 | Nothing is linked; recorded as skipped (`merge_too_large`) |
+| Bytes parsed per file | The code index's file limit | That file is linked as a whole |
+| Tasks and notes per answer | 20 each | Cut, with the total and `truncated` stated |
+
+At about 43 symbols a merge, 1,000 merges add about 43,000 edges, 2% of the
+default organization edge cap. The existing node, edge and per-node caps apply;
+a merge that would pass one is skipped whole (`graph_quota`), never half
+written.
+
+**Traversal.** `changes` is left out of a traversal unless the caller names it
+in `edge_kinds`. Otherwise a much-edited symbol would connect unrelated tasks
+and change existing `graph_neighbors`, `graph_traverse`, `graph_shortest_path`,
+`graph_expand`, `kg_search` and memory results. Tests hold those results identical before and after code
+links are written.
+
+**Read.** One read-only tool takes a symbol and returns the tasks that changed
+it, newest first, each with its commit, goal, runs and approvals, then the
+notes and facts, each with a citation. Visibility is applied before ranking,
+counts and limits. "No recorded change" is reported with the date recording
+began and is never shown as "never changed". The context pack's code section
+calls the same function and stays inside the pack's token budget.
+
+**Tenancy.** Organization triggers and the endpoint fence apply as for every
+graph row. Two organizations that bind the same repository get separate nodes,
+and neither can learn of the other's.
+
+**Evidence export.** The export covers the ledger, so it carries the one event
+and its hash. It gains no path, symbol name or graph row. Exporting those is a
+separate decision.
+
+**Doctor.** `system_doctor` gains one `code_links` row for the caller's own
+organization: merges recorded, merges skipped by reason, the share linked as
+whole files, and the time of the last recording.
+
+**Schema part.** Both `kind` lists are `CHECK` constraints, so
+`graph.v5.code_symbols` rebuilds both tables once with the
+`graph.v4.knowledge_columns` procedure: standalone, one transaction, every row,
+id, index and trigger kept, `foreign_key_check` before commit. It must not enter
+a build that is pinned for a cutover. The C1 benchmark floor is re-run on its
+pull request.
+
+**Alternatives refused.**
+
+- *A `code_changes` table of its own.* It avoids the rebuild, but it is the
+  separate edge table this design exists to prevent, and traversal could not
+  cross it.
+- *Deriving the answer from git on each read.* No stored rows, but the hub
+  would run git or call the forge on every question, and could not answer when
+  the repository is not on its machine.
+- *Letting agents declare what they changed.* Cheap, and unverifiable. It can be
+  added later as a separate, lower evidence tier.
+
+**Acceptance tests.** A replayed merge writes nothing. A private note about a
+symbol changes neither the rows nor the counts another reader sees. Two
+organizations on one repository see only their own tasks. A merge above each
+bound takes the stated path. A moved function keeps both histories. Every
+existing traversal result is unchanged.
+
 ## Provenance and temporal validity
 
 ### Node and edge provenance
