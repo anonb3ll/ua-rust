@@ -158,7 +158,8 @@ jobs:
   # breaks, picked by scripts/likely-tests.py, so an author hears about the
   # usual failure without waiting for a whole shard. `check-shard` still runs
   # every test, and `check-shards` stays the gate whatever this job says.
-  # One feature mode only; it reads the shards' build cache and never saves it.
+  # One feature mode only; it reads the default `test-archive` build cache and
+  # never saves it.
   likely-tests:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
@@ -199,7 +200,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.pick.outputs.any == 'true'
         with:
-          shared-key: check-shard
+          shared-key: test-archive-default
           save-if: false
       - name: Install pinned cargo-nextest
         if: steps.pick.outputs.any == 'true'
@@ -225,28 +226,32 @@ jobs:
           mapfile -t args <"$RUNNER_TEMP/likely-args"
           cargo nextest run --workspace --no-tests=pass --no-fail-fast "${args[@]}"
 
-  # Workspace test gate (#2879, promoted by #3182): the nextest passes are
-  # split four ways (`--partition count:K/4`) for both feature modes in every
-  # shard. `check-shards` is the gate name the landing gate requires; `check`
-  # runs only lint, fmt, feature builds and the workspace doc tests,
-  # so a landing no longer waits on two serial full nextest runs (~3h) while
-  # the shards finish in ~25 minutes. Coverage is identical to the old serial
-  # runs, and `check-shard-coverage` proves the partition is exact.
-  check-shard:
+  # Workspace test gate (#2879, promoted by #3182; build once, #3305): the
+  # nextest passes are split four ways (`--partition count:K/4`) for both
+  # feature modes in every shard. `check-shards` is the gate name the landing
+  # gate requires; `check` runs only lint, fmt, feature builds and the
+  # workspace doc tests. Coverage is identical to the old serial runs, and
+  # `check-shard-coverage` proves the partition is exact.
+  #
+  # A partition picks which tests run, not what builds, so until #3305 every
+  # shard compiled every test binary in both modes: eight full test builds a
+  # run, and the disk-full failures (#3093, #3199, #3202). Now `test-archive`
+  # builds each mode's tests once, in parallel, into a nextest archive
+  # (`cargo nextest archive`), and the shards only download and run them.
+  test-archive:
     runs-on: ubuntu-latest
     strategy:
-      # A failing shard must not cancel its siblings: the pilot measures each
-      # shard's wall time and the gate below reports every failure at once.
+      # Both archives are built even when one mode fails to compile, so the
+      # shards still run the other mode and report its failures.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        mode: [default, lean]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Free ~25+ GB of unused preinstalled toolchains before building two
-      # nextest profiles (os error 28, #3093). Doc tests run only in `check`:
-      # a third build here overflowed the disk again (#3199).
+      # One mode's build tree and its test binaries take ~70 GB; the archive
+      # adds its compressed size on top (os error 28, #3093).
       - name: Free runner disk
         run: |
           df -h /
@@ -255,15 +260,86 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # One cache per mode, so the two builds do not race to save one
+          # key; `likely-tests` reads the default mode's.
+          shared-key: test-archive-${{ matrix.mode }}
+      - name: Install pinned cargo-nextest
+        env:
+          NEXTEST_VERSION: "0.9.152"
+          NEXTEST_SHA256: "d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a"
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/nextest-bin"
+          mkdir -p "$bin"
+          curl -fsSL -o "$RUNNER_TEMP/nextest.tar.gz" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${NEXTEST_SHA256}  $RUNNER_TEMP/nextest.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$bin"
+          echo "$bin" >> "$GITHUB_PATH"
+          "$bin/cargo-nextest" --version
+      # The archive holds the test binaries, the binaries the integration
+      # tests start (`ua`, `ua-verify`), build script output and the Cargo
+      # metadata, not the source: the shards check out the same commit.
+      # Long-distance matching shrinks it a lot, because every test binary
+      # links the same dependencies.
+      - name: Build and archive the ${{ matrix.mode }} tests
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          features=()
+          if [ "$MODE" = lean ]; then features=(--no-default-features); fi
+          cargo nextest archive --workspace "${features[@]}" --zstd-long \
+            --archive-file "$RUNNER_TEMP/tests-$MODE.tar.zst"
+          ls -l "$RUNNER_TEMP/tests-$MODE.tar.zst"
+          df -h /
+      # The archive is already compressed, so the artifact zip stores it.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tests-${{ matrix.mode }}
+          path: ${{ runner.temp }}/tests-${{ matrix.mode }}.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  check-shard:
+    needs: test-archive
+    # A mode that failed to build must not hide the other mode's results; the
+    # last step fails the shard when either archive is missing.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    strategy:
+      # A failing shard must not cancel its siblings: the gate below reports
+      # every failure at once.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      SHARD: ${{ matrix.shard }}
+      # Where the extracted archive's metadata lands (see the list steps).
+      REUSE_BUILD: >-
+        --binaries-metadata target/nextest/binaries-metadata.json
+        --cargo-metadata target/nextest/cargo-metadata.json
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # One mode's test binaries take ~65 GB once extracted, next to the
+      # compressed archive (os error 28, #3093, #3202).
+      - name: Free runner disk
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      # Nothing is compiled here, but `cargo nextest` runs through cargo and
+      # the dependency guard tests run `cargo metadata`.
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1
       - name: Start the shard clock
         run: echo "SHARD_START=$(date +%s)" >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        id: cache
-        with:
-          # One cache for the four shards (they build the same targets);
-          # only shard 1 writes it back, so they do not race to save.
-          shared-key: check-shard
-          save-if: ${{ matrix.shard == 1 }}
       - name: Install pinned cargo-nextest
         env:
           NEXTEST_VERSION: "0.9.152"
@@ -279,74 +355,126 @@ jobs:
           echo "$bin" >> "$GITHUB_PATH"
           "$bin/cargo-nextest" --version
       # ingress_guard runs an offline `cargo metadata --all-features`, which
-      # needs every platform's crates on disk; building one shard's tests
-      # does not download target-specific packages (it failed on
+      # needs every platform's crates on disk (it failed on
       # `android_system_properties`). `cargo fetch` downloads all of them.
       - run: cargo fetch
-      # The selected test identities, for the coverage job: each shard's
-      # partition in both feature modes, and from shard 1 the whole set.
+      # Each mode: download its archive, extract it once while listing this
+      # shard's partition, then run from the extracted files.
       #
-      # One feature mode at a time. Each mode links several hundred test
-      # binaries, and the two sets together filled the 109 GB the runner has
-      # free (os error 28, #3202), so the default mode's are deleted before
-      # the lean mode builds. Cargo rebuilds any that both modes share.
+      # The archive is extracted into the checkout (`--extract-to`), not a
+      # temporary directory, so `target/` is where the build job had it: the
+      # integration tests start `ua` through `env!("CARGO_BIN_EXE_ua")`, a
+      # path fixed at compile time, and read fixtures under
+      # `env!("CARGO_MANIFEST_DIR")`. The checkout path is the same on every
+      # runner, so no `--workspace-remap` is needed; the list step fails if it
+      # ever differs. The run reuses the extracted metadata instead of the
+      # archive, so the ~65 GB are written once per mode, not once per command.
+      #
+      # The selected test identities feed the coverage job: each shard's
+      # partition in both feature modes, and from shard 1 the whole set.
       #
       # A failing test must not hide the rest of the shard (#3254): both runs
       # use `--no-fail-fast`, and the lean steps and the list upload still run
       # after a failed test step, so one CI run reports every failure and the
-      # coverage job always has the lists. They are skipped when listing (which
-      # builds the tests) failed. The failed step still fails the shard.
-      - name: List this shard's default tests
+      # coverage job always has the lists. The failed step still fails the
+      # shard.
+      - name: Download the default test archive
+        id: default-archive
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tests-default
+          path: ${{ runner.temp }}/archive
+      - name: Extract and list this shard's default tests
         id: default-list
+        if: ${{ steps.default-archive.outcome == 'success' }}
         run: |
+          set -euo pipefail
           mkdir -p shard-lists
-          cargo nextest list --workspace --partition count:${{ matrix.shard }}/4 \
-            --message-format oneline --color never > "shard-lists/default-${{ matrix.shard }}.txt"
-          if [ "${{ matrix.shard }}" = 1 ]; then
-            cargo nextest list --workspace --message-format oneline --color never > shard-lists/default-all.txt
+          cargo nextest list --archive-file "$RUNNER_TEMP/archive/tests-default.tar.zst" \
+            --extract-to "$GITHUB_WORKSPACE" --partition "count:$SHARD/4" \
+            --message-format oneline --color never > "shard-lists/default-$SHARD.txt"
+          rm -rf "$RUNNER_TEMP/archive"
+          built_in=$(jq -r .workspace_root target/nextest/cargo-metadata.json)
+          if [ "$built_in" != "$GITHUB_WORKSPACE" ]; then
+            echo "::error::the tests were built in $built_in, not $GITHUB_WORKSPACE"
+            exit 1
           fi
-      - run: cargo nextest run --workspace --no-tests=pass --no-fail-fast --partition count:${{ matrix.shard }}/4
-      - name: Delete the default mode's test binaries
-        if: ${{ !cancelled() && steps.default-list.outcome == 'success' }}
+          if [ "$SHARD" = 1 ]; then
+            # shellcheck disable=SC2086 # REUSE_BUILD is a list of flags
+            cargo nextest list $REUSE_BUILD --message-format oneline --color never > shard-lists/default-all.txt
+          fi
+          df -h /
+      - name: Run this shard's default tests
+        if: ${{ steps.default-list.outcome == 'success' }}
         run: |
+          # shellcheck disable=SC2086 # REUSE_BUILD is a list of flags
+          cargo nextest run $REUSE_BUILD --no-tests=pass --no-fail-fast --partition "count:$SHARD/4"
+      - name: Delete the default mode's tests
+        if: ${{ !cancelled() }}
+        run: |
+          rm -rf target "$RUNNER_TEMP/archive"
           df -h /
-          find target/debug -type f -perm -u+x -size +1M ! -name '*.so' ! -name 'build?script?build*' -delete
-          df -h /
-      - name: List this shard's lean tests
+      - name: Download the lean test archive
+        id: lean-archive
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tests-lean
+          path: ${{ runner.temp }}/archive
+      - name: Extract and list this shard's lean tests
         id: lean-list
-        if: ${{ !cancelled() && steps.default-list.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.lean-archive.outcome == 'success' }}
         run: |
-          cargo nextest list --workspace --no-default-features --partition count:${{ matrix.shard }}/4 \
-            --message-format oneline --color never > "shard-lists/lean-${{ matrix.shard }}.txt"
-          if [ "${{ matrix.shard }}" = 1 ]; then
-            cargo nextest list --workspace --no-default-features --message-format oneline --color never > shard-lists/lean-all.txt
+          set -euo pipefail
+          mkdir -p shard-lists
+          cargo nextest list --archive-file "$RUNNER_TEMP/archive/tests-lean.tar.zst" \
+            --extract-to "$GITHUB_WORKSPACE" --partition "count:$SHARD/4" \
+            --message-format oneline --color never > "shard-lists/lean-$SHARD.txt"
+          rm -rf "$RUNNER_TEMP/archive"
+          built_in=$(jq -r .workspace_root target/nextest/cargo-metadata.json)
+          if [ "$built_in" != "$GITHUB_WORKSPACE" ]; then
+            echo "::error::the tests were built in $built_in, not $GITHUB_WORKSPACE"
+            exit 1
           fi
+          if [ "$SHARD" = 1 ]; then
+            # shellcheck disable=SC2086 # REUSE_BUILD is a list of flags
+            cargo nextest list $REUSE_BUILD --message-format oneline --color never > shard-lists/lean-all.txt
+          fi
+          df -h /
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() && steps.lean-list.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.default-list.outcome == 'success' && steps.lean-list.outcome == 'success' }}
         with:
           name: shard-lists-${{ matrix.shard }}
           path: shard-lists/
-      - run: cargo nextest run --workspace --no-tests=pass --no-fail-fast --no-default-features --partition count:${{ matrix.shard }}/4
+      - name: Run this shard's lean tests
         if: ${{ !cancelled() && steps.lean-list.outcome == 'success' }}
+        run: |
+          # shellcheck disable=SC2086 # REUSE_BUILD is a list of flags
+          cargo nextest run $REUSE_BUILD --no-tests=pass --no-fail-fast --partition "count:$SHARD/4"
+      - name: Fail when a test archive was missing
+        if: ${{ !cancelled() && (steps.default-archive.outcome != 'success' || steps.lean-archive.outcome != 'success') }}
+        run: |
+          echo "::error::test archive download: default ${{ steps.default-archive.outcome }}, lean ${{ steps.lean-archive.outcome }} (see test-archive)"
+          exit 1
       - name: Report disk use
         if: always()
         run: df -h /
-      # What the pilot is for: whether four shards, cold or warm, beat one
-      # warm `check`. Per-step times are also in the job API.
-      - name: Record wall time and cache state
+      - name: Record wall time
         if: always()
         run: |
           elapsed=$(( $(date +%s) - SHARD_START ))
           {
             echo "### check-shard ${{ matrix.shard }}/4"
             echo "- wall: $((elapsed / 60))m $((elapsed % 60))s"
-            echo "- rust-cache hit: ${{ steps.cache.outputs.cache-hit || 'false' }}"
           } >> "$GITHUB_STEP_SUMMARY"
 
   # The four partitions select exactly the whole workspace test list in each
   # mode: each mode's shard lists are disjoint and their union is the full
-  # list. Doc tests are outside this comparison (`nextest list` does not see
-  # them); the required `check` job runs them whole.
+  # list. Every list is read from the same archive the shards run. Doc tests
+  # are outside this comparison (`nextest list` does not see them); the
+  # required `check` job runs them whole.
   check-shard-coverage:
     needs: check-shard
     if: ${{ !cancelled() }}
@@ -378,18 +506,21 @@ jobs:
             echo "$mode: $(wc -l < "$mode-all.txt") tests, partitioned exactly"
           done
 
-  # The workspace test gate: green only when every shard and the coverage
-  # check succeeded. A skipped or cancelled shard is not a pass. The landing
-  # gate requires this check alongside `check`, `vocab` and `dispatch-macos`.
+  # The workspace test gate: green only when both test builds, every shard
+  # and the coverage check succeeded. A skipped or cancelled job is not a
+  # pass. The landing gate requires this check alongside `check`, `vocab` and
+  # `dispatch-macos`.
   check-shards:
-    needs: [check-shard, check-shard-coverage]
+    needs: [test-archive, check-shard, check-shard-coverage]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
-      - name: Every shard and the coverage check succeeded
+      - name: Every test build, shard and the coverage check succeeded
         run: |
+          echo "test-archive: ${{ needs.test-archive.result }}"
           echo "check-shard: ${{ needs.check-shard.result }}"
           echo "check-shard-coverage: ${{ needs.check-shard-coverage.result }}"
+          test "${{ needs.test-archive.result }}" = success
           test "${{ needs.check-shard.result }}" = success
           test "${{ needs.check-shard-coverage.result }}" = success
 
