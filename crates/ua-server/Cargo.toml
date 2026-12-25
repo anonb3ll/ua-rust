@@ -54,9 +54,9 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-axum = "0.8.9"
+axum.workspace = true
 tower-http = { version = "0.7", features = ["trace"] }
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio-util = { workspace = true, features = ["rt"] }
 futures = "0.3"
 http-body-util = "0.1"
 sha2.workspace = true
@@ -64,17 +64,17 @@ hex.workspace = true
 subtle.workspace = true
 secrecy.workspace = true
 rusqlite.workspace = true
-rmcp = { version = "=3.11.0", optional = true, features = ["server", "transport-io", "transport-streamable-http-server", "transport-streamable-http-server-session"] }
+rmcp = { workspace = true, optional = true, default-features = true, features = ["server", "transport-io", "transport-streamable-http-server", "transport-streamable-http-server-session"] }
 jiff.workspace = true
 rand.workspace = true
 ulid.workspace = true
 uuid.workspace = true
-base64 = "0.22"
-url = "2.5"
+base64.workspace = true
+url.workspace = true
 axum-extra = { version = "0.12", features = ["cookie-private"] }
 webauthn-rs = { version = "0.6", features = ["danger-allow-state-serialisation"] }
 # Same TLS setup as ua-tools: rustls with the ring provider (no C toolchain).
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls.workspace = true
 # Slack Socket Mode (feature `slack-socket`): the WebSocket protocol only. No
 # TLS feature of its own: it runs over the stream `ua_ingress::socket`
 # dials (TCP, then rustls with the platform verifier).
@@ -90,7 +90,7 @@ socket2 = { version = "0.6", features = ["all"] }
 
 [target.'cfg(unix)'.dependencies]
 # Socket activation: descriptor checks (fcntl, SO_ACCEPTCONN), launchd FFI.
-libc = "0.2"
+libc.workspace = true
 
 [build-dependencies]
 memory-serve = "2.4.0"

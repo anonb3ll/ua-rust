@@ -19,4 +19,4 @@ ua-store.workspace = true
 serde_json.workspace = true
 jiff.workspace = true
 rusqlite.workspace = true
-globset = "0.4"
+globset.workspace = true

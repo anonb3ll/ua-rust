@@ -36,8 +36,9 @@ Self-hosting builds directly on the existing hardened control-plane-only
 container and operational invariants:
 
 - **Control-plane-only container (`deploy/docker/Dockerfile:1-55`,
-  `deploy/docker/compose.yaml:1-46`):** multi-stage build (`rust:1.88-bookworm`
-  → `debian:bookworm-slim`) carrying only `/usr/local/bin/ua`, `ca-certificates`,
+  `deploy/docker/compose.yaml:1-46`):** multi-stage build (`rust:1.100.1-trixie`,
+  the toolchain CI pins; the workspace MSRV is Rust 1.99
+  → `debian:trixie-slim`) carrying only `/usr/local/bin/ua`, `ca-certificates`,
   `curl`, and `tini`. No `git`, coding-agent harnesses, or language toolchains
   are installed; executors run on separate hosts as registered nodes
   ([docs/nodes.md](nodes.md)).

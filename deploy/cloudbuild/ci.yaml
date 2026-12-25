@@ -11,9 +11,9 @@
 substitutions:
   # Pinned by digest to the Rust release the GitHub workflows name
   # (scripts/check-rust-version.py compares them); bump both together. The workspace needs
-  # >= 1.88. Resolve a new digest with
+  # >= 1.99 (`rust-version` in Cargo.toml). Resolve a new digest with
   #   docker buildx imagetools inspect rust:<version>-trixie
-  _RUST_IMAGE: rust:1.100.0-trixie@sha256:223cc32ddca8f3ee90c436dbc94b6b5f052ea7f9653c5201e9612f08ad7d21b8
+  _RUST_IMAGE: rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f
   # The step that can read the private denylist; pinned for the same reason.
   _GCLOUD_IMAGE: gcr.io/cloud-builders/gcloud@sha256:dc291205504ce8fdb830e55cae4905c7880c7978b03e54b5bcdabe7cab5f8e2e
   # The SDK step's Node (full bookworm image: git, curl, python3), matching
