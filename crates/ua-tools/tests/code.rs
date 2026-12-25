@@ -1460,9 +1460,27 @@ async fn cg5_cursor_refusals_and_to_restriction() {
     assert!(err.to_string().contains("query arguments"), "{err}");
 
     // Parse-mode cursor invalidated when the file changes on disk.
-    write(&env.ws, "cg5/unindexed.py", "def u_one(a):\n    return a + 1\ndef u_two(b):\n    return b\n");
+    write(
+        &env.ws,
+        "cg5/unindexed.py",
+        "def u_one(a):\n    '''Updated doc one.'''\n    return a + 1\n\n\
+         def u_two(b):\n    '''Updated doc two.'''\n    return b\n\n\
+         def u_three(c):\n    '''Updated doc three.'''\n    return c\n\n\
+         def u_four(d):\n    '''Updated doc four.'''\n    return d\n",
+    );
     let err = env
         .call("fs_list_symbols", json!({ "file_path": "cg5/unindexed.py", "cursor": parse_cur }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_argument");
+    assert!(err.to_string().contains("stale cursor"), "{err}");
+
+    // Parse-mode cursor is also refused as a stale cursor (not mismatched query
+    // arguments) if the file gets indexed between pages without edits.
+    let parse_cur_before_index = mint("fs_list_symbols", json!({ "file_path": "cg5/unindexed.py" })).await;
+    env.ok("fs_index_symbols", json!({ "path": "cg5/unindexed.py" })).await;
+    let err = env
+        .call("fs_list_symbols", json!({ "file_path": "cg5/unindexed.py", "cursor": parse_cur_before_index }))
         .await
         .unwrap_err();
     assert_eq!(err.code(), "invalid_argument");

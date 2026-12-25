@@ -1106,6 +1106,10 @@ async fn call_graph(ctx: ToolCtx, mut a: CallGraphArgs) -> UaResult<Value> {
         .hub
         .db()
         .read_async(move |c| {
+            // One read snapshot over the call-graph walk and the cursor's index
+            // fingerprint so a concurrent re-index cannot mix old rows with a new cursor.
+            let _snapshot =
+                if need_cursor_state && c.is_autocommit() { Some(c.unchecked_transaction()?) } else { None };
             let ans = answer(c, &org, &ws, &a, &prefix)?;
             let index_hash = if need_cursor_state {
                 let latest = ans.body["index"]["latest_indexed_at"].as_str();

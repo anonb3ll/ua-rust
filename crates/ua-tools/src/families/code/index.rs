@@ -528,6 +528,10 @@ fn list_symbols(
     let ws = workspace_key(sb);
     let rel = rel_slash(&sb.root, &p);
     let need_cursor_state = page.max_tokens.is_some() || page.cursor.is_some();
+    // One read snapshot over the rows and the cursor's index fingerprint so a
+    // concurrent re-index cannot mix old rows with a new cursor.
+    let _snapshot =
+        if need_cursor_state && conn.is_autocommit() { Some(conn.unchecked_transaction()?) } else { None };
     let mut stmt = conn.prepare(
         "SELECT * FROM code_symbols WHERE org_id = ?1 AND workspace = ?2 AND file_path = ?3 \
          ORDER BY line_no, id",
@@ -540,7 +544,7 @@ fn list_symbols(
         if !page.is_active() {
             return Ok(body);
         }
-        let q_hash = query_fingerprint(&json!({ "file_path": rel, "source": "index" }));
+        let q_hash = query_fingerprint(&json!({ "file_path": rel }));
         let i_hash = if need_cursor_state {
             index_state_fingerprint(conn, org, &ws, &rel, None)?
         } else {
@@ -567,7 +571,7 @@ fn list_symbols(
         if !page.is_active() {
             return Ok(body);
         }
-        let q_hash = query_fingerprint(&json!({ "file_path": rel, "source": "parse" }));
+        let q_hash = query_fingerprint(&json!({ "file_path": rel }));
         let i_hash = if need_cursor_state {
             let status = store_index_status(conn, org, &ws, &rel)?;
             parse_state_fingerprint(status.latest_indexed_at.as_deref(), &[])
@@ -635,7 +639,7 @@ fn list_symbols(
     if !page.is_active() {
         return Ok(body);
     }
-    let q_hash = query_fingerprint(&json!({ "file_path": rel, "source": "parse" }));
+    let q_hash = query_fingerprint(&json!({ "file_path": rel }));
     let i_hash = if need_cursor_state {
         let status = store_index_status(conn, org, &ws, &rel)?;
         parse_state_fingerprint(status.latest_indexed_at.as_deref(), &bytes)
@@ -667,6 +671,11 @@ fn search_symbols(
     page: &PageArgs,
 ) -> UaResult<Value> {
     page.validate()?;
+    let need_cursor_state = page.max_tokens.is_some() || page.cursor.is_some();
+    // One read snapshot over the rows and the cursor's index fingerprint so a
+    // concurrent re-index cannot mix old rows with a new cursor.
+    let _snapshot =
+        if need_cursor_state && conn.is_autocommit() { Some(conn.unchecked_transaction()?) } else { None };
     let q = query.trim();
     let mut stmt = conn.prepare(
         "SELECT * FROM code_symbols WHERE org_id = ?1 AND workspace = ?2 \
@@ -690,11 +699,8 @@ fn search_symbols(
         return Ok(out);
     }
     let q_hash = query_fingerprint(&json!({ "query": q, "semantic": semantic }));
-    let i_hash = if page.max_tokens.is_some() || page.cursor.is_some() {
-        index_state_fingerprint(conn, org, ws, "", None)?
-    } else {
-        String::new()
-    };
+    let i_hash =
+        if need_cursor_state { index_state_fingerprint(conn, org, ws, "", None)? } else { String::new() };
     apply_paging(out, "results", RowSchema::SearchSymbols, "fs_search_symbols", &q_hash, &i_hash, page)
 }
 
@@ -753,6 +759,10 @@ async fn reference_candidates(ctx: ToolCtx, a: ReferenceArgs) -> UaResult<Value>
         .hub
         .db()
         .read_async(move |c| {
+            // One read snapshot over the rows and the cursor's index fingerprint
+            // so a concurrent re-index cannot mix old rows with a new cursor.
+            let _snapshot =
+                if need_cursor_state && c.is_autocommit() { Some(c.unchecked_transaction()?) } else { None };
             let rows = store_reference_candidates(c, &org, &ws, &name, &prefix_db)?;
             let counts = reference_counts(c, &org, &ws, &name, &prefix_db)?;
             let status = store_index_status(c, &org, &ws, &prefix_db)?;
