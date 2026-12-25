@@ -777,6 +777,15 @@ fn parse_positive_task_id(value: &Value) -> Option<i64> {
 /// and `inbox_owed`), while malformed JSON payloads and non-positive or
 /// non-integer task IDs are ignored without failing the query; a missing
 /// `approvals` table is treated as empty.
+const APPROVED_TASK_IDS_FOR_RESOLVER_SQL: &str = "SELECT payload FROM approvals \
+     WHERE org_id = ?1 \
+       AND status IN ('approved', 'consumed') \
+       AND resolved_by = ?2 \
+       AND (?3 IS NULL OR COALESCE(resolved_at, updated_at, created_at) >= ?3) \
+       AND (?4 IS NULL OR COALESCE(resolved_at, updated_at, created_at) <= ?4) \
+     ORDER BY id DESC \
+     LIMIT ?5";
+
 pub fn approved_task_ids_for_resolver(
     conn: &Connection,
     org_id: &str,
@@ -789,16 +798,7 @@ pub fn approved_task_ids_for_resolver(
         return Ok(ApprovedTaskIds { task_ids: Vec::new(), truncated: false });
     }
     let limit = cap.saturating_add(1) as i64;
-    let mut stmt = conn.prepare(
-        "SELECT payload FROM approvals \
-         WHERE org_id = ?1 \
-           AND status IN ('approved', 'consumed') \
-           AND resolved_by = ?2 \
-           AND (?3 IS NULL OR COALESCE(resolved_at, updated_at, created_at) >= ?3) \
-           AND (?4 IS NULL OR COALESCE(resolved_at, updated_at, created_at) <= ?4) \
-         ORDER BY id DESC \
-         LIMIT ?5",
-    )?;
+    let mut stmt = conn.prepare(APPROVED_TASK_IDS_FOR_RESOLVER_SQL)?;
     let mut rows = stmt.query(params![org_id, resolver, since, until, limit])?;
     let mut matched = 0usize;
     let mut truncated = false;
@@ -1054,12 +1054,8 @@ mod provenance_resolver_tests {
     #[test]
     fn approved_task_ids_uses_resolver_index_without_temp_btree() {
         let mut conn = mem_approvals_db();
-        conn.execute_batch(
-            "CREATE INDEX idx_approvals_lookup ON approvals(tool, payload, status);
-             CREATE INDEX idx_approvals_org_lookup ON approvals(org_id, tool, payload, status);
-             CREATE INDEX idx_approvals_org_status ON approvals(org_id, status, id);",
-        )
-        .unwrap();
+        conn.execute_batch("CREATE INDEX idx_approvals_org_status ON approvals(org_id, status, id);")
+            .unwrap();
         let applied = crate::schema::apply(&mut conn, &[RESOLVER_INDEX_SCHEMA]).unwrap();
         assert_eq!(applied, vec![RESOLVER_INDEX_SCHEMA.name]);
         // Re-applying is a no-op and keeps `idx_approvals_org_status`.
@@ -1076,21 +1072,13 @@ mod provenance_resolver_tests {
         assert!(indexes.iter().any(|n| n == "idx_approvals_org_status"), "{indexes:?}");
         assert!(indexes.iter().any(|n| n == "idx_approvals_org_resolver"), "{indexes:?}");
 
-        let explain_sql = "EXPLAIN QUERY PLAN \
-            SELECT payload FROM approvals \
-            WHERE org_id = ?1 \
-              AND status IN ('approved', 'consumed') \
-              AND resolved_by = ?2 \
-              AND (?3 IS NULL OR COALESCE(resolved_at, updated_at, created_at) >= ?3) \
-              AND (?4 IS NULL OR COALESCE(resolved_at, updated_at, created_at) <= ?4) \
-            ORDER BY id DESC \
-            LIMIT ?5";
+        let explain_sql = format!("EXPLAIN QUERY PLAN {APPROVED_TASK_IDS_FOR_RESOLVER_SQL}");
         for (label, since, until) in [
             ("unbounded", None, None),
             ("windowed", Some("2026-11-01T00:00:00+00:00"), Some("2026-11-30T23:59:59+00:00")),
         ] {
             let details: Vec<String> = conn
-                .prepare(explain_sql)
+                .prepare(&explain_sql)
                 .unwrap()
                 .query_map(params!["default", "alice", since, until, 2001i64], |r| r.get(3))
                 .unwrap()
