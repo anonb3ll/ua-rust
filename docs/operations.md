@@ -311,6 +311,14 @@ Key restore safeguards:
    **It does not touch static `UA_AGENT_TOKENS`, `ui_keys`, or
    `managed_secrets` ciphertext**: rotate those separately.
 
+### Re-index code after an upgrade
+
+An upgrade that applies the schema part `code.v4.views` empties the code index.
+The index is derived from source, so nothing else is lost. After the first
+start, run `fs_index_symbols` once per workspace and organization, and once on
+each worktree that agents search. Until then `fs_index_status` and the code
+tools answer `nothing_indexed` and name that call.
+
 ### Older builds and a newer database
 
 A build refuses to open a database that records in `schema_parts` a part
@@ -848,7 +856,8 @@ pending schema parts, then checks that:
 - per-table row counts are unchanged (schema bookkeeping and the ledger
   excepted);
 - per-table `org_id` distributions are unchanged (compared as digests);
-- no table was dropped;
+- no table was dropped, except the older code index tables that `code.v4.views`
+  replaces, which are listed as `replaced_derived_tables`;
 - `quick_check` and `foreign_key_check` pass;
 - the ledger verifies;
 - the marker is still set;

@@ -428,7 +428,7 @@ exhausted rate limit, or a `require_approval`.
 ### Sync fail-safe guard (`sync_guard`)
 
 Bulk source-replacement operations (currently `fs_index_symbols` replacing
-`code_symbols` under a workspace path, and any future bulk vault, skill-source,
+the symbols a view holds under a workspace path, and any future bulk vault, skill-source,
 or replica replacement built on `ua_store::sync_guard`) check the number of
 live items that would be removed against the source's current live count inside
 the same write transaction before any delete runs:

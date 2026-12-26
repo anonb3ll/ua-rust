@@ -299,6 +299,8 @@ struct CheckReport {
     applied_parts: Vec<String>,
     migrate_ms: u128,
     tables: usize,
+    /// Derived tables a newer part replaced; not counted as dropped.
+    replaced_derived_tables: Vec<&'static str>,
     checks: Vec<Check>,
     /// This build's unknown-part fence on the migrated store, from a
     /// non-serve open (the marker plays no part in it).
@@ -349,7 +351,7 @@ fn rehearsal_check(db: &Path) -> anyhow::Result<ExitCode> {
             .with_context(|| format!("opening {} read-only", db.display()))?;
         ua_store::schema::unrecorded_parts(&conn, &parts)?
     };
-    let before = identity::census_at(db)?;
+    let mut before = identity::census_at(db)?;
     // What the identity parts will refuse (slice I4), read before migrating:
     // counts only here; the refusal itself, which names rows by
     // organization and rowid, goes to stderr.
@@ -358,6 +360,12 @@ fn rehearsal_check(db: &Path) -> anyhow::Result<ExitCode> {
     let migrated = ua_tools::hub::open_db(db, &parts, false, None).map(drop);
     let migrate_ms = started.elapsed().as_millis();
     let after = identity::census_at(db)?;
+    // The code index is rebuilt from source, so its older tables may go.
+    // Named in the report, and nothing else may be dropped.
+    let replaced_derived_tables: Vec<&str> = ua_store::code_views::REPLACED_TABLES
+        .into_iter()
+        .filter(|t| !after.contains_key(*t) && before.remove(*t).is_some())
+        .collect();
     let health = check_database(db)?;
 
     let mut checks = Vec::new();
@@ -451,6 +459,7 @@ fn rehearsal_check(db: &Path) -> anyhow::Result<ExitCode> {
         },
         migrate_ms,
         tables: after.len(),
+        replaced_derived_tables,
         checks,
         fence,
     };

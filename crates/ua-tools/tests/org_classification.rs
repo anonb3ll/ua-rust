@@ -161,12 +161,13 @@ const TENANT: &[&str] = &[
     "idempotency_keys",
     "tool_calls",
     "web_search_cache",
-    "code_symbols",
-    "code_symbol_files",
-    "code_symbol_refs",
-    "code_call_files",
-    "code_call_sites",
-    "code_import_names",
+    "code_views",
+    "code_blobs",
+    "code_view_files",
+    "code_blob_symbols",
+    "code_blob_refs",
+    "code_blob_calls",
+    "code_blob_imports",
     // the GitHub poller's per-organization state: org_id and the triggers from birth
     "github_poll_repos",
     // inbound deliveries (`ua-ingress`): org_id and the triggers from birth
@@ -252,7 +253,7 @@ const TENANT: &[&str] = &[
 /// Tenant tables that do not yet pass the tenant check. May only shrink.
 /// Today that is every tenant table except `inbound_deliveries` (born with
 /// its `org_id`), `deliverables` and `deliverable_revisions` (born with their
-/// `org_id`), `code_symbols`, the two graph canvas tables,
+/// `org_id`), the code index's view and blob tables, the two graph canvas tables,
 /// `web_search_cache` (`web.v2.tenant_keys`, `organization.v1.tools.web`),
 /// the three skill registry tables (`skill_registry.v2.tenant_keys`,
 /// `organization.v1.tools.skills`), `project_repo_bindings`
@@ -1030,11 +1031,15 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         "kg_merge_moves",
         "kg_ingest_log",
         "graph_node_aliases_fts",
-        "code_symbol_files",
-        "code_symbol_refs",
-        "code_call_files",
-        "code_call_sites",
-        "code_import_names",
+        // Dropped by `code.v4.views`, so no longer classified.
+        "code_symbols",
+        "code_views",
+        "code_blobs",
+        "code_view_files",
+        "code_blob_symbols",
+        "code_blob_refs",
+        "code_blob_calls",
+        "code_blob_imports",
         "board_entries",
         "handoff_bindings",
         "handoff_receipt_grants",
@@ -1238,7 +1243,7 @@ fn without_released_superseded(path: &str, src: &str) -> (String, usize) {
 #[test]
 fn every_insert_into_a_keyed_tenant_table_names_org_id() {
     let keyed = keyed_tenant_tables();
-    assert!(keyed.contains("code_symbols") && keyed.contains("inbound_deliveries"), "{keyed:?}");
+    assert!(keyed.contains("code_blob_symbols") && keyed.contains("inbound_deliveries"), "{keyed:?}");
     let mut found = Vec::new();
     let mut seen = 0;
     let files = support::sources();
