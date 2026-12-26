@@ -106,6 +106,12 @@ policy.
 
 ### D-1: 7-year GCS Bucket Lock confirmation
 
+> **Status (2026-12-25): on hold. Do not lock any bucket.** The maintainer has
+> not approved D-1. Until they lift this hold directly, every bucket's
+> retention policy stays unlocked, and the lock step in Slice S3 must not be
+> run, scripted or scheduled. The rest of this section describes the design
+> only.
+
 - **Proposal:** Set a `2555`-day (`220752000`-second, ~7-year) retention policy
   on `<witness-bucket>`. This meets or exceeds SOX Section
   802 (7 years), HIPAA documentation retention (6 years), and the EU AI Act
