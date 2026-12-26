@@ -1253,6 +1253,24 @@ async fn control_center_lists_and_revokes_single_oauth_grant_and_blocks_next_cal
         assert!(s["last_used_at"].is_null(), "unused grant must have null last_used_at: {s}");
     }
 
+    // 1b. A refused call (an `/mcp`-scoped grant presented on `/api/whoami`)
+    //     must be rejected and must NOT stamp `last_used_at`.
+    let refused_api = hub
+        .send(
+            axum::http::Request::get("/api/whoami")
+                .header(header::AUTHORIZATION, format!("Bearer {at1}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(refused_api.status(), StatusCode::UNAUTHORIZED);
+    let resp = hub.send(call_cookie(json!({ "action": "list" }), Some(&csrf))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let listed_after_refusal = json_body(resp).await;
+    for s in listed_after_refusal["sessions"].as_array().unwrap() {
+        assert!(s["last_used_at"].is_null(), "refused wrong-audience call must not stamp last_used_at: {s}");
+    }
+
     // 2. Use grant 1 on `/mcp` -> stamps `last_used_at` on grant 1 only.
     assert_eq!(mcp_initialize_status(&hub, &at1).await, StatusCode::OK);
     let resp = hub.send(call_cookie(json!({ "action": "list" }), Some(&csrf))).await;

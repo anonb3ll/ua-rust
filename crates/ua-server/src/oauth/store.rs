@@ -261,6 +261,7 @@ pub fn issue_tokens(
 /// A live access token.
 #[derive(Debug, Clone)]
 pub struct AccessInfo {
+    pub family_id: String,
     pub subject: String,
     pub client_id: String,
     pub resource: String,
@@ -271,6 +272,8 @@ pub struct AccessInfo {
     /// I7a): the resolver reads the subject through it. `None` for a legacy
     /// grant whose id is still `NULL`.
     pub subject_id: Option<String>,
+    /// Last recorded accepted use timestamp of this grant, if any.
+    pub last_used_at: Option<String>,
 }
 
 /// Throttle `oauth_grants.last_used_at` writes to at most once per minute per
@@ -279,15 +282,15 @@ pub struct AccessInfo {
 const LAST_USED_TOUCH_SECS: i64 = 60;
 
 /// Look up a presented access token: active, unexpired, its grant unrevoked.
-/// Records `oauth_grants.last_used_at` on initial use and at most once per
-/// [`LAST_USED_TOUCH_SECS`] afterwards.
+/// Read-only; callers must call [`touch_grant_last_used`] only after all
+/// audience, organization, retirement, and profile checks accept the token.
 pub fn lookup_access(state: &AppState, token: &str) -> Option<AccessInfo> {
     if !token.starts_with(ACCESS_PREFIX) {
         return None;
     }
     let hash = digest(token);
     let now = ua_core::time::now();
-    let found = state
+    state
         .hub
         .db()
         .read(|c| {
@@ -299,26 +302,30 @@ pub fn lookup_access(state: &AppState, token: &str) -> Option<AccessInfo> {
                  AND g.revoked_at IS NULL",
                 params![hash, now],
                 |r| {
-                    Ok((
-                        AccessInfo {
-                            subject: r.get(0)?,
-                            client_id: r.get(1)?,
-                            resource: r.get(2)?,
-                            scope: r.get(3)?,
-                            org_id: r.get(4)?,
-                            subject_id: r.get(5)?,
-                        },
-                        r.get::<_, String>(6)?,
-                        r.get::<_, Option<String>>(7)?,
-                    ))
+                    Ok(AccessInfo {
+                        subject: r.get(0)?,
+                        client_id: r.get(1)?,
+                        resource: r.get(2)?,
+                        scope: r.get(3)?,
+                        org_id: r.get(4)?,
+                        subject_id: r.get(5)?,
+                        family_id: r.get(6)?,
+                        last_used_at: r.get(7)?,
+                    })
                 },
             )
             .optional()?)
         })
         .ok()
-        .flatten()?;
-    let (info, family_id, last_used_at) = found;
-    let should_touch = match last_used_at.as_deref().and_then(ua_core::time::parse_ts) {
+        .flatten()
+}
+
+/// Stamp `oauth_grants.last_used_at` after an access token has been fully
+/// accepted. Writes immediately on first use (`last_used_at` is `None`) and at
+/// most once per [`LAST_USED_TOUCH_SECS`] afterwards.
+pub fn touch_grant_last_used(state: &AppState, family_id: &str, last_used_at: Option<&str>) {
+    let now = ua_core::time::now();
+    let should_touch = match last_used_at.and_then(ua_core::time::parse_ts) {
         None => true,
         Some(prev) => {
             ua_core::time::parse_ts(&now).is_some_and(|cur| (cur - prev).as_secs() >= LAST_USED_TOUCH_SECS)
@@ -333,7 +340,6 @@ pub fn lookup_access(state: &AppState, token: &str) -> Option<AccessInfo> {
             Ok(())
         });
     }
-    Some(info)
 }
 
 /// A new grant family id (shown to operators as the session id).

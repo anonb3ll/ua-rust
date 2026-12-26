@@ -617,7 +617,7 @@ In `crates/ua-tools/src/families/tokens.rs`:
 | `agent_token_issue` | Human only (included in the `operator` allow-list profile). The caller supplies the value (32+ characters); the hub stores its digest and returns metadata, never the value. |
 | `agent_token_rotate` | Human only (included in the `operator` allow-list profile). Replaces the identity's newest active token; the old one stops working at once. |
 | `agent_token_list` | Metadata only (digests, status, dates; included in the `operator` allow-list profile). |
-| `oauth_device_manage` | `list` the live OAuth sessions (one per approved sign-in), or `revoke` one `session_id` or every session of an `identity`. Revoke needs a one-time human approval. |
+| `oauth_device_manage` | `list` the live OAuth sessions (one per approved sign-in, with client name, agent label, scope, and last use — never token material), or `revoke` one `session_id` or every session of an `identity`. Verified organization operators (hub owners in `default`, active `org_owner` in another organization; browser cookie sessions re-check live session authority in the committing transaction) revoke directly; other callers need a one-time human approval. |
 
 `ua token issue <label>` remains the one path that mints and prints a token
 value.

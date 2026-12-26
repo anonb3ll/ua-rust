@@ -973,7 +973,8 @@ pub fn register(r: &mut Registry) {
         tool(
             "oauth_device_manage",
             "List signed-in OAuth sessions (remote MCP clients), or revoke one session (`session_id`) or every \
-             session of an identity. Revoke needs a one-time human approval: the first call returns an approval id.",
+             session of an identity. Verified organization operators revoke directly; other callers need a \
+             one-time human approval (their first call returns an approval id).",
             |ctx: ToolCtx, a: DeviceArgs| device_manage(ctx, a),
         )
         .handler_may_gate(crate::HandlerGate::Actions(&["revoke"]))
