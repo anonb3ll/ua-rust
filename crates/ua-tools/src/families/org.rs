@@ -180,9 +180,24 @@ struct SettingsUpdateArgs {
     allowed_profiles: Option<Vec<String>>,
 }
 
-/// The organization's agents, with their ids, for the registry findings.
+/// The organization's non-retired agents, with their ids, for the registry
+/// findings (`org_registry_read` and `registry_health`). Retired rows stay in
+/// `agents` so their label remains held until `agent_unretire`, so excluding
+/// `agent_lifecycle.state = 'retired'` keeps retired identities from failing
+/// `active_identity_without_office` (#3348).
 fn active_agents(c: &Connection, org: &str) -> UaResult<Vec<ua_org::Active>> {
-    let mut stmt = c.prepare("SELECT label, agent_id FROM agents WHERE org_id = ?1")?;
+    let mut stmt = c.prepare(
+        "SELECT a.label, a.agent_id \
+         FROM agents a \
+         WHERE a.org_id = ?1 \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM agent_lifecycle l \
+               WHERE l.org_id = a.org_id \
+                 AND l.state = 'retired' \
+                 AND ((a.agent_id IS NOT NULL AND l.agent_id = a.agent_id) \
+                      OR (l.agent_id IS NULL AND l.agent = a.label COLLATE NOCASE)) \
+           )",
+    )?;
     let rows = stmt.query_map([org], |r| Ok((r.get(0)?, r.get(1)?)))?;
     rows.collect::<Result<Vec<_>, _>>().map_err(ua_core::UaError::from)
 }
