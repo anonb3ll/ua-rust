@@ -255,3 +255,4 @@ approvals.v8.resolver_index
 graph.v5.code_symbols
 code.v4.views
 organization.v1.tools.code_v4
+oauth.v4.grant_last_used_at

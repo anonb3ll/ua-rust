@@ -373,6 +373,7 @@ async fn refresh(state: &AppState, client: Client, form: &HashMap<String, String
                 return Ok(Outcome::Refused("invalid_target", "resource does not match the grant".into()));
             }
             tx.execute("UPDATE oauth_tokens SET status = 'rotated' WHERE token_hash = ?1", [&hash])?;
+            ua_store::principal_ids::touch_oauth_grant_last_used(tx, &family, &ua_core::time::now())?;
             let g = GrantInfo { family_id: &family, client_id: &client_id, subject: &subject, scope: &scope, resource: &resource };
             Ok(Outcome::Issued(issue_tokens(tx, &cfg, &g, true)?))
         })

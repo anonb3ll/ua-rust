@@ -227,6 +227,9 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     ("ua-server/src/login.rs", "org_id", 1),
     ("ua-server/src/login.rs", "&now.org_id", 1),
     ("ua-server/src/login.rs", "&sess.org_id", 1),
+    // `tokens.rs` (`oauth_device_manage`, task #3353): `agent.oauth.sessions_revoked`
+    // carries the organization of the revoked OAuth grant(s).
+    ("ua-tools/src/families/tokens.rs", "&org", 1),
 ];
 
 /// Hub-global files whose `EventInput::new(DEFAULT_ORG, ...)` sites represent
@@ -254,7 +257,6 @@ const GLOBAL_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-tools/src/families/nodes.rs", 1),
     ("ua-tools/src/families/provider_accounts.rs", 1),
     ("ua-tools/src/families/slack.rs", 10),
-    ("ua-tools/src/families/tokens.rs", 1),
     ("ua-tools/src/families/vault/mod.rs", 1),
 ];
 

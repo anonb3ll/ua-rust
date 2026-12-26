@@ -121,3 +121,38 @@ pub fn require_live_hub_owner_session(
     }
     Ok(())
 }
+
+/// Re-check a Control Center session inside an org-operator credential write
+/// transaction (such as `oauth_device_manage` revoke). In the default
+/// organization this enforces [`require_live_hub_owner_session`]; in any other
+/// organization it enforces that the session row and membership are still live
+/// at `fence.generation` with `org_owner` role.
+pub fn require_live_org_operator_session(
+    c: &Connection,
+    cfg: &ua_core::Config,
+    fence: &UiSessionFence,
+) -> UaResult<()> {
+    if fence.org_id == ua_core::DEFAULT_ORG {
+        return require_live_hub_owner_session(c, cfg, fence);
+    }
+    let Some(row) = ua_store::people::ui_session(c, &fence.id_hash)? else {
+        return Err(ua_core::UaError::Unauthenticated(
+            "session revoked or expired before credential write".into(),
+        ));
+    };
+    let Some(m) = session_member(c, &row.org_id, &row.label, row.user_id.as_deref(), fence.generation)?
+    else {
+        return Err(ua_core::UaError::Unauthenticated(
+            "session membership changed or ended before credential write".into(),
+        ));
+    };
+    if m.user_id != fence.user_id
+        || m.org_id != fence.org_id
+        || OrgRole::parse(&m.role) != Some(OrgRole::OrgOwner)
+    {
+        return Err(ua_core::UaError::Unauthenticated(
+            "session authority changed before credential write".into(),
+        ));
+    }
+    Ok(())
+}

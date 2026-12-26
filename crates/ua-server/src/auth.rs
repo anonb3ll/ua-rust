@@ -316,9 +316,12 @@ pub fn resolve_bearer_blocking(state: &AppState, token: &str, path: &str) -> Opt
         && !elsewhere
         && !retired(state, &subject, access.subject_id.as_deref())
         && (subject == access.subject || !retired(state, &access.subject, None)))
-    .then(|| AuthIdentity {
-        principal: agent_principal(true, access.subject_id),
-        ..AuthIdentity::in_default(subject, ActorKind::Agent, true)
+    .then(|| {
+        oauth::store::touch_grant_last_used(state, &access.family_id, access.last_used_at.as_deref());
+        AuthIdentity {
+            principal: agent_principal(true, access.subject_id),
+            ..AuthIdentity::in_default(subject, ActorKind::Agent, true)
+        }
     })
 }
 

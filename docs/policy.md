@@ -84,10 +84,11 @@ itself (`manifest`, `compare`) is gated once, by that inner call, under its
 own name. For a tool whose handler binds its own approval (`relay_manage`), its keys
 take policy rules; an `approval_tools` entry adds nothing, since the handler
 already asks a human for every send. The same holds for the own actions
-whose handler always asks a human itself (`oauth_device_manage:revoke`,
+whose handler asks a human itself (`oauth_device_manage:revoke` for
+non-operator callers — verified organization operators revoke directly,
 `coordination_manage:node_command_start`,
 `coordination_manage:node_item_restart`, `config_revision_manage:commit`
-and `:rollback`): the call takes that one approval, and a request ahead
+and `:rollback`): a gated call takes that one approval, and a request ahead
 answers `409` as for the tool itself. Any other own key the registry binds
 can be requested ahead under its key.
 

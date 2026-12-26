@@ -271,6 +271,16 @@ BEGIN SELECT RAISE(ABORT, 'a grant''s approved_by_user_id cannot change'); END;
 ",
 };
 
+/// `oauth.v4.grant_last_used_at` (#3353): records when an OAuth grant last
+/// authenticated an API/MCP call or refreshed a token so `oauth_device_manage`
+/// and the Control Center can display last use per active sign-in.
+///
+/// Released once merged: never edit it.
+pub const OAUTH_GRANT_LAST_USED_PART: SchemaPart = SchemaPart {
+    name: "oauth.v4.grant_last_used_at",
+    sql: "ALTER TABLE oauth_grants ADD COLUMN last_used_at TEXT;",
+};
+
 /// SHA-256 hex digest: how every credential in this family is stored.
 pub fn digest(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))
@@ -780,7 +790,7 @@ pub fn list_oauth_sessions(c: &rusqlite::Connection, org: &str) -> UaResult<Vec<
     let now = ua_core::time::now();
     let mut stmt = c.prepare(
         "SELECT g.family_id, g.client_id, g.client_name, g.subject, g.approved_by, g.grant_type, g.scope, \
-                g.resource, g.created_at, MAX(t.expires_at) AS live_until \
+                g.resource, g.created_at, MAX(t.expires_at) AS live_until, g.last_used_at \
          FROM oauth_grants g JOIN oauth_tokens t ON t.family_id = g.family_id \
          WHERE g.org_id = ?2 AND g.revoked_at IS NULL AND t.status = 'active' AND t.expires_at > ?1 \
          GROUP BY g.family_id ORDER BY g.created_at DESC",
@@ -798,6 +808,7 @@ pub fn list_oauth_sessions(c: &rusqlite::Connection, org: &str) -> UaResult<Vec<
                 "resource": r.get::<_, String>(7)?,
                 "created_at": r.get::<_, String>(8)?,
                 "live_until": r.get::<_, String>(9)?,
+                "last_used_at": r.get::<_, Option<String>>(10)?,
             }))
         })?
         .collect::<Result<_, _>>()?;
@@ -842,41 +853,50 @@ async fn device_manage(ctx: ToolCtx, a: DeviceArgs) -> UaResult<Value> {
                 return Err(UaError::invalid("revoke needs exactly one of session_id or identity"));
             }
             let payload = json!({ "action": "revoke", "session_id": session_id, "identity": identity });
+            let ui_fence = cookie_session_fence(&ctx.caller)?;
             let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
+            let actor = ctx.caller.label.clone();
+            let org = ctx.caller.org_id.clone();
+
+            enum RevokeOutcome {
+                Done(Value),
+                Pending(i64),
+                Denied(i64, Option<String>),
+            }
+
             let outcome = ctx
                 .hub
                 .db()
                 .write_async(move |tx| {
-                    approvals::gate(tx, hub.cfg(), &caller, "oauth_device_manage", &payload)
-                })
-                .await?;
-            match outcome {
-                GateOutcome::Pass { .. } => {}
-                GateOutcome::Pending { approval_id } => {
-                    return Err(UaError::ApprovalRequired {
-                        tool: "oauth_device_manage".into(),
-                        approval_id,
-                    });
-                }
-                GateOutcome::Denied { approval_id, reason } => {
-                    return Err(UaError::denied(
-                        "approval_denied",
-                        format!("approval {approval_id} was denied: {}", reason.unwrap_or_default()),
-                    ));
-                }
-            }
-            let actor = ctx.caller.label.clone();
-            let org = ctx.caller.org_id.clone();
-            ctx.hub
-                .db()
-                .write_async(move |tx| {
+                    // Verified org operators (hub owners in `default`, active `org_owner`
+                    // in another organization) hold the same revoke authority as
+                    // `login-revoke` / `approval_resolve` and revoke directly in one
+                    // transaction (with live cookie-session fencing for browser sessions).
+                    // All other callers pass through the existing one-time approval gate.
+                    if ua_org::authz::holds_org_operator(tx, hub.cfg(), &caller, &org)? {
+                        if let Some(fence) = &ui_fence {
+                            crate::people::require_live_org_operator_session(tx, hub.cfg(), fence)?;
+                        }
+                    } else {
+                        match approvals::gate(tx, hub.cfg(), &caller, "oauth_device_manage", &payload)? {
+                            GateOutcome::Pass { .. } => {}
+                            GateOutcome::Pending { approval_id } => {
+                                return Ok(RevokeOutcome::Pending(approval_id));
+                            }
+                            GateOutcome::Denied { approval_id, reason } => {
+                                return Ok(RevokeOutcome::Denied(approval_id, reason));
+                            }
+                        }
+                    }
+
                     // Only the caller's own organization's grants (slice I7a).
                     let families: Vec<String> = {
                         let mut stmt = tx.prepare(
                             "SELECT family_id FROM oauth_grants WHERE org_id = ?3 AND revoked_at IS NULL \
                              AND ((?1 IS NOT NULL AND family_id = ?1) OR (?2 IS NOT NULL AND subject = ?2))",
                         )?;
-                        stmt.query_map(params![session_id, identity, org], |r| r.get(0))?.collect::<Result<_, _>>()?
+                        stmt.query_map(params![session_id, identity, org], |r| r.get(0))?
+                            .collect::<Result<_, _>>()?
                     };
                     let mut tokens = 0;
                     for f in &families {
@@ -884,20 +904,32 @@ async fn device_manage(ctx: ToolCtx, a: DeviceArgs) -> UaResult<Value> {
                     }
                     ledger::append(
                         tx,
-                        EventInput::new(ua_core::DEFAULT_ORG,
+                        EventInput::new(
+                            &org,
                             "agent.oauth.sessions_revoked",
                             json!({ "session_id": session_id, "identity": identity, "sessions": families.len() }),
                         )
                         .by(actor.clone()),
                     )?;
-                    Ok(json!({
+                    Ok(RevokeOutcome::Done(json!({
                         "ok": true,
                         "revoked_sessions": families.len(),
                         "revoked_tokens": tokens,
                         "session_ids": families,
-                    }))
+                    })))
                 })
-                .await
+                .await?;
+
+            match outcome {
+                RevokeOutcome::Done(v) => Ok(v),
+                RevokeOutcome::Pending(approval_id) => {
+                    Err(UaError::ApprovalRequired { tool: "oauth_device_manage".into(), approval_id })
+                }
+                RevokeOutcome::Denied(approval_id, reason) => Err(UaError::denied(
+                    "approval_denied",
+                    format!("approval {approval_id} was denied: {}", reason.unwrap_or_default()),
+                )),
+            }
         }
         other => Err(crate::routes::unhandled("oauth_device_manage", other)),
     }
@@ -941,7 +973,8 @@ pub fn register(r: &mut Registry) {
         tool(
             "oauth_device_manage",
             "List signed-in OAuth sessions (remote MCP clients), or revoke one session (`session_id`) or every \
-             session of an identity. Revoke needs a one-time human approval: the first call returns an approval id.",
+             session of an identity. Verified organization operators revoke directly; other callers need a \
+             one-time human approval (their first call returns an approval id).",
             |ctx: ToolCtx, a: DeviceArgs| device_manage(ctx, a),
         )
         .handler_may_gate(crate::HandlerGate::Actions(&["revoke"]))
