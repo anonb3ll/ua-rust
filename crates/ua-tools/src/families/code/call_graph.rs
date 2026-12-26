@@ -691,9 +691,19 @@ struct Omitted {
     below_min_evidence: usize,
     in_test: usize,
     values_matched_by_name: usize,
+    /// Calls past the first step that fit a followed declaration by name only.
+    name_only_past_first_step: usize,
     resolved_elsewhere: usize,
     over_limit: usize,
     undeclared: BTreeMap<String, usize>,
+}
+
+/// A call site across the steps of one walk: file, line, name, caller's line.
+type SiteKey = (String, i64, String, Option<i64>);
+
+fn site_key(call: &StoredCall) -> SiteKey {
+    let s = &call.site;
+    (call.file_path.clone(), s.line_no, s.callee_name.clone(), s.caller_line)
 }
 
 type RowKey = (u32, Option<String>, String, Option<i64>, bool);
@@ -752,14 +762,29 @@ impl Walk {
         row.of.insert(of);
         true
     }
+
+    /// Counts a name match that is not followed because it is past the first
+    /// step, where it would only multiply guesses.
+    fn skip_name_only(&mut self, a: &CallGraphArgs, call: &StoredCall) {
+        if call.site.form == "value" {
+            self.omitted.values_matched_by_name += 1;
+        } else if call.site.in_test && !a.include_tests {
+            self.omitted.in_test += 1;
+        } else {
+            self.omitted.name_only_past_first_step += 1;
+        }
+    }
 }
 
 fn callers(g: &mut Graph<'_>, a: &CallGraphArgs, start: &[Declaration]) -> UaResult<Walk> {
     let mut walk = Walk { rows: BTreeMap::new(), omitted: Omitted::default(), expansion_cut: false };
     let mut seen: HashSet<i64> = start.iter().map(|d| d.id).collect();
     let mut frontier: Vec<Declaration> = start.to_vec();
+    // Name matches of earlier steps: one site can fit declarations at several.
+    let mut named: HashSet<SiteKey> = HashSet::new();
     for depth in 1..=a.depth {
         let mut next: Vec<Declaration> = Vec::new();
+        let mut named_here: Vec<SiteKey> = Vec::new();
         let names: BTreeSet<String> = frontier.iter().map(|d| d.name.clone()).collect();
         let ids: HashSet<i64> = frontier.iter().map(|d| d.id).collect();
         for name in names {
@@ -767,10 +792,19 @@ fn callers(g: &mut Graph<'_>, a: &CallGraphArgs, start: &[Declaration]) -> UaRes
                 let (meaning, decls) = g.resolve(&call)?;
                 let (scoped, hit, candidates) = match &meaning {
                     Meaning::Scoped(i) => (true, ids.contains(&decls[*i].id).then_some(*i), 1),
-                    // Past the first step a name match would only multiply guesses.
-                    Meaning::Name(_) if depth > 1 => continue,
                     Meaning::Name(v) => {
-                        (false, v.iter().copied().find(|i| ids.contains(&decls[*i].id)), v.len())
+                        let hit = v.iter().copied().find(|i| ids.contains(&decls[*i].id));
+                        if hit.is_some() {
+                            let key = site_key(&call);
+                            if depth > 1 && !named.contains(&key) {
+                                walk.skip_name_only(a, &call);
+                            }
+                            named_here.push(key);
+                        }
+                        if depth > 1 {
+                            continue;
+                        }
+                        (false, hit, v.len())
                     }
                     Meaning::Elsewhere => (false, None, 0),
                 };
@@ -810,6 +844,7 @@ fn callers(g: &mut Graph<'_>, a: &CallGraphArgs, start: &[Declaration]) -> UaRes
         if next.is_empty() {
             break;
         }
+        named.extend(named_here);
         frontier = next;
     }
     Ok(walk)
@@ -859,10 +894,11 @@ fn callees(g: &mut Graph<'_>, a: &CallGraphArgs, start: &[Declaration]) -> UaRes
                             v.len(),
                         );
                     }
+                    Meaning::Name(_) => walk.skip_name_only(a, &call),
                     Meaning::Elsewhere if depth == 1 && call.site.form != "value" => {
                         *walk.omitted.undeclared.entry(call.site.callee_name.clone()).or_default() += 1;
                     }
-                    _ => {}
+                    Meaning::Elsewhere => {}
                 }
             }
         }
@@ -1064,6 +1100,7 @@ fn answer(
             "below_min_evidence": omitted.below_min_evidence,
             "in_test": omitted.in_test,
             "values_matched_by_name": omitted.values_matched_by_name,
+            "name_only_past_first_step": omitted.name_only_past_first_step,
             "over_limit": omitted.over_limit,
         });
         if a.direction == Direction::Callers {

@@ -235,7 +235,9 @@ Two stores, split by what the rows are:
   type is not followed across files, so such a call stays `syntactic`.
 - Calls resolved to another declaration, names below `min_evidence`, test
   callers left out and rows over the limit are counted in `omitted`.
-- Only `scoped` calls are followed past the first step. One answer expands at
+- Only `scoped` calls are followed past the first step. A call there that fits
+  a followed declaration by name only is counted in
+  `omitted.name_only_past_first_step`, once per answer. One answer expands at
   most 2,000 declarations and reads at most 20,000 call sites per name; a cut
   is named in `degraded_reasons`.
 - `changed_files` covers the files an answer read from. A new caller in a file
