@@ -93,7 +93,7 @@ async fn doctor_reports_every_capability_without_secrets() {
     assert_eq!(status("database"), "LIVE");
     assert_eq!(status("schema"), "LIVE");
     assert_eq!(status("notify_webhook"), "LIVE");
-    assert_eq!(status("search_provider"), "DORMANT");
+    assert_eq!(status("search_provider"), "LIVE");
     // These read the settings of whoever runs the tests, so any verdict is
     // possible except a missing row or a hub misconfiguration.
     for row in ["sandbox_codex", "sandbox_claude_code"] {
@@ -895,4 +895,71 @@ async fn doctor_marks_hub_auth_and_bind_misconfigured_when_auth_off_and_second_o
     let multi = call(&reg, &hub, &who, "system_doctor", json!({})).await;
     assert_eq!(check(&multi, "hub_auth")["status"], "MISCONFIGURED", "{multi}");
     assert_eq!(check(&multi, "http_bind")["status"], "MISCONFIGURED", "{multi}");
+}
+
+#[tokio::test]
+async fn doctor_search_provider_matches_web_search_resolution() {
+    let reg = builtin_registry();
+    let who = agent("builder-1", Profile::Developer);
+    let run = |cfg: Config| {
+        let reg = &reg;
+        let who = &who;
+        async move {
+            let hub = Hub::in_memory(cfg).unwrap();
+            let report = call(reg, &hub, who, "system_doctor", json!({})).await;
+            check(&report, "search_provider").clone()
+        }
+    };
+
+    // Explicit keyless DuckDuckGo (`ddg` and `duckduckgo`) is always LIVE.
+    for p in ["ddg", "duckduckgo"] {
+        let mut cfg = Config::for_home(std::env::temp_dir());
+        cfg.search_provider = p.into();
+        let row = run(cfg).await;
+        assert_eq!(row["status"], "LIVE", "{row}");
+        assert!(row["detail"].as_str().unwrap().contains("ddg"), "{row}");
+    }
+
+    // Default `auto` resolves to `ddg` when no provider key is set (or the
+    // keyed provider if the environment sets one), never DORMANT.
+    let auto_row = run(Config::for_home(std::env::temp_dir())).await;
+    assert_eq!(auto_row["status"], "LIVE", "{auto_row}");
+    if std::env::var_os("BRAVE_API_KEY").is_none() && std::env::var_os("TAVILY_API_KEY").is_none() {
+        assert!(auto_row["detail"].as_str().unwrap().contains("ddg"), "{auto_row}");
+    }
+
+    // Config-provided API keys make `brave` / `tavily` LIVE without env vars.
+    let mut cfg_brave = Config::for_home(std::env::temp_dir());
+    cfg_brave.search_provider = "brave".into();
+    cfg_brave.brave_api_key = Some(SecretString::from("test-brave-key".to_string()));
+    let row = run(cfg_brave).await;
+    assert_eq!(row["status"], "LIVE", "{row}");
+    assert!(row["detail"].as_str().unwrap().contains("brave"), "{row}");
+
+    let mut cfg_tavily = Config::for_home(std::env::temp_dir());
+    cfg_tavily.search_provider = "tavily".into();
+    cfg_tavily.tavily_api_key = Some(SecretString::from("test-tavily-key".to_string()));
+    let row = run(cfg_tavily).await;
+    assert_eq!(row["status"], "LIVE", "{row}");
+    assert!(row["detail"].as_str().unwrap().contains("tavily"), "{row}");
+
+    // Named keyed provider with no key configured is MISCONFIGURED.
+    if std::env::var_os("BRAVE_API_KEY").is_none() {
+        let mut cfg = Config::for_home(std::env::temp_dir());
+        cfg.search_provider = "brave".into();
+        let row = run(cfg).await;
+        assert_eq!(row["status"], "MISCONFIGURED", "{row}");
+    }
+    if std::env::var_os("TAVILY_API_KEY").is_none() {
+        let mut cfg = Config::for_home(std::env::temp_dir());
+        cfg.search_provider = "tavily".into();
+        let row = run(cfg).await;
+        assert_eq!(row["status"], "MISCONFIGURED", "{row}");
+    }
+
+    // Unknown provider name is MISCONFIGURED.
+    let mut cfg_unknown = Config::for_home(std::env::temp_dir());
+    cfg_unknown.search_provider = "altavista".into();
+    let row = run(cfg_unknown).await;
+    assert_eq!(row["status"], "MISCONFIGURED", "{row}");
 }
