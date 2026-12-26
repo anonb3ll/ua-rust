@@ -214,6 +214,9 @@ proofs pass). It is not a promise to a second organization.
   organization-free caller.
 - A suspended organization keeps its owners and auditors read-only and refuses
   everything else (`organization_suspended`); its nodes receive no work.
+  The registry checks this before a handler runs, and each write checks it
+  again on its own transaction (`ua_store::org::require_active_org`), so a
+  suspension that commits while a call is running still stops its write.
 - Below hub-owner scope there is no combined view. A hub owner's fleet or doctor
   row reports other organizations as counts and status classes only: no rows,
   no names, no ids.
