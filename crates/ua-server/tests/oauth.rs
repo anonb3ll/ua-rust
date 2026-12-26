@@ -1185,6 +1185,7 @@ async fn revoking_a_grant_takes_its_codes_and_a_code_without_a_live_grant_is_ref
 /// revokes one grant at a time through `oauth_device_manage`, writing
 /// `agent.oauth.sessions_revoked` and causing the next call with that grant to
 /// fail, while keeping CSRF and non-operator approval gating intact.
+#[cfg(feature = "mcp-server")]
 #[tokio::test]
 async fn control_center_lists_and_revokes_single_oauth_grant_and_blocks_next_call() {
     let mut cfg = config();
@@ -1340,6 +1341,108 @@ async fn control_center_lists_and_revokes_single_oauth_grant_and_blocks_next_cal
     // 8. Grant 2 remains active and usable.
     assert_eq!(mcp_initialize_status(&hub, &at2).await, StatusCode::OK);
     let resp = hub.send(call_cookie(json!({ "action": "list" }), Some(&csrf))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let after = json_body(resp).await;
+    assert_eq!(after["session_count"], 1, "{after}");
+    assert_eq!(after["sessions"][0]["session_id"], fam2, "{after}");
+}
+
+/// Task #3353 (lean build without `mcp-server`): without `/mcp`, the default
+/// OAuth resource is hub-wide (`oauth::default_resource` == `issuer(cfg)`), so
+/// `/api/whoami` accepts the grant. Verify list, `last_used_at` stamping,
+/// single-grant operator revoke, ledger event, and that the next `/api/whoami`
+/// and refresh calls with the revoked grant fail while a second grant stays live.
+#[cfg(not(feature = "mcp-server"))]
+#[tokio::test]
+async fn control_center_lists_and_revokes_single_oauth_grant_without_mcp_server() {
+    let hub = TestHub::new(config());
+    birth_remote_agent(&hub);
+
+    let client_id = public_client(&hub).await;
+    let cookie = hub.sign_in("operator").await;
+
+    let sess_resp = hub
+        .send(
+            axum::http::Request::get("/api/session")
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(sess_resp.status(), StatusCode::OK);
+    let csrf = json_body(sess_resp).await["csrf_token"].as_str().unwrap().to_string();
+
+    let code1 = authorize(&hub, &cookie, &client_id, VERIFIER, None).await;
+    let (_, t1) = exchange(&hub, &client_id, &code1, VERIFIER).await;
+    let at1 = t1["access_token"].as_str().unwrap().to_string();
+    let rt1 = t1["refresh_token"].as_str().unwrap().to_string();
+
+    let code2 = authorize(&hub, &cookie, &client_id, VERIFIER, None).await;
+    let (_, t2) = exchange(&hub, &client_id, &code2, VERIFIER).await;
+    let at2 = t2["access_token"].as_str().unwrap().to_string();
+
+    let call_cookie = |args: serde_json::Value| {
+        axum::http::Request::post("/api/tools/oauth_device_manage")
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-csrf-token", &csrf)
+            .body(axum::body::Body::from(args.to_string()))
+            .unwrap()
+    };
+
+    // 1. Both grants listed with null last_used_at and zero token material.
+    let resp = hub.send(call_cookie(json!({ "action": "list" }))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let listed = json_body(resp).await;
+    assert_eq!(listed["session_count"], 2, "{listed}");
+    let listed_raw = listed.to_string();
+    for secret in [at1.as_str(), rt1.as_str(), at2.as_str()] {
+        assert!(!listed_raw.contains(secret), "token material leaked in list response");
+    }
+
+    // 2. Accepted hub-wide `/api/whoami` call stamps last_used_at on grant 1 only.
+    assert_eq!(hub.send(get("/api/whoami", None, Some(&at1))).await.status(), StatusCode::OK);
+    let resp = hub.send(call_cookie(json!({ "action": "list" }))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let listed_after_use = json_body(resp).await;
+    let sessions = listed_after_use["sessions"].as_array().unwrap();
+    let used: Vec<&serde_json::Value> =
+        sessions.iter().filter(|s| s["last_used_at"].as_str().is_some()).collect();
+    let unused: Vec<&serde_json::Value> = sessions.iter().filter(|s| s["last_used_at"].is_null()).collect();
+    assert_eq!(used.len(), 1, "{listed_after_use}");
+    assert_eq!(unused.len(), 1, "{listed_after_use}");
+    let fam1 = used[0]["session_id"].as_str().unwrap().to_string();
+    let fam2 = unused[0]["session_id"].as_str().unwrap().to_string();
+
+    // 3. Revoke grant 1 only -> ledger event written, next call fails, grant 2 stays live.
+    let rev = hub.send(call_cookie(json!({ "action": "revoke", "session_id": fam1 }))).await;
+    assert_eq!(rev.status(), StatusCode::OK);
+    assert_eq!(json_body(rev).await["revoked_sessions"], 1);
+
+    let (originator, payload_str): (String, String) = hub
+        .state
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT originator, payload FROM event_log WHERE channel = 'agent.oauth.sessions_revoked' \
+                 ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(originator, "operator");
+    let payload: serde_json::Value = serde_json::from_str(&payload_str).unwrap();
+    assert_eq!(payload["session_id"], fam1, "{payload}");
+
+    assert_eq!(hub.send(get("/api/whoami", None, Some(&at1))).await.status(), StatusCode::UNAUTHORIZED);
+    let (refresh_status, refresh_err) = refresh(&hub, &client_id, &rt1).await;
+    assert_eq!(refresh_status, 400, "{refresh_err}");
+    assert_eq!(refresh_err["error"], "invalid_grant", "{refresh_err}");
+
+    assert_eq!(hub.send(get("/api/whoami", None, Some(&at2))).await.status(), StatusCode::OK);
+    let resp = hub.send(call_cookie(json!({ "action": "list" }))).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let after = json_body(resp).await;
     assert_eq!(after["session_count"], 1, "{after}");

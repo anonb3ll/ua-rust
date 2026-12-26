@@ -123,5 +123,6 @@ pub fn people_parts() -> Vec<&'static str> {
     names.push(ua_store::kg::CODE_SYMBOLS.name);
     names.push(ua_tools::families::code::V4_SCHEMA.name);
     names.push(ua_tools::families::code::V4_TENANT_PART.name);
+    names.push(ua_tools::families::tokens::OAUTH_GRANT_LAST_USED_PART.name);
     names
 }
