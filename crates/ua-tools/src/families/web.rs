@@ -630,7 +630,7 @@ impl Provider {
 }
 
 fn api_key(configured: &Option<SecretString>, env: &str) -> Option<SecretString> {
-    configured.clone().or_else(|| {
+    configured.as_ref().filter(|v| !v.expose_secret().trim().is_empty()).cloned().or_else(|| {
         std::env::var(env)
             .ok()
             .map(|v| v.trim().to_string())
@@ -662,6 +662,35 @@ fn resolve_provider(cfg: &Config) -> UaResult<Provider> {
         other => Err(UaError::invalid(format!(
             "unknown search provider {other:?}; available: auto, ddg, brave, tavily"
         ))),
+    }
+}
+
+/// Search provider resolution status for `system_doctor`, sharing the exact
+/// same config, environment, and keyless DuckDuckGo rules as `web_search`.
+pub(crate) enum SearchProviderStatus {
+    Live(&'static str),
+    MissingKey(&'static str),
+    Unknown(String),
+}
+
+pub(crate) fn doctor_search_provider(cfg: &Config) -> SearchProviderStatus {
+    match resolve_provider(cfg) {
+        Ok(Provider::Ddg) => SearchProviderStatus::Live(Provider::Ddg.name()),
+        Ok(Provider::Brave) => {
+            if brave_key(cfg).is_some() {
+                SearchProviderStatus::Live(Provider::Brave.name())
+            } else {
+                SearchProviderStatus::MissingKey(Provider::Brave.name())
+            }
+        }
+        Ok(Provider::Tavily) => {
+            if tavily_key(cfg).is_some() {
+                SearchProviderStatus::Live(Provider::Tavily.name())
+            } else {
+                SearchProviderStatus::MissingKey(Provider::Tavily.name())
+            }
+        }
+        Err(_) => SearchProviderStatus::Unknown(cfg.search_provider.trim().to_string()),
     }
 }
 

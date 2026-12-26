@@ -1313,10 +1313,6 @@ fn writable(p: &Path) -> bool {
     std::fs::metadata(p).map(|m| !m.permissions().readonly()).unwrap_or(false)
 }
 
-fn env_set(name: &str) -> bool {
-    std::env::var_os(name).is_some_and(|v| !v.is_empty())
-}
-
 fn hub_auth_check(cfg: &Config, facts: &DbFacts) -> Value {
     let static_tokens = cfg.static_tokens().len();
     let issued = facts.active_tokens;
@@ -1645,29 +1641,26 @@ fn org_workspaces_for_caller(caller: &Caller, cfg: &Config) -> Value {
     }
 }
 
-const SEARCH_GATE: &str = "UA_SEARCH_PROVIDER, BRAVE_API_KEY, TAVILY_API_KEY";
+const SEARCH_GATE: &str = "search_provider, brave_api_key / BRAVE_API_KEY, tavily_api_key / TAVILY_API_KEY";
 
-fn search_check(reg: &Registry) -> Value {
+fn search_check(cfg: &Config, reg: &Registry) -> Value {
     let gate = SEARCH_GATE;
     if reg.get("web_search").is_none() {
         return finding("search_provider", DORMANT, "web search tools are not part of this build", gate);
     }
-    let brave = env_set("BRAVE_API_KEY");
-    let tavily = env_set("TAVILY_API_KEY");
-    let named = std::env::var("UA_SEARCH_PROVIDER").ok().filter(|s| !s.trim().is_empty());
-    let resolved = match named.as_deref().map(str::trim) {
-        Some("brave") if brave => Some("brave"),
-        Some("tavily") if tavily => Some("tavily"),
-        Some(other) if other != "brave" && other != "tavily" => Some("other"),
-        Some(_) => None,
-        None if brave => Some("brave"),
-        None if tavily => Some("tavily"),
-        None => None,
-    };
-    match (named.is_some(), resolved) {
-        (_, Some(p)) => finding("search_provider", LIVE, format!("provider resolves to {p}"), gate),
-        (true, None) => finding("search_provider", MISCONFIGURED, "named provider has no API key set", gate),
-        (false, None) => finding("search_provider", DORMANT, "no provider key is set", gate),
+    match super::web::doctor_search_provider(cfg) {
+        super::web::SearchProviderStatus::Live(p) => {
+            finding("search_provider", LIVE, format!("provider resolves to {p}"), gate)
+        }
+        super::web::SearchProviderStatus::MissingKey(p) => {
+            finding("search_provider", MISCONFIGURED, format!("named provider {p} has no API key set"), gate)
+        }
+        super::web::SearchProviderStatus::Unknown(other) => finding(
+            "search_provider",
+            MISCONFIGURED,
+            format!("unknown search provider {other:?}; available: auto, ddg, brave, tavily"),
+            gate,
+        ),
     }
 }
 
@@ -2585,7 +2578,7 @@ async fn system_doctor(ctx: ToolCtx, a: DoctorArgs) -> UaResult<Value> {
             workspace_check(cfg)
         }),
         org_workspaces_for_caller(&ctx.caller, cfg),
-        hub_resource_check(&ctx.caller, "search_provider", SEARCH_GATE, || search_check(reg)),
+        hub_resource_check(&ctx.caller, "search_provider", SEARCH_GATE, || search_check(cfg, reg)),
         build_features_check(),
         embeddings_check(cfg, &facts),
         code_links_check(&facts),
