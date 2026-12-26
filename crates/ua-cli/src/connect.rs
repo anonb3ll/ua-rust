@@ -19,9 +19,11 @@ use serde_json::{Map, Value, json};
 use similar::TextDiff;
 use ua_core::Config;
 use ua_tools::connect_probe::{
-    McpProbeClient, is_loopback_url, normalize_mcp_url, parse_tool_call_result, sanitize_terminal_text,
-    url_origin,
+    McpProbeClient, OAuthDiscoveryReport, is_loopback_url, normalize_mcp_url, parse_tool_call_result,
+    sanitize_terminal_text, url_origin,
 };
+
+const DEFAULT_TOKEN_ENV: &str = "UA_TOKEN";
 
 /// Supported coding-agent harnesses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
@@ -190,9 +192,10 @@ pub struct ConnectArgs {
     /// Authentication mode written to the harness config.
     #[arg(long, value_enum, default_value_t = AuthMode::Token)]
     pub auth: AuthMode,
-    /// Environment variable name holding the bearer token (when `--auth token`, and read by `--check`).
-    #[arg(long, default_value = "UA_TOKEN")]
-    pub token_env: String,
+    /// Environment variable name holding the bearer token (when `--auth token`, defaults to `UA_TOKEN`;
+    /// when passed explicitly with `--check` on an `--auth oauth` entry, runs the full MCP handshake with it).
+    #[arg(long)]
+    pub token_env: Option<String>,
     /// Optional path to a file containing the bearer token for `--check` (overrides `--token-env`).
     #[arg(long)]
     pub token_file: Option<PathBuf>,
@@ -260,6 +263,8 @@ struct CheckReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     token_env: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    oauth_discovery: Option<OAuthDiscoveryReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     session_id: Option<String>,
     tools_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -274,15 +279,27 @@ struct CheckReport {
     ledger_event_ulid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ledger_event_seq: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
     latency_ms: u64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     errors: Vec<String>,
 }
 
+impl ConnectArgs {
+    fn effective_token_env(&self) -> &str {
+        self.token_env.as_deref().unwrap_or(DEFAULT_TOKEN_ENV)
+    }
+
+    fn has_explicit_token_override(&self) -> bool {
+        self.token_file.is_some() || self.token_env.is_some()
+    }
+}
+
 /// Entrypoint for `ua connect`.
 pub async fn run(args: ConnectArgs, explicit_config: Option<&Path>) -> Result<ExitCode> {
     validate_server_name(&args.name)?;
-    validate_env_name(&args.token_env, "--token-env")?;
+    validate_env_name(args.effective_token_env(), "--token-env")?;
     if args.hooks_path.is_some() && args.harness != Harness::Claude {
         bail!(
             "--hooks-path is only supported for `claude` (Claude Code SessionStart JSON); got `{}`",
@@ -406,8 +423,9 @@ fn run_write(
 ) -> Result<ConnectReport> {
     let existing = read_existing_no_symlink(config_path)?;
     let old_text = existing.clone().unwrap_or_default();
+    let token_env = args.effective_token_env();
     let new_text =
-        merge_harness_config(args.harness, existing.as_deref(), &args.name, url, args.auth, &args.token_env)?;
+        merge_harness_config(args.harness, existing.as_deref(), &args.name, url, args.auth, token_env)?;
 
     let mut files = vec![apply_file_change(config_path, "mcp_config", &old_text, &new_text, args.dry_run)?];
     let mut hooks_note = None;
@@ -435,7 +453,7 @@ fn run_write(
         server_name: args.name.clone(),
         url: url.to_string(),
         auth: args.auth,
-        token_env: (args.auth == AuthMode::Token).then(|| args.token_env.clone()),
+        token_env: (args.auth == AuthMode::Token).then(|| token_env.to_string()),
         dry_run: args.dry_run,
         files,
         hooks_note,
@@ -1023,8 +1041,10 @@ fn extract_env_var_from_header(header: &str, key_path: &str) -> Result<Option<St
 
 /// Resolve the bearer token ONLY from operator-supplied inputs (`--token-file`
 /// or `--token-env`). Never accepts an environment variable name read from a
-/// harness config file.
-fn resolve_check_token(args: &ConnectArgs) -> Result<Option<SecretString>> {
+/// harness config file, and never reads ambient `UA_TOKEN` when checking an
+/// `--auth oauth` entry unless `--token-env` or `--token-file` was passed
+/// explicitly.
+fn resolve_check_token(args: &ConnectArgs, auth: AuthMode) -> Result<Option<SecretString>> {
     if let Some(path) = &args.token_file {
         let raw = read_existing_no_symlink(path)?
             .ok_or_else(|| anyhow::anyhow!("token file {} does not exist", path.display()))?;
@@ -1034,7 +1054,11 @@ fn resolve_check_token(args: &ConnectArgs) -> Result<Option<SecretString>> {
         }
         return Ok(Some(SecretString::from(trimmed.to_string())));
     }
-    match std::env::var(&args.token_env) {
+    if auth == AuthMode::Oauth && args.token_env.is_none() {
+        return Ok(None);
+    }
+    let env_name = args.effective_token_env();
+    match std::env::var(env_name) {
         Ok(v) if !v.trim().is_empty() => Ok(Some(SecretString::from(v.trim().to_string()))),
         _ => Ok(None),
     }
@@ -1057,6 +1081,7 @@ async fn run_check(args: &ConnectArgs, config_path: &Path) -> Result<CheckReport
                 url: args.url.clone().unwrap_or_default(),
                 auth: args.auth,
                 token_env: None,
+                oauth_discovery: None,
                 session_id: None,
                 tools_count: 0,
                 caller_label: None,
@@ -1066,6 +1091,7 @@ async fn run_check(args: &ConnectArgs, config_path: &Path) -> Result<CheckReport
                 ledger_row_visible: false,
                 ledger_event_ulid: None,
                 ledger_event_seq: None,
+                note: None,
                 latency_ms: started.elapsed().as_millis() as u64,
                 errors: vec![format!("{e:#}")],
             });
@@ -1110,6 +1136,7 @@ async fn run_check(args: &ConnectArgs, config_path: &Path) -> Result<CheckReport
         url: url.clone(),
         auth: parsed.auth,
         token_env: parsed.token_env.clone(),
+        oauth_discovery: None,
         session_id: None,
         tools_count: 0,
         caller_label: None,
@@ -1119,19 +1146,21 @@ async fn run_check(args: &ConnectArgs, config_path: &Path) -> Result<CheckReport
         ledger_row_visible: false,
         ledger_event_ulid: None,
         ledger_event_seq: None,
+        note: None,
         latency_ms: 0,
         errors: Vec::new(),
     };
 
+    let effective_token_env = args.effective_token_env();
+
     // Never let a harness config file redirect token lookup to an arbitrary env var.
     if args.token_file.is_none()
         && let Some(file_var) = parsed.token_env.as_deref()
-        && file_var != args.token_env
+        && file_var != effective_token_env
     {
         report.errors.push(format!(
-            "config references `${{{file_var}}}`, which differs from `--token-env {}`; \
-             pass `--token-env {file_var}` explicitly to use it",
-            args.token_env
+            "config references `${{{file_var}}}`, which differs from `--token-env {effective_token_env}`; \
+             pass `--token-env {file_var}` explicitly to use it"
         ));
         report.latency_ms = started.elapsed().as_millis() as u64;
         return Ok(report);
@@ -1143,17 +1172,13 @@ async fn run_check(args: &ConnectArgs, config_path: &Path) -> Result<CheckReport
         return Ok(report);
     }
 
-    let token = resolve_check_token(args)?;
+    let token = resolve_check_token(args, parsed.auth)?;
 
-    // Under `--scope project`, refuse sending a bearer token to a non-loopback
-    // URL chosen by the repository config unless `--url` confirmed that origin.
-    if args.scope == ConfigScope::Project
-        && args.url.is_none()
-        && !is_loopback_url(&url)?
-        && (parsed.auth == AuthMode::Token || token.is_some())
-    {
+    // Under `--scope project`, refuse contacting a non-loopback origin chosen
+    // by the repository config unless `--url` confirmed that origin.
+    if args.scope == ConfigScope::Project && args.url.is_none() && !is_loopback_url(&url)? {
         report.errors.push(format!(
-            "refusing to send bearer token to non-loopback project-config origin `{parsed_origin}` \
+            "refusing to probe non-loopback project-config origin `{parsed_origin}` \
              without explicit confirmation; pass `--url {url}` to confirm the target hub"
         ));
         report.latency_ms = started.elapsed().as_millis() as u64;
@@ -1162,8 +1187,16 @@ async fn run_check(args: &ConnectArgs, config_path: &Path) -> Result<CheckReport
 
     if parsed.auth == AuthMode::Token && token.is_none() {
         errors.push(format!(
-            "bearer token not set in environment variable `{}` (or pass --token-file)",
-            args.token_env
+            "bearer token not set in environment variable `{effective_token_env}` (or pass --token-file)"
+        ));
+        report.latency_ms = started.elapsed().as_millis() as u64;
+        report.errors = errors;
+        return Ok(report);
+    }
+
+    if parsed.auth == AuthMode::Oauth && args.has_explicit_token_override() && token.is_none() {
+        errors.push(format!(
+            "bearer token not set in environment variable `{effective_token_env}` (or pass --token-file)"
         ));
         report.latency_ms = started.elapsed().as_millis() as u64;
         report.errors = errors;
@@ -1182,6 +1215,29 @@ async fn run_check(args: &ConnectArgs, config_path: &Path) -> Result<CheckReport
             return Ok(report);
         }
     };
+
+    // OAuth entry without an explicit bearer token override: verify RFC 9728 +
+    // RFC 8414 OAuth discovery readiness instead of sending an unauthenticated
+    // MCP initialize that will always return 401.
+    if parsed.auth == AuthMode::Oauth && !args.has_explicit_token_override() {
+        match client.probe_oauth_discovery(env!("CARGO_PKG_VERSION")).await {
+            Ok(discovery) => {
+                report.ok = true;
+                report.oauth_discovery = Some(discovery);
+                report.note = Some(
+                    "OAuth discovery passed; live MCP handshake and ledger check run after \
+                     interactive OAuth sign-in in the harness (or pass --token-file / --token-env \
+                     with an OAuth access token)."
+                        .into(),
+                );
+            }
+            Err(e) => {
+                report.errors.push(format!("OAuth discovery failed: {e:#}"));
+            }
+        }
+        report.latency_ms = started.elapsed().as_millis() as u64;
+        return Ok(report);
+    }
 
     // 1. Handshake (`initialize` + `notifications/initialized`).
     match client.initialize(env!("CARGO_PKG_VERSION")).await {
@@ -1390,6 +1446,13 @@ fn print_check_report(report: &CheckReport, as_json: bool) -> Result<()> {
     if !report.url.is_empty() {
         println!("  url:    {}", sanitize_terminal_text(&report.url));
     }
+    if let Some(oauth) = &report.oauth_discovery {
+        let dcr = if oauth.registration_endpoint.is_some() { "enabled" } else { "disabled" };
+        println!(
+            "  oauth:  ready (issuer: {}, PKCE S256, DCR: {dcr})",
+            sanitize_terminal_text(&oauth.issuer)
+        );
+    }
     if report.tools_count > 0 {
         println!("  tools:  {} advertised", report.tools_count);
     }
@@ -1404,6 +1467,9 @@ fn print_check_report(report: &CheckReport, as_json: bool) -> Result<()> {
     println!("  ledger: {} ({ledger_status})", report.ledger_mode);
     if let (Some(ulid), Some(seq)) = (&report.ledger_event_ulid, report.ledger_event_seq) {
         println!("  event:  {} (seq {seq})", sanitize_terminal_text(ulid));
+    }
+    if let Some(note) = &report.note {
+        println!("  note:   {}", sanitize_terminal_text(note));
     }
     for err in &report.errors {
         eprintln!("  error:  {}", sanitize_terminal_text(err));
