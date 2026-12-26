@@ -384,58 +384,58 @@ async fn unreadable_or_invalid_policy_fails_closed() {
 const BROKEN_STARTER: &str = "version: 1\nenabled: true\ndefault_action: allow\n\nrules:\n- name: approve-task-delete\ntype: tool\ntool: \"task_delete\"\naction: require_approval\ndescription: Deleting tasks requires human approval.\n";
 
 #[test]
-fn unknown_keys_are_reported_by_name_and_position_only() {
-    let keys = |yaml: &str| parse_policy(yaml).unwrap().unknown_keys;
+fn unknown_keys_fail_the_load_naming_each_key() {
+    let err = |yaml: &str| parse_policy(yaml).unwrap_err();
 
-    let mut broken = keys(BROKEN_STARTER);
-    broken.sort();
-    assert_eq!(broken, ["action", "description", "tool", "type"]);
+    // The 0.1.0 starter: the rule's own keys landed at the top level.
+    let broken = err(BROKEN_STARTER);
+    assert!(broken.starts_with("unknown key(s) "), "{broken}");
+    for key in ["type", "tool", "action", "description"] {
+        assert!(broken.contains(key), "{broken}");
+    }
 
-    assert_eq!(
-        keys(
-            "rules:\n  - {name: a, type: tool, tool: x}\n  - {name: b, type: tool, tool: y, aciton: allow}\n"
-        ),
-        ["rules[1].aciton"]
+    // A misspelled rule key is named by position, never with its value.
+    let typo = err(
+        "rules:\n  - {name: a, type: tool, tool: x}\n  - {name: b, type: tool, tool: y, aciton: secret-value}\n",
     );
+    assert!(typo.starts_with("unknown key(s) rules[1].aciton: not a setting"), "{typo}");
+    assert!(!typo.contains("secret-value"), "{typo}");
     // Rules a preset adds do not shift the position reported.
-    assert_eq!(
-        keys("preset: observe\nrules:\n  - {name: a, type: tool, tool: x, notes: hi}\n"),
-        ["rules[0].notes"]
-    );
+    let preset = err("preset: observe\nrules:\n  - {name: a, type: tool, tool: x, notes: hi}\n");
+    assert!(preset.starts_with("unknown key(s) rules[0].notes:"), "{preset}");
+    // A top-level typo fails even when the policy is switched off.
+    let off = err("enabled: false\ndefualt_action: deny\n");
+    assert!(off.starts_with("unknown key(s) defualt_action:"), "{off}");
 
-    // Every key a rule may use is known.
+    // Every key the file and a rule may use is known.
     let full = "version: 1\nenabled: true\ndefault_action: allow\nprofile_defaults: {builder-1: research}\n\
         budgets: []\nsync_guard: {min_removed: 5}\nrules:\n  - {name: a, description: d, type: threshold, \
         tool: x, action: deny, roles: [r], field: f, max: 2, min: 1, window_seconds: 60, max_calls: 1, \
         cooldown_seconds: 1, bands: {low: 1}, require_episode: false, bind: {agent: builder-1}}\n";
-    assert_eq!(keys(full), Vec::<String>::new());
+    parse_policy(full).unwrap();
 
     // A long key is cut, control characters are escaped and the list is capped.
-    let long = keys(&format!("\"a\\n{}\": 1\n", "k".repeat(200)));
-    assert_eq!(long.len(), 1);
-    assert!(long[0].starts_with("a\\nk") && long[0].ends_with("...") && long[0].len() == 67, "{long:?}");
-    let many = keys(&(0..25).map(|i| format!("extra{i}: 1\n")).collect::<String>());
-    assert_eq!(many.len(), 21);
-    assert_eq!(many[20], "and 5 more");
+    let long = err(&format!("\"a\\n{}\": 1\n", "k".repeat(200)));
+    assert!(long.contains(&format!("a\\n{}...:", "k".repeat(61))), "{long}");
+    let many = err(&(0..25).map(|i| format!("extra{i}: 1\n")).collect::<String>());
+    assert!(many.contains(", and 5 more:"), "{many}");
 }
 
-/// Reporting is all it does: the same calls are allowed and refused, with the
-/// same reasons, with or without unknown keys in the file.
+/// A file with an unknown key fails closed, as any invalid file does.
 #[tokio::test]
-async fn unknown_keys_change_no_decision() {
+async fn unknown_keys_fail_closed() {
     let clean = "rules:\n  - {name: no_status, type: tool, tool: profile_status, action: deny}\n";
-    let noisy = "colour: blue\nrules:\n  - {name: no_status, type: tool, tool: profile_status, action: deny, colour: blue}\n";
-    for yaml in [clean, noisy] {
-        let env = setup(yaml);
-        assert_eq!(env.denied(&dev("builder-1"), "profile_status", json!({})).await, "policy_deny", "{yaml}");
-        env.call(&dev("builder-1"), "approval_pending", json!({})).await.unwrap();
-    }
+    let env = setup(clean);
+    assert_eq!(env.denied(&dev("builder-1"), "profile_status", json!({})).await, "policy_deny");
+    env.call(&dev("builder-1"), "approval_pending", json!({})).await.unwrap();
 
-    // The 0.1.0 starter still refuses every call, as it did; now the doctor
-    // says why.
-    let env = setup(BROKEN_STARTER);
-    assert_eq!(env.denied(&dev("builder-1"), "profile_status", json!({})).await, "episode_limited");
-    assert_eq!(env.denied(&human(), "approval_pending", json!({})).await, "episode_limited");
+    let noisy =
+        "rules:\n  - {name: no_status, type: tool, tool: profile_status, action: deny, colour: blue}\n";
+    for yaml in [noisy, BROKEN_STARTER] {
+        let env = setup(yaml);
+        assert_eq!(env.denied(&dev("builder-1"), "approval_pending", json!({})).await, "policy_unavailable");
+        assert_eq!(env.denied(&human(), "approval_pending", json!({})).await, "policy_unavailable");
+    }
 }
 
 #[tokio::test]

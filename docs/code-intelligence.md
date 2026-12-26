@@ -85,7 +85,8 @@ A failed or partial file is reported, never silently treated as empty.
 The index stores declarations (`symbol_name`, `qualified_name`, kind, parent,
 signature, docstring, line) per organization and workspace. It is built for a
 path with a sync fail-safe, and `fs_repo_map` ranks indexed files for a
-repository map.
+repository map. Where the rows live, and how worktrees share them, is under
+[Freshness and worktrees](#freshness-and-worktrees-cg3).
 
 Version 2 adds:
 
@@ -113,13 +114,13 @@ Version 2 adds:
   found, `absence` says why: `nothing_indexed`, `name_not_indexed` or
   `declared_without_references`. None of them means "unused". `degraded` is
   true, with `degraded_reasons`, when nothing is indexed, a reference map was
-  cut short, old rows lack a file record, or a result file changed. Files
-  added or edited outside the result are not detected here; a file that never
-  parsed is not recorded, so re-indexing is what reports it.
-- **Index status.** `fs_index_status` reports indexed files, stored symbols
-  and reference candidates, files whose old rows lack a file record, files
-  with truncated reference maps and the latest index time. It reads the
-  database only and does not claim the filesystem is unchanged.
+  cut short, or a result file changed. Files added or edited outside the
+  result are counted in `freshness`
+  ([Checking before a read](#checking-before-a-read)).
+- **Index status.** `fs_index_status` reports the view that answers, indexed
+  files, stored symbols and reference candidates, files with truncated
+  reference maps, the latest index time, the last refresh's result and the
+  `freshness` of the path. When nothing is indexed it says which call to make.
 
 The index is a navigation aid, not a compiler database. It never claims to
 know inferred types, visibility, import aliases or build configuration; those
@@ -212,7 +213,7 @@ in test code are included by default and marked `in_test`.
 Two stores, split by what the rows are:
 
 1. **Call sites are derived index rows**, in the code index beside
-   `code_symbol_refs`: file, line, enclosing symbol, callee name, and the
+   the reference candidates: file, line, enclosing symbol, callee name, and the
    qualifier or receiver text as written. They are file-local, so re-indexing a
    file replaces only that file's rows. Callees are resolved **when the question
    is asked**, against the current symbols. No cross-file edge is stored, so none
@@ -224,7 +225,7 @@ Two stores, split by what the rows are:
    by repository, path and qualified name. The task, run, deliverable, memory note
    or fact on the other end is already a node there, so the existing tenant fence,
    visibility join, provenance, time axes and traversal bounds apply unchanged.
-   The new kinds need a ruling in [graph.md](graph.md) before CG4.
+   The kinds and their rules are in [graph.md](graph.md), "Code symbols".
 
 ### What a call answer covers
 
@@ -240,9 +241,128 @@ Two stores, split by what the rows are:
 - `changed_files` covers the files an answer read from. A new caller in a file
   not indexed since is not seen until `fs_index_symbols` runs (CG3). A file
   over the 1 MiB read cap counts as changed.
-- An index from before CG1 has no call rows. Answers say so
-  (`files_without_calls`), and the next `fs_index_symbols` reads those files
-  again.
+- Files an older extractor parsed are counted in `files_without_calls` until
+  the next `fs_index_symbols` reads them again.
+
+### Freshness and worktrees (CG3)
+
+Status: **implemented**.
+
+**Rows belong to file contents, not to a checkout.** One *blob* is one parsed
+file: organization, repository, repository-relative path, language, content
+hash and extractor version. Symbols, references, calls and imports hang off
+the blob. A *view* is one checkout, and maps each path to a blob. Two worktrees
+with the same file share its blob, so a worktree adds one small map row per
+file and full rows only for contents no other view has.
+
+The alternative, a base index plus an overlay of differences, was rejected.
+When the base checkout moves, every overlay on it is wrong until recomputed,
+and removing the base strands them.
+
+| Table | Holds |
+|---|---|
+| `code_views` | organization, workspace, view root, `revision`, last refresh and its result |
+| `code_view_files` | view, path, blob, size, modification and change time |
+| `code_blobs` | the blob key, its row counts and truncation flags |
+| `code_blob_symbols`, `code_blob_refs`, `code_blob_calls`, `code_blob_imports` | the rows of one blob |
+
+- **What a view is.** The workspace is one view and holds everything its walk
+  reaches, nested repositories included. A checkout below a directory the walk
+  skips, such as `.worktrees/fix`, gets its own view when `fs_index_symbols`
+  is given a path in it.
+- **Which view answers.** The deepest indexed view that contains `path`, else
+  the workspace. Index-state answers name it as `view`. A path in a skipped
+  directory that has no view answers `nothing_indexed`, never with the main
+  checkout's rows.
+- **Two path spaces.** `code_view_files.path`, and every path a tool takes or
+  returns, is relative to the workspace. `code_blobs.repo_path` is relative to
+  the repository, is the same in every worktree, and is what names and keys are
+  built from.
+- **Repository.** The main checkout and its linked worktrees share a repository
+  key: their common git directory, read from `.git`, `gitdir` and `commondir`
+  as data. Git is not run. A `.git` file is trusted only if the directory it
+  names is inside the workspace and points back. Otherwise the checkout is its
+  own repository and shares nothing.
+- **Names.** Qualified names come from the repository-relative path, so they are
+  equal in every worktree. In a workspace that holds several repositories,
+  Python and JavaScript names do not include the repository's directory.
+  `code_symbol` graph nodes are unaffected: they were already keyed by
+  repository and repository-relative path ([graph.md](graph.md), "Code
+  symbols").
+- **Extractor version.** It is part of the blob key. When an extractor changes,
+  its version goes up; the next refresh parses every file into new blobs and
+  deletes the old ones that no view maps.
+- **Tenants.** The blob key starts with the organization. Every reference
+  between these tables is a foreign key on `(org_id, id)`, so the schema itself
+  refuses a view that maps another organization's blob. Contents are never
+  shared across organizations, even when the hash is equal.
+
+**Revision.** A refresh that adds a path, removes one or gives one other
+contents adds one to the view's `revision` in the same transaction and appends
+`agent.code.indexed`. New file times alone are stored without either. Cursors
+bind the view and its revision, so refreshing one view leaves another's pages
+valid, and a cursor is refused when a deeper view starts to answer for its path.
+
+**One writer.** Every change goes through one refresh function. It scans and
+parses outside the transaction, and scans again if the view moved meanwhile. The
+sync guard counts the symbols leaving the view, also when their blob stays for
+another view.
+
+**Removal.** A view whose root is gone is dropped by the next
+`fs_index_symbols` in the workspace, unless the view was refreshed since it
+looked gone. A root that cannot be read is not gone.
+Blobs that no view maps are deleted in the same transaction.
+
+**Upgrade.** `code.v4.views` creates the tables and
+`organization.v1.tools.code_v4` their tenant triggers. The older tables are
+dropped, not converted: their rows are derived and lack the repository. The
+parts that create the older tables stay in the schema history, which only
+grows, so a new database creates those tables and drops them again. Until
+`fs_index_symbols` has run once per workspace, answers say `nothing_indexed`
+and name that call ([operations.md](operations.md#re-index-code-after-an-upgrade)).
+
+#### Checking before a read
+
+**Reads check and report; they do not write.** Before it answers, a code tool
+compares the files its question covers with the index and returns `freshness`:
+
+| Field | Meaning |
+|---|---|
+| `state` | `current`, `stale`, or `unknown` when the check could not finish and had found nothing yet |
+| `revision` | revision of the view the answer was read from |
+| `changed`, `added`, `removed` | how many files differ |
+| `paths` | up to 20 of them; left out when `max_tokens` is set |
+| `reason` | only when there is something to add: `time_budget`, `file_budget`, `index_moved`, `nothing_indexed`, `older_extractor` |
+| `refresh` | `refused` when the sync guard refused the last background refresh |
+
+An agent that sees `stale` calls `fs_index_symbols` and asks again. A read
+never starts a refresh.
+
+- **What is covered.** The path asked about. For `fs_call_graph` it is the
+  whole view, because a caller can be in any file of it. `fs_list_symbols`
+  checks its one file, and is `current` when it parsed that file just now.
+- **How.** The check picks files exactly as `fs_index_symbols` does and
+  compares size, modification time and change time with the map. It reads
+  contents only when those differ or prove nothing. A file changed less than
+  two seconds before it was indexed could change again without its times
+  moving, so its change time is stored as 0 and the check reads it until a
+  later refresh stores the real one.
+- **Budget.** At most 20,000 files and two seconds. On a desktop, 20,000 small files on
+  a warm cache took 0.3 seconds when their times matched and 0.9 seconds when
+  every one had to be read (optimized build). A check that runs out reports what it found, never `current`.
+- **Refreshes beside a read.** The check and the read run side by side, and
+  each names the revision it saw. When a refresh made them differ, both are
+  done again, at most three times, then `state` is `unknown` with `index_moved`.
+
+**The background pass** is off by default. `[code_index] refresh_secs` sets the
+seconds between passes ([config.example.toml](../config.example.toml)). It uses
+the same refresh function, on views that already exist and whose workspace is
+still configured, and never creates one. An unchanged view costs a walk and
+writes nothing. One pass parses at most 500 files, one at a time, and leaves
+the rest `stale` for the next. Its `agent.code.indexed` events have the
+originator `system` and `"trigger": "background"`. When the sync guard refuses
+a refresh the old rows stay, `agent.code.refresh_refused` is appended once, and
+answers show it until a refresh succeeds.
 
 ### Budgeting, cursors and compact form (CG5)
 
@@ -258,9 +378,9 @@ Two stores, split by what the rows are:
   too small to fit even one row plus the fixed metadata, the tool refuses with
   `invalid_argument` and names the exact `minimum needed`.
 - `cursor`: stateless opaque URL-safe base64 token returned by `next_cursor`. It
-  binds the tool name, a canonical hash of the query arguments, and an index
-  state fingerprint (`latest_indexed_at`, index counts and indexed file records,
-  or the file content hash for unindexed `fs_list_symbols`). A malformed cursor,
+  binds the tool name, a canonical hash of the query arguments, and the index
+  state (the view that answers and its revision, or the file content hash for
+  unindexed `fs_list_symbols`). A malformed cursor,
   a cursor from another tool or different query arguments, or a cursor issued
   before a re-index (or file edit in parse mode) is refused with
   `invalid_argument` and an explicit reason. `fs_call_graph` refuses `cursor`
@@ -275,9 +395,8 @@ Two stores, split by what the rows are:
   null/absent), so every compact answer round-trips losslessly back to the JSON
   rows.
 
-When none of `max_tokens`, `cursor` or `format` is set, the response is
-unchanged byte for byte (no `format`, `compact` or `next_cursor` keys are
-added).
+When none of `max_tokens`, `cursor` or `format` is set, the response has no
+`format`, `compact` or `next_cursor` key.
 
 ### Slices
 
@@ -289,8 +408,8 @@ the read-only audit entry for a new tool.
 | **CG0** | Implemented | `fs_reference_candidates` says how sure it is: evidence tier, `absence`, index facts, changed files, counts. | none |
 | **CG1** | Implemented | Call-site rows (schema `code.v3`), `scoped` resolution at read time, `fs_call_graph` (callers, callees, bounded path, `min_evidence`, counts left out). | CG0 |
 | **CG2** | Planned | `fs_change_impact`: a diff or file list in; changed symbols, callers by distance, tests that reach them, and what could not be resolved out. | CG1 |
-| **CG3** | Planned | Freshness: cheap check of the working tree before an answer, bounded re-index of changed files, and an overlay so a worktree stores only its differences from the base. | CG1 |
-| **CG4** | Planned | `code_symbol` nodes and links to work and knowledge: which task, run or decision last changed this, which memory notes and facts are about it. Context pack gains a code section. | CG1, `graph.md` ruling |
+| **CG3** | Implemented (#3285) | Freshness: a cheap check of the working tree before an answer, an optional bounded background refresh, and rows shared by content so a worktree stores only what differs ([design](#freshness-and-worktrees-cg3)). | CG1 |
+| **CG4** | Built (#3286) | `fs_symbol_history`: which tasks, runs and approvals changed this symbol or file, and which memory notes and facts are about it, from `code_symbol` nodes and `changes` edges. The context pack gains `code_history`. | CG1, `graph.md` ruling |
 | **CG5** | Implemented | Token budget (`max_tokens`), stateless index-bound `cursor` and lossless `compact` tabular form shared by `fs_call_graph`, `fs_reference_candidates`, `fs_search_symbols` and `fs_list_symbols`. | CG1 |
 | **CG6** | Implemented | `ua code bench` ([evals/code-bench.md](evals/code-bench.md)): caller recall and precision on a labelled fixture, index time and size, answer tokens against a text-search baseline. Gates CG2 on. | CG1 |
 | **CG7** | Planned | Cross-repository contracts inside one organization: routes, topics and environment names, matched provider to consumer. | CG1, CG4 |
@@ -313,7 +432,7 @@ the read-only audit entry for a new tool.
 | `fs_index_symbols` | index write (read-only parsing, stored derived rows) | syntax/index | existing |
 | `fs_list_symbols` | read-only | index/syntax | existing |
 | `fs_search_symbols` | read-only | index | existing; semantic flag reports unavailability |
-| `fs_repo_map` | read-only (may build the index) | index | existing |
+| `fs_repo_map` | read-only | index | existing |
 | `fs_query_ast` | read-only | syntax | implemented |
 | `fs_index_status` | read-only | index | implemented (v2) |
 | `fs_reference_candidates` | read-only | index | implemented (v2; syntactic candidates with stated limits) |
@@ -342,7 +461,8 @@ until it is registered and listed in this document as implemented.
   standard tenant triggers; every read filters by the caller's organization.
   Workspace keys use the canonical workspace root, never a display path.
 - **Ledger.** Index mutations append an `agent.code.indexed` event in the same
-  transaction as the rows. Pure reads are recorded by the call wrapper; they
+  transaction as the rows, and a refused background refresh appends
+  `agent.code.refresh_refused`. Pure reads are recorded by the call wrapper; they
   append no domain event.
 - **No secrets, no execution.** Parse only source bytes from the sandbox; never
   expand environment variables, invoke a shell, or load repository
@@ -367,7 +487,7 @@ until it is registered and listed in this document as implemented.
 4. **Semantic code search.** Feature-gated chunk embeddings over the local
    embedding stack, with an evaluation fixture and honest unavailability.
 5. **Code graph.** Slices CG0 to CG7 in [Code graph](#code-graph). CG0, CG1,
-   CG5 and CG6 are implemented.
+   CG4, CG5 and CG6 are implemented, and CG3 in part.
 
 ## Non-goals
 

@@ -38,7 +38,7 @@ const M1: [&str; 5] = [
 /// `kg.v4.ingest`/`organization.v1.kg_ingest`, then the code-intel v2 parts
 /// `code.v2.index`, `organization.v1.tools.code_v2` and
 /// `code.v2.qualified_names`, then `board.v1` and `organization.v1.board`).
-const POST_M1: [&str; 73] = [
+const POST_M1: [&str; 76] = [
     "oauth.v3.grant_approver_user_id",
     "memory.scope.v1",
     "memory.scope.v1.backfill",
@@ -112,6 +112,9 @@ const POST_M1: [&str; 73] = [
     "code.v3.calls",
     "organization.v1.tools.code_v3",
     "approvals.v8.resolver_index",
+    "graph.v5.code_symbols",
+    "code.v4.views",
+    "organization.v1.tools.code_v4",
 ];
 
 use std::os::unix::fs::PermissionsExt;
@@ -783,6 +786,8 @@ fn rehearsal_check_refuses_an_unmarked_store_and_shows_the_i4_refusal_on_the_cop
     .chain(POST_M1.iter().copied())
     .collect();
     assert_eq!(report["applied_parts"], serde_json::json!(expected_applied), "{report:#}");
+    // The later code index tables are newer than this store.
+    assert_eq!(report["replaced_derived_tables"], serde_json::json!(["code_symbols"]), "{report:#}");
     // Gate 4 step 4 for I6: the backfill check ran and passed (every
     // principal has an id and one open interval; every NULL reference id is
     // counted; the forget-and-reuse interval names its forget event).

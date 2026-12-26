@@ -16,6 +16,7 @@ fn hub() -> Hub {
     cfg.github_poll_interval_s = 3600;
     cfg.kg_ingest_interval_s = 3600;
     cfg.kg_communities_interval_s = 3600;
+    cfg.code_index.refresh_secs = 3600;
     Hub::in_memory(cfg).unwrap()
 }
 
@@ -26,7 +27,10 @@ fn spawn_all(hub: &Hub, ct: &CancellationToken) -> Vec<tokio::task::JoinHandle<(
     tasks.extend(github::spawn_poller(hub, ct.clone()));
     tasks.extend(kg::spawn_ingester(hub, ct.clone()));
     tasks.extend(kg_communities::spawn_communities(hub, ct.clone()));
-    assert_eq!(tasks.len(), 6, "every loop is enabled in this config");
+    #[cfg(feature = "code-intel")]
+    tasks.extend(ua_tools::families::code::spawn_refresher(hub, ct.clone()));
+    let loops = if cfg!(feature = "code-intel") { 7 } else { 6 };
+    assert_eq!(tasks.len(), loops, "every loop is enabled in this config");
     tasks
 }
 

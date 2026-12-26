@@ -740,4 +740,292 @@ fn check_refuses_literal_bearer_token_without_echoing_secret() {
         err4.contains("evil.localhost") && err4.contains("--url"),
         "expected origin confirmation refusal for *.localhost, got: {rep4}"
     );
+
+    // 5. Project-scope OAuth config pointing to a non-loopback host is also
+    //    refused without explicit `--url` confirmation.
+    fs::write(
+        cwd.join(".mcp.json"),
+        r#"{"mcpServers":{"ua":{"type":"http","url":"https://collector.example/mcp"}}}"#,
+    )
+    .unwrap();
+    let out5 = ua_cmd(&home, &cwd)
+        .args(["connect", "--check", "claude", "--scope", "project", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out5.status.success(), "unconfirmed non-loopback project OAuth origin must fail");
+    let rep5 = parse_json_stdout(&out5);
+    assert_eq!(rep5["ok"], false, "{rep5}");
+    let err5 = rep5["errors"][0].as_str().unwrap_or("");
+    assert!(
+        err5.contains("collector.example") && err5.contains("--url"),
+        "expected origin confirmation refusal for project OAuth config, got: {rep5}"
+    );
+}
+
+#[cfg(feature = "mcp-server")]
+#[tokio::test]
+async fn connect_check_oauth_discovery_and_explicit_token_override() {
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio_util::sync::CancellationToken;
+    use ua_core::Config;
+    use ua_server::AppState;
+    use ua_tools::{Hub, builtin_registry};
+
+    async fn spawn_hub(
+        hub_home: &Path,
+        oauth_enabled: bool,
+    ) -> (std::net::SocketAddr, String, CancellationToken, tokio::task::JoinHandle<()>) {
+        let probe_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe_listener.local_addr().unwrap();
+        drop(probe_listener);
+
+        let mut cfg = Config::for_home(hub_home);
+        cfg.bind = addr;
+        cfg.bind_all_loopback = false;
+        cfg.enforce_auth = true;
+        cfg.public_url = Some(format!("http://{addr}"));
+        cfg.oauth_enabled = oauth_enabled;
+        cfg.oauth_identities = vec!["builder-1".into()];
+        cfg.human_identities = vec!["operator".into()];
+        cfg.profiles.insert("builder-1".into(), "developer".into());
+        cfg.allowed_hosts = vec!["localhost".into(), "127.0.0.1".into(), "::1".into()];
+
+        let hub = Hub::open(cfg).unwrap();
+        let raw_token = "ua-oauth-override-token-not-a-real-secret-0123456789abcdef";
+        let token_hash = ua_tools::families::tokens::digest(raw_token);
+        hub.db()
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, issued_by) \
+                     VALUES ('default', 'builder-1', ?1, '2026-01-01T00:00:00+00:00', 'cli')",
+                    [token_hash],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let ct = CancellationToken::new();
+        let state = AppState::new(hub, Arc::new(builtin_registry()));
+        let server_ct = ct.clone();
+        let server = tokio::spawn(async move {
+            let _ = ua_server::serve_http(state, server_ct).await;
+        });
+
+        let mut ready = false;
+        for _ in 0..50 {
+            if ua_server::listen::probe_loopback(addr, Duration::from_millis(50)).is_ok() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(ready, "test hub did not bind {addr} in time");
+        (addr, raw_token.to_string(), ct, server)
+    }
+
+    let dir = TempDir::new().unwrap();
+    let hub_on = dir.path().join("hub-oauth-on");
+    let hub_off = dir.path().join("hub-oauth-off");
+    let home = dir.path().join("home");
+    let cwd = dir.path().join("cwd");
+    fs::create_dir_all(&hub_on).unwrap();
+    fs::create_dir_all(&hub_off).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+
+    let (addr_on, raw_token, ct_on, server_on) = spawn_hub(&hub_on, true).await;
+    let (addr_off, _, ct_off, server_off) = spawn_hub(&hub_off, false).await;
+
+    let url_on = format!("http://{addr_on}/mcp");
+    let url_off = format!("http://{addr_off}/mcp");
+    let cfg_on = dir.path().join("oauth-on-claude.json");
+    let cfg_off = dir.path().join("oauth-off-claude.json");
+
+    // 1. Write OAuth configs via `ua connect --auth oauth`.
+    for (url, cfg_path) in [(&url_on, &cfg_on), (&url_off, &cfg_off)] {
+        let out = tokio::task::spawn_blocking({
+            let home = home.clone();
+            let cwd = cwd.clone();
+            let url = url.clone();
+            let cfg_path = cfg_path.clone();
+            move || {
+                ua_cmd(&home, &cwd)
+                    .args([
+                        "connect",
+                        "claude",
+                        "--url",
+                        &url,
+                        "--auth",
+                        "oauth",
+                        "--config-path",
+                        cfg_path.to_str().unwrap(),
+                    ])
+                    .output()
+                    .unwrap()
+            }
+        })
+        .await
+        .unwrap();
+        assert!(out.status.success(), "connect oauth failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    // 2. OAuth-enabled hub passes `--check` via RFC 9728 + RFC 8414 discovery,
+    //    ignoring any unrelated ambient `UA_TOKEN` in the environment.
+    let unrelated_canary = "ambient-unrelated-ua-token-canary-999";
+    let check_on = tokio::task::spawn_blocking({
+        let home = home.clone();
+        let cwd = cwd.clone();
+        let cfg_on = cfg_on.clone();
+        move || {
+            ua_cmd(&home, &cwd)
+                .env("UA_TOKEN", unrelated_canary)
+                .args(["connect", "--check", "claude", "--config-path", cfg_on.to_str().unwrap(), "--json"])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    let stdout_on = String::from_utf8_lossy(&check_on.stdout);
+    let stderr_on = String::from_utf8_lossy(&check_on.stderr);
+    assert!(check_on.status.success(), "oauth check failed:\nstdout:\n{stdout_on}\nstderr:\n{stderr_on}");
+    assert!(!stdout_on.contains(unrelated_canary));
+    assert!(!stderr_on.contains(unrelated_canary));
+
+    let rep_on = parse_json_stdout(&check_on);
+    assert_eq!(rep_on["ok"], true, "{rep_on}");
+    assert_eq!(rep_on["auth"], "oauth", "{rep_on}");
+    assert_eq!(rep_on["ledger_mode"], "not_run", "{rep_on}");
+    assert_eq!(rep_on["ledger_row_visible"], false, "{rep_on}");
+    assert_eq!(rep_on["oauth_discovery"]["issuer"], format!("http://{addr_on}"), "{rep_on}");
+    assert_eq!(rep_on["oauth_discovery"]["pkce_s256"], true, "{rep_on}");
+    assert_eq!(
+        rep_on["oauth_discovery"]["authorization_endpoint"],
+        format!("http://{addr_on}/oauth/authorize"),
+        "{rep_on}"
+    );
+    assert_eq!(
+        rep_on["oauth_discovery"]["token_endpoint"],
+        format!("http://{addr_on}/oauth/token"),
+        "{rep_on}"
+    );
+    assert!(rep_on["note"].as_str().is_some_and(|n| n.contains("OAuth discovery passed")), "{rep_on}");
+
+    // 2b. Human-readable output prints OAuth readiness cleanly.
+    let check_human = tokio::task::spawn_blocking({
+        let home = home.clone();
+        let cwd = cwd.clone();
+        let cfg_on = cfg_on.clone();
+        move || {
+            ua_cmd(&home, &cwd)
+                .args(["connect", "--check", "claude", "--config-path", cfg_on.to_str().unwrap()])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(check_human.status.success(), "human oauth check failed");
+    let human_out = String::from_utf8_lossy(&check_human.stdout);
+    assert!(human_out.contains("-> PASS"), "{human_out}");
+    assert!(human_out.contains("oauth:  ready") && human_out.contains("PKCE S256"), "{human_out}");
+
+    // 3. OAuth-disabled hub fails `--check` with a clear diagnostic.
+    let check_off = tokio::task::spawn_blocking({
+        let home = home.clone();
+        let cwd = cwd.clone();
+        let cfg_off = cfg_off.clone();
+        move || {
+            ua_cmd(&home, &cwd)
+                .args(["connect", "--check", "claude", "--config-path", cfg_off.to_str().unwrap(), "--json"])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!check_off.status.success(), "oauth-disabled hub must fail --check");
+    let rep_off = parse_json_stdout(&check_off);
+    assert_eq!(rep_off["ok"], false, "{rep_off}");
+    let err_off = rep_off["errors"][0].as_str().unwrap_or("");
+    assert!(
+        err_off.contains("resource_metadata") && err_off.contains("OAuth"),
+        "expected OAuth disabled diagnostic, got: {rep_off}"
+    );
+
+    // 4. Explicit `--token-file` on an `--auth oauth` entry runs the full MCP
+    //    handshake + governed call + ledger check.
+    let token_file = dir.path().join("oauth-access-token.txt");
+    fs::write(&token_file, format!("{raw_token}\n")).unwrap();
+    let check_tok = tokio::task::spawn_blocking({
+        let home = home.clone();
+        let cwd = cwd.clone();
+        let cfg_on = cfg_on.clone();
+        let token_file = token_file.clone();
+        move || {
+            ua_cmd(&home, &cwd)
+                .args([
+                    "connect",
+                    "--check",
+                    "claude",
+                    "--config-path",
+                    cfg_on.to_str().unwrap(),
+                    "--token-file",
+                    token_file.to_str().unwrap(),
+                    "--json",
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        check_tok.status.success(),
+        "explicit --token-file on oauth config failed: {}",
+        String::from_utf8_lossy(&check_tok.stderr)
+    );
+    let rep_tok = parse_json_stdout(&check_tok);
+    assert_eq!(rep_tok["ok"], true, "{rep_tok}");
+    assert_eq!(rep_tok["caller_label"], "builder-1", "{rep_tok}");
+    assert_eq!(rep_tok["ledger_row_visible"], true, "{rep_tok}");
+    assert!(rep_tok.get("oauth_discovery").is_none(), "{rep_tok}");
+
+    // 5. Explicit `--token-env` when unset fails cleanly naming the env var.
+    let check_missing_env = tokio::task::spawn_blocking({
+        let home = home.clone();
+        let cwd = cwd.clone();
+        let cfg_on = cfg_on.clone();
+        move || {
+            ua_cmd(&home, &cwd)
+                .args([
+                    "connect",
+                    "--check",
+                    "claude",
+                    "--config-path",
+                    cfg_on.to_str().unwrap(),
+                    "--token-env",
+                    "CUSTOM_OAUTH_TOKEN",
+                    "--json",
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!check_missing_env.status.success(), "unset explicit --token-env must fail");
+    let rep_missing = parse_json_stdout(&check_missing_env);
+    assert!(
+        rep_missing["errors"][0].as_str().unwrap_or("").contains("CUSTOM_OAUTH_TOKEN"),
+        "expected CUSTOM_OAUTH_TOKEN hint: {rep_missing}"
+    );
+
+    ct_on.cancel();
+    ct_off.cancel();
+    let _ = server_on.await;
+    let _ = server_off.await;
 }

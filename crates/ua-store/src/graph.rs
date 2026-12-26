@@ -340,12 +340,19 @@ fn push_memory_visibility_sql(sql: &mut String, bind: &mut Vec<SqlValue>, scope:
     ));
 }
 
+/// The edge kind a traversal follows only when the caller names it.
+pub const CODE_LINK_EDGE: &str = "changes";
+/// The node kind only [`CODE_LINK_EDGE`] edges reach.
+pub const CODE_SYMBOL_NODE: &str = "code_symbol";
+
 /// Filter applied to edges and neighbor nodes in bounded adjacency queries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeFilter {
     /// Normalized fixed-width UTC RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS+00:00`).
     pub as_of: String,
-    /// Optional allowlist of edge kinds; empty means all kinds.
+    /// Optional allowlist of edge kinds; empty means every kind but
+    /// [`CODE_LINK_EDGE`], which a caller must name (`docs/graph.md`, "Code
+    /// symbols"): a much-edited symbol would otherwise connect unrelated tasks.
     pub edge_kinds: Vec<String>,
     /// Optional allowlist of neighbor node kinds; empty means all kinds.
     pub node_kinds: Vec<String>,
@@ -1220,6 +1227,8 @@ fn push_edge_and_node_filter_sql(
             ph.push(format!("?{}", bind.len()));
         }
         sql.push_str(&format!(" AND e.kind IN ({})", ph.join(",")));
+    } else {
+        sql.push_str(" AND e.kind != 'changes'");
     }
     if !filter.node_kinds.is_empty() {
         let mut ph = Vec::with_capacity(filter.node_kinds.len());
@@ -1875,6 +1884,10 @@ fn exact_ppr_slice_sql(
             ph.push(format!("?{}", nbind.len()));
         }
         nsql.push_str(&format!(" AND kind IN ({})", ph.join(",")));
+    } else if !filter.edge_kinds.iter().any(|k| k == CODE_LINK_EDGE) {
+        // No edge this walk follows reaches a code symbol, so they must not
+        // count toward the cap that switches it to the approximate ranking.
+        nsql.push_str(" AND kind != 'code_symbol'");
     }
     nbind.push(SqlValue::Integer(sql_limit(max_nodes.saturating_add(1))));
     let nlim = nbind.len();
@@ -1920,6 +1933,8 @@ fn exact_ppr_slice_sql(
             ph.push(format!("?{}", ebind.len()));
         }
         esql.push_str(&format!(" AND e.kind IN ({})", ph.join(",")));
+    } else {
+        esql.push_str(" AND e.kind != 'changes'");
     }
     push_edge_visibility_sql(
         &mut esql,

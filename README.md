@@ -62,22 +62,56 @@ Library choices and the reasons for them are in [docs/stack.md](docs/stack.md).
 
 ## Quick start
 
-Install the latest release, start the hub, and check liveness. The process
+Install the latest release, set up a hub home, and start the hub. The process
 listens on `127.0.0.1:8765`. Auth is on by default. `GET /healthz` does not
 need a token.
 
+The install line needs `curl`. Minimal container images often do not have
+it; install it first (on Debian and Ubuntu, `apt-get install -y curl
+ca-certificates`). Without `curl` the piped command prints `curl: command
+not found` and still exits with status 0, so a script cannot tell that
+nothing was installed.
+
 ```sh
 curl -fsSL https://github.com/anonb3ll/ua-rust/releases/latest/download/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+ua init
 ua serve
 ```
 
-The script installs `ua` into `~/.local/bin`, which must be on your `PATH`.
-Builds exist for Linux x86_64 and aarch64 (glibc 2.39 or newer) and macOS on
-Apple silicon. The script always checks the download's SHA-256; when
+The script installs `ua` into `~/.local/bin`. The `export` line puts that
+directory on `PATH` for the current shell; add the same line to your shell's
+startup file (for example `~/.bashrc` or `~/.zshrc`) to keep it. Builds exist
+for Linux x86_64 and aarch64 (glibc 2.39 or newer) and macOS on Apple
+silicon. The script always checks the download's SHA-256; when
 [cosign](https://github.com/sigstore/cosign) is installed it also verifies the
 release signature. There is a container image too,
 `ghcr.io/anonb3ll/ua-rust`. See [docs/operations.md](docs/operations.md) for
 both.
+
+`ua init` sets up the hub home, `~/.ua-rust` (`$UA_HOME` when set):
+
+- `config.toml`, with `operator` as the human identity that signs in to the
+  Control Center and resolves approvals;
+- the workspace `~/.ua-rust-workspace`, the directory file and command tools
+  (`fs_*`, `run_cmd`, `git_*`) are confined to. Without it those tools answer
+  `the workspace root does not exist on this host`;
+- the local embedding model for semantic memory search,
+  `BAAI/bge-small-en-v1.5`, downloaded and checksum-verified
+  (`--no-fetch-model` skips the download).
+
+The home is created with mode `0700` and the database with `0600`. `ua init`
+and `ua serve` also remove group and other access from a home and database
+that an older version created wider, and say what they changed.
+
+`ua serve` reads its configuration once, at startup. After `ua init`, or any
+change to `config.toml`, restart a hub that is already running. Tokens are the
+exception: a token issued with `ua token issue` works on a running hub at
+once.
+
+The release binaries include every feature in the [Build options](#build-options)
+table, `embeddings` among them; only `otel` is left out. `ua --version` lists
+the features of the binary you have.
 
 To build from source instead, run `cargo build --release` and use
 `./target/release/ua` in place of `ua`.
@@ -88,8 +122,7 @@ In a second shell, while `ua serve` is running:
 curl -fsS http://127.0.0.1:8765/healthz
 ```
 
-Every other route needs a bearer token. Issue one for each agent with
-`ua token issue <label>`; it prints the raw value once.
+Every other route needs a bearer token (see [First run](#first-run)).
 
 The database file is `$UA_HOME/ua.db` (`$HOME/.ua-rust/ua.db` when `UA_HOME`
 is unset). Configuration is read from defaults, then `$UA_HOME/config.toml`
@@ -116,7 +149,7 @@ cargo build --release --features embeddings                          # add seman
 | `mcp-gateway` | on | `mcp_gateway`, the client for downstream MCP servers | `mcp_server_register` refuses. |
 | `mcp-server` | on | The hub's own MCP server: `/mcp` and `ua mcp` | `ua serve` serves the JSON API and UI only, and warns at startup. |
 | `slack-socket` | on | Slack Socket Mode: Slack over an outbound WebSocket, no public URL | `slack_socket_mode = true` is reported as not compiled in. |
-| `embeddings` | off | Semantic memory search with fastembed | Memory search is lexical (FTS5). |
+| `embeddings` | off in `cargo build`, on in the release binaries | Semantic memory search with fastembed | Memory search is lexical (FTS5). |
 
 `system_doctor` and `capability_catalog` report which features a build has
 and which tools a missing feature leaves out. See
@@ -124,11 +157,72 @@ and which tools a missing feature leaves out. See
 
 ## First run
 
+In a second shell, while `ua serve` runs, issue a token for an agent and make
+a first governed call with it. Every step uses the same agent label,
+`builder-1`, and `ua init` prints the same steps.
+
 ```sh
-ua token issue agent-1          # prints a token once; give it to that agent
-ua serve                        # http://127.0.0.1:8765 (/mcp, /api, /ui)
-ua login-link operator          # on the hub host, at a terminal: a browser sign-in link
+ua token issue builder-1          # prints the token once
+export UA_TOKEN='<the token>'     # the value ua token issue printed
+ua connect claude                 # add the hub to Claude Code's MCP config
+ua connect claude --check         # list tools, make a governed call, find it in the ledger
+ua login-link operator            # on the hub host, at an interactive terminal
 ```
+
+`ua connect claude` adds an MCP server named `ua` to `~/.claude.json`. The
+entry reads the token from `${UA_TOKEN}`; the token itself is never written
+to the file. `ua connect claude --check` then calls `/mcp` with that token
+and prints `PASS` with the caller (`builder-1`), its profile and the ledger
+event its call wrote. For another harness, replace `claude` with `codex`,
+`cursor`, `gemini`, `agy`, `copilot`, `opencode` or `hermes`; see
+[docs/connect.md](docs/connect.md).
+
+Any other MCP client connects over Streamable HTTP to
+`http://127.0.0.1:8765/mcp` with the header `Authorization: Bearer <token>`,
+for example:
+
+```json
+{
+  "mcpServers": {
+    "ua": {
+      "type": "http",
+      "url": "http://127.0.0.1:8765/mcp",
+      "headers": { "Authorization": "Bearer <token>" }
+    }
+  }
+}
+```
+
+A stdio client runs `ua mcp --label builder-1` on the hub host instead.
+Without any client, `ua call task_add '{"title": "hello"}' --label builder-1`
+on the hub host makes the same governed call from the command line. Remote
+MCP clients can use OAuth 2.1 when `oauth_enabled` is set; see
+[docs/auth.md](docs/auth.md).
+
+### Signing in and approving
+
+Some calls stop at the approval gate: they answer `approval_required` with an
+approval id. A person listed in `human_identities` (`operator` after
+`ua init`) resolves it, never the agent that asked.
+
+- **In the Control Center.** `ua login-link operator` prints a single-use
+  sign-in link, valid for 10 minutes (`login_link_ttl_secs`). It needs an
+  interactive terminal on the hub host: it asks you to type the label
+  (`operator`) to confirm, and refuses when there is no terminal. Open the
+  link in the browser you will use.
+- **The hub runs on a server or in a container.** The hub listens on
+  `127.0.0.1` only. Forward its port to your own machine over SSH,
+  `ssh -L 8765:127.0.0.1:8765 <user>@<hub-host>`, run `ua login-link
+  operator` in that SSH session, and open the printed
+  `http://127.0.0.1:8765/login/link?...` link in a browser on your own
+  machine. For lasting remote access, see
+  [docs/auth.md](docs/auth.md#remote-access).
+- **Without a browser.** On the hub host, at an interactive terminal,
+  `ua call approval_pending '{}' --label operator` lists the pending
+  approvals, and
+  `ua call approval_resolve '{"id": 1, "decision": "approve"}' --label operator`
+  approves one (`"decision": "deny"` refuses it). Each asks you to type
+  `operator` to confirm.
 
 `ua serve` stops cleanly on Ctrl-C (SIGINT) or SIGTERM. Open requests, MCP
 tool calls, dispatch runs and the background loops share a 10-second grace
@@ -137,10 +231,6 @@ the deadline are stopped (SIGTERM, then SIGKILL) and recorded `retryable`
 with a `hub_shutdown` receipt. The WAL is then checkpointed into the
 database file. A second signal exits at once, killing the run process
 groups. See [docs/dispatch.md](docs/dispatch.md#hub-shutdown).
-
-Auth is on by default. Agents connect over MCP with their bearer token, or
-over stdio with `ua mcp --label agent-1`. Remote MCP clients can use OAuth
-2.1 when `oauth_enabled` is set; see [docs/auth.md](docs/auth.md).
 
 ## Security model
 
@@ -185,6 +275,8 @@ vulnerability.
 | Area | Tools and features | Docs |
 |---|---|---|
 | Kernel | Identity, bearer tokens, 10 session profiles, policy rules, approvals, hash-chained ledger | [policy](docs/policy.md) |
+| Organizations | Several organizations on one hub: every tenant-scoped table carries `org_id`, and every read, write, approval and ledger row is scoped to the caller's organization, which comes from its credential; people, memberships, roles and per-organization approvers | [organization](docs/organization.md) |
+| Cost ledger | Spend records in integer micro-USD (`cost_record`, `cost_rollup`), budgets in `policy.yaml` with warnings and hard stops, usage parsed from Claude Code, Codex and Antigravity runs, `ua usage`, `GET /api/costs` and `/ui/costs` | [cost ledger](docs/cost-ledger.md) |
 | Coordination | Tasks and dependencies, goals, plans, delegation, messaging with typed handoffs and their grounding (`handoff_ground`), agents and sessions | |
 | Memory and vault | Memory notes (FTS5, optional embeddings), Obsidian vault read/write, graph query, journal | |
 | Workspace | `fs_*`, `run_cmd`, `git_*`, worktrees, code intelligence (tree-sitter), web search and fetch | |
@@ -218,7 +310,8 @@ failover, the
 provenance graph and evidence export (`/api/platform/*` paths other than the
 manifest and objects, and `/api/evidence/export`, answer 501), discovered
 native sessions (`/api/nodes/*` other than `/api/nodes/acceptance`, 501),
-billing and usage ledgers, and tenancy (`org_id`). The older hub's work
+and billing (invoices and payments; the cost ledger above records spend).
+The older hub's work
 products are replaced by [deliverables](docs/deliverables.md), generic
 deliverables reviewed through task stages rather than a port
 ([docs/parity.md](docs/parity.md)): deliverables and revisions of the commit

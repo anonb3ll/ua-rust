@@ -7,13 +7,12 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use ua_core::{UaError, UaResult};
-use ua_store::code_symbols::{index_status as store_index_status, load_file_records};
+use ua_store::code_views::View;
 
 use super::index::estimate_tokens;
 
@@ -451,44 +450,16 @@ pub fn query_fingerprint(args: &Value) -> String {
     short_hash(&ua_core::canonical::to_string(args))
 }
 
-/// Deterministic index-state fingerprint bound into cursors so a re-index
-/// between pages is always refused, even within the same 1-second timestamp.
-pub fn index_state_fingerprint(
-    conn: &Connection,
-    org: &str,
-    ws: &str,
-    prefix: &str,
-    latest_indexed_at: Option<&str>,
-) -> UaResult<String> {
-    let status = store_index_status(conn, org, ws, prefix)?;
-    let records = load_file_records(conn, org, ws, prefix)?;
-    let mut files: Vec<(&String, &str, i64, i64)> =
-        records.iter().map(|(p, r)| (p, r.content_sha256.as_str(), r.size, r.mtime_ns)).collect();
-    files.sort_unstable_by(|a, b| a.0.cmp(b.0));
-    let effective_latest = latest_indexed_at
-        .filter(|s| !s.is_empty())
-        .or_else(|| status.latest_indexed_at.as_deref().filter(|s| !s.is_empty()))
-        .unwrap_or("");
-    let state = json!({
-        "latest_indexed_at": effective_latest,
-        "files_indexed": status.files_indexed,
-        "symbols_indexed": status.symbols_indexed,
-        "references_indexed": status.references_indexed,
-        "files": files,
-    });
-    Ok(short_hash(&ua_core::canonical::to_string(&state)))
+/// Index state bound into cursors: the view that answered and its revision, so
+/// a refresh between pages, or a deeper view that now answers, is refused.
+pub fn view_state(view: Option<&View>) -> String {
+    view.map_or_else(|| "none".into(), |v| format!("{}.{}", v.id, v.revision))
 }
 
-/// Index-state fingerprint for `fs_list_symbols` when parsing an unindexed file
-/// on the fly (binds both `latest_indexed_at` and the file's content hash).
-pub fn parse_state_fingerprint(latest_indexed_at: Option<&str>, file_bytes: &[u8]) -> String {
-    let file_sha = hex::encode(Sha256::digest(file_bytes));
-    let state = json!({
-        "mode": "parse",
-        "latest_indexed_at": latest_indexed_at.unwrap_or(""),
-        "file_sha256": file_sha,
-    });
-    short_hash(&ua_core::canonical::to_string(&state))
+/// [`view_state`] for `fs_list_symbols` when it parses a file that is not
+/// indexed: also binds the file's contents.
+pub fn parse_state(view: Option<&View>, file_bytes: &[u8]) -> String {
+    format!("{}:{}", view_state(view), hex::encode(&Sha256::digest(file_bytes)[..16]))
 }
 
 fn encode_cursor(tool: &str, query_hash: &str, index_hash: &str, offset: usize) -> UaResult<String> {

@@ -72,8 +72,11 @@ const READ_ONLY: &[&str] = &[
     "fs_query_ast",
     "fs_read",
     "fs_reference_candidates",
+    // Reads the code index; it no longer builds one (task #3285).
+    "fs_repo_map",
     "fs_search",
     "fs_search_symbols",
+    "fs_symbol_history",
     "git_diff_staged",
     "github_credential_status",
     "git_worktree_list",

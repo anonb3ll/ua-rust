@@ -161,6 +161,17 @@ fn default_sandbox(ctx: &ToolCtx) -> UaResult<Sandbox> {
     Ok(Sandbox { root, read_roots })
 }
 
+/// Every canonical workspace root configured for the default organization: the
+/// default root and each per-agent root that is not `deny`.
+#[cfg(feature = "code-intel")]
+pub(crate) fn default_org_roots(cfg: &ua_core::Config) -> Vec<PathBuf> {
+    let agents = cfg.agent_workspaces.values().map(|v| v.trim());
+    std::iter::once(cfg.workspace_root())
+        .chain(agents.filter(|v| !v.eq_ignore_ascii_case("deny")).map(expand_tilde))
+        .filter_map(|r| r.canonicalize().ok())
+        .collect()
+}
+
 /// Resolve the caller's sandbox for file and git tools (`docs/org-workspaces.md`,
 /// task #3101).
 ///
@@ -175,7 +186,13 @@ pub(crate) fn sandbox(ctx: &ToolCtx) -> UaResult<Sandbox> {
     if ctx.caller.org_id == ua_core::DEFAULT_ORG {
         return default_sandbox(ctx);
     }
-    let Some(raw) = cfg.org_workspaces.get(&ctx.caller.org_id) else {
+    Ok(Sandbox { root: org_workspace_root(cfg, &ctx.caller.org_id)?, read_roots: Vec::new() })
+}
+
+/// The canonical `[org_workspaces]` root of an organization other than the
+/// default, checked against every other configured path.
+pub(crate) fn org_workspace_root(cfg: &ua_core::Config, org_id: &str) -> UaResult<PathBuf> {
+    let Some(raw) = cfg.org_workspaces.get(org_id) else {
         return Err(workspace_org_unsupported());
     };
     let configured = expand_tilde(&raw.to_string_lossy());
@@ -188,13 +205,13 @@ pub(crate) fn sandbox(ctx: &ToolCtx) -> UaResult<Sandbox> {
     let root = configured
         .canonicalize()
         .map_err(|_| UaError::not_found("this organization's workspace root does not exist on this host"))?;
-    if org_root_overlaps_canonical(cfg, &ctx.caller.org_id, &root) {
+    if org_root_overlaps_canonical(cfg, org_id, &root) {
         return Err(UaError::denied(
             "org_workspace_overlap",
             "this organization's workspace root overlaps another configured path on this host; no file was read or written and no command ran",
         ));
     }
-    Ok(Sandbox { root, read_roots: Vec::new() })
+    Ok(root)
 }
 
 /// Append one ledger event attributed to the caller on the caller's own

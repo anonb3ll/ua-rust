@@ -186,6 +186,34 @@ pub(super) fn parse_with_calls(
     Ok((parsed, calls))
 }
 
+/// One declaration with its qualified name and the bytes it covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SpannedSymbol {
+    pub name: String,
+    pub qualified_name: String,
+    pub kind: &'static str,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// The declarations of the file at `rel`, in source order, with their spans.
+pub(crate) fn spanned_symbols(lang: Lang, rel: &str, src: &str) -> Result<Vec<SpannedSymbol>, ParseFailure> {
+    let (parsed, _, spans) = parse(lang, src)?;
+    let prefix = module_prefix(lang, rel, src);
+    Ok(parsed
+        .symbols
+        .iter()
+        .zip(spans)
+        .map(|(s, (start, end))| SpannedSymbol {
+            name: s.name.clone(),
+            qualified_name: qualified_symbol_name(prefix.as_deref(), s),
+            kind: s.kind,
+            start,
+            end,
+        })
+        .collect())
+}
+
 /// The parsed file, its tree, and the byte span of each symbol in order.
 type Parsed = (ParsedFile, Tree, Vec<(usize, usize)>);
 

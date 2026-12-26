@@ -30,8 +30,13 @@ use crate::compat_api::{object_body, pending, tool_err};
 /// Maximum length (in Unicode characters) of string fields accepted by inbox
 /// hook routes.
 const INBOX_FIELD_MAX: usize = 512;
-/// Session kind recorded for hook-registered sessions (matching Python).
+/// Session kind recorded for hook-registered Claude Code sessions (matching
+/// Python), and for any id that names no known harness.
 const INBOX_SESSION_KIND: &str = "claude_code";
+/// Harnesses the shared `hub-inbox` hook registers as `<harness>:<id>`
+/// (Claude Code sessions keep their bare id). Their sessions take the
+/// harness name as their kind.
+const INBOX_HARNESS_KINDS: [&str; 5] = ["codex", "devin", "cursor", "agy", "hermes"];
 /// Hard cap on `GET /api/inbox/summary` rows, whatever `limit` asks for.
 const SUMMARY_MAX_LIMIT: i64 = 20;
 /// Maximum characters kept from a message body's first non-empty line.
@@ -121,6 +126,16 @@ fn preview_of(body: Option<&str>) -> String {
         .unwrap_or_default()
 }
 
+/// The session kind for a hook registration: the prefix of
+/// `external_session_id` before its first `:` when that names a known
+/// harness, otherwise `claude_code`.
+fn inbox_session_kind(external_session_id: &str) -> &'static str {
+    external_session_id
+        .split_once(':')
+        .and_then(|(prefix, _)| INBOX_HARNESS_KINDS.into_iter().find(|k| *k == prefix))
+        .unwrap_or(INBOX_SESSION_KIND)
+}
+
 /// `POST /api/inbox/session`: register or refresh the caller's session and
 /// record (or clear) its idle-wake opt-in without ever self-granting wakes.
 async fn session_register(
@@ -189,7 +204,7 @@ async fn session_register(
     };
 
     let mut start_args = json!({
-        "kind": INBOX_SESSION_KIND,
+        "kind": inbox_session_kind(&external_session_id),
         "external_session_id": external_session_id,
     });
     if let Some(h) = host {

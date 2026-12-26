@@ -14,10 +14,14 @@ mod call_graph;
 #[cfg(feature = "code-intel")]
 mod calls;
 #[cfg(feature = "code-intel")]
+mod checkout;
+#[cfg(feature = "code-intel")]
 pub mod compact;
 mod dash;
 mod devservers;
 mod format;
+#[cfg(feature = "code-intel")]
+mod freshness;
 #[cfg(feature = "code-intel")]
 mod index;
 #[cfg(feature = "code-intel")]
@@ -33,6 +37,8 @@ use crate::registry::Registry;
 
 pub use devservers::scan_dir as scan_dev_servers;
 pub use format::format_render;
+#[cfg(feature = "code-intel")]
+pub use index::{PassSummary, refresh_pass, spawn_refresher};
 
 pub const SCHEMA: SchemaPart = SchemaPart {
     name: "code.v1",
@@ -164,6 +170,13 @@ pub const V3_TENANT_PART: Procedure = ua_store::org::tenant_part(
     "organization.v1.tools.code_v3",
     &["code_call_files", "code_call_sites", "code_import_names"],
 );
+
+/// `code.v4.views`: rows keyed by file contents and mapped by one view per
+/// checkout; drops every table above.
+pub const V4_SCHEMA: SchemaPart = ua_store::code_views::SCHEMA;
+
+/// `organization.v1.tools.code_v4`: the tenant triggers of [`V4_SCHEMA`].
+pub const V4_TENANT_PART: Procedure = ua_store::code_views::TENANT_PART;
 
 pub fn schema_parts() -> Vec<SchemaPart> {
     vec![SCHEMA]

@@ -4,33 +4,43 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use ua_core::safety::{DEPENDENCY_DIRS, HOOK_DIRS, readable_entry, resolve_in_root};
+use tokio_util::sync::CancellationToken;
+use ua_core::safety::{DEPENDENCY_DIRS, HOOK_DIRS, guard_inside_root, resolve_in_root};
 use ua_core::{UaError, UaResult};
-use ua_store::code_calls::{CallFile, current_files, replace_files};
 use ua_store::code_symbols::{
-    FileRow, IndexedContent, IndexedFile, ReferenceRow, ReplaceSymbolsParams, SymbolRow,
-    index_status as store_index_status, indexed_content, load_file_records, load_known_code_files,
-    reference_candidates as store_reference_candidates, reference_counts, replace_scoped,
+    IndexedContent, index_status as store_index_status, indexed_content,
+    reference_candidates as store_reference_candidates, reference_counts,
 };
-use ua_store::{EventInput, ledger};
+use ua_store::code_views::{
+    BlobKey, ParsedBlob, REASON_VIEW_MOVED, REFUSED, ReferenceRow, Refresh, RefreshOutcome, SymbolRow, View,
+    ViewFile, blob_keys, mark_refused, refresh, view_containing, view_files, view_roots, views,
+};
+use ua_store::sync_guard::REASON_FAILSAFE_REFUSED;
+use ua_store::{EventInput, WriteTx, ledger};
 
 use super::calls::EXTRACTOR_VERSION;
+use super::checkout::{Checkouts, view_root};
 use super::compact::{
-    OutputFormat, PageArgs, RowSchema, apply_paging, index_state_fingerprint, parse_state_fingerprint,
-    query_fingerprint,
+    OutputFormat, PageArgs, RowSchema, apply_paging, parse_state, query_fingerprint, view_state,
 };
+use super::freshness::{read_checked, settled_ctime, stat_matches};
 use super::lang::{
     Lang, ParseFailure, SUPPORTED_LANGUAGES, function_keyword, module_prefix, parse_indexed,
     parse_with_calls, qualified_symbol_name,
 };
+use crate::Hub;
 use crate::families::workspace::beneath::{self, Kind};
-use crate::families::workspace::{ReadRefusal, Sandbox, read_regular, sandbox_default_only};
+use crate::families::workspace::{
+    ReadRefusal, Sandbox, default_org_roots, read_regular, sandbox_default_only,
+};
 use crate::policy;
 use crate::registry::{Registry, ToolCtx, blocking, tool};
 
@@ -50,11 +60,17 @@ const SKIP_DIRS: &[&str] = &[
 pub(super) const INDEX_FILE_MAX_BYTES: u64 = 1024 * 1024;
 /// Upper bound on files one index run parses.
 pub(super) const INDEX_MAX_FILES: usize = 20_000;
+/// Scans one index call makes when the index moves under it.
+const INDEX_ATTEMPTS: usize = 3;
+/// Files one background pass parses, over every view it visits.
+const PASS_MAX_PARSED: usize = 500;
 const SEARCH_LIMIT: i64 = 100;
 /// Evidence tier of a row matched by name in a syntax tree. Resolved tiers
 /// (`scoped` in `call_graph`, `compiler`) are named in
 /// docs/code-intelligence.md.
 const EVIDENCE_SYNTACTIC: &str = "syntactic";
+const NOTHING_INDEXED: &str = "nothing is indexed under this path; run fs_index_symbols on it (needed once per \
+                               workspace and per worktree, and after an upgrade that rebuilds the index)";
 const SEMANTIC_NOTE: &str = "semantic symbol search is not available in this build (no symbol embeddings); \
                              these results are a lexical name match";
 
@@ -97,6 +113,10 @@ pub struct SearchArgs {
     /// Ask for a semantic match. This build answers with a name match and says so.
     #[serde(default)]
     pub semantic: bool,
+    /// Directory or file to search (default "."). A path in an indexed
+    /// worktree searches that worktree.
+    #[serde(default = "dot")]
+    pub path: String,
     /// Token budget for the whole serialized answer (~4 chars/token); trims
     /// whole rows and returns `next_cursor` when more remain.
     #[serde(default)]
@@ -167,23 +187,63 @@ pub(super) fn rel_slash(root: &Path, p: &Path) -> String {
     rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
 }
 
-fn skip_dir(name: &str) -> bool {
+/// How an answer names the view it came from.
+pub(super) fn view_json(v: &View) -> Value {
+    json!({ "root": if v.root.is_empty() { "." } else { v.root.as_str() }, "revision": v.revision })
+}
+
+pub(super) fn skip_dir(name: &str) -> bool {
     let lower = name.to_lowercase();
     HOOK_DIRS.contains(&lower.as_str())
         || DEPENDENCY_DIRS.contains(&lower.as_str())
         || SKIP_DIRS.contains(&lower.as_str())
 }
 
+/// What the index held when a scan started.
+struct Before {
+    view: Option<View>,
+    /// Every other view of the workspace.
+    others: Vec<View>,
+    /// The mapped files under the scanned path, with their extractor version.
+    files: HashMap<String, (ViewFile, i64)>,
+    /// Stored contents, of any view, that need no parsing.
+    blobs: HashSet<BlobKey>,
+}
+
+/// How a scan of the workspace differs between a call and the background pass.
+#[derive(Clone)]
+struct Limits {
+    /// Take a file as unchanged when its stat says so, without reading it.
+    trust_stat: bool,
+    /// Files that may still be parsed, `None` for any number. The rest keep
+    /// their old rows.
+    parses_left: Option<Arc<AtomicUsize>>,
+    stop: Option<CancellationToken>,
+}
+
 struct Scan {
-    prefix: String,
-    files: Vec<IndexedFile>,
+    files: Vec<ViewFile>,
+    parsed: Vec<ParsedBlob>,
     unchanged: usize,
     removed: Vec<String>,
-    calls: Vec<CallFile>,
+    gone_views: Vec<View>,
+    languages: BTreeMap<String, usize>,
     failures: BTreeMap<&'static str, usize>,
     failed_files: Vec<String>,
     skipped_large: usize,
     truncated: bool,
+    /// Changed files left for a later scan by [`Limits::parses_left`].
+    deferred: usize,
+}
+
+impl Scan {
+    fn result(&self) -> &'static str {
+        match (self.truncated || self.deferred > 0, self.failures.is_empty()) {
+            (true, _) => "truncated",
+            (_, false) => "parse_failures",
+            _ => "complete",
+        }
+    }
 }
 
 pub(super) fn source_files(dir: &Path) -> impl Iterator<Item = ignore::DirEntry> {
@@ -203,47 +263,106 @@ pub(super) fn source_files(dir: &Path) -> impl Iterator<Item = ignore::DirEntry>
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
 }
 
+/// A source file the index covers, stat-ed beneath the root.
+pub(super) struct Source {
+    pub lang: Lang,
+    pub meta: beneath::Entry,
+}
+
+/// `p` as the index sees it, `None` when it never holds such a file. The index
+/// and the check before a read both choose files with it, and leave out one
+/// larger than [`INDEX_FILE_MAX_BYTES`].
+///
+/// `p` comes from a walk of a resolved directory that follows no link, so it
+/// is its own real path. The stat, and every read after it, is made beneath
+/// the root: a link anywhere on the path, or a FIFO swapped in, is refused.
+pub(super) fn source(root: &Path, p: &Path) -> Option<Source> {
+    let lang = Lang::from_path(p)?;
+    guard_inside_root(p, root, "", false).ok()?;
+    let meta = beneath::stat(root, p).ok().filter(|m| m.kind == Kind::File)?;
+    Some(Source { lang, meta })
+}
+
+/// Parse one file's contents into the rows its blob holds. Names come from the
+/// repository-relative path, so they are equal in every checkout.
+fn parse_blob(lang: Lang, key: &BlobKey, text: &str) -> Result<ParsedBlob, ParseFailure> {
+    let (parsed, calls) = parse_with_calls(lang, &key.repo_path, text)?;
+    let prefix = module_prefix(lang, &key.repo_path, text);
+    let symbols = parsed
+        .symbols
+        .into_iter()
+        .map(|s| {
+            let qualified_name = qualified_symbol_name(prefix.as_deref(), &s);
+            SymbolRow {
+                symbol_name: s.name,
+                qualified_name,
+                symbol_type: s.sym_type.to_string(),
+                symbol_kind: s.kind.to_string(),
+                parent_name: s.parent,
+                signature: s.signature,
+                docstring: s.docstring,
+                line_no: s.line_no as i64,
+            }
+        })
+        .collect();
+    let references = parsed
+        .references
+        .into_iter()
+        .map(|r| ReferenceRow {
+            symbol_name: r.name,
+            occurrence: r.occurrence.to_string(),
+            line_no: r.line_no as i64,
+            column_no: r.column as i64,
+        })
+        .collect();
+    Ok(ParsedBlob {
+        key: key.clone(),
+        symbols,
+        references,
+        refs_truncated: parsed.references_truncated,
+        sites: calls.sites,
+        imports: calls.imports,
+        calls_truncated: calls.truncated,
+    })
+}
+
 fn scan(
     sb: &Sandbox,
-    path: &str,
+    target: &Path,
+    shown: &str,
     force: bool,
-    records: &HashMap<String, ua_store::code_symbols::StoredFile>,
-    known: &HashSet<String>,
-    with_calls: &HashMap<String, String>,
-    recorded_at: &str,
+    limits: &Limits,
+    before: &Before,
 ) -> UaResult<Scan> {
-    let roots = std::slice::from_ref(&sb.root);
-    let target = resolve_in_root(path, roots, false)?;
     // Checked beneath the root, without following a link swapped in since.
-    let kind = target_kind(sb, &target, path)?;
-    let prefix = rel_slash(&sb.root, &target);
+    let kind = target_kind(sb, target, shown)?;
     let mut scan = Scan {
-        prefix,
         files: Vec::new(),
+        parsed: Vec::new(),
         unchanged: 0,
         removed: Vec::new(),
-        calls: Vec::new(),
+        gone_views: Vec::new(),
+        languages: BTreeMap::new(),
         failures: BTreeMap::new(),
         failed_files: Vec::new(),
         skipped_large: 0,
         truncated: false,
+        deferred: 0,
     };
     let candidates: Box<dyn Iterator<Item = PathBuf>> = if kind == Kind::File {
-        Box::new(std::iter::once(target.clone()))
+        Box::new(std::iter::once(target.to_path_buf()))
     } else {
-        Box::new(source_files(&target).map(ignore::DirEntry::into_path))
+        Box::new(source_files(target).map(ignore::DirEntry::into_path))
     };
+    let mut checkouts = Checkouts::new(&sb.root);
     let mut considered = 0usize;
     let mut seen: HashSet<String> = HashSet::new();
+    let mut parsed: HashSet<BlobKey> = HashSet::new();
     for p in candidates {
-        let Some(lang) = Lang::from_path(&p) else { continue };
-        let Some((real, root)) = readable_entry(&p, roots) else { continue };
-        // Stat and read beneath the root: a link or FIFO swapped in after
-        // the check is refused, never followed or blocked on.
-        let Ok(meta) = beneath::stat(&root, &real) else { continue };
-        if meta.kind != Kind::File {
-            continue;
+        if limits.stop.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return Err(UaError::invalid("the hub is stopping; nothing was indexed"));
         }
+        let Some(Source { lang, meta }) = source(&sb.root, &p) else { continue };
         if meta.len > INDEX_FILE_MAX_BYTES {
             scan.skipped_large += 1;
             continue;
@@ -253,7 +372,17 @@ fn scan(
             break;
         }
         considered += 1;
-        let bytes = match read_regular(&root, &real, INDEX_FILE_MAX_BYTES) {
+        let rel = rel_slash(&sb.root, &p);
+        if limits.trust_stat
+            && let Some((old, version)) = before.files.get(&rel)
+            && *version == EXTRACTOR_VERSION
+            && stat_matches((old.size, old.mtime_ns, old.ctime_ns), &meta)
+        {
+            seen.insert(rel);
+            scan.unchanged += 1;
+            continue;
+        }
+        let bytes = match read_regular(&sb.root, &p, INDEX_FILE_MAX_BYTES) {
             Ok(bytes) => bytes,
             Err(ReadRefusal::TooLarge(_)) => {
                 scan.skipped_large += 1;
@@ -261,94 +390,72 @@ fn scan(
             }
             Err(_) => continue,
         };
-        let rel = rel_slash(&sb.root, &p);
-        let sha256 = hex::encode(Sha256::digest(&bytes));
+        // Seen from here on, whatever happens next: a parse failure must not
+        // look like a deletion and wipe the file's last good rows (or trip the
+        // sync failsafe when a large file is mid-edit).
+        seen.insert(rel.clone());
+        let (repo, repo_path) = checkouts.locate(&p);
+        let file = ViewFile {
+            path: rel,
+            blob: BlobKey {
+                repo,
+                repo_path,
+                language: lang.name().to_string(),
+                content_sha256: hex::encode(Sha256::digest(&bytes)),
+            },
+            size: bytes.len() as i64,
+            mtime_ns: meta.mtime_ns,
+            ctime_ns: settled_ctime(meta.ctime_ns),
+        };
         if !force
-            && let Some(rec) = records.get(&rel)
-            && rec.language == lang.name()
-            && rec.size == meta.len as i64
-            && rec.content_sha256 == sha256
-            && with_calls.get(&rel) == Some(&sha256)
+            && let Some((old, version)) = before.files.get(&file.path)
+            && *version == EXTRACTOR_VERSION
+            && old.blob == file.blob
         {
             scan.unchanged += 1;
-            seen.insert(rel);
+            // Same contents under another stat: only the stat is written.
+            if *old != file {
+                scan.files.push(file);
+            }
             continue;
         }
-        let text = String::from_utf8_lossy(&bytes);
-        let (parsed, calls) = match parse_with_calls(lang, &rel, &text) {
-            Ok(parsed) => parsed,
-            Err(f) => {
-                // Keep the file in `seen`: a parse failure must not look like a
-                // deletion and wipe its last successfully indexed rows (or trip
-                // the sync failsafe when a large file is mid-edit).
-                seen.insert(rel.clone());
-                *scan.failures.entry(f.code()).or_default() += 1;
-                if scan.failed_files.len() < 20 {
-                    scan.failed_files.push(rel);
-                }
-                continue;
+        let stored = parsed.contains(&file.blob) || (!force && before.blobs.contains(&file.blob));
+        if !stored {
+            if let Some(left) = &limits.parses_left {
+                // One scan at a time counts down, so this is not a race.
+                let Some(rest) = left.load(Relaxed).checked_sub(1) else {
+                    scan.deferred += 1;
+                    continue;
+                };
+                left.store(rest, Relaxed);
             }
-        };
-        let prefix = module_prefix(lang, &rel, &text);
-        let symbols: Vec<SymbolRow> = parsed
-            .symbols
-            .into_iter()
-            .map(|s| {
-                let qualified_name = qualified_symbol_name(prefix.as_deref(), &s);
-                SymbolRow {
-                    file_path: rel.clone(),
-                    language: lang.name().to_string(),
-                    symbol_name: s.name,
-                    qualified_name,
-                    symbol_type: s.sym_type.to_string(),
-                    symbol_kind: s.kind.to_string(),
-                    parent_name: s.parent,
-                    signature: s.signature,
-                    docstring: s.docstring,
-                    line_no: s.line_no as i64,
+            match parse_blob(lang, &file.blob, &String::from_utf8_lossy(&bytes)) {
+                Ok(blob) => {
+                    parsed.insert(file.blob.clone());
+                    scan.parsed.push(blob);
                 }
-            })
-            .collect();
-        let references: Vec<ReferenceRow> = parsed
-            .references
-            .into_iter()
-            .map(|r| ReferenceRow {
-                file_path: rel.clone(),
-                language: lang.name().to_string(),
-                symbol_name: r.name,
-                occurrence: r.occurrence.to_string(),
-                line_no: r.line_no as i64,
-                column_no: r.column as i64,
-            })
-            .collect();
-        scan.calls.push(CallFile {
-            file_path: rel.clone(),
-            language: lang.name().to_string(),
-            content_sha256: sha256.clone(),
-            extractor_version: EXTRACTOR_VERSION,
-            truncated: calls.truncated,
-            sites: calls.sites,
-            imports: calls.imports,
-        });
-        let file = FileRow {
-            file_path: rel.clone(),
-            language: lang.name().to_string(),
-            size: meta.len as i64,
-            mtime_ns: meta.mtime_ns,
-            content_sha256: sha256,
-            symbols_count: symbols.len(),
-            references_count: references.len(),
-            refs_truncated: parsed.references_truncated,
-            indexed_at: recorded_at.to_string(),
-        };
-        seen.insert(rel);
-        scan.files.push(IndexedFile { file, symbols, references });
+                Err(f) => {
+                    *scan.failures.entry(f.code()).or_default() += 1;
+                    if scan.failed_files.len() < 20 {
+                        scan.failed_files.push(file.path);
+                    }
+                    continue;
+                }
+            }
+        }
+        *scan.languages.entry(file.blob.language.clone()).or_default() += 1;
+        scan.files.push(file);
     }
     if !scan.truncated {
-        let mut removed: Vec<String> = known.iter().filter(|p| !seen.contains(*p)).cloned().collect();
-        removed.sort();
-        scan.removed = removed;
+        scan.removed = before.files.keys().filter(|p| !seen.contains(*p)).cloned().collect();
+        scan.removed.sort();
     }
+    // Only a root that is gone: one that cannot be read may come back.
+    let gone = |v: &View| {
+        beneath::stat(&sb.root, &sb.root.join(&v.root))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    scan.gone_views = before.others.iter().filter(|v| !v.root.is_empty() && gone(v)).cloned().collect();
     Ok(scan)
 }
 
@@ -372,100 +479,173 @@ fn degraded_detail(failures: &BTreeMap<&'static str, usize>, sample: &[String]) 
     })
 }
 
-pub(super) async fn index(ctx: &ToolCtx, path: String, force: bool) -> UaResult<Value> {
-    let sb = sandbox_default_only(ctx)?;
-    let thresholds = policy::loaded_sync_guard(ctx.hub.cfg())?;
-    let ws = workspace_key(&sb);
-    let target = resolve_in_root(&path, std::slice::from_ref(&sb.root), false)?;
-    target_kind(&sb, &target, &path)?;
+/// One request to bring the view of `path` up to date.
+struct Job {
+    hub: Hub,
+    org: String,
+    sb: Sandbox,
+    path: String,
+    force: bool,
+    actor: String,
+    limits: Limits,
+    /// Refresh an existing view only, and write nothing when nothing changed.
+    background: bool,
+}
+
+struct Indexed {
+    prefix: String,
+    scan: Scan,
+    outcome: RefreshOutcome,
+}
+
+/// Run `job`, scanning again when another refresh changed the index in
+/// between. `None` when a background job had nothing to write.
+async fn run(job: &Job) -> UaResult<Option<Indexed>> {
+    let mut attempt = 1;
+    loop {
+        match run_once(job).await {
+            Err(e) if e.reason_code() == Some(REASON_VIEW_MOVED) && attempt < INDEX_ATTEMPTS => attempt += 1,
+            other => return other,
+        }
+    }
+}
+
+async fn run_once(job: &Job) -> UaResult<Option<Indexed>> {
+    let Job { hub, sb, path, force, background, .. } = job;
+    let (force, background) = (*force, *background);
+    let thresholds = policy::loaded_sync_guard(hub.cfg())?;
+    let ws = workspace_key(sb);
+    let target = resolve_in_root(path, std::slice::from_ref(&sb.root), false)?;
+    target_kind(sb, &target, path)?;
     let prefix = rel_slash(&sb.root, &target);
-    let org = ctx.caller.org_id.clone();
+    let org = job.org.clone();
+    let checkout = {
+        let (root, target) = (sb.root.clone(), target.clone());
+        blocking(move || Ok(view_root(&root, &target))).await?
+    };
     let (ws_load, prefix_load, org_load) = (ws.clone(), prefix.clone(), org.clone());
-    let (records, known, with_calls) = ctx
-        .hub
+    let (root, before) = hub
         .db()
         .read_async(move |c| {
-            let records = load_file_records(c, &org_load, &ws_load, &prefix_load)?;
-            let known = load_known_code_files(c, &org_load, &ws_load, &prefix_load)?;
-            let with_calls = current_files(c, &org_load, &ws_load, &prefix_load, EXTRACTOR_VERSION)?;
-            Ok((records, known, with_calls))
+            let _snapshot = if c.is_autocommit() { Some(c.unchecked_transaction()?) } else { None };
+            // A view that exists keeps answering for its directory, so it is
+            // the one to refresh even if its `.git` is gone.
+            let root = match view_containing(c, &org_load, &ws_load, &prefix_load)? {
+                Some(v) if v.root.len() > checkout.len() => v.root,
+                _ => checkout,
+            };
+            let (own, others): (Vec<View>, Vec<View>) =
+                views(c, &org_load, &ws_load)?.into_iter().partition(|v| v.root == root);
+            let view = own.into_iter().next();
+            let files = view_files(c, &org_load, view.as_ref().map_or(0, |v| v.id), &prefix_load)?;
+            let blobs = blob_keys(c, &org_load, EXTRACTOR_VERSION)?;
+            Ok((root, Before { view, others, files, blobs }))
         })
         .await?;
-    let recorded_at = ctx.hub.cfg().clock.now();
-    let (sb2, path2, recorded_at_scan) = (sb.clone(), path.clone(), recorded_at.clone());
-    let mut scan =
-        blocking(move || scan(&sb2, &path2, force, &records, &known, &with_calls, &recorded_at_scan)).await?;
-
-    let count =
-        |t: &str| scan.files.iter().flat_map(|f| f.symbols.iter()).filter(|s| s.symbol_type == t).count();
-    let (classes, functions, methods) = (count("class"), count("function"), count("method"));
-    let mut languages: BTreeMap<String, usize> = BTreeMap::new();
-    for f in &scan.files {
-        *languages.entry(f.file.language.clone()).or_default() += 1;
+    if background && before.view.is_none() {
+        return Ok(None);
     }
-    let files_indexed = scan.files.len();
-    let symbols_indexed: usize = scan.files.iter().map(|f| f.symbols.len()).sum();
-    let files_unchanged = scan.unchanged;
-    let shown_path = if scan.prefix.is_empty() { ".".to_string() } else { scan.prefix.clone() };
+    let expected = before.view.as_ref().map(|v| (v.id, v.revision));
+    let refresh_result = before.view.as_ref().map(|v| v.refresh_result.clone());
+    let (sb2, shown, limits) = (sb.clone(), path.clone(), job.limits.clone());
+    let scan = blocking(move || scan(&sb2, &target, &shown, force, &limits, &before)).await?;
+    // A refusal is over once the files are as indexed again, so write that.
+    let was_refused = refresh_result.as_deref() == Some(REFUSED);
+    let nothing = scan.files.is_empty() && scan.removed.is_empty() && scan.gone_views.is_empty();
+    if background && nothing && !was_refused {
+        return Ok(None);
+    }
 
-    let event = json!({
-        "path": shown_path,
-        "files_indexed": files_indexed,
-        "symbols_indexed": symbols_indexed,
-    });
-    let by_actor = ctx.caller.label.clone();
-    let by_event = ctx.caller.label.clone();
-    let recorded_at2 = recorded_at.clone();
-    let (ws2, prefix_prefix, shown2) = (ws.clone(), scan.prefix.clone(), shown_path.clone());
-    let files = std::mem::take(&mut scan.files);
-    let removed = std::mem::take(&mut scan.removed);
-    let calls = std::mem::take(&mut scan.calls);
-    let (outcome, calls_written) = ctx
-        .hub
+    let shown_path = if prefix.is_empty() { ".".to_string() } else { prefix.clone() };
+    let recorded_at = hub.cfg().clock.now();
+    let (actor, scope) = (job.actor.clone(), prefix.clone());
+    let (scan, outcome) = hub
         .db()
         .write_async(move |tx| {
-            let outcome = replace_scoped(
+            let refreshed = refresh(
                 tx,
-                &ReplaceSymbolsParams {
+                &Refresh {
                     org_id: &org,
-                    workspace: &ws2,
-                    prefix: &prefix_prefix,
-                    shown_path: &shown2,
+                    workspace: &ws,
+                    root: &root,
+                    expected,
+                    prefix: &scope,
+                    shown_path: &shown_path,
+                    extractor_version: EXTRACTOR_VERSION,
+                    files: &scan.files,
+                    parsed: &scan.parsed,
+                    removed: &scan.removed,
+                    gone_views: &scan.gone_views,
+                    refresh_result: scan.result(),
                     force,
-                    actor: &by_actor,
-                    recorded_at: &recorded_at2,
+                    actor: &actor,
+                    recorded_at: &recorded_at,
                     thresholds,
                 },
-                &files,
-                &removed,
             )?;
-            let calls_written = replace_files(tx, &org, &ws2, &calls, &removed)?;
-            // ORG-EVENT-DEFAULT: the rows are the caller's organization's. The
-            // event names DEFAULT_ORG, which is that organization for every
-            // caller until memberships exist (the org_guard test holds every
-            // event there). It must name the rows' organization in the same
-            // change that lets a second organization have callers.
-            ledger::append(
-                tx,
-                EventInput::new(ua_core::DEFAULT_ORG, "agent.code.indexed", event).by(by_event),
-            )?;
-            Ok((outcome, calls_written))
+            if refreshed.changed() {
+                let mut event = json!({
+                    "path": shown_path,
+                    "files_indexed": refreshed.files_written,
+                    "symbols_indexed": refreshed.symbols,
+                });
+                if background {
+                    event["trigger"] = json!("background");
+                }
+                record(tx, "agent.code.indexed", event, actor)?;
+            }
+            Ok((scan, refreshed))
         })
         .await?;
+    Ok(Some(Indexed { prefix, scan, outcome }))
+}
 
+/// Append one event of the code index in the caller's transaction.
+fn record(tx: &mut WriteTx<'_>, channel: &str, event: Value, actor: String) -> UaResult<()> {
+    // ORG-EVENT-DEFAULT: the rows are the caller's organization's. The
+    // event names DEFAULT_ORG, which is that organization for every
+    // caller until memberships exist (the org_guard test holds every
+    // event there). It must name the rows' organization in the same
+    // change that lets a second organization have callers.
+    ledger::append(tx, EventInput::new(ua_core::DEFAULT_ORG, channel, event).by(actor))?;
+    Ok(())
+}
+
+async fn index(ctx: &ToolCtx, path: String, force: bool) -> UaResult<Value> {
+    let sb = sandbox_default_only(ctx)?;
+    let ws = workspace_key(&sb);
+    let job = Job {
+        hub: ctx.hub.clone(),
+        org: ctx.caller.org_id.clone(),
+        sb,
+        path,
+        force,
+        actor: ctx.caller.label.clone(),
+        limits: Limits { trust_stat: false, parses_left: None, stop: None },
+        background: false,
+    };
+    let Some(Indexed { prefix, scan, outcome }) = run(&job).await? else {
+        return Err(UaError::internal("an index call ended without a refresh"));
+    };
+    let shown_path = if prefix.is_empty() { ".".to_string() } else { prefix };
+
+    let of_type = |t: &str| outcome.symbol_types.get(t).copied().unwrap_or(0);
     let mut out = json!({
         "workspace": ws,
         "path": shown_path,
+        "view": view_json(&outcome.view),
         "files_indexed": outcome.files_written,
-        "symbols_indexed": outcome.written,
-        "references_indexed": outcome.references_written,
-        "calls_indexed": calls_written,
-        "files_unchanged": files_unchanged,
+        "files_shared": outcome.files_shared,
+        "symbols_indexed": outcome.symbols,
+        "references_indexed": outcome.references,
+        "calls_indexed": outcome.calls,
+        "files_unchanged": scan.unchanged,
         "files_removed": outcome.files_removed,
-        "classes": classes,
-        "functions": functions,
-        "methods": methods,
-        "languages": languages,
+        "views_dropped": outcome.views_dropped,
+        "classes": of_type("class"),
+        "functions": of_type("function"),
+        "methods": of_type("method"),
+        "languages": scan.languages,
         "skipped_large_files": scan.skipped_large,
         "truncated": scan.truncated,
         "grammars": "statically linked: go, javascript (jsx), python, rust, typescript, tsx",
@@ -482,6 +662,132 @@ pub(super) async fn index(ctx: &ToolCtx, path: String, force: bool) -> UaResult<
     }
     Ok(out)
 }
+
+/// What one background pass did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PassSummary {
+    /// Views whose files were compared.
+    pub views: usize,
+    /// Of those, views written to.
+    pub refreshed: usize,
+    /// Refreshes the sync guard refused; their old rows stay.
+    pub refused: usize,
+    pub failed: usize,
+    /// Files parsed, at most 500 in one pass.
+    pub parsed: usize,
+}
+
+/// Refresh every checkout that is already indexed, one after the other, and
+/// create none. An unchanged one costs a walk and writes nothing.
+pub async fn refresh_pass(hub: &Hub, ct: &CancellationToken) -> UaResult<PassSummary> {
+    // The code tools refuse every other organization, so only this one has
+    // views (see `sandbox_default_only`).
+    let org = ua_core::DEFAULT_ORG;
+    let views = hub.db().read_async(move |c| view_roots(c, org)).await?;
+    // A root that is no longer configured is not read any more.
+    let roots = default_org_roots(hub.cfg());
+    let parses_left = Arc::new(AtomicUsize::new(PASS_MAX_PARSED));
+    let mut out = PassSummary::default();
+    for (ws, root) in views {
+        if ct.is_cancelled() {
+            break;
+        }
+        let ws = PathBuf::from(ws);
+        // A checkout that is gone is dropped by the refresh of another view.
+        if !roots.contains(&ws) || !ws.join(&root).is_dir() {
+            continue;
+        }
+        let job = Job {
+            hub: hub.clone(),
+            org: org.to_string(),
+            sb: Sandbox { root: ws, read_roots: Vec::new() },
+            path: if root.is_empty() { dot() } else { root.clone() },
+            force: false,
+            actor: "system".to_string(),
+            limits: Limits {
+                trust_stat: true,
+                parses_left: Some(parses_left.clone()),
+                stop: Some(ct.clone()),
+            },
+            background: true,
+        };
+        out.views += 1;
+        match run(&job).await {
+            Ok(written) => out.refreshed += usize::from(written.is_some()),
+            Err(_) if ct.is_cancelled() => break,
+            Err(e) if e.reason_code() == Some(REASON_FAILSAFE_REFUSED) => {
+                out.refused += 1;
+                refused(hub, &job, root, e.to_string()).await?;
+            }
+            Err(e) => {
+                out.failed += 1;
+                tracing::warn!(view = %job.path, error = %e, "code index: background refresh failed");
+            }
+        }
+    }
+    out.parsed = PASS_MAX_PARSED - parses_left.load(Relaxed);
+    Ok(out)
+}
+
+/// Record a refused background refresh once, for `freshness` to show.
+async fn refused(hub: &Hub, job: &Job, root: String, why: String) -> UaResult<()> {
+    let (org, ws, path, actor) =
+        (job.org.clone(), workspace_key(&job.sb), job.path.clone(), job.actor.clone());
+    let new = hub
+        .db()
+        .write_async(move |tx| {
+            let Some(view) = views(tx, &org, &ws)?.into_iter().find(|v| v.root == root) else {
+                return Ok(false);
+            };
+            let new = mark_refused(tx, &org, &view)?;
+            if new {
+                record(tx, "agent.code.refresh_refused", json!({ "path": path, "reason": why }), actor)?;
+            }
+            Ok(new)
+        })
+        .await?;
+    if new {
+        tracing::warn!(view = %job.path, "code index: background refresh refused; run fs_index_symbols");
+    }
+    Ok(())
+}
+
+/// Spawn the background refresh when `[code_index] refresh_secs` is set. Stops
+/// promptly when `ct` is cancelled.
+pub fn spawn_refresher(hub: &Hub, ct: CancellationToken) -> Option<tokio::task::JoinHandle<()>> {
+    let every = hub.cfg().code_index.refresh_secs;
+    if every == 0 {
+        return None;
+    }
+    let hub = hub.clone();
+    Some(tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(every.max(10)));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                _ = ct.cancelled() => return,
+                _ = tick.tick() => {}
+            }
+            match refresh_pass(&hub, &ct).await {
+                Ok(s) if s.refreshed > 0 => tracing::info!(
+                    views = s.views,
+                    refreshed = s.refreshed,
+                    parsed = s.parsed,
+                    "code index: background refresh"
+                ),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "code index: background pass failed"),
+            }
+        }
+    }))
+}
+
+/// Columns [`row_json`] reads, over the files of view `?2`.
+const SYMBOL_ROWS: &str = "SELECT f.path AS file_path, b.language, s.* FROM code_view_files f \
+     JOIN code_blobs b ON b.org_id = f.org_id AND b.id = f.blob_id \
+     JOIN code_blob_symbols s ON s.org_id = f.org_id AND s.blob_id = f.blob_id \
+     WHERE f.org_id = ?1 AND f.view_id = ?2";
 
 fn row_json(r: &rusqlite::Row<'_>, with_file: bool) -> rusqlite::Result<Value> {
     let mut v = json!({
@@ -513,85 +819,60 @@ pub(super) fn target_kind(sb: &Sandbox, target: &Path, shown: &str) -> UaResult<
     }
 }
 
-fn list_symbols(
+async fn list_symbols(ctx: ToolCtx, a: ListArgs) -> UaResult<Value> {
+    let page = PageArgs::new(a.max_tokens, a.cursor, a.format);
+    page.validate()?;
+    let (sb, org) = (sandbox_default_only(&ctx)?, ctx.caller.org_id.clone());
+    let p = resolve_in_root(&a.file_path, std::slice::from_ref(&sb.root), false)?;
+    if target_kind(&sb, &p, &a.file_path)? != Kind::File {
+        return Err(UaError::not_found(format!("file {:?} does not exist", a.file_path)));
+    }
+    let rel = rel_slash(&sb.root, &p);
+    let (sb2, target) = (sb.clone(), p.clone());
+    let read = move |c: &Connection, view: Option<&View>| file_symbols(c, &org, &sb2, view, &p, &a.file_path);
+    let ((mut out, i_hash), check) = read_checked(&ctx, &sb, &target, false, read).await?;
+    let check = if out["source"] == "parse" { check.parsed_now() } else { check };
+    out["freshness"] = check.json(page.max_tokens.is_none());
+    if !page.is_active() {
+        return Ok(out);
+    }
+    let q_hash = query_fingerprint(&json!({ "file_path": rel }));
+    apply_paging(out, "symbols", RowSchema::ListSymbols, "fs_list_symbols", &q_hash, &i_hash, &page)
+}
+
+/// The symbols of file `p` from the index, else parsed now, and the state a
+/// cursor over them binds.
+fn file_symbols(
     conn: &Connection,
     org: &str,
     sb: &Sandbox,
+    view: Option<&View>,
+    p: &Path,
     file_path: &str,
-    page: &PageArgs,
-) -> UaResult<Value> {
-    page.validate()?;
-    let p = resolve_in_root(file_path, std::slice::from_ref(&sb.root), false)?;
-    if target_kind(sb, &p, file_path)? != Kind::File {
-        return Err(UaError::not_found(format!("file {file_path:?} does not exist")));
-    }
-    let ws = workspace_key(sb);
-    let rel = rel_slash(&sb.root, &p);
-    let need_cursor_state = page.max_tokens.is_some() || page.cursor.is_some();
-    // One read snapshot over the rows and the cursor's index fingerprint so a
-    // concurrent re-index cannot mix old rows with a new cursor.
-    let _snapshot =
-        if need_cursor_state && conn.is_autocommit() { Some(conn.unchecked_transaction()?) } else { None };
-    let mut stmt = conn.prepare(
-        "SELECT * FROM code_symbols WHERE org_id = ?1 AND workspace = ?2 AND file_path = ?3 \
-         ORDER BY line_no, id",
-    )?;
+) -> UaResult<(Value, String)> {
+    let rel = rel_slash(&sb.root, p);
+    let mut stmt = conn.prepare(&format!("{SYMBOL_ROWS} AND f.path = ?3 ORDER BY s.line_no, s.id"))?;
     let rows: Vec<Value> = stmt
-        .query_map([org.to_string(), ws.clone(), rel.clone()], |r| row_json(r, false))?
+        .query_map(params![org, view.map_or(0, |v| v.id), rel], |r| row_json(r, false))?
         .collect::<Result<_, _>>()?;
     if !rows.is_empty() {
         let body = json!({ "symbols": rows, "degraded": false, "source": "index" });
-        if !page.is_active() {
-            return Ok(body);
-        }
-        let q_hash = query_fingerprint(&json!({ "file_path": rel }));
-        let i_hash = if need_cursor_state {
-            index_state_fingerprint(conn, org, &ws, &rel, None)?
-        } else {
-            String::new()
-        };
-        return apply_paging(
-            body,
-            "symbols",
-            RowSchema::ListSymbols,
-            "fs_list_symbols",
-            &q_hash,
-            &i_hash,
-            page,
-        );
+        return Ok((body, view_state(view)));
     }
     // Not indexed yet: parse on the fly.
-    let Some(lang) = Lang::from_path(&p) else {
+    let Some(lang) = Lang::from_path(p) else {
         let body = json!({
             "symbols": [],
             "degraded": false,
             "source": "parse",
             "note": format!("no grammar for this file type; supported: {}", SUPPORTED_LANGUAGES.join(", ")),
         });
-        if !page.is_active() {
-            return Ok(body);
-        }
-        let q_hash = query_fingerprint(&json!({ "file_path": rel }));
-        let i_hash = if need_cursor_state {
-            let status = store_index_status(conn, org, &ws, &rel)?;
-            parse_state_fingerprint(status.latest_indexed_at.as_deref(), &[])
-        } else {
-            String::new()
-        };
-        return apply_paging(
-            body,
-            "symbols",
-            RowSchema::ListSymbols,
-            "fs_list_symbols",
-            &q_hash,
-            &i_hash,
-            page,
-        );
+        return Ok((body, parse_state(view, &[])));
     };
     // Read beneath the root from the opened descriptor: a link swapped in is
     // refused and a FIFO swapped in is not blocked on (this runs while a
     // database read connection is held).
-    let bytes = read_regular(&sb.root, &p, INDEX_FILE_MAX_BYTES).map_err(|e| match e {
+    let bytes = read_regular(&sb.root, p, INDEX_FILE_MAX_BYTES).map_err(|e| match e {
         ReadRefusal::TooLarge(_) => {
             UaError::invalid(format!("file is larger than {INDEX_FILE_MAX_BYTES} bytes"))
         }
@@ -604,7 +885,8 @@ fn list_symbols(
     let text = String::from_utf8_lossy(&bytes);
     let body = match parse_indexed(lang, &text) {
         Ok(parsed) => {
-            let prefix = module_prefix(lang, &rel, &text);
+            let (_, repo_path) = Checkouts::new(&sb.root).locate(p);
+            let prefix = module_prefix(lang, &repo_path, &text);
             let symbols: Vec<Value> = parsed
                 .symbols
                 .iter()
@@ -636,17 +918,7 @@ fn list_symbols(
             })
         }
     };
-    if !page.is_active() {
-        return Ok(body);
-    }
-    let q_hash = query_fingerprint(&json!({ "file_path": rel }));
-    let i_hash = if need_cursor_state {
-        let status = store_index_status(conn, org, &ws, &rel)?;
-        parse_state_fingerprint(status.latest_indexed_at.as_deref(), &bytes)
-    } else {
-        String::new()
-    };
-    apply_paging(body, "symbols", RowSchema::ListSymbols, "fs_list_symbols", &q_hash, &i_hash, page)
+    Ok((body, parse_state(view, &bytes)))
 }
 
 fn like_escape(q: &str) -> String {
@@ -662,67 +934,86 @@ fn like_escape(q: &str) -> String {
     s
 }
 
-fn search_symbols(
-    conn: &Connection,
-    org: &str,
-    ws: &str,
-    query: &str,
-    semantic: bool,
-    page: &PageArgs,
-) -> UaResult<Value> {
+async fn search_symbols(ctx: ToolCtx, a: SearchArgs) -> UaResult<Value> {
+    let page = PageArgs::new(a.max_tokens, a.cursor, a.format);
     page.validate()?;
-    let need_cursor_state = page.max_tokens.is_some() || page.cursor.is_some();
-    // One read snapshot over the rows and the cursor's index fingerprint so a
-    // concurrent re-index cannot mix old rows with a new cursor.
-    let _snapshot =
-        if need_cursor_state && conn.is_autocommit() { Some(conn.unchecked_transaction()?) } else { None };
-    let q = query.trim();
-    let mut stmt = conn.prepare(
-        "SELECT * FROM code_symbols WHERE org_id = ?1 AND workspace = ?2 \
-         AND (symbol_name LIKE ?3 ESCAPE '\\' OR qualified_name LIKE ?3 ESCAPE '\\') \
-         ORDER BY (lower(symbol_name) = lower(?4)) DESC, \
-                  (lower(qualified_name) = lower(?4)) DESC, \
-                  (substr(lower(qualified_name), 1, length(?4)) = lower(?4)) DESC, \
-                  (substr(lower(symbol_name), 1, length(?4)) = lower(?4)) DESC, \
-                  length(symbol_name), symbol_name, file_path, line_no \
-         LIMIT ?5",
-    )?;
-    let results: Vec<Value> = stmt
-        .query_map(rusqlite::params![org, ws, like_escape(q), q, SEARCH_LIMIT], |r| row_json(r, true))?
-        .collect::<Result<_, _>>()?;
+    let (sb, org) = (sandbox_default_only(&ctx)?, ctx.caller.org_id.clone());
+    let target = resolve_in_root(&a.path, std::slice::from_ref(&sb.root), false)?;
+    target_kind(&sb, &target, &a.path)?;
+    let prefix = rel_slash(&sb.root, &target);
+    let q = a.query.trim().to_string();
+    let (q_db, prefix_db) = (q.clone(), prefix.clone());
+    let read = move |c: &Connection, view: Option<&View>| matching_symbols(c, &org, view, &prefix_db, &q_db);
+    let (results, check) = read_checked(&ctx, &sb, &target, false, read).await?;
     let mut out = json!({ "results": results, "degraded": false });
-    if semantic {
+    if a.semantic {
         out["semantic"] = json!(false);
         out["note"] = json!(SEMANTIC_NOTE);
     }
+    out["freshness"] = check.json(page.max_tokens.is_none());
     if !page.is_active() {
         return Ok(out);
     }
-    let q_hash = query_fingerprint(&json!({ "query": q, "semantic": semantic }));
-    let i_hash =
-        if need_cursor_state { index_state_fingerprint(conn, org, ws, "", None)? } else { String::new() };
-    apply_paging(out, "results", RowSchema::SearchSymbols, "fs_search_symbols", &q_hash, &i_hash, page)
+    let q_hash = query_fingerprint(&json!({ "query": q, "semantic": a.semantic, "path": prefix }));
+    let i_hash = view_state(check.view.as_ref());
+    apply_paging(out, "results", RowSchema::SearchSymbols, "fs_search_symbols", &q_hash, &i_hash, &page)
 }
 
-fn index_status(conn: &Connection, org: &str, ws: &str, prefix: &str) -> UaResult<Value> {
-    let status = store_index_status(conn, org, ws, prefix)?;
-    let shown = if prefix.is_empty() { "." } else { prefix };
-    Ok(json!({
-        "workspace": ws,
+fn matching_symbols(
+    conn: &Connection,
+    org: &str,
+    view: Option<&View>,
+    prefix: &str,
+    q: &str,
+) -> UaResult<Vec<Value>> {
+    let mut stmt = conn.prepare(&format!(
+        "{SYMBOL_ROWS} \
+         AND (s.symbol_name LIKE ?3 ESCAPE '\\' OR s.qualified_name LIKE ?3 ESCAPE '\\') \
+         AND (?6 = '' OR f.path = ?6 OR substr(f.path, 1, length(?6) + 1) = ?6 || '/') \
+         ORDER BY (lower(s.symbol_name) = lower(?4)) DESC, \
+                  (lower(s.qualified_name) = lower(?4)) DESC, \
+                  (substr(lower(s.qualified_name), 1, length(?4)) = lower(?4)) DESC, \
+                  (substr(lower(s.symbol_name), 1, length(?4)) = lower(?4)) DESC, \
+                  length(s.symbol_name), s.symbol_name, f.path, s.line_no \
+         LIMIT ?5"
+    ))?;
+    let view_id = view.map_or(0, |v| v.id);
+    let rows = stmt
+        .query_map(params![org, view_id, like_escape(q), q, SEARCH_LIMIT, prefix], |r| row_json(r, true))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+async fn index_status(ctx: ToolCtx, a: StatusArgs) -> UaResult<Value> {
+    let (sb, org) = (sandbox_default_only(&ctx)?, ctx.caller.org_id.clone());
+    let target = resolve_in_root(&a.path, std::slice::from_ref(&sb.root), false)?;
+    target_kind(&sb, &target, &a.path)?;
+    let prefix = rel_slash(&sb.root, &target);
+    let shown = if prefix.is_empty() { dot() } else { prefix.clone() };
+    let read = move |c: &Connection, view: Option<&View>| {
+        store_index_status(c, &org, view.map_or(0, |v| v.id), &prefix)
+    };
+    let (status, check) = read_checked(&ctx, &sb, &target, false, read).await?;
+    let view = check.view.as_ref();
+    let mut out = json!({
+        "workspace": workspace_key(&sb),
         "path": shown,
-        "index_version": 2,
+        "index_version": 3,
+        "view": view.map(view_json),
+        "refreshed_at": view.map(|v| v.refreshed_at.as_str()),
+        "refresh_result": view.map(|v| v.refresh_result.as_str()),
+        "freshness": check.json(true),
         "files_indexed": status.files_indexed,
         "symbols_indexed": status.symbols_indexed,
         "references_indexed": status.references_indexed,
-        "files_without_records": status.files_without_records,
         "files_with_truncated_refs": status.files_with_truncated_refs,
-        "latest_indexed_at": status
-            .latest_indexed_at
-            .filter(|s| !s.is_empty())
-            .map(Value::String)
-            .unwrap_or(Value::Null),
-        "degraded": false,
-    }))
+        "latest_indexed_at": status.latest_indexed_at,
+        "degraded": status.files_indexed == 0,
+        "degraded_reasons": if status.files_indexed == 0 { vec!["nothing_indexed"] } else { vec![] },
+    });
+    if status.files_indexed == 0 {
+        out["note"] = json!(NOTHING_INDEXED);
+    }
+    Ok(out)
 }
 
 /// Files among `indexed` whose bytes no longer hash to what was indexed. A
@@ -733,7 +1024,7 @@ pub(super) fn changed_files(sb: &Sandbox, indexed: &[(String, Option<IndexedCont
     indexed
         .iter()
         .filter(|(rel, rec)| {
-            // Rows without a file record are reported by `files_without_records`.
+            // The path is not in the view any more.
             let Some(rec) = rec else { return false };
             let path = sb.root.join(rel);
             match beneath::stat(&sb.root, &path) {
@@ -753,7 +1044,6 @@ async fn reference_candidates(ctx: ToolCtx, a: ReferenceArgs) -> UaResult<Value>
     let page = PageArgs::new(a.max_tokens, a.cursor, a.format);
     page.validate()?;
     let (sb, org) = (sandbox_default_only(&ctx)?, ctx.caller.org_id.clone());
-    let ws = workspace_key(&sb);
     let target = resolve_in_root(&a.path, std::slice::from_ref(&sb.root), false)?;
     target_kind(&sb, &target, &a.path)?;
     let prefix = rel_slash(&sb.root, &target);
@@ -761,44 +1051,30 @@ async fn reference_candidates(ctx: ToolCtx, a: ReferenceArgs) -> UaResult<Value>
     if symbol.is_empty() {
         return Err(UaError::invalid("symbol must not be empty"));
     }
-    let need_cursor_state = page.max_tokens.is_some() || page.cursor.is_some();
     let (name, prefix_db) = (symbol.clone(), prefix.clone());
-    let (rows, counts, status, indexed, index_hash) = ctx
-        .hub
-        .db()
-        .read_async(move |c| {
-            // One read snapshot over the rows, counts, status, file records and
-            // the cursor's index fingerprint, so a concurrent re-index cannot
-            // mix old rows with new counts or a new cursor.
-            let _snapshot = if c.is_autocommit() { Some(c.unchecked_transaction()?) } else { None };
-            let rows = store_reference_candidates(c, &org, &ws, &name, &prefix_db)?;
-            let counts = reference_counts(c, &org, &ws, &name, &prefix_db)?;
-            let status = store_index_status(c, &org, &ws, &prefix_db)?;
-            let files: BTreeSet<&str> = rows.iter().map(|r| r.file_path.as_str()).collect();
-            let indexed = files
-                .into_iter()
-                .map(|f| Ok((f.to_string(), indexed_content(c, &org, &ws, f)?)))
-                .collect::<UaResult<Vec<_>>>()?;
-            let index_hash = if need_cursor_state {
-                index_state_fingerprint(c, &org, &ws, &prefix_db, status.latest_indexed_at.as_deref())?
-            } else {
-                String::new()
-            };
-            Ok((rows, counts, status, indexed, index_hash))
-        })
-        .await?;
-    let changed = blocking(move || Ok(changed_files(&sb, &indexed))).await?;
+    let read = move |c: &Connection, view: Option<&View>| {
+        let id = view.map_or(0, |v| v.id);
+        let rows = store_reference_candidates(c, &org, id, &name, &prefix_db)?;
+        let counts = reference_counts(c, &org, id, &name, &prefix_db)?;
+        let status = store_index_status(c, &org, id, &prefix_db)?;
+        let files: BTreeSet<&str> = rows.iter().map(|r| r.file_path.as_str()).collect();
+        let indexed = files
+            .into_iter()
+            .map(|f| Ok((f.to_string(), indexed_content(c, &org, id, f)?)))
+            .collect::<UaResult<Vec<_>>>()?;
+        Ok((rows, counts, status, indexed))
+    };
+    let ((rows, counts, status, indexed), check) = read_checked(&ctx, &sb, &target, false, read).await?;
+    let changed = check.changed_among(sb, indexed).await?;
+    let view = check.view.as_ref();
 
-    let nothing_indexed = status.files_indexed == 0 && status.symbols_indexed == 0;
+    let nothing_indexed = status.files_indexed == 0;
     let mut reasons: Vec<&str> = Vec::new();
     if nothing_indexed {
         reasons.push("nothing_indexed");
     }
     if status.files_with_truncated_refs > 0 {
         reasons.push("references_truncated");
-    }
-    if status.files_without_records > 0 {
-        reasons.push("files_without_records");
     }
     if !changed.is_empty() {
         reasons.push("files_changed");
@@ -809,7 +1085,7 @@ async fn reference_candidates(ctx: ToolCtx, a: ReferenceArgs) -> UaResult<Value>
         Value::Null
     } else if nothing_indexed {
         json!("nothing_indexed")
-    } else if counts.definitions > 0 || counts.declared_in_workspace {
+    } else if counts.definitions > 0 || counts.declared_in_view {
         json!("declared_without_references")
     } else {
         json!("name_not_indexed")
@@ -848,10 +1124,11 @@ async fn reference_candidates(ctx: ToolCtx, a: ReferenceArgs) -> UaResult<Value>
         "absence": absence,
         "index": {
             "files_indexed": status.files_indexed,
+            "view": view.map(view_json),
             "files_with_truncated_refs": status.files_with_truncated_refs,
-            "files_without_records": status.files_without_records,
-            "latest_indexed_at": status.latest_indexed_at.filter(|s| !s.is_empty()),
+            "latest_indexed_at": status.latest_indexed_at,
         },
+        "freshness": check.json(page.max_tokens.is_none()),
         "changed_files": changed,
         "degraded": !reasons.is_empty(),
         "degraded_reasons": reasons,
@@ -868,7 +1145,7 @@ async fn reference_candidates(ctx: ToolCtx, a: ReferenceArgs) -> UaResult<Value>
         RowSchema::ReferenceCandidates,
         "fs_reference_candidates",
         &q_hash,
-        &index_hash,
+        &view_state(view),
         &page,
     )
 }
@@ -889,13 +1166,16 @@ struct MapSym {
     line_no: i64,
 }
 
-fn load_map_symbols(conn: &Connection, org: &str, ws: &str) -> UaResult<Vec<MapSym>> {
+fn load_map_symbols(conn: &Connection, org: &str, view: i64) -> UaResult<Vec<MapSym>> {
     let mut stmt = conn.prepare(
-        "SELECT file_path, language, symbol_name, symbol_type, symbol_kind, parent_name, signature, docstring, \
-         line_no FROM code_symbols WHERE org_id = ?1 AND workspace = ?2 ORDER BY id",
+        "SELECT f.path, b.language, s.symbol_name, s.symbol_type, s.symbol_kind, s.parent_name, s.signature, \
+         s.docstring, s.line_no FROM code_view_files f \
+         JOIN code_blobs b ON b.org_id = f.org_id AND b.id = f.blob_id \
+         JOIN code_blob_symbols s ON s.org_id = f.org_id AND s.blob_id = f.blob_id \
+         WHERE f.org_id = ?1 AND f.view_id = ?2 ORDER BY f.path, s.id",
     )?;
     let rows = stmt
-        .query_map([org, ws], |r| {
+        .query_map(params![org, view], |r| {
             Ok(MapSym {
                 file: r.get(0)?,
                 language: r.get(1)?,
@@ -1068,22 +1348,29 @@ async fn repo_map(ctx: ToolCtx, a: RepoMapArgs) -> UaResult<Value> {
     let ws = workspace_key(&sb);
     let budget = a.token_budget.clamp(1, 100_000);
 
-    let (org, ws2) = (ctx.caller.org_id.clone(), ws.clone());
-    let mut syms = ctx.hub.db().read_async(move |c| load_map_symbols(c, &org, &ws2)).await?;
-    if syms.is_empty() {
-        index(&ctx, ".".into(), false).await?;
-        let (org, ws2) = (ctx.caller.org_id.clone(), ws.clone());
-        syms = ctx.hub.db().read_async(move |c| load_map_symbols(c, &org, &ws2)).await?;
-    }
+    let org = ctx.caller.org_id.clone();
+    let read = move |c: &Connection, view: Option<&View>| {
+        let id = view.map_or(0, |v| v.id);
+        Ok((store_index_status(c, &org, id, "")?.files_indexed, load_map_symbols(c, &org, id)?))
+    };
+    let ((files, syms), check) = read_checked(&ctx, &sb, &target, false, read).await?;
     let path = a.path.clone();
     let map = blocking(move || Ok(render_map(&path, &prefix, syms, budget))).await?;
-    Ok(json!({
+    let mut out = json!({
         "workspace": ws,
         "path": a.path,
+        "view": check.view.as_ref().map(view_json),
+        "freshness": check.json(true),
         "token_budget": budget,
         "estimated_tokens": estimate_tokens(&map),
         "repo_map": map,
-    }))
+        "degraded": files == 0,
+        "degraded_reasons": if files == 0 { vec!["nothing_indexed"] } else { vec![] },
+    });
+    if files == 0 {
+        out["note"] = json!(NOTHING_INDEXED);
+    }
+    Ok(out)
 }
 
 pub fn register(r: &mut Registry) {
@@ -1097,8 +1384,11 @@ pub fn register(r: &mut Registry) {
              unchanged files and deleted-file cleanup are reported. Adds qualified names and bounded \
              syntactic reference candidates and call sites for fs_call_graph (guarded by the sync fail-safe: refuses if >10 symbols \
              and >75% of the indexed scope's current symbols would be removed unless force=true). \
-             Returns {workspace, path, files_indexed, symbols_indexed, references_indexed, \
-             calls_indexed, files_unchanged, files_removed, classes, functions, methods, languages, degraded, \
+             A path in a git worktree the workspace walk skips (.worktrees/<name>) indexes that worktree as \
+             its own view; contents another checkout already holds are not stored twice (files_shared). \
+             Returns {workspace, path, view: {root, revision}, files_indexed, files_shared, \
+             symbols_indexed, references_indexed, calls_indexed, files_unchanged, files_removed, \
+             views_dropped, classes, functions, methods, languages, degraded, \
              [warning], [failsafe_overridden], [override_event_ulid]}.",
             |ctx: ToolCtx, a: IndexArgs| async move { index(&ctx, a.path, a.force).await },
         )
@@ -1110,14 +1400,9 @@ pub fn register(r: &mut Registry) {
             "List the symbols of one workspace file in line order, from the index or, when the file is \
              not indexed yet, by parsing it now. Supports optional max_tokens, cursor, and \
              format=json|compact. Returns {symbols: [{name, qualified_name, type, kind, \
-             parent, signature, docstring, line_no}], degraded} (or format/compact when compact, and \
+             parent, signature, docstring, line_no}], degraded, source, freshness} (or format/compact when compact, and \
              next_cursor when budgeted).",
-            |ctx: ToolCtx, a: ListArgs| async move {
-                let page = PageArgs::new(a.max_tokens, a.cursor, a.format);
-                page.validate()?;
-                let (sb, org) = (sandbox_default_only(&ctx)?, ctx.caller.org_id.clone());
-                ctx.hub.db().read_async(move |c| list_symbols(c, &org, &sb, &a.file_path, &page)).await
-            },
+            list_symbols,
         )
         .family("code")
         .read_only(),
@@ -1127,19 +1412,12 @@ pub fn register(r: &mut Registry) {
             "fs_search_symbols",
             "Search indexed symbols of this workspace by short name or qualified name substring \
              (exact and prefix matches first, max 100). semantic=true is accepted but answered with \
-             the name match and a note. Supports optional max_tokens, cursor, and format=json|compact. \
+             the name match and a note. Optional path narrows the subtree, or searches an indexed \
+             worktree. Supports optional max_tokens, cursor, and format=json|compact. \
              Returns {results: [{file_path, language, name, \
-             qualified_name, type, kind, parent, signature, docstring, line_no}], degraded, \
+             qualified_name, type, kind, parent, signature, docstring, line_no}], degraded, freshness, \
              [semantic, note]} (or format/compact when compact, and next_cursor when budgeted).",
-            |ctx: ToolCtx, a: SearchArgs| async move {
-                let page = PageArgs::new(a.max_tokens, a.cursor, a.format);
-                page.validate()?;
-                let (ws, org) = (workspace_key(&sandbox_default_only(&ctx)?), ctx.caller.org_id.clone());
-                ctx.hub
-                    .db()
-                    .read_async(move |c| search_symbols(c, &org, &ws, &a.query, a.semantic, &page))
-                    .await
-            },
+            search_symbols,
         )
         .family("code")
         .read_only(),
@@ -1149,29 +1427,26 @@ pub fn register(r: &mut Registry) {
             "fs_repo_map",
             "Markdown map of the codebase under a workspace path: files ranked by PageRank over \
              containment and name references, with their classes and function signatures, trimmed to \
-             token_budget (default 1000). Indexes the workspace first when nothing is indexed. Returns \
-             {workspace, path, token_budget, estimated_tokens, repo_map}.",
+             token_budget (default 1000). Reads the code index and never builds it: run fs_index_symbols \
+             first. Returns {workspace, path, view, freshness, token_budget, estimated_tokens, repo_map, degraded, \
+             degraded_reasons, [note]}.",
             repo_map,
         )
-        .family("code"),
+        .family("code")
+        .read_only(),
     );
     r.add(
         tool(
             "fs_index_status",
             "Report the stored qualified code index for a workspace path: indexed files, symbols, \
-             reference candidates, files whose old rows lack a per-file record, files with truncated \
-             reference maps and the latest index time. Reads the database only; does not scan disk. \
-             Returns {workspace, path, index_version, files_indexed, symbols_indexed, \
-             references_indexed, files_without_records, files_with_truncated_refs, latest_indexed_at, \
-             degraded}.",
-            |ctx: ToolCtx, a: StatusArgs| async move {
-                let (sb, org) = (sandbox_default_only(&ctx)?, ctx.caller.org_id.clone());
-                let ws = workspace_key(&sb);
-                let target = resolve_in_root(&a.path, std::slice::from_ref(&sb.root), false)?;
-                target_kind(&sb, &target, &a.path)?;
-                let prefix = rel_slash(&sb.root, &target);
-                ctx.hub.db().read_async(move |c| index_status(c, &org, &ws, &prefix)).await
-            },
+             reference candidates, files with truncated reference maps, the latest index time, and the view \
+             (checkout) that answers for the path with its revision and last refresh. freshness: {state: \
+             current|stale|unknown, revision, changed, added, removed, paths, [reason], [refresh]} compares \
+             the index with the files under the path now; the other code tools return it too. On stale, run \
+             fs_index_symbols and ask again. Writes nothing. Returns {workspace, path, index_version, view: {root, revision}, \
+             refreshed_at, refresh_result, freshness, files_indexed, symbols_indexed, references_indexed, \
+             files_with_truncated_refs, latest_indexed_at, degraded, degraded_reasons, [note]}.",
+            index_status,
         )
         .family("code")
         .read_only(),
@@ -1185,8 +1460,8 @@ pub fn register(r: &mut Registry) {
              language-server backend for exact references. Optional path narrows the workspace subtree. \
              Supports optional max_tokens, cursor, and format=json|compact. \
              Returns {symbol, results: [{file_path, language, name, occurrence, line_no, column, \
-             evidence}], total, truncated, absence, index: {files_indexed, files_with_truncated_refs, \
-             files_without_records, latest_indexed_at}, changed_files, degraded, degraded_reasons, \
+             evidence}], total, truncated, absence, index: {view, files_indexed, files_with_truncated_refs, \
+             latest_indexed_at}, freshness, changed_files, degraded, degraded_reasons, \
              semantic, note} (or format/compact when compact, and next_cursor when budgeted). absence \
              says why no reference was found (nothing_indexed, \
              name_not_indexed, declared_without_references) and never means unused; changed_files \

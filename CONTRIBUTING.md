@@ -101,7 +101,8 @@ request, together with any lint fixes the new clippy asks for:
 
 - `toolchain:` in every workflow under `.github/workflows/`;
 - the `rust:` images in `deploy/docker/Dockerfile` and
-  `deploy/cloudbuild/ci.yaml` (wait until they are published).
+  `deploy/cloudbuild/ci.yaml`, with the full X.Y.Z tag (wait until they are
+  published).
 
 `scripts/check-rust-version.py` fails when they disagree or a step names no
 exact version. To see the lints CI sees, install the same version:

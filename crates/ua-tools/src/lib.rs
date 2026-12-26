@@ -526,6 +526,15 @@ pub fn schema_parts() -> Vec<Part> {
     // (`approvals.v8.resolver_index`, task #3297 item 2). Additive index only;
     // keeps `idx_approvals_org_status`.
     parts.push(ua_store::approvals::RESOLVER_INDEX_SCHEMA.into());
+    // Code symbols and the tasks that changed them, in the graph store
+    // (`graph.v5.code_symbols`, `docs/graph.md` "Code symbols", task #3286).
+    parts.push(ua_store::kg::CODE_SYMBOLS.into());
+    // Views and blobs of the code index (`code.v4.views`,
+    // `docs/code-intelligence.md` "Freshness and worktrees", task #3285): the
+    // new tables, the drop of the ones they replace, then their organization
+    // triggers.
+    parts.push(families::code::V4_SCHEMA.into());
+    parts.push(families::code::V4_TENANT_PART.into());
     parts
 }
 

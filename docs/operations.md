@@ -22,6 +22,12 @@ CLIs available on `PATH`, and prints ready-to-paste MCP snippets:
 ua init --home /var/lib/ua-rust --with-policy --agent builder-1
 ```
 
+Any command that creates the home first (`ua serve`, `ua call`, ...) creates
+it `0700` too, with the database (and SQLite's `-wal` and `-shm` files)
+`0600`. On a home that already exists, `ua init` and `ua serve` remove group
+and other access from the home, a config file inside it and the database
+files, and print or log each change; `ua doctor` reports what is still wider.
+
 Options:
 
 - `--home <PATH>`: target `$UA_HOME` directory (defaults to `$UA_HOME`, else
@@ -304,6 +310,14 @@ Key restore safeguards:
    transaction. Agents then need new tokens and people must enrol passkeys again.
    **It does not touch static `UA_AGENT_TOKENS`, `ui_keys`, or
    `managed_secrets` ciphertext**: rotate those separately.
+
+### Re-index code after an upgrade
+
+An upgrade that applies the schema part `code.v4.views` empties the code index.
+The index is derived from source, so nothing else is lost. After the first
+start, run `fs_index_symbols` once per workspace and organization, and once on
+each worktree that agents search. Until then `fs_index_status` and the code
+tools answer `nothing_indexed` and name that call.
 
 ### Older builds and a newer database
 
@@ -842,7 +856,8 @@ pending schema parts, then checks that:
 - per-table row counts are unchanged (schema bookkeeping and the ledger
   excepted);
 - per-table `org_id` distributions are unchanged (compared as digests);
-- no table was dropped;
+- no table was dropped, except the older code index tables that `code.v4.views`
+  replaces, which are listed as `replaced_derived_tables`;
 - `quick_check` and `foreign_key_check` pass;
 - the ledger verifies;
 - the marker is still set;
@@ -1144,7 +1159,8 @@ To publish a release:
    That run creates the GitHub release with the `release-dist` files, pushes
    `ghcr.io/<owner>/ua-rust:<version>` and `:<major>.<minor>` for
    linux/amd64 and linux/arm64, signs the image and attaches its provenance,
-   and publishes the npm packages.
+   and, only when npm publishing is turned on (below), publishes the npm
+   packages.
 
 Maintainer setup, once, before the first publish:
 
@@ -1154,14 +1170,20 @@ Maintainer setup, once, before the first publish:
 - **GHCR visibility.** The first push creates the `ua-rust` package as
   private. Make it public in the package settings and link it to the
   repository.
-- **npm.** Create the npm organization that owns the `@unified-agent` scope,
-  store a publish token as the `NPM_TOKEN` secret of the `release`
-  environment, and remove `"private": true` from both
-  `sdk/typescript/packages/*/package.json` (and the matching assertion in
-  `sdk/typescript/scripts/check-candidates.mjs`). Until then `publish-npm`
-  refuses, so the SDK stays unpublished even when the rest is released.
-  npm trusted publishing (OIDC, with provenance) would replace the token but
-  needs `id-token: write` on that job; today only `sign` holds it.
+- **npm.** Off by default: the `publish-npm` job runs only when the
+  repository variable `NPM_PUBLISH` is `true` (Settings, Secrets and
+  variables, Actions, Variables); without it the job is skipped and a publish
+  run is green with the SDK unpublished. To turn it on, create the npm
+  organization that owns the `@unified-agent` scope, remove `"private": true`
+  from both `sdk/typescript/packages/*/package.json` (and the matching
+  assertion in `sdk/typescript/scripts/check-candidates.mjs`), set up the
+  credential, then set `NPM_PUBLISH` to `true`. The intended credential is npm
+  trusted publishing (OIDC, with provenance), which needs no stored token:
+  register this repository's `release.yml` and the `release` environment as
+  the trusted publisher of both packages, and give `publish-npm`
+  `id-token: write` (today only `sign` holds it). Until that change lands, the
+  job publishes with a token stored as the `NPM_TOKEN` secret of the
+  `release` environment.
 - **Homebrew tap.** Create a repository named `homebrew-tap` under the same
   owner and, for each release, copy the `homebrew-formula` artifact to
   `Formula/ua.rb` there. Users then run `brew install <owner>/tap/ua`.

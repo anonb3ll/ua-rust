@@ -278,7 +278,8 @@ fn push_scope_binds(binds: &mut Vec<SqlValue>, scope: &VisibilityScope) {
     binds.push(SqlValue::Text(teams));
 }
 
-/// Live `memory_entities` `(kind, value)` keys of `seed`, sorted by priority
+/// Live `memory_entities` `(kind, value)` keys of `seed`, code names left out
+/// (a shared code name must not join two notes), sorted by priority
 /// and capped at [`MAX_SEED_ENTITIES`].
 fn seed_mention_keys(
     conn: &Connection,
@@ -291,7 +292,7 @@ fn seed_mention_keys(
     };
     let seed_sql = format!(
         "SELECT e.kind, e.value FROM memory_entities e \
-         WHERE e.org_id = ? AND e.note_id = ? AND {retired_clause}"
+         WHERE e.org_id = ? AND e.note_id = ? AND e.kind != 'code' AND {retired_clause}"
     );
     let mut seed_binds = vec![SqlValue::Text(elig.org.clone()), SqlValue::Text(seed.to_string())];
     if let Some(at) = &elig.as_of {

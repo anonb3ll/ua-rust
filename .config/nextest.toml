@@ -24,3 +24,33 @@ slow-timeout = { period = "120s", terminate-after = 3 }
 [[profile.default.overrides]]
 filter = 'package(ua-tools) & binary(dispatch_shutdown) & test(=runs_in_flight_end_with_a_hub_shutdown_receipt_and_no_grandchild)'
 threads-required = "num-test-threads"
+
+# The profile CI's workspace shards run (`cargo nextest run --profile ci`). It
+# inherits everything above, including the overrides, and adds two things:
+#
+# - Retries. A test that fails and then passes on a retry is reported as FLAKY
+#   and does not fail the run, so one slow runner no longer turns a required
+#   check red. Each retry is logged, and the JUnit report below records it, so
+#   a flake stays visible instead of disappearing. `flaky-result = "fail"`
+#   (a flaky pass fails the run) is a later step, once known flakes are fixed.
+# - A JUnit report at target/nextest/ci/junit.xml, uploaded by the shard as
+#   an artifact.
+[profile.ci]
+retries = { backoff = "fixed", count = 2, delay = "2s" }
+
+[profile.ci.junit]
+path = "junit.xml"
+
+# Known flakes, each with a tracking task to fix the cause. More retries
+# instead of a skip: the test still runs on every shard, and a real failure
+# still fails after the last attempt.
+#
+# Failed once on main (a burst of auth events rechecked under load).
+[[profile.ci.overrides]]
+filter = 'package(ua-server) & test(=events::tests::a_burst_of_auth_events_is_rechecked_once_and_the_last_state_wins)'
+retries = { backoff = "exponential", count = 4, delay = "2s", max-delay = "20s" }
+
+# Failed together once on main, both in the webhook delivery helper.
+[[profile.ci.overrides]]
+filter = 'package(ua-tools) & binary(forge_handoff) & (test(=a_webhook_merged_pr_links_and_wrong_head_does_not) | test(=a_binding_already_released_by_a_local_merge_answers_linked_on_the_first_forge_row))'
+retries = { backoff = "exponential", count = 4, delay = "2s", max-delay = "20s" }

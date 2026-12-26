@@ -712,8 +712,8 @@ impl Registry {
             }
         };
 
-        // A refusal the tool decides on the caller alone comes before any
-        // approval is parked, and is recorded as the call's failure.
+        // A refusal the tool decides on the caller and arguments alone comes
+        // before any approval is parked, and is recorded as the call's failure.
         if let Err(e) = pre_gate_check(self, def, route.as_ref(), caller, &args) {
             let result = Err(e);
             let rec = Recorded { tool: name, action_tool: routed.as_deref() };
@@ -736,6 +736,32 @@ impl Registry {
             self.gate_plan(hub.cfg(), def, name, &args, policy_gated, route.as_ref(), route_policy_gated);
         span.record("ua.approval.gated", plan.gated);
         if let Some(bind) = &plan.bind {
+            // A gated call must deserialize into the tool's typed arguments
+            // (and, for a routed call, the standalone tool's typed arguments)
+            // before an approval is parked or consumed, matching
+            // `approval_request` so a human never approves a call that cannot
+            // even parse.
+            let standalone =
+                route.as_ref().and_then(|r| r.standalone().and_then(|s| self.tools.get(s)).zip(Some(r)));
+            if let Err(e) = def.check_args(&args).and_then(|()| match standalone {
+                Some((d, r)) => d.check_args(&r.args),
+                None => Ok(()),
+            }) {
+                let result = Err(e);
+                let rec = Recorded { tool: name, action_tool: routed.as_deref() };
+                record_call(
+                    hub,
+                    caller,
+                    rec,
+                    ua_core::time::now(),
+                    std::time::Duration::ZERO,
+                    &result,
+                    &mut reservation,
+                    false,
+                )
+                .await;
+                return result;
+            }
             let gate_args = match bind.payload(hub.cfg()) {
                 Ok(p) => p,
                 Err(e) => {

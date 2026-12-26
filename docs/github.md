@@ -288,6 +288,9 @@ only `github_deliveries` and `github_delivery_bodies`, which are no longer
 written, so it accepts a copy of anything handled since the upgrade (see
 [ingress.md](ingress.md#limits)). The payload is trusted only after the signature check:
 it carries the merge commit and head, so these effects need no API call.
+Recording which code the merge changed ([graph.md](graph.md), "Code symbols")
+runs in the background afterwards and may read that commit from the API with
+the organization's own token.
 
 **Effects are governed calls under a narrow grant.** Closing a task is a
 registry `task_update` and re-verifying a check is

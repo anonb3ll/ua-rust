@@ -46,6 +46,7 @@ concurrency:
 jobs:
   plan:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       tiers: ${{ steps.tiers.outputs.tiers }}
     steps:
@@ -100,10 +101,14 @@ jobs:
         with:
           shared-key: bench-mixed
           workspaces: candidate -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: inputs.baseline_ref != ''
         with:
           shared-key: bench-mixed
+          # This run also builds an arbitrary baseline commit, so it never
+          # writes the cache, on main or anywhere else.
+          save-if: false
           workspaces: |
             candidate -> target
             baseline -> target

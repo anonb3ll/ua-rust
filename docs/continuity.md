@@ -28,6 +28,8 @@ event in the same transaction.
 | `queue_fold` | Holder, lifecycle operator, human (see below) | Fold a later child into its parked root |
 | `queue_unpark` | Holder, lifecycle operator, human (see below) | Restore a parked root and its folded children |
 | `queue_close_merged` | Anyone (dry run); a lifecycle operator or a human to close | Close tasks whose linked pull request merged |
+| `code_links_retry` | Lifecycle operator, human | Record merges whose code links were skipped |
+| `code_links_withdraw` | Lifecycle operator, human | Take back the code links of a merge matched to the wrong task |
 
 Delegation stats are a read on `observability_manage` (see below).
 
@@ -272,6 +274,10 @@ the PR's head (`blocked`). Merges arrive by webhook or poll, or on demand:
 `queue_close_merged` (params `dry_run`, default true, and `repo`) looks every
 linked PR up on GitHub; a real run is for a lifecycle operator or a human.
 Each close appends `agent.github.closed_on_merge`.
+A real run also queues the merge for every task that links it, closed or not,
+and the hub then records which code it changed
+([graph](graph.md#code-symbols-graphv5code_symbols-slice-cg4)). A failure there
+never affects the close.
 Details in [github](github.md#close-on-merge).
 
 ## Delegation stats

@@ -1,8 +1,7 @@
-//! The code family's table, `code_symbols`, is tenant data
-//! (`docs/organization.md`, Scoping per subsystem): its part
-//! `organization.v1.tools.code` gives it `org_id` and the generated
-//! organization triggers, and every query of the symbol tools takes the
-//! caller's organization.
+//! The code index is tenant data (`docs/organization.md`, Scoping per
+//! subsystem): `code.v4.views` creates its tables with `org_id`,
+//! `organization.v1.tools.code_v4` adds the generated organization triggers,
+//! and every query of the symbol tools takes the caller's organization.
 //!
 //! A second organization is created at the storage level, as no tool creates
 //! one yet, and a caller in it is built by hand. The tool tests need the
@@ -17,7 +16,6 @@ use serde_json::{Value, json};
 use ua_core::{ActorKind, Caller, Config, Profile, UaError, identity::Transport};
 use ua_tools::{Hub, Registry, builtin_registry};
 
-const PART: &str = "organization.v1.tools.code";
 const OTHER: &str = "acme";
 
 fn write(root: &Path, rel: &str, content: &str) {
@@ -64,21 +62,52 @@ fn stored(hub: &Hub) -> Vec<(String, String)> {
     hub.db()
         .read(|c| {
             let mut stmt =
-                c.prepare("SELECT org_id, symbol_name FROM code_symbols ORDER BY org_id, symbol_name")?;
+                c.prepare("SELECT org_id, symbol_name FROM code_blob_symbols ORDER BY org_id, symbol_name")?;
             Ok(stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?)
         })
         .unwrap()
 }
 
-fn trigger_names(hub: &Hub) -> Vec<String> {
+const TABLES: [&str; 7] = [
+    "code_views",
+    "code_blobs",
+    "code_view_files",
+    "code_blob_symbols",
+    "code_blob_refs",
+    "code_blob_calls",
+    "code_blob_imports",
+];
+
+/// Views 9000 and blob 9000 of `org`, holding `src/other.rs` of `workspace`.
+fn plant(hub: &Hub, org: &'static str, workspace: &str) {
+    let ws = workspace.to_string();
     hub.db()
-        .read(|c| {
-            let mut stmt = c.prepare(
-                "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'code_symbols' ORDER BY name",
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO code_views (id, org_id, workspace, root, refreshed_at, refresh_result) \
+                 VALUES (9000, ?1, ?2, '', '2026-01-01T00:00:00+00:00', 'complete')",
+                [org, ws.as_str()],
             )?;
-            Ok(stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+            for sql in [
+                "INSERT INTO code_blobs (id, org_id, repo, repo_path, language, content_sha256, \
+                 extractor_version, symbols_count, refs_count, calls_count) \
+                 VALUES (9000, ?1, 'dir:/x', 'src/other.rs', 'rust', 'x', 2, 2, 0, 1)",
+                "INSERT INTO code_view_files (org_id, view_id, path, blob_id, size, mtime_ns, ctime_ns, \
+                 indexed_at) VALUES (?1, 9000, 'src/other.rs', 9000, 1, 1, 1, '2026-01-01T00:00:00+00:00')",
+                "INSERT INTO code_blob_symbols (org_id, blob_id, symbol_name, qualified_name, symbol_type, \
+                 symbol_kind, line_no) VALUES (?1, 9000, 'other_only', 'other_only', 'function', 'fn', 1)",
+                "INSERT INTO code_blob_symbols (org_id, blob_id, symbol_name, qualified_name, symbol_type, \
+                 symbol_kind, line_no) VALUES (?1, 9000, 'shared_fn', 'shared_fn', 'function', 'fn', 2)",
+                "INSERT INTO code_blob_calls (org_id, blob_id, callee_name, form, style, caller_name, \
+                 caller_line, line_no) VALUES (?1, 9000, 'shared_fn', 'call', 'bare', 'secret_caller', 1, 1)",
+                "INSERT INTO code_blob_imports (org_id, blob_id, local_name, module, name) \
+                 VALUES (?1, 9000, 'alias', 'crate', 'shared_fn')",
+            ] {
+                tx.execute(sql, [org])?;
+            }
+            Ok(())
         })
-        .unwrap()
+        .unwrap();
 }
 
 struct Env {
@@ -112,127 +141,108 @@ impl Env {
 }
 
 #[test]
-fn the_table_carries_the_organization_and_its_triggers() {
+fn the_tables_refuse_an_unknown_organization_a_move_and_a_foreign_blob() {
     let env = setup();
-    assert_eq!(
-        trigger_names(&env.hub),
-        [
-            "code_symbols_org_exists",
-            "code_symbols_org_immutable",
-            "code_symbols_org_no_move",
-            "code_symbols_org_no_move_update"
-        ]
-    );
-    let notnull: i64 = env
-        .hub
-        .db()
-        .read(|c| {
-            Ok(c.query_row(
-                "SELECT \"notnull\" FROM pragma_table_info('code_symbols') WHERE name = 'org_id'",
-                [],
-                |r| r.get(0),
-            )?)
-        })
-        .unwrap();
-    assert_eq!(notnull, 1);
-
-    let insert = |org: &str| {
-        let org = org.to_string();
-        env.hub.db().write(move |tx| {
-            tx.execute(
-                "INSERT INTO code_symbols (org_id, workspace, file_path, language, symbol_name, symbol_type, \
-                 symbol_kind, line_no) VALUES (?1, '/ws', 'a.rs', 'rust', 'f', 'function', 'fn', 1)",
-                [&org],
-            )?;
-            Ok(())
-        })
+    plant(&env.hub, OTHER, "/ws");
+    let refused =
+        |sql: String| env.hub.db().write(move |tx| Ok(tx.execute(&sql, [])?)).unwrap_err().to_string();
+    for table in TABLES {
+        let triggers: i64 = env
+            .hub
+            .db()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?1 \
+                     AND name IN (?1 || '_org_exists', ?1 || '_org_immutable')",
+                    [table],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(triggers, 2, "{table}");
+    }
+    let view = |org: &str| {
+        format!(
+            "INSERT INTO code_views (org_id, workspace, root, refreshed_at, refresh_result) \
+             VALUES ('{org}', '/ws', 'x', 't', 'complete')"
+        )
     };
-    // An organization `orgs` does not hold is refused by the trigger.
-    let err = insert("nowhere").unwrap_err().to_string();
+    let err = refused(view("nowhere"));
     assert!(err.contains("unknown organization"), "{err}");
-    insert(OTHER).unwrap();
-    // A row never moves between organizations.
-    let err = env
-        .hub
-        .db()
-        .write(|tx| Ok(tx.execute("UPDATE code_symbols SET org_id = 'default'", [])?))
-        .unwrap_err()
-        .to_string();
+    let err = refused("UPDATE code_blob_symbols SET org_id = 'default'".into());
     assert!(err.contains("org_id cannot change"), "{err}");
-    assert_eq!(stored(&env.hub), [(OTHER.to_string(), "f".to_string())]);
+
+    // The schema itself keeps one organization's view off another's blob, and
+    // rows off another's blob.
+    env.hub.db().write(move |tx| Ok(tx.execute(&view("default"), [])?)).unwrap();
+    let err = refused(
+        "INSERT INTO code_view_files (org_id, view_id, path, blob_id, size, mtime_ns, ctime_ns, indexed_at) \
+         SELECT 'default', id, 'a.rs', 9000, 1, 1, 1, 't' FROM code_views WHERE org_id = 'default'"
+            .into(),
+    );
+    assert!(err.contains("FOREIGN KEY"), "{err}");
+    let err = refused(
+        "INSERT INTO code_blob_symbols (org_id, blob_id, symbol_name, qualified_name, symbol_type, \
+         symbol_kind, line_no) VALUES ('default', 9000, 'f', 'f', 'function', 'fn', 1)"
+            .into(),
+    );
+    assert!(err.contains("FOREIGN KEY"), "{err}");
 }
 
-/// A hub from before the part, with indexed symbols, upgrades: its rows land
-/// in the default organization, the triggers are installed, and opening it
-/// again applies nothing.
-#[test]
-fn an_upgraded_database_keeps_its_symbols_in_the_default_organization() {
+/// A hub from before `code.v4.views`, with an index: the old rows and tables
+/// go, answers say that nothing is indexed, and one index run fills it.
+#[cfg(feature = "code-intel")]
+#[tokio::test]
+async fn an_upgrade_drops_the_old_index_and_says_so() {
     use ua_store::Part;
     let dir = tempfile::tempdir().unwrap();
-    let cfg = Config::for_home(dir.path().join("home"));
-    let old: Vec<Part> = ua_tools::schema_parts().into_iter().filter(|p| p.name != PART).collect();
-    assert_eq!(old.len() + 1, ua_tools::schema_parts().len());
+    let ws_dir = tempfile::tempdir().unwrap();
+    let ws = ws_dir.path().canonicalize().unwrap();
+    write(&ws, "src/lib.rs", "pub fn shared_fn() {}\n");
+    let mut cfg = Config::for_home(dir.path().join("home"));
+    cfg.workspace = Some(ws.clone());
+    let new = [ua_tools::families::code::V4_SCHEMA.name, ua_tools::families::code::V4_TENANT_PART.name];
+    let old: Vec<Part> = ua_tools::schema_parts().into_iter().filter(|p| !new.contains(&p.name)).collect();
+    assert_eq!(old.len() + new.len(), ua_tools::schema_parts().len());
+    let key = ws.to_string_lossy().into_owned();
     {
         let db = ua_store::Db::open(&cfg.db_path(), &old).unwrap();
         db.write(|tx| {
             tx.execute(
-                "INSERT INTO code_symbols (workspace, file_path, language, symbol_name, symbol_type, symbol_kind, \
-                 line_no) VALUES ('/ws', 'a.rs', 'rust', 'before_upgrade', 'function', 'fn', 1)",
-                [],
+                "INSERT INTO code_symbols (org_id, workspace, file_path, language, symbol_name, symbol_type, \
+                 symbol_kind, line_no) VALUES ('default', ?1, 'src/lib.rs', 'rust', 'shared_fn', 'function', \
+                 'fn', 1)",
+                [key.as_str()],
             )?;
             Ok(())
         })
         .unwrap();
-        let has_col: bool = db
+    }
+    for _ in 0..2 {
+        let hub = Hub::open(cfg.clone()).unwrap();
+        let left: i64 = hub
+            .db()
             .read(|c| {
                 Ok(c.query_row(
-                    "SELECT count(*) FROM pragma_table_info('code_symbols') WHERE name = 'org_id'",
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('code_symbols', \
+                     'code_symbol_files', 'code_symbol_refs', 'code_call_files', 'code_call_sites', \
+                     'code_import_names')",
                     [],
-                    |r| r.get::<_, i64>(0),
-                )? == 1)
+                    |r| r.get(0),
+                )?)
             })
             .unwrap();
-        assert!(!has_col, "the old schema has no org_id");
+        assert_eq!(left, 0);
+        assert_eq!(stored(&hub), []);
     }
-    let hub = Hub::open(cfg.clone()).unwrap();
-    assert_eq!(stored(&hub), [("default".to_string(), "before_upgrade".to_string())]);
-    assert_eq!(
-        trigger_names(&hub),
-        [
-            "code_symbols_org_exists",
-            "code_symbols_org_immutable",
-            "code_symbols_org_no_move",
-            "code_symbols_org_no_move_update"
-        ]
-    );
-    let generated: String = hub
-        .db()
-        .read(|c| {
-            Ok(c.query_row("SELECT generated_sql FROM schema_procedures WHERE name = ?1", [PART], |r| {
-                r.get(0)
-            })?)
-        })
-        .unwrap();
-    assert!(generated.contains("ALTER TABLE code_symbols ADD COLUMN org_id TEXT NOT NULL DEFAULT 'default'"));
-    drop(hub);
-
-    // Re-opening is idempotent: the part is recorded once and nothing changes.
     let hub = Hub::open(cfg).unwrap();
-    let recorded: i64 = hub
-        .db()
-        .read(|c| Ok(c.query_row("SELECT count(*) FROM schema_parts WHERE name = ?1", [PART], |r| r.get(0))?))
-        .unwrap();
-    assert_eq!(recorded, 1);
-    assert_eq!(stored(&hub), [("default".to_string(), "before_upgrade".to_string())]);
-    assert_eq!(
-        trigger_names(&hub),
-        [
-            "code_symbols_org_exists",
-            "code_symbols_org_immutable",
-            "code_symbols_org_no_move",
-            "code_symbols_org_no_move_update"
-        ]
-    );
+    let reg = builtin_registry();
+    let me = caller(ua_core::DEFAULT_ORG);
+    let status = reg.call(&hub, &me, "fs_index_status", json!({})).await.unwrap();
+    assert_eq!(status["degraded_reasons"], json!(["nothing_indexed"]), "{status}");
+    assert!(status["note"].as_str().unwrap().contains("fs_index_symbols"), "{status}");
+    reg.call(&hub, &me, "fs_index_symbols", json!({})).await.unwrap();
+    assert_eq!(stored(&hub), [("default".to_string(), "shared_fn".to_string())]);
 }
 
 /// The hub workspace is the default organization's (`workspace::sandbox`):
@@ -262,19 +272,8 @@ async fn another_organization_has_no_code_index_of_the_hub_workspace() {
     }
     assert_eq!(stored(&env.hub), before, "nothing stored for the other organization");
 
-    // Another organization's row under the same workspace key.
-    let ws = env.ws.to_string_lossy().into_owned();
-    env.hub
-        .db()
-        .write(move |tx| {
-            tx.execute(
-                "INSERT INTO code_symbols (org_id, workspace, file_path, language, symbol_name, symbol_type, \
-                 symbol_kind, line_no) VALUES (?1, ?2, 'src/other.rs', 'rust', 'other_only', 'function', 'fn', 1)",
-                [OTHER, ws.as_str()],
-            )?;
-            Ok(())
-        })
-        .unwrap();
+    // Another organization's view of the same workspace.
+    plant(&env.hub, OTHER, &env.ws.to_string_lossy());
     // The default organization's reads stay its own.
     let res = env.ok(default, "fs_search_symbols", json!({ "query": "other_only" })).await;
     assert_eq!(res["results"], json!([]), "{res}");
@@ -289,7 +288,8 @@ async fn another_organization_has_no_code_index_of_the_hub_workspace() {
     env.ok(default, "fs_index_symbols", json!({ "path": "src" })).await;
     assert_eq!(
         stored(&env.hub),
-        [(OTHER.to_string(), "other_only".to_string()), (default.to_string(), "next_fn".to_string())]
+        [(OTHER, "other_only"), (OTHER, "shared_fn"), (default, "next_fn")]
+            .map(|(o, n)| (o.to_string(), n.to_string()))
     );
 }
 
@@ -409,43 +409,7 @@ async fn call_graph_reads_only_the_callers_organization() {
     let before = ask().await;
     assert_eq!(before["total"], 1, "{before}");
 
-    let ws = env.ws.to_string_lossy().into_owned();
-    env.hub
-        .db()
-        .write(move |tx| {
-            for (table, columns, values) in [
-                (
-                    "code_symbols",
-                    "workspace, file_path, language, symbol_name, qualified_name, symbol_type, symbol_kind, line_no",
-                    "?2, 'src/other.rs', 'rust', 'shared_fn', 'shared_fn', 'function', 'fn', 1",
-                ),
-                (
-                    "code_symbol_files",
-                    "workspace, file_path, language, size, mtime_ns, content_sha256, symbols_count, refs_count, indexed_at",
-                    "?2, 'src/other.rs', 'rust', 1, 1, 'x', 1, 0, '2026-01-01T00:00:00+00:00'",
-                ),
-                (
-                    "code_call_files",
-                    "id, workspace, file_path, language, content_sha256, extractor_version",
-                    "9000, ?2, 'src/other.rs', 'rust', 'x', 2",
-                ),
-                (
-                    "code_call_sites",
-                    "file_id, callee_name, form, style, caller_name, caller_line, line_no",
-                    "9000, 'shared_fn', 'call', 'bare', 'secret_caller', 1, 1",
-                ),
-                ("code_import_names", "file_id, local_name, module, name", "9000, 'alias', 'crate', 'shared_fn'"),
-            ] {
-                let sql = format!("INSERT INTO {table} (org_id, {columns}) VALUES (?1, {values})");
-                if values.contains("?2") {
-                    tx.execute(&sql, [OTHER, ws.as_str()])?;
-                } else {
-                    tx.execute(&sql, [OTHER])?;
-                }
-            }
-            Ok(())
-        })
-        .unwrap();
+    plant(&env.hub, OTHER, &env.ws.to_string_lossy());
     assert_eq!(ask().await, before);
     std::fs::remove_file(env.ws.join("src/lib.rs")).unwrap();
     write(&env.ws, "src/next.rs", "pub fn next_fn() {}\n");
@@ -454,7 +418,7 @@ async fn call_graph_reads_only_the_callers_organization() {
         .hub
         .db()
         .read(|c| {
-            Ok(c.query_row("SELECT COUNT(*) FROM code_call_sites WHERE org_id = ?1", [OTHER], |r| r.get(0))?)
+            Ok(c.query_row("SELECT COUNT(*) FROM code_blob_calls WHERE org_id = ?1", [OTHER], |r| r.get(0))?)
         })
         .unwrap();
     assert_eq!(kept, 1);

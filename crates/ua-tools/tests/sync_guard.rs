@@ -78,7 +78,7 @@ impl H {
         self.hub
             .db()
             .read(|c| {
-                c.query_row("SELECT COUNT(*) FROM code_symbols WHERE org_id = ?1", [DEFAULT_ORG], |r| {
+                c.query_row("SELECT COUNT(*) FROM code_blob_symbols WHERE org_id = ?1", [DEFAULT_ORG], |r| {
                     r.get(0)
                 })
                 .map_err(Into::into)

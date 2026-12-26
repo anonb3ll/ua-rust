@@ -39,14 +39,15 @@ use std::fs::File;
 use std::io;
 use std::path::{Component, Path};
 
-/// The file type, size and modification time of an entry, read without
-/// following a symlink. `mtime_ns` is nanoseconds since the Unix epoch, or 0
-/// when the platform cannot report it.
+/// The file type, size, modification time and status change time of an entry,
+/// read without following a symlink. The times are nanoseconds since the Unix
+/// epoch, or 0 when the platform cannot report them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Entry {
     pub kind: Kind,
     pub len: u64,
     pub mtime_ns: i64,
+    pub ctime_ns: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,6 +277,16 @@ mod imp {
         }
     }
 
+    fn entry_of(st: &fs::Stat) -> Entry {
+        let ns = |secs: i64, nsec: i64| secs.saturating_mul(1_000_000_000).saturating_add(nsec);
+        Entry {
+            kind: kind_of(st.st_mode),
+            len: st.st_size as u64,
+            mtime_ns: ns(st.st_mtime, st.st_mtime_nsec as i64),
+            ctime_ns: ns(st.st_ctime, st.st_ctime_nsec as i64),
+        }
+    }
+
     /// The type and size of `target` beneath `root`, without following a
     /// symlink at the leaf (one is reported as [`Kind::Symlink`]).
     pub(crate) fn stat(root: &Path, target: &Path) -> io::Result<Entry> {
@@ -287,11 +298,7 @@ mod imp {
                 fs::statat(open_dir(root, parent, false)?, *leaf, AtFlags::SYMLINK_NOFOLLOW)?
             }
         };
-        Ok(Entry {
-            kind: kind_of(st.st_mode),
-            len: st.st_size as u64,
-            mtime_ns: st.st_mtime.saturating_mul(1_000_000_000).saturating_add(st.st_mtime_nsec as i64),
-        })
+        Ok(entry_of(&st))
     }
 
     /// The names in the directory `dir` beneath `root` (not `.` or `..`).
@@ -341,14 +348,7 @@ mod imp {
         /// symlink, returning `None` when absent.
         pub(crate) fn stat_leaf(&self) -> io::Result<Option<Entry>> {
             match fs::statat(&self.fd, &self.leaf, AtFlags::SYMLINK_NOFOLLOW) {
-                Ok(st) => Ok(Some(Entry {
-                    kind: kind_of(st.st_mode),
-                    len: st.st_size as u64,
-                    mtime_ns: st
-                        .st_mtime
-                        .saturating_mul(1_000_000_000)
-                        .saturating_add(st.st_mtime_nsec as i64),
-                })),
+                Ok(st) => Ok(Some(entry_of(&st))),
                 Err(Errno::NOENT) => Ok(None),
                 Err(e) => Err(e.into()),
             }
@@ -420,7 +420,7 @@ mod portable {
         } else {
             Kind::Other
         };
-        Ok(Entry { kind, len: m.len(), mtime_ns: portable_mtime_ns(&m) })
+        Ok(Entry { kind, len: m.len(), mtime_ns: portable_mtime_ns(&m), ctime_ns: 0 })
     }
 
     fn portable_mtime_ns(m: &std::fs::Metadata) -> i64 {
@@ -473,7 +473,7 @@ mod portable {
                     } else {
                         Kind::Other
                     };
-                    Ok(Some(Entry { kind, len: m.len(), mtime_ns: portable_mtime_ns(&m) }))
+                    Ok(Some(Entry { kind, len: m.len(), mtime_ns: portable_mtime_ns(&m), ctime_ns: 0 }))
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(e),
