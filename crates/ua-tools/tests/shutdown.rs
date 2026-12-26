@@ -27,12 +27,9 @@ fn spawn_all(hub: &Hub, ct: &CancellationToken) -> Vec<tokio::task::JoinHandle<(
     tasks.extend(github::spawn_poller(hub, ct.clone()));
     tasks.extend(kg::spawn_ingester(hub, ct.clone()));
     tasks.extend(kg_communities::spawn_communities(hub, ct.clone()));
-    let mut loops = 6;
     #[cfg(feature = "code-intel")]
-    {
-        tasks.extend(ua_tools::families::code::spawn_refresher(hub, ct.clone()));
-        loops += 1;
-    }
+    tasks.extend(ua_tools::families::code::spawn_refresher(hub, ct.clone()));
+    let loops = if cfg!(feature = "code-intel") { 7 } else { 6 };
     assert_eq!(tasks.len(), loops, "every loop is enabled in this config");
     tasks
 }
