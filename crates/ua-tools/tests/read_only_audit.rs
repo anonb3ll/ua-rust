@@ -66,6 +66,7 @@ const READ_ONLY: &[&str] = &[
     "evidence_report",
     "format_render",
     "fs_call_graph",
+    "fs_change_impact",
     "fs_index_status",
     "fs_list",
     "fs_list_symbols",

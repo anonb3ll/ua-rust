@@ -1,6 +1,6 @@
 //! Code family: symbol indexing and repository maps (`fs_*_symbols`,
 //! `fs_repo_map`, `fs_index_status`, `fs_reference_candidates`), the call graph
-//! (`fs_call_graph`), structural
+//! (`fs_call_graph`, `fs_change_impact`), structural
 //! source queries (`fs_query_ast`), `read_image`, `format_render`,
 //! `detect_dev_servers`, `python_lint_and_format` and the offline docset tools
 //! (`dash_*`).
@@ -13,15 +13,20 @@
 mod call_graph;
 #[cfg(feature = "code-intel")]
 mod calls;
+pub(crate) mod changes;
 #[cfg(feature = "code-intel")]
 mod checkout;
 #[cfg(feature = "code-intel")]
 pub mod compact;
 mod dash;
 mod devservers;
+#[cfg(feature = "code-intel")]
+mod diff;
 mod format;
 #[cfg(feature = "code-intel")]
 mod freshness;
+#[cfg(feature = "code-intel")]
+mod impact;
 #[cfg(feature = "code-intel")]
 mod index;
 #[cfg(feature = "code-intel")]
@@ -190,6 +195,8 @@ pub fn register(r: &mut Registry) {
     index::register(r);
     #[cfg(feature = "code-intel")]
     call_graph::register(r);
+    #[cfg(feature = "code-intel")]
+    impact::register(r);
     #[cfg(feature = "code-intel")]
     query_ast::register(r);
     lint::register(r);

@@ -683,10 +683,11 @@ pub const BUILD_FEATURES: &[BuildFeature] = &[
             "fs_index_status",
             "fs_reference_candidates",
             "fs_call_graph",
+            "fs_change_impact",
         ],
         without: "no tree-sitter code tools (fs_index_symbols, fs_list_symbols, fs_search_symbols, \
                   fs_repo_map, fs_query_ast, fs_index_status, fs_reference_candidates, \
-                  fs_call_graph)",
+                  fs_call_graph, fs_change_impact)",
     },
     BuildFeature {
         feature: "readability",

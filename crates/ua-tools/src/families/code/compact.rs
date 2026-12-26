@@ -1,7 +1,7 @@
 //! Shared token budgeting, stateless opaque cursors, and reversible compact
 //! tabular formatting for the code-intelligence tools (`#3287`, CG5).
 //!
-//! Used by `fs_call_graph`, `fs_reference_candidates`, `fs_search_symbols`, and
+//! Used by `fs_call_graph`, `fs_change_impact`, `fs_reference_candidates`, `fs_search_symbols`, and
 //! `fs_list_symbols`. When none of `max_tokens`, `cursor`, or `format` is set,
 //! callers receive the exact legacy JSON object unchanged.
 
@@ -29,7 +29,7 @@ pub enum OutputFormat {
     Compact,
 }
 
-/// Optional pagination and formatting arguments shared by the four code tools.
+/// Optional pagination and formatting arguments shared by the code tools.
 #[derive(Debug, Default, Clone)]
 pub struct PageArgs {
     pub max_tokens: Option<i64>,
@@ -112,6 +112,7 @@ const CALL_GRAPH_COLS: &[ColSpec] = &[
     ColSpec { name: "candidates", kind: ColKind::OptIntAbsent, optional_col: true },
     ColSpec { name: "calls_symbol", kind: ColKind::OptStrListAbsent, optional_col: true },
     ColSpec { name: "called_by", kind: ColKind::OptStrListAbsent, optional_col: true },
+    ColSpec { name: "also_changed", kind: ColKind::OptBoolTrue, optional_col: true },
 ];
 
 const CALL_PATH_COLS: &[ColSpec] = &[

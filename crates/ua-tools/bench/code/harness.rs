@@ -1,4 +1,5 @@
-//! `ua code bench`: how well `fs_call_graph` finds callers, and at what cost
+//! `ua code bench`: how well `fs_call_graph` finds callers and
+//! `fs_change_impact` finds what a change reaches, and at what cost
 //! (included by `ua-cli` and `tests/code_bench.rs`; it is not part of the
 //! library). See `docs/evals/code-bench.md`.
 //!
@@ -61,6 +62,19 @@ fn read_json<T: serde::de::DeserializeOwned>(what: &str, path: &Path) -> UaResul
 #[derive(Debug, Deserialize)]
 struct Labels {
     queries: Vec<Query>,
+    #[serde(default)]
+    changes: Vec<ChangeCase>,
+}
+
+/// A change, given as a diff against the workspace as it is.
+#[derive(Debug, Deserialize)]
+struct ChangeCase {
+    language: String,
+    diff: String,
+    /// The declarations it changes, by name or qualified tail.
+    changed: Vec<Label>,
+    /// Everything that calls them within two calls.
+    callers: Vec<Label>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -104,6 +118,11 @@ struct Score {
     compact_tokens: usize,
     match_line_tokens: usize,
     matching_file_tokens: usize,
+    /// The same for changes: declarations and callers together.
+    impact_truth: usize,
+    impact_found: usize,
+    impact_rows: usize,
+    impact_tokens: usize,
 }
 
 fn ratio(a: usize, b: usize) -> f64 {
@@ -123,6 +142,10 @@ impl Score {
         self.compact_tokens += o.compact_tokens;
         self.match_line_tokens += o.match_line_tokens;
         self.matching_file_tokens += o.matching_file_tokens;
+        self.impact_truth += o.impact_truth;
+        self.impact_found += o.impact_found;
+        self.impact_rows += o.impact_rows;
+        self.impact_tokens += o.impact_tokens;
     }
 
     fn json(&self) -> Value {
@@ -133,8 +156,11 @@ impl Score {
             "precision": ratio(self.found, self.rows),
             "scoped_recall": ratio(self.found_scoped, self.truth),
             "scoped_precision": ratio(self.scoped_right, self.scoped),
+            "impact_recall": ratio(self.impact_found, self.impact_truth),
+            "impact_precision": ratio(self.impact_found, self.impact_rows),
             "tokens": {
                 "answer": self.answer_tokens,
+                "impact": self.impact_tokens,
                 "compact": self.compact_tokens,
                 "compact_ratio": ratio(self.compact_tokens, self.answer_tokens),
                 "matching_lines": self.match_line_tokens,
@@ -274,6 +300,32 @@ async fn score(
     Ok((s, wrong))
 }
 
+/// How much of what a change reaches is found, and how much else.
+async fn score_change(hub: &Hub, reg: &Registry, c: &ChangeCase) -> UaResult<(Score, Vec<Value>)> {
+    let out = reg.call(hub, &caller(), "fs_change_impact", json!({ "diff": c.diff, "limit": ROWS })).await?;
+    let mut s = Score { impact_tokens: tokens(&out.to_string()), ..Score::default() };
+    let mut wrong = Vec::new();
+    for (key, truth) in [("changed", &c.changed), ("results", &c.callers)] {
+        let got: BTreeSet<(&str, Option<&str>)> = out[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| (r["file_path"].as_str().unwrap_or(""), r["name"].as_str()))
+            .collect();
+        let hit = |l: &&Label| got.iter().any(|(file, name)| l.is(file, *name));
+        s.impact_truth += truth.len();
+        s.impact_found += truth.iter().filter(hit).count();
+        s.impact_rows += got.len();
+        for l in truth.iter().filter(|l| !hit(l)) {
+            wrong.push(json!({ "kind": format!("impact_missed_{key}"), "language": c.language, "file": l.file, "name": l.name }));
+        }
+        for (file, name) in got.iter().filter(|(file, name)| !truth.iter().any(|l| l.is(file, *name))) {
+            wrong.push(json!({ "kind": format!("impact_extra_{key}"), "language": c.language, "file": file, "name": name }));
+        }
+    }
+    Ok((s, wrong))
+}
+
 /// Index the workspace, score every query, and compare with the floors.
 pub async fn run(opts: Options) -> UaResult<Value> {
     let root = opts.workspace.canonicalize().map_err(|e| failed("workspace", e))?;
@@ -316,6 +368,13 @@ pub async fn run(opts: Options) -> UaResult<Value> {
         misses.extend(wrong);
     }
 
+    for c in &labels.changes {
+        let (s, wrong) = score_change(&hub, &reg, c).await?;
+        total.add(&s);
+        by_language.entry(c.language.clone()).or_default().add(&s);
+        misses.extend(wrong);
+    }
+
     let mut report = json!({
         "callers": total.json(),
         "languages": by_language.iter().map(|(k, v)| (k.clone(), v.json())).collect::<BTreeMap<_, _>>(),
@@ -351,17 +410,21 @@ fn floor(report: &Value, floors: &BTreeMap<String, f64>) -> Value {
 
 /// A short summary for a terminal.
 pub fn table(r: &Value) -> String {
-    let mut out =
-        String::from("language     queries callers  recall  precision  scoped recall  scoped precision\n");
+    let mut out = String::from(
+        "language     queries callers  recall  precision  scoped recall  scoped precision  impact recall  \
+         impact precision\n",
+    );
     let line = |name: &str, s: &Value| {
         format!(
-            "{name:<12} {:>7} {:>7} {:>7} {:>10} {:>14} {:>17}\n",
+            "{name:<12} {:>7} {:>7} {:>7} {:>10} {:>14} {:>17} {:>14} {:>17}\n",
             s["queries"],
             s["true_callers"],
             s["recall"],
             s["precision"],
             s["scoped_recall"],
-            s["scoped_precision"]
+            s["scoped_precision"],
+            s["impact_recall"],
+            s["impact_precision"]
         )
     };
     for (k, v) in r["languages"].as_object().into_iter().flatten() {

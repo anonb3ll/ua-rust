@@ -183,7 +183,7 @@ Graft); no code is copied.
 |---|---|
 | Evidence tier on every edge; empty answers that admit extraction gaps | Adopted (CG0, CG1) |
 | Callers, callees and bounded call paths | Adopted (CG1) |
-| Diff to affected symbols, callers and tests | Adopt (CG2) |
+| Diff to affected symbols, callers and tests | Adopted (CG2) |
 | Index that follows the working tree, and overlays for parallel worktrees | Adopt (CG3) |
 | Notes and decisions attached to symbols | Adopt and extend to tasks, runs, deliverables and facts (CG4) |
 | Compact, token-budgeted answers with a cursor | Adopted (CG5) |
@@ -201,8 +201,8 @@ Graft); no code is copied.
 | Tier | Meaning | Produced by |
 |---|---|---|
 | `compiler` | A language server resolved it | Language-server layer (planned) |
-| `scoped` | One declaration fits the call's qualifier, receiver, import or file scope | `fs_call_graph` |
-| `syntactic` | The name matches in a syntax tree and nothing more is known | `fs_reference_candidates`, `fs_call_graph` |
+| `scoped` | One declaration fits the call's qualifier, receiver, import or file scope | `fs_call_graph`, `fs_change_impact` |
+| `syntactic` | The name matches in a syntax tree and nothing more is known | `fs_reference_candidates`, `fs_call_graph`, `fs_change_impact` |
 
 A caller may ask for a minimum tier. An answer that leaves rows out because of
 a tier, a limit or a test filter always returns how many it left out. Callers
@@ -245,6 +245,54 @@ Two stores, split by what the rows are:
   over the 1 MiB read cap counts as changed.
 - Files an older extractor parsed are counted in `files_without_calls` until
   the next `fs_index_symbols` reads them again.
+
+### Change impact (CG2)
+
+`fs_change_impact` answers "what breaks if I make this change?" for a unified
+diff, or for a list of files when there is no diff.
+
+**From a diff to declarations.** Each file is parsed before and after the
+change and compared by declaration, with the code that records what a merge
+changed. A change belongs to the innermost declaration around it. The other
+version of a file is made from the one on disk and the diff's hunks, so the
+diff may be applied already or not; `files[].applied` says which was found.
+Hunks must fit exactly, line numbers included.
+
+- A file that cannot be compared counts as changed whole: every declaration
+  the index has for it is a start with `change: "unknown"`, `files[]` has
+  `mapping: "whole_file"` and a `reason` (`no_diff`, `diff_does_not_fit`,
+  `parse_failed`, `file_not_found`, `file_not_readable`, `not_text`,
+  `file_repeated`, `time_budget`), and `degraded_reasons` has
+  `whole_file_mapping`.
+- Changed text outside every declaration, such as an import or a constant, has
+  no callers to follow. The file says `outside_declarations: true`.
+- A declaration that moved between files under the same qualified name, as in
+  a Go package, is one row with `moved_from`. Where names follow the path, a
+  renamed file is all its declarations removed and added.
+- A combined diff of a merge, a malformed diff, a path that leaves `path`, and
+  anything over 1 MiB are refused with `invalid_argument`.
+
+**From declarations to callers.** The callers come from the index with the
+rules above, one row for each caller and evidence at its smallest distance,
+`depth` 1 to 5 (default 2). `by_distance` counts them all, before `only_tests`
+and `limit`; its `in_test` rows are part of the other two counts. A changed declaration that the index does not hold
+(it was removed and the index refreshed since, or is not written yet) is added
+for this answer only, inside the same limits. It has `in_index: false`: the
+start came from the diff and not from the index. `also_changed` marks a caller
+that is part of the change. For a type, trait or interface,
+`referenced_in_files` counts the files that name it, which is syntactic: those
+uses are not calls and are not followed.
+
+**Limits.** The first 200 files in the diff's order (`files_total` and
+`files_considered`; `changed_files_truncated`), 500 changed declarations
+(`changed_symbols_cut`), 5 seconds of parsing (`time_budget`), 200,000 call
+sites (`sites_cut`) and the walk limits above. At most 100 changed declarations
+are listed. With `max_tokens`, that and the file list are cut to 20 and
+`test_files` is left out; `by_distance` and every count stay whole.
+
+An answer rests on the index. It never says that a change is safe: calls added
+since the last refresh are not in it, and `freshness` says when there may be
+some.
 
 ### Freshness and worktrees (CG3)
 
@@ -340,8 +388,8 @@ compares the files its question covers with the index and returns `freshness`:
 An agent that sees `stale` calls `fs_index_symbols` and asks again. A read
 never starts a refresh.
 
-- **What is covered.** The path asked about. For `fs_call_graph` it is the
-  whole view, because a caller can be in any file of it. `fs_list_symbols`
+- **What is covered.** The path asked about. For `fs_call_graph` and
+  `fs_change_impact` it is the whole view, because a caller can be in any file of it. `fs_list_symbols`
   checks its one file, and is `current` when it parsed that file just now.
 - **How.** The check picks files exactly as `fs_index_symbols` does and
   compares size, modification time and change time with the map. It reads
@@ -368,8 +416,8 @@ answers show it until a refresh succeeds.
 
 ### Budgeting, cursors and compact form (CG5)
 
-`fs_call_graph`, `fs_reference_candidates`, `fs_search_symbols` and
-`fs_list_symbols` share three optional arguments:
+`fs_call_graph`, `fs_change_impact`, `fs_reference_candidates`,
+`fs_search_symbols` and `fs_list_symbols` share three optional arguments:
 
 - `max_tokens`: positive integer token budget for the whole serialized answer,
   measured with the code family's token estimator (`(chars + 3) / 4`, the same
@@ -409,7 +457,7 @@ the read-only audit entry for a new tool.
 |---|---|---|---|
 | **CG0** | Implemented | `fs_reference_candidates` says how sure it is: evidence tier, `absence`, index facts, changed files, counts. | none |
 | **CG1** | Implemented | Call-site rows (schema `code.v3`), `scoped` resolution at read time, `fs_call_graph` (callers, callees, bounded path, `min_evidence`, counts left out). | CG0 |
-| **CG2** | Planned | `fs_change_impact`: a diff or file list in; changed symbols, callers by distance, tests that reach them, and what could not be resolved out. | CG1 |
+| **CG2** | Implemented (#3284) | `fs_change_impact` ([below](#change-impact-cg2)): a diff or file list in; changed symbols, callers by distance, tests that reach them, and what could not be resolved out. | CG1 |
 | **CG3** | Implemented (#3285) | Freshness: a cheap check of the working tree before an answer, an optional bounded background refresh, and rows shared by content so a worktree stores only what differs ([design](#freshness-and-worktrees-cg3)). | CG1 |
 | **CG4** | Built (#3286) | `fs_symbol_history`: which tasks, runs and approvals changed this symbol or file, and which memory notes and facts are about it, from `code_symbol` nodes and `changes` edges. The context pack gains `code_history`. | CG1, `graph.md` ruling |
 | **CG5** | Implemented | Token budget (`max_tokens`), stateless index-bound `cursor` and lossless `compact` tabular form shared by `fs_call_graph`, `fs_reference_candidates`, `fs_search_symbols` and `fs_list_symbols`. | CG1 |
@@ -439,7 +487,7 @@ the read-only audit entry for a new tool.
 | `fs_index_status` | read-only | index | implemented (v2) |
 | `fs_reference_candidates` | read-only | index | implemented (v2; syntactic candidates with stated limits) |
 | `fs_call_graph` | read-only | index | implemented (code graph CG1) |
-| `fs_change_impact` | read-only | index | planned (code graph CG2) |
+| `fs_change_impact` | read-only | index and syntax | implemented (code graph CG2) |
 | `fs_definition`, `fs_references`, `fs_implementations` | read-only | language server | planned |
 | `fs_symbol_info`, `fs_diagnostics` | read-only | language server | planned |
 | `fs_semantic_code_search` | read-only | embeddings | planned |

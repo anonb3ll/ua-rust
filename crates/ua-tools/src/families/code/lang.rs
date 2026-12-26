@@ -192,6 +192,9 @@ pub(crate) struct SpannedSymbol {
     pub name: String,
     pub qualified_name: String,
     pub kind: &'static str,
+    pub parent: Option<String>,
+    /// 1-based.
+    pub line: usize,
     pub start: usize,
     pub end: usize,
 }
@@ -208,6 +211,8 @@ pub(crate) fn spanned_symbols(lang: Lang, rel: &str, src: &str) -> Result<Vec<Sp
             name: s.name.clone(),
             qualified_name: qualified_symbol_name(prefix.as_deref(), s),
             kind: s.kind,
+            parent: s.parent.clone(),
+            line: s.line_no,
             start,
             end,
         })
