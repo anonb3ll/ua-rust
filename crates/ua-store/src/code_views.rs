@@ -162,6 +162,10 @@ pub const TENANT_PART: crate::Procedure = crate::org::tenant_part(
 /// computed from changed. Nothing was written; scan again.
 pub const REASON_VIEW_MOVED: &str = "code_view_moved";
 
+/// `refresh_result` of a view whose last background refresh the sync guard
+/// refused. The rows are those of the refresh before it.
+pub const REFUSED: &str = "refused";
+
 /// One checkout of a workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct View {
@@ -171,7 +175,7 @@ pub struct View {
     /// Moves whenever a path is added, removed or given other contents.
     pub revision: i64,
     pub refreshed_at: String,
-    /// `complete`, `truncated` or `parse_failures`.
+    /// `complete`, `truncated`, `parse_failures` or [`REFUSED`].
     pub refresh_result: String,
 }
 
@@ -290,6 +294,60 @@ pub fn view_files(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// The stat, contents and extractor version a view holds for one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileStat {
+    pub size: i64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+    pub content_sha256: String,
+    pub extractor_version: i64,
+}
+
+/// [`view_files`] with only what comparing them with the disk needs.
+pub fn file_stats(
+    conn: &Connection,
+    org_id: &str,
+    view: i64,
+    prefix: &str,
+) -> UaResult<HashMap<String, FileStat>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT f.path, f.size, f.mtime_ns, f.ctime_ns, b.content_sha256, b.extractor_version \
+         FROM code_view_files f JOIN code_blobs b ON b.org_id = f.org_id AND b.id = f.blob_id \
+         WHERE f.org_id = ?1 AND f.view_id = ?2 AND {UNDER_PREFIX}"
+    ))?;
+    let rows = stmt.query_map(params![org_id, view, prefix], |r| {
+        let stat = FileStat {
+            size: r.get(1)?,
+            mtime_ns: r.get(2)?,
+            ctime_ns: r.get(3)?,
+            content_sha256: r.get(4)?,
+            extractor_version: r.get(5)?,
+        };
+        Ok((r.get(0)?, stat))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Workspace and root of every view an organization has.
+pub fn view_roots(conn: &Connection, org_id: &str) -> UaResult<Vec<(String, String)>> {
+    let mut stmt =
+        conn.prepare("SELECT workspace, root FROM code_views WHERE org_id = ?1 ORDER BY workspace, root")?;
+    let rows = stmt.query_map([org_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Record that the sync guard refused to refresh `view`, unless that is
+/// recorded or the view changed since. Returns whether it wrote.
+pub fn mark_refused(tx: &WriteTx<'_>, org_id: &str, view: &View) -> UaResult<bool> {
+    let n = tx.execute(
+        "UPDATE code_views SET refresh_result = ?5 \
+         WHERE org_id = ?1 AND id = ?2 AND revision = ?3 AND refreshed_at = ?4 AND refresh_result <> ?5",
+        params![org_id, view.id, view.revision, view.refreshed_at, REFUSED],
+    )?;
+    Ok(n > 0)
+}
+
 /// Every blob of the organization that `extractor_version` wrote.
 pub fn blob_keys(conn: &Connection, org_id: &str, extractor_version: i64) -> UaResult<HashSet<BlobKey>> {
     let mut stmt = conn.prepare(
@@ -321,8 +379,9 @@ pub struct Refresh<'a> {
     pub parsed: &'a [ParsedBlob],
     /// Mapped files that no longer exist.
     pub removed: &'a [String],
-    /// Views whose root no longer exists.
-    pub gone_views: &'a [i64],
+    /// Views whose root no longer existed, as they were read then. One that
+    /// changed since is kept.
+    pub gone_views: &'a [View],
     pub refresh_result: &'a str,
     /// Override the sync guard and store parsed blobs again.
     pub force: bool,
@@ -580,7 +639,7 @@ pub fn refresh(tx: &mut WriteTx<'_>, p: &Refresh<'_>) -> UaResult<RefreshOutcome
         files_written: 0,
         files_shared: 0,
         files_removed: p.removed.len(),
-        views_dropped: p.gone_views.len(),
+        views_dropped: 0,
         symbols: 0,
         references: 0,
         calls: 0,
@@ -642,7 +701,9 @@ pub fn refresh(tx: &mut WriteTx<'_>, p: &Refresh<'_>) -> UaResult<RefreshOutcome
         tx.prepare_cached("DELETE FROM code_view_files WHERE org_id = ?1 AND view_id = ?2 AND path = ?3")?
             .execute(params![org, view_id, path])?;
     }
-    for id in p.gone_views {
+    let now = views(tx, org, p.workspace)?;
+    for id in p.gone_views.iter().filter(|v| now.contains(v)).map(|v| v.id) {
+        out.views_dropped += 1;
         let mut stmt =
             tx.prepare("DELETE FROM code_view_files WHERE org_id = ?1 AND view_id = ?2 RETURNING blob_id")?;
         for blob in stmt.query_map(params![org, id], |r| r.get(0))? {

@@ -21,15 +21,16 @@ use ua_store::code_calls::{
     calls_inside, calls_naming, declaration_at, declarations_named, imports_of,
 };
 use ua_store::code_symbols::{IndexedContent, index_status, indexed_content};
-use ua_store::code_views::{View, view_containing};
+use ua_store::code_views::View;
 
 use super::calls::EXTRACTOR_VERSION;
 use super::compact::{
     OutputFormat, PageArgs, RowSchema, apply_call_path_format, apply_paging, query_fingerprint, view_state,
 };
-use super::index::{changed_files, dot, rel_slash, target_kind, view_json, workspace_key};
+use super::freshness::read_checked;
+use super::index::{dot, rel_slash, target_kind, view_json};
 use crate::families::workspace::sandbox_default_only;
-use crate::registry::{Registry, ToolCtx, blocking, tool};
+use crate::registry::{Registry, ToolCtx, tool};
 
 const MAX_DEPTH: u32 = 5;
 const DEFAULT_LIMIT: usize = 50;
@@ -1121,7 +1122,6 @@ async fn call_graph(ctx: ToolCtx, mut a: CallGraphArgs) -> UaResult<Value> {
         }
     }
     let (sb, org) = (sandbox_default_only(&ctx)?, ctx.caller.org_id.clone());
-    let ws = workspace_key(&sb);
     let target = resolve_in_root(&a.path, std::slice::from_ref(&sb.root), false)?;
     target_kind(&sb, &target, &a.path)?;
     let prefix = rel_slash(Path::new(&sb.root), &target);
@@ -1139,22 +1139,15 @@ async fn call_graph(ctx: ToolCtx, mut a: CallGraphArgs) -> UaResult<Value> {
     } else {
         String::new()
     };
-    let (Answer { mut body, files, mut reasons }, index_hash) = ctx
-        .hub
-        .db()
-        .read_async(move |c| {
-            // One read snapshot over the view, its revision and the walk, so a
-            // concurrent refresh cannot mix old rows with a new cursor.
-            let _snapshot = if c.is_autocommit() { Some(c.unchecked_transaction()?) } else { None };
-            let view = view_containing(c, &org, &ws, &prefix)?;
-            let ans = answer(c, &org, view.as_ref(), &a, &prefix)?;
-            Ok((ans, view_state(view.as_ref())))
-        })
-        .await?;
-    let changed = blocking(move || Ok(changed_files(&sb, &files))).await?;
+    // A caller can be in any file of the view, not only under `path`.
+    let read = move |c: &Connection, view: Option<&View>| answer(c, &org, view, &a, &prefix);
+    let (Answer { mut body, files, mut reasons }, check) =
+        read_checked(&ctx, &sb, &target, true, read).await?;
+    let changed = check.changed_among(sb, files).await?;
     if !changed.is_empty() {
         reasons.push("files_changed");
     }
+    body["freshness"] = check.json(page.max_tokens.is_none());
     body["changed_files"] = json!(changed);
     body["degraded"] = json!(!reasons.is_empty());
     body["degraded_reasons"] = json!(reasons);
@@ -1164,7 +1157,15 @@ async fn call_graph(ctx: ToolCtx, mut a: CallGraphArgs) -> UaResult<Value> {
     if is_path {
         apply_call_path_format(body, &page)
     } else {
-        apply_paging(body, "results", RowSchema::CallGraph, "fs_call_graph", &q_hash, &index_hash, &page)
+        apply_paging(
+            body,
+            "results",
+            RowSchema::CallGraph,
+            "fs_call_graph",
+            &q_hash,
+            &view_state(check.view.as_ref()),
+            &page,
+        )
     }
 }
 
@@ -1181,7 +1182,7 @@ pub fn register(r: &mut Registry) {
              and format=json|compact. Returns {symbol, direction, depth, declarations, \
              declarations_total, results: [{name, file_path, line_no, depth, evidence, in_test, call_lines, \
              calls, [passed_as_value], [candidates], [calls_symbol|called_by]}], total, truncated, omitted, \
-             absence, index, changed_files, degraded, degraded_reasons, [note]} (or format/compact when \
+             absence, index, freshness, changed_files, degraded, degraded_reasons, [note]} (or format/compact when \
              compact, and next_cursor when budgeted), or call_path with to.",
             call_graph,
         )

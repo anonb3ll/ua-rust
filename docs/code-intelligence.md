@@ -114,14 +114,13 @@ Version 2 adds:
   found, `absence` says why: `nothing_indexed`, `name_not_indexed` or
   `declared_without_references`. None of them means "unused". `degraded` is
   true, with `degraded_reasons`, when nothing is indexed, a reference map was
-  cut short, or a result file changed. Files
-  added or edited outside the result are not detected here; a file that never
-  parsed is not recorded, so re-indexing is what reports it.
+  cut short, or a result file changed. Files added or edited outside the
+  result are counted in `freshness`
+  ([Checking before a read](#checking-before-a-read)).
 - **Index status.** `fs_index_status` reports the view that answers, indexed
   files, stored symbols and reference candidates, files with truncated
-  reference maps, the latest index time and the last refresh's result. When
-  nothing is indexed it says which call to make. It reads the database only and
-  does not claim the filesystem is unchanged.
+  reference maps, the latest index time, the last refresh's result and the
+  `freshness` of the path. When nothing is indexed it says which call to make.
 
 The index is a navigation aid, not a compiler database. It never claims to
 know inferred types, visibility, import aliases or build configuration; those
@@ -247,9 +246,7 @@ Two stores, split by what the rows are:
 
 ### Freshness and worktrees (CG3)
 
-Status: views, shared contents, the revision and `fs_index_symbols` are
-**implemented**. The check before a read and the background pass are
-**proposed**, under [Checking before a read](#checking-before-a-read-proposed).
+Status: **implemented**.
 
 **Rows belong to file contents, not to a checkout.** One *blob* is one parsed
 file: organization, repository, repository-relative path, language, content
@@ -312,48 +309,60 @@ sync guard counts the symbols leaving the view, also when their blob stays for
 another view.
 
 **Removal.** A view whose root is gone is dropped by the next
-`fs_index_symbols` in the workspace. A root that cannot be read is not gone.
+`fs_index_symbols` in the workspace, unless the view was refreshed since it
+looked gone. A root that cannot be read is not gone.
 Blobs that no view maps are deleted in the same transaction.
 
 **Upgrade.** `code.v4.views` creates the tables and
 `organization.v1.tools.code_v4` their tenant triggers. The older tables are
-dropped, not converted: their rows are derived and lack the repository. Until
+dropped, not converted: their rows are derived and lack the repository. The
+parts that create the older tables stay in the schema history, which only
+grows, so a new database creates those tables and drops them again. Until
 `fs_index_symbols` has run once per workspace, answers say `nothing_indexed`
 and name that call ([operations.md](operations.md#re-index-code-after-an-upgrade)).
 
-#### Checking before a read (proposed)
+#### Checking before a read
 
-Nothing in this subsection is built. Until it is, an answer notices changes only
-in the files it read from.
+**Reads check and report; they do not write.** Before it answers, a code tool
+compares the files its question covers with the index and returns `freshness`:
 
-**Reads check and report; they do not write.** Before answering, a read walks
-the part of the view its question covers and compares size, modification time
-and change time with the map. It reads contents only for a file whose times
-differ, or whose times are too close to its index time to trust. The answer
-gains `freshness: {state, changed, added, removed, revision}`, with counts and
-up to 20 paths. `state` is `current`, `stale`, or `unknown` when the check ran
-out of its time or file budget. `unknown` is never reported as `current`. The
-check runs before the database read, and the view's revision is compared again
-after it, so a refresh between the two is not missed.
+| Field | Meaning |
+|---|---|
+| `state` | `current`, `stale`, or `unknown` when the check could not finish and had found nothing yet |
+| `revision` | revision of the view the answer was read from |
+| `changed`, `added`, `removed` | how many files differ |
+| `paths` | up to 20 of them; left out when `max_tokens` is set |
+| `reason` | only when there is something to add: `time_budget`, `file_budget`, `index_moved`, `nothing_indexed`, `older_extractor` |
+| `refresh` | `refused` when the sync guard refused the last background refresh |
 
-**A background pass**, off by default (`[code_index] refresh_secs`), uses the
-same refresh function. It visits only organizations that have views, refreshes
-those views and never creates one. An unchanged view costs a walk and writes
-nothing. One pass parses at most 500 files, on one thread, and leaves the rest
-`stale` for the next pass. A refused refresh keeps the old rows and is shown in
-`freshness`. A read never starts a refresh: an agent that sees `stale` calls
-`fs_index_symbols` and asks again.
+An agent that sees `stale` calls `fs_index_symbols` and asks again. A read
+never starts a refresh.
 
-**Accepted when**
+- **What is covered.** The path asked about. For `fs_call_graph` it is the
+  whole view, because a caller can be in any file of it. `fs_list_symbols`
+  checks its one file, and is `current` when it parsed that file just now.
+- **How.** The check picks files exactly as `fs_index_symbols` does and
+  compares size, modification time and change time with the map. It reads
+  contents only when those differ or prove nothing. A file changed less than
+  two seconds before it was indexed could change again without its times
+  moving, so its change time is stored as 0 and the check reads it until a
+  later refresh stores the real one.
+- **Budget.** At most 20,000 files and two seconds. On a desktop, 20,000 small files on
+  a warm cache took 0.3 seconds when their times matched and 0.9 seconds when
+  every one had to be read (optimized build). A check that runs out reports what it found, never `current`.
+- **Refreshes beside a read.** The check and the read run side by side, and
+  each names the revision it saw. When a refresh made them differ, both are
+  done again, at most three times, then `state` is `unknown` with `index_moved`.
 
-- After an edit, add, delete, rename and branch switch, the next answer says
-  `stale`, and after a refresh it is right. The same holds for an edit that
-  keeps the size and restores the modification time.
-- A read leaves the database unchanged, checked by comparing it before and
-  after.
-- `ua code bench` stays at its floor, and its slowest query stays within 10%.
-- On a workspace of 20,000 source files the check is measured, and its budget is
-  set from that number.
+**The background pass** is off by default. `[code_index] refresh_secs` sets the
+seconds between passes ([config.example.toml](../config.example.toml)). It uses
+the same refresh function, on views that already exist and whose workspace is
+still configured, and never creates one. An unchanged view costs a walk and
+writes nothing. One pass parses at most 500 files, one at a time, and leaves
+the rest `stale` for the next. Its `agent.code.indexed` events have the
+originator `system` and `"trigger": "background"`. When the sync guard refuses
+a refresh the old rows stay, `agent.code.refresh_refused` is appended once, and
+answers show it until a refresh succeeds.
 
 ### Budgeting, cursors and compact form (CG5)
 
@@ -386,9 +395,8 @@ nothing. One pass parses at most 500 files, on one thread, and leaves the rest
   null/absent), so every compact answer round-trips losslessly back to the JSON
   rows.
 
-When none of `max_tokens`, `cursor` or `format` is set, the response is
-unchanged byte for byte (no `format`, `compact` or `next_cursor` keys are
-added).
+When none of `max_tokens`, `cursor` or `format` is set, the response has no
+`format`, `compact` or `next_cursor` key.
 
 ### Slices
 
@@ -400,7 +408,7 @@ the read-only audit entry for a new tool.
 | **CG0** | Implemented | `fs_reference_candidates` says how sure it is: evidence tier, `absence`, index facts, changed files, counts. | none |
 | **CG1** | Implemented | Call-site rows (schema `code.v3`), `scoped` resolution at read time, `fs_call_graph` (callers, callees, bounded path, `min_evidence`, counts left out). | CG0 |
 | **CG2** | Planned | `fs_change_impact`: a diff or file list in; changed symbols, callers by distance, tests that reach them, and what could not be resolved out. | CG1 |
-| **CG3** | Partly implemented (#3285) | Views and shared contents are in; the check before a read is proposed. Freshness: cheap check of the working tree before an answer, bounded re-index of changed files, and rows shared by content so a worktree stores only what differs ([design](#freshness-and-worktrees-cg3)). | CG1 |
+| **CG3** | Implemented (#3285) | Freshness: a cheap check of the working tree before an answer, an optional bounded background refresh, and rows shared by content so a worktree stores only what differs ([design](#freshness-and-worktrees-cg3)). | CG1 |
 | **CG4** | Built (#3286) | `fs_symbol_history`: which tasks, runs and approvals changed this symbol or file, and which memory notes and facts are about it, from `code_symbol` nodes and `changes` edges. The context pack gains `code_history`. | CG1, `graph.md` ruling |
 | **CG5** | Implemented | Token budget (`max_tokens`), stateless index-bound `cursor` and lossless `compact` tabular form shared by `fs_call_graph`, `fs_reference_candidates`, `fs_search_symbols` and `fs_list_symbols`. | CG1 |
 | **CG6** | Implemented | `ua code bench` ([evals/code-bench.md](evals/code-bench.md)): caller recall and precision on a labelled fixture, index time and size, answer tokens against a text-search baseline. Gates CG2 on. | CG1 |
@@ -453,7 +461,8 @@ until it is registered and listed in this document as implemented.
   standard tenant triggers; every read filters by the caller's organization.
   Workspace keys use the canonical workspace root, never a display path.
 - **Ledger.** Index mutations append an `agent.code.indexed` event in the same
-  transaction as the rows. Pure reads are recorded by the call wrapper; they
+  transaction as the rows, and a refused background refresh appends
+  `agent.code.refresh_refused`. Pure reads are recorded by the call wrapper; they
   append no domain event.
 - **No secrets, no execution.** Parse only source bytes from the sandbox; never
   expand environment variables, invoke a shell, or load repository

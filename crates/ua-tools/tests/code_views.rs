@@ -325,3 +325,338 @@ async fn worktrees_grow_the_index_by_their_differences() {
     // The bound means something: whole copies would cost far more.
     assert!(grown < 5 * 200 * per_file / 4, "grew {grown} bytes; {per_file} bytes a file");
 }
+
+/// Store every file's real change time, as a refresh does once the file is no
+/// longer fresh, so the check goes by times without the test waiting.
+fn settle(t: &Env) {
+    use std::os::unix::fs::MetadataExt;
+    let files: Vec<String> = t
+        .hub
+        .db()
+        .read(|c| {
+            let mut stmt = c.prepare("SELECT path FROM code_view_files")?;
+            Ok(stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    t.hub
+        .db()
+        .write(|tx| {
+            for f in &files {
+                let m = std::fs::metadata(t.ws.join(f)).unwrap();
+                tx.execute(
+                    "UPDATE code_view_files SET ctime_ns = ?2 WHERE path = ?1",
+                    rusqlite::params![f, m.ctime() * 1_000_000_000 + m.ctime_nsec()],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Every row of the code tables, as text.
+fn index_rows(t: &Env) -> String {
+    let tables = [
+        "code_views",
+        "code_view_files",
+        "code_blobs",
+        "code_blob_symbols",
+        "code_blob_refs",
+        "code_blob_calls",
+        "code_blob_imports",
+    ];
+    t.hub
+        .db()
+        .read(|c| {
+            let mut out = String::new();
+            for table in tables {
+                let mut stmt = c.prepare(&format!("SELECT * FROM {table} ORDER BY 1, 2, 3"))?;
+                let n = stmt.column_count();
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    for i in 0..n {
+                        out.push_str(&format!("{:?}|", r.get_ref(i)?));
+                    }
+                    out.push('\n');
+                }
+            }
+            Ok(out)
+        })
+        .unwrap()
+}
+
+impl Env {
+    /// The `freshness` of every tool that answers from the index. They agree
+    /// when `path` is a view's root.
+    async fn freshness(&self, path: &str) -> Value {
+        let status = self.ok("fs_index_status", json!({ "path": path })).await["freshness"].clone();
+        for (tool, args) in [
+            ("fs_search_symbols", json!({ "query": "count", "path": path })),
+            ("fs_reference_candidates", json!({ "symbol": "count", "path": path })),
+            ("fs_repo_map", json!({ "path": path })),
+            ("fs_call_graph", json!({ "symbol": "count", "path": path })),
+        ] {
+            assert_eq!(self.ok(tool, args).await["freshness"], status, "{tool} {path}");
+        }
+        status
+    }
+
+    async fn pass(&self) -> ua_tools::families::code::PassSummary {
+        let ct = tokio_util::sync::CancellationToken::new();
+        ua_tools::families::code::refresh_pass(&self.hub, &ct).await.unwrap()
+    }
+}
+
+/// State, `[changed, added, removed]` and paths.
+fn counts(f: &Value) -> (&str, [i64; 3], Vec<&str>) {
+    (
+        f["state"].as_str().unwrap(),
+        ["changed", "added", "removed"].map(|k| f[k].as_i64().unwrap()),
+        f["paths"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect(),
+    )
+}
+
+fn set_modified(p: &Path, to: std::time::SystemTime) {
+    std::fs::File::options().write(true).open(p).unwrap().set_modified(to).unwrap();
+}
+
+type Step<'a> = (&'a str, &'a dyn Fn(), [i64; 3], &'a [&'a str], (&'a str, usize));
+
+#[tokio::test]
+async fn an_answer_says_when_the_files_moved_on() {
+    let t = Env::with_worktree();
+    let none = t.freshness(".").await;
+    assert_eq!((&none["state"], &none["reason"]), (&json!("unknown"), &json!("nothing_indexed")), "{none}");
+    t.index(".").await;
+    settle(&t);
+    assert_eq!(counts(&t.freshness(".").await), ("current", [0, 0, 0], vec![]));
+
+    let stock = t.ws.join("app/stock.py");
+    let text = std::fs::read_to_string(&stock).unwrap();
+    let edit = || write(&t.ws, "app/stock.py", &format!("{text}\n\ndef more():\n    count()\n"));
+    // Same size, and the modification time put back.
+    let sly = || {
+        let old = std::fs::metadata(&stock).unwrap().modified().unwrap();
+        let now = std::fs::read_to_string(&stock).unwrap();
+        write(&t.ws, "app/stock.py", &now.replace("more", "less"));
+        set_modified(&stock, old);
+    };
+    let add = || write(&t.ws, "app/new.py", "def fresh():\n    pass\n");
+    let rename = || std::fs::rename(t.ws.join("app/new.py"), t.ws.join("app/named.py")).unwrap();
+    let delete = || std::fs::remove_file(t.ws.join("app/named.py")).unwrap();
+    let reset = || git(&t.ws, &["checkout", "-q", "-f", "."]);
+    let branch = || {
+        git(&t.ws, &["checkout", "-q", "-b", "two"]);
+        write(&t.ws, "app/two.py", "def second():\n    pass\n");
+        git(&t.ws, &["rm", "-q", "app/other.py"]);
+        git(&t.ws, &["add", "."]);
+        git(&t.ws, &["commit", "-q", "-m", "two"]);
+    };
+    let back = || git(&t.ws, &["checkout", "-q", "-"]);
+    let steps: [Step<'_>; 8] = [
+        ("edit", &edit, [1, 0, 0], &["app/stock.py"], ("more", 1)),
+        ("same size and time", &sly, [1, 0, 0], &["app/stock.py"], ("less", 1)),
+        ("add", &add, [0, 1, 0], &["app/new.py"], ("fresh", 1)),
+        ("rename", &rename, [0, 1, 1], &["app/named.py", "app/new.py"], ("named.fresh", 1)),
+        ("delete", &delete, [0, 0, 1], &["app/named.py"], ("fresh", 0)),
+        ("reset", &reset, [1, 0, 0], &["app/stock.py"], ("less", 0)),
+        ("new branch", &branch, [0, 1, 1], &["app/two.py", "app/other.py"], ("second", 1)),
+        ("branch switch", &back, [0, 1, 1], &["app/other.py", "app/two.py"], ("untouched", 1)),
+    ];
+    for (what, change, n, paths, (name, found)) in steps {
+        change();
+        assert_eq!(counts(&t.freshness(".").await), ("stale", n, paths.to_vec()), "{what}");
+        t.index(".").await;
+        settle(&t);
+        assert_eq!(counts(&t.freshness(".").await), ("current", [0, 0, 0], vec![]), "{what}");
+        assert_eq!(t.names(name, ".").await.len(), found, "{what}");
+    }
+
+    // A new time over the same contents is no change.
+    set_modified(&stock, std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000));
+    assert_eq!(t.freshness(".").await["state"], "current");
+}
+
+#[tokio::test]
+async fn a_check_covers_what_the_question_covers() {
+    let t = Env::with_worktree();
+    write(&t.ws, "lib/far.py", "def far():\n    count()\n");
+    t.index(".").await;
+    settle(&t);
+    // A worktree that was never indexed is compared itself, not the workspace.
+    let new = t.ok("fs_call_graph", json!({ "symbol": "count", "path": FIX })).await;
+    assert_eq!((counts(&new["freshness"]).0, counts(&new["freshness"]).1), ("stale", [0, 2, 0]), "{new}");
+    t.index(FIX).await;
+
+    write(&t.ws, "lib/far.py", "def far():\n    count()\n    count()\n");
+    let search = |p: &'static str| t.ok("fs_search_symbols", json!({ "query": "count", "path": p }));
+    assert_eq!(search("app").await["freshness"]["state"], "current");
+    assert_eq!(search("lib").await["freshness"]["state"], "stale");
+    assert_eq!(search(FIX).await["freshness"]["state"], "current");
+    // A caller can be anywhere in the view.
+    let graph = t.ok("fs_call_graph", json!({ "symbol": "count", "path": "app" })).await;
+    assert_eq!(counts(&graph["freshness"]), ("stale", [1, 0, 0], vec!["lib/far.py"]), "{graph}");
+    assert_eq!(graph["changed_files"], json!(["lib/far.py"]), "{graph}");
+    // One file: from the index, or parsed now when that holds nothing.
+    let list = |f: &'static str| t.ok("fs_list_symbols", json!({ "file_path": f }));
+    assert_eq!(counts(&list("app/stock.py").await["freshness"]).0, "current");
+    assert_eq!(counts(&list("lib/far.py").await["freshness"]), ("stale", [1, 0, 0], vec!["lib/far.py"]));
+    write(&t.ws, "lib/late.py", "def late():\n    pass\n");
+    let late = list("lib/late.py").await;
+    assert_eq!(
+        (&late["source"], &late["freshness"]["state"]),
+        (&json!("parse"), &json!("current")),
+        "{late}"
+    );
+    // Under a token budget the counts stay and the paths go.
+    let tight = t.ok("fs_search_symbols", json!({ "query": "count", "max_tokens": 900 })).await;
+    assert_eq!(
+        (&tight["freshness"]["changed"], tight["freshness"].get("paths")),
+        (&json!(1), None),
+        "{tight}"
+    );
+}
+
+#[tokio::test]
+async fn a_read_leaves_the_index_as_it_was() {
+    let t = Env::with_worktree();
+    t.index(".").await;
+    write(&t.ws, "app/stock.py", "def count():\n    return 1\n");
+    write(&t.ws, "app/new.py", "def fresh():\n    pass\n");
+    let (rows, events) = (index_rows(&t), t.events());
+    assert!(rows.lines().count() > 8, "{rows}");
+    assert_eq!(t.freshness(".").await["state"], "stale");
+    t.ok("fs_list_symbols", json!({ "file_path": "app/new.py" })).await;
+    assert_eq!((index_rows(&t), t.events()), (rows, events));
+}
+
+#[tokio::test]
+async fn the_background_pass_refreshes_what_is_indexed_and_nothing_else() {
+    let t = Env::with_worktree();
+    // Nothing is indexed: nothing to do, and no view appears.
+    assert_eq!((t.pass().await.views, t.count("code_views")), (0, 0));
+    t.index(".").await;
+    settle(&t);
+    let before = index_rows(&t);
+    let idle = t.pass().await;
+    assert_eq!((idle.views, idle.refreshed, idle.parsed), (1, 0, 0));
+    assert_eq!((index_rows(&t), t.events()), (before, 1));
+
+    // Two checkouts, one edited.
+    t.index(FIX).await;
+    settle(&t);
+    write(&t.ws, ".worktrees/fix/app/stock.py", "def count():\n    return 2\n");
+    let one = t.pass().await;
+    assert_eq!((one.views, one.refreshed, one.parsed), (2, 1, 1));
+    assert_eq!(t.freshness(FIX).await["state"], "current");
+    let (by, event): (String, String) = t
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT originator, payload FROM event_log WHERE channel = 'agent.code.indexed' \
+                 ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    let event: Value = serde_json::from_str(&event).unwrap();
+    assert_eq!(
+        (by.as_str(), &event["trigger"], &event["path"]),
+        ("system", &json!("background"), &json!(FIX))
+    );
+
+    // A removed worktree goes with the next pass.
+    git(&t.ws, &["worktree", "remove", "--force", FIX]);
+    t.pass().await;
+    assert_eq!(t.count("code_views"), 1);
+}
+
+#[tokio::test]
+async fn a_background_pass_is_bounded_and_the_rest_stays_stale() {
+    let t = Env::new();
+    write(&t.ws, "a.py", "def count():\n    pass\n");
+    t.index(".").await;
+    for i in 0..510 {
+        write(&t.ws, &format!("many/m{i:03}.py"), &format!("def f{i}():\n    pass\n"));
+    }
+    let first = t.pass().await;
+    assert_eq!((first.parsed, first.refreshed), (500, 1));
+    let f = t.freshness(".").await;
+    assert_eq!((&f["state"], &f["added"]), (&json!("stale"), &json!(10)), "{f}");
+    assert_eq!(t.pass().await.parsed, 10);
+    assert_eq!(t.freshness(".").await["state"], "current");
+}
+
+#[tokio::test]
+async fn a_refused_background_refresh_keeps_the_rows_and_says_so() {
+    let t = Env::new();
+    for i in 0..20 {
+        write(&t.ws, &format!("app/m{i}.py"), "def count():\n    pass\n");
+    }
+    t.index(".").await;
+    // The walk skips the new name, so every file looks deleted.
+    std::fs::rename(t.ws.join("app"), t.ws.join("node_modules")).unwrap();
+    for _ in 0..2 {
+        let pass = t.pass().await;
+        assert_eq!((pass.refused, pass.refreshed), (1, 0));
+    }
+    let refusals = "event_log WHERE channel = 'agent.code.refresh_refused'";
+    assert_eq!((t.count("code_view_files"), t.count(refusals)), (20, 1));
+    let f = t.freshness(".").await;
+    assert_eq!((&f["state"], &f["removed"], &f["refresh"]), (&json!("stale"), &json!(20), &json!("refused")));
+    // The files are back: the refusal is over.
+    std::fs::rename(t.ws.join("node_modules"), t.ws.join("app")).unwrap();
+    t.pass().await;
+    let f = t.freshness(".").await;
+    assert_eq!((&f["state"], f.get("refresh")), (&json!("current"), None), "{f}");
+}
+
+/// A worktree seen as gone may be back, and indexed, before the refresh that
+/// would drop its view commits.
+#[tokio::test]
+async fn a_view_refreshed_since_it_looked_gone_is_kept() {
+    use ua_store::code_views::{Refresh, refresh, views};
+    let t = Env::with_worktree();
+    t.index(".").await;
+    t.index(FIX).await;
+    let workspace = t.ws.to_string_lossy().into_owned();
+    let load = || t.hub.db().read(|c| views(c, ua_core::DEFAULT_ORG, &workspace)).unwrap();
+    let drop_seen = |seen: &[ua_store::code_views::View]| {
+        let (fix, main) = (&seen[..1], &load()[1]);
+        t.hub
+            .db()
+            .write(|tx| {
+                refresh(
+                    tx,
+                    &Refresh {
+                        org_id: ua_core::DEFAULT_ORG,
+                        workspace: &workspace,
+                        root: "",
+                        expected: Some((main.id, main.revision)),
+                        prefix: "",
+                        shown_path: ".",
+                        extractor_version: 1,
+                        files: &[],
+                        parsed: &[],
+                        removed: &[],
+                        gone_views: fix,
+                        refresh_result: "complete",
+                        force: false,
+                        actor: "builder-1",
+                        recorded_at: "2026-01-01T00:00:00Z",
+                        thresholds: ua_core::SyncGuardConfig::default(),
+                    },
+                )
+            })
+            .unwrap()
+            .views_dropped
+    };
+    let seen = load();
+    assert_eq!(seen[0].root, FIX);
+    write(&t.ws, ".worktrees/fix/app/stock.py", "def back():\n    pass\n");
+    t.index(FIX).await;
+    assert_eq!((drop_seen(&seen), t.count("code_views")), (0, 2));
+    assert_eq!(t.names("back", FIX).await, ["app.stock.back"]);
+    assert_eq!((drop_seen(&load()), t.count("code_views")), (1, 1));
+}
