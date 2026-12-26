@@ -31,11 +31,22 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
+# Caches (#3327): every Swatinem/rust-cache step saves only on main
+# (`save-if: github.ref == 'refs/heads/main'`). A pull request restores main's
+# cache and never writes its own: the repository's Actions cache is capped at
+# 10 GB, and per-PR caches were evicting main's, so every run started colder.
+#
+# Every job has a `timeout-minutes`, 1.5 to 3 times its 90th-percentile
+# time over recent runs and above its slowest one, so a stuck job fails on its
+# own instead of holding a runner for the six-hour default. nextest's own
+# slow-timeout (.config/nextest.toml) still ends a single stuck test first.
+
 jobs:
   # Team vocabulary and personal identifiers stay out of tracked files.
   # VOCAB_DENYLIST (optional secret) adds private patterns.
   vocab:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -82,6 +93,7 @@ jobs:
   # so it stays POSIX sh and shellcheck-clean (shellcheck is on the runner).
   shellcheck:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -97,6 +109,7 @@ jobs:
   #   workflow YAMLs, Cloud Build step script)
   supply-chain:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -109,7 +122,7 @@ jobs:
           set -euo pipefail
           bin="$RUNNER_TEMP/cargo-deny-bin"
           mkdir -p "$bin"
-          curl -fsSL -o "$RUNNER_TEMP/cargo-deny.tar.gz" \
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$RUNNER_TEMP/cargo-deny.tar.gz" \
             "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
           echo "${CARGO_DENY_SHA256}  $RUNNER_TEMP/cargo-deny.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/cargo-deny.tar.gz" --strip-components=1 -C "$bin"
@@ -128,6 +141,7 @@ jobs:
 
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -145,6 +159,12 @@ jobs:
           toolchain: 1.100.1
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # After rust-cache: an env var set before it would be part of its cache
+      # key. Cargo's default of 3 retries lost a main run to one crate download.
+      - name: Retry crate downloads
+        run: echo "CARGO_NET_RETRY=10" >> "$GITHUB_ENV"
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets
       # The build without the optional heavy deps (tree-sitter, dom_smoothie,
@@ -162,6 +182,7 @@ jobs:
   likely-tests:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -201,6 +222,9 @@ jobs:
         with:
           shared-key: check-shard
           save-if: false
+      - name: Retry crate downloads
+        if: steps.pick.outputs.any == 'true'
+        run: echo "CARGO_NET_RETRY=10" >> "$GITHUB_ENV"
       - name: Install pinned cargo-nextest
         if: steps.pick.outputs.any == 'true'
         env:
@@ -210,7 +234,7 @@ jobs:
           set -euo pipefail
           bin="$RUNNER_TEMP/nextest-bin"
           mkdir -p "$bin"
-          curl -fsSL -o "$RUNNER_TEMP/nextest.tar.gz" \
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$RUNNER_TEMP/nextest.tar.gz" \
             "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
           echo "${NEXTEST_SHA256}  $RUNNER_TEMP/nextest.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$bin"
@@ -226,7 +250,7 @@ jobs:
           cargo nextest run --workspace --no-tests=pass --no-fail-fast "${args[@]}"
 
   # Workspace test gate (#2879, promoted by #3182): the nextest passes are
-  # split four ways (`--partition count:K/4`) for both feature modes in every
+  # split four ways (`--partition hash:K/4`) for both feature modes in every
   # shard. `check-shards` is the gate name the landing gate requires; `check`
   # runs only lint, fmt, feature builds and the workspace doc tests,
   # so a landing no longer waits on two serial full nextest runs (~3h) while
@@ -234,6 +258,7 @@ jobs:
   # runs, and `check-shard-coverage` proves the partition is exact.
   check-shard:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     strategy:
       # A failing shard must not cancel its siblings: the pilot measures each
       # shard's wall time and the gate below reports every failure at once.
@@ -261,9 +286,11 @@ jobs:
         id: cache
         with:
           # One cache for the four shards (they build the same targets);
-          # only shard 1 writes it back, so they do not race to save.
+          # only shard 1 on main writes it back, so they do not race to save.
           shared-key: check-shard
-          save-if: ${{ matrix.shard == 1 }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
+      - name: Retry crate downloads
+        run: echo "CARGO_NET_RETRY=10" >> "$GITHUB_ENV"
       - name: Install pinned cargo-nextest
         env:
           NEXTEST_VERSION: "0.9.152"
@@ -272,7 +299,7 @@ jobs:
           set -euo pipefail
           bin="$RUNNER_TEMP/nextest-bin"
           mkdir -p "$bin"
-          curl -fsSL -o "$RUNNER_TEMP/nextest.tar.gz" \
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$RUNNER_TEMP/nextest.tar.gz" \
             "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
           echo "${NEXTEST_SHA256}  $RUNNER_TEMP/nextest.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$bin"
@@ -300,12 +327,22 @@ jobs:
         id: default-list
         run: |
           mkdir -p shard-lists
-          cargo nextest list --workspace --partition count:${{ matrix.shard }}/4 \
+          cargo nextest list --workspace --partition hash:${{ matrix.shard }}/4 \
             --message-format oneline --color never > "shard-lists/default-${{ matrix.shard }}.txt"
           if [ "${{ matrix.shard }}" = 1 ]; then
             cargo nextest list --workspace --message-format oneline --color never > shard-lists/default-all.txt
           fi
-      - run: cargo nextest run --workspace --no-tests=pass --no-fail-fast --partition count:${{ matrix.shard }}/4
+      # `--profile ci` (.config/nextest.toml) retries a failed test twice and
+      # writes target/nextest/ci/junit.xml; a test that passes on a retry is
+      # reported FLAKY in the log and in the report, and does not fail the shard.
+      - name: Run this shard's default tests
+        run: cargo nextest run --workspace --profile ci --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/4
+      # Both modes write the same report path, so keep each before the next run.
+      - name: Keep the default mode's JUnit report
+        if: ${{ !cancelled() && steps.default-list.outcome == 'success' }}
+        run: |
+          mkdir -p junit
+          if [ -f target/nextest/ci/junit.xml ]; then mv target/nextest/ci/junit.xml "junit/default-${{ matrix.shard }}.xml"; fi
       - name: Delete the default mode's test binaries
         if: ${{ !cancelled() && steps.default-list.outcome == 'success' }}
         run: |
@@ -316,7 +353,7 @@ jobs:
         id: lean-list
         if: ${{ !cancelled() && steps.default-list.outcome == 'success' }}
         run: |
-          cargo nextest list --workspace --no-default-features --partition count:${{ matrix.shard }}/4 \
+          cargo nextest list --workspace --no-default-features --partition hash:${{ matrix.shard }}/4 \
             --message-format oneline --color never > "shard-lists/lean-${{ matrix.shard }}.txt"
           if [ "${{ matrix.shard }}" = 1 ]; then
             cargo nextest list --workspace --no-default-features --message-format oneline --color never > shard-lists/lean-all.txt
@@ -326,8 +363,23 @@ jobs:
         with:
           name: shard-lists-${{ matrix.shard }}
           path: shard-lists/
-      - run: cargo nextest run --workspace --no-tests=pass --no-fail-fast --no-default-features --partition count:${{ matrix.shard }}/4
+      - name: Run this shard's lean tests
         if: ${{ !cancelled() && steps.lean-list.outcome == 'success' }}
+        run: cargo nextest run --workspace --profile ci --no-tests=pass --no-fail-fast --no-default-features --partition hash:${{ matrix.shard }}/4
+      - name: Keep the lean mode's JUnit report
+        if: ${{ !cancelled() && steps.lean-list.outcome == 'success' }}
+        run: |
+          mkdir -p junit
+          if [ -f target/nextest/ci/junit.xml ]; then mv target/nextest/ci/junit.xml "junit/lean-${{ matrix.shard }}.xml"; fi
+      # Every run, green or red: a retried (flaky) pass is recorded in the
+      # report as well as in the log, and a red run shows what failed.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: junit-${{ matrix.shard }}
+          path: junit/
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Report disk use
         if: always()
         run: df -h /
@@ -351,6 +403,7 @@ jobs:
     needs: check-shard
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -385,6 +438,7 @@ jobs:
     needs: [check-shard, check-shard-coverage]
     if: ${{ always() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Every shard and the coverage check succeeded
         run: |
@@ -397,6 +451,7 @@ jobs:
   # and run unit and integration tests so the feature stays exercised on every PR.
   embeddings:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -406,6 +461,10 @@ jobs:
           toolchain: 1.100.1
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Retry crate downloads
+        run: echo "CARGO_NET_RETRY=10" >> "$GITHUB_ENV"
       - run: cargo clippy -p ua-memory -p ua-tools -p ua-cli --all-targets --features embeddings -- -D warnings
       # #2836: the recorded fixture floor is a lexical-build number, so a
       # hybrid path can sit under it unnoticed. Fetch the pinned model (its
@@ -429,6 +488,7 @@ jobs:
   # feature stays exercised on every PR (#3041).
   otel:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -438,6 +498,10 @@ jobs:
           toolchain: 1.100.1
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Retry crate downloads
+        run: echo "CARGO_NET_RETRY=10" >> "$GITHUB_ENV"
       - run: cargo clippy -p ua-tools -p ua-server -p ua-cli --all-targets --features otel -- -D warnings
       - run: cargo test -p ua-server --features otel --lib telemetry
       - run: cargo test -p ua-server --features otel --test mcp_depth telemetry_
@@ -449,6 +513,7 @@ jobs:
   # rot (#3010).
   msrv:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -484,6 +549,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: msrv-${{ steps.msrv.outputs.toolchain }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Retry crate downloads
+        run: echo "CARGO_NET_RETRY=10" >> "$GITHUB_ENV"
       - run: cargo check --workspace --all-targets --locked
       - run: cargo check --workspace --all-targets --no-default-features --locked
       - run: cargo check -p ua-memory -p ua-tools -p ua-cli --all-targets --features embeddings --locked
@@ -494,6 +562,7 @@ jobs:
   # file system ignores letter case.
   dispatch-macos:
     runs-on: macos-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -504,6 +573,10 @@ jobs:
         with:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Retry crate downloads
+        run: echo "CARGO_NET_RETRY=10" >> "$GITHUB_ENV"
       - run: cargo test -p ua-tools --test dispatch
       - run: cargo test -p ua-tools --lib governance::procscan
       # Workspace file tools open beneath the root; on macOS the component

@@ -19,9 +19,12 @@ on:
 permissions:
   contents: read
 
+# As in ci.yml: a push to a pull request cancels that PR's previous run, but
+# a push to main gets a group of its own (`run_id`) and is never cancelled, so
+# back-to-back landings each keep their verification.
 concurrency:
-  group: web-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: web-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
