@@ -137,9 +137,10 @@ CREATE INDEX IF NOT EXISTS idx_approvals_org_status ON approvals(org_id, status,
 ",
 };
 
-/// Refuse an organization `orgs` does not hold or holds as suspended, before anything is read or
-/// written. The `org_exists` trigger fires only on insert, so a gate that
-/// would only update rows (consume or expire a pass) would otherwise pass.
+/// Refuse an organization `orgs` does not hold or holds as suspended,
+/// before anything is read or written. The `org_exists` trigger fires only on
+/// insert, so a gate that would only update rows (consume or expire a pass)
+/// would otherwise pass.
 pub(crate) fn require_org(c: &rusqlite::Connection, org: &str) -> UaResult<()> {
     ua_store::org::require_active_org(c, org, "no approval was changed")
 }

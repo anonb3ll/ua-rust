@@ -159,7 +159,7 @@ BEGIN SELECT RAISE(ABORT, 'session or node belongs to another organization'); EN
 
 // --- organizations --------------------------------------------------------------
 
-/// Refuse an organization `orgs` does not hold or holds as suspended, or holds as suspended,
+/// Refuse an organization `orgs` does not hold or holds as suspended,
 /// before anything is read for a write or written. The `org_exists`
 /// triggers fire only on insert and never read the status, so a write with
 /// nothing to insert (a heartbeat, a session end) would otherwise pass.
