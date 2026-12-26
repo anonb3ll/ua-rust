@@ -18,6 +18,7 @@ pub mod board;
 pub mod code_calls;
 pub mod code_links;
 pub mod code_symbols;
+pub mod code_views;
 pub mod computation;
 pub mod cost_events;
 pub mod db;

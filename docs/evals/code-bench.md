@@ -75,9 +75,9 @@ edges added. The fixture was written for this tool, so read that as a check
 that the floor is not too low rather than as a ranking.
 
 This repository, 10 queries and 59 callers labelled by hand: 1.00 on all four
-metrics. A debug build indexed 659 files and 286,020 calls in 45 s, into a
-110 MB database of which the call tables are about 45 MB. The slowest query
-took 0.12 s. The answers came to 4,340 tokens, the matching lines to 4,258 and
+metrics. The slowest query took 0.12 s. Since the index stores rows by file
+contents (task #3285), a debug build indexes 701 files and 293,303 calls in
+35 s into 70 MB; the build before it took 51 s and 116 MB on the same files. The answers came to 4,340 tokens, the matching lines to 4,258 and
 the matching files to 922,711: an answer costs about what a text search does,
 and also names the calling function.
 

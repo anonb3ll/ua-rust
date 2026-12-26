@@ -475,11 +475,10 @@ async fn qualified_index_v2_qualifies_references_and_increments() {
 
     // Status reads the stored v2 records.
     let status = env.ok("fs_index_status", json!({ "path": "." })).await;
-    assert_eq!(status["index_version"], 2, "{status}");
+    assert_eq!(status["index_version"], 3, "{status}");
     assert_eq!(status["files_indexed"], 5, "{status}");
     assert_eq!(status["symbols_indexed"], first["symbols_indexed"], "{status}");
     assert_eq!(status["references_indexed"], first["references_indexed"], "{status}");
-    assert_eq!(status["files_without_records"], 0, "{status}");
     assert_eq!(status["files_with_truncated_refs"], 0, "{status}");
     assert!(status["latest_indexed_at"].is_string(), "{status}");
     let latest_before = status["latest_indexed_at"].clone();
@@ -520,7 +519,6 @@ async fn qualified_index_v2_qualifies_references_and_increments() {
     assert_eq!(added_file["symbols_indexed"], 1, "{added_file}");
     let status_six = env.ok("fs_index_status", json!({ "path": "." })).await;
     assert_eq!(status_six["files_indexed"], 6, "{status_six}");
-    assert_eq!(status_six["files_without_records"], 0, "{status_six}");
 
     // Changing one file replaces only that file.
     write(&env.ws, "app/inventory.py", format!("{PY_SRC}\ndef added_v2():\n    pass\n"));
@@ -544,7 +542,6 @@ async fn qualified_index_v2_qualifies_references_and_increments() {
     assert_eq!(gone_refs["results"].as_array().unwrap().len(), 0, "{gone_refs}");
     let final_status = env.ok("fs_index_status", json!({ "path": "." })).await;
     assert_eq!(final_status["files_indexed"], 5, "{final_status}");
-    assert_eq!(final_status["files_without_records"], 0, "{final_status}");
 }
 
 #[cfg(feature = "code-intel")]
@@ -814,8 +811,8 @@ async fn call_graph_follows_reindexing() {
     let count = |sql: &'static str| -> i64 {
         env.hub.db().read(|c| Ok(c.query_row(sql, [], |r| r.get(0))?)).unwrap()
     };
-    const OTHER_FILES: &str = "SELECT COUNT(*) FROM code_call_sites WHERE file_id NOT IN \
-         (SELECT id FROM code_call_files WHERE file_path = 'till/src/util.rs')";
+    const OTHER_FILES: &str = "SELECT COUNT(*) FROM code_blob_calls WHERE blob_id NOT IN \
+         (SELECT id FROM code_blobs WHERE repo_path = 'till/src/util.rs')";
     assert_eq!(names(&ask().await).len(), 1);
     let others = count(OTHER_FILES);
 
@@ -830,14 +827,13 @@ async fn call_graph_follows_reindexing() {
     assert_eq!(names(&ask().await).len(), 2);
     assert_eq!(count(OTHER_FILES), others);
 
-    // An index written before calls were stored: the answer admits the gap,
-    // and the next run reads the unchanged files again, once.
+    // An index an older extractor wrote: the answer admits the gap, and the
+    // next run parses the unchanged files again, once, and drops the old rows.
     env.hub
         .db()
         .write(|tx| {
-            for t in ["code_call_sites", "code_import_names", "code_call_files"] {
-                tx.execute(&format!("DELETE FROM {t}"), [])?;
-            }
+            tx.execute("DELETE FROM code_blob_calls", [])?;
+            tx.execute("UPDATE code_blobs SET extractor_version = 0", [])?;
             Ok(())
         })
         .unwrap();
@@ -847,6 +843,7 @@ async fn call_graph_follows_reindexing() {
     let again = env.ok("fs_index_symbols", json!({})).await;
     assert_eq!(again["files_unchanged"], 0, "{again}");
     assert_eq!(names(&ask().await).len(), 2);
+    assert_eq!(count("SELECT COUNT(*) FROM code_blobs WHERE extractor_version = 0"), 0);
     let settled = env.ok("fs_index_symbols", json!({})).await;
     assert_eq!((&settled["files_indexed"], &settled["calls_indexed"]), (&json!(0), &json!(0)), "{settled}");
 
@@ -1126,7 +1123,13 @@ async fn ast_query_reports_partial_parse_and_stops_at_limit() {
 #[tokio::test]
 async fn repo_map_ranks_and_budgets() {
     let env = setup();
-    // No index yet: the map builds one.
+    // It reads the index and never builds it.
+    let unbuilt = env.ok("fs_repo_map", json!({})).await;
+    assert_eq!(unbuilt["degraded_reasons"], json!(["nothing_indexed"]), "{unbuilt}");
+    let status = env.ok("fs_index_status", json!({})).await;
+    assert_eq!((&status["view"], &status["degraded"]), (&Value::Null, &json!(true)), "{status}");
+    assert!(status["note"].as_str().unwrap().contains("fs_index_symbols"), "{status}");
+    env.ok("fs_index_symbols", json!({})).await;
     let map = env.ok("fs_repo_map", json!({})).await;
     let text = map["repo_map"].as_str().unwrap();
     assert!(text.starts_with("# Codebase Map: ."), "{text}");
