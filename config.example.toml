@@ -323,6 +323,13 @@ autonomy_max_cost_cents = 1000.0
 # min_removed = 10
 # max_share = 0.75
 
+# Code index (docs/code-intelligence.md, "Freshness and worktrees"). Seconds
+# between background refreshes of the workspaces and worktrees that
+# fs_index_symbols has already indexed; 0 (default) turns it off. Environment
+# override: UA_CODE_INDEX_REFRESH_SECS.
+# [code_index]
+# refresh_secs = 0
+
 # Operator-only trace export. Requires a build with the optional otel feature.
 # Set collector credentials through UA_TELEMETRY_OTLP_HEADERS.
 [telemetry]

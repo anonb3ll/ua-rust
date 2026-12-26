@@ -21,6 +21,8 @@ mod dash;
 mod devservers;
 mod format;
 #[cfg(feature = "code-intel")]
+mod freshness;
+#[cfg(feature = "code-intel")]
 mod index;
 #[cfg(feature = "code-intel")]
 pub mod lang;
@@ -35,6 +37,8 @@ use crate::registry::Registry;
 
 pub use devservers::scan_dir as scan_dev_servers;
 pub use format::format_render;
+#[cfg(feature = "code-intel")]
+pub use index::{PassSummary, refresh_pass, spawn_refresher};
 
 pub const SCHEMA: SchemaPart = SchemaPart {
     name: "code.v1",

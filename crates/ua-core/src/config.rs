@@ -253,6 +253,8 @@ pub struct Config {
     pub kg: KgConfig,
     /// Fail-safe thresholds for bulk source-replacement operations (`[sync_guard]` table, task #3119).
     pub sync_guard: SyncGuardConfig,
+    /// Code index settings (`[code_index]` table, task #3285).
+    pub code_index: CodeIndexConfig,
 
     /// Operator-owned trace export configuration.
     pub telemetry: TelemetryConfig,
@@ -888,6 +890,15 @@ impl SyncGuardConfig {
     }
 }
 
+/// Code index settings (`[code_index]` table, `docs/code-intelligence.md`).
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CodeIndexConfig {
+    /// Seconds between background refreshes of the checkouts already indexed
+    /// (default `0`: off; a smaller value than 10 counts as 10).
+    pub refresh_secs: u64,
+}
+
 /// One Slack user the Slack routes accept, and the hub identity it acts as.
 /// Slack's `user_name` and display names are never used for identity: only
 /// this exact (`team_id`, `user_id`) pair.
@@ -1175,6 +1186,7 @@ impl Default for Config {
             memory: MemoryConfig::default(),
             kg: KgConfig::default(),
             sync_guard: SyncGuardConfig::default(),
+            code_index: CodeIndexConfig::default(),
             telemetry: TelemetryConfig::default(),
             embed_api_key_value: None,
             kg_extract_api_key_value: None,
@@ -1780,9 +1792,12 @@ impl Config {
                 Env::prefixed("UA_")
                     .filter(|k| {
                         let lower = k.as_str().to_ascii_lowercase();
-                        !lower.starts_with("telemetry_") && !lower.starts_with("sync_guard_")
+                        !lower.starts_with("telemetry_")
+                            && !lower.starts_with("sync_guard_")
+                            && !lower.starts_with("code_index_")
                     })
                     .ignore(&[
+                        "code_index",
                         "config",
                         "mcp_servers",
                         "profile_definitions",
@@ -1798,6 +1813,12 @@ impl Config {
                 Env::prefixed("UA_SYNC_GUARD_")
                     .only(&["min_removed", "max_share"])
                     .map(|k| format!("sync_guard.{}", k.as_str().to_ascii_lowercase()).into()),
+            );
+            // `[code_index]` table override: its one key.
+            fig = fig.merge(
+                Env::prefixed("UA_CODE_INDEX_")
+                    .only(&["refresh_secs"])
+                    .map(|k| format!("code_index.{}", k.as_str().to_ascii_lowercase()).into()),
             );
             // `[memory]` table overrides: map ONLY the five supported keys so
             // unrelated `UA_MEMORY_*` variables (e.g. from a shared Python hub
@@ -2406,6 +2427,17 @@ mod tests {
         assert_eq!(toks.len(), 1);
         assert_eq!(toks[0].0, "beta");
         assert!(!format!("{cfg:?}").contains("t2"), "secrets must not leak through Debug");
+    }
+
+    #[test]
+    fn the_code_index_refresh_is_off_until_set() {
+        assert_eq!(Config::for_home("/data/ua").code_index.refresh_secs, 0);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("c.toml");
+        std::fs::write(&file, "home = \"/data/ua\"\n[code_index]\nrefresh_secs = 300\n").unwrap();
+        assert_eq!(Config::load_inner(Some(&file), false).unwrap().code_index.refresh_secs, 300);
+        std::fs::write(&file, "home = \"/data/ua\"\n[code_index]\nrefresh = 300\n").unwrap();
+        assert!(Config::load_inner(Some(&file), false).is_err(), "a misspelt key is refused");
     }
 
     #[test]

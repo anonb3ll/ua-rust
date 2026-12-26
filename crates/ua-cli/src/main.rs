@@ -950,6 +950,10 @@ async fn run_cmd(
                                 &hub,
                                 ct.clone(),
                             ));
+                            // Keep the indexed checkouts up to date when
+                            // `[code_index] refresh_secs > 0`.
+                            #[cfg(feature = "code-intel")]
+                            background.extend(ua_tools::families::code::spawn_refresher(&hub, ct.clone()));
                             // Periodically publish hashes-only ledger range anchors to the
                             // operator-configured off-box sink when configured. Failures degrade
                             // `system_doctor`'s `ledger_anchor` check without blocking writes.
