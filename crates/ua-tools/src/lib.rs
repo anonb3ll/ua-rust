@@ -535,6 +535,8 @@ pub fn schema_parts() -> Vec<Part> {
     // triggers.
     parts.push(families::code::V4_SCHEMA.into());
     parts.push(families::code::V4_TENANT_PART.into());
+    // Per-grant last-use timestamp on `oauth_grants` (`oauth.v4.grant_last_used_at`, task #3353).
+    parts.push(families::tokens::OAUTH_GRANT_LAST_USED_PART.into());
     parts
 }
 

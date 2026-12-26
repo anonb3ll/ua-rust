@@ -273,37 +273,67 @@ pub struct AccessInfo {
     pub subject_id: Option<String>,
 }
 
+/// Throttle `oauth_grants.last_used_at` writes to at most once per minute per
+/// grant after its initial use so bursty API/MCP traffic does not serialize
+/// SQLite writes.
+const LAST_USED_TOUCH_SECS: i64 = 60;
+
 /// Look up a presented access token: active, unexpired, its grant unrevoked.
+/// Records `oauth_grants.last_used_at` on initial use and at most once per
+/// [`LAST_USED_TOUCH_SECS`] afterwards.
 pub fn lookup_access(state: &AppState, token: &str) -> Option<AccessInfo> {
     if !token.starts_with(ACCESS_PREFIX) {
         return None;
     }
     let hash = digest(token);
-    state
+    let now = ua_core::time::now();
+    let found = state
         .hub
         .db()
         .read(|c| {
             Ok(c.query_row(
-                "SELECT t.subject, t.client_id, t.resource, t.scope, g.org_id, g.subject_id FROM oauth_tokens t \
+                "SELECT t.subject, t.client_id, t.resource, t.scope, g.org_id, g.subject_id, g.family_id, g.last_used_at \
+                 FROM oauth_tokens t \
                  JOIN oauth_grants g ON g.family_id = t.family_id \
                  WHERE t.token_hash = ?1 AND t.kind = 'access' AND t.status = 'active' AND t.expires_at > ?2 \
                  AND g.revoked_at IS NULL",
-                params![hash, ua_core::time::now()],
+                params![hash, now],
                 |r| {
-                    Ok(AccessInfo {
-                        subject: r.get(0)?,
-                        client_id: r.get(1)?,
-                        resource: r.get(2)?,
-                        scope: r.get(3)?,
-                        org_id: r.get(4)?,
-                        subject_id: r.get(5)?,
-                    })
+                    Ok((
+                        AccessInfo {
+                            subject: r.get(0)?,
+                            client_id: r.get(1)?,
+                            resource: r.get(2)?,
+                            scope: r.get(3)?,
+                            org_id: r.get(4)?,
+                            subject_id: r.get(5)?,
+                        },
+                        r.get::<_, String>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                    ))
                 },
             )
             .optional()?)
         })
         .ok()
-        .flatten()
+        .flatten()?;
+    let (info, family_id, last_used_at) = found;
+    let should_touch = match last_used_at.as_deref().and_then(ua_core::time::parse_ts) {
+        None => true,
+        Some(prev) => {
+            ua_core::time::parse_ts(&now).is_some_and(|cur| (cur - prev).as_secs() >= LAST_USED_TOUCH_SECS)
+        }
+    };
+    if should_touch {
+        let _ = state.hub.db().write(|tx| {
+            tx.execute(
+                "UPDATE oauth_grants SET last_used_at = ?2 WHERE family_id = ?1 AND revoked_at IS NULL",
+                params![family_id, now],
+            )?;
+            Ok(())
+        });
+    }
+    Some(info)
 }
 
 /// A new grant family id (shown to operators as the session id).

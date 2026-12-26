@@ -1179,3 +1179,151 @@ async fn revoking_a_grant_takes_its_codes_and_a_code_without_a_live_grant_is_ref
         assert_eq!(count(&format!("SELECT COUNT(*) FROM oauth_tokens WHERE family_id = '{f}'")), 0, "{how}");
     }
 }
+
+/// Task #3353: the React Control Center lists active OAuth sign-ins with
+/// client name, agent label, scope and last use (never token material) and
+/// revokes one grant at a time through `oauth_device_manage`, writing
+/// `agent.oauth.sessions_revoked` and causing the next call with that grant to
+/// fail, while keeping CSRF and non-operator approval gating intact.
+#[tokio::test]
+async fn control_center_lists_and_revokes_single_oauth_grant_and_blocks_next_call() {
+    let mut cfg = config();
+    cfg.agent_tokens = Some("coord-agent:test-coord-agent-token-0123456789abcdef".to_string().into());
+    cfg.profiles.insert("coord-agent".into(), "coordinator".into());
+    let hub = TestHub::new(cfg);
+    birth_remote_agent(&hub);
+
+    let client_id = public_client(&hub).await;
+    let cookie = hub.sign_in("operator").await;
+
+    // Fetch CSRF token from `/api/session`, exactly as the React Control Center does.
+    let sess_resp = hub
+        .send(
+            axum::http::Request::get("/api/session")
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(sess_resp.status(), StatusCode::OK);
+    let sess_body = json_body(sess_resp).await;
+    let csrf = sess_body["csrf_token"].as_str().expect("cookie session has csrf_token").to_string();
+
+    // Mint two separate OAuth sign-ins so we prove one-at-a-time revocation.
+    let code1 = authorize(&hub, &cookie, &client_id, VERIFIER, None).await;
+    let (_, t1) = exchange(&hub, &client_id, &code1, VERIFIER).await;
+    let at1 = t1["access_token"].as_str().unwrap().to_string();
+    let rt1 = t1["refresh_token"].as_str().unwrap().to_string();
+
+    let code2 = authorize(&hub, &cookie, &client_id, VERIFIER, None).await;
+    let (_, t2) = exchange(&hub, &client_id, &code2, VERIFIER).await;
+    let at2 = t2["access_token"].as_str().unwrap().to_string();
+
+    let call_cookie = |args: serde_json::Value, csrf_hdr: Option<&str>| {
+        let mut req = axum::http::Request::post("/api/tools/oauth_device_manage")
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(tok) = csrf_hdr {
+            req = req.header("x-csrf-token", tok);
+        }
+        req.body(axum::body::Body::from(args.to_string())).unwrap()
+    };
+
+    // 1. Initial list: both grants present, last_used_at is null, zero token material.
+    let resp = hub.send(call_cookie(json!({ "action": "list" }), Some(&csrf))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let listed = json_body(resp).await;
+    let listed_raw = listed.to_string();
+    assert_eq!(listed["oauth_enabled"], true, "{listed}");
+    assert_eq!(listed["session_count"], 2, "{listed}");
+    for secret in [
+        at1.as_str(),
+        rt1.as_str(),
+        at2.as_str(),
+        &ua_tools::families::tokens::digest(&at1),
+        &ua_tools::families::tokens::digest(&rt1),
+    ] {
+        assert!(!listed_raw.contains(secret), "token material leaked in list response");
+    }
+    let sessions = listed["sessions"].as_array().unwrap();
+    for s in sessions {
+        assert_eq!(s["identity"], "remote-agent");
+        assert_eq!(s["scope"], "mcp");
+        assert!(s["client_name"].as_str().is_some_and(|n| !n.is_empty()), "{s}");
+        assert!(s["last_used_at"].is_null(), "unused grant must have null last_used_at: {s}");
+    }
+
+    // 2. Use grant 1 on `/mcp` -> stamps `last_used_at` on grant 1 only.
+    assert_eq!(mcp_initialize_status(&hub, &at1).await, StatusCode::OK);
+    let resp = hub.send(call_cookie(json!({ "action": "list" }), Some(&csrf))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let listed_after_use = json_body(resp).await;
+    let sessions = listed_after_use["sessions"].as_array().unwrap();
+    let used_rows: Vec<&serde_json::Value> =
+        sessions.iter().filter(|s| s["last_used_at"].as_str().is_some()).collect();
+    let unused_rows: Vec<&serde_json::Value> =
+        sessions.iter().filter(|s| s["last_used_at"].is_null()).collect();
+    assert_eq!(used_rows.len(), 1, "expected exactly one used grant: {listed_after_use}");
+    assert_eq!(unused_rows.len(), 1, "expected one untouched grant: {listed_after_use}");
+    let fam1 = used_rows[0]["session_id"].as_str().unwrap().to_string();
+    let fam2 = unused_rows[0]["session_id"].as_str().unwrap().to_string();
+
+    // 3. Missing CSRF token on cookie session is refused.
+    let resp = hub.send(call_cookie(json!({ "action": "revoke", "session_id": fam1 }), None)).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(mcp_initialize_status(&hub, &at1).await, StatusCode::OK);
+
+    // 4. Non-operator agent still hits the one-time approval gate (202) and revokes nothing.
+    let agent_req = axum::http::Request::post("/api/tools/oauth_device_manage")
+        .header(header::AUTHORIZATION, "Bearer test-coord-agent-token-0123456789abcdef")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(json!({ "action": "revoke", "session_id": fam1 }).to_string()))
+        .unwrap();
+    let agent_resp = hub.send(agent_req).await;
+    assert_eq!(agent_resp.status(), StatusCode::ACCEPTED);
+    let agent_body = json_body(agent_resp).await;
+    assert!(agent_body["approval_id"].as_i64().is_some(), "{agent_body}");
+    assert_eq!(mcp_initialize_status(&hub, &at1).await, StatusCode::OK);
+
+    // 5. Verified human operator revokes grant 1 via Control Center cookie + CSRF.
+    let rev_resp =
+        hub.send(call_cookie(json!({ "action": "revoke", "session_id": fam1 }), Some(&csrf))).await;
+    assert_eq!(rev_resp.status(), StatusCode::OK);
+    let rev_body = json_body(rev_resp).await;
+    assert_eq!(rev_body["ok"], true, "{rev_body}");
+    assert_eq!(rev_body["revoked_sessions"], 1, "{rev_body}");
+    assert_eq!(rev_body["revoked_tokens"], 2, "{rev_body}");
+
+    // 6. Existing ledger event `agent.oauth.sessions_revoked` was written.
+    let (originator, payload_str): (String, String) = hub
+        .state
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT originator, payload FROM event_log WHERE channel = 'agent.oauth.sessions_revoked' \
+                 ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(originator, "operator");
+    let payload: serde_json::Value = serde_json::from_str(&payload_str).unwrap();
+    assert_eq!(payload["session_id"], fam1, "{payload}");
+    assert_eq!(payload["sessions"], 1, "{payload}");
+
+    // 7. Next call with revoked grant 1 fails (both access token and refresh token).
+    assert_eq!(mcp_initialize_status(&hub, &at1).await, StatusCode::UNAUTHORIZED);
+    let (refresh_status, refresh_err) = refresh(&hub, &client_id, &rt1).await;
+    assert_eq!(refresh_status, 400, "{refresh_err}");
+    assert_eq!(refresh_err["error"], "invalid_grant", "{refresh_err}");
+
+    // 8. Grant 2 remains active and usable.
+    assert_eq!(mcp_initialize_status(&hub, &at2).await, StatusCode::OK);
+    let resp = hub.send(call_cookie(json!({ "action": "list" }), Some(&csrf))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let after = json_body(resp).await;
+    assert_eq!(after["session_count"], 1, "{after}");
+    assert_eq!(after["sessions"][0]["session_id"], fam2, "{after}");
+}

@@ -2,6 +2,7 @@ import { QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createRootRoute, createRoute, createRouter, Link, Outlet, redirect } from "@tanstack/react-router";
 import { ApiError, fetchSession } from "./api";
 import { type LiveState, useLive } from "./live";
+import { OAuthPage } from "./OAuthPage";
 import { parseWorkSearch } from "./tasks";
 import { WorkPage } from "./WorkPage";
 
@@ -51,6 +52,11 @@ function Shell() {
           <li>
             <Link to="/work" className="nav-item" activeProps={{ className: "nav-item-active" }}>
               Work
+            </Link>
+          </li>
+          <li>
+            <Link to="/sign-ins" className="nav-item" activeProps={{ className: "nav-item-active" }}>
+              OAuth sign-ins
             </Link>
           </li>
           {CLASSIC.map(([label, href]) => (
@@ -112,8 +118,14 @@ export const workRoute = createRoute({
   },
 });
 
+export const oauthRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/sign-ins",
+  component: OAuthPage,
+});
+
 export const router = createRouter({
-  routeTree: rootRoute.addChildren([indexRoute, workRoute]),
+  routeTree: rootRoute.addChildren([indexRoute, workRoute, oauthRoute]),
   basepath: "/ui/app",
 });
 
