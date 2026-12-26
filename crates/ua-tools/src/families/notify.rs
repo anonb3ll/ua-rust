@@ -46,7 +46,7 @@ use std::time::Duration;
 
 use base64::Engine;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use schemars::JsonSchema;
 use secrecy::ExposeSecret;
 use serde::Deserialize;
@@ -158,14 +158,9 @@ fn take_basic_auth(url: &mut Url) -> UaResult<Option<String>> {
     Ok(Some(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(pair))))
 }
 
-/// Refuse an organization `orgs` does not hold, before anything is written.
-/// Organizations are never deleted, so the check cannot go stale.
+/// Refuse an organization `orgs` does not hold or holds as suspended, before anything is written.
 fn require_org(c: &Connection, org: &str) -> UaResult<()> {
-    let known = c.query_row("SELECT 1 FROM orgs WHERE id = ?1", [org], |_| Ok(())).optional()?;
-    if known.is_none() {
-        return Err(UaError::invalid(format!("unknown organization {org:?}; no notification was recorded")));
-    }
-    Ok(())
+    ua_store::org::require_active_org(c, org, "no notification was recorded")
 }
 
 /// The webhook that may carry `org`'s notifications. The hub configuration's

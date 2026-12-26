@@ -199,14 +199,7 @@ fn require_binding_operator(
 /// again first in every write transaction: the `org_exists` trigger only
 /// sees inserts, so an unbind would otherwise pass.
 fn require_org(c: &Connection, org: &str) -> UaResult<()> {
-    let known = c.query_row("SELECT 1 FROM orgs WHERE id = ?1", [org], |_| Ok(())).optional()?.is_some();
-    if !known {
-        return Err(UaError::denied(
-            "unknown_organization",
-            format!("unknown organization {org:?}; no binding was changed"),
-        ));
-    }
-    Ok(())
+    ua_store::org::require_active_org(c, org, "no binding was changed")
 }
 
 /// Trim and validate an optional repository default branch name.

@@ -495,18 +495,11 @@ pub(crate) fn task_org(conn: &Connection, id: i64) -> UaResult<Option<String>> {
     Ok(conn.query_row("SELECT org_id FROM tasks WHERE id = ?1", [id], |r| r.get(0)).optional()?)
 }
 
-/// Refuse an organization `orgs` does not hold, before anything is written.
+/// Refuse an organization `orgs` does not hold or holds as suspended, before anything is written.
 /// The `org_exists` triggers fire only on insert, so a write with nothing to
 /// insert (an update, a delete) would otherwise pass.
 pub(crate) fn require_org(c: &Connection, org: &str) -> UaResult<()> {
-    let known = c.query_row("SELECT 1 FROM orgs WHERE id = ?1", [org], |_| Ok(())).optional()?.is_some();
-    if !known {
-        return Err(UaError::denied(
-            "unknown_organization",
-            format!("unknown organization {org:?}; no task was changed"),
-        ));
-    }
-    Ok(())
+    ua_store::org::require_active_org(c, org, "no task was changed")
 }
 
 pub(crate) fn str_field<'a>(row: &'a Map<String, Value>, key: &str) -> Option<&'a str> {

@@ -446,14 +446,9 @@ fn org_of(row: &Map<String, Value>) -> UaResult<&str> {
         .ok_or_else(|| UaError::invalid("routine row is missing a non-empty org_id"))
 }
 
-/// Refuse an organization `orgs` does not hold, before anything is written.
-/// Organizations are never deleted, so the check cannot go stale.
+/// Refuse an organization `orgs` does not hold or holds as suspended, before anything is written.
 fn require_org(c: &Connection, org: &str) -> UaResult<()> {
-    let known = c.query_row("SELECT 1 FROM orgs WHERE id = ?1", [org], |_| Ok(())).optional()?;
-    if known.is_none() {
-        return Err(UaError::invalid(format!("unknown organization {org:?}; no routine was changed")));
-    }
-    Ok(())
+    ua_store::org::require_active_org(c, org, "no routine was changed")
 }
 
 /// Whether `caller` may fire or pause `routine` in `org`: a verified human, or
@@ -1358,13 +1353,17 @@ mod tests {
             m
         };
 
-        for (label, org) in [("missing", None), ("empty", Some("")), ("unknown", Some("no-such-org"))] {
+        for (label, org, code) in [
+            ("missing", None, "invalid_argument"),
+            ("empty", Some(""), "invalid_argument"),
+            ("unknown", Some("no-such-org"), "denied"),
+        ] {
             let routine = base_routine(org);
             let Err(err) = db.write(|tx| create_fire(tx, &routine, &format!("key-{label}"), at, "routines"))
             else {
-                panic!("{label}: expected invalid_argument error");
+                panic!("{label}: expected a {code} error");
             };
-            assert_eq!(err.code(), "invalid_argument", "{label}: unexpected error {err:?}");
+            assert_eq!(err.code(), code, "{label}: unexpected error {err:?}");
         }
 
         // Zero side effects in tasks, routine_runs, or event_log.

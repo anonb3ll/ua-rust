@@ -198,19 +198,7 @@ fn load(c: &Connection, org: &str, id: i64) -> UaResult<Row> {
 /// before anything is written. The `org_exists` trigger fires only on
 /// insert, so a cancel or a resolve would otherwise pass.
 fn require_org(c: &Connection, org: &str) -> UaResult<()> {
-    let status: Option<String> =
-        c.query_row("SELECT status FROM orgs WHERE id = ?1", [org], |r| r.get(0)).optional()?;
-    match status.as_deref() {
-        Some("active") => Ok(()),
-        None => Err(UaError::denied(
-            "unknown_organization",
-            format!("unknown organization {org:?}; no relay draft was changed"),
-        )),
-        Some(_) => Err(UaError::denied(
-            "organization_suspended",
-            format!("organization {org:?} is suspended; no relay draft was changed"),
-        )),
-    }
+    ua_store::org::require_active_org(c, org, "no relay draft was changed")
 }
 
 impl Row {

@@ -192,19 +192,7 @@ const PAYLOAD_OF_M: &str = "COALESCE(m.org_payload, e.payload)";
 /// insert, so a write with nothing to insert (a read mark, an ack) would
 /// otherwise pass.
 pub(super) fn require_org(c: &Connection, org: &str) -> UaResult<()> {
-    let status: Option<String> =
-        c.query_row("SELECT status FROM orgs WHERE id = ?1", [org], |r| r.get(0)).optional()?;
-    match status.as_deref() {
-        Some("active") => Ok(()),
-        None => Err(UaError::denied(
-            "unknown_organization",
-            format!("unknown organization {org:?}; no message was sent or changed"),
-        )),
-        Some(_) => Err(UaError::denied(
-            "organization_suspended",
-            format!("organization {org:?} is suspended; no message was sent or changed"),
-        )),
-    }
+    ua_store::org::require_active_org(c, org, "no message was sent or changed")
 }
 
 const HANDOFF_FIELDS: [&str; 7] =

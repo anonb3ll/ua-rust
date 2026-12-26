@@ -331,15 +331,9 @@ fn append_workflow_event(
     Ok(())
 }
 
-/// Refuse an organization `orgs` does not hold, before anything is written.
+/// Refuse an organization `orgs` does not hold or holds as suspended, before anything is written.
 pub fn require_org(conn: &Connection, org_id: &str) -> UaResult<()> {
-    let known = conn.query_row("SELECT 1 FROM orgs WHERE id = ?1", [org_id], |_| Ok(())).optional()?;
-    if known.is_none() {
-        return Err(UaError::invalid(format!(
-            "unknown organization {org_id:?}; no workflow run was recorded"
-        )));
-    }
-    Ok(())
+    crate::org::require_active_org(conn, org_id, "no workflow run was recorded")
 }
 
 /// Load a workflow run of `org_id` by id; another organization's run answers as

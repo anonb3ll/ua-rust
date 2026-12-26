@@ -118,6 +118,13 @@ fn positive(id: i64, field: &str) -> UaResult<i64> {
     if id > 0 { Ok(id) } else { Err(UaError::invalid(format!("{field} must be a positive integer"))) }
 }
 
+/// [`require_caller_org`] for a write: a suspended organization's is refused
+/// too, on the write's own transaction.
+fn require_active_caller_org(conn: &Connection, ctx: &ToolCtx) -> UaResult<()> {
+    ua_store::org::require_active_org(conn, &ctx.caller.org_id, "no deliverable was changed")?;
+    require_caller_org(conn, ctx)
+}
+
 /// Refuse a caller of an unknown organization, and run the organization
 /// half of the authority check against the caller's organization, which is
 /// the organization of every task it can name (`caller_task`).
@@ -176,7 +183,7 @@ async fn create(ctx: ToolCtx, a: CreateArgs) -> UaResult<Value> {
     ctx.hub
         .db()
         .write_async(move |tx| {
-            require_caller_org(tx, &ctx2)?;
+            require_active_caller_org(tx, &ctx2)?;
             let org = ctx2.caller.org_id.as_str();
             let task = caller_task(tx, &ctx2, task_id)?;
             require_writer(tx, &ctx2, &task, &who, task_id)?;
@@ -202,7 +209,7 @@ async fn revise(ctx: ToolCtx, a: ReviseArgs) -> UaResult<Value> {
         .hub
         .db()
         .write_async(move |tx| {
-            require_caller_org(tx, &ctx2)?;
+            require_active_caller_org(tx, &ctx2)?;
             let d = ua_deliverables::deliverable(tx, &ctx2.caller.org_id, id)?
                 .ok_or_else(|| UaError::not_found(format!("no deliverable with id {id}")))?;
             let org = ctx2.caller.org_id.as_str();

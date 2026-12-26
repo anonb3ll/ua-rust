@@ -347,11 +347,7 @@ struct Stored {
 }
 
 fn require_org(tx: &WriteTx<'_>, org: &str) -> UaResult<()> {
-    let known = tx.query_row("SELECT 1 FROM orgs WHERE id = ?1", [org], |_| Ok(())).optional()?.is_some();
-    if !known {
-        return Err(UaError::invalid(format!("unknown organization {org:?}; no canvas was changed")));
-    }
-    Ok(())
+    ua_store::org::require_active_org(tx, org, "no canvas was changed")
 }
 
 /// Store `text` as `board`'s scene inside `tx`: check the precondition, cap

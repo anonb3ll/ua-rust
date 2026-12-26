@@ -143,6 +143,40 @@ pub fn org_status(conn: &Connection, org_id: &str) -> UaResult<Option<String>> {
     Ok(conn.query_row("SELECT status FROM orgs WHERE id = ?1", [org_id], |r| r.get(0)).optional()?)
 }
 
+/// Refuse an organization that may not be written to now: one `orgs` does not
+/// hold (`unknown_organization`) or holds as suspended
+/// (`organization_suspended`). `unchanged` ends the message ("no plan was
+/// changed"). The one check every tenant write makes, on the write's own
+/// transaction: the registry's entry check read the status before the
+/// handler ran, so only this read sees a suspension that committed since.
+///
+/// A read uses [`require_known_org`]: a suspended organization's owners and
+/// auditors still read it (`docs/organization.md` §4).
+pub fn require_active_org(conn: &Connection, org_id: &str, unchanged: &str) -> UaResult<()> {
+    match org_status(conn, org_id)?.as_deref() {
+        Some("active") => Ok(()),
+        None => Err(unknown_org(org_id, unchanged)),
+        Some(_) => Err(UaError::denied(
+            "organization_suspended",
+            format!("organization {org_id:?} is suspended; {unchanged}"),
+        )),
+    }
+}
+
+/// Refuse an organization `orgs` does not hold, active or suspended alike:
+/// the check of a read that a suspended organization's owners and auditors
+/// may still make.
+pub fn require_known_org(conn: &Connection, org_id: &str, unchanged: &str) -> UaResult<()> {
+    match org_status(conn, org_id)? {
+        Some(_) => Ok(()),
+        None => Err(unknown_org(org_id, unchanged)),
+    }
+}
+
+fn unknown_org(org_id: &str, unchanged: &str) -> UaError {
+    UaError::denied("unknown_organization", format!("unknown organization {org_id:?}; {unchanged}"))
+}
+
 /// The ids of organization `org_id`'s live dispatch runs (`claimed`,
 /// `launched` or `running`, no termination recorded), oldest first: what an
 /// organization suspension stops (slice M7 of `docs/identity-migration.md`).

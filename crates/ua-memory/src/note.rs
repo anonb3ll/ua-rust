@@ -840,19 +840,7 @@ pub(crate) fn stamp_versions(conn: &Connection, org: &str, id: &str, since: i64,
 /// update, a soft delete) or a suspended organization's insert would
 /// otherwise pass.
 pub(crate) fn require_org(conn: &Connection, org: &str) -> UaResult<()> {
-    let status: Option<String> =
-        conn.query_row("SELECT status FROM orgs WHERE id = ?1", [org], |r| r.get(0)).optional()?;
-    match status.as_deref() {
-        Some("active") => Ok(()),
-        None => Err(UaError::denied(
-            "unknown_organization",
-            format!("unknown organization {org:?}; no memory note was changed"),
-        )),
-        Some(_) => Err(UaError::denied(
-            "organization_suspended",
-            format!("organization {org:?} is suspended; no memory note was changed"),
-        )),
-    }
+    ua_store::org::require_active_org(conn, org, "no memory note was changed")
 }
 
 // ── ledger ─────────────────────────────────────────────────────────────────

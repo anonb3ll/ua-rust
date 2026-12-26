@@ -217,18 +217,11 @@ fn new_plan_id() -> String {
     hex::encode(h.finalize())[..12].to_string()
 }
 
-/// Refuse an organization `orgs` does not hold, before anything is written.
+/// Refuse an organization `orgs` does not hold or holds as suspended, before anything is written.
 /// The `org_exists` triggers fire only on insert, so a write with nothing to
 /// insert (an update, a delete) would otherwise pass.
 fn require_org(c: &Connection, org: &str) -> UaResult<()> {
-    let known = c.query_row("SELECT 1 FROM orgs WHERE id = ?1", [org], |_| Ok(())).optional()?.is_some();
-    if !known {
-        return Err(UaError::denied(
-            "unknown_organization",
-            format!("unknown organization {org:?}; no plan was changed"),
-        ));
-    }
-    Ok(())
+    ua_store::org::require_active_org(c, org, "no plan was changed")
 }
 
 /// Free text (a title, reason, or label) for families whose events are still

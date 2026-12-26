@@ -192,14 +192,7 @@ fn record(tx: &mut WriteTx<'_>, org: &str, kind: &str, mut payload: Value, by: &
 /// and again first in its write transaction: the `org_exists` triggers only
 /// see inserts, so an update alone would otherwise pass.
 fn require_org(c: &Connection, org: &str) -> UaResult<()> {
-    let known = c.query_row("SELECT 1 FROM orgs WHERE id = ?1", [org], |_| Ok(())).optional()?.is_some();
-    if !known {
-        return Err(UaError::denied(
-            "unknown_organization",
-            format!("unknown organization {org:?}; the harness config was not changed"),
-        ));
-    }
-    Ok(())
+    ua_store::org::require_active_org(c, org, "the harness config was not changed")
 }
 
 fn state_changed() -> UaError {

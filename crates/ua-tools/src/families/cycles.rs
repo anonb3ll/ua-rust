@@ -250,18 +250,11 @@ fn new_cycle_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
 }
 
-/// Refuse an organization `orgs` does not hold, before anything is written.
+/// Refuse an organization `orgs` does not hold or holds as suspended, before anything is written.
 /// The `org_exists` triggers fire only on insert, so a write with nothing to
 /// insert (a transition's update, a kill) would otherwise pass.
 fn require_org(c: &Connection, org: &str) -> UaResult<()> {
-    let known = c.query_row("SELECT 1 FROM orgs WHERE id = ?1", [org], |_| Ok(())).optional()?.is_some();
-    if !known {
-        return Err(UaError::denied(
-            "unknown_organization",
-            format!("unknown organization {org:?}; no autonomous cycle was changed"),
-        ));
-    }
-    Ok(())
+    ua_store::org::require_active_org(c, org, "no autonomous cycle was changed")
 }
 
 /// The cycle `id` of `org`. Another organization's cycle answers exactly as
