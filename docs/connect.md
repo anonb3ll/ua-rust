@@ -79,16 +79,28 @@ real Streamable HTTP `/mcp` session through `ua-ingress` (`policy::CONNECT_CHECK
 pinned to the target hub origin, zero redirects, refusing cleartext bearer
 tokens to non-loopback hosts):
 
-- **Operator-controlled credentials only:** `--check` reads the bearer token
-  strictly from the operator's `--token-env` (default `UA_TOKEN`) or
-  `--token-file`. It never reads an environment variable named by the config
-  file; if the file references a different variable (for example `${OTHER_TOKEN}`),
-  `--check` fails before making any network request until you explicitly pass
-  `--token-env OTHER_TOKEN` (or `--token-file`).
+- **Operator-controlled credentials only:** For `--auth token` entries,
+  `--check` reads the bearer token strictly from the operator's `--token-env`
+  (default `UA_TOKEN`) or `--token-file`. It never reads an environment
+  variable named by the config file; if the file references a different
+  variable (for example `${OTHER_TOKEN}`), `--check` fails before making any
+  network request until you explicitly pass `--token-env OTHER_TOKEN` (or
+  `--token-file`).
+- **OAuth discovery check (`--auth oauth`):** When a harness entry has no
+  static bearer header and neither `--token-file` nor `--token-env` is passed
+  explicitly, `--check` ignores ambient `$UA_TOKEN` and verifies OAuth
+  readiness instead: `/mcp` must answer HTTP `401` with an RFC 9728
+  `WWW-Authenticate` `resource_metadata` URL on the same origin, the protected
+  resource metadata must advertise a same-origin authorization server, and its
+  RFC 8414 metadata must return HTTP `200` with `issuer`,
+  `authorization_endpoint`, `token_endpoint`, and PKCE `S256`. The live MCP
+  handshake and ledger check run after interactive OAuth sign-in in the harness
+  (or pass `--token-file` / `--token-env` with an OAuth access token to run the
+  full four-step probe directly).
 - **Project-scope origin confirmation:** Under `--scope project`, `--check`
-  refuses to send a bearer token to a non-loopback origin from a repository
-  config file unless you confirm that origin with `--url`, and refuses if
-  `--url` has a different origin than the project file.
+  refuses to probe a non-loopback origin from a repository config file unless
+  you confirm that origin with `--url`, and refuses if `--url` has a different
+  origin than the project file.
 
 The live probe verifies four steps:
 
