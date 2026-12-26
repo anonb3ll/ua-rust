@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use ua_core::names::{self, NameKind};
-use ua_core::{UaError, UaResult};
+use ua_core::{Caller, UaError, UaResult};
 use ua_store::{Procedure, SchemaPart, WriteTx};
 
 use super::plans::{emit_for_org, parse_params, row_map, write_identity};
@@ -543,12 +543,25 @@ fn case_variants(c: &Connection, org: &str, label: &str) -> UaResult<Vec<String>
         .collect::<Result<_, _>>()?)
 }
 
-/// Every door to this (`delegate`, `delegation_manage` create, `handoff`)
-/// passes `delegate`'s profile entry, policy rules and approval gate in the
-/// registry first, on the arguments of a `delegate` call (see
-/// `crate::routes`), so nothing here gates again.
-fn create(ctx: &ToolCtx, a: DelegateArgs) -> UaResult<Value> {
-    if ua_org::authz::ordinary_person(&ctx.caller) {
+struct ValidatedCreate {
+    task_spec: String,
+    from_agent: String,
+    to_agent: String,
+    callback: String,
+    priority: String,
+    deadline: Option<String>,
+    idem: Option<String>,
+    project: Option<String>,
+    warnings: Vec<String>,
+}
+
+/// Pure caller, argument and Delegation Spec Standard checks for delegation
+/// creation. Runs as `delegate`'s `pre_gate` (covering `delegate`,
+/// `delegation_manage` create, `handoff` and `POST /api/approvals/request`) so
+/// a malformed delegation fails before any human approval is parked, and again
+/// at the start of [`create`] for direct callers.
+fn validate_create(caller: &Caller, a: &DelegateArgs) -> UaResult<ValidatedCreate> {
+    if ua_org::authz::ordinary_person(caller) {
         return Err(UaError::denied(
             "agent_identity_required",
             "organization members cannot file agent delegations",
@@ -564,7 +577,7 @@ fn create(ctx: &ToolCtx, a: DelegateArgs) -> UaResult<Value> {
     let from_agent = names::legacy_name_ok(
         NameKind::Agent,
         "from_agent",
-        &write_identity(&ctx.caller, a.from_agent.as_deref())?,
+        &write_identity(caller, a.from_agent.as_deref())?,
     )?;
     let to_agent = names::legacy_name_ok(NameKind::Agent, "to_agent", &a.to_agent)?;
     for (field, label) in [("from_agent", &from_agent), ("to_agent", &to_agent)] {
@@ -577,20 +590,20 @@ fn create(ctx: &ToolCtx, a: DelegateArgs) -> UaResult<Value> {
             ));
         }
     }
-    if from_agent == to_agent {
+    if from_agent.eq_ignore_ascii_case(&to_agent) {
         return Err(UaError::invalid("from_agent and to_agent must differ: you cannot delegate to yourself"));
     }
-    let callback = a.callback.unwrap_or_else(|| "notify".into());
+    let callback = a.callback.clone().unwrap_or_else(|| "notify".into());
     if !CALLBACKS.contains(&callback.as_str()) {
         return Err(UaError::invalid(format!("callback must be one of {CALLBACKS:?}")));
     }
-    let priority = a.priority.unwrap_or_else(|| "med".into());
+    let priority = a.priority.clone().unwrap_or_else(|| "med".into());
     if !PRIORITIES.contains(&priority.as_str()) {
         return Err(UaError::invalid(format!("priority must be one of {PRIORITIES:?}")));
     }
     let deadline = validate_deadline(a.deadline.as_deref())?;
     let idem = a.idempotency_key.as_deref().map(validate_idempotency_key).transpose()?;
-    let project = a.project.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
+    let project = a.project.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(str::to_string);
 
     // The spec standard runs before any approval: there is no point queueing a
     // human decision on a malformed delegation.
@@ -602,6 +615,42 @@ fn create(ctx: &ToolCtx, a: DelegateArgs) -> UaResult<Value> {
             check.errors.join("\n  - ")
         )));
     }
+
+    Ok(ValidatedCreate {
+        task_spec,
+        from_agent,
+        to_agent,
+        callback,
+        priority,
+        deadline,
+        idem,
+        project,
+        warnings: check.warnings,
+    })
+}
+
+fn pre_gate_create(caller: &Caller, raw: &Value) -> UaResult<()> {
+    let raw = if raw.is_null() { json!({}) } else { raw.clone() };
+    let args: DelegateArgs = serde_json::from_value(raw).map_err(|e| UaError::invalid(e.to_string()))?;
+    validate_create(caller, &args).map(drop)
+}
+
+/// Every door to this (`delegate`, `delegation_manage` create, `handoff`)
+/// passes `delegate`'s profile entry, policy rules, `pre_gate` validation and
+/// approval gate in the registry first, on the arguments of a `delegate` call
+/// (see `crate::routes`), so nothing here gates again.
+fn create(ctx: &ToolCtx, a: DelegateArgs) -> UaResult<Value> {
+    let ValidatedCreate {
+        task_spec,
+        from_agent,
+        to_agent,
+        callback,
+        priority,
+        deadline,
+        idem,
+        project,
+        warnings,
+    } = validate_create(&ctx.caller, &a)?;
 
     // The receipt digest is over the target's registered spelling, so a
     // retry that spells `to_agent` in other letter cases is the same request
@@ -660,7 +709,6 @@ fn create(ctx: &ToolCtx, a: DelegateArgs) -> UaResult<Value> {
     }
 
     let caller = ctx.caller.clone();
-    let warnings: Vec<String> = check.warnings.clone();
     ctx.hub.db().write(|tx| {
         if let Some(k) = rkeys.as_ref()
             && let Some(done) = lookup(tx, &org, k)?
@@ -1375,7 +1423,8 @@ pub fn register(r: &mut Registry) {
             |ctx: ToolCtx, a: DelegateArgs| blocking(move || create(&ctx, a)),
         )
         .family("delegation")
-        .idempotency_arg("idempotency_key"),
+        .idempotency_arg("idempotency_key")
+        .pre_gate(pre_gate_create),
     );
     r.add(
         tool(

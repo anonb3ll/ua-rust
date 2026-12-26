@@ -591,3 +591,85 @@ async fn manage_actions_and_aliases() {
         assert!(reg.get(name).is_some(), "{name} is not registered");
     }
 }
+
+#[tokio::test]
+async fn gated_delegate_fails_business_checks_before_parking_approval() {
+    let hub = hub_with(|c| c.approval_tools = vec!["delegate".into(), "task_add".into()]);
+    let (reg, from) = (builtin_registry(), agent("lead-1"));
+    let count_approvals = || -> i64 {
+        hub.db().read(|c| Ok(c.query_row("SELECT COUNT(*) FROM approvals", [], |r| r.get(0))?)).unwrap()
+    };
+
+    // Repro from #3339: a spec missing Scope and TDD must fail invalid_argument
+    // without parking an approval row, across every door to `delegate`.
+    let bad_spec = "### Objective\nDo something.\n### Definition of Done\n- Observable result.\n### Boundaries\n- Stay in scope.\n";
+    let bad_args = json!({ "task_spec": bad_spec, "to_agent": "builder-1" });
+
+    for (tool, args) in [
+        ("delegate", bad_args.clone()),
+        ("delegation_manage", json!({ "action": "create", "params": bad_args.clone() })),
+        ("handoff", bad_args.clone()),
+        ("coordination_manage", json!({ "action": "handoff", "params": bad_args.clone() })),
+    ] {
+        let err = reg.call(&hub, &from, tool, args).await.unwrap_err();
+        assert_eq!(err.code(), "invalid_argument", "{tool}: expected invalid_argument, got {err:?}");
+        assert!(
+            err.to_string().contains("Delegation Spec Standard"),
+            "{tool}: expected spec-standard error, got {err}"
+        );
+    }
+    // Other business checks (self-delegation, bad priority, unknown field) also
+    // fail before parking an approval.
+    let self_err = reg
+        .call(&hub, &from, "delegate", json!({ "task_spec": SPEC, "to_agent": "LEAD-1" }))
+        .await
+        .unwrap_err();
+    assert_eq!(self_err.code(), "invalid_argument", "self-delegation: {self_err:?}");
+
+    let prio_err = reg
+        .call(
+            &hub,
+            &from,
+            "delegate",
+            json!({ "task_spec": SPEC, "to_agent": "builder-1", "priority": "urgent" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(prio_err.code(), "invalid_argument", "bad priority: {prio_err:?}");
+
+    // Unknown field on `handoff` is caught by `check_args` before parking.
+    let extra_handoff = reg
+        .call(&hub, &from, "handoff", json!({ "task_spec": SPEC, "to_agent": "builder-1", "bogus": 1 }))
+        .await
+        .unwrap_err();
+    assert_eq!(extra_handoff.code(), "invalid_argument", "extra handoff field: {extra_handoff:?}");
+
+    // Any other registry-gated tool with malformed arguments also fails
+    // `check_args` before parking an approval.
+    let bad_task = reg.call(&hub, &from, "task_add", json!({ "bogus_field": 1 })).await.unwrap_err();
+    assert_eq!(bad_task.code(), "invalid_argument", "malformed gated task_add: {bad_task:?}");
+
+    // Ahead-of-time approval requests reject malformed delegations too.
+    let req_err = reg.approval_request(&hub, &from, "delegate", bad_args).await.unwrap_err();
+    assert_eq!(req_err.code(), "invalid_argument", "approval_request bad spec: {req_err:?}");
+
+    assert_eq!(count_approvals(), 0, "no failing call may park an approval row");
+
+    // Positive control: a valid gated delegation still parks exactly one
+    // approval and succeeds after human approval + retry.
+    let valid_args = json!({ "task_spec": SPEC, "to_agent": "builder-1" });
+    let parked = reg.call(&hub, &from, "delegate", valid_args.clone()).await.unwrap_err();
+    let approval_id = match parked {
+        ua_core::UaError::ApprovalRequired { approval_id, ref tool } => {
+            assert_eq!(tool, "delegate");
+            approval_id
+        }
+        other => panic!("expected ApprovalRequired for valid gated delegate, got {other:?}"),
+    };
+    assert_eq!(count_approvals(), 1);
+    reg.call(&hub, &human(), "approval_resolve", json!({ "id": approval_id, "decision": "approve" }))
+        .await
+        .unwrap();
+    let out = reg.call(&hub, &from, "delegate", valid_args).await.unwrap();
+    assert!(out["delegation_id"].as_i64().is_some(), "{out}");
+}
