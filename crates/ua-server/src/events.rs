@@ -955,7 +955,9 @@ mod tests {
         const BURST: usize = 40;
         for _ in 0..BURST {
             append(&state, "agent.config.revision");
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            // Yield so the consumer ingests events while the coalesce window is open,
+            // without sleeping on wall-clock timers that stretch under CI load.
+            tokio::task::yield_now().await;
         }
         replace_policy(&path, DENY_STREAM);
         append(&state, "agent.config.revision");
