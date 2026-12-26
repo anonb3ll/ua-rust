@@ -194,16 +194,23 @@ async fn org_settings_update_requires_human_operator_approval_and_records_ledger
     assert_eq!(agent_err.reason_code(), Some("authority_required"), "{agent_err:?}");
 
     // 2. Caller cannot target another organization via `org_id` (deny_unknown_fields).
-    let unknown_args = json!({ "allow_remote_embedder": true, "org_id": "other" });
-    let unknown_parked = reg.call(&hub, &who, "org_settings_update", unknown_args.clone()).await.unwrap_err();
-    let UaError::ApprovalRequired { approval_id: unknown_id, .. } = unknown_parked else {
-        panic!("expected ApprovalRequired, got {unknown_parked:?}");
-    };
-    reg.call(&hub, &human("lead"), "approval_resolve", json!({ "id": unknown_id, "decision": "approve" }))
-        .await
+    // Malformed arguments fail before an approval is parked (#3339).
+    let pending_before: i64 = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM approvals WHERE status = 'pending'", [], |r| r.get(0))?)
+        })
         .unwrap();
+    let unknown_args = json!({ "allow_remote_embedder": true, "org_id": "other" });
     let unknown_err = reg.call(&hub, &who, "org_settings_update", unknown_args).await.unwrap_err();
     assert_eq!(unknown_err.code(), "invalid_argument");
+    let pending_after: i64 = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM approvals WHERE status = 'pending'", [], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(pending_after, pending_before, "malformed gated call must not park an approval");
 
     // 3. Verified human operator call is always gated: parks until a second human approves.
     let parked = reg
