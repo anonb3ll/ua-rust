@@ -50,13 +50,17 @@ fn names(v: &Value, key: &str) -> BTreeSet<String> {
     v[key].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap().to_string()).collect()
 }
 
+/// Trigger or index names, without those of the older code index tables:
+/// `code.v4.views` drops these with their triggers and indexes.
 fn schema_names(c: &rusqlite::Connection, kind: &str) -> BTreeSet<String> {
-    c.prepare("SELECT name FROM sqlite_master WHERE type = ?1 AND name NOT LIKE 'sqlite_%'")
+    c.prepare("SELECT name, tbl_name FROM sqlite_master WHERE type = ?1 AND name NOT LIKE 'sqlite_%'")
         .unwrap()
-        .query_map([kind], |r| r.get(0))
+        .query_map([kind], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))
         .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap()
+        .map(Result::unwrap)
+        .filter(|(_, table)| !ua_store::code_views::REPLACED_TABLES.contains(&table.as_str()))
+        .map(|(name, _)| name)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
