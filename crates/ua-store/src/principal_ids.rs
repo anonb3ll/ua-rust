@@ -187,6 +187,15 @@ pub fn drop_grant_codes(c: &Connection, family_id: &str) -> UaResult<usize> {
     Ok(c.execute("DELETE FROM oauth_codes WHERE family_id = ?1", params![family_id])?)
 }
 
+/// Record when an unrevoked OAuth grant was last used (`oauth_grants.last_used_at`).
+pub fn touch_oauth_grant_last_used(c: &Connection, family_id: &str, now: &str) -> UaResult<()> {
+    c.execute(
+        "UPDATE oauth_grants SET last_used_at = ?2 WHERE family_id = ?1 AND revoked_at IS NULL",
+        params![family_id, now],
+    )?;
+    Ok(())
+}
+
 /// Record note `id`'s author agent id (`memory.author_id`, writer-passed,
 /// slice I5b) in organization `org`. Called by `ua-memory`'s save, in the
 /// transaction that inserted the note, only when the caller writes the note

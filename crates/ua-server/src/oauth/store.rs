@@ -332,13 +332,10 @@ pub fn touch_grant_last_used(state: &AppState, family_id: &str, last_used_at: Op
         }
     };
     if should_touch {
-        let _ = state.hub.db().write(|tx| {
-            tx.execute(
-                "UPDATE oauth_grants SET last_used_at = ?2 WHERE family_id = ?1 AND revoked_at IS NULL",
-                params![family_id, now],
-            )?;
-            Ok(())
-        });
+        let _ = state
+            .hub
+            .db()
+            .write(|tx| ua_store::principal_ids::touch_oauth_grant_last_used(tx, family_id, &now));
     }
 }
 
