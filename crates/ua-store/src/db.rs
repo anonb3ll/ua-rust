@@ -235,12 +235,39 @@ fn check_fence<P: Into<Part> + Copy>(
     Ok(unknown)
 }
 
+/// Upper bound in bytes SQLite trims a reset WAL file back down to on the
+/// writer connection (`PRAGMA journal_size_limit`). Twice the ~16 MiB
+/// `wal_autocheckpoint` target and half the 64 MiB doctor threshold so normal
+/// checkpoint cycles do not repeatedly truncate while a one-off long reader
+/// spike cannot leave the `-wal` file permanently oversized.
+pub const WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 32 * 1024 * 1024;
+
+/// Outcome of a non-blocking `PRAGMA wal_checkpoint(PASSIVE)` probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalCheckpointInfo {
+    /// True when a reader or writer kept some WAL frames from being checkpointed.
+    pub busy: bool,
+    /// Total frames currently in the WAL file.
+    pub log_frames: i64,
+    /// Frames copied back into the main database file.
+    pub checkpointed_frames: i64,
+}
+
+impl WalCheckpointInfo {
+    /// Frames in the WAL not yet checkpointed into the main database file.
+    pub fn uncheckpointed_frames(self) -> i64 {
+        (self.log_frames - self.checkpointed_frames).max(0)
+    }
+}
+
 fn configure(conn: &Connection) -> rusqlite::Result<()> {
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
     // Writer-only page cache budget: 16 MiB on the single writer connection
-    // (readers keep SQLite's 2 MiB default; no mmap), plus a 16 MiB WAL
+    // (readers keep SQLite's 2 MiB default; no mmap), a 16 MiB WAL
     // autocheckpoint threshold (4,000 x 4 KiB pages) so multi-index batched
-    // writes do not thrash the cache or checkpoint mid-burst.
+    // writes do not thrash the cache or checkpoint mid-burst, and a 32 MiB
+    // journal_size_limit so a WAL reset truncates away any past reader-pinned
+    // high-water mark.
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
@@ -248,7 +275,8 @@ fn configure(conn: &Connection) -> rusqlite::Result<()> {
          PRAGMA temp_store = MEMORY;
          PRAGMA cache_size = -16384;
          PRAGMA wal_autocheckpoint = 4000;",
-    )
+    )?;
+    conn.pragma_update(None, "journal_size_limit", WAL_JOURNAL_SIZE_LIMIT_BYTES)
 }
 
 impl Db {
@@ -528,6 +556,29 @@ impl Db {
         let (busy, log, done): (i64, i64, i64) =
             conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok((busy != 0, log, done))
+    }
+
+    /// Run a non-blocking passive WAL checkpoint (`PRAGMA wal_checkpoint(PASSIVE)`)
+    /// on the writer connection to report WAL log vs checkpointed frame counts.
+    /// Never blocks readers or waits for another writer; returns `None` for
+    /// in-memory databases, non-WAL mode, or when the writer lock is currently
+    /// busy.
+    pub fn wal_checkpoint_passive_try(&self) -> Option<WalCheckpointInfo> {
+        self.inner.path.as_ref()?;
+        let conn = self.inner.writer.try_lock().ok()?;
+        let (busy, log, done): (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .ok()?;
+        if log < 0 || done < 0 {
+            return None;
+        }
+        Some(WalCheckpointInfo { busy: busy != 0, log_frames: log, checkpointed_frames: done })
+    }
+
+    /// Async wrapper around [`Db::wal_checkpoint_passive_try`].
+    pub async fn wal_checkpoint_passive_try_async(&self) -> Option<WalCheckpointInfo> {
+        let db = self.clone();
+        tokio::task::spawn_blocking(move || db.wal_checkpoint_passive_try()).await.ok().flatten()
     }
 
     /// Async wrapper around [`Db::write`] for use from tokio tasks.
@@ -1024,6 +1075,86 @@ mod tests {
         // In memory there is nothing to checkpoint.
         let mem = Db::open_in_memory(&[PART]).unwrap();
         assert_eq!(mem.checkpoint_truncate().unwrap(), (false, 0, 0));
+    }
+
+    #[test]
+    fn journal_size_limit_is_configured_and_truncates_wal_after_reader_releases() {
+        let (dir, db) = file_db();
+        let configured_limit: i64 = {
+            let conn = db.inner.writer.lock().unwrap();
+            conn.query_row("PRAGMA journal_size_limit", [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(configured_limit, WAL_JOURNAL_SIZE_LIMIT_BYTES);
+
+        // Lower the limit and autocheckpoint threshold on the writer so the
+        // grow-past-limit -> release-reader -> shrink-on-reset cycle stays fast.
+        const TEST_LIMIT: u64 = 64 * 1024;
+        {
+            let conn = db.inner.writer.lock().unwrap();
+            conn.pragma_update(None, "journal_size_limit", TEST_LIMIT as i64).unwrap();
+            conn.pragma_update(None, "wal_autocheckpoint", 8i64).unwrap();
+        }
+        let wal = dir.path().join("hub.db-wal");
+        let payload = "x".repeat(3000);
+
+        // Seed one row so the reader's snapshot pins a non-empty WAL.
+        db.write(|tx| {
+            tx.execute("INSERT INTO t (v) VALUES (?1)", [&payload])?;
+            Ok(())
+        })
+        .unwrap();
+
+        // Hold a read transaction open on a reader connection so autocheckpoint
+        // cannot reset the WAL while writes push it past TEST_LIMIT.
+        let (reader_ready_tx, reader_ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let reader_db = db.clone();
+        let reader = std::thread::spawn(move || {
+            reader_db
+                .read(|c| {
+                    c.execute_batch("BEGIN DEFERRED;")?;
+                    let _: i64 = c.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))?;
+                    reader_ready_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    c.execute_batch("COMMIT;")?;
+                    Ok(())
+                })
+                .unwrap();
+        });
+        reader_ready_rx.recv().unwrap();
+
+        for _ in 0..80 {
+            db.write(|tx| {
+                tx.execute("INSERT INTO t (v) VALUES (?1)", [&payload])?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let peak_len = std::fs::metadata(&wal).unwrap().len();
+        assert!(peak_len > TEST_LIMIT, "expected WAL to exceed test limit {TEST_LIMIT}, got {peak_len}");
+
+        // Release the read transaction and write again so SQLite checkpoints
+        // and resets the WAL, truncating the file back under TEST_LIMIT.
+        release_tx.send(()).unwrap();
+        reader.join().unwrap();
+
+        for _ in 0..20 {
+            db.write(|tx| {
+                tx.execute("INSERT INTO t (v) VALUES (?1)", [&payload])?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let shrunk_len = std::fs::metadata(&wal).unwrap().len();
+        assert!(
+            shrunk_len <= TEST_LIMIT,
+            "expected WAL to truncate back to <= {TEST_LIMIT} after reader release, got {shrunk_len} (peak {peak_len})"
+        );
+
+        // Passive checkpoint probe works on file DBs and returns None in memory.
+        assert!(db.wal_checkpoint_passive_try().is_some());
+        let mem = Db::open_in_memory(&[PART]).unwrap();
+        assert!(mem.wal_checkpoint_passive_try().is_none());
     }
 
     #[test]
