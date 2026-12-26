@@ -538,3 +538,90 @@ async fn non_default_org_owner_and_admin_manage_their_own_registry_without_touch
     assert_eq!(b_after["service_identities"], json!(["bridge-b"]));
     assert!(def_events_before >= 0);
 }
+
+#[tokio::test]
+async fn retired_agent_without_seat_gives_no_finding_while_active_one_still_does() {
+    let mut cfg = Config::for_home(std::env::temp_dir());
+    cfg.human_identities = vec!["operator".into()];
+    cfg.lifecycle_operators = Some(vec!["operator".into()]);
+    let hub = Hub::in_memory(cfg).unwrap();
+    let reg = builtin_registry();
+    let who = human("operator");
+
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO agents (label, org_id, kind, created_at, updated_at, agent_id) VALUES \
+                 ('retired-worker', 'default', 'agent', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', '01JTEST0000000000000000001'), \
+                 ('active-worker',  'default', 'agent', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', '01JTEST0000000000000000002')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Before retirement, both unseated agents produce findings and doctor is MISCONFIGURED.
+    let before = reg.call(&hub, &who, "org_registry_read", json!({})).await.unwrap();
+    let before_ids: Vec<&str> =
+        before["findings"].as_array().unwrap().iter().map(|f| f["identity"].as_str().unwrap()).collect();
+    assert_eq!(before_ids, vec!["active-worker", "retired-worker"]);
+    let doc_before = reg.call(&hub, &who, "system_doctor", json!({})).await.unwrap();
+    assert_eq!(status(&doc_before, "org_registry"), "MISCONFIGURED");
+
+    // Retiring `retired-worker` clears its finding while `active-worker` stays flagged.
+    reg.call(
+        &hub,
+        &who,
+        "coordination_manage",
+        json!({ "action": "agent_retire", "params": { "agent": "retired-worker", "reason": "retired from roster" } }),
+    )
+    .await
+    .unwrap();
+    let after_retire = reg.call(&hub, &who, "org_registry_read", json!({})).await.unwrap();
+    let after_retire_ids: Vec<&str> = after_retire["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["identity"].as_str().unwrap())
+        .collect();
+    assert_eq!(after_retire_ids, vec!["active-worker"]);
+
+    // Seating the remaining active agent makes org_registry LIVE even though the
+    // retired row still holds its label in `agents` without a seat.
+    reg.call(
+        &hub,
+        &who,
+        "org_office_register",
+        json!({ "slug": "platform", "name": "Platform", "profiles": ["developer"] }),
+    )
+    .await
+    .unwrap();
+    reg.call(
+        &hub,
+        &who,
+        "org_seat_register",
+        json!({ "label": "active-worker", "office": "platform", "profile": "developer" }),
+    )
+    .await
+    .unwrap();
+    let live = reg.call(&hub, &who, "org_registry_read", json!({})).await.unwrap();
+    assert_eq!(live["findings"], json!([]));
+    let doc_live = reg.call(&hub, &who, "system_doctor", json!({})).await.unwrap();
+    assert_eq!(status(&doc_live, "org_registry"), "LIVE");
+
+    // Unretiring returns the unseated agent to the findings list.
+    reg.call(
+        &hub,
+        &who,
+        "coordination_manage",
+        json!({ "action": "agent_unretire", "params": { "agent": "retired-worker", "reason": "back in service" } }),
+    )
+    .await
+    .unwrap();
+    let unretired = reg.call(&hub, &who, "org_registry_read", json!({})).await.unwrap();
+    let unretired_ids: Vec<&str> =
+        unretired["findings"].as_array().unwrap().iter().map(|f| f["identity"].as_str().unwrap()).collect();
+    assert_eq!(unretired_ids, vec!["retired-worker"]);
+    let doc_back = reg.call(&hub, &who, "system_doctor", json!({})).await.unwrap();
+    assert_eq!(status(&doc_back, "org_registry"), "MISCONFIGURED");
+}

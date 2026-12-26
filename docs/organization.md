@@ -3674,6 +3674,9 @@ plans, topology, self-organization and blueprints are later slices.
   verified hub owner in the default organization, or a person session holding
   that role in `caller.org_id`. An agent-kind caller is refused however wide
   its profile. `org_registry_read` is read-only and scoped to `caller.org_id`.
+  Hub owners run registry calls under the `coordinator` profile (not the
+  narrow `operator` allow-list, which intentionally omits `org_*` tools;
+  `#3349`).
 - **A role grant is always gated.** `org_role_register` carries
   `always_gated`: one human approval per grant, on top of the authority check.
 - **Registry rows are keyed by label for now.** Seats and role grants are keyed
