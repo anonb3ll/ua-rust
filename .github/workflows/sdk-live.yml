@@ -23,9 +23,12 @@ on:
 permissions:
   contents: read
 
+# As in ci.yml: a push to a pull request cancels that PR's previous run, but
+# a push to main gets a group of its own (`run_id`) and is never cancelled, so
+# back-to-back landings each keep their verification.
 concurrency:
-  group: sdk-live-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: sdk-live-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   live-conformance:
@@ -41,6 +44,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: sdk-live-conformance
+          # PRs restore main's cache and never save their own (see ci.yml).
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # After rust-cache, so the variable is not part of its cache key.
+      - name: Retry crate downloads
+        run: echo "CARGO_NET_RETRY=10" >> "$GITHUB_ENV"
       - name: Build ua
         run: cargo build -p ua-cli --bin ua
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
