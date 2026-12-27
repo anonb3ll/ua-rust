@@ -12,7 +12,8 @@ use ua_verify::{Trust, TrustFile, TrustKey, verify_bundle};
 
 const USAGE: &str = "usage: ua-verify <bundle_dir> [--trust-file PATH] [--anchor-key-id ID --anchor-key HEX] \
 [--revoked-key-id ID]... [--git-anchor-key 'ssh-ed25519 AAAA...']... [--json]\n\
-       ua-verify [bundle_dir] --handoff-target PATH --handoff-receipt PATH [trust options] [--json]";
+       ua-verify [bundle_dir] --handoff-target PATH --handoff-receipt PATH [trust options] [--json]\n\
+       ua-verify --version";
 
 fn fail(msg: &str) -> ExitCode {
     eprintln!("ua-verify: {msg}\n{USAGE}");
@@ -59,6 +60,10 @@ fn main() -> ExitCode {
             }
             "-h" | "--help" => {
                 println!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            "-V" | "--version" => {
+                println!("ua-verify {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
             }
             s if s.starts_with('-') => Err(format!("unknown option {s}")),
