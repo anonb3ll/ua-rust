@@ -116,7 +116,7 @@ pub async fn record_pending(hub: &Hub, org: &str, retry: Option<Retry>) -> UaRes
     wanted.truncate(MAX_PER_PASS);
     let mut merges = Vec::with_capacity(wanted.len());
     for r in wanted {
-        let outcome = match record_one(hub, org, r.task_id, &r.commit).await {
+        let outcome = match record_one(hub, org, &r).await {
             Ok(outcome) => outcome,
             Err(e) => {
                 tracing::warn!(org = %org, task_id = r.task_id, commit = %r.commit, error = %e,
@@ -155,18 +155,16 @@ pub async fn record_pending(hub: &Hub, org: &str, retry: Option<Retry>) -> UaRes
 }
 
 /// Read one merge and write its links, or the reason there are none.
-async fn record_one(
-    hub: &Hub,
-    org: &str,
-    task_id: i64,
-    commit: &str,
-) -> UaResult<Result<Outcome, &'static str>> {
+async fn record_one(hub: &Hub, org: &str, r: &MergeRecord) -> UaResult<Result<Outcome, &'static str>> {
+    let (task_id, commit) = (r.task_id, r.commit.as_str());
+    // The last attempt settles for what it can read.
+    let insist = r.attempts + 1 < MAX_ATTEMPTS;
     let o = org.to_string();
     let (exists, repo) = hub.db().read_async(move |c| store::task_repo(c, &o, task_id)).await?;
     let read = match repo {
         _ if !exists => Err(TASK_DELETED),
         None => Err(REPO_UNBOUND),
-        Some(repo) => collect::collect(hub, org, &repo, commit).await.map(|c| (repo, c)),
+        Some(repo) => collect::collect(hub, org, &repo, commit, r.pr, insist).await.map(|c| (repo, c)),
     };
     let (o, sha) = (org.to_string(), commit.to_string());
     let cfg = hub.cfg();
@@ -231,7 +229,7 @@ pub struct RetryArgs {
     pub task_id: Option<i64>,
 }
 
-fn require_operator(ctx: &ToolCtx, verb: &str) -> UaResult<()> {
+pub(crate) fn require_operator(ctx: &ToolCtx, verb: &str) -> UaResult<()> {
     use ua_org::authz::{Authority, Authz};
     let org = &ctx.caller.org_id;
     crate::families::governance::verified_actor(&ctx.caller, verb)?;

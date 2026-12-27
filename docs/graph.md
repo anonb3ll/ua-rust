@@ -270,8 +270,10 @@ between symbols stay in the code index and are never graph rows.
   through the memory visibility predicate. No `memory_note` edge is written.
   Values are lower-cased and carry no repository, so a match is a `candidate`
   unless the note also names the path.
-- **Vault notes.** Not covered yet: no vault page's code names are extracted, so
-  the answer lists memory notes only.
+- **Vault notes.** Read from disk for each question, by the same rule for code
+  names in backticks, for at most two seconds. Only a caller that may use
+  `vault_search` gets them, in the default organization, and within `Wiki/` for
+  a profile confined to it. Nothing about them is stored.
 - **Facts.** Reached through the task or note that a fact cites as evidence.
   A symbol is not an ontology entity.
 
@@ -306,8 +308,14 @@ A local repository is used only when it is the organization's workspace root, or
 a directory in it named `<name>` or `<owner>/<name>`, and keeps its objects
 inside that root without alternates. Only plumbing commands run, without replace
 refs or lazy fetches. A forge read parses at most 60 files of one merge and
-links the rest whole. A merge landed by rebase is known by its last commit only,
-so earlier commits of that pull request are not linked.
+links the rest whole. A pull request landed by rebase, or by
+fast-forward, is several commits. When the forge can list them, the merge is
+compared from before the first, not from the last commit's parent. The walk
+stops at a commit that is not the pull request's: neither the same commit nor a
+copy with its author, author time and message, written within ten minutes of the
+last. Without a token only the last commit is known. While the forge fails, the
+first two attempts wait and the third reads the last commit alone. Merges
+recorded before this rule are not read again.
 
 **Moves and renames.** Identity is repository, path and name, so a moved symbol
 is a new node: the merge that moved it links the old one as `removed` and the

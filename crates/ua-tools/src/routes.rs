@@ -184,6 +184,7 @@ pub const MANAGERS: &[Manager] = &[
             ("agent_unretire", Own),
             ("approval_ledger_poll", Refused),
             ("approval_ledger_rerequest", Refused),
+            ("code_index_forget", Own),
             ("code_links_retry", Own),
             ("code_links_withdraw", Own),
             ("conversation_handoff", Own),
