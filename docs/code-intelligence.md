@@ -188,7 +188,7 @@ Graft); no code is copied.
 | Notes and decisions attached to symbols | Adopt and extend to tasks, runs, deliverables and facts (CG4) |
 | Compact, token-budgeted answers with a cursor | Adopted (CG5) |
 | Published accuracy and cost numbers | Adopted as a gate (CG6), not as marketing |
-| Cross-repository contracts (HTTP routes, topics, env vars) | Adopt later (CG7) |
+| Cross-repository contracts (HTTP routes, topics, env vars) | Adopted for routes and environment names (CG7); topics left out |
 | Compiler-verified edges | Node only, through the language-server layer |
 | Search by meaning | The semantic layer |
 | Hundreds of grammars | Skip. Add a grammar when a workspace needs it, with fixtures |
@@ -302,8 +302,8 @@ Status: **implemented**.
 
 **Rows belong to file contents, not to a checkout.** One *blob* is one parsed
 file: organization, repository, repository-relative path, language, content
-hash and extractor version. Symbols, references, calls and imports hang off
-the blob. A *view* is one checkout, and maps each path to a blob. Two worktrees
+hash and extractor version. Symbols, references, calls, imports, routes and
+environment names hang off the blob. A *view* is one checkout, and maps each path to a blob. Two worktrees
 with the same file share its blob, so a worktree adds one small map row per
 file and full rows only for contents no other view has.
 
@@ -317,7 +317,7 @@ and removing the base strands them.
 | `code_view_files` | view, path, blob, size, modification and change time |
 | `code_view_unparsed` | view and path of a file that could not be parsed, its content hash, extractor version, size and times |
 | `code_blobs` | the blob key, its row counts and truncation flags |
-| `code_blob_symbols`, `code_blob_refs`, `code_blob_calls`, `code_blob_imports` | the rows of one blob |
+| `code_blob_symbols`, `code_blob_refs`, `code_blob_calls`, `code_blob_imports`, `code_blob_contracts` | the rows of one blob |
 
 - **What a view is.** The workspace is one view and holds everything its walk
   reaches, nested repositories included. A checkout below a directory the walk
@@ -368,7 +368,8 @@ Blobs that no view maps are deleted in the same transaction.
 
 **Upgrade.** `code.v4.views` creates the tables and
 `organization.v1.tools.code_v4` their tenant triggers. `code.v5.unparsed` and
-`organization.v1.tools.code_v5` add `code_view_unparsed`. The older tables are
+`organization.v1.tools.code_v5` add `code_view_unparsed`, `code.v6.contracts`
+and `organization.v1.tools.code_v6` add `code_blob_contracts`. The older tables are
 dropped, not converted: their rows are derived and lack the repository. The
 parts that create the older tables stay in the schema history, which only
 grows, so a new database creates those tables and drops them again. Until
@@ -459,7 +460,7 @@ configured root cannot be resolved.
 
 ### Budgeting, cursors and compact form (CG5)
 
-`fs_call_graph`, `fs_change_impact`, `fs_reference_candidates`,
+`fs_call_graph`, `fs_change_impact`, `fs_contracts`, `fs_reference_candidates`,
 `fs_search_symbols` and `fs_list_symbols` share three optional arguments:
 
 - `max_tokens`: positive integer token budget for the whole serialized answer,
@@ -491,6 +492,76 @@ configured root cannot be resolved.
 When none of `max_tokens`, `cursor` or `format` is set, the response has no
 `format`, `compact` or `next_cursor` key.
 
+### Contracts between repositories (CG7)
+
+`fs_contracts` answers "who calls this route, and in which repository?", and
+the same for environment names. No text search in one repository can: the two
+sides share only a path or a name.
+
+**What is stored.** For each file, `code_blob_contracts` holds one row per
+place that serves or calls a route, or sets or reads an environment name: kind,
+role, method, normalized key, enclosing declaration, line, and whether it is
+test code. Matching happens when a question is asked, so no stored match can go
+stale.
+
+**What is never stored:**
+
+- the value of an environment name, a default included
+- a host, user, query or fragment: only that there was a host other than this
+  machine (`other_host`)
+- a path segment that looks like a key. Webhook addresses carry their secret in
+  the path, so a segment of 20 or more characters that mixes letters and digits
+  or random upper and lower case, a long number, and one with a known token
+  prefix are kept as `{}`
+
+A short, wordlike secret in a path is not recognized. It is stored like any
+other segment, as it already is in the source file the caller may read.
+
+**What is read.**
+
+| | Routes served | Routes called | Environment names |
+|---|---|---|---|
+| Rust | axum `route`, `route_service`, `nest`, `nest_service`; `#[get("/x")]` attributes | any path-like string, template or concatenation | `env::var`, `env!`, clap `env = "X"`; `set_var`, `.env("X", ..)` |
+| Python | FastAPI, Flask and Starlette decorators, `Route`, `Mount`, `add_*_route`, router and blueprint prefixes | the same, with `%` and `.format` | `os.environ`, `getenv`; assignment, `setdefault`, `setenv` |
+| TypeScript, JavaScript | Express-style `app.get`, `router.route(..)`, `app.use(prefix, router)` | the same, with `fetch` options | `process.env`, `import.meta.env`, `Bun.env`, `Deno.env` |
+| Go | `HandleFunc` and `Handle` patterns, gorilla `Methods`, chi, gin and echo methods, `Route`, `Mount`, `Group` | the same, with `Sprintf` | `Getenv`, `LookupEnv`; `Setenv` |
+
+Like call sites, this is read file by file. A prefix is joined to a route when
+the same file mounts the router. A mount in another file is not known, so such a
+route may also match the end of a longer path. A file keeps at most 1,000 rows
+and a path 256 characters; a cut is reported as `contracts_truncated`.
+
+**Matching.**
+
+- `exact`: every segment is equal. `pattern`: a filled-in segment stood for
+  text, or only the end of a path was compared (`partial: true`).
+- A segment the caller fills in never matches one the route spells out:
+  `/tasks/{id}` is no evidence for `/tasks/next`.
+- Known methods must agree; `HEAD` fits `GET`.
+- A route in the caller's own repository wins over others. In each repository
+  the most specific route wins. When several fit equally, each is a row with
+  `ambiguous: true`.
+- A route without one named segment (`/`, `/{id}`) would fit anything. It is
+  counted, not matched.
+
+**Orphans.** `orphans=true` returns routes with no use found, and calls that
+begin like a known route but fit none (`no_route_found`, `other_method`). Both
+say only that none was found in the indexed repositories. Calls to another host
+are never orphans.
+
+**Which repositories.** The caller's workspace and the configured `read_roots`,
+in the default organization, as for every tool that reads files. Views of other
+workspaces are counted in `omitted.views_outside_roots` and reported in
+`degraded_reasons`, never named. Each repository is answered for by one
+checkout: the one that holds `path`, else the workspace's own; others are
+counted in `omitted.other_checkouts`. All views are read in one database
+snapshot, `freshness` covers all of them, and a cursor ends when any moves.
+Each workspace has to be indexed with `fs_index_symbols` by an agent that works
+in it.
+
+Topics of message queues are not covered. They have no common syntax, and a
+wrong link costs more than a missing one.
+
 ### Slices
 
 Each slice is one PR with registry tests, a fixture in all five languages and
@@ -505,7 +576,7 @@ the read-only audit entry for a new tool.
 | **CG4** | Built (#3286) | `fs_symbol_history`: which tasks, runs and approvals changed this symbol or file, and which memory notes, vault notes and facts are about it, from `code_symbol` nodes and `changes` edges. The context pack gains `code_history`. | CG1, `graph.md` ruling |
 | **CG5** | Implemented | Token budget (`max_tokens`), stateless index-bound `cursor` and lossless `compact` tabular form shared by `fs_call_graph`, `fs_reference_candidates`, `fs_search_symbols` and `fs_list_symbols`. | CG1 |
 | **CG6** | Implemented | `ua code bench` ([evals/code-bench.md](evals/code-bench.md)): caller recall and precision on a labelled fixture, index time and size, answer tokens against a text-search baseline. Gates CG2 on. | CG1 |
-| **CG7** | Planned | Cross-repository contracts inside one organization: routes, topics and environment names, matched provider to consumer. | CG1, CG4 |
+| **CG7** | Implemented (#3289) | `fs_contracts` ([above](#contracts-between-repositories-cg7)): routes and environment names, matched provider to consumer across the repositories a caller may read. Schema `code.v6`. | CG1, CG3 |
 
 ### Done means
 
@@ -531,6 +602,7 @@ the read-only audit entry for a new tool.
 | `fs_reference_candidates` | read-only | index | implemented (v2; syntactic candidates with stated limits) |
 | `fs_call_graph` | read-only | index | implemented (code graph CG1) |
 | `fs_change_impact` | read-only | index and syntax | implemented (code graph CG2) |
+| `fs_contracts` | read-only | index | implemented (code graph CG7) |
 | `fs_definition`, `fs_references`, `fs_implementations` | read-only | language server | planned |
 | `fs_symbol_info`, `fs_diagnostics` | read-only | language server | planned |
 | `fs_semantic_code_search` | read-only | embeddings | planned |
@@ -579,8 +651,8 @@ until it is registered and listed in this document as implemented.
    Never hub-side.
 4. **Semantic code search.** Feature-gated chunk embeddings over the local
    embedding stack, with an evaluation fixture and honest unavailability.
-5. **Code graph.** Slices CG0 to CG7 in [Code graph](#code-graph). CG0 to
-   CG6 are implemented; CG7 is planned.
+5. **Code graph.** Slices CG0 to CG7 in [Code graph](#code-graph). All are
+   implemented.
 
 ## Non-goals
 

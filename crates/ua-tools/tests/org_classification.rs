@@ -169,6 +169,7 @@ const TENANT: &[&str] = &[
     "code_blob_refs",
     "code_blob_calls",
     "code_blob_imports",
+    "code_blob_contracts",
     // the GitHub poller's per-organization state: org_id and the triggers from birth
     "github_poll_repos",
     // inbound deliveries (`ua-ingress`): org_id and the triggers from birth
@@ -1042,6 +1043,7 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         "code_blob_refs",
         "code_blob_calls",
         "code_blob_imports",
+        "code_blob_contracts",
         "board_entries",
         "handoff_bindings",
         "handoff_receipt_grants",

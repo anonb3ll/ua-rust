@@ -259,3 +259,5 @@ oauth.v4.grant_last_used_at
 code.v5.unparsed
 organization.v1.tools.code_v5
 approvals.v9.resolver_window_index
+code.v6.contracts
+organization.v1.tools.code_v6

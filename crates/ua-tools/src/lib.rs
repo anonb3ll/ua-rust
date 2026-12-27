@@ -546,6 +546,10 @@ pub fn schema_parts() -> Vec<Part> {
     // (`approvals.v9.resolver_window_index`, task #3297 follow-up). Additive
     // index only; keeps `idx_approvals_org_status` and `idx_approvals_org_resolver`.
     parts.push(ua_store::approvals::RESOLVER_WINDOW_INDEX_SCHEMA.into());
+    // Routes and environment names of the code index (`code.v6.contracts`,
+    // `docs/code-intelligence.md`, task #3289), then their organization triggers.
+    parts.push(families::code::V6_SCHEMA.into());
+    parts.push(families::code::V6_TENANT_PART.into());
     parts
 }
 
@@ -693,10 +697,11 @@ pub const BUILD_FEATURES: &[BuildFeature] = &[
             "fs_reference_candidates",
             "fs_call_graph",
             "fs_change_impact",
+            "fs_contracts",
         ],
         without: "no tree-sitter code tools (fs_index_symbols, fs_list_symbols, fs_search_symbols, \
                   fs_repo_map, fs_query_ast, fs_index_status, fs_reference_candidates, \
-                  fs_call_graph, fs_change_impact)",
+                  fs_call_graph, fs_change_impact, fs_contracts)",
     },
     BuildFeature {
         feature: "readability",

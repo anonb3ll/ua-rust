@@ -13,6 +13,7 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::V
 use ua_core::{SyncGuardConfig, UaError, UaResult};
 
 use crate::code_calls::{CallSiteRow, ImportRow};
+use crate::code_contracts::ContractRow;
 use crate::code_symbols::UNDER_PREFIX;
 use crate::sync_guard::{SyncGuardDecision, SyncReplaceCheck, enforce_in_tx};
 use crate::{SchemaPart, WriteTx};
@@ -295,6 +296,8 @@ pub struct ParsedBlob {
     pub sites: Vec<CallSiteRow>,
     pub imports: Vec<ImportRow>,
     pub calls_truncated: bool,
+    pub contracts: Vec<ContractRow>,
+    pub contracts_truncated: bool,
 }
 
 /// The files `view` maps under `prefix`, with the extractor version of each.
@@ -514,7 +517,13 @@ fn store_blob(tx: &WriteTx<'_>, org_id: &str, version: i64, b: &ParsedBlob, agai
         return Ok(());
     }
     if let Some(id) = existing {
-        for table in ["code_blob_symbols", "code_blob_refs", "code_blob_calls", "code_blob_imports"] {
+        for table in [
+            "code_blob_symbols",
+            "code_blob_refs",
+            "code_blob_calls",
+            "code_blob_imports",
+            "code_blob_contracts",
+        ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE org_id = ?1 AND blob_id = ?2"),
                 params![org_id, id],
@@ -524,12 +533,14 @@ fn store_blob(tx: &WriteTx<'_>, org_id: &str, version: i64, b: &ParsedBlob, agai
     let id: i64 = tx
         .prepare_cached(
             "INSERT INTO code_blobs (org_id, repo, repo_path, language, content_sha256, extractor_version,
-             symbols_count, refs_count, calls_count, refs_truncated, calls_truncated)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             symbols_count, refs_count, calls_count, refs_truncated, calls_truncated,
+             contracts_truncated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(org_id, repo, repo_path, language, content_sha256, extractor_version) DO UPDATE SET
                  symbols_count = excluded.symbols_count, refs_count = excluded.refs_count,
                  calls_count = excluded.calls_count, refs_truncated = excluded.refs_truncated,
-                 calls_truncated = excluded.calls_truncated
+                 calls_truncated = excluded.calls_truncated,
+                 contracts_truncated = excluded.contracts_truncated
              RETURNING id",
         )?
         .query_row(
@@ -545,6 +556,7 @@ fn store_blob(tx: &WriteTx<'_>, org_id: &str, version: i64, b: &ParsedBlob, agai
                 b.sites.len() as i64,
                 b.refs_truncated,
                 b.calls_truncated,
+                b.contracts_truncated,
             ],
             |r| r.get(0),
         )?;
@@ -600,6 +612,26 @@ fn store_blob(tx: &WriteTx<'_>, org_id: &str, version: i64, b: &ParsedBlob, agai
     )?;
     for i in &b.imports {
         stmt.execute(params![org_id, id, i.local_name, i.module, i.name])?;
+    }
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO code_blob_contracts (org_id, blob_id, kind, role, method, key, partial, other_host,
+         symbol_name, line_no, in_test)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+    )?;
+    for c in &b.contracts {
+        stmt.execute(params![
+            org_id,
+            id,
+            c.kind,
+            c.role,
+            c.method,
+            c.key,
+            c.partial,
+            c.other_host,
+            c.symbol_name,
+            c.line_no,
+            c.in_test,
+        ])?;
     }
     Ok(())
 }

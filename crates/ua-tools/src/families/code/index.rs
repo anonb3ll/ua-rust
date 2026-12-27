@@ -306,7 +306,7 @@ pub(super) fn source(root: &Path, p: &Path) -> Option<Source> {
 /// Parse one file's contents into the rows its blob holds. Names come from the
 /// repository-relative path, so they are equal in every checkout.
 pub(super) fn parse_blob(lang: Lang, key: &BlobKey, text: &str) -> Result<ParsedBlob, ParseFailure> {
-    let (parsed, calls) = parse_with_calls(lang, &key.repo_path, text)?;
+    let (parsed, calls, contracts) = parse_with_calls(lang, &key.repo_path, text)?;
     let prefix = module_prefix(lang, &key.repo_path, text);
     let symbols = parsed
         .symbols
@@ -343,6 +343,8 @@ pub(super) fn parse_blob(lang: Lang, key: &BlobKey, text: &str) -> Result<Parsed
         sites: calls.sites,
         imports: calls.imports,
         calls_truncated: calls.truncated,
+        contracts: contracts.rows,
+        contracts_truncated: contracts.truncated,
     })
 }
 

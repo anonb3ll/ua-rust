@@ -1,7 +1,7 @@
 //! `ua code`: code-intelligence commands (`docs/code-intelligence.md`).
 //!
-//! - `ua code bench`: score `fs_call_graph` on a labelled source tree, with a
-//!   throwaway hub (`docs/evals/code-bench.md`).
+//! - `ua code bench`: score `fs_call_graph` and its siblings on labelled source
+//!   trees, with a throwaway hub (`docs/evals/code-bench.md`).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -34,6 +34,10 @@ pub enum CodeCmd {
         /// JSON file with the lowest score allowed per metric, checked in every language.
         #[arg(long)]
         floor: Option<PathBuf>,
+        /// JSON file naming repositories and the true calls between them, to score
+        /// `fs_contracts` too.
+        #[arg(long)]
+        contracts: Option<PathBuf>,
         /// Write the JSON report atomically to this file in addition to stdout.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -54,8 +58,8 @@ pub async fn run(args: CodeArgs) -> ExitCode {
 }
 
 async fn bench(args: CodeArgs) -> anyhow::Result<ExitCode> {
-    let CodeCmd::Bench { workspace, labels, floor, out, force } = args.cmd;
-    let report = code_bench::run(code_bench::Options { workspace, labels, floor }).await?;
+    let CodeCmd::Bench { workspace, labels, floor, contracts, out, force } = args.cmd;
+    let report = code_bench::run(code_bench::Options { workspace, labels, floor, contracts }).await?;
     eprint!("{}", code_bench::table(&report));
     let body = serde_json::to_string_pretty(&report)? + "\n";
     if let Some(path) = &out {
