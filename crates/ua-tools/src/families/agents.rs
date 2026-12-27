@@ -1706,6 +1706,11 @@ async fn session_end(ctx: ToolCtx, a: SessionEndArgs) -> UaResult<Value> {
     let session_id = a.session_id.trim().to_string();
     let (exit_status, summary) = (clean(a.exit_status.as_deref()), clean(a.summary.as_deref()));
     let org = ctx.caller.org_id.clone();
+    let active_handle_hash = crate::approvals::current_verified_session_anchor()
+        .as_deref()
+        .and_then(ua_store::mcp_handles::parse_handle_anchor)
+        .map(str::to_string);
+    let clock = ctx.hub.cfg().clock;
     ctx.hub
         .db()
         .write_async(move |tx| {
@@ -1735,6 +1740,11 @@ async fn session_end(ctx: ToolCtx, a: SessionEndArgs) -> UaResult<Value> {
                  WHERE id = ?1 AND org_id = ?6",
                 params![session_id, status, now, exit_status, summary, org],
             )?;
+            let handle_revoked = if let Some(ref handle_hash) = active_handle_hash {
+                ua_store::mcp_handles::revoke_by_hash(tx, &org, handle_hash, &clock.now())?
+            } else {
+                false
+            };
             emit(
                 tx,
                 &org,
@@ -1753,6 +1763,7 @@ async fn session_end(ctx: ToolCtx, a: SessionEndArgs) -> UaResult<Value> {
                 "status": status,
                 "previous_status": previous,
                 "closed": true,
+                "context_handle_revoked": handle_revoked,
             }))
         })
         .await

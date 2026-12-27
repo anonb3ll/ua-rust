@@ -556,6 +556,11 @@ pub fn schema_parts() -> Vec<Part> {
     // `docs/code-intelligence.md`, task #3289), then their organization triggers.
     parts.push(families::code::V6_SCHEMA.into());
     parts.push(families::code::V6_TENANT_PART.into());
+    // Sessionless MCP 2026-07-28 context handles (`mcp_handles.v1`,
+    // `organization.v1.tools.mcp_handles`, `docs/mcp-2026-07-28-design.md` §4,
+    // task #3368).
+    parts.push(ua_store::mcp_handles::SCHEMA.into());
+    parts.push(ua_store::mcp_handles::TENANT_PART.into());
     // Nodes keyed by `node_id`, and their claim operations and device
     // acceptance keyed inside their organization, as I8a did for agents (slice
     // I8b). After the agents' rebuild: both rewrite the session credentials'

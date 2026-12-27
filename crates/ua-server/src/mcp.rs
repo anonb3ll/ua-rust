@@ -39,6 +39,7 @@ use ua_tools::grant::{self, SessionGrant};
 
 use crate::AppState;
 use crate::auth::{AuthIdentity, LOCAL_LABEL, caller_for, session_key};
+use crate::mcp_handles::{HandleMintError, HandleVerifyError, McpHandleRegistry};
 use crate::mcp_sessions::{CallerOwner, McpSessionRegistry, SESSIONS_FILE_NAME};
 
 const MIME_JSON: &str = "application/json";
@@ -187,6 +188,14 @@ impl UaMcp {
     }
 
     fn caller(&self, ctx: &RequestContext<RoleServer>) -> Caller {
+        self.caller_with_handle(ctx, None)
+    }
+
+    fn caller_with_handle(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        handle_hash_override: Option<&str>,
+    ) -> Caller {
         if let Some(c) = &self.fixed_caller {
             return (**c).clone();
         }
@@ -194,7 +203,16 @@ impl UaMcp {
         let id = parts
             .and_then(|p| p.extensions.get::<AuthIdentity>().cloned())
             .unwrap_or_else(|| AuthIdentity::in_default(LOCAL_LABEL, ua_core::ActorKind::Anonymous, false));
-        let key = parts.and_then(|p| session_key(&p.headers));
+        let is_2026 = parts.is_some_and(|p| p.extensions.get::<McpProtocol2026Marker>().is_some());
+        let key = if is_2026 {
+            handle_hash_override
+                .or_else(|| {
+                    parts.and_then(|p| p.extensions.get::<VerifiedMcpContextHandle>()).map(|h| h.0.as_str())
+                })
+                .map(ua_store::mcp_handles::handle_anchor)
+        } else {
+            parts.and_then(|p| session_key(&p.headers))
+        };
         caller_for(&self.state, &id, key, Transport::Mcp)
     }
 
@@ -232,21 +250,29 @@ impl UaMcp {
             .map_err(ua_error_to_mcp)
     }
 
-    /// The server-verified session anchor (`cred:<id>` or `mcp:<sid>`) carried
-    /// by this HTTP MCP request. Never populated for stdio (`fixed_caller`) or
-    /// unverified callers.
-    fn session_anchor(&self, ctx: &RequestContext<RoleServer>) -> Option<String> {
+    /// The server-verified session anchor (`cred:<id>`, `hdl:<hash>`, or
+    /// `mcp:<sid>`) carried by this HTTP MCP request. Never populated for stdio
+    /// (`fixed_caller`) or unverified callers.
+    fn session_anchor(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        handle_hash_override: Option<&str>,
+    ) -> Option<String> {
         if self.fixed_caller.is_some() {
             return None;
         }
         let parts = ctx.extensions.get::<axum::http::request::Parts>()?;
-        if let Some(a) = parts.extensions.get::<VerifiedMcpSessionAnchor>() {
-            return Some(a.0.clone());
-        }
-        parts
+        if let Some(grant_anchor) = parts
             .extensions
             .get::<AuthIdentity>()
             .and_then(|id| id.grant.as_ref().map(|g| format!("cred:{}", g.credential_id)))
+        {
+            return Some(grant_anchor);
+        }
+        if let Some(h) = handle_hash_override {
+            return Some(ua_store::mcp_handles::handle_anchor(h));
+        }
+        parts.extensions.get::<VerifiedMcpSessionAnchor>().map(|a| a.0.clone())
     }
 
     /// Client-asserted caller provenance for this MCP request (`docs/approvals.md`
@@ -278,14 +304,24 @@ impl UaMcp {
         tool: &str,
         args: Value,
     ) -> Result<Value, UaError> {
-        let caller = self.caller(ctx);
+        self.invoke_with_handle(ctx, tool, args, None).await
+    }
+
+    async fn invoke_with_handle(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        tool: &str,
+        args: Value,
+        handle_hash_override: Option<&str>,
+    ) -> Result<Value, UaError> {
+        let caller = self.caller_with_handle(ctx, handle_hash_override);
         let (registry, hub, name) = (self.state.registry.clone(), self.state.hub.clone(), tool.to_string());
         // Its own tracked task: a shutdown waits for the call to finish (up
         // to its grace period) even if the session awaiting it is dropped.
         let call = ua_tools::approvals::with_caller_provenance(
             self.provenance(ctx),
             ua_tools::approvals::with_verified_session_anchor(
-                self.session_anchor(ctx),
+                self.session_anchor(ctx, handle_hash_override),
                 grant::scope(self.grant(ctx), async move { registry.call(&hub, &caller, &name, args).await }),
             ),
         );
@@ -577,7 +613,81 @@ impl ServerHandler for UaMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let args = request.arguments.map(Value::Object).unwrap_or(Value::Null);
+        let handle_ctx = ctx
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|p| p.extensions.get::<Mcp2026HandleContext>().cloned());
+
+        // Explicit opt-in mint on `profile_activate` / `session_start` when
+        // running on MCP 2026-07-28 with `mcp_stateless_handles_enabled = true`
+        // and no `X-UA-Context-Handle` header was provided.
+        if (request.name == "profile_activate" || request.name == "session_start")
+            && let Some(ref hctx) = handle_ctx
+            && hctx.active_handle_hash.is_none()
+            && hctx.eligible
+        {
+            match hctx.registry.mint_or_reuse(&hctx.org_id, &hctx.owner).await {
+                Ok(minted) => {
+                    let result =
+                        self.invoke_with_handle(&ctx, &request.name, args, Some(&minted.handle_hash)).await;
+                    if result.is_ok() || !minted.newly_minted {
+                        hctx.set_outcome(HandleResponseOutcome::Emit(minted.raw_handle));
+                    } else {
+                        hctx.registry
+                            .rollback_fresh_mint(&hctx.org_id, &hctx.owner, &minted.handle_hash)
+                            .await;
+                    }
+                    return Ok(match result {
+                        Ok(v) => CallToolResult::structured(v),
+                        Err(e) => CallToolResult::structured_error(e.to_json()),
+                    }
+                    .into());
+                }
+                Err(HandleMintError::LiveHandleExistsElsewhere) => {
+                    if request.name == "session_start" {
+                        // Plain `session_start` without an `X-UA-Context-Handle`
+                        // header is not an explicit handle request; when a live
+                        // handle already exists in SQLite (e.g. after hub restart)
+                        // and the caller did not present a handle, run
+                        // `session_start` without a handle (same as flag off —
+                        // not a downgrade because no handle was presented) and
+                        // note the existing handle in the payload.
+                        let result = self.invoke(&ctx, &request.name, args).await;
+                        return Ok(match result {
+                            Ok(mut v) => {
+                                if let Some(obj) = v.as_object_mut() {
+                                    obj.insert("context_handle_note".into(), json!(HANDLE_CONFLICT_MESSAGE));
+                                }
+                                CallToolResult::structured(v)
+                            }
+                            Err(e) => CallToolResult::structured_error(e.to_json()),
+                        }
+                        .into());
+                    }
+                    hctx.set_outcome(HandleResponseOutcome::Conflict409);
+                    return Err(ErrorData::header_mismatch(HANDLE_CONFLICT_MESSAGE, None));
+                }
+                Err(HandleMintError::OrgInactiveOrDenied(msg)) => {
+                    return Ok(CallToolResult::structured_error(
+                        UaError::denied("org_inactive", msg).to_json(),
+                    )
+                    .into());
+                }
+                Err(HandleMintError::Internal(msg)) => {
+                    return Ok(CallToolResult::structured_error(UaError::internal(msg).to_json()).into());
+                }
+            }
+        }
+
         let result = self.invoke(&ctx, &request.name, args).await;
+        if request.name == "session_end"
+            && result.is_ok()
+            && let Some(ref hctx) = handle_ctx
+            && let Some(ref hash) = hctx.active_handle_hash
+        {
+            hctx.registry.forget_cached(&hctx.org_id, &hctx.owner, hash).await;
+            hctx.set_outcome(HandleResponseOutcome::Revoked);
+        }
         Ok(match result {
             Ok(v) => CallToolResult::structured(v),
             Err(e) => CallToolResult::structured_error(e.to_json()),
@@ -714,21 +824,82 @@ impl ServerHandler for UaMcp {
 
 const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
 const MCP_PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
+const UA_CONTEXT_HANDLE_HEADER: &str = "x-ua-context-handle";
+const UA_SESSION_HEADER: &str = "x-ua-session";
+
+const INVALID_HANDLE_MESSAGE: &str = "invalid or expired context handle";
+const HANDLE_CONFLICT_MESSAGE: &str = "an active context handle already exists for this caller; \
+    present your existing handle or wait for expiry or revocation";
 
 #[derive(Clone)]
 struct McpGuardState {
     registry: Arc<McpSessionRegistry>,
+    handle_registry: Arc<McpHandleRegistry>,
     protocol_2026_enabled: bool,
+    stateless_handles_enabled: bool,
+}
+
+/// Marker inserted on every MCP `>= 2026-07-28` request so [`UaMcp::caller`]
+/// never falls back to legacy `Mcp-Session-Id` or `X-UA-Session` headers.
+#[derive(Clone, Copy, Debug)]
+struct McpProtocol2026Marker;
+
+/// Server-verified `2026-07-28` context handle SHA-256 digest attached to
+/// request extensions after [`McpHandleRegistry::verify`] or explicit mint.
+#[derive(Clone, Debug)]
+struct VerifiedMcpContextHandle(String);
+
+enum HandleResponseOutcome {
+    Unchanged,
+    Emit(secrecy::zeroize::Zeroizing<String>),
+    Revoked,
+    Conflict409,
+}
+
+/// Per-request bridge between [`guard_mcp_session`] and [`UaMcp::call_tool`]
+/// for opt-in handle minting (`profile_activate` / `session_start`) and
+/// `session_end` handle revocation.
+#[derive(Clone)]
+struct Mcp2026HandleContext {
+    registry: Arc<McpHandleRegistry>,
+    org_id: String,
+    owner: CallerOwner,
+    eligible: bool,
+    active_handle_hash: Option<String>,
+    outcome: Arc<std::sync::Mutex<HandleResponseOutcome>>,
+}
+
+impl Mcp2026HandleContext {
+    fn set_outcome(&self, next: HandleResponseOutcome) {
+        *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) = next;
+    }
+
+    fn take_outcome(&self) -> HandleResponseOutcome {
+        std::mem::replace(
+            &mut *self.outcome.lock().unwrap_or_else(|e| e.into_inner()),
+            HandleResponseOutcome::Unchanged,
+        )
+    }
 }
 
 fn session_not_found_response() -> Response {
     (StatusCode::NOT_FOUND, "Not Found: Session not found").into_response()
 }
 
-fn jsonrpc_bad_request_response(error: ErrorData) -> Response {
+fn jsonrpc_status_response(status: StatusCode, error: ErrorData) -> Response {
     let payload = JsonRpcError::new(None, error);
     let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
-    (StatusCode::BAD_REQUEST, [(header::CONTENT_TYPE, MIME_JSON)], body).into_response()
+    (status, [(header::CONTENT_TYPE, MIME_JSON)], body).into_response()
+}
+
+fn jsonrpc_bad_request_response(error: ErrorData) -> Response {
+    jsonrpc_status_response(StatusCode::BAD_REQUEST, error)
+}
+
+fn attach_handle_header(resp: &mut Response, raw_handle: &str) {
+    if let Ok(val) = header::HeaderValue::from_str(raw_handle) {
+        resp.headers_mut().insert(header::HeaderName::from_static(UA_CONTEXT_HANDLE_HEADER), val);
+    }
 }
 
 /// Caller-ownership and dual-mode protocol guard for `/mcp`:
@@ -803,6 +974,186 @@ async fn guard_mcp_session(State(guard): State<McpGuardState>, mut req: Request,
         .cloned()
         .unwrap_or_else(|| AuthIdentity::in_default(LOCAL_LABEL, ua_core::ActorKind::Anonymous, false));
     let owner = CallerOwner::from_identity(&identity);
+
+    if is_2026_or_later {
+        // X-UA-Session is never accepted as a 2026-07-28 handle or verified anchor.
+        if req.headers().contains_key(UA_SESSION_HEADER) {
+            return jsonrpc_bad_request_response(ErrorData::invalid_params(
+                "X-UA-Session header is not permitted with MCP-Protocol-Version 2026-07-28",
+                None,
+            ));
+        }
+
+        req.extensions_mut().insert(McpProtocol2026Marker);
+
+        let mut req_handle: Option<String> = None;
+        for val in req.headers().get_all(UA_CONTEXT_HANDLE_HEADER) {
+            let Ok(raw) = val.to_str() else {
+                return jsonrpc_bad_request_response(ErrorData::invalid_params(INVALID_HANDLE_MESSAGE, None));
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return jsonrpc_bad_request_response(ErrorData::invalid_params(INVALID_HANDLE_MESSAGE, None));
+            }
+            if let Some(prev) = &req_handle {
+                if prev != trimmed {
+                    return jsonrpc_bad_request_response(ErrorData::invalid_params(
+                        "conflicting X-UA-Context-Handle headers",
+                        None,
+                    ));
+                }
+            } else {
+                req_handle = Some(trimmed.to_string());
+            }
+        }
+
+        if req_handle.is_some() && !guard.stateless_handles_enabled {
+            return jsonrpc_bad_request_response(ErrorData::invalid_params(
+                "stateless context handles are disabled",
+                None,
+            ));
+        }
+
+        let eligible = identity.verified && identity.grant.is_none();
+        let mut active_handle_hash: Option<String> = None;
+        let mut verified_raw_for_echo: Option<secrecy::zeroize::Zeroizing<String>> = None;
+        let mut fresh_mint_for_rollback: Option<String> = None;
+
+        if guard.stateless_handles_enabled
+            && let Some(raw_handle) = req_handle.as_deref()
+        {
+            if raw_handle == "new" {
+                if *req.method() != Method::POST {
+                    return jsonrpc_bad_request_response(ErrorData::invalid_params(
+                        "X-UA-Context-Handle: new requires POST",
+                        None,
+                    ));
+                }
+                if !eligible {
+                    return jsonrpc_bad_request_response(ErrorData::invalid_params(
+                        "context handles require a verified caller without a session credential",
+                        None,
+                    ));
+                }
+                match guard.handle_registry.mint_or_reuse(&identity.org_id, &owner).await {
+                    Ok(minted) => {
+                        if minted.newly_minted {
+                            fresh_mint_for_rollback = Some(minted.handle_hash.clone());
+                        }
+                        active_handle_hash = Some(minted.handle_hash);
+                        verified_raw_for_echo = Some(minted.raw_handle);
+                    }
+                    Err(HandleMintError::LiveHandleExistsElsewhere) => {
+                        return jsonrpc_status_response(
+                            StatusCode::CONFLICT,
+                            ErrorData::header_mismatch(HANDLE_CONFLICT_MESSAGE, None),
+                        );
+                    }
+                    Err(HandleMintError::OrgInactiveOrDenied(msg)) => {
+                        return jsonrpc_status_response(
+                            StatusCode::FORBIDDEN,
+                            ErrorData::invalid_request(msg, None),
+                        );
+                    }
+                    Err(HandleMintError::Internal(msg)) => {
+                        return jsonrpc_status_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            ErrorData::internal_error(msg, None),
+                        );
+                    }
+                }
+            } else {
+                if !eligible {
+                    return jsonrpc_bad_request_response(ErrorData::invalid_params(
+                        INVALID_HANDLE_MESSAGE,
+                        None,
+                    ));
+                }
+                match guard.handle_registry.verify(raw_handle, &identity.org_id, &owner).await {
+                    Ok(verified) => {
+                        active_handle_hash = Some(verified.handle_hash);
+                        verified_raw_for_echo = Some(verified.raw_handle);
+                    }
+                    Err(HandleVerifyError::InvalidOrExpired) => {
+                        return jsonrpc_bad_request_response(ErrorData::invalid_params(
+                            INVALID_HANDLE_MESSAGE,
+                            None,
+                        ));
+                    }
+                    Err(HandleVerifyError::Storage(msg)) => {
+                        tracing::warn!(error = %msg, "MCP context handle verification storage error");
+                        return jsonrpc_status_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            ErrorData::internal_error("context handle storage error", None),
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Some(ref hash) = active_handle_hash {
+            req.extensions_mut().insert(VerifiedMcpContextHandle(hash.clone()));
+        }
+
+        let handle_ctx = if guard.stateless_handles_enabled && *req.method() == Method::POST {
+            let ctx = Mcp2026HandleContext {
+                registry: guard.handle_registry.clone(),
+                org_id: identity.org_id.clone(),
+                owner: owner.clone(),
+                eligible,
+                active_handle_hash: active_handle_hash.clone(),
+                outcome: Arc::new(std::sync::Mutex::new(HandleResponseOutcome::Unchanged)),
+            };
+            req.extensions_mut().insert(ctx.clone());
+            Some(ctx)
+        } else {
+            None
+        };
+
+        let mcp_anchor = identity
+            .grant
+            .as_ref()
+            .map(|g| format!("cred:{}", g.credential_id))
+            .or_else(|| active_handle_hash.as_deref().map(ua_store::mcp_handles::handle_anchor));
+        if let Some(ref anchor) = mcp_anchor {
+            req.extensions_mut().insert(VerifiedMcpSessionAnchor(anchor.clone()));
+        }
+
+        let mut resp = ua_tools::approvals::with_verified_session_anchor(
+            mcp_anchor,
+            registry.scope_caller(owner.clone(), next.run(req)),
+        )
+        .await;
+
+        let outcome = handle_ctx
+            .as_ref()
+            .map(Mcp2026HandleContext::take_outcome)
+            .unwrap_or(HandleResponseOutcome::Unchanged);
+        match outcome {
+            HandleResponseOutcome::Conflict409 => {
+                return jsonrpc_status_response(
+                    StatusCode::CONFLICT,
+                    ErrorData::header_mismatch(HANDLE_CONFLICT_MESSAGE, None),
+                );
+            }
+            HandleResponseOutcome::Revoked => {}
+            HandleResponseOutcome::Emit(raw) => {
+                if resp.status().is_success() {
+                    attach_handle_header(&mut resp, &raw);
+                }
+            }
+            HandleResponseOutcome::Unchanged => {
+                if !resp.status().is_success() {
+                    if let Some(hash) = fresh_mint_for_rollback {
+                        guard.handle_registry.rollback_fresh_mint(&identity.org_id, &owner, &hash).await;
+                    }
+                } else if let Some(raw) = verified_raw_for_echo {
+                    attach_handle_header(&mut resp, &raw);
+                }
+            }
+        }
+        return resp;
+    }
 
     let mut req_sid: Option<String> = None;
     for val in req.headers().get_all(MCP_SESSION_ID_HEADER) {
@@ -912,7 +1263,13 @@ fn http_service_with_session_cap(
         config.session_store = Some(registry.clone() as Arc<dyn SessionStore>);
     }
 
-    let guard_state = McpGuardState { registry, protocol_2026_enabled: cfg.mcp_protocol_2026_enabled };
+    let handle_registry = Arc::new(McpHandleRegistry::new(state.hub.db().clone(), cfg));
+    let guard_state = McpGuardState {
+        registry,
+        handle_registry,
+        protocol_2026_enabled: cfg.mcp_protocol_2026_enabled,
+        stateless_handles_enabled: cfg.mcp_stateless_handles_enabled,
+    };
     let service = StreamableHttpService::new(move || Ok(UaMcp::new(state.clone())), session_manager, config);
     Router::new()
         .fallback_service(service)

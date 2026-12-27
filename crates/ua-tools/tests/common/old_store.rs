@@ -130,6 +130,8 @@ pub fn people_parts() -> Vec<&'static str> {
     names.push(ua_store::principal_rebuild::AGENTS_REBUILD_PART.name);
     names.push(ua_tools::families::code::V6_SCHEMA.name);
     names.push(ua_tools::families::code::V6_TENANT_PART.name);
+    names.push(ua_store::mcp_handles::SCHEMA.name);
+    names.push(ua_store::mcp_handles::TENANT_PART.name);
     names.push(ua_store::node_rebuild::NODES_REBUILD_PART.name);
     names
 }
