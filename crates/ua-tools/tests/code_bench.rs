@@ -12,11 +12,14 @@ async fn the_fixture_meets_its_floor_in_every_language() {
         workspace: dir.join("fixture"),
         labels: dir.join("labels.json"),
         floor: Some(dir.join("floor.json")),
+        contracts: Some(dir.join("contracts.json")),
     })
     .await
     .unwrap();
     println!("{}", code_bench::table(&r));
     let shown = serde_json::to_string_pretty(&r).unwrap();
     assert_eq!(r["floor"]["ok"], true, "{}\n{shown}", code_bench::table(&r));
-    assert_eq!(r["languages"].as_object().unwrap().len(), 4, "{shown}");
+    for section in [&r["languages"], &r["contracts"]["languages"]] {
+        assert_eq!(section.as_object().unwrap().len(), 4, "{shown}");
+    }
 }

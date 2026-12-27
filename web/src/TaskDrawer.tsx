@@ -1,36 +1,47 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import { ApprovalPending } from "./api";
+import { CopyPrompt } from "./CopyPrompt";
+import { Problem } from "./Problem";
 import {
   addComment,
+  addDependency,
+  appendNote,
+  blocksQuery,
+  buildTaskUpdatePatch,
   commentsQuery,
   dependenciesQuery,
-  setStatus,
+  draftFromTask,
+  draftsEqual,
+  isUntrusted,
+  mergeServerDraft,
+  parsePositiveTaskId,
+  PRIORITIES,
+  type Priority,
+  removeDependency,
+  reviewerHandoffPrompt,
   STATUS_LABEL,
   STATUSES,
-  type Status,
   taskDetailQuery,
+  type TaskEditDraft,
   taskKeys,
+  type TaskObjectResponse,
+  type TaskRecord,
+  type TaskUpdatePatch,
+  unclearableBlankedFields,
+  updateTask,
+  writerHandoffPrompt,
 } from "./tasks";
-import { timeAgo } from "./time";
 
-export function TaskDrawer({ id, onClose, onOpen }: { id: number; onClose: () => void; onOpen: (id: number) => void }) {
+interface TaskDrawerProps {
+  id: number;
+  justCreated?: boolean;
+  onClose: () => void;
+  onOpen: (id: number) => void;
+}
+
+export function TaskDrawer({ id, justCreated = false, onClose, onOpen }: TaskDrawerProps) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const client = useQueryClient();
-  const detail = useQuery(taskDetailQuery(id));
-  const comments = useQuery(commentsQuery(id));
-  const deps = useQuery(dependenciesQuery(id));
-  const [draft, setDraft] = useState("");
-  const refresh = () => client.invalidateQueries({ queryKey: taskKeys.all });
-  const status = useMutation({ mutationFn: (s: Status) => setStatus(id, s), onSuccess: refresh });
-  const comment = useMutation({
-    mutationFn: (body: string) => addComment(id, body),
-    onSuccess: () => {
-      setDraft("");
-      return refresh();
-    },
-  });
 
   useEffect(() => {
     const el = dialog.current;
@@ -38,149 +49,609 @@ export function TaskDrawer({ id, onClose, onOpen }: { id: number; onClose: () =>
     return () => el?.close();
   }, []);
 
-  const task = detail.data?.task;
   return (
     <dialog
       ref={dialog}
       aria-labelledby="task-title"
-      className="m-0 ml-auto h-dvh max-h-none w-full max-w-xl overflow-y-auto border-l border-line bg-surface p-5 text-fg backdrop:bg-black/50"
+      className="m-0 ml-auto h-dvh max-h-none w-full max-w-2xl overflow-y-auto border-l border-line bg-surface p-5 text-fg backdrop:bg-black/50"
       onCancel={(e) => {
         e.preventDefault();
         onClose();
       }}
       onClick={(e) => e.target === e.currentTarget && onClose()}
     >
-      <div className="mb-4 flex items-start justify-between gap-3">
-        <h2 id="task-title" className="text-lg font-semibold wrap-anywhere">
-          <span className="text-muted">#{id}</span> {task?.title}
-        </h2>
-        <button type="button" className="btn" onClick={onClose}>
-          Close
-        </button>
-      </div>
-      {detail.isPending && <p role="status">Loading task…</p>}
-      <Problem error={detail.error} />
-      {task && (
-        <>
-          <dl className="mb-4 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-sm [&_dt]:text-muted">
-            <dt>Priority</dt>
-            <dd>{task.priority}</dd>
-            <dt>Project</dt>
-            <dd>{task.project}</dd>
-            <dt>Lane</dt>
-            <dd>{task.lane}</dd>
-            <dt>Owner</dt>
-            <dd>{task.claimed_by ?? "Unclaimed"}</dd>
-            <dt>Updated</dt>
-            <dd>{timeAgo(task.updated_at)}</dd>
-            {task.evidence_ref && (
-              <>
-                <dt>Evidence</dt>
-                <dd className="wrap-anywhere">{task.evidence_ref}</dd>
-              </>
-            )}
-          </dl>
-          <label className="mb-2 flex items-center gap-3 text-sm">
-            Status
-            <select
-              className="field"
-              value={task.status}
-              disabled={status.isPending}
-              onChange={(e) => {
-                const next = STATUSES.find((s) => s === e.target.value);
-                if (next) status.mutate(next);
-              }}
-            >
-              {STATUSES.map((s) => (
-                <option key={s} value={s}>
-                  {STATUS_LABEL[s]}
-                </option>
-              ))}
-            </select>
-          </label>
-          <Problem error={status.error} />
-          <Section title="Notes">
-            {task.notes ? (
-              <pre className="font-sans text-sm whitespace-pre-wrap wrap-anywhere">{task.notes}</pre>
-            ) : (
-              <p className="text-sm text-muted">No notes.</p>
-            )}
-          </Section>
-        </>
-      )}
-      {deps.error && <Problem error={deps.error} />}
-      {deps.data && deps.data.dependencies.length > 0 && (
-        <Section title="Waits on">
-          <ul className="flex flex-wrap gap-2">
-            {deps.data.dependencies.map((d) => (
-              <li key={d.id}>
-                <button type="button" className="btn" onClick={() => onOpen(d.depends_on_task_id)}>
-                  #{d.depends_on_task_id}
-                </button>
-              </li>
-            ))}
-          </ul>
-        </Section>
-      )}
-      {!detail.isError && (
-        <Section title="Comments">
-          <Problem error={comments.error} />
-          {comments.data?.comments.length === 0 && <p className="text-sm text-muted">No comments yet.</p>}
-          <ul className="grid gap-3">
-            {comments.data?.comments.map((c) => (
-              <li key={c.id} className="text-sm">
-                <p className="text-muted">
-                  {c.author} · {timeAgo(c.created_at)}
-                </p>
-                <p className="whitespace-pre-wrap wrap-anywhere">{c.body}</p>
-              </li>
-            ))}
-          </ul>
-          <form
-            className="mt-3 grid justify-items-start gap-2"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (draft.trim()) comment.mutate(draft.trim());
-            }}
-          >
-            <label className="grid w-full gap-1 text-sm text-muted">
-              Add a comment
-              <textarea className="field w-full" rows={3} value={draft} onChange={(e) => setDraft(e.target.value)} />
-            </label>
-            <Problem error={comment.error} />
-            <button type="submit" className="btn btn-primary" disabled={comment.isPending || !draft.trim()}>
-              {comment.isPending ? "Adding…" : "Add comment"}
-            </button>
-          </form>
-        </Section>
-      )}
-      <p className="mt-5 text-sm">
-        <a href={`/ui/tasks/${id}`}>Edit everything in the classic view</a>
-      </p>
+      {/* Keying the body by task id resets all local drafts, notices and mutation state cleanly. */}
+      <TaskDrawerBody key={id} id={id} justCreated={justCreated} onClose={onClose} onOpen={onOpen} />
     </dialog>
   );
 }
 
-function Section({ title, children }: { title: string; children: ReactNode }) {
-  return (
-    <section className="mt-5 border-t border-line pt-4">
-      <h3 className="mb-2 text-sm font-medium">{title}</h3>
-      {children}
-    </section>
+function isCompleteTaskRecord(value: Partial<TaskRecord> | undefined): value is TaskRecord {
+  return Boolean(
+    value &&
+      typeof value.id === "number" &&
+      typeof value.title === "string" &&
+      typeof value.status === "string" &&
+      typeof value.priority === "string" &&
+      typeof value.project === "string" &&
+      typeof value.lane === "string",
   );
 }
 
-function Problem({ error }: { error: Error | null }) {
-  if (!error) return null;
-  const pending = error instanceof ApprovalPending;
+function TaskDrawerBody({ id, justCreated, onClose, onOpen }: Required<TaskDrawerProps>) {
+  const client = useQueryClient();
+  const detail = useQuery(taskDetailQuery(id));
+  const comments = useQuery(commentsQuery(id));
+  const deps = useQuery(dependenciesQuery(id));
+  const blocks = useQuery(blocksQuery(id));
+  const task = detail.data?.task;
+
+  const [editDraft, setEditDraft] = useState<TaskEditDraft | null>(null);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [editNotice, setEditNotice] = useState<string | null>(null);
+  const baseDraftRef = useRef<TaskEditDraft | null>(null);
+
+  const [noteDraft, setNoteDraft] = useState("");
+  const [depInput, setDepInput] = useState("");
+  const [depError, setDepError] = useState<string | null>(null);
+  const [commentDraft, setCommentDraft] = useState("");
+  const [handoffOpen, setHandoffOpen] = useState(justCreated);
+  useEffect(() => {
+    if (justCreated) setHandoffOpen(true);
+  }, [justCreated]);
+
+  useEffect(() => {
+    if (!task) return;
+    const nextBase = draftFromTask(task);
+    const prevBase = baseDraftRef.current;
+    if (!prevBase) {
+      baseDraftRef.current = nextBase;
+      setEditDraft(nextBase);
+      return;
+    }
+    if (!draftsEqual(prevBase, nextBase)) {
+      baseDraftRef.current = nextBase;
+      setEditDraft((prev) => (prev ? mergeServerDraft(prev, prevBase, nextBase) : nextBase));
+    }
+  }, [task]);
+
+  const refresh = () => client.invalidateQueries({ queryKey: taskKeys.all });
+
+  const editMutation = useMutation({
+    mutationFn: (patch: TaskUpdatePatch) => updateTask(patch),
+    onSuccess: (saved) => {
+      setEditError(null);
+      setEditNotice("Changes saved.");
+      if (isCompleteTaskRecord(saved)) {
+        const settled = draftFromTask(saved);
+        baseDraftRef.current = settled;
+        setEditDraft(settled);
+        client.setQueryData<TaskObjectResponse | undefined>([...taskKeys.detail(id), "object"], (old) =>
+          old ? { ...old, task: saved } : undefined,
+        );
+      }
+      return refresh();
+    },
+  });
+
+  const noteMutation = useMutation({
+    mutationFn: (note: string) => appendNote(id, note),
+    onSuccess: () => {
+      setNoteDraft("");
+      return refresh();
+    },
+  });
+
+  const addDepMutation = useMutation({
+    mutationFn: (other: number) => addDependency(id, other),
+    onSuccess: () => {
+      setDepInput("");
+      setDepError(null);
+      return refresh();
+    },
+  });
+
+  const removeDepMutation = useMutation({
+    mutationFn: (depId: number) => removeDependency(depId),
+    onSuccess: () => refresh(),
+  });
+
+  const commentMutation = useMutation({
+    mutationFn: (body: string) => addComment(id, body),
+    onSuccess: () => {
+      setCommentDraft("");
+      return refresh();
+    },
+  });
+
+  const untrusted = task ? isUntrusted(task) : false;
+  const showHandoff = Boolean(
+    task && task.status === "open" && !untrusted && !task.claimed_by && comments.isSuccess,
+  );
+
+  function handleEditSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!task || !editDraft) return;
+    setEditError(null);
+    setEditNotice(null);
+    if (!editDraft.title.trim()) {
+      setEditError("Title must not be empty.");
+      return;
+    }
+    const patch = buildTaskUpdatePatch(task, editDraft);
+    if (!patch) {
+      const blanked = unclearableBlankedFields(task, editDraft);
+      setEditNotice(
+        blanked.length > 0 ? `${blanked.join(", ")} cannot be cleared here.` : "No changes to save.",
+      );
+      return;
+    }
+    editMutation.mutate(patch);
+  }
+
+  function handleAddDependency(e: React.FormEvent) {
+    e.preventDefault();
+    setDepError(null);
+    const other = parsePositiveTaskId(depInput, true);
+    if (other === null) {
+      setDepError("Enter a positive task number.");
+      return;
+    }
+    addDepMutation.mutate(other);
+  }
+
   return (
-    <p role="alert" className={`my-2 text-sm ${pending ? "text-warn" : "text-danger"}`}>
-      {error.message}{" "}
-      {pending && (
-        <Link to="/approvals/$id" params={{ id: String(error.approvalId) }}>
-          Open the approval
-        </Link>
+    <>
+      <div className="mb-3 flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h2 id="task-title" className="text-lg font-semibold wrap-anywhere">
+            <span className="text-muted">#{id}</span> {task?.title}
+          </h2>
+          {task && (
+            <div className="mt-1.5 flex flex-wrap gap-1.5 text-xs">
+              <span className="rounded border border-line bg-raised px-2 py-0.5">{STATUS_LABEL[task.status]}</span>
+              <span className="rounded border border-line bg-raised px-2 py-0.5">{task.priority}</span>
+              <span className="rounded border border-line bg-raised px-2 py-0.5">{task.project}</span>
+              {untrusted && (
+                <span className="rounded border border-danger px-2 py-0.5 font-medium text-danger">
+                  untrusted
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+        <button type="button" className="btn shrink-0" onClick={onClose}>
+          Close
+        </button>
+      </div>
+
+      {detail.isPending && <p role="status">Loading task…</p>}
+      <Problem error={detail.error} />
+
+      {showHandoff && task && (
+        <details
+          className="mb-4 rounded-lg border border-line bg-raised p-4 text-sm"
+          open={handoffOpen}
+          onToggle={(e) => setHandoffOpen(e.currentTarget.open)}
+        >
+          <summary className="cursor-pointer font-medium">Draft and review with two AI assistants</summary>
+          <div className="mt-3 grid gap-4">
+            <p className="text-muted">
+              Choose two <a href="/ui/agents">assistants</a> that use this workspace, each with its own name. Paste the
+              first message into one app and the second into the other. Each app looks up the task by number using its
+              own permissions.
+            </p>
+            <div className="grid gap-3">
+              <div>
+                <h3 className="mb-1 text-sm font-medium">1. Ask the first assistant to draft</h3>
+                <CopyPrompt
+                  label="Message for the writer"
+                  value={writerHandoffPrompt(task.id)}
+                  rows={5}
+                  buttonLabel="Copy writer message"
+                />
+              </div>
+              <div>
+                <h3 className="mb-1 text-sm font-medium">2. Wait for the draft, then ask a different assistant</h3>
+                <CopyPrompt
+                  label="Message for the reviewer"
+                  value={reviewerHandoffPrompt(task.id)}
+                  rows={5}
+                  buttonLabel="Copy reviewer message"
+                />
+              </div>
+              <div>
+                <h3 className="mb-1 text-sm font-medium">3. Check the result</h3>
+                <p className="mb-2 text-muted">
+                  Check who wrote each comment and decide what to use. If an assistant needs permission, check{" "}
+                  <Link to="/approvals">Approvals</Link> or ask your administrator.
+                </p>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    void comments.refetch();
+                    document.getElementById("task-comments-heading")?.scrollIntoView({ behavior: "smooth" });
+                  }}
+                >
+                  Refresh and read the comments
+                </button>
+              </div>
+            </div>
+          </div>
+        </details>
       )}
-    </p>
+
+      {task && (
+        <>
+          <section aria-labelledby="task-details-heading" className="mb-4">
+            <h3 id="task-details-heading" className="mb-2 text-sm font-medium">
+              Details
+            </h3>
+            <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-sm [&_dt]:text-muted">
+              <dt>Lane</dt>
+              <dd>{task.lane}</dd>
+              <dt>Domain</dt>
+              <dd>{task.domain}</dd>
+              <dt>Claimed by</dt>
+              <dd>
+                {task.claimed_by ? (
+                  <>
+                    {task.claimed_by}
+                    {task.lock_expires_at && <span className="text-muted"> until {task.lock_expires_at}</span>}
+                  </>
+                ) : (
+                  <span className="text-muted">Unclaimed</span>
+                )}
+              </dd>
+              {task.parent_id !== null && (
+                <>
+                  <dt>Parent</dt>
+                  <dd>
+                    <button
+                      type="button"
+                      className="cursor-pointer border-0 bg-transparent p-0 text-link underline"
+                      onClick={() => onOpen(task.parent_id!)}
+                    >
+                      #{task.parent_id}
+                    </button>
+                  </dd>
+                </>
+              )}
+              {task.next_owner && (
+                <>
+                  <dt>Next owner</dt>
+                  <dd>{task.next_owner}</dd>
+                </>
+              )}
+              {task.waiting_on && (
+                <>
+                  <dt>Waiting on</dt>
+                  <dd className="wrap-anywhere">{task.waiting_on}</dd>
+                </>
+              )}
+              {task.due_at && (
+                <>
+                  <dt>Due</dt>
+                  <dd>{task.due_at}</dd>
+                </>
+              )}
+              {task.evidence_ref && (
+                <>
+                  <dt>Evidence</dt>
+                  <dd className="font-mono text-xs wrap-anywhere">{task.evidence_ref}</dd>
+                </>
+              )}
+              {task.branch && (
+                <>
+                  <dt>Branch</dt>
+                  <dd className="font-mono text-xs wrap-anywhere">{task.branch}</dd>
+                </>
+              )}
+              {task.worktree_path && (
+                <>
+                  <dt>Worktree</dt>
+                  <dd className="font-mono text-xs wrap-anywhere">{task.worktree_path}</dd>
+                </>
+              )}
+              <dt>Created</dt>
+              <dd>
+                <time dateTime={task.created_at}>{task.created_at}</time>
+              </dd>
+              <dt>Updated</dt>
+              <dd>
+                <time dateTime={task.updated_at}>{task.updated_at}</time>
+              </dd>
+              {task.completed_at && (
+                <>
+                  <dt>Completed</dt>
+                  <dd>
+                    <time dateTime={task.completed_at}>{task.completed_at}</time>
+                  </dd>
+                </>
+              )}
+            </dl>
+          </section>
+
+          {editDraft && (
+            <Section title="Update">
+              <form className="grid gap-3" onSubmit={handleEditSubmit}>
+                <label className="grid gap-1 text-sm text-muted">
+                  Title
+                  <input
+                    type="text"
+                    className="field w-full"
+                    required
+                    maxLength={300}
+                    value={editDraft.title}
+                    onChange={(e) => setEditDraft({ ...editDraft, title: e.target.value })}
+                  />
+                </label>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="grid gap-1 text-sm text-muted">
+                    Status
+                    <select
+                      className="field w-full"
+                      value={editDraft.status}
+                      onChange={(e) => {
+                        const next = STATUSES.find((s) => s === e.target.value);
+                        if (next) setEditDraft({ ...editDraft, status: next });
+                      }}
+                    >
+                      {STATUSES.map((s) => (
+                        <option key={s} value={s}>
+                          {STATUS_LABEL[s]}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="grid gap-1 text-sm text-muted">
+                    Priority
+                    <select
+                      className="field w-full"
+                      value={editDraft.priority}
+                      onChange={(e) => {
+                        const next = PRIORITIES.find((p) => p === e.target.value);
+                        if (next) setEditDraft({ ...editDraft, priority: next as Priority });
+                      }}
+                    >
+                      {PRIORITIES.map((p) => (
+                        <option key={p} value={p}>
+                          {p}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="grid gap-1 text-sm text-muted">
+                    Project
+                    <input
+                      type="text"
+                      className="field w-full"
+                      value={editDraft.project}
+                      onChange={(e) => setEditDraft({ ...editDraft, project: e.target.value })}
+                    />
+                  </label>
+                  <label className="grid gap-1 text-sm text-muted">
+                    Lane
+                    <input
+                      type="text"
+                      className="field w-full"
+                      value={editDraft.lane}
+                      onChange={(e) => setEditDraft({ ...editDraft, lane: e.target.value })}
+                    />
+                  </label>
+                  <label className="grid gap-1 text-sm text-muted">
+                    Due
+                    <input
+                      type="text"
+                      className="field w-full"
+                      placeholder="2026-12-01"
+                      value={editDraft.due_at}
+                      onChange={(e) => setEditDraft({ ...editDraft, due_at: e.target.value })}
+                    />
+                  </label>
+                  <label className="grid gap-1 text-sm text-muted">
+                    Evidence
+                    <input
+                      type="text"
+                      className="field w-full"
+                      value={editDraft.evidence_ref}
+                      onChange={(e) => setEditDraft({ ...editDraft, evidence_ref: e.target.value })}
+                    />
+                  </label>
+                </div>
+                {editError && (
+                  <p role="alert" className="text-sm text-danger">
+                    {editError}
+                  </p>
+                )}
+                <Problem error={editMutation.error} />
+                <div className="flex flex-wrap items-center gap-3">
+                  <button type="submit" className="btn btn-primary" disabled={editMutation.isPending}>
+                    {editMutation.isPending ? "Saving…" : "Save changes"}
+                  </button>
+                  {editNotice && (
+                    <span role="status" className="text-sm text-muted">
+                      {editNotice}
+                    </span>
+                  )}
+                </div>
+              </form>
+            </Section>
+          )}
+
+          <Section title="Notes">
+            {task.notes ? (
+              <pre className="mb-3 font-sans text-sm whitespace-pre-wrap wrap-anywhere">{task.notes}</pre>
+            ) : (
+              <p className="mb-3 text-sm text-muted">No notes.</p>
+            )}
+            <form
+              className="grid justify-items-start gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (noteDraft.trim()) noteMutation.mutate(noteDraft.trim());
+              }}
+            >
+              <label className="grid w-full gap-1 text-sm text-muted">
+                Append a note
+                <textarea
+                  className="field w-full"
+                  rows={3}
+                  required
+                  maxLength={2000}
+                  value={noteDraft}
+                  onChange={(e) => setNoteDraft(e.target.value)}
+                />
+              </label>
+              <Problem error={noteMutation.error} />
+              <button type="submit" className="btn" disabled={noteMutation.isPending || !noteDraft.trim()}>
+                {noteMutation.isPending ? "Appending…" : "Append note"}
+              </button>
+            </form>
+          </Section>
+        </>
+      )}
+
+      {!detail.isError && (
+        <Section title="Dependencies">
+          <div className="grid gap-3">
+            <div>
+              <h4 className="mb-1.5 text-xs font-medium tracking-wide text-muted uppercase">Waits on</h4>
+              <Problem error={deps.error} />
+              <Problem error={removeDepMutation.error} />
+              {deps.data?.truncated && (
+                <p className="mb-1 text-xs text-muted">Showing the first page of dependencies.</p>
+              )}
+              {deps.data && deps.data.dependencies.length === 0 && <p className="text-sm text-muted">Nothing.</p>}
+              {deps.data && deps.data.dependencies.length > 0 && (
+                <ul className="grid gap-2">
+                  {deps.data.dependencies.map((d) => (
+                    <li key={d.id} className="flex flex-wrap items-center gap-2 text-sm">
+                      <button type="button" className="btn" onClick={() => onOpen(d.depends_on_task_id)}>
+                        #{d.depends_on_task_id}
+                      </button>
+                      {d.created_by && <span className="text-xs text-muted">added by {d.created_by}</span>}
+                      <button
+                        type="button"
+                        className="btn border-danger text-danger"
+                        aria-label={`Remove dependency on #${d.depends_on_task_id}`}
+                        disabled={removeDepMutation.isPending}
+                        onClick={() => removeDepMutation.mutate(d.id)}
+                      >
+                        Remove
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            <div>
+              <h4 className="mb-1.5 text-xs font-medium tracking-wide text-muted uppercase">Blocks</h4>
+              <Problem error={blocks.error} />
+              {blocks.data?.truncated && (
+                <p className="mb-1 text-xs text-muted">Showing the first 200 blocked tasks.</p>
+              )}
+              {blocks.data && blocks.data.blocks.length === 0 && <p className="text-sm text-muted">Nothing.</p>}
+              {blocks.data && blocks.data.blocks.length > 0 && (
+                <ul className="flex flex-wrap gap-2">
+                  {blocks.data.blocks.map((b) => (
+                    <li key={b.edge_id} className="flex items-center gap-1.5 text-sm">
+                      <button type="button" className="btn" onClick={() => onOpen(b.task_id)}>
+                        #{b.task_id}
+                      </button>
+                      {b.title && <span className="text-xs text-muted">{b.title}</span>}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            <form className="flex flex-wrap items-end gap-2" onSubmit={handleAddDependency}>
+              <label className="grid gap-1 text-sm text-muted">
+                Wait on task id
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  className="field w-32"
+                  placeholder="#123"
+                  value={depInput}
+                  onChange={(e) => setDepInput(e.target.value)}
+                />
+              </label>
+              <button type="submit" className="btn" disabled={addDepMutation.isPending || !depInput.trim()}>
+                {addDepMutation.isPending ? "Adding…" : "Add dependency"}
+              </button>
+            </form>
+            {depError && (
+              <p role="alert" className="text-sm text-danger">
+                {depError}
+              </p>
+            )}
+            <Problem error={addDepMutation.error} />
+          </div>
+        </Section>
+      )}
+
+      {!detail.isError && (
+        <Section title="Comments" headingId="task-comments-heading">
+          <Problem error={comments.error} />
+          {comments.data?.comments.length === 0 && <p className="text-sm text-muted">No comments yet.</p>}
+          {comments.data && comments.data.comments.length > 0 && (
+            <ol className="grid gap-3">
+              {comments.data.comments.map((c) => (
+                <li key={c.id} className="text-sm">
+                  <p className="text-muted">
+                    <strong className="text-fg">{c.author}</strong> ·{" "}
+                    <time dateTime={c.created_at}>{c.created_at}</time>
+                    {c.parent_comment_id != null && <> · reply to #{c.parent_comment_id}</>}
+                  </p>
+                  <pre className="mt-1 font-sans text-sm whitespace-pre-wrap wrap-anywhere">{c.body}</pre>
+                </li>
+              ))}
+            </ol>
+          )}
+          <form
+            className="mt-3 grid justify-items-start gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (commentDraft.trim()) commentMutation.mutate(commentDraft.trim());
+            }}
+          >
+            <label className="grid w-full gap-1 text-sm text-muted">
+              Add a comment
+              <textarea
+                className="field w-full"
+                rows={3}
+                required
+                maxLength={8000}
+                value={commentDraft}
+                onChange={(e) => setCommentDraft(e.target.value)}
+              />
+            </label>
+            <Problem error={commentMutation.error} />
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={commentMutation.isPending || !commentDraft.trim()}
+            >
+              {commentMutation.isPending ? "Adding…" : "Add comment"}
+            </button>
+          </form>
+        </Section>
+      )}
+    </>
+  );
+}
+
+function Section({ title, headingId, children }: { title: string; headingId?: string; children: ReactNode }) {
+  return (
+    <section className="mt-5 border-t border-line pt-4">
+      <h3 id={headingId} className="mb-2 text-sm font-medium">
+        {title}
+      </h3>
+      {children}
+    </section>
   );
 }

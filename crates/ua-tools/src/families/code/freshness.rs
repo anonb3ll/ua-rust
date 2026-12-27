@@ -204,7 +204,7 @@ where
     let read = Arc::new(read);
     let mut attempt = 1;
     loop {
-        let checking = check(ctx, sb, &prefix, whole_view);
+        let checking = check(ctx, sb, &prefix, whole_view, TIME_BUDGET);
         let (org, ws, prefix, read) = (org.clone(), ws.clone(), prefix.clone(), read.clone());
         let reading = ctx.hub.db().read_async(move |c| {
             // One read snapshot over the view, its revision and the rows, so a
@@ -269,7 +269,15 @@ where
     })
 }
 
-async fn check(ctx: &ToolCtx, sb: &Sandbox, prefix: &str, whole_view: bool) -> UaResult<Check> {
+/// Compare the files under `prefix`, or in the whole view that answers for it,
+/// with the index, for at most `time`.
+pub(super) async fn check(
+    ctx: &ToolCtx,
+    sb: &Sandbox,
+    prefix: &str,
+    whole_view: bool,
+    time: Duration,
+) -> UaResult<Check> {
     let (org, ws, prefix) = (ctx.caller.org_id.clone(), workspace_key(sb), prefix.to_string());
     let (view, scope, indexed, unparsed) = ctx
         .hub
@@ -294,7 +302,7 @@ async fn check(ctx: &ToolCtx, sb: &Sandbox, prefix: &str, whole_view: bool) -> U
     let sb = sb.clone();
     let whole_view = scope == view.root && !indexed.is_empty();
     let found =
-        blocking(move || Ok(compare(&sb, &scope, &indexed, &unparsed, TIME_BUDGET, INDEX_MAX_FILES))).await?;
+        blocking(move || Ok(compare(&sb, &scope, &indexed, &unparsed, time, INDEX_MAX_FILES))).await?;
     Ok(Check { view: Some(view), whole_view, ..found })
 }
 

@@ -189,3 +189,19 @@ it("subscribes to agent.task. SSE only on /work and not on /sign-ins or /approva
   expect(workSource.closed).toBe(true);
   expect(FakeEventSource.instances.filter((s) => s.url.includes("agent.task."))).toHaveLength(1);
 });
+
+it("validates Work search params for example=welcome and created=1 while dropping invalid values", async () => {
+  const { router } = renderShell("/ui/app/work?example=welcome&created=1");
+  expect(await screen.findByRole("heading", { name: "Try a draft and review" })).toBeTruthy();
+  const goodSearch = router.state.matches.at(-1)?.search as Record<string, unknown>;
+  expect(goodSearch.example).toBe("welcome");
+  expect(goodSearch.created).toBe(true);
+
+  cleanup();
+  const bad = renderShell("/ui/app/work?example=bogus&created=nope");
+  await screen.findByRole("heading", { name: "Work" });
+  const badSearch = bad.router.state.matches.at(-1)?.search as Record<string, unknown>;
+  expect(badSearch.example).toBeUndefined();
+  expect(badSearch.created).toBeUndefined();
+  expect(screen.queryByRole("heading", { name: "Try a draft and review" })).toBeNull();
+});

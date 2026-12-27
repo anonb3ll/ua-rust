@@ -1,0 +1,214 @@
+{
+  "format": "ua.evidence.merkle.v1",
+  "algorithm": "rfc6962-sha256",
+  "leaf_canonicalization": "rfc8785-jcs",
+  "empty_tree_root_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "mth_vectors": [
+    {
+      "name": "mth-empty",
+      "leaves": [],
+      "tree_size": 0,
+      "root_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "mth-1",
+      "leaves": ["a"],
+      "tree_size": 1,
+      "root_hash": "022a6979e6dab7aa5ae4c3e5e45f7e977112a7e63593820dbec1ec738a24f93c"
+    },
+    {
+      "name": "mth-2",
+      "leaves": ["a", "b"],
+      "tree_size": 2,
+      "root_hash": "b137985ff484fb600db93107c77b0365c80d78f5b429ded0fd97361d077999eb"
+    },
+    {
+      "name": "mth-3",
+      "leaves": ["a", "b", "c"],
+      "tree_size": 3,
+      "root_hash": "36642e73c2540ab121e3a6bf9545b0a24982cd830eb13d3cd19de3ce6c021ec1"
+    },
+    {
+      "name": "mth-4",
+      "leaves": ["a", "b", "c", "d"],
+      "tree_size": 4,
+      "root_hash": "33376a3bd63e9993708a84ddfe6c28ae58b83505dd1fed711bd924ec5a6239f0"
+    }
+  ],
+  "inclusion_vectors": [
+    {
+      "name": "path-0-of-1",
+      "leaves": ["a"],
+      "leaf_index": 0,
+      "tree_size": 1,
+      "leaf_hash": "022a6979e6dab7aa5ae4c3e5e45f7e977112a7e63593820dbec1ec738a24f93c",
+      "root_hash": "022a6979e6dab7aa5ae4c3e5e45f7e977112a7e63593820dbec1ec738a24f93c",
+      "proof_hashes": []
+    },
+    {
+      "name": "path-0-of-2",
+      "leaves": ["a", "b"],
+      "leaf_index": 0,
+      "tree_size": 2,
+      "leaf_hash": "022a6979e6dab7aa5ae4c3e5e45f7e977112a7e63593820dbec1ec738a24f93c",
+      "root_hash": "b137985ff484fb600db93107c77b0365c80d78f5b429ded0fd97361d077999eb",
+      "proof_hashes": [
+        "57eb35615d47f34ec714cacdf5fd74608a5e8e102724e80b24b287c0c27b6a31"
+      ]
+    },
+    {
+      "name": "path-1-of-3",
+      "leaves": ["a", "b", "c"],
+      "leaf_index": 1,
+      "tree_size": 3,
+      "leaf_hash": "57eb35615d47f34ec714cacdf5fd74608a5e8e102724e80b24b287c0c27b6a31",
+      "root_hash": "36642e73c2540ab121e3a6bf9545b0a24982cd830eb13d3cd19de3ce6c021ec1",
+      "proof_hashes": [
+        "022a6979e6dab7aa5ae4c3e5e45f7e977112a7e63593820dbec1ec738a24f93c",
+        "597fcb31282d34654c200d3418fca5705c648ebf326ec73d8ddef11841f876d8"
+      ]
+    },
+    {
+      "name": "path-2-of-3",
+      "leaves": ["a", "b", "c"],
+      "leaf_index": 2,
+      "tree_size": 3,
+      "leaf_hash": "597fcb31282d34654c200d3418fca5705c648ebf326ec73d8ddef11841f876d8",
+      "root_hash": "36642e73c2540ab121e3a6bf9545b0a24982cd830eb13d3cd19de3ce6c021ec1",
+      "proof_hashes": [
+        "b137985ff484fb600db93107c77b0365c80d78f5b429ded0fd97361d077999eb"
+      ]
+    },
+    {
+      "name": "path-2-of-4",
+      "leaves": ["a", "b", "c", "d"],
+      "leaf_index": 2,
+      "tree_size": 4,
+      "leaf_hash": "597fcb31282d34654c200d3418fca5705c648ebf326ec73d8ddef11841f876d8",
+      "root_hash": "33376a3bd63e9993708a84ddfe6c28ae58b83505dd1fed711bd924ec5a6239f0",
+      "proof_hashes": [
+        "d070dc5b8da9aea7dc0f5ad4c29d89965200059c9a0ceca3abd5da2492dcb71d",
+        "b137985ff484fb600db93107c77b0365c80d78f5b429ded0fd97361d077999eb"
+      ]
+    },
+    {
+      "name": "path-4-of-7",
+      "leaves": ["a", "b", "c", "d", "e", "f", "g"],
+      "leaf_index": 4,
+      "tree_size": 7,
+      "leaf_hash": "2824a7ccda2caa720c85c9fba1e8b5b735eecfdb03878e4f8dfe6c3625030bc4",
+      "root_hash": "4ae191939f548d9934740b88dea2c5cb89bb8870fc4505cd79dec6bbfaaee9cb",
+      "proof_hashes": [
+        "f5a06d3c52937089c51b7c6c1cc1948ccdc5581328b2ebb578e8cca66a7b5221",
+        "5aeb196e83598231b45c61f3e0c5a0fda49b0d4f86a6db5f893aacccf514fa99",
+        "33376a3bd63e9993708a84ddfe6c28ae58b83505dd1fed711bd924ec5a6239f0"
+      ]
+    },
+    {
+      "name": "path-6-of-7",
+      "leaves": ["a", "b", "c", "d", "e", "f", "g"],
+      "leaf_index": 6,
+      "tree_size": 7,
+      "leaf_hash": "5aeb196e83598231b45c61f3e0c5a0fda49b0d4f86a6db5f893aacccf514fa99",
+      "root_hash": "4ae191939f548d9934740b88dea2c5cb89bb8870fc4505cd79dec6bbfaaee9cb",
+      "proof_hashes": [
+        "918566184c9d5be235ad2b6dd60828f5cec14fc409f02f7db8647009ec6da588",
+        "33376a3bd63e9993708a84ddfe6c28ae58b83505dd1fed711bd924ec5a6239f0"
+      ]
+    }
+  ],
+  "consistency_vectors": [
+    {
+      "name": "proof-0-to-4",
+      "leaves": ["a", "b", "c", "d"],
+      "first_tree_size": 0,
+      "second_tree_size": 4,
+      "first_root_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "second_root_hash": "33376a3bd63e9993708a84ddfe6c28ae58b83505dd1fed711bd924ec5a6239f0",
+      "proof_hashes": []
+    },
+    {
+      "name": "proof-4-to-4",
+      "leaves": ["a", "b", "c", "d"],
+      "first_tree_size": 4,
+      "second_tree_size": 4,
+      "first_root_hash": "33376a3bd63e9993708a84ddfe6c28ae58b83505dd1fed711bd924ec5a6239f0",
+      "second_root_hash": "33376a3bd63e9993708a84ddfe6c28ae58b83505dd1fed711bd924ec5a6239f0",
+      "proof_hashes": []
+    },
+    {
+      "name": "proof-1-to-4",
+      "leaves": ["a", "b", "c", "d"],
+      "first_tree_size": 1,
+      "second_tree_size": 4,
+      "first_root_hash": "022a6979e6dab7aa5ae4c3e5e45f7e977112a7e63593820dbec1ec738a24f93c",
+      "second_root_hash": "33376a3bd63e9993708a84ddfe6c28ae58b83505dd1fed711bd924ec5a6239f0",
+      "proof_hashes": [
+        "57eb35615d47f34ec714cacdf5fd74608a5e8e102724e80b24b287c0c27b6a31",
+        "dbbd68c325614a73dacb4e7a87a2b7b4ae9724b489e5629ee83151fe8f0eafd7"
+      ]
+    },
+    {
+      "name": "proof-2-to-4",
+      "leaves": ["a", "b", "c", "d"],
+      "first_tree_size": 2,
+      "second_tree_size": 4,
+      "first_root_hash": "b137985ff484fb600db93107c77b0365c80d78f5b429ded0fd97361d077999eb",
+      "second_root_hash": "33376a3bd63e9993708a84ddfe6c28ae58b83505dd1fed711bd924ec5a6239f0",
+      "proof_hashes": [
+        "dbbd68c325614a73dacb4e7a87a2b7b4ae9724b489e5629ee83151fe8f0eafd7"
+      ]
+    },
+    {
+      "name": "proof-3-to-4",
+      "leaves": ["a", "b", "c", "d"],
+      "first_tree_size": 3,
+      "second_tree_size": 4,
+      "first_root_hash": "36642e73c2540ab121e3a6bf9545b0a24982cd830eb13d3cd19de3ce6c021ec1",
+      "second_root_hash": "33376a3bd63e9993708a84ddfe6c28ae58b83505dd1fed711bd924ec5a6239f0",
+      "proof_hashes": [
+        "597fcb31282d34654c200d3418fca5705c648ebf326ec73d8ddef11841f876d8",
+        "d070dc5b8da9aea7dc0f5ad4c29d89965200059c9a0ceca3abd5da2492dcb71d",
+        "b137985ff484fb600db93107c77b0365c80d78f5b429ded0fd97361d077999eb"
+      ]
+    },
+    {
+      "name": "proof-3-to-7",
+      "leaves": ["a", "b", "c", "d", "e", "f", "g"],
+      "first_tree_size": 3,
+      "second_tree_size": 7,
+      "first_root_hash": "36642e73c2540ab121e3a6bf9545b0a24982cd830eb13d3cd19de3ce6c021ec1",
+      "second_root_hash": "4ae191939f548d9934740b88dea2c5cb89bb8870fc4505cd79dec6bbfaaee9cb",
+      "proof_hashes": [
+        "597fcb31282d34654c200d3418fca5705c648ebf326ec73d8ddef11841f876d8",
+        "d070dc5b8da9aea7dc0f5ad4c29d89965200059c9a0ceca3abd5da2492dcb71d",
+        "b137985ff484fb600db93107c77b0365c80d78f5b429ded0fd97361d077999eb",
+        "e286d3390665a7cdc759453bed0b00cded1842d757e3e6cfe87df53db177e725"
+      ]
+    },
+    {
+      "name": "proof-4-to-7",
+      "leaves": ["a", "b", "c", "d", "e", "f", "g"],
+      "first_tree_size": 4,
+      "second_tree_size": 7,
+      "first_root_hash": "33376a3bd63e9993708a84ddfe6c28ae58b83505dd1fed711bd924ec5a6239f0",
+      "second_root_hash": "4ae191939f548d9934740b88dea2c5cb89bb8870fc4505cd79dec6bbfaaee9cb",
+      "proof_hashes": [
+        "e286d3390665a7cdc759453bed0b00cded1842d757e3e6cfe87df53db177e725"
+      ]
+    },
+    {
+      "name": "proof-6-to-7",
+      "leaves": ["a", "b", "c", "d", "e", "f", "g"],
+      "first_tree_size": 6,
+      "second_tree_size": 7,
+      "first_root_hash": "e069fc12e231ccfd4516bf1617945fb3ccd5cc8910d92d6265289f088f777fdd",
+      "second_root_hash": "4ae191939f548d9934740b88dea2c5cb89bb8870fc4505cd79dec6bbfaaee9cb",
+      "proof_hashes": [
+        "918566184c9d5be235ad2b6dd60828f5cec14fc409f02f7db8647009ec6da588",
+        "5aeb196e83598231b45c61f3e0c5a0fda49b0d4f86a6db5f893aacccf514fa99",
+        "33376a3bd63e9993708a84ddfe6c28ae58b83505dd1fed711bd924ec5a6239f0"
+      ]
+    }
+  ]
+}

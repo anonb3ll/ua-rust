@@ -1,4 +1,5 @@
-import { useInfiniteQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import {
   createColumnHelper,
   createSortedRowModel,
@@ -11,15 +12,25 @@ import {
   useTable,
 } from "@tanstack/react-table";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { CopyPrompt } from "./CopyPrompt";
+import { Problem } from "./Problem";
 import { TaskDrawer } from "./TaskDrawer";
 import {
+  CONNECTION_CHECK_PROMPT,
+  createTask,
+  type CreateTaskInput,
+  parsePositiveTaskId,
   PRIORITIES,
+  type Priority,
+  PRIORITY_LABEL,
   type SortKey,
   STATUS_LABEL,
   STATUSES,
   type Status,
   type Task,
+  taskKeys,
   taskListQuery,
+  WELCOME_EXAMPLE,
   type WorkSearch,
 } from "./tasks";
 import { timeAgo } from "./time";
@@ -33,13 +44,25 @@ interface Props {
 
 export function WorkPage({ search, onSearch }: Props) {
   const list = useInfiniteQuery(taskListQuery(search));
+  const [createOpen, setCreateOpen] = useState(false);
+  const isExample = search.example === "welcome";
+  const showCreatePanel = createOpen || isExample;
+
   const tasks = useMemo(() => {
     // A task that moved between two page reads appears once.
     const byId = new Map(list.data?.pages.flatMap((p) => p.tasks).map((t) => [t.id, t]));
     return [...byId.values()];
   }, [list.data]);
   const searchTruncated = Boolean(search.q && list.data?.pages.at(-1)?.truncated);
-  const open = (id: number) => onSearch({ task: id });
+  const unfiltered = !search.q && !search.project && !search.priority && !search.status;
+  const isFirstTask =
+    unfiltered &&
+    !list.isPending &&
+    !list.isError &&
+    tasks.length === 0 &&
+    !list.data?.pages.some((p) => p.truncated);
+
+  const open = (id: number) => onSearch({ task: id, created: undefined });
   // The drawer closes to the control that opened it.
   const lastTask = useRef<number | undefined>(undefined);
   useEffect(() => {
@@ -49,11 +72,28 @@ export function WorkPage({ search, onSearch }: Props) {
     lastTask.current = search.task;
   }, [search.task]);
 
+  function toggleCreatePanel() {
+    if (showCreatePanel) {
+      setCreateOpen(false);
+      if (isExample) onSearch({ example: undefined });
+    } else {
+      setCreateOpen(true);
+    }
+  }
+
   return (
     <>
       <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
         <h1 className="text-2xl font-semibold">Work</h1>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            className="btn btn-primary"
+            aria-expanded={showCreatePanel}
+            onClick={toggleCreatePanel}
+          >
+            New task
+          </button>
           <button
             type="button"
             className="btn aria-pressed:border-accent aria-pressed:text-accent"
@@ -75,6 +115,23 @@ export function WorkPage({ search, onSearch }: Props) {
           </a>
         </div>
       </div>
+
+      {showCreatePanel && (
+        <CreateTaskPanel
+          key={isExample ? "welcome" : "custom"}
+          isExample={isExample}
+          activeProject={search.project}
+          onCancel={() => {
+            setCreateOpen(false);
+            if (isExample) onSearch({ example: undefined });
+          }}
+          onCreated={(id) => {
+            setCreateOpen(false);
+            onSearch({ task: id, created: true, example: undefined });
+          }}
+        />
+      )}
+
       <Filters search={search} onSearch={onSearch} projects={tasks.map((t) => t.project)} />
       {list.isError && (
         <p role="alert" className="my-4 text-danger">
@@ -87,7 +144,20 @@ export function WorkPage({ search, onSearch }: Props) {
       {list.isPending ? (
         <p role="status">Loading tasks…</p>
       ) : tasks.length === 0 ? (
-        !list.isError && <p>No tasks match these filters.</p>
+        !list.isError &&
+        (isFirstTask && !isExample ? (
+          <section className="rounded-lg border border-line bg-surface p-4 text-sm">
+            <p>
+              Start with a goal of your own or{" "}
+              <Link to="/work" search={{ example: "welcome" }}>
+                try an example with two assistants
+              </Link>
+              .
+            </p>
+          </section>
+        ) : !isExample ? (
+          <p>No tasks match these filters.</p>
+        ) : null)
       ) : search.view === "board" ? (
         <Board tasks={tasks} status={search.status} onOpen={open} />
       ) : (
@@ -106,9 +176,213 @@ export function WorkPage({ search, onSearch }: Props) {
         </p>
       )}
       {search.task !== undefined && (
-        <TaskDrawer key={search.task} id={search.task} onClose={() => onSearch({ task: undefined })} onOpen={open} />
+        <TaskDrawer
+          id={search.task}
+          justCreated={search.created === true}
+          onClose={() => onSearch({ task: undefined, created: undefined })}
+          onOpen={open}
+        />
       )}
     </>
+  );
+}
+
+function CreateTaskPanel({
+  isExample,
+  activeProject,
+  onCancel,
+  onCreated,
+}: {
+  isExample: boolean;
+  activeProject: string | undefined;
+  onCancel: () => void;
+  onCreated: (id: number) => void;
+}) {
+  const client = useQueryClient();
+  const [title, setTitle] = useState(isExample ? WELCOME_EXAMPLE.title : "");
+  const [notes, setNotes] = useState(isExample ? WELCOME_EXAMPLE.notes : "");
+  const [priority, setPriority] = useState<Priority>("med");
+  const [project, setProject] = useState(activeProject ?? "");
+  const [projectTouched, setProjectTouched] = useState(false);
+  const [lane, setLane] = useState("");
+  const [parentId, setParentId] = useState("");
+  const [optionsOpen, setOptionsOpen] = useState(Boolean(activeProject));
+  const [validationError, setValidationError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!projectTouched) setProject(activeProject ?? "");
+  }, [activeProject, projectTouched]);
+
+  const mutation = useMutation({
+    mutationFn: (input: CreateTaskInput) => createTask(input),
+    onSuccess: (res) => {
+      void client.invalidateQueries({ queryKey: taskKeys.all });
+      onCreated(res.id);
+    },
+  });
+
+  function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setValidationError(null);
+    const trimmedTitle = title.trim();
+    if (!trimmedTitle) {
+      setValidationError("Title is required.");
+      return;
+    }
+    let parsedParent: number | undefined;
+    if (parentId.trim() !== "") {
+      const n = parsePositiveTaskId(parentId, false);
+      if (n === null) {
+        setOptionsOpen(true);
+        setValidationError("Enter a positive integer for the parent task or leave it blank.");
+        return;
+      }
+      parsedParent = n;
+    }
+    const payload: CreateTaskInput = {
+      title: trimmedTitle,
+      priority,
+    };
+    if (notes.trim()) payload.notes = notes.trim();
+    if (project.trim()) payload.project = project.trim();
+    if (lane.trim()) payload.lane = lane.trim();
+    if (parsedParent !== undefined) payload.parent_id = parsedParent;
+    mutation.mutate(payload);
+  }
+
+  return (
+    <section
+      aria-label="New task"
+      className="mb-5 rounded-lg border border-line bg-surface p-4"
+    >
+      <div className="mb-3 flex items-center justify-between gap-2">
+        <h2 className="text-base font-semibold">{isExample ? "Try a draft and review" : "New task"}</h2>
+        <button type="button" className="btn" onClick={onCancel}>
+          Cancel
+        </button>
+      </div>
+
+      {isExample && (
+        <div className="mb-4 grid gap-2 text-sm">
+          <p className="text-muted">
+            Edit the example below. Creating it saves a real task in this workspace. Next, you’ll get two messages to
+            paste into your connected AI apps.
+          </p>
+          <details className="rounded-md border border-line bg-raised p-3">
+            <summary className="cursor-pointer font-medium">How do I know my apps are connected?</summary>
+            <div className="mt-3 grid gap-2">
+              <CopyPrompt
+                label="Copy this check into each AI app"
+                value={CONNECTION_CHECK_PROMPT}
+                rows={3}
+                buttonLabel="Copy connection check"
+              />
+              <p className="text-muted">
+                Check that the apps give different names and both have the tools. If you’re unsure whether they can see
+                the same tasks, ask your administrator.
+              </p>
+              <p className="text-muted">If either app is missing access, you can ask your administrator for help.</p>
+              <blockquote className="border-l-2 border-line-strong pl-3 text-muted">
+                Please set up both of my AI assistants in our team workspace. Each one needs to read tasks and comment
+                under its own name so I can tell who wrote what. Let me know when I can try the welcome message.
+              </blockquote>
+              <p className="text-muted">Keep passwords and access tokens out of chats and tasks.</p>
+            </div>
+          </details>
+        </div>
+      )}
+
+      <form className="grid gap-3" onSubmit={handleSubmit}>
+        <label className="grid gap-1 text-sm text-muted">
+          What do you want to get done?
+          <input
+            type="text"
+            className="field w-full"
+            required
+            maxLength={300}
+            placeholder="Write a welcome message for new volunteers"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+          />
+        </label>
+        <label className="grid gap-1 text-sm text-muted">
+          Notes (optional)
+          <textarea
+            className="field w-full"
+            rows={4}
+            placeholder="Who is it for? What should it include?"
+            value={notes}
+            onChange={(e) => setNotes(e.target.value)}
+          />
+        </label>
+        <details open={optionsOpen} onToggle={(e) => setOptionsOpen(e.currentTarget.open)}>
+          <summary className="cursor-pointer text-sm text-muted">Priority, project and other options</summary>
+          <div className="mt-3 grid gap-3 sm:grid-cols-2">
+            <label className="grid gap-1 text-sm text-muted">
+              Priority
+              <select
+                className="field w-full"
+                value={priority}
+                onChange={(e) => {
+                  const next = PRIORITIES.find((p) => p === e.target.value);
+                  if (next) setPriority(next);
+                }}
+              >
+                {PRIORITIES.map((p) => (
+                  <option key={p} value={p}>
+                    {PRIORITY_LABEL[p]}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="grid gap-1 text-sm text-muted">
+              Project
+              <input
+                type="text"
+                className="field w-full"
+                placeholder="default"
+                value={project}
+                onChange={(e) => {
+                  setProjectTouched(true);
+                  setProject(e.target.value);
+                }}
+              />
+            </label>
+            <label className="grid gap-1 text-sm text-muted">
+              Lane
+              <input
+                type="text"
+                className="field w-full"
+                placeholder="default"
+                value={lane}
+                onChange={(e) => setLane(e.target.value)}
+              />
+            </label>
+            <label className="grid gap-1 text-sm text-muted">
+              Parent task number
+              <input
+                type="text"
+                inputMode="numeric"
+                className="field w-full"
+                value={parentId}
+                onChange={(e) => setParentId(e.target.value)}
+              />
+            </label>
+          </div>
+        </details>
+        {validationError && (
+          <p role="alert" className="text-sm text-danger">
+            {validationError}
+          </p>
+        )}
+        <Problem error={mutation.error} />
+        <div>
+          <button type="submit" className="btn btn-primary" disabled={mutation.isPending}>
+            {mutation.isPending ? "Creating…" : "Create task"}
+          </button>
+        </div>
+      </form>
+    </section>
   );
 }
 
