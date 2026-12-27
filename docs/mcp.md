@@ -342,3 +342,17 @@ contract `skill:<name>@<version>` (positive integer version required):
   `profile_denied` — matching `tools/call skill_registry` identically.
 - `list_changed` notifications remain deferred until they can be scoped per
   organization and session grant.
+
+### Protocol versions
+
+`/mcp` serves MCP `2026-07-28` (sessionless `server/discover` and per-request
+`_meta`) alongside legacy sessionful protocol versions (`2024-11-05` through
+`2025-11-25` with `Mcp-Session-Id`). Mixed-mode requests (`MCP-Protocol-Version:
+2026-07-28` paired with `Mcp-Session-Id`) fail closed with HTTP `400`
+(`-32020`).
+
+`mcp_protocol_2026_enabled` (`UA_MCP_PROTOCOL_2026_ENABLED`) defaults to `true`
+and acts as an off-switch to restrict `/mcp` to `<= 2025-11-25`. New
+connections fall back cleanly to `<= 2025-11-25` when it is off, but already
+connected `2026-07-28` clients fail with HTTP `400` (`-32022`) until they
+reconnect.

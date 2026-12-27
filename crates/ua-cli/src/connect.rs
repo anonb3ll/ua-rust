@@ -265,6 +265,8 @@ struct CheckReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     oauth_discovery: Option<OAuthDiscoveryReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    protocol_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     session_id: Option<String>,
     tools_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1082,6 +1084,7 @@ async fn run_check(args: &ConnectArgs, config_path: &Path) -> Result<CheckReport
                 auth: args.auth,
                 token_env: None,
                 oauth_discovery: None,
+                protocol_version: None,
                 session_id: None,
                 tools_count: 0,
                 caller_label: None,
@@ -1137,6 +1140,7 @@ async fn run_check(args: &ConnectArgs, config_path: &Path) -> Result<CheckReport
         auth: parsed.auth,
         token_env: parsed.token_env.clone(),
         oauth_discovery: None,
+        protocol_version: None,
         session_id: None,
         tools_count: 0,
         caller_label: None,
@@ -1239,9 +1243,13 @@ async fn run_check(args: &ConnectArgs, config_path: &Path) -> Result<CheckReport
         return Ok(report);
     }
 
-    // 1. Handshake (`initialize` + `notifications/initialized`).
-    match client.initialize(env!("CARGO_PKG_VERSION")).await {
-        Ok(sid) => report.session_id = Some(sid),
+    // 1. Dual-mode negotiation (`server/discover` for 2026-07-28, else legacy
+    //    `initialize` + `notifications/initialized`).
+    match client.connect(env!("CARGO_PKG_VERSION")).await {
+        Ok(session) => {
+            report.protocol_version = Some(session.protocol_version().to_string());
+            report.session_id = session.session_id().map(str::to_string);
+        }
         Err(e) => {
             report.latency_ms = started.elapsed().as_millis() as u64;
             report.errors.push(format!("handshake failed: {e:#}"));

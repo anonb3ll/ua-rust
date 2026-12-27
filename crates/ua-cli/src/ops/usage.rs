@@ -405,7 +405,7 @@ async fn post_cost_record_classified(
 ) -> std::result::Result<Value, (anyhow::Error, FailureDisposition)> {
     let url = normalize_mcp_url(hub_url).map_err(|e| (e, FailureDisposition::RetryLater))?;
     let mut client = McpProbeClient::new(&url, token).map_err(|e| (e, FailureDisposition::RetryLater))?;
-    client.initialize(env!("CARGO_PKG_VERSION")).await.map_err(|e| {
+    client.connect(env!("CARGO_PKG_VERSION")).await.map_err(|e| {
         let d = classify_http_error(&e);
         (e, d)
     })?;

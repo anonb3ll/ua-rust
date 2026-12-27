@@ -117,7 +117,7 @@ flowchart TD
 
 - **`UaMcp::supported_protocol_versions()`**:
   - When `cfg.mcp_protocol_2026_enabled` is `false`: returns `ProtocolVersion::known_up_to(&ProtocolVersion::V_2025_11_25)`.
-  - When `cfg.mcp_protocol_2026_enabled` is `true` (default once S1–S2 land in dual mode): returns `ProtocolVersion::KNOWN_VERSIONS` (`2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`, `2026-07-28`).
+  - When `cfg.mcp_protocol_2026_enabled` is `true` (default from S1 onward, acting as an off-switch so already-upgraded `2026-07-28` clients do not break on upgrade): returns `ProtocolVersion::KNOWN_VERSIONS` (`2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`, `2026-07-28`).
 - **`UaMcp::discover(ctx)`**:
   - Enforces `self.ensure_stdio_allowed().await?` so multi-org anonymous stdio fails closed identically to `list_tools`.
   - Returns `DiscoverResult` with:
@@ -404,13 +404,13 @@ Each slice is independently buildable, testable, reviewable, and revertible.
 - **Goal**: Upgrade `rmcp` to `=3.12.x`, add explicit config gating (`mcp_protocol_2026_enabled`), implement `UaMcp::supported_protocol_versions` and `UaMcp::discover`, enforce cross-mode fail-closed validation in `guard_mcp_session` (reject `2026-07-28` + `Mcp-Session-Id`), and add dual-mode support to `McpProbeClient` (`ua connect --check`).
 - **Exact files**:
   - `Cargo.toml`, `Cargo.lock`
-  - `crates/ua-core/src/config.rs` (`mcp_protocol_2026_enabled`, default `true` in dual mode; `mcp_stateless_handles_enabled = false`; `mcp_mrtr_approvals_enabled = false`; `mcp_tasks_extension_enabled = false`)
+  - `crates/ua-core/src/config.rs` (`mcp_protocol_2026_enabled`, default `true` as an off-switch in S1; later slices add `mcp_stateless_handles_enabled = false`, `mcp_mrtr_approvals_enabled = false`, `mcp_tasks_extension_enabled = false`)
   - `crates/ua-server/Cargo.toml` (pin `3.12.x`; check `chrono` feature interaction)
   - `crates/ua-server/src/mcp.rs` (`supported_protocol_versions`, `discover`, cross-mode header guard in `guard_mcp_session`)
   - `crates/ua-tools/src/connect_probe.rs`, `crates/ua-cli/src/connect.rs`, `crates/ua-cli/src/ops/usage.rs` (dual-mode probe & `discover`)
   - `crates/ua-server/tests/mcp_dual_mode.rs` (new: `2025-06-18` + `2026-07-28` discovery, SEP-2243 headers, cross-mode refusal)
 - **Risk tier**: **High-risk / security-sensitive** (touches `/mcp` session/transport middleware boundary in `ua-server/src/mcp.rs` + dependency pin). Requires architecture review + epic scope approval.
-- **Rollback plan**: Set `mcp_protocol_2026_enabled = false` in `config.toml` (instant runtime rollback to `<= 2025-11-25` only, no deploy needed) or revert S1 commit cleanly (no schema migration).
+- **Rollback plan**: Set `mcp_protocol_2026_enabled = false` in `config.toml` (instant runtime rollback to `<= 2025-11-25` only, no deploy needed; new connections fall back to `<= 2025-11-25`, while already connected `2026-07-28` clients fail with `400 / -32022` until they reconnect) or revert S1 commit cleanly (no schema migration).
 
 ### Slice S2 — Sessionless Context Handles (`McpHandleRegistry` + `hdl:` Approval Anchor)
 

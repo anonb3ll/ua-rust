@@ -7,18 +7,20 @@
 //! SQLite directly or bypassing organization, role, visibility, yank, or audit
 //! checks).
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{Request, State};
-use axum::http::{Method, StatusCode};
+use axum::http::{Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, GetPromptRequestParams, GetPromptResponse,
-    GetPromptResult, Implementation, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
-    ListToolsResult, PaginatedRequestParams, Prompt, PromptMessage, ReadResourceRequestParams,
+    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, DiscoverResult,
+    GetPromptRequestParams, GetPromptResponse, GetPromptResult, Implementation, JsonRpcError,
+    ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
+    PaginatedRequestParams, Prompt, PromptMessage, ProtocolVersion, ReadResourceRequestParams,
     ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate, Role,
     ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
@@ -40,6 +42,7 @@ use crate::auth::{AuthIdentity, LOCAL_LABEL, caller_for, session_key};
 use crate::mcp_sessions::{CallerOwner, McpSessionRegistry, SESSIONS_FILE_NAME};
 
 const MIME_JSON: &str = "application/json";
+const DISCOVER_TTL_MS: u64 = 300_000;
 
 struct StaticResourceSpec {
     uri: &'static str,
@@ -537,6 +540,22 @@ impl ServerHandler for UaMcp {
         .with_instructions(crate::INSTRUCTIONS)
     }
 
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        if self.state.hub.cfg().mcp_protocol_2026_enabled {
+            Cow::Borrowed(ProtocolVersion::KNOWN_VERSIONS)
+        } else {
+            Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::V_2025_11_25))
+        }
+    }
+
+    async fn discover(&self, _ctx: RequestContext<RoleServer>) -> Result<DiscoverResult, ErrorData> {
+        self.ensure_stdio_allowed().await?;
+        let versions = self.supported_protocol_versions().into_owned();
+        Ok(DiscoverResult::from_server_info(versions, self.get_info())
+            .with_ttl_ms(DISCOVER_TTL_MS)
+            .with_cache_scope(CacheScope::Private))
+    }
+
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
@@ -694,21 +713,90 @@ impl ServerHandler for UaMcp {
 }
 
 const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
+const MCP_PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
+
+#[derive(Clone)]
+struct McpGuardState {
+    registry: Arc<McpSessionRegistry>,
+    protocol_2026_enabled: bool,
+}
 
 fn session_not_found_response() -> Response {
     (StatusCode::NOT_FOUND, "Not Found: Session not found").into_response()
 }
 
-/// Caller-ownership guard for `/mcp`: enforces that any `Mcp-Session-Id`
-/// presented on `GET`, `POST`, or `DELETE` belongs to the authenticated caller
-/// (same organization, authentication class, identity, immutable principal, and
-/// session-credential grant) before forwarding to `rmcp`, and scopes the caller
-/// digest for [`McpSessionRegistry`]'s `SessionStore` callbacks.
-async fn guard_mcp_session(
-    State(registry): State<Arc<McpSessionRegistry>>,
-    mut req: Request,
-    next: Next,
-) -> Response {
+fn jsonrpc_bad_request_response(error: ErrorData) -> Response {
+    let payload = JsonRpcError::new(None, error);
+    let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+    (StatusCode::BAD_REQUEST, [(header::CONTENT_TYPE, MIME_JSON)], body).into_response()
+}
+
+/// Caller-ownership and dual-mode protocol guard for `/mcp`:
+///
+/// - Rejects invalid or conflicting `MCP-Protocol-Version` headers (`400`).
+/// - Rejects cross-mode header mixing (`MCP-Protocol-Version: 2026-07-28` with
+///   `Mcp-Session-Id`) fail-closed (`400`, JSON-RPC `-32020`).
+/// - Rejects `MCP-Protocol-Version >= 2026-07-28` fail-closed (`400`, JSON-RPC
+///   `-32022`) when `mcp_protocol_2026_enabled` is `false`.
+/// - Enforces that any legacy `Mcp-Session-Id` presented on `GET`, `POST`, or
+///   `DELETE` belongs to the authenticated caller (same organization,
+///   authentication class, identity, immutable principal, and session-credential
+///   grant) before forwarding to `rmcp`, and scopes the caller digest for
+///   [`McpSessionRegistry`]'s `SessionStore` callbacks.
+async fn guard_mcp_session(State(guard): State<McpGuardState>, mut req: Request, next: Next) -> Response {
+    let mut req_protocol_version: Option<String> = None;
+    for val in req.headers().get_all(MCP_PROTOCOL_VERSION_HEADER) {
+        let Ok(raw) = val.to_str() else {
+            return jsonrpc_bad_request_response(ErrorData::header_mismatch(
+                "MCP-Protocol-Version header is not valid UTF-8",
+                None,
+            ));
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return jsonrpc_bad_request_response(ErrorData::header_mismatch(
+                "MCP-Protocol-Version header must not be empty",
+                None,
+            ));
+        }
+        if let Some(prev) = &req_protocol_version {
+            if prev != trimmed {
+                return jsonrpc_bad_request_response(ErrorData::header_mismatch(
+                    "conflicting MCP-Protocol-Version headers",
+                    None,
+                ));
+            }
+        } else {
+            req_protocol_version = Some(trimmed.to_string());
+        }
+    }
+
+    let is_2026_or_later =
+        req_protocol_version.as_deref().is_some_and(|v| v >= ProtocolVersion::V_2026_07_28.as_str());
+
+    // Fail closed on cross-mode header mixing: 2026-07-28 is strictly
+    // sessionless and never accepts Mcp-Session-Id.
+    if is_2026_or_later && req.headers().contains_key(MCP_SESSION_ID_HEADER) {
+        return jsonrpc_bad_request_response(ErrorData::header_mismatch(
+            "Mcp-Session-Id header is not permitted with MCP-Protocol-Version 2026-07-28",
+            None,
+        ));
+    }
+
+    // Fail closed when MCP 2026-07-28 dual-mode support is disabled.
+    if let Some(version) = req_protocol_version.as_deref()
+        && is_2026_or_later
+        && !guard.protocol_2026_enabled
+    {
+        let requested: ProtocolVersion = serde_json::from_value(Value::String(version.to_string()))
+            .unwrap_or(ProtocolVersion::V_2026_07_28);
+        return jsonrpc_bad_request_response(ErrorData::unsupported_protocol_version(
+            requested,
+            ProtocolVersion::known_up_to(&ProtocolVersion::V_2025_11_25),
+        ));
+    }
+
+    let registry = &guard.registry;
     let identity = req
         .extensions()
         .get::<AuthIdentity>()
@@ -818,15 +906,17 @@ fn http_service_with_session_cap(
     let mut config = StreamableHttpServerConfig::default()
         .with_allowed_hosts(hosts)
         .with_legacy_session_mode(true)
+        .with_stateless_protocol_metadata_required(true)
         .with_cancellation_token(ct);
     if registry.resumption_enabled() {
         config.session_store = Some(registry.clone() as Arc<dyn SessionStore>);
     }
 
+    let guard_state = McpGuardState { registry, protocol_2026_enabled: cfg.mcp_protocol_2026_enabled };
     let service = StreamableHttpService::new(move || Ok(UaMcp::new(state.clone())), session_manager, config);
     Router::new()
         .fallback_service(service)
-        .layer(axum::middleware::from_fn_with_state(registry, guard_mcp_session))
+        .layer(axum::middleware::from_fn_with_state(guard_state, guard_mcp_session))
 }
 
 /// Serve MCP over stdin/stdout until the client disconnects.

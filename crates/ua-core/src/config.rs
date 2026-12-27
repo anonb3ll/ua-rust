@@ -578,6 +578,12 @@ pub struct Config {
     /// restarts (`UA_MCP_SESSION_RESUME_TTL_S`). Default 86400 (24 hours).
     /// `0` disables transparent session resumption.
     pub mcp_session_resume_ttl_s: u64,
+    /// Enable MCP `2026-07-28` sessionless dual-mode protocol support on `/mcp`
+    /// alongside legacy sessionful (`2025-06-18` / `2025-11-25`) sessions
+    /// (`UA_MCP_PROTOCOL_2026_ENABLED`). Default `true` (acts as an off-switch;
+    /// setting `false` restricts `/mcp` to `<= 2025-11-25`, and already
+    /// connected `2026-07-28` clients will fail until they reconnect).
+    pub mcp_protocol_2026_enabled: bool,
     /// GitHub repositories (`owner/repo`) the public relay (`relay_manage`)
     /// may comment on. Empty means the relay sends nowhere.
     #[serde(deserialize_with = "string_or_list")]
@@ -1270,6 +1276,7 @@ impl Default for Config {
             mcp_review_ttl_days: 90,
             mcp_session_idle_timeout_s: DEFAULT_MCP_SESSION_IDLE_TIMEOUT_S,
             mcp_session_resume_ttl_s: DEFAULT_MCP_SESSION_RESUME_TTL_S,
+            mcp_protocol_2026_enabled: true,
             relay_github_repos: Vec::new(),
             relay_github_secret: None,
             relay_github_api_url: "https://api.github.com".into(),
@@ -2859,5 +2866,21 @@ provider_fallback = true
         let custom = Config::load_inner(Some(&file), false).unwrap();
         assert_eq!(custom.mcp_session_idle_timeout(), Some(std::time::Duration::from_secs(900)));
         assert_eq!(custom.mcp_session_resume_ttl(), Some(std::time::Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn mcp_protocol_2026_enabled_defaults_true_and_parses_toml() {
+        let def = Config::default();
+        assert!(def.mcp_protocol_2026_enabled, "mcp_protocol_2026_enabled must default to true");
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mcp-2026.toml");
+        std::fs::write(&file, "mcp_protocol_2026_enabled = false\n").unwrap();
+        let disabled = Config::load_inner(Some(&file), false).unwrap();
+        assert!(!disabled.mcp_protocol_2026_enabled);
+
+        std::fs::write(&file, "mcp_protocol_2026_enabled = true\n").unwrap();
+        let enabled = Config::load_inner(Some(&file), false).unwrap();
+        assert!(enabled.mcp_protocol_2026_enabled);
     }
 }
