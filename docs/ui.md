@@ -220,8 +220,8 @@ routes with the same request and response shapes:
 
 The runs, platform and evidence routes and what the SDK can rely on are in
 [sdk.md](sdk.md). The node routes are served, including the node wake, config
-and session-credential routes under `/api/node/` and `GET
-| `GET /api/nodes/acceptance` (see [nodes.md](nodes.md)). Any other `/api/nodes/*`
+and session-credential routes under `/api/node/` and
+`GET /api/nodes/acceptance` (see [nodes.md](nodes.md)). Any other `/api/nodes/*`
 path is retired rather than pending: native-session resume and adopt are
 designed as a redesign on the node work queue and discovered native sessions
 are deferred behind it ([parity.md](parity.md)), so those paths answer `501`

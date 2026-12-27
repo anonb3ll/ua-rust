@@ -6,9 +6,10 @@ import {
   Link,
   Outlet,
   redirect,
+  type RouterHistory,
   useRouterState,
 } from "@tanstack/react-router";
-import { ApiError, fetchSession } from "./api";
+import { ApiError, fetchSession, type Session } from "./api";
 import { ApprovalDetailPage } from "./ApprovalDetailPage";
 import { ApprovalsPage } from "./ApprovalsPage";
 import { type LiveState, useLive } from "./live";
@@ -36,6 +37,7 @@ const CLASSIC = [
   ["Costs", "/ui/costs"],
   ["Memory", "/ui/memory"],
   ["Knowledge", "/ui/kg"],
+  ["Computations", "/ui/computations"],
   ["Activity", "/ui/activity"],
 ] as const;
 
@@ -48,10 +50,21 @@ const LIVE_LABEL: Record<LiveState, string> = {
 
 function Shell() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const onApprovals = pathname === "/approvals" || pathname.startsWith("/approvals/");
-  const live = useLive(useQueryClient(), !onApprovals);
-  const session = useQuery({ queryKey: ["session"], queryFn: ({ signal }) => fetchSession(signal) });
+  const onWork = pathname === "/work" || pathname.startsWith("/work/");
+  const live = useLive(useQueryClient(), onWork);
+  const session = useQuery<Session | null>({
+    queryKey: ["session"],
+    queryFn: ({ signal }) => fetchSession(signal),
+  });
   const next = encodeURIComponent(window.location.pathname + window.location.search);
+  const sessionSignedOut =
+    session.data === null ||
+    (session.error instanceof ApiError && session.error.status === 401) ||
+    session.data?.auth === "none" ||
+    session.data?.verified === false;
+  const signedOut = (onWork && live === "signed-out") || sessionSignedOut;
+  const canSignOut =
+    !signedOut && session.data?.auth === "cookie" && Boolean(session.data.csrf_token);
   return (
     <div className="min-h-dvh md:grid md:grid-cols-[13rem_minmax(0,1fr)]">
       <a href="#main" className="sr-only focus:not-sr-only focus:absolute focus:z-20 focus:bg-raised focus:p-3">
@@ -86,15 +99,33 @@ function Shell() {
       </nav>
       <div className="min-w-0">
         <header className="flex flex-wrap items-center justify-end gap-4 border-b border-line px-5 py-3 text-sm text-muted">
-          {!onApprovals && (
+          {onWork && (
             <span role="status" className={live === "live" ? "text-ok" : live === "connecting" ? "" : "text-warn"}>
               {LIVE_LABEL[live]}
             </span>
           )}
-          {!onApprovals && live === "signed-out" ? (
-            <a href={`/login?next=${next}`}>Sign in</a>
+          {signedOut ? (
+            <>
+              {session.data?.identity && !(onWork && live === "signed-out") && (
+                <span>{session.data.identity}</span>
+              )}
+              <a href={`/login?next=${next}`}>Sign in</a>
+            </>
           ) : (
-            <span>{session.data?.identity}</span>
+            <>
+              {session.data?.identity && <span>{session.data.identity}</span>}
+              {canSignOut && session.data?.csrf_token && (
+                <form method="post" action="/logout" className="inline">
+                  <input type="hidden" name="csrf" value={session.data.csrf_token} />
+                  <button
+                    type="submit"
+                    className="cursor-pointer border-0 bg-transparent p-0 text-link underline"
+                  >
+                    Sign out
+                  </button>
+                </form>
+              )}
+            </>
           )}
         </header>
         <main id="main" tabIndex={-1} className="p-5 outline-none">
@@ -161,10 +192,23 @@ export const oauthRoute = createRoute({
   component: OAuthPage,
 });
 
-export const router = createRouter({
-  routeTree: rootRoute.addChildren([indexRoute, approvalsRoute, approvalDetailRoute, workRoute, oauthRoute]),
-  basepath: "/ui/app",
-});
+export const routeTree = rootRoute.addChildren([
+  indexRoute,
+  approvalsRoute,
+  approvalDetailRoute,
+  workRoute,
+  oauthRoute,
+]);
+
+export function createAppRouter(history?: RouterHistory) {
+  return createRouter({
+    routeTree,
+    basepath: "/ui/app",
+    ...(history ? { history } : {}),
+  });
+}
+
+export const router = createAppRouter();
 
 declare module "@tanstack/react-router" {
   interface Register {

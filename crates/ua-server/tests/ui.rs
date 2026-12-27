@@ -195,7 +195,19 @@ async fn every_page_renders_with_its_key_elements() {
         .unwrap();
 
     let pages: Vec<(String, Vec<&str>)> = vec![
-        ("/ui/work".into(), vec!["Backlog", "Wire the board", "In review", "name=\"_csrf\"", "/login"]),
+        (
+            "/ui/work".into(),
+            vec![
+                "Backlog",
+                "Wire the board",
+                "In review",
+                "name=\"_csrf\"",
+                "/login",
+                "href=\"/ui/app/sign-ins\"",
+                "OAuth sign-ins",
+                "href=\"/ui/computations\"",
+            ],
+        ),
         ("/ui/work?project=demo&priority=high".into(), vec!["Wire the board"]),
         ("/ui/work?q=board".into(), vec!["Ranked search", "Wire the board"]),
         (format!("/ui/tasks/{t1}"), vec!["Wire the board", "first comment", "Blocks", &"/ui/tasks/2"]),

@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { useState } from "react";
 import { ApprovalPending } from "./api";
 import { type OAuthSession, oauthKeys, oauthSessionsQuery, revokeOAuthSession } from "./oauth";
@@ -67,7 +68,11 @@ export function OAuthPage() {
       {revoke.error && (
         <p role="alert" className={`my-3 text-sm ${pendingApproval ? "text-warn" : "text-danger"}`}>
           {revoke.error.message}{" "}
-          {pendingApproval && <a href={`/ui/approvals/${pendingApproval.approvalId}`}>Open the approval</a>}
+          {pendingApproval && (
+            <Link to="/approvals/$id" params={{ id: String(pendingApproval.approvalId) }}>
+              Open the approval
+            </Link>
+          )}
         </p>
       )}
 

@@ -1,4 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Outlet,
+  RouterProvider,
+} from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -63,11 +71,27 @@ function open(initial: WorkSearch = {}) {
     const [search, setSearch] = useState(initial);
     return <WorkPage search={search} onSearch={(patch) => setSearch((old) => ({ ...old, ...patch }))} />;
   }
+  const root = createRootRoute({ component: () => <Outlet /> });
+  const work = createRoute({ getParentRoute: () => root, path: "/work", component: Host });
+  const approval = createRoute({
+    getParentRoute: () => root,
+    path: "/approvals/$id",
+    component: function StubApproval() {
+      const { id } = approval.useParams();
+      return <p data-testid="approval-target">Approval #{id}</p>;
+    },
+  });
+  const router = createRouter({
+    routeTree: root.addChildren([work, approval]),
+    basepath: "/ui/app",
+    history: createMemoryHistory({ initialEntries: ["/ui/app/work"] }),
+  });
   render(
     <QueryClientProvider client={client}>
-      <Host />
+      <RouterProvider router={router} />
     </QueryClientProvider>,
   );
+  return { router };
 }
 const titles = () => screen.getAllByRole("button", { name: /^(Alpha|Bravo)$/ }).map((b) => b.textContent);
 
@@ -107,8 +131,8 @@ it("shows a refusal instead of an empty list", async () => {
   expect(screen.queryByText("No tasks match these filters.")).toBeNull();
 });
 
-it("says a parked change is pending and links its approval", async () => {
-  open({ task: 1 });
+it("says a parked change is pending and links its approval via SPA route", async () => {
+  const { router } = open({ task: 1 });
   expect(await screen.findByText("Under 80 words.")).toBeTruthy();
   const usual = answer;
   answer = (tool, args) => (tool === "task_update" ? [202, { approval_id: 9, status: "pending" }] : usual(tool, args));
@@ -116,6 +140,11 @@ it("says a parked change is pending and links its approval", async () => {
   fireEvent.change(select, { target: { value: "done" } });
   expect((await screen.findByRole("alert")).textContent).toContain("approval #9 is pending");
   expect(select.value).toBe("open");
+  const link = screen.getByRole("link", { name: "Open the approval" });
+  expect(link.getAttribute("href")).toBe("/ui/app/approvals/9");
+  fireEvent.click(link);
+  expect((await screen.findByTestId("approval-target")).textContent).toBe("Approval #9");
+  expect(router.state.location.pathname).toBe("/approvals/9");
 });
 
 it("keeps a comment draft when the hub refuses it", async () => {
