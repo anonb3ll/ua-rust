@@ -66,7 +66,7 @@ pub fn app() -> Router {
 }
 
 pub fn port() -> String {
-    std::env::var("APP_PORT").unwrap_or("DEFAULT_MARKER".into())
+    std::env::var("APP_PORT").unwrap_or("https://h.example/vault/DEFAULT_MARKER".into())
 }
 "#;
 
@@ -75,7 +75,7 @@ const CLIENT: &str = r#"export async function load(id: string) {
   await fetch(`https://api.example.com/api/tasks/${id}?token=QUERY_MARKER`);
   await fetch("/api/tasks", { method: "DELETE" });
   await fetch("/api/gone");
-  return process.env.APP_PORT ?? "DEFAULT_MARKER";
+  return process.env.APP_PORT ?? "https://h.example/vault/DEFAULT_MARKER";
 }
 "#;
 
@@ -252,7 +252,15 @@ async fn nothing_secret_is_stored() {
         ),
     );
     write(&env.base, "web/src/hook.py", &format!("@app.post(\"/hooks/{hook}\")\ndef hook():\n    pass\n"));
-    write(&env.base, "web/run.py", "import os\nos.environ['APP_PORT'] = 'SET_MARKER'\n");
+    write(&env.base, "web/run.py", "import os\nos.environ['APP_PORT'] = '/vault/SET_MARKER'\n");
+    write(
+        &env.base,
+        "web/run.go",
+        "package web\n\nfunc run() {\n\tos.Setenv(\"APP_PORT\", \"/vault/SET_MARKER\")\n}\n",
+    );
+    // A chain long enough to end a stack, through the whole index.
+    let chain = format!("fn f() {{ Router::new().route(\"/x\", get(a){}) }}\n", ".b()".repeat(30_000));
+    write(&env.base, "web/src/chain.rs", &chain);
     env.index("builder-1", ".").await;
     let v = env.ask(json!({ "orphans": true, "path": "src/hook.py" })).await;
     assert_eq!(rows(&v), ["POST /hooks/{} 1>-"], "{v}");
@@ -261,7 +269,7 @@ async fn nothing_secret_is_stored() {
     for there in ["/services/{}/send", "/hooks/{}", "APP_PORT"] {
         assert!(holds(&bytes, there), "{there}");
     }
-    for secret in [
+    for marker in [
         hook,
         "PASSWORDMARK",
         "SIGMARK",
@@ -271,7 +279,7 @@ async fn nothing_secret_is_stored() {
         "DEFAULT_MARKER",
         "SET_MARKER",
     ] {
-        assert!(!holds(&bytes, secret), "{secret} is in the database");
+        assert!(!holds(&bytes, marker), "{marker} is in the database");
     }
 }
 

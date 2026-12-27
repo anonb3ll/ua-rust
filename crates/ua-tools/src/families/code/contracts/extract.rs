@@ -14,6 +14,8 @@ use super::paths::{Refused, served, used};
 use crate::families::code::calls::{Span, children, rust_test_item};
 use crate::families::code::lang::Lang;
 
+mod values;
+
 /// Most rows kept for one file.
 const MAX_ROWS: usize = 1000;
 const MAX_WALK_DEPTH: usize = 512;
@@ -86,6 +88,9 @@ pub(in crate::families::code) fn extract(
         mounts: HashMap::new(),
         routes: HashMap::new(),
         taken: HashSet::new(),
+        env: src.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"env")),
+        from_env: HashSet::new(),
+        values: HashSet::new(),
         seen: HashSet::new(),
         out: FileContracts::default(),
     };
@@ -93,6 +98,9 @@ pub(in crate::families::code) fn extract(
     let mut nodes = Vec::new();
     f.gather(root, 0, &mut nodes);
     nodes.iter().for_each(|n| f.constant(*n));
+    if f.env {
+        f.values(&nodes);
+    }
     nodes.iter().for_each(|n| f.wiring(*n));
     for n in nodes {
         if let Some(s) = f.served(n) {
@@ -100,7 +108,7 @@ pub(in crate::families::code) fn extract(
             f.routes.insert(n.id(), s);
         }
     }
-    f.walk(root, test_path, 0);
+    f.walk(root, test_path, false, 0);
     f.out
 }
 
@@ -135,6 +143,12 @@ struct File<'a, 't> {
     routes: HashMap<usize, Served<'t>>,
     /// Nodes already read as the path of a served route.
     taken: HashSet<usize>,
+    /// Whether the file mentions an environment at all.
+    env: bool,
+    /// Names bound to what an environment name holds.
+    from_env: HashSet<String>,
+    /// Nodes of what is written as the value of an environment name.
+    values: HashSet<usize>,
     seen: HashSet<ContractRow>,
     out: FileContracts,
 }
@@ -227,8 +241,8 @@ impl<'a, 't> File<'a, 't> {
             .and_then(|p| p.child_by_field_name("value"))
     }
 
-    /// The nodes that may bind a string, make or mount a router, or serve a
-    /// route.
+    /// The nodes that may bind a string, make or mount a router, serve a route
+    /// or give an environment name its value.
     fn gather(&mut self, n: Node<'t>, depth: usize, out: &mut Vec<Node<'t>>) {
         if depth > MAX_WALK_DEPTH {
             self.out.truncated = true;
@@ -245,6 +259,7 @@ impl<'a, 't> File<'a, 't> {
                     | "short_var_declaration"
                     | "attribute_item"
             )
+            || (self.env && values::may_hold_a_value(n.kind()))
         {
             out.push(n);
         }
@@ -298,22 +313,20 @@ impl<'a, 't> File<'a, 't> {
     }
 
     fn string(&self, n: Node) -> Option<String> {
-        let text = self.text(n);
-        let quote = text.find(['"', '\'', '`'])?;
-        let mark = text[quote..].chars().next()?;
-        let inner = if n.kind() == "template_string" {
-            let mut out = String::new();
-            let mut at = n.start_byte();
-            for c in children(n).into_iter().filter(|c| c.kind() == "template_substitution") {
-                out.push_str(self.src.get(at..c.start_byte())?);
-                out.push_str("{}");
+        // What is filled in is code, which may hold strings of its own.
+        let mut text = String::new();
+        let mut at = n.start_byte();
+        for c in children(n) {
+            if matches!(c.kind(), "template_substitution" | "interpolation") {
+                text.push_str(self.src.get(at..c.start_byte())?);
+                text.push_str("{}");
                 at = c.end_byte();
             }
-            out + self.src.get(at..n.end_byte())?
-        } else {
-            text[quote..].trim_end_matches('#').to_string()
-        };
-        let inner = inner.trim_matches(mark);
+        }
+        text.push_str(self.src.get(at..n.end_byte())?);
+        let quote = text.find(['"', '\'', '`'])?;
+        let mark = text[quote..].chars().next()?;
+        let inner = text[quote..].trim_end_matches('#').trim_matches(mark);
         if inner.contains(['\\', '\n']) {
             return None;
         }
@@ -620,18 +633,19 @@ impl<'a, 't> File<'a, 't> {
         }
     }
 
-    /// The methods of `get(a).post(b)`, and whether it is such a chain.
+    /// The methods of `get(a).post(b)`, and whether it is such a chain. A loop:
+    /// a chain may have any length.
     fn method_router(&self, n: Node<'t>) -> (Vec<&'static str>, bool) {
-        if !is_call(n.kind()) {
-            return (Vec::new(), false);
+        let (mut methods, mut chain, mut at) = (Vec::new(), false, Some(n));
+        while let Some(call) = at.filter(|c| is_call(c.kind())) {
+            let name = self.called(call);
+            let verb = method(name);
+            chain |= name == "any" || verb.is_some();
+            if let Some(m) = verb.filter(|m| !methods.contains(m)) {
+                methods.push(m);
+            }
+            at = callee(call).and_then(|f| parts(f).0);
         }
-        let (mut methods, mut chain) = match callee(n).and_then(|f| parts(f).0) {
-            Some(inner) => self.method_router(inner),
-            None => (Vec::new(), false),
-        };
-        let name = self.called(n);
-        chain |= name == "any" || method(name).is_some();
-        methods.extend(method(name));
         (methods, chain)
     }
 
@@ -839,11 +853,16 @@ impl<'a, 't> File<'a, 't> {
 
     // -- the walk ------------------------------------------------------------
 
-    fn walk(&mut self, n: Node<'t>, in_test: bool, depth: usize) {
+    /// `joined`: `n` is part of a path already read whole.
+    fn walk(&mut self, n: Node<'t>, in_test: bool, joined: bool, depth: usize) {
         if depth > MAX_WALK_DEPTH || self.taken.contains(&n.id()) {
             self.out.truncated |= depth > MAX_WALK_DEPTH;
             return;
         }
+        if self.out.truncated && self.out.rows.len() >= MAX_ROWS {
+            return;
+        }
+        let mut joined = joined || self.values.contains(&n.id());
         let in_test = in_test || (self.lang == Lang::Rust && rust_test_item(n, self.src));
         if let Some(s) = self.routes.remove(&n.id()) {
             self.serve(n, s, in_test);
@@ -870,18 +889,21 @@ impl<'a, 't> File<'a, 't> {
                 }
             }
             kind if is_string(kind) => {
-                self.uses(n, in_test);
-                if kind != "template_string" {
-                    return;
+                if !joined {
+                    self.uses(n, in_test);
                 }
             }
-            "binary_expression" | "binary_operator" if self.literal(n).is_some_and(|t| t.contains('/')) => {
-                return self.uses(n, in_test);
+            // What is joined may still read an environment name.
+            "binary_expression" | "binary_operator"
+                if !joined && self.literal(n).is_some_and(|t| t.contains('/')) =>
+            {
+                self.uses(n, in_test);
+                joined = true;
             }
             _ => {}
         }
         for c in children(n) {
-            self.walk(c, in_test, depth + 1);
+            self.walk(c, in_test, joined, depth + 1);
         }
     }
 
@@ -1155,6 +1177,129 @@ fn f() {
             assert_eq!(got, want, "{rel}");
             assert!(!format!("{:?}", f.rows).contains("MARKER"), "{:?}", f.rows);
         }
+    }
+
+    /// Values that look like paths, wherever the four languages write one.
+    #[test]
+    fn a_value_is_never_a_route() {
+        let cases: [(Lang, &str); 4] = [
+            (
+                Lang::Rust,
+                r#"
+const FALLBACK: &str = "/vault/MARKER";
+#[derive(Args)]
+struct A { #[arg(long, env = "APP_A", default_value = "/vault/MARKER")] home: String }
+fn f() {
+    env::var("APP_B").unwrap_or("https://h.example/a/MARKER".into());
+    std::env::var("APP_C").ok().map(|v| v.trim().to_string()).unwrap_or_else(|| "/vault/MARKER".to_string());
+    env::var("APP_D").map_or("/vault/MARKER", |v| v);
+    env::var("APP_E").unwrap_or(FALLBACK.into());
+    option_env!("APP_F").unwrap_or("/vault/MARKER");
+    Command::new("x").env("APP_G", "/vault/MARKER").envs([("APP_X", "/vault/MARKER")]);
+    env::set_var("APP_H", "/vault/MARKER");
+    let v = match env::var("APP_I") { Ok(v) => v, Err(_) => "/vault/MARKER".into() };
+    let v = if let Ok(v) = env::var("APP_J") { v } else { String::from("/vault/MARKER") };
+    if env::var("APP_K").unwrap() == "/vault/MARKER" {}
+    println!("{}", env::var("APP_X").unwrap_or("/vault/MARKER".into()));
+    let base = env::var("APP_L").ok();
+    let base = base.unwrap_or("/vault/MARKER".into());
+    get(format!("{base}/api/kept"));
+    get(FALLBACK.to_string() + "/api/also");
+}
+"#,
+            ),
+            (
+                Lang::Python,
+                r#"
+FALLBACK = "/vault/MARKER"
+a = os.getenv('APP_A', 'https://h.example/a/MARKER')
+os.environ['APP_B'] = '/vault/MARKER'
+b = os.environ.get('APP_C', FALLBACK)
+c = os.environ.get('APP_D') or '/vault/MARKER'
+os.environ.setdefault('APP_E', '/vault/MARKER')
+monkeypatch.setenv('APP_F', '/vault/MARKER')
+d = os.getenv('APP_G')
+if not d:
+    d = '/vault/MARKER'
+e = '/vault/MARKER' if os.getenv('APP_H') is None else 'x'
+f = os.getenv('APP_I') == '/vault/MARKER'
+run(cmd, env={**os.environ, 'APP_X': '/vault/MARKER'})
+os.environ.update({'APP_X': '/vault/MARKER'})
+g = env.str('APP_X', default='/vault/MARKER')
+requests.get(f"{os.getenv('APP_J', 'https://h.example/a/MARKER')}/api/kept")
+requests.get(os.getenv('APP_K', '/vault/MARKER') + '/api/also')
+"#,
+            ),
+            (
+                Lang::TypeScript,
+                r#"
+const FALLBACK = '/vault/MARKER';
+const a = process.env.APP_A ?? 'https://x.example/a/MARKER';
+const b = (process.env.APP_B as string) || cond || '/vault/MARKER';
+process.env['APP_C'] = '/vault/MARKER';
+process.env.APP_D ??= FALLBACK;
+const { APP_E = '/vault/MARKER' } = process.env;
+const c = process.env.APP_F ? process.env.APP_F : '/vault/MARKER';
+const d = process.env.APP_G !== '/vault/MARKER';
+spawn('x', { env: { ...process.env, APP_X: '/vault/MARKER' } });
+Object.assign(process.env, { APP_X: '/vault/MARKER' });
+let e = import.meta.env.APP_H;
+if (!e) e = '/vault/MARKER';
+const f = getEnv('APP_X', '/vault/MARKER');
+Deno.env.set('APP_I', '/vault/MARKER');
+axios.get(`${process.env.APP_J ?? 'https://x.example/a/MARKER'}/api/kept`);
+axios.get((process.env.APP_K || '/vault/MARKER') + '/api/also');
+"#,
+            ),
+            (
+                Lang::Go,
+                r#"package a
+
+const fallback = "/vault/MARKER"
+
+func f() {
+	os.Setenv("APP_A", "/vault/MARKER")
+	a := os.Getenv("APP_B")
+	if a == "" {
+		a = "https://h.example/a/MARKER"
+	}
+	b, ok := os.LookupEnv("APP_C")
+	if !ok {
+		b = fallback
+	}
+	c := cmp.Or(os.Getenv("APP_D"), "/vault/MARKER")
+	d := envOr("APP_X", "/vault/MARKER")
+	if os.Getenv("APP_E") == "/vault/MARKER" {
+	}
+	http.Get(a + "/api/kept")
+	http.Get(os.Getenv("APP_F") + "/api/also")
+}
+"#,
+            ),
+        ];
+        for (lang, src) in cases {
+            let f = rows(lang, "src/a", src);
+            // The paths joined to a read are still there.
+            assert_eq!(shown(&f, "route"), ["uses GET ~/api/kept", "uses GET ~/api/also"], "{lang:?}");
+            assert!(!format!("{:?}", f.rows).contains("MARKER"), "{:?}", f.rows);
+            // So is every name, those inside a joined path included.
+            for name in src.split("APP_").skip(1).filter_map(|t| t.chars().next()).filter(|c| *c != 'X') {
+                let name = format!("APP_{name}");
+                assert!(f.rows.iter().any(|r| r.kind == "env" && r.key == name), "{lang:?} {name}");
+            }
+        }
+    }
+
+    /// A chain of any length does not end the stack, and the hub with it.
+    #[test]
+    fn a_long_chain_is_read() {
+        let chain = format!("fn f() {{ Router::new().route(\"/x\", get(a){}) }}\n", ".b()".repeat(30_000));
+        let read = move || {
+            let f = rows(Lang::Rust, "src/a.rs", &chain);
+            assert_eq!(shown(&f, "route"), ["provides GET ~/x"]);
+            assert!(f.truncated);
+        };
+        std::thread::Builder::new().stack_size(2 << 20).spawn(read).unwrap().join().unwrap();
     }
 
     #[test]

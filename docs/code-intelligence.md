@@ -506,13 +506,23 @@ stale.
 
 **What is never stored:**
 
-- the value of an environment name, a default included
+- the value of an environment name: what is set, what a read falls back to and
+  what it is compared with. A value that looks like a path or an address is not
+  taken for a route either
 - a host, user, query or fragment: only that there was a host other than this
   machine (`other_host`)
 - a path segment that looks like a key. Webhook addresses carry their secret in
   the path, so a segment of 20 or more characters that mixes letters and digits
   or random upper and lower case, a long number, and one with a known token
   prefix are kept as `{}`
+
+A value is known by where it is written: in a call, assignment, argument,
+object or comparison whose name says `env`, after `??`, `||`, `or` or
+`unwrap_or`, in a branch that depends on a read, or bound to the same name as a
+read in the same file. When in doubt the string is left out, so a route written
+in such a place is not listed. A default handed over in another way, such as one
+returned by the next statement or given to a settings helper whose name does not
+say `env`, is a string like any other.
 
 A short, wordlike secret in a path is not recognized. It is stored like any
 other segment, as it already is in the source file the caller may read.
