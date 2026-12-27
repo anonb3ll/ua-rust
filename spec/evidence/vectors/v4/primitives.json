@@ -1,0 +1,92 @@
+{
+  "schema": "ua.evidence.v4.primitives.v1",
+  "description": "Pinned deterministic primitive vectors for Evidence Bundle v4 (Slice S2): safe-integer RFC 8785 JCS, DSSE v1.0 PAE, and Ed25519 SPKI PEM.",
+  "jcs_valid": [
+    {
+      "name": "jcs-utf16-order",
+      "description": "RFC 8785 §3.2.3 UTF-16 code-unit key sort (U+1F600 surrogate pair 0xD83D 0xDE00 sorts before U+FB33)",
+      "input": {
+        "דּ": "Hebrew Letter Dalet With Dagesh",
+        "😀": "Emoji: Grinning Face",
+        "€": "Euro Sign",
+        "\u0080": "Control",
+        "1": "One",
+        "\r": "Carriage Return"
+      },
+      "canonical": "{\"\\r\":\"Carriage Return\",\"1\":\"One\",\"\u0080\":\"Control\",\"€\":\"Euro Sign\",\"😀\":\"Emoji: Grinning Face\",\"דּ\":\"Hebrew Letter Dalet With Dagesh\"}",
+      "sha256": "63535070bbef204fe5f11dbf7cc0bb43e75c13a4fb5c98edc194f2452de010d1"
+    },
+    {
+      "name": "jcs-nested-basic",
+      "description": "Nested object and array with unescaped slash, zero, bool, null",
+      "input": {
+        "z": { "k": "v" },
+        "b": 0,
+        "a": [1, true, null, "x/y"]
+      },
+      "canonical": "{\"a\":[1,true,null,\"x/y\"],\"b\":0,\"z\":{\"k\":\"v\"}}",
+      "sha256": "eb7e8800efc3a4d8fd6a6182b91ea1adfad1bc0511e28090acb01d9881058238"
+    },
+    {
+      "name": "jcs-safe-int-bounds",
+      "description": "Exact IEEE 754 safe integer boundaries +/- (2^53 - 1)",
+      "input": {
+        "max": 9007199254740991,
+        "min": -9007199254740991,
+        "zero": 0
+      },
+      "canonical": "{\"max\":9007199254740991,\"min\":-9007199254740991,\"zero\":0}",
+      "sha256": "b7b2401ddca2165824e98c61890c0aaec470258d3119dd265d02be9438bf47e6"
+    }
+  ],
+  "jcs_refused": [
+    {
+      "name": "jcs-refuse-fractional-float",
+      "raw_json": "{\"x\":1.5}",
+      "expected_code": "unsupported_json_float"
+    },
+    {
+      "name": "jcs-refuse-whole-float",
+      "raw_json": "{\"x\":1.0}",
+      "expected_code": "unsupported_json_float"
+    },
+    {
+      "name": "jcs-refuse-negative-zero",
+      "raw_json": "{\"x\":-0.0}",
+      "expected_code": "unsupported_json_float"
+    },
+    {
+      "name": "jcs-refuse-scientific-float",
+      "raw_json": "{\"x\":1e5}",
+      "expected_code": "unsupported_json_float"
+    },
+    {
+      "name": "jcs-refuse-above-max-safe-int",
+      "raw_json": "{\"x\":9007199254740992}",
+      "expected_code": "integer_out_of_safe_range"
+    },
+    {
+      "name": "jcs-refuse-below-min-safe-int",
+      "raw_json": "{\"x\":-9007199254740992}",
+      "expected_code": "integer_out_of_safe_range"
+    }
+  ],
+  "dsse_pae": [
+    {
+      "name": "dsse-pae-in-toto-v1",
+      "payload_type": "application/vnd.in-toto+json",
+      "payload": "{\"_type\":\"https://in-toto.io/Statement/v1\"}",
+      "pae": "DSSEv1 28 application/vnd.in-toto+json 43 {\"_type\":\"https://in-toto.io/Statement/v1\"}",
+      "sha256": "57dd565335c70baa2e9fc48a46e80907434e3c6ea2342ef806dad983891349cd"
+    }
+  ],
+  "spki_pem": [
+    {
+      "name": "k-fixture-1-spki-pem",
+      "seed_fill_byte": 66,
+      "public_key_hex": "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12",
+      "spki_der_hex": "302a300506032b65700321002152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12",
+      "pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAIVL40Zt5HSRFMkLhXy6rbLfP+ntqXtMAl5YOBpiB2xI=\n-----END PUBLIC KEY-----\n"
+    }
+  ]
+}
