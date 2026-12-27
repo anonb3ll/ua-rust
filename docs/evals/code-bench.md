@@ -1,7 +1,8 @@
 # Code-graph bench
 
 `ua code bench` measures how well `fs_call_graph` finds the callers of a
-symbol, and what the index and the answers cost. The checked-in fixture is a
+symbol, how well `fs_change_impact` finds what a change reaches, and what the
+index and the answers cost. The checked-in fixture is a
 CI gate (`crates/ua-tools/tests/code_bench.rs`): a run below
 `crates/ua-tools/bench/code/floor.json` in any language fails it.
 
@@ -31,6 +32,10 @@ its true callers. A caller is a file and the name of the enclosing
 declaration; the name is absent for code outside any declaration. Passing a
 function as a value counts as a caller.
 
+The optional `changes` list holds diffs against the workspace as it is, one for
+each language: the declarations each changes and everything that calls them
+within two calls.
+
 ## Metrics
 
 | Metric | Meaning |
@@ -38,6 +43,8 @@ function as a value counts as a caller.
 | `recall` | True callers returned at any evidence tier |
 | `precision` | Returned rows that are true callers |
 | `scoped_recall`, `scoped_precision` | The same, for `scoped` rows only |
+| `impact_recall` | True changed declarations and callers that `fs_change_impact` returned |
+| `impact_precision` | What it returned that is true |
 | `tokens.answer` | Size of the default JSON answers, at four characters a token |
 | `tokens.compact` | Size of the same answers with `format: "compact"`, at four characters a token |
 | `tokens.compact_ratio` | `tokens.compact / tokens.answer` |
@@ -68,6 +75,20 @@ and matching files total 16,107 tokens. Because the fixture averages ~2 rows per
 query and compact mode keeps the fixed metadata envelope (`declarations`,
 `omitted`, `index`, `changed_files`, `degraded_reasons`) intact, envelope bytes
 dominate small answers; compact savings grow as row count increases.
+
+Changes, 4 diffs with 27 declarations and callers:
+
+| Language | Impact recall | Impact precision |
+|---|---|---|
+| Rust | 0.88 | 1.00 |
+| Python | 1.00 | 1.00 |
+| TypeScript and JavaScript | 0.78 | 1.00 |
+| Go | 1.00 | 1.00 |
+| All | 0.89 | 1.00 |
+
+What is missed is two calls away behind a receiver whose type the file does not
+state. Past the first step such calls are counted in
+`omitted.name_only_past_first_step`, not listed.
 
 codebase-memory-mcp 0.13.0 on the same labels scores 0.76 recall and 0.98
 precision with call edges only, and 0.84 and 0.95 with its usage and reference

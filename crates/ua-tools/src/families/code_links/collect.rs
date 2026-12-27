@@ -4,7 +4,6 @@
 //!
 //! Nothing here writes. Every failure is a reason code the recorder stores.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -16,6 +15,7 @@ use ua_graph::code_links::{
 };
 
 use crate::Hub;
+use crate::families::code::changes::{Side, compare};
 use crate::families::github::client::{BoundRepo, GhError, GitHub, full_sha};
 use crate::families::workspace::{git_env, org_workspace_root, run_program};
 
@@ -37,15 +37,6 @@ pub(super) const UNAVAILABLE: &str = "commit_unavailable";
 pub(super) const FORGE_ERROR: &str = "forge_error";
 /// The commit has no parent to compare with.
 pub(super) const NO_PARENT: &str = "no_parent";
-
-/// One side of a changed file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Side {
-    Absent,
-    Text(String),
-    /// Too large, not text, a link or submodule, or not readable.
-    Opaque,
-}
 
 #[derive(Debug)]
 struct FileChange {
@@ -129,104 +120,26 @@ fn language(_path: &str) -> Option<&'static str> {
     None
 }
 
-/// A file's declarations by qualified name, and the text outside them.
-#[derive(Debug, Default)]
-struct Declared {
-    symbols: BTreeMap<String, Declaration>,
-    rest: String,
-}
-
-#[derive(Debug)]
-struct Declaration {
-    name: String,
-    kind: &'static str,
-    /// The text of each declaration of this name, without the declarations
-    /// nested in it, sorted.
-    texts: Vec<String>,
-}
-
-/// Lines without trailing space, blank lines dropped: moving code down a line
-/// is not a change to it.
-#[cfg(feature = "code-intel")]
-fn significant(text: &str) -> String {
-    text.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n")
-}
-
-/// The declarations of one side, or `None` when it cannot be split.
-#[cfg(feature = "code-intel")]
-fn declared(path: &str, side: &Side) -> Option<Declared> {
-    use crate::families::code::lang::{Lang, spanned_symbols};
-    let text = match side {
-        Side::Absent => return Some(Declared::default()),
-        Side::Opaque => return None,
-        Side::Text(t) => t,
-    };
-    let mut found = spanned_symbols(Lang::from_path(std::path::Path::new(path))?, path, text).ok()?;
-    if found.iter().any(|s| s.qualified_name.len() > MAX_NAME_BYTES) {
-        return None;
-    }
-    // Outer declarations before the ones nested in them.
-    found.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
-    let own = |start: usize, end: usize, inner: usize| {
-        let (mut out, mut at) = (String::new(), start);
-        for s in found[inner..].iter().take_while(|s| s.start < end) {
-            if s.start >= at {
-                out.push_str(text.get(at..s.start).unwrap_or_default());
-                out.push('\n');
-                at = s.end;
-            }
-        }
-        out.push_str(text.get(at..end).unwrap_or_default());
-        significant(&out)
-    };
-    let mut out = Declared { symbols: BTreeMap::new(), rest: own(0, text.len(), 0) };
-    for (i, s) in found.iter().enumerate() {
-        out.symbols
-            .entry(s.qualified_name.clone())
-            .or_insert_with(|| Declaration { name: s.name.clone(), kind: s.kind, texts: Vec::new() })
-            .texts
-            .push(own(s.start, s.end, i + 1));
-    }
-    for d in out.symbols.values_mut() {
-        d.texts.sort();
-    }
-    Some(out)
-}
-
-#[cfg(not(feature = "code-intel"))]
-fn declared(_path: &str, _side: &Side) -> Option<Declared> {
-    None
-}
-
 /// The links one file gives. A change belongs to the innermost declaration
 /// around it; one outside every declaration gives a file link.
 fn symbol_changes(f: &FileChange) -> Vec<SymbolChange> {
-    let (Some(before), Some(after)) = (declared(&f.path, &f.before), declared(&f.path, &f.after)) else {
+    let Some(found) = compare(&f.path, &f.before, &f.path, &f.after) else {
         return vec![file_link(f, true)];
     };
-    let mut out = Vec::new();
-    let mut link = |qualified: &str, d: &Declaration, change: Change| {
-        out.push(SymbolChange {
+    let mut out: Vec<SymbolChange> = found
+        .symbols
+        .into_iter()
+        .map(|c| SymbolChange {
             path: f.path.clone(),
-            qualified_name: qualified.to_string(),
-            name: d.name.clone(),
+            qualified_name: c.qualified_name,
+            name: c.declared.name,
             language: language(&f.path).map(str::to_string),
-            symbol_kind: Some(d.kind.to_string()),
-            change,
+            symbol_kind: Some(c.declared.kind.to_string()),
+            change: c.change,
             whole_file: false,
-        });
-    };
-    for (qualified, d) in &after.symbols {
-        match before.symbols.get(qualified) {
-            None => link(qualified, d, Change::Added),
-            Some(old) if old.texts != d.texts => link(qualified, d, Change::Modified),
-            Some(_) => {}
-        }
-    }
-    for (qualified, d) in before.symbols.iter().filter(|(q, _)| !after.symbols.contains_key(*q)) {
-        link(qualified, d, Change::Removed);
-    }
-    if out.is_empty() || before.rest != after.rest {
+        })
+        .collect();
+    if out.is_empty() || found.outside {
         out.push(file_link(f, false));
     }
     out

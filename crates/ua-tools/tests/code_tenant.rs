@@ -265,6 +265,7 @@ async fn another_organization_has_no_code_index_of_the_hub_workspace() {
         ("fs_list_symbols", json!({ "file_path": "src/lib.rs" })),
         ("fs_repo_map", json!({})),
         ("fs_call_graph", json!({ "symbol": "shared_fn" })),
+        ("fs_change_impact", json!({ "files": ["src/lib.rs"] })),
     ] {
         let err = env.call(OTHER, tool, args.clone()).await.unwrap_err();
         assert_eq!(err.reason_code(), Some("org_unsupported"), "{tool}({args}): {err}");

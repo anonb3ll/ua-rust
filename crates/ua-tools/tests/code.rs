@@ -744,6 +744,22 @@ async fn call_graph_answers_callers_callees_and_paths() {
             .clone()
     };
     assert_eq!((depth("close"), depth("day"), depth("week")), (json!(1), json!(2), json!(3)), "{r}");
+
+    // Past the first step a call that fits by name only is not followed. It is
+    // counted, once, and only where a followed declaration is a candidate.
+    let skipped = |v: &Value| v["omitted"]["name_only_past_first_step"].clone();
+    let r = ask(json!({ "symbol": "round" })).await;
+    assert_eq!((names(&r).len(), skipped(&r)), (1, json!(0)), "{r}");
+    let r = ask(json!({ "symbol": "round", "depth": 4 })).await;
+    assert!(names(&r).iter().all(|n| !n.ends_with("guess")), "{r}");
+    assert_eq!(skipped(&r), json!(1), "{r}");
+    let r = ask(json!({ "symbol": "close", "depth": 3 })).await;
+    assert_eq!(skipped(&r), json!(0), "{r}");
+    // At the first step the same call is a row, not an omission.
+    let r = ask(json!({ "symbol": "total", "depth": 3 })).await;
+    assert!(names(&r).iter().any(|n| n.ends_with("guess")), "{r}");
+    assert_eq!(skipped(&r), json!(0), "{r}");
+
     let r = ask(json!({ "symbol": "Till.total", "direction": "callees" })).await;
     assert_eq!((names(&r).len(), &r["results"][0]["file_path"]), (1, &json!("till/src/util.rs")), "{r}");
     let r = ask(json!({ "symbol": "week", "direction": "callees", "to": "round" })).await;
@@ -768,6 +784,37 @@ async fn call_graph_answers_callers_callees_and_paths() {
     ] {
         assert!(env.call("fs_call_graph", bad.clone()).await.is_err(), "{bad}");
     }
+}
+
+#[cfg(feature = "code-intel")]
+#[tokio::test]
+async fn call_graph_counts_name_matches_past_the_first_step() {
+    let env = setup();
+    write(
+        &env.ws,
+        "deep/a.py",
+        "class A:\n    def run(self):\n        leaf()\n\n\nclass B:\n    def run(self):\n        \
+         A.run(self)\n\n\ndef leaf():\n    pass\n\n\ndef maybe(x):\n    x.run()\n    x.run(); x.run()\n\n\n\
+         def test_maybe(x):\n    x.run()\n\n\ndef top():\n    maybe(1)\n",
+    );
+    env.ok("fs_index_symbols", json!({ "path": "deep" })).await;
+    let ask = |args: Value| env.ok("fs_call_graph", args);
+    let skipped = |v: &Value| v["omitted"]["name_only_past_first_step"].clone();
+
+    // A.run is reached at step 2 and B.run at step 3; `x.run()` fits both and
+    // is still one call. Two calls on one line stay two.
+    let r = ask(json!({ "symbol": "leaf", "depth": 4 })).await;
+    assert_eq!(names(&r).len(), 2, "{r}");
+    assert_eq!(skipped(&r), json!(4), "{r}");
+    let r = ask(json!({ "symbol": "leaf", "depth": 4, "include_tests": false })).await;
+    let in_test = r["omitted"]["in_test"].as_u64().unwrap();
+    assert_eq!(skipped(&r).as_u64().unwrap() + in_test, 4, "{r}");
+
+    // The other direction leaves the same kind of call out, and says so.
+    let r = ask(json!({ "symbol": "top", "direction": "callees", "depth": 3 })).await;
+    assert_eq!((names(&r).len(), skipped(&r)), (1, json!(3)), "{r}");
+    let r = ask(json!({ "symbol": "top", "direction": "callees" })).await;
+    assert_eq!(skipped(&r), json!(0), "{r}");
 }
 
 #[cfg(feature = "code-intel")]

@@ -15,6 +15,7 @@ async fn the_fixture_meets_its_floor_in_every_language() {
     })
     .await
     .unwrap();
+    println!("{}", code_bench::table(&r));
     let shown = serde_json::to_string_pretty(&r).unwrap();
     assert_eq!(r["floor"]["ok"], true, "{}\n{shown}", code_bench::table(&r));
     assert_eq!(r["languages"].as_object().unwrap().len(), 4, "{shown}");

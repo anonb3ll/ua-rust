@@ -236,6 +236,20 @@ pub fn declarations_named(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Every declaration of the file at `file_path`, in line order.
+pub fn declarations_in(
+    conn: &Connection,
+    org_id: &str,
+    view: i64,
+    file_path: &str,
+) -> UaResult<Vec<Declaration>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "{DECLARATION_COLUMNS} WHERE s.org_id = ?1 AND f.path = ?3 ORDER BY s.line_no, s.id"
+    ))?;
+    let rows = stmt.query_map(params![org_id, view, file_path], declaration)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// The declaration a call site names as its caller.
 pub fn declaration_at(
     conn: &Connection,

@@ -32,9 +32,9 @@ use super::index::{dot, rel_slash, target_kind, view_json};
 use crate::families::workspace::sandbox_default_only;
 use crate::registry::{Registry, ToolCtx, tool};
 
-const MAX_DEPTH: u32 = 5;
+pub(super) const MAX_DEPTH: u32 = 5;
 const DEFAULT_LIMIT: usize = 50;
-const MAX_LIMIT: usize = 500;
+pub(super) const MAX_LIMIT: usize = 500;
 /// Declarations one question may start from.
 const MAX_DECLARATIONS: usize = 50;
 /// Call sites read for one name.
@@ -157,12 +157,26 @@ pub struct CallGraphArgs {
     pub format: Option<OutputFormat>,
 }
 
+impl CallGraphArgs {
+    fn follow(&self) -> Follow {
+        Follow { depth: self.depth, min_evidence: self.min_evidence, include_tests: self.include_tests }
+    }
+}
+
 fn one() -> u32 {
     1
 }
 
-fn yes() -> bool {
+pub(super) fn yes() -> bool {
     true
+}
+
+/// How far a walk goes and what it keeps.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Follow {
+    pub depth: u32,
+    pub min_evidence: MinEvidence,
+    pub include_tests: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -210,12 +224,12 @@ fn components(path: &str) -> Vec<String> {
     parts
 }
 
-fn dir_of(path: &str) -> &str {
+pub(super) fn dir_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(d, _)| d)
 }
 
 /// The part of a Rust path before `src/`, `tests/`, `benches/` or `examples/`.
-fn crate_root(path: &str) -> &str {
+pub(super) fn crate_root(path: &str) -> &str {
     let mut at = 0;
     let mut root = "";
     for part in path.split('/') {
@@ -553,18 +567,20 @@ impl Site<'_> {
 // Walking
 // ---------------------------------------------------------------------------
 
-struct Graph<'c> {
-    conn: &'c Connection,
-    org: &'c str,
-    view: i64,
+pub(super) struct Graph<'c> {
+    pub conn: &'c Connection,
+    pub org: &'c str,
+    pub view: i64,
     imports: HashMap<i64, Rc<Vec<ImportRow>>>,
     names: HashMap<String, Rc<Vec<Declaration>>>,
     ids: HashMap<(i64, String), i64>,
-    sites_cut: bool,
+    /// Call sites this answer may still read.
+    sites_left: usize,
+    pub sites_cut: bool,
 }
 
 impl<'c> Graph<'c> {
-    fn new(conn: &'c Connection, org: &'c str, view: i64) -> Self {
+    pub fn new(conn: &'c Connection, org: &'c str, view: i64, max_sites: usize) -> Self {
         Graph {
             conn,
             org,
@@ -572,13 +588,14 @@ impl<'c> Graph<'c> {
             imports: HashMap::new(),
             names: HashMap::new(),
             ids: HashMap::new(),
+            sites_left: max_sites,
             sites_cut: false,
         }
     }
 
     /// Two files of a view may hold the same stored contents. Number their
     /// declarations apart.
-    fn numbered(&mut self, mut d: Declaration) -> Declaration {
+    pub fn numbered(&mut self, mut d: Declaration) -> Declaration {
         let next = self.ids.len() as i64;
         d.id = *self.ids.entry((d.id, d.file_path.clone())).or_insert(next);
         d
@@ -593,7 +610,19 @@ impl<'c> Graph<'c> {
         Ok(d.map(|d| self.numbered(d)))
     }
 
-    fn declared(&mut self, name: &str) -> UaResult<Rc<Vec<Declaration>>> {
+    /// Take `d` as declared for this answer only, though the index does not
+    /// hold it, and return it as numbered here.
+    pub fn suppose(&mut self, mut d: Declaration) -> UaResult<Declaration> {
+        let mut named = self.declared(&d.name)?.as_ref().clone();
+        // Stored ids are positive, so these stay apart from them.
+        d.id = -1 - self.ids.len() as i64;
+        let d = self.numbered(d);
+        named.push(d.clone());
+        self.names.insert(d.name.clone(), Rc::new(named));
+        Ok(d)
+    }
+
+    pub fn declared(&mut self, name: &str) -> UaResult<Rc<Vec<Declaration>>> {
         if let Some(d) = self.names.get(name) {
             return Ok(d.clone());
         }
@@ -652,11 +681,17 @@ impl<'c> Graph<'c> {
 
     /// Call sites that may name `name`, including through a renaming import.
     fn sites_naming(&mut self, name: &str) -> UaResult<Vec<StoredCall>> {
-        let mut out = calls_naming(self.conn, self.org, self.view, name, MAX_SITES_PER_NAME)?;
-        if out.len() >= MAX_SITES_PER_NAME {
+        let most = MAX_SITES_PER_NAME.min(self.sites_left);
+        if most == 0 {
+            self.sites_cut = true;
+            return Ok(Vec::new());
+        }
+        let mut out = calls_naming(self.conn, self.org, self.view, name, most)?;
+        if out.len() >= most {
             self.sites_cut = true;
         }
         out.extend(renamed_calls(self.conn, self.org, self.view, name)?);
+        self.sites_left = self.sites_left.saturating_sub(out.len());
         Ok(out)
     }
 }
@@ -671,44 +706,54 @@ fn renamed_calls(conn: &Connection, org: &str, view: i64, name: &str) -> UaResul
 }
 
 /// One row of the answer: a declaration at the other end of one or more calls.
-struct Row {
-    name: Option<String>,
-    file: String,
-    line: Option<i64>,
-    depth: u32,
-    scoped: bool,
-    in_test: bool,
-    lines: BTreeSet<i64>,
-    sites: usize,
-    passed_only: bool,
+pub(super) struct Row {
+    pub name: Option<String>,
+    pub file: String,
+    pub line: Option<i64>,
+    pub depth: u32,
+    pub scoped: bool,
+    pub in_test: bool,
+    pub lines: BTreeSet<i64>,
+    pub sites: usize,
+    pub passed_only: bool,
     /// The declaration one step closer to the symbol asked about.
-    of: BTreeSet<String>,
-    candidates: usize,
+    pub of: BTreeSet<String>,
+    pub candidates: usize,
 }
 
 #[derive(Default)]
-struct Omitted {
-    below_min_evidence: usize,
-    in_test: usize,
-    values_matched_by_name: usize,
-    resolved_elsewhere: usize,
-    over_limit: usize,
-    undeclared: BTreeMap<String, usize>,
+pub(super) struct Omitted {
+    pub below_min_evidence: usize,
+    pub in_test: usize,
+    pub values_matched_by_name: usize,
+    /// Calls past the first step that fit a followed declaration by name only.
+    pub name_only_past_first_step: usize,
+    pub resolved_elsewhere: usize,
+    pub over_limit: usize,
+    pub undeclared: BTreeMap<String, usize>,
 }
 
-type RowKey = (u32, Option<String>, String, Option<i64>, bool);
+/// A call site across the steps of one walk: file, line, name, caller's line.
+type SiteKey = (String, i64, String, Option<i64>);
 
-struct Walk {
-    rows: BTreeMap<RowKey, Row>,
-    omitted: Omitted,
-    expansion_cut: bool,
+fn site_key(call: &StoredCall) -> SiteKey {
+    let s = &call.site;
+    (call.file_path.clone(), s.line_no, s.callee_name.clone(), s.caller_line)
+}
+
+pub(super) type RowKey = (u32, Option<String>, String, Option<i64>, bool);
+
+pub(super) struct Walk {
+    pub rows: BTreeMap<RowKey, Row>,
+    pub omitted: Omitted,
+    pub expansion_cut: bool,
 }
 
 impl Walk {
     #[allow(clippy::too_many_arguments)]
     fn add(
         &mut self,
-        a: &CallGraphArgs,
+        a: &Follow,
         depth: u32,
         scoped: bool,
         call: &StoredCall,
@@ -752,14 +797,29 @@ impl Walk {
         row.of.insert(of);
         true
     }
+
+    /// Counts a name match that is not followed because it is past the first
+    /// step, where it would only multiply guesses.
+    fn skip_name_only(&mut self, a: &Follow, call: &StoredCall) {
+        if call.site.form == "value" {
+            self.omitted.values_matched_by_name += 1;
+        } else if call.site.in_test && !a.include_tests {
+            self.omitted.in_test += 1;
+        } else {
+            self.omitted.name_only_past_first_step += 1;
+        }
+    }
 }
 
-fn callers(g: &mut Graph<'_>, a: &CallGraphArgs, start: &[Declaration]) -> UaResult<Walk> {
+pub(super) fn callers(g: &mut Graph<'_>, a: &Follow, start: &[Declaration]) -> UaResult<Walk> {
     let mut walk = Walk { rows: BTreeMap::new(), omitted: Omitted::default(), expansion_cut: false };
     let mut seen: HashSet<i64> = start.iter().map(|d| d.id).collect();
     let mut frontier: Vec<Declaration> = start.to_vec();
+    // Name matches of earlier steps: one site can fit declarations at several.
+    let mut named: HashSet<SiteKey> = HashSet::new();
     for depth in 1..=a.depth {
         let mut next: Vec<Declaration> = Vec::new();
+        let mut named_here: Vec<SiteKey> = Vec::new();
         let names: BTreeSet<String> = frontier.iter().map(|d| d.name.clone()).collect();
         let ids: HashSet<i64> = frontier.iter().map(|d| d.id).collect();
         for name in names {
@@ -767,10 +827,19 @@ fn callers(g: &mut Graph<'_>, a: &CallGraphArgs, start: &[Declaration]) -> UaRes
                 let (meaning, decls) = g.resolve(&call)?;
                 let (scoped, hit, candidates) = match &meaning {
                     Meaning::Scoped(i) => (true, ids.contains(&decls[*i].id).then_some(*i), 1),
-                    // Past the first step a name match would only multiply guesses.
-                    Meaning::Name(_) if depth > 1 => continue,
                     Meaning::Name(v) => {
-                        (false, v.iter().copied().find(|i| ids.contains(&decls[*i].id)), v.len())
+                        let hit = v.iter().copied().find(|i| ids.contains(&decls[*i].id));
+                        if hit.is_some() {
+                            let key = site_key(&call);
+                            if depth > 1 && !named.contains(&key) {
+                                walk.skip_name_only(a, &call);
+                            }
+                            named_here.push(key);
+                        }
+                        if depth > 1 {
+                            continue;
+                        }
+                        (false, hit, v.len())
                     }
                     Meaning::Elsewhere => (false, None, 0),
                 };
@@ -810,12 +879,13 @@ fn callers(g: &mut Graph<'_>, a: &CallGraphArgs, start: &[Declaration]) -> UaRes
         if next.is_empty() {
             break;
         }
+        named.extend(named_here);
         frontier = next;
     }
     Ok(walk)
 }
 
-fn callees(g: &mut Graph<'_>, a: &CallGraphArgs, start: &[Declaration]) -> UaResult<Walk> {
+fn callees(g: &mut Graph<'_>, a: &Follow, start: &[Declaration]) -> UaResult<Walk> {
     let mut walk = Walk { rows: BTreeMap::new(), omitted: Omitted::default(), expansion_cut: false };
     let mut seen: HashSet<i64> = start.iter().map(|d| d.id).collect();
     let mut frontier: Vec<Declaration> = start.to_vec();
@@ -859,10 +929,11 @@ fn callees(g: &mut Graph<'_>, a: &CallGraphArgs, start: &[Declaration]) -> UaRes
                             v.len(),
                         );
                     }
+                    Meaning::Name(_) => walk.skip_name_only(a, &call),
                     Meaning::Elsewhere if depth == 1 && call.site.form != "value" => {
                         *walk.omitted.undeclared.entry(call.site.callee_name.clone()).or_default() += 1;
                     }
-                    _ => {}
+                    Meaning::Elsewhere => {}
                 }
             }
         }
@@ -929,6 +1000,36 @@ fn path_between(
     Ok((None, false))
 }
 
+pub(super) fn row_json(r: &Row) -> Value {
+    let mut v = json!({
+        "name": r.name,
+        "file_path": (!r.file.is_empty()).then_some(&r.file),
+        "line_no": r.line,
+        "depth": r.depth,
+        "evidence": if r.scoped { "scoped" } else { "syntactic" },
+        "in_test": r.in_test,
+        "call_lines": r.lines.iter().take(MAX_LINES).collect::<Vec<_>>(),
+        "calls": r.sites,
+    });
+    if r.passed_only {
+        v["passed_as_value"] = json!(true);
+    }
+    if !r.scoped {
+        v["candidates"] = json!(r.candidates);
+    }
+    v
+}
+
+pub(super) fn index_json(view: Option<&View>, status: &CallIndexStatus) -> Value {
+    json!({
+        "view": view.map(view_json),
+        "files_indexed": status.files_indexed,
+        "files_without_calls": status.files_without_calls,
+        "files_with_truncated_calls": status.files_with_truncated_calls,
+        "latest_indexed_at": status.latest_indexed_at.as_deref().filter(|s| !s.is_empty()),
+    })
+}
+
 struct Answer {
     body: Value,
     /// Files the answer rests on, with the hash each had when indexed.
@@ -936,11 +1037,11 @@ struct Answer {
     reasons: Vec<&'static str>,
 }
 
-fn declaration_json(d: &Declaration) -> Value {
+pub(super) fn declaration_json(d: &Declaration) -> Value {
     json!({ "name": d.qualified_name, "kind": d.kind, "file_path": d.file_path, "line_no": d.line_no })
 }
 
-fn index_reasons(status: &CallIndexStatus, nothing_indexed: bool) -> Vec<&'static str> {
+pub(super) fn index_reasons(status: &CallIndexStatus, nothing_indexed: bool) -> Vec<&'static str> {
     let mut reasons = Vec::new();
     if nothing_indexed {
         reasons.push("nothing_indexed");
@@ -967,7 +1068,7 @@ fn answer(
     // never indexed is not in the workspace's view.
     let nothing_indexed = index_status(conn, org, view_id, prefix)?.files_indexed == 0;
     let mut reasons = index_reasons(&status, nothing_indexed);
-    let mut g = Graph::new(conn, org, view_id);
+    let mut g = Graph::new(conn, org, view_id, usize::MAX);
     let mut start = g.find(&a.symbol, prefix)?;
     let declared = start.len();
     if declared > MAX_DECLARATIONS {
@@ -981,13 +1082,7 @@ fn answer(
         "depth": a.depth,
         "declarations": start.iter().map(declaration_json).collect::<Vec<_>>(),
         "declarations_total": declared,
-        "index": {
-            "view": view.map(view_json),
-            "files_indexed": status.files_indexed,
-            "files_without_calls": status.files_without_calls,
-            "files_with_truncated_calls": status.files_with_truncated_calls,
-            "latest_indexed_at": status.latest_indexed_at.as_deref().filter(|s| !s.is_empty()),
-        },
+        "index": index_json(view, &status),
     });
 
     if let Some(to) = &a.to {
@@ -1009,8 +1104,8 @@ fn answer(
         );
     } else {
         let walk = match a.direction {
-            Direction::Callers => callers(&mut g, a, &start)?,
-            Direction::Callees => callees(&mut g, a, &start)?,
+            Direction::Callers => callers(&mut g, &a.follow(), &start)?,
+            Direction::Callees => callees(&mut g, &a.follow(), &start)?,
         };
         if walk.expansion_cut {
             reasons.push("expansion_cut");
@@ -1032,22 +1127,7 @@ fn answer(
                 if !r.file.is_empty() {
                     files.insert(r.file.clone());
                 }
-                let mut v = json!({
-                    "name": r.name,
-                    "file_path": (!r.file.is_empty()).then_some(&r.file),
-                    "line_no": r.line,
-                    "depth": r.depth,
-                    "evidence": if r.scoped { "scoped" } else { "syntactic" },
-                    "in_test": r.in_test,
-                    "call_lines": r.lines.iter().take(MAX_LINES).collect::<Vec<_>>(),
-                    "calls": r.sites,
-                });
-                if r.passed_only {
-                    v["passed_as_value"] = json!(true);
-                }
-                if !r.scoped {
-                    v["candidates"] = json!(r.candidates);
-                }
+                let mut v = row_json(r);
                 // Which end each row belongs to, when that is not obvious.
                 if r.depth > 1 || declared > 1 {
                     v[if a.direction == Direction::Callers { "calls_symbol" } else { "called_by" }] =
@@ -1064,6 +1144,7 @@ fn answer(
             "below_min_evidence": omitted.below_min_evidence,
             "in_test": omitted.in_test,
             "values_matched_by_name": omitted.values_matched_by_name,
+            "name_only_past_first_step": omitted.name_only_past_first_step,
             "over_limit": omitted.over_limit,
         });
         if a.direction == Direction::Callers {
