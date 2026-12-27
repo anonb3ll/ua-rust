@@ -1,6 +1,7 @@
 //! `ua code bench`: how well `fs_call_graph` finds callers,
 //! `fs_change_impact` finds what a change reaches and `fs_contracts` finds
-//! what calls a route of another repository, and at what cost
+//! what calls a route of another repository, `fs_search_symbols` finds a
+//! declaration by words, and at what cost
 //! (included by `ua-cli` and `tests/code_bench.rs`; it is not part of the
 //! library). See `docs/evals/code-bench.md`.
 //!
@@ -67,7 +68,22 @@ struct Labels {
     queries: Vec<Query>,
     #[serde(default)]
     changes: Vec<ChangeCase>,
+    #[serde(default)]
+    searches: Vec<SearchCase>,
 }
+
+/// Words a person would type, and the declaration they mean.
+#[derive(Debug, Deserialize)]
+struct SearchCase {
+    language: String,
+    query: String,
+    /// Directory searched.
+    path: String,
+    expect: Label,
+}
+
+/// A search counts as found when the declaration is among this many rows.
+const SEARCH_TOP: usize = 5;
 
 /// A change, given as a diff against the workspace as it is.
 #[derive(Debug, Deserialize)]
@@ -147,6 +163,8 @@ struct Score {
     impact_found: usize,
     impact_rows: usize,
     impact_tokens: usize,
+    searches: usize,
+    searches_found: usize,
 }
 
 fn ratio(a: usize, b: usize) -> f64 {
@@ -170,6 +188,8 @@ impl Score {
         self.impact_found += o.impact_found;
         self.impact_rows += o.impact_rows;
         self.impact_tokens += o.impact_tokens;
+        self.searches += o.searches;
+        self.searches_found += o.searches_found;
     }
 
     fn json(&self) -> Value {
@@ -182,6 +202,8 @@ impl Score {
             "scoped_precision": ratio(self.scoped_right, self.scoped),
             "impact_recall": ratio(self.impact_found, self.impact_truth),
             "impact_precision": ratio(self.impact_found, self.impact_rows),
+            "searches": self.searches,
+            "search_recall": ratio(self.searches_found, self.searches),
             "tokens": {
                 "answer": self.answer_tokens,
                 "impact": self.impact_tokens,
@@ -350,6 +372,21 @@ async fn score_change(hub: &Hub, reg: &Registry, c: &ChangeCase) -> UaResult<(Sc
     Ok((s, wrong))
 }
 
+/// Whether the declaration meant is among the first rows of a word search.
+async fn score_search(hub: &Hub, reg: &Registry, c: &SearchCase) -> UaResult<(Score, Vec<Value>)> {
+    let args = json!({ "query": c.query, "path": c.path });
+    let out = reg.call(hub, &caller(), "fs_search_symbols", args).await?;
+    let rows = out["results"].as_array().map_or(&[][..], Vec::as_slice);
+    let at = rows
+        .iter()
+        .position(|r| c.expect.is(r["file_path"].as_str().unwrap_or(""), r["qualified_name"].as_str()));
+    let found = at.is_some_and(|i| i < SEARCH_TOP);
+    let s = Score { searches: 1, searches_found: usize::from(found), ..Score::default() };
+    let missed = json!({ "kind": "search_missed", "language": c.language, "query": c.query, "file": c.expect.file,
+        "name": c.expect.name, "rank": at.map(|i| i + 1) });
+    Ok((s, if found { Vec::new() } else { vec![missed] }))
+}
+
 /// How many of the true links are found, and how much else, by the language
 /// of the calling file. The first repository asks, and reads the others.
 async fn score_contracts(labels: &Path) -> UaResult<Value> {
@@ -488,6 +525,13 @@ pub async fn run(opts: Options) -> UaResult<Value> {
         misses.extend(wrong);
     }
 
+    for c in &labels.searches {
+        let (s, wrong) = score_search(&hub, &reg, c).await?;
+        total.add(&s);
+        by_language.entry(c.language.clone()).or_default().add(&s);
+        misses.extend(wrong);
+    }
+
     let mut report = json!({
         "callers": total.json(),
         "languages": by_language.iter().map(|(k, v)| (k.clone(), v.json())).collect::<BTreeMap<_, _>>(),
@@ -561,6 +605,10 @@ pub fn table(r: &Value) -> String {
     out.push_str(&format!(
         "index: {} files, {} calls, {} s, {} bytes; slowest query {} ms\n",
         i["files"], i["calls"], i["seconds"], i["database_bytes"], i["slowest_query_ms"]
+    ));
+    out.push_str(&format!(
+        "word searches: {}, found in the first {SEARCH_TOP}: {}\n",
+        r["callers"]["searches"], r["callers"]["search_recall"]
     ));
     for (k, s) in r["contracts"]["languages"].as_object().into_iter().flatten() {
         out.push_str(&format!(

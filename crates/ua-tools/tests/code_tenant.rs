@@ -295,6 +295,8 @@ async fn another_organization_has_no_code_index_of_the_hub_workspace() {
     // The default organization's reads stay its own.
     let res = env.ok(default, "fs_search_symbols", json!({ "query": "other_only" })).await;
     assert_eq!(res["results"], json!([]), "{res}");
+    let res = env.ok(default, "fs_search_symbols", json!({ "query": "other only" })).await;
+    assert_eq!((&res["results"], &res["words"]["results"]), (&json!([]), &json!(0)), "{res}");
     let map = env.ok(default, "fs_repo_map", json!({})).await;
     let text = map["repo_map"].as_str().unwrap();
     assert!(text.contains("src/lib.rs") && !text.contains("src/other.rs"), "{text}");

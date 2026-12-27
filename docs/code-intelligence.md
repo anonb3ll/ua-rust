@@ -95,6 +95,16 @@ Version 2 adds:
   `main.Server.Start`, `web.shapes.Circle.area`), not only the short
   declaration name. Search matches short or qualified names and prefers exact
   short-name and qualified matches first, then prefix and substring matches.
+- **Several words** (#3379). `fs_search_symbols` with a query that contains a
+  space first returns what the whole query matches as a substring, then the
+  declarations that hold at least half of its words, and never fewer than two,
+  in their name, qualified name, signature or docstring. Names are split at
+  `_`, `.` and capitals; a word of three letters or more also finds longer
+  words that start with it, and a plural finds its singular. A word found in the
+  name counts most, a rare word more than a common one. `words` lists the words
+  searched (the first 16) and how many rows they added. Both parts together
+  return at most 100 rows. This is a text match, not a search by meaning: a
+  synonym is not found.
 - **Reference candidates.** A bounded syntactic map of the first occurrence of
   each identifier name per file and occurrence kind (`definition` or
   `reference`), exposed by `fs_reference_candidates`. It is a starting set, not
@@ -605,7 +615,7 @@ the read-only audit entry for a new tool.
 |---|---|---|---|
 | `fs_index_symbols` | index write (read-only parsing, stored derived rows) | syntax/index | existing |
 | `fs_list_symbols` | read-only | index/syntax | existing |
-| `fs_search_symbols` | read-only | index | existing; semantic flag reports unavailability |
+| `fs_search_symbols` | read-only | index | existing; name match, or several words (#3379); semantic flag reports unavailability |
 | `fs_repo_map` | read-only | index | existing |
 | `fs_query_ast` | read-only | syntax | implemented |
 | `fs_index_status` | read-only | index | implemented (v2) |

@@ -36,6 +36,7 @@ use super::lang::{
     Lang, ParseFailure, SUPPORTED_LANGUAGES, function_keyword, module_prefix, parse_indexed,
     parse_with_calls, qualified_symbol_name,
 };
+use super::words::{query_words, ranked};
 use crate::Hub;
 use crate::families::workspace::beneath::{self, Kind};
 use crate::families::workspace::{
@@ -108,7 +109,8 @@ pub struct ListArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchArgs {
-    /// Substring of the symbol name (case-insensitive).
+    /// Substring of the symbol name (case-insensitive), or several words
+    /// separated by spaces.
     pub query: String,
     /// Ask for a semantic match. This build answers with a name match and says so.
     #[serde(default)]
@@ -997,8 +999,11 @@ async fn search_symbols(ctx: ToolCtx, a: SearchArgs) -> UaResult<Value> {
     let q = a.query.trim().to_string();
     let (q_db, prefix_db) = (q.clone(), prefix.clone());
     let read = move |c: &Connection, view: Option<&View>| matching_symbols(c, &org, view, &prefix_db, &q_db);
-    let (results, check) = read_checked(&ctx, &sb, &target, false, read).await?;
+    let ((results, by_words), check) = read_checked(&ctx, &sb, &target, false, read).await?;
     let mut out = json!({ "results": results, "degraded": false });
+    if let Some(n) = by_words {
+        out["words"] = json!({ "searched": query_words(&q), "results": n });
+    }
     if a.semantic {
         out["semantic"] = json!(false);
         out["note"] = json!(SEMANTIC_NOTE);
@@ -1012,13 +1017,16 @@ async fn search_symbols(ctx: ToolCtx, a: SearchArgs) -> UaResult<Value> {
     apply_paging(out, "results", RowSchema::SearchSymbols, "fs_search_symbols", &q_hash, &i_hash, &page)
 }
 
+/// Name matches first, then, for a query of several words, the declarations
+/// that match enough of them. The second value counts those, and is `None`
+/// when words were not searched.
 fn matching_symbols(
     conn: &Connection,
     org: &str,
     view: Option<&View>,
     prefix: &str,
     q: &str,
-) -> UaResult<Vec<Value>> {
+) -> UaResult<(Vec<Value>, Option<usize>)> {
     let mut stmt = conn.prepare(&format!(
         "{SYMBOL_ROWS} \
          AND (s.symbol_name LIKE ?3 ESCAPE '\\' OR s.qualified_name LIKE ?3 ESCAPE '\\') \
@@ -1033,7 +1041,25 @@ fn matching_symbols(
     let view_id = view.map_or(0, |v| v.id);
     let rows = stmt
         .query_map(params![org, view_id, like_escape(q), q, SEARCH_LIMIT, prefix], |r| row_json(r, true))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let mut rows = rows.collect::<Result<Vec<_>, _>>()?;
+    let words = query_words(q);
+    let room = (SEARCH_LIMIT as usize).saturating_sub(rows.len());
+    if words.is_empty() || room == 0 {
+        return Ok((rows, None));
+    }
+    // The name matches are in `rows` already, so they are left out here.
+    let others = "SELECT f.path, s.id, s.symbol_name, s.qualified_name, s.signature, s.docstring, s.line_no \
+         FROM code_view_files f \
+         JOIN code_blob_symbols s ON s.org_id = f.org_id AND s.blob_id = f.blob_id \
+         WHERE f.org_id = ?1 AND f.view_id = ?2 \
+         AND NOT (s.symbol_name LIKE ?3 ESCAPE '\\' OR s.qualified_name LIKE ?3 ESCAPE '\\') \
+         AND (?4 = '' OR f.path = ?4 OR substr(f.path, 1, length(?4) + 1) = ?4 || '/')";
+    let found = ranked(conn, others, params![org, view_id, like_escape(q), prefix], &words, room)?;
+    let mut one = conn.prepare(&format!("{SYMBOL_ROWS} AND f.path = ?3 AND s.id = ?4"))?;
+    for (path, id) in &found {
+        rows.push(one.query_row(params![org, view_id, path, id], |r| row_json(r, true))?);
+    }
+    Ok((rows, Some(found.len())))
 }
 
 async fn index_status(ctx: ToolCtx, a: StatusArgs) -> UaResult<Value> {
@@ -1464,12 +1490,14 @@ pub fn register(r: &mut Registry) {
         tool(
             "fs_search_symbols",
             "Search indexed symbols of this workspace by short name or qualified name substring \
-             (exact and prefix matches first, max 100). semantic=true is accepted but answered with \
+             (exact and prefix matches first, max 100). Several words separated by spaces also find \
+             declarations whose name, qualified name, signature or docstring has at least half of them \
+             (and two), best match first, after the substring matches. semantic=true is accepted but answered with \
              the name match and a note. Optional path narrows the subtree, or searches an indexed \
              worktree. Supports optional max_tokens, cursor, and format=json|compact. \
              Returns {results: [{file_path, language, name, \
              qualified_name, type, kind, parent, signature, docstring, line_no}], degraded, freshness, \
-             [semantic, note]} (or format/compact when compact, and next_cursor when budgeted).",
+             [words: {searched, results}], [semantic, note]} (or format/compact when compact, and next_cursor when budgeted).",
             search_symbols,
         )
         .family("code")
