@@ -516,13 +516,13 @@ stale.
   or random upper and lower case, a long number, and one with a known token
   prefix are kept as `{}`
 
-A value is known by where it is written: in a call, assignment, argument,
-object or comparison whose name says `env`, after `??`, `||`, `or` or
-`unwrap_or`, in a branch that depends on a read, or bound to the same name as a
-read in the same file. When in doubt the string is left out, so a route written
-in such a place is not listed. A default handed over in another way, such as one
-returned by the next statement or given to a settings helper whose name does not
-say `env`, is a string like any other.
+A value is known by where it is written: anywhere in a call, object, assignment
+or comparison that names or reads an environment name, in an argument or key
+named `default`, in a branch that depends on a read, or bound to the same name
+as a read in the same file. When in doubt the string is left out, so a route
+written in such a place is not listed. A default handed over in another way, such
+as one returned by a later statement or given to a settings helper whose name
+does not say `env`, is a string like any other.
 
 A short, wordlike secret in a path is not recognized. It is stored like any
 other segment, as it already is in the source file the caller may read.

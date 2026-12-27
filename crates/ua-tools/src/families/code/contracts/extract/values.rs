@@ -45,28 +45,44 @@ pub(super) fn may_hold_a_value(kind: &str) -> bool {
             | "dictionary"
             | "macro_invocation"
             | "token_tree"
+            | "named_expression"
+            | "if_statement"
+            | "literal_value"
     )
 }
 
-/// Whether one word of an identifier says environment: `env`, `getEnvOr`,
-/// `LookupEnv`, `os_environ`, but not `environment` or `envelope`.
-fn says_env(name: &str) -> bool {
-    let mut words = vec![String::new()];
+/// Whether `name` has one of `words`: `getEnvOr` has `env`, `envelope` has not.
+fn has_word(name: &str, words: &[&str]) -> bool {
+    let mut word = String::new();
     let mut lower = false;
     for c in name.chars() {
         if !c.is_ascii_alphanumeric() || (c.is_ascii_uppercase() && lower) {
-            words.push(String::new());
+            if words.contains(&word.as_str()) {
+                return true;
+            }
+            word.clear();
         }
         lower = c.is_ascii_lowercase();
-        if c.is_ascii_alphanumeric()
-            && let Some(word) = words.last_mut()
-        {
+        if c.is_ascii_alphanumeric() {
             word.push(c.to_ascii_lowercase());
         }
     }
-    words.iter().any(|w| {
-        matches!(w.as_str(), "env" | "envs" | "environ" | "getenv" | "getenvb" | "setenv" | "putenv")
-    })
+    words.contains(&word.as_str())
+}
+
+/// `env`, `getEnvOr`, `LookupEnv`, `envvar`; not `environment`, which many
+/// functions that have nothing to do with it are named after.
+fn says_env(name: &str) -> bool {
+    has_word(name, &["env", "envs", "environ", "getenv", "getenvb", "setenv", "putenv", "envvar", "envvars"])
+}
+
+fn says_environment(name: &str) -> bool {
+    has_word(name, &["environment", "environments"])
+}
+
+/// `default_value`, `SetDefault`, `fallback`.
+fn says_default(name: &str) -> bool {
+    has_word(name, &["default", "defaults", "fallback"])
 }
 
 /// The part of a wrapper that carries its value.
@@ -82,9 +98,14 @@ fn unwrapped(n: Node) -> Option<Node> {
         | "unary_expression"
         | "not_operator"
         | "expression_list"
+        | "expression_statement"
+        | "return_expression"
+        | "return_statement"
+        | "break_expression"
         | "else_clause" => n.named_child(0),
-        "reference_expression" => n.child_by_field_name("value"),
-        "block" => children(n).pop(),
+        "reference_expression" | "named_expression" => n.child_by_field_name("value"),
+        "assignment_expression" => n.child_by_field_name("right"),
+        "block" | "statement_block" | "statement_list" => children(n).pop(),
         _ => None,
     }
 }
@@ -119,6 +140,7 @@ fn bindings<'t>(n: Node<'t>) -> Vec<(Node<'t>, Node<'t>)> {
         | "variable_declarator"
         | "keyword_argument"
         | "default_parameter"
+        | "named_expression"
         | "typed_default_parameter" => pair("name", "value").into_iter().collect(),
         "const_spec" | "var_spec" => lists("name", "value"),
         "pair" => pair("key", "value").into_iter().collect(),
@@ -165,19 +187,29 @@ impl<'t> File<'_, 't> {
         }
     }
 
-    /// Whether `n` is an environment, or a name or member that says so.
-    fn is_env(&self, n: Node<'t>) -> bool {
+    /// The name `n` is, or ends in.
+    fn last_name(&self, n: Node<'t>) -> &str {
         let name = match n.kind() {
             "string" | "property_identifier" | "field_identifier" => Some(n),
             "literal_element" => n.named_child(0),
             _ => parts(n).1,
         };
-        name.is_some_and(|n| says_env(self.text(n)))
+        name.map_or("", |n| self.text(n))
+    }
+
+    /// Whether `n` is an environment, or a name or member that says so.
+    fn is_env(&self, n: Node<'t>) -> bool {
+        says_env(self.last_name(n))
+    }
+
+    /// An object that holds names and values: `environment` will do.
+    fn holds_env(&self, n: Node<'t>) -> bool {
+        self.is_env(n) || says_environment(self.last_name(n))
     }
 
     /// A call that reads or sets the environment.
     fn is_env_call(&self, call: Node<'t>) -> bool {
-        says_env(self.called(call)) || callee(call).and_then(object).is_some_and(|o| self.is_env(o))
+        says_env(self.called(call)) || callee(call).and_then(object).is_some_and(|o| self.holds_env(o))
     }
 
     fn is_env_macro(&self, n: Node<'t>) -> bool {
@@ -213,10 +245,14 @@ impl<'t> File<'_, 't> {
                     if !builder && self.is_env_call(n) {
                         return true;
                     }
-                    callee(n).and_then(object)
+                    // `String(value)`
+                    let given = args(n);
+                    callee(n).and_then(object).or_else(|| given.first().copied().filter(|_| given.len() == 1))
                 }
+                // `"NAME" in os.environ`
+                "attribute" | "member_expression" if self.is_env(n) => return true,
                 _ => match object(n) {
-                    Some(o) if self.is_env(o) => return true,
+                    Some(o) if self.holds_env(o) => return true,
                     Some(o) => Some(o),
                     None => unwrapped(n),
                 },
@@ -251,10 +287,14 @@ impl<'t> File<'_, 't> {
     fn plain_value(&mut self, n: Node<'t>) {
         let mut at = n;
         for _ in 0..MAX_STEPS {
-            if is_string(at.kind()) || at.kind() == "identifier" {
+            let joined = || self.literal(at).is_some_and(|text| !text.contains("{}"));
+            if is_string(at.kind()) || matches!(at.kind(), "identifier" | "concatenated_string") || joined() {
                 return self.value(n);
             }
-            let next = if is_call(at.kind()) {
+            let next = if matches!(at.kind(), "binary_expression" | "binary_operator") {
+                // `"/x/".to_string() + y`, but not `base + "/x"`
+                sides(at).map(|(left, _)| left).filter(|l| l.kind() != "identifier")
+            } else if is_call(at.kind()) {
                 let given = args(at);
                 let made =
                     matches!(self.called(at), "from" | "new" | "str" | "String" | "Path" | "URL" | "Some");
@@ -269,9 +309,15 @@ impl<'t> File<'_, 't> {
 
     fn values_at(&mut self, n: Node<'t>) {
         for (to, from) in bindings(n) {
-            // `os.environ[name] = value`, `env={name: value}`
-            if self.is_env(to) || object(to).is_some_and(|o| self.is_env(o)) {
+            let name = self.last_name(to);
+            let part =
+                matches!(n.kind(), "keyword_argument" | "pair" | "keyed_element" | "field_initializer");
+            // `os.environ[name] = value`, `env={name: value}`, `default=value`
+            if says_env(name) || object(to).is_some_and(|o| self.holds_env(o)) || (part && says_default(name))
+            {
                 self.value(from);
+            } else if says_environment(name) {
+                if is_call(from.kind()) { self.plain_value(from) } else { self.value(from) }
             } else if to.kind() == "identifier" && self.from_env.contains(self.text(to)) {
                 self.plain_value(from);
             } else if to.kind() == "object_pattern" && self.is_env(from) {
@@ -280,6 +326,34 @@ impl<'t> File<'_, 't> {
         }
         match n.kind() {
             kind if is_call(kind) => self.values_of_call(n),
+            // `let Ok(v) = env::var(name) else { return value };`
+            "let_declaration" => {
+                if let Some(otherwise) = n.child_by_field_name("alternative")
+                    && n.child_by_field_name("value").is_some_and(|v| self.reads(v))
+                {
+                    self.plain_value(otherwise);
+                }
+            }
+            "if_statement" => {
+                if n.child_by_field_name("condition").is_some_and(|c| self.asks(c)) {
+                    let mut walk = n.walk();
+                    let branches: Vec<_> = ["consequence", "alternative"]
+                        .into_iter()
+                        .flat_map(|f| n.children_by_field_name(f, &mut walk).collect::<Vec<_>>())
+                        .collect();
+                    for b in branches {
+                        // Python keeps the body of `else` in a field.
+                        self.plain_value(b.child_by_field_name("body").unwrap_or(b));
+                    }
+                }
+            }
+            // `cli.StringFlag{Value: value, EnvVars: names}`
+            "literal_value" => {
+                let named = |c: &Node<'t>| c.named_child(0).is_some_and(|k| self.is_env(k));
+                if children(n).iter().any(|c| c.kind() == "keyed_element" && named(c)) {
+                    self.value(n);
+                }
+            }
             "binary_expression" | "boolean_operator" => {
                 let operator = n.child_by_field_name("operator").map_or("", |o| self.text(o));
                 let Some((left, right)) = sides(n) else { return };
@@ -325,7 +399,14 @@ impl<'t> File<'_, 't> {
                     matches!(c.kind(), "spread_element" | "dictionary_splat")
                         && c.named_child(0).is_some_and(|of| self.is_env(of))
                 };
-                if children(n).iter().any(spread) {
+                // `{ env: name, default: value }`, but not `{ env: { .. }, .. }`
+                let named = |c: &Node<'t>| {
+                    c.kind() == "pair"
+                        && c.child_by_field_name("key").is_some_and(|k| self.is_env(k))
+                        && c.child_by_field_name("value")
+                            .is_some_and(|v| matches!(v.kind(), "string" | "array"))
+                };
+                if children(n).iter().any(|c| spread(c) || named(c)) {
                     self.value(n);
                 }
             }
@@ -357,6 +438,17 @@ impl<'t> File<'_, 't> {
             return self.value(given);
         }
         let (name, all) = (self.called(call), children(given));
+        // `Option(value, envvar=name)`; `run(cmd, env={..})` sets a whole one.
+        let named = |a: &Node<'t>| {
+            a.kind() == "keyword_argument"
+                && a.child_by_field_name("name").is_some_and(|k| self.is_env(k))
+                && a.child_by_field_name("value")
+                    .is_some_and(|v| matches!(v.kind(), "string" | "list" | "tuple" | "identifier"))
+        };
+        // `Arg::new(..).default_value(value).env(name)`
+        if says_default(name) || all.iter().any(named) {
+            return self.value(given);
+        }
         // `Object.assign(process.env, {..})`, `dict(os.environ, NAME=value)`
         if all.iter().any(|a| matches!(self.text(*a), "process.env" | "os.environ")) {
             for a in all.iter().filter(|a| matches!(a.kind(), "object" | "dictionary" | "keyword_argument")) {
@@ -375,17 +467,28 @@ impl<'t> File<'_, 't> {
 
 #[cfg(test)]
 mod tests {
-    use super::says_env;
+    use super::{says_default, says_env};
 
     #[test]
     fn names_that_say_environment() {
-        for yes in
-            ["env", "getenv", "Getenv", "LookupEnv", "getEnvOr", "env_or", "APP_ENV", "environ", "'env'"]
-        {
+        let yes = [
+            "env",
+            "getenv",
+            "Getenv",
+            "LookupEnv",
+            "getEnvOr",
+            "env_or",
+            "APP_ENV",
+            "environ",
+            "'env'",
+            "envvar",
+        ];
+        for yes in yes {
             assert!(says_env(yes), "{yes}");
         }
         for no in ["environment", "fetchEnvironments", "envelope", "seven", "inventory", ""] {
             assert!(!says_env(no), "{no}");
         }
+        assert!(says_default("default_value") && says_default("SetDefault") && !says_default("defaulted"));
     }
 }

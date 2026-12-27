@@ -87,6 +87,8 @@ pub(in crate::families::code) fn extract(
         routers: HashMap::new(),
         mounts: HashMap::new(),
         routes: HashMap::new(),
+        around: Vec::new(),
+        above: HashMap::new(),
         taken: HashSet::new(),
         env: src.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"env")),
         from_env: HashSet::new(),
@@ -96,7 +98,7 @@ pub(in crate::families::code) fn extract(
     };
     // What is bound and mounted anywhere in the file comes before what uses it.
     let mut nodes = Vec::new();
-    f.gather(root, 0, &mut nodes);
+    f.gather(root, None, 0, &mut nodes);
     nodes.iter().for_each(|n| f.constant(*n));
     if f.env {
         f.values(&nodes);
@@ -130,6 +132,12 @@ struct Mount<'t> {
     at: Node<'t>,
 }
 
+#[derive(Clone, Copy)]
+enum Around<'t> {
+    Call(Node<'t>),
+    Named(Node<'t>),
+}
+
 struct File<'a, 't> {
     lang: Lang,
     src: &'a str,
@@ -141,6 +149,11 @@ struct File<'a, 't> {
     mounts: HashMap<String, Option<Mount<'t>>>,
     /// By the node that registers each.
     routes: HashMap<usize, Served<'t>>,
+    /// Calls something is an argument of, and declarations it is in, each with
+    /// the next one around it. Asking a node for its parent starts at the root.
+    around: Vec<(Around<'t>, Option<usize>)>,
+    /// The innermost of `around` for each call.
+    above: HashMap<usize, usize>,
     /// Nodes already read as the path of a served route.
     taken: HashSet<usize>,
     /// Whether the file mentions an environment at all.
@@ -243,7 +256,7 @@ impl<'a, 't> File<'a, 't> {
 
     /// The nodes that may bind a string, make or mount a router, serve a route
     /// or give an environment name its value.
-    fn gather(&mut self, n: Node<'t>, depth: usize, out: &mut Vec<Node<'t>>) {
+    fn gather(&mut self, n: Node<'t>, around: Option<usize>, depth: usize, out: &mut Vec<Node<'t>>) {
         if depth > MAX_WALK_DEPTH {
             self.out.truncated = true;
             return;
@@ -263,8 +276,26 @@ impl<'a, 't> File<'a, 't> {
         {
             out.push(n);
         }
+        let call = is_call(n.kind());
+        if let Some(at) = around.filter(|_| call) {
+            self.above.insert(n.id(), at);
+        }
+        let name = match n.kind() {
+            "let_declaration" => n.child_by_field_name("pattern"),
+            "function_item" | "function_declaration" | "function_definition" | "variable_declarator" => {
+                n.child_by_field_name("name")
+            }
+            _ => None,
+        };
+        let enter = |f: &mut Self, what| {
+            f.around.push((what, around));
+            Some(f.around.len() - 1)
+        };
+        let within = name.map_or(around, |name| enter(self, Around::Named(name)));
         for c in children(n) {
-            self.gather(c, depth + 1, out);
+            let given = call && matches!(c.kind(), "arguments" | "argument_list");
+            let within = if given { enter(self, Around::Call(n)) } else { within };
+            self.gather(c, within, depth + 1, out);
         }
     }
 
@@ -498,29 +529,22 @@ impl<'a, 't> File<'a, 't> {
                 return (outer + prefix, known);
             }
         }
-        let (mut child, mut parent) = (at, at.parent());
-        while let Some(p) = parent {
-            let name = match p.kind() {
-                "arguments" | "argument_list" => {
-                    let call = p.parent().filter(|c| is_call(c.kind()));
-                    if let Some(prefix) = call.and_then(|c| self.mount_path(c))
-                        && let Some(call) = call
-                    {
+        let mut next = self.above.get(&at.id()).copied();
+        while let Some((around, outer)) = next.and_then(|i| self.around.get(i)) {
+            match *around {
+                Around::Call(call) => {
+                    if let Some(prefix) = self.mount_path(call) {
                         let (outer, _) = self.in_front(call, self.owner(call), left - 1);
                         return (outer + prefix.trim_end_matches('/'), true);
                     }
-                    None
                 }
-                "let_declaration" => p.child_by_field_name("pattern"),
-                "function_item" | "function_declaration" | "function_definition" | "variable_declarator" => {
-                    p.child_by_field_name("name").filter(|n| n.id() != child.id())
+                Around::Named(name) => {
+                    if let Some(found) = mounted(self.text(name), "") {
+                        return found;
+                    }
                 }
-                _ => None,
-            };
-            if let Some(found) = name.and_then(|n| mounted(self.text(n), "")) {
-                return found;
             }
-            (child, parent) = (p, p.parent());
+            next = *outer;
         }
         (String::new(), false)
     }
@@ -794,6 +818,8 @@ impl<'a, 't> File<'a, 't> {
                     (Lang::Rust, "var" | "var_os") if std || owner.is_empty() => "uses",
                     (Lang::Rust, "set_var") if std || owner.is_empty() => "provides",
                     (Lang::Rust, "env") if !owner.is_empty() && args(n).len() == 2 => "provides",
+                    // `Arg::new("home").env("NAME")`
+                    (Lang::Rust, "env") if owner.contains("::") && args(n).len() == 1 => "uses",
                     (Lang::Python, "getenv") => "uses",
                     (Lang::Python, "get") if holder(owner) => "uses",
                     (Lang::Python, "setdefault") if holder(owner) => "provides",
@@ -1201,6 +1227,10 @@ fn f() {
     let v = if let Ok(v) = env::var("APP_J") { v } else { String::from("/vault/MARKER") };
     if env::var("APP_K").unwrap() == "/vault/MARKER" {}
     println!("{}", env::var("APP_X").unwrap_or("/vault/MARKER".into()));
+    Arg::new("m").env("APP_M").default_value("/vault/MARKER");
+    Arg::new("n").default_value("/vault/MARKER").env("APP_N");
+    let Ok(v) = env::var("APP_O") else { return "/vault/MARKER".into() };
+    let v = if env::var("APP_P").is_ok() { "/vault/".to_string() + "MARKER" } else { return "/vault/MARKER".into() };
     let base = env::var("APP_L").ok();
     let base = base.unwrap_or("/vault/MARKER".into());
     get(format!("{base}/api/kept"));
@@ -1226,6 +1256,19 @@ f = os.getenv('APP_I') == '/vault/MARKER'
 run(cmd, env={**os.environ, 'APP_X': '/vault/MARKER'})
 os.environ.update({'APP_X': '/vault/MARKER'})
 g = env.str('APP_X', default='/vault/MARKER')
+h = click.option('--h', envvar='APP_X', default='/vault/MARKER')
+i = typer.Option('/vault/MARKER', envvar='APP_X')
+j = Field(default='/vault/MARKER', env='APP_X')
+k = Field('/vault/MARKER', env='APP_X')
+client.run('image', environment={'APP_X': '/vault/MARKER'})
+environment['APP_X'] = '/vault/MARKER'
+l = (m := os.getenv('APP_L')) or '/vault/MARKER'
+if (q := os.getenv('APP_Q')) is None:
+    q = '/vault/MARKER'
+n = os.environ['APP_M'] if 'APP_M' in os.environ else '/vault/' 'MARKER'
+def o():
+    if not os.getenv('APP_N'):
+        return '/vault/MARKER'
 requests.get(f"{os.getenv('APP_J', 'https://h.example/a/MARKER')}/api/kept")
 requests.get(os.getenv('APP_K', '/vault/MARKER') + '/api/also')
 "#,
@@ -1247,6 +1290,13 @@ let e = import.meta.env.APP_H;
 if (!e) e = '/vault/MARKER';
 const f = getEnv('APP_X', '/vault/MARKER');
 Deno.env.set('APP_I', '/vault/MARKER');
+const g = new Container({ environment: { APP_X: '/vault/MARKER' } });
+const h = convict({ hook: { format: String, default: '/vault/MARKER', env: 'APP_X' } });
+const i = z.string().default('/vault/MARKER');
+const j = new Option('--j').env('APP_X').default('/vault/MARKER');
+let k; const l = (k = process.env.APP_L) || '/vault/MARKER';
+function m() { if (!process.env.APP_M) { return '/vault/MARKER'; } }
+const n = String(process.env.APP_N) || '/vault/MARKER';
 axios.get(`${process.env.APP_J ?? 'https://x.example/a/MARKER'}/api/kept`);
 axios.get((process.env.APP_K || '/vault/MARKER') + '/api/also');
 "#,
@@ -1270,6 +1320,12 @@ func f() {
 	c := cmp.Or(os.Getenv("APP_D"), "/vault/MARKER")
 	d := envOr("APP_X", "/vault/MARKER")
 	if os.Getenv("APP_E") == "/vault/MARKER" {
+	}
+	e := &cli.StringFlag{Name: "e", Value: "/vault/MARKER", EnvVars: []string{"APP_X"}}
+	viper.SetDefault("APP_X", "/vault/MARKER")
+	g := task{Environment: map[string]string{"APP_X": "/vault/MARKER"}}
+	if h := os.Getenv("APP_G"); h == "" {
+		return "/vault/MARKER"
 	}
 	http.Get(a + "/api/kept")
 	http.Get(os.Getenv("APP_F") + "/api/also")
@@ -1300,6 +1356,19 @@ func f() {
             assert!(f.truncated);
         };
         std::thread::Builder::new().stack_size(2 << 20).spawn(read).unwrap().join().unwrap();
+    }
+
+    /// What is around a route is looked up once, not climbed to from each.
+    #[test]
+    fn each_route_of_a_long_router_has_its_prefix() {
+        let routes: String = (0..240).map(|i| format!(".route(\"/r{i}\", get(a))")).collect();
+        let src = format!(
+            "fn app() -> Router {{ Router::new().nest(\"/api\", inner()) }}\nfn inner() -> Router {{ Router::new(){routes} }}\n"
+        );
+        let f = rows(Lang::Rust, "src/a.rs", &src);
+        let served = shown(&f, "route");
+        assert_eq!((served.len(), f.truncated), (240, false));
+        assert!(served.iter().all(|r| r.starts_with("provides GET /api/r")), "{served:?}");
     }
 
     #[test]
