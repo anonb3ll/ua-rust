@@ -13,7 +13,7 @@ pub mod posture;
 pub mod scheduled_backup;
 pub mod usage;
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -113,7 +113,7 @@ pub(crate) fn set_owner_only_file(path: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        fs::set_permissions(path, fs::Permissions::from_mode(ua_store::private_fs::PRIVATE_FILE_MODE))
             .with_context(|| format!("setting 0600 permissions on {}", path.display()))?;
     }
     #[cfg(not(unix))]
@@ -122,15 +122,7 @@ pub(crate) fn set_owner_only_file(path: &Path) -> anyhow::Result<()> {
 }
 
 fn exclusive_create_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut f = match opts.open(path) {
+    let mut f = match ua_store::private_fs::open_private_file_new(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             bail!("file {} already exists (pass --force to overwrite)", path.display());
@@ -140,7 +132,6 @@ fn exclusive_create_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let res = (|| -> anyhow::Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
-        set_owner_only_file(path)?;
         Ok(())
     })();
     if res.is_err() {
@@ -158,25 +149,18 @@ pub(crate) fn write_atomic_file(path: &Path, bytes: &[u8], force: bool) -> anyho
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| anyhow::anyhow!("path {} must have a parent directory", path.display()))?;
-    fs::create_dir_all(parent).with_context(|| format!("creating directory {}", parent.display()))?;
+    ua_store::private_fs::create_private_dir_all(parent)
+        .with_context(|| format!("creating directory {}", parent.display()))?;
 
     let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".{stem}.{}.{seq}.tmp", std::process::id()));
 
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
     let write_res = (|| -> anyhow::Result<()> {
-        let mut f = opts.open(&tmp).with_context(|| format!("creating temporary file {}", tmp.display()))?;
+        let mut f = ua_store::private_fs::open_private_file_new(&tmp)
+            .with_context(|| format!("creating temporary file {}", tmp.display()))?;
         f.write_all(bytes)?;
         f.sync_all()?;
-        set_owner_only_file(&tmp)?;
         if force {
             fs::rename(&tmp, path).with_context(|| format!("installing {}", path.display()))?;
         } else {

@@ -12,7 +12,7 @@
 //! defaults and change no permissions.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 /// Owner-only mode for a directory the hub creates.
@@ -47,6 +47,47 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Create and open a new owner-only (`0600`) file at `path` for writing.
+/// Fails with `AlreadyExists` when anything already exists at `path`
+/// (including a symbolic link; `O_NOFOLLOW` is also set on Unix). The file is
+/// created with mode `0600` atomically and `fchmod`ed to `0600` on the open
+/// handle so neither a permissive nor a restrictive umask can leave it wider
+/// or narrower, and it is never briefly readable by other local accounts.
+pub fn open_private_file_new(path: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(PRIVATE_FILE_MODE);
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = file.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE)) {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(e);
+        }
+    }
+    Ok(file)
+}
+
+/// Create a new owner-only (`0600`) file at `path` and write `bytes` to it.
+/// Fails if `path` already exists or is a symbolic link. On a write error,
+/// removes the partial file before returning the error.
+pub fn write_private_file_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = open_private_file_new(path)?;
+    if let Err(e) = file.write_all(bytes) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Create an empty owner-only (`0600`) file at `path` when nothing is there.
 /// An existing file is left alone. A symbolic link in its place is not
 /// followed (the call fails). Used before SQLite opens a new database so the
@@ -56,23 +97,8 @@ pub fn precreate_private_file(path: &Path) -> io::Result<()> {
     if fs::symlink_metadata(path).is_ok() {
         return Ok(());
     }
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(PRIVATE_FILE_MODE);
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    match opts.open(path) {
-        Ok(_file) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(path, fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
-            }
-            Ok(())
-        }
+    match open_private_file_new(path) {
+        Ok(_file) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(e),
     }
@@ -180,7 +206,20 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert_eq!(tighten_private(&link).unwrap(), None);
         assert!(precreate_private_file(&link).is_ok(), "existing link counts as existing");
+        assert!(write_private_file_new(&link, b"nope").is_err(), "new write refuses existing link");
         assert_eq!(mode(&target), 0o644);
+        assert_eq!(fs::read(&target).unwrap(), b"x");
+
+        // write_private_file_new creates 0600 and refuses overwrite.
+        let fresh = home.join("fresh.json");
+        write_private_file_new(&fresh, b"{\"ok\":true}").unwrap();
+        assert_eq!(mode(&fresh), 0o600);
+        assert_eq!(fs::read(&fresh).unwrap(), b"{\"ok\":true}");
+        assert_eq!(
+            write_private_file_new(&fresh, b"other").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&fresh).unwrap(), b"{\"ok\":true}");
     }
 
     #[cfg(unix)]

@@ -1082,3 +1082,184 @@ fn verify_prev_checkpoint_refuses_conflicts_and_advances_zero_row_org_continuati
         String::from_utf8_lossy(&fork_out.stderr)
     );
 }
+
+/// Task #3323: `ua evidence export` (and offline `sign --bundle` / `checkpoint --out`)
+/// writes 0700 directories and 0600 files even when the destination is outside the
+/// 0700 hub home and the process runs with a permissive umask (000).
+#[cfg(unix)]
+#[test]
+fn cli_evidence_export_sets_owner_only_modes_under_permissive_umask() {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(p: &Path) -> u32 {
+        std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    fn run_ua_umask_000(home: &Path, args: &[&str]) -> Output {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg("umask 000 && exec \"$@\"")
+            .arg("--")
+            .arg(ua_bin())
+            .args(args)
+            .env("UA_HOME", home)
+            .env_remove("UA_CONFIG")
+            .env_remove("UA_AGENT_LABEL");
+        cmd.output().expect("spawn ua under umask 000")
+    }
+
+    fn assert_tree_private(root: &Path) -> (usize, usize) {
+        assert_eq!(mode(root), 0o700, "dir {} must be 0700", root.display());
+        let mut dirs = 1usize;
+        let mut files = 0usize;
+        for entry in std::fs::read_dir(root).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let ft = entry.file_type().unwrap();
+            assert!(!ft.is_symlink(), "unexpected symlink {}", path.display());
+            if ft.is_dir() {
+                let (d, f) = assert_tree_private(&path);
+                dirs += d;
+                files += f;
+            } else {
+                assert_eq!(mode(&path), 0o600, "file {} must be 0600", path.display());
+                files += 1;
+            }
+        }
+        (dirs, files)
+    }
+
+    let hub_home = tempdir().unwrap();
+    let offline_home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+    let hub = hub_home.path();
+    let offline = offline_home.path();
+
+    ok(&run_ua(hub, &["init", "--home", hub.to_str().unwrap(), "--agent", "builder-1", "--json"]), "init");
+    ok(&run_ua(hub, &["call", "task_add", r#"{"title":"private task title"}"#]), "task_add");
+
+    let key_file = work.path().join("keys/operator.key");
+    let gen_out =
+        run_ua_umask_000(offline, &["evidence", "key-generate", "--out", key_file.to_str().unwrap()]);
+    ok(&gen_out, "key-generate");
+    assert_eq!(mode(&work.path().join("keys")), 0o700);
+    assert_eq!(mode(&key_file), 0o600);
+    let pub_key = json_stdout(&gen_out)["public_key"].as_str().unwrap().to_string();
+
+    ok(&run_ua(hub, &["evidence", "key-add", "--key-id", "k-mode-cli", "--public-key", &pub_key]), "key-add");
+    let (seq, hash): (i64, String) = rusqlite::Connection::open(hub.join("ua.db"))
+        .unwrap()
+        .query_row("SELECT seq, entry_hash FROM event_log ORDER BY seq DESC LIMIT 1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+
+    // Checkpoint written into a new parent directory outside UA_HOME under umask 000.
+    let cp_dir = work.path().join("checkpoints");
+    let cp_file = cp_dir.join("hub-cp.json");
+    ok(
+        &run_ua_umask_000(
+            hub,
+            &[
+                "evidence",
+                "checkpoint",
+                "--id",
+                "cp-mode-cli",
+                "--class",
+                "hub",
+                "--key-id",
+                "k-mode-cli",
+                "--seq",
+                &seq.to_string(),
+                "--hash",
+                &hash,
+                "--out",
+                cp_file.to_str().unwrap(),
+            ],
+        ),
+        "checkpoint",
+    );
+    assert_eq!(mode(&cp_dir), 0o700);
+    assert_eq!(mode(&cp_file), 0o600);
+
+    let sig_out = run_ua_umask_000(
+        offline,
+        &[
+            "evidence",
+            "sign",
+            "--key-file",
+            key_file.to_str().unwrap(),
+            "--checkpoint-file",
+            cp_file.to_str().unwrap(),
+        ],
+    );
+    ok(&sig_out, "checkpoint sign");
+    let sig = String::from_utf8_lossy(&sig_out.stdout).trim().to_string();
+    ok(&run_ua(hub, &["evidence", "attach", "--checkpoint", "cp-mode-cli", "--signature", &sig]), "attach");
+
+    // 1. Export into a brand-new nested directory outside UA_HOME under umask 000.
+    let fresh_bundle = work.path().join("outside/sub/bundle-fresh");
+    ok(
+        &run_ua_umask_000(
+            hub,
+            &["evidence", "export", "--checkpoint", "cp-mode-cli", "--out", fresh_bundle.to_str().unwrap()],
+        ),
+        "export fresh bundle under umask 000",
+    );
+    assert_eq!(mode(&work.path().join("outside")), 0o700);
+    assert_eq!(mode(&work.path().join("outside/sub")), 0o700);
+    let (dirs, files) = assert_tree_private(&fresh_bundle);
+    assert!(dirs >= 2 && files >= 5, "expected full bundle layout, got dirs={dirs} files={files}");
+
+    // Offline sign --bundle under umask 000 writes manifest.sig with mode 0600.
+    ok(
+        &run_ua_umask_000(
+            offline,
+            &[
+                "evidence",
+                "sign",
+                "--key-file",
+                key_file.to_str().unwrap(),
+                "--bundle",
+                fresh_bundle.to_str().unwrap(),
+            ],
+        ),
+        "sign bundle under umask 000",
+    );
+    assert_eq!(mode(&fresh_bundle.join("manifest.sig")), 0o600);
+    let (dirs_signed, files_signed) = assert_tree_private(&fresh_bundle);
+    assert_eq!(dirs_signed, dirs);
+    assert_eq!(files_signed, files + 1);
+
+    // Verify the exported & signed bundle still verifies cleanly offline.
+    ok(
+        &run_ua(
+            offline,
+            &[
+                "evidence",
+                "verify",
+                "--bundle",
+                fresh_bundle.to_str().unwrap(),
+                "--anchor-key",
+                &pub_key,
+                "--anchor-key-id",
+                "k-mode-cli",
+            ],
+        ),
+        "verify exported private bundle",
+    );
+
+    // 2. Export into a pre-existing world-readable/writable empty directory under umask 000.
+    let pre_existing = work.path().join("preexisting-empty");
+    std::fs::create_dir(&pre_existing).unwrap();
+    std::fs::set_permissions(&pre_existing, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(mode(&pre_existing), 0o777);
+    ok(
+        &run_ua_umask_000(
+            hub,
+            &["evidence", "export", "--checkpoint", "cp-mode-cli", "--out", pre_existing.to_str().unwrap()],
+        ),
+        "export into pre-existing empty 0777 dir under umask 000",
+    );
+    assert_tree_private(&pre_existing);
+}
