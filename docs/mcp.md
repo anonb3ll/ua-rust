@@ -204,9 +204,17 @@ name cannot be both declared in config and registered.
    first call parks with an `approval_id`, and the identical call runs once a
    human approves it. Steps 5-7 come first, so a call that would fail locally
    does not spend the approval.
-9. The call runs within the server's timeout. When `tool_sha256` pins the tool,
-   the gateway fetches `tools/list` inside the opened session before calling
-   `call_tool` and refuses (`tool_definition_changed`, audited on
+9. The call runs within the server's timeout. The outbound client negotiates
+   dual-mode MCP automatically: it probes downstream Streamable HTTP and stdio
+   servers with MCP `2026-07-28` (`server/discover`, per-request `_meta`, and
+   SEP-2243 `Mcp-Method`/`Mcp-Name` headers, sessionless over HTTP), and falls
+   back to the legacy `initialize` + `Mcp-Session-Id` handshake (`<= 2025-11-25`)
+   only when the server cleanly indicates `2026-07-28` is unsupported (such as
+   `-32022`, `-32601`, or a `server/discover` version list without `2026-07-28`).
+   Auth errors (`401`/`403`), server errors (`5xx`), and modern-era rejections
+   (`-32020`/`-32021`) fail closed without fallback. When `tool_sha256` pins the
+   tool, the gateway fetches `tools/list` inside the opened session before
+   calling `call_tool` and refuses (`tool_definition_changed`, audited on
    `agent.mcp_gateway.call`) if the digest differs, the tool is omitted or
    listed more than once, or the listing exceeds 20 pages; to accept an
    intentional change, update `tool_sha256` via a spec edit (re-registration or
@@ -279,8 +287,6 @@ with `is_error: true`.
 
 ## Limits
 
-- The client uses the `initialize` handshake (protocol 2025-11-25). Servers
-  that only speak the stateless 2026-07-28 revision are not reached yet.
 - Each call opens a fresh session: a stdio server starts once per call.
 - `tool_sha256` pins what the downstream server advertises in `tools/list`
   (catching description and schema rug-pulls before `call_tool`), not what the

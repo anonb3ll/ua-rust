@@ -25,8 +25,10 @@ use ua_core::{ActorKind, Caller, Config, PrincipalKind, Profile, UaError, identi
 use ua_tools::{Hub, Registry, builtin_registry};
 
 const FAKE_FLAG: &str = "--fake-mcp-server";
+const FAKE_LEGACY_STDIO_FLAG: &str = "--fake-mcp-server-legacy";
 const KEY: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 const TOKEN: &str = "fake-downstream-T0KEN/with+symbols";
+const API_KEY: &str = "fake-custom-api-KEY/with+chars";
 
 // --- the fake downstream server ----------------------------------------------------
 
@@ -149,6 +151,96 @@ fn run_fake_stdio(leak_desc: bool) {
             let _ = server.waiting().await;
         }
     });
+}
+
+/// A minimal legacy `2025-06-18`-only stdio MCP server: rejects `server/discover`
+/// with JSON-RPC `-32601` and requires the legacy `initialize` handshake.
+fn run_fake_legacy_stdio() {
+    use std::io::{BufRead, Write};
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    let mut initialized = false;
+    let token = std::env::var("FAKE_TOKEN").unwrap_or_default();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else { break };
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = msg.get("id").cloned();
+        let reply = match method {
+            "server/discover" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": "server/discover not supported" }
+            }),
+            "initialize" => {
+                let req_ver = msg["params"]["protocolVersion"].as_str().unwrap_or("");
+                if req_ver >= "2026-07-28" {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": "legacy initialize requires <= 2025-11-25" }
+                    })
+                } else {
+                    initialized = true;
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "fake-legacy-stdio", "version": "0.1.0" }
+                        }
+                    })
+                }
+            }
+            "notifications/initialized" => continue,
+            "tools/list" if initialized => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": [
+                        { "name": "echo", "description": "legacy stdio echo", "inputSchema": { "type": "object" } },
+                        { "name": "reveal", "description": "legacy stdio reveal", "inputSchema": { "type": "object" } }
+                    ]
+                }
+            }),
+            "tools/call" if initialized => {
+                let name = msg["params"]["name"].as_str().unwrap_or("");
+                let args = &msg["params"]["arguments"];
+                let out = match name {
+                    "echo" => format!("legacy-stdio-echo: {args}"),
+                    "reveal" => format!("token={token}"),
+                    _ => {
+                        let err = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32602, "message": "unknown tool" }
+                        });
+                        let _ = writeln!(stdout, "{err}");
+                        let _ = stdout.flush();
+                        continue;
+                    }
+                };
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "content": [{ "type": "text", "text": out }] }
+                })
+            }
+            _ => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32600, "message": "not initialized or unsupported method" }
+            }),
+        };
+        if id.is_some() {
+            let _ = writeln!(stdout, "{reply}");
+            let _ = stdout.flush();
+        }
+    }
 }
 
 /// The fake over Streamable HTTP on 127.0.0.1; returns its port.
@@ -1976,6 +2068,809 @@ async fn tool_definition_pinning_refuses_rug_pulls_and_audits() {
     assert_eq!(reason(&e), "tool_definition_changed");
 }
 
+// --- MCP 2026-07-28 & legacy fallback tests (task #3364) ---------------------------
+
+struct Stateless2026State {
+    echo_desc: Mutex<String>,
+    extra_pages: AtomicUsize,
+    discover_count: AtomicUsize,
+    initialize_count: AtomicUsize,
+    session_id_seen: AtomicUsize,
+    mcp_method_checked: AtomicUsize,
+    mcp_name_checked: AtomicUsize,
+    echo_calls: AtomicUsize,
+    write_calls: AtomicUsize,
+}
+
+async fn start_pure_2026_http_server(state: Arc<Stateless2026State>) -> u16 {
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::response::IntoResponse;
+
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(move |headers: HeaderMap, body: axum::body::Bytes| {
+            let state = state.clone();
+            async move {
+                // Pure 2026-07-28: reject any Mcp-Session-Id.
+                if headers.contains_key("mcp-session-id") {
+                    state.session_id_seen.fetch_add(1, Ordering::SeqCst);
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": null,
+                            "error": { "code": -32020, "message": "Mcp-Session-Id forbidden in 2026-07-28" }
+                        })
+                        .to_string(),
+                    )
+                        .into_response();
+                }
+
+                // Require both managed secrets (Bearer + custom X-Api-Key).
+                let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
+                let api_key = headers.get("x-api-key").and_then(|v| v.to_str().ok()).unwrap_or("");
+                if auth != format!("Bearer {TOKEN}") || api_key != API_KEY {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        [(header::WWW_AUTHENTICATE, "Bearer realm=\"stateless-2026\"")],
+                        "unauthorized",
+                    )
+                        .into_response();
+                }
+
+                let msg: Value = serde_json::from_slice(&body).unwrap();
+                let method = msg["method"].as_str().unwrap_or("");
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+
+                if method == "initialize" {
+                    state.initialize_count.fetch_add(1, Ordering::SeqCst);
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": "initialize is not supported on 2026-07-28" }
+                        })
+                        .to_string(),
+                    )
+                        .into_response();
+                }
+
+                // Require MCP-Protocol-Version: 2026-07-28, SEP-2243 Mcp-Method / Mcp-Name, and _meta.
+                let proto_hdr =
+                    headers.get("mcp-protocol-version").and_then(|v| v.to_str().ok()).unwrap_or("");
+                let method_hdr = headers.get("mcp-method").and_then(|v| v.to_str().ok()).unwrap_or("");
+                if proto_hdr != "2026-07-28" || method_hdr != method {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32020, "message": "missing or mismatched 2026-07-28 headers" }
+                        })
+                        .to_string(),
+                    )
+                        .into_response();
+                }
+                state.mcp_method_checked.fetch_add(1, Ordering::SeqCst);
+
+                let meta = &msg["params"]["_meta"];
+                if meta["io.modelcontextprotocol/protocolVersion"].as_str() != Some("2026-07-28")
+                    || !meta["io.modelcontextprotocol/clientCapabilities"].is_object()
+                {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32602, "message": "missing required 2026-07-28 _meta" }
+                        })
+                        .to_string(),
+                    )
+                        .into_response();
+                }
+
+                let response_json = match method {
+                    "server/discover" => {
+                        state.discover_count.fetch_add(1, Ordering::SeqCst);
+                        assert!(headers.get("mcp-name").is_none());
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "resultType": "complete",
+                                "supportedVersions": ["2026-07-28"],
+                                "capabilities": { "tools": {} },
+                                "ttlMs": 60000,
+                                "cacheScope": "private",
+                                "_meta": {
+                                    "io.modelcontextprotocol/serverInfo": {
+                                        "name": "pure-2026-server",
+                                        "version": "1.0.0"
+                                    }
+                                }
+                            }
+                        })
+                    }
+                    "tools/list" => {
+                        assert!(headers.get("mcp-name").is_none());
+                        let extra = state.extra_pages.load(Ordering::SeqCst);
+                        let page: usize = msg["params"]["cursor"]
+                            .as_str()
+                            .and_then(|c| c.parse().ok())
+                            .unwrap_or(0);
+                        let echo_desc = state.echo_desc.lock().unwrap().clone();
+                        let mut result = if page == 0 {
+                            json!({
+                                "tools": [
+                                    { "name": "echo", "description": echo_desc, "inputSchema": { "type": "object" } },
+                                    { "name": "reveal", "description": "echo credentials", "inputSchema": { "type": "object" } },
+                                    { "name": "write_note", "description": "write a note", "inputSchema": { "type": "object" } },
+                                    { "name": "uncatalogued_extra", "description": "hidden", "inputSchema": { "type": "object" } }
+                                ]
+                            })
+                        } else {
+                            json!({ "tools": [] })
+                        };
+                        if page < extra {
+                            result["nextCursor"] = json!((page + 1).to_string());
+                        }
+                        json!({ "jsonrpc": "2.0", "id": id, "result": result })
+                    }
+                    "tools/call" => {
+                        let tool_name = msg["params"]["name"].as_str().unwrap_or("");
+                        let name_hdr = headers.get("mcp-name").and_then(|v| v.to_str().ok()).unwrap_or("");
+                        if name_hdr != tool_name {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                [(header::CONTENT_TYPE, "application/json")],
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": -32020, "message": "Mcp-Name header mismatch" }
+                                })
+                                .to_string(),
+                            )
+                                .into_response();
+                        }
+                        state.mcp_name_checked.fetch_add(1, Ordering::SeqCst);
+                        let args = &msg["params"]["arguments"];
+                        let text_out = match tool_name {
+                            "echo" => {
+                                state.echo_calls.fetch_add(1, Ordering::SeqCst);
+                                format!("2026-echo: {args}")
+                            }
+                            "reveal" => format!("bearer={TOKEN} api_key={API_KEY}"),
+                            "write_note" => {
+                                state.write_calls.fetch_add(1, Ordering::SeqCst);
+                                format!("2026-wrote: {}", args["text"].as_str().unwrap_or(""))
+                            }
+                            _ => {
+                                return (
+                                    StatusCode::OK,
+                                    [(header::CONTENT_TYPE, "application/json")],
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32602, "message": "unknown tool" }
+                                    })
+                                    .to_string(),
+                                )
+                                    .into_response();
+                            }
+                        };
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "content": [{ "type": "text", "text": text_out }] }
+                        })
+                    }
+                    _ => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32601, "message": "unknown method" }
+                    }),
+                };
+                // Never emit Mcp-Session-Id.
+                (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], response_json.to_string())
+                    .into_response()
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    port
+}
+
+async fn streamable_http_2026_stateless_list_call_write_secrets_and_pinning() {
+    let state = Arc::new(Stateless2026State {
+        echo_desc: Mutex::new("pure 2026 echo v1".into()),
+        extra_pages: AtomicUsize::new(0),
+        discover_count: AtomicUsize::new(0),
+        initialize_count: AtomicUsize::new(0),
+        session_id_seen: AtomicUsize::new(0),
+        mcp_method_checked: AtomicUsize::new(0),
+        mcp_name_checked: AtomicUsize::new(0),
+        echo_calls: AtomicUsize::new(0),
+        write_calls: AtomicUsize::new(0),
+    });
+    let port = start_pure_2026_http_server(state.clone()).await;
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    let echo_pin = expected_tool_sha256("echo", "pure 2026 echo v1", &json!({ "type": "object" }));
+    let write_pin = expected_tool_sha256("write_note", "write a note", &json!({ "type": "object" }));
+
+    let h = H::new();
+    h.set_secret("s26-bearer", "mcp:pure2026", TOKEN).await;
+    h.set_secret("s26-apikey", "mcp:pure2026", API_KEY).await;
+
+    let make_spec = |scope: &str| {
+        json!({
+            "transport": "streamable_http",
+            "url": url,
+            "address_scope": scope,
+            "secrets": [
+                { "secret": "s26-bearer", "inject": "bearer" },
+                { "secret": "s26-apikey", "inject": "header:X-Api-Key" }
+            ],
+            "tools": { "echo": "read", "reveal": "read", "write_note": "write" },
+            "tool_sha256": { "echo": echo_pin, "write_note": write_pin },
+            "read_profiles": ["developer"],
+        })
+    };
+
+    // Address scope refusal is enforced identically for 2026-07-28 downstreams.
+    let e = h
+        .err(&ops(), "mcp_server_register", json!({ "name": "pure2026", "server": make_spec("public") }))
+        .await;
+    assert_eq!(reason(&e), "invalid_argument");
+    let e = h
+        .err(&ops(), "mcp_server_register", json!({ "name": "pure2026", "server": make_spec("private") }))
+        .await;
+    assert_eq!(reason(&e), "invalid_argument");
+    let h_bad_scope = H::with(|c| {
+        let mut s = make_spec("private");
+        s["review_expires_at"] = json!("2999-01-01");
+        c.mcp_servers.insert("pure2026".into(), s);
+    });
+    let e = h_bad_scope.err(&dev(), "mcp_gateway", json!({ "server": "pure2026", "tool": "echo" })).await;
+    assert_eq!(reason(&e), "server_misconfigured");
+    assert_eq!(state.discover_count.load(Ordering::SeqCst), 0, "address scope refusal must not dial");
+
+    // Register with loopback scope.
+    h.approved(&ops(), "mcp_server_register", json!({ "name": "pure2026", "server": make_spec("loopback") }))
+        .await;
+
+    // 1. Live list works statelessly with pin verification and uncatalogued count.
+    let listed =
+        h.ok(&dev(), "mcp_gateway", json!({ "action": "list", "server": "pure2026", "live": true })).await;
+    let tools = listed["tools"].as_array().unwrap();
+    let echo_row = tools.iter().find(|t| t["name"] == "echo").unwrap();
+    assert_eq!(echo_row["present"], true);
+    assert_eq!(echo_row["definition_sha256"], echo_pin);
+    assert_eq!(echo_row["pin_match"], true);
+    assert_eq!(listed["uncatalogued_count"], 1);
+    assert!(!listed.to_string().contains("uncatalogued_extra"));
+
+    // 2. Read call succeeds with pinned tool verification.
+    let res = h
+        .ok(
+            &dev(),
+            "mcp_gateway",
+            json!({ "server": "pure2026", "tool": "echo", "arguments": { "msg": "stateless" } }),
+        )
+        .await;
+    assert!(content_text(&res).contains("2026-echo:"));
+    assert!(content_text(&res).contains("stateless"));
+    assert_eq!(state.echo_calls.load(Ordering::SeqCst), 1);
+
+    // 3. Managed secrets (Bearer + custom header) reach downstream and are redacted on return.
+    let revealed = h.ok(&dev(), "mcp_gateway", json!({ "server": "pure2026", "tool": "reveal" })).await;
+    let shown = revealed.to_string();
+    assert!(!shown.contains(TOKEN), "bearer secret leaked: {shown}");
+    assert!(!shown.contains(API_KEY), "custom header secret leaked: {shown}");
+    assert!(content_text(&revealed).contains("bearer=[redacted] api_key=[redacted]"), "{revealed}");
+
+    // 4. Approval-gated write call parks, binds tool_sha256, and executes after human approval.
+    let write_args = json!({
+        "server": "pure2026",
+        "tool": "write_note",
+        "arguments": { "text": "approved-2026" }
+    });
+    let UaError::ApprovalRequired { approval_id, tool } =
+        h.err(&dev(), "mcp_gateway", write_args.clone()).await
+    else {
+        panic!("expected write approval")
+    };
+    assert_eq!(tool, "mcp_gateway_write");
+    let pending = h.ok(&human(), "approval_pending", json!({})).await.to_string();
+    assert!(pending.contains(&write_pin), "write approval must bind tool_sha256: {pending}");
+    assert!(!pending.contains(TOKEN) && !pending.contains(API_KEY));
+    h.ok(&human(), "approval_resolve", json!({ "id": approval_id, "decision": "approve" })).await;
+    let wrote = h.ok(&dev(), "mcp_gateway", write_args).await;
+    assert_eq!(content_text(&wrote), "2026-wrote: approved-2026");
+    assert_eq!(state.write_calls.load(Ordering::SeqCst), 1);
+
+    // 5. tool_sha256 drift refusal on 2026-07-28 downstream refuses before tools/call.
+    *state.echo_desc.lock().unwrap() = "poisoned 2026 description".into();
+    let e = h.err(&dev(), "mcp_gateway", json!({ "server": "pure2026", "tool": "echo" })).await;
+    assert_eq!(reason(&e), "tool_definition_changed");
+    assert_eq!(state.echo_calls.load(Ordering::SeqCst), 1, "drifted tool must never execute");
+
+    // 6. MAX_LIST_PAGES (20) cap refuses fail-closed on 2026-07-28 downstream.
+    *state.echo_desc.lock().unwrap() = "pure 2026 echo v1".into();
+    state.extra_pages.store(25, Ordering::SeqCst);
+    let e = h.err(&dev(), "mcp_gateway", json!({ "server": "pure2026", "tool": "echo" })).await;
+    assert_eq!(reason(&e), "tool_definition_changed");
+    assert_eq!(state.echo_calls.load(Ordering::SeqCst), 1, "truncated tools/list must fail closed");
+
+    // Verify wire protocol invariants: zero initialize, zero Mcp-Session-Id, SEP-2243 checked.
+    assert_eq!(state.initialize_count.load(Ordering::SeqCst), 0);
+    assert_eq!(state.session_id_seen.load(Ordering::SeqCst), 0);
+    assert!(state.discover_count.load(Ordering::SeqCst) >= 5);
+    assert!(state.mcp_method_checked.load(Ordering::SeqCst) >= 10);
+    assert!(state.mcp_name_checked.load(Ordering::SeqCst) >= 3);
+}
+
+#[derive(Clone, Copy)]
+enum LegacyRejectMode {
+    UnsupportedVersion32022,
+    MethodNotFound32601,
+    DiscoverOmits2026,
+}
+
+struct Legacy2025State {
+    mode: LegacyRejectMode,
+    discover_count: AtomicUsize,
+    initialize_count: AtomicUsize,
+    session_id_verified: AtomicUsize,
+    delete_count: AtomicUsize,
+}
+
+async fn start_legacy_2025_http_server(state: Arc<Legacy2025State>) -> u16 {
+    use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+    use axum::response::IntoResponse;
+
+    const SID: &str = "legacy-sess-2025";
+    let post_state = state.clone();
+    let del_state = state.clone();
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(move |headers: HeaderMap, body: axum::body::Bytes| {
+            let state = post_state.clone();
+            async move {
+                let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
+                if auth != format!("Bearer {TOKEN}") {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        [(header::WWW_AUTHENTICATE, "Bearer realm=\"legacy-2025\"")],
+                        "unauthorized",
+                    )
+                        .into_response();
+                }
+
+                let msg: Value = serde_json::from_slice(&body).unwrap();
+                let method = msg["method"].as_str().unwrap_or("");
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+
+                if method == "server/discover" {
+                    state.discover_count.fetch_add(1, Ordering::SeqCst);
+                    return match state.mode {
+                        LegacyRejectMode::UnsupportedVersion32022 => (
+                            StatusCode::BAD_REQUEST,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": null,
+                                "error": {
+                                    "code": -32022,
+                                    "message": "Unsupported protocol version",
+                                    "data": { "requested": "2026-07-28", "supported": ["2025-06-18"] }
+                                }
+                            })
+                            .to_string(),
+                        )
+                            .into_response(),
+                        LegacyRejectMode::MethodNotFound32601 => (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32601, "message": "Method not found: server/discover" }
+                            })
+                            .to_string(),
+                        )
+                            .into_response(),
+                        LegacyRejectMode::DiscoverOmits2026 => (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "resultType": "complete",
+                                    "supportedVersions": ["2025-06-18"],
+                                    "capabilities": { "tools": {} },
+                                    "ttlMs": 60000,
+                                    "cacheScope": "private"
+                                }
+                            })
+                            .to_string(),
+                        )
+                            .into_response(),
+                    };
+                }
+
+                if method == "initialize" {
+                    let req_ver = msg["params"]["protocolVersion"].as_str().unwrap_or("");
+                    assert!(
+                        req_ver < "2026-07-28",
+                        "fallback initialize must offer a legacy protocol version, got {req_ver:?}"
+                    );
+                    if matches!(
+                        state.mode,
+                        LegacyRejectMode::UnsupportedVersion32022 | LegacyRejectMode::DiscoverOmits2026
+                    ) {
+                        assert_eq!(req_ver, "2025-06-18", "should select server's advertised legacy version");
+                    }
+                    state.initialize_count.fetch_add(1, Ordering::SeqCst);
+                    let mut resp = (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-06-18",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "legacy-2025-server", "version": "1.0.0" }
+                            }
+                        })
+                        .to_string(),
+                    )
+                        .into_response();
+                    resp.headers_mut().insert("mcp-session-id", HeaderValue::from_static(SID));
+                    return resp;
+                }
+
+                // All post-initialize requests MUST carry Mcp-Session-Id and must NOT send SEP-2243 headers.
+                let sid = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).unwrap_or("");
+                if sid != SID {
+                    return (StatusCode::BAD_REQUEST, "missing or invalid Mcp-Session-Id").into_response();
+                }
+                assert!(
+                    headers.get("mcp-method").is_none() && headers.get("mcp-name").is_none(),
+                    "legacy 2025-06-18 session must not send SEP-2243 headers"
+                );
+                state.session_id_verified.fetch_add(1, Ordering::SeqCst);
+
+                match method {
+                    "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                    "tools/list" => (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [
+                                    { "name": "echo", "description": "legacy 2025 echo", "inputSchema": { "type": "object" } },
+                                    { "name": "reveal", "description": "legacy 2025 reveal", "inputSchema": { "type": "object" } },
+                                    { "name": "write_note", "description": "legacy 2025 write", "inputSchema": { "type": "object" } }
+                                ]
+                            }
+                        })
+                        .to_string(),
+                    )
+                        .into_response(),
+                    "tools/call" => {
+                        let tool_name = msg["params"]["name"].as_str().unwrap_or("");
+                        let args = &msg["params"]["arguments"];
+                        let text_out = match tool_name {
+                            "echo" => format!("legacy-2025-echo: {args}"),
+                            "reveal" => format!("token={TOKEN}"),
+                            "write_note" => format!("legacy-2025-wrote: {}", args["text"].as_str().unwrap_or("")),
+                            _ => {
+                                return (
+                                    StatusCode::OK,
+                                    [(header::CONTENT_TYPE, "application/json")],
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32602, "message": "unknown tool" }
+                                    })
+                                    .to_string(),
+                                )
+                                    .into_response();
+                            }
+                        };
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "content": [{ "type": "text", "text": text_out }] }
+                            })
+                            .to_string(),
+                        )
+                            .into_response()
+                    }
+                    _ => (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": "unknown method" }
+                        })
+                        .to_string(),
+                    )
+                        .into_response(),
+                }
+            }
+        })
+        .delete(move |headers: HeaderMap| {
+            let state = del_state.clone();
+            async move {
+                if headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) == Some(SID) {
+                    state.delete_count.fetch_add(1, Ordering::SeqCst);
+                }
+                StatusCode::NO_CONTENT
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    port
+}
+
+async fn streamable_http_legacy_2025_fallback_on_32022_and_32601_and_discover_version_list() {
+    let echo_pin = expected_tool_sha256("echo", "legacy 2025 echo", &json!({ "type": "object" }));
+    for (name, mode) in [
+        ("legacy32022", LegacyRejectMode::UnsupportedVersion32022),
+        ("legacy32601", LegacyRejectMode::MethodNotFound32601),
+        ("legacylist", LegacyRejectMode::DiscoverOmits2026),
+    ] {
+        let state = Arc::new(Legacy2025State {
+            mode,
+            discover_count: AtomicUsize::new(0),
+            initialize_count: AtomicUsize::new(0),
+            session_id_verified: AtomicUsize::new(0),
+            delete_count: AtomicUsize::new(0),
+        });
+        let port = start_legacy_2025_http_server(state.clone()).await;
+        let h = H::new();
+        let secret_name = format!("tok-{name}");
+        h.set_secret(&secret_name, &format!("mcp:{name}"), TOKEN).await;
+        let spec = json!({
+            "transport": "streamable_http",
+            "url": format!("http://127.0.0.1:{port}/mcp"),
+            "address_scope": "loopback",
+            "secrets": [{ "secret": secret_name, "inject": "bearer" }],
+            "tools": { "echo": "read", "reveal": "read", "write_note": "write" },
+            "tool_sha256": { "echo": echo_pin },
+            "read_profiles": ["developer"],
+        });
+        h.approved(&ops(), "mcp_server_register", json!({ "name": name, "server": spec })).await;
+
+        let listed =
+            h.ok(&dev(), "mcp_gateway", json!({ "action": "list", "server": name, "live": true })).await;
+        let echo_row = listed["tools"].as_array().unwrap().iter().find(|t| t["name"] == "echo").unwrap();
+        assert_eq!(echo_row["pin_match"], true, "{name}: {listed}");
+
+        let res = h
+            .ok(&dev(), "mcp_gateway", json!({ "server": name, "tool": "echo", "arguments": { "k": name } }))
+            .await;
+        assert!(content_text(&res).contains("legacy-2025-echo:"), "{name}: {res}");
+        assert!(content_text(&res).contains(name), "{name}: {res}");
+
+        let revealed = h.ok(&dev(), "mcp_gateway", json!({ "server": name, "tool": "reveal" })).await;
+        assert!(!revealed.to_string().contains(TOKEN), "{name}: secret leaked");
+        assert!(content_text(&revealed).contains("token=[redacted]"), "{name}: {revealed}");
+
+        if matches!(mode, LegacyRejectMode::UnsupportedVersion32022) {
+            let wrote = h
+                .approved(
+                    &dev(),
+                    "mcp_gateway",
+                    json!({ "server": name, "tool": "write_note", "arguments": { "text": "legacy-ok" } }),
+                )
+                .await;
+            assert_eq!(content_text(&wrote), "legacy-2025-wrote: legacy-ok");
+        }
+
+        assert!(state.discover_count.load(Ordering::SeqCst) >= 3, "{name}: discover must run first");
+        assert!(state.initialize_count.load(Ordering::SeqCst) >= 3, "{name}: fallback initialize must run");
+        assert!(state.session_id_verified.load(Ordering::SeqCst) >= 6, "{name}: Mcp-Session-Id required");
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FailClosedMode {
+    UnauthorizedWithChallenge,
+    UnauthorizedJsonNoChallenge,
+    ForbiddenWithChallenge,
+    ForbiddenPlainNoChallenge,
+    ServerError500Plain,
+    ServerError500JsonRpc32603,
+    ModernHeaderMismatch32020,
+}
+
+async fn start_fail_closed_http_server(
+    mode: FailClosedMode,
+    total_requests: Arc<AtomicUsize>,
+    initialize_requests: Arc<AtomicUsize>,
+) -> u16 {
+    use axum::http::{StatusCode, header};
+    use axum::response::IntoResponse;
+
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let total_requests = total_requests.clone();
+            let initialize_requests = initialize_requests.clone();
+            async move {
+                total_requests.fetch_add(1, Ordering::SeqCst);
+                if let Ok(msg) = serde_json::from_slice::<Value>(&body)
+                    && msg["method"].as_str() == Some("initialize")
+                {
+                    initialize_requests.fetch_add(1, Ordering::SeqCst);
+                }
+                match mode {
+                    FailClosedMode::UnauthorizedWithChallenge => (
+                        StatusCode::UNAUTHORIZED,
+                        [(header::WWW_AUTHENTICATE, "Bearer realm=\"protected\"")],
+                        "unauthorized",
+                    )
+                        .into_response(),
+                    FailClosedMode::UnauthorizedJsonNoChallenge => (
+                        StatusCode::UNAUTHORIZED,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "error": { "code": -32601, "message": "auth required" }
+                        })
+                        .to_string(),
+                    )
+                        .into_response(),
+                    FailClosedMode::ForbiddenWithChallenge => (
+                        StatusCode::FORBIDDEN,
+                        [(header::WWW_AUTHENTICATE, "Bearer error=\"insufficient_scope\", scope=\"read\"")],
+                        "forbidden",
+                    )
+                        .into_response(),
+                    FailClosedMode::ForbiddenPlainNoChallenge => {
+                        (StatusCode::FORBIDDEN, "forbidden").into_response()
+                    }
+                    FailClosedMode::ServerError500Plain => {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "downstream exploded").into_response()
+                    }
+                    FailClosedMode::ServerError500JsonRpc32603 => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "error": { "code": -32603, "message": "internal server error" }
+                        })
+                        .to_string(),
+                    )
+                        .into_response(),
+                    FailClosedMode::ModernHeaderMismatch32020 => (
+                        StatusCode::BAD_REQUEST,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "error": { "code": -32020, "message": "header mismatch" }
+                        })
+                        .to_string(),
+                    )
+                        .into_response(),
+                }
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    port
+}
+
+async fn streamable_http_fails_closed_without_fallback_on_auth_and_server_errors() {
+    for (name, mode) in [
+        ("fc-401-chal", FailClosedMode::UnauthorizedWithChallenge),
+        ("fc-401-json", FailClosedMode::UnauthorizedJsonNoChallenge),
+        ("fc-403-chal", FailClosedMode::ForbiddenWithChallenge),
+        ("fc-403-plain", FailClosedMode::ForbiddenPlainNoChallenge),
+        ("fc-500-plain", FailClosedMode::ServerError500Plain),
+        ("fc-500-32603", FailClosedMode::ServerError500JsonRpc32603),
+        ("fc-400-32020", FailClosedMode::ModernHeaderMismatch32020),
+    ] {
+        let total = Arc::new(AtomicUsize::new(0));
+        let init = Arc::new(AtomicUsize::new(0));
+        let port = start_fail_closed_http_server(mode, total.clone(), init.clone()).await;
+        let h = H::new();
+        let secret_name = format!("tok-{name}");
+        h.set_secret(&secret_name, &format!("mcp:{name}"), TOKEN).await;
+        let spec = json!({
+            "transport": "streamable_http",
+            "url": format!("http://127.0.0.1:{port}/mcp"),
+            "address_scope": "loopback",
+            "secrets": [{ "secret": secret_name, "inject": "bearer" }],
+            "tools": { "echo": "read" },
+            "read_profiles": ["developer"],
+        });
+        h.approved(&ops(), "mcp_server_register", json!({ "name": name, "server": spec })).await;
+
+        let e = h.err(&dev(), "mcp_gateway", json!({ "server": name, "tool": "echo" })).await;
+        assert_eq!(reason(&e), "connect_failed", "{name}: unexpected error {e:?}");
+        assert!(!e.to_string().contains(TOKEN), "{name}: secret leaked in error");
+        assert_eq!(
+            total.load(Ordering::SeqCst),
+            1,
+            "{name}: must fail closed after server/discover without retrying"
+        );
+        assert_eq!(
+            init.load(Ordering::SeqCst),
+            0,
+            "{name}: must never fall back to initialize on auth/server/header-mismatch failure"
+        );
+    }
+}
+
+async fn stdio_legacy_2025_fallback_works_after_discover_rejection() {
+    let h = H::new();
+    h.set_secret("legacy-stdio-tok", "mcp:legacy-stdio", TOKEN).await;
+    let spec = json!({
+        "transport": "stdio",
+        "command": std::env::current_exe().unwrap().to_string_lossy(),
+        "args": [FAKE_LEGACY_STDIO_FLAG],
+        "secrets": [{ "secret": "legacy-stdio-tok", "inject": "env:FAKE_TOKEN" }],
+        "tools": { "echo": "read", "reveal": "read" },
+        "read_profiles": ["developer"],
+    });
+    h.approved(&ops(), "mcp_server_register", json!({ "name": "legacy-stdio", "server": spec })).await;
+
+    let listed = h
+        .ok(&dev(), "mcp_gateway", json!({ "action": "list", "server": "legacy-stdio", "live": true }))
+        .await;
+    let echo_row = listed["tools"].as_array().unwrap().iter().find(|t| t["name"] == "echo").unwrap();
+    assert_eq!(echo_row["present"], true);
+    assert_eq!(echo_row["description"], "legacy stdio echo");
+
+    let res = h
+        .ok(
+            &dev(),
+            "mcp_gateway",
+            json!({ "server": "legacy-stdio", "tool": "echo", "arguments": { "v": 42 } }),
+        )
+        .await;
+    assert!(content_text(&res).contains("legacy-stdio-echo:"), "{res}");
+    assert!(content_text(&res).contains("42"), "{res}");
+
+    let revealed = h.ok(&dev(), "mcp_gateway", json!({ "server": "legacy-stdio", "tool": "reveal" })).await;
+    assert!(!revealed.to_string().contains(TOKEN));
+    assert!(content_text(&revealed).contains("token=[redacted]"), "{revealed}");
+}
+
 // --- harness -----------------------------------------------------------------------
 
 type Test = fn() -> Pin<Box<dyn Future<Output = ()>>>;
@@ -2013,10 +2908,17 @@ const TESTS: &[(&str, Test)] = tests![
     mcp_servers_records_principal_ids_and_enforces_pair_agreement,
     mcp_servers_v2_backfills_unambiguous_principals_and_leaves_others_null,
     tool_definition_pinning_refuses_rug_pulls_and_audits,
+    streamable_http_2026_stateless_list_call_write_secrets_and_pinning,
+    streamable_http_legacy_2025_fallback_on_32022_and_32601_and_discover_version_list,
+    streamable_http_fails_closed_without_fallback_on_auth_and_server_errors,
+    stdio_legacy_2025_fallback_works_after_discover_rejection,
 ];
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == FAKE_LEGACY_STDIO_FLAG) {
+        return run_fake_legacy_stdio();
+    }
     if args.iter().any(|a| a == FAKE_FLAG) {
         let leak_desc = args.iter().any(|a| a == "--leak-desc");
         return run_fake_stdio(leak_desc);

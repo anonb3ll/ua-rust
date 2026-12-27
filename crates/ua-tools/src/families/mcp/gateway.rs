@@ -51,9 +51,13 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use rmcp::ServiceExt;
-use rmcp::model::{CallToolRequestParams, PaginatedRequestParams};
-use rmcp::service::{RoleClient, RunningService, ServiceError};
+use rmcp::model::{
+    CallToolRequestParams, ClientCapabilities, ClientConfig, ErrorCode, Implementation,
+    PaginatedRequestParams, ProtocolVersion,
+};
+use rmcp::service::{
+    ClientInitializeError, ClientLifecycleMode, ClientServiceExt, RoleClient, RunningService, ServiceError,
+};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::transport::common::client_side_sse::NeverRetry;
@@ -475,7 +479,7 @@ fn verify_tool_pin(
 }
 
 async fn list_pages(
-    svc: &RunningService<RoleClient, ()>,
+    svc: &RunningService<RoleClient, ClientConfig>,
 ) -> Result<(Vec<rmcp::model::Tool>, bool), ServiceError> {
     let mut tools = Vec::new();
     let mut cursor: Option<String> = None;
@@ -713,7 +717,7 @@ fn cap(out: &mut Value) -> bool {
 
 /// An open client session and, for stdio, the child it owns.
 struct Session {
-    svc: RunningService<RoleClient, ()>,
+    svc: RunningService<RoleClient, ClientConfig>,
     _child: Option<ChildGuard>,
     too_large: Arc<AtomicBool>,
 }
@@ -802,11 +806,74 @@ async fn open(
     }
 }
 
-async fn open_stdio(
+fn gateway_client_config(protocol_version: ProtocolVersion) -> ClientConfig {
+    ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("ua-rust-mcp-gateway", env!("CARGO_PKG_VERSION")),
+    )
+    .with_protocol_version(protocol_version)
+}
+
+/// Decide whether a `2026-07-28` `server/discover` failure cleanly indicates
+/// that the downstream server only speaks a legacy `initialize`-based protocol,
+/// returning the `ProtocolVersion` to offer on the fallback `initialize` call.
+///
+/// Fails closed (`None`) on transport/HTTP errors (including `401`, `403`,
+/// `429`, `5xx`, TLS/DNS/address-scope failures, and oversized responses),
+/// modern-era rejections (`-32020` `HEADER_MISMATCH`, `-32021`
+/// `MISSING_REQUIRED_CLIENT_CAPABILITY`), server internal errors (`-32603`),
+/// parse errors (`-32700`), and uncorrelated or unexpected responses.
+fn legacy_fallback_version(err: &ClientInitializeError) -> Option<ProtocolVersion> {
+    match err {
+        ClientInitializeError::NoCompatibleProtocolVersion { server_supported, .. } => {
+            if server_supported.is_empty() {
+                return Some(ProtocolVersion::LATEST_WITH_INITIALIZE);
+            }
+            ProtocolVersion::KNOWN_VERSIONS
+                .iter()
+                .rev()
+                .find(|v| v.has_initialize() && server_supported.contains(v))
+                .cloned()
+        }
+        ClientInitializeError::JsonRpcError(data)
+            if matches!(
+                data.code,
+                ErrorCode::METHOD_NOT_FOUND
+                    | ErrorCode::INVALID_REQUEST
+                    | ErrorCode::INVALID_PARAMS
+                    | ErrorCode(-32000)
+            ) =>
+        {
+            Some(ProtocolVersion::LATEST_WITH_INITIALIZE)
+        }
+        _ => None,
+    }
+}
+
+/// Stdio fallback classifier: accepts the same clean protocol-unsupported
+/// signals as HTTP plus immediate EOF (`ConnectionClosed`), because some older
+/// stdio servers exit if the first message on stdin is not `initialize`.
+fn stdio_legacy_fallback_version(err: &ClientInitializeError) -> Option<ProtocolVersion> {
+    legacy_fallback_version(err).or_else(|| {
+        matches!(err, ClientInitializeError::ConnectionClosed(_))
+            .then_some(ProtocolVersion::LATEST_WITH_INITIALIZE)
+    })
+}
+
+type StdioTransport =
+    AsyncRwTransport<RoleClient, CappedReader<tokio::process::ChildStdout>, tokio::process::ChildStdin>;
+
+struct SpawnedStdio {
+    guard: ChildGuard,
+    too_large: Arc<AtomicBool>,
+    transport: StdioTransport,
+}
+
+fn spawn_stdio_child(
     server: &Server,
     secrets: &[(Inject, SecretString)],
-    _verified: super::VerifiedBinary,
-) -> UaResult<Session> {
+    _verified: &super::VerifiedBinary,
+) -> UaResult<SpawnedStdio> {
     let spec = &server.spec;
     let mut cmd = tokio::process::Command::new(spec.command.as_deref().unwrap_or(""));
     cmd.args(&spec.args).env_clear();
@@ -841,8 +908,35 @@ async fn open_stdio(
     let too_large = Arc::new(AtomicBool::new(false));
     let reader = CappedReader { inner: stdout, total: 0, line: 0, too_large: too_large.clone() };
     let transport = AsyncRwTransport::new_client(reader, stdin).with_max_line_length(MAX_WIRE_BYTES + 1);
-    let svc = ().serve(transport).await.map_err(|_| connect_failure(&too_large))?;
-    Ok(Session { svc, _child: Some(guard), too_large })
+    Ok(SpawnedStdio { guard, too_large, transport })
+}
+
+async fn open_stdio(
+    server: &Server,
+    secrets: &[(Inject, SecretString)],
+    verified: super::VerifiedBinary,
+) -> UaResult<Session> {
+    let SpawnedStdio { guard, too_large, transport } = spawn_stdio_child(server, secrets, &verified)?;
+    let discover = ClientLifecycleMode::Discover { preferred_versions: vec![ProtocolVersion::V_2026_07_28] };
+    match gateway_client_config(ProtocolVersion::V_2026_07_28).serve_with_lifecycle(transport, discover).await
+    {
+        Ok(svc) => Ok(Session { svc, _child: Some(guard), too_large }),
+        Err(err) => {
+            if too_large.load(Ordering::SeqCst) {
+                return Err(too_large_failure());
+            }
+            let Some(legacy_version) = stdio_legacy_fallback_version(&err) else {
+                return Err(connect_failure(&too_large));
+            };
+            drop(guard);
+            let SpawnedStdio { guard, too_large, transport } = spawn_stdio_child(server, secrets, &verified)?;
+            let svc = gateway_client_config(legacy_version)
+                .serve_with_lifecycle(transport, ClientLifecycleMode::Initialize)
+                .await
+                .map_err(|_| connect_failure(&too_large))?;
+            Ok(Session { svc, _child: Some(guard), too_large })
+        }
+    }
 }
 
 async fn open_http(server: &Server, secrets: &[(Inject, SecretString)]) -> UaResult<Session> {
@@ -874,7 +968,8 @@ async fn open_http(server: &Server, secrets: &[(Inject, SecretString)]) -> UaRes
     let mut config = StreamableHttpClientTransportConfig::with_uri(ep.url.as_str().to_string())
         .max_json_response_size(MAX_WIRE_BYTES)
         .max_sse_event_size(MAX_WIRE_BYTES)
-        .max_error_response_size(4096);
+        .max_error_response_size(4096)
+        .reinit_on_expired_session(false);
     config.retry_config = Arc::new(NeverRetry::default());
     let mut headers = HashMap::new();
     for (inject, value) in secrets {
@@ -897,9 +992,25 @@ async fn open_http(server: &Server, secrets: &[(Inject, SecretString)]) -> UaRes
         }
     }
     let config = config.custom_headers(headers);
-    let transport = StreamableHttpClientTransport::with_client(client, config);
     let too_large = Arc::new(AtomicBool::new(false));
-    let svc = ().serve(transport).await.map_err(|_| connect_failure(&too_large))?;
+    let discover_transport = StreamableHttpClientTransport::with_client(client.clone(), config.clone());
+    let discover = ClientLifecycleMode::Discover { preferred_versions: vec![ProtocolVersion::V_2026_07_28] };
+    let svc = match gateway_client_config(ProtocolVersion::V_2026_07_28)
+        .serve_with_lifecycle(discover_transport, discover)
+        .await
+    {
+        Ok(svc) => svc,
+        Err(err) => {
+            let Some(legacy_version) = legacy_fallback_version(&err) else {
+                return Err(connect_failure(&too_large));
+            };
+            let legacy_transport = StreamableHttpClientTransport::with_client(client, config);
+            gateway_client_config(legacy_version)
+                .serve_with_lifecycle(legacy_transport, ClientLifecycleMode::Initialize)
+                .await
+                .map_err(|_| connect_failure(&too_large))?
+        }
+    };
     Ok(Session { svc, _child: None, too_large })
 }
 
@@ -1045,5 +1156,81 @@ mod tests {
             text_blocks(&raw),
             json!([{ "type": "text", "text": "hi" }, { "type": "image", "omitted": true }])
         );
+    }
+
+    #[test]
+    fn legacy_fallback_classifies_unsupported_2026_and_fails_closed_otherwise() {
+        use rmcp::model::ErrorData;
+
+        // Clean legacy signals select the newest mutually known legacy version.
+        assert_eq!(
+            legacy_fallback_version(&ClientInitializeError::NoCompatibleProtocolVersion {
+                client_supported: vec![ProtocolVersion::V_2026_07_28],
+                server_supported: vec![ProtocolVersion::V_2025_06_18],
+            }),
+            Some(ProtocolVersion::V_2025_06_18),
+        );
+        assert_eq!(
+            legacy_fallback_version(&ClientInitializeError::NoCompatibleProtocolVersion {
+                client_supported: vec![ProtocolVersion::V_2026_07_28],
+                server_supported: vec![ProtocolVersion::V_2025_06_18, ProtocolVersion::V_2025_11_25],
+            }),
+            Some(ProtocolVersion::V_2025_11_25),
+        );
+        assert_eq!(
+            legacy_fallback_version(&ClientInitializeError::NoCompatibleProtocolVersion {
+                client_supported: vec![ProtocolVersion::V_2026_07_28],
+                server_supported: vec![],
+            }),
+            Some(ProtocolVersion::LATEST_WITH_INITIALIZE),
+        );
+        // Future-only server version list does not fall back to initialize.
+        let future: ProtocolVersion = serde_json::from_value(json!("2027-01-01")).unwrap();
+        assert_eq!(
+            legacy_fallback_version(&ClientInitializeError::NoCompatibleProtocolVersion {
+                client_supported: vec![ProtocolVersion::V_2026_07_28],
+                server_supported: vec![future],
+            }),
+            None,
+        );
+
+        // Legacy JSON-RPC error codes fall back.
+        for code in [
+            ErrorCode::METHOD_NOT_FOUND,
+            ErrorCode::INVALID_REQUEST,
+            ErrorCode::INVALID_PARAMS,
+            ErrorCode(-32000),
+        ] {
+            assert_eq!(
+                legacy_fallback_version(&ClientInitializeError::JsonRpcError(ErrorData::new(
+                    code, "legacy", None,
+                ))),
+                Some(ProtocolVersion::LATEST_WITH_INITIALIZE),
+                "expected fallback for {code:?}",
+            );
+        }
+
+        // Modern rejections, internal errors, parse errors, and transport/cancel failures fail closed.
+        for code in [
+            ErrorCode::HEADER_MISMATCH,
+            ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY,
+            ErrorCode::INTERNAL_ERROR,
+            ErrorCode::PARSE_ERROR,
+        ] {
+            assert_eq!(
+                legacy_fallback_version(&ClientInitializeError::JsonRpcError(ErrorData::new(
+                    code, "reject", None,
+                ))),
+                None,
+                "must fail closed for {code:?}",
+            );
+        }
+        assert_eq!(legacy_fallback_version(&ClientInitializeError::Cancelled), None);
+        assert_eq!(legacy_fallback_version(&ClientInitializeError::ConnectionClosed("eof".into())), None);
+        assert_eq!(
+            stdio_legacy_fallback_version(&ClientInitializeError::ConnectionClosed("eof".into())),
+            Some(ProtocolVersion::LATEST_WITH_INITIALIZE),
+        );
+        assert_eq!(stdio_legacy_fallback_version(&ClientInitializeError::Cancelled), None);
     }
 }
