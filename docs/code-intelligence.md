@@ -240,9 +240,11 @@ Two stores, split by what the rows are:
   `omitted.name_only_past_first_step`, once per answer. One answer expands at
   most 2,000 declarations and reads at most 20,000 call sites per name; a cut
   is named in `degraded_reasons`.
-- `changed_files` covers the files an answer read from. A new caller in a file
-  not indexed since is not seen until `fs_index_symbols` runs (CG3). A file
-  over the 1 MiB read cap counts as changed.
+- A few files edited since the last refresh are read for the answer
+  ([Edits since the last refresh](#edits-since-the-last-refresh)). With more,
+  a new caller in them is not seen until `fs_index_symbols` runs.
+- `changed_files` covers the files an answer read from whose rows no longer
+  match them. A file over the 1 MiB read cap counts as changed.
 - Files an older extractor parsed are counted in `files_without_calls` until
   the next `fs_index_symbols` reads them again.
 
@@ -275,10 +277,10 @@ Hunks must fit exactly, line numbers included.
 **From declarations to callers.** The callers come from the index with the
 rules above, one row for each caller and evidence at its smallest distance,
 `depth` 1 to 5 (default 2). `by_distance` counts them all, before `only_tests`
-and `limit`; its `in_test` rows are part of the other two counts. A changed declaration that the index does not hold
-(it was removed and the index refreshed since, or is not written yet) is added
-for this answer only, inside the same limits. It has `in_index: false`: the
-start came from the diff and not from the index. `also_changed` marks a caller
+and `limit`; its `in_test` rows are part of the other two counts. A changed declaration that neither the
+index nor a file read for this answer holds (it was removed, or is not written
+yet) is added for this answer only, inside the same limits. It has
+`in_index: false`: the start came from the diff. `also_changed` marks a caller
 that is part of the change. For a type, trait or interface,
 `referenced_in_files` counts the files that name it, which is syntactic: those
 uses are not calls and are not followed.
@@ -290,9 +292,9 @@ sites (`sites_cut`) and the walk limits above. At most 100 changed declarations
 are listed. With `max_tokens`, that and the file list are cut to 20 and
 `test_files` is left out; `by_distance` and every count stay whole.
 
-An answer rests on the index. It never says that a change is safe: calls added
-since the last refresh are not in it, and `freshness` says when there may be
-some.
+An answer rests on the index and the files read with it. It never says that a
+change is safe: calls in files that `freshness` counts as `changed` or `added`
+are not in it.
 
 ### Freshness and worktrees (CG3)
 
@@ -382,10 +384,12 @@ compares the files its question covers with the index and returns `freshness`:
 |---|---|
 | `state` | `current`, `stale`, or `unknown` when the check could not finish and had found nothing yet |
 | `revision` | revision of the view the answer was read from |
-| `changed`, `added`, `removed` | how many files differ |
+| `changed`, `added`, `removed` | how many files differ from the rows the answer was read from |
 | `paths` | up to 20 of them; left out when `max_tokens` is set |
 | `unparsed` | only when not 0: files whose contents the index could not parse. Their symbols are missing, or are those of the last contents that did parse |
 | `unparsed_paths` | up to 20 of them; left out when `max_tokens` is set |
+| `read_now` | only when not 0: files that differ from the index and were read for this answer, so it reflects them. They are not in the counts above |
+| `read_now_paths` | up to 20 of them; left out when `max_tokens` is set |
 | `reason` | only when there is something to add: `time_budget`, `file_budget`, `index_moved`, `nothing_indexed`, `older_extractor` |
 | `refresh` | `refused` when the sync guard refused the last background refresh |
 
@@ -412,6 +416,29 @@ never starts a refresh.
 - **Refreshes beside a read.** The check and the read run side by side, and
   each names the revision it saw. When a refresh made them differ, both are
   done again, at most three times, then `state` is `unknown` with `index_moved`.
+
+#### Edits since the last refresh
+
+`fs_call_graph` and `fs_change_impact` answer for the working tree when at most
+50 files differ from the index. When the check finds such files, they are
+parsed in memory as a refresh would, and the answer is read again with their
+rows in place of the stored rows of the same paths. A removed file's rows are
+left out. Nothing is written, and an index that matches costs nothing more.
+
+- **State.** An answer that reflects every edited file is `current`, and
+  `read_now` counts them.
+- **Limits.** 50 files, 4 MiB and two seconds. With more files than that, none
+  are read and the answer is `stale`. A file past the other two limits, or one
+  that does not parse, keeps its stored rows and is counted in `changed`, or in
+  `added` when it is new, so the answer is `stale`.
+- **Not covered.** A worktree that was never indexed, because its files must
+  not join the rows of the checkout around it, and files an older extractor
+  parsed. When a refresh lands between the check and the second read, the
+  first answer stands with its state.
+- **Cursors** also bind the files read and their contents.
+
+On a busy desktop, reading 50 files of 50 KiB each (2.5 MiB, 34,700 calls) took
+1.2 to 1.4 seconds in an optimized build.
 
 **The background pass** is off by default. `[code_index] refresh_secs` sets the
 seconds between passes ([config.example.toml](../config.example.toml)). It uses

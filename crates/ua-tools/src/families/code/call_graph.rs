@@ -18,17 +18,18 @@ use ua_core::safety::resolve_in_root;
 use ua_core::{UaError, UaResult};
 use ua_store::code_calls::{
     CallIndexStatus, CallSiteRow, Declaration, ImportRow, StoredCall, bare_calls_in_file, call_index_status,
-    calls_inside, calls_naming, declaration_at, declarations_named, imports_of,
+    calls_inside, calls_naming, declaration_at, declarations_in, declarations_named, imports_of,
 };
-use ua_store::code_symbols::{IndexedContent, index_status, indexed_content};
+use ua_store::code_symbols::{IndexedContent, index_status, indexed_content, reference_counts};
 use ua_store::code_views::View;
 
 use super::calls::EXTRACTOR_VERSION;
 use super::compact::{
-    OutputFormat, PageArgs, RowSchema, apply_call_path_format, apply_paging, query_fingerprint, view_state,
+    OutputFormat, PageArgs, RowSchema, apply_call_path_format, apply_paging, query_fingerprint,
 };
-use super::freshness::read_checked;
+use super::freshness::read_edited;
 use super::index::{dot, rel_slash, target_kind, view_json};
+use super::overlay::Overlay;
 use crate::families::workspace::sandbox_default_only;
 use crate::registry::{Registry, ToolCtx, tool};
 
@@ -571,6 +572,8 @@ pub(super) struct Graph<'c> {
     pub conn: &'c Connection,
     pub org: &'c str,
     pub view: i64,
+    /// Files read for this answer; their stored rows do not count.
+    over: &'c Overlay,
     imports: HashMap<i64, Rc<Vec<ImportRow>>>,
     names: HashMap<String, Rc<Vec<Declaration>>>,
     ids: HashMap<(i64, String), i64>,
@@ -580,11 +583,12 @@ pub(super) struct Graph<'c> {
 }
 
 impl<'c> Graph<'c> {
-    pub fn new(conn: &'c Connection, org: &'c str, view: i64, max_sites: usize) -> Self {
+    pub fn new(conn: &'c Connection, org: &'c str, view: i64, over: &'c Overlay, max_sites: usize) -> Self {
         Graph {
             conn,
             org,
             view,
+            over,
             imports: HashMap::new(),
             names: HashMap::new(),
             ids: HashMap::new(),
@@ -606,7 +610,11 @@ impl<'c> Graph<'c> {
         let (Some(name), Some(line)) = (&call.site.caller_name, call.site.caller_line) else {
             return Ok(None);
         };
-        let d = declaration_at(self.conn, self.org, self.view, &call.file_path, line, name)?;
+        let d = if self.over.covers(&call.file_path) {
+            self.over.declared_at(&call.file_path, line, name).cloned()
+        } else {
+            declaration_at(self.conn, self.org, self.view, &call.file_path, line, name)?
+        };
         Ok(d.map(|d| self.numbered(d)))
     }
 
@@ -626,7 +634,12 @@ impl<'c> Graph<'c> {
         if let Some(d) = self.names.get(name) {
             return Ok(d.clone());
         }
-        let d = declarations_named(self.conn, self.org, self.view, name)?;
+        let mut d = declarations_named(self.conn, self.org, self.view, name)?;
+        if !self.over.is_empty() {
+            d.retain(|d| !self.over.covers(&d.file_path));
+            d.extend_from_slice(self.over.declared(name));
+            d.sort_by(|x, y| (&x.file_path, x.line_no).cmp(&(&y.file_path, y.line_no)));
+        }
         let d = Rc::new(d.into_iter().map(|d| self.numbered(d)).collect::<Vec<_>>());
         self.names.insert(name.to_string(), d.clone());
         Ok(d)
@@ -636,7 +649,10 @@ impl<'c> Graph<'c> {
         if let Some(i) = self.imports.get(&blob_id) {
             return Ok(i.clone());
         }
-        let i = Rc::new(imports_of(self.conn, self.org, blob_id)?);
+        let i = Rc::new(match self.over.imports(blob_id) {
+            Some(i) => i.clone(),
+            None => imports_of(self.conn, self.org, blob_id)?,
+        });
         self.imports.insert(blob_id, i.clone());
         Ok(i)
     }
@@ -691,8 +707,40 @@ impl<'c> Graph<'c> {
             self.sites_cut = true;
         }
         out.extend(renamed_calls(self.conn, self.org, self.view, name)?);
+        if !self.over.is_empty() {
+            out.retain(|c| !self.over.covers(&c.file_path));
+            out.extend(self.over.calls_naming(name).cloned());
+        }
         self.sites_left = self.sites_left.saturating_sub(out.len());
         Ok(out)
+    }
+
+    /// Call sites inside the declaration `d`.
+    fn sites_inside(&self, d: &Declaration) -> UaResult<Vec<StoredCall>> {
+        if self.over.covers(&d.file_path) {
+            return Ok(self.over.calls_inside(&d.file_path, d.line_no));
+        }
+        calls_inside(self.conn, self.org, self.view, &d.file_path, d.line_no)
+    }
+
+    /// Every declaration of the file at `path`, in line order.
+    pub fn declared_in(&mut self, path: &str) -> UaResult<Vec<Declaration>> {
+        let d = if self.over.covers(path) {
+            self.over.declared_in(path)
+        } else {
+            declarations_in(self.conn, self.org, self.view, path)?
+        };
+        Ok(d.into_iter().map(|d| self.numbered(d)).collect())
+    }
+
+    /// How many files refer to `name`.
+    pub fn references(&self, name: &str) -> UaResult<i64> {
+        let count = |prefix| reference_counts(self.conn, self.org, self.view, name, prefix);
+        let mut n = count("")?.references + self.over.references(name);
+        for path in self.over.paths() {
+            n -= count(path)?.references;
+        }
+        Ok(n)
     }
 }
 
@@ -884,7 +932,7 @@ fn callees(g: &mut Graph<'_>, a: &Follow, start: &[Declaration]) -> UaResult<Wal
     for depth in 1..=a.depth {
         let mut next = Vec::new();
         for from in &frontier {
-            for call in calls_inside(g.conn, g.org, g.view, &from.file_path, from.line_no)? {
+            for call in g.sites_inside(from)? {
                 if call.site.caller_name.as_deref() != Some(from.qualified_name.as_str()) {
                     continue;
                 }
@@ -953,7 +1001,7 @@ fn path_between(
         let mut next = Vec::new();
         for id in frontier {
             let at = known[&id].clone();
-            for call in calls_inside(g.conn, g.org, g.view, &at.file_path, at.line_no)? {
+            for call in g.sites_inside(&at)? {
                 if call.site.caller_name.as_deref() != Some(at.qualified_name.as_str())
                     || (call.site.in_test && !a.include_tests)
                 {
@@ -1033,7 +1081,11 @@ pub(super) fn declaration_json(d: &Declaration) -> Value {
     json!({ "name": d.qualified_name, "kind": d.kind, "file_path": d.file_path, "line_no": d.line_no })
 }
 
-pub(super) fn index_reasons(status: &CallIndexStatus, nothing_indexed: bool) -> Vec<&'static str> {
+pub(super) fn index_reasons(
+    status: &CallIndexStatus,
+    over: &Overlay,
+    nothing_indexed: bool,
+) -> Vec<&'static str> {
     let mut reasons = Vec::new();
     if nothing_indexed {
         reasons.push("nothing_indexed");
@@ -1041,7 +1093,7 @@ pub(super) fn index_reasons(status: &CallIndexStatus, nothing_indexed: bool) -> 
     if status.files_without_calls > 0 {
         reasons.push("files_without_calls");
     }
-    if status.files_with_truncated_calls > 0 {
+    if status.files_with_truncated_calls > 0 || over.calls_truncated {
         reasons.push("calls_truncated");
     }
     reasons
@@ -1051,6 +1103,7 @@ fn answer(
     conn: &Connection,
     org: &str,
     view: Option<&View>,
+    over: &Overlay,
     a: &CallGraphArgs,
     prefix: &str,
 ) -> UaResult<Answer> {
@@ -1059,8 +1112,8 @@ fn answer(
     // The view may hold nothing where the path points: a worktree that was
     // never indexed is not in the workspace's view.
     let nothing_indexed = index_status(conn, org, view_id, prefix)?.files_indexed == 0;
-    let mut reasons = index_reasons(&status, nothing_indexed);
-    let mut g = Graph::new(conn, org, view_id, usize::MAX);
+    let mut reasons = index_reasons(&status, over, nothing_indexed);
+    let mut g = Graph::new(conn, org, view_id, over, usize::MAX);
     let mut start = g.find(&a.symbol, prefix)?;
     let declared = start.len();
     if declared > MAX_DECLARATIONS {
@@ -1213,9 +1266,9 @@ async fn call_graph(ctx: ToolCtx, mut a: CallGraphArgs) -> UaResult<Value> {
         String::new()
     };
     // A caller can be in any file of the view, not only under `path`.
-    let read = move |c: &Connection, view: Option<&View>| answer(c, &org, view, &a, &prefix);
-    let (Answer { mut body, files, mut reasons }, check) =
-        read_checked(&ctx, &sb, &target, true, read).await?;
+    let read =
+        move |c: &Connection, view: Option<&View>, over: &Overlay| answer(c, &org, view, over, &a, &prefix);
+    let (Answer { mut body, files, mut reasons }, check) = read_edited(&ctx, &sb, &target, read).await?;
     let changed = check.changed_among(sb, files).await?;
     if !changed.is_empty() {
         reasons.push("files_changed");
@@ -1236,7 +1289,7 @@ async fn call_graph(ctx: ToolCtx, mut a: CallGraphArgs) -> UaResult<Value> {
             RowSchema::CallGraph,
             "fs_call_graph",
             &q_hash,
-            &view_state(check.view.as_ref()),
+            &check.answer_state(),
             &page,
         )
     }
