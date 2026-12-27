@@ -20,6 +20,7 @@ pub mod anchor;
 pub mod canonical;
 pub mod extended;
 pub mod handoff;
+pub mod merkle;
 pub mod model;
 mod verify;
 
