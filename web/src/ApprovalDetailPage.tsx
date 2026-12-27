@@ -15,6 +15,10 @@ import { POLL_FALLBACK_MS, useApprovalsLive } from "./live";
 import { timeAgo } from "./time";
 
 export function ApprovalDetailPage({ id }: { id: string }) {
+  return <ApprovalDetailBody key={id} id={id} />;
+}
+
+function ApprovalDetailBody({ id }: { id: string }) {
   const numericId = Number(id);
   const validId = Number.isSafeInteger(numericId) && numericId > 0;
 
@@ -199,6 +203,19 @@ export function ApprovalDetailPage({ id }: { id: string }) {
 
           {effectiveStatus === "pending" && (
             <div className="border-t border-line pt-4">
+              {a.payload_complete === false && (
+                <div
+                  role="alert"
+                  className="mb-3 rounded-md border border-warn bg-raised p-3 text-sm text-warn"
+                >
+                  <p className="font-medium">
+                    Arguments are incomplete — Approve is hidden because not all arguments are shown.
+                  </p>
+                  {a.payload_omissions && a.payload_omissions.length > 0 && (
+                    <p className="mt-1 text-xs">Omitted: {a.payload_omissions.join(", ")}</p>
+                  )}
+                </div>
+              )}
               {a.approver?.may_approve === "no" && (
                 <p className="mb-3 text-sm text-warn">{a.approver.reason}</p>
               )}
@@ -214,14 +231,16 @@ export function ApprovalDetailPage({ id }: { id: string }) {
                     onChange={(e) => setReason(e.target.value)}
                   />
                 </label>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={resolve.isPending}
-                  onClick={() => resolve.mutate({ decision: "approve", reason })}
-                >
-                  {resolve.isPending ? "Working…" : "Approve"}
-                </button>
+                {a.payload_complete !== false && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={resolve.isPending}
+                    onClick={() => resolve.mutate({ decision: "approve", reason })}
+                  >
+                    {resolve.isPending ? "Working…" : "Approve"}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn border-danger text-danger"

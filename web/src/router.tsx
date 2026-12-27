@@ -151,7 +151,7 @@ export const approvalDetailRoute = createRoute({
   path: "/approvals/$id",
   component: function ApprovalDetail() {
     const { id } = approvalDetailRoute.useParams();
-    return <ApprovalDetailPage id={id} />;
+    return <ApprovalDetailPage key={id} id={id} />;
   },
 });
 

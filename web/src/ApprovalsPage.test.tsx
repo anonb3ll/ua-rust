@@ -224,7 +224,7 @@ function renderRoute(initialPath: string) {
     path: "/approvals/$id",
     component: function Detail() {
       const { id } = detailRoute.useParams();
-      return <ApprovalDetailPage id={id} />;
+      return <ApprovalDetailPage key={id} id={id} />;
     },
   });
   const router = createRouter({
@@ -262,20 +262,16 @@ it("renders pending count, provenance labels (never internal), passes and gated 
   expect(screen.queryByText(/approval_queue_pending/)).toBeNull();
 });
 
-it("sends CSRF token and reason on approve and deny", async () => {
+it("offers no Approve button on inbox cards (arguments stripped), links Review to detail, and sends CSRF + reason on Deny", async () => {
   renderRoute("/approvals");
   await screen.findByRole("heading", { name: "Pending approvals (2)" });
 
-  const reasonInput = screen.getByLabelText("Reason for approval #1");
-  fireEvent.change(reasonInput, { target: { value: "looks safe" } });
-  fireEvent.click(screen.getByRole("button", { name: "Approve #1" }));
-
-  await waitFor(() =>
-    expect(reqs.some((r) => r.url === "/api/action/approval" && r.body?.decision === "approve")).toBe(true),
-  );
-  const approveReq = reqs.find((r) => r.url === "/api/action/approval" && r.body?.decision === "approve")!;
-  expect(approveReq.csrf).toBe("csrf-tok-1");
-  expect(approveReq.body).toEqual({ id: 1, decision: "approve", reason: "looks safe" });
+  // No Approve control exists where arguments are not shown.
+  expect(screen.queryByRole("button", { name: /Approve/i })).toBeNull();
+  const review1 = screen.getByRole("link", { name: "Review #1" });
+  expect(review1.getAttribute("href")).toBe("/approvals/1");
+  const review2 = screen.getByRole("link", { name: "Review #2" });
+  expect(review2.getAttribute("href")).toBe("/approvals/2");
 
   fireEvent.change(screen.getByLabelText("Reason for approval #2"), { target: { value: "too broad" } });
   fireEvent.click(screen.getByRole("button", { name: "Deny #2" }));
@@ -287,16 +283,79 @@ it("sends CSRF token and reason on approve and deny", async () => {
   expect(denyReq.body).toEqual({ id: 2, decision: "deny", reason: "too broad" });
 });
 
+it("shows a '+' suffix on the pending heading when the list hits the 100-row cap", async () => {
+  const capped = Array.from({ length: 100 }, (_, i) => pendingRow(i + 1));
+  listResp = [
+    200,
+    {
+      pending: capped,
+      approved_unconsumed: [],
+      reusable_passes: [],
+      expired_passes: [],
+      expired_passes_total: 0,
+      expired_passes_truncated: false,
+      gated_tools: ["task_add"],
+      pass_ttl_hours: 4,
+    },
+  ];
+  renderRoute("/approvals");
+  expect(await screen.findByRole("heading", { name: "Pending approvals (100+)" })).toBeTruthy();
+});
+
 it("shows a second-approval card (not an error) when an approval decision parks (202)", async () => {
   actionApprovalResp = () => [202, { approval_id: 99, code: "approval_required", status: "pending" }];
-  renderRoute("/approvals");
-  await screen.findByRole("heading", { name: "Pending approvals (2)" });
+  renderRoute("/approvals/42");
+  expect(await screen.findByRole("heading", { name: /#42/ })).toBeTruthy();
 
-  fireEvent.click(screen.getByRole("button", { name: "Approve #1" }));
+  fireEvent.click(screen.getByRole("button", { name: "Approve" }));
   const card = await screen.findByRole("status", { name: "Second approval required" });
   expect(card.textContent).toContain("approval #99 is pending");
   expect(screen.getByRole("link", { name: "Open approval #99" })).toBeTruthy();
   expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("resets typed reason and notices when navigating between two approval detail ids", async () => {
+  actionApprovalResp = () => [202, { approval_id: 99, code: "approval_required", status: "pending" }];
+  renderRoute("/approvals/42");
+  expect(await screen.findByRole("heading", { name: /#42/ })).toBeTruthy();
+
+  const reasonInput = screen.getByLabelText("Reason") as HTMLInputElement;
+  fireEvent.change(reasonInput, { target: { value: "reason for 42 only" } });
+  expect(reasonInput.value).toBe("reason for 42 only");
+
+  fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+  const openLink = await screen.findByRole("link", { name: "Open approval #99" });
+
+  fireEvent.click(openLink);
+  expect(await screen.findByRole("heading", { name: /#99/ })).toBeTruthy();
+  const nextReasonInput = screen.getByLabelText("Reason") as HTMLInputElement;
+  expect(nextReasonInput.value).toBe("");
+  expect(screen.queryByRole("status", { name: "Second approval required" })).toBeNull();
+});
+
+it("warns and hides Approve when payload_complete is false on detail page", async () => {
+  detailResp = (id) => [
+    200,
+    {
+      id: Number(id),
+      tool: "task_add",
+      status: "pending",
+      requested_by: "builder-1",
+      created_at: "2026-12-20T12:00:00Z",
+      payload: { title: "redacted" },
+      payload_complete: false,
+      payload_omissions: ["args.body", "args.secret"],
+      pass: { state: "none", expires_at: null },
+      approver: { may_approve: "yes", reason: "you may approve this request" },
+    },
+  ];
+  renderRoute("/approvals/77");
+  expect(await screen.findByRole("heading", { name: /#77/ })).toBeTruthy();
+  const warn = screen.getByRole("alert");
+  expect(warn.textContent).toContain("Arguments are incomplete");
+  expect(warn.textContent).toContain("args.body, args.secret");
+  expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Deny" })).toBeTruthy();
 });
 
 it("revokes a reusable pass via POST /api/action/approval-pass with CSRF header", async () => {

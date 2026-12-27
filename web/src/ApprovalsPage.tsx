@@ -20,6 +20,8 @@ import {
 import { type LiveState, POLL_FALLBACK_MS, useApprovalsLive } from "./live";
 import { timeAgo } from "./time";
 
+const PENDING_CAP = 100;
+
 const LIVE_LABEL: Record<LiveState, string> = {
   connecting: "Connecting…",
   live: "Live",
@@ -349,6 +351,7 @@ export function ApprovalsPage() {
 
   const data = list.data;
   const pending = data?.pending ?? [];
+  const pendingCountLabel = pending.length >= PENDING_CAP ? `${pending.length}+` : String(pending.length);
   const livePasses = data?.approved_unconsumed ?? [];
   const reusablePasses = data?.reusable_passes ?? [];
   const expiredPasses = data?.expired_passes ?? [];
@@ -414,7 +417,7 @@ export function ApprovalsPage() {
         <div className="grid gap-6">
           <section aria-labelledby="pending-h">
             <h2 id="pending-h" className="text-lg font-semibold">
-              Pending approvals ({pending.length})
+              Pending approvals ({pendingCountLabel})
             </h2>
             <AttestationStrip
               attestation={attestation.data}
@@ -433,9 +436,7 @@ export function ApprovalsPage() {
                     onReason={(v) => setReasons((prev) => ({ ...prev, [a.id]: v }))}
                     busy={busyApprovalId === a.id && resolve.isPending}
                     disabled={resolve.isPending}
-                    onDecide={(decision) =>
-                      resolve.mutate({ id: a.id, decision, reason: reasons[a.id] })
-                    }
+                    onDeny={() => resolve.mutate({ id: a.id, decision: "deny", reason: reasons[a.id] })}
                   />
                 ))}
               </div>
@@ -575,14 +576,14 @@ function PendingCard({
   onReason,
   busy,
   disabled,
-  onDecide,
+  onDeny,
 }: {
   approval: ApprovalListRow;
   reason: string;
   onReason: (v: string) => void;
   busy: boolean;
   disabled: boolean;
-  onDecide: (decision: "approve" | "deny") => void;
+  onDeny: () => void;
 }) {
   return (
     <article
@@ -597,9 +598,6 @@ function PendingCard({
           </Link>{" "}
           <code>{a.tool}</code>
         </h3>
-        <Link to="/approvals/$id" params={{ id: String(a.id) }} className="text-sm">
-          Inspect payload
-        </Link>
       </div>
       <p className="mt-1 text-sm text-muted">
         Requested by <strong className="text-fg">{a.requested_by ?? "unknown"}</strong>{" "}
@@ -613,7 +611,7 @@ function PendingCard({
       <DiffBlock display={a.display} />
       <div className="mt-3 flex flex-wrap items-center gap-2">
         <label className="flex flex-1 items-center gap-2 text-sm text-muted">
-          <span className="sr-only">Reason for approval #{a.id}</span>
+          <span className="sr-only">Reason for denying approval #{a.id}</span>
           <input
             type="text"
             className="field w-full min-w-48"
@@ -624,23 +622,22 @@ function PendingCard({
             onChange={(e) => onReason(e.target.value)}
           />
         </label>
-        <button
-          type="button"
-          className="btn btn-primary"
-          disabled={disabled}
-          aria-label={`Approve #${a.id}`}
-          onClick={() => onDecide("approve")}
+        <Link
+          to="/approvals/$id"
+          params={{ id: String(a.id) }}
+          className="btn btn-primary no-underline"
+          aria-label={`Review #${a.id}`}
         >
-          {busy ? "Working…" : "Approve"}
-        </button>
+          Review
+        </Link>
         <button
           type="button"
           className="btn border-danger text-danger"
           disabled={disabled}
           aria-label={`Deny #${a.id}`}
-          onClick={() => onDecide("deny")}
+          onClick={onDeny}
         >
-          Deny
+          {busy ? "Working…" : "Deny"}
         </button>
       </div>
     </article>
