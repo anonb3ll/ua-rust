@@ -653,6 +653,7 @@ fn export_opts(cp_id: &str) -> ExportBundleOptions {
         exported_at: "2026-11-25T12:10:00Z".into(),
         host: "fixture-host.example.com".into(),
         tool_version: "0.1.0-fixture".into(),
+        ..Default::default()
     }
 }
 
@@ -5572,6 +5573,8 @@ fn verification_is_linear_on_large_unsigned_bundles() {
     }
     let mut m = BundleManifest {
         anchor: None,
+        canonicalization: None,
+        merkle: None,
         format: "ua.evidence.bundle.v1".into(),
         class: CheckpointClass::Hub,
         org_id: None,
@@ -6149,6 +6152,8 @@ fn synthetic_hub_bundle(
     }
     let mut m = BundleManifest {
         anchor: None,
+        canonicalization: None,
+        merkle: None,
         format: "ua.evidence.bundle.v1".into(),
         class: CheckpointClass::Hub,
         org_id: None,
@@ -14983,6 +14988,7 @@ fn ephemeral_org_bundle_guards_from_org_seq_against_window_to_and_allows_empty_p
                     host: "test-host".into(),
                     tool_version: "0.1.0-test".into(),
                     key_id: None,
+                    ..Default::default()
                 },
             )
         })
@@ -15011,6 +15017,7 @@ fn ephemeral_org_bundle_guards_from_org_seq_against_window_to_and_allows_empty_p
                     host: "test-host".into(),
                     tool_version: "0.1.0-test".into(),
                     key_id: None,
+                    ..Default::default()
                 },
             )
         })
@@ -15033,6 +15040,7 @@ fn ephemeral_org_bundle_guards_from_org_seq_against_window_to_and_allows_empty_p
                     host: "test-host".into(),
                     tool_version: "0.1.0-test".into(),
                     key_id: None,
+                    ..Default::default()
                 },
             )
         })
@@ -15101,9 +15109,203 @@ fn inline_org_bundle_exceeding_max_bytes_fails_with_bundle_too_large() {
                     host: "test-host".into(),
                     tool_version: "0.1.0-test".into(),
                     key_id: None,
+                    ..Default::default()
                 },
             )
         })
         .unwrap_err();
     assert_eq!(err.reason_code(), Some("bundle_too_large"), "unexpected error: {err}");
+}
+
+/// Sign an exported `ua.evidence.bundle.v4` directory offline by writing
+/// `attestation.dsse.json` (canonical JCS in-toto Statement v1 + PureEdDSA
+/// over raw PAE).
+fn sign_v4_bundle_dir(dir: &Path, seed: [u8; 32]) {
+    use ua_store::evidence_bundle::{
+        ATTESTATION_DSSE_FILE, DEFAULT_UA_V4_PREDICATE_TYPE, DSSE_PAYLOAD_TYPE_IN_TOTO,
+        build_v4_attestation_statement, sign_dsse_ed25519, to_jcs_bytes,
+    };
+    let manifest_bytes = std::fs::read(dir.join("manifest.json")).unwrap();
+    let manifest: BundleManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+    let cp_file: BundleCheckpointFile =
+        serde_json::from_slice(&std::fs::read(dir.join("ledger/checkpoint.json")).unwrap()).unwrap();
+    let stmt =
+        build_v4_attestation_statement(&manifest, &manifest_bytes, &cp_file, DEFAULT_UA_V4_PREDICATE_TYPE)
+            .unwrap();
+    let payload_bytes = to_jcs_bytes(&stmt).unwrap();
+    let sk = SigningKey::from_bytes(&seed);
+    let env = sign_dsse_ed25519(&sk, &cp_file.checkpoint.key_id, DSSE_PAYLOAD_TYPE_IN_TOTO, &payload_bytes);
+    std::fs::write(dir.join(ATTESTATION_DSSE_FILE), to_jcs_bytes(&env).unwrap()).unwrap();
+}
+
+/// Slice S3 (#3376): opt-in `ua.evidence.bundle.v4` export (hub + org),
+/// offline DSSE signing, unified Check 1–12 verification, tamper refusals,
+/// legacy `manifest.sig` ignorance, and unchanged `v3` default.
+#[test]
+fn v4_export_hub_and_org_sign_dsse_verify_and_tamper_checks() {
+    use ua_store::evidence_bundle::{
+        ATTESTATION_DSSE_FILE, BUNDLE_FORMAT_V3, BUNDLE_FORMAT_V4, BundleExportFormat,
+        CANONICALIZATION_RFC8785_JCS, DEFAULT_UA_V4_PREDICATE_TYPE, DSSE_PAYLOAD_TYPE_IN_TOTO,
+        LEGACY_MANIFEST_SIG_FILE, build_v4_attestation_statement, sign_dsse_ed25519, to_jcs_bytes,
+    };
+
+    let (_db_dir, db) = open_test_db();
+    let sk = SigningKey::from_bytes(&FIXTURE_KEY_SEED);
+    let (hub_cp_id, org_cp_id) = populate_sample_db(&db, &sk, FIXTURE_KEY_ID);
+    let pk = hex::encode(sk.verifying_key().to_bytes());
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+
+    // 1. Default export remains v3.
+    let v3_dir = tempdir().unwrap();
+    let v3_res = db.read(|c| export_bundle(c, v3_dir.path(), &export_opts(&hub_cp_id))).unwrap();
+    assert_eq!(v3_res.manifest.format, BUNDLE_FORMAT_V3);
+    assert_eq!(v3_res.manifest.canonicalization, None);
+
+    // 2. Opt-in v4 hub export -> unsigned holds back exit 2 -> DSSE sign -> exit 0.
+    let hub_v4 = tempdir().unwrap();
+    let mut hub_opts = export_opts(&hub_cp_id);
+    hub_opts.format = BundleExportFormat::V4;
+    let hub_res = db.read(|c| export_bundle(c, hub_v4.path(), &hub_opts)).unwrap();
+    assert_eq!(hub_res.manifest.format, BUNDLE_FORMAT_V4);
+    assert_eq!(hub_res.manifest.canonicalization.as_deref(), Some(CANONICALIZATION_RFC8785_JCS));
+    assert!(!hub_v4.path().join(ATTESTATION_DSSE_FILE).exists());
+    assert!(!hub_v4.path().join(LEGACY_MANIFEST_SIG_FILE).exists());
+
+    let unsigned = verify_bundle_dir(hub_v4.path(), &trust).unwrap();
+    assert_eq!(
+        (unsigned.exit_code, unsigned.reason.as_deref()),
+        (2, Some("unsigned_bundle")),
+        "{unsigned:?}"
+    );
+
+    sign_v4_bundle_dir(hub_v4.path(), FIXTURE_KEY_SEED);
+    let verified_hub = verify_bundle_dir(hub_v4.path(), &trust).unwrap();
+    assert!(verified_hub.ok, "signed v4 hub bundle must verify: {verified_hub:?}");
+    assert_eq!(verified_hub.exit_code, 0);
+    assert_eq!(verified_hub.integrity.status, ClaimStatus::Verified);
+    assert_eq!(verified_hub.authorship.status, ClaimStatus::Verified);
+    assert_eq!(verified_hub.completeness.status, ClaimStatus::Verified);
+    assert!(!verified_hub.not_checked.is_empty());
+    assert!(!verified_hub.not_checked.iter().any(|s| s == "egress_allow_list"));
+    for opt in ["merkle_consistency", "external_transparency_log", "rfc3161_timestamp"] {
+        assert!(
+            verified_hub.not_checked.iter().any(|s| s == opt),
+            "missing {opt} in {:?}",
+            verified_hub.not_checked
+        );
+    }
+
+    // 3. Opt-in v4 org export -> DSSE sign -> exit 0 (including hub cross-check!).
+    let org_v4 = tempdir().unwrap();
+    let mut org_opts = export_opts(&org_cp_id);
+    org_opts.format = BundleExportFormat::V4;
+    let org_res = db.read(|c| export_bundle(c, org_v4.path(), &org_opts)).unwrap();
+    assert_eq!(org_res.manifest.format, BUNDLE_FORMAT_V4);
+    sign_v4_bundle_dir(org_v4.path(), FIXTURE_KEY_SEED);
+    let hub_cc = load_verified_hub_cross_check(hub_v4.path(), &trust).unwrap().unwrap();
+    let mut org_trust = trust.clone();
+    org_trust.hub_cross_check = Some(hub_cc);
+    let verified_org = verify_bundle_dir(org_v4.path(), &org_trust).unwrap();
+    assert!(verified_org.ok, "signed v4 org bundle with hub cross-check must verify: {verified_org:?}");
+    assert_eq!(verified_org.completeness.status, ClaimStatus::Verified);
+
+    // 4. Planting a legacy manifest.sig alongside attestation.dsse.json is ignored with a warning.
+    let legacy_copy = tempdir().unwrap();
+    copy_dir_recursive(hub_v4.path(), legacy_copy.path());
+    std::fs::write(legacy_copy.path().join(LEGACY_MANIFEST_SIG_FILE), b"bogus-legacy-sig").unwrap();
+    let v_legacy = verify_bundle_dir(legacy_copy.path(), &trust).unwrap();
+    assert!(v_legacy.ok, "legacy manifest.sig must be ignored in v4: {v_legacy:?}");
+    assert!(v_legacy.warnings.iter().any(|w| w.contains(LEGACY_MANIFEST_SIG_FILE)));
+
+    // 5. Tampering ledger/events.jsonl fails closed with file_digest_mismatch (exit 1).
+    let tampered_ev = tempdir().unwrap();
+    copy_dir_recursive(hub_v4.path(), tampered_ev.path());
+    let ev_path = tampered_ev.path().join("ledger/events.jsonl");
+    let mut raw = std::fs::read(&ev_path).unwrap();
+    raw.push(b' ');
+    std::fs::write(&ev_path, &raw).unwrap();
+    let v_ev = verify_bundle_dir(tampered_ev.path(), &trust).unwrap();
+    assert_eq!((v_ev.exit_code, v_ev.reason.as_deref()), (1, Some("file_digest_mismatch")));
+
+    // 6. Tampering predicate.counts inside a freshly signed DSSE envelope -> attestation_predicate_mismatch.
+    let tampered_pred = tempdir().unwrap();
+    copy_dir_recursive(hub_v4.path(), tampered_pred.path());
+    let manifest_bytes = std::fs::read(tampered_pred.path().join("manifest.json")).unwrap();
+    let manifest: BundleManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+    let cp_file: BundleCheckpointFile =
+        serde_json::from_slice(&std::fs::read(tampered_pred.path().join("ledger/checkpoint.json")).unwrap())
+            .unwrap();
+    let mut stmt =
+        build_v4_attestation_statement(&manifest, &manifest_bytes, &cp_file, DEFAULT_UA_V4_PREDICATE_TYPE)
+            .unwrap();
+    stmt.predicate.counts.events += 1;
+    let payload = to_jcs_bytes(&stmt).unwrap();
+    let env = sign_dsse_ed25519(&sk, &cp_file.checkpoint.key_id, DSSE_PAYLOAD_TYPE_IN_TOTO, &payload);
+    std::fs::write(tampered_pred.path().join(ATTESTATION_DSSE_FILE), to_jcs_bytes(&env).unwrap()).unwrap();
+    let v_pred = verify_bundle_dir(tampered_pred.path(), &trust).unwrap();
+    assert_eq!((v_pred.exit_code, v_pred.reason.as_deref()), (1, Some("attestation_predicate_mismatch")));
+
+    // 7. Tampering an approval receipt id -> receipt_id_mismatch (re-sealed manifest + DSSE).
+    let tampered_rec = tempdir().unwrap();
+    copy_dir_recursive(hub_v4.path(), tampered_rec.path());
+    let receipt_rel = manifest
+        .files
+        .keys()
+        .find(|k| k.starts_with("approvals/"))
+        .expect("fixture has an approval receipt")
+        .clone();
+    let mut rec: ApprovalReceipt =
+        serde_json::from_slice(&std::fs::read(tampered_rec.path().join(&receipt_rel)).unwrap()).unwrap();
+    rec.receipt_id = "00".repeat(32);
+    let rec_bytes = to_jcs_bytes(&rec).unwrap();
+    std::fs::write(tampered_rec.path().join(&receipt_rel), &rec_bytes).unwrap();
+    let mut m2 = manifest.clone();
+    m2.files.insert(receipt_rel, sha256_hex(&rec_bytes));
+    m2.digest = m2.recompute_digest().unwrap();
+    std::fs::write(tampered_rec.path().join("manifest.json"), to_jcs_bytes(&m2).unwrap()).unwrap();
+    sign_v4_bundle_dir(tampered_rec.path(), FIXTURE_KEY_SEED);
+    let v_rec = verify_bundle_dir(tampered_rec.path(), &trust).unwrap();
+    assert_eq!((v_rec.exit_code, v_rec.reason.as_deref()), (1, Some("receipt_id_mismatch")));
+}
+
+/// Slice S3 (#3376): exporting a `v4` bundle that carries an integer outside
+/// IEEE 754 safe range `[-(2^53 - 1), 2^53 - 1]` fails closed with named error
+/// `integer_out_of_safe_range`, while `v3` export on the exact same checkpoint
+/// continues to succeed unchanged.
+#[test]
+fn v4_export_refuses_integer_out_of_safe_range_while_v3_succeeds() {
+    use ua_store::evidence_bundle::{BUNDLE_FORMAT_V3, BundleExportFormat};
+
+    let (_db_dir, db) = open_test_db();
+    let sk = SigningKey::from_bytes(&FIXTURE_KEY_SEED);
+    let (hub_cp_id, _) = populate_sample_db(&db, &sk, FIXTURE_KEY_ID);
+    // Mutate one deliverable file's byte size to 2^53 (1 past MAX_SAFE_INTEGER).
+    let unsafe_int: i64 = 1_i64 << 53;
+    db.write(|tx| {
+        let updated = tx.execute(
+            "UPDATE deliverable_files SET size_bytes = ?1 WHERE revision_id = (SELECT MIN(revision_id) FROM deliverable_files)",
+            params![unsafe_int],
+        )?;
+        assert_eq!(updated, 1, "expected at least one deliverable_files row in fixture db");
+        Ok(())
+    })
+    .unwrap();
+
+    // v4 export fails closed with named error code `integer_out_of_safe_range`.
+    let v4_dir = tempdir().unwrap();
+    let mut v4_opts = export_opts(&hub_cp_id);
+    v4_opts.format = BundleExportFormat::V4;
+    let err = db.read(|c| export_bundle(c, v4_dir.path(), &v4_opts)).unwrap_err();
+    assert_eq!(
+        err.reason_code(),
+        Some("integer_out_of_safe_range"),
+        "expected integer_out_of_safe_range refusal on v4 export, got: {err}"
+    );
+    assert!(!v4_dir.path().join("manifest.json").exists(), "refused v4 export must write nothing");
+
+    // v3 export of the exact same checkpoint succeeds unchanged.
+    let v3_dir = tempdir().unwrap();
+    let v3_res = db.read(|c| export_bundle(c, v3_dir.path(), &export_opts(&hub_cp_id))).unwrap();
+    assert_eq!(v3_res.manifest.format, BUNDLE_FORMAT_V3);
 }

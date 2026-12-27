@@ -24,7 +24,7 @@ use serde_json::Value;
 
 use crate::canonical::{parse_strict, sha256_hex};
 use crate::jcs::{JcsError, verify_canonical_jcs_bytes};
-use crate::model::{Class, Counts, Window};
+use crate::model::{CheckpointFile, Class, Counts, Manifest, Window};
 use crate::verify::Trust;
 
 /// Bundle format 4 identifier (`docs/evidence-v4-design.md` §3.3).
@@ -328,6 +328,7 @@ pub fn verify_dsse_envelope(
     expected_key_id: &str,
     trust: &Trust,
 ) -> Result<VerifiedDsse, DsseFailure> {
+    let expected_key_id = expected_key_id.trim();
     let env: DsseEnvelope = parse_strict(envelope_bytes).map_err(|e| {
         DsseFailure::refuse("invalid_attestation_envelope", format!("invalid attestation.dsse.json: {e}"))
     })?;
@@ -489,18 +490,13 @@ fn is_lower_sha256_hex(s: &str) -> bool {
 /// Parse and verify the decoded DSSE payload bytes as a canonical RFC 8785 JCS
 /// in-toto Statement v1 carrying a [`UaV4BundlePredicate`].
 ///
-/// # Not checked yet in Slice S2 (required in Slice S3)
-///
-/// This function validates strict JSON syntax, exact RFC 8785 JCS canonical
-/// bytes, `_type`, `predicateType`, typed deserialization, and sorted
-/// lowercase SHA-256 `subject` entries (and [`verify_statement_binds_manifest`]
-/// validates subject-to-manifest bijection). It does **not** yet cross-check
-/// `predicate` fields (`format`, `canonicalization`, `class`, `org_id`,
-/// `artifact_content`, `manifest_digest`, `window`, `counts`, `merkle`,
-/// `anchor`, and `checkpoint` summary) against `manifest.json` and
-/// `ledger/checkpoint.json` (`docs/evidence-v4-design.md` §3.4 rule 4,
-/// `attestation_predicate_mismatch`). Those cross-checks are required in
-/// Slice S3 when `v4` bundle verification is wired up.
+/// This validates strict JSON syntax, exact RFC 8785 JCS canonical bytes,
+/// `_type`, `predicateType`, typed deserialization, and sorted lowercase
+/// SHA-256 `subject` entries. Callers verifying a full bundle MUST also call
+/// [`verify_statement_binds_manifest`] (subject bijection against
+/// `manifest.json` and `manifest.files`) and
+/// [`verify_predicate_matches_bundle`] (`docs/evidence-v4-design.md` §3.4
+/// rule 4, `attestation_predicate_mismatch`).
 pub fn parse_and_verify_in_toto_statement(
     payload_bytes: &[u8],
     expected_predicate_type: &str,
@@ -619,6 +615,228 @@ pub fn verify_statement_binds_manifest(
     Ok(())
 }
 
+/// Build the [`UaV4CheckpointSummary`] mirrored inside [`UaV4BundlePredicate`]
+/// from a parsed [`CheckpointFile`].
+pub fn build_v4_checkpoint_summary(cp_file: &CheckpointFile) -> UaV4CheckpointSummary {
+    UaV4CheckpointSummary {
+        checkpoint_id: cp_file.checkpoint.checkpoint_id.clone(),
+        class: cp_file.checkpoint.class,
+        digest: cp_file.digest.trim().to_ascii_lowercase(),
+        format: cp_file.format.clone(),
+        hash: cp_file.checkpoint.hash.as_deref().map(|h| h.trim().to_ascii_lowercase()),
+        key_id: cp_file.checkpoint.key_id.clone(),
+        org_id: cp_file.checkpoint.org_id.clone(),
+        seq: cp_file.checkpoint.seq,
+        signed_at: cp_file.checkpoint.signed_at.clone(),
+    }
+}
+
+/// Build an in-toto Statement v1 carrying [`UaV4BundlePredicate`] from a `v4`
+/// [`Manifest`], its raw bytes on disk, and its [`CheckpointFile`].
+///
+/// Refuses a manifest whose `format` is not [`BUNDLE_FORMAT_V4`] or whose
+/// `canonicalization` is missing or not [`CANONICALIZATION_RFC8785_JCS`]
+/// (never silently fills in `"rfc8785-jcs"`).
+pub fn build_v4_statement(
+    manifest: &Manifest,
+    manifest_raw_bytes: &[u8],
+    cp_file: &CheckpointFile,
+    predicate_type: &str,
+) -> Result<InTotoStatement<UaV4BundlePredicate>, DsseFailure> {
+    if manifest.format != BUNDLE_FORMAT_V4 {
+        return Err(DsseFailure::refuse(
+            "invalid_manifest",
+            format!(
+                "v4 attestation statement requires format {BUNDLE_FORMAT_V4:?}, got {:?}",
+                manifest.format
+            ),
+        ));
+    }
+    let canonicalization = match manifest.canonicalization.as_deref() {
+        Some(CANONICALIZATION_RFC8785_JCS) => CANONICALIZATION_RFC8785_JCS.to_string(),
+        other => {
+            return Err(DsseFailure::refuse(
+                "invalid_manifest",
+                format!(
+                    "v4 manifest must set canonicalization to {CANONICALIZATION_RFC8785_JCS:?}, got {other:?}"
+                ),
+            ));
+        }
+    };
+    Ok(InTotoStatement {
+        statement_type: IN_TOTO_STATEMENT_V1_TYPE.into(),
+        subject: build_v4_subjects(manifest_raw_bytes, &manifest.files),
+        predicate_type: predicate_type.into(),
+        predicate: UaV4BundlePredicate {
+            anchor: manifest.anchor.clone(),
+            artifact_content: manifest.artifact_content.clone(),
+            canonicalization,
+            checkpoint: build_v4_checkpoint_summary(cp_file),
+            class: manifest.class,
+            counts: manifest.counts.clone(),
+            format: manifest.format.clone(),
+            manifest_digest: manifest.digest.trim().to_ascii_lowercase(),
+            merkle: manifest.merkle.clone(),
+            org_id: manifest.org_id.clone(),
+            window: manifest.window.clone(),
+        },
+    })
+}
+
+/// Enforce `docs/evidence-v4-design.md` §3.4 rule 4: every field in
+/// `predicate` (`format`, `canonicalization`, `class`, `org_id`,
+/// `artifact_content`, `manifest_digest`, `window`, `counts`, `merkle`,
+/// `anchor`, and `checkpoint` summary) MUST match `manifest.json` and
+/// `ledger/checkpoint.json` identically (`attestation_predicate_mismatch`,
+/// exit `1`).
+pub fn verify_predicate_matches_bundle(
+    predicate: &UaV4BundlePredicate,
+    manifest: &Manifest,
+    cp_file: &CheckpointFile,
+) -> Result<(), DsseFailure> {
+    let mismatch = |field: &str, detail: String| {
+        DsseFailure::refuse(
+            "attestation_predicate_mismatch",
+            format!("in-toto predicate.{field} disagrees with bundle: {detail}"),
+        )
+    };
+    if predicate.format != BUNDLE_FORMAT_V4 || predicate.format != manifest.format {
+        return Err(mismatch(
+            "format",
+            format!("predicate has {:?}, manifest has {:?}", predicate.format, manifest.format),
+        ));
+    }
+    if predicate.canonicalization != CANONICALIZATION_RFC8785_JCS
+        || manifest.canonicalization.as_deref() != Some(predicate.canonicalization.as_str())
+    {
+        return Err(mismatch(
+            "canonicalization",
+            format!(
+                "predicate has {:?}, manifest has {:?}",
+                predicate.canonicalization, manifest.canonicalization
+            ),
+        ));
+    }
+    if predicate.class != manifest.class {
+        return Err(mismatch(
+            "class",
+            format!("predicate has {:?}, manifest has {:?}", predicate.class, manifest.class),
+        ));
+    }
+    if predicate.org_id != manifest.org_id {
+        return Err(mismatch(
+            "org_id",
+            format!("predicate has {:?}, manifest has {:?}", predicate.org_id, manifest.org_id),
+        ));
+    }
+    if predicate.artifact_content != manifest.artifact_content {
+        return Err(mismatch(
+            "artifact_content",
+            format!(
+                "predicate has {:?}, manifest has {:?}",
+                predicate.artifact_content, manifest.artifact_content
+            ),
+        ));
+    }
+    if !predicate.manifest_digest.trim().eq_ignore_ascii_case(manifest.digest.trim()) {
+        return Err(mismatch(
+            "manifest_digest",
+            format!(
+                "predicate has {:?}, manifest has {:?}",
+                predicate.manifest_digest.trim(),
+                manifest.digest.trim()
+            ),
+        ));
+    }
+    if predicate.window != manifest.window {
+        return Err(mismatch(
+            "window",
+            format!("predicate has {:?}, manifest has {:?}", predicate.window, manifest.window),
+        ));
+    }
+    if predicate.counts != manifest.counts {
+        return Err(mismatch(
+            "counts",
+            format!("predicate has {:?}, manifest has {:?}", predicate.counts, manifest.counts),
+        ));
+    }
+    if predicate.merkle != manifest.merkle {
+        return Err(mismatch(
+            "merkle",
+            format!("predicate has {:?}, manifest has {:?}", predicate.merkle, manifest.merkle),
+        ));
+    }
+    if predicate.anchor != manifest.anchor {
+        return Err(mismatch(
+            "anchor",
+            format!("predicate has {:?}, manifest has {:?}", predicate.anchor, manifest.anchor),
+        ));
+    }
+
+    let pcp = &predicate.checkpoint;
+    let cp = &cp_file.checkpoint;
+    if pcp.checkpoint_id != cp.checkpoint_id {
+        return Err(mismatch(
+            "checkpoint.checkpoint_id",
+            format!("predicate has {:?}, checkpoint has {:?}", pcp.checkpoint_id, cp.checkpoint_id),
+        ));
+    }
+    if pcp.class != cp.class {
+        return Err(mismatch(
+            "checkpoint.class",
+            format!("predicate has {:?}, checkpoint has {:?}", pcp.class, cp.class),
+        ));
+    }
+    if !pcp.digest.trim().eq_ignore_ascii_case(cp_file.digest.trim()) {
+        return Err(mismatch(
+            "checkpoint.digest",
+            format!("predicate has {:?}, checkpoint has {:?}", pcp.digest.trim(), cp_file.digest.trim()),
+        ));
+    }
+    if pcp.format != cp_file.format {
+        return Err(mismatch(
+            "checkpoint.format",
+            format!("predicate has {:?}, checkpoint has {:?}", pcp.format, cp_file.format),
+        ));
+    }
+    let hash_matches = match (&pcp.hash, &cp.hash) {
+        (Some(a), Some(b)) => a.trim().eq_ignore_ascii_case(b.trim()),
+        (None, None) => true,
+        _ => false,
+    };
+    if !hash_matches {
+        return Err(mismatch(
+            "checkpoint.hash",
+            format!("predicate has {:?}, checkpoint has {:?}", pcp.hash, cp.hash),
+        ));
+    }
+    if pcp.key_id != cp.key_id {
+        return Err(mismatch(
+            "checkpoint.key_id",
+            format!("predicate has {:?}, checkpoint has {:?}", pcp.key_id, cp.key_id),
+        ));
+    }
+    if pcp.org_id != cp.org_id {
+        return Err(mismatch(
+            "checkpoint.org_id",
+            format!("predicate has {:?}, checkpoint has {:?}", pcp.org_id, cp.org_id),
+        ));
+    }
+    if pcp.seq != cp.seq {
+        return Err(mismatch(
+            "checkpoint.seq",
+            format!("predicate has {:?}, checkpoint has {:?}", pcp.seq, cp.seq),
+        ));
+    }
+    if pcp.signed_at != cp.signed_at {
+        return Err(mismatch(
+            "checkpoint.signed_at",
+            format!("predicate has {:?}, checkpoint has {:?}", pcp.signed_at, cp.signed_at),
+        ));
+    }
+    Ok(())
+}
+
 /// Encode a 32-byte Ed25519 public key (64 hex chars) as 44-byte ASN.1 DER
 /// SubjectPublicKeyInfo (zero ASN.1 crate dependency).
 pub fn ed25519_public_key_hex_to_spki_der(public_key_hex: &str) -> Result<[u8; 44], String> {
@@ -633,8 +851,9 @@ pub fn ed25519_public_key_hex_to_spki_der(public_key_hex: &str) -> Result<[u8; 4
     Ok(der)
 }
 
-/// Encode a 32-byte Ed25519 public key (64 hex chars) as SPKI PEM compatible
-/// with `cosign verify-blob-attestation --key` and OpenSSL.
+/// Encode a 32-byte Ed25519 public key (64 hex chars) as RFC 8410 SPKI PEM
+/// (standard format for OpenSSL and offline DSSE / in-toto tooling; not yet
+/// tested directly with the `cosign` binary).
 pub fn ed25519_public_key_hex_to_pem(public_key_hex: &str) -> Result<String, String> {
     let der = ed25519_public_key_hex_to_spki_der(public_key_hex)?;
     let b64 = STANDARD.encode(der);

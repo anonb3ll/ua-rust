@@ -32,6 +32,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::canonical::{parse_strict_json_bytes, sha256_hex};
+use crate::model::{ANCHOR_COMMIT_FILE, COMPUTATION_DEFINITIONS_FILE};
 
 /// Largest IEEE 754 exact safe integer (`2^53 - 1`).
 pub const MAX_SAFE_INTEGER: i64 = (1_i64 << 53) - 1;
@@ -123,6 +124,134 @@ pub fn verify_canonical_jcs_bytes(raw: &[u8]) -> Result<Value, JcsError> {
         return Err(JcsError::NonCanonicalJcs);
     }
     Ok(value)
+}
+
+/// Machine-readable refusal returned when checking a `ua.evidence.bundle.v4`
+/// bundle file against RFC 8785 safe-integer JCS (`spec/evidence/SPEC.md`
+/// §14.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleJcsFailure {
+    /// Stable exit-1 refusal reason code (`"integer_out_of_safe_range"`,
+    /// `"unsupported_json_float"`, `"bundle_not_canonical_jcs"`, or an
+    /// invalid-JSON refusal code).
+    pub reason: &'static str,
+    pub file: String,
+    pub line: Option<usize>,
+    pub detail: String,
+}
+
+impl fmt::Display for BundleJcsFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.line {
+            Some(line) => write!(f, "{} ({} line {line}): {}", self.reason, self.file, self.detail),
+            None => write!(f, "{} ({}): {}", self.reason, self.file, self.detail),
+        }
+    }
+}
+
+impl std::error::Error for BundleJcsFailure {}
+
+fn invalid_json_reason_for_file(rel: &str) -> &'static str {
+    if rel == "manifest.json" {
+        "invalid_manifest"
+    } else if rel == "ledger/checkpoint.json" {
+        "invalid_checkpoint"
+    } else if rel == "ledger/events.jsonl" {
+        "invalid_event_json"
+    } else if rel == "evidence/rows.jsonl" {
+        "invalid_evidence_rows"
+    } else if rel == "policy/revisions.json" {
+        "invalid_policy_revisions"
+    } else if rel == "artifacts/index.json" {
+        "invalid_artifacts_index"
+    } else if rel == COMPUTATION_DEFINITIONS_FILE {
+        "invalid_computation_definitions"
+    } else if rel == "withheld.json" {
+        "invalid_withheld"
+    } else if rel.starts_with("approvals/") {
+        "invalid_receipt_json"
+    } else {
+        "invalid_json"
+    }
+}
+
+fn map_bundle_jcs_err(rel: &str, line: Option<usize>, err: JcsError) -> BundleJcsFailure {
+    let reason = match &err {
+        JcsError::IntegerOutOfSafeRange { .. } => "integer_out_of_safe_range",
+        JcsError::UnsupportedJsonFloat { .. } => "unsupported_json_float",
+        JcsError::NonCanonicalJcs => "bundle_not_canonical_jcs",
+        JcsError::InvalidJson(_) | JcsError::Serialization(_) => invalid_json_reason_for_file(rel),
+    };
+    let detail = match line {
+        Some(l) => format!("{rel} line {l}: {err}"),
+        None => format!("{rel}: {err}"),
+    };
+    BundleJcsFailure { reason, file: rel.to_string(), line, detail }
+}
+
+/// Whether `rel` is an opaque / non-JSON file excluded from `v4` JCS checks
+/// (`anchor/commit`).
+pub fn is_opaque_bundle_file(rel: &str) -> bool {
+    rel == ANCHOR_COMMIT_FILE
+}
+
+/// Verify that a `ua.evidence.bundle.v4` structured bundle file (`manifest.json`
+/// or a listed `.json`/`.jsonl` file in `manifest.files`) conforms byte-for-byte
+/// to RFC 8785 safe-integer JCS (`spec/evidence/SPEC.md` §14.1).
+///
+/// - Skips opaque files (`anchor/commit`) and non-JSON/JSONL extensions.
+/// - For `.json` files (including `manifest.json`): requires strict JSON with no
+///   floats, no integers outside `[-(2^53 - 1), 2^53 - 1]`, and exact byte
+///   equality with `to_jcs_bytes` (no pretty-printing, no non-canonical escapes
+///   such as `"\u0074otal"`, no trailing whitespace/newline).
+/// - For `.jsonl` files: allows empty 0-byte files; otherwise requires a
+///   trailing LF (`\n`), rejects `\r` (CRLF) and blank lines (including bare
+///   `\n` or trailing blank lines), and requires each `\n`-delimited line to
+///   equal its RFC 8785 safe-integer JCS bytes verbatim.
+pub fn verify_v4_bundle_file_jcs(rel: &str, bytes: &[u8]) -> Result<(), BundleJcsFailure> {
+    if is_opaque_bundle_file(rel) {
+        return Ok(());
+    }
+    if rel.ends_with(".json") {
+        verify_canonical_jcs_bytes(bytes).map(|_| ()).map_err(|e| map_bundle_jcs_err(rel, None, e))
+    } else if rel.ends_with(".jsonl") {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if bytes.contains(&b'\r') {
+            return Err(BundleJcsFailure {
+                reason: "bundle_not_canonical_jcs",
+                file: rel.to_string(),
+                line: None,
+                detail: format!("{rel}: carriage return (\\r) is forbidden in v4 canonical JCS JSONL"),
+            });
+        }
+        let Some(body) = bytes.strip_suffix(b"\n") else {
+            return Err(BundleJcsFailure {
+                reason: "bundle_not_canonical_jcs",
+                file: rel.to_string(),
+                line: None,
+                detail: format!("{rel}: non-empty JSONL file must end with a trailing LF (\\n)"),
+            });
+        };
+        for (idx, line) in body.split(|&b| b == b'\n').enumerate() {
+            let line_no = idx + 1;
+            if line.is_empty() {
+                return Err(BundleJcsFailure {
+                    reason: "bundle_not_canonical_jcs",
+                    file: rel.to_string(),
+                    line: Some(line_no),
+                    detail: format!(
+                        "{rel} line {line_no}: blank lines are forbidden in v4 canonical JCS JSONL"
+                    ),
+                });
+            }
+            verify_canonical_jcs_bytes(line).map_err(|e| map_bundle_jcs_err(rel, Some(line_no), e))?;
+        }
+        Ok(())
+    } else {
+        Ok(())
+    }
 }
 
 fn write_jcs(out: &mut String, v: &Value) -> Result<(), JcsError> {
