@@ -124,6 +124,100 @@ pub fn reference_candidates(
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+/// The searchable text of one declaration of a view.
+#[derive(Debug, Clone, Copy)]
+pub struct SymbolText<'a> {
+    pub file_path: &'a str,
+    /// Names the declaration together with `file_path` ([`symbol`]).
+    pub id: i64,
+    pub name: &'a str,
+    pub qualified_name: &'a str,
+    pub signature: &'a str,
+    pub docstring: &'a str,
+    pub line_no: i64,
+}
+
+/// Hand `each` the text of every declaration of `view` under the prefix whose
+/// names do not match the `LIKE` pattern `except` (escape character `\`).
+pub fn symbol_texts(
+    conn: &Connection,
+    org_id: &str,
+    view: i64,
+    prefix: &str,
+    except: &str,
+    mut each: impl FnMut(SymbolText<'_>),
+) -> UaResult<()> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT f.path, s.id, s.symbol_name, s.qualified_name, s.signature, s.docstring, s.line_no \
+         FROM code_view_files f \
+         JOIN code_blob_symbols s ON s.org_id = f.org_id AND s.blob_id = f.blob_id \
+         WHERE f.org_id = ?1 AND f.view_id = ?2 AND {UNDER_PREFIX} \
+         AND NOT (s.symbol_name LIKE ?4 ESCAPE '\\' OR s.qualified_name LIKE ?4 ESCAPE '\\')"
+    ))?;
+    let mut rows = stmt.query(params![org_id, view, prefix, except])?;
+    while let Some(r) = rows.next()? {
+        let text = |i: usize| -> rusqlite::Result<&str> { Ok(r.get_ref(i)?.as_str()?) };
+        each(SymbolText {
+            file_path: text(0)?,
+            id: r.get(1)?,
+            name: text(2)?,
+            qualified_name: text(3)?,
+            signature: text(4)?,
+            docstring: text(5)?,
+            line_no: r.get(6)?,
+        });
+    }
+    Ok(())
+}
+
+/// One declaration of a view.
+#[derive(Debug, Clone)]
+pub struct IndexedSymbol {
+    pub file_path: String,
+    pub language: String,
+    pub name: String,
+    pub qualified_name: String,
+    pub symbol_type: String,
+    pub kind: String,
+    pub parent: Option<String>,
+    pub signature: String,
+    pub docstring: String,
+    pub line_no: i64,
+}
+
+/// The declaration `id` of the file `path` of `view`.
+pub fn symbol(
+    conn: &Connection,
+    org_id: &str,
+    view: i64,
+    path: &str,
+    id: i64,
+) -> UaResult<Option<IndexedSymbol>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT f.path, b.language, s.symbol_name, s.qualified_name, s.symbol_type, s.symbol_kind, \
+                s.parent_name, s.signature, s.docstring, s.line_no \
+         FROM code_view_files f \
+         JOIN code_blobs b ON b.org_id = f.org_id AND b.id = f.blob_id \
+         JOIN code_blob_symbols s ON s.org_id = f.org_id AND s.blob_id = f.blob_id \
+         WHERE f.org_id = ?1 AND f.view_id = ?2 AND f.path = ?3 AND s.id = ?4",
+    )?;
+    let row = stmt.query_row(params![org_id, view, path, id], |r| {
+        Ok(IndexedSymbol {
+            file_path: r.get(0)?,
+            language: r.get(1)?,
+            name: r.get(2)?,
+            qualified_name: r.get(3)?,
+            symbol_type: r.get(4)?,
+            kind: r.get(5)?,
+            parent: r.get(6)?,
+            signature: r.get(7)?,
+            docstring: r.get(8)?,
+            line_no: r.get(9)?,
+        })
+    });
+    Ok(row.optional()?)
+}
+
 /// How many stored occurrences `symbol_name` has under the prefix, by kind,
 /// and whether the view declares the name anywhere.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

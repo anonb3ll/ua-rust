@@ -1,1 +1,1 @@
-{"recall": 1.0, "precision": 0.8, "scoped_recall": 0.7, "scoped_precision": 1.0, "impact_recall": 0.75, "impact_precision": 1.0, "contract_recall": 0.75, "contract_precision": 0.8}
+{"recall": 1.0, "precision": 0.8, "scoped_recall": 0.7, "scoped_precision": 1.0, "impact_recall": 0.75, "impact_precision": 1.0, "search_recall": 1.0, "contract_recall": 0.75, "contract_precision": 0.8}

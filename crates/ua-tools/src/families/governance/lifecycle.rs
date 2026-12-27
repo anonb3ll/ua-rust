@@ -594,9 +594,22 @@ fn doing_claims(c: &Connection, org: &str, agent: &str, id: Option<&str>) -> UaR
     Ok(ids)
 }
 
-/// Revoke `agent`'s managed tokens, OAuth sign-ins and session credentials
-/// in its organization `org`, by its id `id` (see [`doing_claims`]). Returns
-/// what was revoked.
+/// Revoke all live MCP `2026-07-28` context handles in `org` bound to this
+/// agent's immutable `agent_id` (via the shared `principal_digest`).
+/// Callers authenticated without a registered `agent_id` (`principal_digest IS NULL`)
+/// cannot be matched here and revoke via `session_end`, `restore --revoke-sessions`,
+/// or idle/hard expiry.
+fn revoke_context_handles(tx: &mut WriteTx<'_>, org: &str, id: Option<&str>, at: &str) -> UaResult<u64> {
+    let Some(agent_id) = id else {
+        return Ok(0);
+    };
+    let digest = ua_store::mcp_handles::principal_digest(ua_core::PrincipalKind::Agent, agent_id);
+    ua_store::mcp_handles::revoke_by_principal(tx, org, &digest, at)
+}
+
+/// Revoke `agent`'s managed tokens, OAuth sign-ins, session credentials, and
+/// MCP `2026-07-28` context handles in its organization `org`, by its id `id`
+/// (see [`doing_claims`]). Returns what was revoked.
 ///
 /// A credential bound to another agent's id is never revoked here, even when
 /// it recorded this agent's label (a renamed agent's token keeps the label it
@@ -641,6 +654,7 @@ fn revoke_credentials(
         oauth_tokens += tokens::revoke_family(tx, f, why)?;
     }
     let session_credentials = crate::families::node_queue::revoke_for_agent(tx, org, agent, id, why, who)?;
+    let context_handles = revoke_context_handles(tx, org, id, at)?;
     if !token_ids.is_empty() {
         agents::emit(
             tx,
@@ -669,9 +683,12 @@ fn revoke_credentials(
             None,
         )?;
     }
-    Ok(
-        json!({ "agent_tokens": token_ids, "oauth_sessions": families, "session_credentials": session_credentials }),
-    )
+    Ok(json!({
+        "agent_tokens": token_ids,
+        "oauth_sessions": families,
+        "session_credentials": session_credentials,
+        "mcp_context_handles": context_handles,
+    }))
 }
 
 /// Return `agent`'s `doing` claims to `open` (terminate).
@@ -1112,6 +1129,17 @@ async fn change(
             let mut stops = Vec::new();
             let mut runs = Vec::new();
             if target != "active" {
+                if matches!(verb, Verb::Pause | Verb::Terminate) {
+                    let revoked_handles = revoke_context_handles(tx, &org, id.as_deref(), &at)?;
+                    if revoked_handles > 0 {
+                        stops.push(json!({
+                            "path": "context_handle",
+                            "ref": format!("mcp_context_handles:{revoked_handles}"),
+                            "control": "confirmed",
+                            "detail": "revoked active MCP context handle(s)",
+                        }));
+                    }
+                }
                 runs = live_runs(tx, &org, &stored, id.as_deref())?;
                 stops.extend(stop_node_items(tx, &org, &stored, id.as_deref(), target_actor, verb != Verb::Pause)?);
                 let run_tasks: Vec<i64> = runs.iter().map(|(_, t, _)| *t).collect();
