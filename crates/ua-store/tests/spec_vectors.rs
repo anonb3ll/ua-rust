@@ -78,3 +78,46 @@ fn reference_verifier_matches_spec_vectors() {
         failures.join("\n")
     );
 }
+
+#[test]
+fn store_verifier_with_egress_policy_keeps_non_empty_inherent_not_checked() {
+    let root = vectors_root();
+    let hub_trust = trust(&root, Some("trust/trust.json"));
+
+    let hub_verdict = verify_bundle_dir(&root.join("bundles/valid-hub"), &hub_trust).unwrap();
+    assert!(hub_verdict.ok, "{hub_verdict:?}");
+    assert!(!hub_verdict.not_checked.is_empty(), "not_checked must never be empty");
+    assert!(
+        !hub_verdict.not_checked.iter().any(|c| c == "egress_allow_list"),
+        "StoreEgressPolicy checks egress_allow_list: {:?}",
+        hub_verdict.not_checked
+    );
+    for inherent in ua_verify::INHERENT_NOT_CHECKED {
+        assert!(
+            hub_verdict.not_checked.iter().any(|c| c == inherent),
+            "hub verdict missing inherent limit {inherent:?}: {:?}",
+            hub_verdict.not_checked
+        );
+    }
+
+    let org_verdict = verify_bundle_dir(&root.join("bundles/valid-org"), &hub_trust).unwrap();
+    assert!(org_verdict.ok, "{org_verdict:?}");
+    assert!(!org_verdict.not_checked.is_empty(), "not_checked must never be empty");
+    assert!(
+        !org_verdict.not_checked.iter().any(|c| c == "egress_allow_list"),
+        "StoreEgressPolicy checks egress_allow_list: {:?}",
+        org_verdict.not_checked
+    );
+    assert!(
+        org_verdict.not_checked.iter().any(|c| c == "hub_cross_check"),
+        "org verdict without hub cross-check must list hub_cross_check: {:?}",
+        org_verdict.not_checked
+    );
+    for inherent in ua_verify::INHERENT_NOT_CHECKED {
+        assert!(
+            org_verdict.not_checked.iter().any(|c| c == inherent),
+            "org verdict missing inherent limit {inherent:?}: {:?}",
+            org_verdict.not_checked
+        );
+    }
+}

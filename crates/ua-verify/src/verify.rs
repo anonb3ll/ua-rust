@@ -1,7 +1,15 @@
-//! The core verification procedure (spec/evidence/SPEC.md, section 9), in the
-//! order the spec fixes. The first failing rule decides the result; a "cannot
-//! verify" finding is held back until every later rule has passed, so it
-//! never hides a refusal.
+//! Unified offline evidence bundle verifier (`spec/evidence/SPEC.md` §9–§10,
+//! `docs/evidence-export.md`, `docs/attested-computations.md`).
+//!
+//! Supports two conformance profiles:
+//! - [`ConformanceProfile::Core`]: spec §1–§9 core checks (default for
+//!   standalone `ua-verify`).
+//! - [`ConformanceProfile::Extended`]: core checks plus the 8 open-schema §10
+//!   extended checks, and optionally Check 10 (`egress_allow_list`) when the
+//!   caller supplies an [`EgressPolicy`].
+//!
+//! Every verdict reports every unrun check and inherent offline limit in
+//! `not_checked` (guaranteed non-empty).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read as _;
@@ -11,12 +19,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::anchor::{
-    AnchorFailure, GitCommitAnchor, check_git_anchor, parse_manifest_anchor, parse_ssh_ed25519_public_key,
-    ssh_fingerprint,
+    AnchorFailure, GitCommitAnchor, check_git_anchor_with_egress, parse_manifest_anchor,
+    parse_ssh_ed25519_public_key, ssh_fingerprint,
 };
 use crate::canonical::{
-    GENESIS, RowFields, entry_hash, is_strict_rfc3339, normalize_ts_utc, org_chain_fold, parse_jsonl_strict,
-    parse_strict, parse_strict_json, parse_strict_json_bytes, same_instant, sha256_hex,
+    GENESIS, RowFields, empty_org_chain_hash, entry_hash, is_strict_rfc3339, normalize_ts_utc,
+    org_chain_fold, parse_jsonl_strict, parse_strict, parse_strict_json, parse_strict_json_bytes,
+    same_instant, sha256_hex,
+};
+use crate::extended::{
+    DeferredFinding, PolicyTimeline, bundle_complete_from_genesis, config_policy_events,
+    integrity_basis_extended, labels_equal, normalize_decision, verify_artifact_traces, verify_computations,
+    verify_evidence_rows, verify_org_chain_extended, verify_policy_revisions,
+    verify_receipts_and_cross_links_extended,
 };
 use crate::model::*;
 
@@ -27,8 +42,7 @@ pub const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_WALK_DEPTH: usize = 16;
 const MAX_WALK_ENTRIES: usize = 100_000;
 
-/// The extended checks (spec §10) this core verifier does not run. A verdict
-/// lists them so an exit `0` is never read as "every check passed".
+/// The extended checks (spec §10) the core profile does not run.
 pub const NOT_CHECKED: &[&str] = &[
     "policy_revisions",
     "policy_citation",
@@ -40,6 +54,116 @@ pub const NOT_CHECKED: &[&str] = &[
     "org_pinned_checkpoint",
     "computations",
 ];
+
+/// Inherent limits of any offline bundle verification. Always listed in
+/// `verdict.not_checked` regardless of profile or trust inputs.
+pub const INHERENT_NOT_CHECKED: &[&str] =
+    &["hub_ledger_live_comparison", "omission_after_checkpoint", "wall_clock_time", "sql_reexecution"];
+
+const NO_ANCHOR_BASIS_EXTENDED: &str = "no external anchor: the bundle proves integrity and authorship as its class allows, \
+     not that it existed before any time";
+
+const REDACTED_COVERAGE_NOTE: &str = "covers unredacted ledger rows only: each redacted hash-only stub is the \
+     exporter's assertion that the row was private, and receipts, cross-links and separation of duties cannot be \
+     checked against a row whose payload is withheld";
+
+/// Verification conformance level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConformanceProfile {
+    /// Core conformance (`spec/evidence/SPEC.md` §1–§9).
+    #[default]
+    Core,
+    /// Core + open-schema extended checks (`spec/evidence/SPEC.md` §10).
+    Extended,
+}
+
+impl ConformanceProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Extended => "extended",
+        }
+    }
+
+    pub fn is_extended(self) -> bool {
+        matches!(self, Self::Extended)
+    }
+}
+
+/// A refusal reported by an [`EgressPolicy`] implementation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EgressRefusal {
+    /// Verdict refusal reason (`"forbidden_private_content"` or `"unlisted_payload_in_clear"`).
+    pub reason: &'static str,
+    /// Egress violation / withheld class.
+    pub class: &'static str,
+    /// Human-readable explanation.
+    pub detail: String,
+}
+
+/// Optional hub-specific egress allow-list and secret/private content backstop
+/// hook (Check 10).
+///
+/// `ua-verify` has no dependency on hub channel schemas or Unicode
+/// normalization tables; callers such as `ua-store` inject their policy via
+/// this trait. When `None` is supplied, `"egress_allow_list"` stays in
+/// `verdict.not_checked`.
+pub trait EgressPolicy {
+    /// Check one ledger row (`ledger/events.jsonl`) under bundle `class`.
+    /// Also called during `hub_cross_check` with `Class::Org` to test whether
+    /// an org-class bundle would stub an unredacted hub row.
+    fn check_ledger_row(&self, class: Class, event: &Event) -> Result<(), EgressRefusal>;
+
+    /// Check one parsed JSON value from `file`.
+    fn scan_json_value(&self, file: &str, value: &Value) -> Result<(), EgressRefusal>;
+
+    /// Check raw UTF-8 text from `file` (e.g. `anchor/commit` or unknown anchor files).
+    fn scan_text(&self, file: &str, text: &str) -> Result<(), EgressRefusal>;
+}
+
+/// Options controlling a verification run.
+#[derive(Clone, Copy)]
+pub struct VerifyOptions<'a> {
+    pub profile: ConformanceProfile,
+    pub egress_policy: Option<&'a dyn EgressPolicy>,
+    pub max_file_bytes: u64,
+    pub max_total_bytes: u64,
+}
+
+impl Default for VerifyOptions<'_> {
+    fn default() -> Self {
+        Self::core()
+    }
+}
+
+impl<'a> VerifyOptions<'a> {
+    /// Core profile with default byte limits and no egress policy.
+    pub fn core() -> Self {
+        Self {
+            profile: ConformanceProfile::Core,
+            egress_policy: None,
+            max_file_bytes: MAX_FILE_BYTES,
+            max_total_bytes: MAX_TOTAL_BYTES,
+        }
+    }
+
+    /// Extended profile with optional egress policy and default byte limits.
+    pub fn extended(egress_policy: Option<&'a dyn EgressPolicy>) -> Self {
+        Self {
+            profile: ConformanceProfile::Extended,
+            egress_policy,
+            max_file_bytes: MAX_FILE_BYTES,
+            max_total_bytes: MAX_TOTAL_BYTES,
+        }
+    }
+
+    /// Override per-file and total byte limits.
+    pub fn with_limits(mut self, max_file_bytes: u64, max_total_bytes: u64) -> Self {
+        self.max_file_bytes = max_file_bytes;
+        self.max_total_bytes = max_total_bytes;
+        self
+    }
+}
 
 /// A checkpoint key pinned out of band.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +205,23 @@ pub struct PinnedHub {
     pub hash: String,
 }
 
+/// A pinned prior `org` checkpoint head held out of band by the verifier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinnedOrg {
+    pub org_id: String,
+    pub global_head_hash: String,
+    pub org_row_count: i64,
+    pub org_chain_hash: String,
+}
+
+/// Out-of-band verified global hub chain rows used to cross-check an `org`
+/// bundle's `global_from_hash` and `global_head_hash`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubCrossCheck {
+    pub events: Vec<Event>,
+}
+
 /// Everything the verifier trusts. None of it comes from the bundle.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Trust {
@@ -89,6 +230,10 @@ pub struct Trust {
     pub keys: Vec<TrustKey>,
     pub revoked_key_ids: Vec<String>,
     pub pinned_hub: Option<PinnedHub>,
+    /// Optional out-of-band pinned `org` checkpoint head (extended profile).
+    pub pinned_org: Option<PinnedOrg>,
+    /// Optional verified global hub events for cross-checking an `org` bundle (extended profile).
+    pub hub_cross_check: Option<HubCrossCheck>,
     /// OpenSSH `ssh-ed25519 AAAA...` lines.
     pub git_anchor_keys: Vec<String>,
 }
@@ -114,6 +259,8 @@ impl Trust {
             keys: tf.keys,
             revoked_key_ids: tf.revoked_key_ids,
             pinned_hub: pins.into_iter().next_back().map(|(seq, hash)| PinnedHub { seq, hash }),
+            pinned_org: None,
+            hub_cross_check: None,
             git_anchor_keys: tf.git_anchor_keys,
         })
     }
@@ -132,7 +279,7 @@ impl Trust {
     }
 }
 
-/// A claim's status (spec §9.3).
+/// A claim's status (spec §9.3 + extended `hub-asserted`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
     #[serde(rename = "verified")]
@@ -143,6 +290,8 @@ pub enum Status {
     Unverified,
     #[serde(rename = "not-applicable")]
     NotApplicable,
+    #[serde(rename = "hub-asserted")]
+    HubAsserted,
     #[serde(rename = "partial")]
     Partial,
 }
@@ -155,10 +304,10 @@ pub struct Claim {
 }
 
 impl Claim {
-    fn new(status: Status, basis: impl Into<String>) -> Self {
+    pub(crate) fn new(status: Status, basis: impl Into<String>) -> Self {
         Self { status, basis: basis.into() }
     }
-    fn unchecked() -> Self {
+    pub(crate) fn unchecked() -> Self {
         Self::new(Status::Unverified, "not checked")
     }
 }
@@ -166,6 +315,7 @@ impl Claim {
 /// What a verified anchor established.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnchorDetail {
+    pub class: String,
     pub commit: String,
     #[serde(rename = "ref")]
     pub ref_name: String,
@@ -173,11 +323,69 @@ pub struct AnchorDetail {
     pub committer_tz: String,
     pub signer_key: String,
     pub key_pinned: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub same_key_as_checkpoint: Option<bool>,
 }
 
-/// The verdict (spec §9.3).
+/// Unhashed legacy prefix detail (count plus first/last sequence).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyPrefixReport {
+    pub count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seq: Option<i64>,
+}
+
+/// Redacted hash-only ledger rows detail (count plus sequence positions).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedactedEventsReport {
+    pub count: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seqs: Vec<i64>,
+}
+
+/// Summary of attested computation receipts and deterministic verdicts checked
+/// offline (`docs/attested-computations.md` §5).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputationsReport {
+    pub receipt_count: u64,
+    pub verified_count: u64,
+    pub failed_count: u64,
+    pub unattested_count: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mismatch_codes: BTreeMap<String, u64>,
+}
+
+/// Compute the dynamic `not_checked` list for a verification run. Always
+/// non-empty because every offline verification carries [`INHERENT_NOT_CHECKED`].
+pub fn compute_not_checked(
+    conformance: ConformanceProfile,
+    has_egress: bool,
+    class: Option<Class>,
+    trust: &Trust,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if conformance.is_extended() {
+        if !has_egress {
+            out.push("egress_allow_list".into());
+        }
+        if class != Some(Class::Hub) {
+            if trust.hub_cross_check.is_none() {
+                out.push("hub_cross_check".into());
+            }
+            if trust.pinned_org.is_none() {
+                out.push("org_pinned_checkpoint".into());
+            }
+        }
+    } else {
+        out.extend(NOT_CHECKED.iter().map(|s| (*s).to_string()));
+    }
+    out.extend(INHERENT_NOT_CHECKED.iter().map(|s| (*s).to_string()));
+    out
+}
+
+/// The verdict (spec §9.3 + optional extended claims).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Verdict {
     pub ok: bool,
@@ -189,7 +397,7 @@ pub struct Verdict {
     pub detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offending: Option<Value>,
-    /// Always `core`: this verifier runs the core checks only.
+    /// `"core"` or `"extended"`.
     pub conformance: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub class: Option<Class>,
@@ -202,11 +410,21 @@ pub struct Verdict {
     pub completeness: Claim,
     pub receipts: Claim,
     pub separation_of_duties: Claim,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<Claim>,
     pub anchor: Claim,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub anchor_detail: Option<AnchorDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computations: Option<Claim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computations_detail: Option<ComputationsReport>,
     pub unhashed_legacy_prefix: u64,
     pub redacted_events: u64,
+    #[serde(skip)]
+    pub unhashed_legacy_prefix_detail: LegacyPrefixReport,
+    #[serde(skip)]
+    pub redacted_events_detail: RedactedEventsReport,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub withheld: Option<Withheld>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -217,20 +435,28 @@ pub struct Verdict {
 }
 
 impl Verdict {
-    /// Record the bundle's class and organization, as the manifest states them.
-    fn scope(&mut self, class: Class, org: Option<String>) {
-        let rest = std::mem::replace(self, Verdict::base());
-        *self = Verdict { class: Some(class), org_id: org, ..rest };
+    fn scope(&mut self, class: Class, org: Option<String>, not_checked: Vec<String>) {
+        let rest = std::mem::replace(self, Verdict::base(ConformanceProfile::Core, false, &Trust::default()));
+        *self = Verdict { class: Some(class), org_id: org, not_checked, ..rest };
     }
 
-    fn base() -> Self {
+    pub(crate) fn set_refuse(&mut self, reason: &str, detail: impl Into<String>, offending: Option<Value>) {
+        self.ok = false;
+        self.exit_code = 1;
+        self.reason = Some(reason.to_string());
+        self.detail = Some(detail.into());
+        self.offending = offending;
+    }
+
+    fn base(conformance: ConformanceProfile, has_egress: bool, trust: &Trust) -> Self {
+        let extended = conformance.is_extended();
         Self {
             ok: false,
             exit_code: 2,
             reason: None,
             detail: None,
             offending: None,
-            conformance: "core".into(),
+            conformance: conformance.as_str().into(),
             class: None,
             org_id: None,
             bundle_digest: None,
@@ -238,14 +464,23 @@ impl Verdict {
             authorship: Claim::unchecked(),
             completeness: Claim::unchecked(),
             receipts: Claim::unchecked(),
-            separation_of_duties: Claim::unchecked(),
+            separation_of_duties: if extended {
+                Claim::new(Status::NotApplicable, "no separation-of-duties-governed approvals checked")
+            } else {
+                Claim::unchecked()
+            },
+            artifacts: extended.then(Claim::unchecked),
             anchor: Claim::unchecked(),
             anchor_detail: None,
+            computations: extended.then(Claim::unchecked),
+            computations_detail: None,
             unhashed_legacy_prefix: 0,
             redacted_events: 0,
+            unhashed_legacy_prefix_detail: LegacyPrefixReport::default(),
+            redacted_events_detail: RedactedEventsReport::default(),
             withheld: None,
             producer: None,
-            not_checked: NOT_CHECKED.iter().map(|s| s.to_string()).collect(),
+            not_checked: compute_not_checked(conformance, has_egress, None, trust),
             warnings: Vec::new(),
         }
     }
@@ -267,17 +502,29 @@ enum On {
 struct Stop {
     exit: u8,
     on: On,
+    also_integrity: bool,
     reason: String,
     detail: String,
     offending: Option<Value>,
 }
 
 fn refuse(on: On, reason: &str, detail: impl Into<String>, offending: Option<Value>) -> Stop {
-    Stop { exit: 1, on, reason: reason.into(), detail: detail.into(), offending }
+    Stop { exit: 1, on, also_integrity: false, reason: reason.into(), detail: detail.into(), offending }
+}
+
+fn refuse_both(on: On, reason: &str, detail: impl Into<String>, offending: Option<Value>) -> Stop {
+    Stop { exit: 1, on, also_integrity: true, reason: reason.into(), detail: detail.into(), offending }
 }
 
 fn cannot(reason: &str, detail: impl Into<String>, offending: Option<Value>) -> Stop {
-    Stop { exit: 2, on: On::Integrity, reason: reason.into(), detail: detail.into(), offending }
+    Stop {
+        exit: 2,
+        on: On::Integrity,
+        also_integrity: false,
+        reason: reason.into(),
+        detail: detail.into(),
+        offending,
+    }
 }
 
 fn integrity(reason: &str, detail: impl Into<String>, offending: Option<Value>) -> Stop {
@@ -290,21 +537,61 @@ fn anchor_stop(f: AnchorFailure, file: bool) -> Stop {
     match f {
         AnchorFailure::Refuse(r, d) => refuse(On::Anchor, r, d, offending),
         AnchorFailure::CannotVerify(r, d) => {
-            Stop { exit: 2, on: On::Anchor, reason: r.into(), detail: d, offending }
+            Stop { exit: 2, on: On::Anchor, also_integrity: false, reason: r.into(), detail: d, offending }
         }
     }
 }
 
 type Step<T> = Result<T, Stop>;
 
-/// Verify the bundle at `dir` against `trust`. Never panics on bundle input.
+/// Verify the bundle at `dir` against `trust` under the Core profile. Never panics on bundle input.
 pub fn verify_bundle(dir: &Path, trust: &Trust) -> Verdict {
     verify_bundle_with_limits(dir, trust, MAX_FILE_BYTES, MAX_TOTAL_BYTES)
 }
 
-/// [`verify_bundle`] with explicit read limits.
+/// [`verify_bundle`] with explicit read limits (Core profile).
 pub fn verify_bundle_with_limits(dir: &Path, trust: &Trust, max_file: u64, max_total: u64) -> Verdict {
-    checked_bundle(dir, trust, max_file, max_total).0
+    verify_bundle_with_options(dir, trust, &VerifyOptions::core().with_limits(max_file, max_total))
+}
+
+/// Verify the bundle at `dir` against `trust` with explicit [`VerifyOptions`]
+/// (Core or Extended profile, optional [`EgressPolicy`], and byte limits).
+pub fn verify_bundle_with_options(dir: &Path, trust: &Trust, opts: &VerifyOptions<'_>) -> Verdict {
+    checked_bundle_with_options(dir, trust, opts).0
+}
+
+/// Verify a `hub` bundle against `trust` and `opts`, returning its verified
+/// `ledger/events.jsonl` rows as [`HubCrossCheck`] for cross-checking an `org`
+/// bundle. Never reopens the bundle directory after verification.
+pub fn load_verified_hub_cross_check(
+    hub_bundle_dir: &Path,
+    trust: &Trust,
+    opts: &VerifyOptions<'_>,
+) -> Result<HubCrossCheck, Box<Verdict>> {
+    let hub_trust = Trust {
+        anchor: trust.anchor.clone(),
+        keys: trust.keys.clone(),
+        revoked_key_ids: trust.revoked_key_ids.clone(),
+        pinned_hub: trust.pinned_hub.clone(),
+        pinned_org: None,
+        hub_cross_check: None,
+        git_anchor_keys: trust.git_anchor_keys.clone(),
+    };
+    let (verdict, bundle) = checked_bundle_with_options(hub_bundle_dir, &hub_trust, opts);
+    if !verdict.ok {
+        return Err(Box::new(verdict));
+    }
+    if verdict.class != Some(Class::Hub) {
+        let mut bad = Verdict::base(opts.profile, opts.egress_policy.is_some(), &hub_trust);
+        bad.exit_code = 2;
+        bad.reason = Some("invalid_hub_bundle".into());
+        bad.detail = Some("hub cross-check bundle must be class \"hub\"".into());
+        return Err(Box::new(bad));
+    }
+    let Some(bundle) = bundle else {
+        return Err(Box::new(verdict));
+    };
+    Ok(HubCrossCheck { events: bundle.events })
 }
 
 /// Keep exactly the records whose hashes were checked. A supplemental check
@@ -321,7 +608,25 @@ pub(crate) fn checked_bundle(
     max_file: u64,
     max_total: u64,
 ) -> (Verdict, Option<CheckedBundle>) {
-    let mut run = Run { dir, trust, max_file, max_total, total: 0, v: Verdict::base(), deferred: None };
+    checked_bundle_with_options(dir, trust, &VerifyOptions::core().with_limits(max_file, max_total))
+}
+
+pub(crate) fn checked_bundle_with_options(
+    dir: &Path,
+    trust: &Trust,
+    opts: &VerifyOptions<'_>,
+) -> (Verdict, Option<CheckedBundle>) {
+    let mut run = Run {
+        dir,
+        trust,
+        profile: opts.profile,
+        egress: opts.egress_policy,
+        max_file: opts.max_file_bytes,
+        max_total: opts.max_total_bytes,
+        total: 0,
+        v: Verdict::base(opts.profile, opts.egress_policy.is_some(), trust),
+        deferred: None,
+    };
     match run.go() {
         Ok(bundle) => {
             if let Some(d) = run.deferred.take() {
@@ -332,13 +637,21 @@ pub(crate) fn checked_bundle(
                 (run.v, Some(bundle))
             }
         }
-        Err(stop) => (run.finish(stop), None),
+        Err(stop) => {
+            if run.v.exit_code == 1 && run.v.reason.is_some() && stop.reason.is_empty() {
+                (run.v, None)
+            } else {
+                (run.finish(stop), None)
+            }
+        }
     }
 }
 
 struct Run<'a> {
     dir: &'a Path,
     trust: &'a Trust,
+    profile: ConformanceProfile,
+    egress: Option<&'a dyn EgressPolicy>,
     max_file: u64,
     max_total: u64,
     total: u64,
@@ -355,10 +668,28 @@ enum ReadErr {
     Io(String),
 }
 
+fn already_refused() -> Stop {
+    Stop {
+        exit: 1,
+        on: On::Integrity,
+        also_integrity: false,
+        reason: String::new(),
+        detail: String::new(),
+        offending: None,
+    }
+}
+
 impl Run<'_> {
+    fn is_extended(&self) -> bool {
+        self.profile.is_extended()
+    }
+
     fn finish(mut self, stop: Stop) -> Verdict {
         if stop.exit == 1 {
             let c = Claim::new(Status::Refused, stop.detail.clone());
+            if stop.also_integrity && self.is_extended() {
+                self.v.integrity = c.clone();
+            }
             match stop.on {
                 On::Integrity => self.v.integrity = c,
                 On::Authorship => self.v.authorship = c,
@@ -474,7 +805,8 @@ impl Run<'_> {
         let manifest: Manifest = parse_strict(&manifest_bytes).map_err(|e| {
             integrity("invalid_manifest", format!("invalid manifest.json: {e}"), file("manifest.json"))
         })?;
-        self.v.scope(manifest.class, manifest.org_id.clone());
+        let nc = compute_not_checked(self.profile, self.egress.is_some(), Some(manifest.class), self.trust);
+        self.v.scope(manifest.class, manifest.org_id.clone(), nc);
 
         // Step 3: a format or content mode this verifier does not know.
         let known_format =
@@ -500,7 +832,8 @@ impl Run<'_> {
         let mut anchor_unknown: Option<Stop> = None;
         let anchor: Option<GitCommitAnchor> = match &manifest.anchor {
             None => {
-                self.v.anchor = Claim::new(Status::NotApplicable, "no external anchor");
+                let basis = if self.is_extended() { NO_ANCHOR_BASIS_EXTENDED } else { "no external anchor" };
+                self.v.anchor = Claim::new(Status::NotApplicable, basis);
                 None
             }
             Some(a) => match parse_manifest_anchor(a) {
@@ -521,7 +854,9 @@ impl Run<'_> {
                 continue;
             }
             if anchor_unknown.is_some() && !rel.starts_with("approvals/") {
-                self.v.warnings.push(format!("file {rel:?} belongs to an anchor this verifier cannot check"));
+                self.v.warnings.push(format!(
+                    "file {rel:?} is digest-checked but not read: it belongs to an anchor this verifier cannot check"
+                ));
                 continue;
             }
             return Err(integrity(
@@ -595,7 +930,7 @@ impl Run<'_> {
             self.check_anchor(a, &files[ANCHOR_COMMIT_FILE], &cp_digest, &key_id)?;
         }
 
-        // Step 10: parse the remaining files and check their counts.
+        // Parse remaining hashed files.
         let events: Vec<Event> = parse_jsonl_strict(&files["ledger/events.jsonl"]).map_err(|e| {
             integrity(
                 "invalid_event_json",
@@ -612,6 +947,9 @@ impl Run<'_> {
             )
         })?;
         count("policy_revisions", manifest.counts.policy_revisions, revisions.len())?;
+        if self.is_extended() && verify_policy_revisions(&mut self.v, &revisions).is_err() {
+            return Err(already_refused());
+        }
         let artifacts: Vec<ArtifactEntry> = parse_strict(&files["artifacts/index.json"]).map_err(|e| {
             integrity(
                 "invalid_artifacts_index",
@@ -628,42 +966,48 @@ impl Run<'_> {
             )
         })?;
         count("evidence_rows", manifest.counts.evidence_rows, rows.len())?;
-        if manifest.format == BUNDLE_FORMAT_V3 {
-            let expected = manifest.counts.computation_definitions.ok_or_else(|| {
-                integrity(
-                    "count_mismatch",
-                    "v3 manifest is missing counts.computation_definitions",
-                    Some(json!({ "field": "counts.computation_definitions" })),
-                )
-            })?;
-            let defs: Vec<ComputationDefinition> = parse_strict(&files[COMPUTATION_DEFINITIONS_FILE])
-                .map_err(|e| {
+
+        // Core profile checks v3 computations/definitions.json shape and count
+        // here; Extended profile runs full Check 10b (`verify_computations`).
+        if !self.is_extended() {
+            if manifest.format == BUNDLE_FORMAT_V3 {
+                let expected = manifest.counts.computation_definitions.ok_or_else(|| {
                     integrity(
-                        "invalid_computation_definitions",
-                        format!("invalid {COMPUTATION_DEFINITIONS_FILE}: {e}"),
-                        file(COMPUTATION_DEFINITIONS_FILE),
+                        "count_mismatch",
+                        "v3 manifest is missing counts.computation_definitions",
+                        Some(json!({ "field": "counts.computation_definitions" })),
                     )
                 })?;
-            count("computation_definitions", expected, defs.len())?;
-            for d in &defs {
-                if d.unavailable_reason.is_some() && d.published_by_pair.is_some() {
-                    return Err(integrity(
-                        "invalid_computation_definitions",
-                        format!(
-                            "invalid {COMPUTATION_DEFINITIONS_FILE}: unavailable definition for metric {:?} must omit published_by_pair",
-                            d.metric
-                        ),
-                        file(COMPUTATION_DEFINITIONS_FILE),
-                    ));
+                let defs: Vec<ComputationDefinition> = parse_strict(&files[COMPUTATION_DEFINITIONS_FILE])
+                    .map_err(|e| {
+                        integrity(
+                            "invalid_computation_definitions",
+                            format!("invalid {COMPUTATION_DEFINITIONS_FILE}: {e}"),
+                            file(COMPUTATION_DEFINITIONS_FILE),
+                        )
+                    })?;
+                count("computation_definitions", expected, defs.len())?;
+                for d in &defs {
+                    if d.unavailable_reason.is_some() && d.published_by_pair.is_some() {
+                        return Err(integrity(
+                            "invalid_computation_definitions",
+                            format!(
+                                "invalid {COMPUTATION_DEFINITIONS_FILE}: unavailable definition for metric {:?} must omit published_by_pair",
+                                d.metric
+                            ),
+                            file(COMPUTATION_DEFINITIONS_FILE),
+                        ));
+                    }
                 }
+            } else if manifest.counts.computation_definitions.is_some() {
+                return Err(integrity(
+                    "count_mismatch",
+                    "manifest counts.computation_definitions is only valid in ua.evidence.bundle.v3",
+                    Some(json!({ "field": "counts.computation_definitions" })),
+                ));
             }
-        } else if manifest.counts.computation_definitions.is_some() {
-            return Err(integrity(
-                "count_mismatch",
-                "manifest counts.computation_definitions is only valid in ua.evidence.bundle.v3",
-                Some(json!({ "field": "counts.computation_definitions" })),
-            ));
         }
+
         let withheld: Withheld = parse_strict(&files["withheld.json"]).map_err(|e| {
             integrity("invalid_withheld", format!("invalid withheld.json: {e}"), file("withheld.json"))
         })?;
@@ -678,6 +1022,19 @@ impl Run<'_> {
         self.v.withheld = Some(withheld.clone());
         let receipts = load_receipts(&files)?;
         count("approvals", manifest.counts.approvals, receipts.len())?;
+
+        // Check 10 (optional EgressPolicy hook): allow-list + secret backstop
+        // over ledger rows and every other listed file.
+        if let Some(egress) = self.egress {
+            self.check_egress(
+                egress,
+                &manifest,
+                &events,
+                &files,
+                anchor.is_some(),
+                anchor_unknown.is_some(),
+            )?;
+        }
 
         // Step 11: rows.
         let payload_verified = self.check_rows(&manifest, &events, &withheld)?;
@@ -700,25 +1057,153 @@ impl Run<'_> {
             ));
         }
 
+        // Extended: policy timeline, genesis-completeness check, and evidence/rows.jsonl rebuild.
+        let extended_timeline = if self.is_extended() {
+            let timeline = PolicyTimeline::build(&events, &revisions);
+            let policy_absence_provable =
+                bundle_complete_from_genesis(manifest.class, &events, self.v.unhashed_legacy_prefix);
+            if policy_absence_provable {
+                let with_event: BTreeSet<i64> =
+                    config_policy_events(&events).into_iter().map(|(_, r, _)| r).collect();
+                if let Some(p) =
+                    revisions.iter().find(|p| p.kind == "policy" && !with_event.contains(&p.revision))
+                {
+                    return Err(integrity(
+                        "policy_revision_unbound",
+                        format!(
+                            "policy/revisions.json lists policy revision {} with no agent.config.revision event, in a bundle \
+                             that holds every event since genesis",
+                            p.revision
+                        ),
+                        Some(json!({ "kind": "policy", "revision": p.revision })),
+                    ));
+                }
+            }
+            if verify_evidence_rows(&mut self.v, manifest.class, &events, &timeline, &rows).is_err() {
+                return Err(already_refused());
+            }
+            Some((timeline, policy_absence_provable))
+        } else {
+            None
+        };
+
         // Step 13: sequence basis and chain.
         match manifest.class {
-            Class::Hub => self.check_hub_chain(&cp_file.checkpoint, &events)?,
-            Class::Org => self.check_org_chain(&cp_file.checkpoint, &events)?,
+            Class::Hub => {
+                self.check_hub_chain(&cp_file.checkpoint, &events)?;
+                let basis = if self.is_extended() {
+                    integrity_basis_extended(
+                        "global chain continuity verified",
+                        payload_verified,
+                        self.v.redacted_events,
+                    )
+                } else {
+                    format!(
+                        "{payload_verified} row(s) recomputed under their hash_v; {} redacted stub(s) chain-linked only",
+                        self.v.redacted_events
+                    )
+                };
+                self.v.integrity = Claim::new(Status::Verified, basis);
+            }
+            Class::Org => {
+                if self.is_extended() {
+                    let mut ext_deferred: DeferredFinding = None;
+                    if verify_org_chain_extended(
+                        &mut self.v,
+                        &cp_file.checkpoint,
+                        &events,
+                        payload_verified,
+                        self.trust,
+                        self.egress,
+                        &mut ext_deferred,
+                    )
+                    .is_err()
+                    {
+                        return Err(already_refused());
+                    }
+                    if let Some((r, d, o)) = ext_deferred {
+                        self.defer(cannot(r, d, o));
+                    }
+                } else {
+                    self.check_org_chain(&cp_file.checkpoint, &events)?;
+                    let basis = format!(
+                        "{payload_verified} row(s) recomputed under their hash_v; {} redacted stub(s) chain-linked only",
+                        self.v.redacted_events
+                    );
+                    self.v.integrity = Claim::new(Status::Verified, basis);
+                }
+            }
         }
-        let basis = format!(
-            "{payload_verified} row(s) recomputed under their hash_v; {} redacted stub(s) chain-linked only",
-            self.v.redacted_events
-        );
-        self.v.integrity = Claim::new(Status::Verified, basis);
 
-        // Steps 14-16: receipts, cross-links, separation of duties.
-        self.check_receipts(&manifest, &events, &receipts, &withheld)?;
+        // Steps 14-16 (+ extended Checks 9 & 10b): receipts, cross-links,
+        // separation of duties, artifact traces, and attested computations.
+        if let Some((timeline, policy_absence_provable)) = extended_timeline {
+            let pairs_in_receipts = matches!(manifest.format.as_str(), BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3);
+            if verify_receipts_and_cross_links_extended(
+                &mut self.v,
+                manifest.class,
+                manifest.org_id.as_deref(),
+                pairs_in_receipts,
+                &events,
+                &receipts,
+                &revisions,
+                &timeline,
+                &artifacts,
+                &withheld,
+                policy_absence_provable,
+            )
+            .is_err()
+            {
+                return Err(already_refused());
+            }
+            if verify_artifact_traces(
+                &mut self.v,
+                manifest.class,
+                manifest.org_id.as_deref(),
+                &events,
+                &artifacts,
+                &timeline,
+                &receipts,
+                &revisions,
+                &withheld,
+                policy_absence_provable,
+            )
+            .is_err()
+            {
+                return Err(already_refused());
+            }
+            if verify_computations(&mut self.v, &manifest, &files, &events).is_err() {
+                return Err(already_refused());
+            }
+        } else {
+            self.check_receipts(&manifest, &events, &receipts, &withheld)?;
+        }
 
         if self.v.redacted_events > 0 {
-            for c in [&mut self.v.completeness, &mut self.v.receipts, &mut self.v.separation_of_duties] {
-                if matches!(c.status, Status::Verified | Status::NotApplicable) {
-                    c.status = Status::Partial;
-                    c.basis.push_str("; redacted stubs could hide rows this claim is about");
+            if self.is_extended() {
+                let n = self.v.redacted_events;
+                self.v.warnings.push(format!(
+                    "{n} redacted hash-only stub(s): approval receipts, releases, cross-links and separation of duties \
+                     {REDACTED_COVERAGE_NOTE}"
+                ));
+                for c in [&mut self.v.completeness, &mut self.v.receipts, &mut self.v.separation_of_duties] {
+                    if matches!(c.status, Status::Verified | Status::NotApplicable) {
+                        c.status = Status::Partial;
+                    }
+                    c.basis = format!("{}; {n} stub(s) in the bundle: {REDACTED_COVERAGE_NOTE}", c.basis);
+                }
+                for c in [&mut self.v.artifacts, &mut self.v.computations].into_iter().flatten() {
+                    if matches!(c.status, Status::Verified | Status::NotApplicable) {
+                        c.status = Status::Partial;
+                    }
+                    c.basis = format!("{}; {n} stub(s) in the bundle: {REDACTED_COVERAGE_NOTE}", c.basis);
+                }
+            } else {
+                for c in [&mut self.v.completeness, &mut self.v.receipts, &mut self.v.separation_of_duties] {
+                    if matches!(c.status, Status::Verified | Status::NotApplicable) {
+                        c.status = Status::Partial;
+                        c.basis.push_str("; redacted stubs could hide rows this claim is about");
+                    }
                 }
             }
         }
@@ -726,6 +1211,99 @@ impl Run<'_> {
             self.deferred = Some(stop);
         }
         Ok(CheckedBundle { manifest, artifacts, events })
+    }
+
+    fn check_egress(
+        &self,
+        egress: &dyn EgressPolicy,
+        manifest: &Manifest,
+        events: &[Event],
+        files: &BTreeMap<String, Vec<u8>>,
+        has_known_anchor: bool,
+        has_unknown_anchor: bool,
+    ) -> Step<()> {
+        for ev in events {
+            if let Err(r) = egress.check_ledger_row(manifest.class, ev) {
+                return Err(integrity(
+                    r.reason,
+                    format!("ledger event in clear must be a hash-only stub ({}): {}", r.class, r.detail),
+                    Some(json!({
+                        "file": "ledger/events.jsonl",
+                        "seq": ev.seq,
+                        "org_seq": ev.org_seq,
+                        "class": r.class
+                    })),
+                ));
+            }
+        }
+        for (rel, bytes) in files {
+            if rel == "ledger/events.jsonl"
+                || rel == "withheld.json"
+                || (rel == ANCHOR_COMMIT_FILE && has_known_anchor)
+            {
+                continue;
+            }
+            if has_unknown_anchor && !is_bundle_file(rel, &manifest.format) {
+                if let Ok(text) = std::str::from_utf8(bytes)
+                    && let Err(r) = egress.scan_text(rel, text)
+                {
+                    return Err(integrity(
+                        "forbidden_private_content",
+                        format!("{rel} contains forbidden content ({}): {}", r.class, r.detail),
+                        Some(json!({ "file": rel, "class": r.class })),
+                    ));
+                }
+                continue;
+            }
+            let values: Vec<Value> = if rel.ends_with(".jsonl") {
+                match std::str::from_utf8(bytes) {
+                    Ok(text) => {
+                        let mut vals = Vec::new();
+                        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                            match parse_strict_json(line) {
+                                Ok(v) => vals.push(v),
+                                Err(e) => {
+                                    return Err(integrity(
+                                        "invalid_bundle_json",
+                                        format!("{rel} line is not strict JSON: {e}"),
+                                        file(rel),
+                                    ));
+                                }
+                            }
+                        }
+                        vals
+                    }
+                    Err(_) => Vec::new(),
+                }
+            } else {
+                match parse_strict_json_bytes(bytes) {
+                    Ok(v) => vec![v],
+                    Err(e) => {
+                        let reason = if rel == COMPUTATION_DEFINITIONS_FILE {
+                            "invalid_computation_definitions"
+                        } else {
+                            "invalid_bundle_json"
+                        };
+                        return Err(integrity(reason, format!("{rel} is not strict JSON: {e}"), file(rel)));
+                    }
+                }
+            };
+            for (idx, val) in values.iter().enumerate() {
+                if let Err(r) = egress.scan_json_value(rel, val) {
+                    return Err(integrity(
+                        "forbidden_private_content",
+                        format!(
+                            "{rel} record {} contains forbidden content ({}): {}",
+                            idx + 1,
+                            r.class,
+                            r.detail
+                        ),
+                        Some(json!({ "file": rel, "line": idx + 1, "class": r.class })),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Step 3's gate: the rules that do not depend on the unknown field. Any
@@ -757,7 +1335,7 @@ impl Run<'_> {
         let cp_file: CheckpointFile = parse_strict(cp_bytes).map_err(invalid_checkpoint)?;
         let cp_digest = check_checkpoint(&cp_file, manifest)?;
         self.signatures(&cp_file.checkpoint.key_id, Some((&cp_file, &cp_digest)), &manifest_digest)?;
-        Ok(())
+        check_pins_against_checkpoint(&cp_file.checkpoint, self.trust)
     }
 
     fn read_listed(&mut self, manifest: &Manifest) -> Step<BTreeMap<String, Vec<u8>>> {
@@ -899,7 +1477,8 @@ impl Run<'_> {
         cp_digest: &str,
         key_id: &str,
     ) -> Step<()> {
-        let checked = check_git_anchor(a, commit, cp_digest).map_err(|f| anchor_stop(f, true))?;
+        let checked = check_git_anchor_with_egress(a, commit, cp_digest, self.egress)
+            .map_err(|f| anchor_stop(f, true))?;
         let mut pinned = Vec::new();
         for line in &self.trust.git_anchor_keys {
             pinned.push(parse_ssh_ed25519_public_key(line).map_err(|e| {
@@ -910,6 +1489,7 @@ impl Run<'_> {
         let key_pinned = pinned.contains(&checked.signer_key);
         let same = self.trust.checkpoint_key(key_id).map(|k| k == checked.signer_key);
         self.v.anchor_detail = Some(AnchorDetail {
+            class: a.class.clone(),
             commit: a.commit.clone(),
             ref_name: a.ref_name.clone(),
             anchored_at: checked.anchored_at.clone(),
@@ -939,15 +1519,22 @@ impl Run<'_> {
             ));
         } else {
             let mut basis = format!(
-                "commit {} is signed by pinned key {fingerprint} and names this checkpoint's digest; \
-                 anchored_at {} is the time the signer asserted, not independent evidence",
-                a.commit, checked.anchored_at
+                "commit {} on ref {:?} (recorded by the exporter, not checked offline) is signed by pinned git \
+                 anchor key {fingerprint} and names this checkpoint's digest; anchored_at {} is the time the anchor \
+                 signer asserted in the committer line, not independent evidence that the bundle existed before \
+                 it (that needs the commit to have been published where third parties observed it)",
+                a.commit, a.ref_name, checked.anchored_at
             );
             if same == Some(true) {
                 basis.push_str(
-                    "; the anchor key is the checkpoint key, so the anchor adds nothing beyond authorship",
+                    "; the git anchor key is the checkpoint signing key, so the anchor adds nothing beyond \
+                     authorship",
                 );
-                self.v.warnings.push("the git anchor key is the checkpoint signing key".into());
+                self.v.warnings.push(
+                    "the git anchor key is the checkpoint signing key: one key compromise forges both the \
+                     checkpoint and its anchor; use a distinct anchor key"
+                        .into(),
+                );
             }
             self.v.anchor = Claim::new(Status::Verified, basis);
         }
@@ -959,19 +1546,19 @@ impl Run<'_> {
     fn check_rows(&mut self, manifest: &Manifest, events: &[Event], withheld: &Withheld) -> Step<u64> {
         let mut seen_hashed = false;
         let mut seen_v2 = false;
-        let mut legacy = 0u64;
-        let mut redacted = 0u64;
+        let mut legacy = LegacyPrefixReport::default();
+        let mut redacted = RedactedEventsReport::default();
         let mut stub_classes: BTreeMap<String, u64> = BTreeMap::new();
         let mut verified = 0u64;
         for ev in events {
+            let pos = ev.pos();
             let at = Some(json!({ "seq": ev.seq, "org_seq": ev.org_seq }));
             if ev.redacted {
                 let cross_org_ok =
                     manifest.class == Class::Org && manifest.org_id.as_deref() == Some(DEFAULT_ORG);
-                let class_ok = ev
-                    .redacted_class
-                    .as_deref()
-                    .is_some_and(|c| STUB_CLASSES.contains(&c) && (c != "cross_org_events" || cross_org_ok));
+                let class_ok = ev.redacted_class.as_deref().is_some_and(|c| {
+                    STUB_CLASSES.contains(&c) && (c != CLASS_CROSS_ORG_EVENTS || cross_org_ok)
+                });
                 let stripped = ev.channel == REDACTED_CHANNEL
                     && ev.payload.is_empty()
                     && ev.originator.is_none()
@@ -981,11 +1568,14 @@ impl Run<'_> {
                 if !class_ok || !stripped {
                     return Err(integrity(
                         "invalid_redacted_event",
-                        format!("redacted row at {:?} is not a well-formed stub", ev.pos()),
+                        format!("redacted row at {pos:?} is not a well-formed stub"),
                         at,
                     ));
                 }
-                redacted += 1;
+                redacted.count += 1;
+                if let Some(p) = pos {
+                    redacted.seqs.push(p);
+                }
                 if let Some(c) = &ev.redacted_class {
                     *stub_classes.entry(c.clone()).or_insert(0) += 1;
                 }
@@ -1000,11 +1590,15 @@ impl Run<'_> {
                 if seen_hashed {
                     return Err(integrity(
                         "unhashed_row_after_hashed",
-                        format!("unhashed row at {:?} after hashed rows", ev.pos()),
+                        format!("unhashed row at {pos:?} after hashed rows"),
                         at,
                     ));
                 }
-                legacy += 1;
+                legacy.count += 1;
+                if legacy.first_seq.is_none() {
+                    legacy.first_seq = pos;
+                }
+                legacy.last_seq = pos;
                 continue;
             };
             seen_hashed = true;
@@ -1013,7 +1607,7 @@ impl Run<'_> {
                 1 if seen_v2 => {
                     return Err(integrity(
                         "hash_v_downgrade",
-                        format!("row at {:?} uses hash_v 1 after a hash_v 2 row", ev.pos()),
+                        format!("row at {pos:?} uses hash_v 1 after a hash_v 2 row"),
                         at,
                     ));
                 }
@@ -1050,14 +1644,14 @@ impl Run<'_> {
             if !expected.eq_ignore_ascii_case(eh) {
                 return Err(integrity(
                     "row_hash_mismatch",
-                    format!("entry_hash mismatch at {:?} under hash_v {}", ev.pos(), ev.hash_v),
+                    format!("entry_hash mismatch at {pos:?} under hash_v {}", ev.hash_v),
                     at,
                 ));
             }
             verified += 1;
         }
-        count("unhashed_legacy_prefix", manifest.counts.unhashed_legacy_prefix, legacy as usize)?;
-        count("redacted_events", manifest.counts.redacted_events, redacted as usize)?;
+        count("unhashed_legacy_prefix", manifest.counts.unhashed_legacy_prefix, legacy.count as usize)?;
+        count("redacted_events", manifest.counts.redacted_events, redacted.count as usize)?;
         for (class, n) in &stub_classes {
             if withheld.classes.get(class).copied().unwrap_or(0) < *n {
                 return Err(integrity(
@@ -1067,8 +1661,10 @@ impl Run<'_> {
                 ));
             }
         }
-        self.v.unhashed_legacy_prefix = legacy;
-        self.v.redacted_events = redacted;
+        self.v.unhashed_legacy_prefix = legacy.count;
+        self.v.redacted_events = redacted.count;
+        self.v.unhashed_legacy_prefix_detail = legacy;
+        self.v.redacted_events_detail = redacted;
         Ok(verified)
     }
 
@@ -1076,7 +1672,7 @@ impl Run<'_> {
         let cp_seq = cp.seq.unwrap_or_default();
         let cp_hash = cp.hash.as_deref().unwrap_or_default();
         if events.is_empty() {
-            return Err(refuse(
+            return Err(refuse_both(
                 On::Completeness,
                 "checkpoint_head_mismatch",
                 format!("hub checkpoint names seq {cp_seq} but the bundle has no rows"),
@@ -1101,7 +1697,7 @@ impl Run<'_> {
                 ));
             }
             if !seen.insert(seq) {
-                return Err(refuse(
+                return Err(refuse_both(
                     On::Completeness,
                     "sequence_duplicate",
                     format!("duplicate seq {seq}"),
@@ -1111,7 +1707,7 @@ impl Run<'_> {
             if let Some(&prev) = seqs.last()
                 && seq < prev
             {
-                return Err(refuse(
+                return Err(refuse_both(
                     On::Completeness,
                     "sequence_out_of_order",
                     format!("seq {seq} after {prev}"),
@@ -1124,7 +1720,7 @@ impl Run<'_> {
             let (prev, ev) = (&events[i - 1], &events[i]);
             let (ps, s) = (seqs[i - 1], seqs[i]);
             if s != ps + 1 {
-                return Err(refuse(
+                return Err(refuse_both(
                     On::Completeness,
                     "sequence_gap",
                     format!("missing seq {} between {ps} and {s}", ps + 1),
@@ -1160,7 +1756,7 @@ impl Run<'_> {
         let last_seq = *seqs.last().expect("non-empty");
         if last_seq != cp_seq || !last.entry_hash.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(cp_hash))
         {
-            return Err(refuse(
+            return Err(refuse_both(
                 On::Completeness,
                 "checkpoint_head_mismatch",
                 format!("the last row (seq {last_seq}) is not the checkpoint head (seq {cp_seq})"),
@@ -1225,7 +1821,8 @@ impl Run<'_> {
             }
             if p.seq == first_seq - 1 {
                 if !first.prev_hash.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(&p.hash)) {
-                    return Err(integrity(
+                    return Err(refuse_both(
+                        On::Completeness,
                         "chain_broken",
                         format!("the first row does not chain from pinned seq {}", p.seq),
                         Some(json!({ "seq": first_seq, "pinned_seq": p.seq })),
@@ -1325,8 +1922,6 @@ impl Run<'_> {
             }
         }
         if !from.eq_ignore_ascii_case(GENESIS) {
-            // Incremental org bundle: the fold needs the pinned previous
-            // checkpoint, which the core verifier does not take.
             if let Some(&l) = seqs.last()
                 && l != want_count
             {
@@ -1398,7 +1993,6 @@ impl Run<'_> {
     ) -> Step<()> {
         let class = manifest.class;
         let v2 = matches!(manifest.format.as_str(), BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3);
-        // The approval history over hash-verified rows.
         let mut payloads: HashMap<usize, Value> = HashMap::new();
         let mut resolved: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
         let mut requested: BTreeMap<i64, usize> = BTreeMap::new();
@@ -1406,8 +2000,6 @@ impl Run<'_> {
             if !ev.hash_verified() || !ev.channel.starts_with("agent.approval.") {
                 continue;
             }
-            // An unreadable approval row would otherwise drop out of the
-            // history and take its receipt obligation with it (spec §8.3).
             let Ok(p) = parse_strict_json(&ev.payload) else {
                 return Err(integrity(
                     "invalid_approval_payload",
@@ -1620,7 +2212,6 @@ impl Run<'_> {
                 })),
             ));
         }
-        // Step 15: every resolution in clear has a receipt.
         for (raw, idx) in &latest {
             if !matched.contains(raw) {
                 let ev = &events[*idx];
@@ -1632,7 +2223,6 @@ impl Run<'_> {
                 ));
             }
         }
-        // Step 16: no approve resolved by its requester, over every approve.
         let mut approves = 0usize;
         for (raw, idxs) in &resolved {
             let r = receipt_for.get(raw).copied();
@@ -1832,6 +2422,87 @@ impl Run<'_> {
     }
 }
 
+fn check_pins_against_checkpoint(cp: &Checkpoint, trust: &Trust) -> Step<()> {
+    match cp.class {
+        Class::Hub => {
+            let (Some(pin), Some(seq), Some(hash)) = (&trust.pinned_hub, cp.seq, cp.hash.as_deref()) else {
+                return Ok(());
+            };
+            if pin.seq > seq {
+                return Err(refuse(
+                    On::Completeness,
+                    "shortened_range",
+                    format!("hub bundle ends at seq {seq}, before pinned checkpoint seq {}", pin.seq),
+                    Some(json!({ "pinned_seq": pin.seq, "checkpoint_seq": seq })),
+                ));
+            }
+            if pin.seq == seq && !pin.hash.eq_ignore_ascii_case(hash) {
+                return Err(refuse(
+                    On::Completeness,
+                    "pinned_checkpoint_mismatch",
+                    format!(
+                        "checkpoint hash at pinned seq {} does not match pinned checkpoint hash",
+                        pin.seq
+                    ),
+                    seq_at(pin.seq),
+                ));
+            }
+        }
+        Class::Org => {
+            let Some(pin) = &trust.pinned_org else {
+                return Ok(());
+            };
+            let (Some(org), Some(from), Some(count), Some(chain)) = (
+                cp.org_id.as_deref(),
+                cp.global_from_hash.as_deref(),
+                cp.org_row_count,
+                cp.org_chain_hash.as_deref(),
+            ) else {
+                return Ok(());
+            };
+            if pin.org_id != org {
+                return Err(refuse(
+                    On::Completeness,
+                    "pinned_org_mismatch",
+                    format!("pinned org checkpoint is for {:?}, bundle is for {org:?}", pin.org_id),
+                    Some(json!({ "expected_org_id": pin.org_id, "found_org_id": org })),
+                ));
+            }
+            if pin.org_row_count > count {
+                return Err(refuse(
+                    On::Completeness,
+                    "shortened_range",
+                    format!("org checkpoint org_row_count {count} is less than pinned {}", pin.org_row_count),
+                    Some(json!({ "pinned_org_row_count": pin.org_row_count, "org_row_count": count })),
+                ));
+            }
+            if !pin.global_head_hash.eq_ignore_ascii_case(from) {
+                return Err(refuse(
+                    On::Completeness,
+                    "org_window_gap",
+                    format!(
+                        "org checkpoint global_from_hash {from:?} does not match pinned global_head_hash {:?}",
+                        pin.global_head_hash
+                    ),
+                    Some(json!({ "expected": pin.global_head_hash, "found": from })),
+                ));
+            }
+            let pinned_chain = if count == 0 { empty_org_chain_hash() } else { pin.org_chain_hash.clone() };
+            if pin.org_row_count == count && !pinned_chain.eq_ignore_ascii_case(chain) {
+                return Err(refuse(
+                    On::Completeness,
+                    "org_chain_hash_mismatch",
+                    format!(
+                        "org checkpoint org_chain_hash {chain} disagrees with pinned {pinned_chain} at the same count"
+                    ),
+                    Some(json!({ "expected": pinned_chain, "found": chain })),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn file(rel: &str) -> Option<Value> {
     Some(json!({ "file": rel }))
 }
@@ -2027,21 +2698,6 @@ pub fn verify_ed25519(public_key_hex: &str, digest_hex: &str, signature_hex: &st
         .map_err(|e| format!("signature does not verify: {e}"))
 }
 
-fn labels_equal(a: &str, b: &str) -> bool {
-    a.trim().eq_ignore_ascii_case(b.trim())
-}
-
-fn normalize_decision(raw: &str) -> String {
-    match raw.trim() {
-        "approve" | "approved" => "approved",
-        "deny" | "denied" => "denied",
-        "revoke" | "revoked" => "revoked",
-        other => other,
-    }
-    .to_string()
-}
-
-/// The approval a requested event names, and by which key.
 fn requested_id(p: &Value) -> Option<(i64, &'static str)> {
     if let Some(a) = p.get("approval_id").and_then(Value::as_i64) {
         return Some((a, "approval_id"));
@@ -2056,8 +2712,6 @@ fn requested_id(p: &Value) -> Option<(i64, &'static str)> {
     raw.parse().ok().map(|a| (a, "ref_id"))
 }
 
-/// `resolver_is_requester` as the receipt decides it, or `None` when neither
-/// the pairs nor clear labels can.
 fn resolver_is_requester(r: &Receipt) -> Option<bool> {
     if let (Some(a), Some(b)) = (&r.requester_pair, &r.resolver_pair) {
         return Some(a == b);

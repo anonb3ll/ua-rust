@@ -23,6 +23,60 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+/// SHA-256 of an empty byte slice, used as the `org_chain_hash` when an
+/// organization has zero rows from genesis.
+pub fn empty_org_chain_hash() -> String {
+    sha256_hex(b"")
+}
+
+/// Hub-internal canonical JSON text (compact, object keys sorted by UTF-8
+/// bytes, scalars formatted via `serde_json` without refusing floats). Matches
+/// `ua_core::canonical::to_string` so policy `document_sha256` recomputes
+/// identically even when a policy document holds numeric floats.
+pub fn to_hub_canonical_string(v: &Value) -> String {
+    let mut out = String::new();
+    write_hub_canonical(&mut out, v);
+    out
+}
+
+fn write_hub_canonical(out: &mut String, v: &Value) {
+    match v {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+            out.push('{');
+            for (i, (k, val)) in entries.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".into()));
+                out.push(':');
+                write_hub_canonical(out, val);
+            }
+            out.push('}');
+        }
+        Value::Array(arr) => {
+            out.push('[');
+            for (i, elem) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_hub_canonical(out, elem);
+            }
+            out.push(']');
+        }
+        other => out.push_str(&serde_json::to_string(other).unwrap_or_else(|_| "null".into())),
+    }
+}
+
+/// Safe identifier/label characters for metadata-only evidence rows.
+pub fn is_safe_label(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 200
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'@' | b'/' | b'+' | b'-'))
+}
+
 /// Bundle canonical JSON of any serializable value. Refuses floats.
 pub fn to_canonical_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
     let v = serde_json::to_value(value).map_err(|e| format!("value is not JSON-serializable: {e}"))?;
@@ -355,6 +409,24 @@ pub fn same_instant(a: &str, b: &str) -> bool {
         (Some(x), Some(y)) => x == y,
         _ => a == b,
     }
+}
+
+/// Compare two timestamps by instant when both parse as RFC 3339, falling back
+/// to lexical comparison only if either fails to parse.
+pub fn cmp_ts(a: &str, b: &str) -> std::cmp::Ordering {
+    match (parse_ts(a.trim()), parse_ts(b.trim())) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        _ => a.cmp(b),
+    }
+}
+
+/// An RFC 3339 instant as nanoseconds since the epoch, or `None` when `ts` is
+/// not strict RFC 3339.
+pub fn ts_nanos(ts: &str) -> Option<i128> {
+    if !is_strict_rfc3339(ts) {
+        return None;
+    }
+    parse_ts(ts).map(|t| t.as_nanosecond())
 }
 
 /// Unix seconds as RFC 3339 UTC with a `+00:00` offset.
