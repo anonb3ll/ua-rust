@@ -28,15 +28,15 @@ threads-required = "num-test-threads"
 # The profile CI's workspace shards run (`cargo nextest run --profile ci`). It
 # inherits everything above, including the overrides, and adds two things:
 #
-# - Retries. A test that fails and then passes on a retry is reported as FLAKY
-#   and does not fail the run, so one slow runner no longer turns a required
-#   check red. Each retry is logged, and the JUnit report below records it, so
-#   a flake stays visible instead of disappearing. `flaky-result = "fail"`
-#   (a flaky pass fails the run) is a later step, once known flakes are fixed.
+# - Retries with `flaky-result = "fail"`. A failed test is retried twice so
+#   the log and JUnit report distinguish a deterministic failure from a flake,
+#   and a test that passes only on retry still fails the shard instead of
+#   hiding a regression.
 # - A JUnit report at target/nextest/ci/junit.xml, uploaded by the shard as
 #   an artifact.
 [profile.ci]
 retries = { backoff = "fixed", count = 2, delay = "2s" }
+flaky-result = "fail"
 
 [profile.ci.junit]
 path = "junit.xml"
