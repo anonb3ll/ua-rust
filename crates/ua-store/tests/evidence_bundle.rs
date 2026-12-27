@@ -10266,7 +10266,11 @@ const MAIN_PATH_REFUSALS: &[(&str, &str, usize, Parity)] = &[
     ("signatures", "key_mismatch", 1, Parity::Row),
     // A bad encoding, and a signature that does not verify.
     ("signatures", "invalid_checkpoint_signature", 2, Parity::Row),
-    // v4 DSSE/in-toto signature verification (called by format_independent_gate for v4 bundles too).
+    // v4 DSSE/in-toto signature verification (called by format_independent_gate for v4 bundles too;
+    // v4_signatures_refusal_coverage_and_unknown_artifact_content_parity directly tests
+    // invalid_attestation_statement, all 5 invalid_checkpoint_signature sites, signed + unsigned
+    // key_mismatch, and oversized attestation.dsse.json file_too_large, including behind unknown
+    // artifact_content).
     (
         "signatures_v4",
         "symlink_not_allowed",
@@ -10279,7 +10283,7 @@ const MAIN_PATH_REFUSALS: &[(&str, &str, usize, Parity)] = &[
         "invalid_attestation_envelope",
         1,
         Parity::Exempt(
-            "v4-only attestation.dsse.json read failure; format_independent_gate runs signatures_v4 for v4 bundles before exit 2 on unknown artifact_content, and v4_vectors pins DSSE refusals",
+            "v4-only attestation.dsse.json non-regular/IO read failure; format_independent_gate runs signatures_v4 for v4 bundles before exit 2 on unknown artifact_content, and v4_vectors covers DSSE envelope refusals",
         ),
     ),
     (
@@ -10287,7 +10291,7 @@ const MAIN_PATH_REFUSALS: &[(&str, &str, usize, Parity)] = &[
         "expression",
         4,
         Parity::Exempt(
-            "v4-only DSSE/in-toto/predicate refusals from verify_dsse_envelope, parse_and_verify_in_toto_statement, verify_statement_binds_manifest, and verify_predicate_matches_bundle; format_independent_gate runs signatures_v4 for v4 bundles and v4_vectors pins every refusal code",
+            "v4-only DSSE/in-toto/predicate refusals forwarded from verify_dsse_envelope, parse_and_verify_in_toto_statement, verify_statement_binds_manifest, and verify_predicate_matches_bundle; format_independent_gate runs signatures_v4 for v4 bundles, v4_vectors covers envelope/subject/predicate/key refusals, and v4_signatures_refusal_coverage_and_unknown_artifact_content_parity covers invalid_attestation_statement and key_mismatch",
         ),
     ),
     ("signatures_v4", "key_mismatch", 1, Parity::Row),
@@ -15336,4 +15340,203 @@ fn v4_export_refuses_integer_out_of_safe_range_while_v3_succeeds() {
     let v3_dir = tempdir().unwrap();
     let v3_res = db.read(|c| export_bundle(c, v3_dir.path(), &export_opts(&hub_cp_id))).unwrap();
     assert_eq!(v3_res.manifest.format, BUNDLE_FORMAT_V3);
+}
+
+/// Slice S3 (#3376): bundle-level `signatures_v4` refusal coverage (resealing
+/// digests so every refusal reaches `signatures_v4`, not Check 2):
+/// - signed DSSE envelope with a non-in-toto payload -> `invalid_attestation_statement`;
+/// - badly encoded and well-formed-but-wrong `ledger/checkpoint.json` signatures,
+///   with and without `attestation.dsse.json` (and via `trust_keys` without `anchor`),
+///   covering all five `signatures_v4::invalid_checkpoint_signature` sites;
+/// - pinned key id mismatch (`key_mismatch`) with and without `attestation.dsse.json`;
+/// - oversized `attestation.dsse.json` (`file_too_large` naming `attestation.dsse.json`);
+/// - parity behind an unknown `artifact_content` (`format_independent_gate -> signatures_v4`).
+#[test]
+fn v4_signatures_refusal_coverage_and_unknown_artifact_content_parity() {
+    use ua_store::evidence_bundle::{
+        ATTESTATION_DSSE_FILE, BundleExportFormat, DSSE_PAYLOAD_TYPE_IN_TOTO, sign_dsse_ed25519, to_jcs_bytes,
+    };
+
+    let (_db_dir, db) = open_test_db();
+    let sk = SigningKey::from_bytes(&FIXTURE_KEY_SEED);
+    let (hub_cp_id, _) = populate_sample_db(&db, &sk, FIXTURE_KEY_ID);
+    let pk = hex::encode(sk.verifying_key().to_bytes());
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let tf: TrustFile = serde_json::from_value(json!({
+        "keys": [{
+            "key_id": FIXTURE_KEY_ID,
+            "public_key": pk,
+        }]
+    }))
+    .unwrap();
+    let keys_only_trust = BundleVerifyTrust { trust_keys: tf.keys, ..BundleVerifyTrust::default() };
+
+    let base = tempdir().unwrap();
+    let mut opts = export_opts(&hub_cp_id);
+    opts.format = BundleExportFormat::V4;
+    db.read(|c| export_bundle(c, base.path(), &opts)).unwrap();
+    sign_v4_bundle_dir(base.path(), FIXTURE_KEY_SEED);
+    assert!(verify_bundle_dir(base.path(), &trust).unwrap().ok, "control v4 bundle must verify");
+
+    // Helper: rewrite checkpoint signature, reseal manifest.files + manifest.digest
+    // in canonical JCS so digest checks pass first, optionally set artifact_content,
+    // and either re-sign attestation.dsse.json or remove it.
+    let prepare_cp_sig_case =
+        |sig: &str, keep_dsse: bool, artifact_content: Option<&str>| -> tempfile::TempDir {
+            let dir = tempdir().unwrap();
+            copy_dir_recursive(base.path(), dir.path());
+            let cp_path = dir.path().join("ledger/checkpoint.json");
+            let mut cp_file: BundleCheckpointFile =
+                serde_json::from_slice(&std::fs::read(&cp_path).unwrap()).unwrap();
+            cp_file.signature = Some(sig.to_string());
+            let cp_bytes = to_jcs_bytes(&cp_file).unwrap();
+            std::fs::write(&cp_path, &cp_bytes).unwrap();
+
+            let mut manifest: BundleManifest =
+                serde_json::from_slice(&std::fs::read(dir.path().join("manifest.json")).unwrap()).unwrap();
+            manifest.files.insert("ledger/checkpoint.json".into(), sha256_hex(&cp_bytes));
+            if let Some(ac) = artifact_content {
+                manifest.artifact_content = ac.into();
+            }
+            manifest.digest = manifest.recompute_digest().unwrap();
+            std::fs::write(dir.path().join("manifest.json"), to_jcs_bytes(&manifest).unwrap()).unwrap();
+
+            if keep_dsse {
+                sign_v4_bundle_dir(dir.path(), FIXTURE_KEY_SEED);
+            } else {
+                std::fs::remove_file(dir.path().join(ATTESTATION_DSSE_FILE)).unwrap();
+            }
+            dir
+        };
+
+    // 1. Signed DSSE envelope whose payload is valid canonical JCS JSON but NOT a
+    // valid in-toto Statement v1 -> invalid_attestation_statement (direct + unknown artifact_content).
+    for artifact_content in [None, Some("future_inline")] {
+        let dir = tempdir().unwrap();
+        copy_dir_recursive(base.path(), dir.path());
+        if let Some(ac) = artifact_content {
+            let mut manifest: BundleManifest =
+                serde_json::from_slice(&std::fs::read(dir.path().join("manifest.json")).unwrap()).unwrap();
+            manifest.artifact_content = ac.into();
+            manifest.digest = manifest.recompute_digest().unwrap();
+            std::fs::write(dir.path().join("manifest.json"), to_jcs_bytes(&manifest).unwrap()).unwrap();
+        }
+        let non_statement = to_jcs_bytes(&json!({
+            "_type": "https://in-toto.io/Statement/v0.1",
+            "subject": [],
+        }))
+        .unwrap();
+        let env = sign_dsse_ed25519(&sk, FIXTURE_KEY_ID, DSSE_PAYLOAD_TYPE_IN_TOTO, &non_statement);
+        std::fs::write(dir.path().join(ATTESTATION_DSSE_FILE), to_jcs_bytes(&env).unwrap()).unwrap();
+        let v = verify_bundle_dir(dir.path(), &trust).unwrap();
+        assert_eq!(
+            (v.exit_code, v.reason.as_deref()),
+            (1, Some("invalid_attestation_statement")),
+            "artifact_content={artifact_content:?}: {v:?}"
+        );
+        assert_eq!(
+            v.offending.as_ref().and_then(|o| o.get("file")).and_then(Value::as_str),
+            Some(ATTESTATION_DSSE_FILE)
+        );
+    }
+
+    // 2. Badly encoded and well-formed-but-wrong checkpoint signatures, with and
+    // without attestation.dsse.json (all 5 signatures_v4::invalid_checkpoint_signature sites).
+    let bad_hex = "not-valid-hex!";
+    let wrong_sig = "00".repeat(64);
+    for (label, sig, keep_dsse, artifact_content, case_trust) in [
+        ("dsse + bad-encoding", bad_hex, true, None, &trust),
+        ("dsse + wrong-sig", wrong_sig.as_str(), true, None, &trust),
+        (
+            "dsse + wrong-sig + unknown-artifact-content",
+            wrong_sig.as_str(),
+            true,
+            Some("future_inline"),
+            &trust,
+        ),
+        ("unsigned + bad-encoding", bad_hex, false, None, &trust),
+        ("unsigned + wrong-sig + anchor", wrong_sig.as_str(), false, None, &trust),
+        ("unsigned + wrong-sig + trust_keys", wrong_sig.as_str(), false, None, &keys_only_trust),
+    ] {
+        let dir = prepare_cp_sig_case(sig, keep_dsse, artifact_content);
+        let v = verify_bundle_dir(dir.path(), case_trust).unwrap();
+        assert_eq!(
+            (v.exit_code, v.reason.as_deref()),
+            (1, Some("invalid_checkpoint_signature")),
+            "{label}: {v:?}"
+        );
+        assert_eq!(
+            v.offending.as_ref().and_then(|o| o.get("file")).and_then(Value::as_str),
+            Some("ledger/checkpoint.json"),
+            "{label}: {v:?}"
+        );
+    }
+
+    // 3. Pinned key id differs from bundle's key_id -> key_mismatch (with and
+    // without attestation.dsse.json, and behind unknown artifact_content).
+    let wrong_key_trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: "different-pinned-key".into(), public_key: pk });
+    for (label, keep_dsse, artifact_content) in [
+        ("dsse + wrong pinned key", true, None),
+        ("dsse + wrong pinned key + unknown-artifact-content", true, Some("future_inline")),
+        ("unsigned + wrong pinned key", false, None),
+    ] {
+        let dir = tempdir().unwrap();
+        copy_dir_recursive(base.path(), dir.path());
+        if let Some(ac) = artifact_content {
+            let mut manifest: BundleManifest =
+                serde_json::from_slice(&std::fs::read(dir.path().join("manifest.json")).unwrap()).unwrap();
+            manifest.artifact_content = ac.into();
+            manifest.digest = manifest.recompute_digest().unwrap();
+            std::fs::write(dir.path().join("manifest.json"), to_jcs_bytes(&manifest).unwrap()).unwrap();
+            sign_v4_bundle_dir(dir.path(), FIXTURE_KEY_SEED);
+        }
+        if !keep_dsse {
+            std::fs::remove_file(dir.path().join(ATTESTATION_DSSE_FILE)).unwrap();
+        }
+        let v = verify_bundle_dir(dir.path(), &wrong_key_trust).unwrap();
+        assert_eq!((v.exit_code, v.reason.as_deref()), (1, Some("key_mismatch")), "{label}: {v:?}");
+    }
+
+    // 4. Oversized attestation.dsse.json -> file_too_large naming attestation.dsse.json
+    // (keep max_file strictly above every other file in the bundle so only attestation.dsse.json exceeds it).
+    let mut max_other_file: u64 = 0;
+    fn scan_max_other(root: &Path, dir: &Path, max_other: &mut u64) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                scan_max_other(root, &path, max_other);
+            } else if path.strip_prefix(root).unwrap() != Path::new("attestation.dsse.json") {
+                *max_other = (*max_other).max(entry.metadata().unwrap().len());
+            }
+        }
+    }
+    scan_max_other(base.path(), base.path(), &mut max_other_file);
+    let max_file = max_other_file + 128;
+    let max_total = 10 * 1024 * 1024;
+    for artifact_content in [None, Some("future_inline")] {
+        let dir = tempdir().unwrap();
+        copy_dir_recursive(base.path(), dir.path());
+        if let Some(ac) = artifact_content {
+            let mut manifest: BundleManifest =
+                serde_json::from_slice(&std::fs::read(dir.path().join("manifest.json")).unwrap()).unwrap();
+            manifest.artifact_content = ac.into();
+            manifest.digest = manifest.recompute_digest().unwrap();
+            std::fs::write(dir.path().join("manifest.json"), to_jcs_bytes(&manifest).unwrap()).unwrap();
+        }
+        std::fs::write(dir.path().join(ATTESTATION_DSSE_FILE), vec![b' '; (max_file + 64) as usize]).unwrap();
+        let v = verify_bundle_dir_with_limits(dir.path(), &trust, max_file, max_total).unwrap();
+        assert_eq!(
+            (v.exit_code, v.reason.as_deref()),
+            (1, Some("file_too_large")),
+            "artifact_content={artifact_content:?}: {v:?}"
+        );
+        assert_eq!(
+            v.offending.as_ref().and_then(|o| o.get("file")).and_then(Value::as_str),
+            Some(ATTESTATION_DSSE_FILE),
+            "artifact_content={artifact_content:?}: {v:?}"
+        );
+    }
 }
