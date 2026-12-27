@@ -140,6 +140,22 @@ async fn retired_routes_require_auth_and_point_to_the_alternative() {
     assert_eq!(v["reason_code"], "route_not_ported");
     assert!(v["message"].as_str().unwrap().contains("provider directly"));
     assert!(!v.to_string().contains("private-input"));
+
+    let capture_path = "/api/session-capture";
+    let capture_args = json!({
+        "transcript_path": "/tmp/private-transcript.jsonl",
+        "cwd": "/tmp/work",
+        "project": "demo"
+    });
+    assert_eq!(
+        hub.send(post_json(capture_path, &capture_args, &[])).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, v) = post(&hub, capture_path, BUILDER, capture_args).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{v}");
+    assert_eq!(v["reason_code"], "route_not_ported");
+    assert!(v["message"].as_str().unwrap().contains("/api/tools/memory_save"));
+    assert!(!v.to_string().contains("private-transcript.jsonl"));
 }
 
 #[tokio::test]

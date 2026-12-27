@@ -36,11 +36,21 @@ pub fn routes() -> Router<AppState> {
         .route("/api/tools/{name}", post(call_tool))
         .route("/api/events/stream", get(event_stream))
         .route("/api/llm/v1/chat/completions", post(retired_broker))
+        .route("/api/session-capture", post(retired_session_capture))
 }
 
 /// One-release migration response (#3098). Never extract or forward the prompt.
 async fn retired_broker() -> Response {
     retired_route("The hub makes no model calls. Call your provider directly from your agent.")
+}
+
+/// Retired legacy session-capture endpoint (#3261). Never extract or forward the
+/// transcript; returning 404 lets bearer-token hooks fall back to
+/// `POST /api/tools/memory_save` instead of falling through to the UI CSRF gate.
+async fn retired_session_capture() -> Response {
+    retired_route(
+        "The hub makes no model calls for session capture. Save a note via POST /api/tools/memory_save.",
+    )
 }
 
 pub(crate) fn retired_route(message: &str) -> Response {
