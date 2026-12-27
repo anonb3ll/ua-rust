@@ -272,11 +272,29 @@ fn trust_to_uv(trust: &BundleVerifyTrust) -> Trust {
 }
 
 fn verdict_from_uv(v: Verdict) -> BundleVerdict {
+    let detail = match v.reason.as_deref() {
+        Some("unanchored") => {
+            Some("no --anchor-key/--anchor-key-id or --trust-file supplied; cannot verify authorship".into())
+        }
+        Some("missing_pinned_checkpoint") => {
+            if let Some(first_seq) =
+                v.offending.as_ref().and_then(|o| o.get("first_seq")).and_then(Value::as_i64)
+            {
+                Some(format!(
+                    "incremental hub bundle starts at seq {first_seq}; pass --prev-checkpoint for seq {}",
+                    first_seq - 1
+                ))
+            } else {
+                v.detail
+            }
+        }
+        _ => v.detail,
+    };
     BundleVerdict {
         ok: v.ok,
         exit_code: v.exit_code,
         reason: v.reason,
-        detail: v.detail,
+        detail,
         offending: v.offending,
         class: v.class.map(to_checkpoint_class),
         org_id: v.org_id,
@@ -339,4 +357,173 @@ pub fn verify_bundle_dir_with_limits(
     let opts = VerifyOptions::extended(Some(&StoreEgressPolicy)).with_limits(max_file_bytes, max_total_bytes);
     let verdict = uv_verify_bundle_with_options(bundle_dir, &uv_trust, &opts);
     Ok(verdict_from_uv(verdict))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::evidence_bundle::export_schema::{CHANNEL_RULES, Disposition};
+    use crate::evidence_bundle::{
+        OWNER_LABEL_KEYS, OwnedEntity, OwnerFacts, RowOwner, has_ownership_arm, neutral_originator_family,
+        row_owner,
+    };
+
+    struct ConstFacts(Option<bool>);
+
+    impl OwnerFacts for ConstFacts {
+        fn entity(&self, _: OwnedEntity, _: &str) -> Option<bool> {
+            self.0
+        }
+    }
+
+    impl ua_verify::extended::OwnerFacts for ConstFacts {
+        fn entity(&self, _: ua_verify::extended::OwnedEntity, _: &str) -> Option<bool> {
+            self.0
+        }
+    }
+
+    fn owner_eq(a: RowOwner, b: ua_verify::extended::RowOwner) -> bool {
+        matches!(
+            (a, b),
+            (RowOwner::Default, ua_verify::extended::RowOwner::Default)
+                | (RowOwner::Foreign, ua_verify::extended::RowOwner::Foreign)
+                | (RowOwner::Unknown, ua_verify::extended::RowOwner::Unknown)
+        )
+    }
+
+    /// Pin that `ua-store` and `ua-verify` stay in exact step on ownership
+    /// classification for every rule in `CHANNEL_RULES` (and unknown channels),
+    /// so adding an ownership arm in one crate cannot silently drift from the
+    /// other.
+    #[test]
+    fn store_and_verifier_ownership_rules_stay_in_step() {
+        assert_eq!(ua_verify::extended::OWNER_LABEL_KEYS, OWNER_LABEL_KEYS);
+
+        let mut channels: Vec<String> = CHANNEL_RULES.iter().map(|r| r.channel.to_string()).collect();
+        for rule in CHANNEL_RULES.iter().filter(|r| r.prefix) {
+            channels.push(format!("{}.sample", rule.channel));
+        }
+        channels.extend(
+            ["agent.future.channel", "agent.memory.saved", "sdk.call", "agent.log.info"]
+                .into_iter()
+                .map(str::to_string),
+        );
+
+        let payloads = [
+            json!({}),
+            json!({ "org_id": "default" }),
+            json!({ "org_id": "org-b" }),
+            json!({ "org_id": null }),
+            json!({ "class": "hub", "checkpoint_id": "cp-1" }),
+            json!({ "class": "org", "checkpoint_id": "cp-1" }),
+            json!({
+                "approval_id": 7,
+                "deliverable_id": 8,
+                "task_id": 9,
+                "token_id": 10,
+                "new_token_id": 11,
+                "token_ids": [10, 11],
+                "credential_id": "cred-1",
+                "session_ids": ["sess-1"],
+                "checkpoint_id": "cp-1",
+            }),
+            json!({ "agent": "builder-1", "task_id": 9 }),
+            json!({ "resolved_by": "reviewer-1", "approval_id": 7 }),
+        ];
+        let originators = [None, Some("system"), Some("builder-1")];
+        let facts_cases = [ConstFacts(Some(true)), ConstFacts(Some(false)), ConstFacts(None)];
+
+        for ch in &channels {
+            assert_eq!(
+                ua_verify::extended::has_ownership_arm(ch),
+                has_ownership_arm(ch),
+                "has_ownership_arm mismatch on {ch}"
+            );
+            assert_eq!(
+                ua_verify::extended::neutral_originator_family(ch),
+                neutral_originator_family(ch),
+                "neutral_originator_family mismatch on {ch}"
+            );
+            for payload in &payloads {
+                for originator in originators {
+                    for facts in &facts_cases {
+                        let store_owner = row_owner(ch, payload, originator, facts);
+                        let uv_owner = ua_verify::extended::row_owner(ch, payload, originator, facts);
+                        assert!(
+                            owner_eq(store_owner, uv_owner),
+                            "row_owner mismatch on {ch} payload={payload} originator={originator:?} facts={:?}: store={store_owner:?} uv={uv_owner:?}",
+                            facts.0
+                        );
+                    }
+                }
+            }
+        }
+
+        // Also assert every Export rule has an ownership arm in `ua-verify`.
+        for rule in CHANNEL_RULES {
+            if let Disposition::Export(_) = rule.disposition {
+                assert!(
+                    ua_verify::extended::has_ownership_arm(rule.channel),
+                    "ua-verify missing ownership arm for exported channel {}",
+                    rule.channel
+                );
+            }
+        }
+    }
+
+    fn sample_verdict(reason: &str, detail: &str, offending: Option<Value>) -> Verdict {
+        let claim = ClaimReport { status: ClaimStatus::Unverified, basis: "test".into() };
+        Verdict {
+            ok: false,
+            exit_code: 2,
+            reason: Some(reason.into()),
+            detail: Some(detail.into()),
+            offending,
+            conformance: "extended".into(),
+            class: Some(Class::Hub),
+            org_id: None,
+            bundle_digest: None,
+            integrity: claim.clone(),
+            authorship: claim.clone(),
+            completeness: claim.clone(),
+            receipts: claim.clone(),
+            separation_of_duties: claim.clone(),
+            artifacts: None,
+            anchor: claim,
+            anchor_detail: None,
+            computations: None,
+            computations_detail: None,
+            unhashed_legacy_prefix: 0,
+            redacted_events: 0,
+            unhashed_legacy_prefix_detail: LegacyPrefixReport::default(),
+            redacted_events_detail: RedactedEventsReport::default(),
+            withheld: None,
+            producer: None,
+            not_checked: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn store_adapter_restores_cli_option_hints() {
+        let unanchored = sample_verdict("unanchored", "no pinned key or trust file: integrity only", None);
+        let bv = verdict_from_uv(unanchored);
+        assert_eq!(
+            bv.detail.as_deref(),
+            Some("no --anchor-key/--anchor-key-id or --trust-file supplied; cannot verify authorship")
+        );
+
+        let missing_cp = sample_verdict(
+            "missing_pinned_checkpoint",
+            "pin the checkpoint at seq 4 to verify an incremental hub bundle",
+            Some(json!({ "first_seq": 5 })),
+        );
+        let bv = verdict_from_uv(missing_cp);
+        assert_eq!(
+            bv.detail.as_deref(),
+            Some("incremental hub bundle starts at seq 5; pass --prev-checkpoint for seq 4")
+        );
+    }
 }

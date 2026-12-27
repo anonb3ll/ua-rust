@@ -3410,3 +3410,48 @@ pub(crate) fn verify_computations(
     verdict.computations_detail = Some(report);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(seq: i64, redacted: bool, hash: &str) -> Event {
+        Event {
+            seq: Some(seq),
+            org_seq: None,
+            ulid: format!("u{seq}"),
+            channel: if redacted { REDACTED_CHANNEL } else { "agent.approval.requested" }.into(),
+            payload: "{}".into(),
+            originator: None,
+            episode_id: None,
+            causal_parent_id: None,
+            created_at: "2026-11-20T00:00:00Z".into(),
+            dedupe_key: None,
+            prev_hash: None,
+            entry_hash: Some(hash.into()),
+            org_id: DEFAULT_ORG.into(),
+            hash_v: 2,
+            redacted,
+            redacted_class: None,
+        }
+    }
+
+    fn pair_ref(seq: i64, hash: &str) -> ReceiptPairRef {
+        ReceiptPairRef { seq: Some(seq), org_seq: None, head_hash: hash.into() }
+    }
+
+    /// #2889 condition: a ref into the window names a stub the bundle holds,
+    /// by that stub's hash; anything else is refused.
+    #[test]
+    fn a_ref_into_the_window_must_name_a_held_stub_by_its_hash() {
+        let events = [event(5, false, "aa"), event(6, true, "bb"), event(8, false, "dd")];
+        let hub = Class::Hub;
+        assert_eq!(ledger_pair_ref_violation(hub, &events, &pair_ref(6, "BB")), None);
+        assert_eq!(ledger_pair_ref_violation(hub, &events, &pair_ref(3, "zz")), None);
+        let code = |r: &ReceiptPairRef| ledger_pair_ref_violation(hub, &events, r).map(|(c, _)| c);
+        assert_eq!(code(&pair_ref(6, "cc")), Some("receipt_event_mismatch"));
+        assert_eq!(code(&pair_ref(5, "aa")), Some("receipt_event_mismatch"));
+        assert_eq!(code(&pair_ref(9, "ee")), Some("receipt_event_mismatch"));
+        assert_eq!(code(&pair_ref(7, "cc")), Some(REQUESTER_PAIR_UNAVAILABLE));
+    }
+}
