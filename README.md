@@ -53,7 +53,7 @@ a rule is written once and holds for every client.
 | `ua-server` | axum HTTP API, MCP adapter, auth, server-rendered UI |
 | `ua-import` | `ua import python-hub`: copies a Python hub database, ledger chain intact |
 | `ua-cli` | The `ua` binary |
-| `ua-verify` | Standalone offline verifier for evidence bundles, built only from the open spec ([spec/evidence/SPEC.md](spec/evidence/SPEC.md)) |
+| `ua-verify` | Standalone offline verifier for evidence bundles, built only from the open spec ([spec/evidence/SPEC.md](spec/evidence/SPEC.md)); how to download and use it: [docs/verify-evidence.md](docs/verify-evidence.md) |
 
 The TypeScript SDK (protocol and client packages) is in `sdk/typescript`, and
 the Slack routes and Socket Mode are described in [docs/slack.md](docs/slack.md).
