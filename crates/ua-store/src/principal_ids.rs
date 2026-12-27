@@ -92,6 +92,21 @@ pub fn agent_by_id(c: &Connection, agent_id: &str) -> UaResult<Option<AgentById>
     .optional()?)
 }
 
+/// Whether an agent row of an organization other than `org` holds `label`, in
+/// any letter case. Agent labels are one hub-wide namespace until slice I9 of
+/// `docs/identity-migration.md`, and since slice I8a no key or trigger says
+/// so: a writer that names an agent by label asks here. Only a label the
+/// writer may otherwise use (one hub configuration reserves, whose stale row
+/// is elsewhere) gets this far; the rest are refused as taken.
+pub fn agent_label_held_elsewhere(c: &Connection, org: &str, label: &str) -> UaResult<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM (SELECT ?1 AS org_id, ?2 AS label) v \
+         JOIN agents a ON a.label = v.label COLLATE NOCASE AND a.org_id IS NOT v.org_id)",
+        params![org, label],
+        |r| r.get(0),
+    )?)
+}
+
 /// Whether a lifecycle row bound to agent id `agent_id`
 /// (`agent_lifecycle.agent_id`) says the agent is retired. A lifecycle row
 /// keeps the label it was written under, so after a rename only its id

@@ -221,9 +221,11 @@ fn row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
 /// - The label half matches without regard to case, as the agent-row
 ///   lookup does: `agent_lifecycle.agent` is declared `COLLATE NOCASE` (its
 ///   key), and SQLite compares `agent = ?1` under the column's collation, so
-///   a case variant of a stopped label is never read as `active`. The key
-///   holds one row per label whatever its case, so there is no exact match
-///   to put first.
+///   a case variant of a stopped label is never read as `active`. One
+///   row holds a label whatever its case, so there is no exact match to put
+///   first: the key says so inside an organization, and [`change`] across
+///   them (until slice I9 of `docs/identity-migration.md`, which must scope
+///   this read).
 fn load(c: &Connection, agent: &str, id: Option<&str>) -> UaResult<Option<Row>> {
     let id = match id {
         Some(id) => Some(id.to_string()),
@@ -1025,11 +1027,10 @@ async fn change(
                 current.as_ref().and_then(|r| r.imposed_by.clone())
             };
             // A lifecycle row another organization holds for this label is never
-            // changed. The `agent_lifecycle_org_no_move` guard aborts the
-            // upsert's insert before its conflict branch can no-op, and a
-            // trigger cannot tell `INSERT OR REPLACE` from `ON CONFLICT DO
-            // UPDATE`. The abort means the same as the no-op (`n == 0` below),
-            // so it answers the same way. Nor is a row bound to another agent's
+            // changed, and never joined by a second one while agent labels are
+            // one hub-wide namespace (until slice I9; [`load`] reads a stop by
+            // label alone): the statement's own `NOT EXISTS` writes nothing
+            // then (`n == 0` below). Nor is a row bound to another agent's
             // id (a renamed agent's, still under this label): only this
             // agent's row, or a row of the label with no id, is updated. A new
             // row gets its id from the label in the insert (the dual-write).
@@ -1041,16 +1042,19 @@ async fn change(
             // would not follow a later rename. The id is the writer-passed one
             // the insert would carry, never read from the stored row's label
             // (open question 15).
-            let n = match tx.execute(
+            agents::require_unblocked(tx, &org, &stored)?;
+            let n = tx.execute(
                 "INSERT INTO agent_lifecycle (org_id, agent, state, previous, action, reason, actor, imposed_by, \
-                 owner, since) VALUES (?10, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
-                 ON CONFLICT(agent) DO UPDATE SET state = excluded.state, previous = excluded.previous, \
+                 owner, since) SELECT v.org_id, v.agent, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 \
+                 FROM (SELECT ?10 AS org_id, ?1 AS agent) v \
+                 WHERE NOT EXISTS (SELECT 1 FROM agent_lifecycle o WHERE o.agent = v.agent \
+                     AND o.org_id IS NOT v.org_id) \
+                 ON CONFLICT(org_id, agent) DO UPDATE SET state = excluded.state, previous = excluded.previous, \
                  action = excluded.action, reason = excluded.reason, actor = excluded.actor, \
                  imposed_by = excluded.imposed_by, \
                  owner = COALESCE(excluded.owner, agent_lifecycle.owner), since = excluded.since, \
                  agent_id = COALESCE(agent_lifecycle.agent_id, ?11) \
-                 WHERE agent_lifecycle.org_id = excluded.org_id \
-                 AND (agent_lifecycle.agent_id IS ?11 OR agent_lifecycle.agent_id IS NULL)",
+                 WHERE agent_lifecycle.agent_id IS ?11 OR agent_lifecycle.agent_id IS NULL",
                 params![
                     stored,
                     target,
@@ -1064,11 +1068,7 @@ async fn change(
                     org,
                     id
                 ],
-            ) {
-                Ok(n) => n,
-                Err(e) if agents::is_org_no_move(&e) => return Err(agents::label_taken(&label)),
-                Err(e) => return Err(e.into()),
-            };
+            )?;
             // Another organization's lifecycle row for this label (one made
             // before the label was registered there) is never changed.
             if n == 0 {
@@ -1435,6 +1435,11 @@ pub(crate) async fn agent_rename(ctx: ToolCtx, a: RenameArgs) -> UaResult<Value>
                 }
             }
 
+            // Reached with the label held elsewhere only by a case-only change
+            // that lands on another organization's exact spelling.
+            if ua_store::principal_ids::agent_label_held_elsewhere(tx, &org, &new_label)? {
+                return Err(agents::label_taken(&new_label));
+            }
             let updated = ua_store::principal_ids::rename_agent(tx, &org, &agent_id, &new_label)
                 .map_err(|e| agents::case_variant(e, "agent label", &new_label))?;
             if updated == 0 {

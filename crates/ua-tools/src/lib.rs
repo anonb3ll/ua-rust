@@ -541,6 +541,12 @@ pub fn schema_parts() -> Vec<Part> {
     // `docs/code-intelligence.md`, task #3355), then their organization triggers.
     parts.push(families::code::V5_SCHEMA.into());
     parts.push(families::code::V5_TENANT_PART.into());
+    // Agents keyed by `agent_id`, and `agent_lifecycle` and
+    // `session_profiles` keyed inside their organization
+    // (`docs/identity-migration.md`, slice I8a). After every part that adds a
+    // column, an index or a trigger to those tables, or an agent-label check
+    // to another: the rebuild re-creates what it finds.
+    parts.push(ua_store::principal_rebuild::AGENTS_REBUILD_PART.into());
     parts
 }
 

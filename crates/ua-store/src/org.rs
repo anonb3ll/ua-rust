@@ -725,8 +725,8 @@ impl Identity {
 /// A trigger cannot tell `INSERT OR REPLACE` from `INSERT ... ON CONFLICT DO
 /// UPDATE`, so the guard also refuses an upsert whose conflict branch would
 /// have been a no-op because another organization holds the key. A writer whose
-/// upsert is meant to skip in that case must look for the foreign row and
-/// report the block before the statement, as `touch_agent` does for the
+/// upsert is meant to skip in that case must look for the foreign row in or
+/// before the statement and report the block, as `touch_agent` does for the
 /// reserved-label heartbeat; the guard stays the backstop for every writer that
 /// does not.
 ///

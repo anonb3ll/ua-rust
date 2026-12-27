@@ -548,6 +548,7 @@ fn mint_tx(
     if ua_org::people::reserved_agent_subject(tx, hub.cfg(), org, &subject)? {
         return Err(refuse("human_subject", "a session credential is never minted for a person"));
     }
+    crate::families::agents::require_unblocked(tx, org, &subject)?;
     // The item's task is the item's organization's (`insert_item`, and the
     // `node_dispatch_org_parent` trigger).
     if let Some(task_id) = item.task_id {
