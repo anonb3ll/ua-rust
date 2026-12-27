@@ -1027,7 +1027,9 @@ async fn task_evidence_refs_stay_with_note_owner_or_human_overwrite() {
 #[tokio::test]
 async fn malformed_memory_tags_rows_never_fail_queries_and_fail_closed() {
     use std::collections::BTreeSet;
-    use ua_memory::maintenance::{PruneRequest, embedding_freshness_counts, prune_candidates};
+    use ua_memory::maintenance::{
+        MaintenanceRequest, PruneRequest, embedding_freshness_counts, prune_candidates, recall_maintenance,
+    };
     use ua_memory::scope::ReadScope;
     use ua_memory::search::ListRequest;
     use ua_store::graph::VisibilityScope;
@@ -1157,7 +1159,7 @@ async fn malformed_memory_tags_rows_never_fail_queries_and_fail_closed() {
     .unwrap();
     assert!(ids_of(&found_index, "results").is_empty(), "search(meta:index): {found_index}");
 
-    // 3. `maintenance::prune_candidates` (exercises `live_notes`).
+    // 3. `maintenance::prune_candidates` and `maintenance::recall_maintenance` (exercise `live_notes`).
     let pruned = prune_candidates(
         &db,
         &cfg,
@@ -1167,6 +1169,16 @@ async fn malformed_memory_tags_rows_never_fail_queries_and_fail_closed() {
     .await
     .unwrap();
     assert_eq!(ids_of(&pruned, "candidates"), live_expected, "prune_candidates: {pruned}");
+
+    let maint = recall_maintenance(
+        &db,
+        &cfg,
+        &scope,
+        MaintenanceRequest { dry_run: true, stale_days: Some(0.0), confidence_floor: None, limit: None },
+    )
+    .await
+    .unwrap();
+    assert_eq!(maint["dry_run"], serde_json::json!(true), "recall_maintenance: {maint}");
 
     // 4. `maintenance::embedding_freshness_counts` & `memory_conflicts::list_conflicts`.
     let (counts, conflicts) = db

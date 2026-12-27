@@ -470,17 +470,6 @@ pub struct OrdinalCheck {
     pub older_task_ordinal_shifted: bool,
 }
 
-/// The task's and deliverable's 1-based positions among the organization's
-/// rows: the ordinals an `org` evidence bundle's artifact index carries.
-pub fn bundle_ordinals(c: &Connection, org: &str, task_id: i64, deliverable_id: i64) -> UaResult<(i64, i64)> {
-    Ok(c.query_row(
-        "SELECT (SELECT COUNT(*) FROM tasks WHERE org_id = ?1 AND id <= ?2), \
-         (SELECT COUNT(*) FROM deliverables WHERE org_id = ?1 AND id <= ?3)",
-        params![org, task_id, deliverable_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?)
-}
-
 /// Compute live bundle ordinals for `b` and check whether task deletion since
 /// release may have shifted `b.task_id`'s ordinal relative to an already
 /// exported evidence bundle (`#3223`).

@@ -1203,6 +1203,9 @@ struct DbFacts {
     /// count/age), or `Err` when reading anchor state failed. Hub-wide:
     /// default-organization readers only.
     ledger_anchor: Option<Result<ua_store::ledger_anchor::AnchorDoctorFacts, String>>,
+    /// Downstream MCP server `read_profiles` audit against known assignable
+    /// profiles. Hub-wide: default-organization readers only.
+    mcp_servers: Option<Result<crate::families::mcp::ReadProfilesAudit, String>>,
 }
 
 /// Database facts for `system_doctor`. The memory counts and the fleet are
@@ -1297,6 +1300,8 @@ fn db_facts(c: &Connection, cfg: &Config, org: &str, deep: bool) -> UaResult<DbF
             .flatten(),
         ledger_anchor: hub_reader
             .then(|| ua_store::ledger_anchor::doctor_facts(c).map_err(|e| e.to_string())),
+        mcp_servers: hub_reader
+            .then(|| crate::families::mcp::audit_read_profiles(cfg, Some(c)).map_err(|e| e.to_string())),
     })
 }
 
@@ -2417,6 +2422,34 @@ fn slack_check(cfg: &Config) -> Value {
     finding("slack", status, detail, gate)
 }
 
+fn mcp_servers_check(facts: &DbFacts) -> Value {
+    let gate = "mcp_servers, profile_definitions";
+    match &facts.mcp_servers {
+        None => finding("mcp_servers", UNKNOWN, "MCP server read_profiles audit unavailable", gate),
+        Some(Err(err)) => {
+            finding("mcp_servers", UNKNOWN, format!("could not audit MCP server read_profiles: {err}"), gate)
+        }
+        Some(Ok(audit)) if audit.server_count == 0 => {
+            finding("mcp_servers", DORMANT, "no downstream MCP servers configured", gate)
+        }
+        Some(Ok(audit)) if audit.unknown.is_empty() => finding(
+            "mcp_servers",
+            LIVE,
+            format!("{} MCP server(s) checked; all read_profiles exist", audit.server_count),
+            gate,
+        ),
+        Some(Ok(audit)) => finding(
+            "mcp_servers",
+            DEGRADED,
+            format!(
+                "MCP server read_profiles names unknown profile(s): {}",
+                crate::families::mcp::format_unknown_read_profiles(&audit.unknown)
+            ),
+            gate,
+        ),
+    }
+}
+
 fn policy_check(cfg: &Config) -> Value {
     let gate = "UA_POLICY_FILE";
     match &cfg.policy_file {
@@ -2648,6 +2681,9 @@ async fn system_doctor(ctx: ToolCtx, a: DoctorArgs) -> UaResult<Value> {
         hub_resource_check(&ctx.caller, "slack", SLACK_GATE, || slack_check(cfg)),
         github,
         hub_resource_check(&ctx.caller, "policy_file", "UA_POLICY_FILE", || policy_check(cfg)),
+        hub_resource_check(&ctx.caller, "mcp_servers", "mcp_servers, profile_definitions", || {
+            mcp_servers_check(&facts)
+        }),
         fleet_nodes_check(&facts, cfg.node_require_acceptance, hub_reader),
         finding("org_registry", registry_status, registry.detail, "org registry"),
         finding("edition", LIVE, format!("edition {}", cfg.edition), "UA_EDITION"),
@@ -3132,5 +3168,58 @@ mod tests {
         assert_eq!(row["status"], DEGRADED, "{row}");
         assert!(row["detail"].as_str().unwrap().contains("size alone may be a past peak"), "{row}");
         assert!(stats["wal_uncheckpointed_frames"].is_null(), "{stats}");
+    }
+
+    #[test]
+    fn mcp_servers_check_flags_unknown_read_profiles_and_stays_clean_for_valid_profiles() {
+        let home = tempfile::tempdir().unwrap();
+
+        // 1. No MCP servers -> DORMANT.
+        let cfg = Config::for_home(home.path());
+        let hub = crate::Hub::in_memory(cfg.clone()).unwrap();
+        let facts = hub.db().read(|c| db_facts(c, hub.cfg(), ua_core::DEFAULT_ORG, false)).unwrap();
+        let row = mcp_servers_check(&facts);
+        assert_eq!(row["status"], DORMANT, "{row}");
+
+        // 2. Valid built-ins, legacy aliases, and custom config profile -> LIVE.
+        let mut cfg_ok = Config::for_home(home.path());
+        cfg_ok.profile_definitions.insert(
+            "docs-reader".into(),
+            ua_core::profiles::ProfileDef { extends: Some("reviewer".into()), ..Default::default() },
+        );
+        let mut profiles: Vec<Value> = vec![json!("developer"), json!("docs-reader")];
+        profiles.extend(ua_core::Profile::LEGACY_ALIASES.iter().map(|(alias, _)| json!(alias)));
+        cfg_ok.mcp_servers.insert(
+            "docs".into(),
+            json!({
+                "transport": "streamable_http",
+                "url": "https://docs.example.com/mcp",
+                "tools": { "search": "read" },
+                "read_profiles": profiles,
+            }),
+        );
+        let hub_ok = crate::Hub::in_memory(cfg_ok).unwrap();
+        let facts_ok = hub_ok.db().read(|c| db_facts(c, hub_ok.cfg(), ua_core::DEFAULT_ORG, false)).unwrap();
+        let row_ok = mcp_servers_check(&facts_ok);
+        assert_eq!(row_ok["status"], LIVE, "{row_ok}");
+
+        // 3. Unknown profile in read_profiles -> DEGRADED naming the server and profile.
+        let mut cfg_bad = Config::for_home(home.path());
+        cfg_bad.mcp_servers.insert(
+            "docs".into(),
+            json!({
+                "transport": "streamable_http",
+                "url": "https://docs.example.com/mcp",
+                "tools": { "search": "read" },
+                "read_profiles": ["developer", "nonexistent-profile"],
+            }),
+        );
+        let hub_bad = crate::Hub::in_memory(cfg_bad).unwrap();
+        let facts_bad =
+            hub_bad.db().read(|c| db_facts(c, hub_bad.cfg(), ua_core::DEFAULT_ORG, false)).unwrap();
+        let row_bad = mcp_servers_check(&facts_bad);
+        assert_eq!(row_bad["status"], DEGRADED, "{row_bad}");
+        let detail = row_bad["detail"].as_str().unwrap();
+        assert!(detail.contains("docs: nonexistent-profile"), "{row_bad}");
     }
 }
