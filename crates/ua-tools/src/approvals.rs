@@ -1451,6 +1451,7 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
     let caller = ctx.caller.clone();
     let cfg = ctx.hub.cfg().clone();
     ctx.hub.db().write(|tx| {
+        require_org(tx, &caller.org_id)?;
         // Another organization's approval answers exactly as a missing one.
         let row = get(tx, &caller.org_id, args.id)?;
         // The resolver is always the caller. `resolved_by` is accepted for
@@ -1777,6 +1778,7 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
 fn revoke_pass_tool(ctx: &ToolCtx, args: RevokePassArgs) -> UaResult<Value> {
     let caller = ctx.caller.clone();
     ctx.hub.db().write(|tx| {
+        require_org(tx, &caller.org_id)?;
         let Some(pass) = ua_store::approvals::get_pass(tx, &caller.org_id, args.pass_id)? else {
             return Err(UaError::not_found(format!("approval pass {}", args.pass_id)));
         };

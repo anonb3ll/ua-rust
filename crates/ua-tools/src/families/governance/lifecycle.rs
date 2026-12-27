@@ -1388,6 +1388,7 @@ pub(crate) async fn agent_rename(ctx: ToolCtx, a: RenameArgs) -> UaResult<Value>
     ctx.hub
         .db()
         .write_async(move |tx| {
+            agents::require_org(tx, &org)?;
             require_org_operator(tx, hub.cfg(), &caller, OrgRole::OrgAdmin, &org)?;
             let reserved = agents::Reserved::of(hub.cfg());
             let Some(agent_id) = agents::holder_id(tx, &org, &old_input)? else {

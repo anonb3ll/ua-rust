@@ -85,7 +85,8 @@ fn graph_agent(org: &str, agent_id: &str) -> Caller {
 fn hub() -> (Hub, String, String, tempfile::TempDir) {
     let home = tempfile::tempdir().unwrap();
     let mut cfg = Config::for_home(home.path().join("home"));
-    cfg.human_identities = vec!["op-human".into()];
+    cfg.human_identities = vec!["op-human".into(), "approver-human".into()];
+    cfg.relay_github_repos = vec!["example/repo".into()];
     let hub = Hub::open(cfg).unwrap();
     let agent_id = ua_store::principals::mint_agent_id().to_string();
     let now = ua_core::time::now();
@@ -168,6 +169,19 @@ async fn a_suspension_committed_mid_call_stops_the_write_in_every_family() {
         ("batch_notify", json!({ "messages": ["probe"] })),
         ("graph_canvas_write", json!({ "board_id": "probe", "scene": { "elements": [] } })),
         ("evidence_append", json!({ "channel": "sdk.probe", "payload": { "n": 1 } })),
+        ("approval_resolve", json!({ "id": 999_999, "decision": "deny" })),
+        ("approval_pass_revoke", json!({ "pass_id": 999_999 })),
+        ("deliverable_submit", json!({ "task_id": 1, "title": "probe", "path": "a.txt" })),
+        (
+            "workflow_step_reconcile",
+            json!({
+                "run_id": "run-probe",
+                "step_name": "step-1",
+                "iteration": 0,
+                "outcome": "failed",
+                "note": "probe"
+            }),
+        ),
     ] {
         hub.db()
             .write(|tx| Ok(tx.execute("UPDATE orgs SET status = 'active' WHERE id = ?1", [ORG_B])?))
@@ -190,12 +204,13 @@ async fn a_suspension_committed_mid_call_stops_the_write_in_every_family() {
         Err(code) if code == "organization_suspended" => {}
         other => wrong.push(format!("kg_entity_upsert: {other:?}")),
     }
-    // Hub-operator-gated skill_registry writes (DEFAULT_ORG authority) must
-    // also check active status inside their write transactions, not only in
-    // the read pre-check.
-    for (label, args) in [
+    // Hub-operator-gated skill_registry, relay, node acceptance, and lifecycle
+    // writes (DEFAULT_ORG authority) must also check active status inside their
+    // write transactions, not only in the read pre-check.
+    for (label, tool, args) in [
         (
             "skill_registry(assign)",
+            "skill_registry",
             json!({
                 "action": "assign",
                 "params": { "name": "probe", "target_type": "agent", "target": "builder-default" }
@@ -203,6 +218,7 @@ async fn a_suspension_committed_mid_call_stops_the_write_in_every_family() {
         ),
         (
             "skill_registry(source_add)",
+            "skill_registry",
             json!({
                 "action": "source_add",
                 "params": {
@@ -211,11 +227,40 @@ async fn a_suspension_committed_mid_call_stops_the_write_in_every_family() {
                 }
             }),
         ),
+        (
+            "relay_manage(check)",
+            "relay_manage",
+            json!({
+                "action": "check",
+                "params": { "channel": "github", "target": "example/repo#1", "text": "hello" }
+            }),
+        ),
+        (
+            "relay_manage(draft)",
+            "relay_manage",
+            json!({
+                "action": "draft",
+                "params": { "channel": "github", "target": "example/repo#1", "text": "hello" }
+            }),
+        ),
+        (
+            "coordination_manage(node_acceptance_start)",
+            "coordination_manage",
+            json!({ "action": "node_acceptance_start", "params": { "node": "node-probe" } }),
+        ),
+        (
+            "coordination_manage(agent_rename)",
+            "coordination_manage",
+            json!({
+                "action": "agent_rename",
+                "params": { "agent": "builder-old", "new_label": "builder-new" }
+            }),
+        ),
     ] {
         hub.db()
             .write(|tx| Ok(tx.execute("UPDATE orgs SET status = 'active' WHERE id = ?1", [DEFAULT_ORG])?))
             .unwrap();
-        match call_during_suspension_as(&hub, &operator(DEFAULT_ORG), "skill_registry", args).await {
+        match call_during_suspension_as(&hub, &operator(DEFAULT_ORG), tool, args).await {
             Err(code) if code == "organization_suspended" => {}
             other => wrong.push(format!("{label}: {other:?}")),
         }
@@ -310,4 +355,233 @@ async fn every_mutating_tool_refuses_a_suspended_organization() {
     assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), names.len(), wrong.join("\n"));
     // The default organization is untouched.
     reg.call(&hub, &agent(DEFAULT_ORG), "task_add", json!({ "title": "ok" })).await.unwrap();
+}
+
+/// `skill_registry { action: "install" }` must check `require_active_org`
+/// inside its `skill.installed` audit write transaction, before swapping
+/// staged files into `<target_dir>/<name>`. A `DEFAULT_ORG` suspension
+/// committed mid-call refuses the install with `organization_suspended`,
+/// appends no `skill.installed` event, and leaves neither installed files
+/// nor staging directories behind on disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skill_registry_install_refuses_mid_call_suspension() {
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let mut cfg = Config::for_home(home.path().join("home"));
+    cfg.human_identities = vec!["op-human".into(), "approver-human".into()];
+    cfg.lifecycle_operators = Some(vec!["ops-bot".into()]);
+    cfg.workspace = Some(ws.path().to_path_buf());
+    let hub = Hub::open(cfg).unwrap();
+    let reg = builtin_registry();
+
+    // Create and publish a real skill package in DEFAULT_ORG.
+    let src_dir = ws.path().join("src-skills/probe-install");
+    std::fs::create_dir_all(src_dir.join("references")).unwrap();
+    std::fs::write(
+        src_dir.join("SKILL.md"),
+        "---\nname: probe-install\ndescription: Verifies install active-org gate. Use when testing install.\n---\n\n\
+         # probe-install\n\nStep one: verify organization status.\n",
+    )
+    .unwrap();
+    std::fs::write(src_dir.join("references/note.txt"), b"reference payload\n").unwrap();
+
+    let publisher = Caller {
+        label: "ops-bot".into(),
+        kind: ActorKind::Agent,
+        profile: Profile::Coordinator,
+        enforce_profile: true,
+        session_key: Some("s-pub".into()),
+        transport: Transport::Mcp,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    let approver = Caller {
+        label: "approver-human".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: true,
+        session_key: Some("s-app".into()),
+        transport: Transport::Mcp,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    let staged = reg
+        .call(
+            &hub,
+            &publisher,
+            "skill_registry",
+            json!({ "action": "publish", "params": { "name": "probe-install", "path": "src-skills/probe-install" } }),
+        )
+        .await
+        .unwrap();
+    let approval_id = staged["approval_id"].as_i64().unwrap();
+    let staging_id = staged["staging_id"].as_str().unwrap().to_string();
+    reg.call(&hub, &approver, "approval_resolve", json!({ "id": approval_id, "decision": "approve" }))
+        .await
+        .unwrap();
+    reg.call(
+        &hub,
+        &publisher,
+        "skill_registry",
+        json!({ "action": "publish", "params": { "staging_id": staging_id } }),
+    )
+    .await
+    .unwrap();
+
+    // Install while DEFAULT_ORG is suspended mid-call.
+    let installer = Caller {
+        label: "builder-default".into(),
+        kind: ActorKind::Agent,
+        profile: Profile::Developer,
+        enforce_profile: true,
+        session_key: Some("s-inst".into()),
+        transport: Transport::Mcp,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    let res = call_during_suspension_as(
+        &hub,
+        &installer,
+        "skill_registry",
+        json!({ "action": "install", "params": { "name": "probe-install", "target_dir": "installed" } }),
+    )
+    .await;
+    assert_eq!(res, Err("organization_suspended".into()), "install must refuse suspended org: {res:?}");
+
+    // No `skill.installed` event was appended and no files or staging dirs remain.
+    let installed_events: i64 = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM event_log WHERE channel = 'skill.installed'", [], |r| {
+                r.get(0)
+            })?)
+        })
+        .unwrap();
+    assert_eq!(installed_events, 0, "no skill.installed event may be appended on refusal");
+    let target_dir = ws.path().join("installed");
+    assert!(
+        !target_dir.join("probe-install").exists(),
+        "failed install must not leave installed skill files behind"
+    );
+    if target_dir.exists() {
+        let leftovers: Vec<String> = std::fs::read_dir(&target_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(leftovers.is_empty(), "failed install left staging directories behind: {leftovers:?}");
+    }
+
+    // Reactivating DEFAULT_ORG allows the exact same install to succeed cleanly,
+    // proving the refused call reached the active-org check rather than failing
+    // for an unrelated setup reason.
+    hub.db()
+        .write(|tx| Ok(tx.execute("UPDATE orgs SET status = 'active' WHERE id = ?1", [DEFAULT_ORG])?))
+        .unwrap();
+    let ok = reg
+        .call(
+            &hub,
+            &installer,
+            "skill_registry",
+            json!({ "action": "install", "params": { "name": "probe-install", "target_dir": "installed" } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok["ok"], json!(true), "{ok}");
+    assert!(target_dir.join("probe-install/SKILL.md").is_file());
+    let installed_events_after: i64 = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM event_log WHERE channel = 'skill.installed'", [], |r| {
+                r.get(0)
+            })?)
+        })
+        .unwrap();
+    assert_eq!(installed_events_after, 1);
+}
+
+/// Direct store/domain write paths in `ua_graph::code_links` and
+/// `ua_store::workflows` refuse a suspended organization inside their write
+/// transactions.
+#[tokio::test]
+async fn code_links_and_workflow_store_writes_refuse_suspended_org() {
+    let (hub, _agent_id, _owner_uid, _home) = hub();
+    hub.db()
+        .write(|tx| Ok(tx.execute("UPDATE orgs SET status = 'suspended' WHERE id = ?1", [ORG_B])?))
+        .unwrap();
+
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let err = hub.db().write(|tx| ua_graph::code_links::queue_merge(tx, ORG_B, 1, sha, 1)).unwrap_err();
+    assert_eq!(err.reason_code(), Some("organization_suspended"), "queue_merge: {err}");
+
+    let err = hub.db().write(|tx| ua_graph::code_links::skip_merge(tx, ORG_B, 1, sha, "probe")).unwrap_err();
+    assert_eq!(err.reason_code(), Some("organization_suspended"), "skip_merge: {err}");
+
+    let err = hub
+        .db()
+        .write(|tx| {
+            ua_graph::code_links::record_changes(
+                tx,
+                &ua_graph::code_links::ChangeSet {
+                    org_id: ORG_B.into(),
+                    task_id: 1,
+                    commit: sha.into(),
+                    repo: "example/repo".into(),
+                    committed_at: "2026-01-01T00:00:00+00:00".into(),
+                    evidence: ua_graph::code_links::Evidence::Git,
+                    files: 0,
+                    skipped_paths: 0,
+                    changes: vec![],
+                },
+                ua_graph::code_links::Caps {
+                    max_nodes_per_org: 0,
+                    max_edges_per_org: 0,
+                    max_live_edges_per_node: 0,
+                },
+            )
+        })
+        .unwrap_err();
+    assert_eq!(err.reason_code(), Some("organization_suspended"), "record_changes: {err}");
+
+    let err = hub
+        .db()
+        .write(|tx| ua_graph::code_links::withdraw(tx, ORG_B, 1, sha, json!("wrong"), "op-human"))
+        .unwrap_err();
+    assert_eq!(err.reason_code(), Some("organization_suspended"), "withdraw: {err}");
+
+    let err = hub.db().write(|tx| ua_graph::code_links::close_for_deleted_task(tx, ORG_B, 1)).unwrap_err();
+    assert_eq!(err.reason_code(), Some("organization_suspended"), "close_for_deleted_task: {err}");
+
+    let err = hub
+        .db()
+        .write(|tx| {
+            ua_store::workflows::acquire_lease(tx, ORG_B, "run-1", "lease-1", "2026-01-01T01:00:00+00:00")
+        })
+        .unwrap_err();
+    assert_eq!(err.reason_code(), Some("organization_suspended"), "acquire_lease: {err}");
+
+    let err = hub
+        .db()
+        .write(|tx| {
+            ua_store::workflows::begin_step_attempt(
+                tx,
+                &ua_store::workflows::BeginAttempt {
+                    org_id: ORG_B,
+                    run_id: "run-1",
+                    step_name: "step-1",
+                    iteration: 0,
+                    tool: "task_add",
+                    lease_token: "lease-1",
+                    lease_expires_at: "2026-01-01T01:00:00+00:00",
+                    idempotency_key: None,
+                    args_digest: "deadbeef",
+                    supersede_attempt_id: None,
+                },
+            )
+        })
+        .unwrap_err();
+    assert_eq!(err.reason_code(), Some("organization_suspended"), "begin_step_attempt: {err}");
 }

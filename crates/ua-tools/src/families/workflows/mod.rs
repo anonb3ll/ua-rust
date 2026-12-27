@@ -444,6 +444,7 @@ async fn workflow_step_reconcile(ctx: ToolCtx, a: ReconcileStepArgs) -> UaResult
         .hub
         .db()
         .write_async(move |tx| {
+            ua_store::workflows::require_org(tx, &org)?;
             let run = ua_store::workflows::load_run(tx, &org, &run_id)?
                 .ok_or_else(|| UaError::not_found(format!("no workflow run {run_id:?}")))?;
             let is_owner = crate::families::agents::names_agent(
