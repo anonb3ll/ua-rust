@@ -100,7 +100,7 @@ jobs:
           persist-credentials: false
       - run: shellcheck --version
       - run: shellcheck --shell=sh install.sh
-      - run: shellcheck scripts/check-workflow-pins.sh scripts/check-deploy-templates.sh scripts/likely-tests-selftest.sh
+      - run: shellcheck scripts/check-workflow-pins.sh scripts/check-workflow-pins-selftest.sh scripts/check-deploy-templates.sh scripts/likely-tests-selftest.sh
 
   # Supply-chain & template verification (#2736 / #3213):
   # - cargo-deny (advisories, licenses, bans, sources via deny.toml)
@@ -131,7 +131,9 @@ jobs:
       - name: Check dependencies with cargo-deny
         run: cargo-deny check --hide-inclusion-graph
       - name: Verify all GitHub Actions are SHA-pinned
-        run: scripts/check-workflow-pins.sh
+        run: |
+          scripts/check-workflow-pins-selftest.sh
+          scripts/check-workflow-pins.sh
       - name: Verify every workflow builds with the same exact Rust version
         run: |
           scripts/check-rust-version.py --self-test
