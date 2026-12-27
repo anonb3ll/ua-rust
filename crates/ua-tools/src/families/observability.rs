@@ -1950,8 +1950,22 @@ fn neutral_ledger_check(ok: bool) -> Value {
     }
 }
 
-fn database_check(facts: &DbFacts, path: Option<&Path>) -> (Value, Value) {
+fn database_check(
+    facts: &DbFacts,
+    path: Option<&Path>,
+    wal_probe: Option<ua_store::db::WalCheckpointInfo>,
+) -> (Value, Value) {
     let (main, wal) = db_file_sizes(path);
+    database_check_with_sizes(facts, path.is_some(), main, wal, wal_probe)
+}
+
+fn database_check_with_sizes(
+    facts: &DbFacts,
+    file_backed: bool,
+    main: Option<u64>,
+    wal: Option<u64>,
+    wal_probe: Option<ua_store::db::WalCheckpointInfo>,
+) -> (Value, Value) {
     let mut detail = format!(
         "journal_mode={}; {} pages of {} bytes; {} free pages",
         facts.journal_mode, facts.page_count, facts.page_size, facts.freelist
@@ -1959,18 +1973,36 @@ fn database_check(facts: &DbFacts, path: Option<&Path>) -> (Value, Value) {
     if let Some(m) = main {
         detail.push_str(&format!("; file {m} bytes"));
     }
+    let uncheckpointed_frames = wal_probe.map(ua_store::db::WalCheckpointInfo::uncheckpointed_frames);
+    let uncheckpointed_bytes =
+        uncheckpointed_frames.map(|n| (n.max(0) as u64).saturating_mul(facts.page_size.max(0) as u64));
     if let Some(w) = wal {
-        detail.push_str(&format!("; WAL {w} bytes"));
+        if let Some(p) = wal_probe {
+            detail.push_str(&format!(
+                "; WAL {w} bytes ({} of {} frames uncheckpointed)",
+                p.uncheckpointed_frames(),
+                p.log_frames
+            ));
+        } else {
+            detail.push_str(&format!("; WAL {w} bytes"));
+        }
     }
     let mut status = LIVE;
-    if path.is_none() {
+    if !file_backed {
         detail.push_str("; in-memory database");
     } else if !facts.journal_mode.eq_ignore_ascii_case("wal") {
         status = DEGRADED;
         detail.push_str("; expected WAL mode");
+    } else if let Some(unckpt) = uncheckpointed_bytes {
+        if unckpt > WAL_WARN_BYTES {
+            status = DEGRADED;
+            detail.push_str("; WAL checkpoints are lagging");
+        } else if wal.unwrap_or(0) > WAL_WARN_BYTES {
+            detail.push_str("; WAL file size reflects a past peak (checkpoints are current)");
+        }
     } else if wal.unwrap_or(0) > WAL_WARN_BYTES {
         status = DEGRADED;
-        detail.push_str("; WAL is large, checkpoints may be lagging");
+        detail.push_str("; WAL is large (size alone may be a past peak; passive checkpoint skipped)");
     }
     if let Some(q) = &facts.quick_check {
         if q != "ok" {
@@ -2051,6 +2083,9 @@ fn database_check(facts: &DbFacts, path: Option<&Path>) -> (Value, Value) {
     let stats = json!({
         "file_bytes": main,
         "wal_bytes": wal,
+        "wal_frames": wal_probe.map(|p| p.log_frames),
+        "wal_checkpointed_frames": wal_probe.map(|p| p.checkpointed_frames),
+        "wal_uncheckpointed_frames": uncheckpointed_frames,
         "page_count": facts.page_count,
         "page_size": facts.page_size,
         "freelist_count": facts.freelist,
@@ -2561,7 +2596,8 @@ async fn system_doctor(ctx: ToolCtx, a: DoctorArgs) -> UaResult<Value> {
     let reg = crate::builtin_registry_shared();
     let path = ctx.hub.db().path();
     let (db_row, db_stats) = if hub_reader {
-        database_check(&facts, path)
+        let wal_probe = ctx.hub.db().wal_checkpoint_passive_try_async().await;
+        database_check(&facts, path, wal_probe)
     } else {
         (hub_resource_check(&ctx.caller, "database", "UA_DB_PATH", || Value::Null), Value::Null)
     };
@@ -3059,5 +3095,42 @@ mod tests {
         cfg.policy_file = Some(disabled);
         let row = policy_check(&cfg);
         assert_eq!(row["status"], LIVE, "{row}");
+    }
+
+    #[test]
+    fn database_check_distinguishes_wal_peak_from_lagging_checkpoints() {
+        let home = tempfile::tempdir().unwrap();
+        let hub = crate::Hub::in_memory(Config::for_home(home.path())).unwrap();
+        let mut facts = hub.db().read(|c| db_facts(c, hub.cfg(), ua_core::DEFAULT_ORG, false)).unwrap();
+        facts.journal_mode = "wal".into();
+        facts.page_size = 4096;
+
+        // 1. Large WAL file size (> 64 MiB), but passive checkpoint reports 0 uncheckpointed frames -> LIVE.
+        let peak_wal = Some(73_735_672u64);
+        let probe_current =
+            Some(ua_store::db::WalCheckpointInfo { busy: false, log_frames: 120, checkpointed_frames: 120 });
+        let (row, stats) =
+            database_check_with_sizes(&facts, true, Some(640_000_000), peak_wal, probe_current);
+        assert_eq!(row["status"], LIVE, "{row}");
+        assert!(row["detail"].as_str().unwrap().contains("past peak"), "{row}");
+        assert_eq!(stats["wal_uncheckpointed_frames"], 0, "{stats}");
+
+        // 2. Uncheckpointed frames exceed 64 MiB (17,000 * 4096 = 69.6 MiB) -> DEGRADED.
+        let probe_lagging = Some(ua_store::db::WalCheckpointInfo {
+            busy: true,
+            log_frames: 18_000,
+            checkpointed_frames: 1_000,
+        });
+        let (row, stats) =
+            database_check_with_sizes(&facts, true, Some(640_000_000), Some(80_000_000), probe_lagging);
+        assert_eq!(row["status"], DEGRADED, "{row}");
+        assert!(row["detail"].as_str().unwrap().contains("checkpoints are lagging"), "{row}");
+        assert_eq!(stats["wal_uncheckpointed_frames"], 17_000, "{stats}");
+
+        // 3. No passive checkpoint probe available (e.g. writer busy) with large WAL -> honest peak caveat.
+        let (row, stats) = database_check_with_sizes(&facts, true, Some(640_000_000), peak_wal, None);
+        assert_eq!(row["status"], DEGRADED, "{row}");
+        assert!(row["detail"].as_str().unwrap().contains("size alone may be a past peak"), "{row}");
+        assert!(stats["wal_uncheckpointed_frames"].is_null(), "{stats}");
     }
 }
