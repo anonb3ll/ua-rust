@@ -1007,6 +1007,9 @@ async fn routine_add(ctx: ToolCtx, a: AddArgs) -> UaResult<Value> {
     if title.is_empty() || title.contains('\n') || title.len() > 200 {
         return Err(UaError::invalid("title must be one nonempty line of at most 200 characters"));
     }
+    let (title, mut redacted) = ua_core::redact::redact_secrets(&title);
+    let (notes, n) = ua_core::redact::redact_opt(a.notes);
+    redacted += n;
     if !["cron", "api", "webhook"].contains(&a.trigger.as_str()) {
         return Err(UaError::invalid("trigger must be cron, api, or webhook"));
     }
@@ -1061,7 +1064,7 @@ async fn routine_add(ctx: ToolCtx, a: AddArgs) -> UaResult<Value> {
                  VALUES (?17, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16)",
                 params![
                     title,
-                    a.notes,
+                    notes,
                     a.trigger,
                     a.schedule.map(|s| s.trim().to_string()),
                     lane,
@@ -1085,7 +1088,11 @@ async fn routine_add(ctx: ToolCtx, a: AddArgs) -> UaResult<Value> {
                 EventInput::new(&org, "agent.routine.added", json!({ "routine_id": id, "trigger": a.trigger }))
                     .by(crate::approvals::ledger_originator(&org, &owner)),
             )?;
-            Ok(json!({ "id": id }))
+            let mut res = json!({ "id": id });
+            if redacted > 0 {
+                res["redacted"] = json!(redacted);
+            }
+            Ok(res)
         })
         .await
 }
@@ -1377,5 +1384,61 @@ mod tests {
             })
             .unwrap();
         assert_eq!((tasks, runs, events), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn routine_add_redacts_secrets_in_notes_and_title_on_write() {
+        let cfg = ua_core::Config::for_home(std::env::temp_dir());
+        let hub = Hub::in_memory(cfg).unwrap();
+        let reg = crate::builtin_registry();
+        let caller = Caller {
+            label: "builder-1".into(),
+            kind: ActorKind::Agent,
+            profile: ua_core::Profile::Coordinator,
+            enforce_profile: true,
+            session_key: None,
+            transport: Transport::Mcp,
+            org_id: ua_core::DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
+        };
+
+        let secret = ["ghp_", "9z8y7x6w5v4u3t2s1r0q9p8o7n6m5l4k3j2i"].concat();
+        let res = reg
+            .call(
+                &hub,
+                &caller,
+                "routine_add",
+                json!({
+                    "title": format!("Sync using {secret}"),
+                    "trigger": "api",
+                    "notes": format!("Use token {secret} and placeholder <token>"),
+                }),
+            )
+            .await
+            .unwrap();
+        let id = res["id"].as_i64().unwrap();
+        assert_eq!(res["redacted"], json!(2), "{res}");
+
+        // Stored row in `routines` must hold the redacted text, never the raw secret.
+        let (stored_title, stored_notes): (String, Option<String>) = hub
+            .db()
+            .read(move |c| {
+                Ok(c.query_row("SELECT title, notes FROM routines WHERE id = ?1", [id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?)
+            })
+            .unwrap();
+        assert!(!stored_title.contains(&secret), "raw secret stored in title: {stored_title}");
+        assert!(stored_title.contains(ua_core::redact::REDACTED_MARKER), "{stored_title}");
+        let stored_notes = stored_notes.expect("notes stored");
+        assert!(!stored_notes.contains(&secret), "raw secret stored in notes: {stored_notes}");
+        assert!(stored_notes.contains(ua_core::redact::REDACTED_MARKER), "{stored_notes}");
+        assert!(stored_notes.contains("<token>"), "placeholder must stay intact: {stored_notes}");
+
+        // `routine_list` must also return only the redacted text.
+        let listed = reg.call(&hub, &caller, "routine_list", json!({})).await.unwrap();
+        assert!(!listed.to_string().contains(&secret), "raw secret leaked via routine_list: {listed}");
+        assert_eq!(listed["routines"][0]["notes"], json!(stored_notes));
     }
 }
