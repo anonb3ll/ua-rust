@@ -340,6 +340,7 @@ pub fn view_roots(conn: &Connection, org_id: &str) -> UaResult<Vec<(String, Stri
 /// Record that the sync guard refused to refresh `view`, unless that is
 /// recorded or the view changed since. Returns whether it wrote.
 pub fn mark_refused(tx: &WriteTx<'_>, org_id: &str, view: &View) -> UaResult<bool> {
+    crate::org::require_active_org(tx, org_id, "nothing was indexed")?;
     let n = tx.execute(
         "UPDATE code_views SET refresh_result = ?5 \
          WHERE org_id = ?1 AND id = ?2 AND revision = ?3 AND refreshed_at = ?4 AND refresh_result <> ?5",
@@ -572,10 +573,7 @@ fn drop_unmapped(tx: &WriteTx<'_>, org_id: &str, blobs: &HashSet<i64>) -> UaResu
 /// transaction must roll back: blobs may already have been stored.
 pub fn refresh(tx: &mut WriteTx<'_>, p: &Refresh<'_>) -> UaResult<RefreshOutcome> {
     let org = p.org_id;
-    let known = tx.query_row("SELECT 1 FROM orgs WHERE id = ?1", [org], |_| Ok(())).optional()?.is_some();
-    if !known {
-        return Err(UaError::invalid(format!("unknown organization {org:?}; nothing was indexed")));
-    }
+    crate::org::require_active_org(tx, org, "nothing was indexed")?;
     let current = views(tx, org, p.workspace)?.into_iter().find(|v| v.root == p.root);
     if current.as_ref().map(|v| (v.id, v.revision)) != p.expected {
         return Err(moved("the view was refreshed"));

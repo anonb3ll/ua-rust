@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use ua_core::{DEFAULT_ORG, UaError, UaResult};
 use ua_store::WriteTx;
-use ua_store::graph::{GraphRead, VisibilityScope};
+use ua_store::graph::{GraphRead, GraphRepo, VisibilityScope};
 use ua_store::kg::{self, KgIngestLogRow};
 use ulid::Ulid;
 
@@ -482,6 +482,7 @@ fn count_prior_episode_closure_impact(
 /// `agent.kg.episode_ingested` ledger event.
 pub fn ingest_episode(tx: &mut WriteTx<'_>, req: IngestEpisodeRequest) -> UaResult<EpisodeIngestReport> {
     let org_id = req.org_id.as_str();
+    tx.require_active_org(org_id)?;
     let sk = req.source_kind.as_str();
     let source_id = req.source_id.trim();
     if source_id.is_empty()

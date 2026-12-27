@@ -366,7 +366,7 @@ pub fn graph_node_ensure<R: GraphRepo>(
             "entity nodes are written by ua_graph::entity::resolve_or_create, not graph_node_ensure",
         ));
     }
-    repo.require_org_exists(&req.org_id)?;
+    repo.require_active_org(&req.org_id)?;
     req.provenance.validate()?;
     check_non_default_org_principal(&req.org_id, &req.provenance)?;
 
@@ -479,7 +479,7 @@ pub fn graph_node_ensure<R: GraphRepo>(
 /// and be visible in `req.scope` (else returns `not_found`, identical for
 /// nonexistent, foreign-org, and hidden endpoints).
 pub fn assert_edge<R: GraphRepo>(repo: &mut R, req: AssertEdgeRequest) -> UaResult<GraphEdgeRow> {
-    repo.require_org_exists(&req.org_id)?;
+    repo.require_active_org(&req.org_id)?;
     req.provenance.validate()?;
 
     if req.generic && !req.kind.is_generic_assertable() {
@@ -784,7 +784,7 @@ pub fn graph_node_update<R: GraphRepo>(
     repo: &mut R,
     req: UpdateNodeRequest,
 ) -> UaResult<(GraphNodeRow, bool)> {
-    repo.require_org_exists(&req.org_id)?;
+    repo.require_active_org(&req.org_id)?;
     validate_actor(&req.org_id, &req.actor, req.actor_kind)?;
 
     let existing = repo
@@ -946,7 +946,7 @@ pub fn graph_edge_update_weight<R: GraphRepo>(
     repo: &mut R,
     req: UpdateEdgeWeightRequest,
 ) -> UaResult<(GraphEdgeRow, bool)> {
-    repo.require_org_exists(&req.org_id)?;
+    repo.require_active_org(&req.org_id)?;
     validate_actor(&req.org_id, &req.actor, req.actor_kind)?;
     if !req.weight.is_finite() || req.weight <= 0.0 || req.weight > 1000.0 {
         return Err(UaError::invalid("weight must be finite and in (0.0, 1000.0]"));
@@ -1007,7 +1007,7 @@ pub fn graph_edge_update_weight<R: GraphRepo>(
 /// in `ua-tools` (`families/graph_store.rs`) via `ua-org::authz` before calling
 /// this function.
 pub fn retract_edge<R: GraphRepo>(repo: &mut R, req: RetractEdgeRequest) -> UaResult<GraphEdgeRow> {
-    repo.require_org_exists(&req.org_id)?;
+    repo.require_active_org(&req.org_id)?;
     validate_actor(&req.org_id, &req.retractor, req.retractor_kind)?;
 
     let edge = repo

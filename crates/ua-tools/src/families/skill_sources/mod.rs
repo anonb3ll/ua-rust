@@ -245,6 +245,7 @@ pub(crate) fn source_add_as(ctx: &ToolCtx, who: String, p: SourceAddParams) -> U
     ctx.hub
         .db()
         .write(|tx| {
+            ua_store::org::require_active_org(tx, org, "the skill registry was not changed")?;
             let existing: Option<SourceRow> = tx
                 .query_row(
                     &format!(
@@ -374,6 +375,7 @@ pub(crate) fn source_revoke_as(ctx: &ToolCtx, who: String, p: SourceRevokeParams
     ctx.hub
         .db()
         .write(|tx| {
+            ua_store::org::require_active_org(tx, org, "the skill registry was not changed")?;
             // Another organization's source_id answers identically to missing (`not_found`).
             let row = load_source(tx, org, &id)?
                 .ok_or_else(|| UaError::not_found(format!("unknown skill source {id:?}")))?;
