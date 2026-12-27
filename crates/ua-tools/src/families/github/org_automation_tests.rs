@@ -445,13 +445,15 @@ mod cases {
         }
         assert_eq!(h.count("SELECT count(*) FROM inbound_deliveries WHERE org_id = 'org-c'"), 0);
         // A webhook never calls the API to close a task. The background
-        // recorder of code links reads the merge commit, each organization
-        // with its own token.
+        // recorder of code links reads the pull request's commits and the
+        // merge commit, each organization with its own token.
         for org in [DEFAULT_ORG, ORG_B] {
             crate::families::code_links::record_pending(&h.hub, org, None).await.unwrap();
         }
         let log = h.mock.lock().unwrap().log.clone();
-        assert!(log.iter().all(|(r, tail, _)| r == SHARED && tail.starts_with("commits/")), "{log:?}");
+        let asked =
+            |tail: &str| tail.split('?').next() == Some("pulls/8/commits") || tail.starts_with("commits/");
+        assert!(log.iter().all(|(r, tail, _)| r == SHARED && asked(tail)), "{log:?}");
         let mut sent = h.all_tokens();
         sent.sort();
         sent.dedup();

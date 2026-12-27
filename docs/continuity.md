@@ -28,6 +28,7 @@ event in the same transaction.
 | `queue_fold` | Holder, lifecycle operator, human (see below) | Fold a later child into its parked root |
 | `queue_unpark` | Holder, lifecycle operator, human (see below) | Restore a parked root and its folded children |
 | `queue_close_merged` | Anyone (dry run); a lifecycle operator or a human to close | Close tasks whose linked pull request merged |
+| `code_index_forget` | Lifecycle operator, human | List indexed workspaces that are no longer configured, or drop the index of one (dry run by default) |
 | `code_links_retry` | Lifecycle operator, human | Record merges whose code links were skipped |
 | `code_links_withdraw` | Lifecycle operator, human | Take back the code links of a merge matched to the wrong task |
 
