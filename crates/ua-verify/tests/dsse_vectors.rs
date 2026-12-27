@@ -155,6 +155,7 @@ fn valid_dsse_and_in_toto_statement_verify_end_to_end() {
             .expect("valid dsse");
     assert_eq!(verified.authorship, DsseAuthorship::Verified { key_id: FIXTURE_KEY_ID.into() });
     assert!(verified.revoked_cosigners.is_empty());
+    assert!(verified.unverified_cosigners.is_empty());
     assert!(verified.warnings.is_empty());
 
     let parsed = parse_and_verify_in_toto_statement(&verified.payload_bytes, DEFAULT_UA_V4_PREDICATE_TYPE)
@@ -390,4 +391,83 @@ fn trust_holds_and_key_mismatch_behave_per_spec() {
     .expect_err("float in statement must fail");
     assert_eq!(err.exit_code, 1);
     assert_eq!(err.reason, "unsupported_json_float");
+}
+
+#[test]
+fn pinned_revoked_key_and_whitespace_trimmed_trust_ids_match_v1_v3() {
+    let (sk1, pk1) = key_pair(FIXTURE_SEED);
+    let (sk2, _pk2) = key_pair(COSIGNER_SEED);
+    let (_manifest_raw, _files, stmt) = sample_statement_and_manifest();
+    let payload_bytes = to_jcs_bytes(&stmt).unwrap();
+    let mut env = sign_dsse_ed25519(&sk1, FIXTURE_KEY_ID, DSSE_PAYLOAD_TYPE_IN_TOTO, &payload_bytes);
+    cosign_dsse_ed25519(&mut env, &sk2, COSIGNER_KEY_ID).expect("cosign");
+    let env_bytes = to_jcs_bytes(&env).unwrap();
+
+    // Pinned key that is ALSO in `revoked_key_ids` MUST return HeldBack("key_revoked"),
+    // matching v1-v3 (`verify.rs` checks revocation before anchor lookup).
+    let pinned_and_revoked = Trust {
+        anchor: Some(TrustKey { key_id: FIXTURE_KEY_ID.into(), public_key: pk1.clone() }),
+        revoked_key_ids: vec![FIXTURE_KEY_ID.into()],
+        ..Trust::default()
+    };
+    let res = verify_dsse_envelope(&env_bytes, FIXTURE_KEY_ID, &pinned_and_revoked).unwrap();
+    assert!(matches!(res.authorship, DsseAuthorship::HeldBack { reason: "key_revoked", .. }));
+
+    // Revoked key id with surrounding whitespace MUST still match both primary and co-signer.
+    let ws_revoked_primary = Trust {
+        anchor: Some(TrustKey { key_id: format!(" {FIXTURE_KEY_ID} "), public_key: format!(" {pk1} ") }),
+        revoked_key_ids: vec![format!("  {FIXTURE_KEY_ID}\t"), format!(" {COSIGNER_KEY_ID} ")],
+        ..Trust::default()
+    };
+    let res = verify_dsse_envelope(&env_bytes, FIXTURE_KEY_ID, &ws_revoked_primary).unwrap();
+    assert!(matches!(res.authorship, DsseAuthorship::HeldBack { reason: "key_revoked", .. }));
+    assert_eq!(res.revoked_cosigners, vec![COSIGNER_KEY_ID.to_string()]);
+    assert!(res.unverified_cosigners.is_empty());
+
+    // Trusted anchor / trust-file key id with surrounding whitespace verifies cleanly.
+    let ws_anchor = Trust {
+        anchor: Some(TrustKey { key_id: format!(" {FIXTURE_KEY_ID} "), public_key: format!(" {pk1} ") }),
+        ..Trust::default()
+    };
+    let res = verify_dsse_envelope(&env_bytes, FIXTURE_KEY_ID, &ws_anchor).unwrap();
+    assert_eq!(res.authorship, DsseAuthorship::Verified { key_id: FIXTURE_KEY_ID.into() });
+    assert!(res.revoked_cosigners.is_empty());
+    assert_eq!(res.unverified_cosigners, vec![COSIGNER_KEY_ID.to_string()]);
+    assert!(res.warnings.iter().any(|w| w.contains(COSIGNER_KEY_ID) && w.contains("not verified")));
+
+    // Trust carrying ONLY a revocation list (no anchor, no keys) answers `unanchored`
+    // for a non-revoked key, matching v1-v3.
+    let revocations_only = Trust { revoked_key_ids: vec!["k-some-other-revoked".into()], ..Trust::default() };
+    let res = verify_dsse_envelope(&env_bytes, FIXTURE_KEY_ID, &revocations_only).unwrap();
+    assert!(matches!(res.authorship, DsseAuthorship::HeldBack { reason: "unanchored", .. }));
+}
+
+#[test]
+fn unverified_cosigner_with_arbitrary_bytes_is_reported_and_cosign_refuses_duplicate_keyid() {
+    let (sk1, pk1) = key_pair(FIXTURE_SEED);
+    let (_manifest_raw, _files, stmt) = sample_statement_and_manifest();
+    let payload_bytes = to_jcs_bytes(&stmt).unwrap();
+    let mut env = sign_dsse_ed25519(&sk1, FIXTURE_KEY_ID, DSSE_PAYLOAD_TYPE_IN_TOTO, &payload_bytes);
+
+    // `cosign_dsse_ed25519` refuses duplicating an existing keyid (and empty keyid).
+    let dup_err =
+        cosign_dsse_ed25519(&mut env, &sk1, FIXTURE_KEY_ID).expect_err("cosign must refuse duplicate keyid");
+    assert_eq!(dup_err.exit_code, 1);
+    assert_eq!(dup_err.reason, "invalid_manifest_signature");
+    let empty_err = cosign_dsse_ed25519(&mut env, &sk1, "   ").expect_err("cosign must refuse empty keyid");
+    assert_eq!(empty_err.exit_code, 1);
+    assert_eq!(empty_err.reason, "invalid_manifest_signature");
+
+    // Appending an unverified witness co-signature (even 64 arbitrary bytes) never
+    // passes in silence: it is listed in `unverified_cosigners` with a warning.
+    env.signatures
+        .push(DsseSignature { keyid: "k-witness-unverified".into(), sig: STANDARD.encode([0xABu8; 64]) });
+    let env_bytes = to_jcs_bytes(&env).unwrap();
+    let verified =
+        verify_dsse_envelope(&env_bytes, FIXTURE_KEY_ID, &trust_with_anchor(FIXTURE_KEY_ID, &pk1)).unwrap();
+    assert_eq!(verified.authorship, DsseAuthorship::Verified { key_id: FIXTURE_KEY_ID.into() });
+    assert_eq!(verified.unverified_cosigners, vec!["k-witness-unverified".to_string()]);
+    assert!(
+        verified.warnings.iter().any(|w| w.contains("k-witness-unverified") && w.contains("not verified"))
+    );
 }

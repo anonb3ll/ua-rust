@@ -12,9 +12,12 @@
 //! - Numbers are restricted to IEEE 754 safe integers in
 //!   `[-(2^53 - 1), 2^53 - 1]` (`[-9007199254740991, 9007199254740991]`).
 //!   Any floating-point JSON number (including `-0.0`, `1.0`, `1.5`, `1e5`) is
-//!   refused with [`JcsError::UnsupportedJsonFloat`] (`"unsupported_json_float"`),
-//!   and any integer outside the safe range is refused with
-//!   [`JcsError::IntegerOutOfSafeRange`] (`"integer_out_of_safe_range"`).
+//!   refused with [`JcsError::UnsupportedJsonFloat`] (`"unsupported_json_float"`).
+//!   Any integer that fits in `i64` or `u64` but lies outside the safe range is
+//!   refused with [`JcsError::IntegerOutOfSafeRange`]
+//!   (`"integer_out_of_safe_range"`). Integers outside `i64`/`u64` (above
+//!   `u64::MAX` or below `i64::MIN`) are parsed by `serde_json` as floats and
+//!   are therefore refused with `"unsupported_json_float"`.
 //!   This keeps `ua-verify` free of additional float-formatting dependencies
 //!   while guaranteeing byte-identical JCS output across Rust, Go, JavaScript,
 //!   and Python for every `v4` schema object.

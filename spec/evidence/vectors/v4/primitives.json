@@ -69,6 +69,11 @@
       "name": "jcs-refuse-below-min-safe-int",
       "raw_json": "{\"x\":-9007199254740992}",
       "expected_code": "integer_out_of_safe_range"
+    },
+    {
+      "name": "jcs-refuse-above-u64-max",
+      "raw_json": "{\"x\":18446744073709551616}",
+      "expected_code": "unsupported_json_float"
     }
   ],
   "dsse_pae": [

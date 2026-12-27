@@ -185,6 +185,11 @@ pub struct VerifiedDsse {
     pub payload_type: String,
     pub payload_bytes: Vec<u8>,
     pub revoked_cosigners: Vec<String>,
+    /// Non-primary co-signer `keyid`s whose signatures were structurally
+    /// well-formed (64-byte canonical base64) but not cryptographically
+    /// verified against `trust`; always paired with a warning so callers never
+    /// present them as verified signers.
+    pub unverified_cosigners: Vec<String>,
     pub warnings: Vec<String>,
 }
 
@@ -257,11 +262,27 @@ pub fn sign_dsse_ed25519(
 
 /// Append an additional PureEdDSA co-signature to an existing DSSE envelope
 /// over the shared [`dsse_pae`] framing.
+///
+/// Refuses an empty `key_id` or a `key_id` already present in
+/// `envelope.signatures` so signing cannot produce an envelope the verifier
+/// will reject.
 pub fn cosign_dsse_ed25519(
     envelope: &mut DsseEnvelope,
     signing_key: &SigningKey,
     key_id: &str,
 ) -> Result<(), DsseFailure> {
+    if key_id.trim().is_empty() {
+        return Err(DsseFailure::refuse(
+            "invalid_manifest_signature",
+            "DSSE signature keyid must not be empty",
+        ));
+    }
+    if envelope.signatures.iter().any(|s| s.keyid == key_id) {
+        return Err(DsseFailure::refuse(
+            "invalid_manifest_signature",
+            format!("duplicate keyid {key_id:?} in DSSE signatures"),
+        ));
+    }
     let payload_bytes = decode_strict_base64(&envelope.payload).map_err(|e| {
         DsseFailure::refuse("invalid_attestation_envelope", format!("invalid payload base64: {e}"))
     })?;
@@ -332,6 +353,7 @@ pub fn verify_dsse_envelope(
     let mut seen_keyids: BTreeSet<&str> = BTreeSet::new();
     let mut primary_sig: Option<[u8; 64]> = None;
     let mut revoked_cosigners = Vec::new();
+    let mut unverified_cosigners = Vec::new();
     let mut warnings = Vec::new();
 
     for entry in &env.signatures {
@@ -361,10 +383,16 @@ pub fn verify_dsse_envelope(
         })?;
         if entry.keyid == expected_key_id {
             primary_sig = Some(sig_arr);
-        } else if trust.revoked_key_ids.iter().any(|r| r == &entry.keyid) {
+        } else if trust.is_revoked(&entry.keyid) {
             revoked_cosigners.push(entry.keyid.clone());
             warnings.push(format!(
-                "co-signature from revoked key {:?} present in {ATTESTATION_DSSE_FILE}",
+                "co-signature from revoked key {:?} present in {ATTESTATION_DSSE_FILE} (not verified)",
+                entry.keyid
+            ));
+        } else {
+            unverified_cosigners.push(entry.keyid.clone());
+            warnings.push(format!(
+                "additional co-signature for keyid {:?} present in {ATTESTATION_DSSE_FILE} was not verified",
                 entry.keyid
             ));
         }
@@ -372,13 +400,28 @@ pub fn verify_dsse_envelope(
 
     let pae = dsse_pae(&env.payload_type, &payload_bytes);
 
-    let authorship = if let Some(anchor) = &trust.anchor {
-        if anchor.key_id != expected_key_id {
+    // Match v1–v3 precedence (`verify.rs`): check revocation first (even when
+    // the key is also pinned via `trust.anchor`), trim trusted-side key ids,
+    // and treat a trust config with only `revoked_key_ids` (no anchor and no
+    // keys) as `unanchored` for non-revoked keys.
+    let authorship = if trust.is_revoked(expected_key_id) {
+        if primary_sig.is_none() {
+            return Err(DsseFailure::refuse(
+                "invalid_manifest_signature",
+                format!("DSSE envelope has no signature for checkpoint key_id {expected_key_id:?}"),
+            ));
+        }
+        DsseAuthorship::HeldBack {
+            reason: "key_revoked",
+            detail: format!("signing key {expected_key_id:?} is revoked"),
+        }
+    } else if let Some(anchor) = &trust.anchor {
+        if anchor.key_id.trim() != expected_key_id {
             return Err(DsseFailure::refuse(
                 "key_mismatch",
                 format!(
                     "pinned anchor key_id {:?} disagrees with checkpoint key_id {expected_key_id:?}",
-                    anchor.key_id
+                    anchor.key_id.trim()
                 ),
             ));
         }
@@ -388,27 +431,22 @@ pub fn verify_dsse_envelope(
                 format!("DSSE envelope has no signature for checkpoint key_id {expected_key_id:?}"),
             )
         })?;
-        verify_ed25519_pure(&anchor.public_key, &pae, &sig).map_err(|e| {
+        verify_ed25519_pure(anchor.public_key.trim(), &pae, &sig).map_err(|e| {
             DsseFailure::refuse(
                 "invalid_manifest_signature",
                 format!("DSSE signature does not verify under pinned key {expected_key_id:?}: {e}"),
             )
         })?;
         DsseAuthorship::Verified { key_id: expected_key_id.to_string() }
-    } else if !trust.keys.is_empty() || !trust.revoked_key_ids.is_empty() {
+    } else if !trust.keys.is_empty() {
         let sig = primary_sig.ok_or_else(|| {
             DsseFailure::refuse(
                 "invalid_manifest_signature",
                 format!("DSSE envelope has no signature for checkpoint key_id {expected_key_id:?}"),
             )
         })?;
-        if trust.revoked_key_ids.iter().any(|r| r == expected_key_id) {
-            DsseAuthorship::HeldBack {
-                reason: "key_revoked",
-                detail: format!("signing key {expected_key_id:?} is revoked"),
-            }
-        } else if let Some(k) = trust.keys.iter().find(|k| k.key_id == expected_key_id) {
-            verify_ed25519_pure(&k.public_key, &pae, &sig).map_err(|e| {
+        if let Some(k) = trust.keys.iter().find(|k| k.key_id.trim() == expected_key_id) {
+            verify_ed25519_pure(k.public_key.trim(), &pae, &sig).map_err(|e| {
                 DsseFailure::refuse(
                     "invalid_manifest_signature",
                     format!("DSSE signature does not verify under trusted key {expected_key_id:?}: {e}"),
@@ -439,6 +477,7 @@ pub fn verify_dsse_envelope(
         payload_type: env.payload_type,
         payload_bytes,
         revoked_cosigners,
+        unverified_cosigners,
         warnings,
     })
 }
@@ -449,6 +488,19 @@ fn is_lower_sha256_hex(s: &str) -> bool {
 
 /// Parse and verify the decoded DSSE payload bytes as a canonical RFC 8785 JCS
 /// in-toto Statement v1 carrying a [`UaV4BundlePredicate`].
+///
+/// # Not checked yet in Slice S2 (required in Slice S3)
+///
+/// This function validates strict JSON syntax, exact RFC 8785 JCS canonical
+/// bytes, `_type`, `predicateType`, typed deserialization, and sorted
+/// lowercase SHA-256 `subject` entries (and [`verify_statement_binds_manifest`]
+/// validates subject-to-manifest bijection). It does **not** yet cross-check
+/// `predicate` fields (`format`, `canonicalization`, `class`, `org_id`,
+/// `artifact_content`, `manifest_digest`, `window`, `counts`, `merkle`,
+/// `anchor`, and `checkpoint` summary) against `manifest.json` and
+/// `ledger/checkpoint.json` (`docs/evidence-v4-design.md` §3.4 rule 4,
+/// `attestation_predicate_mismatch`). Those cross-checks are required in
+/// Slice S3 when `v4` bundle verification is wired up.
 pub fn parse_and_verify_in_toto_statement(
     payload_bytes: &[u8],
     expected_predicate_type: &str,
