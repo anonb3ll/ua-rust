@@ -29,6 +29,7 @@ mod legacy_identity;
 
 use legacy_identity as fx;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, Profile, UaError, identity::Transport};
 use ua_tools::{Hub, Registry, builtin_registry};
 
@@ -412,9 +413,16 @@ fn a_legacy_database_upgrades_every_row_into_the_default_organization() {
                         assert!(triggers.contains(&format!("{t}_{suffix}")), "{t}: {triggers:?}");
                     }
                 }
+                // Three of them named only an agent label, which slice I8a
+                // drops: their id checks stand instead.
                 for t in TABLES.iter().filter(|t| !matches!(**t, "agents")) {
                     let triggers = names(c, "trigger", t);
-                    assert!(triggers.contains(&format!("{t}_org_parent")), "{t}: {triggers:?}");
+                    let parent = match *t {
+                        "agent_tokens" | "agent_lifecycle" => format!("{t}_agent_id_org_parent"),
+                        "session_profiles" => format!("{t}_principal_id_org_parent"),
+                        _ => format!("{t}_org_parent"),
+                    };
+                    assert!(triggers.contains(&parent), "{t}: {triggers:?}");
                 }
                 // The legacy trigger the continuity family installed survives.
                 assert!(names(c, "trigger", "session_handoff_notes").contains(&"session_handoff_notes_forward_only".into()));
@@ -644,13 +652,27 @@ async fn a_managed_token_resolves_to_its_agents_organization() {
     };
     assert!(held(B_AGENT) && held(&B_AGENT.to_uppercase()));
     assert!(!held(A_AGENT) && !held("never-registered"));
-    // A token cannot be inserted for another organization's agent at all.
-    let e = h
-        .sql(&format!(
-            "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at) VALUES ('default', '{B_AGENT}', 'h-x', 't0');"
-        ))
-        .unwrap_err();
-    assert!(e.contains("another organization"), "{e}");
+    // SQL can write a token for another organization's label (the label is a
+    // name of the token's own organization since slice I8a), but not one bound
+    // to that agent's id: it carries no id, and authenticates as nobody.
+    let stray = "stray-token-value-0123456789abcdef";
+    let hash = hex::encode(Sha256::digest(stray.as_bytes()));
+    let insert = |id: &str| {
+        format!(
+            "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, agent_id) \
+             VALUES ('default', '{B_AGENT}', '{hash}', 't0', {id});"
+        )
+    };
+    let e = h.sql(&insert(&format!("'{b_id}'"))).unwrap_err();
+    assert!(e.contains("agent_tokens.agent_id is not the agent"), "{e}");
+    h.sql(&insert("NULL")).unwrap();
+    assert_eq!(
+        h.count(&format!(
+            "SELECT COUNT(*) FROM agent_tokens WHERE token_hash = '{hash}' AND agent_id IS NULL"
+        )),
+        1
+    );
+    assert_eq!(got(stray), None);
 }
 
 /// Slice I7a, rename by SQL: a managed token bound to its agent's id keeps
@@ -1383,19 +1405,6 @@ fn the_triggers_keep_every_reference_in_one_organization() {
     .unwrap();
     for bad in [
         format!(
-            "INSERT INTO agent_sessions (org_id, id, agent, kind, started_at, last_heartbeat_at) VALUES ('{ORG_B}', 's-x', '{A_AGENT}', 'k', 't', 't')"
-        ),
-        format!(
-            "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at) VALUES ('{ORG_B}', '{A_AGENT}', 'h1', 't')"
-        ),
-        format!(
-            "INSERT INTO agent_lifecycle (org_id, agent, state, action, actor, since) VALUES ('{ORG_B}', '{}', 'paused', 'pause', 'x', 't')",
-            A_AGENT.to_uppercase()
-        ),
-        format!(
-            "INSERT INTO session_profiles (org_id, identity, session_key, profile, updated_at) VALUES ('{ORG_B}', '{A_AGENT}', 'k', 'research', 't')"
-        ),
-        format!(
             "INSERT INTO session_handoff_notes (org_id, session_id, agent, done, next_steps, created_at, updated_at) VALUES ('{ORG_B}', 's-a', '{B_AGENT}', '[]', '[]', 't', 't')"
         ),
         format!("INSERT INTO session_wake (org_id, session_id, updated_at) VALUES ('{ORG_B}', 's-a', 't')"),
@@ -1408,14 +1417,6 @@ fn the_triggers_keep_every_reference_in_one_organization() {
         format!(
             "INSERT INTO session_credentials (org_id, credential_id, token_sha256, agent_label, node, item_id, attempt, tools_json, issued_by, issued_at, idle_expires_at, expires_at) VALUES ('{ORG_B}', 'c1', 'h2', '{B_AGENT}', '{A_NODE}', 'nd-1', 1, '[]', 'x', 't', 't', 't')"
         ),
-        format!("UPDATE agent_sessions SET agent = '{A_AGENT}' WHERE id = 's-b'"),
-        // The label namespace ignores case, so a case variant of another
-        // organization's agent is that agent (`agent_sessions_org_parent`).
-        format!(
-            "INSERT INTO agent_sessions (org_id, id, agent, kind, started_at, last_heartbeat_at) VALUES ('{ORG_B}', 's-y', '{}', 'k', 't', 't')",
-            A_AGENT.to_uppercase()
-        ),
-        format!("UPDATE agent_sessions SET agent = '{}' WHERE id = 's-b'", A_AGENT.to_uppercase()),
         "UPDATE agents SET org_id = 'default' WHERE org_id = 'org-b'".to_string(),
     ] {
         let e = h.sql(&bad).unwrap_err();
@@ -1428,6 +1429,63 @@ fn the_triggers_keep_every_reference_in_one_organization() {
          INSERT INTO session_wake (org_id, session_id, updated_at) VALUES ('{ORG_B}', 's-b', 't');"
     ))
     .unwrap();
+
+    // An agent label is a name of the row's own organization (slice I8a), so
+    // SQL may write one another organization's agent holds, in any letter
+    // case. What it may not do is bind that agent: the row carries no id, and
+    // naming the id is refused.
+    let a_id = ua_store::principals::mint_agent_id();
+    h.sql(&format!("UPDATE agents SET agent_id = '{a_id}' WHERE org_id = 'default' AND label = '{A_AGENT}'"))
+        .unwrap();
+    let upper = A_AGENT.to_uppercase();
+    for (table, id, label, columns, values) in [
+        (
+            "agent_sessions",
+            "agent_id",
+            "agent",
+            "id, kind, started_at, last_heartbeat_at",
+            "'s-x', 'k', 't', 't'",
+        ),
+        ("agent_tokens", "agent_id", "agent_label", "token_hash, issued_at", "'h1', 't'"),
+        (
+            "agent_lifecycle",
+            "agent_id",
+            "agent",
+            "state, action, actor, since",
+            "'paused', 'pause', 'x', 't'",
+        ),
+        (
+            "session_profiles",
+            "principal_kind, principal_id",
+            "identity",
+            "session_key, profile, updated_at",
+            "'k', 'research', 't'",
+        ),
+    ] {
+        let bound = if id.contains(',') { format!("'agent', '{a_id}'") } else { format!("'{a_id}'") };
+        for spelling in [A_AGENT, upper.as_str()] {
+            let e = h
+                .sql(&format!(
+                    "INSERT INTO {table} (org_id, {label}, {columns}, {id}) VALUES ('{ORG_B}', '{spelling}', {values}, {bound})"
+                ))
+                .unwrap_err();
+            assert!(e.contains("in this organization"), "{table}: {e}");
+        }
+        h.sql(&format!(
+            "INSERT INTO {table} (org_id, {label}, {columns}) VALUES ('{ORG_B}', '{upper}', {values})"
+        ))
+        .unwrap();
+        let id = id.rsplit(", ").next().unwrap();
+        assert_eq!(
+            h.count(&format!(
+                "SELECT COUNT(*) FROM {table} WHERE org_id = '{ORG_B}' AND {label} = '{upper}' AND {id} IS NULL"
+            )),
+            1,
+            "{table}"
+        );
+    }
+    h.sql(&format!("UPDATE agent_sessions SET agent = '{A_AGENT}' WHERE id = 's-b'")).unwrap();
+    assert_eq!(h.count("SELECT COUNT(*) FROM agent_sessions WHERE id = 's-b' AND agent_id IS NULL"), 1);
 }
 
 #[tokio::test]

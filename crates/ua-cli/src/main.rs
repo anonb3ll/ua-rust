@@ -220,6 +220,7 @@ pub(crate) fn issue_agent_token(
                 format!("agent label {label:?} is taken; agent labels are one hub-wide namespace"),
             ));
         }
+        ua_tools::families::agents::require_unblocked(tx, ua_core::DEFAULT_ORG, label)?;
         // A label held nowhere yet is a new name: the §3 charset applies.
         ua_tools::families::agents::require_new_label_clean(tx, &reserved, label)?;
         tx.execute(

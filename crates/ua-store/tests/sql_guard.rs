@@ -69,7 +69,7 @@ const SQL_BASELINE: &[(&str, &str, usize)] = &[
     ("ua-server", "src/ui/work.rs", 1),
     ("ua-tools", "src/approvals.rs", 15),
     ("ua-tools", "src/config_revisions.rs", 2),
-    ("ua-tools", "src/families/agents.rs", 31),
+    ("ua-tools", "src/families/agents.rs", 30),
     ("ua-tools", "src/families/audit/triage.rs", 1),
     ("ua-tools", "src/families/capability.rs", 4),
     ("ua-tools", "src/families/code/dash.rs", 1),

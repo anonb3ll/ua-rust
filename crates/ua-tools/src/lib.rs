@@ -546,6 +546,12 @@ pub fn schema_parts() -> Vec<Part> {
     // (`approvals.v9.resolver_window_index`, task #3297 follow-up). Additive
     // index only; keeps `idx_approvals_org_status` and `idx_approvals_org_resolver`.
     parts.push(ua_store::approvals::RESOLVER_WINDOW_INDEX_SCHEMA.into());
+    // Agents keyed by `agent_id`, and `agent_lifecycle` and
+    // `session_profiles` keyed inside their organization
+    // (`docs/identity-migration.md`, slice I8a). After every part that adds a
+    // column, an index or a trigger to those tables, or an agent-label check
+    // to another: the rebuild re-creates what it finds.
+    parts.push(ua_store::principal_rebuild::AGENTS_REBUILD_PART.into());
     parts
 }
 

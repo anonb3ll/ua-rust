@@ -380,7 +380,7 @@ pub fn static_token_agent_id(c: &rusqlite::Connection, label: &str) -> UaResult<
 /// register, bind or hold a token for such a label. A row of another
 /// organization that predates the reservation is not harmless, though: its
 /// managed tokens and session credentials are refused and its own writers
-/// are refused as a taken label, but `agents.label` is the table's key, so
+/// are refused as a taken label, but a label is held once across the hub, so
 /// while the row exists the default credential cannot record anything for
 /// the label either (`session_start` is refused `agent_label_blocked`, and
 /// `agent_heartbeat` answers `recorded: false`). A default-organization
@@ -562,6 +562,7 @@ fn insert_token(
 ) -> UaResult<(i64, String)> {
     crate::families::agents::require_org(tx, org)?;
     crate::families::agents::require_label_free(tx, reserved, org, label)?;
+    crate::families::agents::require_unblocked(tx, org, label)?;
     if ua_org::people::reserved_agent_subject(tx, cfg, org, label)? {
         return Err(UaError::denied(
             "human_label_refused",

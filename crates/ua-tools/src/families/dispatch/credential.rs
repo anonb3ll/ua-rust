@@ -135,7 +135,9 @@ fn mint_tx(
         return Ok(Refused("label_refused"));
     }
     let reserved = agents::Reserved::of(hub.cfg());
-    if agents::label_org(tx, &reserved, &subject)?.is_some_and(|held| held != org) {
+    if agents::label_org(tx, &reserved, &subject)?.is_some_and(|held| held != org)
+        || ua_store::principal_ids::agent_label_held_elsewhere(tx, org, &subject)?
+    {
         return Ok(Refused("org_mismatch"));
     }
     // The label must still name the run's agent: a credential is bound to

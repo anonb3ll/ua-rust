@@ -21,7 +21,8 @@ treats it differently (§2 below, *Attribution*).
 ### 1.1 Keys
 
 Fourteen tables use a name as their key or as their lookup index. None of them
-is keyed by an immutable id.
+is keyed by an immutable id. (As measured at `347f8e0`; I8a has since rebuilt the
+first three.)
 
 | Table | Key | Where | Note |
 |---|---|---|---|
@@ -1294,8 +1295,9 @@ tool tests).
 Each slice moves one subsystem's reads from label to id, keeps the name as a
 lookup key, lowers the I2 ratchet and adds a **rename-by-SQL** test: rename the
 principal's label directly in the database and prove the binding still holds.
-(Same-label-in-two-organizations tests cannot exist yet, because `agents.label`
-and `nodes.node` are still hub-wide primary keys.) Rollback for each: revert;
+(Same-label-in-two-organizations tests could not exist then, because
+`agents.label` and `nodes.node` were hub-wide primary keys; I8a removed the
+first.) Rollback for each: revert;
 the schema is unchanged and dual-write continues.
 
 - **I7a. Credentials and sessions.** The resolver sets `Caller.principal_id`
@@ -1932,6 +1934,69 @@ on new rows of the family; a legacy row the backfill could not resolve keeps
 stay as the recorded name. Tests: upgrade,
 interrupted-rebuild and parity tests in each family's `*_tenant.rs`. Rollback:
 restore + previous build; this phase is irreversible otherwise.
+
+*As built for I8a.* One standalone procedure part, `identity.v2.agents.rebuild`
+(`ua_store::principal_rebuild::AGENTS_REBUILD_PART`), registered last, so it
+re-creates whatever the parts before it left on the three tables. One
+transaction rebuilds all three. Every row keeps its rowid, organization and
+values (compared before the old table is dropped), and every index and trigger
+is re-created from its recorded SQL in its recorded order, except where it held
+the old key. The rebuild refuses a table with a column it does not know. A
+re-run after a crash between its commit and its record finds the new keys and
+changes nothing. An older build refuses the store (the unknown-part fence).
+
+It differs from the sketch above, or adds to it, in five places:
+
+- **Ten label checks had to go.** `agents.v2.org_scope` refuses a session,
+  token, lifecycle row, profile binding or session credential whose label names
+  an agent of *another* organization, without asking whether the row's own
+  organization has that agent too. With `agent-1` in A and in B, every such
+  write failed in both. The label half of those ten triggers is removed: six
+  tested nothing else and are dropped, and the sessions' and session
+  credentials' four keep their task, node and item tests. I5a's
+  `*_id_org_parent` triggers still refuse a row bound to an id its label does
+  not name in its own organization. **I8b has twelve node equivalents** (six in
+  `node_queue.v2.org_scope`, and the node halves of `agents.v2.org_scope`'s
+  session credential, wake and wake offer triggers).
+- **The dependent tables are keyed by name inside the organization**, not by
+  id: `agent_lifecycle (org_id, agent)` and `session_profiles (org_id,
+  identity, session_key)`. Their ids are `NULL` for a label paused before it
+  registered and for a person's binding, and SQLite counts `NULL`s in a key as
+  different, so a key led by the id would let such a row repeat and its upsert
+  would miss it. The ids are not unique either: a renamed agent keeps a
+  binding under each name it held, which `profile_reset` clears by id.
+- **`agents.agent_id` is the key but not yet required.** `ua import` into a
+  store that already ran the backfill inserts rows first and mints their ids
+  after (`finalize_post_import`). Requiring the id on insert waits for a change
+  to that path; no hub tool writes an agent without one.
+- **The stranded-name checks** (`agents_replace_refused` and its rename twin)
+  look in the row's own organization only. A `REPLACE` could reach another
+  organization's row only through the hub-wide key.
+- **The no-move guards** of the three tables are generated again from the new
+  keys.
+
+*Behaviour is unchanged until I9.* The storage can hold one label in two
+organizations; no tool will put it there. `require_label_free` is as it was, and
+the three upserts that relied on the hub-wide key (`touch_agent`, a lifecycle
+change, a profile binding) now say so themselves with a `NOT EXISTS` over the
+other organizations' rows, answering `agent_label_blocked` and
+`agent_label_taken` as before. One case reached the dropped triggers: a label
+hub configuration reserves for `default` while a stale agent row in another
+organization still holds it. Pausing it, issuing it a token or a credential, or
+binding it a profile failed there with the trigger's text; those writers now ask
+first (`agents::require_unblocked`) and answer `agent_label_blocked`. `ua import`
+relied on the old key too: it now refuses, before any write, an agent, a token or
+an identity-map registration whose label another organization's agent holds in the
+target. I9 deletes all of these checks. A lifecycle stop is
+still read by label across the hub where a credential has no id
+(`governance/lifecycle.rs`, `load`), so I9 must scope that read in the same
+change that lets two organizations hold one label.
+
+Tests: `crates/ua-tools/tests/agents_rebuild.rs` (the upgrade of a populated
+two-organization store, value for value, and the exact schema difference; an
+interrupted, a failed and a refused rebuild; `agent-1` in two organizations by
+SQL with a session, token, lifecycle row, profile binding and session credential
+in each; the tools still refusing the second), and `agents_tenant.rs`.
 
 **I9. Org-local names.** Remove the hub-wide refusals (`label_org` and
 `require_label_free`'s cross-organization branch, `agents.rs:258`–`:330`;
