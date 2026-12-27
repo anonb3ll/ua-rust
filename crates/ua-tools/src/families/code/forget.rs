@@ -13,7 +13,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use ua_core::{UaError, UaResult};
 use ua_store::code_views::{drop_view, view_roots, views};
-use ua_store::{EventInput, ledger};
 
 use crate::families::workspace::{default_org_roots, workspace_org_unsupported};
 use crate::registry::ToolCtx;
@@ -84,16 +83,8 @@ pub(crate) async fn forget(ctx: ToolCtx, a: ForgetArgs) -> UaResult<Value> {
             .db()
             .write_async(move |tx| {
                 let Some(files) = drop_view(tx, org, &ws, &view)? else { return Ok(None) };
-                // ORG-EVENT-DEFAULT: the index is the default organization's only.
-                ledger::append(
-                    tx,
-                    EventInput::new(
-                        ua_core::DEFAULT_ORG,
-                        "agent.code.view_dropped",
-                        json!({ "workspace": ws, "root": view.root, "files": files }),
-                    )
-                    .by(actor),
-                )?;
+                let event = json!({ "workspace": ws, "root": view.root, "files": files });
+                super::record(tx, org, "agent.code.view_dropped", event, actor)?;
                 Ok(Some(files))
             })
             .await?;

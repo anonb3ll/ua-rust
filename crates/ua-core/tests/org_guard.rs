@@ -151,6 +151,9 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // `ua_graph::code_links` (task #3286): the `agent.code.changes_*` events
     // carry the organization of the task and of the links they pair with.
     ("ua-graph/src/code_links.rs", "org", 5),
+    // `code::record` (task #3354): `agent.code.indexed`, `agent.code.view_dropped`
+    // and the refused-pass event carry the organization of the view's rows.
+    ("ua-tools/src/families/code/mod.rs", "org", 1),
     // `ua_store::approvals` (task #3185 Slice 1): `agent.approval.pass_granted`,
     // `agent.approval.consumed`, and `agent.approval.pass_revoked` land on the
     // approval pass's own organization ledger.
@@ -406,7 +409,6 @@ const LEGACY_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-memory/src/save.rs", 3),
     ("ua-store/src/graph.rs", 1),
     ("ua-tools/src/families/agents.rs", 8),
-    ("ua-tools/src/families/code/index.rs", 1),
     ("ua-tools/src/families/code/lint.rs", 1),
     ("ua-tools/src/families/continuity/conversation.rs", 1),
     ("ua-tools/src/families/continuity/handoff.rs", 7),

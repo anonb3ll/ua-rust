@@ -25,7 +25,6 @@ use ua_store::code_views::{
     view_roots, views,
 };
 use ua_store::sync_guard::REASON_FAILSAFE_REFUSED;
-use ua_store::{EventInput, WriteTx, ledger};
 
 use super::calls::EXTRACTOR_VERSION;
 use super::checkout::{Checkouts, view_root};
@@ -649,23 +648,12 @@ async fn run_once(job: &Job) -> UaResult<Option<Indexed>> {
                 if background {
                     event["trigger"] = json!("background");
                 }
-                record(tx, "agent.code.indexed", event, actor)?;
+                super::record(tx, &org, "agent.code.indexed", event, actor)?;
             }
             Ok((scan, refreshed))
         })
         .await?;
     Ok(Some(Indexed { prefix, scan, outcome }))
-}
-
-/// Append one event of the code index in the caller's transaction.
-fn record(tx: &mut WriteTx<'_>, channel: &str, event: Value, actor: String) -> UaResult<()> {
-    // ORG-EVENT-DEFAULT: the rows are the caller's organization's. The
-    // event names DEFAULT_ORG, which is that organization for every
-    // caller until memberships exist (the org_guard test holds every
-    // event there). It must name the rows' organization in the same
-    // change that lets a second organization have callers.
-    ledger::append(tx, EventInput::new(ua_core::DEFAULT_ORG, channel, event).by(actor))?;
-    Ok(())
 }
 
 async fn index(ctx: &ToolCtx, path: String, force: bool) -> UaResult<Value> {
@@ -798,7 +786,13 @@ async fn refused(hub: &Hub, job: &Job, root: String, why: String) -> UaResult<()
             };
             let new = mark_refused(tx, &org, &view)?;
             if new {
-                record(tx, "agent.code.refresh_refused", json!({ "path": path, "reason": why }), actor)?;
+                super::record(
+                    tx,
+                    &org,
+                    "agent.code.refresh_refused",
+                    json!({ "path": path, "reason": why }),
+                    actor,
+                )?;
             }
             Ok(new)
         })
