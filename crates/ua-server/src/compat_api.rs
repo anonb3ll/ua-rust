@@ -8,6 +8,7 @@
 //! | `POST /api/tasks` | `task_add` |
 //! | `POST /api/action/task` | `task_update` |
 //! | `POST /api/action/approval` | `approval_resolve` (verified human only) |
+//! | `POST /api/action/approval-pass` | `approval_pass_revoke` (verified human only) |
 //! | `POST /api/action/node-session` | `node_dispatch`, `coordination_manage` (`node_item_cancel`, `node_item_restart`) |
 //! | `GET  /api/approvals` | `approval_pending` |
 //! | `GET  /api/approvals/{id}` | one approval row (read-only, gated on `approval_pending`) |
@@ -42,6 +43,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Extension, Json, Router};
 use rusqlite::params;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use ua_core::identity::Transport;
@@ -58,6 +60,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/tasks", get(tasks).post(task_create))
         .route("/api/action/task", post(action_task))
         .route("/api/action/approval", post(action_approval))
+        .route("/api/action/approval-pass", post(action_approval_pass))
         .route("/api/action/node-session", post(action_node_session))
         .route("/api/approvals", get(approvals_list))
         .route("/api/approvals/request", post(approval_request))
@@ -493,8 +496,8 @@ async fn action_approval(
         },
     };
     let decision = body.get("decision").and_then(Value::as_str).unwrap_or("approve");
-    if !matches!(decision, "approve" | "deny") {
-        return err(StatusCode::BAD_REQUEST, "invalid decision; expected approve or deny");
+    if !matches!(decision, "approve" | "deny" | "revoke") {
+        return err(StatusCode::BAD_REQUEST, "invalid decision; expected approve, deny, or revoke");
     }
     let reason = match body.get("reason") {
         None | Some(Value::Null) => "via HTTP API".to_string(),
@@ -509,6 +512,42 @@ async fn action_approval(
             out.insert("ok".into(), json!(true));
             Json(Value::Object(out)).into_response()
         }
+        Err(UaError::ApprovalRequired { approval_id, tool }) => pending(approval_id, &tool, args),
+        Err(e) => tool_err(&e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalPassRevokeRequest {
+    id: i64,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn action_approval_pass(
+    State(state): State<AppState>,
+    Extension(id): Extension<AuthIdentity>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !id.verified {
+        return err(StatusCode::UNAUTHORIZED, "authenticated identity required");
+    }
+    if !human_approver(&id) {
+        return err(StatusCode::FORBIDDEN, "approval pass revocation requires a human identity");
+    }
+    let req: ApprovalPassRevokeRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return err(StatusCode::BAD_REQUEST, format!("invalid request: {e}")),
+    };
+    let mut args = json!({ "pass_id": req.id });
+    if let Some(reason) = req.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        args["reason"] = json!(reason);
+    }
+    let caller = caller(&state, &id, &headers);
+    match state.registry.call(&state.hub, &caller, "approval_pass_revoke", args.clone()).await {
+        Ok(v) => Json(v).into_response(),
         Err(UaError::ApprovalRequired { approval_id, tool }) => pending(approval_id, &tool, args),
         Err(e) => tool_err(&e),
     }
@@ -704,6 +743,7 @@ async fn approvals_list(
     let out = json!({
         "pending": rows("pending"),
         "approved_unconsumed": rows("approved_unconsumed"),
+        "reusable_passes": v.get("reusable_passes").cloned().unwrap_or(json!([])),
         "expired_passes_truncated": (expired.len() as u64) < expired_total,
         "expired_passes": expired,
         "expired_passes_total": expired_total,

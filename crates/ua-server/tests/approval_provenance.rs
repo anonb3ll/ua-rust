@@ -113,30 +113,28 @@ async fn http_headers_user_agent_isolation_cross_org_and_ui_display() {
     let d3 = json_body(hub.send(get(&format!("/api/approvals/{id3}"), None, Some(OPERATOR))).await).await;
     assert!(d3["caller_provenance"].is_null(), "expected null provenance: {d3}");
 
-    // 4. Control Center UI (/ui/inbox and /ui/approvals/{id}) displays literal
-    // "Client-asserted (unverified)" and "unknown" when missing.
+    // 4. Legacy Control Center UI paths (/ui/inbox and /ui/approvals/{id}) 302-redirect
+    // to the React Approvals routes, and GET /api/approvals returns client-asserted
+    // provenance without process_hint (and null, never internal, when absent).
     let cookie = hub.sign_in("operator").await;
     let inbox_resp = hub.send(get("/ui/inbox", Some(&cookie), None)).await;
-    assert_eq!(inbox_resp.status(), StatusCode::OK);
-    let inbox_html = text_body(inbox_resp).await;
-    assert!(inbox_html.contains("Client-asserted (unverified)"), "missing label on /ui/inbox");
-    assert!(
-        inbox_html.contains("My-IDE-Client/2.3.4 (harness: cursor) via http_header"),
-        "missing formatted provenance on /ui/inbox"
-    );
-    assert!(inbox_html.contains("<code>unknown</code>"), "missing unknown fallback on /ui/inbox");
-    assert!(!inbox_html.contains("should-never-appear"), "process hint leaked into /ui/inbox");
+    assert_eq!(inbox_resp.status(), StatusCode::FOUND);
+    assert_eq!(inbox_resp.headers()[axum::http::header::LOCATION], "/ui/app/approvals");
 
-    let detail1_html =
-        text_body(hub.send(get(&format!("/ui/approvals/{id1}"), Some(&cookie), None)).await).await;
-    assert!(detail1_html.contains("Client-asserted (unverified)"));
-    assert!(detail1_html.contains("My-IDE-Client/2.3.4 (harness: cursor) via http_header"));
+    let detail_redir = hub.send(get(&format!("/ui/approvals/{id1}"), Some(&cookie), None)).await;
+    assert_eq!(detail_redir.status(), StatusCode::FOUND);
+    assert_eq!(detail_redir.headers()[axum::http::header::LOCATION], format!("/ui/app/approvals/{id1}"));
 
-    let detail3_html =
-        text_body(hub.send(get(&format!("/ui/approvals/{id3}"), Some(&cookie), None)).await).await;
-    assert!(detail3_html.contains("Client-asserted (unverified)"));
-    assert!(detail3_html.contains("<code>unknown</code>"));
-    assert!(!detail3_html.contains("via internal"), "missing provenance must never render as internal");
+    let list = json_body(hub.send(get("/api/approvals", Some(&cookie), None)).await).await;
+    let pending = list["pending"].as_array().expect("pending array");
+    let row1 = pending.iter().find(|r| r["id"] == id1).expect("id1 in list");
+    assert_eq!(row1["caller_provenance"]["source"], "http_header");
+    assert_eq!(row1["caller_provenance"]["client_name"], "My-IDE-Client");
+    assert_eq!(row1["caller_provenance"]["client_version"], "2.3.4");
+    assert_eq!(row1["caller_provenance"]["harness"], "cursor");
+    assert!(!list.to_string().contains("should-never-appear"), "process hint leaked into /api/approvals");
+    let row3 = pending.iter().find(|r| r["id"] == id3).expect("id3 in list");
+    assert!(row3["caller_provenance"].is_null(), "missing provenance must stay null, never internal: {row3}");
 }
 
 #[cfg(feature = "mcp-server")]

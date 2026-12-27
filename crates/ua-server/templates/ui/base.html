@@ -14,10 +14,10 @@
 <body hx-boost="true" hx-headers='{"X-CSRF-Token": "{{ page.csrf }}"}'>
 <a class="skip" href="#main">Skip to content</a>
 <header class="top">
-  <a class="brand" href="/ui/inbox">Control Center</a>
+  <a class="brand" href="/ui/app/approvals" hx-boost="false">Control Center</a>
   <nav aria-label="Main">
     <ul>
-      <li><a href="/ui/inbox"{% if page.nav == "inbox" %} aria-current="page"{% endif %}>Inbox</a></li>
+      <li><a href="/ui/app/approvals" hx-boost="false">Approvals</a></li>
       <li><a href="/ui/work"{% if page.nav == "work" %} aria-current="page"{% endif %}>Work</a></li>
       <li><a href="/ui/plans"{% if page.nav == "plans" %} aria-current="page"{% endif %}>Plans</a></li>
       <li><a href="/ui/agents"{% if page.nav == "agents" %} aria-current="page"{% endif %}>Agents</a></li>

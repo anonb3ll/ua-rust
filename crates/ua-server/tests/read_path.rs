@@ -48,8 +48,7 @@ async fn seed(hub: &TestHub) {
     }
 }
 
-const PAGES: [&str; 6] =
-    ["/ui/work", "/ui/work?q=board", "/ui/inbox", "/ui/plans", "/ui/memory", "/ui/activity"];
+const PAGES: [&str; 5] = ["/ui/work", "/ui/work?q=board", "/ui/plans", "/ui/memory", "/ui/activity"];
 
 #[tokio::test]
 async fn a_human_browser_session_composes_pages_without_tool_calls_rows() {

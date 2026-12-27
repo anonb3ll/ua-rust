@@ -40,7 +40,7 @@ are instructions for the assistants, not a policy enforcement mechanism.
 
 | Page | Path | What it shows and does |
 |---|---|---|
-| Inbox | `/ui/inbox` | Pending approvals with approve, deny and revoke; live one-shot passes; reusable approval passes (`approval_pass_list`, with CSRF-protected revoke via `POST /ui/approvals/passes/{id}/revoke` → `approval_pass_revoke`); expired passes. |
+| Approvals | `/ui/app/approvals`, `/ui/app/approvals/{id}` | React approvals inbox and detail view (legacy `/ui/inbox` and `/ui/approvals/{id}` answer `302 Found` to them): pending approvals with approve/deny (`POST /api/action/approval`), live one-shot passes, active reusable passes with CSRF-protected revoke (`POST /api/action/approval-pass` → `approval_pass_revoke`), expired passes, client-asserted caller provenance, separate attestation receipt strip, and live SSE updates (`agent.approval.`). |
 | Work | `/ui/work` | Task board grouped by status, filtered by project, priority and search; a form to create a task. |
 | Task | `/ui/tasks/{id}` | Detail with notes, comments and dependencies; update fields, append a note, comment, add or remove a dependency. |
 | Plans | `/ui/plans`, `/ui/plans/{id}` | Plans and delegations filtered by status; a plan's steps, next actionable step and checkpoint count. |
@@ -114,11 +114,27 @@ UI prints JSON.
 
 ## The React app
 
-`/ui/app` is the start of a React Control Center. It has one page so far, Work
-(`/ui/app/work`): a sortable list or a board, filters and the open task kept
-in the URL, notes, comments, dependencies and status changes, and live
-updates. Every other page, and creating or fully editing a task, is still in
-the pages above.
+`/ui/app` is the React Control Center. It serves:
+
+- **Approvals** (`/ui/app/approvals`, detail at `/ui/app/approvals/{id}`): the
+  approvals inbox replacing the classic server-rendered `/ui/inbox` and
+  `/ui/approvals/{id}` pages (which return `302 Found` redirects so existing
+  bookmarks and notification links keep working). It reads from
+  `GET /api/approvals` and `GET /api/approvals/{id}`, resolves decisions via
+  `POST /api/action/approval`, revokes reusable passes via
+  `POST /api/action/approval-pass`, subscribes to live updates on
+  `/api/events/stream?channel_prefix=agent.approval.` with polling fallback
+  when offline, keeps the pending heading as the live `approval_pending` row
+  count with a separate attestation receipt strip, and labels
+  `caller_provenance` as `Client-asserted (unverified)`.
+- **Work** (`/ui/app/work`): a sortable list or a board, filters and the open
+  task kept in the URL, notes, comments, dependencies and status changes, and
+  live updates.
+- **OAuth sign-ins** (`/ui/app/sign-ins`): active OAuth sessions and
+  single-grant revocation.
+
+Every other page, and creating or fully editing a task, is still in the classic
+pages above.
 
 The source is in [`web/`](../web): React, Vite, Tailwind, and TanStack Router,
 Query and Table. The build is committed in `crates/ua-server/static/app`, so
@@ -190,7 +206,8 @@ routes with the same request and response shapes:
 | `GET /api/tasks`, `POST /api/tasks` | `task_list`, `task_add` |
 | `POST /api/action/task` | `task_update` |
 | `POST /api/action/approval` | `approval_resolve` (verified human only) |
-| `GET /api/approvals`, `GET /api/approvals/{id}` | `approval_pending`, one approval row |
+| `POST /api/action/approval-pass` | `approval_pass_revoke` (verified human only) |
+| `GET /api/approvals`, `GET /api/approvals/{id}` | `approval_pending` (including active `reusable_passes`), one approval row |
 | `POST /api/approvals/request` | the approval gate, request only: the same grant, profile, policy and prod-action checks as a call, typed arguments, and the payload the tool's own gate binds (a secret is never stored); `409` for a tool nothing gates and for one that binds its approval when called (see [sdk.md](sdk.md)) |
 | `GET /api/sessions` | `session_list` |
 | `GET /api/capability-catalog` | the tool registry, grouped by family |
