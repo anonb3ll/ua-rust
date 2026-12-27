@@ -26,6 +26,7 @@ use ua_tools::{Hub, Registry, builtin_registry};
 
 const FAKE_FLAG: &str = "--fake-mcp-server";
 const FAKE_LEGACY_STDIO_FLAG: &str = "--fake-mcp-server-legacy";
+const FAKE_SILENT_STDIO_FLAG: &str = "--fake-mcp-server-silent-discover";
 const KEY: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 const TOKEN: &str = "fake-downstream-T0KEN/with+symbols";
 const API_KEY: &str = "fake-custom-api-KEY/with+chars";
@@ -153,9 +154,11 @@ fn run_fake_stdio(leak_desc: bool) {
     });
 }
 
-/// A minimal legacy `2025-06-18`-only stdio MCP server: rejects `server/discover`
-/// with JSON-RPC `-32601` and requires the legacy `initialize` handshake.
-fn run_fake_legacy_stdio() {
+/// A minimal legacy `2025-06-18`-only stdio MCP server. When `silent_on_discover`
+/// is true, it ignores `server/discover` without replying (simulating older
+/// servers that wait silently for `initialize`); otherwise it answers
+/// `server/discover` with JSON-RPC `-32601`.
+fn run_fake_legacy_stdio(silent_on_discover: bool) {
     use std::io::{BufRead, Write};
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
@@ -169,6 +172,11 @@ fn run_fake_legacy_stdio() {
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { break };
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         let id = msg.get("id").cloned();
+        if method == "server/discover" && silent_on_discover {
+            // Stay silent so the gateway's bounded stdio probe timeout triggers
+            // restart + fallback to `initialize`.
+            continue;
+        }
         let reply = match method {
             "server/discover" => json!({
                 "jsonrpc": "2.0",
@@ -2423,6 +2431,7 @@ async fn streamable_http_2026_stateless_list_call_write_secrets_and_pinning() {
 enum LegacyRejectMode {
     UnsupportedVersion32022,
     MethodNotFound32601,
+    GoSdkCode0,
     DiscoverOmits2026,
 }
 
@@ -2485,6 +2494,17 @@ async fn start_legacy_2025_http_server(state: Arc<Legacy2025State>) -> u16 {
                                 "jsonrpc": "2.0",
                                 "id": id,
                                 "error": { "code": -32601, "message": "Method not found: server/discover" }
+                            })
+                            .to_string(),
+                        )
+                            .into_response(),
+                        LegacyRejectMode::GoSdkCode0 => (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": 0, "message": "method \"server/discover\" is invalid during session initialization" }
                             })
                             .to_string(),
                         )
@@ -2642,6 +2662,7 @@ async fn streamable_http_legacy_2025_fallback_on_32022_and_32601_and_discover_ve
     for (name, mode) in [
         ("legacy32022", LegacyRejectMode::UnsupportedVersion32022),
         ("legacy32601", LegacyRejectMode::MethodNotFound32601),
+        ("legacycode0", LegacyRejectMode::GoSdkCode0),
         ("legacylist", LegacyRejectMode::DiscoverOmits2026),
     ] {
         let state = Arc::new(Legacy2025State {
@@ -2705,8 +2726,8 @@ enum FailClosedMode {
     ForbiddenWithChallenge,
     ForbiddenPlainNoChallenge,
     ServerError500Plain,
-    ServerError500JsonRpc32603,
     ModernHeaderMismatch32020,
+    ModernMissingCapability32021,
 }
 
 async fn start_fail_closed_http_server(
@@ -2759,17 +2780,6 @@ async fn start_fail_closed_http_server(
                     FailClosedMode::ServerError500Plain => {
                         (StatusCode::INTERNAL_SERVER_ERROR, "downstream exploded").into_response()
                     }
-                    FailClosedMode::ServerError500JsonRpc32603 => (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        [(header::CONTENT_TYPE, "application/json")],
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": 1,
-                            "error": { "code": -32603, "message": "internal server error" }
-                        })
-                        .to_string(),
-                    )
-                        .into_response(),
                     FailClosedMode::ModernHeaderMismatch32020 => (
                         StatusCode::BAD_REQUEST,
                         [(header::CONTENT_TYPE, "application/json")],
@@ -2777,6 +2787,17 @@ async fn start_fail_closed_http_server(
                             "jsonrpc": "2.0",
                             "id": 1,
                             "error": { "code": -32020, "message": "header mismatch" }
+                        })
+                        .to_string(),
+                    )
+                        .into_response(),
+                    FailClosedMode::ModernMissingCapability32021 => (
+                        StatusCode::BAD_REQUEST,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "error": { "code": -32021, "message": "missing required client capability" }
                         })
                         .to_string(),
                     )
@@ -2801,8 +2822,8 @@ async fn streamable_http_fails_closed_without_fallback_on_auth_and_server_errors
         ("fc-403-chal", FailClosedMode::ForbiddenWithChallenge),
         ("fc-403-plain", FailClosedMode::ForbiddenPlainNoChallenge),
         ("fc-500-plain", FailClosedMode::ServerError500Plain),
-        ("fc-500-32603", FailClosedMode::ServerError500JsonRpc32603),
         ("fc-400-32020", FailClosedMode::ModernHeaderMismatch32020),
+        ("fc-400-32021", FailClosedMode::ModernMissingCapability32021),
     ] {
         let total = Arc::new(AtomicUsize::new(0));
         let init = Arc::new(AtomicUsize::new(0));
@@ -2871,6 +2892,34 @@ async fn stdio_legacy_2025_fallback_works_after_discover_rejection() {
     assert!(content_text(&revealed).contains("token=[redacted]"), "{revealed}");
 }
 
+async fn stdio_silent_server_falls_back_to_initialize_within_probe_timeout() {
+    let h = H::new();
+    h.set_secret("silent-stdio-tok", "mcp:silent-stdio", TOKEN).await;
+    let spec = json!({
+        "transport": "stdio",
+        "command": std::env::current_exe().unwrap().to_string_lossy(),
+        "args": [FAKE_SILENT_STDIO_FLAG],
+        "timeout_s": 6,
+        "secrets": [{ "secret": "silent-stdio-tok", "inject": "env:FAKE_TOKEN" }],
+        "tools": { "echo": "read", "reveal": "read" },
+        "read_profiles": ["developer"],
+    });
+    h.approved(&ops(), "mcp_server_register", json!({ "name": "silent-stdio", "server": spec })).await;
+
+    // The probe times out at min(10s, 6s/2) = 3s, restarts the child after
+    // re-checking its binary hash, falls back to `initialize`, and succeeds
+    // well within the 6s call timeout.
+    let res = h
+        .ok(
+            &dev(),
+            "mcp_gateway",
+            json!({ "server": "silent-stdio", "tool": "echo", "arguments": { "silent": true } }),
+        )
+        .await;
+    assert!(content_text(&res).contains("legacy-stdio-echo:"), "{res}");
+    assert!(content_text(&res).contains("silent"), "{res}");
+}
+
 // --- harness -----------------------------------------------------------------------
 
 type Test = fn() -> Pin<Box<dyn Future<Output = ()>>>;
@@ -2912,12 +2961,16 @@ const TESTS: &[(&str, Test)] = tests![
     streamable_http_legacy_2025_fallback_on_32022_and_32601_and_discover_version_list,
     streamable_http_fails_closed_without_fallback_on_auth_and_server_errors,
     stdio_legacy_2025_fallback_works_after_discover_rejection,
+    stdio_silent_server_falls_back_to_initialize_within_probe_timeout,
 ];
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == FAKE_LEGACY_STDIO_FLAG) {
-        return run_fake_legacy_stdio();
+        return run_fake_legacy_stdio(false);
+    }
+    if args.iter().any(|a| a == FAKE_SILENT_STDIO_FLAG) {
+        return run_fake_legacy_stdio(true);
     }
     if args.iter().any(|a| a == FAKE_FLAG) {
         let leak_desc = args.iter().any(|a| a == "--leak-desc");

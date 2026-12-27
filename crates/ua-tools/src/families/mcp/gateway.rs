@@ -814,15 +814,18 @@ fn gateway_client_config(protocol_version: ProtocolVersion) -> ClientConfig {
     .with_protocol_version(protocol_version)
 }
 
-/// Decide whether a `2026-07-28` `server/discover` failure cleanly indicates
-/// that the downstream server only speaks a legacy `initialize`-based protocol,
+/// Decide whether a `2026-07-28` `server/discover` failure indicates that the
+/// downstream server only speaks a legacy `initialize`-based protocol,
 /// returning the `ProtocolVersion` to offer on the fallback `initialize` call.
 ///
-/// Fails closed (`None`) on transport/HTTP errors (including `401`, `403`,
-/// `429`, `5xx`, TLS/DNS/address-scope failures, and oversized responses),
-/// modern-era rejections (`-32020` `HEADER_MISMATCH`, `-32021`
-/// `MISSING_REQUIRED_CLIENT_CAPABILITY`), server internal errors (`-32603`),
-/// parse errors (`-32700`), and uncorrelated or unexpected responses.
+/// Per the MCP `2026-07-28` backward-compatibility rules, JSON-RPC fallback is
+/// NOT keyed to a closed list of legacy error codes (for example, Go SDK
+/// v1.0.0 replies with code `0` to requests before `initialize`): any
+/// `JsonRpcError` falls back except the recognized modern rejections `-32020`
+/// (`HEADER_MISMATCH`) and `-32021` (`MISSING_REQUIRED_CLIENT_CAPABILITY`).
+/// Transport/HTTP errors (including `401`, `403`, `429`, non-JSON `5xx`,
+/// TLS/DNS/address-scope failures, and oversized responses), cancellation, and
+/// future-only version lists fail closed (`None`).
 fn legacy_fallback_version(err: &ClientInitializeError) -> Option<ProtocolVersion> {
     match err {
         ClientInitializeError::NoCompatibleProtocolVersion { server_supported, .. } => {
@@ -836,12 +839,9 @@ fn legacy_fallback_version(err: &ClientInitializeError) -> Option<ProtocolVersio
                 .cloned()
         }
         ClientInitializeError::JsonRpcError(data)
-            if matches!(
+            if !matches!(
                 data.code,
-                ErrorCode::METHOD_NOT_FOUND
-                    | ErrorCode::INVALID_REQUEST
-                    | ErrorCode::INVALID_PARAMS
-                    | ErrorCode(-32000)
+                ErrorCode::HEADER_MISMATCH | ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY
             ) =>
         {
             Some(ProtocolVersion::LATEST_WITH_INITIALIZE)
@@ -850,9 +850,21 @@ fn legacy_fallback_version(err: &ClientInitializeError) -> Option<ProtocolVersio
     }
 }
 
-/// Stdio fallback classifier: accepts the same clean protocol-unsupported
-/// signals as HTTP plus immediate EOF (`ConnectionClosed`), because some older
-/// stdio servers exit if the first message on stdin is not `initialize`.
+/// Bound on the `2026-07-28` `server/discover` probe over stdio: the smaller
+/// of 10 s and half the server's call timeout, so an older stdio server that
+/// ignores non-`initialize` requests still has at least half the timeout budget
+/// left for the fallback `initialize` and tool call.
+const STDIO_DISCOVER_PROBE_MAX: Duration = Duration::from_secs(10);
+
+fn stdio_discover_timeout(server_timeout: Duration) -> Duration {
+    let half = server_timeout / 2;
+    let bounded = half.min(STDIO_DISCOVER_PROBE_MAX);
+    if bounded.is_zero() { server_timeout } else { bounded }
+}
+
+/// Stdio fallback classifier: accepts the same protocol-unsupported signals as
+/// HTTP plus immediate EOF (`ConnectionClosed`), because some older stdio
+/// servers exit if the first message on stdin is not `initialize`.
 fn stdio_legacy_fallback_version(err: &ClientInitializeError) -> Option<ProtocolVersion> {
     legacy_fallback_version(err).or_else(|| {
         matches!(err, ClientInitializeError::ConnectionClosed(_))
@@ -918,25 +930,44 @@ async fn open_stdio(
 ) -> UaResult<Session> {
     let SpawnedStdio { guard, too_large, transport } = spawn_stdio_child(server, secrets, &verified)?;
     let discover = ClientLifecycleMode::Discover { preferred_versions: vec![ProtocolVersion::V_2026_07_28] };
-    match gateway_client_config(ProtocolVersion::V_2026_07_28).serve_with_lifecycle(transport, discover).await
+    let probe_limit = stdio_discover_timeout(server.spec.timeout());
+    let fallback_version = match tokio::time::timeout(
+        probe_limit,
+        gateway_client_config(ProtocolVersion::V_2026_07_28).serve_with_lifecycle(transport, discover),
+    )
+    .await
     {
-        Ok(svc) => Ok(Session { svc, _child: Some(guard), too_large }),
-        Err(err) => {
+        Ok(Ok(svc)) => return Ok(Session { svc, _child: Some(guard), too_large }),
+        Ok(Err(err)) => {
             if too_large.load(Ordering::SeqCst) {
                 return Err(too_large_failure());
             }
-            let Some(legacy_version) = stdio_legacy_fallback_version(&err) else {
+            let Some(v) = stdio_legacy_fallback_version(&err) else {
                 return Err(connect_failure(&too_large));
             };
-            drop(guard);
-            let SpawnedStdio { guard, too_large, transport } = spawn_stdio_child(server, secrets, &verified)?;
-            let svc = gateway_client_config(legacy_version)
-                .serve_with_lifecycle(transport, ClientLifecycleMode::Initialize)
-                .await
-                .map_err(|_| connect_failure(&too_large))?;
-            Ok(Session { svc, _child: Some(guard), too_large })
+            v
         }
-    }
+        Err(_elapsed) => {
+            if too_large.load(Ordering::SeqCst) {
+                return Err(too_large_failure());
+            }
+            // Per the 2026-07-28 stdio backward-compatibility spec, no reply
+            // to `server/discover` within the probe timeout indicates an older
+            // server waiting for `initialize`.
+            ProtocolVersion::LATEST_WITH_INITIALIZE
+        }
+    };
+    // Terminate the first child + process group and re-verify the binary digest
+    // before spawning a second process with managed secrets.
+    drop(guard);
+    let verified_fallback = super::verify_stdio_binary(server).await?;
+    let SpawnedStdio { guard, too_large, transport } =
+        spawn_stdio_child(server, secrets, &verified_fallback)?;
+    let svc = gateway_client_config(fallback_version)
+        .serve_with_lifecycle(transport, ClientLifecycleMode::Initialize)
+        .await
+        .map_err(|_| connect_failure(&too_large))?;
+    Ok(Session { svc, _child: Some(guard), too_large })
 }
 
 async fn open_http(server: &Server, secrets: &[(Inject, SecretString)]) -> UaResult<Session> {
@@ -1194,12 +1225,15 @@ mod tests {
             None,
         );
 
-        // Legacy JSON-RPC error codes fall back.
+        // Any non-modern JSON-RPC error code falls back (including Go SDK v1.0.0 code 0).
         for code in [
+            ErrorCode(0),
             ErrorCode::METHOD_NOT_FOUND,
             ErrorCode::INVALID_REQUEST,
             ErrorCode::INVALID_PARAMS,
             ErrorCode(-32000),
+            ErrorCode::INTERNAL_ERROR,
+            ErrorCode::PARSE_ERROR,
         ] {
             assert_eq!(
                 legacy_fallback_version(&ClientInitializeError::JsonRpcError(ErrorData::new(
@@ -1210,13 +1244,8 @@ mod tests {
             );
         }
 
-        // Modern rejections, internal errors, parse errors, and transport/cancel failures fail closed.
-        for code in [
-            ErrorCode::HEADER_MISMATCH,
-            ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY,
-            ErrorCode::INTERNAL_ERROR,
-            ErrorCode::PARSE_ERROR,
-        ] {
+        // Modern rejections (-32020, -32021) and non-JSON-RPC transport/cancel failures fail closed.
+        for code in [ErrorCode::HEADER_MISMATCH, ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY] {
             assert_eq!(
                 legacy_fallback_version(&ClientInitializeError::JsonRpcError(ErrorData::new(
                     code, "reject", None,
@@ -1232,5 +1261,11 @@ mod tests {
             Some(ProtocolVersion::LATEST_WITH_INITIALIZE),
         );
         assert_eq!(stdio_legacy_fallback_version(&ClientInitializeError::Cancelled), None);
+
+        // Stdio discover probe bound: min(10s, server_timeout / 2).
+        assert_eq!(stdio_discover_timeout(Duration::from_secs(30)), Duration::from_secs(10));
+        assert_eq!(stdio_discover_timeout(Duration::from_secs(20)), Duration::from_secs(10));
+        assert_eq!(stdio_discover_timeout(Duration::from_secs(6)), Duration::from_secs(3));
+        assert_eq!(stdio_discover_timeout(Duration::from_secs(2)), Duration::from_secs(1));
     }
 }

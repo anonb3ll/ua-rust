@@ -209,12 +209,17 @@ name cannot be both declared in config and registered.
    servers with MCP `2026-07-28` (`server/discover`, per-request `_meta`, and
    SEP-2243 `Mcp-Method`/`Mcp-Name` headers, sessionless over HTTP), and falls
    back to the legacy `initialize` + `Mcp-Session-Id` handshake (`<= 2025-11-25`)
-   only when the server cleanly indicates `2026-07-28` is unsupported (such as
-   `-32022`, `-32601`, or a `server/discover` version list without `2026-07-28`).
-   Auth errors (`401`/`403`), server errors (`5xx`), and modern-era rejections
-   (`-32020`/`-32021`) fail closed without fallback. When `tool_sha256` pins the
-   tool, the gateway fetches `tools/list` inside the opened session before
-   calling `call_tool` and refuses (`tool_definition_changed`, audited on
+   when the server returns a `server/discover` version list without
+   `2026-07-28`, returns any JSON-RPC error other than the modern rejections
+   `-32020` (`HEADER_MISMATCH`) and `-32021` (`MISSING_REQUIRED_CLIENT_CAPABILITY`),
+   or (on stdio) closes immediately or stays silent past the bounded probe
+   timeout (`min(10 s, timeout / 2)`). On stdio fallback, the gateway kills the
+   first child and re-verifies `binary_sha256` before starting the second child.
+   Transport/HTTP failures (`401`, `403`, `429`, non-JSON `5xx`), future-only
+   version lists, and modern rejections (`-32020`/`-32021`) fail closed without
+   fallback. When `tool_sha256` pins the tool, the gateway fetches `tools/list`
+   inside the opened session before calling `call_tool` and refuses
+   (`tool_definition_changed`, audited on
    `agent.mcp_gateway.call`) if the digest differs, the tool is omitted or
    listed more than once, or the listing exceeds 20 pages; to accept an
    intentional change, update `tool_sha256` via a spec edit (re-registration or
@@ -287,7 +292,20 @@ with `is_error: true`.
 
 ## Limits
 
-- Each call opens a fresh session: a stdio server starts once per call.
+- Each call opens a fresh session: a `2026-07-28` stdio server starts once per
+  call, while an older `initialize`-only stdio server starts twice (once for
+  the bounded `server/discover` probe, then restarted after a fresh
+  `binary_sha256` check for `initialize`).
+- On `2026-07-28` Streamable HTTP servers, a tool whose input schema declares
+  `x-mcp-header` requires selected arguments to be copied into `Mcp-Param-*`
+  headers. The client only learns those annotations from `tools/list`, which
+  the gateway fetches before `call_tool` only for tools pinned in `tool_sha256`;
+  an unpinned tool using `x-mcp-header` can therefore be refused by the
+  downstream server.
+- A `2026-07-28` downstream server that answers `tools/call` with
+  `input_required` or starts an async task fails with `transport_error`: the
+  gateway makes one attempt and does not continue multi-round or task
+  interactions, preserving one-shot approval binding for writes.
 - `tool_sha256` pins what the downstream server advertises in `tools/list`
   (catching description and schema rug-pulls before `call_tool`), not what the
   remote implementation actually executes at runtime.
