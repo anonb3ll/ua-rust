@@ -1123,3 +1123,135 @@ async fn a_cancel_hold_cancels_member_runs_under_their_authority_and_restore_wai
     assert_eq!(restored["released"], true, "{restored}");
     assert_eq!(restored["restored"][0]["control"], "closed");
 }
+
+#[tokio::test]
+async fn agent_lifecycle_pause_terminate_retire_forget_revoke_mcp_context_handles() {
+    let h = H::new();
+    // Register builder-1 and lead-1 so both have immutable agent_ids.
+    h.ok(&builder(), "agent_heartbeat", json!({ "kind": "agent" })).await;
+    h.ok(&lead(), "agent_heartbeat", json!({ "kind": "agent" })).await;
+
+    let builder_id = h.scalar("SELECT agent_id FROM agents WHERE org_id = 'default' AND label = 'builder-1'");
+    let builder_id = builder_id.as_str().expect("builder-1 must have agent_id").to_string();
+    let lead_id = h.scalar("SELECT agent_id FROM agents WHERE org_id = 'default' AND label = 'lead-1'");
+    let lead_id = lead_id.as_str().expect("lead-1 must have agent_id").to_string();
+
+    let d_builder = ua_store::mcp_handles::principal_digest(ua_core::PrincipalKind::Agent, &builder_id);
+    let d_lead = ua_store::mcp_handles::principal_digest(ua_core::PrincipalKind::Agent, &lead_id);
+
+    let now = "2026-12-27T00:00:00+00:00";
+    let check_ts = "2026-12-27T00:05:00+00:00";
+    let idle = "2099-01-01T00:00:00+00:00";
+    let hard = "2099-01-01T00:00:00+00:00";
+
+    // Seed a second active org so we verify cross-org isolation even with the same principal_digest.
+    h.sql(
+        "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
+         VALUES ('org-b', 'org-b', 'Org B', 'active', '[]', '2026-12-27T00:00:00+00:00')",
+    );
+
+    let insert_handle = |hash: &str, org: &str, owner: &str, pd: Option<&str>| {
+        let hash = hash.to_string();
+        let org = org.to_string();
+        let owner = owner.to_string();
+        let pd = pd.map(str::to_string);
+        h.hub
+            .db()
+            .write(move |tx| {
+                ua_store::mcp_handles::insert_or_return_live(
+                    tx,
+                    &ua_store::mcp_handles::NewMcpContextHandle {
+                        handle_hash: &hash,
+                        org_id: &org,
+                        owner_key: &owner,
+                        principal_digest: pd.as_deref(),
+                        now,
+                        idle_expires_at: idle,
+                        hard_expires_at: hard,
+                    },
+                    ua_store::mcp_handles::MAX_HUB_HANDLES,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    let anchor_live = |org: &str, hash: &str| -> bool {
+        let org = org.to_string();
+        let anchor = ua_store::mcp_handles::handle_anchor(hash);
+        h.hub
+            .db()
+            .read(move |c| ua_store::approvals::session_anchor_is_live(c, &org, &anchor, check_ts))
+            .unwrap()
+    };
+
+    // Bystander handles that must remain live through every transition on builder-1.
+    let h_lead = "21".repeat(32);
+    let h_org_b = "22".repeat(32);
+    let h_unbound = "23".repeat(32);
+    insert_handle(&h_lead, ua_core::DEFAULT_ORG, &"b1".repeat(32), Some(&d_lead));
+    insert_handle(&h_org_b, "org-b", &"b2".repeat(32), Some(&d_builder));
+    insert_handle(&h_unbound, ua_core::DEFAULT_ORG, &"b3".repeat(32), None);
+
+    // 1. Pause revokes builder-1's live handle and invalidates its hdl: approval anchor.
+    let h_pause = "11".repeat(32);
+    insert_handle(&h_pause, ua_core::DEFAULT_ORG, &"a1".repeat(32), Some(&d_builder));
+    assert!(anchor_live(ua_core::DEFAULT_ORG, &h_pause));
+    let paused =
+        h.act_ok(&human(), "agent_pause", json!({ "agent": "builder-1", "reason": "pause check" })).await;
+    assert!(
+        paused["stops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["path"] == "context_handle" && s["control"] == "confirmed"),
+        "pause should report context handle stop: {paused}"
+    );
+    assert!(!anchor_live(ua_core::DEFAULT_ORG, &h_pause));
+    assert!(anchor_live(ua_core::DEFAULT_ORG, &h_lead));
+    assert!(anchor_live("org-b", &h_org_b));
+    assert!(anchor_live(ua_core::DEFAULT_ORG, &h_unbound));
+
+    // 2. Resume, mint a fresh handle, then terminate revokes it.
+    h.act_ok(&human(), "agent_resume", json!({ "agent": "builder-1" })).await;
+    let h_term = "12".repeat(32);
+    insert_handle(&h_term, ua_core::DEFAULT_ORG, &"a1".repeat(32), Some(&d_builder));
+    assert!(anchor_live(ua_core::DEFAULT_ORG, &h_term));
+    let term = h
+        .act_ok(&human(), "agent_terminate", json!({ "agent": "builder-1", "reason": "terminate check" }))
+        .await;
+    assert!(
+        term["stops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["path"] == "context_handle" && s["control"] == "confirmed"),
+        "terminate should report context handle stop: {term}"
+    );
+    assert!(!anchor_live(ua_core::DEFAULT_ORG, &h_term));
+    assert!(anchor_live(ua_core::DEFAULT_ORG, &h_lead));
+    assert!(anchor_live("org-b", &h_org_b));
+
+    // 3. Resume, mint a fresh handle, then retire revokes it.
+    h.act_ok(&human(), "agent_resume", json!({ "agent": "builder-1" })).await;
+    let h_retire = "13".repeat(32);
+    insert_handle(&h_retire, ua_core::DEFAULT_ORG, &"a1".repeat(32), Some(&d_builder));
+    assert!(anchor_live(ua_core::DEFAULT_ORG, &h_retire));
+    let retired =
+        h.act_ok(&human(), "agent_retire", json!({ "agent": "builder-1", "reason": "retire check" })).await;
+    assert_eq!(retired["revoked"]["mcp_context_handles"], 1, "{retired}");
+    assert!(!anchor_live(ua_core::DEFAULT_ORG, &h_retire));
+    assert!(anchor_live(ua_core::DEFAULT_ORG, &h_lead));
+    assert!(anchor_live("org-b", &h_org_b));
+
+    // 4. Forget revokes any live handle remaining for the retired agent_id.
+    let h_forget = "14".repeat(32);
+    insert_handle(&h_forget, ua_core::DEFAULT_ORG, &"a1".repeat(32), Some(&d_builder));
+    assert!(anchor_live(ua_core::DEFAULT_ORG, &h_forget));
+    let forgotten =
+        h.act_ok(&human(), "agent_forget", json!({ "agent": "builder-1", "reason": "forget check" })).await;
+    assert_eq!(forgotten["revoked"]["mcp_context_handles"], 1, "{forgotten}");
+    assert!(!anchor_live(ua_core::DEFAULT_ORG, &h_forget));
+    assert!(anchor_live(ua_core::DEFAULT_ORG, &h_lead));
+    assert!(anchor_live("org-b", &h_org_b));
+    assert!(anchor_live(ua_core::DEFAULT_ORG, &h_unbound));
+}

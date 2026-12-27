@@ -380,3 +380,41 @@ and acts as an off-switch to restrict `/mcp` to `<= 2025-11-25`. New
 connections fall back cleanly to `<= 2025-11-25` when it is off, but already
 connected `2026-07-28` clients fail with HTTP `400` (`-32022`) until they
 reconnect.
+
+### Sessionless context handles
+
+`mcp_stateless_handles_enabled` (`UA_MCP_STATELESS_HANDLES_ENABLED`) defaults
+to `false`. When enabled on `/mcp` for `MCP-Protocol-Version: 2026-07-28`,
+verified callers (excluding `uas_` session credentials, which keep their own
+`cred:` anchor and fixed `acp-session` profile) may explicitly opt into a
+server-minted, HMAC-SHA256-authenticated context handle (`uah_...`) by sending
+`X-UA-Context-Handle: new` or by calling `profile_activate` or `session_start`
+without a handle header. Purely stateless `server/discover`, `tools/list`, and
+other `tools/call` requests without opt-in never mint handles or write rows to
+`mcp_context_handles`.
+
+Each caller holds at most one live handle at a time: repeating
+`X-UA-Context-Handle: new` in the same process returns the existing live handle
+in the `X-UA-Context-Handle` response header without creating a second row, and
+after a hub restart explicit `X-UA-Context-Handle: new` and `profile_activate`
+without a handle header fail closed with HTTP `409` (`-32020`) until the caller
+presents its existing handle or it expires or is revoked. Plain `session_start`
+without an `X-UA-Context-Handle` header after a hub restart runs without a
+handle (no `X-UA-Context-Handle` response header, no new handle minted) and
+adds a `context_handle_note` to the tool result noting that an active handle
+already exists for the caller. Only SHA-256 digests (`hdl:<64-hex>`) are
+persisted in SQLite (`mcp_context_handles`, `session_profiles`,
+`approval_passes`), never raw handles. Presenting an invalid, tampered,
+expired, revoked, or foreign `X-UA-Context-Handle` — or sending
+`X-UA-Context-Handle` while the flag is disabled, or `X-UA-Session` on a
+`2026-07-28` request — fails closed with HTTP `400` (`-32602`) rather than
+falling back to the default profile. Unexpected storage errors while verifying
+a handle fail closed with HTTP `500` (`-32603`) without evicting the live
+in-memory cache entry. Calling `session_end`, running `ua restore
+--revoke-sessions` (full or sessions-only/rehearsal mode), or transitioning an
+agent via `agent_pause`, `agent_terminate`, `agent_retire`, or `agent_forget`
+revokes matching active `hdl:` handles and immediately invalidates any
+`hdl:`-anchored reusable approval pass. Limit: callers authenticated without a
+registered `principal_id` (so `principal_digest` is `NULL`) cannot be matched
+by `principal_digest` during agent lifecycle revocation; their handles still
+revoke via `session_end`, `restore --revoke-sessions`, or idle/hard expiry.

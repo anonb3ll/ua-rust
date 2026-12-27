@@ -105,13 +105,8 @@ impl CallerOwner {
         }
         let owner_key = hex::encode(h.finalize());
 
-        let principal_digest = id.principal.as_ref().map(|(kind, pid)| {
-            let mut ph = Sha256::new();
-            ph.update(b"ua-mcp-principal-v1\0");
-            hash_len_prefixed(&mut ph, kind.as_str().as_bytes());
-            hash_len_prefixed(&mut ph, pid.as_bytes());
-            hex::encode(ph.finalize())
-        });
+        let principal_digest =
+            id.principal.as_ref().map(|(kind, pid)| ua_store::mcp_handles::principal_digest(*kind, pid));
 
         Self { owner_key, principal_digest }
     }

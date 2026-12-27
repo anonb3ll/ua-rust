@@ -667,6 +667,7 @@ pub fn revoke_pass(
 
 /// Verify at spend time that the server-verified session anchor is still live.
 /// - `cred:<credential_id>` checks `session_credentials` (`revoked_at IS NULL` and `expires_at > now`).
+/// - `hdl:<handle_hash>` checks `mcp_context_handles` (`revoked_at IS NULL`, `idle_expires_at > now`, `hard_expires_at > now`).
 /// - `mcp:<sid>` is verified per-request by `guard_mcp_session` (`McpSessionRegistry::check_access`).
 /// - Anything else fails closed.
 pub fn session_anchor_is_live(conn: &Connection, org_id: &str, anchor: &str, now: &str) -> UaResult<bool> {
@@ -684,6 +685,9 @@ pub fn session_anchor_is_live(conn: &Connection, org_id: &str, anchor: &str, now
             |r| r.get(0),
         )?;
         return Ok(live);
+    }
+    if let Some(handle_hash) = crate::mcp_handles::parse_handle_anchor(anchor) {
+        return crate::mcp_handles::is_live(conn, org_id, handle_hash, now);
     }
     if let Some(digest) = anchor.strip_prefix("mcp:") {
         return Ok(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
@@ -1312,5 +1316,74 @@ mod provenance_resolver_tests {
         check_plans("before ANALYZE", &conn);
         conn.execute_batch("ANALYZE;").unwrap();
         check_plans("after ANALYZE", &conn);
+    }
+
+    #[test]
+    fn session_anchor_is_live_checks_hdl_handles_in_sqlite() {
+        let parts: Vec<crate::Part> = vec![
+            crate::ledger::SCHEMA.into(),
+            crate::org::STORE_PART.into(),
+            crate::mcp_handles::SCHEMA.into(),
+            crate::mcp_handles::TENANT_PART.into(),
+        ];
+        let db = crate::Db::open_in_memory(&parts).unwrap();
+        let hash = "ab".repeat(32);
+        let owner = "cd".repeat(32);
+        let anchor = crate::mcp_handles::handle_anchor(&hash);
+
+        // Missing handle fails closed.
+        assert!(
+            !db.read(|c| session_anchor_is_live(c, "default", &anchor, "2026-12-27T00:05:00+00:00")).unwrap()
+        );
+
+        db.write(|tx| {
+            crate::mcp_handles::insert_or_return_live(
+                tx,
+                &crate::mcp_handles::NewMcpContextHandle {
+                    handle_hash: &hash,
+                    org_id: "default",
+                    owner_key: &owner,
+                    principal_digest: None,
+                    now: "2026-12-27T00:00:00+00:00",
+                    idle_expires_at: "2026-12-27T00:30:00+00:00",
+                    hard_expires_at: "2026-12-28T00:00:00+00:00",
+                },
+                crate::mcp_handles::MAX_HUB_HANDLES,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(
+            db.read(|c| session_anchor_is_live(c, "default", &anchor, "2026-12-27T00:05:00+00:00")).unwrap()
+        );
+        // Foreign org fails closed.
+        assert!(
+            !db.read(|c| session_anchor_is_live(c, "org-b", &anchor, "2026-12-27T00:05:00+00:00")).unwrap()
+        );
+        // Idle-expired and hard-expired fail closed.
+        assert!(
+            !db.read(|c| session_anchor_is_live(c, "default", &anchor, "2026-12-27T00:30:00+00:00")).unwrap()
+        );
+        assert!(
+            !db.read(|c| session_anchor_is_live(c, "default", &anchor, "2026-12-28T00:00:00+00:00")).unwrap()
+        );
+        // Malformed hdl anchor fails closed.
+        assert!(
+            !db.read(|c| session_anchor_is_live(
+                c,
+                "default",
+                "hdl:not-a-sha256",
+                "2026-12-27T00:05:00+00:00"
+            ))
+            .unwrap()
+        );
+
+        // Revoked handle immediately fails closed.
+        db.write(|tx| crate::mcp_handles::revoke_by_hash(tx, "default", &hash, "2026-12-27T00:10:00+00:00"))
+            .unwrap();
+        assert!(
+            !db.read(|c| session_anchor_is_live(c, "default", &anchor, "2026-12-27T00:10:00+00:00")).unwrap()
+        );
     }
 }

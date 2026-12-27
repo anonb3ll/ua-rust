@@ -305,11 +305,12 @@ Key restore safeguards:
    place (or rollback staging is preserved on disk and reported if rollback itself
    fails). Pass `--revoke-sessions` to invalidate UI sessions, login links,
    passkey challenges (`webauthn_states`), OAuth grants/tokens/codes/requests,
-   node `session_credentials`, passkeys, active `agent_tokens`, approved
+   node `session_credentials`, MCP `2026-07-28` context handles
+   (`mcp_context_handles`), passkeys, active `agent_tokens`, approved
    `approvals` not yet used, and active `policy_authorizations` in the restore
    transaction. Agents then need new tokens and people must enrol passkeys again.
-   **It does not touch static `UA_AGENT_TOKENS`, `ui_keys`, or
-   `managed_secrets` ciphertext**: rotate those separately.
+   **It does not touch static `UA_AGENT_TOKENS`, `ui_keys`, `mcp_handle_keys`,
+   or `managed_secrets` ciphertext**: rotate those separately.
 
 ### Re-index code after an upgrade
 
@@ -699,12 +700,15 @@ command.
 as a backup. **Its agent tokens work against the real hub**: a token read from
 the copy authenticates against the serving hub. **Destroy the copy after the
 rehearsal** (`rm -r` the rehearsal home). Its UI sessions, login links, OAuth
-grants, tokens, codes and requests, and node session credentials are revoked
-when it is made. Kept as they are, so the rehearsal sees the store as it is:
+grants, tokens, codes and requests, node session credentials, and MCP
+`2026-07-28` context handles (`mcp_context_handles`) are revoked when it is
+made. Kept as they are, so the rehearsal sees the store as it is:
 
 - agent tokens (live against the real hub);
 - `ui_keys`, which can decrypt a captured real-hub cookie but cannot forge a
   session, since session ids are stored hashed;
+- `mcp_handle_keys`, which verifies HMAC tags on MCP `2026-07-28` context
+  handles (live handles are revoked in the copy and stored hashed);
 - `passkeys` (public keys) and `webauthn_states` (they expire);
 - sealed `managed_secrets`.
 

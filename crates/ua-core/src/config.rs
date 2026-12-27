@@ -584,6 +584,14 @@ pub struct Config {
     /// setting `false` restricts `/mcp` to `<= 2025-11-25`, and already
     /// connected `2026-07-28` clients will fail until they reconnect).
     pub mcp_protocol_2026_enabled: bool,
+    /// Enable opt-in server-minted, HMAC-authenticated sessionless context
+    /// handles (`X-UA-Context-Handle`, `uah_...`) on MCP `2026-07-28` requests
+    /// (`UA_MCP_STATELESS_HANDLES_ENABLED`). Default `false`. When enabled,
+    /// verified callers (excluding `uas_` session credentials) may explicitly
+    /// opt into a handle via `X-UA-Context-Handle: new` or `profile_activate` /
+    /// `session_start` to bind session-scoped profiles and `hdl:`-anchored
+    /// reusable approval passes without `Mcp-Session-Id`.
+    pub mcp_stateless_handles_enabled: bool,
     /// GitHub repositories (`owner/repo`) the public relay (`relay_manage`)
     /// may comment on. Empty means the relay sends nowhere.
     #[serde(deserialize_with = "string_or_list")]
@@ -1277,6 +1285,7 @@ impl Default for Config {
             mcp_session_idle_timeout_s: DEFAULT_MCP_SESSION_IDLE_TIMEOUT_S,
             mcp_session_resume_ttl_s: DEFAULT_MCP_SESSION_RESUME_TTL_S,
             mcp_protocol_2026_enabled: true,
+            mcp_stateless_handles_enabled: false,
             relay_github_repos: Vec::new(),
             relay_github_secret: None,
             relay_github_api_url: "https://api.github.com".into(),
@@ -2882,5 +2891,21 @@ provider_fallback = true
         std::fs::write(&file, "mcp_protocol_2026_enabled = true\n").unwrap();
         let enabled = Config::load_inner(Some(&file), false).unwrap();
         assert!(enabled.mcp_protocol_2026_enabled);
+    }
+
+    #[test]
+    fn mcp_stateless_handles_enabled_defaults_false_and_parses_toml() {
+        let def = Config::default();
+        assert!(!def.mcp_stateless_handles_enabled, "mcp_stateless_handles_enabled must default to false");
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mcp-handles.toml");
+        std::fs::write(&file, "mcp_stateless_handles_enabled = true\n").unwrap();
+        let enabled = Config::load_inner(Some(&file), false).unwrap();
+        assert!(enabled.mcp_stateless_handles_enabled);
+
+        std::fs::write(&file, "mcp_stateless_handles_enabled = false\n").unwrap();
+        let disabled = Config::load_inner(Some(&file), false).unwrap();
+        assert!(!disabled.mcp_stateless_handles_enabled);
     }
 }

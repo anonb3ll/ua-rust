@@ -15,6 +15,8 @@ pub mod login;
 #[cfg(feature = "mcp-server")]
 pub mod mcp;
 #[cfg(feature = "mcp-server")]
+pub mod mcp_handles;
+#[cfg(feature = "mcp-server")]
 pub mod mcp_sessions;
 pub mod node_api;
 pub mod oauth;

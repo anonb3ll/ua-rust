@@ -60,6 +60,7 @@ tokio-util = { workspace = true, features = ["rt"] }
 futures = "0.3"
 http-body-util = "0.1"
 sha2.workspace = true
+hmac = "0.13"
 hex.workspace = true
 subtle.workspace = true
 secrecy.workspace = true
