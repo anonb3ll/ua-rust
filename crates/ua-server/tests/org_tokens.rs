@@ -6,8 +6,8 @@
 //! organization, so the static token always authenticates and a managed
 //! token of another organization for it never does. A stale row of another
 //! organization for the label (only SQL can make one) still keeps the
-//! static token from recording anything (`agents.label` is the table's
-//! key): `session_start` is refused and `agent_heartbeat` answers
+//! static token from recording anything (a label is held once across the
+//! hub): `session_start` is refused and `agent_heartbeat` answers
 //! `recorded: false` until hub recovery (`any_org`) retires and forgets that
 //! row, without revoking the default organization's OAuth grant for the
 //! label. Retiring then forgetting an agent never brings a static or managed
@@ -180,7 +180,9 @@ async fn a_stale_row_of_another_organization_blocks_writes_until_hub_recovery() 
     };
     // Without any_org a default operator's lifecycle action is refused.
     let resp = manage(&hub, "agent_retire", json!({ "agent": "squatted-label", "reason": "stale" })).await;
-    assert_ne!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(json_body(resp).await["reason_code"], "agent_label_blocked");
+    assert_eq!(text(&hub, "SELECT CAST(COUNT(*) AS TEXT) FROM agent_lifecycle"), "0");
     // Hub recovery reaches the stale row (by its rows, not the reservation)
     // and retires, then forgets it.
     let resp = manage(

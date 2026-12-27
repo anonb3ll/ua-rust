@@ -71,11 +71,13 @@ After the migration, no code path keeps a name as a foreign key.
 **Today: this paragraph is a requirement, not current behavior.** Two of its
 three promises are false against the tree, and the third does not exist:
 
-- `agents.label` is the primary key, `nodes.node` is the key, and `users.label`
-  is `UNIQUE NOCASE` hub-wide (*People*, *Global keys and table rebuilds*).
+- `nodes.node` is the key, and `users.label` is `UNIQUE NOCASE` hub-wide
+  (*People*, *Global keys and table rebuilds*). `agents` is keyed by `agent_id`
+  (`identity.v2.agents.rebuild`), but its writers still keep `label` unique
+  across the hub.
 - Nine further surfaces still key on a label rather than an id:
-  `agent_lifecycle.agent`, `session_profiles (identity, session_key)`,
-  `org_role_grants (org_id, label)`, `org_seats (org_id, label)`,
+  `agent_lifecycle (org_id, agent)`, `session_profiles (org_id, identity,
+  session_key)`, `org_role_grants (org_id, label)`, `org_seats (org_id, label)`,
   `org_service_identities (org_id, label)`, `agent_tokens.agent_label`,
   `delegations.from_agent`/`to_agent`, `approvals.requested_by`/`resolved_by`,
   and `zulip_fetch_cursors (agent_label, channel, topic)`, which carries no
@@ -1959,7 +1961,7 @@ token issuance off until these proofs pass.
     another organization already holds a row for it. Such a row (only
     possible if it predates the reservation) is **not** harmless: its own
     tokens and credentials are refused and its writers are refused as
-    taken, but `agents.label` is the table's key, so while it exists the
+    taken, but a label is held once across the hub, so while it exists the
     default credential for the label records nothing either
     (`session_start` is refused `agent_label_blocked` and `agent_heartbeat`
     answers `recorded: false`). A default-organization lifecycle operator
@@ -2059,11 +2061,12 @@ token issuance off until these proofs pass.
     credential digest is a digest of a random secret, a credential id and
     an offer id are random, a note's key is an AUTOINCREMENT id,
     `session_wake` is keyed by its session id, and `session_profiles
-    (identity, session_key)` is led by a label. The upserts keyed by
+    (identity, session_key)` is led by a label. (`identity.v2.agents.rebuild`
+    has since rebuilt `agents`, `agent_lifecycle` and `session_profiles`
+    around the agent's id and the organization.) The upserts keyed by
     a label or a session id (`agents`, `agent_lifecycle`, `session_wake`,
-    `session_profiles`) carry `WHERE <table>.org_id = excluded.org_id`, so
-    a collision with another organization's row changes nothing, and is
-    refused as a taken label where it can arise. **Nothing is dropped or
+    `session_profiles`) write nothing when another organization holds that
+    key, and answer a taken label where it can arise. **Nothing is dropped or
     rewritten:** every existing row lands in `default`, so no dropped-row
     record or doctor count is needed.
   - **Resolution.** The HTTP resolver binds every caller to its
@@ -2846,7 +2849,7 @@ global key in the tree is classified:
 
 | Table and key | Class | Reason / action |
 |---|---|---|
-| `agents.label` | Compatibility namespace | One case-insensitive label namespace with users today, kept for existing data (§3). The contract replaces it with org-local agent names and immutable ids (§2–§3, `#2790`). An agent belongs to one organization (`organization.v1.tools.agents`); a label another organization holds is refused `agent_label_taken`, and hub recovery frees one (`agent_retire`, `agent_forget` with `any_org`, by id after `#2790`). `agent_lifecycle.agent` and `session_profiles (identity, session_key)` follow the label. |
+| `agents.label` | Compatibility namespace | One case-insensitive label namespace with users today, kept for existing data (§3). The contract replaces it with org-local agent names and immutable ids (§2–§3, `#2790`). An agent belongs to one organization (`organization.v1.tools.agents`); a label another organization holds is refused `agent_label_taken`, and hub recovery frees one (`agent_retire`, `agent_forget` with `any_org`, by id after `#2790`). `agents` is keyed by `agent_id`, and `agent_lifecycle (org_id, agent)` and `session_profiles (org_id, identity, session_key)` by the name inside its organization (`identity.v2.agents.rebuild`); the writers keep the label hub-wide until slice I9 of `docs/identity-migration.md`. |
 | `users.label` | Compatibility key | The person's *name* is org-local: unique per `(org_id, name)` on the membership, with `users.id` as the hub-level identity (§3, *People*). A person name never collides with an agent label because the resource type differs. The membership name lives on `org_memberships`; the legacy `users.label` is no longer a name key. |
 | `agent_sessions.id`, `agent_tokens.token_hash`, `session_credentials.credential_id` and `.token_sha256`, `session_handoff_notes.id`, `session_wake.session_id`, `session_wake_offers.offer_id` | Global, safe | Hub-generated ULIDs, digests of random secrets, random ids, AUTOINCREMENT ids or a session id; no rebuild (`organization.v1.tools.agents`, `agents.v2.org_scope`). The `*_org_parent` triggers keep every reference in one organization. |
 | `nodes.node` | Compatibility namespace | Node names are registered hub-wide today; the contract is a name local to `(org_id)`, with an immutable `node_id` (§2–§3, #2790). A node belongs to the one organization that registered it (`organization.v1.tools.nodes`). `node_claim_ops (node, op_id)` is led by it. |

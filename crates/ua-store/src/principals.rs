@@ -121,9 +121,11 @@ macro_rules! sql_now {
 /// The fixed DDL of [`PRINCIPALS_PART`], after its columns exist.
 ///
 /// - `<table>_<col>` unique: an id names one row hub-wide (`NULL`s allowed
-///   until the contract step, I8).
+///   until the contract step, I8; for `agents` it is the primary key since
+///   I8a, `crate::principal_rebuild`).
 /// - `<table>_org_<name>_nocase` unique: the org-local, case-insensitive name
-///   key beside the hub-wide primary key, which stays until I8.
+///   key beside the hub-wide primary key, which stays until I8 (I8a for
+///   `agents`).
 /// - `<table>_<col>_immutable`: an id, once set, never changes (`NULL` may be
 ///   filled once, by the backfill).
 /// - `<table>_<col>_spent`: an id already in the timeline is never issued to

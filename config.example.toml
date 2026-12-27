@@ -240,6 +240,12 @@ autonomy_max_cost_cents = 1000.0
 # seconds across idle evictions and hub restarts (set to 0 to disable).
 # mcp_session_idle_timeout_s = 1800
 # mcp_session_resume_ttl_s = 86400
+# Enable MCP 2026-07-28 sessionless dual-mode protocol support on /mcp
+# alongside legacy sessionful (2025-06-18 / 2025-11-25) sessions. On by
+# default as an off-switch; UA_MCP_PROTOCOL_2026_ENABLED also sets it.
+# Turning this off causes already connected 2026-07-28 clients to fail
+# (HTTP 400 / -32022) until they reconnect and fall back to <= 2025-11-25.
+# mcp_protocol_2026_enabled = true
 
 # Public relay (relay_manage): GitHub repositories it may comment on, and the
 # managed secret (consumer "relay:github") holding its token. See docs/relay.md.

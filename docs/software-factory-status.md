@@ -105,7 +105,7 @@ from it and may lag behind it.
 
 ## Current scorecard
 
-64 checks: 58 pass, 0 fail, 6 not-built.
+65 checks: 59 pass, 0 fail, 6 not-built.
 
 ### 1. Plan and delegate
 
@@ -193,6 +193,7 @@ back; see [policy](policy.md#approvals-in-the-audit-record).
 | Check | Status | Reason |
 | --- | --- | --- |
 | `verify.trace-artifact-to-task` | pass | |
+| `verify.trace-artifact-to-assignment` | pass | The bundle names who assigned the task and who took it. |
 | `verify.trace-artifact-to-handoff` | pass | `ua-verify` confirms offline that the hub attests to a sealed handoff at the reviewed head of the release. It is the hub's claim, never independent verification ([how](artifact-handoff.md#how-the-hub-does-it)). |
 | `verify.trace-artifact-to-approval` | pass | |
 | `verify.trace-artifact-to-policy` | not-built | The approval carries a caller-supplied policy reference (free text); no policy record exists to resolve it against. |

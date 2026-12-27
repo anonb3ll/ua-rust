@@ -65,7 +65,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # Exact pin: the hub's MCP server (ua-server) and its gateway client
 # (ua-tools) move together. Crates that want rmcp's default features ask for
 # them with `default-features = true`.
-rmcp = { version = "=3.11.0", default-features = false }
+rmcp = { version = "=3.12.1", default-features = false }
 
 [profile.dev]
 debug = "line-tables-only"

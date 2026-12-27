@@ -8,11 +8,45 @@
 use std::net::IpAddr;
 
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 use serde_json::{Value, json};
 use ua_ingress::{Outbound, Request, StatusCode, Url, policy};
 use url::Host;
+
+/// Legacy MCP protocol revision used for `initialize` + `Mcp-Session-Id` probing.
+pub const MCP_PROTOCOL_LEGACY: &str = "2025-06-18";
+/// Sessionless MCP protocol revision used for `server/discover` + SEP-2243 probing.
+pub const MCP_PROTOCOL_2026: &str = "2026-07-28";
+
+const BASE64_HEADER_PREFIX: &str = "=?base64?";
+const BASE64_HEADER_SUFFIX: &str = "?=";
+
+/// Negotiated transport mode returned by [`McpProbeClient::connect`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpProbeSession {
+    /// Legacy sessionful MCP (`initialize` + `Mcp-Session-Id`).
+    Legacy { protocol_version: String, session_id: String },
+    /// Sessionless MCP `2026-07-28` (`server/discover` + per-request `_meta` and SEP-2243 headers).
+    Stateless2026 { supported_versions: Vec<String>, ttl_ms: Option<u64>, cache_scope: Option<String> },
+}
+
+impl McpProbeSession {
+    pub fn protocol_version(&self) -> &str {
+        match self {
+            Self::Legacy { protocol_version, .. } => protocol_version.as_str(),
+            Self::Stateless2026 { .. } => MCP_PROTOCOL_2026,
+        }
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::Legacy { session_id, .. } => Some(session_id.as_str()),
+            Self::Stateless2026 { .. } => None,
+        }
+    }
+}
 
 /// Result of an RFC 9728 + RFC 8414 OAuth discovery probe against a hub `/mcp`
 /// endpoint (`ua connect --check` on `--auth oauth` configurations).
@@ -152,6 +186,8 @@ pub struct McpProbeClient {
     url: Url,
     token: Option<SecretString>,
     session_id: Option<String>,
+    stateless_2026: bool,
+    client_version: String,
     next_id: u64,
 }
 
@@ -160,18 +196,34 @@ impl McpProbeClient {
         let parsed = Url::parse(url).with_context(|| format!("invalid MCP URL {url:?}"))?;
         let http = Outbound::pinned(policy::CONNECT_CHECK, &parsed)
             .map_err(|e| anyhow::anyhow!("cannot initialize MCP check client: {e}"))?;
-        Ok(Self { http, url: parsed, token, session_id: None, next_id: 1 })
+        Ok(Self {
+            http,
+            url: parsed,
+            token,
+            session_id: None,
+            stateless_2026: false,
+            client_version: env!("CARGO_PKG_VERSION").to_string(),
+            next_id: 1,
+        })
     }
 
-    async fn post_raw(&self, payload: &Value) -> Result<(StatusCode, Option<String>, String)> {
+    async fn post_raw_with_headers(
+        &self,
+        payload: &Value,
+        extra_headers: &[(&str, &str)],
+        include_session_id: bool,
+    ) -> Result<(StatusCode, Option<String>, String)> {
         let bytes = serde_json::to_vec(payload)?;
         let mut req = Request::post(self.url.clone())
             .header("accept", "application/json, text/event-stream")
             .map_err(|e| anyhow::anyhow!("header error: {e}"))?
             .body("application/json", bytes)
             .map_err(|e| anyhow::anyhow!("body error: {e}"))?;
-        if let Some(sid) = &self.session_id {
+        if include_session_id && let Some(sid) = &self.session_id {
             req = req.header("mcp-session-id", sid).map_err(|e| anyhow::anyhow!("session header: {e}"))?;
+        }
+        for (name, value) in extra_headers {
+            req = req.header(name, value).map_err(|e| anyhow::anyhow!("header {name} error: {e}"))?;
         }
         if let Some(tok) = &self.token {
             req = req
@@ -188,6 +240,10 @@ impl McpProbeClient {
         let raw_bytes = resp.bytes().await.map_err(|e| anyhow::anyhow!("failed reading body: {e}"))?;
         let body = String::from_utf8(raw_bytes).context("MCP response was not UTF-8")?;
         Ok((status, sid, body))
+    }
+
+    async fn post_raw(&self, payload: &Value) -> Result<(StatusCode, Option<String>, String)> {
+        self.post_raw_with_headers(payload, &[], true).await
     }
 
     async fn get_json(&self, target: Url, label: &str) -> Result<Value> {
@@ -348,9 +404,71 @@ impl McpProbeClient {
         })
     }
 
-    /// Perform the MCP `initialize` + `notifications/initialized` handshake and
-    /// return the negotiated `mcp-session-id`.
-    pub async fn initialize(&mut self, client_version: &str) -> Result<String> {
+    /// Negotiate dual-mode MCP connectivity: try `2026-07-28` `server/discover`
+    /// first, and fall back cleanly to legacy `2025-06-18` `initialize` +
+    /// `Mcp-Session-Id` when the server does not advertise `2026-07-28`.
+    pub async fn connect(&mut self, client_version: &str) -> Result<McpProbeSession> {
+        self.client_version = client_version.to_string();
+        let id = self.next_id;
+        self.next_id += 1;
+        let discover = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "server/discover",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": MCP_PROTOCOL_2026,
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": {
+                        "name": "ua-connect-check",
+                        "version": client_version
+                    }
+                }
+            }
+        });
+        let (status, _sid, body) = self
+            .post_raw_with_headers(
+                &discover,
+                &[("mcp-protocol-version", MCP_PROTOCOL_2026), ("mcp-method", "server/discover")],
+                false,
+            )
+            .await?;
+
+        if status == StatusCode::OK {
+            if let Ok(rpc) = parse_mcp_body(&body)
+                && let Some(result) = rpc.get("result")
+            {
+                let supported_versions: Vec<String> = result
+                    .get("supportedVersions")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+                if supported_versions.iter().any(|v| v == MCP_PROTOCOL_2026) {
+                    self.stateless_2026 = true;
+                    self.session_id = None;
+                    let ttl_ms = result.get("ttlMs").and_then(Value::as_u64);
+                    let cache_scope = result.get("cacheScope").and_then(Value::as_str).map(str::to_string);
+                    return Ok(McpProbeSession::Stateless2026 { supported_versions, ttl_ms, cache_scope });
+                }
+            }
+            // Server answered 200 with either a JSON-RPC error (e.g. method not
+            // found) or a version list that omits 2026-07-28: fall back to
+            // legacy initialize.
+            return self.initialize_legacy(client_version).await;
+        }
+
+        if matches!(status, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED)
+        {
+            return self.initialize_legacy(client_version).await;
+        }
+
+        Err(HttpStatusError { status: status.as_u16(), context: "MCP server/discover".into() }.into())
+    }
+
+    async fn initialize_legacy(&mut self, client_version: &str) -> Result<McpProbeSession> {
+        self.client_version = client_version.to_string();
+        self.stateless_2026 = false;
+        self.session_id = None;
         let id = self.next_id;
         self.next_id += 1;
         let init = json!({
@@ -358,7 +476,7 @@ impl McpProbeClient {
             "id": id,
             "method": "initialize",
             "params": {
-                "protocolVersion": "2025-06-18",
+                "protocolVersion": MCP_PROTOCOL_LEGACY,
                 "capabilities": {},
                 "clientInfo": { "name": "ua-connect-check", "version": client_version }
             }
@@ -371,6 +489,12 @@ impl McpProbeClient {
         if let Some(err) = rpc.get("error") {
             bail!("MCP initialize error: {}", sanitize_terminal_text(&err.to_string()));
         }
+        let protocol_version = rpc
+            .get("result")
+            .and_then(|r| r.get("protocolVersion"))
+            .and_then(Value::as_str)
+            .unwrap_or(MCP_PROTOCOL_LEGACY)
+            .to_string();
         let sid =
             sid.ok_or_else(|| anyhow::anyhow!("MCP initialize response missing mcp-session-id header"))?;
         self.session_id = Some(sid.clone());
@@ -388,13 +512,46 @@ impl McpProbeClient {
             }
             .into());
         }
-        Ok(sid)
+        Ok(McpProbeSession::Legacy { protocol_version, session_id: sid })
     }
 
-    /// Send a JSON-RPC request inside the initialized MCP session.
+    /// Perform the legacy MCP `initialize` + `notifications/initialized`
+    /// handshake and return the negotiated `mcp-session-id`.
+    pub async fn initialize(&mut self, client_version: &str) -> Result<String> {
+        match self.initialize_legacy(client_version).await? {
+            McpProbeSession::Legacy { session_id, .. } => Ok(session_id),
+            McpProbeSession::Stateless2026 { .. } => unreachable!(),
+        }
+    }
+
+    /// Send a JSON-RPC request using the negotiated MCP mode (stateless
+    /// `2026-07-28` with SEP-2243 headers + `_meta`, or legacy `Mcp-Session-Id`).
     pub async fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
+        if self.stateless_2026 {
+            let params_with_meta = inject_2026_meta(params, &self.client_version);
+            let encoded_name =
+                extract_mcp_name(method, &params_with_meta).map(|n| encode_sep2243_header_value(&n));
+            let mut headers = vec![("mcp-protocol-version", MCP_PROTOCOL_2026), ("mcp-method", method)];
+            if let Some(ref name) = encoded_name {
+                headers.push(("mcp-name", name.as_str()));
+            }
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params_with_meta,
+            });
+            let (status, _, body) = self.post_raw_with_headers(&req, &headers, false).await?;
+            if status != StatusCode::OK {
+                return Err(
+                    HttpStatusError { status: status.as_u16(), context: format!("MCP {method}") }.into()
+                );
+            }
+            return parse_mcp_body(&body);
+        }
+
         let req = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -406,6 +563,50 @@ impl McpProbeClient {
             return Err(HttpStatusError { status: status.as_u16(), context: format!("MCP {method}") }.into());
         }
         parse_mcp_body(&body)
+    }
+}
+
+fn inject_2026_meta(params: Value, client_version: &str) -> Value {
+    let mut obj = match params {
+        Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    let meta = obj.entry("_meta").or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if !meta.is_object() {
+        *meta = Value::Object(serde_json::Map::new());
+    }
+    if let Some(meta_map) = meta.as_object_mut() {
+        meta_map.entry("io.modelcontextprotocol/protocolVersion").or_insert_with(|| json!(MCP_PROTOCOL_2026));
+        meta_map.entry("io.modelcontextprotocol/clientCapabilities").or_insert_with(|| json!({}));
+        meta_map
+            .entry("io.modelcontextprotocol/clientInfo")
+            .or_insert_with(|| json!({ "name": "ua-connect-check", "version": client_version }));
+    }
+    Value::Object(obj)
+}
+
+fn extract_mcp_name(method: &str, params: &Value) -> Option<String> {
+    let key = match method {
+        "tools/call" | "prompts/get" => "name",
+        "resources/read" | "resources/subscribe" | "resources/unsubscribe" => "uri",
+        "tasks/get" | "tasks/update" | "tasks/cancel" => "taskId",
+        _ => return None,
+    };
+    params.get(key)?.as_str().map(str::to_owned)
+}
+
+fn encode_sep2243_header_value(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let needs_b64 = !value.is_empty()
+        && (matches!(bytes.first(), Some(b' ' | b'\t'))
+            || matches!(bytes.last(), Some(b' ' | b'\t'))
+            || value.chars().any(|c| (c as u32) < 0x20 || (c as u32) > 0x7E)
+            || (value.starts_with(BASE64_HEADER_PREFIX) && value.ends_with(BASE64_HEADER_SUFFIX)));
+    if needs_b64 {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        format!("{BASE64_HEADER_PREFIX}{encoded}{BASE64_HEADER_SUFFIX}")
+    } else {
+        value.to_string()
     }
 }
 
@@ -571,5 +772,31 @@ mod tests {
             authorization_server_metadata_url(&with_path).unwrap().as_str(),
             "https://hub.example/.well-known/oauth-authorization-server/tenant-a"
         );
+    }
+
+    #[test]
+    fn sep2243_header_helpers_extract_and_encode_names() {
+        assert_eq!(
+            extract_mcp_name("tools/call", &json!({ "name": "profile_status" })).as_deref(),
+            Some("profile_status")
+        );
+        assert_eq!(
+            extract_mcp_name("prompts/get", &json!({ "name": "skill:deploy@1" })).as_deref(),
+            Some("skill:deploy@1")
+        );
+        assert_eq!(
+            extract_mcp_name("resources/read", &json!({ "uri": "ua://tasks/open" })).as_deref(),
+            Some("ua://tasks/open")
+        );
+        assert_eq!(extract_mcp_name("tools/list", &json!({})), None);
+
+        assert_eq!(encode_sep2243_header_value("profile_status"), "profile_status");
+        assert_eq!(encode_sep2243_header_value(" leading"), "=?base64?IGxlYWRpbmc=?=");
+        assert_eq!(encode_sep2243_header_value("=?base64?abc?="), "=?base64?PT9iYXNlNjQ/YWJjPz0=?=");
+
+        let meta = inject_2026_meta(json!({ "name": "profile_status", "arguments": {} }), "0.1.1");
+        assert_eq!(meta["_meta"]["io.modelcontextprotocol/protocolVersion"], MCP_PROTOCOL_2026);
+        assert_eq!(meta["_meta"]["io.modelcontextprotocol/clientCapabilities"], json!({}));
+        assert_eq!(meta["_meta"]["io.modelcontextprotocol/clientInfo"]["version"], "0.1.1");
     }
 }

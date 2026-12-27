@@ -956,6 +956,66 @@ fn a_target_case_variant_is_refused_before_any_write_and_blames_the_target() {
     }
 }
 
+/// Agent labels are one hub-wide namespace until slice I9 of
+/// `docs/identity-migration.md`, and since slice I8a the `agents` key no longer
+/// says so: a label another organization's agent holds in the target is refused
+/// before any write, for a source agent, a source token and an identity-map
+/// registration, without naming that organization.
+#[test]
+fn a_label_another_organization_holds_in_the_target_is_refused_before_any_write() {
+    let registers = |retired: bool| {
+        let mut map = ua_import::IdentityMap::default();
+        let list = if retired { &mut map.register_retired } else { &mut map.register_agents };
+        list.push("dormant-1".into());
+        Options { identity_map: Some(map), ..opts() }
+    };
+    for (case, held, table, o) in [
+        ("agent", "agent-1", "agents row", opts()),
+        ("case variant", "AGENT-1", "agents row", opts()),
+        ("token", "token-only-1", "agent_tokens row", opts()),
+        ("retired registration", "dormant-1", "identity-map label", registers(true)),
+        ("roster registration", "dormant-1", "identity-map label", registers(false)),
+    ] {
+        let f = fixture();
+        Connection::open(&f.path)
+            .unwrap()
+            .execute(
+                "INSERT INTO agent_tokens (agent_label, token_hash, hash_algo, issued_at) \
+                 VALUES ('token-only-1', ?1, 'sha256', ?2)",
+                [&"ab".repeat(32), T0],
+            )
+            .unwrap();
+        let db = target();
+        db.write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
+                 VALUES ('org-b', 'org-b', 'Org B', 'active', '[]', ?1)",
+                [T0],
+            )?;
+            Ok(tx.execute(
+                "INSERT INTO agents (org_id, label, created_at, updated_at) VALUES ('org-b', ?1, ?2, ?2)",
+                [held, T0],
+            )?)
+        })
+        .unwrap();
+        let before = counts(&db);
+        let err = ua_import::import(&db, &f.path, &o).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains(table), "{case}: {msg}");
+        assert!(
+            msg.contains("an agent of another organization in the target holds that label"),
+            "{case}: {msg}"
+        );
+        assert!(msg.contains("nothing was written") && !msg.contains("org-b"), "{case}: {msg}");
+        assert_eq!(
+            err.downcast_ref::<ua_core::UaError>().and_then(|e| e.reason_code()),
+            Some("name_taken"),
+            "{case}: {msg}"
+        );
+        assert_eq!(counts(&db), before, "{case}: nothing was written");
+    }
+}
+
 /// #2848 F1: on a catch-up, a new source row whose name is a case variant of
 /// one this importer already copied is the source's clash: the refusal names
 /// both source rows and the target copy, and nothing is written.

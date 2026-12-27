@@ -45,7 +45,8 @@ use crate::registry::{Registry, ToolCtx, tool};
 /// this change no caller outside it could be authenticated, `org_guard`);
 /// nothing is moved, rewritten or dropped.
 ///
-/// No key needs a rebuild: `agents.label` (and `agent_lifecycle.agent`, its
+/// No key needed a rebuild here (`identity.v2.agents.rebuild` later rebuilt
+/// `agents`, `agent_lifecycle` and `session_profiles`): `agents.label` (and `agent_lifecycle.agent`, its
 /// case-insensitive twin) is the hub-wide label namespace, a session id is a
 /// hub-generated ULID, a token or session-credential digest is a digest of a
 /// random secret, a session credential id and a wake offer id are random, a
@@ -75,6 +76,9 @@ pub const TENANT_PART: Procedure = ua_store::org::tenant_part(
 /// item, a handoff note's session, and a wake row's and a wake offer's
 /// session and node. A reference to no row passes (a profile binding of a
 /// human label, a legacy row), as in the earlier families.
+///
+/// `identity.v2.agents.rebuild` has since taken the agent-label tests out of
+/// these triggers: once two organizations hold one label they refuse both.
 pub const ORG_SCOPE: SchemaPart = SchemaPart {
     name: "agents.v2.org_scope",
     sql: "
@@ -624,10 +628,6 @@ pub(crate) fn case_variant(e: rusqlite::Error, what: &str, name: &str) -> UaErro
     }
 }
 
-/// [`ua_store::org::is_org_no_move`], re-exported so the writers in this crate
-/// reach the guard's one predicate without a second copy.
-pub(crate) use ua_store::org::is_org_no_move;
-
 /// `name_taken`: the caller's own organization holds `name` in another
 /// letter case. `held` is that spelling when the caller knows it (it is the
 /// caller's own organization's, so naming it reveals nothing beyond it).
@@ -678,12 +678,11 @@ pub(crate) fn touch_agent(
     if !existed && let Some(held) = spellings.first() {
         return Err(name_taken("agent label", label, Some(held)));
     }
-    // A reserved label whose stale row is in another organization reaches here
-    // (`require_label_free` reads a reserved label as the default
-    // organization's), but the row cannot be written: the `agents_org_no_move`
-    // guard aborts the insert, and a trigger cannot tell `INSERT OR REPLACE`
-    // from `ON CONFLICT DO UPDATE`. The abort means the same as the conflict
-    // branch's org-scoped no-op (`n == 0` below), so it answers the same way.
+    // Agent labels stay one hub-wide namespace until slice I9, though the key
+    // no longer says so (`identity.v2.agents.rebuild`). `require_label_free`
+    // refused every label another organization holds but one: a reserved label
+    // whose stale row is elsewhere, which it reads as the default
+    // organization's. The statement's own `NOT EXISTS` writes nothing for it.
     let ts = ua_core::time::now();
     // A new row carries a fresh id, and the `agents_name_open` trigger opens
     // its name interval in this statement (slice I4). The conflict branch
@@ -693,8 +692,10 @@ pub(crate) fn touch_agent(
     let n = match tx.execute(
         "INSERT INTO agents (org_id, label, kind, host, known, first_seen, last_seen, last_seen_via, version, \
          created_at, updated_at, meta, agent_id) \
-         VALUES (?8, ?1, COALESCE(?2, 'unknown'), ?3, ?4, ?5, ?5, ?6, ?7, ?5, ?5, '{}', ?9) \
-         ON CONFLICT(label) DO UPDATE SET \
+         SELECT v.org_id, v.label, COALESCE(?2, 'unknown'), ?3, ?4, ?5, ?5, ?6, ?7, ?5, ?5, '{}', ?9 \
+         FROM (SELECT ?8 AS org_id, ?1 AS label) v \
+         WHERE NOT EXISTS (SELECT 1 FROM agents o WHERE o.label = v.label AND o.org_id IS NOT v.org_id) \
+         ON CONFLICT(org_id, label COLLATE NOCASE) DO UPDATE SET \
            last_seen = excluded.last_seen, \
            last_seen_via = excluded.last_seen_via, \
            known = MAX(agents.known, excluded.known), \
@@ -702,14 +703,10 @@ pub(crate) fn touch_agent(
            kind = CASE WHEN excluded.kind = 'unknown' THEN agents.kind ELSE excluded.kind END, \
            host = COALESCE(excluded.host, agents.host), \
            version = COALESCE(excluded.version, agents.version), \
-           updated_at = excluded.updated_at \
-         WHERE agents.org_id = excluded.org_id",
+           updated_at = excluded.updated_at",
         params![label, kind, host, i64::from(verified_self), ts, via, version, org, agent_id.as_str()],
     ) {
         Ok(n) => n,
-        // Another organization holds this label: the guard aborted the upsert
-        // the conflict branch would have no-op'd. Nothing was written.
-        Err(e) if is_org_no_move(&e) => return Ok(Touched::Blocked),
         Err(e) => return Err(case_variant(e, "agent label", label)),
     };
     if n == 0 {
@@ -726,6 +723,19 @@ pub(crate) fn touch_agent(
         )?;
     }
     Ok(if existed { Touched::Updated } else { Touched::Created })
+}
+
+/// Refuse a write that names agent `label` in organization `org` while another
+/// organization's agent row holds the label ([`label_blocked`]).
+/// [`require_label_free`] lets a configuration-reserved label through whatever
+/// row holds it, and the triggers that refused such a write went with slice
+/// I8a (`docs/identity-migration.md`), so each writer asks here, until slice
+/// I9 makes labels local to an organization.
+pub fn require_unblocked(c: &Connection, org: &str, label: &str) -> UaResult<()> {
+    if ua_store::principal_ids::agent_label_held_elsewhere(c, org, label)? {
+        return Err(label_blocked(label));
+    }
+    Ok(())
 }
 
 /// The refusal of a write for a configuration-reserved label whose stale
@@ -1513,24 +1523,9 @@ async fn session_start(ctx: ToolCtx, a: SessionStartArgs) -> UaResult<Value> {
         .write_async(move |tx| {
             require_org(tx, &org)?;
             require_label_free(tx, &reserved, &org, &label)?;
-            // A reserved label whose stale row is in another organization
-            // passes the check above, but the session's parent trigger and
-            // the agents key would refuse it: say why, before any write.
-            // Case-insensitive on purpose, like the parent triggers: a
-            // case-variant row elsewhere would make the session insert fail
-            // in the trigger, though `touch_agent`'s exact-case upsert (keyed
-            // on the case-sensitive `agents.label`) would not itself conflict.
-            let blocked = tx
-                .query_row(
-                    "SELECT 1 FROM agents WHERE label = ?1 COLLATE NOCASE AND org_id != ?2 LIMIT 1",
-                    params![label, org],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some();
-            if blocked {
-                return Err(label_blocked(&label));
-            }
+            // Said before any write: `touch_agent`'s own check compares the
+            // label exactly.
+            require_unblocked(tx, &org, &label)?;
             reap(tx)?;
             if let Some(tid) = task_id {
                 let found = tx

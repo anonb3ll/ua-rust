@@ -180,8 +180,8 @@ What an `org` bundle still exposes, because the ledger rows must hash:
      organization's own row: the CLI's `ua init` and `ua token issue|revoke`
      rows, or a deleted task's completion by its agent;
   4. otherwise the row's approval, deliverable, task, token, session-credential
-     or session ids, matched against the default organization's ids frozen in
-     the checkpoint's snapshot;
+     or session ids (a delegation by its task's), matched against the default
+     organization's ids frozen in the checkpoint's snapshot;
   5. an approval row with no labels and a neutral originator is another
      organization's (the hub always labels the default organization's).
 
@@ -298,12 +298,31 @@ deliverable created, revised, release-authorized, released, release-cancelled
 and tampered events; agent token issue, rotate and revoke; OAuth session
 revocation and reuse detection; node session credential mint, revoke and
 refusal; MCP server registry changes (secret names, never values); task
-creation and completion ids; session reaping; the evidence key store and
-checkpoint events. Every other hub family is classified as a stub family, and
-client payloads (`sdk.*`, `agent.log`) and unknown channels are never exported
+creation and completion ids; task assignment and claims (who delegated a task,
+to whom, and which agent claimed it); session reaping; the evidence key store
+and checkpoint events. Every other hub family is classified as a stub family,
+and client payloads (`sdk.*`, `agent.log`) and unknown channels are never exported
 in clear. `tests/evidence_bundle.rs`
 (`every_hub_channel_is_classified_for_egress`) fails when the code emits a hub
 channel literal the table does not classify.
+
+**Assignment rows.** `agent.delegation.created` (`delegation_id`, `task_id`,
+`from_agent`, `to_agent`, `deadline`, `callback`), `agent.delegation.claimed`
+(`delegation_id`, `task_id`, `agent`, `claim_generation`) and
+`agent.task.claimed` (`task_id`, `agent`, `lock_expires_at`, `renewal`,
+`replaced_expired_claim`) export in clear. What the work was does not: a
+task's title keeps its `agent.task.created` row a stub, no assignment row holds
+the assignment text, and `agent.delegation.completed`, `failed`, `cancelled`,
+`released` and `retried` stay stubs because they carry results or reasons. A
+reader who holds a bundle therefore learns the agent labels and when each
+claim was taken or renewed. A label that is not a known-safe label stubs its
+row.
+
+The reference verifier (`ua evidence verify`) checks a bundle against the
+allow-list it was built with, so a build from before this rule that reads the
+bundle's format refuses these rows (`unlisted_payload_in_clear`). Check such a
+bundle with the same or a later `ua`, or with `ua-verify`, which applies no
+allow-list.
 
 **Free text is stubbed with its whole row, not digested field by field.**
 `hash_v` 1 and 2 commit to the payload as one string. Replacing a title with

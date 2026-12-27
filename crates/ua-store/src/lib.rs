@@ -48,6 +48,7 @@ pub mod org;
 pub mod people;
 pub mod principal_backfill;
 pub mod principal_ids;
+pub mod principal_rebuild;
 pub mod principal_refs;
 pub mod principals;
 pub mod private_fs;
