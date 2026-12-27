@@ -128,6 +128,15 @@ fn rows(v: &Value) -> Vec<(&str, u64, &str)> {
     out
 }
 
+/// An answer without what tells an index apart from files read now.
+fn rows_only(v: &Value) -> Value {
+    let mut v = v.clone();
+    for key in ["freshness", "index"] {
+        v.as_object_mut().unwrap().remove(key);
+    }
+    v
+}
+
 fn reasons(v: &Value) -> Vec<&str> {
     v["degraded_reasons"].as_array().unwrap().iter().map(|r| r.as_str().unwrap()).collect()
 }
@@ -191,8 +200,13 @@ async fn a_modified_body_reaches_its_callers_in_every_language() {
         if file.ends_with("cart.ts") {
             assert!(ahead["omitted"]["name_only_past_first_step"].as_u64().unwrap() > 0, "{ahead}");
         }
-        assert_eq!(applied["freshness"]["state"], "stale", "{applied}");
-        assert!(reasons(&applied).contains(&"files_changed"), "{applied}");
+        let fresh = &applied["freshness"];
+        assert_eq!(
+            (&fresh["state"], &fresh["read_now_paths"]),
+            (&json!("current"), &json!([file])),
+            "{applied}"
+        );
+        assert_eq!(reasons(&applied), [""; 0], "{applied}");
         assert_eq!(
             (&ahead["freshness"]["state"], &ahead["degraded"]),
             (&json!("current"), &json!(false)),
@@ -215,13 +229,15 @@ async fn a_removed_or_renamed_declaration_still_shows_who_called_it() {
         let before = env.ok(json!({ "diff": diff, "depth": 1 })).await;
         env.index(".").await;
         let after = env.ok(json!({ "diff": diff, "depth": 1 })).await;
-        for (v, known) in [(&before, true), (&after, false)] {
+        // Edited files are read for the answer, so a refresh changes nothing.
+        assert_eq!(rows_only(&before), rows_only(&after), "{file}");
+        for v in [&before, &after] {
             let list = v["changed"].as_array().unwrap();
             assert_eq!(list.len(), 2, "{v}");
             let old = list.iter().find(|c| c["change"] == "removed").unwrap();
             let new = list.iter().find(|c| c["change"] == "added").unwrap();
-            assert_eq!((&old["name"], &old["in_index"]), (&json!(gone), &json!(known)), "{v}");
-            assert_eq!(new["in_index"], json!(!known), "{v}");
+            assert_eq!((&old["name"], &old["in_index"]), (&json!(gone), &json!(false)), "{v}");
+            assert_eq!(new["in_index"], true, "{v}");
             for c in callers {
                 let found = v["results"].as_array().unwrap().iter().any(|r| {
                     r["name"].as_str().is_some_and(|n| n.ends_with(c))
@@ -383,6 +399,39 @@ async fn a_worktree_answers_for_its_own_diff() {
 }
 
 #[tokio::test]
+async fn an_edited_tree_answers_as_it_will_once_indexed() {
+    let env = Env::shop().await;
+    env.edit("go/store/store.go", "return 3", "return 4");
+    env.edit("rust/shop-core/src/till.rs", "self.coins", "self.coins + 1");
+    env.edit("python/shop/stock.py", "def limit", "def most");
+    git(&env.ws, &["mv", "web/src/money.ts", "web/src/cash.ts"]);
+    write(&env.ws, "go/store/extra.go", "package store\n\nfunc Extra() int { return Limit() }\n");
+    let (diff, files) = (env.diff(), json!(["go/store/store.go", "web/src/cash.ts", "python/shop/stock.py"]));
+    let asks = [
+        json!({ "diff": diff, "depth": 3 }),
+        json!({ "diff": diff, "only_tests": true }),
+        json!({ "files": files, "depth": 2, "limit": 500 }),
+    ];
+    let mut before = Vec::new();
+    for a in &asks {
+        let v = env.ok(a.clone()).await;
+        assert_eq!(
+            (&v["freshness"]["state"], &v["freshness"]["read_now"]),
+            (&json!("current"), &json!(6)),
+            "{v}"
+        );
+        before.push(v);
+    }
+    assert!(rows(&before[0]).contains(&("Extra", 1, "scoped")), "{}", before[0]);
+    env.index(".").await;
+    for (a, was) in asks.iter().zip(&before) {
+        let v = env.ok(a.clone()).await;
+        assert!(v["freshness"].get("read_now").is_none(), "{v}");
+        assert_eq!(rows_only(was), rows_only(&v), "{a}");
+    }
+}
+
+#[tokio::test]
 async fn what_is_left_out_is_said() {
     let env = Env::shop().await;
     let many: Vec<String> = (0..201).map(|i| format!("docs/n{i}.md")).collect();
@@ -395,7 +444,8 @@ async fn what_is_left_out_is_said() {
     let v = env.ok(json!({ "diff": env.diff() })).await;
     assert_eq!((&v["changed_total"], v["changed"].as_array().unwrap().len()), (&json!(520), 100), "{v}");
     assert!(reasons(&v).contains(&"changed_symbols_cut"), "{v}");
-    assert_eq!(v["changed"][0]["in_index"], false, "{v}");
+    // The new file was read for the answer.
+    assert_eq!((&v["changed"][0]["in_index"], &v["freshness"]["read_now"]), (&json!(true), &json!(1)), "{v}");
 }
 
 #[tokio::test]

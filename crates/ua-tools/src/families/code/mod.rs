@@ -34,6 +34,8 @@ pub mod lang;
 pub mod lint;
 pub mod media;
 #[cfg(feature = "code-intel")]
+mod overlay;
+#[cfg(feature = "code-intel")]
 mod query_ast;
 
 use ua_store::{Procedure, SchemaPart};

@@ -387,17 +387,29 @@ fn index_rows(t: &Env) -> String {
 
 impl Env {
     /// The `freshness` of every tool that answers from the index. They agree
-    /// when `path` is a view's root.
+    /// when `path` is a view's root, except that the call graph reads a few
+    /// edited files and is current then.
     async fn freshness(&self, path: &str) -> Value {
         let status = self.ok("fs_index_status", json!({ "path": path })).await["freshness"].clone();
         for (tool, args) in [
             ("fs_search_symbols", json!({ "query": "count", "path": path })),
             ("fs_reference_candidates", json!({ "symbol": "count", "path": path })),
             ("fs_repo_map", json!({ "path": path })),
-            ("fs_call_graph", json!({ "symbol": "count", "path": path })),
         ] {
             assert_eq!(self.ok(tool, args).await["freshness"], status, "{tool} {path}");
         }
+        let graph = self.ok("fs_call_graph", json!({ "symbol": "count", "path": path })).await;
+        let graph = &graph["freshness"];
+        let Some(read) = graph.get("read_now") else {
+            assert_eq!(*graph, status, "fs_call_graph {path}");
+            return status;
+        };
+        let behind: i64 = ["changed", "added", "removed"].iter().map(|k| status[*k].as_i64().unwrap()).sum();
+        assert_eq!(
+            (counts(graph), read),
+            (("current", [0, 0, 0], vec![]), &json!(behind)),
+            "{graph} {status}"
+        );
         status
     }
 
@@ -495,8 +507,9 @@ async fn a_check_covers_what_the_question_covers() {
     assert_eq!(search(FIX).await["freshness"]["state"], "current");
     // A caller can be anywhere in the view.
     let graph = t.ok("fs_call_graph", json!({ "symbol": "count", "path": "app" })).await;
-    assert_eq!(counts(&graph["freshness"]), ("stale", [1, 0, 0], vec!["lib/far.py"]), "{graph}");
-    assert_eq!(graph["changed_files"], json!(["lib/far.py"]), "{graph}");
+    assert_eq!(counts(&graph["freshness"]), ("current", [0, 0, 0], vec![]), "{graph}");
+    assert_eq!(graph["freshness"]["read_now_paths"], json!(["lib/far.py"]), "{graph}");
+    assert_eq!(graph["changed_files"], json!([]), "{graph}");
     // One file: from the index, or parsed now when that holds nothing.
     let list = |f: &'static str| t.ok("fs_list_symbols", json!({ "file_path": f }));
     assert_eq!(counts(&list("app/stock.py").await["freshness"]).0, "current");
@@ -528,6 +541,123 @@ async fn a_read_leaves_the_index_as_it_was() {
     assert_eq!(t.freshness(".").await["state"], "stale");
     t.ok("fs_list_symbols", json!({ "file_path": "app/new.py" })).await;
     assert_eq!((index_rows(&t), t.events()), (rows, events));
+}
+
+/// `(name, line)` of the rows of a call graph answer.
+fn callers(v: &Value) -> Vec<(&str, i64)> {
+    let rows = v["results"].as_array().unwrap();
+    rows.iter().map(|r| (r["name"].as_str().unwrap(), r["line_no"].as_i64().unwrap())).collect()
+}
+
+#[tokio::test]
+async fn a_few_edited_files_are_read_for_the_answer() {
+    let t = Env::with_worktree();
+    write(&t.ws, "app/gone.py", "from app.stock import count\n\n\ndef old():\n    count()\n");
+    t.index(".").await;
+    settle(&t);
+    let ask = |args: Value| {
+        let mut all = json!({ "symbol": "count" });
+        all.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
+        t.ok("fs_call_graph", all)
+    };
+    let first = ask(json!({})).await;
+    assert_eq!(callers(&first), [("app.gone.old", 4), ("app.stock.report", 5)], "{first}");
+
+    // A caller added to a file, one in a new file under another name, a file
+    // gone, and lines that moved.
+    let stock = "import os\n\n\ndef count():\n    pass\n\n\ndef report():\n    count()\n";
+    write(&t.ws, "app/stock.py", stock);
+    write(&t.ws, "app/other.py", "from app.stock import count\n\n\ndef untouched():\n    count()\n");
+    write(&t.ws, "app/new.py", "from app.stock import count as tally\n\n\ndef fresh():\n    tally()\n");
+    std::fs::remove_file(t.ws.join("app/gone.py")).unwrap();
+    let (rows, events) = (index_rows(&t), t.events());
+    let asks = [
+        json!({}),
+        json!({ "depth": 3 }),
+        json!({ "symbol": "fresh", "direction": "callees" }),
+        json!({ "symbol": "untouched", "direction": "callees", "to": "count" }),
+        json!({ "symbol": "old" }),
+    ];
+    let mut before = Vec::new();
+    for a in &asks {
+        before.push(ask(a.clone()).await);
+    }
+    let v = &before[0];
+    assert_eq!(
+        callers(v),
+        [("app.new.fresh", 4), ("app.other.untouched", 4), ("app.stock.report", 8)],
+        "{v}"
+    );
+    assert!(v["results"].as_array().unwrap().iter().all(|r| r["evidence"] == "scoped"), "{v}");
+    assert_eq!(counts(&v["freshness"]), ("current", [0, 0, 0], vec![]), "{v}");
+    let read = json!(["app/gone.py", "app/new.py", "app/other.py", "app/stock.py"]);
+    assert_eq!((&v["freshness"]["read_now"], &v["freshness"]["read_now_paths"]), (&json!(4), &read), "{v}");
+    assert_eq!((&v["changed_files"], &v["degraded"]), (&json!([]), &json!(false)), "{v}");
+    assert_eq!(before[4]["absence"], "name_not_indexed", "{}", before[4]);
+    // The other tools still say what the index holds, and nothing was written.
+    assert_eq!(counts(&t.freshness(".").await).1, [2, 1, 1]);
+    assert_eq!((index_rows(&t), t.events()), (rows, events));
+
+    // A page rests on the files it was read from.
+    let mut budget = 700;
+    let page = loop {
+        match t.call("fs_call_graph", json!({ "symbol": "count", "max_tokens": budget })).await {
+            Ok(v) if v["next_cursor"].is_string() => break v,
+            Ok(_) => budget -= 20,
+            Err(_) => budget += 5,
+        }
+    };
+    let next = json!({ "symbol": "count", "max_tokens": budget, "cursor": page["next_cursor"] });
+    t.ok("fs_call_graph", next.clone()).await;
+    write(&t.ws, "app/new.py", "from app.stock import count as tally\n\n\n\ndef fresh():\n    tally()\n");
+    let e = t.call("fs_call_graph", next).await.unwrap_err().to_string();
+    assert!(e.contains("stale cursor"), "{e}");
+    write(&t.ws, "app/new.py", "from app.stock import count as tally\n\n\ndef fresh():\n    tally()\n");
+
+    // A refresh gives the same answers.
+    t.index(".").await;
+    for (a, was) in asks.iter().zip(before) {
+        let mut pair = [was, ask(a.clone()).await];
+        for v in &mut pair {
+            v.as_object_mut().unwrap().retain(|k, _| k != "freshness" && k != "index");
+        }
+        assert_eq!(pair[0], pair[1], "{a}");
+    }
+}
+
+#[tokio::test]
+async fn too_many_edits_and_files_that_do_not_parse_stay_stale() {
+    let t = Env::with_worktree();
+    t.index(".").await;
+    settle(&t);
+    let ask = || t.ok("fs_call_graph", json!({ "symbol": "count" }));
+    // The old rows of a file that does not parse now still answer.
+    write(&t.ws, "app/stock.py", "def count(:\n");
+    write(&t.ws, "app/other.py", "from app.stock import count\n\n\ndef untouched():\n    count()\n");
+    let v = ask().await;
+    assert_eq!(callers(&v), [("app.other.untouched", 4), ("app.stock.report", 5)], "{v}");
+    assert_eq!(counts(&v["freshness"]), ("stale", [1, 0, 0], vec!["app/stock.py"]), "{v}");
+    assert_eq!(
+        (&v["freshness"]["read_now"], &v["changed_files"]),
+        (&json!(1), &json!(["app/stock.py"])),
+        "{v}"
+    );
+    git(&t.ws, &["checkout", "-q", "-f", "."]);
+
+    for i in 0..50 {
+        write(&t.ws, &format!("many/m{i}.py"), "from app.stock import count\n\n\ndef f():\n    count()\n");
+    }
+    let v = ask().await;
+    assert_eq!(
+        (&v["freshness"]["state"], &v["total"]),
+        (&json!("current"), &json!(51)),
+        "{}",
+        v["freshness"]
+    );
+    write(&t.ws, "many/last.py", "def f():\n    pass\n");
+    let v = ask().await;
+    assert_eq!((&v["freshness"]["state"], &v["freshness"]["added"]), (&json!("stale"), &json!(51)), "{v}");
+    assert_eq!((callers(&v), v["freshness"].get("read_now")), (vec![("app.stock.report", 5)], None), "{v}");
 }
 
 #[tokio::test]
