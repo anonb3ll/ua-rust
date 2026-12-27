@@ -333,8 +333,9 @@ jobs:
             cargo nextest list --workspace --message-format oneline --color never > shard-lists/default-all.txt
           fi
       # `--profile ci` (.config/nextest.toml) retries a failed test twice and
-      # writes target/nextest/ci/junit.xml; a test that passes on a retry is
-      # reported FLAKY in the log and in the report, and does not fail the shard.
+      # writes target/nextest/ci/junit.xml; `flaky-result = "fail"` reports a
+      # retry pass as FLAKY in the log and report and fails the shard so flakes
+      # cannot hide regressions.
       - name: Run this shard's default tests
         run: cargo nextest run --workspace --profile ci --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/4
       # Both modes write the same report path, so keep each before the next run.
