@@ -590,6 +590,12 @@ pub trait GraphRead {
 /// except for controlled bulk import/backfill paths that uphold those
 /// invariants themselves.
 pub trait GraphRepo: GraphRead {
+    /// Verify `org_id` exists in `orgs` and is `active` (not suspended).
+    /// Runtime writes (`WriteTx`) refuse a suspended organization; schema
+    /// migrations (`MigrationGraph`) migrate existing rows across all
+    /// organizations and only require that the row exists.
+    fn require_active_org(&mut self, org_id: &str) -> UaResult<()>;
+
     /// Look up an existing node by `(org_id, id)` without visibility or
     /// `archived_at` filtering, for domain-internal [`graph_node_update`].
     fn find_node_by_id_internal(&mut self, org_id: &str, id: &str) -> UaResult<Option<GraphNodeRow>>;
@@ -2587,6 +2593,12 @@ fn insert_edges_batch_sql(conn: &Connection, edges: &[NewGraphEdge]) -> UaResult
 }
 
 impl GraphRepo for MigrationGraph<'_> {
+    fn require_active_org(&mut self, org_id: &str) -> UaResult<()> {
+        // Schema migrations backfill existing rows across every organization,
+        // including ones suspended before the upgrade, so they check existence only.
+        require_org_exists_sql(self.conn, org_id)
+    }
+
     fn find_node_by_id_internal(&mut self, org_id: &str, id: &str) -> UaResult<Option<GraphNodeRow>> {
         find_node_by_id_internal_sql(self.conn, org_id, id)
     }
@@ -2656,6 +2668,10 @@ impl GraphRepo for MigrationGraph<'_> {
 }
 
 impl GraphRepo for WriteTx<'_> {
+    fn require_active_org(&mut self, org_id: &str) -> UaResult<()> {
+        crate::org::require_active_org(self, org_id, "the graph was not changed")
+    }
+
     fn find_node_by_id_internal(&mut self, org_id: &str, id: &str) -> UaResult<Option<GraphNodeRow>> {
         find_node_by_id_internal_sql(self, org_id, id)
     }

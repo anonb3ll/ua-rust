@@ -1235,20 +1235,13 @@ fn author(ctx: &ToolCtx) -> UaResult<String> {
 
 /// An operator (a human or a lifecycle operator) of the caller's
 /// organization: what changes the skills every node of an agent or profile
-/// is served. An organization `orgs` does not hold is refused first, before
-/// anything is read or written (organizations are never deleted, so the
-/// check cannot go stale).
+/// is served. Refuses an unknown or suspended organization early before
+/// anything is read or written; every write transaction re-checks
+/// `require_active_org` inside the transaction so a mid-call suspension still
+/// stops the write.
 pub(super) fn operator(ctx: &ToolCtx, what: &str) -> UaResult<String> {
     let org = ctx.caller.org_id.as_str();
-    let known = ctx
-        .hub
-        .db()
-        .read(|c| Ok(c.query_row("SELECT 1 FROM orgs WHERE id = ?1", [org], |_| Ok(())).optional()?))?;
-    if known.is_none() {
-        return Err(UaError::invalid(format!(
-            "unknown organization {org:?}; the skill registry was not changed"
-        )));
-    }
+    ctx.hub.db().read(|c| ua_store::org::require_active_org(c, org, "the skill registry was not changed"))?;
     let who = author(ctx)?;
     if !Authz::new(ctx.hub.cfg()).holds(
         &ctx.caller,
@@ -1264,20 +1257,12 @@ pub(super) fn operator(ctx: &ToolCtx, what: &str) -> UaResult<String> {
 }
 
 /// Human-only operator authority check (`docs/skill-sources.md` §1 & §6):
-/// requires an existing org in `orgs`, a verified identity, and
+/// requires an active org in `orgs`, a verified identity, and
 /// [`Authority::Operator`] (human operator only; never an agent or lifecycle
-/// operator).
+/// operator). Every write transaction also re-checks `require_active_org`.
 pub(super) fn human_operator(ctx: &ToolCtx, what: &str) -> UaResult<String> {
     let org = ctx.caller.org_id.as_str();
-    let known = ctx
-        .hub
-        .db()
-        .read(|c| Ok(c.query_row("SELECT 1 FROM orgs WHERE id = ?1", [org], |_| Ok(())).optional()?))?;
-    if known.is_none() {
-        return Err(UaError::invalid(format!(
-            "unknown organization {org:?}; the skill registry was not changed"
-        )));
-    }
+    ctx.hub.db().read(|c| ua_store::org::require_active_org(c, org, "the skill registry was not changed"))?;
     let who = author(ctx)?;
     if !Authz::new(ctx.hub.cfg()).holds(&ctx.caller, &[Authority::Operator], org) {
         return Err(UaError::denied(
@@ -2142,6 +2127,7 @@ pub(super) fn stage_members(
     let who = who.to_string();
     let org = ctx.caller.org_id.as_str();
     ctx.hub.db().write(|tx| {
+        ua_store::org::require_active_org(tx, org, "the skill registry was not changed")?;
         // M1: re-check source revocation inside the write transaction so a
         // revoke racing an in-flight fetch still blocks staging.
         if let Some(sid) = source_id.as_deref() {
@@ -2249,6 +2235,7 @@ fn publish_staged(ctx: &ToolCtx, who: &str, id: &str) -> UaResult<Value> {
     ctx.hub
         .db()
         .write(|tx| {
+            ua_store::org::require_active_org(tx, org, "the skill registry was not changed")?;
             // Another organization's staged copy answers exactly as a missing one.
             let missing = || UaError::not_found(format!("no staged publish {id:?} of yours"));
             let staged = load_staged(tx, org, id.trim())?.ok_or_else(missing)?;
@@ -2423,6 +2410,7 @@ fn assign_as(ctx: &ToolCtx, who: String, p: AssignParams) -> UaResult<Value> {
     let pin = positive(p.version)?;
     let org = ctx.caller.org_id.as_str();
     ctx.hub.db().write(|tx| {
+        ua_store::org::require_active_org(tx, org, "the skill registry was not changed")?;
         // Resolve the target profile inside the write transaction so a
         // concurrent `profile_definition_delete` (including between approval
         // parking and commit) cannot leave a dangling profile assignment.
@@ -2535,6 +2523,7 @@ fn unassign_as(ctx: &ToolCtx, who: String, p: AssignParams) -> UaResult<Value> {
     ctx.hub
         .db()
         .write(|tx| {
+            ua_store::org::require_active_org(tx, org, "the skill registry was not changed")?;
             let mut present = 0;
             for t in &targets {
                 present += tx.query_row(
@@ -2877,6 +2866,7 @@ fn yank_as(ctx: &ToolCtx, who: String, p: YankParams) -> UaResult<Value> {
     ctx.hub
         .db()
         .write(|tx| {
+            ua_store::org::require_active_org(tx, org, "the skill registry was not changed")?;
             // Another organization's version answers identically to missing (`not_found`).
             let content_hash: String = tx
                 .query_row(

@@ -42,7 +42,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use ua_core::{DEFAULT_ORG, UaError, UaResult};
 use ua_store::WriteTx;
-use ua_store::graph::{GraphRead, NewGraphNode, VisibilityScope};
+use ua_store::graph::{GraphRead, GraphRepo, NewGraphNode, VisibilityScope};
 use ua_store::kg;
 use ulid::Ulid;
 
@@ -1811,7 +1811,7 @@ fn import_originator<'a>(org_id: &str, principal: &'a PrincipalId) -> &'a str {
 /// rows or emitting any ledger events.
 pub fn import_graph(tx: &mut WriteTx<'_>, req: ImportRequest) -> UaResult<ImportReport> {
     let org_id = req.org_id.as_str();
-    tx.require_org_exists(org_id)?;
+    tx.require_active_org(org_id)?;
     if req.publish_ontology && !req.can_publish_ontology {
         return Err(UaError::denied(
             "operator_required",

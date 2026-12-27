@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use ua_core::{DEFAULT_ORG, UaError, UaResult};
 use ua_store::WriteTx;
-use ua_store::graph::{GraphRead, GraphRepo, VisibilityScope};
+use ua_store::graph::{GraphRepo, VisibilityScope};
 use ua_store::kg;
 use ua_store::kg_communities as kgc;
 use ulid::Ulid;
@@ -729,7 +729,7 @@ pub fn rebuild_communities(
     req: &RebuildCommunitiesRequest,
 ) -> UaResult<RebuildCommunitiesReport> {
     let org_id = req.org_id.as_str();
-    tx.require_org_exists(org_id)?;
+    tx.require_active_org(org_id)?;
 
     let (facts, facts_truncated) = kgc::org_visible_fact_graph(tx, org_id, req.max_facts)?;
 

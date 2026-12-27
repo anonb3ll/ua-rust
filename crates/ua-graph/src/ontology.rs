@@ -688,6 +688,7 @@ fn record(tx: &mut WriteTx<'_>, channel: &str, payload: Value, by: Option<&str>)
 /// name. The parent must be a published class, and the new class must sit at
 /// most [`MAX_CLASS_DEPTH`] below the root.
 pub fn propose_class(tx: &mut WriteTx<'_>, org_id: &str, w: &Writer, d: ClassDraft) -> UaResult<ClassView> {
+    tx.require_active_org(org_id)?;
     check_writer(tx, org_id, w)?;
     let name = d.name.trim().to_string();
     let parent = d.parent.trim().to_string();
@@ -747,6 +748,7 @@ pub fn propose_predicate(
     w: &Writer,
     d: PredicateDraft,
 ) -> UaResult<PredicateView> {
+    tx.require_active_org(org_id)?;
     check_writer(tx, org_id, w)?;
     let name = d.name.trim().to_string();
     let inverse = d.inverse_name.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
@@ -856,6 +858,7 @@ pub fn publish(
     kind: DefinitionKind,
     name: &str,
 ) -> UaResult<Value> {
+    tx.require_active_org(org_id)?;
     check_writer(tx, org_id, publisher)?;
     let name = name.trim();
     let now = ua_core::time::now();

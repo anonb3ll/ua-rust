@@ -298,7 +298,7 @@ pub(crate) fn add_name_to_entity(
     writer: &EntityWriter,
     scope: &VisibilityScope,
 ) -> UaResult<bool> {
-    tx.require_org_exists(org_id)?;
+    tx.require_active_org(org_id)?;
     check_writer(tx, org_id, writer)?;
     let kind = match kind.trim() {
         "alias" => "alias",
@@ -450,7 +450,7 @@ pub fn get(
 /// not carry yet are added to it (a new label becomes an alias).
 pub fn resolve_or_create(tx: &mut WriteTx<'_>, req: ResolveRequest) -> UaResult<Resolution> {
     let org_id = req.org_id.as_str();
-    tx.require_org_exists(org_id)?;
+    tx.require_active_org(org_id)?;
     check_writer(tx, org_id, &req.writer)?;
     check_visibility(&req.input)?;
     let names = check_names(&req.input)?;

@@ -56,7 +56,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use ua_core::{DEFAULT_ORG, UaError, UaResult};
 use ua_store::WriteTx;
-use ua_store::graph::{GraphRead, GraphRepo, VisibilityScope};
+use ua_store::graph::{GraphRepo, VisibilityScope};
 use ua_store::kg::{
     self, EntityRow, KgAliasRow, KgFactEdgeRow, KgLiteralRow, KgSourceRow, NewFactEdge, NewKgLiteral,
     NewSameAsEdge,
@@ -452,7 +452,7 @@ fn resolve_unmerge_endpoint(
 /// Fold `req.merged` into `req.survivor` (see the module documentation).
 pub fn merge(tx: &mut WriteTx<'_>, req: MergeRequest) -> UaResult<MergeOutcome> {
     let org_id = req.org_id.as_str();
-    tx.require_org_exists(org_id)?;
+    tx.require_active_org(org_id)?;
     entity::check_writer(tx, org_id, &req.writer)?;
     let survivor = get_visible(tx, org_id, &req.survivor, &req.scope)?;
     let merged = get_visible(tx, org_id, &req.merged, &req.scope)?;
@@ -639,7 +639,7 @@ pub fn merge(tx: &mut WriteTx<'_>, req: MergeRequest) -> UaResult<MergeOutcome> 
 /// Undo the merge of `req.entity` (see the module documentation).
 pub fn unmerge(tx: &mut WriteTx<'_>, req: UnmergeRequest) -> UaResult<UnmergeOutcome> {
     let org_id = req.org_id.as_str();
-    tx.require_org_exists(org_id)?;
+    tx.require_active_org(org_id)?;
     entity::check_writer(tx, org_id, &req.writer)?;
     let merged = get_visible(tx, org_id, &req.entity, &req.scope)?;
     let not_merged = || UaError::conflict_code("not_merged", "this entity is not merged into another");

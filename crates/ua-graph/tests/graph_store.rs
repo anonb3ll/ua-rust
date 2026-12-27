@@ -1787,6 +1787,9 @@ impl GraphRead for NoLedgerRepo<'_, '_> {
 }
 
 impl GraphRepo for NoLedgerRepo<'_, '_> {
+    fn require_active_org(&mut self, org_id: &str) -> ua_core::UaResult<()> {
+        self.0.require_active_org(org_id)
+    }
     fn find_node_by_id_internal(
         &mut self,
         org_id: &str,

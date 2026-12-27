@@ -72,7 +72,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use ua_core::{DEFAULT_ORG, UaError, UaResult};
 use ua_store::WriteTx;
-use ua_store::graph::{GraphRead, GraphRepo, VisibilityScope};
+use ua_store::graph::{GraphRepo, VisibilityScope};
 use ua_store::kg::{
     self, KgFactEdgeRow, KgLiteralRow, KgSourceRow, NewContradictsEdge, NewFactEdge, NewKgLiteral,
 };
@@ -801,7 +801,7 @@ pub fn assert_fact_with_model_threshold(
     model_accept_threshold: Option<f64>,
 ) -> UaResult<AssertOutcome> {
     let org_id = req.org_id.as_str();
-    tx.require_org_exists(org_id)?;
+    tx.require_active_org(org_id)?;
     check_writer(tx, org_id, &req.writer)?;
 
     // Resolve the subject inside this transaction with the caller's scope, so
@@ -1272,7 +1272,7 @@ pub fn assert_fact_with_model_threshold(
 /// asserted.
 pub fn review_fact(tx: &mut WriteTx<'_>, req: ReviewFactRequest) -> UaResult<ReviewOutcome> {
     let org_id = req.org_id.as_str();
-    tx.require_org_exists(org_id)?;
+    tx.require_active_org(org_id)?;
     check_writer(tx, org_id, &req.actor)?;
     let fact_id = req.fact_id.trim();
     let now = ua_core::time::now();
@@ -1480,7 +1480,7 @@ pub fn close_episode_sources(
     episode_id: &str,
     at: &str,
 ) -> UaResult<usize> {
-    tx.require_org_exists(org_id)?;
+    tx.require_active_org(org_id)?;
     let episode_id = episode_id.trim();
     if episode_id.is_empty()
         || episode_id.len() > MAX_EPISODE_ID_BYTES
@@ -1573,7 +1573,7 @@ pub fn assert_or_attach_episode_fact(
     req: AssertFactRequest,
 ) -> UaResult<EpisodeFactWrite> {
     let org_id = req.org_id.as_str();
-    tx.require_org_exists(org_id)?;
+    tx.require_active_org(org_id)?;
     check_writer(tx, org_id, &req.writer)?;
 
     let subject = match kg::get_entity(tx, org_id, req.subject.trim(), &req.scope)? {
