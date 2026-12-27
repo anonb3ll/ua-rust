@@ -14,7 +14,7 @@ import { ApprovalDetailPage } from "./ApprovalDetailPage";
 import { ApprovalsPage } from "./ApprovalsPage";
 import { type LiveState, useLive } from "./live";
 import { OAuthPage } from "./OAuthPage";
-import { parseWorkSearch } from "./tasks";
+import { parseWorkSearch, type WorkSearch } from "./tasks";
 import { WorkPage } from "./WorkPage";
 
 export const queryClient = new QueryClient({
@@ -156,12 +156,27 @@ const indexRoute = createRoute({
 export const workRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/work",
-  validateSearch: parseWorkSearch,
+  validateSearch: (raw: Record<string, unknown>): WorkSearch => {
+    const parsed = parseWorkSearch(raw);
+    return {
+      status: parsed.status,
+      project: parsed.project,
+      priority: parsed.priority,
+      q: parsed.q,
+      view: parsed.view,
+      sort: parsed.sort,
+      desc: parsed.desc,
+      task: parsed.task,
+      example: parsed.example,
+      created: parsed.created,
+    };
+  },
   component: function Work() {
     const navigate = workRoute.useNavigate();
+    const search = parseWorkSearch(workRoute.useSearch() as Record<string, unknown>);
     return (
       <WorkPage
-        search={workRoute.useSearch()}
+        search={search}
         // Each change adds a history entry unless the caller passes `replace`.
         onSearch={(patch, replace) =>
           void navigate({ search: (old) => parseWorkSearch({ ...old, ...patch }), replace: replace ?? false })
