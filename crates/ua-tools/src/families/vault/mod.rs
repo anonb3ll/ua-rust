@@ -24,6 +24,7 @@
 //! State changes append a ledger event with the vault-relative path and a
 //! content hash, never the content.
 
+pub(crate) mod code_notes;
 mod custodian;
 mod frontmatter;
 pub mod graph_index;

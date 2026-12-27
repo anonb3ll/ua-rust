@@ -622,6 +622,34 @@ fn drop_unmapped(tx: &WriteTx<'_>, org_id: &str, blobs: &HashSet<i64>) -> UaResu
     Ok(())
 }
 
+/// Delete view `id` and add the blobs it mapped to `unmapped`. Returns how
+/// many files it held.
+fn unmap_view(tx: &WriteTx<'_>, org_id: &str, id: i64, unmapped: &mut HashSet<i64>) -> UaResult<usize> {
+    let mut stmt =
+        tx.prepare("DELETE FROM code_view_files WHERE org_id = ?1 AND view_id = ?2 RETURNING blob_id")?;
+    let mut files = 0;
+    for blob in stmt.query_map(params![org_id, id], |r| r.get(0))? {
+        unmapped.insert(blob?);
+        files += 1;
+    }
+    tx.execute("DELETE FROM code_views WHERE org_id = ?1 AND id = ?2", params![org_id, id])?;
+    Ok(files)
+}
+
+/// Drop `view` of `workspace` and the contents only it held, and return how
+/// many files it mapped. `None`, and nothing dropped, when it changed since it
+/// was read.
+pub fn drop_view(tx: &WriteTx<'_>, org_id: &str, workspace: &str, view: &View) -> UaResult<Option<usize>> {
+    crate::org::require_active_org(tx, org_id, "nothing was dropped")?;
+    if !views(tx, org_id, workspace)?.contains(view) {
+        return Ok(None);
+    }
+    let mut unmapped = HashSet::new();
+    let files = unmap_view(tx, org_id, view.id, &mut unmapped)?;
+    drop_unmapped(tx, org_id, &unmapped)?;
+    Ok(Some(files))
+}
+
 /// Bring one view up to date with a scan, inside `tx`.
 ///
 /// Refuses with [`REASON_VIEW_MOVED`] when the view or a blob the scan relied
@@ -779,12 +807,7 @@ pub fn refresh(tx: &mut WriteTx<'_>, p: &Refresh<'_>) -> UaResult<RefreshOutcome
     let now = views(tx, org, p.workspace)?;
     for id in p.gone_views.iter().filter(|v| now.contains(v)).map(|v| v.id) {
         out.views_dropped += 1;
-        let mut stmt =
-            tx.prepare("DELETE FROM code_view_files WHERE org_id = ?1 AND view_id = ?2 RETURNING blob_id")?;
-        for blob in stmt.query_map(params![org, id], |r| r.get(0))? {
-            unmapped.insert(blob?);
-        }
-        tx.execute("DELETE FROM code_views WHERE org_id = ?1 AND id = ?2", params![org, id])?;
+        unmap_view(tx, org, id, &mut unmapped)?;
     }
     drop_unmapped(tx, org, &unmapped)?;
 

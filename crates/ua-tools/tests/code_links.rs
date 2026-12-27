@@ -478,7 +478,150 @@ async fn a_merge_no_local_repository_holds_is_read_from_the_forge() {
     assert!(told(&got)[0].1[0].ends_with("change:modified:symbol"), "{got}");
 }
 
+/// The forge's record of `sha`, a commit of `repo`.
+fn forge_commit(repo: &Repo, sha: &str) -> Value {
+    let of = |f: &str| repo.git(&["show", "-s", &format!("--format={f}"), sha]);
+    let parents: Vec<Value> = of("%P").split_whitespace().map(|p| json!({ "sha": p })).collect();
+    json!({ "sha": sha, "parents": parents, "commit": {
+        "author": { "name": of("%an"), "email": of("%ae"), "date": of("%aI") },
+        "committer": { "date": of("%cI") },
+        "message": of("%B"),
+    } })
+}
+
+/// A pull request of two commits landed by rebase: both are its change,
+/// whether the files come from a local repository or the forge.
+#[tokio::test]
+async fn a_rebased_pull_request_is_linked_from_its_first_commit() {
+    for local in [true, false] {
+        let h = H::new().await;
+        let base = h.repo.commit(&[("src/a.rs", Some("pub fn a() -> u32 {\n    1\n}\n"))]);
+        h.repo.git(&["checkout", "-q", "-b", "feature"]);
+        let (a2, b1) = ("pub fn a() -> u32 {\n    2\n}\n", "pub fn b() {}\n");
+        let own = [h.repo.commit(&[("src/a.rs", Some(a2))]), h.repo.commit(&[("src/b.rs", Some(b1))])];
+        h.repo.git(&["checkout", "-q", "main"]);
+        let onto = h.repo.commit(&[("src/other.rs", Some("pub fn other() {}\n"))]);
+        h.repo.git(&["cherry-pick", &own[0], &own[1]]);
+        let (last, first) = (h.repo.git(&["rev-parse", "HEAD"]), h.repo.git(&["rev-parse", "HEAD~1"]));
+        {
+            let mut m = h.mock.lock().unwrap();
+            let commits = |all: &[&String]| all.iter().map(|s| forge_commit(&h.repo, s)).collect::<Value>();
+            m.answers.insert("pulls/1/commits?per_page=100&page=1".into(), commits(&[&own[0], &own[1]]));
+            m.answers.insert(
+                format!("commits?sha={last}&per_page=100&page=1"),
+                commits(&[&last, &first, &onto, &base]),
+            );
+            if !local {
+                let mut head = forge_commit(&h.repo, &last);
+                head["files"] = json!([{ "filename": "src/b.rs", "status": "added" }]);
+                m.answers.insert(format!("commits/{last}?per_page=100&page=1"), head);
+                m.answers.insert(
+                    format!("compare/{onto}...{last}?per_page=1"),
+                    json!({ "files": [{ "filename": "src/a.rs", "status": "modified" },
+                                      { "filename": "src/b.rs", "status": "added" }] }),
+                );
+                for (path, at) in [("src/a.rs", &onto), ("src/a.rs", &last), ("src/b.rs", &last)] {
+                    let text = h.repo.git(&["show", &format!("{at}:{path}")]);
+                    m.answers.insert(
+                        format!("contents/{path}?ref={at}"),
+                        json!({ "type": "file", "encoding": "base64", "size": text.len(),
+                                "content": base64::engine::general_purpose::STANDARD.encode(text) }),
+                    );
+                }
+            }
+        }
+        if !local {
+            std::fs::rename(&h.repo.0, h.dir.path().join("elsewhere")).unwrap();
+        }
+        let t = h.task(DEFAULT_ORG, "rebased").await;
+        let got = h.record(DEFAULT_ORG, t, &last).await;
+        assert_eq!(got["outcome"], "recorded", "local {local}: {got}");
+        for (symbol, change) in [("a", "modified"), ("b", "added")] {
+            let got = h.history(&agent(DEFAULT_ORG), json!({ "symbol": symbol })).await;
+            assert_eq!(got["total"], 1, "local {local}: {got}");
+            assert_eq!(got["changes"][0]["code"][0]["change"], change, "local {local}: {got}");
+            assert_eq!(got["changes"][0]["commit"], json!(last));
+        }
+        // What was on the branch before is not the pull request's.
+        assert_eq!(h.history(&agent(DEFAULT_ORG), json!({ "symbol": "other" })).await["total"], 0);
+    }
+}
+
+/// While the forge fails, a merge waits to learn whether it was rebased; the
+/// last attempt reads the last commit alone.
+#[tokio::test]
+async fn a_failing_forge_delays_a_local_merge_but_never_loses_it() {
+    let h = H::new().await;
+    h.repo.commit(&[("src/lib.rs", Some(BEFORE))]);
+    let merge = h.repo.commit(&[("src/lib.rs", Some(AFTER))]);
+    let t = h.task(DEFAULT_ORG, "waits").await;
+    h.mock.lock().unwrap().broken = true;
+    assert_eq!(h.record(DEFAULT_ORG, t, &merge).await["reason"], "forge_error");
+    for want in ["skipped", "recorded"] {
+        let out = record_pending(&h.hub, DEFAULT_ORG, None).await.unwrap();
+        assert_eq!(out["merges"][0]["outcome"], want, "{out}");
+    }
+}
+
 // --- reading ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn vault_notes_that_name_the_code_are_listed_for_those_who_may_read_them() {
+    let h = H::with(|cfg| cfg.vault_path = Some(cfg.workspace.clone().unwrap().join("../vault"))).await;
+    let vault = h.dir.path().join("vault");
+    for (path, text) in [
+        ("Wiki/Design.md", "# Design\n\n`Change()` in src/lib.rs counts.\n"),
+        ("Wiki/Loose.md", "Call `change()` less.\n"),
+        ("Wiki/Prose.md", "A change of plan, and `change` alone is a word.\n"),
+        ("Inbox/Captured.md", "Do `change()` now.\n"),
+        (".hidden/Secret.md", "`change()`\n"),
+    ] {
+        let at = vault.join(path);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, text).unwrap();
+    }
+    h.repo.commit(&[("src/lib.rs", Some(BEFORE))]);
+    let merge = h.repo.commit(&[("src/lib.rs", Some(AFTER))]);
+    let t = h.task(DEFAULT_ORG, "noted").await;
+    h.record(DEFAULT_ORG, t, &merge).await;
+
+    let ask = json!({ "symbol": "change" });
+    let got = h.history(&human(), ask.clone()).await;
+    let notes = &got["vault_notes"];
+    let found: Vec<(&str, &str, i64)> = notes["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| (n["path"].as_str().unwrap(), n["match"].as_str().unwrap(), n["line_no"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("Wiki/Design.md", "named", 3),
+            ("Inbox/Captured.md", "candidate", 1),
+            ("Wiki/Loose.md", "candidate", 1)
+        ],
+        "{got}"
+    );
+    assert_eq!((&notes["total"], &notes["truncated"]), (&json!(3), &json!(false)));
+    assert_eq!(notes["items"][1]["trust"]["level"], "untrusted");
+
+    let one = h.history(&human(), json!({ "symbol": "change", "limit": 1 })).await;
+    assert_eq!((&one["vault_notes"]["total"], &one["vault_notes"]["truncated"]), (&json!(3), &json!(true)));
+    // A page is found by the path it names, too.
+    std::fs::write(vault.join("Wiki/File.md"), "See `src/lib.rs`.\n").unwrap();
+    let file = h.history(&human(), json!({ "path": "src/lib.rs" })).await;
+    assert_eq!(file["vault_notes"]["items"][0]["path"], "Wiki/File.md", "{file}");
+
+    // The vault is the default organization's.
+    let theirs = h.history(&agent(ORG_B), ask.clone()).await;
+    assert!(theirs.get("vault_notes").is_none(), "{theirs}");
+    // A vault that is gone does not take the history with it.
+    std::fs::remove_dir_all(&vault).unwrap();
+    let gone = h.history(&human(), ask).await;
+    assert_eq!(gone["total"], 1);
+    assert!(gone["vault_notes"]["unavailable"].is_string(), "{gone}");
+}
 
 #[tokio::test]
 async fn two_organizations_on_one_repository_see_only_their_own_links() {

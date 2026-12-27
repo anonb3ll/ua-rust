@@ -742,7 +742,7 @@ pub async fn refresh_pass(hub: &Hub, ct: &CancellationToken) -> UaResult<PassSum
     let org = ua_core::DEFAULT_ORG;
     let views = hub.db().read_async(move |c| view_roots(c, org)).await?;
     // A root that is no longer configured is not read any more.
-    let roots = default_org_roots(hub.cfg());
+    let (roots, _) = default_org_roots(hub.cfg());
     let parses_left = Arc::new(AtomicUsize::new(PASS_MAX_PARSED));
     let mut out = PassSummary::default();
     for (ws, root) in views {

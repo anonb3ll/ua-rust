@@ -573,6 +573,74 @@ async fn the_background_pass_refreshes_what_is_indexed_and_nothing_else() {
     assert_eq!(t.count("code_views"), 1);
 }
 
+/// A workspace that is no longer configured keeps its rows until an operator
+/// names it, and never while a configured root cannot be resolved.
+#[tokio::test]
+async fn an_unconfigured_workspace_is_dropped_only_by_name() {
+    let mut t = Env::with_worktree();
+    t.index(".").await;
+    t.index(FIX).await;
+    let (old, rows) = (t.ws.to_string_lossy().into_owned(), index_rows(&t));
+    let operator = Caller {
+        label: "operator".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: false,
+        ..t.me.clone()
+    };
+    let forget = async |t: &Env, who: &Caller, params: Value| {
+        let args = json!({ "action": "code_index_forget", "params": params });
+        t.reg.call(&t.hub, who, "coordination_manage", args).await
+    };
+    let by_name = json!({ "workspace": old, "dry_run": false });
+
+    // Configured: refused, whoever asks.
+    assert!(forget(&t, &t.me, by_name.clone()).await.is_err());
+    let e = forget(&t, &operator, by_name.clone()).await.unwrap_err();
+    assert!(e.to_string().contains("is configured"), "{e}");
+
+    // The same database under another configuration.
+    let reconfigure = |t: &mut Env, workspace: &Path, agent_root: Option<&Path>| {
+        let mut cfg = t.hub.cfg().clone();
+        cfg.workspace = Some(workspace.to_path_buf());
+        cfg.agent_workspaces = agent_root
+            .map(|p| ("builder-2".to_string(), p.to_string_lossy().into_owned()))
+            .into_iter()
+            .collect();
+        t.hub = Hub::new(cfg, t.hub.db().clone());
+    };
+    let other = tempfile::tempdir().unwrap();
+    let missing = other.path().join("not-mounted");
+    reconfigure(&mut t, other.path(), Some(&missing));
+
+    t.pass().await;
+    let listed = forget(&t, &operator, json!({})).await.unwrap();
+    assert_eq!(listed["not_configured"], json!([{ "workspace": old, "views": 2 }]), "{listed}");
+    assert_eq!(listed["unresolved_roots"], 1);
+    // The missing root may be this workspace.
+    let e = forget(&t, &operator, by_name.clone()).await.unwrap_err();
+    assert!(e.to_string().contains("cannot be resolved"), "{e}");
+
+    reconfigure(&mut t, other.path(), None);
+    t.pass().await;
+    let dry = forget(&t, &operator, json!({ "workspace": old })).await.unwrap();
+    assert_eq!((&dry["views"], &dry["dropped"]), (&json!(2), &json!(false)), "{dry}");
+    assert_eq!(index_rows(&t), rows, "nothing was dropped so far");
+    assert!(forget(&t, &t.me, by_name.clone()).await.is_err(), "not an operator");
+
+    let out = forget(&t, &operator, by_name.clone()).await.unwrap();
+    assert_eq!(
+        (&out["views"], &out["files"], &out["views_kept"]),
+        (&json!(2), &json!(4), &json!(0)),
+        "{out}"
+    );
+    for table in ["code_views", "code_view_files", "code_blobs", "code_blob_symbols", "code_blob_calls"] {
+        assert_eq!(t.count(table), 0, "{table}");
+    }
+    assert_eq!(t.count("event_log WHERE channel = 'agent.code.view_dropped'"), 2);
+    assert!(forget(&t, &operator, by_name).await.is_err(), "nothing is left to name");
+}
+
 #[tokio::test]
 async fn a_background_pass_is_bounded_and_the_rest_stays_stale() {
     let t = Env::new();

@@ -28,6 +28,12 @@ const FORGE_PAGE: usize = 100;
 const GIT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Longest one merge may take to read.
 const COLLECT_TIMEOUT: Duration = Duration::from_secs(180);
+/// Most commits the forge lists for one pull request.
+const MAX_PULL_COMMITS: usize = 250;
+/// Most files the forge lists for a comparison of two commits.
+const FORGE_COMPARE_FILES: usize = 300;
+/// Longest a forge takes to write the commits of one rebase.
+const REBASE_SPAN_S: i64 = 600;
 
 /// The merge changes more files than a task's links can usefully say.
 pub(super) const TOO_LARGE: &str = "merge_too_large";
@@ -65,15 +71,31 @@ struct Raw {
 /// Read merge `commit` of `repo` for organization `org`: from a repository in
 /// the organization's workspace that holds it and its parent, else from the
 /// forge with the organization's own token.
+///
+/// A pull request landed by rebase is several commits, of which `commit` is
+/// the last: it is compared from before the first of them ([`landed_from`]).
+/// When the forge fails to say so and `insist` is not set, the last commit
+/// alone is read.
 pub(super) async fn collect(
     hub: &Hub,
     org: &str,
     repo: &str,
     commit: &str,
+    pr: Option<i64>,
+    insist: bool,
 ) -> Result<Collected, &'static str> {
     let read = async {
-        match from_git(hub.cfg(), org, repo, commit).await {
-            Err(UNAVAILABLE) => from_forge(hub, org, repo, commit).await,
+        let landed = match pr {
+            Some(pr) => landed_from(hub, org, repo, commit, pr).await,
+            None => Ok(None),
+        };
+        let landed = match landed {
+            Err(e) if insist => return Err(e),
+            other => other.unwrap_or_default(),
+        };
+        let base = landed.as_ref();
+        match from_git(hub.cfg(), org, repo, commit, base).await {
+            Err(UNAVAILABLE) => from_forge(hub, org, repo, commit, base).await,
             other => other,
         }
     };
@@ -223,13 +245,20 @@ async fn local_repos(cfg: &Config, org: &str, repo: &str) -> Vec<Repo> {
     out
 }
 
-async fn from_git(cfg: &Config, org: &str, repo: &str, commit: &str) -> Result<Raw, &'static str> {
+async fn from_git(
+    cfg: &Config,
+    org: &str,
+    repo: &str,
+    commit: &str,
+    landed: Option<&Landed>,
+) -> Result<Raw, &'static str> {
     for local in local_repos(cfg, org, repo).await {
         let Some((head, _)) = local.git(&["cat-file", "commit", commit], 64 * 1024).await else { continue };
         let head = String::from_utf8_lossy(&head).into_owned();
         let headers = head.split("\n\n").next().unwrap_or_default();
         let Some(committed_at) = headers.lines().find_map(committer_time) else { continue };
-        let Some(parent) = headers.lines().find_map(|l| l.strip_prefix("parent ")).and_then(full_sha) else {
+        let first = headers.lines().find_map(|l| l.strip_prefix("parent ")).and_then(full_sha);
+        let Some(parent) = landed.map(|l| l.base.clone()).or(first) else {
             return Err(NO_PARENT);
         };
         let args = [
@@ -308,14 +337,144 @@ fn parse_raw(raw: &str) -> Vec<RawEntry> {
 
 // --- the forge -----------------------------------------------------------------
 
-async fn from_forge(hub: &Hub, org: &str, repo: &str, commit: &str) -> Result<Raw, &'static str> {
+/// The organization's own client and the bound repository, `None` without a
+/// token or a binding.
+async fn client(hub: &Hub, org: &str, repo: &str) -> Result<Option<(GitHub, BoundRepo)>, &'static str> {
     let (cfg, o, r) = (hub.cfg().clone(), org.to_string(), repo.to_string());
     let client = hub
         .db()
         .read_async(move |c| Ok((GitHub::for_org(c, &cfg, &o), BoundRepo::check(c, &o, &r))))
         .await
         .map_err(|_| FORGE_ERROR)?;
-    let (Ok(Some(gh)), Ok(bound)) = client else { return Err(UNAVAILABLE) };
+    Ok(match client {
+        (Ok(Some(gh)), Ok(bound)) => Some((gh, bound)),
+        _ => None,
+    })
+}
+
+/// A pull request that landed as more than one commit.
+#[derive(Debug)]
+struct Landed {
+    /// The commit before the first of them.
+    base: String,
+}
+
+/// One commit, as far as recognising its rebased copy needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Commit {
+    sha: String,
+    parents: Vec<String>,
+    /// Author name, e-mail and time, and message: a rebase keeps all four.
+    /// Only compared, never stored.
+    identity: [String; 4],
+    /// Commit time, Unix seconds.
+    committed_s: Option<i64>,
+}
+
+fn commit_of(v: &Value) -> Option<Commit> {
+    let c = &v["commit"];
+    let own = |v: &Value| v.as_str().map(str::to_string);
+    Some(Commit {
+        sha: v["sha"].as_str().and_then(full_sha)?,
+        parents: v["parents"]
+            .as_array()?
+            .iter()
+            .filter_map(|p| p["sha"].as_str().and_then(full_sha))
+            .collect(),
+        identity: [
+            own(&c["author"]["name"])?,
+            own(&c["author"]["email"])?,
+            own(&c["author"]["date"])?,
+            own(&c["message"])?.trim_end().to_string(),
+        ],
+        committed_s: c["committer"]["date"]
+            .as_str()
+            .and_then(|t| t.parse::<jiff::Timestamp>().ok())
+            .map(jiff::Timestamp::as_second),
+    })
+}
+
+/// Where a pull request with commits `pull` (oldest first) began on the
+/// target branch, whose newest commits are `branch` (newest first, starting at
+/// the one it landed as). `None` when it landed as one commit: a merge commit,
+/// a squash, or a single commit.
+///
+/// Each landed commit must be one of the pull request's own, or carry its
+/// author, author time and message and have been written with the last one. So
+/// the walk stops at an earlier pull request's commits even when this one was
+/// stacked on them.
+fn landed_base(pull: &[Commit], branch: &[Commit]) -> Option<String> {
+    let last = branch.first()?;
+    let mut own = pull.iter().rev().filter(|c| c.parents.len() == 1);
+    let mut base: Option<&str> = None;
+    let mut count = 0;
+    for c in branch {
+        let [parent] = c.parents.as_slice() else { break };
+        let written_with_last = c
+            .committed_s
+            .zip(last.committed_s)
+            .is_some_and(|(at, end)| (0..=REBASE_SPAN_S).contains(&end.saturating_sub(at)));
+        // A rebase may drop a commit, so the pull request's are skipped to fit.
+        let matched = own.any(|p| p.sha == c.sha || (written_with_last && p.identity == c.identity));
+        if base.is_some_and(|b| b != c.sha) || !matched {
+            break;
+        }
+        base = Some(parent);
+        count += 1;
+    }
+    base.filter(|_| count > 1).map(str::to_string)
+}
+
+/// Whether pull request `pr` landed as several commits ending at `commit`.
+/// Only the forge knows what the pull request held, so without a token the
+/// answer is no.
+async fn landed_from(
+    hub: &Hub,
+    org: &str,
+    repo: &str,
+    commit: &str,
+    pr: i64,
+) -> Result<Option<Landed>, &'static str> {
+    let Some((gh, bound)) = client(hub, org, repo).await? else { return Ok(None) };
+    let list = async |path: String, max: usize| -> Result<Vec<Commit>, &'static str> {
+        let mut out: Vec<Commit> = Vec::new();
+        for page in 1.. {
+            let got = match gh.get_json(&bound, &format!("{path}per_page={FORGE_PAGE}&page={page}")).await {
+                Ok(v) => v,
+                Err(GhError::NotFound | GhError::Status(422)) => return Ok(Vec::new()),
+                Err(_) => return Err(FORGE_ERROR),
+            };
+            let rows = got.as_array().ok_or(FORGE_ERROR)?;
+            for v in rows {
+                // One that cannot be read would leave a gap in the walk.
+                let Some(c) = commit_of(v) else { return Ok(Vec::new()) };
+                out.push(c);
+            }
+            if rows.len() < FORGE_PAGE || out.len() >= max {
+                break;
+            }
+        }
+        Ok(out)
+    };
+    let pull = list(format!("pulls/{pr}/commits?"), MAX_PULL_COMMITS).await?;
+    if pull.len() < 2 {
+        return Ok(None);
+    }
+    let branch = list(format!("commits?sha={commit}&"), pull.len()).await?;
+    if branch.first().is_none_or(|c| c.sha != commit) {
+        return Ok(None);
+    }
+    Ok(landed_base(&pull, &branch).map(|base| Landed { base }))
+}
+
+async fn from_forge(
+    hub: &Hub,
+    org: &str,
+    repo: &str,
+    commit: &str,
+    landed: Option<&Landed>,
+) -> Result<Raw, &'static str> {
+    let Some((gh, bound)) = client(hub, org, repo).await? else { return Err(UNAVAILABLE) };
 
     let mut listed: Vec<(String, Change)> = Vec::new();
     let mut head = Value::Null;
@@ -328,7 +487,23 @@ async fn from_forge(hub: &Hub, org: &str, repo: &str, commit: &str) -> Result<Ra
             GhError::TooLarge => TOO_LARGE,
             _ => FORGE_ERROR,
         })?;
-        let files = got["files"].as_array().cloned().unwrap_or_default();
+        if page == 1 {
+            head = got.clone();
+        }
+        let files = match landed {
+            // All of a comparison's files come with its first page.
+            Some(l) => {
+                let all = gh
+                    .get_json(&bound, &format!("compare/{}...{commit}?per_page=1", l.base))
+                    .await
+                    .map_err(|e| if e == GhError::TooLarge { TOO_LARGE } else { FORGE_ERROR })?;
+                all["files"].as_array().cloned().ok_or(FORGE_ERROR)?
+            }
+            None => got["files"].as_array().cloned().unwrap_or_default(),
+        };
+        if landed.is_some() && files.len() >= FORGE_COMPARE_FILES {
+            return Err(TOO_LARGE);
+        }
         for f in &files {
             let Some(path) = f["filename"].as_str() else { continue };
             match f["status"].as_str() {
@@ -343,13 +518,10 @@ async fn from_forge(hub: &Hub, org: &str, repo: &str, commit: &str) -> Result<Ra
                 _ => listed.push((path.to_string(), Change::Modified)),
             }
         }
-        if page == 1 {
-            head = got;
-        }
         if listed.len() > MAX_FILES_PER_MERGE {
             return Err(TOO_LARGE);
         }
-        if files.len() < FORGE_PAGE {
+        if landed.is_some() || files.len() < FORGE_PAGE {
             break;
         }
     }
@@ -365,6 +537,7 @@ async fn from_forge(hub: &Hub, org: &str, repo: &str, commit: &str) -> Result<Ra
         Some(None) => return Err(NO_PARENT),
         None => return Err(FORGE_ERROR),
     };
+    let parent = landed.map_or(parent, |l| l.base.clone());
 
     let mut read = 0;
     let mut files = Vec::with_capacity(listed.len());
@@ -417,6 +590,45 @@ fn encode_path(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Commit `sha` on `parent`, saying `what`, written at `at`.
+    fn commit(sha: char, parent: &str, what: &str, at: i64) -> Commit {
+        Commit {
+            sha: sha.to_string().repeat(40),
+            parents: parent.chars().map(|p| p.to_string().repeat(40)).collect(),
+            identity: ["n".into(), "e".into(), format!("t-{what}"), what.into()],
+            committed_s: Some(at),
+        }
+    }
+
+    #[test]
+    fn a_landing_is_walked_only_over_its_own_commits() {
+        let of = |c: char| Some(c.to_string().repeat(40));
+        let pull = [commit('1', "0", "one", 5), commit('2', "1", "two", 6), commit('3', "2", "three", 7)];
+        // Rebased onto `9`; the earlier commit there is someone else's.
+        let rebased = [
+            commit('c', "b", "three", 1000),
+            commit('b', "a", "two", 1000),
+            commit('a', "9", "one", 999),
+            commit('9', "8", "else", 990),
+        ];
+        assert_eq!(landed_base(&pull, &rebased), of('9'));
+        // A commit already on the branch was dropped by the rebase.
+        let dropped = [commit('c', "a", "three", 1000), commit('a', "9", "one", 1000), rebased[3].clone()];
+        assert_eq!(landed_base(&pull, &dropped), of('9'));
+        // Stacked on a pull request that was rebased an hour before.
+        let stacked =
+            [rebased[0].clone(), rebased[1].clone(), commit('a', "9", "one", -2600), rebased[3].clone()];
+        assert_eq!(landed_base(&pull, &stacked), of('a'));
+        // Fast-forwarded: the same commits, whenever they were written.
+        let same = [pull[2].clone(), pull[1].clone(), pull[0].clone(), commit('0', "8", "else", 1)];
+        assert_eq!(landed_base(&pull, &same), of('0'));
+        // One commit: a merge, a squash, or a rebase of one.
+        assert_eq!(landed_base(&pull, &[commit('d', "93", "three", 1000)]), None);
+        assert_eq!(landed_base(&pull, &[commit('d', "9", "squashed", 1000), rebased[3].clone()]), None);
+        assert_eq!(landed_base(&pull, &[rebased[0].clone(), commit('b', "8", "else", 1000)]), None);
+        assert_eq!(landed_base(&pull, &[]), None);
+    }
 
     #[test]
     fn raw_diff_entries_and_commit_times_are_parsed() {

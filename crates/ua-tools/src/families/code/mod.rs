@@ -22,6 +22,7 @@ mod dash;
 mod devservers;
 #[cfg(feature = "code-intel")]
 mod diff;
+pub(crate) mod forget;
 mod format;
 #[cfg(feature = "code-intel")]
 mod freshness;

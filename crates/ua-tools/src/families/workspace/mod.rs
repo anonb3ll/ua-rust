@@ -162,14 +162,20 @@ fn default_sandbox(ctx: &ToolCtx) -> UaResult<Sandbox> {
 }
 
 /// Every canonical workspace root configured for the default organization: the
-/// default root and each per-agent root that is not `deny`.
-#[cfg(feature = "code-intel")]
-pub(crate) fn default_org_roots(cfg: &ua_core::Config) -> Vec<PathBuf> {
+/// default root and each per-agent root that is not `deny`. Then those that
+/// cannot be resolved now, as configured: a disk may not be mounted.
+pub(crate) fn default_org_roots(cfg: &ua_core::Config) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let agents = cfg.agent_workspaces.values().map(|v| v.trim());
-    std::iter::once(cfg.workspace_root())
+    let (mut roots, mut unresolved) = (Vec::new(), Vec::new());
+    for r in std::iter::once(cfg.workspace_root())
         .chain(agents.filter(|v| !v.eq_ignore_ascii_case("deny")).map(expand_tilde))
-        .filter_map(|r| r.canonicalize().ok())
-        .collect()
+    {
+        match r.canonicalize() {
+            Ok(r) => roots.push(r),
+            Err(_) => unresolved.push(r),
+        }
+    }
+    (roots, unresolved)
 }
 
 /// Resolve the caller's sandbox for file and git tools (`docs/org-workspaces.md`,
