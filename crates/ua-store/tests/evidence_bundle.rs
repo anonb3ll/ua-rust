@@ -10171,8 +10171,10 @@ const MAIN_PATH_REFUSALS: &[(&str, &str, usize, Parity)] = &[
     (
         MAIN_PATH,
         "invalid_manifest",
-        2,
-        Parity::Exempt("manifest.json is not a regular file or does not parse, so no field is known"),
+        5,
+        Parity::Exempt(
+            "2 sites before any field is known (non-regular/unparseable manifest.json), plus 3 format-specific checks (v4 requires canonicalization; v1-v3 forbid canonicalization/merkle) that run only after format_independent_gate accepts a known format",
+        ),
     ),
     (
         "walk",
@@ -10224,10 +10226,10 @@ const MAIN_PATH_REFUSALS: &[(&str, &str, usize, Parity)] = &[
     ("invalid_checkpoint", "invalid_checkpoint", 1, Parity::Row),
     (
         "check_manifest_digest",
-        "manifest_canonical_error",
+        "via compute_digest_typed",
         1,
         Parity::Exempt(
-            "needs a float in the manifest, which the bundle's canonical encoding cannot write; the gate runs this same helper first",
+            "needs a float or unsafe integer in the manifest, which canonical export cannot write; the gate runs this same helper first",
         ),
     ),
     ("check_manifest_digest", "manifest_digest_mismatch", 1, Parity::Row),
@@ -10264,6 +10266,32 @@ const MAIN_PATH_REFUSALS: &[(&str, &str, usize, Parity)] = &[
     ("signatures", "key_mismatch", 1, Parity::Row),
     // A bad encoding, and a signature that does not verify.
     ("signatures", "invalid_checkpoint_signature", 2, Parity::Row),
+    // v4 DSSE/in-toto signature verification (called by format_independent_gate for v4 bundles too).
+    (
+        "signatures_v4",
+        "symlink_not_allowed",
+        1,
+        Parity::Exempt("the bundle walk refuses every symlink first; this branch catches only a race"),
+    ),
+    ("signatures_v4", "file_too_large", 1, Parity::Row),
+    (
+        "signatures_v4",
+        "invalid_attestation_envelope",
+        1,
+        Parity::Exempt(
+            "v4-only attestation.dsse.json read failure; format_independent_gate runs signatures_v4 for v4 bundles before exit 2 on unknown artifact_content, and v4_vectors pins DSSE refusals",
+        ),
+    ),
+    (
+        "signatures_v4",
+        "expression",
+        4,
+        Parity::Exempt(
+            "v4-only DSSE/in-toto/predicate refusals from verify_dsse_envelope, parse_and_verify_in_toto_statement, verify_statement_binds_manifest, and verify_predicate_matches_bundle; format_independent_gate runs signatures_v4 for v4 bundles and v4_vectors pins every refusal code",
+        ),
+    ),
+    ("signatures_v4", "key_mismatch", 1, Parity::Row),
+    ("signatures_v4", "invalid_checkpoint_signature", 5, Parity::Row),
     ("check_pins_against_checkpoint", "shortened_range", 2, Parity::Row),
     ("check_pins_against_checkpoint", "pinned_checkpoint_mismatch", 1, Parity::Row),
     ("check_pins_against_checkpoint", "pinned_org_mismatch", 1, Parity::Row),
