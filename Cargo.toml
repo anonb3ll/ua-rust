@@ -77,5 +77,11 @@ opt-level = 3
 
 [profile.release]
 lto = "thin"
-codegen-units = 4
+# One unit for the workspace crates keeps `ua` inside its size budget
+# (scripts/check-binary-size.sh). Dependencies keep four, so CI's cached
+# builds of them stay valid.
+codegen-units = 1
 strip = "symbols"
+
+[profile.release.package."*"]
+codegen-units = 4
