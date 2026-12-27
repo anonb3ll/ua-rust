@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 use ua_core::safety::resolve_in_root;
 use ua_core::{UaError, UaResult};
 use ua_graph::code_links::Change;
-use ua_store::code_calls::{Declaration, call_index_status, declarations_in};
-use ua_store::code_symbols::{IndexedContent, index_status, indexed_content, reference_counts};
+use ua_store::code_calls::{Declaration, call_index_status};
+use ua_store::code_symbols::{IndexedContent, index_status, indexed_content};
 use ua_store::code_views::View;
 
 use super::call_graph::{
@@ -27,11 +27,12 @@ use super::call_graph::{
 use super::calls::EXTRACTOR_VERSION;
 use super::changes::{Side, compare};
 use super::checkout::Checkouts;
-use super::compact::{OutputFormat, PageArgs, RowSchema, apply_paging, query_fingerprint, view_state};
+use super::compact::{OutputFormat, PageArgs, RowSchema, apply_paging, query_fingerprint};
 use super::diff::{self, FilePatch, MAX_DIFF_BYTES, Version};
-use super::freshness::read_checked;
+use super::freshness::read_edited;
 use super::index::{INDEX_FILE_MAX_BYTES, dot, rel_slash, source, target_kind};
 use super::lang::Lang;
+use super::overlay::Overlay;
 use crate::families::workspace::beneath::Kind;
 use crate::families::workspace::{Sandbox, read_regular, sandbox_default_only};
 use crate::registry::{Registry, ToolCtx, blocking, tool};
@@ -359,9 +360,9 @@ struct Impact {
     reasons: Vec<&'static str>,
 }
 
-/// The declarations of a change as the index knows them. One it does not hold
-/// (removed and already refreshed away, or not there yet) is supposed, for
-/// this answer only.
+/// The declarations of a change as the index, or a file read now, holds them.
+/// One that neither does (removed, or not written yet) is supposed, for this
+/// answer only.
 fn starts(g: &mut Graph<'_>, p: &Prepared) -> UaResult<(Vec<Start>, usize)> {
     let mut out: Vec<Start> = Vec::new();
     let mut total = 0;
@@ -397,12 +398,11 @@ fn starts(g: &mut Graph<'_>, p: &Prepared) -> UaResult<(Vec<Start>, usize)> {
     }
     for f in p.files.iter().filter(|f| matches!(f.mapping, Mapping::Whole(_))) {
         for path in f.new.iter().chain(f.old.iter().filter(|o| f.new.as_ref() != Some(o))) {
-            let found = declarations_in(g.conn, g.org, g.view, path)?;
+            let found = g.declared_in(path)?;
             if found.is_empty() {
                 continue;
             }
-            for d in found {
-                let declared = g.numbered(d);
+            for declared in found {
                 if seen.insert(declared.id) {
                     total += 1;
                     if out.len() < MAX_CHANGED {
@@ -442,6 +442,7 @@ fn answer(
     conn: &Connection,
     org: &str,
     view: Option<&View>,
+    over: &Overlay,
     a: &ChangeImpactArgs,
     prefix: &str,
     p: &Prepared,
@@ -450,7 +451,7 @@ fn answer(
     let budgeted = a.max_tokens.is_some();
     let status = call_index_status(conn, org, view_id, EXTRACTOR_VERSION)?;
     let nothing_indexed = index_status(conn, org, view_id, prefix)?.files_indexed == 0;
-    let mut reasons = index_reasons(&status, nothing_indexed);
+    let mut reasons = index_reasons(&status, over, nothing_indexed);
     if p.files_total > p.files.len() {
         reasons.push("changed_files_truncated");
     }
@@ -460,7 +461,7 @@ fn answer(
     if p.time_cut {
         reasons.push("time_budget");
     }
-    let mut g = Graph::new(conn, org, view_id, MAX_SITES);
+    let mut g = Graph::new(conn, org, view_id, over, MAX_SITES);
     // Without an index under `path`, another checkout's view would answer.
     let (starts, changed_total) =
         if nothing_indexed { (Vec::new(), p.changed.len()) } else { starts(&mut g, p)? };
@@ -539,8 +540,7 @@ fn answer(
             }
             if !matches!(d.kind.as_str(), "function" | "method" | "macro") {
                 // Types are used in ways that are not calls.
-                let n = reference_counts(conn, org, view_id, &d.name, "")?.references;
-                v["referenced_in_files"] = json!(n);
+                v["referenced_in_files"] = json!(g.references(&d.name)?);
             }
             Ok(v)
         })
@@ -585,8 +585,8 @@ fn answer(
         "absence": absence,
         "index": index_json(view, &status),
         "note": "callers the index found, not all there can be: calls through reflection, generated code or \
-                 another repository, uses that are not calls, and edits since the index was refreshed are not \
-                 in it. Few or no rows do not mean the change is safe",
+                 another repository, uses that are not calls, and files freshness counts as changed or added are \
+                 not in it. Few or no rows do not mean the change is safe",
     });
     if !budgeted {
         body["test_files"] = json!(test_files.iter().take(MAX_TEST_FILES).collect::<Vec<_>>());
@@ -682,9 +682,10 @@ async fn change_impact(ctx: ToolCtx, a: ChangeImpactArgs) -> UaResult<Value> {
     // The changed files are read from disk, so they are part of the state too.
     let read_state = query_fingerprint(&json!(format!("{prepared:?}")));
 
-    let read = move |c: &Connection, view: Option<&View>| answer(c, &org, view, &a, &prefix, &prepared);
-    let (Impact { mut body, files, mut reasons }, check) =
-        read_checked(&ctx, &sb, &target, true, read).await?;
+    let read = move |c: &Connection, view: Option<&View>, over: &Overlay| {
+        answer(c, &org, view, over, &a, &prefix, &prepared)
+    };
+    let (Impact { mut body, files, mut reasons }, check) = read_edited(&ctx, &sb, &target, read).await?;
     let changed = check.changed_among(sb, files).await?;
     if !changed.is_empty() {
         reasons.push("files_changed");
@@ -699,7 +700,7 @@ async fn change_impact(ctx: ToolCtx, a: ChangeImpactArgs) -> UaResult<Value> {
         RowSchema::CallGraph,
         "fs_change_impact",
         &q_hash,
-        &format!("{}:{read_state}", view_state(check.view.as_ref())),
+        &format!("{}:{read_state}", check.answer_state()),
         &page,
     )
 }

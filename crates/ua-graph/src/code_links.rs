@@ -168,6 +168,7 @@ fn append(tx: &mut WriteTx<'_>, input: EventInput) -> UaResult<Option<i64>> {
 
 /// Queue one matched merge. Idempotent: one event per (task, commit).
 pub fn queue_merge(tx: &mut WriteTx<'_>, org: &str, task_id: i64, commit: &str, pr: u64) -> UaResult<bool> {
+    tx.require_active_org(org)?;
     let payload = json!({ "org_id": org, "task_id": task_id, "commit": commit, "pr": pr });
     let key = format!("code_links.queued:{org}:{task_id}:{commit}");
     let event = EventInput::new(org, CHANNEL_QUEUED, payload).by("system").dedupe(key);
@@ -183,6 +184,7 @@ pub fn skip_merge(
     commit: &str,
     reason: &str,
 ) -> UaResult<bool> {
+    tx.require_active_org(org)?;
     if matches!(state(tx, org, task_id, commit)?, Some(MergeState::Recorded | MergeState::Withdrawn)) {
         return Ok(false);
     }
@@ -194,6 +196,7 @@ pub fn skip_merge(
 /// Write every link of one merge, or none.
 pub fn record_changes(tx: &mut WriteTx<'_>, set: &ChangeSet, caps: Caps) -> UaResult<Outcome> {
     let org = set.org_id.as_str();
+    tx.require_active_org(org)?;
     match state(tx, org, set.task_id, &set.commit)? {
         Some(MergeState::Withdrawn) => return Ok(Outcome::Withdrawn),
         Some(MergeState::Recorded) => return Ok(Outcome::AlreadyRecorded),
@@ -385,6 +388,7 @@ pub fn withdraw(
     reason: serde_json::Value,
     by: &str,
 ) -> UaResult<Option<usize>> {
+    tx.require_active_org(org)?;
     match state(tx, org, task_id, commit)? {
         None => {
             return Err(UaError::not_found(format!("no merge {commit} is matched to task {task_id}")));
@@ -402,6 +406,7 @@ pub fn withdraw(
 /// Close every link of a task that is being deleted, with one event. A task
 /// no merge was matched to writes nothing.
 pub fn close_for_deleted_task(tx: &mut WriteTx<'_>, org: &str, task_id: i64) -> UaResult<()> {
+    tx.require_active_org(org)?;
     let closed = close(tx, org, task_id, None)?;
     let matched =
         store::merge_records(tx, org, Some(task_id))?.iter().any(|r| r.state != MergeState::Withdrawn);

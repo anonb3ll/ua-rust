@@ -863,12 +863,12 @@ async fn call_graph_follows_reindexing() {
     assert_eq!(names(&ask().await).len(), 1);
     let others = count(OTHER_FILES);
 
-    // An edit is noticed before the index knows it, and re-indexing one file
-    // replaces only that file's calls.
+    // An edit is answered from the file before the index knows it, and
+    // re-indexing one file replaces only that file's calls.
     write(&env.ws, "till/src/util.rs", "pub fn round(n: i64) -> i64 { n }\npub fn twice() { round(2); }\n");
-    let stale = ask().await;
-    assert_eq!(stale["changed_files"], json!(["till/src/util.rs"]), "{stale}");
-    assert_eq!(stale["degraded_reasons"], json!(["files_changed"]), "{stale}");
+    let edited = ask().await;
+    assert_eq!(names(&edited).len(), 2, "{edited}");
+    assert_eq!((&edited["changed_files"], &edited["degraded"]), (&json!([]), &json!(false)), "{edited}");
     let idx = env.ok("fs_index_symbols", json!({ "path": "till" })).await;
     assert_eq!(idx["files_indexed"], 1, "{idx}");
     assert_eq!(names(&ask().await).len(), 2);

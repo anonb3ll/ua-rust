@@ -8,7 +8,7 @@ use ua_core::{Caller, UaError, UaResult};
 use ua_deliverables::files::{self, FileRevision, Release, Submission, digest};
 use ua_store::WriteTx;
 
-use super::{FAMILY, caller_task, positive, require_caller_org, require_writer, view, write_capsule};
+use super::{FAMILY, caller_task, positive, require_active_caller_org, require_writer, view, write_capsule};
 use crate::approvals::{self, GateOutcome};
 use crate::families::governance;
 use crate::families::tasks::{check_release_completion, complete_after_release, int_field, str_field};
@@ -119,7 +119,7 @@ async fn submit(ctx: ToolCtx, a: SubmitArgs) -> UaResult<Value> {
     let summary = ua_deliverables::summary(a.summary.as_deref())?;
     let db = ctx.hub.db().clone();
     db.write_async(move |tx| {
-        require_caller_org(tx, &ctx)?;
+        require_active_caller_org(tx, &ctx)?;
         let task = writable_task(tx, &ctx, id)?;
         require_live(&task)?;
         let bytes = task_source(&ctx, &task, &a.path)?;
@@ -224,6 +224,7 @@ enum Admission {
 }
 
 fn authorize(tx: &mut WriteTx<'_>, ctx: &ToolCtx, a: &ReleaseArgs) -> UaResult<Admission> {
+    require_active_caller_org(tx, ctx)?;
     let org = &ctx.caller.org_id;
     let file = files::file_revision(tx, org, a.revision_id)?;
     if let Some(release) = files::release(tx, org, a.revision_id)? {
@@ -350,6 +351,7 @@ async fn release(ctx: ToolCtx, a: ReleaseArgs) -> UaResult<Value> {
     // publication even if the ledger or database commit failed.
     let (out, dir, staging) = db
         .write_async(move |tx| {
+            require_active_caller_org(tx, &ctx)?;
             let org = &ctx.caller.org_id;
             let r = files::release_by_approval(tx, org, approval_id)?
                 .ok_or_else(|| UaError::internal("authorized release is missing"))?;
@@ -431,7 +433,7 @@ async fn cancel_release(ctx: ToolCtx, a: CancelArgs) -> UaResult<Value> {
     let (out, cleanup) = db
         .write_async(move |tx| {
             let org = &ctx.caller.org_id;
-            require_caller_org(tx, &ctx)?;
+            require_active_caller_org(tx, &ctx)?;
             // Re-read on the writing transaction: a membership changed since
             // the check above acts no more.
             ua_org::authz::require_org_operator_authority(tx, ctx.hub.cfg(), &ctx.caller, org)?;
