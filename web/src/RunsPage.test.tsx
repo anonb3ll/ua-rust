@@ -1,0 +1,394 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Outlet,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { RunDetailPage } from "./RunDetailPage";
+import {
+  formatDetailFields,
+  isSecretKey,
+  parseRunsSearch,
+  redactValue,
+  type RunRow,
+  type RunsSearch,
+  validateRunsSearch,
+} from "./runs";
+import { RunsPage } from "./RunsPage";
+
+interface ToolCall {
+  url: string;
+  method: string;
+  tool: string;
+  args: Record<string, unknown>;
+  csrf: string | undefined;
+}
+
+const sampleRun = (id: string, over: Partial<RunRow> = {}): RunRow => ({
+  run_id: id,
+  kind: "session",
+  task_id: 42,
+  agent: "builder-1",
+  status: "running",
+  outcome: null,
+  started_at: "2026-06-01T10:00:00Z",
+  ended_at: null,
+  lease_expires_at: null,
+  abandoned: false,
+  abandon_reason: null,
+  links: {
+    self: { kind: "session", id },
+    task: { kind: "task", id: "42" },
+    delegation: null,
+    dispatch_run: null,
+    evidence: [{ kind: "evidence_event", id: "01EV1" }],
+  },
+  ...over,
+});
+
+let calls: ToolCall[];
+let fetchUrls: string[];
+let answer: (tool: string, args: Record<string, unknown>) => [number, unknown];
+
+beforeEach(() => {
+  localStorage.clear();
+  calls = [];
+  fetchUrls = [];
+  answer = (tool, args) => {
+    if (tool === "run_list") {
+      return [
+        200,
+        {
+          runs: [
+            sampleRun("run-sess-1", {
+              kind: "session",
+              agent: "builder-1",
+              status: "abandoned",
+              abandoned: true,
+              abandon_reason: "stale_heartbeat",
+              task_id: 42,
+            }),
+            sampleRun("run-disp-2", {
+              kind: "dispatch",
+              agent: "builder-2",
+              status: "completed",
+              outcome: "completed",
+              ended_at: "2026-06-01T11:00:00Z",
+              task_id: 99,
+            }),
+          ],
+          count: 2,
+          truncated: false,
+          next_cursor: null,
+          limit: 200,
+        },
+      ];
+    }
+    if (tool === "run_get") {
+      return [
+        200,
+        {
+          run: sampleRun(String(args.run_id), {
+            kind: "node",
+            status: "completed",
+            outcome: "ok",
+            ended_at: "2026-06-01T10:30:00Z",
+            abandoned: false,
+            delegation_id: 17,
+            notes: "line one\nline two",
+            auth_token: "top-secret-tok",
+            meta: {
+              api_key: "sk-hidden",
+              nested: [{ Token: "bearer-hidden", Cookie: "sid=hidden", ok: "visible" }],
+              Authorization: "Bearer xyz",
+              user_passwd: "pw-hidden",
+            },
+            links: {
+              self: { kind: "run", id: String(args.run_id) },
+              task: { kind: "task", id: "42" },
+              delegation: { kind: "delegation", id: "17" },
+              dispatch_run: { kind: "run", id: "disp-parent-1" },
+              evidence: [
+                { kind: "evidence_event", id: "01EV1" },
+                { kind: "evidence_event", id: "01EV2" },
+              ],
+            },
+          }),
+        },
+      ];
+    }
+    return [404, { message: "unexpected tool" }];
+  };
+
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    fetchUrls.push(url);
+    if (url === "/api/session") {
+      return Response.json({ identity: "operator", auth: "cookie", csrf_token: "csrf-runs-1" });
+    }
+    const tool = url.replace("/api/tools/", "");
+    const args = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    calls.push({
+      url,
+      method: init?.method ?? "GET",
+      tool,
+      args,
+      csrf: (init?.headers as Record<string, string>)?.["x-csrf-token"],
+    });
+    const [status, body] = answer(tool, args);
+    return Response.json(body, { status });
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  localStorage.clear();
+});
+
+function openApp(initialPath: string) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const root = createRootRoute({ component: () => <Outlet /> });
+  const runs = createRoute({
+    getParentRoute: () => root,
+    path: "/runs",
+    validateSearch: (raw: Record<string, unknown>): RunsSearch => validateRunsSearch(raw),
+    component: function RunsRouteStub() {
+      const navigate = runs.useNavigate();
+      const search = parseRunsSearch(runs.useSearch() as Record<string, unknown>);
+      return (
+        <RunsPage
+          search={search}
+          onSearch={(next) => void navigate({ search: parseRunsSearch(next as Record<string, unknown>) })}
+        />
+      );
+    },
+  });
+  const runDetail = createRoute({
+    getParentRoute: () => root,
+    path: "/runs/$id",
+    component: function RunDetailRouteStub() {
+      const { id } = runDetail.useParams();
+      return <RunDetailPage key={id} id={id} />;
+    },
+  });
+  const work = createRoute({
+    getParentRoute: () => root,
+    path: "/work",
+    component: () => <p data-testid="work-page">Work</p>,
+  });
+  const router = createRouter({
+    routeTree: root.addChildren([runs, runDetail, work]),
+    basepath: "/ui/app",
+    history: createMemoryHistory({ initialEntries: [initialPath] }),
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>,
+  );
+  return { router };
+}
+
+it("redacts every secret-shaped key at any depth matching ui/mod.rs", () => {
+  for (const k of [
+    "token",
+    "Token",
+    "access_token",
+    "client_secret",
+    "password",
+    "PASSWD",
+    "api_key",
+    "myApiKey",
+    "Authorization",
+    "set_cookie",
+  ]) {
+    expect(isSecretKey(k)).toBe(true);
+  }
+  expect(isSecretKey("agent")).toBe(false);
+  expect(isSecretKey("outcome")).toBe(false);
+
+  const redacted = redactValue({
+    a: 1,
+    nested: { api_key: "x", list: [{ Token: "y", keep: "z" }] },
+  }) as Record<string, unknown>;
+  expect(redacted).toEqual({
+    a: 1,
+    nested: { api_key: "[redacted]", list: [{ Token: "[redacted]", keep: "z" }] },
+  });
+
+  const fields = formatDetailFields({
+    zeta: "last",
+    links: { evidence: [] },
+    api_key: "secret-top",
+    alpha: { password: "pw", ok: true },
+    multi: "a\nb",
+    empty: null,
+  });
+  expect(fields.map((f) => f.key)).toEqual(["alpha", "api_key", "empty", "multi", "zeta"]);
+  expect(fields.find((f) => f.key === "api_key")).toEqual({
+    key: "api_key",
+    value: "[redacted]",
+    pre: false,
+  });
+  expect(fields.find((f) => f.key === "alpha")?.pre).toBe(true);
+  expect(fields.find((f) => f.key === "alpha")?.value).toContain('"[redacted]"');
+  expect(fields.find((f) => f.key === "alpha")?.value).not.toContain("pw");
+  expect(fields.find((f) => f.key === "multi")?.pre).toBe(true);
+  expect(fields.find((f) => f.key === "empty")?.value).toBe("");
+});
+
+it("calls run_list with limit 200 + CSRF, renders runs with abandoned chips, task links, run links and classic link", async () => {
+  openApp("/ui/app/runs");
+
+  const runLink = await screen.findByRole("link", { name: "run-sess-1" });
+  expect(runLink.getAttribute("href")).toBe("/ui/app/runs/run-sess-1");
+  expect(screen.getByRole("link", { name: "#42" }).getAttribute("href")).toBe("/ui/app/work?task=42");
+  expect(screen.getByRole("link", { name: "Classic view" }).getAttribute("href")).toBe("/ui/runs");
+  expect(screen.getByText("abandoned: stale_heartbeat")).toBeTruthy();
+  expect(screen.getByText("run-disp-2")).toBeTruthy();
+
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toEqual({
+    url: "/api/tools/run_list",
+    method: "POST",
+    tool: "run_list",
+    args: { limit: 200 },
+    csrf: "csrf-runs-1",
+  });
+  expect(fetchUrls.some((u) => u.startsWith("/api/runs"))).toBe(false);
+});
+
+it("sends agent and kind filters to run_list, drops unknown kind silently, and filters status client-side with notice", async () => {
+  const { router } = openApp("/ui/app/runs?agent=builder-1&kind=bogus&status=completed");
+
+  expect(await screen.findByText("Status matches among the newest 200 runs.")).toBeTruthy();
+  expect(screen.getByText("run-disp-2")).toBeTruthy();
+  expect(screen.queryByText("run-sess-1")).toBeNull();
+
+  // Unknown kind was dropped silently; status was NOT sent to run_list.
+  expect(calls[0]?.args).toEqual({ limit: 200, agent: "builder-1" });
+  const currentSearch = router.state.matches.at(-1)?.search as RunsSearch;
+  expect(currentSearch.agent).toBe("builder-1");
+  expect(currentSearch.kind).toBeUndefined();
+  expect(currentSearch.status).toBe("completed");
+
+  // Submitting the filter form updates URL and sends valid kind to run_list.
+  const form = screen.getByRole("form", { name: "Filter runs" });
+  fireEvent.change(within(form).getByLabelText("Agent"), { target: { value: "builder-2" } });
+  fireEvent.change(within(form).getByLabelText("Kind"), { target: { value: "dispatch" } });
+  fireEvent.change(within(form).getByLabelText("Status"), { target: { value: "" } });
+  fireEvent.submit(form);
+
+  await waitFor(() =>
+    expect(calls.some((c) => c.tool === "run_list" && c.args.agent === "builder-2" && c.args.kind === "dispatch")).toBe(
+      true,
+    ),
+  );
+  expect(screen.queryByText("Status matches among the newest 200 runs.")).toBeNull();
+});
+
+it("shows truncation notice when truncated is true and empty notice when no rows match", async () => {
+  answer = () => [
+    200,
+    {
+      runs: [sampleRun("run-1", { status: "running" })],
+      count: 1,
+      truncated: true,
+      next_cursor: "2026-06-01T10:00:00Z|run-1",
+      limit: 200,
+    },
+  ];
+  openApp("/ui/app/runs");
+  expect(await screen.findByText("Showing the newest 200 runs.")).toBeTruthy();
+
+  cleanup();
+  answer = () => [200, { runs: [], count: 0, truncated: false, next_cursor: null, limit: 200 }];
+  openApp("/ui/app/runs");
+  expect(await screen.findByText("No runs.")).toBeTruthy();
+});
+
+it("renders an inline alert preserving exact message on 403 profile refusal", async () => {
+  answer = () => [403, { message: "run_list is not in this profile" }];
+  openApp("/ui/app/runs");
+
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("run_list is not in this profile");
+  expect(screen.queryByText("No runs.")).toBeNull();
+});
+
+it("renders RunDetailPage with summary, evidence count, cross-links, redacted alphabetical details, and zero localStorage caching", async () => {
+  const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
+  openApp("/ui/app/runs/node-item-7");
+
+  expect(await screen.findByRole("heading", { name: /Run node-item-7/ })).toBeTruthy();
+  expect(screen.getByText(/2 ledger event\(s\)/)).toBeTruthy();
+  expect(screen.getByRole("link", { name: "← Runs" }).getAttribute("href")).toBe("/ui/app/runs");
+  expect(screen.getByRole("link", { name: "Classic view" }).getAttribute("href")).toBe("/ui/runs/node-item-7");
+  expect(screen.getByRole("link", { name: "#42" }).getAttribute("href")).toBe("/ui/app/work?task=42");
+  expect(screen.getByRole("link", { name: "#17" }).getAttribute("href")).toBe("/ui/delegations/17");
+  expect(screen.getByRole("link", { name: "disp-parent-1" }).getAttribute("href")).toBe("/ui/app/runs/disp-parent-1");
+
+  expect(calls[0]).toEqual({
+    url: "/api/tools/run_get",
+    method: "POST",
+    tool: "run_get",
+    args: { run_id: "node-item-7" },
+    csrf: "csrf-runs-1",
+  });
+  expect(fetchUrls.some((u) => u.startsWith("/api/runs"))).toBe(false);
+
+  // Details <dl> is alphabetically sorted, excludes "links", and redacts secret keys at all depths.
+  const detailsSection = screen.getByRole("region", { name: "Details" });
+  const terms = Array.from(detailsSection.querySelectorAll("dt")).map((el) => el.textContent);
+  expect(terms).not.toContain("links");
+  expect(terms).toEqual([...terms].sort((a, b) => ((a ?? "") < (b ?? "") ? -1 : (a ?? "") > (b ?? "") ? 1 : 0)));
+
+  const html = detailsSection.innerHTML;
+  expect(html).toContain("[redacted]");
+  expect(html).not.toContain("top-secret-tok");
+  expect(html).not.toContain("sk-hidden");
+  expect(html).not.toContain("bearer-hidden");
+  expect(html).not.toContain("sid=hidden");
+  expect(html).not.toContain("Bearer xyz");
+  expect(html).not.toContain("pw-hidden");
+  expect(html).toContain("visible");
+
+  // Multiline string and nested object render inside <pre>.
+  const pres = Array.from(detailsSection.querySelectorAll("pre")).map((el) => el.textContent ?? "");
+  expect(pres.some((p) => p.includes("line one\nline two"))).toBe(true);
+  expect(pres.some((p) => p.includes('"api_key": "[redacted]"'))).toBe(true);
+
+  // Never caches run detail in localStorage.
+  expect(setItemSpy).not.toHaveBeenCalled();
+  expect(localStorage.length).toBe(0);
+  setItemSpy.mockRestore();
+});
+
+it("guards >128-char run ids client-side without calling run_get", async () => {
+  const longId = "r".repeat(129);
+  openApp(`/ui/app/runs/${longId}`);
+
+  expect(await screen.findByRole("heading", { name: "Run unavailable" })).toBeTruthy();
+  expect(screen.getByRole("alert").textContent).toContain("unknown run");
+  expect(screen.getByRole("link", { name: "← Runs" }).getAttribute("href")).toBe("/ui/app/runs");
+  expect(calls).toHaveLength(0);
+});
+
+it("shows Run unavailable alert on 404 and 403 from run_get", async () => {
+  answer = () => [404, { message: 'unknown run "missing-1"' }];
+  openApp("/ui/app/runs/missing-1");
+  expect(await screen.findByRole("heading", { name: "Run unavailable" })).toBeTruthy();
+  expect(screen.getByRole("alert").textContent).toContain('unknown run "missing-1"');
+  expect(screen.getByRole("link", { name: "← Runs" }).getAttribute("href")).toBe("/ui/app/runs");
+
+  cleanup();
+  answer = () => [403, { message: "run_get is not in this profile" }];
+  openApp("/ui/app/runs/secret-1");
+  expect(await screen.findByRole("heading", { name: "Run unavailable" })).toBeTruthy();
+  expect(screen.getByRole("alert").textContent).toContain("run_get is not in this profile");
+});

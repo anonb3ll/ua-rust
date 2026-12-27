@@ -70,4 +70,8 @@
   .field { @apply min-h-9 rounded-md border border-line-strong bg-raised px-2.5 py-1.5 text-sm text-fg; }
   .btn { @apply min-h-9 cursor-pointer rounded-md border border-line-strong bg-raised px-3 py-1.5 text-sm text-fg hover:bg-hover disabled:cursor-default disabled:opacity-60; }
   .btn-primary { @apply border-accent bg-accent font-medium text-accent-fg hover:bg-accent; }
+  .chip { @apply inline-block rounded-full border border-line bg-raised px-2 py-0.5 text-xs font-medium text-fg; }
+  .chip-ok { @apply border-ok/50 text-ok; }
+  .chip-warn { @apply border-warn/50 text-warn; }
+  .chip-bad { @apply border-danger/60 text-danger; }
 }

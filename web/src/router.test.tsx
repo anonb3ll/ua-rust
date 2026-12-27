@@ -62,6 +62,9 @@ beforeEach(() => {
         return Response.json({ oauth_enabled: true, session_count: 0, sessions: [] });
       }
       if (tool === "computation_list") return Response.json({ computations: [] });
+      if (tool === "run_list") return Response.json({ runs: [], count: 0, truncated: false, next_cursor: null });
+      if (tool === "run_get") return Response.json({ message: "unknown run" }, { status: 404 });
+      if (tool === "routine_list") return Response.json({ routines: [] });
     }
     return Response.json({});
   });
@@ -83,7 +86,7 @@ function renderShell(initialPath: string) {
   return { client, router };
 }
 
-it("keeps nav parity by including Computations in the React navigation", async () => {
+it("keeps nav parity by including Runs, Routines and Computations in the React navigation", async () => {
   renderShell("/ui/app/sign-ins");
   const nav = await screen.findByRole("navigation", { name: "Main" });
   const computations = within(nav).getByRole("link", { name: "Computations" });
@@ -91,6 +94,8 @@ it("keeps nav parity by including Computations in the React navigation", async (
   expect(within(nav).getByRole("link", { name: "Approvals" }).getAttribute("href")).toBe("/ui/app/approvals");
   expect(within(nav).getByRole("link", { name: "Work" }).getAttribute("href")).toBe("/ui/app/work");
   expect(within(nav).getByRole("link", { name: "OAuth sign-ins" }).getAttribute("href")).toBe("/ui/app/sign-ins");
+  expect(within(nav).getByRole("link", { name: "Runs" }).getAttribute("href")).toBe("/ui/app/runs");
+  expect(within(nav).getByRole("link", { name: "Routines" }).getAttribute("href")).toBe("/ui/app/routines");
   expect(within(nav).getByRole("link", { name: "Activity" }).getAttribute("href")).toBe("/ui/activity");
 });
 
@@ -188,6 +193,22 @@ it("subscribes to agent.task. SSE only on /work and not on /sign-ins or /approva
   await screen.findByRole("heading", { name: "OAuth sign-ins" });
   expect(workSource.closed).toBe(true);
   expect(FakeEventSource.instances.filter((s) => s.url.includes("agent.task."))).toHaveLength(1);
+
+  // /runs and /routines open no SSE stream, and /runs drops unknown kind.
+  cleanup();
+  FakeEventSource.instances = [];
+  const runsApp = renderShell("/ui/app/runs?kind=bogus&agent=builder-1");
+  await screen.findByRole("heading", { name: "Runs" });
+  expect(FakeEventSource.instances).toHaveLength(0);
+  const runsSearch = runsApp.router.state.matches.at(-1)?.search as Record<string, unknown>;
+  expect(runsSearch.agent).toBe("builder-1");
+  expect(runsSearch.kind).toBeUndefined();
+
+  cleanup();
+  FakeEventSource.instances = [];
+  renderShell("/ui/app/routines");
+  await screen.findByRole("heading", { name: "Routines" });
+  expect(FakeEventSource.instances).toHaveLength(0);
 });
 
 it("validates Work search params for example=welcome and created=1 while dropping invalid values", async () => {
