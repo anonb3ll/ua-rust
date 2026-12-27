@@ -75,13 +75,24 @@ fn export_root(ctx: &ToolCtx) -> UaResult<PathBuf> {
     Ok(sandbox(ctx)?.root)
 }
 
-/// Create a new file `<stem>.<ext>` (or `<stem>-<n>.<ext>`) in `dir`, never
-/// opening one that exists.
+/// Resolve and prepare `exports/` inside `root` as owner-only (`0700` on Unix).
+fn ensure_export_dir(root: &Path) -> UaResult<PathBuf> {
+    let roots = [root.to_path_buf()];
+    let dir = ua_core::safety::resolve_in_root(EXPORT_DIR, &roots, true)?;
+    ua_store::private_fs::create_private_dir_all(&dir)
+        .map_err(|e| UaError::internal(format!("cannot create {EXPORT_DIR}/: {e}")))?;
+    ua_store::private_fs::tighten_private(&dir)
+        .map_err(|e| UaError::internal(format!("cannot set permissions on {EXPORT_DIR}/: {e}")))?;
+    Ok(dir)
+}
+
+/// Create a new owner-only (`0600` on Unix) file `<stem>.<ext>` (or
+/// `<stem>-<n>.<ext>`) in `dir`, never opening one that exists.
 fn open_exclusive(dir: &Path, stem: &str, ext: &str) -> UaResult<(std::fs::File, PathBuf)> {
     for n in 1..=NAME_ATTEMPTS {
         let name = if n == 1 { format!("{stem}.{ext}") } else { format!("{stem}-{n}.{ext}") };
         let path = dir.join(name);
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        match ua_store::private_fs::open_private_file_new(&path) {
             Ok(f) => return Ok((f, path)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(UaError::internal(format!("cannot create the export file: {e}"))),
@@ -128,9 +139,7 @@ async fn deliver(
     let bytes = content.len();
     let stamp = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ").to_string();
     let path = blocking(move || {
-        let dir = ua_core::safety::resolve_in_root(EXPORT_DIR, std::slice::from_ref(&root), true)?;
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| UaError::internal(format!("cannot create {EXPORT_DIR}/: {e}")))?;
+        let dir = ensure_export_dir(&root)?;
         let file = create_exclusive(&dir, &format!("{name}-{stamp}"), ext, content.as_bytes())?;
         Ok(file.strip_prefix(&root).unwrap_or(&file).to_string_lossy().into_owned())
     })
@@ -1108,9 +1117,7 @@ async fn export_migration_manifest(ctx: ToolCtx, a: ManifestArgs) -> UaResult<Va
         .hub
         .db()
         .read_async(move |c| {
-            let dir = ua_core::safety::resolve_in_root(EXPORT_DIR, std::slice::from_ref(&root), true)?;
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| UaError::internal(format!("cannot create {EXPORT_DIR}/: {e}")))?;
+            let dir = ensure_export_dir(&root)?;
             let (file, path) = open_exclusive(&dir, &format!("migration-manifest-{stamp}"), "json")?;
             let mut out = std::io::BufWriter::new(file);
             let written =

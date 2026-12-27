@@ -41,6 +41,8 @@ pub struct ImportRow {
 /// A stored call site with the file it is in.
 #[derive(Debug, Clone)]
 pub struct StoredCall {
+    /// Tells two calls on one line apart. Files with equal contents share it.
+    pub id: i64,
     pub blob_id: i64,
     pub file_path: String,
     pub language: String,
@@ -98,13 +100,14 @@ pub fn call_index_status(
 }
 
 const CALL_COLUMNS: &str = "SELECT s.blob_id, f.path, b.language, s.callee_name, s.form, s.style, \
-     s.qualifier, s.receiver_type, s.caller_name, s.caller_line, s.line_no, s.in_test \
+     s.qualifier, s.receiver_type, s.caller_name, s.caller_line, s.line_no, s.in_test, s.id \
      FROM code_blob_calls s \
      JOIN code_view_files f ON f.org_id = s.org_id AND f.blob_id = s.blob_id AND f.view_id = ?2 \
      JOIN code_blobs b ON b.org_id = s.org_id AND b.id = s.blob_id";
 
 fn stored_call(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredCall> {
     Ok(StoredCall {
+        id: r.get(12)?,
         blob_id: r.get(0)?,
         file_path: r.get(1)?,
         language: r.get(2)?,

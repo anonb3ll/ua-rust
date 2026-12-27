@@ -42,8 +42,9 @@ pub(super) struct FilePatch {
     /// `None` for a deleted file.
     pub new: Option<String>,
     pub hunks: Vec<Hunk>,
-    /// Binary contents, a link or a submodule: no text to compare.
-    pub opaque: bool,
+    /// Why there is no text to compare: `not_text` for binary contents, a link
+    /// or a submodule, `copy` for a copy, whose text the diff leaves out.
+    pub opaque: Option<&'static str>,
 }
 
 impl Hunk {
@@ -211,7 +212,7 @@ struct Section {
     files: Option<(Option<String>, Option<String>)>,
     is_new: bool,
     is_deleted: bool,
-    opaque: bool,
+    opaque: Option<&'static str>,
     hunks: Vec<Hunk>,
 }
 
@@ -362,18 +363,18 @@ pub(super) fn parse(text: &str) -> UaResult<Vec<FilePatch>> {
         } else if let Some(rest) = line.strip_prefix("copy to ") {
             // The original stays as it was: only the copy is new.
             (s.from, s.to) = (name(rest)?, name(rest)?);
-            s.opaque = true;
+            s.opaque = Some("copy");
         } else if let Some(mode) = line.strip_prefix("new file mode ") {
             s.is_new = true;
-            s.opaque |= !mode.starts_with("100");
+            s.opaque = (!mode.starts_with("100")).then_some("not_text").or(s.opaque);
         } else if let Some(mode) = line.strip_prefix("deleted file mode ") {
             s.is_deleted = true;
-            s.opaque |= !mode.starts_with("100");
+            s.opaque = (!mode.starts_with("100")).then_some("not_text").or(s.opaque);
         } else if line.starts_with("index ") && (line.ends_with(" 120000") || line.ends_with(" 160000"))
             || line.starts_with("Binary files ")
             || line == "GIT binary patch"
         {
-            s.opaque = true;
+            s.opaque = Some("not_text");
         }
     }
     if let Some(s) = section {
@@ -447,7 +448,11 @@ mod tests {
                 (Some("gone.py".into()), None),
             ]
         );
-        assert!(parse(git).unwrap()[3].opaque);
+        assert_eq!(parse(git).unwrap()[3].opaque, Some("not_text"));
+        let copy = "diff --git a/x.py b/y.py\nsimilarity index 90%\ncopy from x.py\ncopy to y.py\n";
+        assert_eq!(parse(copy).unwrap()[0].opaque, Some("copy"));
+        let binary = format!("{copy}index 1..2 100644\nBinary files a/x.py and b/y.py differ\n");
+        assert_eq!(parse(&binary).unwrap()[0].opaque, Some("not_text"));
     }
 
     #[test]

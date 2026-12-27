@@ -20,8 +20,9 @@ use ua_store::code_symbols::{
     reference_candidates as store_reference_candidates, reference_counts,
 };
 use ua_store::code_views::{
-    BlobKey, ParsedBlob, REASON_VIEW_MOVED, REFUSED, ReferenceRow, Refresh, RefreshOutcome, SymbolRow, View,
-    ViewFile, blob_keys, mark_refused, refresh, view_containing, view_files, view_roots, views,
+    BlobKey, FileStat, ParsedBlob, REASON_VIEW_MOVED, REFUSED, ReferenceRow, Refresh, RefreshOutcome,
+    SymbolRow, View, ViewFile, blob_keys, mark_refused, refresh, unparsed_files, view_containing, view_files,
+    view_roots, views,
 };
 use ua_store::sync_guard::REASON_FAILSAFE_REFUSED;
 use ua_store::{EventInput, WriteTx, ledger};
@@ -206,6 +207,8 @@ struct Before {
     others: Vec<View>,
     /// The mapped files under the scanned path, with their extractor version.
     files: HashMap<String, (ViewFile, i64)>,
+    /// Files under it whose contents could not be parsed.
+    unparsed: HashMap<String, FileStat>,
     /// Stored contents, of any view, that need no parsing.
     blobs: HashSet<BlobKey>,
 }
@@ -230,6 +233,9 @@ struct Scan {
     languages: BTreeMap<String, usize>,
     failures: BTreeMap<&'static str, usize>,
     failed_files: Vec<String>,
+    /// Failed files to record, and recorded ones that no longer fail.
+    unparsed: Vec<(String, FileStat)>,
+    no_longer_unparsed: Vec<String>,
     skipped_large: usize,
     truncated: bool,
     /// Changed files left for a later scan by [`Limits::parses_left`].
@@ -237,6 +243,21 @@ struct Scan {
 }
 
 impl Scan {
+    fn failed(&mut self, f: ParseFailure, path: String) {
+        *self.failures.entry(f.code()).or_default() += 1;
+        if self.failed_files.len() < 20 {
+            self.failed_files.push(path);
+        }
+    }
+
+    fn writes_nothing(&self) -> bool {
+        self.files.is_empty()
+            && self.removed.is_empty()
+            && self.gone_views.is_empty()
+            && self.unparsed.is_empty()
+            && self.no_longer_unparsed.is_empty()
+    }
+
     fn result(&self) -> &'static str {
         match (self.truncated || self.deferred > 0, self.failures.is_empty()) {
             (true, _) => "truncated",
@@ -345,6 +366,8 @@ fn scan(
         languages: BTreeMap::new(),
         failures: BTreeMap::new(),
         failed_files: Vec::new(),
+        unparsed: Vec::new(),
+        no_longer_unparsed: Vec::new(),
         skipped_large: 0,
         truncated: false,
         deferred: 0,
@@ -358,6 +381,7 @@ fn scan(
     let mut considered = 0usize;
     let mut seen: HashSet<String> = HashSet::new();
     let mut parsed: HashSet<BlobKey> = HashSet::new();
+    let mut still_unparsed: HashSet<String> = HashSet::new();
     for p in candidates {
         if limits.stop.as_ref().is_some_and(CancellationToken::is_cancelled) {
             return Err(UaError::invalid("the hub is stopping; nothing was indexed"));
@@ -380,6 +404,14 @@ fn scan(
         {
             seen.insert(rel);
             scan.unchanged += 1;
+            continue;
+        }
+        // Contents this extractor already failed on fail again.
+        let known = before.unparsed.get(&rel).filter(|f| !force && f.extractor_version == EXTRACTOR_VERSION);
+        if limits.trust_stat && known.is_some_and(|f| stat_matches((f.size, f.mtime_ns, f.ctime_ns), &meta)) {
+            seen.insert(rel.clone());
+            still_unparsed.insert(rel.clone());
+            scan.failed(ParseFailure::ParseFailed, rel);
             continue;
         }
         let bytes = match read_regular(&sb.root, &p, INDEX_FILE_MAX_BYTES) {
@@ -419,6 +451,21 @@ fn scan(
             }
             continue;
         }
+        let stat = || FileStat {
+            size: file.size,
+            mtime_ns: file.mtime_ns,
+            ctime_ns: file.ctime_ns,
+            content_sha256: file.blob.content_sha256.clone(),
+            extractor_version: EXTRACTOR_VERSION,
+        };
+        if let Some(old) = known.filter(|f| f.content_sha256 == file.blob.content_sha256) {
+            still_unparsed.insert(file.path.clone());
+            if *old != stat() {
+                scan.unparsed.push((file.path.clone(), stat()));
+            }
+            scan.failed(ParseFailure::ParseFailed, file.path);
+            continue;
+        }
         let stored = parsed.contains(&file.blob) || (!force && before.blobs.contains(&file.blob));
         if !stored {
             if let Some(left) = &limits.parses_left {
@@ -435,10 +482,14 @@ fn scan(
                     scan.parsed.push(blob);
                 }
                 Err(f) => {
-                    *scan.failures.entry(f.code()).or_default() += 1;
-                    if scan.failed_files.len() < 20 {
-                        scan.failed_files.push(file.path);
+                    // A missing grammar says nothing about the contents.
+                    if matches!(f, ParseFailure::ParseFailed) {
+                        still_unparsed.insert(file.path.clone());
+                        if before.unparsed.get(&file.path) != Some(&stat()) {
+                            scan.unparsed.push((file.path.clone(), stat()));
+                        }
                     }
+                    scan.failed(f, file.path);
                     continue;
                 }
             }
@@ -450,6 +501,9 @@ fn scan(
         scan.removed = before.files.keys().filter(|p| !seen.contains(*p)).cloned().collect();
         scan.removed.sort();
     }
+    // Past the file limit, a file that was not seen may still be there.
+    let settled = |p: &&String| !still_unparsed.contains(*p) && (!scan.truncated || seen.contains(*p));
+    scan.no_longer_unparsed = before.unparsed.keys().filter(settled).cloned().collect();
     // Only a root that is gone: one that cannot be read may come back.
     let gone = |v: &View| {
         beneath::stat(&sb.root, &sb.root.join(&v.root))
@@ -537,9 +591,11 @@ async fn run_once(job: &Job) -> UaResult<Option<Indexed>> {
             let (own, others): (Vec<View>, Vec<View>) =
                 views(c, &org_load, &ws_load)?.into_iter().partition(|v| v.root == root);
             let view = own.into_iter().next();
-            let files = view_files(c, &org_load, view.as_ref().map_or(0, |v| v.id), &prefix_load)?;
+            let id = view.as_ref().map_or(0, |v| v.id);
+            let files = view_files(c, &org_load, id, &prefix_load)?;
+            let unparsed = unparsed_files(c, &org_load, id, &prefix_load)?;
             let blobs = blob_keys(c, &org_load, EXTRACTOR_VERSION)?;
-            Ok((root, Before { view, others, files, blobs }))
+            Ok((root, Before { view, others, files, unparsed, blobs }))
         })
         .await?;
     if background && before.view.is_none() {
@@ -551,8 +607,7 @@ async fn run_once(job: &Job) -> UaResult<Option<Indexed>> {
     let scan = blocking(move || scan(&sb2, &target, &shown, force, &limits, &before)).await?;
     // A refusal is over once the files are as indexed again, so write that.
     let was_refused = refresh_result.as_deref() == Some(REFUSED);
-    let nothing = scan.files.is_empty() && scan.removed.is_empty() && scan.gone_views.is_empty();
-    if background && nothing && !was_refused {
+    if background && scan.writes_nothing() && !was_refused {
         return Ok(None);
     }
 
@@ -575,6 +630,8 @@ async fn run_once(job: &Job) -> UaResult<Option<Indexed>> {
                     files: &scan.files,
                     parsed: &scan.parsed,
                     removed: &scan.removed,
+                    unparsed: &scan.unparsed,
+                    no_longer_unparsed: &scan.no_longer_unparsed,
                     gone_views: &scan.gone_views,
                     refresh_result: scan.result(),
                     force,

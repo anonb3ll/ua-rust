@@ -517,14 +517,32 @@ pub fn export_bundle_anchored(
     opts: &ExportBundleOptions,
     anchor: Option<&ExportAnchor>,
 ) -> UaResult<ExportBundleResult> {
-    if out_dir.exists() {
-        let mut entries = std::fs::read_dir(out_dir)
-            .map_err(|e| UaError::internal(format!("reading {}: {e}", out_dir.display())))?;
-        if entries.next().is_some() {
-            return Err(UaError::conflict(format!(
-                "refusing to export into non-empty directory {}",
-                out_dir.display()
-            )));
+    match std::fs::symlink_metadata(out_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(UaError::invalid(format!(
+                    "refusing to export into symbolic link {}",
+                    out_dir.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(UaError::conflict(format!(
+                    "refusing to export into non-directory {}",
+                    out_dir.display()
+                )));
+            }
+            let mut entries = std::fs::read_dir(out_dir)
+                .map_err(|e| UaError::internal(format!("reading {}: {e}", out_dir.display())))?;
+            if entries.next().is_some() {
+                return Err(UaError::conflict(format!(
+                    "refusing to export into non-empty directory {}",
+                    out_dir.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(UaError::internal(format!("inspecting {}: {e}", out_dir.display())));
         }
     }
 
@@ -566,15 +584,18 @@ pub fn export_bundle_anchored(
         None,
     )?;
 
-    std::fs::create_dir_all(out_dir)
+    crate::private_fs::create_private_dir_all(out_dir)
         .map_err(|e| UaError::internal(format!("creating {}: {e}", out_dir.display())))?;
+    crate::private_fs::tighten_private(out_dir).map_err(|e| {
+        UaError::internal(format!("setting private permissions on {}: {e}", out_dir.display()))
+    })?;
     for (rel, bytes) in &assembled.files {
         let dest = out_dir.join(rel);
         if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
+            crate::private_fs::create_private_dir_all(parent)
                 .map_err(|e| UaError::internal(format!("creating {}: {e}", parent.display())))?;
         }
-        std::fs::write(&dest, bytes)
+        crate::private_fs::write_private_file_new(&dest, bytes)
             .map_err(|e| UaError::internal(format!("writing {}: {e}", dest.display())))?;
     }
 
@@ -2712,5 +2733,132 @@ mod tests {
             unbounded_err.to_string().contains("org_row_count"),
             "expected org_row_count mismatch on unbounded scan, got: {unbounded_err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_bundle_sets_owner_only_modes_and_refuses_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::evidence::{checkpoint_write, key_add};
+        use crate::evidence_bundle::snapshot_checkpoint;
+
+        fn mode(p: &Path) -> u32 {
+            std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
+        }
+
+        fn assert_tree_private(root: &Path) -> (usize, usize) {
+            assert_eq!(mode(root), 0o700, "dir {} must be 0700", root.display());
+            let mut dirs = 1usize;
+            let mut files = 0usize;
+            for entry in std::fs::read_dir(root).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let ft = entry.file_type().unwrap();
+                assert!(!ft.is_symlink(), "unexpected symlink {}", path.display());
+                if ft.is_dir() {
+                    let (d, f) = assert_tree_private(&path);
+                    dirs += d;
+                    files += f;
+                } else {
+                    assert_eq!(mode(&path), 0o600, "file {} must be 0600", path.display());
+                    files += 1;
+                }
+            }
+            (dirs, files)
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let parts: Vec<crate::schema::Part> = vec![
+            SCHEMA.into(),
+            META_SCHEMA.into(),
+            ORG_PART.into(),
+            KEY_STORE_PART.into(),
+            CHECKPOINT_CHECKS_PART.into(),
+            EXPORT_SNAPSHOT_PART.into(),
+        ];
+        let db = Db::open(&dir.path().join("hub/ua.db"), &parts).unwrap();
+        let (head_seq, head_hash) = db
+            .write(|tx| {
+                key_add(tx, "k-mode-1", &"11".repeat(32), "2026-11-20T00:00:00Z", None)?;
+                let ev = ledger::append(
+                    tx,
+                    EventInput::new(
+                        DEFAULT_ORG,
+                        "agent.task.created",
+                        json!({ "task_id": 1, "title": "private title" }),
+                    )
+                    .by("builder-1"),
+                )?
+                .expect("event inserted");
+                let seq = ev.seq;
+                let hash = ev.entry_hash.expect("hashed");
+                let cp = Checkpoint {
+                    class: CheckpointClass::Hub,
+                    checkpoint_id: "cp-mode-1".into(),
+                    signed_at: "2026-11-20T00:01:00Z".into(),
+                    key_id: "k-mode-1".into(),
+                    seq: Some(seq),
+                    hash: Some(hash.clone()),
+                    org_id: None,
+                    window: None,
+                    global_from_hash: None,
+                    global_head_hash: None,
+                    org_row_count: None,
+                    org_chain_hash: None,
+                };
+                checkpoint_write(tx, &cp, "2026-11-20T00:01:00Z")?;
+                snapshot_checkpoint(tx, "cp-mode-1", "2026-11-20T00:01:00Z")?;
+                Ok((seq, hash))
+            })
+            .unwrap();
+        assert!(head_seq > 0 && !head_hash.is_empty());
+
+        let opts = ExportBundleOptions {
+            checkpoint_id: "cp-mode-1".into(),
+            from_seq: None,
+            from_org_seq: None,
+            exported_at: "2026-11-20T00:02:00Z".into(),
+            host: "test-host".into(),
+            tool_version: "0.1.0-test".into(),
+        };
+
+        // 1. Fresh nested output path outside the hub directory.
+        let nested_root = dir.path().join("outside/nested/bundle");
+        db.read(|conn| export_bundle(conn, &nested_root, &opts)).unwrap();
+        assert_eq!(mode(&dir.path().join("outside")), 0o700);
+        assert_eq!(mode(&dir.path().join("outside/nested")), 0o700);
+        let (dirs, files) = assert_tree_private(&nested_root);
+        assert!(dirs >= 2, "expected bundle root plus subdirs, got {dirs}");
+        assert!(files >= 5, "expected multiple bundle files, got {files}");
+
+        // 2. Pre-existing empty directory with wider permissions is tightened to 0700.
+        let existing_empty = dir.path().join("existing-empty");
+        std::fs::create_dir(&existing_empty).unwrap();
+        std::fs::set_permissions(&existing_empty, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(mode(&existing_empty), 0o755);
+        db.read(|conn| export_bundle(conn, &existing_empty, &opts)).unwrap();
+        let (dirs2, files2) = assert_tree_private(&existing_empty);
+        assert_eq!((dirs2, files2), (dirs, files));
+
+        // 3. Pre-existing non-empty directory is refused without changing its mode.
+        let non_empty = dir.path().join("non-empty");
+        std::fs::create_dir(&non_empty).unwrap();
+        std::fs::set_permissions(&non_empty, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(non_empty.join("keep.txt"), b"keep").unwrap();
+        let err = db.read(|conn| export_bundle(conn, &non_empty, &opts)).unwrap_err();
+        assert!(err.to_string().contains("non-empty"), "unexpected error: {err}");
+        assert_eq!(mode(&non_empty), 0o755);
+
+        // 4. Symlink output path is refused without following or altering its target.
+        let target = dir.path().join("symlink-target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = dir.path().join("bundle-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = db.read(|conn| export_bundle(conn, &link, &opts)).unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "unexpected error: {err}");
+        assert_eq!(mode(&target), 0o755);
+        assert!(std::fs::read_dir(&target).unwrap().next().is_none());
     }
 }

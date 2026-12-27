@@ -733,14 +733,6 @@ pub(super) struct Omitted {
     pub undeclared: BTreeMap<String, usize>,
 }
 
-/// A call site across the steps of one walk: file, line, name, caller's line.
-type SiteKey = (String, i64, String, Option<i64>);
-
-fn site_key(call: &StoredCall) -> SiteKey {
-    let s = &call.site;
-    (call.file_path.clone(), s.line_no, s.callee_name.clone(), s.caller_line)
-}
-
 pub(super) type RowKey = (u32, Option<String>, String, Option<i64>, bool);
 
 pub(super) struct Walk {
@@ -816,10 +808,10 @@ pub(super) fn callers(g: &mut Graph<'_>, a: &Follow, start: &[Declaration]) -> U
     let mut seen: HashSet<i64> = start.iter().map(|d| d.id).collect();
     let mut frontier: Vec<Declaration> = start.to_vec();
     // Name matches of earlier steps: one site can fit declarations at several.
-    let mut named: HashSet<SiteKey> = HashSet::new();
+    let mut named: HashSet<(String, i64)> = HashSet::new();
     for depth in 1..=a.depth {
         let mut next: Vec<Declaration> = Vec::new();
-        let mut named_here: Vec<SiteKey> = Vec::new();
+        let mut named_here: Vec<(String, i64)> = Vec::new();
         let names: BTreeSet<String> = frontier.iter().map(|d| d.name.clone()).collect();
         let ids: HashSet<i64> = frontier.iter().map(|d| d.id).collect();
         for name in names {
@@ -830,7 +822,7 @@ pub(super) fn callers(g: &mut Graph<'_>, a: &Follow, start: &[Declaration]) -> U
                     Meaning::Name(v) => {
                         let hit = v.iter().copied().find(|i| ids.contains(&decls[*i].id));
                         if hit.is_some() {
-                            let key = site_key(&call);
+                            let key = (call.file_path.clone(), call.id);
                             if depth > 1 && !named.contains(&key) {
                                 walk.skip_name_only(a, &call);
                             }

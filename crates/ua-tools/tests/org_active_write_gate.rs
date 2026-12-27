@@ -321,6 +321,8 @@ async fn graph_reads_stay_open_and_code_views_refuses_in_suspended_org() {
                     files: &[],
                     parsed: &[],
                     removed: &[],
+                    unparsed: &[],
+                    no_longer_unparsed: &[],
                     gone_views: &[],
                     refresh_result: "ok",
                     force: false,
