@@ -64,6 +64,22 @@ pub const RESOLVER_INDEX_SCHEMA: SchemaPart = SchemaPart {
     sql: "CREATE INDEX IF NOT EXISTS idx_approvals_org_resolver ON approvals(org_id, resolved_by, id);",
 };
 
+/// `approvals.v9.resolver_window_index`: org-scoped resolver + effective-time
+/// partial expression index for windowed
+/// `GET /api/platform/provenance-graph?query=by_human` (`since` / `until`,
+/// task `#3297` follow-up). Keeps `idx_approvals_org_status` and
+/// `idx_approvals_org_resolver` intact, scopes to accepted approvals
+/// (`status IN ('approved', 'consumed')`), and lets
+/// [`approved_task_ids_for_resolver`] range-seek directly into `[since, until]`
+/// in reverse effective-timestamp order without scanning out-of-window rows or
+/// building a temporary B-tree.
+pub const RESOLVER_WINDOW_INDEX_SCHEMA: SchemaPart = SchemaPart {
+    name: "approvals.v9.resolver_window_index",
+    sql: "CREATE INDEX IF NOT EXISTS idx_approvals_org_resolver_window \
+          ON approvals(org_id, resolved_by, COALESCE(resolved_at, updated_at, created_at), id) \
+          WHERE status IN ('approved', 'consumed');",
+};
+
 /// Filter client-asserted caller provenance through the evidence-bundle egress
 /// scanner ([`crate::evidence_bundle::egress::find_forbidden_in_text`]) so
 /// neither the `approvals` row nor any approval ledger event can carry a token
@@ -759,16 +775,45 @@ fn parse_positive_task_id(value: &Value) -> Option<i64> {
     (id > 0).then_some(id)
 }
 
-/// SQL query shared by [`approved_task_ids_for_resolver`] and its
-/// `EXPLAIN QUERY PLAN` unit test (`#3297` item 2).
-const APPROVED_TASK_IDS_FOR_RESOLVER_SQL: &str = "SELECT payload FROM approvals \
+/// Shared org + accepted-status + exact-resolver base query for
+/// [`approved_task_ids_for_resolver`] and its `EXPLAIN QUERY PLAN` unit tests
+/// (`#3297`). Kept as a single literal so the reviewed `label_key_guard`
+/// exception stays pinned at count 1.
+const APPROVED_TASK_IDS_FOR_RESOLVER_BASE_SQL: &str = "SELECT payload FROM approvals \
      WHERE org_id = ?1 \
        AND status IN ('approved', 'consumed') \
-       AND resolved_by = ?2 \
-       AND (?3 IS NULL OR COALESCE(resolved_at, updated_at, created_at) >= ?3) \
-       AND (?4 IS NULL OR COALESCE(resolved_at, updated_at, created_at) <= ?4) \
-     ORDER BY id DESC \
-     LIMIT ?5";
+       AND resolved_by = ?2";
+
+/// Build the exact SQL for [`approved_task_ids_for_resolver`] for the requested
+/// window bounds. Splitting the optional bounds avoids `(? IS NULL OR ...)`
+/// predicates so SQLite range-seeks `idx_approvals_org_resolver_window` on
+/// `COALESCE(resolved_at, updated_at, created_at)` without a temporary B-tree,
+/// while unbounded reads continue to use `idx_approvals_org_resolver` in
+/// `id DESC` order.
+fn approved_task_ids_for_resolver_sql(has_since: bool, has_until: bool) -> String {
+    match (has_since, has_until) {
+        (false, false) => format!("{APPROVED_TASK_IDS_FOR_RESOLVER_BASE_SQL} ORDER BY id DESC LIMIT ?3"),
+        (true, false) => format!(
+            "{APPROVED_TASK_IDS_FOR_RESOLVER_BASE_SQL} \
+             AND COALESCE(resolved_at, updated_at, created_at) >= ?3 \
+             ORDER BY COALESCE(resolved_at, updated_at, created_at) DESC, id DESC \
+             LIMIT ?4"
+        ),
+        (false, true) => format!(
+            "{APPROVED_TASK_IDS_FOR_RESOLVER_BASE_SQL} \
+             AND COALESCE(resolved_at, updated_at, created_at) <= ?3 \
+             ORDER BY COALESCE(resolved_at, updated_at, created_at) DESC, id DESC \
+             LIMIT ?4"
+        ),
+        (true, true) => format!(
+            "{APPROVED_TASK_IDS_FOR_RESOLVER_BASE_SQL} \
+             AND COALESCE(resolved_at, updated_at, created_at) >= ?3 \
+             AND COALESCE(resolved_at, updated_at, created_at) <= ?4 \
+             ORDER BY COALESCE(resolved_at, updated_at, created_at) DESC, id DESC \
+             LIMIT ?5"
+        ),
+    }
+}
 
 /// Collect unique positive `COALESCE(task_id, parent_task_id)` values from
 /// accepted (`approved` / `consumed`) approvals in `org_id` whose `resolved_by`
@@ -800,8 +845,14 @@ pub fn approved_task_ids_for_resolver(
         return Ok(ApprovedTaskIds { task_ids: Vec::new(), truncated: false });
     }
     let limit = cap.saturating_add(1) as i64;
-    let mut stmt = conn.prepare(APPROVED_TASK_IDS_FOR_RESOLVER_SQL)?;
-    let mut rows = stmt.query(params![org_id, resolver, since, until, limit])?;
+    let sql = approved_task_ids_for_resolver_sql(since.is_some(), until.is_some());
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = match (since, until) {
+        (Some(s), Some(u)) => stmt.query(params![org_id, resolver, s, u, limit])?,
+        (Some(s), None) => stmt.query(params![org_id, resolver, s, limit])?,
+        (None, Some(u)) => stmt.query(params![org_id, resolver, u, limit])?,
+        (None, None) => stmt.query(params![org_id, resolver, limit])?,
+    };
     let mut matched = 0usize;
     let mut truncated = false;
     let mut task_ids = BTreeSet::new();
@@ -1051,6 +1102,106 @@ mod provenance_resolver_tests {
         .unwrap();
         assert_eq!(nov.task_ids, vec![2, 3]);
         assert!(!nov.truncated);
+
+        // `until`-only window ignores >cap newer December rows and returns [1, 2, 3] untruncated.
+        let until_nov = approved_task_ids_for_resolver(
+            &conn,
+            "default",
+            "alice",
+            None,
+            Some("2026-11-30T23:59:59+00:00"),
+            3,
+        )
+        .unwrap();
+        assert_eq!(until_nov.task_ids, vec![1, 2, 3]);
+        assert!(!until_nov.truncated);
+
+        // `since`-only window ignores older October/November rows and caps only inside the window.
+        let since_dec = approved_task_ids_for_resolver(
+            &conn,
+            "default",
+            "alice",
+            Some("2026-12-01T00:00:00+00:00"),
+            None,
+            3,
+        )
+        .unwrap();
+        assert_eq!(since_dec.task_ids, vec![12, 13, 14]);
+        assert!(since_dec.truncated);
+
+        // Half-open `since`-only with >cap older rows before `since` does not crowd out newer rows.
+        for tid in 50..55 {
+            let pl = format!(r#"{{"task_id":{tid}}}"#);
+            insert_approval_at(
+                &conn,
+                "default",
+                "approved",
+                Some("alice"),
+                Some(&pl),
+                ("2026-09-01T00:00:00+00:00", "2026-09-01T00:00:00+00:00", Some("2026-09-01T00:00:00+00:00")),
+            );
+        }
+        // Denied rows inside the November window must not consume the cap either.
+        for tid in 60..65 {
+            let pl = format!(r#"{{"task_id":{tid}}}"#);
+            insert_approval_at(
+                &conn,
+                "default",
+                "denied",
+                Some("alice"),
+                Some(&pl),
+                ("2026-11-15T00:00:00+00:00", "2026-11-15T00:00:00+00:00", Some("2026-11-15T00:00:00+00:00")),
+            );
+        }
+        let nov_after_noise = approved_task_ids_for_resolver(
+            &conn,
+            "default",
+            "alice",
+            Some("2026-11-01T00:00:00+00:00"),
+            Some("2026-11-30T23:59:59+00:00"),
+            3,
+        )
+        .unwrap();
+        assert_eq!(nov_after_noise.task_ids, vec![2, 3]);
+        assert!(!nov_after_noise.truncated);
+
+        // When >cap approvals fall INSIDE the window, newest effective timestamps win.
+        let conn3 = mem_approvals_db();
+        insert_approval_at(
+            &conn3,
+            "default",
+            "approved",
+            Some("alice"),
+            Some(r#"{"task_id":301}"#),
+            ("2026-11-01T00:00:00+00:00", "2026-11-25T00:00:00+00:00", Some("2026-11-25T00:00:00+00:00")),
+        );
+        insert_approval_at(
+            &conn3,
+            "default",
+            "approved",
+            Some("alice"),
+            Some(r#"{"task_id":302}"#),
+            ("2026-11-02T00:00:00+00:00", "2026-11-05T00:00:00+00:00", Some("2026-11-05T00:00:00+00:00")),
+        );
+        insert_approval_at(
+            &conn3,
+            "default",
+            "approved",
+            Some("alice"),
+            Some(r#"{"task_id":303}"#),
+            ("2026-11-03T00:00:00+00:00", "2026-11-20T00:00:00+00:00", Some("2026-11-20T00:00:00+00:00")),
+        );
+        let in_win_cap = approved_task_ids_for_resolver(
+            &conn3,
+            "default",
+            "alice",
+            Some("2026-11-01T00:00:00+00:00"),
+            Some("2026-11-30T23:59:59+00:00"),
+            2,
+        )
+        .unwrap();
+        assert_eq!(in_win_cap.task_ids, vec![301, 303]);
+        assert!(in_win_cap.truncated);
     }
 
     #[test]
@@ -1058,10 +1209,12 @@ mod provenance_resolver_tests {
         let mut conn = mem_approvals_db();
         conn.execute_batch("CREATE INDEX idx_approvals_org_status ON approvals(org_id, status, id);")
             .unwrap();
-        let applied = crate::schema::apply(&mut conn, &[RESOLVER_INDEX_SCHEMA]).unwrap();
-        assert_eq!(applied, vec![RESOLVER_INDEX_SCHEMA.name]);
-        // Re-applying is a no-op and keeps `idx_approvals_org_status`.
-        let again = crate::schema::apply(&mut conn, &[RESOLVER_INDEX_SCHEMA]).unwrap();
+        let applied =
+            crate::schema::apply(&mut conn, &[RESOLVER_INDEX_SCHEMA, RESOLVER_WINDOW_INDEX_SCHEMA]).unwrap();
+        assert_eq!(applied, vec![RESOLVER_INDEX_SCHEMA.name, RESOLVER_WINDOW_INDEX_SCHEMA.name]);
+        // Re-applying is a no-op and keeps every prior index intact.
+        let again =
+            crate::schema::apply(&mut conn, &[RESOLVER_INDEX_SCHEMA, RESOLVER_WINDOW_INDEX_SCHEMA]).unwrap();
         assert!(again.is_empty());
 
         let indexes: Vec<String> = conn
@@ -1073,28 +1226,91 @@ mod provenance_resolver_tests {
             .unwrap();
         assert!(indexes.iter().any(|n| n == "idx_approvals_org_status"), "{indexes:?}");
         assert!(indexes.iter().any(|n| n == "idx_approvals_org_resolver"), "{indexes:?}");
+        assert!(indexes.iter().any(|n| n == "idx_approvals_org_resolver_window"), "{indexes:?}");
 
-        let explain_sql = format!("EXPLAIN QUERY PLAN {APPROVED_TASK_IDS_FOR_RESOLVER_SQL}");
-        for (label, since, until) in [
-            ("unbounded", None, None),
-            ("windowed", Some("2026-11-01T00:00:00+00:00"), Some("2026-11-30T23:59:59+00:00")),
-        ] {
-            let details: Vec<String> = conn
-                .prepare(&explain_sql)
-                .unwrap()
-                .query_map(params!["default", "alice", since, until, 2001i64], |r| r.get(3))
-                .unwrap()
-                .collect::<Result<_, _>>()
-                .unwrap();
-            let joined = details.join(" | ");
-            assert!(
-                joined.contains("USING INDEX idx_approvals_org_resolver"),
-                "{label} plan did not use idx_approvals_org_resolver: {joined}"
-            );
-            assert!(
-                !joined.contains("TEMP B-TREE"),
-                "{label} plan unexpectedly used a temp B-tree: {joined}"
-            );
+        // Seed rows across resolvers, statuses, and months so we can verify
+        // plans both before and after `ANALYZE`.
+        for i in 1..=300 {
+            let who = if i % 3 == 0 { "alice" } else { "bob" };
+            let status = if i % 5 == 0 { "denied" } else { "approved" };
+            let month = (i % 12) + 1;
+            let ts = format!("2026-{month:02}-15T12:00:00+00:00");
+            let pl = format!(r#"{{"task_id":{i}}}"#);
+            insert_approval_at(&conn, "default", status, Some(who), Some(&pl), (&ts, &ts, Some(&ts)));
         }
+
+        type PlanCase<'a> = (&'a str, Option<&'a str>, Option<&'a str>, &'a str, &'a [&'a str]);
+        let check_plans = |phase: &str, c: &Connection| {
+            let cases: [PlanCase<'_>; 4] = [
+                ("unbounded", None, None, "idx_approvals_org_resolver", &["org_id=? AND resolved_by=?"]),
+                (
+                    "since+until",
+                    Some("2026-11-01T00:00:00+00:00"),
+                    Some("2026-11-30T23:59:59+00:00"),
+                    "idx_approvals_org_resolver_window",
+                    &["<expr>>?", "<expr><?"],
+                ),
+                (
+                    "since-only",
+                    Some("2026-11-01T00:00:00+00:00"),
+                    None,
+                    "idx_approvals_org_resolver_window",
+                    &["<expr>>?"],
+                ),
+                (
+                    "until-only",
+                    None,
+                    Some("2026-11-30T23:59:59+00:00"),
+                    "idx_approvals_org_resolver_window",
+                    &["<expr><?"],
+                ),
+            ];
+            for (label, since, until, expected_idx, expected_bounds) in cases {
+                let sql = approved_task_ids_for_resolver_sql(since.is_some(), until.is_some());
+                let explain_sql = format!("EXPLAIN QUERY PLAN {sql}");
+                let mut stmt = c.prepare(&explain_sql).unwrap();
+                let details: Vec<String> = match (since, until) {
+                    (Some(s), Some(u)) => stmt
+                        .query_map(params!["default", "alice", s, u, 2001i64], |r| r.get(3))
+                        .unwrap()
+                        .collect::<Result<_, _>>()
+                        .unwrap(),
+                    (Some(s), None) => stmt
+                        .query_map(params!["default", "alice", s, 2001i64], |r| r.get(3))
+                        .unwrap()
+                        .collect::<Result<_, _>>()
+                        .unwrap(),
+                    (None, Some(u)) => stmt
+                        .query_map(params!["default", "alice", u, 2001i64], |r| r.get(3))
+                        .unwrap()
+                        .collect::<Result<_, _>>()
+                        .unwrap(),
+                    (None, None) => stmt
+                        .query_map(params!["default", "alice", 2001i64], |r| r.get(3))
+                        .unwrap()
+                        .collect::<Result<_, _>>()
+                        .unwrap(),
+                };
+                let joined = details.join(" | ");
+                assert!(
+                    joined.contains(&format!("USING INDEX {expected_idx}")),
+                    "{phase} {label} plan did not use {expected_idx}: {joined}"
+                );
+                for bound in expected_bounds {
+                    assert!(
+                        joined.contains(bound),
+                        "{phase} {label} plan missing index seek bound {bound}: {joined}"
+                    );
+                }
+                assert!(
+                    !joined.contains("TEMP B-TREE"),
+                    "{phase} {label} plan unexpectedly used a temp B-tree: {joined}"
+                );
+            }
+        };
+
+        check_plans("before ANALYZE", &conn);
+        conn.execute_batch("ANALYZE;").unwrap();
+        check_plans("after ANALYZE", &conn);
     }
 }

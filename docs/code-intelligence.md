@@ -450,6 +450,13 @@ originator `system` and `"trigger": "background"`. When the sync guard refuses
 a refresh the old rows stay, `agent.code.refresh_refused` is appended once, and
 answers show it until a refresh succeeds.
 
+**A workspace that is no longer configured** keeps its rows, and no answer
+reads them. A missing root may be a mistake or a disk that is not mounted, so
+nothing removes it on its own. `coordination_manage(action="code_index_forget")`
+lists such workspaces for an operator, and with `workspace` and `dry_run=false`
+drops the one named. It refuses a configured workspace, and any while a
+configured root cannot be resolved.
+
 ### Budgeting, cursors and compact form (CG5)
 
 `fs_call_graph`, `fs_change_impact`, `fs_reference_candidates`,
@@ -495,7 +502,7 @@ the read-only audit entry for a new tool.
 | **CG1** | Implemented | Call-site rows (schema `code.v3`), `scoped` resolution at read time, `fs_call_graph` (callers, callees, bounded path, `min_evidence`, counts left out). | CG0 |
 | **CG2** | Implemented (#3284) | `fs_change_impact` ([below](#change-impact-cg2)): a diff or file list in; changed symbols, callers by distance, tests that reach them, and what could not be resolved out. | CG1 |
 | **CG3** | Implemented (#3285) | Freshness: a cheap check of the working tree before an answer, an optional bounded background refresh, and rows shared by content so a worktree stores only what differs ([design](#freshness-and-worktrees-cg3)). | CG1 |
-| **CG4** | Built (#3286) | `fs_symbol_history`: which tasks, runs and approvals changed this symbol or file, and which memory notes and facts are about it, from `code_symbol` nodes and `changes` edges. The context pack gains `code_history`. | CG1, `graph.md` ruling |
+| **CG4** | Built (#3286) | `fs_symbol_history`: which tasks, runs and approvals changed this symbol or file, and which memory notes, vault notes and facts are about it, from `code_symbol` nodes and `changes` edges. The context pack gains `code_history`. | CG1, `graph.md` ruling |
 | **CG5** | Implemented | Token budget (`max_tokens`), stateless index-bound `cursor` and lossless `compact` tabular form shared by `fs_call_graph`, `fs_reference_candidates`, `fs_search_symbols` and `fs_list_symbols`. | CG1 |
 | **CG6** | Implemented | `ua code bench` ([evals/code-bench.md](evals/code-bench.md)): caller recall and precision on a labelled fixture, index time and size, answer tokens against a text-search baseline. Gates CG2 on. | CG1 |
 | **CG7** | Planned | Cross-repository contracts inside one organization: routes, topics and environment names, matched provider to consumer. | CG1, CG4 |
@@ -572,8 +579,8 @@ until it is registered and listed in this document as implemented.
    Never hub-side.
 4. **Semantic code search.** Feature-gated chunk embeddings over the local
    embedding stack, with an evaluation fixture and honest unavailability.
-5. **Code graph.** Slices CG0 to CG7 in [Code graph](#code-graph). CG0, CG1,
-   CG4, CG5 and CG6 are implemented, and CG3 in part.
+5. **Code graph.** Slices CG0 to CG7 in [Code graph](#code-graph). CG0 to
+   CG6 are implemented; CG7 is planned.
 
 ## Non-goals
 

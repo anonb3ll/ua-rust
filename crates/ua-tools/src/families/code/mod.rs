@@ -22,6 +22,7 @@ mod dash;
 mod devservers;
 #[cfg(feature = "code-intel")]
 mod diff;
+pub(crate) mod forget;
 mod format;
 #[cfg(feature = "code-intel")]
 mod freshness;
@@ -38,7 +39,9 @@ mod overlay;
 #[cfg(feature = "code-intel")]
 mod query_ast;
 
-use ua_store::{Procedure, SchemaPart};
+use serde_json::Value;
+use ua_core::UaResult;
+use ua_store::{EventInput, Procedure, SchemaPart, WriteTx, ledger};
 
 use crate::registry::Registry;
 
@@ -209,4 +212,11 @@ pub fn register(r: &mut Registry) {
     query_ast::register(r);
     lint::register(r);
     media::register(r);
+}
+
+/// Append one event of the code index in the caller's transaction. `org` is the
+/// organization of the view the event is about.
+fn record(tx: &mut WriteTx<'_>, org: &str, channel: &str, event: Value, actor: String) -> UaResult<()> {
+    ledger::append(tx, EventInput::new(org, channel, event).by(actor))?;
+    Ok(())
 }

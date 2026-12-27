@@ -12,6 +12,7 @@ readme.workspace = true
 
 [dependencies]
 ua-core = { workspace = true, features = ["rusqlite"] }
+ua-verify.workspace = true
 anyhow.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

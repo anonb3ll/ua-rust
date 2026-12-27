@@ -30,6 +30,45 @@ pub const DEFAULT_ORG: &str = "default";
 /// Withheld class counting non-default organization approvals whose request
 /// or resolution event sits in `DEFAULT_ORG`.
 pub const CLASS_APPROVALS_IN_DEFAULT_LEDGER: &str = "approvals_in_default_ledger";
+/// Withheld class counting pre-migration deliverable revisions of a non-default
+/// organization whose ledger events sit in `DEFAULT_ORG`.
+pub const CLASS_DELIVERABLES_IN_DEFAULT_LEDGER: &str = "deliverables_in_default_ledger";
+/// Withheld class for cross-organization rows stubbed in a default-org bundle.
+pub const CLASS_CROSS_ORG_EVENTS: &str = "cross_org_events";
+/// Withheld class for unlisted/unclassified ledger payloads stubbed on export.
+pub const CLASS_UNLISTED_PAYLOAD: &str = "unlisted_payload";
+/// Channel of the hub's policy, profile and approval-rule revision events.
+pub const CONFIG_REVISION_CHANNEL: &str = "agent.config.revision";
+/// Channel of the ledger's actor-stamping boundary marker event.
+pub const ACTOR_MARKER_CHANNEL: &str = "identity.actor.stamped_from";
+/// Closed-enum `unavailable_reason` values on [`ComputationDefinition`].
+pub const DEF_UNAVAILABLE_VERSION_NOT_IN_CATALOG: &str = "version_not_in_catalog";
+pub const DEF_UNAVAILABLE_WITHHELD_BY_EGRESS: &str = "withheld_by_egress";
+pub const DEF_UNAVAILABLE_OTHER_ORGANIZATION: &str = "other_organization";
+pub const DEF_UNAVAILABLE_REASONS: &[&str] = &[
+    DEF_UNAVAILABLE_VERSION_NOT_IN_CATALOG,
+    DEF_UNAVAILABLE_WITHHELD_BY_EGRESS,
+    DEF_UNAVAILABLE_OTHER_ORGANIZATION,
+];
+/// `artifacts/index.json` `release_status` values.
+pub const RELEASE_RELEASED: &str = "released";
+pub const RELEASE_UNRELEASED: &str = "unreleased";
+pub const RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE: &str = "not_provable_in_org_bundle";
+pub const RELEASE_NOT_IN_BUNDLE: &str = "release_not_in_bundle";
+pub const RELEASE_REVOKED: &str = "release_revoked";
+/// `requester_pair_source` values (formats v2 and v3).
+pub const REQUESTER_PAIR_SOURCE_BUNDLE: &str = "bundle";
+pub const REQUESTER_PAIR_SOURCE_LEDGER: &str = "ledger";
+pub const REQUESTER_PAIR_SOURCE_LEGACY_DEFAULT: &str = "legacy_default";
+/// `requested_id_source` values (formats v2 and v3).
+pub const REQUESTED_ID_BY_APPROVAL_ID: &str = "approval_id";
+pub const REQUESTED_ID_BY_REF_ID: &str = "ref_id";
+/// `resolver_is_requester_source` values (formats v2 and v3).
+pub const RESOLVER_IS_REQUESTER_BY_PAIR: &str = "pair";
+pub const RESOLVER_IS_REQUESTER_BY_LABEL: &str = "label";
+pub const RESOLVER_IS_REQUESTER_BY_SNAPSHOT: &str = "snapshot";
+/// Error code when a receipt's `agent.approval.requested` event is unavailable.
+pub const REQUESTER_PAIR_UNAVAILABLE: &str = "requester_pair_unavailable";
 /// A redacted stub's `channel`.
 pub const REDACTED_CHANNEL: &str = "[redacted]";
 /// Another organization's label in a `hub` bundle receipt.

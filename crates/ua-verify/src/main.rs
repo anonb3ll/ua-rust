@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ua_verify::handoff::{MAX_BYTES, verify_handoff};
-use ua_verify::{Trust, TrustFile, TrustKey, verify_bundle};
+use ua_verify::{Trust, TrustFile, TrustKey, VerifyOptions, verify_bundle_with_options};
 
-const USAGE: &str = "usage: ua-verify <bundle_dir> [--trust-file PATH] [--anchor-key-id ID --anchor-key HEX] \
+const USAGE: &str = "usage: ua-verify <bundle_dir> [--extended] [--trust-file PATH] [--anchor-key-id ID --anchor-key HEX] \
 [--revoked-key-id ID]... [--git-anchor-key 'ssh-ed25519 AAAA...']... [--json]\n\
        ua-verify [bundle_dir] --handoff-target PATH --handoff-receipt PATH [trust options] [--json]\n\
        ua-verify --version";
@@ -37,6 +37,7 @@ fn main() -> ExitCode {
     let mut key: Option<String> = None;
     let mut revoked = Vec::new();
     let mut git_keys = Vec::new();
+    let mut extended = false;
     let mut json = false;
     let mut target: Option<PathBuf> = None;
     let mut receipt: Option<PathBuf> = None;
@@ -54,6 +55,10 @@ fn main() -> ExitCode {
             "--anchor-key" => value("--anchor-key").map(|v| key = Some(v)),
             "--revoked-key-id" => value("--revoked-key-id").map(|v| revoked.push(v)),
             "--git-anchor-key" => value("--git-anchor-key").map(|v| git_keys.push(v)),
+            "--extended" => {
+                extended = true;
+                Ok(())
+            }
             "--json" => {
                 json = true;
                 Ok(())
@@ -119,7 +124,8 @@ fn main() -> ExitCode {
         return ExitCode::from(v.exit_code);
     }
     let Some(dir) = dir else { return fail("missing <bundle_dir>") };
-    let verdict = verify_bundle(&dir, &trust);
+    let opts = if extended { VerifyOptions::extended(None) } else { VerifyOptions::core() };
+    let verdict = verify_bundle_with_options(&dir, &trust, &opts);
     if json {
         match serde_json::to_string_pretty(&verdict) {
             Ok(s) => println!("{s}"),
@@ -130,7 +136,7 @@ fn main() -> ExitCode {
         for w in &verdict.warnings {
             println!("warning: {w}");
         }
-        println!("not checked (extended): {}", verdict.not_checked.join(", "));
+        println!("not checked: {}", verdict.not_checked.join(", "));
     } else {
         println!(
             "{} (exit {}): {}: {}",

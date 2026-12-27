@@ -16,7 +16,6 @@
 //!   withheld.json            # withheld classes and counts
 //! ```
 
-pub mod anchor;
 pub mod canonical;
 pub mod egress;
 pub mod export;
@@ -33,11 +32,26 @@ use ua_core::{UaError, UaResult};
 
 use crate::evidence::{Checkpoint, CheckpointClass, Window};
 
-pub use anchor::{
+pub use ua_verify::anchor::{
     ANCHOR_CLASS_GIT_COMMIT_SSH, ANCHOR_COMMIT_FILE, ANCHOR_OBJECT_FORMAT_SHA1, ANCHOR_TRAILER,
-    AnchorFailure, AnchorReport, CheckedAnchor, GitCommitAnchor, check_git_anchor, git_commit_id_sha1,
-    parse_manifest_anchor, parse_ssh_ed25519_public_key, ssh_fingerprint,
+    AnchorFailure, CheckedAnchor, GitCommitAnchor, git_commit_id_sha1, parse_manifest_anchor,
+    parse_ssh_ed25519_public_key, ssh_fingerprint,
 };
+
+/// Check a `git_commit_ssh` anchor with the hub's [`StoreEgressPolicy`]
+/// backstop over the signed commit text (delegating to `ua-verify`).
+pub fn check_git_anchor(
+    anchor: &GitCommitAnchor,
+    commit: &[u8],
+    checkpoint_digest: &str,
+) -> Result<CheckedAnchor, AnchorFailure> {
+    ua_verify::anchor::check_git_anchor_with_egress(
+        anchor,
+        commit,
+        checkpoint_digest,
+        Some(&verify::StoreEgressPolicy),
+    )
+}
 pub use canonical::{
     empty_org_chain_hash, org_chain_fold, sha256_hex, to_canonical_bytes, to_canonical_string,
 };
@@ -60,9 +74,10 @@ pub use snapshot::{
     snapshot_checkpoint, snapshot_load,
 };
 pub use verify::{
-    BundleVerdict, BundleVerifyTrust, ClaimReport, ClaimStatus, ComputationsReport, HubCrossCheck,
-    LegacyPrefixReport, MAX_BUNDLE_FILE_BYTES, MAX_BUNDLE_TOTAL_BYTES, PinnedHubHead, PinnedOrgHead,
-    RedactedEventsReport, load_verified_hub_cross_check, verify_bundle_dir, verify_bundle_dir_with_limits,
+    AnchorReport, BundleVerdict, BundleVerifyTrust, ClaimReport, ClaimStatus, ComputationsReport,
+    HubCrossCheck, LegacyPrefixReport, MAX_BUNDLE_FILE_BYTES, MAX_BUNDLE_TOTAL_BYTES, PinnedHubHead,
+    PinnedOrgHead, RedactedEventsReport, StoreEgressPolicy, load_verified_hub_cross_check, verify_bundle_dir,
+    verify_bundle_dir_with_limits,
 };
 
 /// The first bundle format: receipts carry no principal pairs, and

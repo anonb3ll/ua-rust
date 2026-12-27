@@ -584,14 +584,26 @@ fn anchored_at(epoch: i64) -> Result<String, AnchorFailure> {
 }
 
 /// Every anchor check that needs no pinned key: object format, the commit id
-/// recomputed from the bytes, a strict parse, the egress backstop over the
-/// commit text (extended, not run here), a present SSH signature that verifies under the key it
-/// embeds, and the trailer naming `checkpoint_digest`. Export runs it before
-/// writing a bundle; verify runs it before comparing the signer with the pin.
+/// recomputed from the bytes, a strict parse, an optional egress backstop over
+/// the commit text (when an [`crate::EgressPolicy`] is supplied), a present SSH
+/// signature that verifies under the key it embeds, and the trailer naming
+/// `checkpoint_digest`. Export runs it before writing a bundle; verify runs it
+/// before comparing the signer with the pin.
 pub fn check_git_anchor(
     anchor: &GitCommitAnchor,
     commit: &[u8],
     checkpoint_digest: &str,
+) -> Result<CheckedAnchor, AnchorFailure> {
+    check_git_anchor_with_egress(anchor, commit, checkpoint_digest, None)
+}
+
+/// Like [`check_git_anchor`], optionally running an [`crate::EgressPolicy`]
+/// text scan over the signed commit payload before verifying the signature.
+pub fn check_git_anchor_with_egress(
+    anchor: &GitCommitAnchor,
+    commit: &[u8],
+    checkpoint_digest: &str,
+    egress: Option<&dyn crate::verify::EgressPolicy>,
 ) -> Result<CheckedAnchor, AnchorFailure> {
     if anchor.object_format != ANCHOR_OBJECT_FORMAT_SHA1 {
         return Err(cannot(
@@ -619,7 +631,15 @@ pub fn check_git_anchor(
         ));
     }
     let parsed = parse_commit(commit)?;
-    // The egress backstop over the commit text is an extended check (spec §10).
+    if let Some(policy) = egress {
+        let payload_text = std::str::from_utf8(&parsed.signed_payload).unwrap_or_default();
+        if let Err(v) = policy.scan_text(ANCHOR_COMMIT_FILE, payload_text) {
+            return Err(refuse(
+                "forbidden_private_content",
+                format!("anchor commit text tripped the egress backstop ({})", v.detail),
+            ));
+        }
+    }
     let Some(armor) = parsed.signature_armor.as_deref() else {
         return Err(refuse("anchor_unsigned", "anchor commit carries no signature"));
     };
@@ -640,4 +660,309 @@ pub fn check_git_anchor(
         anchored_at: anchored_at(parsed.committer_epoch)?,
         committer_tz: parsed.committer_tz,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    fn armor(blob: &[u8]) -> String {
+        let b64 = STANDARD.encode(blob);
+        let mut out = String::from(SSH_SIG_BEGIN);
+        for chunk in b64.as_bytes().chunks(70) {
+            out.push('\n');
+            out.push_str(std::str::from_utf8(chunk).unwrap());
+        }
+        out.push('\n');
+        out.push_str(SSH_SIG_END);
+        out
+    }
+
+    fn sshsig_raw(public_key: &[u8; 32], sig: &[u8; 64], namespace: &str, reserved: &[u8]) -> String {
+        let mut sig_blob = Vec::new();
+        ssh_string(&mut sig_blob, SSH_ED25519.as_bytes());
+        ssh_string(&mut sig_blob, sig);
+        let mut blob = SSHSIG_MAGIC.to_vec();
+        blob.extend_from_slice(&1u32.to_be_bytes());
+        ssh_string(&mut blob, &ssh_ed25519_public_blob(public_key));
+        ssh_string(&mut blob, namespace.as_bytes());
+        ssh_string(&mut blob, reserved);
+        ssh_string(&mut blob, b"sha512");
+        ssh_string(&mut blob, &sig_blob);
+        armor(&blob)
+    }
+
+    fn sshsig(sk: &SigningKey, namespace: &str, msg: &[u8]) -> String {
+        let data = sshsig_signed_data(namespace, b"", "sha512", msg).unwrap();
+        let sig = sk.sign(&data).to_bytes();
+        sshsig_raw(&sk.verifying_key().to_bytes(), &sig, namespace, b"")
+    }
+
+    fn with_gpgsig(payload: &str, armor: &str) -> Vec<u8> {
+        let (head, msg) = payload.split_once("\n\n").unwrap();
+        format!("{head}\ngpgsig {}\n\n{msg}", armor.replace('\n', "\n ")).into_bytes()
+    }
+
+    fn anchor_payload(digest: &str) -> String {
+        format!(
+            "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor Evidence <evidence@example.invalid> \
+             1764504000 +0000\ncommitter Evidence <evidence@example.invalid> 1764504000 +0000\n\nAnchor\n\n\
+             {ANCHOR_TRAILER}: {digest}\n"
+        )
+    }
+
+    fn signed_commit(sk: &SigningKey, digest: &str) -> Vec<u8> {
+        let payload = format!(
+            "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor Evidence <evidence@example.invalid> \
+             1764504000 +0000\ncommitter Evidence <evidence@example.invalid> 1764504000 +0100\n\nAnchor\n\n\
+             {ANCHOR_TRAILER}: {digest}\n"
+        );
+        let sig = sshsig(sk, "git", payload.as_bytes());
+        let (head, msg) = payload.split_once("\n\n").unwrap();
+        let gpgsig = sig.replace('\n', "\n ");
+        format!("{head}\ngpgsig {gpgsig}\n\n{msg}").into_bytes()
+    }
+
+    fn anchor_for(commit: &[u8]) -> GitCommitAnchor {
+        GitCommitAnchor {
+            class: ANCHOR_CLASS_GIT_COMMIT_SSH.into(),
+            commit: git_commit_id_sha1(commit),
+            object_format: ANCHOR_OBJECT_FORMAT_SHA1.into(),
+            ref_name: "refs/heads/evidence".into(),
+        }
+    }
+
+    #[test]
+    fn a_signed_commit_naming_the_checkpoint_checks_and_reports_the_committer_time() {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let digest = "a".repeat(64);
+        let commit = signed_commit(&sk, &digest);
+        let checked = check_git_anchor(&anchor_for(&commit), &commit, &digest).unwrap();
+        assert_eq!(checked.signer_key, sk.verifying_key().to_bytes());
+        assert_eq!(checked.anchored_at, "2025-11-30T12:00:00+00:00");
+        assert_eq!(checked.committer_tz, "+0100");
+    }
+
+    #[test]
+    fn each_broken_binding_is_refused_or_cannot_verify() {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let digest = "a".repeat(64);
+        let commit = signed_commit(&sk, &digest);
+        let anchor = anchor_for(&commit);
+
+        let err = check_git_anchor(&anchor, &commit, &"b".repeat(64)).unwrap_err();
+        assert_eq!(err.reason(), "anchor_not_bound");
+
+        let mut wrong = anchor.clone();
+        wrong.commit = "0".repeat(40);
+        assert_eq!(
+            check_git_anchor(&wrong, &commit, &digest).unwrap_err().reason(),
+            "anchor_commit_mismatch"
+        );
+
+        let tampered =
+            String::from_utf8(commit.clone()).unwrap().replace("Anchor\n", "Anchos\n").into_bytes();
+        let err = check_git_anchor(&anchor_for(&tampered), &tampered, &digest).unwrap_err();
+        assert_eq!(err, refuse("anchor_signature_invalid", "anchor commit signature does not verify"));
+
+        let mut sha256 = anchor.clone();
+        sha256.object_format = "sha256".into();
+        let err = check_git_anchor(&sha256, &commit, &digest).unwrap_err();
+        assert!(matches!(err, AnchorFailure::CannotVerify("unsupported_anchor_object_format", _)));
+
+        let unsigned = format!(
+            "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor A <a@example.invalid> 1 +0000\ncommitter A \
+             <a@example.invalid> 1 +0000\n\n{ANCHOR_TRAILER}: {digest}\n"
+        )
+        .into_bytes();
+        assert_eq!(
+            check_git_anchor(&anchor_for(&unsigned), &unsigned, &digest).unwrap_err().reason(),
+            "anchor_unsigned"
+        );
+
+        let pgp = String::from_utf8(unsigned.clone())
+            .unwrap()
+            .replacen(
+                "\n\n",
+                "\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n abc\n -----END PGP SIGNATURE-----\n\n",
+                1,
+            )
+            .into_bytes();
+        let err = check_git_anchor(&anchor_for(&pgp), &pgp, &digest).unwrap_err();
+        assert!(matches!(err, AnchorFailure::CannotVerify("unsupported_anchor_signature", _)), "{err:?}");
+    }
+
+    #[test]
+    fn a_signature_in_another_namespace_is_refused() {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let msg = b"tree x\n";
+        let sig = parse_sshsig_armor(&sshsig(&sk, "file", msg)).unwrap();
+        assert_eq!(verify_sshsig(&sig, msg).unwrap_err().reason(), "anchor_signature_invalid");
+    }
+
+    #[test]
+    fn an_unknown_anchor_class_cannot_be_verified() {
+        let v = serde_json::json!({ "class": "rfc3161", "token": "00" });
+        assert!(matches!(
+            parse_manifest_anchor(&v),
+            Err(AnchorFailure::CannotVerify("unknown_anchor_class", _))
+        ));
+        let v = serde_json::json!({ "commit": "00" });
+        assert!(matches!(parse_manifest_anchor(&v), Err(AnchorFailure::Refuse("invalid_anchor", _))));
+    }
+
+    #[test]
+    fn pinned_keys_parse_from_openssh_lines_and_fingerprint_like_ssh_keygen() {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let pk = sk.verifying_key().to_bytes();
+        let line = format!("ssh-ed25519 {} evidence-anchor", STANDARD.encode(ssh_ed25519_public_blob(&pk)));
+        assert_eq!(parse_ssh_ed25519_public_key(&line).unwrap(), pk);
+        assert!(parse_ssh_ed25519_public_key("ssh-rsa AAAA").is_err());
+        assert!(ssh_fingerprint(&pk).starts_with("SHA256:"));
+    }
+
+    #[test]
+    fn an_identity_key_signature_is_refused_for_any_commit() {
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        let mut sig = [0u8; 64];
+        sig[0] = 1;
+        let armor = sshsig_raw(&identity, &sig, "git", b"");
+        let parsed = parse_sshsig_armor(&armor).unwrap();
+        for msg in [&b"any commit"[..], b"another commit"] {
+            let err = verify_sshsig(&parsed, msg).unwrap_err();
+            assert_eq!(err.reason(), "anchor_signature_invalid", "{err:?}");
+        }
+        let digest = "a".repeat(64);
+        let commit = with_gpgsig(&anchor_payload(&digest), &armor);
+        let err = check_git_anchor(&anchor_for(&commit), &commit, &digest).unwrap_err();
+        assert_eq!(err.reason(), "anchor_signature_invalid", "{err:?}");
+    }
+
+    #[test]
+    fn a_non_canonical_s_is_refused() {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let msg = b"tree x\n";
+        let data = sshsig_signed_data("git", b"", "sha512", msg).unwrap();
+        let mut sig = sk.sign(&data).to_bytes();
+        const L: [u8; 32] = [
+            0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+        ];
+        let mut carry = 0u16;
+        for i in 0..32 {
+            let v = sig[32 + i] as u16 + L[i] as u16 + carry;
+            sig[32 + i] = v as u8;
+            carry = v >> 8;
+        }
+        assert_eq!(carry, 0);
+        let honest = parse_sshsig_armor(&sshsig(&sk, "git", msg)).unwrap();
+        assert!(verify_sshsig(&honest, msg).is_ok());
+        let parsed =
+            parse_sshsig_armor(&sshsig_raw(&sk.verifying_key().to_bytes(), &sig, "git", b"")).unwrap();
+        assert_eq!(verify_sshsig(&parsed, msg).unwrap_err().reason(), "anchor_signature_invalid");
+    }
+
+    #[test]
+    fn two_gpgsig_headers_are_refused() {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let payload = anchor_payload(&"a".repeat(64));
+        let armor = sshsig(&sk, "git", payload.as_bytes());
+        let once = String::from_utf8(with_gpgsig(&payload, &armor)).unwrap();
+        let (head, msg) = once.split_once("\n\n").unwrap();
+        let twice = format!("{head}\ngpgsig {}\n\n{msg}", armor.replace('\n', "\n "));
+        let err = parse_commit(twice.as_bytes()).unwrap_err();
+        assert_eq!(err, refuse("invalid_anchor_commit", "anchor commit carries more than one gpgsig header"));
+    }
+
+    #[test]
+    fn other_signature_headers_cannot_verify_or_are_refused() {
+        let payload = anchor_payload(&"a".repeat(64));
+        let (head, msg) = payload.split_once("\n\n").unwrap();
+        let sha256 = format!("{head}\ngpgsig-sha256 x\n\n{msg}");
+        let err = parse_commit(sha256.as_bytes()).unwrap_err();
+        assert!(matches!(err, AnchorFailure::CannotVerify("unsupported_anchor_object_format", _)), "{err:?}");
+        let other = format!("{head}\ngpgsig-v2 x\n\n{msg}");
+        assert_eq!(parse_commit(other.as_bytes()).unwrap_err().reason(), "invalid_anchor_commit");
+    }
+
+    #[test]
+    fn the_trailer_counts_only_in_the_trailer_block() {
+        let d = "a".repeat(64);
+        assert_eq!(trailer_digest(&format!("Subject\n\n{ANCHOR_TRAILER}: {d}\n")).unwrap(), d);
+        assert_eq!(
+            trailer_digest(&format!("Subject\n\nBody\n\nOther: x\n{ANCHOR_TRAILER}: {d}\n\n")).unwrap(),
+            d
+        );
+        for bad in [
+            format!("Subject\n\n{ANCHOR_TRAILER}: {d}\n\nlater paragraph\n"),
+            format!("Subject\n\nquoted {ANCHOR_TRAILER}: {d}\n"),
+            format!("Subject\n\n{ANCHOR_TRAILER}: {d}\n\n{ANCHOR_TRAILER}: {d}\n"),
+            format!("Subject\n\n{ANCHOR_TRAILER}: {}\n", d.to_ascii_uppercase()),
+            format!("Subject\n\n{ANCHOR_TRAILER}: {d}\r\n"),
+        ] {
+            assert_eq!(trailer_digest(&bad).unwrap_err().reason(), "anchor_not_bound", "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_trailer_block_follows_git_interpret_trailers() {
+        let d = "a".repeat(64);
+        let t = format!("{ANCHOR_TRAILER}: {d}");
+        for good in [
+            format!("Subject\n\n{t}\n"),
+            format!("Subject\n\n{t}\n---"),
+            format!("Subject\n\nBody\n\n{t}\n--- \nmore text\n"),
+            format!("\n\n{t}\n"),
+            format!("Subject\n\n---x\n\n{t}\n"),
+        ] {
+            assert_eq!(trailer_digest(&good).unwrap(), d, "{good:?}");
+        }
+        for bad in [
+            format!("Revert \"x\"\n\nThis reverts a commit whose message quoted:\n{t}\n"),
+            format!("Subject\n\n{t}\nnot a trailer\n"),
+            format!("{t}\n"),
+            format!("Subject\n{t}\n"),
+            format!("Subject\n\nBody\n---\n\n{t}\n"),
+            format!("Subject\n\n{t}\n  continued\n"),
+            format!("Subject\n\nNot A Token: x\n{t}\n"),
+        ] {
+            assert_eq!(trailer_digest(&bad).unwrap_err().reason(), "anchor_not_bound", "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_non_empty_reserved_field_is_refused() {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let msg = b"tree x\n";
+        let data = sshsig_signed_data("git", b"junk", "sha512", msg).unwrap();
+        let sig = sk.sign(&data).to_bytes();
+        let err = parse_sshsig_armor(&sshsig_raw(&sk.verifying_key().to_bytes(), &sig, "git", b"junk"))
+            .unwrap_err();
+        assert_eq!(err, refuse("invalid_anchor_signature", "SSHSIG reserved field is not empty"));
+    }
+
+    #[test]
+    fn non_canonical_armor_is_refused() {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let armor = sshsig(&sk, "git", b"tree x\n");
+        assert!(parse_sshsig_armor(&armor).is_ok());
+        let mut lines: Vec<String> = armor.split('\n').map(String::from).collect();
+        lines[1].push(' ');
+        assert_eq!(parse_sshsig_armor(&lines.join("\n")).unwrap_err().reason(), "invalid_anchor_signature");
+        let rewrapped = armor.replacen('\n', "", 2).replacen(SSH_SIG_BEGIN, &format!("{SSH_SIG_BEGIN}\n"), 1);
+        assert_eq!(parse_sshsig_armor(&rewrapped).unwrap_err().reason(), "invalid_anchor_signature");
+    }
+
+    #[test]
+    fn a_signed_or_negative_committer_time_is_refused() {
+        for t in ["+1764504000", "-1", ""] {
+            let c = format!(
+                "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor A <a@example.invalid> 1 +0000\n\
+                 committer A <a@example.invalid> {t} +0000\n\nm\n"
+            );
+            assert_eq!(parse_commit(c.as_bytes()).unwrap_err().reason(), "invalid_anchor_commit", "{t:?}");
+        }
+    }
 }

@@ -5312,6 +5312,7 @@ dependencies = [
  "tokio",
  "tracing",
  "ua-core",
+ "ua-verify",
  "ulid",
  "unicode-normalization",
  "uuid",

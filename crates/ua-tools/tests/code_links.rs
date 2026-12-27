@@ -5,7 +5,7 @@
 //! Without the parser every file is linked whole, so these need `code-intel`.
 #![cfg(feature = "code-intel")]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -17,6 +17,8 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use serde_json::{Value, json};
 use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, Profile, UaError, identity::Transport};
+use ua_graph::code_links::MAX_FILES_PER_MERGE;
+use ua_store::code_links::{MergeState, merge_records};
 use ua_tools::families::code_links::{Retry, record_pending};
 use ua_tools::{Hub, Registry, builtin_registry};
 
@@ -76,6 +78,8 @@ impl Repo {
 struct Mock {
     /// Answers by path and query below `/repos/example/repo/`.
     answers: BTreeMap<String, Value>,
+    /// Requests received below `/repos/example/repo/`, in arrival order.
+    seen: Vec<String>,
     broken: bool,
 }
 
@@ -83,7 +87,10 @@ type Shared = Arc<Mutex<Mock>>;
 
 async fn serve_mock(State(m): State<Shared>, req: Request) -> Response {
     let pq = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
-    let m = m.lock().unwrap();
+    let mut m = m.lock().unwrap();
+    if let Some(k) = pq.strip_prefix("/repos/example/repo/") {
+        m.seen.push(k.to_string());
+    }
     if m.broken {
         return StatusCode::BAD_GATEWAY.into_response();
     }
@@ -478,7 +485,390 @@ async fn a_merge_no_local_repository_holds_is_read_from_the_forge() {
     assert!(told(&got)[0].1[0].ends_with("change:modified:symbol"), "{got}");
 }
 
+/// The forge's record of `sha`, a commit of `repo`.
+fn forge_commit(repo: &Repo, sha: &str) -> Value {
+    let of = |f: &str| repo.git(&["show", "-s", &format!("--format={f}"), sha]);
+    let parents: Vec<Value> = of("%P").split_whitespace().map(|p| json!({ "sha": p })).collect();
+    json!({ "sha": sha, "parents": parents, "commit": {
+        "author": { "name": of("%an"), "email": of("%ae"), "date": of("%aI") },
+        "committer": { "date": of("%cI") },
+        "message": of("%B"),
+    } })
+}
+
+/// A pull request of two commits landed by rebase: both are its change,
+/// whether the files come from a local repository or the forge.
+#[tokio::test]
+async fn a_rebased_pull_request_is_linked_from_its_first_commit() {
+    for local in [true, false] {
+        let h = H::new().await;
+        let base = h.repo.commit(&[("src/a.rs", Some("pub fn a() -> u32 {\n    1\n}\n"))]);
+        h.repo.git(&["checkout", "-q", "-b", "feature"]);
+        let (a2, b1) = ("pub fn a() -> u32 {\n    2\n}\n", "pub fn b() {}\n");
+        let own = [h.repo.commit(&[("src/a.rs", Some(a2))]), h.repo.commit(&[("src/b.rs", Some(b1))])];
+        h.repo.git(&["checkout", "-q", "main"]);
+        let onto = h.repo.commit(&[("src/other.rs", Some("pub fn other() {}\n"))]);
+        h.repo.git(&["cherry-pick", &own[0], &own[1]]);
+        let (last, first) = (h.repo.git(&["rev-parse", "HEAD"]), h.repo.git(&["rev-parse", "HEAD~1"]));
+        {
+            let mut m = h.mock.lock().unwrap();
+            let commits = |all: &[&String]| all.iter().map(|s| forge_commit(&h.repo, s)).collect::<Value>();
+            m.answers.insert("pulls/1/commits?per_page=100&page=1".into(), commits(&[&own[0], &own[1]]));
+            m.answers.insert(
+                format!("commits?sha={last}&per_page=100&page=1"),
+                commits(&[&last, &first, &onto, &base]),
+            );
+            if !local {
+                let mut head = forge_commit(&h.repo, &last);
+                head["files"] = json!([{ "filename": "src/b.rs", "status": "added" }]);
+                m.answers.insert(format!("commits/{last}?per_page=100&page=1"), head);
+                m.answers.insert(
+                    format!("compare/{onto}...{last}?per_page=1"),
+                    json!({ "files": [{ "filename": "src/a.rs", "status": "modified" },
+                                      { "filename": "src/b.rs", "status": "added" }] }),
+                );
+                for (path, at) in [("src/a.rs", &onto), ("src/a.rs", &last), ("src/b.rs", &last)] {
+                    let text = h.repo.git(&["show", &format!("{at}:{path}")]);
+                    m.answers.insert(
+                        format!("contents/{path}?ref={at}"),
+                        json!({ "type": "file", "encoding": "base64", "size": text.len(),
+                                "content": base64::engine::general_purpose::STANDARD.encode(text) }),
+                    );
+                }
+            }
+        }
+        if !local {
+            std::fs::rename(&h.repo.0, h.dir.path().join("elsewhere")).unwrap();
+        }
+        let t = h.task(DEFAULT_ORG, "rebased").await;
+        let got = h.record(DEFAULT_ORG, t, &last).await;
+        assert_eq!(got["outcome"], "recorded", "local {local}: {got}");
+        for (symbol, change) in [("a", "modified"), ("b", "added")] {
+            let got = h.history(&agent(DEFAULT_ORG), json!({ "symbol": symbol })).await;
+            assert_eq!(got["total"], 1, "local {local}: {got}");
+            assert_eq!(got["changes"][0]["code"][0]["change"], change, "local {local}: {got}");
+            assert_eq!(got["changes"][0]["commit"], json!(last));
+        }
+        // What was on the branch before is not the pull request's.
+        assert_eq!(h.history(&agent(DEFAULT_ORG), json!({ "symbol": "other" })).await["total"], 0);
+    }
+}
+
+/// While the forge fails, a merge waits to learn whether it was rebased; the
+/// last attempt reads the last commit alone.
+#[tokio::test]
+async fn a_failing_forge_delays_a_local_merge_but_never_loses_it() {
+    let h = H::new().await;
+    h.repo.commit(&[("src/lib.rs", Some(BEFORE))]);
+    let merge = h.repo.commit(&[("src/lib.rs", Some(AFTER))]);
+    let t = h.task(DEFAULT_ORG, "waits").await;
+    h.mock.lock().unwrap().broken = true;
+    assert_eq!(h.record(DEFAULT_ORG, t, &merge).await["reason"], "forge_error");
+    for want in ["skipped", "recorded"] {
+        let out = record_pending(&h.hub, DEFAULT_ORG, None).await.unwrap();
+        assert_eq!(out["merges"][0]["outcome"], want, "{out}");
+    }
+}
+
+fn forge_file_blob(text: &str) -> Value {
+    json!({
+        "type": "file",
+        "encoding": "base64",
+        "size": text.len(),
+        "content": base64::engine::general_purpose::STANDARD.encode(text),
+    })
+}
+
+fn forge_commit_page(merge: &str, parent: &str, files: Vec<Value>) -> Value {
+    json!({
+        "sha": merge,
+        "parents": [{ "sha": parent }],
+        "commit": { "committer": { "date": "2026-02-02T00:00:00Z" } },
+        "files": files,
+    })
+}
+
+#[tokio::test]
+async fn a_two_page_forge_commit_records_every_file_once() {
+    let h = H::new().await;
+    let t = h.task(DEFAULT_ORG, "two-page forge merge").await;
+    let (merge, parent) = ("1".repeat(40), "2".repeat(40));
+
+    let mut expected_paths = BTreeSet::new();
+    let mut page1_files = Vec::with_capacity(100);
+    page1_files.push(json!({ "filename": "src/page1.rs", "status": "modified" }));
+    expected_paths.insert("src/page1.rs".to_string());
+    for i in 1..100 {
+        let path = format!("docs/p1_{i:03}.txt");
+        page1_files.push(json!({ "filename": path, "status": "added" }));
+        expected_paths.insert(path);
+    }
+    assert_eq!(page1_files.len(), 100);
+
+    let mut page2_files = Vec::with_capacity(25);
+    page2_files.push(json!({ "filename": "src/page2.rs", "status": "added" }));
+    expected_paths.insert("src/page2.rs".to_string());
+    for i in 1..25 {
+        let path = format!("docs/p2_{i:03}.txt");
+        page2_files.push(json!({ "filename": path, "status": "added" }));
+        expected_paths.insert(path);
+    }
+    assert_eq!(page2_files.len(), 25);
+    assert_eq!(expected_paths.len(), 125);
+
+    let page2_rs = "pub fn from_page_two() -> u32 {\n    2\n}\n";
+    {
+        let mut m = h.mock.lock().unwrap();
+        m.answers.insert(
+            format!("commits/{merge}?per_page=100&page=1"),
+            forge_commit_page(&merge, &parent, page1_files),
+        );
+        m.answers.insert(
+            format!("commits/{merge}?per_page=100&page=2"),
+            forge_commit_page(&merge, &parent, page2_files),
+        );
+        m.answers.insert(format!("contents/src/page1.rs?ref={parent}"), forge_file_blob(BEFORE));
+        m.answers.insert(format!("contents/src/page1.rs?ref={merge}"), forge_file_blob(AFTER));
+        m.answers.insert(format!("contents/src/page2.rs?ref={merge}"), forge_file_blob(page2_rs));
+    }
+
+    let recorded = h.record(DEFAULT_ORG, t, &merge).await;
+    assert_eq!((&recorded["outcome"], &recorded["links"]), (&json!("recorded"), &json!(125)), "{recorded}");
+    assert_eq!(h.links(DEFAULT_ORG), 125);
+
+    // Page 1 and page 2 were both fetched once; page 3 was never requested;
+    // added page-2 code fetched only the merge ref (never parent).
+    let seen = h.mock.lock().unwrap().seen.clone();
+    let p1_req = format!("commits/{merge}?per_page=100&page=1");
+    let p2_req = format!("commits/{merge}?per_page=100&page=2");
+    assert_eq!(seen.iter().filter(|r| r.as_str() == p1_req).count(), 1, "{seen:?}");
+    assert_eq!(seen.iter().filter(|r| r.as_str() == p2_req).count(), 1, "{seen:?}");
+    assert!(!seen.iter().any(|r| r.contains("page=3")), "unexpected page 3 request: {seen:?}");
+    assert!(seen.contains(&format!("contents/src/page1.rs?ref={parent}")), "{seen:?}");
+    assert!(seen.contains(&format!("contents/src/page1.rs?ref={merge}")), "{seen:?}");
+    assert!(seen.contains(&format!("contents/src/page2.rs?ref={merge}")), "{seen:?}");
+    assert!(!seen.contains(&format!("contents/src/page2.rs?ref={parent}")), "{seen:?}");
+
+    // Every file across both pages was recorded exactly once: zero duplicates, zero drops.
+    let scope = format!("commit:{merge}");
+    let recorded_paths: Vec<String> = h
+        .hub
+        .db()
+        .read(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT json_extract(n.meta_json, '$.path')
+                 FROM graph_edges e
+                 JOIN graph_nodes n ON n.id = e.dst_id
+                 WHERE e.org_id = 'default'
+                   AND e.kind = 'changes'
+                   AND e.assertion_scope = ?1
+                   AND e.valid_to IS NULL",
+            )?;
+            let rows = stmt.query_map([scope], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(recorded_paths.len(), 125);
+    let unique_paths: BTreeSet<String> = recorded_paths.into_iter().collect();
+    assert_eq!(unique_paths.len(), 125);
+    assert_eq!(unique_paths, expected_paths);
+
+    // Ledger fold and recorded event metadata match the two-page merge.
+    let recs = h.hub.db().read(|c| merge_records(c, DEFAULT_ORG, Some(t))).unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].state, MergeState::Recorded);
+    assert_eq!((recs[0].symbols, recs[0].whole_file), (125, 123));
+
+    // Symbol and file history work for files from both page 1 and page 2.
+    let who = agent(DEFAULT_ORG);
+    let p1_sym = h.history(&who, json!({ "symbol": "change", "path": "src/page1.rs" })).await;
+    assert_eq!(p1_sym["changes"][0]["evidence"], "forge", "{p1_sym}");
+    assert!(told(&p1_sym)[0].1[0].ends_with("change:modified:symbol"), "{p1_sym}");
+
+    let p2_sym = h.history(&who, json!({ "symbol": "from_page_two", "path": "src/page2.rs" })).await;
+    assert_eq!(p2_sym["changes"][0]["evidence"], "forge", "{p2_sym}");
+    assert!(told(&p2_sym)[0].1[0].ends_with("from_page_two:added:symbol"), "{p2_sym}");
+
+    let p1_tail = h.history(&who, json!({ "path": "docs/p1_099.txt" })).await;
+    assert_eq!(p1_tail["changes"][0]["evidence"], "forge", "{p1_tail}");
+    assert_eq!(told(&p1_tail)[0].1, ["-:added:file"], "{p1_tail}");
+
+    let p2_tail = h.history(&who, json!({ "path": "docs/p2_024.txt" })).await;
+    assert_eq!(p2_tail["changes"][0]["evidence"], "forge", "{p2_tail}");
+    assert_eq!(told(&p2_tail)[0].1, ["-:added:file"], "{p2_tail}");
+
+    // Re-queueing the recorded merge writes nothing new.
+    h.queue(DEFAULT_ORG, t, &merge);
+    record_pending(&h.hub, DEFAULT_ORG, None).await.unwrap();
+    assert_eq!(h.links(DEFAULT_ORG), 125);
+}
+
+#[tokio::test]
+async fn a_forge_commit_over_the_file_limit_is_skipped_as_merge_too_large() {
+    let h = H::new().await;
+    let t = h.task(DEFAULT_ORG, "oversized forge merge").await;
+    let (merge_501, parent) = ("3".repeat(40), "4".repeat(40));
+
+    // Exact overflow: 5 full pages (500 files) + 1 file on page 6 = MAX_FILES_PER_MERGE + 1.
+    let full_pages = MAX_FILES_PER_MERGE / 100;
+    assert_eq!(full_pages * 100, MAX_FILES_PER_MERGE);
+    {
+        let mut m = h.mock.lock().unwrap();
+        for page in 1..=full_pages {
+            let files: Vec<Value> = (0..100)
+                .map(|i| {
+                    let filename = if page == 1 && i == 0 {
+                        "src/first.rs".to_string()
+                    } else {
+                        format!("docs/p{page}_{i:03}.txt")
+                    };
+                    json!({ "filename": filename, "status": "added" })
+                })
+                .collect();
+            m.answers.insert(
+                format!("commits/{merge_501}?per_page=100&page={page}"),
+                forge_commit_page(&merge_501, &parent, files),
+            );
+        }
+        m.answers.insert(
+            format!("commits/{merge_501}?per_page=100&page={}", full_pages + 1),
+            forge_commit_page(
+                &merge_501,
+                &parent,
+                vec![json!({ "filename": "docs/overflow.txt", "status": "added" })],
+            ),
+        );
+        m.answers
+            .insert(format!("contents/src/first.rs?ref={merge_501}"), forge_file_blob("pub fn first() {}\n"));
+    }
+
+    let skipped = h.record(DEFAULT_ORG, t, &merge_501).await;
+    assert_eq!(
+        (&skipped["outcome"], &skipped["reason"]),
+        (&json!("skipped"), &json!("merge_too_large")),
+        "{skipped}"
+    );
+
+    // The pull request's commits were asked for once (was it rebased?), pages
+    // 1..=6 were read, and no file contents were fetched.
+    const PULL_COMMITS: &str = "pulls/1/commits?per_page=100&page=1";
+    let seen = h.mock.lock().unwrap().seen.clone();
+    let expected_pages: Vec<String> = std::iter::once(PULL_COMMITS.to_string())
+        .chain((1..=full_pages + 1).map(|p| format!("commits/{merge_501}?per_page=100&page={p}")))
+        .collect();
+    assert_eq!(seen, expected_pages, "expected only commit listings: {seen:?}");
+
+    // Zero partial links, zero code_symbol nodes, zero changes_recorded events.
+    assert_eq!(h.links(DEFAULT_ORG), 0);
+    assert_eq!(h.count("SELECT count(*) FROM graph_nodes WHERE kind = 'code_symbol'"), 0);
+    assert_eq!(h.count("SELECT count(*) FROM event_log WHERE channel = 'agent.code.changes_recorded'"), 0);
+    assert_eq!(h.count("SELECT count(*) FROM event_log WHERE channel = 'agent.code.changes_skipped'"), 1);
+
+    let recs = h.hub.db().read(|c| merge_records(c, DEFAULT_ORG, Some(t))).unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].state, MergeState::Skipped);
+    assert_eq!(recs[0].reason.as_deref(), Some("merge_too_large"));
+    assert_eq!((recs[0].attempts, recs[0].symbols), (1, 0));
+
+    // A permanent skip is not retried automatically.
+    let again = record_pending(&h.hub, DEFAULT_ORG, None).await.unwrap();
+    assert_eq!(again["merges"], json!([]));
+
+    // Early stop: when page 6 is also a full 100-file page and page 7 exists,
+    // pagination stops at page 6 without requesting page 7 or any file contents.
+    let merge_700 = "5".repeat(40);
+    {
+        let mut m = h.mock.lock().unwrap();
+        m.seen.clear();
+        for page in 1..=(full_pages + 2) {
+            let files: Vec<Value> = (0..100)
+                .map(|i| json!({ "filename": format!("docs/big_p{page}_{i:03}.txt"), "status": "added" }))
+                .collect();
+            m.answers.insert(
+                format!("commits/{merge_700}?per_page=100&page={page}"),
+                forge_commit_page(&merge_700, &parent, files),
+            );
+        }
+    }
+
+    let skipped_big = h.record(DEFAULT_ORG, t, &merge_700).await;
+    assert_eq!(
+        (&skipped_big["outcome"], &skipped_big["reason"]),
+        (&json!("skipped"), &json!("merge_too_large")),
+        "{skipped_big}"
+    );
+    let seen_big = h.mock.lock().unwrap().seen.clone();
+    let expected_big: Vec<String> = std::iter::once(PULL_COMMITS.to_string())
+        .chain((1..=full_pages + 1).map(|p| format!("commits/{merge_700}?per_page=100&page={p}")))
+        .collect();
+    assert_eq!(seen_big, expected_big, "should stop at page 6 and never fetch page 7: {seen_big:?}");
+    assert_eq!(h.links(DEFAULT_ORG), 0);
+    assert_eq!(h.count("SELECT count(*) FROM graph_nodes WHERE kind = 'code_symbol'"), 0);
+    assert_eq!(h.count("SELECT count(*) FROM event_log WHERE channel = 'agent.code.changes_recorded'"), 0);
+
+    let doctor = h.ok(&human(), "system_doctor", json!({})).await.to_string();
+    assert!(doctor.contains("merge_too_large 2"), "{doctor}");
+}
+
 // --- reading ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn vault_notes_that_name_the_code_are_listed_for_those_who_may_read_them() {
+    let h = H::with(|cfg| cfg.vault_path = Some(cfg.workspace.clone().unwrap().join("../vault"))).await;
+    let vault = h.dir.path().join("vault");
+    for (path, text) in [
+        ("Wiki/Design.md", "# Design\n\n`Change()` in src/lib.rs counts.\n"),
+        ("Wiki/Loose.md", "Call `change()` less.\n"),
+        ("Wiki/Prose.md", "A change of plan, and `change` alone is a word.\n"),
+        ("Inbox/Captured.md", "Do `change()` now.\n"),
+        (".hidden/Secret.md", "`change()`\n"),
+    ] {
+        let at = vault.join(path);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, text).unwrap();
+    }
+    h.repo.commit(&[("src/lib.rs", Some(BEFORE))]);
+    let merge = h.repo.commit(&[("src/lib.rs", Some(AFTER))]);
+    let t = h.task(DEFAULT_ORG, "noted").await;
+    h.record(DEFAULT_ORG, t, &merge).await;
+
+    let ask = json!({ "symbol": "change" });
+    let got = h.history(&human(), ask.clone()).await;
+    let notes = &got["vault_notes"];
+    let found: Vec<(&str, &str, i64)> = notes["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| (n["path"].as_str().unwrap(), n["match"].as_str().unwrap(), n["line_no"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("Wiki/Design.md", "named", 3),
+            ("Inbox/Captured.md", "candidate", 1),
+            ("Wiki/Loose.md", "candidate", 1)
+        ],
+        "{got}"
+    );
+    assert_eq!((&notes["total"], &notes["truncated"]), (&json!(3), &json!(false)));
+    assert_eq!(notes["items"][1]["trust"]["level"], "untrusted");
+
+    let one = h.history(&human(), json!({ "symbol": "change", "limit": 1 })).await;
+    assert_eq!((&one["vault_notes"]["total"], &one["vault_notes"]["truncated"]), (&json!(3), &json!(true)));
+    // A page is found by the path it names, too.
+    std::fs::write(vault.join("Wiki/File.md"), "See `src/lib.rs`.\n").unwrap();
+    let file = h.history(&human(), json!({ "path": "src/lib.rs" })).await;
+    assert_eq!(file["vault_notes"]["items"][0]["path"], "Wiki/File.md", "{file}");
+
+    // The vault is the default organization's.
+    let theirs = h.history(&agent(ORG_B), ask.clone()).await;
+    assert!(theirs.get("vault_notes").is_none(), "{theirs}");
+    // A vault that is gone does not take the history with it.
+    std::fs::remove_dir_all(&vault).unwrap();
+    let gone = h.history(&human(), ask).await;
+    assert_eq!(gone["total"], 1);
+    assert!(gone["vault_notes"]["unavailable"].is_string(), "{gone}");
+}
 
 #[tokio::test]
 async fn two_organizations_on_one_repository_see_only_their_own_links() {

@@ -29,11 +29,12 @@
 
 use std::collections::BTreeMap;
 
-use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Map, Number, Value};
+use serde::{Deserialize, Serialize, de};
+use serde_json::Value;
 use ua_core::{UaError, UaResult};
 use unicode_normalization::UnicodeNormalization;
+
+pub use ua_verify::canonical::{parse_strict_json, parse_strict_json_bytes};
 
 use super::export_schema::{envelope_is_typed, schema_stub_class};
 use crate::evidence::CheckpointClass;
@@ -300,88 +301,6 @@ impl EgressFilter {
 
     pub fn into_report(self) -> WithheldReport {
         self.withheld
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Strict JSON
-// ---------------------------------------------------------------------------
-
-/// Parse `text` as strict JSON: one value, no trailing text, no duplicate
-/// object keys, no `NaN`/`Infinity`, nesting within `serde_json`'s 128-level
-/// limit. Shared by exporter and verifier; anything it refuses is never
-/// reported as clean.
-pub fn parse_strict_json(text: &str) -> Result<Value, String> {
-    let mut de = serde_json::Deserializer::from_str(text);
-    let v = StrictSeed.deserialize(&mut de).map_err(|e| e.to_string())?;
-    de.end().map_err(|e| e.to_string())?;
-    Ok(v)
-}
-
-/// Parse `bytes` as strict JSON (UTF-8 required).
-pub fn parse_strict_json_bytes(bytes: &[u8]) -> Result<Value, String> {
-    let text = std::str::from_utf8(bytes).map_err(|e| format!("not valid UTF-8: {e}"))?;
-    parse_strict_json(text)
-}
-
-struct StrictSeed;
-
-impl<'de> DeserializeSeed<'de> for StrictSeed {
-    type Value = Value;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
-        d.deserialize_any(StrictVisitor)
-    }
-}
-
-struct StrictVisitor;
-
-impl<'de> Visitor<'de> for StrictVisitor {
-    type Value = Value;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("strict JSON")
-    }
-    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
-        Ok(Value::Bool(v))
-    }
-    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
-        Ok(Value::Number(v.into()))
-    }
-    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
-        Ok(Value::Number(v.into()))
-    }
-    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
-        Number::from_f64(v).map(Value::Number).ok_or_else(|| E::custom("non-finite number"))
-    }
-    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
-        Ok(Value::String(v.to_string()))
-    }
-    fn visit_string<E>(self, v: String) -> Result<Value, E> {
-        Ok(Value::String(v))
-    }
-    fn visit_unit<E>(self) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-    fn visit_none<E>(self) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        let mut out = Vec::new();
-        while let Some(v) = seq.next_element_seed(StrictSeed)? {
-            out.push(v);
-        }
-        Ok(Value::Array(out))
-    }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        let mut out = Map::new();
-        while let Some(k) = map.next_key::<String>()? {
-            if out.contains_key(&k) {
-                return Err(de::Error::custom(format!("duplicate key {k:?}")));
-            }
-            let v = map.next_value_seed(StrictSeed)?;
-            out.insert(k, v);
-        }
-        Ok(Value::Object(out))
     }
 }
 

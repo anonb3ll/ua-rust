@@ -10170,15 +10170,27 @@ const MAIN_PATH_REFUSALS: &[(&str, &str, usize, Parity)] = &[
         Parity::Exempt("manifest.json is not a regular file or does not parse, so no field is known"),
     ),
     (
-        MAIN_PATH,
-        "via collect_relative_files_safe",
+        "walk",
+        "bundle_too_large",
+        2,
+        Parity::Exempt("the bundle walk depth and entry caps run before any field is known"),
+    ),
+    (
+        "walk",
+        "invalid_file_type",
+        2,
+        Parity::Exempt("the bundle walk refuses non-regular entries before any field is known"),
+    ),
+    (
+        "walk",
+        "symlink_not_allowed",
         1,
-        Parity::Exempt("the bundle walk (symlinks, non-regular files, size), before any field is known"),
+        Parity::Exempt("the bundle walk refuses symlinks before any field is known"),
     ),
     (
         MAIN_PATH,
         "via parse_manifest_anchor",
-        1,
+        2,
         Parity::Exempt(
             "the anchor's own fields: an unknown anchor class replaces them, and the gate behind an unknown format never reads them",
         ),
@@ -10192,18 +10204,18 @@ const MAIN_PATH_REFUSALS: &[(&str, &str, usize, Parity)] = &[
     // A required file, and `anchor/commit` when the manifest names an anchor.
     (MAIN_PATH, "missing_required_file", 2, Parity::Row),
     (
-        MAIN_PATH,
-        "via check_git_anchor",
+        "check_anchor",
+        "via check_git_anchor_with_egress",
         1,
         Parity::Exempt("a check of a known anchor class, which an unknown field replaces"),
     ),
     (
-        MAIN_PATH,
+        "check_anchor",
         "anchor_key_mismatch",
         1,
         Parity::Exempt("a check of a known anchor class, which an unknown field replaces"),
     ),
-    ("unknown_field_gate", "missing_required_file", 1, Parity::Row),
+    ("format_independent_gate", "missing_required_file", 1, Parity::Row),
     ("invalid_checkpoint", "invalid_checkpoint", 1, Parity::Row),
     (
         "check_manifest_digest",
@@ -10214,39 +10226,39 @@ const MAIN_PATH_REFUSALS: &[(&str, &str, usize, Parity)] = &[
         ),
     ),
     ("check_manifest_digest", "manifest_digest_mismatch", 1, Parity::Row),
-    ("check_manifest_paths", "invalid_manifest_path", 1, Parity::Row),
+    ("check_paths", "invalid_manifest_path", 1, Parity::Row),
     (
-        "read_listed_files",
+        "read_listed",
         "symlink_not_allowed",
         1,
         Parity::Exempt("the bundle walk refuses every symlink first; this branch catches only a race"),
     ),
     (
-        "read_listed_files",
+        "read_listed",
         "file_too_large",
         1,
         Parity::Exempt(
             "needs a size cap the parity rows do not set; the gate reads the listed files through this same helper",
         ),
     ),
-    ("read_listed_files", "invalid_file_type", 1, Parity::Row),
-    ("read_listed_files", "missing_file", 1, Parity::Row),
-    ("read_listed_files", "file_digest_mismatch", 1, Parity::Row),
+    ("read_listed", "invalid_file_type", 1, Parity::Row),
+    ("read_listed", "missing_file", 1, Parity::Row),
+    ("read_listed", "file_digest_mismatch", 1, Parity::Row),
     ("check_checkpoint", "invalid_checkpoint_fields", 1, Parity::Row),
     ("check_checkpoint", "manifest_checkpoint_mismatch", 1, Parity::Row),
     ("check_checkpoint", "checkpoint_digest_mismatch", 1, Parity::Row),
     // Not UTF-8, unreadable, a bad encoding, and a signature that does not verify.
-    ("check_signatures", "invalid_manifest_signature", 4, Parity::Row),
+    ("signatures", "invalid_manifest_signature", 4, Parity::Row),
     (
-        "check_signatures",
+        "signatures",
         "symlink_not_allowed",
         1,
         Parity::Exempt("the bundle walk refuses every symlink first; this branch catches only a race"),
     ),
-    ("check_signatures", "file_too_large", 1, Parity::Row),
-    ("check_signatures", "key_mismatch", 1, Parity::Row),
+    ("signatures", "file_too_large", 1, Parity::Row),
+    ("signatures", "key_mismatch", 1, Parity::Row),
     // A bad encoding, and a signature that does not verify.
-    ("check_signatures", "invalid_checkpoint_signature", 2, Parity::Row),
+    ("signatures", "invalid_checkpoint_signature", 2, Parity::Row),
     ("check_pins_against_checkpoint", "shortened_range", 2, Parity::Row),
     ("check_pins_against_checkpoint", "pinned_checkpoint_mismatch", 1, Parity::Row),
     ("check_pins_against_checkpoint", "pinned_org_mismatch", 1, Parity::Row),
@@ -10254,38 +10266,23 @@ const MAIN_PATH_REFUSALS: &[(&str, &str, usize, Parity)] = &[
     ("check_pins_against_checkpoint", "org_chain_hash_mismatch", 1, Parity::Row),
 ];
 
-/// The refusals `verify_bundle_dir_with_limits` gives inline after
-/// [`ROWS_MARKER`], with their counts. Each reads the ledger rows (or a file
-/// in the format's own schema), so an unknown `format` or `artifact_content`
-/// gives exit 2 there by design and the `rows`/`receipt` parity rows stand
-/// for them. A check added after the marker changes this list, so it is
-/// seen: if it does not read the rows, it belongs before the marker with a
-/// parity row.
+/// The refusals `Run::go` gives inline after [`ROWS_MARKER`], with their
+/// counts. Each reads the ledger rows (or a file in the format's own schema),
+/// so an unknown `format` or `artifact_content` gives exit 2 there by design
+/// and the `rows`/`receipt` parity rows stand for them. A check added after
+/// the marker changes this list, so it is seen: if it does not read the rows,
+/// it belongs before the marker with a parity row.
 const ROWS_REGION_REFUSALS: &[(&str, usize)] = &[
-    ("count_mismatch", 7),
-    ("forbidden_private_content", 2),
-    ("hash_v_downgrade", 1),
+    ("count_mismatch", 2),
     ("invalid_artifacts_index", 1),
-    ("invalid_bundle_json", 2),
-    ("invalid_computation_definitions", 1),
+    ("invalid_computation_definitions", 2),
     ("invalid_event_json", 1),
     ("invalid_evidence_rows", 1),
-    ("invalid_org_id", 1),
     ("invalid_policy_revisions", 1),
-    ("invalid_receipt_filename", 2),
-    ("invalid_receipt_json", 1),
-    ("invalid_redacted_event", 3),
     ("invalid_withheld", 1),
     ("manifest_window_mismatch", 1),
     ("policy_revision_unbound", 1),
-    ("receipt_id_filename_mismatch", 1),
-    ("row_hash_mismatch", 1),
-    ("unhashed_row_after_hashed", 1),
-    ("unsupported_hash_v", 1),
-    // `unlisted_payload_in_clear` or `forbidden_private_content`, by the
-    // class a row's content scan finds.
-    ("var reason", 1),
-    ("withheld_count_mismatch", 3),
+    ("withheld_count_mismatch", 1),
 ];
 
 /// The functions the main path calls once it reads the rows (and does not
@@ -10293,20 +10290,26 @@ const ROWS_REGION_REFUSALS: &[(&str, usize)] = &[
 /// new helper there is seen here, with the same rule as
 /// [`ROWS_REGION_REFUSALS`].
 const ROW_CHECKS: &[&str] = &[
+    "check_egress",
+    "check_hub_chain",
+    "check_org_chain",
+    "check_receipts",
+    "check_rows",
+    "count",
+    "load_receipts",
     "policy_ledger_bindings",
     "refuse_receipt",
     "refuse_trace",
     "verify_artifact_traces",
     "verify_computations",
     "verify_evidence_rows",
-    "verify_hub_chain",
-    "verify_org_chain",
+    "verify_org_chain_extended",
     "verify_policy_revisions",
-    "verify_receipts_and_cross_links",
+    "verify_receipts_and_cross_links_extended",
 ];
 
 /// The main path's function and the comment where it starts reading the rows.
-const MAIN_PATH: &str = "verify_bundle_dir_with_limits";
+const MAIN_PATH: &str = "go";
 const ROWS_MARKER: &str = "// Parse remaining hashed files.";
 
 /// The refusal sites of `verify.rs`, found with `syn` (#2868 N-b).
@@ -10345,14 +10348,21 @@ mod refusal_scan {
     }
 
     pub fn scan(src: &str) -> Scan {
-        let file = syn::parse_file(src).expect("verify.rs parses");
+        scan_sources(&[src])
+    }
+
+    pub fn scan_sources(sources: &[&str]) -> Scan {
         let mut consts = BTreeMap::new();
-        for item in &file.items {
-            if let Item::Const(c) = item
-                && let Expr::Lit(l) = &*c.expr
-                && let syn::Lit::Str(s) = &l.lit
-            {
-                consts.insert(c.ident.to_string(), s.value());
+        let files: Vec<syn::File> =
+            sources.iter().map(|s| syn::parse_file(s).expect("verifier source parses")).collect();
+        for file in &files {
+            for item in &file.items {
+                if let Item::Const(c) = item
+                    && let Expr::Lit(l) = &*c.expr
+                    && let syn::Lit::Str(s) = &l.lit
+                {
+                    consts.insert(c.ident.to_string(), s.value());
+                }
             }
         }
         let mut v = Visitor {
@@ -10364,7 +10374,9 @@ mod refusal_scan {
             calls: Vec::new(),
             fns: BTreeSet::new(),
         };
-        v.visit_file(&file);
+        for file in &files {
+            v.visit_file(file);
+        }
         Scan { sites: v.sites, calls: v.calls, fns: v.fns }
     }
 
@@ -10483,20 +10495,28 @@ mod refusal_scan {
                 _ => None,
             };
             let prev = self.plumbing;
-            self.plumbing = matches!(ty.as_deref(), Some("BundleVerdict" | "Refusal"));
+            self.plumbing = matches!(ty.as_deref(), Some("BundleVerdict" | "Refusal" | "Verdict"));
             visit::visit_item_impl(self, i);
             self.plumbing = prev;
         }
 
         fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
-            self.fns.insert(f.sig.ident.to_string());
-            let prev = self.func.replace(f.sig.ident.to_string());
+            let name = f.sig.ident.to_string();
+            let prev_plumbing = self.plumbing;
+            if matches!(name.as_str(), "refuse" | "refuse_both" | "integrity" | "anchor_stop") {
+                self.plumbing = true;
+            }
+            self.fns.insert(name.clone());
+            let prev = self.func.replace(name);
             visit::visit_item_fn(self, f);
             self.func = prev;
+            self.plumbing = prev_plumbing;
         }
 
         fn visit_impl_item_fn(&mut self, f: &'ast syn::ImplItemFn) {
-            let prev = self.func.replace(f.sig.ident.to_string());
+            let name = f.sig.ident.to_string();
+            self.fns.insert(name.clone());
+            let prev = self.func.replace(name);
             visit::visit_impl_item_fn(self, f);
             self.func = prev;
         }
@@ -10525,8 +10545,23 @@ mod refusal_scan {
         }
 
         fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
+            let line = m.method.span().start().line;
             if m.method == "refuse" || m.method == "set_refuse" {
-                self.site(m.args.first(), m.method.span().start().line);
+                self.site(m.args.first(), line);
+            }
+            if matches!(&*m.receiver, Expr::Path(p) if p.path.is_ident("self"))
+                && let Some(f) = &self.func
+            {
+                self.calls.push((f.clone(), line, m.method.to_string()));
+            }
+            if m.method == "map_err" {
+                self.visit_expr(&m.receiver);
+                self.scrutinee.push(callee(&m.receiver));
+                for arg in &m.args {
+                    self.visit_expr(arg);
+                }
+                self.scrutinee.pop();
+                return;
             }
             visit::visit_expr_method_call(self, m);
         }
@@ -10537,7 +10572,9 @@ mod refusal_scan {
                 let line = c.span().start().line;
                 match segs.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
                     ["Refusal", "new"] => self.site(c.args.iter().nth(2), line),
-                    ["Refusal", "integrity"] => self.site(c.args.first(), line),
+                    ["Refusal", "integrity"] | ["integrity"] => self.site(c.args.first(), line),
+                    ["refuse"] | ["refuse_both"] => self.site(c.args.iter().nth(1), line),
+                    ["anchor_stop"] => self.site(c.args.first(), line),
                     [name] => {
                         if let Some(f) = &self.func {
                             self.calls.push((f.clone(), line, name.to_string()));
@@ -10603,11 +10640,14 @@ fn unknown_fields_keep_every_main_path_refusal() {
         }
     }
 
-    let src =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/evidence_bundle/verify.rs"))
+    let verify_src =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../ua-verify/src/verify.rs"))
             .unwrap();
-    let scan = refusal_scan::scan(&src);
-    let found = refusal_scan::scope(&src, &scan, MAIN_PATH, ROWS_MARKER);
+    let extended_src =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../ua-verify/src/extended.rs"))
+            .unwrap();
+    let scan = refusal_scan::scan_sources(&[&verify_src, &extended_src]);
+    let found = refusal_scan::scope(&verify_src, &scan, MAIN_PATH, ROWS_MARKER);
     let registered: BTreeMap<(String, String), usize> =
         MAIN_PATH_REFUSALS.iter().map(|(f, r, n, _)| ((f.to_string(), r.to_string()), *n)).collect();
     assert_eq!(registered.len(), MAIN_PATH_REFUSALS.len(), "MAIN_PATH_REFUSALS lists a site twice");

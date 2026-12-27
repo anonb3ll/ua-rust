@@ -1,7 +1,7 @@
-//! The boundary rule (spec/evidence/SPEC.md, §11): `ua-verify` is built from
-//! the spec alone. It depends on no workspace crate (so not on ua-store,
-//! ua-tools or ua-server), only on the encoding, hashing, signature and time
-//! crates below, and no workspace crate depends on it.
+//! The boundary rule (spec/evidence/SPEC.md, §11): `ua-verify` depends on no
+//! workspace crate (so not on ua-store, ua-tools or ua-server), no database,
+//! and no network stack, so it ships and verifies alone; `ua-store` delegates
+//! offline verification to `ua-verify` so there is only one offline verifier.
 
 use std::collections::BTreeSet;
 use std::process::Command;
@@ -12,6 +12,11 @@ use serde_json::Value;
 const ALLOWED_NORMAL: &[&str] =
     &["base64", "ed25519-dalek", "hex", "jiff", "serde", "serde_json", "sha1", "sha2"];
 const ALLOWED_DEV: &[&str] = &["tempfile"];
+
+/// Workspace crates permitted to depend on `ua-verify` (directional leaf
+/// boundary, Option A): `ua-store` adapts and re-exports the unified offline
+/// verifier for `ua-cli` and `ua-tools`.
+const ALLOWED_WORKSPACE_DEPENDENTS: &[&str] = &["ua-store"];
 
 fn metadata() -> Value {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
@@ -48,15 +53,24 @@ fn ua_verify_depends_on_no_workspace_crate() {
 }
 
 #[test]
-fn no_workspace_crate_depends_on_ua_verify() {
+fn only_allowed_workspace_crates_depend_on_ua_verify() {
     let meta = metadata();
+    let mut dependents = BTreeSet::new();
     for p in packages(&meta) {
+        let pkg_name = p["name"].as_str().expect("package name");
         for dep in p["dependencies"].as_array().unwrap() {
-            assert_ne!(
-                dep["name"], "ua-verify",
-                "{} depends on ua-verify; the verifier stays a leaf so it can ship alone",
-                p["name"]
-            );
+            if dep["name"] == "ua-verify" {
+                assert!(
+                    ALLOWED_WORKSPACE_DEPENDENTS.contains(&pkg_name),
+                    "{pkg_name} depends on ua-verify; only {ALLOWED_WORKSPACE_DEPENDENTS:?} may depend on \
+                     the standalone verifier"
+                );
+                dependents.insert(pkg_name);
+            }
         }
     }
+    assert!(
+        dependents.contains("ua-store"),
+        "expected ua-store to delegate offline verification to ua-verify"
+    );
 }
