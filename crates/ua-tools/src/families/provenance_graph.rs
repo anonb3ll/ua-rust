@@ -47,8 +47,8 @@ pub const RELEASE_MAX_TASK_IDS: usize = 100;
 pub const PROVENANCE_GRAPH_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Reason code returned when a provenance graph read is interrupted at its
-/// wall-clock deadline (matches `ua_store::graph::DEADLINE_REASON_CODE`).
-pub const DEADLINE_REASON_CODE: &str = "query_deadline_exceeded";
+/// wall-clock deadline (canonical definition in `ua_store::graph`).
+pub use ua_store::graph::DEADLINE_REASON_CODE;
 
 fn deadline_error() -> UaError {
     UaError::invalid_code(DEADLINE_REASON_CODE, "provenance graph query exceeded wall-clock deadline")
@@ -919,5 +919,185 @@ mod tests {
         let (ok, verify_count) = query_provenance_graph_with_verify_count(&hub, &caller, q).await.unwrap();
         assert_eq!(ok["schema_version"], GRAPH_SCHEMA_VERSION);
         assert_eq!(verify_count, 1);
+    }
+
+    #[tokio::test]
+    async fn by_human_window_cap_counts_only_in_window_approvals() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = ua_core::Config::for_home(dir.path());
+        cfg.human_identities = vec!["operator".into()];
+        let hub = Hub::open(cfg).unwrap();
+        let caller = Caller {
+            label: "builder-1".into(),
+            kind: ua_core::ActorKind::Agent,
+            profile: ua_core::Profile::Developer,
+            enforce_profile: true,
+            session_key: None,
+            transport: ua_core::identity::Transport::Http,
+            org_id: ua_core::DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
+        };
+
+        let (tid_sep, tid_nov_resolved, tid_nov_fallback, tid_jan) = hub
+            .db()
+            .write(move |tx| {
+                let insert_task = |title: &str| -> ua_core::UaResult<i64> {
+                    tx.execute(
+                        "INSERT INTO tasks (org_id, title, status, priority, lane, created_at, updated_at) \
+                         VALUES ('default', ?1, 'done', 'med', 'default', \
+                                 '2026-09-01T00:00:00+00:00', '2026-09-01T00:00:00+00:00')",
+                        rusqlite::params![title],
+                    )?;
+                    Ok(tx.last_insert_rowid())
+                };
+                let tid_sep = insert_task("September task")?;
+                let tid_a = insert_task("November resolved task")?;
+                let tid_b = insert_task("November fallback task")?;
+                let tid_jan = insert_task("January task")?;
+
+                let mut ins = tx.prepare(
+                    "INSERT INTO approvals (org_id, tool, payload, status, requested_by, resolved_by, \
+                     created_at, updated_at, resolved_at) \
+                     VALUES ('default', 'task_update', ?1, ?2, 'builder-1', 'operator', ?3, ?4, ?5)",
+                )?;
+
+                // 1 September approval (for `until`-only untruncated test).
+                ins.execute(rusqlite::params![
+                    format!(r#"{{"task_id":{tid_sep}}}"#),
+                    "approved",
+                    "2026-09-15T12:00:00+00:00",
+                    "2026-09-15T12:00:00+00:00",
+                    Some("2026-09-15T12:00:00+00:00"),
+                ])?;
+
+                // Seed > HUMAN_QUERY_TASK_CAP older October approvals (before `since`).
+                for i in 0..(HUMAN_QUERY_TASK_CAP + 25) {
+                    let pl = format!(r#"{{"task_id":{}}}"#, 100_000 + i);
+                    ins.execute(rusqlite::params![
+                        pl,
+                        "approved",
+                        "2026-10-10T00:00:00+00:00",
+                        "2026-10-10T00:00:00+00:00",
+                        Some("2026-10-10T00:00:00+00:00"),
+                    ])?;
+                }
+
+                // Seed 2 in-window November approvals (one via `resolved_at`,
+                // one via `updated_at` fallback when `resolved_at` is NULL).
+                ins.execute(rusqlite::params![
+                    format!(r#"{{"task_id":{tid_a}}}"#),
+                    "approved",
+                    "2026-10-01T00:00:00+00:00",
+                    "2026-11-12T12:00:00+00:00",
+                    Some("2026-11-12T12:00:00+00:00"),
+                ])?;
+                ins.execute(rusqlite::params![
+                    format!(r#"{{"task_id":{tid_b}}}"#),
+                    "consumed",
+                    "2026-10-01T00:00:00+00:00",
+                    "2026-11-18T12:00:00+00:00",
+                    Option::<&str>::None,
+                ])?;
+
+                // Seed > HUMAN_QUERY_TASK_CAP newer December approvals (after `until`).
+                for i in 0..(HUMAN_QUERY_TASK_CAP + 25) {
+                    let pl = format!(r#"{{"task_id":{}}}"#, 200_000 + i);
+                    ins.execute(rusqlite::params![
+                        pl,
+                        "approved",
+                        "2026-12-10T00:00:00+00:00",
+                        "2026-12-10T00:00:00+00:00",
+                        Some("2026-12-10T00:00:00+00:00"),
+                    ])?;
+                }
+
+                // 1 January 2027 approval (for `since`-only untruncated test).
+                ins.execute(rusqlite::params![
+                    format!(r#"{{"task_id":{tid_jan}}}"#),
+                    "approved",
+                    "2027-01-05T12:00:00+00:00",
+                    "2027-01-05T12:00:00+00:00",
+                    Some("2027-01-05T12:00:00+00:00"),
+                ])?;
+                drop(ins);
+                Ok((tid_sep, tid_a, tid_b, tid_jan))
+            })
+            .unwrap();
+
+        // Confirm `Hub::open` installed `idx_approvals_org_resolver_window`.
+        let has_window_idx: bool = hub
+            .db()
+            .read(|c| {
+                let n: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master \
+                     WHERE type = 'index' AND tbl_name = 'approvals' \
+                       AND name = 'idx_approvals_org_resolver_window'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok(n == 1)
+            })
+            .unwrap();
+        assert!(has_window_idx, "Hub::open must register approvals.v9.resolver_window_index");
+
+        // Bounded [since, until] window must find both November tasks untruncated
+        // despite > HUMAN_QUERY_TASK_CAP approvals both before and after the window.
+        let nov = query_provenance_graph(
+            &hub,
+            &caller,
+            ProvenanceQuery::ByHuman {
+                human: "operator".into(),
+                since: Some("2026-11-01".into()),
+                until: Some("2026-11-30".into()),
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(nov["scope"]["truncated"], false, "{nov}");
+        let node_ids: Vec<&str> =
+            nov["nodes"].as_array().unwrap().iter().filter_map(|n| n["id"].as_str()).collect();
+        assert!(node_ids.contains(&format!("task:{tid_nov_resolved}").as_str()), "{node_ids:?}");
+        assert!(node_ids.contains(&format!("task:{tid_nov_fallback}").as_str()), "{node_ids:?}");
+        assert!(node_ids.contains(&"human:operator"), "{node_ids:?}");
+
+        // Half-open `since`-only window ignores > 2*HUMAN_QUERY_TASK_CAP older rows
+        // and returns the January task untruncated.
+        let since_jan = query_provenance_graph(
+            &hub,
+            &caller,
+            ProvenanceQuery::ByHuman {
+                human: "operator".into(),
+                since: Some("2027-01-01".into()),
+                until: None,
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(since_jan["scope"]["truncated"], false, "{since_jan}");
+        let jan_ids: Vec<&str> =
+            since_jan["nodes"].as_array().unwrap().iter().filter_map(|n| n["id"].as_str()).collect();
+        assert!(jan_ids.contains(&format!("task:{tid_jan}").as_str()), "{jan_ids:?}");
+
+        // Half-open `until`-only window ignores > 2*HUMAN_QUERY_TASK_CAP newer rows
+        // and returns the September task untruncated.
+        let until_sep = query_provenance_graph(
+            &hub,
+            &caller,
+            ProvenanceQuery::ByHuman {
+                human: "operator".into(),
+                since: None,
+                until: Some("2026-09-30".into()),
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(until_sep["scope"]["truncated"], false, "{until_sep}");
+        let sep_ids: Vec<&str> =
+            until_sep["nodes"].as_array().unwrap().iter().filter_map(|n| n["id"].as_str()).collect();
+        assert!(sep_ids.contains(&format!("task:{tid_sep}").as_str()), "{sep_ids:?}");
     }
 }

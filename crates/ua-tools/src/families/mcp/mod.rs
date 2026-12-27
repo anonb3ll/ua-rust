@@ -1165,6 +1165,104 @@ pub fn resolve(conn: &Connection, cfg: &Config, name: &str) -> UaResult<Server> 
     })
 }
 
+/// Result of auditing configured and active registered MCP servers'
+/// `read_profiles` against known assignable profiles (built-ins, legacy
+/// aliases, `[profile_definitions]` in config, and live `org_profiles` rows in
+/// the default organization when `conn` is provided).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReadProfilesAudit {
+    /// Number of downstream MCP servers inspected.
+    pub server_count: usize,
+    /// `(server_name, unknown_profiles)` pairs, sorted by server name.
+    pub unknown: Vec<(String, Vec<String>)>,
+}
+
+/// Format `(server, unknown_profiles)` entries for doctor diagnostics.
+pub fn format_unknown_read_profiles(unknown: &[(String, Vec<String>)]) -> String {
+    unknown
+        .iter()
+        .map(|(server, profiles)| format!("{server}: {}", profiles.join(", ")))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Inspect `read_profiles` of every downstream MCP server declared in `cfg`
+/// and every active (unrevoked) registry server in `conn` (when present).
+///
+/// A profile name is valid when it is an assignable built-in (or legacy
+/// compatibility alias), defined under `cfg.profile_definitions`, or a live
+/// non-corrupt row in `org_profiles` for the default organization.
+pub fn audit_read_profiles(cfg: &Config, conn: Option<&Connection>) -> UaResult<ReadProfilesAudit> {
+    let org_defs = match conn {
+        Some(c) => ua_store::profiles::load_org_defs(c, HUB_SECRETS_ORG)?,
+        None => ua_store::profiles::OrgProfileDefs::default(),
+    };
+    let known_assignable = |raw: &str| -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || org_defs.corrupt.contains(trimmed) {
+            return false;
+        }
+        trimmed.parse::<Profile>().is_ok_and(|p| p.assignable())
+            || cfg.profile_definitions.contains_key(trimmed)
+            || org_defs.defs.contains_key(trimmed)
+    };
+    let collect_unknown = |spec_val: &Value| -> Vec<String> {
+        let mut bad = Vec::new();
+        if let Some(arr) = spec_val.get("read_profiles").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(raw) = item.as_str()
+                    && !known_assignable(raw)
+                {
+                    let name = raw.trim().to_string();
+                    let label = if name.is_empty() { "<empty>".to_string() } else { name };
+                    if !bad.contains(&label) {
+                        bad.push(label);
+                    }
+                }
+            }
+        }
+        bad
+    };
+
+    let mut audit = ReadProfilesAudit::default();
+    for (name, raw) in &cfg.mcp_servers {
+        audit.server_count += 1;
+        let bad = collect_unknown(raw);
+        if !bad.is_empty() {
+            audit.unknown.push((name.clone(), bad));
+        }
+    }
+
+    if let Some(c) = conn {
+        let names = match all_names(c, cfg) {
+            Ok(names) => names,
+            Err(e) if e.to_string().contains("no such table") => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        for name in names {
+            if cfg.mcp_servers.contains_key(&name) {
+                continue;
+            }
+            let Some(row) = load_row(c, &name)? else {
+                continue;
+            };
+            if row.source != "registry" || row.revoked_at.is_some() {
+                continue;
+            }
+            audit.server_count += 1;
+            if let Ok(val) = serde_json::from_str::<Value>(&row.spec_json) {
+                let bad = collect_unknown(&val);
+                if !bad.is_empty() {
+                    audit.unknown.push((name, bad));
+                }
+            }
+        }
+    }
+
+    audit.unknown.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(audit)
+}
+
 /// Every known server name: registry rows and config entries.
 fn all_names(conn: &Connection, cfg: &Config) -> UaResult<Vec<String>> {
     let mut stmt = conn.prepare("SELECT name FROM mcp_servers WHERE source = 'registry'")?;
@@ -1945,6 +2043,95 @@ mod tests {
             d1,
             tool_definition_sha256("other", Some("find docs"), &json!({ "type": "object" })),
             "name change must change digest"
+        );
+    }
+
+    #[test]
+    fn audit_read_profiles_flags_unknown_and_accepts_builtins_aliases_and_custom() {
+        let mut cfg = Config::for_home(std::env::temp_dir());
+        let hub = crate::Hub::in_memory(cfg.clone()).unwrap();
+
+        // Empty configuration: 0 servers, no warnings.
+        let empty = hub.db().read(|c| audit_read_profiles(&cfg, Some(c))).unwrap();
+        assert_eq!(empty, ReadProfilesAudit { server_count: 0, unknown: vec![] });
+
+        // Custom config profile and org_profiles DB profile.
+        cfg.profile_definitions.insert(
+            "cfg-custom".into(),
+            ua_core::profiles::ProfileDef { extends: Some("developer".into()), ..Default::default() },
+        );
+        let org_def =
+            ua_core::profiles::ProfileDef { extends: Some("reviewer".into()), ..Default::default() };
+        let (def_json, def_sha) = ua_store::profiles::canonical_definition(&org_def).unwrap();
+        let now = ua_core::time::now();
+        hub.db()
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO org_profiles (org_id, name, version, definition_json, definition_sha256, \
+                     updated_by, updated_by_kind, updated_at) \
+                     VALUES (?1, 'db-custom', 1, ?2, ?3, 'operator', 'user', ?4)",
+                    params![HUB_SECRETS_ORG, def_json, def_sha, now],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let mut valid_profiles: Vec<Value> =
+            vec![json!("developer"), json!("reviewer"), json!("cfg-custom"), json!("db-custom")];
+        valid_profiles.extend(Profile::LEGACY_ALIASES.iter().map(|(alias, _)| json!(alias)));
+        cfg.mcp_servers.insert(
+            "docs".into(),
+            json!({
+                "transport": "streamable_http",
+                "url": "https://docs.example.com/mcp",
+                "tools": { "search": "read" },
+                "read_profiles": valid_profiles,
+            }),
+        );
+        let clean = hub.db().read(|c| audit_read_profiles(&cfg, Some(c))).unwrap();
+        assert_eq!(clean, ReadProfilesAudit { server_count: 1, unknown: vec![] });
+
+        // Unknown profile and reserved `acp-session` in config, plus active and revoked DB rows.
+        cfg.mcp_servers.insert(
+            "bad-cfg".into(),
+            json!({
+                "transport": "streamable_http",
+                "url": "https://bad.example.com/mcp",
+                "tools": { "search": "read" },
+                "read_profiles": ["developer", "ghost-profile", "acp-session"],
+            }),
+        );
+        hub.db()
+            .write(|tx| {
+                let mut reg_spec = http("https://reg.example.com/mcp", None);
+                reg_spec.read_profiles = vec!["missing-db-profile".into()];
+                let reg_spec = norm(reg_spec).unwrap();
+                let reg_json = serde_json::to_string(&reg_spec).unwrap();
+                let reg_sha = reg_spec.sha256();
+                tx.execute(
+                    "INSERT INTO mcp_servers (name, source, spec_json, spec_sha256, registered_by, registered_at) \
+                     VALUES ('reg-bad', 'registry', ?1, ?2, 'operator', '2026-01-01T00:00:00+00:00')",
+                    params![reg_json, reg_sha],
+                )?;
+                tx.execute(
+                    "INSERT INTO mcp_servers (name, source, spec_json, spec_sha256, registered_by, registered_at, \
+                     revoked_by, revoked_at) \
+                     VALUES ('reg-revoked', 'registry', ?1, ?2, 'operator', '2026-01-01T00:00:00+00:00', \
+                             'operator', '2026-01-02T00:00:00+00:00')",
+                    params![reg_json, reg_sha],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let flagged = hub.db().read(|c| audit_read_profiles(&cfg, Some(c))).unwrap();
+        assert_eq!(flagged.server_count, 3, "revoked registry row is excluded");
+        assert_eq!(
+            flagged.unknown,
+            vec![
+                ("bad-cfg".to_string(), vec!["ghost-profile".to_string(), "acp-session".to_string()]),
+                ("reg-bad".to_string(), vec!["missing-db-profile".to_string()]),
+            ]
         );
     }
 }

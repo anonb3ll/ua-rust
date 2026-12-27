@@ -722,25 +722,48 @@ async fn http_approvals_request_with_session_credential_keeps_policy_threshold_o
     assert_eq!(resp_cred_api.status(), StatusCode::FORBIDDEN);
     assert_eq!(json_body(resp_cred_api).await["reason_code"], "session_credential_path");
 
-    // 2. Over-threshold policy-gated call (`params.task_id = 2 > 1`) via POST /api/approvals/request
-    //    as verified agent `builder-1` parks as strictly one-shot (`requested_reusable_eligible = 0`,
-    //    no anchor) even when wrapped in a verified session anchor scope, and refuses upgrade.
+    // 2. Policy threshold enforcement on POST /api/approvals/request as verified agent
+    //    `builder-1`, paired with a real HTTP `/mcp` session so the pending row's
+    //    `requested_reusable_eligible` bit is exercised end-to-end (no fake anchor):
+    //    - Over-threshold (`params.task_id = 2 > 1`) parks with `requested_reusable_eligible = 0`,
+    //      never accepts a session anchor even when retried over `/mcp`, and refuses upgrade.
+    //    - Under-threshold (`params.task_id = 1 <= 1`, `approval_tools`-only) parks with
+    //      `requested_reusable_eligible = 1`, binds the real `/mcp` session anchor on retry,
+    //      and upgrades cleanly to a reusable session pass.
     let agent_auth = format!("Bearer {TOKEN_A1}");
-    let fake_anchor = ua_store::approvals::mcp_session_anchor("compat-route-probe");
-    let resp_over_api = ua_tools::approvals::with_verified_session_anchor(
-        Some(fake_anchor),
-        hub.send(post_json(
+    let sid_agent = mcp_open_on(&hub.app, TOKEN_A1).await;
+
+    let over_api_args = json!({ "action": "append", "params": { "task_id": t2, "body": "over via api" } });
+    let resp_over_api = hub
+        .send(post_json(
             "/api/approvals/request",
-            &json!({
-                "tool": "task_comment",
-                "payload": { "action": "append", "params": { "task_id": t2, "body": "over via api" } },
-            }),
+            &json!({ "tool": "task_comment", "payload": over_api_args }),
             &[("authorization", &agent_auth)],
-        )),
-    )
-    .await;
+        ))
+        .await;
     assert_eq!(resp_over_api.status(), StatusCode::ACCEPTED);
     let aid_over_api = json_body(resp_over_api).await["approval_id"].as_i64().unwrap();
+    let (over_elig, over_anchor): (i64, Option<String>) = hub
+        .state
+        .hub
+        .db()
+        .read(move |c| {
+            Ok(c.query_row(
+                "SELECT requested_reusable_eligible, requested_session_anchor FROM approvals WHERE id = ?1",
+                [aid_over_api],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(over_elig, 0, "over-threshold POST /api/approvals/request must be one-shot");
+    assert_eq!(over_anchor, None);
+
+    // Retrying the same over-threshold call over a real `/mcp` session still cannot anchor it.
+    let (st_over_retry, body_over_retry) =
+        mcp_call_raw_on(&hub.app, TOKEN_A1, &sid_agent, 18, "task_comment", over_api_args).await;
+    assert_eq!(st_over_retry, StatusCode::OK, "{body_over_retry}");
+    let rpc_over_retry = parse_mcp_body(&body_over_retry);
+    assert_eq!(rpc_over_retry["result"]["isError"], json!(true), "{rpc_over_retry}");
     let err_over_api = hub
         .state
         .registry
@@ -753,6 +776,52 @@ async fn http_approvals_request_with_session_credential_keeps_policy_threshold_o
         .await
         .unwrap_err();
     assert_eq!(err_over_api.reason_code(), Some("reusable_pass_session_unbound"), "{err_over_api:?}");
+
+    let under_api_args = json!({ "action": "append", "params": { "task_id": t1, "body": "under via api" } });
+    let resp_under_api = hub
+        .send(post_json(
+            "/api/approvals/request",
+            &json!({ "tool": "task_comment", "payload": under_api_args }),
+            &[("authorization", &agent_auth)],
+        ))
+        .await;
+    assert_eq!(resp_under_api.status(), StatusCode::ACCEPTED);
+    let aid_under_api = json_body(resp_under_api).await["approval_id"].as_i64().unwrap();
+    let (under_elig, under_anchor_before): (i64, Option<String>) = hub
+        .state
+        .hub
+        .db()
+        .read(move |c| {
+            Ok(c.query_row(
+                "SELECT requested_reusable_eligible, requested_session_anchor FROM approvals WHERE id = ?1",
+                [aid_under_api],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(under_elig, 1, "under-threshold POST /api/approvals/request must be reusable-eligible");
+    assert_eq!(under_anchor_before, None);
+
+    // Calling the same under-threshold tool over the real `/mcp` session reuses `aid_under_api`
+    // and binds its verified `mcp:` anchor so it upgrades cleanly to a reusable session pass.
+    let (st_under_retry, body_under_retry) =
+        mcp_call_raw_on(&hub.app, TOKEN_A1, &sid_agent, 19, "task_comment", under_api_args).await;
+    assert_eq!(st_under_retry, StatusCode::OK, "{body_under_retry}");
+    let rpc_under_retry = parse_mcp_body(&body_under_retry);
+    assert_eq!(rpc_under_retry["result"]["isError"], json!(true), "{rpc_under_retry}");
+    let ok_under_api = hub
+        .state
+        .registry
+        .call(
+            &hub.state.hub,
+            &op,
+            "approval_resolve",
+            json!({ "id": aid_under_api, "decision": "approve", "pass_scope": "session", "pass_max_uses": 3 }),
+        )
+        .await
+        .unwrap();
+    assert!(ok_under_api["reusable_pass"]["id"].as_i64().is_some(), "{ok_under_api}");
+    assert!(!ok_under_api.to_string().contains("scope_session_key"), "{ok_under_api}");
 
     // 3. Real `uas_` session credential over HTTP `/mcp`:
     //    - Over-threshold (`task_id = 2 > 1`, policy-gated) parks with NO anchor and refuses

@@ -520,8 +520,12 @@ const FIRST_AGENT: &str = "builder-1";
 /// The next steps `ua init` prints: the README's First run, same commands,
 /// same order, same agent label.
 fn next_steps(report: &InitReport, agent: &str) -> String {
-    let mut rows: Vec<(String, &str)> =
-        vec![("ua serve".into(), "restart a hub that is already running, so it reads this config")];
+    let serve_note = if report.backed_up_files.is_empty() {
+        "start the hub"
+    } else {
+        "start the hub, or restart one that is already running so it reads this config"
+    };
+    let mut rows: Vec<(String, &str)> = vec![("ua serve".into(), serve_note)];
     if report.issued_token.is_none() {
         rows.push((format!("ua token issue {agent}"), "in a second shell; prints the token once"));
     }
@@ -661,12 +665,19 @@ mod tests {
             tightened_permissions: Vec::new(),
         };
         let steps = next_steps(&report, FIRST_AGENT);
+        assert!(steps.contains("ua serve") && steps.contains("# start the hub\n"), "{steps}");
+        assert!(!steps.contains("restart a hub that is already running"), "{steps}");
         for line in steps.lines().skip(2).filter(|l| l.starts_with("  ")) {
             let cmd = line.split(" # ").next().unwrap().trim();
             let at =
                 rest.find(cmd).unwrap_or_else(|| panic!("README misses `{cmd}` after the previous step"));
             rest = &rest[at + cmd.len()..];
         }
+
+        let mut reinit = report;
+        reinit.backed_up_files.push("config.toml.bak-1".into());
+        let reinit_steps = next_steps(&reinit, FIRST_AGENT);
+        assert!(reinit_steps.contains("restart one that is already running"), "{reinit_steps}");
     }
 
     /// v0.1.0 wrote the starter rule without its indentation. It parsed as a

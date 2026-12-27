@@ -322,6 +322,7 @@ async fn a_legacy_database_upgrades_into_the_default_organization() {
                         "idx_approvals_lookup",
                         "idx_approvals_org_lookup",
                         "idx_approvals_org_resolver",
+                        "idx_approvals_org_resolver_window",
                         "idx_approvals_org_status",
                     ]
                 );
