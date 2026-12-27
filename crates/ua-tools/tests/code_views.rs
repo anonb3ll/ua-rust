@@ -364,6 +364,7 @@ fn index_rows(t: &Env) -> String {
         "code_blob_refs",
         "code_blob_calls",
         "code_blob_imports",
+        "code_blob_contracts",
     ];
     t.hub
         .db()

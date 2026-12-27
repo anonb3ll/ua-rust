@@ -13,6 +13,7 @@ use serde::Serialize;
 use tree_sitter::{Language, Node, Parser, Tree};
 
 use super::calls::{self, FileCalls, Span};
+use super::contracts::{self, FileContracts};
 
 /// Languages with a grammar compiled in.
 pub const SUPPORTED_LANGUAGES: &[&str] = &["go", "javascript", "python", "rust", "tsx", "typescript"];
@@ -167,7 +168,7 @@ pub(super) fn parse_with_calls(
     lang: Lang,
     rel: &str,
     src: &str,
-) -> Result<(ParsedFile, FileCalls), ParseFailure> {
+) -> Result<(ParsedFile, FileCalls, FileContracts), ParseFailure> {
     let (parsed, tree, spans) = parse(lang, src)?;
     let prefix = module_prefix(lang, rel, src);
     let spans: Vec<Span> = parsed
@@ -182,8 +183,10 @@ pub(super) fn parse_with_calls(
             parent: s.parent.clone(),
         })
         .collect();
-    let calls = calls::extract(lang, tree.root_node(), src, &spans, calls::is_test_path(lang, rel));
-    Ok((parsed, calls))
+    let (root, test_path) = (tree.root_node(), calls::is_test_path(lang, rel));
+    let calls = calls::extract(lang, root, src, &spans, test_path);
+    let contracts = contracts::extract(lang, root, src, &spans, test_path);
+    Ok((parsed, calls, contracts))
 }
 
 /// One declaration with its qualified name and the bytes it covers.
