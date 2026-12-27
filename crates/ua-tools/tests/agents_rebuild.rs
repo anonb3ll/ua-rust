@@ -129,8 +129,12 @@ fn pragma(c: &Connection, name: &str) -> i64 {
     c.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0)).unwrap()
 }
 
+/// Through this slice's part and no later one: slice I8b's comes after it
+/// (`nodes_rebuild.rs`).
 fn upgrade(path: &Path) {
-    drop(Db::open(path, &ua_tools::schema_parts()).unwrap());
+    let mut parts = parts_before();
+    parts.push(AGENTS_REBUILD_PART.into());
+    drop(Db::open(path, &parts).unwrap());
 }
 
 #[test]

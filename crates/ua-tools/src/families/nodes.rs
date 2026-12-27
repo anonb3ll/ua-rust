@@ -1108,21 +1108,27 @@ async fn node_register(ctx: ToolCtx, a: RegisterArgs) -> UaResult<Value> {
             // A registration is a fresh beat, so the fence set by retire or
             // un-retire is no longer needed.
             // The conflict branch is reached only for the caller's own
-            // organization's row (checked above); it never changes `org_id`.
+            // organization's row (the key's `org_id`), and updates it only
+            // under the same spelling: another letter case of a held name
+            // writes nothing and is refused below. That no other
+            // organization's node holds the name was checked above.
             // A first registration carries a fresh id, and the
             // `nodes_name_open` trigger opens its name interval in this
             // statement (slice I4); the conflict branch never touches
             // `node_id`.
             let node_id = ua_store::principals::mint_node_id();
-            tx.execute(
+            let written = tx.execute(
                 "INSERT INTO nodes (node, agent, facts_json, version, registered_at, last_heartbeat, updated_at, \
                  org_id, node_id) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5, ?6, ?7) \
-                 ON CONFLICT(node) DO UPDATE SET facts_json = excluded.facts_json, version = excluded.version, \
+                 ON CONFLICT(org_id, node COLLATE NOCASE) DO UPDATE SET facts_json = excluded.facts_json, version = excluded.version, \
                  last_heartbeat = excluded.last_heartbeat, heartbeat_floor = NULL, updated_at = excluded.updated_at \
-                 WHERE nodes.org_id = excluded.org_id",
+                 WHERE nodes.node = excluded.node",
                 params![name, agent, facts_json, version, now, org, node_id.as_str()],
             )
             .map_err(|e| super::agents::case_variant(e, "node name", &name))?;
+            if written == 0 {
+                return Err(super::agents::name_taken("node name", &name, None));
+            }
             let first = existing.is_none();
             // An identical re-registration (a node restarting) is not news.
             let ledgered = !changed.is_empty();

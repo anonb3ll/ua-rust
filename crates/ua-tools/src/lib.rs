@@ -552,6 +552,10 @@ pub fn schema_parts() -> Vec<Part> {
     // column, an index or a trigger to those tables, or an agent-label check
     // to another: the rebuild re-creates what it finds.
     parts.push(ua_store::principal_rebuild::AGENTS_REBUILD_PART.into());
+    // The same for nodes, their claim operations and their device acceptance
+    // (slice I8b). After the agents' rebuild: both rewrite the session
+    // credentials' parent triggers, and this one drops what that one kept.
+    parts.push(ua_store::node_rebuild::NODES_REBUILD_PART.into());
     parts
 }
 

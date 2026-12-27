@@ -153,7 +153,7 @@ const M1_PARTS: [&str; 5] = [
 ];
 
 /// Additive schema parts registered after M1.
-const POST_M1_PARTS: [&str; 81] = [
+const POST_M1_PARTS: [&str; 82] = [
     "oauth.v3.grant_approver_user_id",
     "memory.scope.v1",
     "memory.scope.v1.backfill",
@@ -235,6 +235,7 @@ const POST_M1_PARTS: [&str; 81] = [
     ua_tools::families::code::V5_TENANT_PART.name,
     ua_store::approvals::RESOLVER_WINDOW_INDEX_SCHEMA.name,
     ua_store::principal_rebuild::AGENTS_REBUILD_PART.name,
+    ua_store::node_rebuild::NODES_REBUILD_PART.name,
 ];
 
 #[test]
@@ -275,8 +276,8 @@ fn a_fresh_store_gets_the_parts_and_reopening_applies_nothing() {
         assert_eq!(n, 1, "{table}.{col}");
     }
     for index in [
-        // `agents_agent_id` became the primary key (slice I8a).
-        "nodes_node_id",
+        // `agents_agent_id` and `nodes_node_id` became the primary keys
+        // (slices I8a and I8b).
         "agents_org_label_nocase",
         "nodes_org_node_nocase",
         "principal_names_open_label",

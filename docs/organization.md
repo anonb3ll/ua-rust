@@ -71,10 +71,10 @@ After the migration, no code path keeps a name as a foreign key.
 **Today: this paragraph is a requirement, not current behavior.** Two of its
 three promises are false against the tree, and the third does not exist:
 
-- `nodes.node` is the key, and `users.label` is `UNIQUE NOCASE` hub-wide
-  (*People*, *Global keys and table rebuilds*). `agents` is keyed by `agent_id`
-  (`identity.v2.agents.rebuild`), but its writers still keep `label` unique
-  across the hub.
+- `users.label` is `UNIQUE NOCASE` hub-wide (*People*, *Global keys and table
+  rebuilds*). `agents` is keyed by `agent_id` (`identity.v2.agents.rebuild`)
+  and `nodes` by `node_id` (`identity.v2.nodes.rebuild`), but their writers
+  still keep `label` and `node` unique across the hub.
 - Nine further surfaces still key on a label rather than an id:
   `agent_lifecycle (org_id, agent)`, `session_profiles (org_id, identity,
   session_key)`, `org_role_grants (org_id, label)`, `org_seats (org_id, label)`,
@@ -1708,7 +1708,9 @@ token issuance off until these proofs pass.
   **Keys.** Only the launch key needed the organization. `nodes.node` stays
   one hub namespace, like agent labels (a second organization registering a
   taken name is refused `node_owned_elsewhere`, which reveals only that the
-  name is taken); `node_claim_ops (node, op_id)` is led by it; item,
+  name is taken); `node_claim_ops (node, op_id)` is led by it
+  (`identity.v2.nodes.rebuild` has since put the organization in front of it,
+  and of `node_acceptance (node)`, and keyed `nodes` by its id); item,
   follow-up and run ids are hub-generated, and `node_followups (item_id,
   idempotency_key)`, `(item_id, seq)` and `node_command_notice (item_id,
   attempt, terminal)` are led by an item id. A launch-key retry replays
@@ -2851,7 +2853,7 @@ global key in the tree is classified:
 | `agents.label` | Compatibility namespace | One case-insensitive label namespace with users today, kept for existing data (§3). The contract replaces it with org-local agent names and immutable ids (§2–§3, `#2790`). An agent belongs to one organization (`organization.v1.tools.agents`); a label another organization holds is refused `agent_label_taken`, and hub recovery frees one (`agent_retire`, `agent_forget` with `any_org`, by id after `#2790`). `agents` is keyed by `agent_id`, and `agent_lifecycle (org_id, agent)` and `session_profiles (org_id, identity, session_key)` by the name inside its organization (`identity.v2.agents.rebuild`); the writers keep the label hub-wide until slice I9 of `docs/identity-migration.md`. |
 | `users.label` | Compatibility key | The person's *name* is org-local: unique per `(org_id, name)` on the membership, with `users.id` as the hub-level identity (§3, *People*). A person name never collides with an agent label because the resource type differs. The membership name lives on `org_memberships`; the legacy `users.label` is no longer a name key. |
 | `agent_sessions.id`, `agent_tokens.token_hash`, `session_credentials.credential_id` and `.token_sha256`, `session_handoff_notes.id`, `session_wake.session_id`, `session_wake_offers.offer_id` | Global, safe | Hub-generated ULIDs, digests of random secrets, random ids, AUTOINCREMENT ids or a session id; no rebuild (`organization.v1.tools.agents`, `agents.v2.org_scope`). The `*_org_parent` triggers keep every reference in one organization. |
-| `nodes.node` | Compatibility namespace | Node names are registered hub-wide today; the contract is a name local to `(org_id)`, with an immutable `node_id` (§2–§3, #2790). A node belongs to the one organization that registered it (`organization.v1.tools.nodes`). `node_claim_ops (node, op_id)` is led by it. |
+| `nodes.node` | Compatibility namespace | Node names are registered hub-wide today; the contract is a name local to `(org_id)`, with an immutable `node_id` (§2–§3, #2790). A node belongs to the one organization that registered it (`organization.v1.tools.nodes`). `nodes` is keyed by `node_id`, and `node_claim_ops (org_id, node, op_id)` and `node_acceptance (org_id, node)` by the name inside its organization (`identity.v2.nodes.rebuild`); `node_register` keeps the name hub-wide until slice I9 of `docs/identity-migration.md`. |
 | `provider_accounts.label`, `mcp_servers.name`, `dispatch_meta.key` | Hub table | Hub-scoped configuration and hub salts, managed by hub owners. |
 | `managed_secrets.name` | **Rebuild** | Key becomes `(org_id, name)`, rebuilt in the standalone procedure `managed_secrets.v2.tenant_keys`, which also adds `aad_v` so new rows bind the organization into their associated data. |
 | `skill_versions UNIQUE(name, version)` | **Rebuild** | Becomes `UNIQUE(org_id, name, version)`, rebuilt in the standalone procedure `skill_registry.v2.tenant_keys`. |
@@ -2861,7 +2863,7 @@ global key in the tree is classified:
 | `harness_config_report_window.node` | **Rebuild** | Key becomes `(org_id, node)`, rebuilt in `harness_config.v3.tenant_keys`, so the rate-limit upsert never updates another organization's window (node names are hub-wide: a name one organization forgets, including by hub recovery, can be registered again by another, which must not inherit the old window; `node_reassign` keeps a node in its organization). |
 | `idempotency_keys.key` | **Rebuild** | Key becomes `(org_id, key)`, rebuilt in the standalone procedure `idempotency.v2.tenant_keys`; every reader filters `org_id`, so a replay never returns another organization's stored result. Each pre-rebuild row is placed by its interim `org:<org>/…` prefix (else `default`) with its key text unchanged, and the writers keep the prefix, so a retry in flight across the upgrade still replays. The principal stays in the key text of every per-caller writer instead of a `principal` column (`task_add` keys stay organization-wide); see the idempotency keys family above. |
 | `node_dispatch` unique index on `launch_key` | **Rebuild** | Becomes `UNIQUE (org_id, launch_key)`, in the standalone procedure `node_queue.v2.tenant_keys`, which also makes `node_dispatch.org_id` `NOT NULL` and keeps ids and rowids. |
-| `node_dispatch.id`, `node_command.item_id`, `node_command_notice (item_id, attempt, terminal)`, `node_followups.id`, `node_followups (item_id, idempotency_key)`, `(item_id, seq)`, `node_acceptance.node` | Global, safe | Item and follow-up ids are hub-generated, the other keys are led by one or by a hub-namespace node name; no rebuild. The `*_org_parent` triggers keep every reference in one organization. |
+| `node_dispatch.id`, `node_command.item_id`, `node_command_notice (item_id, attempt, terminal)`, `node_followups.id`, `node_followups (item_id, idempotency_key)`, `(item_id, seq)` | Global, safe | Item and follow-up ids are hub-generated, the other keys are led by one; no rebuild. The `*_org_parent` triggers keep every reference in one organization. |
 | `dispatch_runs.run_id`, `dispatch_receipts.id` | Global, safe | A run id is hub-derived from a salted hash, a receipt id an AUTOINCREMENT id; no rebuild (`organization.v1.tools.dispatch`, `dispatch.v4.org_scope`). |
 | `event_log.dedupe_key UNIQUE` | Global, safe | Every producer builds it from hub-global identifiers (ULIDs, approval, run and delivery ids), never from client-chosen text alone, so two organizations cannot collide on it. A test asserts each producer's key format; a future producer that takes client text must prefix `org_id`. |
 | `web_search_cache (provider, query, max_results)` | **Rebuild** | Key becomes `(org_id, provider, query, max_results)`, rebuilt in the standalone procedure `web.v2.tenant_keys`. |

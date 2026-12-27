@@ -43,6 +43,7 @@ pub mod memory_lexical;
 pub mod memory_tier;
 pub mod metrics;
 pub mod metrics_store;
+pub mod node_rebuild;
 pub mod org;
 pub mod people;
 pub mod principal_backfill;

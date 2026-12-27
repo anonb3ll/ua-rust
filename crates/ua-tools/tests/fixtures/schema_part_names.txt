@@ -260,3 +260,4 @@ code.v5.unparsed
 organization.v1.tools.code_v5
 approvals.v9.resolver_window_index
 identity.v2.agents.rebuild
+identity.v2.nodes.rebuild
