@@ -250,3 +250,44 @@ async fn denied_workspace_cannot_receive_files() {
     let ok = call(&reg, &hub, &who, "export_tasks", json!({ "write_to_vault": false })).await;
     assert_eq!(ok["rows"], 0);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_exports_create_owner_only_dir_and_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(p: &std::path::Path) -> u32 {
+        std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    let e = env();
+    let reg = builtin_registry();
+    let dev = agent("builder-1");
+    let coord = Caller {
+        label: "coordinator-1".into(),
+        kind: ActorKind::Agent,
+        profile: Profile::Coordinator,
+        enforce_profile: true,
+        session_key: Some("coordinator-1-key".into()),
+        transport: Transport::Mcp,
+        org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+
+    call(&reg, &e.hub, &dev, "task_add", json!({ "title": "sensitive title" })).await;
+    let tasks_out = call(&reg, &e.hub, &dev, "export_tasks", json!({ "format": "json" })).await;
+    let exports_dir = e.workspace.join("exports");
+    let tasks_file = e.workspace.join(tasks_out["path"].as_str().unwrap());
+    assert_eq!(mode(&exports_dir), 0o700, "exports/ dir must be 0700");
+    assert_eq!(mode(&tasks_file), 0o600, "exported tasks file must be 0600");
+
+    // Pre-existing wider exports/ dir is tightened on the next export, and
+    // migration manifests written to workspace are 0600 as well.
+    std::fs::set_permissions(&exports_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let manifest_out =
+        call(&reg, &e.hub, &coord, "export_migration_manifest", json!({ "write_to_vault": true })).await;
+    let manifest_file = e.workspace.join(manifest_out["path"].as_str().unwrap());
+    assert_eq!(mode(&exports_dir), 0o700, "wider exports/ dir must be tightened to 0700");
+    assert_eq!(mode(&manifest_file), 0o600, "migration manifest file must be 0600");
+}

@@ -253,6 +253,20 @@ Rules that make the bundle verifiable:
   never treats it as evidence.
 - **No content by default.** Artifacts are referenced by hash and size.
   Including bytes is opt-in per export and changes the bundle class.
+- **Owner-only filesystem modes on Unix.** `ua evidence export` (and
+  `export_bundle` / `export_bundle_anchored`) creates the bundle output
+  directory, any missing parent directories, and every bundle subdirectory
+  (`ledger/`, `approvals/`, `evidence/`, `policy/`, `artifacts/`,
+  `computations/`, `anchor/`) with mode `0700`, tightening a pre-existing empty
+  output directory to `0700` while refusing symlinks and non-empty directories.
+  Every written bundle file — including `manifest.json`, `producer.json`,
+  `withheld.json`, `ledger/events.jsonl`, `ledger/checkpoint.json`, receipts,
+  indexes, anchor commits, and `manifest.sig` written offline by
+  `ua evidence sign --bundle` (together with its temporary staging file prior
+  to atomic install) — is created directly with mode `0600` (`O_CREAT | O_EXCL
+  | O_NOFOLLOW`) rather than the process umask, so exported bundles outside the
+  `0700` hub home are never briefly readable by other local accounts. On
+  non-Unix platforms, platform default permissions apply.
 
 ### What an auditor can read: the egress allow-list
 
