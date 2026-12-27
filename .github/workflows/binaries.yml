@@ -1,7 +1,8 @@
 name: binaries
 
 # Release builds of the `ua` binary for the machines that run a hub or a node
-# (macOS arm64, Linux x86_64 and Linux aarch64), as downloadable workflow
+# (macOS arm64, Linux x86_64 and Linux aarch64), and of the standalone
+# evidence verifier `ua-verify` for the same three, as downloadable workflow
 # artifacts. Run by hand, by pushing a `build/**` branch, or from release.yml,
 # which calls this workflow for its binaries and then checksums, signs and
 # (only when asked) publishes them. Building here keeps release builds off the
@@ -99,11 +100,22 @@ jobs:
           echo "$FEATURES" > "$out/FEATURES"
           tar -czf "$out.tar.gz" "$out"
           if command -v sha256sum >/dev/null; then sha256sum "$out.tar.gz"; else shasum -a 256 "$out.tar.gz"; fi > "$out.tar.gz.sha256"
+      # The verifier ships on its own: someone checking an evidence bundle needs
+      # neither the hub nor its archive. The script also runs the packaged
+      # binary against the sample bundles it packs.
+      - name: Build and package ua-verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p ua-verify
+          scripts/package-verifier.sh "${{ matrix.target }}" target/release/ua-verify .
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ua-${{ matrix.target }}
           path: |
             ua-${{ matrix.target }}.tar.gz
             ua-${{ matrix.target }}.tar.gz.sha256
+            ua-verify-${{ matrix.target }}.tar.gz
+            ua-verify-${{ matrix.target }}.tar.gz.sha256
           if-no-files-found: error
           retention-days: ${{ inputs.retention-days || 14 }}
