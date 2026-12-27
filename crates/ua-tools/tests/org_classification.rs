@@ -169,6 +169,7 @@ const TENANT: &[&str] = &[
     "code_blob_refs",
     "code_blob_calls",
     "code_blob_imports",
+    "code_blob_contracts",
     // the GitHub poller's per-organization state: org_id and the triggers from birth
     "github_poll_repos",
     // inbound deliveries (`ua-ingress`): org_id and the triggers from birth
@@ -249,6 +250,9 @@ const TENANT: &[&str] = &[
     // org_id from birth, generated triggers from `organization.v1.profiles`.
     "org_profiles",
     "org_profile_revisions",
+    // Sessionless MCP 2026-07-28 context handles (`mcp_handles.v1`, task #3368):
+    // org_id from birth, generated triggers from `organization.v1.tools.mcp_handles`.
+    "mcp_context_handles",
 ];
 
 /// Tenant tables that do not yet pass the tenant check. May only shrink.
@@ -359,6 +363,9 @@ const HUB: &[&str] = &[
     // a label, a name or an organization's row.
     "identity_backfill_unresolved",
     "identity_backfill_watermarks",
+    // Hub-wide HMAC signing key for MCP 2026-07-28 sessionless context handles
+    // (`mcp_handles.v1`, task #3368). Holds no tenant rows, labels, or payloads.
+    "mcp_handle_keys",
 ];
 
 /// The frozen baseline the missing list started from when the classification
@@ -1042,6 +1049,7 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         "code_blob_refs",
         "code_blob_calls",
         "code_blob_imports",
+        "code_blob_contracts",
         "board_entries",
         "handoff_bindings",
         "handoff_receipt_grants",
@@ -1054,6 +1062,8 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         "metric_definitions",
         "org_profiles",
         "org_profile_revisions",
+        "mcp_context_handles",
+        "mcp_handle_keys",
     ];
     let without_people = |l: Lists<'static>| -> Vec<String> {
         problems(&conn, &l)

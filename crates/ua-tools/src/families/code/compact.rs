@@ -1,8 +1,8 @@
 //! Shared token budgeting, stateless opaque cursors, and reversible compact
 //! tabular formatting for the code-intelligence tools (`#3287`, CG5).
 //!
-//! Used by `fs_call_graph`, `fs_change_impact`, `fs_reference_candidates`, `fs_search_symbols`, and
-//! `fs_list_symbols`. When none of `max_tokens`, `cursor`, or `format` is set,
+//! Used by `fs_call_graph`, `fs_change_impact`, `fs_contracts`, `fs_reference_candidates`,
+//! `fs_search_symbols`, and `fs_list_symbols`. When none of `max_tokens`, `cursor`, or `format` is set,
 //! callers receive the exact legacy JSON object unchanged.
 
 use base64::Engine as _;
@@ -75,12 +75,14 @@ pub enum RowSchema {
     ReferenceCandidates,
     SearchSymbols,
     ListSymbols,
+    Contracts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ColKind {
     Str,
     OptStr,
+    OptStrAbsent,
     OptStrListAbsent,
     Int,
     OptInt,
@@ -156,6 +158,27 @@ const LIST_SYMBOL_COLS: &[ColSpec] = &[
     ColSpec { name: "line_no", kind: ColKind::Int, optional_col: false },
 ];
 
+const CONTRACT_COLS: &[ColSpec] = &[
+    ColSpec { name: "key", kind: ColKind::Str, optional_col: false },
+    ColSpec { name: "method", kind: ColKind::OptStr, optional_col: false },
+    ColSpec { name: "match", kind: ColKind::OptStr, optional_col: false },
+    ColSpec { name: "cross_repository", kind: ColKind::Bool, optional_col: false },
+    ColSpec { name: "provider_repo", kind: ColKind::OptStr, optional_col: false },
+    ColSpec { name: "provider_file", kind: ColKind::OptStr, optional_col: false },
+    ColSpec { name: "provider_line", kind: ColKind::OptInt, optional_col: false },
+    ColSpec { name: "provider_symbol", kind: ColKind::OptStr, optional_col: false },
+    ColSpec { name: "user_repo", kind: ColKind::OptStr, optional_col: false },
+    ColSpec { name: "user_file", kind: ColKind::OptStr, optional_col: false },
+    ColSpec { name: "user_line", kind: ColKind::OptInt, optional_col: false },
+    ColSpec { name: "user_symbol", kind: ColKind::OptStr, optional_col: false },
+    ColSpec { name: "called_as", kind: ColKind::OptStrAbsent, optional_col: true },
+    ColSpec { name: "reason", kind: ColKind::OptStrAbsent, optional_col: true },
+    ColSpec { name: "ambiguous", kind: ColKind::OptBoolTrue, optional_col: true },
+    ColSpec { name: "partial", kind: ColKind::OptBoolTrue, optional_col: true },
+    ColSpec { name: "other_host", kind: ColKind::OptBoolTrue, optional_col: true },
+    ColSpec { name: "in_test", kind: ColKind::OptBoolTrue, optional_col: true },
+];
+
 fn schema_cols(schema: RowSchema) -> &'static [ColSpec] {
     match schema {
         RowSchema::CallGraph => CALL_GRAPH_COLS,
@@ -163,6 +186,7 @@ fn schema_cols(schema: RowSchema) -> &'static [ColSpec] {
         RowSchema::ReferenceCandidates => REFERENCE_COLS,
         RowSchema::SearchSymbols => SEARCH_SYMBOL_COLS,
         RowSchema::ListSymbols => LIST_SYMBOL_COLS,
+        RowSchema::Contracts => CONTRACT_COLS,
     }
 }
 
@@ -257,7 +281,7 @@ fn encode_cell(row: &Value, col: ColSpec) -> String {
     let v = row.get(col.name);
     match col.kind {
         ColKind::Str => escape_str(v.and_then(Value::as_str).unwrap_or(""), false),
-        ColKind::OptStr => match v.and_then(Value::as_str) {
+        ColKind::OptStr | ColKind::OptStrAbsent => match v.and_then(Value::as_str) {
             Some(s) => escape_str(s, true),
             None => "-".to_string(),
         },
@@ -355,6 +379,11 @@ pub fn parse_compact_rows(text: &str, schema: RowSchema) -> UaResult<Vec<Value>>
                 ColKind::OptStr => {
                     let v = if cell == "-" { Value::Null } else { Value::String(unescape_str(cell)?) };
                     obj.insert(col.name.into(), v);
+                }
+                ColKind::OptStrAbsent => {
+                    if cell != "-" {
+                        obj.insert(col.name.into(), Value::String(unescape_str(cell)?));
+                    }
                 }
                 ColKind::OptStrListAbsent => {
                     if cell != "-" {

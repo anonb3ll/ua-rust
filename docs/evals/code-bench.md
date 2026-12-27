@@ -1,14 +1,17 @@
 # Code-graph bench
 
 `ua code bench` measures how well `fs_call_graph` finds the callers of a
-symbol, how well `fs_change_impact` finds what a change reaches, and what the
-index and the answers cost. The checked-in fixture is a
+symbol, how well `fs_change_impact` finds what a change reaches, how well
+`fs_contracts` finds the calls between two repositories, whether
+`fs_search_symbols` finds a declaration by words, and what the index and the
+answers cost. The checked-in fixture is a
 CI gate (`crates/ua-tools/tests/code_bench.rs`): a run below
 `crates/ua-tools/bench/code/floor.json` in any language fails it.
 
 ```text
 cd crates/ua-tools/bench/code
-ua code bench --workspace fixture --labels labels.json --floor floor.json
+ua code bench --workspace fixture --labels labels.json --floor floor.json \
+  --contracts contracts.json
 ua code bench --workspace ~/src/my-repo --labels my-labels.json --out report.json
 ```
 
@@ -36,6 +39,15 @@ The optional `changes` list holds diffs against the workspace as it is, one for
 each language: the declarations each changes and everything that calls them
 within two calls.
 
+The optional `searches` list holds words a person would type, the directory
+searched, and the declaration meant.
+
+`contracts.json` (`--contracts`) names two more small repositories, a service
+and its clients, and lists the true links between them and the calls no route
+answers. Each is a workspace of its own and the first reads the other. Some of
+it is out of reach on purpose: a path taken from an object of another file, and
+one put together by `url.JoinPath`.
+
 ## Metrics
 
 | Metric | Meaning |
@@ -45,6 +57,9 @@ within two calls.
 | `scoped_recall`, `scoped_precision` | The same, for `scoped` rows only |
 | `impact_recall` | True changed declarations and callers that `fs_change_impact` returned |
 | `impact_precision` | What it returned that is true |
+| `contract_recall` | True links and unanswered calls that `fs_contracts` returned, by the language of the calling file |
+| `contract_precision` | What it returned that is true |
+| `search_recall` | Word searches whose declaration is among the first five rows of `fs_search_symbols` |
 | `tokens.answer` | Size of the default JSON answers, at four characters a token |
 | `tokens.compact` | Size of the same answers with `format: "compact"`, at four characters a token |
 | `tokens.compact_ratio` | `tokens.compact / tokens.answer` |
@@ -68,10 +83,10 @@ Fixture, 40 queries and 82 callers:
 | All | 1.00 | 0.93 | 0.85 | 1.00 |
 
 Fixture answer tokens (40 queries, averaging ~2 callers per query): default JSON
-answers total 8,955 tokens, `format: "compact"` answers total 8,038 tokens
-(`0.90x`; Go 1,943 -> 1,740, Python 2,448 -> 2,241, Rust 2,236 -> 2,012,
-TypeScript and JavaScript 2,328 -> 2,045), matching lines total 4,500 tokens,
-and matching files total 16,107 tokens. Because the fixture averages ~2 rows per
+answers total 10,481 tokens, `format: "compact"` answers total 9,570 tokens
+(`0.91x`; Go 2,286 -> 2,084, Python 2,867 -> 2,663, Rust 2,616 -> 2,395,
+TypeScript and JavaScript 2,712 -> 2,428), matching lines total 4,515 tokens,
+and matching files total 16,301 tokens. Because the fixture averages ~2 rows per
 query and compact mode keeps the fixed metadata envelope (`declarations`,
 `omitted`, `index`, `changed_files`, `degraded_reasons`) intact, envelope bytes
 dominate small answers; compact savings grow as row count increases.
@@ -89,6 +104,19 @@ Changes, 4 diffs with 27 declarations and callers:
 What is missed is two calls away behind a receiver whose type the file does not
 state. Past the first step such calls are counted in
 `omitted.name_only_past_first_step`, not listed.
+
+Word searches, 5 queries, such as `verify agent identity token principal`: 1.00
+in every language. These are few and easy, so read it as a guard.
+
+Contracts, 16 links and 2 calls without a route:
+
+| Calls written in | Contract recall | Contract precision |
+|---|---|---|
+| Rust | 1.00 | 1.00 |
+| Python | 1.00 | 1.00 |
+| TypeScript and JavaScript | 0.86 | 0.86 |
+| Go | 0.75 | 1.00 |
+| All | 0.89 | 0.94 |
 
 codebase-memory-mcp 0.13.0 on the same labels scores 0.76 recall and 0.98
 precision with call edges only, and 0.84 and 0.95 with its usage and reference

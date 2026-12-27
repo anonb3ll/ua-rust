@@ -1,5 +1,7 @@
-//! `ua code bench`: how well `fs_call_graph` finds callers and
-//! `fs_change_impact` finds what a change reaches, and at what cost
+//! `ua code bench`: how well `fs_call_graph` finds callers,
+//! `fs_change_impact` finds what a change reaches and `fs_contracts` finds
+//! what calls a route of another repository, `fs_search_symbols` finds a
+//! declaration by words, and at what cost
 //! (included by `ua-cli` and `tests/code_bench.rs`; it is not part of the
 //! library). See `docs/evals/code-bench.md`.
 //!
@@ -33,6 +35,8 @@ pub struct Options {
     pub labels: PathBuf,
     /// Lowest score allowed per metric, checked in every language.
     pub floor: Option<PathBuf>,
+    /// Repositories and the true links between them.
+    pub contracts: Option<PathBuf>,
 }
 
 /// The throwaway hub's home, removed when the run ends.
@@ -64,7 +68,22 @@ struct Labels {
     queries: Vec<Query>,
     #[serde(default)]
     changes: Vec<ChangeCase>,
+    #[serde(default)]
+    searches: Vec<SearchCase>,
 }
+
+/// Words a person would type, and the declaration they mean.
+#[derive(Debug, Deserialize)]
+struct SearchCase {
+    language: String,
+    query: String,
+    /// Directory searched.
+    path: String,
+    expect: Label,
+}
+
+/// A search counts as found when the declaration is among this many rows.
+const SEARCH_TOP: usize = 5;
 
 /// A change, given as a diff against the workspace as it is.
 #[derive(Debug, Deserialize)]
@@ -75,6 +94,27 @@ struct ChangeCase {
     changed: Vec<Label>,
     /// Everything that calls them within two calls.
     callers: Vec<Label>,
+}
+
+/// Routes served in one repository and called in another.
+#[derive(Debug, Deserialize)]
+struct Contracts {
+    /// Directories beside the labels file, each a workspace of its own.
+    repositories: Vec<String>,
+    links: Vec<ContractCase>,
+    /// Calls no route answers.
+    unserved: Vec<ContractCase>,
+}
+
+/// Paths start with the name of the repository directory.
+#[derive(Debug, Deserialize)]
+struct ContractCase {
+    /// Of the calling file.
+    language: String,
+    key: String,
+    provider: Option<String>,
+    file: String,
+    name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -123,6 +163,8 @@ struct Score {
     impact_found: usize,
     impact_rows: usize,
     impact_tokens: usize,
+    searches: usize,
+    searches_found: usize,
 }
 
 fn ratio(a: usize, b: usize) -> f64 {
@@ -146,6 +188,8 @@ impl Score {
         self.impact_found += o.impact_found;
         self.impact_rows += o.impact_rows;
         self.impact_tokens += o.impact_tokens;
+        self.searches += o.searches;
+        self.searches_found += o.searches_found;
     }
 
     fn json(&self) -> Value {
@@ -158,6 +202,8 @@ impl Score {
             "scoped_precision": ratio(self.scoped_right, self.scoped),
             "impact_recall": ratio(self.impact_found, self.impact_truth),
             "impact_precision": ratio(self.impact_found, self.impact_rows),
+            "searches": self.searches,
+            "search_recall": ratio(self.searches_found, self.searches),
             "tokens": {
                 "answer": self.answer_tokens,
                 "impact": self.impact_tokens,
@@ -326,6 +372,110 @@ async fn score_change(hub: &Hub, reg: &Registry, c: &ChangeCase) -> UaResult<(Sc
     Ok((s, wrong))
 }
 
+/// Whether the declaration meant is among the first rows of a word search.
+async fn score_search(hub: &Hub, reg: &Registry, c: &SearchCase) -> UaResult<(Score, Vec<Value>)> {
+    let args = json!({ "query": c.query, "path": c.path });
+    let out = reg.call(hub, &caller(), "fs_search_symbols", args).await?;
+    let rows = out["results"].as_array().map_or(&[][..], Vec::as_slice);
+    let at = rows
+        .iter()
+        .position(|r| c.expect.is(r["file_path"].as_str().unwrap_or(""), r["qualified_name"].as_str()));
+    let found = at.is_some_and(|i| i < SEARCH_TOP);
+    let s = Score { searches: 1, searches_found: usize::from(found), ..Score::default() };
+    let missed = json!({ "kind": "search_missed", "language": c.language, "query": c.query, "file": c.expect.file,
+        "name": c.expect.name, "rank": at.map(|i| i + 1) });
+    Ok((s, if found { Vec::new() } else { vec![missed] }))
+}
+
+/// How many of the true links are found, and how much else, by the language
+/// of the calling file. The first repository asks, and reads the others.
+async fn score_contracts(labels: &Path) -> UaResult<Value> {
+    let cases: Contracts = read_json("contracts", labels)?;
+    let base = labels.canonicalize().map_err(|e| failed("contracts", e))?;
+    let base = base.parent().unwrap_or(Path::new("/"));
+    let mut roots = Vec::new();
+    for r in &cases.repositories {
+        roots.push(base.join(r).canonicalize().map_err(|e| failed("repository", e))?);
+    }
+    let Some((first, others)) = roots.split_first() else {
+        return Err(failed("contracts", "no repositories"));
+    };
+    let scratch = Scratch::new()?;
+    let mut cfg = Config::for_home(&scratch.0);
+    cfg.workspace = Some(first.clone());
+    cfg.read_roots = others.to_vec();
+    let of = |i: usize| Caller { label: format!("bench-{i}"), ..caller() };
+    for (i, r) in roots.iter().enumerate() {
+        cfg.agent_workspaces.insert(of(i).label, r.to_string_lossy().into_owned());
+    }
+    let hub = Hub::open(cfg).map_err(|e| failed("hub", format!("{e:#}")))?;
+    let reg = builtin_registry();
+    for i in 0..roots.len() {
+        reg.call(&hub, &of(i), "fs_index_symbols", json!({ "path": "." })).await?;
+    }
+    // `api/src/routes.rs` for a file of the repository in `api`.
+    let place = |file: &str| -> String {
+        let p = first.join(file);
+        let root = roots.iter().find(|r| p.starts_with(r)).unwrap_or(first);
+        let name = root.file_name().unwrap_or_default().to_string_lossy();
+        format!("{name}/{}", p.strip_prefix(root).unwrap_or(&p).display())
+    };
+    let mut by_language: BTreeMap<String, [usize; 3]> = BTreeMap::new();
+    let mut differences = Vec::new();
+    let mut answer_tokens = 0;
+    for (orphans, truth) in [(false, &cases.links), (true, &cases.unserved)] {
+        let args = json!({ "orphans": orphans, "role": "uses", "path": others.first(), "limit": ROWS });
+        let out = reg.call(&hub, &of(0), "fs_contracts", args).await?;
+        answer_tokens += tokens(&out.to_string());
+        let got: Vec<(String, Option<String>, String, Option<&str>)> = out["results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| {
+                (
+                    r["key"].as_str().unwrap_or("").to_string(),
+                    r["provider_file"].as_str().map(place),
+                    place(r["user_file"].as_str().unwrap_or("")),
+                    r["user_symbol"].as_str(),
+                )
+            })
+            .collect();
+        let is =
+            |c: &ContractCase,
+             (key, provider, file, name): &(String, Option<String>, String, Option<&str>)| {
+                let user = Label { file: c.file.clone(), name: c.name.clone() };
+                c.key == *key && c.provider == *provider && user.is(file, *name)
+            };
+        let show = |kind: &str, key: &str, provider: &Option<String>, file: &str, name: Option<&str>| json!({ "kind": kind, "key": key, "provider": provider, "file": file, "name": name });
+        for c in truth {
+            let n = by_language.entry(c.language.clone()).or_default();
+            n[0] += 1;
+            if got.iter().any(|g| is(c, g)) {
+                n[1] += 1;
+            } else {
+                differences.push(show("contract_missed", &c.key, &c.provider, &c.file, c.name.as_deref()));
+            }
+        }
+        for g in &got {
+            // A row counts for the language of its file, right or wrong.
+            let same = |c: &&ContractCase| c.file.rsplit('.').next() == g.2.rsplit('.').next();
+            let language = cases.links.iter().find(same).map_or("other", |c| c.language.as_str());
+            by_language.entry(language.to_string()).or_default()[2] += 1;
+            if !truth.iter().any(|c| is(c, g)) {
+                differences.push(show("contract_extra", &g.0, &g.1, &g.2, g.3));
+            }
+        }
+    }
+    let score = |[truth, found, rows]: [usize; 3]| json!({ "links": truth, "contract_recall": ratio(found, truth), "contract_precision": ratio(found, rows) });
+    let all = by_language.values().fold([0; 3], |a, n| [a[0] + n[0], a[1] + n[1], a[2] + n[2]]);
+    Ok(json!({
+        "all": score(all),
+        "languages": by_language.iter().map(|(k, n)| (k.clone(), score(*n))).collect::<BTreeMap<_, _>>(),
+        "differences": differences,
+        "answer_tokens": answer_tokens,
+    }))
+}
+
 /// Index the workspace, score every query, and compare with the floors.
 pub async fn run(opts: Options) -> UaResult<Value> {
     let root = opts.workspace.canonicalize().map_err(|e| failed("workspace", e))?;
@@ -375,6 +525,13 @@ pub async fn run(opts: Options) -> UaResult<Value> {
         misses.extend(wrong);
     }
 
+    for c in &labels.searches {
+        let (s, wrong) = score_search(&hub, &reg, c).await?;
+        total.add(&s);
+        by_language.entry(c.language.clone()).or_default().add(&s);
+        misses.extend(wrong);
+    }
+
     let mut report = json!({
         "callers": total.json(),
         "languages": by_language.iter().map(|(k, v)| (k.clone(), v.json())).collect::<BTreeMap<_, _>>(),
@@ -388,6 +545,9 @@ pub async fn run(opts: Options) -> UaResult<Value> {
             "slowest_query_ms": (slowest * 10.0).round() / 10.0,
         },
     });
+    if let Some(contracts) = &opts.contracts {
+        report["contracts"] = score_contracts(contracts).await?;
+    }
     if let Some(floors) = floors {
         report["floor"] = floor(&report, &floors);
     }
@@ -397,8 +557,10 @@ pub async fn run(opts: Options) -> UaResult<Value> {
 /// Every language has to hold the floor: a total would hide a weak one.
 fn floor(report: &Value, floors: &BTreeMap<String, f64>) -> Value {
     let mut checks = Vec::new();
-    for (language, s) in report["languages"].as_object().into_iter().flatten() {
-        for (metric, min) in floors {
+    let sections = [(&report["languages"], false), (&report["contracts"]["languages"], true)];
+    let scores = sections.iter().flat_map(|(s, of)| s.as_object().into_iter().flatten().map(|l| (l, *of)));
+    for ((language, s), contracts) in scores {
+        for (metric, min) in floors.iter().filter(|(m, _)| m.starts_with("contract_") == contracts) {
             let value = s[metric].as_f64().unwrap_or(0.0);
             checks.push(json!({
                 "metric": format!("{language}.{metric}"), "value": value, "min": min, "ok": value >= *min,
@@ -444,6 +606,16 @@ pub fn table(r: &Value) -> String {
         "index: {} files, {} calls, {} s, {} bytes; slowest query {} ms\n",
         i["files"], i["calls"], i["seconds"], i["database_bytes"], i["slowest_query_ms"]
     ));
+    out.push_str(&format!(
+        "word searches: {}, found in the first {SEARCH_TOP}: {}\n",
+        r["callers"]["searches"], r["callers"]["search_recall"]
+    ));
+    for (k, s) in r["contracts"]["languages"].as_object().into_iter().flatten() {
+        out.push_str(&format!(
+            "contracts {k:<8} {:>3} links, recall {}, precision {}\n",
+            s["links"], s["contract_recall"], s["contract_precision"]
+        ));
+    }
     if let Some(ok) = r["floor"]["ok"].as_bool() {
         out.push_str(if ok { "floor: ok\n" } else { "floor: FAILED\n" });
     }

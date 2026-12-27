@@ -128,13 +128,17 @@ UI prints JSON.
   count with a separate attestation receipt strip, and labels
   `caller_provenance` as `Client-asserted (unverified)`.
 - **Work** (`/ui/app/work`): a sortable list or a board, filters and the open
-  task kept in the URL, notes, comments, dependencies and status changes, and
-  live updates.
+  task kept in the URL, task creation (`task_add`), the guided
+  `?example=welcome` onboarding flow and two-assistant handoff prompts, full
+  task detail (`platform_object_get`), diff-only inline editing (`task_update`),
+  appending notes, threaded comments (`task_comment`), outgoing (`dependency_list`)
+  and incoming (`graph_neighbors`) dependencies with add/remove, and live
+  updates (`agent.task.`).
 - **OAuth sign-ins** (`/ui/app/sign-ins`): active OAuth sessions and
   single-grant revocation.
 
-Every other page, and creating or fully editing a task, is still in the classic
-pages above.
+Every other page is still in the classic pages above (classic `/ui/work` and
+`/ui/tasks/{id}` also remain available).
 
 The source is in [`web/`](../web): React, Vite, Tailwind, and TanStack Router,
 Query and Table. The build is committed in `crates/ua-server/static/app`, so

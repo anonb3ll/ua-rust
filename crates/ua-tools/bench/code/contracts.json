@@ -1,0 +1,23 @@
+{"repositories": ["contracts/api", "contracts/app"],
+ "links": [
+  {"language": "web", "key": "/api/stock/{}", "provider": "api/rust/src/routes.rs", "file": "app/web/client.ts", "name": "stock"},
+  {"language": "web", "key": "/api/stock", "provider": "api/rust/src/routes.rs", "file": "app/web/client.ts", "name": "addStock"},
+  {"language": "web", "key": "/api/stock/{}/count", "provider": "api/rust/src/routes.rs", "file": "app/web/client.ts", "name": "recount"},
+  {"language": "web", "key": "/api/stock/low", "provider": "api/rust/src/routes.rs", "file": "app/web/client.ts", "name": "lowStock"},
+  {"language": "web", "key": "/api/search", "provider": "api/node/server.js", "file": "app/web/client.ts", "name": "search"},
+  {"language": "web", "key": "/orders/{}", "provider": "api/python/orders.py", "file": "app/web/client.ts", "name": "order"},
+  {"language": "python", "key": "/orders", "provider": "api/python/orders.py", "file": "app/worker/jobs.py", "name": "place"},
+  {"language": "python", "key": "/orders/{}", "provider": "api/python/orders.py", "file": "app/worker/jobs.py", "name": "status"},
+  {"language": "python", "key": "/orders/{}/cancel", "provider": "api/python/orders.py", "file": "app/worker/jobs.py", "name": "cancel"},
+  {"language": "go", "key": "/api/bills/{}", "provider": "api/go/bills.go", "file": "app/cli/main.go", "name": "show"},
+  {"language": "go", "key": "/api/bills", "provider": "api/go/bills.go", "file": "app/cli/main.go", "name": "create"},
+  {"language": "go", "key": "/api/bills/export/{*}", "provider": "api/go/bills.go", "file": "app/cli/main.go", "name": "export"},
+  {"language": "go", "key": "/api/bills/{}", "provider": "api/go/bills.go", "file": "app/cli/main.go", "name": "joined"},
+  {"language": "rust", "key": "/api/notes/{}", "provider": "api/node/server.js", "file": "app/sdk/src/lib.rs", "name": "Shop.note"},
+  {"language": "rust", "key": "/api/notes/{}", "provider": "api/node/server.js", "file": "app/sdk/src/lib.rs", "name": "Shop.drop_note"},
+  {"language": "rust", "key": "/healthz", "provider": "api/rust/src/routes.rs", "file": "app/sdk/src/lib.rs", "name": "Shop.healthy"}
+ ],
+ "unserved": [
+  {"language": "web", "key": "/api/stock/{}", "provider": null, "file": "app/web/client.ts", "name": "forget"},
+  {"language": "python", "key": "/api/orders/{}/refund", "provider": null, "file": "app/worker/jobs.py", "name": "refund"}
+ ]}

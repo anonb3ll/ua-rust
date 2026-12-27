@@ -448,6 +448,63 @@ async fn search_list_and_reindex() {
     assert_eq!(err.code(), "not_found");
 }
 
+/// Words only add rows: a query without a space answers as it always did.
+#[cfg(feature = "code-intel")]
+#[tokio::test]
+async fn several_words_find_what_no_single_name_holds() {
+    let env = setup();
+    write(&env.ws, "app/late.py", "def inventory_loader():\n    \"\"\"Load the inventory.\"\"\"\n");
+    env.ok("fs_index_symbols", json!({ "path": "." })).await;
+    let names = |v: &Value| -> Vec<String> {
+        v["results"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().into()).collect()
+    };
+
+    for one in ["greet", "load_inventory", "Greeter.new", " greet ", "nothing_like_it", "%"] {
+        let res = env.ok("fs_search_symbols", json!({ "query": one })).await;
+        assert!(res.get("words").is_none(), "{one}: {res}");
+    }
+
+    // Order of the words, case and plural do not matter.
+    for query in ["inventory load", "Load Inventories Inventory", "loads  inventory"] {
+        let res = env.ok("fs_search_symbols", json!({ "query": query })).await;
+        let found = names(&res);
+        assert!(found[..2].contains(&"load_inventory".to_string()), "{query}: {found:?}");
+        assert_eq!(res["words"]["results"], found.len(), "{res}");
+    }
+    let res = env.ok("fs_search_symbols", json!({ "query": "make circle" })).await;
+    assert_eq!(names(&res)[0], "makeCircle", "{res}");
+    assert_eq!(res["words"]["searched"], json!(["make", "circle"]));
+    // Documentation counts; one word of two does not.
+    let res = env.ok("fs_search_symbols", json!({ "query": "helper returns" })).await;
+    assert_eq!(names(&res), ["make_greeter"]);
+    let res = env.ok("fs_search_symbols", json!({ "query": "circle nothing_like_it" })).await;
+    assert_eq!((names(&res).len(), &res["words"]["results"]), (0, &json!(0)), "{res}");
+
+    // The path still bounds the answer.
+    let res = env.ok("fs_search_symbols", json!({ "query": "load inventory", "path": "src" })).await;
+    assert_eq!(res["results"], json!([]), "{res}");
+    let res = env.ok("fs_search_symbols", json!({ "query": "load inventory", "path": "app/late.py" })).await;
+    assert_eq!(names(&res), ["inventory_loader"]);
+
+    // At most 100 rows, and pages join up to the unpaged answer.
+    let many: String = (0..130).map(|i| format!("def row_{i}_entry():\n    pass\n")).collect();
+    write(&env.ws, "app/many.py", &many);
+    env.ok("fs_index_symbols", json!({ "path": "app" })).await;
+    let whole = env.ok("fs_search_symbols", json!({ "query": "entry row" })).await;
+    assert_eq!((names(&whole).len(), &whole["words"]["results"]), (100, &json!(100)));
+    let (mut joined, mut cursor) = (Vec::new(), Value::Null);
+    loop {
+        let args = json!({ "query": "entry row", "max_tokens": 1500, "cursor": cursor });
+        let page = env.ok("fs_search_symbols", args).await;
+        joined.extend(names(&page));
+        cursor = page["next_cursor"].clone();
+        if cursor.is_null() {
+            break;
+        }
+    }
+    assert_eq!(joined, names(&whole));
+}
+
 #[cfg(feature = "code-intel")]
 #[tokio::test]
 async fn qualified_index_v2_qualifies_references_and_increments() {

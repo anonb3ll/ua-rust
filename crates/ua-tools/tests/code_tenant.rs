@@ -68,7 +68,7 @@ fn stored(hub: &Hub) -> Vec<(String, String)> {
         .unwrap()
 }
 
-const TABLES: [&str; 8] = [
+const TABLES: [&str; 9] = [
     "code_views",
     "code_blobs",
     "code_view_files",
@@ -77,6 +77,7 @@ const TABLES: [&str; 8] = [
     "code_blob_refs",
     "code_blob_calls",
     "code_blob_imports",
+    "code_blob_contracts",
 ];
 
 /// Views 9000 and blob 9000 of `org`, holding `src/other.rs` of `workspace`.
@@ -105,6 +106,8 @@ fn plant(hub: &Hub, org: &'static str, workspace: &str) {
                  caller_line, line_no) VALUES (?1, 9000, 'shared_fn', 'call', 'bare', 'secret_caller', 1, 1)",
                 "INSERT INTO code_blob_imports (org_id, blob_id, local_name, module, name) \
                  VALUES (?1, 9000, 'alias', 'crate', 'shared_fn')",
+                "INSERT INTO code_blob_contracts (org_id, blob_id, kind, role, key, line_no) \
+                 VALUES (?1, 9000, 'route', 'provides', '/api/other_only', 1)",
             ] {
                 tx.execute(sql, [org])?;
             }
@@ -204,8 +207,17 @@ async fn an_upgrade_drops_the_old_index_and_says_so() {
     write(&ws, "src/lib.rs", "pub fn shared_fn() {}\n");
     let mut cfg = Config::for_home(dir.path().join("home"));
     cfg.workspace = Some(ws.clone());
-    use ua_tools::families::code::{V4_SCHEMA, V4_TENANT_PART, V5_SCHEMA, V5_TENANT_PART};
-    let new = [V4_SCHEMA.name, V4_TENANT_PART.name, V5_SCHEMA.name, V5_TENANT_PART.name];
+    use ua_tools::families::code::{
+        V4_SCHEMA, V4_TENANT_PART, V5_SCHEMA, V5_TENANT_PART, V6_SCHEMA, V6_TENANT_PART,
+    };
+    let new = [
+        V4_SCHEMA.name,
+        V4_TENANT_PART.name,
+        V5_SCHEMA.name,
+        V5_TENANT_PART.name,
+        V6_SCHEMA.name,
+        V6_TENANT_PART.name,
+    ];
     let old: Vec<Part> = ua_tools::schema_parts().into_iter().filter(|p| !new.contains(&p.name)).collect();
     assert_eq!(old.len() + new.len(), ua_tools::schema_parts().len());
     let key = ws.to_string_lossy().into_owned();
@@ -270,6 +282,7 @@ async fn another_organization_has_no_code_index_of_the_hub_workspace() {
         ("fs_repo_map", json!({})),
         ("fs_call_graph", json!({ "symbol": "shared_fn" })),
         ("fs_change_impact", json!({ "files": ["src/lib.rs"] })),
+        ("fs_contracts", json!({})),
     ] {
         let err = env.call(OTHER, tool, args.clone()).await.unwrap_err();
         assert_eq!(err.reason_code(), Some("org_unsupported"), "{tool}({args}): {err}");
@@ -282,9 +295,13 @@ async fn another_organization_has_no_code_index_of_the_hub_workspace() {
     // The default organization's reads stay its own.
     let res = env.ok(default, "fs_search_symbols", json!({ "query": "other_only" })).await;
     assert_eq!(res["results"], json!([]), "{res}");
+    let res = env.ok(default, "fs_search_symbols", json!({ "query": "other only" })).await;
+    assert_eq!((&res["results"], &res["words"]["results"]), (&json!([]), &json!(0)), "{res}");
     let map = env.ok(default, "fs_repo_map", json!({})).await;
     let text = map["repo_map"].as_str().unwrap();
     assert!(text.contains("src/lib.rs") && !text.contains("src/other.rs"), "{text}");
+    let served = env.ok(default, "fs_contracts", json!({ "orphans": true })).await;
+    assert_eq!((&served["results"], &served["summary"]["routes"]), (&json!([]), &json!(0)), "{served}");
     // Re-indexing replaces only the default organization's rows, for the
     // whole workspace and for a subtree.
     std::fs::remove_file(env.ws.join("src/lib.rs")).unwrap();

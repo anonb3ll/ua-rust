@@ -22,6 +22,7 @@ pub mod dsse;
 pub mod extended;
 pub mod handoff;
 pub mod jcs;
+pub mod merkle;
 pub mod model;
 mod verify;
 

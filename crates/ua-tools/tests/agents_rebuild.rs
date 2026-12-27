@@ -129,8 +129,12 @@ fn pragma(c: &Connection, name: &str) -> i64 {
     c.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0)).unwrap()
 }
 
+/// Opens the store with the parts up to and including the rebuild: a part
+/// registered after it is not this slice's change.
 fn upgrade(path: &Path) {
-    drop(Db::open(path, &ua_tools::schema_parts()).unwrap());
+    let mut parts = parts_before();
+    parts.push(AGENTS_REBUILD_PART.into());
+    drop(Db::open(path, &parts).unwrap());
 }
 
 #[test]

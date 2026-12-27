@@ -246,6 +246,11 @@ autonomy_max_cost_cents = 1000.0
 # Turning this off causes already connected 2026-07-28 clients to fail
 # (HTTP 400 / -32022) until they reconnect and fall back to <= 2025-11-25.
 # mcp_protocol_2026_enabled = true
+# Enable opt-in server-minted, HMAC-authenticated sessionless context handles
+# (X-UA-Context-Handle, uah_...) on MCP 2026-07-28 requests for session-scoped
+# profile_activate/profile_reset and hdl:-anchored reusable approval passes.
+# Off by default; UA_MCP_STATELESS_HANDLES_ENABLED also sets it.
+# mcp_stateless_handles_enabled = false
 
 # Public relay (relay_manage): GitHub repositories it may comment on, and the
 # managed secret (consumer "relay:github") holding its token. See docs/relay.md.

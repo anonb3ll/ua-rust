@@ -41,11 +41,13 @@ const SUMMARY_TABLES: [&str; 8] =
 /// Credential, session, key, and approval-pass tables counted on every restore
 /// (including `--dry-run`) so operators immediately see every credential-bearing
 /// row carried by the restored snapshot.
-const CREDENTIAL_TABLES: [&str; 14] = [
+const CREDENTIAL_TABLES: [&str; 16] = [
     "agent_tokens",
     "approvals",
     "login_links",
     "managed_secrets",
+    "mcp_context_handles",
+    "mcp_handle_keys",
     "oauth_codes",
     "oauth_grants",
     "oauth_requests",
@@ -1362,7 +1364,7 @@ fn revoke_active_sessions(
     sessions_only: bool,
 ) -> anyhow::Result<BTreeMap<String, u64>> {
     let mut revoked = BTreeMap::new();
-    let updates: [(&str, &str, bool); 8] = [
+    let updates: [(&str, &str, bool); 9] = [
         ("ui_sessions", "UPDATE ui_sessions SET revoked_at = ?1 WHERE revoked_at IS NULL", true),
         ("login_links", "UPDATE login_links SET used_at = ?1 WHERE used_at IS NULL", true),
         (
@@ -1386,6 +1388,11 @@ fn revoke_active_sessions(
         (
             "session_credentials",
             "UPDATE session_credentials SET revoked_at = ?1, revoke_reason = 'restore' WHERE revoked_at IS NULL",
+            true,
+        ),
+        (
+            "mcp_context_handles",
+            "UPDATE mcp_context_handles SET revoked_at = ?1 WHERE revoked_at IS NULL",
             true,
         ),
     ];
@@ -4371,5 +4378,101 @@ mod tests {
                 .unwrap(),
             "revoked"
         );
+    }
+
+    #[test]
+    fn restore_revoke_sessions_revokes_mcp_context_handles_in_full_and_sessions_only_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.db");
+        let parts: Vec<crate::Part> = vec![
+            LEDGER_SCHEMA.into(),
+            META_SCHEMA.into(),
+            crate::org::STORE_PART.into(),
+            crate::mcp_handles::SCHEMA.into(),
+            crate::mcp_handles::TENANT_PART.into(),
+        ];
+        let db = Db::open(&src, &parts).unwrap();
+        let handle_hash = "ab".repeat(32);
+        let owner_key = "cd".repeat(32);
+        let anchor = crate::mcp_handles::handle_anchor(&handle_hash);
+        let now = "2026-12-27T00:00:00+00:00";
+        let check_ts = "2026-12-27T00:05:00+00:00";
+
+        db.write(|tx| {
+            crate::mcp_handles::ensure_signing_key(tx, now)?;
+            crate::mcp_handles::insert_or_return_live(
+                tx,
+                &crate::mcp_handles::NewMcpContextHandle {
+                    handle_hash: &handle_hash,
+                    org_id: ua_core::DEFAULT_ORG,
+                    owner_key: &owner_key,
+                    principal_digest: None,
+                    now,
+                    idle_expires_at: "2099-01-01T00:00:00+00:00",
+                    hard_expires_at: "2099-01-01T00:00:00+00:00",
+                },
+                crate::mcp_handles::MAX_HUB_HANDLES,
+            )?;
+            ledger::append(tx, EventInput::new(ua_core::DEFAULT_ORG, "seed", json!({})))?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            db.read(|c| crate::approvals::session_anchor_is_live(c, ua_core::DEFAULT_ORG, &anchor, check_ts))
+                .unwrap()
+        );
+        drop(db);
+
+        let bak = dir.path().join("bak.db");
+        let bak_rep = backup_database(&src, &bak, false).unwrap();
+
+        for (label, sessions_only) in [("full", false), ("sessions_only", true)] {
+            let dest = dir.path().join(format!("restored-{label}.db"));
+            let rep = restore_database(
+                &bak,
+                &dest,
+                RestoreOptions {
+                    expected_sha256: Some(bak_rep.sha256.clone()),
+                    revoke_sessions: true,
+                    revoke_sessions_only: sessions_only,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                rep.credential_counts.get("mcp_context_handles"),
+                Some(&1),
+                "{label} must inventory mcp_context_handles"
+            );
+            assert_eq!(
+                rep.credential_counts.get("mcp_handle_keys"),
+                Some(&1),
+                "{label} must inventory mcp_handle_keys"
+            );
+            assert_eq!(
+                rep.revoked_sessions.get("mcp_context_handles"),
+                Some(&1),
+                "{label} must revoke live mcp_context_handles"
+            );
+
+            let conn = open_read_only(&dest).unwrap();
+            let revoked_at: Option<String> = conn
+                .query_row(
+                    "SELECT revoked_at FROM mcp_context_handles WHERE handle_hash = ?1",
+                    [&handle_hash],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(revoked_at.is_some(), "{label} must set revoked_at on mcp_context_handles");
+            assert!(
+                !crate::approvals::session_anchor_is_live(&conn, ua_core::DEFAULT_ORG, &anchor, check_ts)
+                    .unwrap(),
+                "{label} must invalidate hdl: approval anchor"
+            );
+            assert!(
+                crate::mcp_handles::load_signing_key(&conn).unwrap().is_some(),
+                "{label} must keep mcp_handle_keys intact"
+            );
+        }
     }
 }
