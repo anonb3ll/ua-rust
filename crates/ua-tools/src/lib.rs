@@ -552,6 +552,10 @@ pub fn schema_parts() -> Vec<Part> {
     // column, an index or a trigger to those tables, or an agent-label check
     // to another: the rebuild re-creates what it finds.
     parts.push(ua_store::principal_rebuild::AGENTS_REBUILD_PART.into());
+    // Routes and environment names of the code index (`code.v6.contracts`,
+    // `docs/code-intelligence.md`, task #3289), then their organization triggers.
+    parts.push(families::code::V6_SCHEMA.into());
+    parts.push(families::code::V6_TENANT_PART.into());
     parts
 }
 
@@ -699,10 +703,11 @@ pub const BUILD_FEATURES: &[BuildFeature] = &[
             "fs_reference_candidates",
             "fs_call_graph",
             "fs_change_impact",
+            "fs_contracts",
         ],
         without: "no tree-sitter code tools (fs_index_symbols, fs_list_symbols, fs_search_symbols, \
                   fs_repo_map, fs_query_ast, fs_index_status, fs_reference_candidates, \
-                  fs_call_graph, fs_change_impact)",
+                  fs_call_graph, fs_change_impact, fs_contracts)",
     },
     BuildFeature {
         feature: "readability",

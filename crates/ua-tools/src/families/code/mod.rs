@@ -1,6 +1,7 @@
 //! Code family: symbol indexing and repository maps (`fs_*_symbols`,
 //! `fs_repo_map`, `fs_index_status`, `fs_reference_candidates`), the call graph
-//! (`fs_call_graph`, `fs_change_impact`), structural
+//!(`fs_call_graph`, `fs_change_impact`), routes and environment names
+//! (`fs_contracts`), structural
 //! source queries (`fs_query_ast`), `read_image`, `format_render`,
 //! `detect_dev_servers`, `python_lint_and_format` and the offline docset tools
 //! (`dash_*`).
@@ -18,6 +19,8 @@ pub(crate) mod changes;
 mod checkout;
 #[cfg(feature = "code-intel")]
 pub mod compact;
+#[cfg(feature = "code-intel")]
+mod contracts;
 mod dash;
 mod devservers;
 #[cfg(feature = "code-intel")]
@@ -194,6 +197,12 @@ pub const V5_SCHEMA: SchemaPart = ua_store::code_views::UNPARSED_SCHEMA;
 /// `organization.v1.tools.code_v5`: the tenant triggers of [`V5_SCHEMA`].
 pub const V5_TENANT_PART: Procedure = ua_store::code_views::UNPARSED_TENANT_PART;
 
+/// `code.v6.contracts`: routes and environment names of each blob.
+pub const V6_SCHEMA: Procedure = ua_store::code_contracts::SCHEMA;
+
+/// `organization.v1.tools.code_v6`: the tenant triggers of [`V6_SCHEMA`].
+pub const V6_TENANT_PART: Procedure = ua_store::code_contracts::TENANT_PART;
+
 pub fn schema_parts() -> Vec<SchemaPart> {
     vec![SCHEMA]
 }
@@ -208,6 +217,8 @@ pub fn register(r: &mut Registry) {
     call_graph::register(r);
     #[cfg(feature = "code-intel")]
     impact::register(r);
+    #[cfg(feature = "code-intel")]
+    contracts::register(r);
     #[cfg(feature = "code-intel")]
     query_ast::register(r);
     lint::register(r);
