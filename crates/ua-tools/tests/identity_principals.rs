@@ -153,7 +153,7 @@ const M1_PARTS: [&str; 5] = [
 ];
 
 /// Additive schema parts registered after M1.
-const POST_M1_PARTS: [&str; 81] = [
+const POST_M1_PARTS: [&str; 83] = [
     "oauth.v3.grant_approver_user_id",
     "memory.scope.v1",
     "memory.scope.v1.backfill",
@@ -235,6 +235,8 @@ const POST_M1_PARTS: [&str; 81] = [
     ua_tools::families::code::V5_TENANT_PART.name,
     ua_store::approvals::RESOLVER_WINDOW_INDEX_SCHEMA.name,
     ua_store::principal_rebuild::AGENTS_REBUILD_PART.name,
+    ua_store::mcp_handles::SCHEMA.name,
+    ua_store::mcp_handles::TENANT_PART.name,
 ];
 
 #[test]

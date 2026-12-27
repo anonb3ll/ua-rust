@@ -552,6 +552,11 @@ pub fn schema_parts() -> Vec<Part> {
     // column, an index or a trigger to those tables, or an agent-label check
     // to another: the rebuild re-creates what it finds.
     parts.push(ua_store::principal_rebuild::AGENTS_REBUILD_PART.into());
+    // Sessionless MCP 2026-07-28 context handles (`mcp_handles.v1`,
+    // `organization.v1.tools.mcp_handles`, `docs/mcp-2026-07-28-design.md` §4,
+    // task #3368).
+    parts.push(ua_store::mcp_handles::SCHEMA.into());
+    parts.push(ua_store::mcp_handles::TENANT_PART.into());
     parts
 }
 
