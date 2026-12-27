@@ -718,7 +718,8 @@ fn check_mcp_servers(cfg: &Config, db_path: &Path) -> CheckResult {
     } else {
         None
     };
-    match ua_tools::families::mcp::audit_read_profiles(cfg, conn.as_ref()) {
+    let audited = ua_tools::families::mcp::audit_read_profiles(cfg, conn.as_ref());
+    match audited {
         Ok(audit) if audit.server_count == 0 => {
             check("mcp_servers", Status::Pass, "no downstream MCP servers configured")
         }
