@@ -18,10 +18,6 @@ use crate::evidence::{
 };
 use crate::ledger::GENESIS_HASH;
 
-use super::anchor::{
-    ANCHOR_CLASS_GIT_COMMIT_SSH, ANCHOR_COMMIT_FILE, ANCHOR_OBJECT_FORMAT_SHA1, GitCommitAnchor,
-    check_git_anchor, git_commit_id_sha1,
-};
 use super::canonical::{empty_org_chain_hash, org_chain_fold, sha256_hex, to_canonical_bytes};
 use super::egress::{
     CLASS_APPROVALS_IN_DEFAULT_LEDGER, CLASS_CROSS_ORG_EVENTS, CLASS_DELIVERABLES_IN_DEFAULT_LEDGER,
@@ -34,17 +30,18 @@ use super::snapshot::{
     snapshot_load, table_exists,
 };
 use super::{
-    ARTIFACT_CONTENT_HASH_ONLY, ApprovalHistory, ApprovalReceipt, ArtifactIndexEntry, BUNDLE_FORMAT,
-    BundleCheckpointFile, BundleLedgerEvent, BundleManifest, COMPUTATION_DEFINITIONS_FILE,
-    ComputationDefinitionRecord, CoveredArtifact, DEF_UNAVAILABLE_OTHER_ORGANIZATION,
-    DEF_UNAVAILABLE_VERSION_NOT_IN_CATALOG, DEF_UNAVAILABLE_WITHHELD_BY_EGRESS, EvidenceRow,
-    LABEL_PLACEHOLDER, ManifestCounts, PolicyRevisionRecord, PolicyTimeline, ProducerInfo, REDACTED_CHANNEL,
-    RELEASE_NOT_IN_BUNDLE, RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE, RELEASE_RELEASED, RELEASE_REVOKED,
-    RELEASE_UNRELEASED, REQUESTED_ID_BY_APPROVAL_ID, REQUESTER_PAIR_SOURCE_BUNDLE,
-    REQUESTER_PAIR_SOURCE_LEDGER, REQUESTER_PAIR_SOURCE_LEGACY_DEFAULT, REQUESTER_PAIR_UNAVAILABLE,
-    ReceiptActor, ReceiptLedgerRef, ReceiptPair, ReceiptPairRef, ReceiptResolver, ReleaseEvent, ReleaseState,
-    RowOwner, WithheldReport, bundle_complete_from_genesis, cmp_ts, config_policy_events,
-    derive_evidence_row, extract_sod_tools_from_doc, is_evidence_channel, is_strict_rfc3339,
+    ANCHOR_CLASS_GIT_COMMIT_SSH, ANCHOR_COMMIT_FILE, ANCHOR_OBJECT_FORMAT_SHA1, ARTIFACT_CONTENT_HASH_ONLY,
+    ApprovalHistory, ApprovalReceipt, ArtifactIndexEntry, BUNDLE_FORMAT, BundleCheckpointFile,
+    BundleLedgerEvent, BundleManifest, COMPUTATION_DEFINITIONS_FILE, ComputationDefinitionRecord,
+    CoveredArtifact, DEF_UNAVAILABLE_OTHER_ORGANIZATION, DEF_UNAVAILABLE_VERSION_NOT_IN_CATALOG,
+    DEF_UNAVAILABLE_WITHHELD_BY_EGRESS, EvidenceRow, GitCommitAnchor, LABEL_PLACEHOLDER, ManifestCounts,
+    PolicyRevisionRecord, PolicyTimeline, ProducerInfo, REDACTED_CHANNEL, RELEASE_NOT_IN_BUNDLE,
+    RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE, RELEASE_RELEASED, RELEASE_REVOKED, RELEASE_UNRELEASED,
+    REQUESTED_ID_BY_APPROVAL_ID, REQUESTER_PAIR_SOURCE_BUNDLE, REQUESTER_PAIR_SOURCE_LEDGER,
+    REQUESTER_PAIR_SOURCE_LEGACY_DEFAULT, REQUESTER_PAIR_UNAVAILABLE, ReceiptActor, ReceiptLedgerRef,
+    ReceiptPair, ReceiptPairRef, ReceiptResolver, ReleaseEvent, ReleaseState, RowOwner, WithheldReport,
+    bundle_complete_from_genesis, check_git_anchor, cmp_ts, config_policy_events, derive_evidence_row,
+    extract_sod_tools_from_doc, git_commit_id_sha1, is_evidence_channel, is_strict_rfc3339,
     normalize_decision, normalize_ts_utc, receipt_resolver_is_requester,
     receipt_resolver_is_requester_source, release_events, release_state, requested_approval_id_and_source,
     revised_event_positions, row_owner,

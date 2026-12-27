@@ -750,13 +750,15 @@ version of the spec.
 A *core verifier* implements §1 to §9 and reports results as §9 requires.
 The reference verifier is a core verifier plus §10.
 
-`crates/ua-verify` is a core verifier held to a boundary: it depends on no
-crate of this workspace (so not on `ua-store`, `ua-tools` or `ua-server`),
-only on JSON, hashing, Ed25519, base64, hex and time crates, and no
-workspace crate depends on it. `crates/ua-verify/tests/boundary.rs` asserts
-this with `cargo metadata`. Its source is a reading of this document: where
-it and the reference disagree on a vector, one of them or this document is
-wrong, and the fix lands in all three.
+`crates/ua-verify` is held to a directional leaf boundary enforced by
+`crates/ua-verify/tests/boundary.rs` with `cargo metadata`: `ua-verify`
+depends on no workspace crate, no database, and no network stack (only on
+JSON, hashing, Ed25519, base64, hex and time crates), so it ships and
+verifies alone; `ua-store` delegates offline verification to `ua-verify`
+so there is only one offline verifier. Standalone `ua-verify` defaults to
+the core profile (§1–§9) and supports `--extended` for the open-schema §10
+checks without hub-specific egress rules; `ua-store` invokes the extended
+profile with its hub egress policy hook.
 
 ## 12. Test vectors
 

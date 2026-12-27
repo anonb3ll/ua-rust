@@ -1,10 +1,11 @@
 //! A standalone, offline verifier for ua evidence bundles.
 //!
-//! This crate implements the core conformance level of the open bundle spec
-//! (`spec/evidence/SPEC.md`) plus an opt-in detached handoff check. It reads a bundle directory and
-//! out-of-band trust, and returns a verdict with an exit code (`0` verified,
-//! `1` refused, `2` cannot verify). It never opens a database, a network
-//! connection or a hub crate; `tests/boundary.rs` holds it to that.
+//! This crate implements both the core (`spec/evidence/SPEC.md` §1–§9) and
+//! open-schema extended (§10) conformance levels plus an opt-in detached
+//! handoff check. It reads a bundle directory and out-of-band trust, and
+//! returns a verdict with an exit code (`0` verified, `1` refused, `2` cannot
+//! verify). It never opens a database, a network connection or a workspace
+//! crate; `tests/boundary.rs` holds it to that.
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -17,13 +18,17 @@
 
 pub mod anchor;
 pub mod canonical;
+pub mod extended;
 pub mod handoff;
 pub mod model;
 mod verify;
 
 pub use verify::{
-    AnchorDetail, Claim, MAX_FILE_BYTES, MAX_TOTAL_BYTES, NOT_CHECKED, PinnedCheckpoint, PinnedHub, Status,
-    Trust, TrustFile, TrustKey, Verdict, verify_bundle, verify_bundle_with_limits, verify_ed25519,
+    AnchorDetail, Claim, ComputationsReport, ConformanceProfile, EgressPolicy, EgressRefusal, HubCrossCheck,
+    INHERENT_NOT_CHECKED, LegacyPrefixReport, MAX_FILE_BYTES, MAX_TOTAL_BYTES, NOT_CHECKED, PinnedCheckpoint,
+    PinnedHub, PinnedOrg, RedactedEventsReport, Status, Trust, TrustFile, TrustKey, Verdict, VerifyOptions,
+    compute_not_checked, load_verified_hub_cross_check, verify_bundle, verify_bundle_with_limits,
+    verify_bundle_with_options, verify_ed25519,
 };
 
 /// The spec version this verifier implements.
