@@ -703,6 +703,46 @@ fn check_telemetry(cfg: &Config) -> CheckResult {
     }
 }
 
+fn check_mcp_servers(cfg: &Config, db_path: &Path) -> CheckResult {
+    let conn = if db_path.is_file() {
+        match open_ro(db_path) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                return check(
+                    "mcp_servers",
+                    Status::Fail,
+                    format!("could not open database to inspect MCP server read_profiles: {e}"),
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let audited = ua_tools::families::mcp::audit_read_profiles(cfg, conn.as_ref());
+    match audited {
+        Ok(audit) if audit.server_count == 0 => {
+            check("mcp_servers", Status::Pass, "no downstream MCP servers configured")
+        }
+        Ok(audit) if audit.unknown.is_empty() => check(
+            "mcp_servers",
+            Status::Pass,
+            format!("{} MCP server(s) checked; all read_profiles exist", audit.server_count),
+        ),
+        Ok(audit) => check(
+            "mcp_servers",
+            Status::Warn,
+            format!(
+                "MCP server read_profiles names unknown profile(s): {} \
+                 (define under [profile_definitions.<name>] or use a valid profile)",
+                ua_tools::families::mcp::format_unknown_read_profiles(&audit.unknown)
+            ),
+        ),
+        Err(e) => {
+            check("mcp_servers", Status::Fail, format!("could not inspect MCP server read_profiles: {e}"))
+        }
+    }
+}
+
 fn check_policy(cfg: &Config) -> CheckResult {
     let Some(path) = &cfg.policy_file else {
         return check("policy_file", Status::Pass, "no policy_file configured (default allow policy)");
@@ -928,6 +968,7 @@ pub fn run(args: DoctorArgs, explicit_config: Option<&Path>) -> anyhow::Result<E
                 None => check("cargo_config", Status::Pass, "no untrusted ancestor cargo config found"),
             });
             checks.push(check_policy(&cfg));
+            checks.push(check_mcp_servers(&cfg, &db_path));
             checks.push(check_telemetry(&cfg));
             checks.extend(super::posture::checks(&cfg));
 
@@ -1285,5 +1326,66 @@ mod tests {
         assert_eq!(res.status, Status::Fail, "{}", res.detail);
         assert!(res.detail.contains("rules[0].aciton"), "{}", res.detail);
         assert!(!res.detail.contains("secret-value"), "{}", res.detail);
+    }
+
+    #[test]
+    fn check_mcp_servers_warns_on_unknown_read_profile_and_passes_valid_profiles_and_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ua.db");
+
+        // 1. No MCP servers -> Pass.
+        let mut cfg = Config::for_home(dir.path());
+        let empty = check_mcp_servers(&cfg, &db_path);
+        assert_eq!(empty.status, Status::Pass, "{}", empty.detail);
+
+        // 2. Valid built-ins, legacy aliases, and custom config profile -> Pass.
+        cfg.profile_definitions.insert(
+            "docs-reader".into(),
+            ua_core::profiles::ProfileDef { extends: Some("reviewer".into()), ..Default::default() },
+        );
+        let mut valid_profiles: Vec<serde_json::Value> =
+            vec![serde_json::json!("developer"), serde_json::json!("docs-reader")];
+        valid_profiles
+            .extend(ua_core::Profile::LEGACY_ALIASES.iter().map(|(alias, _)| serde_json::json!(alias)));
+        cfg.mcp_servers.insert(
+            "docs".into(),
+            serde_json::json!({
+                "transport": "streamable_http",
+                "url": "https://docs.example.com/mcp",
+                "tools": { "search": "read" },
+                "read_profiles": valid_profiles,
+            }),
+        );
+        let valid = check_mcp_servers(&cfg, &db_path);
+        assert_eq!(valid.status, Status::Pass, "{}", valid.detail);
+
+        // 3. Unknown profile in config `read_profiles` -> Warn naming server and profile.
+        cfg.mcp_servers.insert(
+            "broken-docs".into(),
+            serde_json::json!({
+                "transport": "streamable_http",
+                "url": "https://broken.example.com/mcp",
+                "tools": { "search": "read" },
+                "read_profiles": ["developer", "no-such-profile"],
+            }),
+        );
+        let warned = check_mcp_servers(&cfg, &db_path);
+        assert_eq!(warned.status, Status::Warn, "{}", warned.detail);
+        assert!(warned.detail.contains("broken-docs: no-such-profile"), "{}", warned.detail);
+
+        // 4. Unknown profile in a registered SQLite `mcp_servers` row -> Warn even when config is clean.
+        cfg.mcp_servers.remove("broken-docs");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(ua_tools::families::mcp::SCHEMA.sql).unwrap();
+        conn.execute(
+            "INSERT INTO mcp_servers (name, source, spec_json, spec_sha256, registered_by, registered_at, revoked_at) \
+             VALUES (?1, 'registry', ?2, 'sha-test', 'operator', '2026-01-01T00:00:00+00:00', NULL)",
+            rusqlite::params!["reg-srv", serde_json::json!({ "read_profiles": ["ghost-role"] }).to_string()],
+        )
+        .unwrap();
+        drop(conn);
+        let db_warned = check_mcp_servers(&cfg, &db_path);
+        assert_eq!(db_warned.status, Status::Warn, "{}", db_warned.detail);
+        assert!(db_warned.detail.contains("reg-srv: ghost-role"), "{}", db_warned.detail);
     }
 }

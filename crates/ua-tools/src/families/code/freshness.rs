@@ -19,9 +19,11 @@ use ua_store::code_symbols::IndexedContent;
 use ua_store::code_views::{FileStat, REFUSED, View, file_stats, is_under, unparsed_files, view_containing};
 
 use super::calls::EXTRACTOR_VERSION;
+use super::compact::view_state;
 use super::index::{
     INDEX_FILE_MAX_BYTES, INDEX_MAX_FILES, changed_files, rel_slash, source, source_files, workspace_key,
 };
+use super::overlay::{self, Overlay};
 use crate::families::workspace::beneath::{self, Kind};
 use crate::families::workspace::{Sandbox, read_regular};
 use crate::registry::{ToolCtx, blocking};
@@ -71,6 +73,13 @@ pub(super) struct Check {
     /// would not help, so alone they do not make an answer stale. One with
     /// older rows in the index is in `changed` too.
     unparsed: BTreeSet<String>,
+    /// Files that differ from the index and were read for this answer, so it
+    /// reflects them. They are in none of the sets above.
+    read_now: BTreeSet<String>,
+    /// [`Overlay::state`] of those files.
+    read_state: Option<String>,
+    /// All of the view was compared, not only the path asked about.
+    whole_view: bool,
     /// Why the check says less than it could.
     reason: Option<&'static str>,
     /// Nothing the check found can be relied on.
@@ -111,6 +120,12 @@ impl Check {
                 out["unparsed_paths"] = json!(self.unparsed.iter().take(MAX_PATHS).collect::<Vec<_>>());
             }
         }
+        if !self.read_now.is_empty() {
+            out["read_now"] = json!(self.read_now.len());
+            if with_paths {
+                out["read_now_paths"] = json!(self.read_now.iter().take(MAX_PATHS).collect::<Vec<_>>());
+            }
+        }
         if let Some(reason) = self.reason.or((self.outdated > 0).then_some("older_extractor")) {
             out["reason"] = json!(reason);
         }
@@ -125,13 +140,41 @@ impl Check {
         Check { view: self.view, ..Check::default() }
     }
 
-    /// Files among `indexed` that no longer hold what was indexed. Read from
-    /// the check when it saw every file, else from the files.
+    /// What a cursor binds: the rows the answer was read from.
+    pub fn answer_state(&self) -> String {
+        let view = view_state(self.view.as_ref());
+        self.read_state.as_ref().map_or_else(|| view.clone(), |s| format!("{view}:{s}"))
+    }
+
+    /// The files to read for the answer, edited and removed. `None` when there
+    /// are none or too many, or when the view that answers is not the one that
+    /// was compared: a worktree's files must not join another checkout's rows.
+    fn to_read(&self) -> Option<(Vec<String>, Vec<String>)> {
+        let edited: Vec<String> =
+            self.changed.iter().chain(&self.added).filter(|p| !self.unparsed.contains(*p)).cloned().collect();
+        let n = edited.len() + self.removed.len();
+        (self.whole_view && !self.void && (1..=overlay::MAX_FILES).contains(&n))
+            .then(|| (edited, self.removed.iter().cloned().collect()))
+    }
+
+    /// The check of an answer that read `over` in place of the stored rows.
+    fn reading(mut self, over: &Overlay) -> Check {
+        for set in [&mut self.changed, &mut self.added, &mut self.removed] {
+            set.retain(|p| !over.covers(p));
+        }
+        self.read_now = over.paths().cloned().collect();
+        self.read_state = Some(over.state());
+        self
+    }
+
+    /// Files among `indexed` whose rows in the answer no longer match them.
+    /// Read from the check when it saw every file, else from the files.
     pub async fn changed_among(
         &self,
         sb: Sandbox,
-        indexed: Vec<(String, Option<IndexedContent>)>,
+        mut indexed: Vec<(String, Option<IndexedContent>)>,
     ) -> UaResult<Vec<String>> {
+        indexed.retain(|(p, _)| !self.read_now.contains(p));
         if self.reason.is_some() {
             return blocking(move || Ok(changed_files(&sb, &indexed))).await;
         }
@@ -182,6 +225,50 @@ where
     }
 }
 
+/// [`read_checked`] over the whole view, with a few files edited since the last
+/// refresh read from disk: `read` runs again with their rows in an [`Overlay`].
+/// A current index costs nothing more, and too many edits leave it stale.
+pub(super) async fn read_edited<T, F>(
+    ctx: &ToolCtx,
+    sb: &Sandbox,
+    target: &Path,
+    read: F,
+) -> UaResult<(T, Check)>
+where
+    T: Send + 'static,
+    F: Fn(&Connection, Option<&View>, &Overlay) -> UaResult<T> + Send + Sync + 'static,
+{
+    let read = Arc::new(read);
+    let stored = read.clone();
+    let (answer, check) =
+        read_checked(ctx, sb, target, true, move |c, view| stored(c, view, &Overlay::default())).await?;
+    let Some((edited, removed)) = check.to_read() else { return Ok((answer, check)) };
+    let files = sb.clone();
+    let over = Arc::new(blocking(move || Ok(Overlay::read(&files, &edited, &removed))).await?);
+    if over.is_empty() {
+        return Ok((answer, check));
+    }
+    let (org, ws, prefix) = (ctx.caller.org_id.clone(), workspace_key(sb), rel_slash(&sb.root, target));
+    let (seen, rows) = (check.view.as_ref().map(|v| (v.id, v.revision)), over.clone());
+    let again = ctx
+        .hub
+        .db()
+        .read_async(move |c| {
+            let _snapshot = if c.is_autocommit() { Some(c.unchecked_transaction()?) } else { None };
+            let view = view_containing(c, &org, &ws, &prefix)?;
+            if view.as_ref().map(|v| (v.id, v.revision)) != seen {
+                return Ok(None);
+            }
+            read(c, view.as_ref(), &rows).map(Some)
+        })
+        .await?;
+    // A refresh ran since the check: the first answer and its state agree.
+    Ok(match again {
+        Some(again) => (again, check.reading(&over)),
+        None => (answer, check),
+    })
+}
+
 async fn check(ctx: &ToolCtx, sb: &Sandbox, prefix: &str, whole_view: bool) -> UaResult<Check> {
     let (org, ws, prefix) = (ctx.caller.org_id.clone(), workspace_key(sb), prefix.to_string());
     let (view, scope, indexed, unparsed) = ctx
@@ -205,9 +292,10 @@ async fn check(ctx: &ToolCtx, sb: &Sandbox, prefix: &str, whole_view: bool) -> U
         .await?;
     let Some(view) = view else { return Ok(Check::void(None, "nothing_indexed")) };
     let sb = sb.clone();
+    let whole_view = scope == view.root && !indexed.is_empty();
     let found =
         blocking(move || Ok(compare(&sb, &scope, &indexed, &unparsed, TIME_BUDGET, INDEX_MAX_FILES))).await?;
-    Ok(Check { view: Some(view), ..found })
+    Ok(Check { view: Some(view), whole_view, ..found })
 }
 
 /// Compare what is indexed under `scope` with the files there, chosen and read

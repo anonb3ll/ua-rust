@@ -541,6 +541,11 @@ pub fn schema_parts() -> Vec<Part> {
     // `docs/code-intelligence.md`, task #3355), then their organization triggers.
     parts.push(families::code::V5_SCHEMA.into());
     parts.push(families::code::V5_TENANT_PART.into());
+    // Org-scoped resolver + effective-time partial expression index on
+    // `approvals(org_id, resolved_by, COALESCE(resolved_at, updated_at, created_at), id)`
+    // (`approvals.v9.resolver_window_index`, task #3297 follow-up). Additive
+    // index only; keeps `idx_approvals_org_status` and `idx_approvals_org_resolver`.
+    parts.push(ua_store::approvals::RESOLVER_WINDOW_INDEX_SCHEMA.into());
     // Agents keyed by `agent_id`, and `agent_lifecycle` and
     // `session_profiles` keyed inside their organization
     // (`docs/identity-migration.md`, slice I8a). After every part that adds a

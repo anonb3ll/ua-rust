@@ -1,6 +1,16 @@
 import { QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
-import { createRootRoute, createRoute, createRouter, Link, Outlet, redirect } from "@tanstack/react-router";
+import {
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Link,
+  Outlet,
+  redirect,
+  useRouterState,
+} from "@tanstack/react-router";
 import { ApiError, fetchSession } from "./api";
+import { ApprovalDetailPage } from "./ApprovalDetailPage";
+import { ApprovalsPage } from "./ApprovalsPage";
 import { type LiveState, useLive } from "./live";
 import { OAuthPage } from "./OAuthPage";
 import { parseWorkSearch } from "./tasks";
@@ -18,7 +28,6 @@ export const queryClient = new QueryClient({
 
 /** Pages still served by the classic interface. */
 const CLASSIC = [
-  ["Inbox", "/ui/inbox"],
   ["Plans", "/ui/plans"],
   ["Agents", "/ui/agents"],
   ["Messages", "/ui/messages"],
@@ -38,7 +47,9 @@ const LIVE_LABEL: Record<LiveState, string> = {
 };
 
 function Shell() {
-  const live = useLive(useQueryClient());
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const onApprovals = pathname === "/approvals" || pathname.startsWith("/approvals/");
+  const live = useLive(useQueryClient(), !onApprovals);
   const session = useQuery({ queryKey: ["session"], queryFn: ({ signal }) => fetchSession(signal) });
   const next = encodeURIComponent(window.location.pathname + window.location.search);
   return (
@@ -49,6 +60,11 @@ function Shell() {
       <nav aria-label="Main" className="border-line bg-surface p-3 max-md:border-b md:border-r">
         <p className="m-0 px-3 py-2 font-semibold">Control Center</p>
         <ul className="flex gap-1 max-md:overflow-x-auto md:flex-col">
+          <li>
+            <Link to="/approvals" className="nav-item" activeProps={{ className: "nav-item-active" }}>
+              Approvals
+            </Link>
+          </li>
           <li>
             <Link to="/work" className="nav-item" activeProps={{ className: "nav-item-active" }}>
               Work
@@ -70,10 +86,16 @@ function Shell() {
       </nav>
       <div className="min-w-0">
         <header className="flex flex-wrap items-center justify-end gap-4 border-b border-line px-5 py-3 text-sm text-muted">
-          <span role="status" className={live === "live" ? "text-ok" : live === "connecting" ? "" : "text-warn"}>
-            {LIVE_LABEL[live]}
-          </span>
-          {live === "signed-out" ? <a href={`/login?next=${next}`}>Sign in</a> : <span>{session.data?.identity}</span>}
+          {!onApprovals && (
+            <span role="status" className={live === "live" ? "text-ok" : live === "connecting" ? "" : "text-warn"}>
+              {LIVE_LABEL[live]}
+            </span>
+          )}
+          {!onApprovals && live === "signed-out" ? (
+            <a href={`/login?next=${next}`}>Sign in</a>
+          ) : (
+            <span>{session.data?.identity}</span>
+          )}
         </header>
         <main id="main" tabIndex={-1} className="p-5 outline-none">
           <Outlet />
@@ -118,6 +140,21 @@ export const workRoute = createRoute({
   },
 });
 
+export const approvalsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/approvals",
+  component: ApprovalsPage,
+});
+
+export const approvalDetailRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/approvals/$id",
+  component: function ApprovalDetail() {
+    const { id } = approvalDetailRoute.useParams();
+    return <ApprovalDetailPage key={id} id={id} />;
+  },
+});
+
 export const oauthRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/sign-ins",
@@ -125,7 +162,7 @@ export const oauthRoute = createRoute({
 });
 
 export const router = createRouter({
-  routeTree: rootRoute.addChildren([indexRoute, workRoute, oauthRoute]),
+  routeTree: rootRoute.addChildren([indexRoute, approvalsRoute, approvalDetailRoute, workRoute, oauthRoute]),
   basepath: "/ui/app",
 });
 

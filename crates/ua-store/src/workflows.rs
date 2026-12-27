@@ -416,6 +416,7 @@ pub fn acquire_lease(
     lease_token: &str,
     lease_expires_at: &str,
 ) -> UaResult<AcquireLease> {
+    require_org(tx, org_id)?;
     let (status, lease, expires): (String, Option<String>, Option<String>) = tx.query_row(
         "SELECT status, lease_token, lease_expires_at FROM workflow_runs WHERE run_id = ?1 AND org_id = ?2",
         params![run_id, org_id],
@@ -743,6 +744,7 @@ pub fn has_downstream_skip_or_compensating(
 /// supersede a prior Case A open attempt, and insert a `'started'` row into
 /// `workflow_step_attempts`. Returns `Ok(None)` when the lease was lost (L30).
 pub fn begin_step_attempt(tx: &mut WriteTx<'_>, a: &BeginAttempt<'_>) -> UaResult<Option<i64>> {
+    require_org(tx, a.org_id)?;
     let now = ua_core::time::now();
     let held = tx.execute(
         "UPDATE workflow_runs SET updated_at = ?3, lease_expires_at = ?4 \
@@ -952,6 +954,7 @@ pub fn reconcile_step_attempt(
     attempt: &AttemptRow,
     input: &ReconcileInput<'_>,
 ) -> UaResult<ReconcileResult> {
+    require_org(tx, input.org_id)?;
     let now = ua_core::time::now();
     tx.execute(
         "UPDATE workflow_runs \

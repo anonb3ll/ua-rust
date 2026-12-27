@@ -97,7 +97,7 @@ fn post_json(uri: &str, token: Option<&str>, body: Value) -> Request<Body> {
 
 /// GET a UI page and return the CSRF cookie it sets.
 async fn csrf_cookie(app: &Router, token: Option<&str>) -> String {
-    let resp = send(app, get("/ui/inbox", token)).await;
+    let resp = send(app, get("/ui/memory", token)).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let cookie = resp.headers().get(header::SET_COOKIE).expect("csrf cookie").to_str().unwrap().to_string();
     assert!(cookie.contains("SameSite=Strict") && cookie.contains("HttpOnly"), "{cookie}");
@@ -195,11 +195,7 @@ async fn every_page_renders_with_its_key_elements() {
         .unwrap();
 
     let pages: Vec<(String, Vec<&str>)> = vec![
-        (
-            "/ui/inbox".into(),
-            vec!["<h1>Inbox</h1>", "Pending approvals", "Live passes", "Expired passes", "/login"],
-        ),
-        ("/ui/work".into(), vec!["Backlog", "Wire the board", "In review", "name=\"_csrf\""]),
+        ("/ui/work".into(), vec!["Backlog", "Wire the board", "In review", "name=\"_csrf\"", "/login"]),
         ("/ui/work?project=demo&priority=high".into(), vec!["Wire the board"]),
         ("/ui/work?q=board".into(), vec!["Ranked search", "Wire the board"]),
         (format!("/ui/tasks/{t1}"), vec!["Wire the board", "first comment", "Blocks", &"/ui/tasks/2"]),
@@ -284,255 +280,75 @@ async fn the_react_page_needs_a_sign_in_when_auth_is_enforced() {
 }
 
 #[tokio::test]
-async fn approving_through_the_inbox_form_lets_the_retry_through() {
-    let (app, state) = app(gated_config());
-    let id = park(&state, "Needs a human").await;
+async fn inbox_and_approval_detail_redirect_302_to_react_app() {
+    let (router, _) = app(gated_config());
 
-    let resp = send(&app, get("/ui/inbox", Some(OPERATOR_TOKEN))).await;
-    let html = body_text(resp).await;
-    assert!(
-        html.contains(&format!("approval-{id}"))
-            && html.contains("builder-1")
-            && html.contains("Needs a human")
+    let resp = send(&router, get("/ui/inbox", Some(OPERATOR_TOKEN))).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers()[header::LOCATION], "/ui/app/approvals");
+
+    let resp = send(&router, get("/ui/approvals/42", Some(OPERATOR_TOKEN))).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers()[header::LOCATION], "/ui/app/approvals/42");
+
+    // Notification deep links with query parameters preserve the query string across the redirect.
+    let resp = send(&router, get("/ui/approvals/42?sha256=9f86d081884c", Some(OPERATOR_TOKEN))).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers()[header::LOCATION], "/ui/app/approvals/42?sha256=9f86d081884c");
+
+    // Following the redirects serves the React Control Center SPA.
+    for uri in ["/ui/app/approvals", "/ui/app/approvals/42"] {
+        let spa = send(&router, get(uri, Some(OPERATOR_TOKEN))).await;
+        assert_eq!(spa.status(), StatusCode::OK, "{uri}");
+        let html = body_text(spa).await;
+        assert!(html.contains(r#"id="root""#), "{uri}: {html}");
+    }
+
+    // Signed-out notification deep links still redirect to /login?next=...
+    let mut auth_cfg = gated_config();
+    auth_cfg.enforce_auth = true;
+    let (auth_router, _) = app(auth_cfg);
+    let resp = send(&auth_router, get("/ui/approvals/42?sha256=9f86d081884c", None)).await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        resp.headers()[header::LOCATION],
+        "/login?next=%2Fui%2Fapprovals%2F42%3Fsha256%3D9f86d081884c"
     );
-    assert!(html.contains("Signed in as <strong>operator</strong>"));
-
-    let csrf = csrf_cookie(&app, Some(OPERATOR_TOKEN)).await;
-    // A plain form post carries the token in the hidden field.
-    let resp = send(
-        &app,
-        form(
-            &format!("/ui/approvals/{id}/resolve"),
-            Some(OPERATOR_TOKEN),
-            Some(&csrf),
-            None,
-            &format!("_csrf={csrf}&decision=approve&reason=looks+fine"),
-        ),
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    assert_eq!(resp.headers()[header::LOCATION], "/ui/inbox?flash=approved");
-    assert_eq!(approval_status(&state, id), "approved");
-
-    let html = body_text(send(&app, get("/ui/inbox?flash=approved", Some(OPERATOR_TOKEN))).await).await;
-    assert!(html.contains("Approved. The requester can retry"));
-    assert!(html.contains("value=\"revoke\""), "the live pass offers revoke");
-
-    // The identical retry consumes the pass.
-    call(&state, &builder(), "task_add", json!({ "title": "Needs a human" })).await.unwrap();
-    assert_eq!(approval_status(&state, id), "consumed");
-}
-
-#[tokio::test]
-async fn an_approval_has_its_own_page_and_resolving_is_unchanged() {
-    let (app, state) = app(gated_config());
-    let id = park(&state, "Needs a page").await;
-
-    let resp = send(&app, get(&format!("/ui/approvals/{id}"), Some(OPERATOR_TOKEN))).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let html = body_text(resp).await;
-    assert!(html.contains(&format!("#{id}")));
-    assert!(html.contains("task_add"));
-    assert!(html.contains("pending"));
-    assert!(html.contains(&format!("/ui/approvals/{id}/resolve")));
-    assert!(html.contains("Approve"));
-    assert_eq!(approval_status(&state, id), "pending");
-
-    let missing = send(&app, get("/ui/approvals/9999", Some(OPERATOR_TOKEN))).await;
-    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
-
-    let inbox = body_text(send(&app, get("/ui/inbox", Some(OPERATOR_TOKEN))).await).await;
-    assert!(inbox.contains(&format!("href=\"/ui/approvals/{id}\"")));
-}
-
-#[tokio::test]
-async fn an_expired_pass_is_labeled_expired_on_its_page() {
-    let (app, state) = app(gated_config());
-    let id = park(&state, "Past its time").await;
-    let csrf = csrf_cookie(&app, Some(OPERATOR_TOKEN)).await;
-    let resp = send(
-        &app,
-        form(
-            &format!("/ui/approvals/{id}/resolve"),
-            Some(OPERATOR_TOKEN),
-            Some(&csrf),
-            None,
-            &format!("_csrf={csrf}&decision=approve&reason=ok"),
-        ),
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-
-    let live = body_text(send(&app, get(&format!("/ui/approvals/{id}"), Some(OPERATOR_TOKEN))).await).await;
-    assert!(live.contains("Status <strong>approved</strong>"), "{live}");
-    assert!(live.contains("expires"), "{live}");
-    assert!(live.contains("value=\"revoke\""), "{live}");
-
-    state
-        .hub
-        .db()
-        .write(move |tx| {
-            Ok(tx.execute(
-                "UPDATE approvals SET resolved_at = '2020-01-01T00:00:00+00:00' WHERE id = ?1",
-                [id],
-            )?)
-        })
-        .unwrap();
-    let html = body_text(send(&app, get(&format!("/ui/approvals/{id}"), Some(OPERATOR_TOKEN))).await).await;
-    assert!(html.contains("Status <strong>expired</strong>"), "{html}");
-    assert!(html.contains("expires"), "{html}");
-    assert!(!html.contains("value=\"revoke\""), "{html}");
-    assert_eq!(approval_status(&state, id), "approved");
-}
-
-/// The inbox shows which adapter each live pass was approved through;
-/// a row resolved before that was recorded reads "unknown".
-#[tokio::test]
-async fn the_inbox_shows_how_each_pass_was_approved() {
-    let (app, state) = app(gated_config());
-    let via_ui = park(&state, "Approved in the inbox").await;
-    let via_slack = park(&state, "Approved from chat").await;
-    let csrf = csrf_cookie(&app, Some(OPERATOR_TOKEN)).await;
-    let resp = send(
-        &app,
-        form(
-            &format!("/ui/approvals/{via_ui}/resolve"),
-            Some(OPERATOR_TOKEN),
-            Some(&csrf),
-            None,
-            &format!("_csrf={csrf}&decision=approve&reason=ok"),
-        ),
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    let slack_human = ua_core::Caller {
-        label: "operator".into(),
-        kind: ua_core::ActorKind::Human,
-        profile: ua_core::Profile::Coordinator,
-        enforce_profile: true,
-        session_key: None,
-        org_id: ua_core::DEFAULT_ORG.into(),
-        transport: ua_core::identity::Transport::Slack,
-        principal_kind: None,
-        principal_id: None,
-    };
-    call(&state, &slack_human, "approval_resolve", json!({ "id": via_slack, "decision": "approve" }))
-        .await
-        .unwrap();
-    // A pass resolved before the transport was recorded.
-    let old = park(&state, "Approved long ago").await;
-    let now = ua_core::time::now();
-    state
-        .hub
-        .db()
-        .write(move |tx| {
-            tx.execute(
-                "UPDATE approvals SET status = 'approved', resolved_by = 'operator', resolved_at = ?2, \
-                 resolved_transport = NULL WHERE id = ?1",
-                rusqlite::params![old, now],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-
-    let html = body_text(send(&app, get("/ui/inbox", Some(OPERATOR_TOKEN))).await).await;
-    let row = |id: i64| {
-        let start = html.find(&format!("id=\"approval-{id}\"")).unwrap_or_else(|| panic!("row {id}: {html}"));
-        let end = html[start..].find("</tr>").unwrap() + start;
-        html[start..end].to_string()
-    };
-    assert!(row(via_ui).contains("<td>ui</td>"), "{}", row(via_ui));
-    assert!(row(via_slack).contains("<td>slack</td>"), "{}", row(via_slack));
-    assert!(row(old).contains("<td>unknown</td>"), "{}", row(old));
-    assert!(html.contains("<th scope=\"col\">Via</th>"));
-}
-
-#[tokio::test]
-async fn deny_and_revoke_go_through_the_same_form_with_the_header_token() {
-    let (app, state) = app(gated_config());
-    let denied = park(&state, "Deny me").await;
-    let revoked = park(&state, "Revoke me").await;
-    let csrf = csrf_cookie(&app, Some(OPERATOR_TOKEN)).await;
-    let post = |id: i64, decision: &str| {
-        form(
-            &format!("/ui/approvals/{id}/resolve"),
-            Some(OPERATOR_TOKEN),
-            Some(&csrf),
-            Some(&csrf),
-            &format!("decision={decision}"),
-        )
-    };
-    assert_eq!(send(&app, post(denied, "deny")).await.status(), StatusCode::SEE_OTHER);
-    assert_eq!(approval_status(&state, denied), "denied");
-    assert_eq!(send(&app, post(revoked, "approve")).await.status(), StatusCode::SEE_OTHER);
-    assert_eq!(send(&app, post(revoked, "revoke")).await.status(), StatusCode::SEE_OTHER);
-    assert_eq!(approval_status(&state, revoked), "revoked");
-
-    // Approving a resolved row is refused and the page says why.
-    let resp = send(&app, post(denied, "approve")).await;
-    assert_eq!(resp.status(), StatusCode::CONFLICT);
-    assert!(body_text(resp).await.contains("not pending"));
-}
-
-#[tokio::test]
-async fn an_agent_cannot_approve_through_the_ui() {
-    let (app, state) = app(gated_config());
-    let id = park(&state, "Agent tries").await;
-    let csrf = csrf_cookie(&app, Some(BUILDER_TOKEN)).await;
-    let resp = send(
-        &app,
-        form(
-            &format!("/ui/approvals/{id}/resolve"),
-            Some(BUILDER_TOKEN),
-            Some(&csrf),
-            Some(&csrf),
-            "decision=approve",
-        ),
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    assert!(body_text(resp).await.contains("role=\"alert\""));
-    assert_eq!(approval_status(&state, id), "pending");
 }
 
 #[tokio::test]
 async fn state_changes_without_a_valid_csrf_token_are_refused() {
-    let (app, state) = app(gated_config());
-    let id = park(&state, "CSRF target").await;
-    let uri = format!("/ui/approvals/{id}/resolve");
-    let csrf = csrf_cookie(&app, Some(OPERATOR_TOKEN)).await;
+    let (app, state) = app(local_config());
+    let uri = "/ui/tasks";
+    let csrf = csrf_cookie(&app, None).await;
     let other = "b".repeat(64);
 
     // No cookie, no token.
-    let resp = send(&app, form(&uri, Some(OPERATOR_TOKEN), None, None, "decision=approve")).await;
+    let resp = send(&app, form(uri, None, None, None, "title=CSRF+target")).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     // Cookie but no token.
-    let resp = send(&app, form(&uri, Some(OPERATOR_TOKEN), Some(&csrf), None, "decision=approve")).await;
+    let resp = send(&app, form(uri, None, Some(&csrf), None, "title=CSRF+target")).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     // Token that does not match the cookie, in the header and in the form.
-    let resp =
-        send(&app, form(&uri, Some(OPERATOR_TOKEN), Some(&csrf), Some(&other), "decision=approve")).await;
+    let resp = send(&app, form(uri, None, Some(&csrf), Some(&other), "title=CSRF+target")).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    let resp = send(
-        &app,
-        form(&uri, Some(OPERATOR_TOKEN), Some(&csrf), None, &format!("decision=approve&_csrf={other}")),
-    )
-    .await;
+    let resp =
+        send(&app, form(uri, None, Some(&csrf), None, &format!("title=CSRF+target&_csrf={other}"))).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     // A valid token from another site.
-    let mut req = form(&uri, Some(OPERATOR_TOKEN), Some(&csrf), Some(&csrf), "decision=approve");
+    let mut req = form(uri, None, Some(&csrf), Some(&csrf), "title=CSRF+target");
     req.headers_mut().insert(header::HOST, "hub.example.com".parse().unwrap());
     req.headers_mut().insert(header::ORIGIN, "https://evil.example.net".parse().unwrap());
     assert_eq!(send(&app, req).await.status(), StatusCode::FORBIDDEN);
     // ... that forges `X-Forwarded-Host` to match its own origin. No proxy is
     // trusted (and no peer is known here), so the header counts for nothing.
-    let mut req = form(&uri, Some(OPERATOR_TOKEN), Some(&csrf), Some(&csrf), "decision=approve");
+    let mut req = form(uri, None, Some(&csrf), Some(&csrf), "title=CSRF+target");
     req.headers_mut().insert(header::HOST, "hub.example.com".parse().unwrap());
     req.headers_mut().insert(header::ORIGIN, "https://evil.example.net".parse().unwrap());
     req.headers_mut().insert("x-forwarded-host", "evil.example.net".parse().unwrap());
     assert_eq!(send(&app, req).await.status(), StatusCode::FORBIDDEN);
 
-    assert_eq!(approval_status(&state, id), "pending");
+    assert_eq!(task_count(&state), 0);
 }
 
 #[tokio::test]
@@ -1192,7 +1008,7 @@ fn hidden_input(html: &str, name: &str) -> Option<String> {
 async fn sign_out_is_a_post_form_with_the_session_csrf_token() {
     let hub = common::TestHub::new(common::config());
     let cookie = hub.sign_in("operator").await;
-    let page = hub.send(common::get("/ui/inbox", Some(&cookie), None)).await;
+    let page = hub.send(common::get("/ui/work", Some(&cookie), None)).await;
     assert_eq!(page.status(), StatusCode::OK);
     let html = common::text_body(page).await;
 
@@ -1265,10 +1081,6 @@ async fn another_organizations_approval_is_missing_over_http_and_the_ui() {
     assert_eq!((a.status(), b.status()), (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND));
     same(body_text(a).await, body_text(b).await);
 
-    let html = body_text(send(&app, get("/ui/inbox", Some(OPERATOR_TOKEN))).await).await;
-    assert!(html.contains(&format!("approval-{mine}")) && !html.contains(&format!("approval-{theirs}")));
-    assert!(!html.contains("Org B request"));
-
     let action = |id: i64| {
         send(
             &app,
@@ -1283,39 +1095,6 @@ async fn another_organizations_approval_is_missing_over_http_and_the_ui() {
     assert_eq!(a.status(), b.status());
     assert_eq!(a.status(), StatusCode::NOT_FOUND);
     same(body_text(a).await, body_text(b).await);
-
-    let csrf = csrf_cookie(&app, Some(OPERATOR_TOKEN)).await;
-    let ui = |id: i64| {
-        send(
-            &app,
-            form(
-                &format!("/ui/approvals/{id}/resolve"),
-                Some(OPERATOR_TOKEN),
-                Some(&csrf),
-                None,
-                &format!("_csrf={csrf}&decision=approve"),
-            ),
-        )
-    };
-    let (a, b) = (ui(theirs).await, ui(missing).await);
-    assert_eq!(a.status(), b.status());
-    assert_eq!(a.status(), StatusCode::NOT_FOUND);
-    let (ta, tb) = (body_text(a).await, body_text(b).await);
-    assert!(ta.contains(&format!("approval {theirs}")), "{ta}");
-    same(ta, tb);
-
-    // Reuse the session cookie. A cookieless GET mints a new token, so the
-    // pages would differ in nothing but that.
-    let page = |id: i64| {
-        let mut req = get(&format!("/ui/approvals/{id}"), Some(OPERATOR_TOKEN));
-        req.headers_mut().insert(header::COOKIE, format!("ua_csrf={csrf}").parse().unwrap());
-        send(&app, req)
-    };
-    let (a, b) = (page(theirs).await, page(missing).await);
-    assert_eq!((a.status(), b.status()), (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND));
-    let (ta, tb) = (body_text(a).await, body_text(b).await);
-    assert!(ta.contains(&format!("approval {theirs}")), "{ta}");
-    same(ta, tb);
 
     let status: String = state
         .hub
@@ -1421,15 +1200,17 @@ async fn a_switched_session_sees_only_its_organizations_inbox() {
     cfg.approval_tools = vec!["task_add".into()];
     cfg.profiles.insert("operator".into(), "operator".into());
     let hub = common::TestHub::new(cfg);
-    park(&hub.state, "Default-only request").await;
+    let mine = park(&hub.state, "Default-only request").await;
     let cookie = hub.sign_in("operator").await;
-    let inbox = |cookie: String| {
+    let approvals = |cookie: String| {
         let hub = &hub;
-        async move { hub.send(common::get("/ui/inbox", Some(&cookie), None)).await }
+        async move { hub.send(common::get("/api/approvals", Some(&cookie), None)).await }
     };
-    let page = inbox(cookie.clone()).await;
-    assert_eq!(page.status(), StatusCode::OK);
-    assert!(common::text_body(page).await.contains("Default-only request"));
+    let resp = approvals(cookie.clone()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = common::json_body(resp).await;
+    assert_eq!(v["pending"].as_array().unwrap().len(), 1);
+    assert_eq!(v["pending"][0]["id"], mine);
 
     let user: String = hub
         .state
@@ -1460,9 +1241,10 @@ async fn a_switched_session_sees_only_its_organizations_inbox() {
         hub.send(common::form("/login/switch", &[("org", "org-b"), ("csrf", &csrf)], Some(&cookie))).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let b = common::session_cookie(&resp).unwrap();
-    let page = inbox(b.clone()).await;
-    assert_eq!(page.status(), StatusCode::OK);
-    assert!(!common::text_body(page).await.contains("Default-only request"));
+    let resp = approvals(b.clone()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = common::json_body(resp).await;
+    assert_eq!(v["pending"].as_array().unwrap().len(), 0);
 
     hub.state
         .hub
@@ -1472,7 +1254,7 @@ async fn a_switched_session_sees_only_its_organizations_inbox() {
             Ok(())
         })
         .unwrap();
-    let page = inbox(b).await;
+    let page = hub.send(common::get("/ui/app/approvals", Some(&b), None)).await;
     assert!(page.status().is_redirection(), "{}", page.status());
     assert!(common::location(&page).starts_with("/login?next="));
 }
@@ -1565,7 +1347,6 @@ async fn a_cookie_session_posts_to_the_ui_with_the_token_its_page_renders() {
     // `missing or wrong X-CSRF-Token`, which `/ui` no longer uses.
     for uri in [
         "/ui/tasks",
-        "/ui/approvals/1/resolve",
         "/ui/tasks/1/update",
         "/ui/tasks/1/note",
         "/ui/tasks/1/comments",
@@ -1628,49 +1409,20 @@ async fn a_cookie_session_posts_to_the_ui_with_the_token_its_page_renders() {
     assert_eq!(hub.send(api(Some(&session_token))).await.status(), StatusCode::OK);
 }
 
-/// A signed-in browser resolves an approval with the no-JS inbox form and
-/// the token the inbox renders (#2938).
-#[tokio::test]
-async fn a_cookie_session_resolves_an_approval_with_the_inbox_form() {
-    let mut cfg = common::config();
-    cfg.approval_tools = vec!["task_add".into()];
-    cfg.profiles.insert("operator".into(), "operator".into());
-    let hub = common::TestHub::new(cfg);
-    let id = park(&hub.state, "Approve from a session").await;
-    let cookie = hub.sign_in("operator").await;
-    let uri = format!("/ui/approvals/{id}/resolve");
-
-    let html = common::text_body(hub.send(common::get("/ui/inbox", Some(&cookie), None)).await).await;
-    let field = hidden_input(&html, "_csrf").expect("the inbox renders a _csrf field");
-    assert_eq!(Some(&field), hx_header_token(&html).as_ref());
-
-    let wrong = "x".repeat(field.len());
-    let resp =
-        hub.send(common::form(&uri, &[("decision", "approve"), ("_csrf", &wrong)], Some(&cookie))).await;
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    let resp = hub.send(common::form(&uri, &[("decision", "approve")], Some(&cookie))).await;
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    assert_eq!(approval_status(&hub.state, id), "pending");
-
-    let resp =
-        hub.send(common::form(&uri, &[("decision", "approve"), ("_csrf", &field)], Some(&cookie))).await;
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    assert_eq!(resp.headers()[header::LOCATION], "/ui/inbox?flash=approved");
-    assert_eq!(approval_status(&hub.state, id), "approved");
-}
-
 /// A `/ui` request with both a bearer token and a session cookie
 /// authenticates as the bearer, so the session's token does not count: the
 /// `ua_csrf` double-submit check applies, as for any bearer request (#2938).
 #[tokio::test]
 async fn a_bearer_with_a_session_cookie_uses_the_double_submit_check() {
-    let hub = common::TestHub::new(gated_config());
-    let id = park(&hub.state, "Bearer and cookie").await;
+    let mut cfg = common::config();
+    cfg.profiles.insert("operator".into(), "coordinator".into());
+    cfg.agent_tokens = Some(SecretString::from(format!("operator:{OPERATOR_TOKEN}")));
+    let hub = common::TestHub::new(cfg);
     let cookie = hub.sign_in("operator").await;
     let session_token = hub.csrf(&cookie).await;
-    let uri = format!("/ui/approvals/{id}/resolve");
-    let resolve = |cookies: String, header_token: Option<&str>, body: String| {
-        let mut b = Request::post(uri.as_str())
+    let uri = "/ui/tasks";
+    let submit = |cookies: String, header_token: Option<&str>, body: String| {
+        let mut b = Request::post(uri)
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .header(header::AUTHORIZATION, format!("Bearer {OPERATOR_TOKEN}"))
             .header(header::COOKIE, cookies);
@@ -1682,24 +1434,23 @@ async fn a_bearer_with_a_session_cookie_uses_the_double_submit_check() {
 
     // The session's token, in the header or the field, without a `ua_csrf`
     // cookie: refused.
-    let resp = hub.send(resolve(cookie.clone(), Some(&session_token), "decision=approve".into())).await;
+    let resp = hub.send(submit(cookie.clone(), Some(&session_token), "title=Bearer".into())).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert!(common::text_body(resp).await.contains("missing CSRF cookie"));
-    let resp =
-        hub.send(resolve(cookie.clone(), None, format!("decision=approve&_csrf={session_token}"))).await;
+    let resp = hub.send(submit(cookie.clone(), None, format!("title=Bearer&_csrf={session_token}"))).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     // A `ua_csrf` cookie with the session's token presented: refused.
     let double = "d".repeat(64);
     let both = format!("{cookie}; ua_csrf={double}");
-    let resp = hub.send(resolve(both.clone(), Some(&session_token), "decision=approve".into())).await;
+    let resp = hub.send(submit(both.clone(), Some(&session_token), "title=Bearer".into())).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert!(common::text_body(resp).await.contains("missing or invalid CSRF token"));
-    assert_eq!(approval_status(&hub.state, id), "pending");
+    assert_eq!(task_count(&hub.state), 0);
 
     // The double-submit pair is what passes, as the bearer.
-    let resp = hub.send(resolve(both, Some(&double), "decision=approve".into())).await;
+    let resp = hub.send(submit(both, Some(&double), "title=Bearer".into())).await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    assert_eq!(approval_status(&hub.state, id), "approved");
+    assert_eq!(task_count(&hub.state), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -1876,8 +1627,6 @@ async fn first_task_preview_and_failed_drafts_skip_board_reads() {
             })
             .unwrap()
     };
-    let inbox = body_text(send(&app, get("/ui/inbox", None)).await).await;
-    assert!(inbox.contains("/ui/work?example=welcome"));
     let work = body_text(send(&app, get("/ui/work", None)).await).await;
     assert!(work.contains("try an example with two assistants"));
     assert_eq!(reads(), 6);
@@ -2028,14 +1777,9 @@ async fn control_center_summary_cards_match_metric_registry_and_work_chips_exclu
         .unwrap();
     let _aid = park(&state, "Gate me").await;
 
-    // /ui/inbox pending chip reflects the live `approval_pending` queue count (= 1)
-    // with no attestation strip when no computation exists yet.
-    let inbox_html = body_text(send(&router, get("/ui/inbox", None)).await).await;
-    assert!(
-        inbox_html.contains(r#"<h2 id="pending-h">Pending approvals <span class="chip">1</span></h2>"#),
-        "{inbox_html}"
-    );
-    assert!(!inbox_html.contains("att-banner"), "{inbox_html}");
+    // GET /api/approvals pending list reflects the live `approval_pending` queue count (= 1).
+    let approvals_json = body_json(send(&router, get("/api/approvals", None)).await).await;
+    assert_eq!(approvals_json["pending"].as_array().unwrap().len(), 1, "{approvals_json}");
 
     // /ui/work unfiltered and filtered column chips match visible `task_list` cards
     // (excluding archived and parked tasks).
@@ -2065,13 +1809,13 @@ async fn control_center_summary_cards_match_metric_registry_and_work_chips_exclu
         "{work_search}"
     );
 
-    // Restricted profile (`public`, which denies `metric_query`) still renders /ui/inbox 200 OK via fallback.
+    // Restricted profile (`public`, which denies `metric_query`) still loads /ui/app/approvals 200 OK.
     let mut cfg = config();
     cfg.enforce_auth = true;
     cfg.profiles.insert("pub-viewer".into(), "public".into());
     cfg.agent_tokens = Some(SecretString::from("pub-viewer:pub-tok-0001".to_string()));
     let (auth_router, _auth_state) = app(cfg);
-    let resp = send(&auth_router, get("/ui/inbox", Some("pub-tok-0001"))).await;
+    let resp = send(&auth_router, get("/ui/app/approvals", Some("pub-tok-0001"))).await;
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
@@ -2192,11 +1936,7 @@ async fn slice2_control_center_computation_attestation_badges_refusal_and_csrf_v
     let m_body = body_text(send(&router, get(&format!("/ui/memory/{note_id}"), None)).await).await;
     assert!(m_body.contains(&format!("/ui/computations/{cid_verified}")), "{m_body}");
 
-    // 5. /ui/inbox shows attestation failure banner for latest approval_queue_pending computation.
-    let inbox_body = body_text(send(&router, get("/ui/inbox", None)).await).await;
-    assert!(inbox_body.contains("Attestation failed (tampered_receipt)"), "{inbox_body}");
-
-    // 6. Reviewer profile does not see Verify now button; POST /verify enforces CSRF and succeeds with token.
+    // 5. Reviewer profile does not see Verify now button; POST /verify enforces CSRF and succeeds with token.
     let mut rev_cfg = config();
     rev_cfg.enforce_auth = true;
     rev_cfg.profiles.insert("rev-1".into(), "reviewer".into());
@@ -2239,133 +1979,12 @@ async fn slice2_control_center_computation_attestation_badges_refusal_and_csrf_v
 }
 
 #[tokio::test]
-async fn slice2_inbox_headline_display_gates_and_post_verify_tamper() {
+async fn slice2_computations_fail_closed_on_post_verify_tamper() {
     let mut cfg = local_config();
     cfg.approval_tools = vec!["task_add".into()];
-    cfg.human_identities = vec!["operator".into()];
     let (router, state) = app(cfg);
     let op = local();
-    let human = Caller {
-        label: "operator".into(),
-        kind: ua_core::ActorKind::Human,
-        profile: ua_core::Profile::Operator,
-        enforce_profile: true,
-        session_key: None,
-        transport: ua_core::identity::Transport::Ui,
-        org_id: ua_core::DEFAULT_ORG.into(),
-        principal_kind: None,
-        principal_id: None,
-    };
 
-    let pending_heading = |html: &str| -> String {
-        let start = html.find(r#"<h2 id="pending-h">"#).expect("pending-h heading");
-        let rest = &html[start..];
-        let end = rest.find("</h2>").expect("closing h2") + 5;
-        rest[..end].to_string()
-    };
-
-    // Seed a NONZERO live pending approval count (3 parked approvals).
-    let a1 = park(&state, "Inbox gate one").await;
-    let _a2 = park(&state, "Inbox gate two").await;
-    let _a3 = park(&state, "Inbox gate three").await;
-
-    // 1. No receipt yet: heading shows live count (`3`), NO receipt strip rendered.
-    let html_none = body_text(send(&router, get("/ui/inbox", None)).await).await;
-    assert_eq!(
-        pending_heading(&html_none),
-        r#"<h2 id="pending-h">Pending approvals <span class="chip">3</span></h2>"#
-    );
-    assert!(!html_none.contains("att-banner"), "no receipt means no strip: {html_none}");
-
-    // 2. Pending (unverified) receipt with a sentinel value (`42424`) distinct from live count `3`:
-    //    heading still shows live `3`, strip shows Unattested + Verify now, and NEVER renders `42424`.
-    let p_exec = state
-        .registry
-        .call(
-            &state.hub,
-            &op,
-            "computation_execute",
-            json!({ "metric": "approval_queue_pending", "verify": false }),
-        )
-        .await
-        .unwrap();
-    let cid_pending = p_exec["computation_id"].as_str().unwrap().to_string();
-    state
-        .hub
-        .db()
-        .write_async({
-            let cid = cid_pending.clone();
-            move |tx| {
-                tx.execute(
-                    "UPDATE computation_receipts SET result_json = '[{\"dimensions\":{},\"value\":42424}]' \
-                     WHERE computation_id = ?1",
-                    [cid],
-                )?;
-                Ok(())
-            }
-        })
-        .await
-        .unwrap();
-    let html_pending = body_text(send(&router, get("/ui/inbox", None)).await).await;
-    assert_eq!(
-        pending_heading(&html_pending),
-        r#"<h2 id="pending-h">Pending approvals <span class="chip">3</span></h2>"#
-    );
-    assert!(html_pending.contains("Unattested") && html_pending.contains("Verify now"), "{html_pending}");
-    assert!(!html_pending.contains("42424"), "pending receipt must withhold its value: {html_pending}");
-
-    // 3. Verified receipt at live count = 3, THEN resolve one approval so live count becomes 2:
-    //    heading updates immediately to `2`, while the separate verified receipt strip still shows
-    //    its own attested snapshot value (`3`) and `as_of`.
-    let v_exec = state
-        .registry
-        .call(&state.hub, &op, "computation_execute", json!({ "metric": "approval_queue_pending" }))
-        .await
-        .unwrap();
-    let cid_verified = v_exec["computation_id"].as_str().unwrap().to_string();
-    state
-        .registry
-        .call(&state.hub, &human, "approval_resolve", json!({ "id": a1, "decision": "deny" }))
-        .await
-        .unwrap();
-    let html_verified = body_text(send(&router, get("/ui/inbox", None)).await).await;
-    assert_eq!(
-        pending_heading(&html_verified),
-        r#"<h2 id="pending-h">Pending approvals <span class="chip">2</span></h2>"#
-    );
-    assert!(html_verified.contains(&format!("/ui/computations/{cid_verified}")), "{html_verified}");
-    assert!(
-        html_verified.contains("<code>approval_queue_pending</code>: <strong>3</strong>"),
-        "verified receipt strip must show its attested snapshot value (3): {html_verified}"
-    );
-
-    // 4. Stale receipt (executed with `as_of` > 90 days ago, verified without SQLite mutation):
-    //    strip renders `Stale definition` + dimmed value, heading stays live `2`.
-    let _stale_exec = state
-        .registry
-        .call(
-            &state.hub,
-            &op,
-            "computation_execute",
-            json!({ "metric": "approval_queue_pending", "as_of": "2020-01-01T00:00:00+00:00" }),
-        )
-        .await
-        .unwrap();
-    let html_stale = body_text(send(&router, get("/ui/inbox", None)).await).await;
-    assert_eq!(
-        pending_heading(&html_stale),
-        r#"<h2 id="pending-h">Pending approvals <span class="chip">2</span></h2>"#
-    );
-    assert!(
-        html_stale.contains("Stale definition")
-            && html_stale
-                .contains(r#"<span class="att-dimmed"><code>approval_queue_pending</code>: <strong>"#),
-        "{html_stale}"
-    );
-
-    // 5. Post-verify tamper (mutating `result_json` AFTER a verified verdict without re-verifying):
-    //    /ui/inbox strip, /ui/computations, and /ui/computations/{id} all fail closed as
-    //    `tampered_receipt` and NEVER render sentinel `88888`, while /ui/inbox heading stays live `2`.
     let t_exec = state
         .registry
         .call(&state.hub, &op, "computation_execute", json!({ "metric": "approval_queue_pending" }))
@@ -2389,15 +2008,6 @@ async fn slice2_inbox_headline_display_gates_and_post_verify_tamper() {
         .await
         .unwrap();
 
-    let html_tampered_inbox = body_text(send(&router, get("/ui/inbox", None)).await).await;
-    assert_eq!(
-        pending_heading(&html_tampered_inbox),
-        r#"<h2 id="pending-h">Pending approvals <span class="chip">2</span></h2>"#
-    );
-    assert!(html_tampered_inbox.contains("Attestation failed (tampered_receipt)"), "{html_tampered_inbox}");
-    assert!(html_tampered_inbox.contains("failed figure withheld"), "{html_tampered_inbox}");
-    assert!(!html_tampered_inbox.contains("88888"), "tampered value leaked on /ui/inbox");
-
     let html_tampered_list = body_text(send(&router, get("/ui/computations", None)).await).await;
     assert!(html_tampered_list.contains("Attestation failed (tampered_receipt)"), "{html_tampered_list}");
     assert!(!html_tampered_list.contains("88888"), "tampered value leaked on /ui/computations");
@@ -2409,19 +2019,20 @@ async fn slice2_inbox_headline_display_gates_and_post_verify_tamper() {
 }
 
 #[tokio::test]
-async fn slice1_inbox_reusable_passes_render_and_csrf_revoke() {
-    let mut cfg = local_config();
+async fn api_action_approval_pass_enforces_human_csrf_unknown_fields_and_revokes() {
+    let mut cfg = common::config();
     cfg.approval_tools = vec!["task_add".into()];
     cfg.approval_reusable_passes_enabled = true;
-    cfg.human_identities = vec!["operator".into()];
-    cfg.agent_tokens = Some(SecretString::from("operator:op-tok-0001".to_string()));
-    let (router, state) = app(cfg);
+    cfg.profiles.insert("builder-ui".into(), "developer".into());
+    cfg.profiles.insert("operator".into(), "operator".into());
+    cfg.agent_tokens =
+        Some(SecretString::from(format!("builder-ui:{BUILDER_TOKEN},operator:{OPERATOR_TOKEN}")));
+    let hub = common::TestHub::new(cfg);
 
-    // Enable `task_add` in default org allow-list and seed an active agent + live cred.
     let now = ua_core::time::now();
     let agent_id = ua_store::principals::mint_agent_id().as_str().to_string();
     let aid_for_db = agent_id.clone();
-    state
+    hub.state
         .hub
         .db()
         .write_async(move |tx| {
@@ -2474,16 +2085,17 @@ async fn slice1_inbox_reusable_passes_render_and_csrf_revoke() {
     // 1. Park with verified session anchor and approve as `session`-scoped reusable pass.
     let err = ua_tools::approvals::with_verified_session_anchor(
         Some("cred:cred-ui-1".into()),
-        state.registry.call(&state.hub, &dev, "task_add", json!({ "title": "UI reusable" })),
+        hub.state.registry.call(&hub.state.hub, &dev, "task_add", json!({ "title": "API reusable" })),
     )
     .await
     .unwrap_err();
     let ua_core::UaError::ApprovalRequired { approval_id, .. } = err else { panic!("{err:?}") };
 
-    let resolved = state
+    let resolved = hub
+        .state
         .registry
         .call(
-            &state.hub,
+            &hub.state.hub,
             &op,
             "approval_resolve",
             json!({ "id": approval_id, "decision": "approve", "pass_scope": "session", "pass_max_uses": 5 }),
@@ -2492,60 +2104,100 @@ async fn slice1_inbox_reusable_passes_render_and_csrf_revoke() {
         .unwrap();
     let pass_id = resolved["reusable_pass"]["id"].as_i64().unwrap();
 
-    // 2. `/ui/inbox` lists the active reusable pass and its Revoke button.
-    let inbox_html = body_text(send(&router, get("/ui/inbox", None)).await).await;
-    assert!(inbox_html.contains(&format!(r#"id="reusable-pass-{pass_id}""#)), "{inbox_html}");
-    assert!(inbox_html.contains("0 / 5"), "{inbox_html}");
-    assert!(inbox_html.contains(&format!("/ui/approval-passes/{pass_id}/revoke")), "{inbox_html}");
+    // 2. GET /api/approvals lists the active reusable pass.
+    let cookie = hub.sign_in("operator").await;
+    let csrf = hub.csrf(&cookie).await;
+    let list_before =
+        common::json_body(hub.send(common::get("/api/approvals", Some(&cookie), None)).await).await;
+    assert!(
+        list_before["reusable_passes"].as_array().unwrap().iter().any(|p| p["id"] == pass_id),
+        "{list_before}"
+    );
 
-    // 3. `POST /ui/approval-passes/{id}/revoke` enforces CSRF (403 without token) and
-    //    requires an authorized approver (unverified local caller is 403; verified human is 303).
-    let csrf_tok = csrf_cookie(&router, Some("op-tok-0001")).await;
-    let no_csrf = send(
-        &router,
-        form(
-            &format!("/ui/approval-passes/{pass_id}/revoke"),
-            Some("op-tok-0001"),
-            Some(&csrf_tok),
-            None,
-            "",
-        ),
-    )
-    .await;
+    // 3. Unauthenticated caller -> 401; non-human agent bearer -> 403.
+    let unauth =
+        hub.send(common::post_json("/api/action/approval-pass", &json!({ "id": pass_id }), &[])).await;
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let agent_auth = format!("Bearer {BUILDER_TOKEN}");
+    let agent_resp = hub
+        .send(common::post_json(
+            "/api/action/approval-pass",
+            &json!({ "id": pass_id }),
+            &[("authorization", &agent_auth)],
+        ))
+        .await;
+    assert_eq!(agent_resp.status(), StatusCode::FORBIDDEN);
+
+    // 4. Cookie session without CSRF or with wrong CSRF -> 403.
+    let no_csrf = hub
+        .send(common::post_json(
+            "/api/action/approval-pass",
+            &json!({ "id": pass_id }),
+            &[("cookie", &cookie)],
+        ))
+        .await;
     assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
 
-    let anon_csrf = csrf_cookie(&router, None).await;
-    let anon_rev = send(
-        &router,
-        form(
-            &format!("/ui/approval-passes/{pass_id}/revoke"),
-            None,
-            Some(&anon_csrf),
-            None,
-            &format!("_csrf={anon_csrf}"),
-        ),
-    )
-    .await;
-    assert_eq!(anon_rev.status(), StatusCode::FORBIDDEN);
+    let wrong_csrf = hub
+        .send(common::post_json(
+            "/api/action/approval-pass",
+            &json!({ "id": pass_id }),
+            &[("cookie", &cookie), ("x-csrf-token", "wrong-token")],
+        ))
+        .await;
+    assert_eq!(wrong_csrf.status(), StatusCode::FORBIDDEN);
 
-    let ok_rev = send(
-        &router,
-        form(
-            &format!("/ui/approval-passes/{pass_id}/revoke"),
-            Some("op-tok-0001"),
-            Some(&csrf_tok),
-            None,
-            &format!("_csrf={csrf_tok}"),
-        ),
-    )
-    .await;
-    assert_eq!(ok_rev.status(), StatusCode::SEE_OTHER);
-    let loc = ok_rev.headers().get(header::LOCATION).unwrap().to_str().unwrap();
-    assert!(loc.contains("flash=pass_revoked"), "got location {loc}");
+    // 5. Unknown fields are refused with 400 (deny_unknown_fields).
+    let unknown = hub
+        .send(common::post_json(
+            "/api/action/approval-pass",
+            &json!({ "id": pass_id, "unexpected": true }),
+            &[("cookie", &cookie), ("x-csrf-token", &csrf)],
+        ))
+        .await;
+    assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
 
-    // 4. After revoke, `/ui/inbox` no longer lists the pass as active.
-    let after_html = body_text(send(&router, get("/ui/inbox", None)).await).await;
-    assert!(!after_html.contains(&format!(r#"id="reusable-pass-{pass_id}""#)), "{after_html}");
+    // 6. Verified human session + valid CSRF header revokes the reusable pass.
+    let ok_rev = hub
+        .send(common::post_json(
+            "/api/action/approval-pass",
+            &json!({ "id": pass_id, "reason": "no longer needed" }),
+            &[("cookie", &cookie), ("x-csrf-token", &csrf)],
+        ))
+        .await;
+    assert_eq!(ok_rev.status(), StatusCode::OK);
+    let rev_json = common::json_body(ok_rev).await;
+    assert_eq!(rev_json["ok"], json!(true));
+    assert_eq!(rev_json["reusable_pass"]["status"], json!("revoked"));
+
+    // 7. After revoke, GET /api/approvals no longer lists the pass as active.
+    let list_after =
+        common::json_body(hub.send(common::get("/api/approvals", Some(&cookie), None)).await).await;
+    assert!(
+        !list_after["reusable_passes"].as_array().unwrap().iter().any(|p| p["id"] == pass_id),
+        "{list_after}"
+    );
+
+    // 8. POST /api/action/approval also supports revoking a live one-shot pass.
+    let one_shot = park(&hub.state, "One-shot to revoke").await;
+    let approve_resp = hub
+        .send(common::post_json(
+            "/api/action/approval",
+            &json!({ "id": one_shot, "decision": "approve" }),
+            &[("cookie", &cookie), ("x-csrf-token", &csrf)],
+        ))
+        .await;
+    assert_eq!(approve_resp.status(), StatusCode::OK);
+    let revoke_resp = hub
+        .send(common::post_json(
+            "/api/action/approval",
+            &json!({ "id": one_shot, "decision": "revoke", "reason": "changed mind" }),
+            &[("cookie", &cookie), ("x-csrf-token", &csrf)],
+        ))
+        .await;
+    assert_eq!(revoke_resp.status(), StatusCode::OK);
+    assert_eq!(approval_status(&hub.state, one_shot), "revoked");
 }
 
 #[tokio::test]
@@ -2609,24 +2261,34 @@ async fn profile_definition_approval_page_renders_readable_diff_with_config_prof
         panic!("expected ApprovalRequired, got {err:?}");
     };
 
-    // `/ui/approvals/{id}` uses `approvals::get_with_cfg` and renders the readable diff
+    // `GET /api/approvals/{id}` uses `approvals::get_with_cfg` and returns the readable diff
     // with exact `+2 −0` counts (target + affected child), not raw JSON.
-    let detail_resp = send(&router, get(&format!("/ui/approvals/{approval_id}"), Some(OPERATOR_TOKEN))).await;
+    let detail_resp =
+        send(&router, get(&format!("/api/approvals/{approval_id}"), Some(OPERATOR_TOKEN))).await;
     assert_eq!(detail_resp.status(), StatusCode::OK);
-    let detail_html = body_text(detail_resp).await;
-    assert!(detail_html.contains("Change (+2 \u{2212}0 lines)"), "{detail_html}");
-    assert!(detail_html.contains("+ tool: task_claim"), "{detail_html}");
-    assert!(detail_html.contains("--- affected child profile: cfg-child"), "{detail_html}");
-    assert!(!detail_html.contains("+ tool: task_list"), "{detail_html}");
-    assert!(!detail_html.contains("Change ( lines)"), "{detail_html}");
+    let detail_json = body_json(detail_resp).await;
+    let diff = detail_json["display"]["diff"].as_str().unwrap_or_else(|| panic!("{detail_json}"));
+    assert_eq!(detail_json["display"]["lines_added"], 2);
+    assert_eq!(detail_json["display"]["lines_removed"], 0);
+    assert!(diff.contains("+ tool: task_claim"), "{diff}");
+    assert!(diff.contains("--- affected child profile: cfg-child"), "{diff}");
+    assert!(!diff.contains("+ tool: task_list"), "{diff}");
 
-    // `/ui/inbox` also renders the same readable diff.
-    let inbox_resp = send(&router, get("/ui/inbox", Some(OPERATOR_TOKEN))).await;
-    assert_eq!(inbox_resp.status(), StatusCode::OK);
-    let inbox_html = body_text(inbox_resp).await;
-    assert!(inbox_html.contains("Change (+2 \u{2212}0 lines)"), "{inbox_html}");
-    assert!(inbox_html.contains("+ tool: task_claim"), "{inbox_html}");
-    assert!(inbox_html.contains("--- affected child profile: cfg-child"), "{inbox_html}");
+    // `GET /api/approvals` also includes the same readable diff on pending rows.
+    let list_resp = send(&router, get("/api/approvals", Some(OPERATOR_TOKEN))).await;
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json = body_json(list_resp).await;
+    let row = list_json["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"].as_i64() == Some(approval_id))
+        .expect("pending row present");
+    let list_diff = row["display"]["diff"].as_str().unwrap_or_else(|| panic!("{row}"));
+    assert_eq!(row["display"]["lines_added"], 2);
+    assert_eq!(row["display"]["lines_removed"], 0);
+    assert!(list_diff.contains("+ tool: task_claim"), "{list_diff}");
+    assert!(list_diff.contains("--- affected child profile: cfg-child"), "{list_diff}");
 }
 
 /// `#3260`: on `/ui/tasks/{id}` in a non-default organization, dependency

@@ -526,6 +526,7 @@ async fn check(ctx: ToolCtx, p: DraftParams) -> UaResult<Value> {
     ctx.hub
         .db()
         .write_async(move |tx| {
+            require_org(tx, &caller2.org_id)?;
             throttle(tx, hub.cfg(), &caller2)?;
             // Verdict and categories only: never the text, its hash or a pattern.
             emit(
@@ -557,6 +558,7 @@ async fn draft(ctx: ToolCtx, p: DraftParams) -> UaResult<Value> {
     ctx.hub
         .db()
         .write_async(move |tx| {
+            require_org(tx, &caller.org_id)?;
             throttle(tx, hub.cfg(), &caller)?;
             let passed = d.verdict.passed();
             let report = d.verdict.to_json();
@@ -713,6 +715,7 @@ async fn request_send(ctx: ToolCtx, p: IdParams) -> UaResult<Value> {
     ctx.hub
         .db()
         .write_async(move |tx| {
+            require_org(tx, &caller.org_id)?;
             let row = load(tx, &caller.org_id, p.draft_id)?;
             row.owned_by(&caller)?;
             match row.status.as_str() {
@@ -823,6 +826,7 @@ fn begin_send(
     caller: &Caller,
     p: &SendParams,
 ) -> UaResult<Result<Ready, UaError>> {
+    require_org(tx, &caller.org_id)?;
     let row = load(tx, &caller.org_id, p.draft_id)?;
     row.owned_by(caller)?;
     match row.status.as_str() {

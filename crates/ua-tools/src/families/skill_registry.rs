@@ -4401,6 +4401,7 @@ async fn install(ctx: ToolCtx, p: InstallParams) -> UaResult<Value> {
             &known_hashes,
             move || {
                 hub_w.db().write(|tx| {
+                    ua_store::org::require_active_org(tx, &org_ev, "the skill was not installed")?;
                     emit(
                         tx,
                         &org_ev,
