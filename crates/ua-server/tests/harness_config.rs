@@ -241,19 +241,25 @@ async fn the_inbox_shows_the_whole_diff_of_an_apply_approval() {
     let approval_id = r["proposals"][0]["approval_id"].as_i64().unwrap();
 
     let cookie = hub.sign_in("operator").await;
-    let page = hub.send(get("/ui/inbox", Some(&cookie), None)).await;
-    assert_eq!(page.status(), StatusCode::OK);
-    let html = common::text_body(page).await;
-    let at = html.find(&format!("id=\"approval-{approval_id}\"")).expect("the approval is listed");
-    let card = &html[at..];
-    let card = &card[..card.find("</article>").unwrap()];
-    // The diff is shown as text, escaped, every line of it, and opened.
-    assert!(card.contains("<details open><summary>Change (+300 \u{2212}0 lines)"), "{card}");
-    assert!(card.contains("+++ b/CLAUDE.md"), "{card}");
-    assert!(card.contains("+rule &#60;0&#62;") && card.contains("+rule &#60;299&#62;"), "{card}");
-    assert!(!card.contains("<0>"), "the diff is escaped");
-    // The arguments the approval binds carry no diff.
-    assert!(!card.contains("\\n+rule"), "the diff is not in the payload: {card}");
+    let redir = hub.send(get("/ui/inbox", Some(&cookie), None)).await;
+    assert_eq!(redir.status(), StatusCode::FOUND);
+    assert_eq!(redir.headers()[axum::http::header::LOCATION], "/ui/app/approvals");
+
+    let list_resp = hub.send(get("/api/approvals", Some(&cookie), None)).await;
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list = json_body(list_resp).await;
+    let row = list["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"].as_i64() == Some(approval_id))
+        .expect("the approval is listed");
+    let list_diff = row["display"]["diff"].as_str().unwrap_or_else(|| panic!("{row}"));
+    assert_eq!(row["display"]["lines_added"], 300);
+    assert_eq!(row["display"]["lines_removed"], 0);
+    assert!(list_diff.contains("+++ b/CLAUDE.md"), "{list_diff}");
+    assert!(list_diff.contains("+rule <0>") && list_diff.contains("+rule <299>"), "{list_diff}");
+    assert!(row.get("payload").is_none(), "list rows strip payload: {row}");
 
     // Every reader of the one approval sees the diff too: the approval
     // detail route and the platform object, before and after approval.

@@ -324,7 +324,7 @@ async fn sign_out_works_from_every_page_over_plain_http() {
     cfg.public_url = Some("http://hub.example.com:8765".into());
     cfg.ui_cookie_secure = false;
     let hub = TestHub::new(cfg);
-    for path in ["/login/passkeys", "/ui/inbox"] {
+    for path in ["/login/passkeys", "/ui/work"] {
         let cookie = hub.sign_in("operator").await;
         let page = hub.send(get(path, Some(&cookie), None)).await;
         assert_eq!(page.status(), 200, "{path}");

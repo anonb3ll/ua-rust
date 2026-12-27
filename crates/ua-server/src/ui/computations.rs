@@ -50,22 +50,6 @@ pub struct VerdictRow {
     pub attester_version: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct InboxAttestation {
-    pub id: String,
-    pub receipt_ulid: String,
-    pub short_version: String,
-    pub as_of: String,
-    pub status: String,
-    pub stale_after: String,
-    pub warning: String,
-    pub verdict_id: String,
-    pub mismatch_code: String,
-    /// Attested receipt headline value; populated ONLY when `status` is
-    /// `"verified"` or `"stale"`. Never populated for `"pending"` or `"failed"`.
-    pub headline_value: String,
-}
-
 fn short_hash(s: &str) -> String {
     s.chars().take(12).collect()
 }
@@ -100,51 +84,6 @@ fn safe_return_to(raw: Option<&str>, fallback: &str) -> String {
         }
         _ => fallback.to_string(),
     }
-}
-
-/// Latest attested computation status for a single metric, used by `/ui/inbox`.
-/// Read-only (`ui.read`) so human browser sessions write zero `tool_calls` rows.
-pub async fn latest_for_metric(ui: &Ui, metric: &str) -> Option<InboxAttestation> {
-    if !ui.may("computation_list") {
-        return None;
-    }
-    let v = ui.read("computation_list", json!({ "metric": metric, "limit": 1 })).await.ok()?;
-    let item = list(&v, "computations").first()?;
-    let id = text(item, "computation_id");
-    let mut status = text(item, "attestation_status");
-    let mut mismatch_code = text(item, "mismatch_code");
-    let headline_value = if (status == "verified" || status == "stale") && ui.may("computation_get") {
-        match ui.read("computation_get", json!({ "computation_id": id, "include_rows": true })).await.ok() {
-            Some(detail) => {
-                let detail_status = text(&detail, "attestation_status");
-                if detail_status == "verified" || detail_status == "stale" {
-                    detail.get("rows").map(summarize_rows).unwrap_or_default()
-                } else {
-                    status = detail_status;
-                    let code = text(&detail, "mismatch_code");
-                    if !code.is_empty() {
-                        mismatch_code = code;
-                    }
-                    String::new()
-                }
-            }
-            None => String::new(),
-        }
-    } else {
-        String::new()
-    };
-    Some(InboxAttestation {
-        id,
-        receipt_ulid: text(item, "receipt_ulid"),
-        short_version: short_hash(&text(item, "semantic_model_version")),
-        as_of: text(item, "as_of"),
-        status,
-        stale_after: text(item, "stale_after"),
-        warning: text(item, "warning"),
-        verdict_id: text(item, "latest_verdict_id"),
-        mismatch_code,
-        headline_value,
-    })
 }
 
 #[derive(Debug, Default, Deserialize)]

@@ -19,7 +19,6 @@ mod activity;
 mod computations;
 mod coord;
 mod costs;
-mod inbox;
 mod kg;
 mod memory;
 mod runs;
@@ -29,9 +28,9 @@ mod work;
 use std::collections::HashMap;
 
 use axum::Router;
-use axum::extract::{FromRequestParts, Query};
+use axum::extract::{FromRequestParts, Path, Query};
 use axum::http::request::Parts;
-use axum::http::{StatusCode, header};
+use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use serde_json::{Map, Value, json};
@@ -45,15 +44,13 @@ use crate::auth::{AuthIdentity, caller_for, session_key};
 pub fn routes(state: AppState) -> Router<AppState> {
     let assets = memory_serve::load!().index_file(None).into_router();
     Router::new()
-        .route("/ui", get(|| async { Redirect::to("/ui/inbox") }))
-        .route("/ui/", get(|| async { Redirect::to("/ui/inbox") }))
+        .route("/ui", get(|| async { Redirect::to("/ui/app/approvals") }))
+        .route("/ui/", get(|| async { Redirect::to("/ui/app/approvals") }))
         .route("/ui/app", get(spa::page))
         .route("/ui/app/", get(spa::page))
         .route("/ui/app/{*path}", get(spa::page))
-        .route("/ui/inbox", get(inbox::page))
-        .route("/ui/approvals/{id}", get(inbox::detail))
-        .route("/ui/approvals/{id}/resolve", post(inbox::resolve))
-        .route("/ui/approval-passes/{id}/revoke", post(inbox::revoke_pass))
+        .route("/ui/inbox", get(redirect_inbox))
+        .route("/ui/approvals/{id}", get(redirect_approval_detail))
         .route("/ui/work", get(work::board))
         .route("/ui/tasks", post(work::create))
         .route("/ui/tasks/{id}", get(work::detail))
@@ -87,6 +84,18 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/activity/stream", get(activity::stream))
         .nest("/ui/static", assets)
         .layer(axum::middleware::from_fn_with_state(state, csrf::protect))
+}
+
+async fn redirect_inbox() -> Response {
+    (StatusCode::FOUND, [(header::LOCATION, "/ui/app/approvals")]).into_response()
+}
+
+async fn redirect_approval_detail(Path(id): Path<i64>, uri: Uri) -> Response {
+    let loc = match uri.query() {
+        Some(q) if !q.is_empty() => format!("/ui/app/approvals/{id}?{q}"),
+        _ => format!("/ui/app/approvals/{id}"),
+    };
+    (StatusCode::FOUND, [(header::LOCATION, loc)]).into_response()
 }
 
 /// What the shared layout needs on every page.
@@ -219,10 +228,6 @@ impl Ui {
 /// put arbitrary text on the page.
 fn flash_text(code: &str, approval: Option<i64>) -> Option<String> {
     let text = match code {
-        "approved" => "Approved. The requester can retry the call once.",
-        "denied" => "Denied.",
-        "revoked" => "Pass revoked.",
-        "pass_revoked" => "Reusable pass revoked.",
         "task_created" => "Task created.",
         "task_updated" => "Task updated.",
         "note_added" => "Note appended.",
