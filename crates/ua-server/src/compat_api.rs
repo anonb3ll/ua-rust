@@ -43,7 +43,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Extension, Json, Router};
 use rusqlite::params;
-use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use ua_core::identity::Transport;
@@ -517,14 +516,6 @@ async fn action_approval(
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ApprovalPassRevokeRequest {
-    id: i64,
-    #[serde(default)]
-    reason: Option<String>,
-}
-
 async fn action_approval_pass(
     State(state): State<AppState>,
     Extension(id): Extension<AuthIdentity>,
@@ -537,13 +528,33 @@ async fn action_approval_pass(
     if !human_approver(&id) {
         return err(StatusCode::FORBIDDEN, "approval pass revocation requires a human identity");
     }
-    let req: ApprovalPassRevokeRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => return err(StatusCode::BAD_REQUEST, format!("invalid request: {e}")),
+    let body = match object_body(&body) {
+        Ok(b) => b,
+        Err(r) => return *r,
     };
-    let mut args = json!({ "pass_id": req.id });
-    if let Some(reason) = req.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        args["reason"] = json!(reason);
+    let mut unknown: Vec<&str> =
+        body.keys().map(String::as_str).filter(|k| !["id", "reason"].contains(k)).collect();
+    if !unknown.is_empty() {
+        unknown.sort();
+        return err(
+            StatusCode::BAD_REQUEST,
+            format!("unknown approval pass field(s): {}", unknown.join(", ")),
+        );
+    }
+    let pass_id = match body.get("id").and_then(Value::as_i64) {
+        Some(n) => n,
+        None => return err(StatusCode::BAD_REQUEST, "missing or invalid pass id; expected integer"),
+    };
+    let mut args = json!({ "pass_id": pass_id });
+    match body.get("reason") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                args["reason"] = json!(trimmed);
+            }
+        }
+        Some(_) => return err(StatusCode::BAD_REQUEST, "invalid reason; expected string"),
     }
     let caller = caller(&state, &id, &headers);
     match state.registry.call(&state.hub, &caller, "approval_pass_revoke", args.clone()).await {

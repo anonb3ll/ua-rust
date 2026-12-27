@@ -5,7 +5,9 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::{TestHub, get, json_body, post_json, text_body};
+#[cfg(feature = "mcp-server")]
+use common::text_body;
+use common::{TestHub, get, json_body, post_json};
 use secrecy::SecretString;
 use serde_json::json;
 use ua_core::Config;
