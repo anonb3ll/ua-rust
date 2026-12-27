@@ -501,6 +501,7 @@ fn compute(c: &Connection, row: &Row) -> UaResult<Row> {
 ///
 /// `org` is the node's organization.
 pub(crate) fn evaluate_tx(tx: &mut WriteTx<'_>, cfg: &Config, org: &str, node: &str) -> UaResult<Value> {
+    super::require_org(tx, org)?;
     let Some(row) = load_row(tx, org, node)? else { return Ok(not_run(node, cfg)) };
     if row.state == "pending"
         && let Some(id) = row.cancel_item_id.as_deref()
@@ -782,6 +783,7 @@ pub(crate) async fn node_acceptance_start(ctx: ToolCtx, a: NodeArgs) -> UaResult
     ctx.hub
         .db()
         .write_async(move |tx| {
+            super::require_org(tx, &c2.caller.org_id)?;
             let node = authorize(tx, &hub, &c2, &who, &name)?;
             if node.retired {
                 return Err(UaError::denied(
@@ -871,6 +873,7 @@ pub(crate) async fn node_acceptance_evaluate(ctx: ToolCtx, a: NodeArgs) -> UaRes
     ctx.hub
         .db()
         .write_async(move |tx| {
+            super::require_org(tx, &c2.caller.org_id)?;
             let node = authorize(tx, &hub, &c2, &who, &name)?;
             evaluate_tx(tx, hub.cfg(), &node.org_id, &name)
         })
@@ -974,6 +977,7 @@ pub(crate) async fn node_acceptance_attest(ctx: ToolCtx, a: AttestArgs) -> UaRes
     ctx.hub
         .db()
         .write_async(move |tx| {
+            super::require_org(tx, &org)?;
             let Some(node) = load_node(tx, &org, &name)? else {
                 return Err(UaError::not_found(format!("node {name:?} is not registered")));
             };

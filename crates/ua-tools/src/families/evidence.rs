@@ -852,6 +852,7 @@ async fn state_sync_verify(ctx: ToolCtx, _a: VerifyArgs) -> UaResult<Value> {
         ctx.hub
             .db()
             .write_async(move |tx| {
+                crate::families::tasks::require_org(tx, &org)?;
                 for n in &names {
                     tx.execute(&format!("INSERT INTO \"{n}\"(\"{n}\") VALUES ('rebuild')"), [])?;
                 }

@@ -687,7 +687,8 @@ pub(crate) async fn run_model_extraction_with_writer(
     let (entities_created, proposed_merges, facts_written, facts_active, facts_proposed, facts_duplicate) =
         hub.db()
             .write_async(move |tx| {
-                // Re-verify the org gate inside the write transaction.
+                // Re-verify the active organization and org gate inside the write transaction.
+                ua_store::org::require_active_org(tx, &org_id_w, "the graph was not changed")?;
                 if !ua_store::org::kg_model_extraction_enabled(tx, &org_id_w) {
                     return Err(UaError::denied(
                         "kg_model_extraction_disabled",
