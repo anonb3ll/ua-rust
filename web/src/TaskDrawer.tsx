@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { ApprovalPending } from "./api";
 import {
@@ -174,7 +175,12 @@ function Problem({ error }: { error: Error | null }) {
   const pending = error instanceof ApprovalPending;
   return (
     <p role="alert" className={`my-2 text-sm ${pending ? "text-warn" : "text-danger"}`}>
-      {error.message} {pending && <a href={`/ui/approvals/${error.approvalId}`}>Open the approval</a>}
+      {error.message}{" "}
+      {pending && (
+        <Link to="/approvals/$id" params={{ id: String(error.approvalId) }}>
+          Open the approval
+        </Link>
+      )}
     </p>
   );
 }

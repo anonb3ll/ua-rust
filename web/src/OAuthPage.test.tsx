@@ -1,4 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Outlet,
+  RouterProvider,
+} from "@tanstack/react-router";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { OAuthSession } from "./oauth";
@@ -61,11 +69,27 @@ afterEach(() => {
 
 function open() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const root = createRootRoute({ component: () => <Outlet /> });
+  const signIns = createRoute({ getParentRoute: () => root, path: "/sign-ins", component: OAuthPage });
+  const approval = createRoute({
+    getParentRoute: () => root,
+    path: "/approvals/$id",
+    component: function StubApproval() {
+      const { id } = approval.useParams();
+      return <p data-testid="approval-target">Approval #{id}</p>;
+    },
+  });
+  const router = createRouter({
+    routeTree: root.addChildren([signIns, approval]),
+    basepath: "/ui/app",
+    history: createMemoryHistory({ initialEntries: ["/ui/app/sign-ins"] }),
+  });
   render(
     <QueryClientProvider client={client}>
-      <OAuthPage />
+      <RouterProvider router={router} />
     </QueryClientProvider>,
   );
+  return { router };
 }
 
 it("lists active OAuth sign-ins with client, agent, scope and last use", async () => {
@@ -97,18 +121,22 @@ it("shows a refusal instead of an empty list", async () => {
   expect(screen.queryByText("No active OAuth sign-ins.")).toBeNull();
 });
 
-it("links to the Inbox when a revoke parks for approval", async () => {
+it("links to the Inbox via SPA route when a revoke parks for approval", async () => {
   answer = (tool, args) => {
     if (tool === "oauth_device_manage" && args.action === "list") {
       return [200, { oauth_enabled: true, session_count: sessions.length, sessions }];
     }
     return [202, { approval_id: 42 }];
   };
-  open();
+  const { router } = open();
   fireEvent.click(await screen.findByRole("button", { name: "Revoke Claude Code for agent-a" }));
   const alert = await screen.findByRole("alert");
   expect(alert.textContent).toContain("#42");
-  expect(screen.getByRole("link", { name: "Open the approval" }).getAttribute("href")).toBe("/ui/approvals/42");
+  const link = screen.getByRole("link", { name: "Open the approval" });
+  expect(link.getAttribute("href")).toBe("/ui/app/approvals/42");
+  fireEvent.click(link);
+  expect((await screen.findByTestId("approval-target")).textContent).toBe("Approval #42");
+  expect(router.state.location.pathname).toBe("/approvals/42");
 });
 
 it("reports when OAuth is disabled", async () => {

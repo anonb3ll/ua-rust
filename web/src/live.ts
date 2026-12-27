@@ -57,6 +57,7 @@ function connectStream(
     clearTimeout(timer);
     timer = undefined;
     source.close();
+    client.setQueryData(["session"], null);
     onState("signed-out");
   });
   return () => {
