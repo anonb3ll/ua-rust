@@ -16,8 +16,8 @@ use tokio_util::sync::CancellationToken;
 use ua_core::safety::{DEPENDENCY_DIRS, HOOK_DIRS, guard_inside_root, resolve_in_root};
 use ua_core::{UaError, UaResult};
 use ua_store::code_symbols::{
-    IndexedContent, index_status as store_index_status, indexed_content,
-    reference_candidates as store_reference_candidates, reference_counts,
+    IndexedContent, IndexedSymbol, index_status as store_index_status, indexed_content,
+    reference_candidates as store_reference_candidates, reference_counts, symbol, symbol_texts,
 };
 use ua_store::code_views::{
     BlobKey, FileStat, ParsedBlob, REASON_VIEW_MOVED, REFUSED, ReferenceRow, Refresh, RefreshOutcome,
@@ -36,7 +36,7 @@ use super::lang::{
     Lang, ParseFailure, SUPPORTED_LANGUAGES, function_keyword, module_prefix, parse_indexed,
     parse_with_calls, qualified_symbol_name,
 };
-use super::words::{query_words, ranked};
+use super::words::{Ranking, query_words};
 use crate::Hub;
 use crate::families::workspace::beneath::{self, Kind};
 use crate::families::workspace::{
@@ -862,6 +862,22 @@ fn row_json(r: &rusqlite::Row<'_>, with_file: bool) -> rusqlite::Result<Value> {
     Ok(v)
 }
 
+/// The row [`row_json`] makes of the same declaration, with its file.
+fn symbol_json(s: IndexedSymbol) -> Value {
+    json!({
+        "name": s.name,
+        "qualified_name": s.qualified_name,
+        "type": s.symbol_type,
+        "kind": s.kind,
+        "parent": s.parent,
+        "signature": s.signature,
+        "docstring": s.docstring,
+        "line_no": s.line_no,
+        "file_path": s.file_path,
+        "language": s.language,
+    })
+}
+
 /// The kind of a resolved target, stat-ed beneath the workspace root
 /// without following a symlink: a link found there (swapped in after the
 /// check, or dangling) is refused, a missing path is `not_found`.
@@ -1048,16 +1064,11 @@ fn matching_symbols(
         return Ok((rows, None));
     }
     // The name matches are in `rows` already, so they are left out here.
-    let others = "SELECT f.path, s.id, s.symbol_name, s.qualified_name, s.signature, s.docstring, s.line_no \
-         FROM code_view_files f \
-         JOIN code_blob_symbols s ON s.org_id = f.org_id AND s.blob_id = f.blob_id \
-         WHERE f.org_id = ?1 AND f.view_id = ?2 \
-         AND NOT (s.symbol_name LIKE ?3 ESCAPE '\\' OR s.qualified_name LIKE ?3 ESCAPE '\\') \
-         AND (?4 = '' OR f.path = ?4 OR substr(f.path, 1, length(?4) + 1) = ?4 || '/')";
-    let found = ranked(conn, others, params![org, view_id, like_escape(q), prefix], &words, room)?;
-    let mut one = conn.prepare(&format!("{SYMBOL_ROWS} AND f.path = ?3 AND s.id = ?4"))?;
+    let mut ranking = Ranking::new(&words);
+    symbol_texts(conn, org, view_id, prefix, &like_escape(q), |t| ranking.add(&t))?;
+    let found = ranking.best(room);
     for (path, id) in &found {
-        rows.push(one.query_row(params![org, view_id, path, id], |r| row_json(r, true))?);
+        rows.extend(symbol(conn, org, view_id, path, *id)?.map(symbol_json));
     }
     Ok((rows, Some(found.len())))
 }

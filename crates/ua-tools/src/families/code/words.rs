@@ -2,8 +2,7 @@
 //! `agent_identity`, `AgentIdentity` and a declaration whose documentation
 //! names both. Lexical only; nothing is stored for it.
 
-use rusqlite::Connection;
-use ua_core::UaResult;
+use ua_store::code_symbols::SymbolText;
 
 /// Words of a query that are used. The answer lists them.
 const MAX_WORDS: usize = 16;
@@ -97,44 +96,52 @@ fn worth(words: &[String], name: &str, qualified: &str, text: [&str; 2]) -> Vec<
         .collect()
 }
 
-/// Path and row id of the declarations that match enough of `words`, best
-/// first. `rows` selects path, id, name, qualified name, signature,
-/// documentation and line, in that order, for one organization and view.
-pub(super) fn ranked(
-    conn: &Connection,
-    rows: &str,
-    args: &[&dyn rusqlite::ToSql],
-    words: &[String],
-    limit: usize,
-) -> UaResult<Vec<(String, i64)>> {
-    let mut stmt = conn.prepare(rows)?;
-    let mut found = stmt.query(args)?;
-    let mut all = Vec::new();
-    let mut total = 0usize;
-    let mut seen_in = vec![0usize; words.len()];
-    while let Some(r) = found.next()? {
-        total += 1;
-        let text = |i: usize| r.get_ref(i).map(|v| v.as_str().unwrap_or("").to_string());
-        let (name, qualified, signature, doc) = (text(2)?, text(3)?, text(4)?, text(5)?);
-        let worth = worth(words, &name, &qualified, [&signature, &doc]);
-        for (n, w) in seen_in.iter_mut().zip(&worth) {
+/// Ranks the declarations it is given by how well they match the words.
+pub(super) struct Ranking<'w> {
+    words: &'w [String],
+    total: usize,
+    /// In how many declarations each word was found.
+    seen_in: Vec<usize>,
+    matched: Vec<Candidate>,
+}
+
+impl<'w> Ranking<'w> {
+    pub(super) fn new(words: &'w [String]) -> Self {
+        Self { words, total: 0, seen_in: vec![0; words.len()], matched: Vec::new() }
+    }
+
+    pub(super) fn add(&mut self, t: &SymbolText<'_>) {
+        self.total += 1;
+        let worth = worth(self.words, t.name, t.qualified_name, [t.signature, t.docstring]);
+        for (n, w) in self.seen_in.iter_mut().zip(&worth) {
             *n += usize::from(*w > 0.0);
         }
-        if worth.iter().filter(|w| **w > 0.0).count() >= needed(words.len()) {
-            all.push(Candidate { path: r.get(0)?, id: r.get(1)?, name, line: r.get(6)?, worth });
+        if worth.iter().filter(|w| **w > 0.0).count() >= needed(self.words.len()) {
+            self.matched.push(Candidate {
+                path: t.file_path.to_string(),
+                id: t.id,
+                name: t.name.to_string(),
+                line: t.line_no,
+                worth,
+            });
         }
     }
-    // A word that is everywhere tells declarations apart less than a rare one.
-    let rarity: Vec<f64> = seen_in.iter().map(|n| (1.0 + total as f64 / (*n).max(1) as f64).ln()).collect();
-    let score = |c: &Candidate| c.worth.iter().zip(&rarity).map(|(w, r)| w * r).sum::<f64>();
-    let mut scored: Vec<(f64, Candidate)> = all.into_iter().map(|c| (score(&c), c)).collect();
-    scored.sort_by(|(a, x), (b, y)| {
-        b.total_cmp(a)
-            .then_with(|| x.name.len().cmp(&y.name.len()))
-            .then_with(|| (&x.name, &x.path, x.line, x.id).cmp(&(&y.name, &y.path, y.line, y.id)))
-    });
-    scored.truncate(limit);
-    Ok(scored.into_iter().map(|(_, c)| (c.path, c.id)).collect())
+
+    /// File path and row id of the best `limit` declarations, best first.
+    pub(super) fn best(self, limit: usize) -> Vec<(String, i64)> {
+        // A word that is everywhere tells declarations apart less than a rare one.
+        let rarity: Vec<f64> =
+            self.seen_in.iter().map(|n| (1.0 + self.total as f64 / (*n).max(1) as f64).ln()).collect();
+        let score = |c: &Candidate| c.worth.iter().zip(&rarity).map(|(w, r)| w * r).sum::<f64>();
+        let mut scored: Vec<(f64, Candidate)> = self.matched.into_iter().map(|c| (score(&c), c)).collect();
+        scored.sort_by(|(a, x), (b, y)| {
+            b.total_cmp(a)
+                .then_with(|| x.name.len().cmp(&y.name.len()))
+                .then_with(|| (&x.name, &x.path, x.line, x.id).cmp(&(&y.name, &y.path, y.line, y.id)))
+        });
+        scored.truncate(limit);
+        scored.into_iter().map(|(_, c)| (c.path, c.id)).collect()
+    }
 }
 
 #[cfg(test)]
