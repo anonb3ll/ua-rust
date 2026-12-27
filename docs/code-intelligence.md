@@ -262,7 +262,7 @@ Hunks must fit exactly, line numbers included.
   the index has for it is a start with `change: "unknown"`, `files[]` has
   `mapping: "whole_file"` and a `reason` (`no_diff`, `diff_does_not_fit`,
   `parse_failed`, `file_not_found`, `file_not_readable`, `not_text`,
-  `file_repeated`, `time_budget`), and `degraded_reasons` has
+  `copy`, `file_repeated`, `time_budget`), and `degraded_reasons` has
   `whole_file_mapping`.
 - Changed text outside every declaration, such as an import or a constant, has
   no callers to follow. The file says `outside_declarations: true`.
@@ -313,6 +313,7 @@ and removing the base strands them.
 |---|---|
 | `code_views` | organization, workspace, view root, `revision`, last refresh and its result |
 | `code_view_files` | view, path, blob, size, modification and change time |
+| `code_view_unparsed` | view and path of a file that could not be parsed, its content hash, extractor version, size and times |
 | `code_blobs` | the blob key, its row counts and truncation flags |
 | `code_blob_symbols`, `code_blob_refs`, `code_blob_calls`, `code_blob_imports` | the rows of one blob |
 
@@ -364,7 +365,8 @@ looked gone. A root that cannot be read is not gone.
 Blobs that no view maps are deleted in the same transaction.
 
 **Upgrade.** `code.v4.views` creates the tables and
-`organization.v1.tools.code_v4` their tenant triggers. The older tables are
+`organization.v1.tools.code_v4` their tenant triggers. `code.v5.unparsed` and
+`organization.v1.tools.code_v5` add `code_view_unparsed`. The older tables are
 dropped, not converted: their rows are derived and lack the repository. The
 parts that create the older tables stay in the schema history, which only
 grows, so a new database creates those tables and drops them again. Until
@@ -382,6 +384,8 @@ compares the files its question covers with the index and returns `freshness`:
 | `revision` | revision of the view the answer was read from |
 | `changed`, `added`, `removed` | how many files differ |
 | `paths` | up to 20 of them; left out when `max_tokens` is set |
+| `unparsed` | only when not 0: files whose contents the index could not parse. Their symbols are missing, or are those of the last contents that did parse |
+| `unparsed_paths` | up to 20 of them; left out when `max_tokens` is set |
 | `reason` | only when there is something to add: `time_budget`, `file_budget`, `index_moved`, `nothing_indexed`, `older_extractor` |
 | `refresh` | `refused` when the sync guard refused the last background refresh |
 
@@ -397,6 +401,11 @@ never starts a refresh.
   two seconds before it was indexed could change again without its times
   moving, so its change time is stored as 0 and the check reads it until a
   later refresh stores the real one.
+- **Files that do not parse.** A refresh records the contents it could not
+  parse (`code_view_unparsed`), so the file is not `added` for good and the
+  answer can be `current`. Another refresh would not help; other contents, a
+  new extractor or `force` are tried again. A file with older rows in the index
+  is in `changed` as well, because those rows no longer match it.
 - **Budget.** At most 20,000 files and two seconds. On a desktop, 20,000 small files on
   a warm cache took 0.3 seconds when their times matched and 0.9 seconds when
   every one had to be read (optimized build). A check that runs out reports what it found, never `current`.
