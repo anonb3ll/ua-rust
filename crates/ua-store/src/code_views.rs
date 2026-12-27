@@ -158,6 +158,33 @@ pub const TENANT_PART: crate::Procedure = crate::org::tenant_part(
     ],
 );
 
+/// `code.v5.unparsed`: files of a view whose contents could not be parsed. A
+/// parse failure stores no blob, so without this record such a file would look
+/// new, or changed, for good. The view may still map the path to the last
+/// contents that did parse.
+pub const UNPARSED_SCHEMA: SchemaPart = SchemaPart {
+    name: "code.v5.unparsed",
+    sql: "
+CREATE TABLE IF NOT EXISTS code_view_unparsed (
+    org_id TEXT NOT NULL,
+    view_id INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL,
+    extractor_version INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    ctime_ns INTEGER NOT NULL,
+    PRIMARY KEY (org_id, view_id, path),
+    FOREIGN KEY (org_id, view_id) REFERENCES code_views(org_id, id) ON DELETE CASCADE
+) WITHOUT ROWID;
+",
+};
+
+/// `organization.v1.tools.code_v5`: the generated tenant triggers of
+/// [`UNPARSED_SCHEMA`]'s table. Applied after `code.v5.unparsed`.
+pub const UNPARSED_TENANT_PART: crate::Procedure =
+    crate::org::tenant_part("organization.v1.tools.code_v5", &["code_view_unparsed"]);
+
 /// Reason code of a [`refresh`] that lost a race: the view or a blob it was
 /// computed from changed. Nothing was written; scan again.
 pub const REASON_VIEW_MOVED: &str = "code_view_moved";
@@ -304,6 +331,22 @@ pub struct FileStat {
     pub extractor_version: i64,
 }
 
+/// The files of `view` under `prefix` whose contents could not be parsed, with
+/// those contents and the extractor that failed on them.
+pub fn unparsed_files(
+    conn: &Connection,
+    org_id: &str,
+    view: i64,
+    prefix: &str,
+) -> UaResult<HashMap<String, FileStat>> {
+    stats(
+        conn,
+        "SELECT f.path, f.size, f.mtime_ns, f.ctime_ns, f.content_sha256, f.extractor_version \
+         FROM code_view_unparsed f",
+        (org_id, view, prefix),
+    )
+}
+
 /// [`view_files`] with only what comparing them with the disk needs.
 pub fn file_stats(
     conn: &Connection,
@@ -311,11 +354,21 @@ pub fn file_stats(
     view: i64,
     prefix: &str,
 ) -> UaResult<HashMap<String, FileStat>> {
-    let mut stmt = conn.prepare(&format!(
+    stats(
+        conn,
         "SELECT f.path, f.size, f.mtime_ns, f.ctime_ns, b.content_sha256, b.extractor_version \
-         FROM code_view_files f JOIN code_blobs b ON b.org_id = f.org_id AND b.id = f.blob_id \
-         WHERE f.org_id = ?1 AND f.view_id = ?2 AND {UNDER_PREFIX}"
-    ))?;
+         FROM code_view_files f JOIN code_blobs b ON b.org_id = f.org_id AND b.id = f.blob_id",
+        (org_id, view, prefix),
+    )
+}
+
+fn stats(
+    conn: &Connection,
+    select: &str,
+    (org_id, view, prefix): (&str, i64, &str),
+) -> UaResult<HashMap<String, FileStat>> {
+    let mut stmt =
+        conn.prepare(&format!("{select} WHERE f.org_id = ?1 AND f.view_id = ?2 AND {UNDER_PREFIX}"))?;
     let rows = stmt.query_map(params![org_id, view, prefix], |r| {
         let stat = FileStat {
             size: r.get(1)?,
@@ -380,6 +433,10 @@ pub struct Refresh<'a> {
     pub parsed: &'a [ParsedBlob],
     /// Mapped files that no longer exist.
     pub removed: &'a [String],
+    /// Files whose contents could not be parsed, where that is not recorded.
+    pub unparsed: &'a [(String, FileStat)],
+    /// Recorded files that parse now, or no longer exist.
+    pub no_longer_unparsed: &'a [String],
     /// Views whose root no longer existed, as they were read then. One that
     /// changed since is kept.
     pub gone_views: &'a [View],
@@ -698,6 +755,26 @@ pub fn refresh(tx: &mut WriteTx<'_>, p: &Refresh<'_>) -> UaResult<RefreshOutcome
     for path in p.removed {
         tx.prepare_cached("DELETE FROM code_view_files WHERE org_id = ?1 AND view_id = ?2 AND path = ?3")?
             .execute(params![org, view_id, path])?;
+    }
+    for path in p.no_longer_unparsed {
+        tx.prepare_cached("DELETE FROM code_view_unparsed WHERE org_id = ?1 AND view_id = ?2 AND path = ?3")?
+            .execute(params![org, view_id, path])?;
+    }
+    for (path, f) in p.unparsed {
+        tx.prepare_cached(
+            "INSERT OR REPLACE INTO code_view_unparsed (org_id, view_id, path, content_sha256,
+             extractor_version, size, mtime_ns, ctime_ns) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?
+        .execute(params![
+            org,
+            view_id,
+            path,
+            f.content_sha256,
+            f.extractor_version,
+            f.size,
+            f.mtime_ns,
+            f.ctime_ns
+        ])?;
     }
     let now = views(tx, org, p.workspace)?;
     for id in p.gone_views.iter().filter(|v| now.contains(v)).map(|v| v.id) {

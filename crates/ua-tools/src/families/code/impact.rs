@@ -214,8 +214,8 @@ struct Prepared {
 
 /// Both versions of a patched file, and whether the disk holds the new one.
 fn versions(sb: &Sandbox, f: &FilePatch) -> Result<(Side, Side, Option<bool>), &'static str> {
-    if f.opaque {
-        return Err("not_text");
+    if let Some(reason) = f.opaque {
+        return Err(reason);
     }
     let (old, new) = match (&f.old, &f.new) {
         (None, _) => return Ok((Side::Absent, Side::Text(f.whole(Version::New)), None)),

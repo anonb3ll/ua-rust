@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use ua_core::UaResult;
 use ua_store::code_symbols::IndexedContent;
-use ua_store::code_views::{FileStat, REFUSED, View, file_stats, is_under, view_containing};
+use ua_store::code_views::{FileStat, REFUSED, View, file_stats, is_under, unparsed_files, view_containing};
 
 use super::calls::EXTRACTOR_VERSION;
 use super::index::{
@@ -67,6 +67,10 @@ pub(super) struct Check {
     outdated: usize,
     added: BTreeSet<String>,
     removed: BTreeSet<String>,
+    /// Files that hold contents the index could not parse. Another refresh
+    /// would not help, so alone they do not make an answer stale. One with
+    /// older rows in the index is in `changed` too.
+    unparsed: BTreeSet<String>,
     /// Why the check says less than it could.
     reason: Option<&'static str>,
     /// Nothing the check found can be relied on.
@@ -100,6 +104,12 @@ impl Check {
         if with_paths {
             let paths = self.changed.iter().chain(&self.added).chain(&self.removed);
             out["paths"] = json!(paths.take(MAX_PATHS).collect::<Vec<_>>());
+        }
+        if !self.unparsed.is_empty() {
+            out["unparsed"] = json!(self.unparsed.len());
+            if with_paths {
+                out["unparsed_paths"] = json!(self.unparsed.iter().take(MAX_PATHS).collect::<Vec<_>>());
+            }
         }
         if let Some(reason) = self.reason.or((self.outdated > 0).then_some("older_extractor")) {
             out["reason"] = json!(reason);
@@ -174,27 +184,29 @@ where
 
 async fn check(ctx: &ToolCtx, sb: &Sandbox, prefix: &str, whole_view: bool) -> UaResult<Check> {
     let (org, ws, prefix) = (ctx.caller.org_id.clone(), workspace_key(sb), prefix.to_string());
-    let (view, scope, indexed) = ctx
+    let (view, scope, indexed, unparsed) = ctx
         .hub
         .db()
         .read_async(move |c| {
             let _snapshot = if c.is_autocommit() { Some(c.unchecked_transaction()?) } else { None };
             let Some(view) = view_containing(c, &org, &ws, &prefix)? else {
-                return Ok((None, prefix, HashMap::new()));
+                return Ok((None, prefix, HashMap::new(), HashMap::new()));
             };
             let scope = if whole_view { view.root.clone() } else { prefix.clone() };
             let files = file_stats(c, &org, view.id, &scope)?;
             // A worktree that was never indexed is not in the view that
             // answers for it: compare it, not the view.
             if whole_view && !files.keys().any(|p| is_under(p, &prefix)) {
-                return Ok((Some(view), prefix, HashMap::new()));
+                return Ok((Some(view), prefix, HashMap::new(), HashMap::new()));
             }
-            Ok((Some(view), scope, files))
+            let unparsed = unparsed_files(c, &org, view.id, &scope)?;
+            Ok((Some(view), scope, files, unparsed))
         })
         .await?;
     let Some(view) = view else { return Ok(Check::void(None, "nothing_indexed")) };
     let sb = sb.clone();
-    let found = blocking(move || Ok(compare(&sb, &scope, &indexed, TIME_BUDGET, INDEX_MAX_FILES))).await?;
+    let found =
+        blocking(move || Ok(compare(&sb, &scope, &indexed, &unparsed, TIME_BUDGET, INDEX_MAX_FILES))).await?;
     Ok(Check { view: Some(view), ..found })
 }
 
@@ -204,6 +216,7 @@ fn compare(
     sb: &Sandbox,
     scope: &str,
     indexed: &HashMap<String, FileStat>,
+    unparsed: &HashMap<String, FileStat>,
     time: Duration,
     files: usize,
 ) -> Check {
@@ -234,18 +247,27 @@ fn compare(
         seen += 1;
         let rel = rel_slash(&sb.root, &p);
         let old = indexed.get(&rel);
-        let same_stat = old.is_some_and(|o| stat_matches((o.size, o.mtime_ns, o.ctime_ns), &src.meta));
-        let same = same_stat
-            || match old {
-                Some(o) if o.size != size_of(&src.meta) => false,
-                // Read also when new: a file that cannot be read is not indexed.
-                _ => match read_regular(&sb.root, &p, INDEX_FILE_MAX_BYTES) {
-                    Ok(bytes) => old.is_some_and(|o| o.content_sha256 == hex::encode(Sha256::digest(&bytes))),
-                    Err(_) => continue,
-                },
-            };
+        let failed = unparsed.get(&rel).filter(|f| f.extractor_version == EXTRACTOR_VERSION);
+        let same_stat = |f: &FileStat| stat_matches((f.size, f.mtime_ns, f.ctime_ns), &src.meta);
+        let other_size = |f: &FileStat| f.size != size_of(&src.meta);
+        let known = old.is_some_and(same_stat)
+            || failed.is_some_and(same_stat)
+            || (old.is_some_and(other_size) && failed.is_none_or(other_size));
+        let sha256 = if known {
+            None
+        } else {
+            // Read also when new: a file that cannot be read is not indexed.
+            let Ok(bytes) = read_regular(&sb.root, &p, INDEX_FILE_MAX_BYTES) else { continue };
+            Some(hex::encode(Sha256::digest(&bytes)))
+        };
+        let holds = |f: &FileStat| same_stat(f) || sha256.as_ref() == Some(&f.content_sha256);
+        let (same, fails) = (old.is_some_and(holds), failed.is_some_and(holds));
         unseen.remove(&rel);
+        if fails {
+            out.unparsed.insert(rel.clone());
+        }
         match old {
+            None if fails => {}
             None => drop(out.added.insert(rel)),
             Some(_) if !same => drop(out.changed.insert(rel)),
             Some(o) => out.outdated += usize::from(o.extractor_version != EXTRACTOR_VERSION),
@@ -286,7 +308,7 @@ mod tests {
             names.iter().map(|n| (n.to_string(), stat_of(&root, n))).collect();
         let long = Duration::from_secs(60);
         let run = |indexed: &HashMap<String, FileStat>, time, files| {
-            let c = compare(&sb, "", indexed, time, files);
+            let c = compare(&sb, "", indexed, &HashMap::new(), time, files);
             (c.state(), c.reason, c.removed.len())
         };
         assert_eq!(run(&indexed, long, 3), ("current", None, 0));
@@ -299,7 +321,7 @@ mod tests {
 
         // Rows of an older extractor are behind, though no file changed.
         indexed.get_mut("a.py").unwrap().extractor_version -= 1;
-        let old = compare(&sb, "", &indexed, long, 3).json(true);
+        let old = compare(&sb, "", &indexed, &HashMap::new(), long, 3).json(true);
         assert_eq!((&old["state"], &old["changed"]), (&json!("stale"), &json!(1)), "{old}");
         assert_eq!((&old["reason"], &old["paths"]), (&json!("older_extractor"), &json!([])), "{old}");
     }
@@ -324,7 +346,7 @@ mod tests {
         let time = |what: &str, indexed: &HashMap<String, FileStat>| {
             for _ in 0..3 {
                 let started = Instant::now();
-                let c = compare(&sb, "", indexed, Duration::from_secs(60), INDEX_MAX_FILES);
+                let c = compare(&sb, "", indexed, &HashMap::new(), Duration::from_secs(60), INDEX_MAX_FILES);
                 println!("{what}: {} files, {}, {:?}", indexed.len(), c.state(), started.elapsed());
             }
         };

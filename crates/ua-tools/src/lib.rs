@@ -537,6 +537,10 @@ pub fn schema_parts() -> Vec<Part> {
     parts.push(families::code::V4_TENANT_PART.into());
     // Per-grant last-use timestamp on `oauth_grants` (`oauth.v4.grant_last_used_at`, task #3353).
     parts.push(families::tokens::OAUTH_GRANT_LAST_USED_PART.into());
+    // Files of a view that could not be parsed (`code.v5.unparsed`,
+    // `docs/code-intelligence.md`, task #3355), then their organization triggers.
+    parts.push(families::code::V5_SCHEMA.into());
+    parts.push(families::code::V5_TENANT_PART.into());
     parts
 }
 

@@ -68,10 +68,11 @@ fn stored(hub: &Hub) -> Vec<(String, String)> {
         .unwrap()
 }
 
-const TABLES: [&str; 7] = [
+const TABLES: [&str; 8] = [
     "code_views",
     "code_blobs",
     "code_view_files",
+    "code_view_unparsed",
     "code_blob_symbols",
     "code_blob_refs",
     "code_blob_calls",
@@ -94,6 +95,8 @@ fn plant(hub: &Hub, org: &'static str, workspace: &str) {
                  VALUES (9000, ?1, 'dir:/x', 'src/other.rs', 'rust', 'x', 2, 2, 0, 1)",
                 "INSERT INTO code_view_files (org_id, view_id, path, blob_id, size, mtime_ns, ctime_ns, \
                  indexed_at) VALUES (?1, 9000, 'src/other.rs', 9000, 1, 1, 1, '2026-01-01T00:00:00+00:00')",
+                "INSERT INTO code_view_unparsed (org_id, view_id, path, content_sha256, extractor_version, \
+                 size, mtime_ns, ctime_ns) VALUES (?1, 9000, 'src/broken.rs', 'x', 2, 1, 1, 1)",
                 "INSERT INTO code_blob_symbols (org_id, blob_id, symbol_name, qualified_name, symbol_type, \
                  symbol_kind, line_no) VALUES (?1, 9000, 'other_only', 'other_only', 'function', 'fn', 1)",
                 "INSERT INTO code_blob_symbols (org_id, blob_id, symbol_name, qualified_name, symbol_type, \
@@ -201,7 +204,8 @@ async fn an_upgrade_drops_the_old_index_and_says_so() {
     write(&ws, "src/lib.rs", "pub fn shared_fn() {}\n");
     let mut cfg = Config::for_home(dir.path().join("home"));
     cfg.workspace = Some(ws.clone());
-    let new = [ua_tools::families::code::V4_SCHEMA.name, ua_tools::families::code::V4_TENANT_PART.name];
+    use ua_tools::families::code::{V4_SCHEMA, V4_TENANT_PART, V5_SCHEMA, V5_TENANT_PART};
+    let new = [V4_SCHEMA.name, V4_TENANT_PART.name, V5_SCHEMA.name, V5_TENANT_PART.name];
     let old: Vec<Part> = ua_tools::schema_parts().into_iter().filter(|p| !new.contains(&p.name)).collect();
     assert_eq!(old.len() + new.len(), ua_tools::schema_parts().len());
     let key = ws.to_string_lossy().into_owned();

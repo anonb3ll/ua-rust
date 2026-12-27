@@ -183,6 +183,12 @@ pub const V4_SCHEMA: SchemaPart = ua_store::code_views::SCHEMA;
 /// `organization.v1.tools.code_v4`: the tenant triggers of [`V4_SCHEMA`].
 pub const V4_TENANT_PART: Procedure = ua_store::code_views::TENANT_PART;
 
+/// `code.v5.unparsed`: files whose contents could not be parsed.
+pub const V5_SCHEMA: SchemaPart = ua_store::code_views::UNPARSED_SCHEMA;
+
+/// `organization.v1.tools.code_v5`: the tenant triggers of [`V5_SCHEMA`].
+pub const V5_TENANT_PART: Procedure = ua_store::code_views::UNPARSED_TENANT_PART;
+
 pub fn schema_parts() -> Vec<SchemaPart> {
     vec![SCHEMA]
 }

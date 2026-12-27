@@ -358,6 +358,7 @@ fn index_rows(t: &Env) -> String {
     let tables = [
         "code_views",
         "code_view_files",
+        "code_view_unparsed",
         "code_blobs",
         "code_blob_symbols",
         "code_blob_refs",
@@ -612,6 +613,87 @@ async fn a_refused_background_refresh_keeps_the_rows_and_says_so() {
     assert_eq!((&f["state"], f.get("refresh")), (&json!("current"), None), "{f}");
 }
 
+/// A file that cannot be parsed is named, and does not make the rest stale for
+/// good: running the index again would not change anything.
+#[tokio::test]
+async fn a_file_that_does_not_parse_is_named_and_not_stale() {
+    let t = Env::new();
+    write(&t.ws, "a.py", "def count():\n    pass\n");
+    write(&t.ws, "bad.py", "def (:\n");
+    let unparsed = |f: &Value| (f["unparsed"].clone(), f["unparsed_paths"].clone());
+    let none = (Value::Null, Value::Null);
+    let bad = (json!(1), json!(["bad.py"]));
+
+    let first = t.index(".").await;
+    assert_eq!((&first["degraded"], &first["degraded_detail"]["files_affected"]), (&json!(true), &json!(1)));
+    let f = t.freshness(".").await;
+    assert_eq!((counts(&f), unparsed(&f)), (("current", [0, 0, 0], vec![]), bad.clone()), "{f}");
+    // Only the path asked about counts.
+    assert_eq!(unparsed(&t.ok("fs_index_status", json!({ "path": "a.py" })).await["freshness"]), none);
+    let tight = t.ok("fs_search_symbols", json!({ "query": "count", "max_tokens": 400 })).await;
+    assert_eq!(unparsed(&tight["freshness"]), (json!(1), Value::Null), "{tight}");
+
+    // It still counts as failed, and a pass neither parses nor writes it again.
+    let (again, events) = (t.index(".").await, t.events());
+    assert_eq!((&again["degraded"], &again["files_unchanged"]), (&json!(true), &json!(1)), "{again}");
+    let rows = index_rows(&t);
+    assert_eq!((t.pass().await.parsed, t.events()), (0, events));
+    assert_eq!(index_rows(&t), rows);
+
+    // Other contents are news, whether they parse or not.
+    write(&t.ws, "bad.py", "def ((:\n");
+    let f = t.freshness(".").await;
+    assert_eq!((counts(&f), unparsed(&f)), (("stale", [0, 1, 0], vec!["bad.py"]), none.clone()), "{f}");
+    assert_eq!(t.pass().await.parsed, 1);
+    let f = t.freshness(".").await;
+    assert_eq!((counts(&f).0, unparsed(&f)), ("current", bad.clone()), "{f}");
+    write(&t.ws, "bad.py", "def good():\n    count()\n");
+    t.index(".").await;
+    let f = t.freshness(".").await;
+    assert_eq!((counts(&f).0, unparsed(&f)), ("current", none.clone()), "{f}");
+    assert_eq!((t.names("good", ".").await.len(), t.count("code_view_unparsed")), (1, 0));
+
+    // With older rows in the index the answer is behind, and says why.
+    write(&t.ws, "bad.py", "def good(:\n");
+    t.index(".").await;
+    let f = t.freshness(".").await;
+    assert_eq!((counts(&f), unparsed(&f)), (("stale", [1, 0, 0], vec!["bad.py"]), bad), "{f}");
+    assert_eq!(t.names("good", ".").await.len(), 1);
+    // The contents that were indexed are back.
+    write(&t.ws, "bad.py", "def good():\n    count()\n");
+    let f = t.freshness(".").await;
+    assert_eq!((counts(&f).0, unparsed(&f)), ("current", none.clone()), "{f}");
+    t.pass().await;
+    assert_eq!(t.count("code_view_unparsed"), 0);
+
+    // A deleted file leaves no record, and neither does a removed view.
+    write(&t.ws, "new.py", "def (:\n");
+    t.index(".").await;
+    std::fs::remove_file(t.ws.join("new.py")).unwrap();
+    assert_eq!(counts(&t.freshness(".").await).0, "current");
+    t.index(".").await;
+    assert_eq!(t.count("code_view_unparsed"), 0);
+}
+
+/// A record made by an older extractor proves nothing about this one.
+#[tokio::test]
+async fn an_older_extractors_failure_is_tried_again() {
+    let t = Env::with_worktree();
+    write(&t.ws, ".worktrees/fix/bad.py", "def (:\n");
+    t.index(".").await;
+    t.index(FIX).await;
+    assert_eq!(counts(&t.freshness(FIX).await).0, "current");
+    let older = "UPDATE code_view_unparsed SET extractor_version = extractor_version - 1";
+    t.hub.db().write(|tx| Ok(tx.execute(older, [])?)).unwrap();
+    assert_eq!(counts(&t.freshness(FIX).await).1, [0, 1, 0]);
+    assert_eq!(t.pass().await.parsed, 1);
+    assert_eq!(counts(&t.freshness(FIX).await).0, "current");
+
+    git(&t.ws, &["worktree", "remove", "--force", FIX]);
+    t.pass().await;
+    assert_eq!((t.count("code_views"), t.count("code_view_unparsed")), (1, 0));
+}
+
 /// A worktree seen as gone may be back, and indexed, before the refresh that
 /// would drop its view commits.
 #[tokio::test]
@@ -640,6 +722,8 @@ async fn a_view_refreshed_since_it_looked_gone_is_kept() {
                         files: &[],
                         parsed: &[],
                         removed: &[],
+                        unparsed: &[],
+                        no_longer_unparsed: &[],
                         gone_views: fix,
                         refresh_result: "complete",
                         force: false,
