@@ -41,6 +41,8 @@ pub mod media;
 mod overlay;
 #[cfg(feature = "code-intel")]
 mod query_ast;
+#[cfg(feature = "code-intel")]
+mod words;
 
 use serde_json::Value;
 use ua_core::UaResult;

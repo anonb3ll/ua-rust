@@ -16,8 +16,8 @@ use tokio_util::sync::CancellationToken;
 use ua_core::safety::{DEPENDENCY_DIRS, HOOK_DIRS, guard_inside_root, resolve_in_root};
 use ua_core::{UaError, UaResult};
 use ua_store::code_symbols::{
-    IndexedContent, index_status as store_index_status, indexed_content,
-    reference_candidates as store_reference_candidates, reference_counts,
+    IndexedContent, IndexedSymbol, index_status as store_index_status, indexed_content,
+    reference_candidates as store_reference_candidates, reference_counts, symbol, symbol_texts,
 };
 use ua_store::code_views::{
     BlobKey, FileStat, ParsedBlob, REASON_VIEW_MOVED, REFUSED, ReferenceRow, Refresh, RefreshOutcome,
@@ -36,6 +36,7 @@ use super::lang::{
     Lang, ParseFailure, SUPPORTED_LANGUAGES, function_keyword, module_prefix, parse_indexed,
     parse_with_calls, qualified_symbol_name,
 };
+use super::words::{Ranking, query_words};
 use crate::Hub;
 use crate::families::workspace::beneath::{self, Kind};
 use crate::families::workspace::{
@@ -108,7 +109,8 @@ pub struct ListArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchArgs {
-    /// Substring of the symbol name (case-insensitive).
+    /// Substring of the symbol name (case-insensitive), or several words
+    /// separated by spaces.
     pub query: String,
     /// Ask for a semantic match. This build answers with a name match and says so.
     #[serde(default)]
@@ -860,6 +862,22 @@ fn row_json(r: &rusqlite::Row<'_>, with_file: bool) -> rusqlite::Result<Value> {
     Ok(v)
 }
 
+/// The row [`row_json`] makes of the same declaration, with its file.
+fn symbol_json(s: IndexedSymbol) -> Value {
+    json!({
+        "name": s.name,
+        "qualified_name": s.qualified_name,
+        "type": s.symbol_type,
+        "kind": s.kind,
+        "parent": s.parent,
+        "signature": s.signature,
+        "docstring": s.docstring,
+        "line_no": s.line_no,
+        "file_path": s.file_path,
+        "language": s.language,
+    })
+}
+
 /// The kind of a resolved target, stat-ed beneath the workspace root
 /// without following a symlink: a link found there (swapped in after the
 /// check, or dangling) is refused, a missing path is `not_found`.
@@ -997,8 +1015,11 @@ async fn search_symbols(ctx: ToolCtx, a: SearchArgs) -> UaResult<Value> {
     let q = a.query.trim().to_string();
     let (q_db, prefix_db) = (q.clone(), prefix.clone());
     let read = move |c: &Connection, view: Option<&View>| matching_symbols(c, &org, view, &prefix_db, &q_db);
-    let (results, check) = read_checked(&ctx, &sb, &target, false, read).await?;
+    let ((results, by_words), check) = read_checked(&ctx, &sb, &target, false, read).await?;
     let mut out = json!({ "results": results, "degraded": false });
+    if let Some(n) = by_words {
+        out["words"] = json!({ "searched": query_words(&q), "results": n });
+    }
     if a.semantic {
         out["semantic"] = json!(false);
         out["note"] = json!(SEMANTIC_NOTE);
@@ -1012,13 +1033,16 @@ async fn search_symbols(ctx: ToolCtx, a: SearchArgs) -> UaResult<Value> {
     apply_paging(out, "results", RowSchema::SearchSymbols, "fs_search_symbols", &q_hash, &i_hash, &page)
 }
 
+/// Name matches first, then, for a query of several words, the declarations
+/// that match enough of them. The second value counts those, and is `None`
+/// when words were not searched.
 fn matching_symbols(
     conn: &Connection,
     org: &str,
     view: Option<&View>,
     prefix: &str,
     q: &str,
-) -> UaResult<Vec<Value>> {
+) -> UaResult<(Vec<Value>, Option<usize>)> {
     let mut stmt = conn.prepare(&format!(
         "{SYMBOL_ROWS} \
          AND (s.symbol_name LIKE ?3 ESCAPE '\\' OR s.qualified_name LIKE ?3 ESCAPE '\\') \
@@ -1033,7 +1057,20 @@ fn matching_symbols(
     let view_id = view.map_or(0, |v| v.id);
     let rows = stmt
         .query_map(params![org, view_id, like_escape(q), q, SEARCH_LIMIT, prefix], |r| row_json(r, true))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let mut rows = rows.collect::<Result<Vec<_>, _>>()?;
+    let words = query_words(q);
+    let room = (SEARCH_LIMIT as usize).saturating_sub(rows.len());
+    if words.is_empty() || room == 0 {
+        return Ok((rows, None));
+    }
+    // The name matches are in `rows` already, so they are left out here.
+    let mut ranking = Ranking::new(&words);
+    symbol_texts(conn, org, view_id, prefix, &like_escape(q), |t| ranking.add(&t))?;
+    let found = ranking.best(room);
+    for (path, id) in &found {
+        rows.extend(symbol(conn, org, view_id, path, *id)?.map(symbol_json));
+    }
+    Ok((rows, Some(found.len())))
 }
 
 async fn index_status(ctx: ToolCtx, a: StatusArgs) -> UaResult<Value> {
@@ -1464,12 +1501,14 @@ pub fn register(r: &mut Registry) {
         tool(
             "fs_search_symbols",
             "Search indexed symbols of this workspace by short name or qualified name substring \
-             (exact and prefix matches first, max 100). semantic=true is accepted but answered with \
+             (exact and prefix matches first, max 100). Several words separated by spaces also find \
+             declarations whose name, qualified name, signature or docstring has at least half of them \
+             (and two), best match first, after the substring matches. semantic=true is accepted but answered with \
              the name match and a note. Optional path narrows the subtree, or searches an indexed \
              worktree. Supports optional max_tokens, cursor, and format=json|compact. \
              Returns {results: [{file_path, language, name, \
              qualified_name, type, kind, parent, signature, docstring, line_no}], degraded, freshness, \
-             [semantic, note]} (or format/compact when compact, and next_cursor when budgeted).",
+             [words: {searched, results}], [semantic, note]} (or format/compact when compact, and next_cursor when budgeted).",
             search_symbols,
         )
         .family("code")
