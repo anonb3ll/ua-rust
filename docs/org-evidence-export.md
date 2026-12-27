@@ -278,7 +278,7 @@ In `crates/ua-server/tests/factory_scenario.rs`:
   stub with zero client payload bytes and that `verify_bundle_dir` passes its
   cross-check.
 - Extend `two_org_software_factory_scorecard_parity` from `run_steps_1_to_4`
-  to **full Steps 1–5 (64 checks)** asserting exact line-for-line parity
+  to **full Steps 1–5 (65 checks)** asserting exact line-for-line parity
   between `default` and `org-b`, while retaining the explicit control check
   that `export_migration_manifest` stays refused with `org_unsupported` for
   `org-b`.

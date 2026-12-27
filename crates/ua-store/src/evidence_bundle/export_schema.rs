@@ -653,6 +653,46 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
         &[("task_id", Int), ("title", FreeText), ("priority", Int), ("parent_id", Int), ("actor", Actor)],
     ),
     export("agent.task.completed", &[("task_id", Int), ("actor", Actor)]),
+    // Who was assigned a task and who took it (`ua-tools/src/families/delegation.rs`,
+    // `ua-tools/src/families/tasks/write.rs`): ids, agent labels, a lease and a claim counter.
+    // No row holds the assignment text (`task_spec`), and the other delegation events
+    // (`completed`, `failed`, `cancelled`, `released`, `retried`) carry results or reasons and
+    // stay under the `agent.delegation` stub rule.
+    export(
+        "agent.task.claimed",
+        &[
+            ("task_id", Int),
+            ("agent", Label),
+            ("lock_expires_at", Timestamp),
+            ("renewal", Bool),
+            ("replaced_expired_claim", Label),
+            ("actor", Actor),
+        ],
+    ),
+    export(
+        "agent.delegation.created",
+        &[
+            ("delegation_id", Int),
+            ("task_id", Int),
+            ("from_agent", Label),
+            ("to_agent", Label),
+            // The writer accepts any ISO-8601 form, a bare date included, so
+            // this is a label and not a strict RFC 3339 timestamp.
+            ("deadline", Label),
+            ("callback", Enum(&["notify", "memory", "none"])),
+            ("actor", Actor),
+        ],
+    ),
+    export(
+        "agent.delegation.claimed",
+        &[
+            ("delegation_id", Int),
+            ("task_id", Int),
+            ("agent", Label),
+            ("claim_generation", Int),
+            ("actor", Actor),
+        ],
+    ),
     // Task workflow check/verify events (`ua-tools/src/families/continuity/workflow.rs`, #3155):
     // `capsule`, `review_ready`, and `review_ready_suppressed` carry other `kind` values and
     // extra keys and automatically stub whole as `CLASS_UNLISTED_PAYLOAD`.
@@ -1456,6 +1496,84 @@ mod tests {
                 Some(CLASS_UNLISTED_PAYLOAD),
                 "{non_export}"
             );
+        }
+    }
+
+    /// Who was assigned a task and who claimed it export in clear in both
+    /// bundle classes; a mistyped value or an extra key stubs the row, and the
+    /// delegation events that carry results or reasons stay stubbed.
+    #[test]
+    fn assignment_rows_export_typed_fields_only() {
+        use crate::evidence_bundle::{OwnedEntity, OwnerFacts, RowOwner, row_owner};
+        let actor = json!({"org_id": "default", "kind": "agent", "id": "agent-1"});
+        let created = json!({
+            "delegation_id": 1, "task_id": 7, "from_agent": "lead-1", "to_agent": "builder-1",
+            "deadline": null, "callback": "notify", "actor": actor,
+        });
+        let delegation_claimed = json!({
+            "delegation_id": 1, "task_id": 7, "agent": "builder-1", "claim_generation": 1, "actor": actor,
+        });
+        let task_claimed = json!({
+            "task_id": 7, "agent": "builder-1", "lock_expires_at": "2026-12-26T12:00:00+00:00",
+            "renewal": false, "replaced_expired_claim": null, "actor": actor,
+        });
+        let rows = [
+            ("agent.delegation.created", &created),
+            ("agent.delegation.claimed", &delegation_claimed),
+            ("agent.task.claimed", &task_claimed),
+        ];
+        for (ch, row) in rows {
+            for class in [HUB, ORG] {
+                assert_eq!(schema_stub_class(ch, row, class), None, "{ch}");
+            }
+        }
+        for deadline in ["2026-12-31", "2026-12-31T18:00:00+00:00"] {
+            let mut row = created.clone();
+            row["deadline"] = json!(deadline);
+            assert_eq!(schema_stub_class("agent.delegation.created", &row, ORG), None, "{deadline}");
+        }
+        let mut takeover = task_claimed.clone();
+        takeover["replaced_expired_claim"] = json!("builder-2");
+        assert_eq!(schema_stub_class("agent.task.claimed", &takeover, ORG), None);
+
+        for (ch, row, key, value) in [
+            ("agent.delegation.created", &created, "to_agent", json!("two words")),
+            ("agent.delegation.created", &created, "deadline", json!("by next week")),
+            ("agent.delegation.created", &created, "callback", json!("email")),
+            ("agent.delegation.created", &created, "task_spec", json!("text")),
+            ("agent.delegation.claimed", &delegation_claimed, "agent", json!("two words")),
+            ("agent.delegation.claimed", &delegation_claimed, "claim_generation", json!("1")),
+            ("agent.task.claimed", &task_claimed, "agent", json!("two words")),
+            ("agent.task.claimed", &task_claimed, "lock_expires_at", json!("soon")),
+            ("agent.task.claimed", &task_claimed, "notes", json!("text")),
+        ] {
+            let mut bad = row.clone();
+            bad[key] = value;
+            assert_eq!(schema_stub_class(ch, &bad, HUB), Some(CLASS_UNLISTED_PAYLOAD), "{ch} {key}");
+        }
+        for ch in ["completed", "failed", "cancelled", "released", "retried"] {
+            let ch = format!("agent.delegation.{ch}");
+            assert_eq!(
+                schema_stub_class(&ch, &json!({"delegation_id": 1, "task_id": 7}), HUB),
+                Some(CLASS_FREE_TEXT_PAYLOAD),
+                "{ch}"
+            );
+        }
+
+        // A delegation's owner is its task's, whatever labels the row holds.
+        struct Facts(Option<bool>);
+        impl OwnerFacts for Facts {
+            fn entity(&self, kind: OwnedEntity, id: &str) -> Option<bool> {
+                assert_eq!((kind, id), (OwnedEntity::Task, "7"));
+                self.0
+            }
+        }
+        for (ch, row) in &rows[..2] {
+            for (known, owner) in
+                [(Some(true), RowOwner::Default), (Some(false), RowOwner::Foreign), (None, RowOwner::Unknown)]
+            {
+                assert_eq!(row_owner(ch, row, Some("lead-1"), &Facts(known)), owner, "{ch}");
+            }
         }
     }
 

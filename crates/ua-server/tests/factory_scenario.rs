@@ -2817,6 +2817,27 @@ async fn verify_independently(s: &Scenario, card: &mut Card, cx: &Ctx) {
             ))
         })(),
     );
+    card.check(
+        5,
+        "verify.trace-artifact-to-assignment",
+        (|| {
+            let created_ev = find_ev("agent.delegation.created", &|p| p["task_id"] == task)
+                .ok_or("the bundle carries no clear agent.delegation.created row for the task")?;
+            let created = payload_of(created_ev);
+            ensure(
+                created["from_agent"] == "lead-1" && created["to_agent"] == "builder-1",
+                format!("{created}"),
+            )?;
+            let accepted = find_ev("agent.delegation.claimed", &|p| {
+                p["task_id"] == task && p["delegation_id"] == created["delegation_id"]
+            })
+            .ok_or("the bundle carries no clear agent.delegation.claimed row for the assignment")?;
+            ensure(payload_of(accepted)["agent"] == "builder-1", format!("{accepted:?}"))?;
+            Ok(format!(
+                "verified org bundle names lead-1 as assigning task {task} and builder-1 as taking it"
+            ))
+        })(),
+    );
     let handoff = trace_handoff(s, cx, &clean_dir.0, &sk, TEST_KEY_ID).await;
     let (handoff_trace, handoff_access) = match handoff {
         Ok((trace, access)) => (trace, access),
@@ -3215,7 +3236,7 @@ async fn run_scenario(s: &Scenario) -> Card {
     card
 }
 
-/// L2 (#2792, #3155): Run all 5 steps (64 checks) of the software factory
+/// L2 (#2792, #3155): Run all 5 steps (65 checks) of the software factory
 /// scenario as `default` (A) and as `org-b` (B) with identical agent/node
 /// labels (`lead-1`, `builder-1`, `builder-2`, `worker-1`, `builder-3`,
 /// `auditor-1`) and heterogeneous harnesses (`mcp`/`harness-a`,
@@ -3239,7 +3260,7 @@ async fn two_org_software_factory_scorecard_parity() {
         card_a.rows.iter().map(|r| format!("{} {} {}", r.step, r.id, r.status.as_str())).collect();
     let lines_b: Vec<String> =
         card_b.rows.iter().map(|r| format!("{} {} {}", r.step, r.id, r.status.as_str())).collect();
-    assert_eq!(lines_a.len(), 64, "expected 64 checks across Steps 1-5");
+    assert_eq!(lines_a.len(), 65, "expected 65 checks across Steps 1-5");
     let mut diffs = Vec::new();
     for (idx, (la, lb)) in lines_a.iter().zip(&lines_b).enumerate() {
         if la != lb {
