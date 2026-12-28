@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { type FormEvent, useEffect, useMemo, useState } from "react";
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
   ACTIVITY_CHANNEL_PRESETS,
   ACTIVITY_MAX_VISIBLE,
@@ -45,6 +45,9 @@ export function ActivityPage({
     message: string;
   } | null>(null);
   const [streamEpoch, setStreamEpoch] = useState(0);
+  // Set in the same tick as the cache clear, so a render that lands before the
+  // "signed-out" state commits can neither refetch the backfill nor reconnect.
+  const signedOut = useRef(false);
 
   useEffect(() => {
     setPrefixInput(activePrefix);
@@ -56,7 +59,7 @@ export function ActivityPage({
 
   const backfill = useQuery({
     ...activityBackfillQuery(search.channel_prefix),
-    enabled: streamState !== "signed-out",
+    enabled: !signedOut.current && streamState !== "signed-out",
   });
 
   const verify = useMutation({
@@ -67,7 +70,7 @@ export function ActivityPage({
   const initialSeqCursor = backfill.data?.seqCursor ?? null;
 
   useEffect(() => {
-    if (!backfillReady) return;
+    if (!backfillReady || signedOut.current) return;
     setStreamError(null);
     setParkedApproval(null);
     return connectActivityStream({
@@ -84,6 +87,7 @@ export function ActivityPage({
       },
       onState: setStreamState,
       onUnauthorized: () => {
+        signedOut.current = true;
         setLiveRows([]);
         setGaps([]);
         setParkedApproval(null);
@@ -93,6 +97,13 @@ export function ActivityPage({
       onError: (_status, message) => setStreamError(message),
     });
   }, [backfillReady, initialSeqCursor, queryClient, search.channel_prefix, streamEpoch]);
+
+  // The query observer applies its options in a passive effect, so one stale
+  // "enabled" pass can refetch after the clear above. Clear once more after the
+  // disabled options have been applied.
+  useEffect(() => {
+    if (streamState === "signed-out") clearSignedOutCache(queryClient);
+  }, [queryClient, streamState]);
 
   const rows = useMemo(() => {
     const seen = new Set<number>();
@@ -118,6 +129,7 @@ export function ActivityPage({
   }
 
   function handleRefresh() {
+    signedOut.current = false;
     setLiveRows([]);
     setGaps([]);
     setStreamError(null);

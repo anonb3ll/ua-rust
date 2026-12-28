@@ -495,3 +495,39 @@ it("resets reconnect counter after a quiet connection stays open for stableReset
   expect(states.at(-1)).toBe("live");
   stop();
 });
+
+it("never opens a second stream or shows rows when auth_revoked arrives immediately on open (20 repeats)", async () => {
+  for (let i = 0; i < 20; i += 1) {
+    toolCalls = [];
+    streamReqs = [];
+    activeStreams = [];
+    streamHandler = () => {
+      const sse = new ControllableSseStream();
+      // Emit auth_revoked immediately on stream open before the reader yields.
+      sse.push('event: auth_revoked\ndata: {"auth_revoked":true,"reason":"credential_invalid"}\n\n');
+      sse.close();
+      activeStreams.push(sse);
+      return new Response(sse.body, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    };
+
+    const { client } = renderActivity("/activity");
+    client.setQueryData(["memory", "note", `secret-${i}`], { id: `secret-${i}` });
+
+    await waitFor(() => {
+      expect(client.getQueryData(["session"])).toBeNull();
+      expect(client.getQueryData(["memory", "note", `secret-${i}`])).toBeUndefined();
+      expect(screen.getByText("Signed out")).toBeTruthy();
+    });
+    // Flush microtasks/effects so any buggy stale backfill refetch + second stream would fire.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(streamReqs).toHaveLength(1);
+    expect(document.querySelectorAll("li[id^='ev-']")).toHaveLength(0);
+    expect(screen.queryByText("Live")).toBeNull();
+    cleanup();
+  }
+}, 20_000);
