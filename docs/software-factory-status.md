@@ -82,6 +82,47 @@ step, its status, and one line on how it was verified or why it failed or
 is missing. An event stream that stops before the caller's own sentinel row
 arrives is a setup failure (the test panics), never a scored outcome.
 
+## Count calls and effects on a disposable target
+
+Use the `factory_effect_sink` example for a separate, synthetic release drill.
+One new directory represents one target. Use a private temporary directory
+on a local filesystem that supports hard links. Never pass credentials or
+customer data. The example needs only the Rust standard library.
+
+```sh
+work=$(mktemp -d)
+rustc --edition=2024 crates/ua-server/examples/factory_effect_sink/main.rs -o "$work/sink"
+head=$(git rev-parse HEAD)
+"$work/sink" init "$work/target"
+"$work/sink" apply "$work/target" release "$head" run-1 1 1 >/dev/null
+"$work/sink" apply "$work/target" release "$head" run-1 2 2
+"$work/sink" report "$work/target"
+```
+
+The first caller discards its reply. The second must receive the first
+call's receipt. Expect `calls=2 effects=1`. Each line after the counts gives
+the record type, call number, intent key, reviewed commit, run ID, attempt
+and fence. A call number shows reservation order. A concurrent caller with
+a later number can win.
+
+Each valid call writes a new record. Creating a hard link to that record
+under the intent key commits the simulated effect. Keep the key stable
+across attempts. A different commit under the same key fails and leaves a
+call record. As a negative control, repeat the second call with a fresh key
+and expect **two** effects. A harness that changes keys on resume fails
+the drill.
+
+Run `report` after callers stop. Save its output outside the target, then
+discard the temporary directory. Treat I/O errors or missing records as
+inconclusive. The fixture assumes trusted local storage and simulates a lost
+reply. Host power loss is outside this drill. Run labels are supplied by the caller.
+Compare them with authenticated hub events and investigate every unexpected
+call, even when the target deduplicates it. The real interruption, fence
+refusal and independent review still need the two-harness run. The scorecard
+below stays unchanged.
+
+Run the fixture tests with `cargo test -p ua-server --test factory_effect_sink`.
+
 ## The ratchet
 
 The expected scorecard is `crates/ua-server/tests/fixtures/factory_scenario.txt`,
