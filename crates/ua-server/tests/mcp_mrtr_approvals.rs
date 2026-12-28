@@ -422,8 +422,11 @@ async fn mutated_args_cross_caller_cross_org_tampered_expired_and_restart_fail_c
     cfg.clock = Clock::fixed("2026-12-27T10:00:00Z").unwrap();
     let (hub, state, app) = open_app(cfg.clone());
 
-    // Seed org-b with an active agent token for cross-org replay test.
+    // Seed org-b with an active managed agent token (`builder-b`; hub auth enforces
+    // globally unique agent labels across orgs until I8, while same-label cross-org
+    // binding is asserted directly in `mcp_mrtr::tests::seal_open_binds_caller_org_tool_args_and_excludes_raw_args_from_payload`).
     let org_b_hash = ua_tools::families::tokens::digest(ORG_B_TOKEN);
+    let org_b_agent_id = ua_store::principals::mint_agent_id();
     hub.db()
         .write(|tx| {
             tx.execute(
@@ -434,12 +437,12 @@ async fn mutated_args_cross_caller_cross_org_tampered_expired_and_restart_fail_c
             tx.execute(
                 "INSERT INTO agents (org_id, label, agent_id, created_at, updated_at) \
                  VALUES (?1, 'builder-b', ?2, '2026-12-27T10:00:00+00:00', '2026-12-27T10:00:00+00:00')",
-                params![ORG_B, ua_store::principals::mint_agent_id().as_str()],
+                params![ORG_B, org_b_agent_id.as_str()],
             )?;
             tx.execute(
-                "INSERT INTO agent_tokens (org_id, agent_label, token_hash, status, issued_at) \
-                 VALUES (?1, 'builder-b', ?2, 'active', '2026-12-27T10:00:00+00:00')",
-                params![ORG_B, org_b_hash],
+                "INSERT INTO agent_tokens (org_id, agent_label, agent_id, token_hash, status, issued_at) \
+                 VALUES (?1, 'builder-b', ?2, ?3, 'active', '2026-12-27T10:00:00+00:00')",
+                params![ORG_B, org_b_agent_id.as_str(), org_b_hash],
             )?;
             Ok(())
         })
@@ -527,7 +530,7 @@ async fn mutated_args_cross_caller_cross_org_tampered_expired_and_restart_fail_c
     assert_eq!(rpc_caller["error"]["message"], INVALID_REQUEST_STATE_MESSAGE);
     assert_eq!(approval_count(&hub), 1);
 
-    // 4. Cross-org replay (org-b with same label 'builder-1') -> -32602.
+    // 4. Cross-org replay (org-b caller 'builder-b') -> -32602.
     let (_, rpc_org) = mcp_2026_call_tool(
         &app,
         ORG_B_TOKEN,
@@ -946,4 +949,79 @@ async fn direct_non_mrtr_retry_after_approval_and_stdio_never_emits_input_requir
         .expect_err("stdio must reject requestState");
     assert_eq!(err.code.0, -32602);
     service.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn resources_read_and_prompts_get_refuse_request_state_with_32602() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_hub, _state, app) = open_app(mrtr_config(dir.path(), true, Some(PUBLIC_URL)));
+    let auth = format!("Bearer {BUILDER1_TOKEN}");
+
+    let read_body = json!({
+        "jsonrpc": "2.0",
+        "id": 90,
+        "method": "resources/read",
+        "params": {
+            "uri": "ua://org/chart",
+            "requestState": "rs1.unexpected.state",
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": url_elicit_caps(),
+            }
+        }
+    });
+    let read_resp = send_router(
+        &app,
+        post_json(
+            "/mcp",
+            &read_body,
+            &[
+                ("authorization", auth.as_str()),
+                ("accept", "application/json, text/event-stream"),
+                ("mcp-protocol-version", "2026-07-28"),
+                ("mcp-method", "resources/read"),
+                ("mcp-name", "ua://org/chart"),
+                ("host", "localhost"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(read_resp.status(), StatusCode::OK);
+    let read_rpc = parse_mcp_body(&text_body(read_resp).await);
+    assert_eq!(read_rpc["error"]["code"], -32602, "resources/read must reject requestState: {read_rpc}");
+    assert_eq!(read_rpc["error"]["message"], INVALID_REQUEST_STATE_MESSAGE);
+
+    let prompt_body = json!({
+        "jsonrpc": "2.0",
+        "id": 91,
+        "method": "prompts/get",
+        "params": {
+            "name": "skill:deploy@1",
+            "requestState": "rs1.unexpected.state",
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": url_elicit_caps(),
+            }
+        }
+    });
+    let prompt_resp = send_router(
+        &app,
+        post_json(
+            "/mcp",
+            &prompt_body,
+            &[
+                ("authorization", auth.as_str()),
+                ("accept", "application/json, text/event-stream"),
+                ("mcp-protocol-version", "2026-07-28"),
+                ("mcp-method", "prompts/get"),
+                ("mcp-name", "skill:deploy@1"),
+                ("host", "localhost"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(prompt_resp.status(), StatusCode::OK);
+    let prompt_rpc = parse_mcp_body(&text_body(prompt_resp).await);
+    assert_eq!(prompt_rpc["error"]["code"], -32602, "prompts/get must reject requestState: {prompt_rpc}");
+    assert_eq!(prompt_rpc["error"]["message"], INVALID_REQUEST_STATE_MESSAGE);
 }
