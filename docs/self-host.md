@@ -420,7 +420,7 @@ ua-airgap-<version>-<arch>/
 ├── packs/                                         # Compliance packs (#2998)
 ├── witness/                                       # Self-hosted anchor witness template (#3001)
 └── licenses/
-    └── README.md                                  # Offline entitlement verification (#3000)
+    └── README.md                                  # Optional commercial add-ons only (#3000)
 ```
 
 ### 4.3 Pinned embedding model & ONNX Runtime tradeoff
@@ -449,8 +449,11 @@ ua-airgap-<version>-<arch>/
 
 ### 4.4 Offline integrations & zero-network guarantee
 
-- **Offline entitlement licences (`#3000`):** verified locally against the
-  compiled public key with zero phone-home or online licence checks.
+- **Offline licences (`#3000`).** An air-gapped installation needs no licence
+  file to run the hub or use the existing evidence tools, including signing,
+  export and offline verification. The [entitlement design](entitlement.md)
+  proposes local verification against a compiled public key only for future
+  commercial packs and services. It requires no network connection.
 - **Self-hosted anchor witness (`#3001`):** operators either disable periodic
   off-box anchoring (`UA_LEDGER_ANCHOR_INTERVAL_S=0`,
   `crates/ua-core/src/config.rs:328-331`, leaving manual `ua evidence anchor`
