@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use ua_core::{UaError, UaResult};
 
 use crate::schema::{Procedure, SchemaPart};
-use crate::{EventInput, WriteTx, ledger};
+use crate::{EventInput, WriteTx, ledger, principal_ids};
 
 /// The ledger channels. Their events carry ids, flags and the asker's
 /// estimate, never the question, an option or the answer.
@@ -290,15 +290,40 @@ pub fn close(
     record(tx, org, channel, by, payload)
 }
 
-/// The agent holding task `task_id` of `org` now, while the task is being
-/// worked on.
+/// Delete the questions of `org` closed before `cutoff`; an open one stays
+/// whatever its age. Called by [`crate::retention::prune_retained`].
+pub fn prune_closed(tx: &WriteTx<'_>, org: &str, cutoff: &str) -> UaResult<usize> {
+    Ok(tx.execute(
+        "DELETE FROM agent_questions WHERE org_id = ?1 AND state <> 'open' AND closed_at < ?2",
+        params![org, cutoff],
+    )?)
+}
+
+/// The label an agent of `org` holds now. With an id, a rename is followed,
+/// and an agent that no longer exists is `None`: its old label may be
+/// another agent's by now. Without an id, the `stored` label.
+pub fn current_label(
+    conn: &Connection,
+    org: &str,
+    id: Option<&str>,
+    stored: &str,
+) -> UaResult<Option<String>> {
+    let Some(id) = id else { return Ok(Some(stored.to_string())) };
+    Ok(principal_ids::agent_by_id(conn, id)?.filter(|a| a.org_id == org).map(|a| a.label))
+}
+
+/// The agent holding task `task_id` of `org` now, under its present label,
+/// while the task is being worked on.
 pub fn task_holder(conn: &Connection, org: &str, task_id: i64) -> UaResult<Option<String>> {
-    Ok(conn
+    let stored = conn
         .query_row(
             "SELECT claimed_by FROM tasks WHERE org_id = ?1 AND id = ?2 AND status = 'doing'",
             params![org, task_id],
             |r| r.get::<_, Option<String>>(0),
         )
         .optional()?
-        .flatten())
+        .flatten();
+    let Some(stored) = stored else { return Ok(None) };
+    let id = principal_ids::task_claimant_id(conn, org, task_id)?;
+    current_label(conn, org, id.as_deref(), &stored)
 }

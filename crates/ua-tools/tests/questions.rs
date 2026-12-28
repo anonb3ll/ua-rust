@@ -362,3 +362,80 @@ async fn another_organizations_question_reads_as_missing() {
         .unwrap();
     assert_eq!(n, 1);
 }
+
+#[tokio::test]
+async fn an_answer_of_any_accepted_length_is_delivered() {
+    let e = Env::new();
+    let a = agent("builder-1");
+    for (wide, cut) in [("a", false), ("\u{7b54}", true), ("\u{1f980}", true)] {
+        let words = wide.repeat(2000);
+        let options = json!([{ "key": "keep", "label": wide.repeat(120) }]);
+        let q = json!({ "question": wide.repeat(300), "options": options, "recommended": "keep" });
+        let id = e.asked(&a, q).await;
+        let args = json!({ "question_id": id, "option": "keep", "text": words });
+        let out = e.did(&human(), "question_answer", args).await;
+        assert_eq!(out["answer"], json!(words), "the stored answer is whole");
+
+        let mail = e.mail(&a, json!({})).await;
+        let body = mail.last().unwrap()["body"].as_str().unwrap();
+        assert!(body.len() <= 4096 && body.contains(&id), "{} bytes", body.len());
+        assert!(body.ends_with("still needs its own approval."), "{body}");
+        assert_eq!(body.contains("question_list has the whole answer"), cut);
+        assert_eq!(body.contains(&words), !cut);
+    }
+    let long = json!({ "question_id": e.asked(&a, json!({})).await, "text": "a".repeat(2001) });
+    e.refused(&human(), "question_answer", long).await;
+}
+
+/// `who` as the hub resolves it from a token: with its agent id.
+fn verified(e: &Env, label: &str) -> Caller {
+    let l = label.to_string();
+    let id: String = e
+        .hub
+        .db()
+        .read(move |c| Ok(c.query_row("SELECT agent_id FROM agents WHERE label = ?1", [l], |r| r.get(0))?))
+        .unwrap();
+    Caller { principal_kind: Some(ua_core::PrincipalKind::Agent), principal_id: Some(id), ..agent(label) }
+}
+
+#[tokio::test]
+async fn an_answer_follows_a_renamed_agent_and_never_reaches_the_old_labels_next_owner() {
+    let e = Env::new();
+    for label in ["builder-1", "builder-2"] {
+        e.ok(&agent(label), "agent_heartbeat", json!({})).await;
+    }
+    let (a, b) = (verified(&e, "builder-1"), verified(&e, "builder-2"));
+    let (sid, t) = (e.start(&a).await, e.task().await);
+    e.ok(&b, "task_claim", json!({ "id": t })).await;
+    let in_session = e.asked(&a, json!({ "session_id": sid })).await;
+    let plain = e.asked(&a, json!({})).await;
+    let on_task = e.asked(&a, json!({ "task_id": t })).await;
+    let orphan = e.asked(&a, json!({})).await;
+
+    for (old, new) in [("builder-1", "builder-3"), ("builder-2", "builder-4")] {
+        e.did(&human(), "agent_rename", json!({ "agent": old, "new_label": new })).await;
+        e.ok(&agent(old), "agent_heartbeat", json!({})).await;
+    }
+    let answer = |id: &str| json!({ "question_id": id, "text": "Keep it." });
+    for (id, to) in [(&in_session, "builder-3"), (&plain, "builder-3"), (&on_task, "builder-4")] {
+        let out = e.did(&human(), "question_answer", answer(id)).await;
+        assert_eq!(out["delivered"]["to_agent"], to, "{out}");
+        assert_eq!(out["delivered"]["to_session"], Value::Null, "{out}");
+        assert!(out.get("not_delivered").is_none(), "{out}");
+    }
+    for old in ["builder-1", "builder-2"] {
+        assert!(e.mail(&agent(old), json!({})).await.is_empty(), "{old} is another agent now");
+    }
+    // The asker's own mail says "your"; the task holder's names the asker.
+    let body = |m: &[Value]| m[0]["body"].as_str().unwrap().to_string();
+    let own = body(&e.mail(&verified(&e, "builder-3"), json!({})).await);
+    assert!(own.contains("answered your question"), "{own}");
+    let held = body(&e.mail(&verified(&e, "builder-4"), json!({})).await);
+    assert!(held.contains("answered builder-1's question"), "{held}");
+
+    // An asker that no longer exists gets no mail, and neither does whoever has its label.
+    e.sql("UPDATE agent_questions SET asker_id = 'gone' WHERE state = 'open'");
+    let out = e.did(&human(), "question_answer", answer(&orphan)).await;
+    assert_eq!((&out["state"], &out["delivered"]), (&json!("answered"), &Value::Null), "{out}");
+    assert!(out["not_delivered"].as_str().unwrap().contains("nobody was told"), "{out}");
+}

@@ -32,6 +32,8 @@ but it does not look after the person's attention. Three things are missing:
   a view over them.
 - Every new table carries `org_id`; every write appends a ledger event in the
   same transaction. The event names ids and states, not question or answer text.
+  The mail that carries an answer is an ordinary message: its own
+  `agent.message.inform` event holds the text, unless message retention is on.
 
 ## Slice 1: sessions say what they are doing
 
@@ -112,12 +114,20 @@ transaction:
 
 1. to the asking session, while it is open;
 2. otherwise to the agent that holds the task now;
-3. otherwise to the asking agent's label.
+3. otherwise to the asking agent.
+
+Agents are found by id, so an answer follows a rename. If the asker no longer
+exists and nobody holds the task, the answer is stored, nothing is mailed, and the
+reply says so in `not_delivered`.
 
 It arrives as an `inform` message from `hub-questions`, with the question id,
 and says that an answer approves nothing: a gated call still needs its own
 approval. Existing mail hooks and wake grants apply unchanged; an answer wakes
-nobody without a grant.
+nobody without a grant. An answer too long for one message is cut in the mail,
+which then points to `question_list` for the whole of it.
+
+**Retention.** `messages_days` also covers questions, counted from when they
+closed. An open question is never pruned.
 
 **Limits.** At most 5 open questions per session and 20 per agent. Past that,
 `question_ask` is refused and lists the open ones, so the agent must group or

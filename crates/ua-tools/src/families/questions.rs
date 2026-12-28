@@ -181,7 +181,8 @@ fn default_time(raw: &str) -> UaResult<String> {
         .ok_or_else(|| UaError::invalid("default_after must be an RFC 3339 time"))?;
     let wait = at.as_second() - ua_core::time::now_ms() / 1000;
     // A minute of grace, so "15 minutes from now" survives the call itself.
-    if wait < (DEFAULT_MIN_WAIT_MINUTES - 1) * 60 || wait > DEFAULT_MAX_WAIT_DAYS * 86_400 {
+    let allowed = (DEFAULT_MIN_WAIT_MINUTES - 1) * 60..=DEFAULT_MAX_WAIT_DAYS * 86_400;
+    if !allowed.contains(&wait) {
         return Err(UaError::invalid(format!(
             "default_after must be from {DEFAULT_MIN_WAIT_MINUTES} minutes to {DEFAULT_MAX_WAIT_DAYS} days ahead"
         )));
@@ -440,7 +441,7 @@ pub(crate) async fn question_withdraw(ctx: ToolCtx, a: IdArgs) -> UaResult<Value
 }
 
 /// `coordination_manage(action="question_answer")`: a verified person's
-/// answer, mailed to the asker in the same transaction.
+/// answer, mailed in the same transaction (see [`deliver_to`]).
 pub(crate) async fn question_answer(ctx: ToolCtx, a: AnswerArgs) -> UaResult<Value> {
     if !ua_org::authz::person(&ctx.caller) {
         return Err(UaError::denied("human_required", "only a verified person answers a question"));
@@ -467,18 +468,32 @@ pub(crate) async fn question_answer(ctx: ToolCtx, a: AnswerArgs) -> UaResult<Val
             let how = Close::Answered { option: chosen.as_deref(), text: words.as_deref() };
             store::close(tx, &org, &q, how, &caller.label, ua_org::authz::person_user_id(&caller))?;
             let label = opts.iter().find(|o| Some(&o.key) == chosen.as_ref()).map(|o| o.label.as_str());
-            let body = answer_body(&q, chosen.as_deref(), label, words.as_deref(), &caller.label);
-            let (to_agent, to_session) = deliver_to(tx, &org, &q)?;
-            let mid = format!("question-{id}-answer");
-            let sent = messaging::send_system(
-                tx, &org, SENDER, &to_agent, to_session, &mid, &body, q.task_id, minimize,
-            )?;
+            let to = deliver_to(tx, &org, &q)?;
+            let delivered = match &to {
+                Some(to) => {
+                    let whose = if to.asker { "your".into() } else { format!("{}'s", q.asker_label) };
+                    let head = format!("{} answered {whose} question {}: {}", caller.label, q.id, q.question);
+                    let body = answer_body(&head, chosen.as_deref(), label, words.as_deref());
+                    let mid = format!("question-{id}-answer");
+                    let sent = messaging::send_system(
+                        tx, &org, SENDER, &to.agent, to.session, &mid, &body, q.task_id, minimize,
+                    )?;
+                    json!({
+                        "to_agent": sent["to_agent"],
+                        "to_session": sent["to_session"],
+                        "message_id": sent["message_id"],
+                    })
+                }
+                None => Value::Null,
+            };
             let mut out = view(&load(tx, &org, id)?);
-            out["delivered"] = json!({
-                "to_agent": sent["to_agent"],
-                "to_session": sent["to_session"],
-                "message_id": sent["message_id"],
-            });
+            if delivered.is_null() {
+                out["not_delivered"] = json!(
+                    "nobody was told: the agent that asked no longer exists and nobody holds the task; \
+                     the answer is stored with the question"
+                );
+            }
+            out["delivered"] = delivered;
             if redacted > 0 {
                 out["redacted"] = json!(redacted);
             }
@@ -487,38 +502,59 @@ pub(crate) async fn question_answer(ctx: ToolCtx, a: AnswerArgs) -> UaResult<Val
         .await
 }
 
-fn answer_body(
-    q: &QuestionRow,
-    chosen: Option<&str>,
-    label: Option<&str>,
-    words: Option<&str>,
-    by: &str,
-) -> String {
-    let mut b = format!("{by} answered your question {}: {}\n", q.id, q.question);
+/// The mail for an answer. Words that do not fit a message are cut, and the
+/// mail says where the whole answer is; the stored answer is never cut.
+fn answer_body(head: &str, chosen: Option<&str>, label: Option<&str>, words: Option<&str>) -> String {
+    const TAIL: &str = "An answer approves nothing: a gated call still needs its own approval.";
+    const CUT: &str = " [cut to fit; question_list has the whole answer]";
+    let mut b = format!("{head}\n");
     if let (Some(k), Some(l)) = (chosen, label) {
         b.push_str(&format!("Choice: {k} ({l})\n"));
     }
     if let Some(w) = words {
-        b.push_str(&format!("In words: {w}\n"));
+        b.push_str("In words: ");
+        let room = messaging::MAX_BODY_BYTES.saturating_sub(b.len() + 1 + TAIL.len());
+        if w.len() <= room {
+            b.push_str(w);
+        } else {
+            b.push_str(&w[..w.floor_char_boundary(room.saturating_sub(CUT.len()))]);
+            b.push_str(CUT);
+        }
+        b.push('\n');
     }
-    b.push_str("An answer approves nothing: a gated call still needs its own approval.");
+    b.push_str(TAIL);
     b
 }
 
+/// Where an answer goes.
+struct Recipient<'q> {
+    agent: String,
+    session: Option<&'q str>,
+    /// Whether `agent` is the one that asked.
+    asker: bool,
+}
+
 /// Who gets the answer: the asking session while it is open, else the agent
-/// holding the task now, else the agent that asked.
-fn deliver_to<'q>(tx: &WriteTx<'_>, org: &str, q: &'q QuestionRow) -> UaResult<(String, Option<&'q str>)> {
+/// holding the task now, else the agent that asked. Agents are named by the
+/// label they hold now, so a rename is followed. A session still filed under
+/// the asker's earlier label cannot be read by it, so that mail goes to the
+/// label. `None` when the asker no longer exists and nobody holds the task.
+fn deliver_to<'q>(tx: &WriteTx<'_>, org: &str, q: &'q QuestionRow) -> UaResult<Option<Recipient<'q>>> {
+    let asker = store::current_label(tx, org, q.asker_id.as_deref(), &q.asker_label)?;
     if let Some(s) = q.session_id.as_deref()
         && let Some(r) = agents::session_ref(tx, org, s)?
         && !r.ended()
         && r.status != "abandoned"
+        && let Some(agent) = &asker
     {
-        return Ok((r.agent, Some(s)));
+        let session = (r.agent == *agent).then_some(s);
+        return Ok(Some(Recipient { agent: agent.clone(), session, asker: true }));
     }
     if let Some(t) = q.task_id
-        && let Some(holder) = store::task_holder(tx, org, t)?
+        && let Some(agent) = store::task_holder(tx, org, t)?
     {
-        return Ok((holder, None));
+        let asker = asker.as_ref() == Some(&agent);
+        return Ok(Some(Recipient { agent, session: None, asker }));
     }
-    Ok((q.asker_label.clone(), None))
+    Ok(asker.map(|agent| Recipient { agent, session: None, asker: true }))
 }

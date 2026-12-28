@@ -139,7 +139,7 @@ BEGIN SELECT RAISE(ABORT, 'reply_to belongs to another organization'); END;
 const ACTS: [&str; 5] = ["done", "handoff", "inform", "query", "request"];
 /// Hop must be in `0..MAX_HOPS`.
 const MAX_HOPS: i64 = 16;
-const MAX_BODY_BYTES: usize = 4096;
+pub(super) const MAX_BODY_BYTES: usize = 4096;
 /// A run of this many short messages between one pair in one reply chain is
 /// refused; the one before it carries `loop_warning`.
 const PAIR_STREAK_MAX: usize = 4;
