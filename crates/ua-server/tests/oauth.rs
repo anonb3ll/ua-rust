@@ -73,6 +73,10 @@ async fn authorize(
     assert!(!csp.contains("unsafe-inline") && !csp.contains("form-action"), "{csp}");
     let html = text_body(page).await;
     assert!(html.contains("Test client"));
+    assert!(html.contains(&format!("Client ID: <code>{client_id}</code>")), "{html}");
+    assert!(html.contains(&format!("Redirect URI: <code>{REDIRECT}</code>")), "{html}");
+    assert!(html.contains("self-reported and unverified"), "{html}");
+    assert!(!html.contains("Loopback redirect warning:"), "{html}");
     // The page names the resource the grant reaches, and words it for MCP
     // only when that is /mcp (never in a build without mcp-server).
     let granted = match resource {
@@ -643,6 +647,9 @@ async fn dynamic_registration_rules() {
         json!({ "redirect_uris": ["http://evil.example.com/cb"] }),
         json!({ "redirect_uris": ["javascript:alert(1)"] }),
         json!({ "redirect_uris": ["https://a.example.com/cb#frag"] }),
+        json!({ "redirect_uris": ["anything:/cb"] }),
+        json!({ "redirect_uris": ["x:/cb"] }),
+        json!({ "redirect_uris": ["myapp://callback"] }),
         json!({ "redirect_uris": [REDIRECT], "grant_types": ["client_credentials"] }),
     ] {
         let (status, _) = register(&hub, bad.clone()).await;
@@ -1585,4 +1592,117 @@ async fn oauth_cimd_enabled_dual_mode_2026_07_28_and_audience_mismatch() {
 
     // 7. RFC 8707 audience mismatch (`<issuer>/mcp` token refused on `/api`) holds in 2026-07-28 mode.
     assert_eq!(hub.send(get("/api/whoami", None, Some(access))).await.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// Tasks #3422 (F1), #3423 (F2), #3424 (F3):
+/// - F1: allow only `https` (non-empty host) and loopback `http` redirect URIs.
+/// - F2: consent page shows full redirect URI, client_id, unverified self-reported
+///   name notice, loopback warning for loopback redirects, and refuses blank-host
+///   or custom-scheme redirects even if pre-existing in SQLite.
+/// - F3: unauthenticated `/oauth/authorize` errors never redirect to the client.
+#[tokio::test]
+async fn oauth_f1_f2_f3_redirect_allowlist_consent_details_and_no_unauth_error_redirect() {
+    let hub = TestHub::new(config());
+    let cookie = hub.sign_in("operator").await;
+
+    // F1: loopback http variants and https are accepted; custom schemes are refused.
+    for ok_uri in [
+        "https://client.example.com/cb",
+        "http://localhost:8080/cb",
+        "http://127.0.0.1:4321/cb",
+        "http://[::1]:4321/cb",
+    ] {
+        let (status, v) =
+            register(&hub, json!({ "client_name": "Allowed client", "redirect_uris": [ok_uri] })).await;
+        assert_eq!(status, StatusCode::CREATED, "{ok_uri}: {v}");
+    }
+    for bad_uri in
+        ["anything:/cb", "x:/cb", "com.example.app:/oauth", "custom://host/cb", "http://192.0.2.1/cb"]
+    {
+        let (status, v) =
+            register(&hub, json!({ "client_name": "Bad scheme", "redirect_uris": [bad_uri] })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_uri}: {v}");
+        assert_eq!(v["error"], "invalid_redirect_uri", "{bad_uri}: {v}");
+    }
+
+    // F2: loopback consent page shows client_id, full redirect URI, unverified label,
+    // and explicit loopback warning.
+    let loopback_uri = "http://127.0.0.1:8765/callback?mode=dev";
+    let (status, v) = register(
+        &hub,
+        json!({ "client_name": "Self-Claimed Name", "redirect_uris": ["http://127.0.0.1/callback?mode=dev"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{v}");
+    let loopback_client = v["client_id"].as_str().unwrap().to_string();
+    let loopback_auth_q = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs([
+            ("response_type", "code"),
+            ("client_id", loopback_client.as_str()),
+            ("redirect_uri", loopback_uri),
+            ("scope", "mcp"),
+            ("state", "loop1"),
+            ("code_challenge", &challenge(VERIFIER)),
+            ("code_challenge_method", "S256"),
+        ])
+        .finish();
+    let resp = hub.send(get(&format!("/oauth/authorize?{loopback_auth_q}"), Some(&cookie), None)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = text_body(resp).await;
+    assert!(html.contains(&format!("Client ID: <code>{loopback_client}</code>")), "{html}");
+    assert!(html.contains("Redirect URI: <code>http://127.0.0.1:8765/callback?mode=dev</code>"), "{html}");
+    assert!(html.contains("self-reported and unverified"), "{html}");
+    assert!(html.contains("Loopback redirect warning:"), "{html}");
+
+    // F2 defense-in-depth: a pre-existing DB row carrying a hostless custom scheme (`x:/cb`)
+    // is refused on `/oauth/authorize` with 400 (no blank host rendered, no redirect).
+    hub.state
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO oauth_clients (client_id, client_name, redirect_uris, grant_types, created_at) \
+                 VALUES ('legacy-custom', 'Legacy', '[\"x:/cb\"]', '[\"authorization_code\"]', '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let legacy_q = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs([
+            ("response_type", "code"),
+            ("client_id", "legacy-custom"),
+            ("redirect_uri", "x:/cb"),
+            ("code_challenge", &challenge(VERIFIER)),
+            ("code_challenge_method", "S256"),
+        ])
+        .finish();
+    let resp = hub.send(get(&format!("/oauth/authorize?{legacy_q}"), Some(&cookie), None)).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(resp.headers().get(header::LOCATION).is_none());
+
+    // F3: unauthenticated `/oauth/authorize` with bad response_type, missing PKCE, or bad resource
+    // MUST return 400 with NO Location header (never an open redirect to the registered URL).
+    let client_id = public_client(&hub).await;
+    let unauth_bad_urls = [
+        authorize_url(&client_id, VERIFIER, None).replace("response_type=code", "response_type=token"),
+        authorize_url(&client_id, VERIFIER, None).replace("&code_challenge_method=S256", ""),
+        authorize_url(&client_id, VERIFIER, Some("https://other.example.com/mcp")),
+    ];
+    for url in unauth_bad_urls {
+        let resp = hub.send(get(&url, None, None)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "expected 400 without redirect for {url}");
+        assert!(
+            resp.headers().get(header::LOCATION).is_none(),
+            "must not redirect unauthenticated error: {url}"
+        );
+    }
+
+    // F3 parity: once signed in as a hub owner, the same bad response_type returns the OAuth error redirect.
+    let bad_rt =
+        authorize_url(&client_id, VERIFIER, None).replace("response_type=code", "response_type=token");
+    let resp = hub.send(get(&bad_rt, Some(&cookie), None)).await;
+    assert!(resp.status().is_redirection());
+    assert_eq!(query_param(&location(&resp), "error").as_deref(), Some("unsupported_response_type"));
+    assert_eq!(query_param(&location(&resp), "iss").as_deref(), Some(BASE));
 }

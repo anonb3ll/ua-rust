@@ -236,10 +236,19 @@ Every endpoint answers 404 while `oauth_enabled` is off.
 Rules the server enforces:
 
 - **PKCE S256 only.** `plain` and missing challenges are refused.
-- **Exact redirect URIs.** A loopback `http` redirect may use any port
-  (native apps). An unregistered redirect URI gets an error page, never a
-  redirect.
+- **Exact redirect URIs (https and loopback http only).** Both dynamic
+  registration and CIMD documents allow only `https` URIs with a non-empty host
+  or loopback `http` (`localhost`, `127.0.0.0/8`, `::1`, any port for native
+  apps); custom schemes and fragments are refused. An unregistered, disallowed,
+  or hostless redirect URI gets an error page, never a redirect.
 - **`iss` on every authorization response** (RFC 9207), success or error.
+  Request errors are redirected back to the client only after the caller is
+  signed in as a hub owner; unauthenticated request errors render a `400` page
+  on the hub with no redirect.
+- **Consent transparency.** The consent page displays the client's `client_id`,
+  the full `redirect_uri` (with an explicit loopback warning for loopback
+  addresses), the target resource, and labels the client's display name as
+  self-reported and unverified.
 - **Bounded registration.** `/oauth/register` is unauthenticated, so a
   client that never receives a grant is pruned after
   `oauth_dcr_unused_ttl_hours`, at most 1000 such clients are kept (a new

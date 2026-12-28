@@ -54,8 +54,9 @@ fn reg_error(code: &str, description: &str) -> Response {
         .into_response()
 }
 
-/// A redirect URI a client may register: `https`, `http` on a loopback host,
-/// or a private-use scheme for native apps. No fragments.
+/// A redirect URI a client may register: `https` with a non-empty host, or
+/// `http` on a loopback host (`localhost`, `127.0.0.0/8`, `::1`). No fragments
+/// and no custom/private-use schemes (MCP 2026-07-28).
 pub fn check_redirect_uri(raw: &str) -> Result<(), String> {
     if raw.len() > 2048 {
         return Err("redirect_uri is too long".into());
@@ -65,13 +66,13 @@ pub fn check_redirect_uri(raw: &str) -> Result<(), String> {
         return Err("redirect_uri may not contain a fragment".into());
     }
     match url.scheme() {
-        "https" => Ok(()),
+        "https" if url.host_str().is_some_and(|h| !h.is_empty()) => Ok(()),
+        "https" => Err("https redirect_uri must have a host".into()),
         "http" if is_loopback_host(&url) => Ok(()),
         "http" => Err("http redirect_uris are allowed only on loopback hosts".into()),
-        "javascript" | "data" | "file" | "vbscript" | "blob" | "about" | "ws" | "wss" | "ftp" => {
-            Err(format!("redirect_uri scheme {} is not allowed", url.scheme()))
-        }
-        _ => Ok(()),
+        scheme => Err(format!(
+            "redirect_uri scheme {scheme} is not allowed; only https and loopback http are supported"
+        )),
     }
 }
 
