@@ -51,8 +51,9 @@ fn names(v: &Value, key: &str) -> BTreeSet<String> {
 }
 
 /// Trigger or index names, without those a later part drops on purpose: the
-/// older code index tables' (`code.v4.views`) and the agent-label checks and
-/// index of `identity.v2.agents.rebuild`.
+/// older code index tables' (`code.v4.views`), the agent-label checks and
+/// index of `identity.v2.agents.rebuild` and the index of
+/// `identity.v2.nodes.rebuild`.
 fn schema_names(c: &rusqlite::Connection, kind: &str) -> BTreeSet<String> {
     c.prepare("SELECT name, tbl_name FROM sqlite_master WHERE type = ?1 AND name NOT LIKE 'sqlite_%'")
         .unwrap()
@@ -60,9 +61,11 @@ fn schema_names(c: &rusqlite::Connection, kind: &str) -> BTreeSet<String> {
         .unwrap()
         .map(Result::unwrap)
         .filter(|(_, table)| !ua_store::code_views::REPLACED_TABLES.contains(&table.as_str()))
-        .map(|(name, _)| name)
+        .map(|(name, _): (String, String)| name)
         .filter(|name| {
-            name != "agents_agent_id" && !ua_store::principal_rebuild::dropped_triggers().any(|d| d == name)
+            name != "agents_agent_id"
+                && name != "nodes_node_id"
+                && !ua_store::principal_rebuild::dropped_triggers().any(|d| d == name)
         })
         .collect()
 }

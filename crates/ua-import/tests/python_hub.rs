@@ -1016,6 +1016,45 @@ fn a_label_another_organization_holds_in_the_target_is_refused_before_any_write(
     }
 }
 
+/// The same for node names, whose key slice I8b rebuilt: a name another
+/// organization's node holds in the target is refused before any write.
+#[test]
+fn a_node_name_another_organization_holds_in_the_target_is_refused_before_any_write() {
+    let f = fixture();
+    let node: String = Connection::open(&f.path)
+        .unwrap()
+        .query_row("SELECT node FROM nodes ORDER BY rowid LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    let db = target();
+    db.write(|tx| {
+        tx.execute(
+            "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
+             VALUES ('org-b', 'org-b', 'Org B', 'active', '[]', ?1)",
+            [T0],
+        )?;
+        Ok(tx.execute(
+            "INSERT INTO nodes (org_id, node, agent, registered_at, updated_at) VALUES ('org-b', ?1, 'x', ?2, ?2)",
+            [node.as_str(), T0],
+        )?)
+    })
+    .unwrap();
+    let before = counts(&db);
+    let err = ua_import::import(&db, &f.path, &opts()).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("nodes row")
+            && msg.contains("a node of another organization in the target holds that name"),
+        "{msg}"
+    );
+    assert!(msg.contains("nothing was written") && !msg.contains("org-b"), "{msg}");
+    assert_eq!(
+        err.downcast_ref::<ua_core::UaError>().and_then(|e| e.reason_code()),
+        Some("name_taken"),
+        "{msg}"
+    );
+    assert_eq!(counts(&db), before, "nothing was written");
+}
+
 /// #2848 F1: on a catch-up, a new source row whose name is a case variant of
 /// one this importer already copied is the source's clash: the refusal names
 /// both source rows and the target copy, and nothing is written.

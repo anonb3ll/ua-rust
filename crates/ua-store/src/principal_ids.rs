@@ -107,6 +107,18 @@ pub fn agent_label_held_elsewhere(c: &Connection, org: &str, label: &str) -> UaR
     )?)
 }
 
+/// Whether a node of an organization other than `org` holds the name `node`,
+/// spelled the same. Node names are one hub-wide namespace until slice I9 of
+/// `docs/identity-migration.md`, and since slice I8b no key or trigger says so.
+pub fn node_name_held_elsewhere(c: &Connection, org: &str, node: &str) -> UaResult<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM (SELECT ?1 AS org_id, ?2 AS node) v \
+         JOIN nodes n ON n.node = v.node AND n.org_id IS NOT v.org_id)",
+        params![org, node],
+        |r| r.get(0),
+    )?)
+}
+
 /// Whether a lifecycle row bound to agent id `agent_id`
 /// (`agent_lifecycle.agent_id`) says the agent is retired. A lifecycle row
 /// keeps the label it was written under, so after a rename only its id

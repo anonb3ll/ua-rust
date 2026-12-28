@@ -31,6 +31,11 @@ let planListResp: () => [number, unknown];
 let delegateListResp: () => [number, unknown];
 let agentListResp: () => [number, unknown];
 let sessionListResp: () => [number, unknown];
+let memoryListResp: () => [number, unknown];
+let computationListResp: () => [number, unknown];
+let computationGetResp: () => [number, unknown];
+let eventLogQueryResp: () => [number, unknown];
+let eventStreamResp: () => Response;
 
 beforeEach(() => {
   resetApprovalsCache();
@@ -53,6 +58,19 @@ beforeEach(() => {
   delegateListResp = () => [200, { delegations: [] }];
   agentListResp = () => [200, { agents: [] }];
   sessionListResp = () => [200, { sessions: [] }];
+  memoryListResp = () => [200, { items: [] }];
+  computationListResp = () => [200, { computations: [] }];
+  computationGetResp = () => [404, { message: "unknown computation" }];
+  eventLogQueryResp = () => [200, { events: [], seq_cursor: null }];
+  eventStreamResp = () =>
+    new Response(
+      new ReadableStream({
+        start() {
+          // Keep stream open until aborted.
+        },
+      }),
+      { status: 200, headers: { "content-type": "text/event-stream" } },
+    );
   vi.stubGlobal("EventSource", FakeEventSource);
   vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
     if (url === "/api/session") {
@@ -79,6 +97,9 @@ beforeEach(() => {
       const [status, body] = approvalActionResp();
       return Response.json(body, { status });
     }
+    if (url.startsWith("/api/events/stream")) {
+      return eventStreamResp();
+    }
     if (url.startsWith("/api/tools/")) {
       const tool = url.replace("/api/tools/", "");
       const args = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
@@ -86,7 +107,22 @@ beforeEach(() => {
       if (tool === "oauth_device_manage" && args.action === "list") {
         return Response.json({ oauth_enabled: true, session_count: 0, sessions: [] });
       }
-      if (tool === "computation_list") return Response.json({ computations: [] });
+      if (tool === "computation_list") {
+        const [status, body] = computationListResp();
+        return Response.json(body, { status });
+      }
+      if (tool === "computation_get") {
+        const [status, body] = computationGetResp();
+        return Response.json(body, { status });
+      }
+      if (tool === "memory_list" || tool === "memory_search") {
+        const [status, body] = memoryListResp();
+        return Response.json(body, { status });
+      }
+      if (tool === "event_log_query") {
+        const [status, body] = eventLogQueryResp();
+        return Response.json(body, { status });
+      }
       if (tool === "run_list") return Response.json({ runs: [], count: 0, truncated: false, next_cursor: null });
       if (tool === "run_get") {
         const [status, body] = runGetResp(String(args.run_id ?? ""));
@@ -144,7 +180,7 @@ function renderShell(initialPath: string) {
   return { client, router };
 }
 
-it("keeps nav parity with React links for Plans, Agents, Messages, Runs, Routines, and Costs", async () => {
+it("keeps nav parity with React links and leaves only Knowledge in CLASSIC", async () => {
   renderShell("/ui/app/sign-ins");
   const nav = await screen.findByRole("navigation", { name: "Main" });
   expect(within(nav).getByRole("link", { name: "Approvals" }).getAttribute("href")).toBe("/ui/app/approvals");
@@ -156,10 +192,10 @@ it("keeps nav parity with React links for Plans, Agents, Messages, Runs, Routine
   expect(within(nav).getByRole("link", { name: "Runs" }).getAttribute("href")).toBe("/ui/app/runs");
   expect(within(nav).getByRole("link", { name: "Routines" }).getAttribute("href")).toBe("/ui/app/routines");
   expect(within(nav).getByRole("link", { name: "Costs" }).getAttribute("href")).toBe("/ui/app/costs");
-  expect(within(nav).getByRole("link", { name: "Memory" }).getAttribute("href")).toBe("/ui/memory");
+  expect(within(nav).getByRole("link", { name: "Memory" }).getAttribute("href")).toBe("/ui/app/memory");
+  expect(within(nav).getByRole("link", { name: "Computations" }).getAttribute("href")).toBe("/ui/app/computations");
+  expect(within(nav).getByRole("link", { name: "Activity" }).getAttribute("href")).toBe("/ui/app/activity");
   expect(within(nav).getByRole("link", { name: "Knowledge" }).getAttribute("href")).toBe("/ui/kg");
-  expect(within(nav).getByRole("link", { name: "Computations" }).getAttribute("href")).toBe("/ui/computations");
-  expect(within(nav).getByRole("link", { name: "Activity" }).getAttribute("href")).toBe("/ui/activity");
 });
 
 it("renders a CSRF-protected POST /logout form when signed in with a cookie session", async () => {
@@ -545,4 +581,91 @@ it("clears cached pages on 401 in Agents while keeping 403 as a panel error (#33
   expect(await within(main).findByRole("heading", { name: "Signed out" })).toBeTruthy();
   expect(screen.queryByText("sensitive-agent-1")).toBeNull();
   expect(client.getQueryCache().getAll().map((q) => q.queryKey)).toEqual([["session"]]);
+});
+
+it("clears cached pages on 401 from Memory, Computations Promise.allSettled, and Activity stream (#3387)", async () => {
+  runGetResp = (id) => [
+    200,
+    {
+      run: {
+        run_id: id,
+        kind: "dispatch",
+        agent: "builder-1",
+        status: "running",
+        started_at: "2026-12-27T10:00:00Z",
+        summary: "cached-run-slice-6a",
+        links: { evidence: [] },
+      },
+    },
+  ];
+
+  // 1. Memory 401 clears cached run and shows Signed out.
+  memoryListResp = () => [401, { message: "sign in required" }];
+  const memApp = renderShell("/ui/app/runs/run-mem-401");
+  expect(await screen.findByText("cached-run-slice-6a")).toBeTruthy();
+  fireEvent.click(within(screen.getByRole("navigation", { name: "Main" })).getByRole("link", { name: "Memory" }));
+  expect(await within(screen.getByRole("main")).findByRole("heading", { name: "Signed out" })).toBeTruthy();
+  expect(memApp.client.getQueryCache().getAll().map((q) => q.queryKey)).toEqual([["session"]]);
+
+  // 2. Computations per-card computation_get 401 rethrows out of Promise.allSettled and clears cache.
+  cleanup();
+  computationListResp = () => [
+    200,
+    {
+      computations: [
+        {
+          computation_id: "comp-401",
+          receipt_ulid: "01C401",
+          metric: "tasks_open",
+          semantic_model: "ops",
+          semantic_model_version: "1234567890ab",
+          as_of: "2026-12-27T10:00:00Z",
+          attestation_status: "verified",
+          scope_mode: "org",
+        },
+      ],
+    },
+  ];
+  computationGetResp = () => [401, { message: "sign in required" }];
+  const compApp = renderShell("/ui/app/runs/run-comp-401");
+  expect(await screen.findByText("cached-run-slice-6a")).toBeTruthy();
+  fireEvent.click(within(screen.getByRole("navigation", { name: "Main" })).getByRole("link", { name: "Computations" }));
+  expect(await within(screen.getByRole("main")).findByRole("heading", { name: "Signed out" })).toBeTruthy();
+  expect(compApp.client.getQueryCache().getAll().map((q) => q.queryKey)).toEqual([["session"]]);
+
+  // 3. Activity /api/events/stream auth_revoked clears cache and replaces outlet with Signed out.
+  cleanup();
+  eventLogQueryResp = () => [
+    200,
+    {
+      events: [
+        {
+          seq: 5,
+          channel: "agent.task.created",
+          originator: "builder-1",
+          created_at: "2026-12-27T10:00:00Z",
+          payload: { ok: true },
+        },
+      ],
+      seq_cursor: 5,
+    },
+  ];
+  const encoder = new TextEncoder();
+  eventStreamResp = () =>
+    new Response(
+      new ReadableStream({
+        start(c) {
+          c.enqueue(
+            encoder.encode('event: auth_revoked\ndata: {"auth_revoked":true,"reason":"logout"}\n\n'),
+          );
+          c.close();
+        },
+      }),
+      { status: 200, headers: { "content-type": "text/event-stream" } },
+    );
+  const actApp = renderShell("/ui/app/runs/run-act-401");
+  expect(await screen.findByText("cached-run-slice-6a")).toBeTruthy();
+  fireEvent.click(within(screen.getByRole("navigation", { name: "Main" })).getByRole("link", { name: "Activity" }));
+  expect(await within(screen.getByRole("main")).findByRole("heading", { name: "Signed out" })).toBeTruthy();
+  expect(actApp.client.getQueryCache().getAll().map((q) => q.queryKey)).toEqual([["session"]]);
 });
