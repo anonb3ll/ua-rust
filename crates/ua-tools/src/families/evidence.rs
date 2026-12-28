@@ -43,7 +43,7 @@ use serde_json::{Map, Value, json};
 use ua_core::{ActorKind, UaError, UaResult};
 use ua_org::authz::{Authority, Authz, OrgRole, require_org_operator};
 use ua_store::evidence_bundle::{
-    BUNDLE_FORMAT, BundleVerifyTrust, OrgBundleExportOptions, export_org_bundle_in_memory,
+    BundleExportFormat, BundleVerifyTrust, OrgBundleExportOptions, export_org_bundle_in_memory,
 };
 use ua_store::{EventInput, ledger};
 
@@ -1250,12 +1250,19 @@ pub struct EvidenceBundleExportArgs {
     /// Optional id of an existing stored `org` checkpoint belonging to the
     /// caller's organization.
     pub checkpoint_id: Option<String>,
+    /// Optional bundle format (`"v3"` default; `"v4"` opt-in for RFC 8785 JCS
+    /// + offline DSSE/in-toto signing).
+    pub format: Option<String>,
 }
 
 async fn evidence_bundle_export(ctx: ToolCtx, a: EvidenceBundleExportArgs) -> UaResult<Value> {
     let org = ctx.caller.org_id.clone();
     let cfg = ctx.hub.cfg().clone();
     let caller = ctx.caller.clone();
+    let format = match a.format.as_deref() {
+        Some(raw) => BundleExportFormat::parse(raw)?,
+        None => BundleExportFormat::V3,
+    };
     let opts = OrgBundleExportOptions {
         org_id: org.clone(),
         window_from: a.window_from,
@@ -1266,6 +1273,7 @@ async fn evidence_bundle_export(ctx: ToolCtx, a: EvidenceBundleExportArgs) -> Ua
         exported_at: ua_core::time::now(),
         host: "hub".to_string(),
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
+        format,
     };
     let bundle = ctx
         .hub
@@ -1279,7 +1287,7 @@ async fn evidence_bundle_export(ctx: ToolCtx, a: EvidenceBundleExportArgs) -> Ua
         })
         .await?;
     Ok(json!({
-        "format": BUNDLE_FORMAT,
+        "format": bundle.manifest.format,
         "class": "org",
         "org_id": bundle.manifest.org_id,
         "manifest_digest": bundle.manifest.digest,
@@ -1295,7 +1303,8 @@ pub fn register(r: &mut Registry) {
     r.add(
         tool(
             "evidence_bundle_export",
-            "Read-only, organization-scoped evidence bundle export (`ua.evidence.bundle.v3`, `org` class). \
+            "Read-only, organization-scoped evidence bundle export (`ua.evidence.bundle.v3` default; \
+             opt-in `format: \"v4\"` for `ua.evidence.bundle.v4`, `org` class). \
              Gated to verified humans holding OrgOwner, OrgAdmin, or Auditor in the caller's organization \
              (or hub Operator in `default`); all agents and cross-org callers are refused. Writes nothing \
              to the database or disk and never holds a signing key (inline payload capped at 2 MiB; sign \

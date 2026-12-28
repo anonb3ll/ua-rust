@@ -1281,7 +1281,7 @@ pub(crate) fn verify_receipts_and_cross_links_extended(
     verdict: &mut Verdict,
     class: Class,
     bundle_org_id: Option<&str>,
-    pairs_in_receipts: bool,
+    format: &str,
     events: &[Event],
     receipts: &BTreeMap<i64, Receipt>,
     policy_revisions: &[PolicyRevision],
@@ -1290,6 +1290,7 @@ pub(crate) fn verify_receipts_and_cross_links_extended(
     withheld: &Withheld,
     policy_absence_provable: bool,
 ) -> Result<(), ()> {
+    let pairs_in_receipts = matches!(format, BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4);
     for ev in events {
         if !ev.hash_verified() || !ev.channel.starts_with("agent.approval.") {
             continue;
@@ -1379,7 +1380,7 @@ pub(crate) fn verify_receipts_and_cross_links_extended(
             return Err(());
         }
 
-        let recomputed_id = match receipt.compute_receipt_id() {
+        let recomputed_id = match receipt.compute_receipt_id_for_format(format) {
             Ok(id) => id,
             Err(e) => {
                 return refuse_receipt(
@@ -1747,7 +1748,7 @@ pub(crate) fn verify_receipts_and_cross_links_extended(
                                 "receipt_event_mismatch",
                                 format!(
                                     "requested_id_source {:?} is not \"approval_id\" or \"ref_id\"; format \
-                                     {BUNDLE_FORMAT_V3:?} requires one",
+                                     {format:?} requires one",
                                     receipt.requested_id_source
                                 ),
                                 "requested_id_source",
@@ -1768,7 +1769,7 @@ pub(crate) fn verify_receipts_and_cross_links_extended(
                             "receipt_event_mismatch",
                             format!(
                                 "requester_pair_source {other:?} is not \"bundle\", \"ledger\", or \
-                                 \"legacy_default\"; format {BUNDLE_FORMAT_V3:?} requires one"
+                                 \"legacy_default\"; format {format:?} requires one"
                             ),
                             "requester_pair_source",
                         );
@@ -2771,17 +2772,19 @@ pub(crate) fn verify_computations(
     file_bytes: &BTreeMap<String, Vec<u8>>,
     events: &[Event],
 ) -> Result<(), ()> {
-    let is_v3 = manifest.format == BUNDLE_FORMAT_V3;
+    let has_computations = matches!(manifest.format.as_str(), BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4);
     let is_hex_64 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
 
-    let defs: Vec<ComputationDefinition> = if is_v3 {
+    let defs: Vec<ComputationDefinition> = if has_computations {
         let Some(expected_count) = manifest.counts.computation_definitions else {
-            verdict.integrity =
-                Claim::new(Status::Refused, "v3 manifest missing counts.computation_definitions");
+            verdict.integrity = Claim::new(
+                Status::Refused,
+                format!("{} manifest missing counts.computation_definitions", manifest.format),
+            );
             verdict.computations = Some(verdict.integrity.clone());
             verdict.set_refuse(
                 "count_mismatch",
-                "v3 manifest is missing counts.computation_definitions",
+                format!("{} manifest is missing counts.computation_definitions", manifest.format),
                 Some(json!({ "field": "counts.computation_definitions" })),
             );
             return Err(());
@@ -2791,12 +2794,12 @@ pub(crate) fn verify_computations(
             None => {
                 verdict.integrity = Claim::new(
                     Status::Refused,
-                    format!("{COMPUTATION_DEFINITIONS_FILE} missing from v3 bundle"),
+                    format!("{COMPUTATION_DEFINITIONS_FILE} missing from {} bundle", manifest.format),
                 );
                 verdict.computations = Some(verdict.integrity.clone());
                 verdict.set_refuse(
                     "invalid_computation_definitions",
-                    format!("{COMPUTATION_DEFINITIONS_FILE} missing from v3 bundle"),
+                    format!("{COMPUTATION_DEFINITIONS_FILE} missing from {} bundle", manifest.format),
                     Some(json!({ "file": COMPUTATION_DEFINITIONS_FILE })),
                 );
                 return Err(());
@@ -3127,7 +3130,7 @@ pub(crate) fn verify_computations(
             );
             return Err(());
         }
-        if is_v3 {
+        if has_computations {
             let matched = defs.iter().find(|d| {
                 d.semantic_model == semantic_model
                     && d.semantic_model_version == semantic_model_version
@@ -3408,7 +3411,7 @@ pub(crate) fn verify_computations(
                 format!(
                     "all {} computation receipt(s) bound to hash-verified passing verdicts{}",
                     report.verified_count,
-                    if is_v3 { " and verified definitions" } else { "" }
+                    if has_computations { " and verified definitions" } else { "" }
                 ),
             )
         },
