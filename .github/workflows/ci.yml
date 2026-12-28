@@ -466,6 +466,33 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Retry crate downloads
         run: echo "CARGO_NET_RETRY=10" >> "$GITHUB_ENV"
+      # #3372: ort-sys caches its downloaded ONNX Runtime static library under
+      # ~/.cache/ort.pyke.io outside target/. Key the cache on ort-sys's exact
+      # version and checksum from Cargo.lock (one entry across PRs, respecting
+      # #3327), and drop stale ort-sys build-script outputs if the library is
+      # ever absent so cargo re-runs build.rs instead of failing at link time.
+      - name: Resolve pinned ort-sys cache key
+        id: ort-key
+        run: |
+          key=$(python3 -c '
+          import tomllib
+          lock = tomllib.load(open("Cargo.lock", "rb"))
+          pkgs = [p for p in lock.get("package", []) if p.get("name") == "ort-sys"]
+          if not pkgs:
+              raise SystemExit("ort-sys not found in Cargo.lock")
+          parts = sorted("{}-{}".format(p["version"], p.get("checksum", "none")[:12]) for p in pkgs)
+          print("_".join(parts))
+          ')
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ort-pyke-${{ runner.os }}-${{ steps.ort-key.outputs.key }}
+      - name: Drop stale ort-sys build output when ONNX Runtime library is absent
+        run: |
+          if [ -z "$(find "$HOME/.cache/ort.pyke.io" -type f -name '*onnxruntime*' 2>/dev/null | head -n 1)" ]; then
+            rm -rf target/*/build/ort-sys-*
+          fi
       - run: cargo clippy -p ua-memory -p ua-tools -p ua-cli --all-targets --features embeddings -- -D warnings
       # #2836: the recorded fixture floor is a lexical-build number, so a
       # hybrid path can sit under it unnoticed. Fetch the pinned model (its
@@ -486,7 +513,9 @@ jobs:
 
   # OpenTelemetry export (`--features otel`, off by default): compile it with
   # clippy and run the telemetry, doctor and trace propagation tests, so the
-  # feature stays exercised on every PR (#3041).
+  # feature stays exercised on every PR (#3041). Uses pinned cargo-nextest so
+  # `.config/nextest.toml`'s slow-timeout names and terminates any stuck test
+  # with its output instead of hitting the 40-minute job timeout (#3366).
   otel:
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -503,11 +532,32 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Retry crate downloads
         run: echo "CARGO_NET_RETRY=10" >> "$GITHUB_ENV"
+      - name: Install pinned cargo-nextest
+        env:
+          NEXTEST_VERSION: "0.9.152"
+          NEXTEST_SHA256: "d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a"
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/nextest-bin"
+          mkdir -p "$bin"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$RUNNER_TEMP/nextest.tar.gz" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${NEXTEST_SHA256}  $RUNNER_TEMP/nextest.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$bin"
+          echo "$bin" >> "$GITHUB_PATH"
       - run: cargo clippy -p ua-tools -p ua-server -p ua-cli --all-targets --features otel -- -D warnings
-      - run: cargo test -p ua-server --features otel --lib telemetry
-      - run: cargo test -p ua-server --features otel --test mcp_depth telemetry_
-      - run: cargo test -p ua-tools --features otel --test telemetry_spans --test observability
-      - run: cargo test -p ua-cli --features otel --bin ua telemetry_doctor
+      - name: Run ua-server telemetry unit tests
+        timeout-minutes: 15
+        run: cargo nextest run --no-fail-fast -p ua-server --features otel --lib telemetry
+      - name: Run ua-server MCP trace propagation tests
+        timeout-minutes: 15
+        run: cargo nextest run --no-fail-fast -p ua-server --features otel --test mcp_depth telemetry_
+      - name: Run ua-tools telemetry_spans and observability tests
+        timeout-minutes: 15
+        run: cargo nextest run --no-fail-fast -p ua-tools --features otel --test telemetry_spans --test observability
+      - name: Run ua-cli telemetry doctor tests
+        timeout-minutes: 15
+        run: cargo nextest run --no-fail-fast -p ua-cli --features otel --bin ua telemetry_doctor
 
   # Minimum Supported Rust Version: build on the exact toolchain declared in
   # Cargo.toml `[workspace.package].rust-version` so the MSRV cannot silently
