@@ -468,9 +468,11 @@ jobs:
         run: echo "CARGO_NET_RETRY=10" >> "$GITHUB_ENV"
       # #3372: ort-sys caches its downloaded ONNX Runtime static library under
       # ~/.cache/ort.pyke.io outside target/. Key the cache on ort-sys's exact
-      # version and checksum from Cargo.lock (one entry across PRs, respecting
-      # #3327), and drop stale ort-sys build-script outputs if the library is
-      # ever absent so cargo re-runs build.rs instead of failing at link time.
+      # version and checksum from Cargo.lock (one entry across PRs once saved on
+      # main, respecting #3327), and drop stale ort-sys build-script outputs in
+      # both Cargo layouts (target/*/build/ort-sys/<hash>/ and legacy
+      # target/*/build/ort-sys-<hash>/) if the library is absent so cargo
+      # re-runs build.rs instead of failing at link time.
       - name: Resolve pinned ort-sys cache key
         id: ort-key
         run: |
@@ -491,9 +493,15 @@ jobs:
       - name: Drop stale ort-sys build output when ONNX Runtime library is absent
         run: |
           if [ -z "$(find "$HOME/.cache/ort.pyke.io" -type f -name '*onnxruntime*' 2>/dev/null | head -n 1)" ]; then
-            rm -rf target/*/build/ort-sys-*
+            rm -rf target/*/build/ort-sys target/*/build/ort-sys-*
           fi
       - run: cargo clippy -p ua-memory -p ua-tools -p ua-cli --all-targets --features embeddings -- -D warnings
+      - name: Verify ONNX Runtime library is present in ort.pyke.io cache
+        run: |
+          if [ -z "$(find "$HOME/.cache/ort.pyke.io" -type f -name '*onnxruntime*' 2>/dev/null | head -n 1)" ]; then
+            echo "::error::expected ONNX Runtime library under ~/.cache/ort.pyke.io after first embeddings build"
+            exit 1
+          fi
       # #2836: the recorded fixture floor is a lexical-build number, so a
       # hybrid path can sit under it unnoticed. Fetch the pinned model (its
       # per-file SHA-256 is verified) and run the floor with the embedder on.
