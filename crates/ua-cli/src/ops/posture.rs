@@ -601,10 +601,23 @@ pub(crate) fn strict_warnings(checks: &[CheckResult]) -> usize {
         .count()
 }
 
+/// Active unisolated spawn paths reported explicitly by `ua doctor`
+/// (`exec_posture`) until isolated execution lands (`docs/execution-isolation.md`
+/// §3.4 and `#3418`).
+pub(crate) const UNISOLATED_EXEC_PATHS: &[&str] = &[
+    "dispatch_task harnesses (dispatch/executor.rs)",
+    "workspace run_cmd/git/build/lint (workspace/mod.rs)",
+    "downstream stdio MCP servers (mcp/gateway.rs)",
+    "local node execution on the hub host",
+    "skill_sources git fetch (skill_sources/fetch.rs, Phase 1 allowlisted RR5)",
+];
+
 /// What the hub's child processes run with. There is no OS sandbox yet, so
-/// this always warns; it says whether the serving process hides its memory.
+/// this always warns; it enumerates every active unisolated path explicitly
+/// and says whether the serving process hides its memory.
 pub(crate) fn exec_posture_verdict(uid: Option<u32>, undumpable_supported: bool) -> CheckResult {
     let who = uid.map_or_else(|| "the hub's OS user".to_string(), |u| format!("uid {u}"));
+    let paths = UNISOLATED_EXEC_PATHS.join("; ");
     let memory = if undumpable_supported {
         "`ua serve` and `ua mcp` mark themselves non-dumpable at startup (PR_SET_DUMPABLE 0), so those \
          children cannot read the hub's /proc environ or memory"
@@ -616,9 +629,9 @@ pub(crate) fn exec_posture_verdict(uid: Option<u32>, undumpable_supported: bool)
         "exec_posture",
         Status::Warn,
         format!(
-            "plain launcher: run_cmd, dispatched harnesses, stdio MCP servers and skill fetches run as {who} \
-             with the host's network and filesystem; there is no OS sandbox, so any of them can read \
-             UA_HOME. {memory}. Run agents under a separate OS user (SECURITY.md)"
+            "plain launcher: unisolated paths running as {who} with the host's network and filesystem: \
+             {paths}. There is no OS sandbox, so any of them can read UA_HOME. {memory}. Run agents under \
+             a separate OS user (SECURITY.md)"
         ),
     )
 }
@@ -1043,6 +1056,9 @@ mod tests {
             linux.detail
         );
         assert!(linux.detail.contains("non-dumpable"), "{}", linux.detail);
+        for path in UNISOLATED_EXEC_PATHS {
+            assert!(linux.detail.contains(path), "missing unisolated path `{path}` in {}", linux.detail);
+        }
         let other = exec_posture_verdict(None, false);
         assert_eq!(other.status, Status::Warn);
         assert!(other.detail.contains("no non-dumpable switch"), "{}", other.detail);
