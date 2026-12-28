@@ -485,10 +485,7 @@ pub fn backfill_recorded_at(path: &std::path::Path) -> anyhow::Result<bool> {
     if !principal_refs::table_exists(&conn, "schema_parts")? {
         return Ok(false);
     }
-    let recorded: Option<i64> = conn
-        .query_row("SELECT 1 FROM schema_parts WHERE name = ?1", [BACKFILL_PART_NAME], |r| r.get(0))
-        .optional()?;
-    Ok(recorded.is_some())
+    crate::schema::recorded(&conn, BACKFILL_PART_NAME)
 }
 
 /// Outcome of post-import identity finalization ([`finalize_post_import`]).

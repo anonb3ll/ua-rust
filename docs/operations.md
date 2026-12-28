@@ -338,8 +338,14 @@ transaction of the migration, before the tracking table is created or any
 part is applied: no other process can record a part between the check and
 the apply, and a refused open applies nothing. (The connection setup before
 it sets `journal_mode = WAL`, which converts a database file not yet in WAL
-mode; every database `ua` creates already is.) The refusal names the
-unknown parts, says a newer build wrote the database and what to do:
+mode; every database `ua` creates already is.) A part that commits its own
+work (a table rebuild) is recorded as started before it runs, with a
+`checksum` of `started:<checksum>`, and as applied after it. If the upgrade
+stops in between, an older build refuses the database, and starting the
+newer build again finishes the part. A part that fails and changed nothing
+takes its started row back, so an older build can still open the database.
+The refusal names the unknown parts, says a newer build wrote the database and
+what to do:
 
 ```text
 Error: the database /path/to/ua.db was written by a newer build: it records schema parts this build does not know ([future.v9]). This build refuses to open it for serving or writing, ...

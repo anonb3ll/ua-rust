@@ -489,7 +489,9 @@ pub fn check_schema_compatibility<E: Into<Part> + Copy>(
         // checked against its exact released DDL.
         full_parts.push(part.as_released());
         let sum = part.checksum();
-        match applied.get(part.name) {
+        // A standalone part that started and was not recorded as applied is
+        // missing: the next open runs it again.
+        match applied.get(part.name).filter(|s| !schema::is_started(s)) {
             None if part.only_with.is_some_and(|base| !applied.contains_key(base)) => {
                 retired.push(part.name.to_string());
             }
@@ -506,7 +508,7 @@ pub fn check_schema_compatibility<E: Into<Part> + Copy>(
         known.insert(part.name);
         full_parts.push(*part);
         let sum = part.checksum();
-        if let Some(s) = applied.get(part.name) {
+        if let Some(s) = applied.get(part.name).filter(|s| !schema::is_started(s)) {
             applied_parts.push(*part);
             if *s != sum {
                 drifted.push(part.name.to_string());
