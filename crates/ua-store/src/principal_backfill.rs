@@ -492,7 +492,8 @@ pub fn backfill_recorded_at(path: &std::path::Path) -> anyhow::Result<bool> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PostImportBackfill {
     /// `true` when `identity.v1.backfill` ran natively as a schema part after
-    /// the import (target DB opened with `pre_backfill_schema_parts`).
+    /// the import (target DB opened with `pre_backfill_schema_parts`) and left
+    /// nothing to heal.
     pub applied_backfill_part: bool,
     /// `agents` rows whose `agent_id` was minted post-import.
     pub agents_minted: u64,
@@ -600,12 +601,14 @@ fn open_missing_intervals(conn: &Connection, now: &str, use_reuse_table: bool) -
 ///   needing an interval is a forget-and-reuse candidate (a fresh re-import
 ///   into a new database is required), and otherwise mints missing principal
 ///   IDs and opens their `principal_names` intervals in `STORAGE_FORM`, firing
-///   the installed propagation triggers for rows above the watermark.
+///   the installed propagation triggers for rows above the watermark. The same
+///   holds when it had committed and its record had not (an import that died
+///   between the two).
 pub fn finalize_post_import(db: &crate::Db) -> anyhow::Result<PostImportBackfill> {
     let applied = db.apply_parts(&[BACKFILL_PART])?;
-    if !applied.is_empty() {
-        return Ok(PostImportBackfill { applied_backfill_part: true, ..Default::default() });
-    }
+    // Looked for after a backfill too. One that ran just now left nothing to
+    // heal; one that had committed in an earlier run and was not recorded
+    // changed nothing in its re-run, and never saw the rows copied since.
     let mut stats = PostImportBackfill::default();
     db.write(|tx| {
         let unopened_agents: std::collections::BTreeMap<i64, String> = tx
@@ -642,6 +645,8 @@ pub fn finalize_post_import(db: &crate::Db) -> anyhow::Result<PostImportBackfill
         stats.intervals_opened = intervals_opened;
         Ok(())
     })?;
+    stats.applied_backfill_part =
+        !applied.is_empty() && stats.agents_minted + stats.nodes_minted + stats.intervals_opened == 0;
     Ok(stats)
 }
 
