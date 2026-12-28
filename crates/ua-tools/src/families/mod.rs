@@ -50,6 +50,7 @@ pub mod platform;
 pub mod profiles;
 pub mod provenance_graph;
 pub mod provider_accounts;
+pub mod questions;
 pub mod relay;
 pub mod routines;
 pub mod runs;

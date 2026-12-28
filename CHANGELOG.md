@@ -30,6 +30,17 @@ code index starts empty.
 
 ### Added
 
+- Add a read-only SDK example that captures a hub-verified Actions run for
+  the reviewed commit in the software factory drill (task #3420).
+- Agents can ask a person something and keep working (task #3406,
+  `docs/attention.md`). New `coordination_manage` actions: `question_ask`,
+  `question_list`, `question_take_default`, `question_withdraw` and
+  `question_answer`. Only a verified person answers. The answer is mailed from
+  `hub-questions` to the asking session, else to the agent holding the task,
+  else to the asker, and approves nothing. A session whose work all waits on
+  an open question has `activity` `waiting_on_person`. Schema parts
+  `questions.v1` and `organization.v1.questions` add `agent_questions`; the
+  `agent.question.*` events never hold the question or the answer.
 - Add a disposable release target for the software factory drill. It records
   each call and returns the original receipt on a retry (task #3419).
 - Control Center React Knowledge Graph views (task #3409, Slice 7A of #2671 —

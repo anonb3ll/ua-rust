@@ -55,7 +55,10 @@ the same entry points that operators and agents use.
    [two-organization acceptance matrix](organization.md#10-two-organization-acceptance).
 5. **Verify independently.** An authorized auditor on another machine can
    trace the artifact to the task, handoff, approval, applicable policy, run
-   attempt, and checks at the reviewed revision. The verifier checks integrity,
+   attempt, and checks at the reviewed revision. Use the
+   [CI capture example](../sdk/typescript/README.md#capture-a-ci-run-for-the-factory-drill)
+   to record the hub's observation of the workflow run. Confirm the run
+   independently against the forge. The verifier checks integrity,
    authenticity against a separately trusted signing key or checkpoint, and
    completeness within the declared scope and interval. It rejects tampered
    or incomplete bundles and reports asserted, unavailable, and unhashed

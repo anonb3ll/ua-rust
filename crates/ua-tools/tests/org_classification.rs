@@ -253,6 +253,9 @@ const TENANT: &[&str] = &[
     // Sessionless MCP 2026-07-28 context handles (`mcp_handles.v1`, task #3368):
     // org_id from birth, generated triggers from `organization.v1.tools.mcp_handles`.
     "mcp_context_handles",
+    // Questions an agent asks a person (`questions.v1`, task #3406): org_id
+    // from birth, generated triggers from `organization.v1.questions`.
+    "agent_questions",
 ];
 
 /// Tenant tables that do not yet pass the tenant check. May only shrink.
@@ -1064,6 +1067,7 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         "org_profile_revisions",
         "mcp_context_handles",
         "mcp_handle_keys",
+        "agent_questions",
     ];
     let without_people = |l: Lists<'static>| -> Vec<String> {
         problems(&conn, &l)
