@@ -29,3 +29,59 @@ fn the_packed_samples_verify_refuse_and_need_a_trusted_key() {
     assert_eq!(run(&["bundles/row-hash", "--trust-file", trust]).status.code(), Some(1));
     assert_eq!(run(&["bundles/valid-hub"]).status.code(), Some(2));
 }
+
+#[test]
+fn older_merkle_pin_conflict_fails_and_v3_pin_warns_honestly() {
+    // 1. CLI Merkle pin conflicting with an older (smaller) trust-file pin must fail (exit 2).
+    let tmp = std::env::temp_dir().join(format!("ua-verify-cli-pin-conflict-{}.json", std::process::id()));
+    std::fs::write(
+        &tmp,
+        serde_json::json!({
+            "keys": [],
+            "pinned_merkle_heads": [
+                { "tree_size": 3, "root_hash": "11".repeat(32) },
+                { "tree_size": 7, "root_hash": "22".repeat(32) }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let conflict = run(&[
+        "bundles/valid-hub",
+        "--trust-file",
+        tmp.to_str().unwrap(),
+        "--pinned-merkle-size",
+        "3",
+        "--pinned-merkle-root",
+        &"33".repeat(32),
+    ]);
+    let _ = std::fs::remove_file(&tmp);
+    assert_eq!(conflict.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&conflict.stderr);
+    assert!(stderr.contains("tree_size 3"), "expected conflict at tree_size 3, got: {stderr}");
+
+    // 2. Supplying a Merkle pin on a v3 bundle exits 0, lists `merkle_consistency`
+    //    in `not_checked`, and emits an explicit warning instead of silently dropping the pin.
+    let v3_pin = run(&[
+        "bundles/valid-hub-v3",
+        "--trust-file",
+        "trust/trust.json",
+        "--pinned-merkle-size",
+        "3",
+        "--pinned-merkle-root",
+        &"00".repeat(32),
+        "--json",
+    ]);
+    assert_eq!(v3_pin.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&v3_pin.stderr));
+    let verdict: serde_json::Value = serde_json::from_slice(&v3_pin.stdout).unwrap();
+    let not_checked = verdict["not_checked"].as_array().unwrap();
+    assert!(
+        not_checked.iter().any(|v| v.as_str() == Some("merkle_consistency")),
+        "v3 bundle with pin must list merkle_consistency in not_checked: {verdict}"
+    );
+    let warnings = verdict["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("pinned Merkle head"))),
+        "v3 bundle with pin must warn that the pin was not checked: {verdict}"
+    );
+}

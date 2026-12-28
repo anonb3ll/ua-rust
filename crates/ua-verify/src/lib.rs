@@ -26,7 +26,7 @@ pub mod merkle;
 pub mod model;
 mod verify;
 
-pub use merkle::PinnedMerkleHead;
+pub use merkle::{MerkleTree, PinnedMerkleHead, resolve_pinned_merkle_heads};
 pub use verify::{
     AnchorDetail, Claim, ComputationsReport, ConformanceProfile, EgressPolicy, EgressRefusal, HubCrossCheck,
     INHERENT_NOT_CHECKED, LegacyPrefixReport, MAX_FILE_BYTES, MAX_TOTAL_BYTES, NOT_CHECKED, PinnedCheckpoint,

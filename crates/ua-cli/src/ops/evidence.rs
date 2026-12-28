@@ -1632,41 +1632,22 @@ fn pinned_merkle_head(
     root: Option<String>,
     trust_file: Option<&Path>,
 ) -> anyhow::Result<Option<PinnedMerkleHead>> {
-    let mut pins: BTreeMap<u64, String> = BTreeMap::new();
+    let cli_pin = match (size, root) {
+        (Some(tree_size), Some(root_hash)) => Some(PinnedMerkleHead { tree_size, root_hash }),
+        (None, None) => None,
+        _ => anyhow::bail!("--pinned-merkle-size and --pinned-merkle-root must be passed together"),
+    };
+    let mut heads = Vec::new();
     if let Some(path) = trust_file {
         let bytes = std::fs::read(path).with_context(|| format!("reading trust file {}", path.display()))?;
         let parsed: TrustFile = serde_json::from_slice(&bytes)
             .with_context(|| format!("parsing trust file {}", path.display()))?;
-        for head in parsed.pinned_merkle_heads {
-            match pins.get(&head.tree_size) {
-                Some(existing) if existing != &head.root_hash => {
-                    anyhow::bail!(
-                        "trust file {} defines conflicting pinned_merkle_heads at tree_size {}",
-                        path.display(),
-                        head.tree_size
-                    );
-                }
-                Some(_) => {}
-                None => {
-                    pins.insert(head.tree_size, head.root_hash);
-                }
-            }
-        }
+        heads.extend(parsed.pinned_merkle_heads);
     }
-    match (size, root) {
-        (Some(tree_size), Some(root_hash)) => match pins.get(&tree_size) {
-            Some(existing) if existing != &root_hash => {
-                anyhow::bail!("conflicting pinned Merkle head at tree_size {tree_size}");
-            }
-            Some(_) => {}
-            None => {
-                pins.insert(tree_size, root_hash);
-            }
-        },
-        (None, None) => {}
-        _ => anyhow::bail!("--pinned-merkle-size and --pinned-merkle-root must be passed together"),
+    if let Some(pin) = cli_pin {
+        heads.push(pin);
     }
-    Ok(pins.into_iter().next_back().map(|(tree_size, root_hash)| PinnedMerkleHead { tree_size, root_hash }))
+    ua_store::evidence_bundle::resolve_pinned_merkle_heads(&heads).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// Read the anchor commit for `ua evidence export --git-anchor-repo/--git-anchor-ref`:

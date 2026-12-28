@@ -91,21 +91,30 @@ fn main() -> ExitCode {
             return fail(&e);
         }
     }
-    let mut trust = match &trust_file {
+    let cli_merkle_pin = match (pinned_merkle_size, pinned_merkle_root) {
+        (Some(tree_size), Some(root_hash)) => Some(PinnedMerkleHead { tree_size, root_hash }),
+        (None, None) => None,
+        _ => return fail("--pinned-merkle-size and --pinned-merkle-root go together"),
+    };
+    let mut tf = match &trust_file {
         Some(p) => {
-            let parsed = std::fs::read(p)
-                .map_err(|e| format!("cannot read trust file: {e}"))
-                .and_then(|b| {
-                    ua_verify::canonical::parse_strict::<TrustFile>(&b)
-                        .map_err(|e| format!("invalid trust file: {e}"))
-                })
-                .and_then(Trust::from_file);
+            let parsed = std::fs::read(p).map_err(|e| format!("cannot read trust file: {e}")).and_then(|b| {
+                ua_verify::canonical::parse_strict::<TrustFile>(&b)
+                    .map_err(|e| format!("invalid trust file: {e}"))
+            });
             match parsed {
-                Ok(t) => t,
+                Ok(tf) => tf,
                 Err(e) => return fail(&e),
             }
         }
-        None => Trust::default(),
+        None => TrustFile::default(),
+    };
+    if let Some(pin) = cli_merkle_pin {
+        tf.pinned_merkle_heads.push(pin);
+    }
+    let mut trust = match Trust::from_file(tf) {
+        Ok(t) => t,
+        Err(e) => return fail(&e),
     };
     match (key_id, key) {
         (Some(key_id), Some(public_key)) => trust.anchor = Some(TrustKey { key_id, public_key }),
@@ -114,21 +123,6 @@ fn main() -> ExitCode {
     }
     trust.revoked_key_ids.extend(revoked);
     trust.git_anchor_keys.extend(git_keys);
-    match (pinned_merkle_size, pinned_merkle_root) {
-        (Some(tree_size), Some(root_hash)) => {
-            if let Some(existing) = &trust.pinned_merkle
-                && existing.tree_size == tree_size
-                && existing.root_hash != root_hash
-            {
-                return fail(&format!("conflicting pinned Merkle head at tree_size {tree_size}"));
-            }
-            if trust.pinned_merkle.as_ref().is_none_or(|existing| tree_size >= existing.tree_size) {
-                trust.pinned_merkle = Some(PinnedMerkleHead { tree_size, root_hash });
-            }
-        }
-        (None, None) => {}
-        _ => return fail("--pinned-merkle-size and --pinned-merkle-root go together"),
-    }
 
     if target.is_some() || receipt.is_some() {
         let (Some(target), Some(receipt)) = (target, receipt) else {

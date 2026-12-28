@@ -308,26 +308,8 @@ pub fn load_trust_file(path: &Path) -> UaResult<BundleVerifyTrust> {
         git_anchor_keys.push(trimmed);
     }
 
-    let mut merkle_pins: BTreeMap<u64, String> = BTreeMap::new();
-    for h in parsed.pinned_merkle_heads {
-        match merkle_pins.get(&h.tree_size) {
-            Some(existing) if existing != &h.root_hash => {
-                return Err(UaError::invalid(format!(
-                    "trust file {} defines conflicting pinned_merkle_heads at tree_size {}",
-                    path.display(),
-                    h.tree_size
-                )));
-            }
-            Some(_) => {}
-            None => {
-                merkle_pins.insert(h.tree_size, h.root_hash);
-            }
-        }
-    }
-    let pinned_merkle = merkle_pins
-        .into_iter()
-        .next_back()
-        .map(|(tree_size, root_hash)| ua_store::evidence::PinnedMerkleHead { tree_size, root_hash });
+    let pinned_merkle = ua_store::evidence_bundle::resolve_pinned_merkle_heads(&parsed.pinned_merkle_heads)
+        .map_err(|e| UaError::invalid(format!("trust file {}: {e}", path.display())))?;
 
     Ok(BundleVerifyTrust {
         trust_keys,

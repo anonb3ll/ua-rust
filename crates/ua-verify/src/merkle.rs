@@ -7,6 +7,7 @@
 //! - Internal node (`n > 1`): `SHA-256(0x01 || left || right)`, split at the
 //!   largest power of two strictly less than `n`.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -168,6 +169,129 @@ pub fn mth_from_hashes(leaf_hashes: &[[u8; 32]]) -> [u8; 32] {
             node_hash(&left, &right)
         }
     }
+}
+
+/// Precomputed RFC 6962 binary Merkle tree over a fixed slice of leaf hashes.
+///
+/// Built once in `O(n)` (`n - 1` internal hashes, `2n - 1` nodes) so any
+/// number of [`MerkleTree::inclusion_proof`] queries run in `O(log n)` without
+/// rehashing sibling subtrees.
+#[derive(Debug, Clone)]
+pub struct MerkleTree {
+    leaf_count: usize,
+    root_idx: Option<usize>,
+    nodes: Vec<MerkleNode>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MerkleNode {
+    hash: [u8; 32],
+    left: usize,
+    right: usize,
+}
+
+impl MerkleTree {
+    /// Build a reusable RFC 6962 tree from precomputed leaf hashes in `O(n)`.
+    pub fn from_leaf_hashes(leaf_hashes: &[[u8; 32]]) -> Self {
+        let n = leaf_hashes.len();
+        if n == 0 {
+            return Self { leaf_count: 0, root_idx: None, nodes: Vec::new() };
+        }
+        let mut nodes = Vec::with_capacity(2 * n - 1);
+        let root_idx = Self::build_node(leaf_hashes, &mut nodes);
+        Self { leaf_count: n, root_idx: Some(root_idx), nodes }
+    }
+
+    fn build_node(slice: &[[u8; 32]], nodes: &mut Vec<MerkleNode>) -> usize {
+        let n = slice.len();
+        debug_assert!(n >= 1);
+        if n == 1 {
+            let idx = nodes.len();
+            nodes.push(MerkleNode { hash: slice[0], left: usize::MAX, right: usize::MAX });
+            return idx;
+        }
+        let k = largest_power_of_two_less_than(n);
+        let left = Self::build_node(&slice[..k], nodes);
+        let right = Self::build_node(&slice[k..], nodes);
+        let hash = node_hash(&nodes[left].hash, &nodes[right].hash);
+        let idx = nodes.len();
+        nodes.push(MerkleNode { hash, left, right });
+        idx
+    }
+
+    /// Number of leaves committed by this tree.
+    pub fn len(&self) -> usize {
+        self.leaf_count
+    }
+
+    /// Whether this tree has zero leaves.
+    pub fn is_empty(&self) -> bool {
+        self.leaf_count == 0
+    }
+
+    /// RFC 6962 root hash `MTH(D[n])` (`SHA-256("")` for an empty tree).
+    pub fn root(&self) -> [u8; 32] {
+        self.root_idx.map_or(EMPTY_TREE_ROOT, |idx| self.nodes[idx].hash)
+    }
+
+    /// RFC 6962 §2.1.1 audit / inclusion proof `PATH(leaf_index, D[n])` in `O(log n)`.
+    pub fn inclusion_proof(&self, leaf_index: usize) -> Result<Vec<[u8; 32]>, MerkleError> {
+        let Some(root_idx) = self.root_idx else {
+            return Err(MerkleError::InclusionInvalid(format!(
+                "leaf_index {leaf_index} out of bounds for tree_size 0"
+            )));
+        };
+        if leaf_index >= self.leaf_count {
+            return Err(MerkleError::InclusionInvalid(format!(
+                "leaf_index {leaf_index} out of bounds for tree_size {}",
+                self.leaf_count
+            )));
+        }
+        let mut out = Vec::new();
+        self.collect_inclusion_proof(root_idx, leaf_index, self.leaf_count, &mut out);
+        Ok(out)
+    }
+
+    fn collect_inclusion_proof(&self, node_idx: usize, m: usize, n: usize, out: &mut Vec<[u8; 32]>) {
+        if n <= 1 {
+            return;
+        }
+        let node = self.nodes[node_idx];
+        let k = largest_power_of_two_less_than(n);
+        if m < k {
+            self.collect_inclusion_proof(node.left, m, k, out);
+            out.push(self.nodes[node.right].hash);
+        } else {
+            self.collect_inclusion_proof(node.right, m - k, n - k, out);
+            out.push(self.nodes[node.left].hash);
+        }
+    }
+}
+
+/// Merge verifier-pinned prior Merkle heads across all supplied sources (such
+/// as a trust file's `pinned_merkle_heads` and CLI `--pinned-merkle-*` flags).
+///
+/// Rejects conflicting roots at any `tree_size` (including older, smaller
+/// sizes) and returns the pin with the largest `tree_size`, if any.
+pub fn resolve_pinned_merkle_heads<'a>(
+    heads: impl IntoIterator<Item = &'a PinnedMerkleHead>,
+) -> Result<Option<PinnedMerkleHead>, String> {
+    let mut pins: BTreeMap<u64, &str> = BTreeMap::new();
+    for head in heads {
+        match pins.get(&head.tree_size) {
+            Some(existing) if *existing != head.root_hash.as_str() => {
+                return Err(format!("conflicting pinned_merkle_heads at tree_size {}", head.tree_size));
+            }
+            Some(_) => {}
+            None => {
+                pins.insert(head.tree_size, head.root_hash.as_str());
+            }
+        }
+    }
+    Ok(pins
+        .into_iter()
+        .next_back()
+        .map(|(tree_size, root_hash)| PinnedMerkleHead { tree_size, root_hash: root_hash.to_string() }))
 }
 
 /// RFC 6962 §2.1 Merkle Tree Hash `MTH(D[n])` over raw leaf byte slices.
@@ -571,7 +695,7 @@ pub fn verify_merkle_file_against_leaf_bytes(
         )?;
     }
 
-    let verified_consistency: Option<(u64, [u8; 32])> = if let Some(cp) = &file.consistency_proof {
+    if let Some(cp) = &file.consistency_proof {
         if cp.proof_hashes.len() > MAX_MERKLE_PROOF_LEN {
             return Err(MerkleError::ConsistencyInvalid(format!(
                 "consistency_proof length {} exceeds maximum {MAX_MERKLE_PROOF_LEN}",
@@ -598,10 +722,7 @@ pub fn verify_merkle_file_against_leaf_bytes(
             MerkleError::PinnedMerkleMismatch(msg) => MerkleError::ConsistencyInvalid(msg),
             other => other,
         })?;
-        Some((cp.first_tree_size, first_root))
-    } else {
-        None
-    };
+    }
 
     if let Some(pin) = pinned {
         if pin.tree_size > MAX_SAFE_TREE_SIZE {
@@ -632,17 +753,24 @@ pub fn verify_merkle_file_against_leaf_bytes(
                 ));
             }
         } else {
-            let Some((cp_first_size, cp_first_root)) = verified_consistency else {
+            // Recompute the prefix root over the first `pin.tree_size` exported
+            // leaves directly. Because `claimed_root` already matches every
+            // leaf hash in `leaf_hashes`, verifying `MTH(leaf_hashes[..pin]) == pinned_root`
+            // proves append-only consistency from the pinned head even when
+            // `ledger/merkle.json` carries no embedded `consistency_proof` (while
+            // any embedded `consistency_proof` was still verified above).
+            let pin_size = usize::try_from(pin.tree_size).map_err(|_| {
+                MerkleError::PinnedMerkleMismatch(format!(
+                    "pinned tree_size {} exceeds platform index range",
+                    pin.tree_size
+                ))
+            })?;
+            let prefix_root = mth_from_hashes(&leaf_hashes[..pin_size]);
+            if prefix_root != pinned_root {
                 return Err(MerkleError::PinnedMerkleMismatch(format!(
-                    "missing consistency_proof from pinned tree_size {} to {}",
-                    pin.tree_size, file.tree_size
-                )));
-            };
-            if cp_first_size != pin.tree_size || cp_first_root != pinned_root {
-                return Err(MerkleError::PinnedMerkleMismatch(format!(
-                    "consistency_proof anchors to ({cp_first_size}, {}) rather than pinned ({}, {})",
-                    hex::encode(cp_first_root),
+                    "prefix of {} leaves hashes to {}, disagrees with pinned root {}",
                     pin.tree_size,
+                    hex::encode(prefix_root),
                     pin.root_hash
                 )));
             }

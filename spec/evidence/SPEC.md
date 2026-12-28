@@ -928,12 +928,23 @@ refused on `v1`–`v3` with `merkle_requires_v4`):
   6. Out-of-band verifier-pinned prior Merkle head (`pinned_merkle_heads` in
      trust file or `--pinned-merkle-size` / `--pinned-merkle-root`):
      `shortened_merkle_tree` when `tree_size < pinned.tree_size`, or
-     `pinned_merkle_mismatch` when the root/consistency proof disagrees or when
-     a `v4` bundle omits `ledger/merkle.json` while a Merkle head is pinned.
+     `pinned_merkle_mismatch` when the root (for `tree_size == pinned.tree_size`)
+     or the recomputed RFC 6962 prefix root `MTH(D[0..pinned.tree_size])` (for
+     `0 < pinned.tree_size < tree_size`) disagrees with `pinned.root_hash`, or
+     when a `v4` bundle omits `ledger/merkle.json` while a Merkle head is
+     pinned. Because the verifier holds every exported leaf in
+     `ledger/events.jsonl`, verifying `MTH(D[0..pinned.tree_size]) ==
+     pinned.root_hash` proves append-only consistency against an older pin even
+     when `ledger/merkle.json` carries no embedded `consistency_proof` (while
+     any embedded `consistency_proof` is still validated per item 4). If a
+     Merkle pin is supplied when verifying a `v1`–`v3` bundle (which has no
+     `ledger/merkle.json`), the verifier keeps `"merkle_consistency"` in
+     `verdict.not_checked` and emits a warning instead of silently ignoring
+     the pin.
 - **Honest `not_checked`:** `"merkle_consistency"` is removed from
   `verdict.not_checked` ONLY when a verifier-pinned prior Merkle head was
-  supplied and verified. Without a pin, `"merkle_consistency"` stays in
-  `not_checked` even if `ledger/merkle.json` includes a self-reported
+  supplied and verified on a `v4` bundle. Without a pin, `"merkle_consistency"`
+  stays in `not_checked` even if `ledger/merkle.json` includes a self-reported
   `consistency_proof`. `"external_transparency_log"` and `"rfc3161_timestamp"`
   remain in `not_checked`.
 

@@ -1566,7 +1566,14 @@ What changes in `v4`:
    consistency proofs (`merkle_consistency_invalid`), metadata disagreements
    (`merkle_metadata_mismatch`), malformed files (`invalid_merkle_file`),
    mismatched or stripped pins (`pinned_merkle_mismatch`), and tree shrinkage
-   (`shortened_merkle_tree`).
+   (`shortened_merkle_tree`). When a `v4` bundle has grown past an older pin
+   (`0 < pinned.tree_size < tree_size`), the verifier recomputes the RFC 6962
+   prefix root `MTH(D[0..pinned.tree_size])` directly over the exported leaves
+   so honest re-exports verify without requiring an embedded
+   `consistency_proof` (while any embedded `consistency_proof` is still
+   verified). When a Merkle pin is supplied against a `v1`–`v3` bundle (which
+   does not support `ledger/merkle.json`), the verifier lists
+   `"merkle_consistency"` in `not_checked` and records a warning.
 5. **Unified verification:** Both `ua-verify` (`--extended` or core) and
    `ua evidence verify --bundle` verify `v4` bundles across all Core and
    Extended checks (Checks 1–12, Check 10b attested computations, Merkle

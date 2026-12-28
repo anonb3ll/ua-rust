@@ -934,9 +934,10 @@ fn assemble_bundle_files(
             )));
         }
         let leaf_hashes: Vec<[u8; 32]> = leaf_slices.iter().map(|leaf| merkle::leaf_hash(leaf)).collect();
-        let root_hash = hex::encode(merkle::mth_from_hashes(&leaf_hashes));
-        let tree_size = u64::try_from(leaf_hashes.len())
-            .map_err(|_| UaError::internal("merkle tree_size exceeds u64::MAX"))?;
+        let tree = merkle::MerkleTree::from_leaf_hashes(&leaf_hashes);
+        let root_hash = hex::encode(tree.root());
+        let tree_size =
+            u64::try_from(tree.len()).map_err(|_| UaError::internal("merkle tree_size exceeds u64::MAX"))?;
 
         let mut inclusion_proofs = Vec::new();
         for (idx, ev) in ledger_data.events.iter().enumerate() {
@@ -949,7 +950,8 @@ fn assemble_bundle_files(
                         | "agent.deliverable.released"
                 )
             {
-                let proof = merkle::inclusion_proof(idx, &leaf_hashes)
+                let proof = tree
+                    .inclusion_proof(idx)
                     .map_err(|e| UaError::internal(format!("building merkle inclusion proof: {e}")))?;
                 inclusion_proofs.push(MerkleInclusionProofEntry {
                     leaf_index: idx as u64,

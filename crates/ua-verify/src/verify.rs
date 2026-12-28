@@ -271,18 +271,7 @@ impl Trust {
                 }
             }
         }
-        let mut merkle_pins: BTreeMap<u64, String> = BTreeMap::new();
-        for m in &tf.pinned_merkle_heads {
-            match merkle_pins.get(&m.tree_size) {
-                Some(r) if r != &m.root_hash => {
-                    return Err(format!("conflicting pinned_merkle_heads at tree_size {}", m.tree_size));
-                }
-                Some(_) => {}
-                None => {
-                    merkle_pins.insert(m.tree_size, m.root_hash.clone());
-                }
-            }
-        }
+        let pinned_merkle = crate::merkle::resolve_pinned_merkle_heads(&tf.pinned_merkle_heads)?;
         Ok(Self {
             anchor: None,
             keys: tf.keys,
@@ -291,10 +280,7 @@ impl Trust {
             pinned_org: None,
             hub_cross_check: None,
             git_anchor_keys: tf.git_anchor_keys,
-            pinned_merkle: merkle_pins
-                .into_iter()
-                .next_back()
-                .map(|(tree_size, root_hash)| PinnedMerkleHead { tree_size, root_hash }),
+            pinned_merkle,
         })
     }
 
@@ -428,6 +414,8 @@ pub fn compute_not_checked_for_format(
     }
     if format == Some(BUNDLE_FORMAT_V4) {
         out.extend(V4_OPTIONAL_NOT_CHECKED.iter().map(|s| (*s).to_string()));
+    } else if trust.pinned_merkle.is_some() {
+        out.push("merkle_consistency".into());
     }
     out.extend(INHERENT_NOT_CHECKED.iter().map(|s| (*s).to_string()));
     out
@@ -1175,6 +1163,11 @@ impl Run<'_> {
         // Step 11b (v4): optional RFC 6962 Merkle checkpoint & pinned head verification.
         if is_v4 {
             self.check_merkle(&manifest, &files)?;
+        } else if self.trust.pinned_merkle.is_some() {
+            self.v.warnings.push(format!(
+                "pinned Merkle head was not checked because bundle format {:?} does not support ledger/merkle.json",
+                manifest.format
+            ));
         }
 
         // Step 12: the manifest window.

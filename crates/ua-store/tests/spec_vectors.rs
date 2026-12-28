@@ -23,7 +23,8 @@ fn trust(root: &Path, rel: Option<&str>) -> BundleVerifyTrust {
         .iter()
         .max_by_key(|p| p.seq)
         .map(|p| PinnedHubHead { seq: p.seq, hash: p.hash.clone() });
-    let pinned_merkle = tf.pinned_merkle_heads.into_iter().max_by_key(|m| m.tree_size);
+    let pinned_merkle =
+        ua_store::evidence_bundle::resolve_pinned_merkle_heads(&tf.pinned_merkle_heads).unwrap();
     BundleVerifyTrust {
         trust_keys: tf.keys,
         revoked_key_ids: tf.revoked_key_ids,

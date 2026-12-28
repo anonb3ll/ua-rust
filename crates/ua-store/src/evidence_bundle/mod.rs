@@ -50,7 +50,8 @@ pub use ua_verify::jcs::{
 };
 pub use ua_verify::merkle::{
     self, MERKLE_ALGORITHM_RFC6962_SHA256, MERKLE_FILE, MERKLE_FILE_FORMAT, MERKLE_LEAF_CANONICALIZATION_JCS,
-    MerkleConsistencyProofEntry, MerkleError, MerkleInclusionProofEntry, PinnedMerkleHead, UaV4MerkleFile,
+    MerkleConsistencyProofEntry, MerkleError, MerkleInclusionProofEntry, MerkleTree, PinnedMerkleHead,
+    UaV4MerkleFile, resolve_pinned_merkle_heads,
 };
 
 /// Check a `git_commit_ssh` anchor with the hub's [`StoreEgressPolicy`]

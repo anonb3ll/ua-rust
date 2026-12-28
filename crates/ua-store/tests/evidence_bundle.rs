@@ -15919,3 +15919,245 @@ fn v4_strict_file_digest_refusals_and_parity() {
         assert!(v.ok, "v3 must remain unchanged for {label} digest: {v:?}");
     }
 }
+
+/// Real-exporter end-to-end Merkle growth test (#3390 review item 1) and
+/// honest `v3` pinned-Merkle warning/not_checked check (item 2):
+/// export -> pin -> append events -> export again (without embedded
+/// `consistency_proof`) -> verify with old pin (exit 0, `merkle_consistency`
+/// dropped), then verify a forked/tampered history against the same pin
+/// (refused `pinned_merkle_mismatch`, exit 1).
+#[test]
+fn v4_merkle_real_exporter_growth_with_old_pin_and_v3_pin_warning() {
+    use ua_store::evidence_bundle::{BundleExportFormat, MERKLE_FILE, PinnedMerkleHead, UaV4MerkleFile};
+
+    let (_db_dir, db) = open_test_db();
+    let sk = SigningKey::from_bytes(&FIXTURE_KEY_SEED);
+    let (hub_cp1, _) = populate_sample_db(&db, &sk, FIXTURE_KEY_ID);
+    let pk = hex::encode(sk.verifying_key().to_bytes());
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+
+    // 1. Export v4 --merkle at checkpoint 1 and pin its (tree_size, root_hash).
+    let export1 = tempdir().unwrap();
+    let mut opts1 = export_opts(&hub_cp1);
+    opts1.format = BundleExportFormat::V4;
+    opts1.merkle = true;
+    db.read(|c| export_bundle(c, export1.path(), &opts1)).unwrap();
+    let mf1: UaV4MerkleFile =
+        serde_json::from_slice(&std::fs::read(export1.path().join(MERKLE_FILE)).unwrap()).unwrap();
+    assert!(mf1.consistency_proof.is_none());
+    let old_pin = PinnedMerkleHead { tree_size: mf1.tree_size, root_hash: mf1.root_hash.clone() };
+
+    // 2. Append new events to the hub ledger and sign checkpoint 2.
+    let (seq2, hash2): (i64, String) = db
+        .write(|tx| {
+            let _ = append_legacy_actor_row(
+                tx,
+                ua_core::DEFAULT_ORG,
+                "agent.task.created",
+                &json!({"task_id": 9901, "status": "open"}),
+                "builder-1",
+            );
+            let hash = append_legacy_actor_row(
+                tx,
+                ua_core::DEFAULT_ORG,
+                "agent.task.completed",
+                &json!({"task_id": 9901, "status": "done"}),
+                "builder-1",
+            );
+            let seq: i64 = tx.query_row("SELECT MAX(seq) FROM event_log", [], |r| r.get(0))?;
+            Ok((seq, hash))
+        })
+        .unwrap();
+    let hub_cp2 = "cp-hub-grown";
+    let cp2 = Checkpoint {
+        checkpoint_id: hub_cp2.into(),
+        class: CheckpointClass::Hub,
+        org_id: None,
+        seq: Some(seq2),
+        hash: Some(hash2),
+        window: None,
+        global_from_hash: None,
+        global_head_hash: None,
+        org_row_count: None,
+        org_chain_hash: None,
+        key_id: FIXTURE_KEY_ID.into(),
+        signed_at: "2026-11-29T12:35:00Z".into(),
+    };
+    db.write(|tx| {
+        let d = checkpoint_write(tx, &cp2, "2026-11-29T12:35:00Z")?;
+        let sig = sign_hex_digest(&sk, &d);
+        checkpoint_attach(tx, hub_cp2, &sig)?;
+        Ok(())
+    })
+    .unwrap();
+
+    // 3. Export v4 --merkle at checkpoint 2 (larger tree, no consistency_proof written),
+    //    sign DSSE, and verify against the older checkpoint-1 pin -> exit 0,
+    //    `merkle_consistency` dropped from `not_checked`.
+    let export2 = tempdir().unwrap();
+    let mut opts2 = export_opts(hub_cp2);
+    opts2.format = BundleExportFormat::V4;
+    opts2.merkle = true;
+    db.read(|c| export_bundle(c, export2.path(), &opts2)).unwrap();
+    sign_v4_bundle_dir(export2.path(), FIXTURE_KEY_SEED);
+    let mf2: UaV4MerkleFile =
+        serde_json::from_slice(&std::fs::read(export2.path().join(MERKLE_FILE)).unwrap()).unwrap();
+    assert!(mf2.tree_size > mf1.tree_size, "expected grown tree: {} > {}", mf2.tree_size, mf1.tree_size);
+    assert!(mf2.consistency_proof.is_none());
+
+    let mut pinned_trust = trust.clone();
+    pinned_trust.pinned_merkle = Some(old_pin.clone());
+    let v_grown = verify_bundle_dir(export2.path(), &pinned_trust).unwrap();
+    assert!(v_grown.ok, "honest grown v4 Merkle bundle must verify against old pin: {v_grown:?}");
+    assert!(
+        !v_grown.not_checked.iter().any(|s| s == "merkle_consistency"),
+        "merkle_consistency should be dropped once verified against old pin: {:?}",
+        v_grown.not_checked
+    );
+
+    // 4. Tamper an early row in a forked export of the same grown length (valid
+    //    chain/checkpoint/DSSE, rewritten history before `old_pin.tree_size`) ->
+    //    must be refused with `pinned_merkle_mismatch` (exit 1).
+    let (_fork_dir, fork_db) = open_test_db();
+    let (_fork_cp1, _) = populate_sample_db(&fork_db, &sk, FIXTURE_KEY_ID);
+    let (fork_seq2, fork_hash2): (i64, String) = fork_db
+        .write(|tx| {
+            // Rewrite row 1's payload and rebuild the entire ledger hash chain so
+            // all non-Merkle checks pass and only the Merkle pin catches the fork.
+            let mut stmt = tx.prepare(
+                "SELECT seq, ulid, channel, payload, originator, episode_id, causal_parent_id, \
+                 created_at, dedupe_key, org_id, hash_v FROM event_log ORDER BY seq ASC",
+            )?;
+            #[allow(clippy::type_complexity)]
+            let rows: Vec<(
+                i64,
+                String,
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                String,
+                Option<String>,
+                Option<String>,
+                i64,
+            )> = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            tx.execute("DROP TRIGGER IF EXISTS event_log_no_update", [])?;
+            let mut prev: String = GENESIS_HASH.to_string();
+            for (idx, (seq, ulid, ch, mut payload, orig, ep, cp, ts, dedupe, org_id, hv)) in
+                rows.into_iter().enumerate()
+            {
+                if idx == 0 {
+                    payload = json!({"task_id": 1, "status": "open", "rewritten": true}).to_string();
+                }
+                let entry_hash = ua_store::ledger::compute_entry_hash_for_version(
+                    hv,
+                    Some(prev.as_str()),
+                    &ulid,
+                    &ch,
+                    &payload,
+                    orig.as_deref(),
+                    ep.as_deref(),
+                    cp.as_deref(),
+                    &ts,
+                    dedupe.as_deref(),
+                    org_id.as_deref(),
+                )
+                .unwrap();
+                tx.execute(
+                    "UPDATE event_log SET payload = ?1, prev_hash = ?2, entry_hash = ?3 WHERE seq = ?4",
+                    rusqlite::params![payload, prev, entry_hash, seq],
+                )?;
+                prev = entry_hash;
+            }
+            let _ = append_legacy_actor_row(
+                tx,
+                ua_core::DEFAULT_ORG,
+                "agent.task.created",
+                &json!({"task_id": 9901, "status": "open"}),
+                "builder-1",
+            );
+            let hash = append_legacy_actor_row(
+                tx,
+                ua_core::DEFAULT_ORG,
+                "agent.task.completed",
+                &json!({"task_id": 9901, "status": "done"}),
+                "builder-1",
+            );
+            let seq: i64 = tx.query_row("SELECT MAX(seq) FROM event_log", [], |r| r.get(0))?;
+            Ok((seq, hash))
+        })
+        .unwrap();
+    let fork_cp_id = "cp-hub-forked";
+    let fork_cp = Checkpoint {
+        checkpoint_id: fork_cp_id.into(),
+        class: CheckpointClass::Hub,
+        org_id: None,
+        seq: Some(fork_seq2),
+        hash: Some(fork_hash2),
+        window: None,
+        global_from_hash: None,
+        global_head_hash: None,
+        org_row_count: None,
+        org_chain_hash: None,
+        key_id: FIXTURE_KEY_ID.into(),
+        signed_at: "2026-11-29T12:35:00Z".into(),
+    };
+    fork_db
+        .write(|tx| {
+            let d = checkpoint_write(tx, &fork_cp, "2026-11-29T12:35:00Z")?;
+            let sig = sign_hex_digest(&sk, &d);
+            checkpoint_attach(tx, fork_cp_id, &sig)?;
+            Ok(())
+        })
+        .unwrap();
+    let fork_export = tempdir().unwrap();
+    let mut fork_opts = export_opts(fork_cp_id);
+    fork_opts.format = BundleExportFormat::V4;
+    fork_opts.merkle = true;
+    fork_db.read(|c| export_bundle(c, fork_export.path(), &fork_opts)).unwrap();
+    sign_v4_bundle_dir(fork_export.path(), FIXTURE_KEY_SEED);
+
+    let v_forked = verify_bundle_dir(fork_export.path(), &pinned_trust).unwrap();
+    assert_eq!(
+        (v_forked.exit_code, v_forked.reason.as_deref()),
+        (1, Some("pinned_merkle_mismatch")),
+        "rewritten history before old pin must be refused: {v_forked:?}"
+    );
+
+    // 5. Verifying a v3 bundle with a pinned Merkle head keeps exit 0, lists
+    //    `merkle_consistency` in `not_checked`, and records an explicit warning.
+    let v3_dir = tempdir().unwrap();
+    db.read(|c| export_bundle(c, v3_dir.path(), &export_opts(&hub_cp1))).unwrap();
+    sign_bundle_offline(v3_dir.path(), &sk);
+    let v_v3_pinned = verify_bundle_dir(v3_dir.path(), &pinned_trust).unwrap();
+    assert!(v_v3_pinned.ok, "v3 bundle with shared trust-file pin must still verify: {v_v3_pinned:?}");
+    assert!(
+        v_v3_pinned.not_checked.iter().any(|s| s == "merkle_consistency"),
+        "v3 bundle with pin must list merkle_consistency in not_checked: {:?}",
+        v_v3_pinned.not_checked
+    );
+    assert!(
+        v_v3_pinned.warnings.iter().any(|w| w.contains("pinned Merkle head")),
+        "v3 bundle with pin must warn: {:?}",
+        v_v3_pinned.warnings
+    );
+}
