@@ -36,6 +36,12 @@ let computationListResp: () => [number, unknown];
 let computationGetResp: () => [number, unknown];
 let eventLogQueryResp: () => [number, unknown];
 let eventStreamResp: () => Response;
+let kgOntologyResp: () => [number, unknown];
+let kgReviewQueueResp: () => [number, unknown];
+let kgEntityGetResp: () => [number, unknown];
+let kgEntityTimelineResp: () => [number, unknown];
+let graphNeighborsResp: () => [number, unknown];
+let kgFactReviewResp: () => [number, unknown];
 
 beforeEach(() => {
   resetApprovalsCache();
@@ -62,6 +68,21 @@ beforeEach(() => {
   computationListResp = () => [200, { computations: [] }];
   computationGetResp = () => [404, { message: "unknown computation" }];
   eventLogQueryResp = () => [200, { events: [], seq_cursor: null }];
+  kgOntologyResp = () => [200, { classes: [], predicates: [] }];
+  kgReviewQueueResp = () => [
+    200,
+    { proposed_facts: [], proposed_merges: [], proposed_contradictions: [] },
+  ];
+  kgEntityGetResp = () => [
+    200,
+    {
+      entity: { id: "ent-1", external_id: "Service:ent-1", label: "Svc 1", class: "Service", visibility: "org" },
+      class_ancestry: ["Service"],
+    },
+  ];
+  kgEntityTimelineResp = () => [200, { truncated: false, timeline: [] }];
+  graphNeighborsResp = () => [200, { truncated: false, neighbors: [] }];
+  kgFactReviewResp = () => [200, { ok: true }];
   eventStreamResp = () =>
     new Response(
       new ReadableStream({
@@ -123,6 +144,33 @@ beforeEach(() => {
         const [status, body] = eventLogQueryResp();
         return Response.json(body, { status });
       }
+      if (tool === "kg_ontology_get") {
+        const [status, body] = kgOntologyResp();
+        return Response.json(body, { status });
+      }
+      if (tool === "kg_review_queue") {
+        const [status, body] = kgReviewQueueResp();
+        return Response.json(body, { status });
+      }
+      if (tool === "kg_entity_get") {
+        const [status, body] = kgEntityGetResp();
+        return Response.json(body, { status });
+      }
+      if (tool === "kg_entity_timeline") {
+        const [status, body] = kgEntityTimelineResp();
+        return Response.json(body, { status });
+      }
+      if (tool === "graph_neighbors") {
+        const [status, body] = graphNeighborsResp();
+        return Response.json(body, { status });
+      }
+      if (tool === "graph_node_get") {
+        return Response.json({ node: { id: args.node_id, kind: "entity", display_label: String(args.node_id ?? "") } });
+      }
+      if (tool === "kg_fact_review") {
+        const [status, body] = kgFactReviewResp();
+        return Response.json(body, { status });
+      }
       if (tool === "run_list") return Response.json({ runs: [], count: 0, truncated: false, next_cursor: null });
       if (tool === "run_get") {
         const [status, body] = runGetResp(String(args.run_id ?? ""));
@@ -180,7 +228,7 @@ function renderShell(initialPath: string) {
   return { client, router };
 }
 
-it("keeps nav parity with React links and leaves only Knowledge in CLASSIC", async () => {
+it("keeps nav parity with 100% React links and an empty CLASSIC list", async () => {
   renderShell("/ui/app/sign-ins");
   const nav = await screen.findByRole("navigation", { name: "Main" });
   expect(within(nav).getByRole("link", { name: "Approvals" }).getAttribute("href")).toBe("/ui/app/approvals");
@@ -195,7 +243,11 @@ it("keeps nav parity with React links and leaves only Knowledge in CLASSIC", asy
   expect(within(nav).getByRole("link", { name: "Memory" }).getAttribute("href")).toBe("/ui/app/memory");
   expect(within(nav).getByRole("link", { name: "Computations" }).getAttribute("href")).toBe("/ui/app/computations");
   expect(within(nav).getByRole("link", { name: "Activity" }).getAttribute("href")).toBe("/ui/app/activity");
-  expect(within(nav).getByRole("link", { name: "Knowledge" }).getAttribute("href")).toBe("/ui/kg");
+  expect(within(nav).getByRole("link", { name: "Knowledge" }).getAttribute("href")).toBe("/ui/app/kg");
+
+  // Every Main nav link points under /ui/app/ — zero classic links remain.
+  const allNavLinks = within(nav).getAllByRole("link");
+  expect(allNavLinks.every((a) => a.getAttribute("href")?.startsWith("/ui/app/"))).toBe(true);
 });
 
 it("renders a CSRF-protected POST /logout form when signed in with a cookie session", async () => {
@@ -668,4 +720,80 @@ it("clears cached pages on 401 from Memory, Computations Promise.allSettled, and
   fireEvent.click(within(screen.getByRole("navigation", { name: "Main" })).getByRole("link", { name: "Activity" }));
   expect(await within(screen.getByRole("main")).findByRole("heading", { name: "Signed out" })).toBeTruthy();
   expect(actApp.client.getQueryCache().getAll().map((q) => q.queryKey)).toEqual([["session"]]);
+});
+
+it("clears cached pages on 401 from Knowledge Graph Promise.allSettled queries and mutations (#3387)", async () => {
+  runGetResp = (id) => [
+    200,
+    {
+      run: {
+        run_id: id,
+        kind: "dispatch",
+        agent: "builder-1",
+        status: "running",
+        started_at: "2026-12-27T10:00:00Z",
+        summary: "cached-run-slice-7a",
+        links: { evidence: [] },
+      },
+    },
+  ];
+
+  // 1. /kg overview: kg_review_queue 401 rethrows out of Promise.allSettled and clears cached run.
+  kgReviewQueueResp = () => [401, { message: "sign in required" }];
+  const ovApp = renderShell("/ui/app/runs/run-kg-ov-401");
+  expect(await screen.findByText("cached-run-slice-7a")).toBeTruthy();
+  fireEvent.click(
+    within(screen.getByRole("navigation", { name: "Main" })).getByRole("link", { name: "Knowledge" }),
+  );
+  expect(await within(screen.getByRole("main")).findByRole("heading", { name: "Signed out" })).toBeTruthy();
+  expect(ovApp.client.getQueryCache().getAll().map((q) => q.queryKey)).toEqual([["session"]]);
+  expect(FakeEventSource.instances).toHaveLength(0);
+
+  // 2. /kg/entities/$id: graph_neighbors 401 rethrows out of Promise.allSettled and clears cache.
+  cleanup();
+  kgReviewQueueResp = () => [
+    200,
+    { proposed_facts: [], proposed_merges: [], proposed_contradictions: [] },
+  ];
+  graphNeighborsResp = () => [401, { message: "sign in required" }];
+  const entApp = renderShell("/ui/app/runs/run-kg-ent-401");
+  expect(await screen.findByText("cached-run-slice-7a")).toBeTruthy();
+  await act(async () => {
+    await entApp.router.navigate({ to: "/kg/entities/$id", params: { id: "ent-1" } });
+  });
+  expect(await within(screen.getByRole("main")).findByRole("heading", { name: "Signed out" })).toBeTruthy();
+  expect(entApp.client.getQueryCache().getAll().map((q) => q.queryKey)).toEqual([["session"]]);
+
+  // 3. /kg/review: kg_fact_review mutation 401 clears cache and shows Signed out.
+  cleanup();
+  graphNeighborsResp = () => [200, { truncated: false, neighbors: [] }];
+  kgReviewQueueResp = () => [
+    200,
+    {
+      proposed_facts: [
+        {
+          id: "fact-401",
+          kind: "entity_fact",
+          subject_id: "ent-1",
+          predicate: "owns",
+          object_id: "ent-2",
+          confidence: 0.9,
+          asserted_by: "builder-1",
+          sources: [],
+        },
+      ],
+      proposed_merges: [],
+      proposed_contradictions: [],
+    },
+  ];
+  kgFactReviewResp = () => [401, { message: "sign in required" }];
+  const revApp = renderShell("/ui/app/runs/run-kg-rev-401");
+  expect(await screen.findByText("cached-run-slice-7a")).toBeTruthy();
+  await act(async () => {
+    await revApp.router.navigate({ to: "/kg/review" });
+  });
+  const acceptBtn = await screen.findByRole("button", { name: "Accept" });
+  fireEvent.click(acceptBtn);
+  expect(await within(screen.getByRole("main")).findByRole("heading", { name: "Signed out" })).toBeTruthy();
+  expect(revApp.client.getQueryCache().getAll().map((q) => q.queryKey)).toEqual([["session"]]);
 });

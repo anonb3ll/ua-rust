@@ -189,13 +189,28 @@ UI prints JSON.
   `auth_revoked`), channel-prefix presets, and explicit click-only hash-chain
   verification via `event_log_verify` (classic `/ui/activity` remains
   available as fallback).
+- **Knowledge Graph** (`/ui/app/kg`, `/ui/app/kg/entities/{id}`,
+  `/ui/app/kg/review`, `/ui/app/kg/graph`): local and global search
+  (`kg_search`) with bounded episode evidence lookups, empty-query vocabulary
+  and review overview (`kg_ontology_get`, `kg_review_queue`) with independent
+  panel refusals, entity detail (`kg_entity_get`, `kg_entity_timeline`,
+  `graph_neighbors`) with `resolved_from` survivor banners and React
+  cross-links, governed review queue with explicit click-only
+  `kg_fact_review`, `kg_entity_merge`, and `kg_ontology_publish` actions
+  (per-call CSRF and `202` pending-approval banners linking to
+  `/ui/app/approvals/{id}`), bounded pure-React inline-SVG `kg_path` and
+  `k_hop` (`graph_traverse`) views capped at 36 nodes / 72 edges, verbatim
+  untrusted-data framing across all four screens, and 401 cache clearing out of
+  `Promise.allSettled` (classic `/ui/kg`, `/ui/kg/entities/{id}`,
+  `/ui/kg/review`, and `/ui/kg/graph` remain available as fallback).
 
-Every other page is still in the classic pages above (Knowledge at `/ui/kg`,
-plus classic `/ui/work`, `/ui/tasks/{id}`, `/ui/plans`, `/ui/plans/{id}`,
+Every Control Center navigation screen now has a React view under `/ui/app`;
+classic `/ui/work`, `/ui/tasks/{id}`, `/ui/plans`, `/ui/plans/{id}`,
 `/ui/delegations/{id}`, `/ui/agents`, `/ui/messages`, `/ui/runs`,
 `/ui/runs/{id}`, `/ui/routines`, `/ui/costs`, `/ui/memory`, `/ui/memory/{id}`,
-`/ui/computations`, `/ui/computations/{id}`, and `/ui/activity` remain
-available).
+`/ui/computations`, `/ui/computations/{id}`, `/ui/activity`, `/ui/kg`,
+`/ui/kg/entities/{id}`, `/ui/kg/review`, and `/ui/kg/graph` remain available
+as fallbacks until retired.
 
 The source is in [`web/`](../web): React, Vite, Tailwind, and TanStack Router,
 Query and Table. The build is committed in `crates/ua-server/static/app`, so
