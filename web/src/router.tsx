@@ -1,4 +1,4 @@
-import { QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
+import { MutationCache, QueryCache, QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   createRootRoute,
   createRoute,
@@ -9,8 +9,10 @@ import {
   type RouterHistory,
   useRouterState,
 } from "@tanstack/react-router";
+import { useEffect } from "react";
 import { AgentsPage } from "./AgentsPage";
 import { ApiError, fetchSession, type Session } from "./api";
+import { resetApprovalsCache } from "./approvals";
 import { ApprovalDetailPage } from "./ApprovalDetailPage";
 import { ApprovalsPage } from "./ApprovalsPage";
 import {
@@ -36,15 +38,42 @@ import { RunsPage } from "./RunsPage";
 import { parseWorkSearch, type WorkSearch } from "./tasks";
 import { WorkPage } from "./WorkPage";
 
-export const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      staleTime: 30_000,
-      // A refusal does not change on retry; a dropped connection might.
-      retry: (count, error) => !(error instanceof ApiError && error.status < 500) && count < 2,
+/**
+ * Drop all loaded data except the session entry and mark the tab signed out.
+ * Called once at the app cache boundary whenever any query or mutation gets 401.
+ */
+export function clearSignedOutCache(client: QueryClient): void {
+  resetApprovalsCache();
+  client.setQueryData(["session"], null);
+  void client.cancelQueries({ predicate: (query) => query.queryKey[0] !== "session" });
+  client.removeQueries({ predicate: (query) => query.queryKey[0] !== "session" });
+}
+
+export function createQueryClient(options?: { retry?: boolean }): QueryClient {
+  let client: QueryClient;
+  const onAuthError = (error: unknown) => {
+    if (error instanceof ApiError && error.status === 401) {
+      clearSignedOutCache(client);
+    }
+  };
+  client = new QueryClient({
+    queryCache: new QueryCache({ onError: onAuthError }),
+    mutationCache: new MutationCache({ onError: onAuthError }),
+    defaultOptions: {
+      queries: {
+        staleTime: 30_000,
+        // A refusal does not change on retry; a dropped connection might.
+        retry:
+          options?.retry === false
+            ? false
+            : (count, error) => !(error instanceof ApiError && error.status < 500) && count < 2,
+      },
     },
-  },
-});
+  });
+  return client;
+}
+
+export const queryClient = createQueryClient();
 
 /** Pages still served by the classic interface. */
 const CLASSIC = [
@@ -64,20 +93,41 @@ const LIVE_LABEL: Record<LiveState, string> = {
 function Shell() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const onWork = pathname === "/work" || pathname.startsWith("/work/");
-  const live = useLive(useQueryClient(), onWork);
+  const client = useQueryClient();
+  const live = useLive(client, onWork);
   const session = useQuery<Session | null>({
     queryKey: ["session"],
     queryFn: ({ signal }) => fetchSession(signal),
+    refetchOnWindowFocus: "always",
   });
   const next = encodeURIComponent(window.location.pathname + window.location.search);
-  const sessionSignedOut =
+  const sessionUnauthorized =
     session.data === null ||
     (session.error instanceof ApiError && session.error.status === 401) ||
-    session.data?.auth === "none" ||
-    session.data?.verified === false;
-  const signedOut = (onWork && live === "signed-out") || sessionSignedOut;
+    (onWork && live === "signed-out");
+  const sessionSignedOut =
+    sessionUnauthorized || session.data?.auth === "none" || session.data?.verified === false;
+  const signedOut = sessionSignedOut;
   const canSignOut =
     !signedOut && session.data?.auth === "cookie" && Boolean(session.data.csrf_token);
+
+  // Drop any remaining non-session entries once the signed-out state unmounts <Outlet />.
+  useEffect(() => {
+    if (!sessionUnauthorized) return;
+    resetApprovalsCache();
+    void client.cancelQueries({ predicate: (query) => query.queryKey[0] !== "session" });
+    client.removeQueries({ predicate: (query) => query.queryKey[0] !== "session" });
+  }, [client, sessionUnauthorized]);
+
+  // Refetch session on window focus as well as visibilitychange so side-by-side windows
+  // also drop loaded data promptly after sign-out in another window.
+  useEffect(() => {
+    const onFocus = () => {
+      void client.invalidateQueries({ queryKey: ["session"] });
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [client]);
   return (
     <div className="min-h-dvh md:grid md:grid-cols-[13rem_minmax(0,1fr)]">
       <a href="#main" className="sr-only focus:not-sr-only focus:absolute focus:z-20 focus:bg-raised focus:p-3">
@@ -172,7 +222,19 @@ function Shell() {
           )}
         </header>
         <main id="main" tabIndex={-1} className="p-5 outline-none">
-          <Outlet />
+          {sessionUnauthorized ? (
+            <section role="alert" className="panel max-w-lg">
+              <h1 className="m-0 text-lg font-semibold">Signed out</h1>
+              <p className="mt-2 text-sm text-muted">
+                Your session ended. Loaded data has been cleared from this tab.
+              </p>
+              <p className="mt-3 text-sm">
+                <a href={`/login?next=${next}`}>Sign in</a>
+              </p>
+            </section>
+          ) : (
+            <Outlet />
+          )}
         </main>
       </div>
     </div>
