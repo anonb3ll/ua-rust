@@ -366,6 +366,13 @@ it("renders detail metadata, attested result, verdicts, explicit Verify now with
   fireEvent.click(screen.getByRole("button", { name: "Verify now" }));
   const errAlert = await screen.findByRole("alert");
   expect(errAlert.textContent).toContain("profile denied computation_verify");
+
+  // Failed attestation verdict from computation_verify uses danger alert styling, not ok status.
+  verifyResp = [200, { status: "failed", mismatch_code: "hash_mismatch" }];
+  fireEvent.click(screen.getByRole("button", { name: "Verify now" }));
+  const failAlert = await screen.findByRole("alert");
+  expect(failAlert.textContent).toContain("Computation attestation failed; value withheld.");
+  expect(failAlert.className).toContain("text-danger");
 });
 
 it("renders Computation unavailable on detail 404/403 and withholds pending detail rows", async () => {
@@ -435,6 +442,9 @@ it("rethrows 401 out of Promise.allSettled to clear signed-out cache while keepi
   const first = renderComputations("/computations");
   first.client.setQueryData(["memory", "note", "keep-me"], { id: "keep-me" });
   expect(await screen.findByText("Attested")).toBeTruthy();
+  expect(
+    await screen.findByText(/Value could not be loaded \(profile denied computation_get\)\./),
+  ).toBeTruthy();
   expect(first.client.getQueryData(["memory", "note", "keep-me"])).toBeTruthy();
 
   // Second: 401 on computation_get inside Promise.allSettled must rethrow and clear cache!

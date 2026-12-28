@@ -66,7 +66,13 @@ export interface EventLogVerifyResult {
   reason: string;
 }
 
-export type ActivityStreamState = "connecting" | "live" | "reconnecting" | "offline" | "signed-out";
+export type ActivityStreamState =
+  | "connecting"
+  | "live"
+  | "reconnecting"
+  | "approval-required"
+  | "offline"
+  | "signed-out";
 
 interface RawEventRow {
   seq?: unknown;
@@ -332,35 +338,59 @@ export interface ConnectActivityStreamOptions {
   onGap: (gap: ActivityGapInfo) => void;
   onState: (state: ActivityStreamState) => void;
   onUnauthorized: () => void;
+  onApprovalPending?: (approvalId: number | null, message: string) => void;
   onError?: (status: number, message: string) => void;
   maxReconnects?: number;
   baseDelayMs?: number;
+  stableResetMs?: number;
 }
 
 const DEFAULT_MAX_RECONNECTS = 5;
 const DEFAULT_BASE_DELAY_MS = 1000;
 const MAX_BACKOFF_MS = 16_000;
+const DEFAULT_STABLE_RESET_MS = 30_000;
+
+function isEventStreamContentType(contentType: string | null): boolean {
+  if (!contentType) return false;
+  const mediaType = contentType.split(";")[0]?.trim().toLowerCase() ?? "";
+  return mediaType === "text/event-stream";
+}
 
 /**
  * Connect to `/api/events/stream` using `fetch()` + `ReadableStream`.
  * - Dispatches every dynamic channel event name (including `sdk.*`).
- * - Tracks `id:` and sends `Last-Event-ID` on bounded reconnects.
+ * - Sends `after_seq=0` when backfill succeeded with a null cursor so no events
+ *   are skipped on initial connect or reconnect before the first row arrives.
+ * - Tracks `id:` and sends `Last-Event-ID` on bounded reconnects, resetting the
+ *   reconnect counter once a connection stays open for `stableResetMs`.
  * - Reports `gap` events via `onGap`.
+ * - On HTTP `202`, stops permanently and reports the pending approval link.
+ * - Only reports `live` for a `text/event-stream` response.
  * - On HTTP `401` OR `event: auth_revoked`, immediately calls `onUnauthorized()`
  *   and stops permanently (never reconnects).
  */
 export function connectActivityStream(options: ConnectActivityStreamOptions): () => void {
   const maxReconnects = options.maxReconnects ?? DEFAULT_MAX_RECONNECTS;
   const baseDelayMs = options.baseDelayMs ?? DEFAULT_BASE_DELAY_MS;
+  const stableResetMs = options.stableResetMs ?? DEFAULT_STABLE_RESET_MS;
 
   let stopped = false;
   let attempts = 0;
   let lastEventId: string | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let stableTimer: ReturnType<typeof setTimeout> | undefined;
   let activeController: AbortController | null = null;
+
+  const clearStableTimer = () => {
+    if (stableTimer !== undefined) {
+      clearTimeout(stableTimer);
+      stableTimer = undefined;
+    }
+  };
 
   const stopPermanently = () => {
     stopped = true;
+    clearStableTimer();
     if (timer !== undefined) {
       clearTimeout(timer);
       timer = undefined;
@@ -372,6 +402,7 @@ export function connectActivityStream(options: ConnectActivityStreamOptions): ()
   };
 
   const scheduleReconnect = () => {
+    clearStableTimer();
     if (stopped) return;
     if (attempts >= maxReconnects) {
       stopped = true;
@@ -440,7 +471,7 @@ export function connectActivityStream(options: ConnectActivityStreamOptions): ()
     const resumeSeq =
       lastEventId !== null && /^\d+$/.test(lastEventId)
         ? Number(lastEventId)
-        : options.initialAfterSeq;
+        : (options.initialAfterSeq ?? 0);
     const url = buildActivityStreamUrl(options.channelPrefix, resumeSeq);
     const headers: Record<string, string> = { accept: "text/event-stream" };
     if (lastEventId !== null) {
@@ -455,6 +486,25 @@ export function connectActivityStream(options: ConnectActivityStreamOptions): ()
         stopPermanently();
         options.onUnauthorized();
         options.onState("signed-out");
+        return;
+      }
+
+      if (resp.status === 202) {
+        let approvalId: number | null = null;
+        let message = "Live stream requires human approval.";
+        try {
+          const body = (await resp.json()) as Record<string, unknown>;
+          if (typeof body.approval_id === "number" && Number.isFinite(body.approval_id)) {
+            approvalId = Math.trunc(body.approval_id);
+          }
+          if (typeof body.message === "string" && body.message) message = body.message;
+          else if (typeof body.error === "string" && body.error) message = body.error;
+        } catch {
+          // Keep default pending approval copy.
+        }
+        stopPermanently();
+        options.onApprovalPending?.(approvalId, message);
+        options.onState("approval-required");
         return;
       }
 
@@ -473,17 +523,17 @@ export function connectActivityStream(options: ConnectActivityStreamOptions): ()
         return;
       }
 
-      if (!resp.ok) {
+      if (!resp.ok || !isEventStreamContentType(resp.headers.get("content-type")) || !resp.body) {
         scheduleReconnect();
         return;
       }
 
       options.onState("live");
-
-      if (!resp.body) {
-        scheduleReconnect();
-        return;
-      }
+      clearStableTimer();
+      stableTimer = setTimeout(() => {
+        attempts = 0;
+        stableTimer = undefined;
+      }, stableResetMs);
 
       const reader = resp.body.getReader();
       const decoder = new TextDecoder("utf-8");

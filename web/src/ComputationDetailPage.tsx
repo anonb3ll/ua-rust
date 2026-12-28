@@ -35,11 +35,11 @@ export function ComputationDetailPage({ id }: { id: string }) {
       setActionError(null);
     },
     onSuccess: (res) => {
-      setNotice(
-        res.status === "verified"
-          ? "Computation attested: verdict verified."
-          : "Computation attestation failed; value withheld.",
-      );
+      if (res.status === "verified") {
+        setNotice("Computation attested: verdict verified.");
+      } else {
+        setActionError("Computation attestation failed; value withheld.");
+      }
       void queryClient.invalidateQueries({ queryKey: computationKeys.all });
       void queryClient.invalidateQueries({ queryKey: approvalKeys.attestation() });
     },

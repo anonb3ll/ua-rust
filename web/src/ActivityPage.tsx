@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { type FormEvent, useEffect, useMemo, useState } from "react";
 import {
   ACTIVITY_CHANNEL_PRESETS,
@@ -19,6 +20,7 @@ const STREAM_LABEL: Record<ActivityStreamState, string> = {
   connecting: "Connecting…",
   live: "Live",
   reconnecting: "Reconnecting…",
+  "approval-required": "Approval required",
   offline: "Not live. Refresh to reconnect.",
   "signed-out": "Signed out",
 };
@@ -38,6 +40,10 @@ export function ActivityPage({
   const [gaps, setGaps] = useState<ActivityGapInfo[]>([]);
   const [streamState, setStreamState] = useState<ActivityStreamState>("connecting");
   const [streamError, setStreamError] = useState<string | null>(null);
+  const [parkedApproval, setParkedApproval] = useState<{
+    id: number | null;
+    message: string;
+  } | null>(null);
   const [streamEpoch, setStreamEpoch] = useState(0);
 
   useEffect(() => {
@@ -45,6 +51,7 @@ export function ActivityPage({
     setLiveRows([]);
     setGaps([]);
     setStreamError(null);
+    setParkedApproval(null);
   }, [activePrefix]);
 
   const backfill = useQuery({
@@ -62,6 +69,7 @@ export function ActivityPage({
   useEffect(() => {
     if (!backfillReady) return;
     setStreamError(null);
+    setParkedApproval(null);
     return connectActivityStream({
       channelPrefix: search.channel_prefix,
       initialAfterSeq: initialSeqCursor,
@@ -78,8 +86,10 @@ export function ActivityPage({
       onUnauthorized: () => {
         setLiveRows([]);
         setGaps([]);
+        setParkedApproval(null);
         clearSignedOutCache(queryClient);
       },
+      onApprovalPending: (id, message) => setParkedApproval({ id, message }),
       onError: (_status, message) => setStreamError(message),
     });
   }, [backfillReady, initialSeqCursor, queryClient, search.channel_prefix, streamEpoch]);
@@ -111,6 +121,7 @@ export function ActivityPage({
     setLiveRows([]);
     setGaps([]);
     setStreamError(null);
+    setParkedApproval(null);
     setStreamEpoch((n) => n + 1);
     void backfill.refetch();
   }
@@ -230,6 +241,29 @@ export function ActivityPage({
         <p className="mt-1 text-sm text-muted">
           New events appear at the top as they are committed.
         </p>
+
+        {parkedApproval && (
+          <section
+            role="status"
+            aria-label="Approval required"
+            className="my-3 rounded-lg border border-warn bg-raised p-3 text-sm"
+          >
+            <p className="font-semibold text-warn">Approval required</p>
+            <p className="mt-1 text-fg">
+              {parkedApproval.id !== null ? (
+                <>
+                  Live stream admission was parked for human approval: approval #
+                  {parkedApproval.id} is pending.{" "}
+                  <Link to="/approvals/$id" params={{ id: String(parkedApproval.id) }}>
+                    Open approval #{parkedApproval.id}
+                  </Link>
+                </>
+              ) : (
+                parkedApproval.message
+              )}
+            </p>
+          </section>
+        )}
 
         {streamError && (
           <p role="alert" className="my-3 text-sm text-danger">

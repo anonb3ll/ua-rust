@@ -156,8 +156,13 @@ function renderActivity(initialPath = "/activity") {
       );
     },
   });
+  const approvalRoute = createRoute({
+    getParentRoute: () => root,
+    path: "/approvals/$id",
+    component: () => <div>Approval detail</div>,
+  });
   const router = createRouter({
-    routeTree: root.addChildren([route]),
+    routeTree: root.addChildren([route, approvalRoute]),
     history: createMemoryHistory({ initialEntries: [initialPath] }),
   });
   render(
@@ -303,7 +308,10 @@ it("tracks Last-Event-ID across bounded reconnects", async () => {
     callCount += 1;
     const sse = new ControllableSseStream();
     activeStreams.push(sse);
-    return new Response(sse.body, { status: 200 });
+    return new Response(sse.body, {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
   };
 
   const events: number[] = [];
@@ -371,4 +379,119 @@ it("runs event_log_verify only on explicit click and handles ok, broken chain, a
   const denied = await screen.findByText(/Ledger check unavailable: profile denied event_log_verify/);
   expect(denied.getAttribute("role")).toBe("alert");
   expect(document.getElementById("ev-11")).not.toBeNull();
+});
+
+it("sends after_seq=0 after empty backfill, survives disconnect before first row, and delivers the first matching event", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  backfillResp = () => [200, { events: [], seq_cursor: null }];
+
+  renderActivity("/activity?channel_prefix=agent.memory.");
+
+  // Initial stream after empty backfill must send after_seq=0.
+  await waitFor(() => expect(streamReqs.length).toBe(1));
+  expect(streamReqs[0]!.url).toBe("/api/events/stream?after_seq=0&channel_prefix=agent.memory.");
+
+  // Disconnect before any event arrives; reconnect must ALSO send after_seq=0.
+  await act(async () => {
+    activeStreams[0]!.close();
+    await vi.advanceTimersByTimeAsync(1100);
+  });
+  await waitFor(() => expect(streamReqs.length).toBe(2));
+  expect(streamReqs[1]!.url).toBe("/api/events/stream?after_seq=0&channel_prefix=agent.memory.");
+
+  // First matching event committed during the disconnect is replayed and rendered.
+  await act(async () => {
+    activeStreams[1]!.push(
+      `event: agent.memory.saved\nid: 42\ndata: ${JSON.stringify({
+        seq: 42,
+        channel: "agent.memory.saved",
+        originator: "builder-1",
+        created_at: "2026-12-27T11:00:00Z",
+        payload: { note_id: "n-42" },
+      })}\n\n`,
+    );
+  });
+  await waitFor(() => expect(document.getElementById("ev-42")).not.toBeNull());
+  expect(document.getElementById("ev-42")!.textContent).toContain("agent.memory.saved");
+});
+
+it("stops on HTTP 202 stream admission, shows approval link, and only reports live for text/event-stream", async () => {
+  // 1. HTTP 202 parks stream admission: must stop permanently, never show Live, and link to approval.
+  streamHandler = () =>
+    Response.json({ approval_id: 777, status: "pending", message: "approval needed" }, { status: 202 });
+
+  renderActivity("/activity");
+  const banner = await screen.findByRole("status", { name: "Approval required" });
+  expect(banner.textContent).toContain("approval #777 is pending");
+  expect(screen.getByRole("link", { name: "Open approval #777" }).getAttribute("href")).toBe(
+    "/approvals/777",
+  );
+  expect(screen.queryByText("Live")).toBeNull();
+  expect(streamReqs).toHaveLength(1);
+
+  // 2. Non-SSE 200 response (e.g. text/plain or application/json) must never report "live".
+  cleanup();
+  vi.useFakeTimers();
+  streamReqs = [];
+  const states: string[] = [];
+  streamHandler = () =>
+    new Response("not an event stream", {
+      status: 200,
+      headers: { "content-type": "text/plain" },
+    });
+  const stop = connectActivityStream({
+    initialAfterSeq: 1,
+    onEvent: () => {},
+    onGap: () => {},
+    onState: (s) => states.push(s),
+    onUnauthorized: () => {},
+    maxReconnects: 1,
+    baseDelayMs: 50,
+  });
+  await vi.advanceTimersByTimeAsync(200);
+  expect(states).not.toContain("live");
+  expect(states.at(-1)).toBe("offline");
+  stop();
+});
+
+it("resets reconnect counter after a quiet connection stays open for stableResetMs", async () => {
+  vi.useFakeTimers();
+  let callCount = 0;
+  streamHandler = () => {
+    callCount += 1;
+    const sse = new ControllableSseStream();
+    activeStreams.push(sse);
+    return new Response(sse.body, {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  };
+
+  const states: string[] = [];
+  const stop = connectActivityStream({
+    initialAfterSeq: 10,
+    onEvent: () => {},
+    onGap: () => {},
+    onState: (s) => states.push(s),
+    onUnauthorized: () => {},
+    maxReconnects: 1,
+    baseDelayMs: 50,
+    stableResetMs: 500,
+  });
+
+  // 1st connection drops quickly (uses attempt 1 of 1).
+  await vi.waitFor(() => expect(callCount).toBe(1));
+  activeStreams[0]!.close();
+  await vi.advanceTimersByTimeAsync(60);
+  await vi.waitFor(() => expect(callCount).toBe(2));
+
+  // 2nd connection stays open quietly past stableResetMs -> attempts resets to 0.
+  await vi.advanceTimersByTimeAsync(600);
+  activeStreams[1]!.close();
+  await vi.advanceTimersByTimeAsync(60);
+
+  // 3rd connection still opens instead of getting stuck in offline!
+  await vi.waitFor(() => expect(callCount).toBe(3));
+  expect(states.at(-1)).toBe("live");
+  stop();
 });

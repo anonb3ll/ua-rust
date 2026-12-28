@@ -34,6 +34,8 @@ export interface ComputationCard {
   mismatch_code: string;
   /** Populated ONLY when `status` is `"verified"` or `"stale"`. */
   headline_value: string;
+  /** Set when `computation_get` failed to load the attested value for a `verified`/`stale` card. */
+  value_load_error?: string;
   point_in_time: string;
   scope_mode: string;
 }
@@ -281,6 +283,7 @@ export function computationListQuery(metric?: string) {
         let staleAfter = asText(item.stale_after);
         let warning = asText(item.warning);
         let headlineValue = "";
+        let valueLoadError: string | undefined;
 
         const detailRes = detailByIndex.get(idx);
         if (detailRes && detailRes.status === "fulfilled") {
@@ -303,6 +306,9 @@ export function computationListQuery(metric?: string) {
             if (dv) verdictId = dv;
             headlineValue = "";
           }
+        } else if (detailRes && detailRes.status === "rejected") {
+          const reason = detailRes.reason;
+          valueLoadError = reason instanceof Error && reason.message ? reason.message : "request failed";
         }
 
         return {
@@ -318,6 +324,7 @@ export function computationListQuery(metric?: string) {
           verdict_id: verdictId,
           mismatch_code: mismatchCode,
           headline_value: headlineValue,
+          ...(valueLoadError ? { value_load_error: valueLoadError } : {}),
           point_in_time: asText(item.point_in_time),
           scope_mode: asText(item.scope_mode),
         };

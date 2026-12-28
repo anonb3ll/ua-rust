@@ -74,11 +74,11 @@ export function ComputationsPage({
       setBusyId(computationId);
     },
     onSuccess: (res) => {
-      setNotice(
-        res.status === "verified"
-          ? "Computation attested: verdict verified."
-          : "Computation attestation failed; value withheld.",
-      );
+      if (res.status === "verified") {
+        setNotice("Computation attested: verdict verified.");
+      } else {
+        setActionError("Computation attestation failed; value withheld.");
+      }
       void queryClient.invalidateQueries({ queryKey: computationKeys.all });
       void queryClient.invalidateQueries({ queryKey: approvalKeys.attestation() });
     },
@@ -244,11 +244,15 @@ function ComputationCardItem({
               </span>
             )}
           </p>
-          {c.headline_value !== "" && (
+          {c.headline_value !== "" ? (
             <p className="text-lg font-semibold">
               <strong>{c.headline_value}</strong>
             </p>
-          )}
+          ) : c.value_load_error ? (
+            <p className="text-xs text-muted">
+              Value could not be loaded ({c.value_load_error}).
+            </p>
+          ) : null}
         </>
       ) : c.status === "stale" ? (
         <>
@@ -270,12 +274,16 @@ function ComputationCardItem({
             )}
           </p>
           {c.warning && <p className="text-xs text-muted">{c.warning}</p>}
-          {c.headline_value !== "" && (
+          {c.headline_value !== "" ? (
             <p className="opacity-70">
               <strong className="text-lg">{c.headline_value}</strong>{" "}
               <span className="text-xs text-muted">(stale — re-verify before acting)</span>
             </p>
-          )}
+          ) : c.value_load_error ? (
+            <p className="text-xs text-muted">
+              Value could not be loaded ({c.value_load_error}).
+            </p>
+          ) : null}
           <div>
             <button type="button" className="btn" disabled={disabled} onClick={onVerify}>
               {busy ? "Verifying…" : "Verify now"}
