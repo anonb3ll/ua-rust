@@ -15664,8 +15664,8 @@ fn v4_merkle_export_sign_verify_and_all_refusal_sites() {
 
     // With same-size pinned Merkle head -> exit 0, `merkle_consistency` DROPPED from `not_checked`.
     let mut same_pin_trust = trust.clone();
-    same_pin_trust.pinned_merkle =
-        Some(PinnedMerkleHead { tree_size: mf.tree_size, root_hash: mf.root_hash.clone() });
+    same_pin_trust.pinned_merkle_heads =
+        vec![PinnedMerkleHead { tree_size: mf.tree_size, root_hash: mf.root_hash.clone() }];
     let v_same_pin = verify_bundle_dir(hub_merkle.path(), &same_pin_trust).unwrap();
     assert!(v_same_pin.ok, "{v_same_pin:?}");
     assert!(!v_same_pin.not_checked.iter().any(|s| s == "merkle_consistency"));
@@ -15816,15 +15816,15 @@ fn v4_merkle_export_sign_verify_and_all_refusal_sites() {
     }
     {
         let mut bad_pin = trust.clone();
-        bad_pin.pinned_merkle =
-            Some(PinnedMerkleHead { tree_size: mf.tree_size, root_hash: "dd".repeat(32) });
+        bad_pin.pinned_merkle_heads =
+            vec![PinnedMerkleHead { tree_size: mf.tree_size, root_hash: "dd".repeat(32) }];
         let v = verify_bundle_dir(hub_merkle.path(), &bad_pin).unwrap();
         assert_eq!((v.exit_code, v.reason.as_deref()), (1, Some("pinned_merkle_mismatch")), "{v:?}");
     }
     {
         let mut short_pin = trust.clone();
-        short_pin.pinned_merkle =
-            Some(PinnedMerkleHead { tree_size: mf.tree_size + 1, root_hash: mf.root_hash.clone() });
+        short_pin.pinned_merkle_heads =
+            vec![PinnedMerkleHead { tree_size: mf.tree_size + 1, root_hash: mf.root_hash.clone() }];
         let v = verify_bundle_dir(hub_merkle.path(), &short_pin).unwrap();
         assert_eq!((v.exit_code, v.reason.as_deref()), (1, Some("shortened_merkle_tree")), "{v:?}");
     }
@@ -16007,13 +16007,33 @@ fn v4_merkle_real_exporter_growth_with_old_pin_and_v3_pin_warning() {
     assert!(mf2.consistency_proof.is_none());
 
     let mut pinned_trust = trust.clone();
-    pinned_trust.pinned_merkle = Some(old_pin.clone());
+    pinned_trust.pinned_merkle_heads = vec![old_pin.clone()];
     let v_grown = verify_bundle_dir(export2.path(), &pinned_trust).unwrap();
     assert!(v_grown.ok, "honest grown v4 Merkle bundle must verify against old pin: {v_grown:?}");
     assert!(
         !v_grown.not_checked.iter().any(|s| s == "merkle_consistency"),
         "merkle_consistency should be dropped once verified against old pin: {:?}",
         v_grown.not_checked
+    );
+
+    // 3b. Multi-pin verification (#3411): supplying both checkpoint-1 and
+    //     checkpoint-2 pins verifies cleanly, and a forged older pin is still
+    //     refused even when the newer pin matches the bundle head exactly.
+    let new_pin = PinnedMerkleHead { tree_size: mf2.tree_size, root_hash: mf2.root_hash.clone() };
+    let mut multi_ok_trust = trust.clone();
+    multi_ok_trust.pinned_merkle_heads = vec![old_pin.clone(), new_pin.clone()];
+    let v_multi_ok = verify_bundle_dir(export2.path(), &multi_ok_trust).unwrap();
+    assert!(v_multi_ok.ok, "both honest pins must verify: {v_multi_ok:?}");
+    assert!(!v_multi_ok.not_checked.iter().any(|s| s == "merkle_consistency"));
+
+    let mut multi_bad_old_trust = trust.clone();
+    multi_bad_old_trust.pinned_merkle_heads =
+        vec![PinnedMerkleHead { tree_size: old_pin.tree_size, root_hash: "ee".repeat(32) }, new_pin];
+    let v_multi_bad_old = verify_bundle_dir(export2.path(), &multi_bad_old_trust).unwrap();
+    assert_eq!(
+        (v_multi_bad_old.exit_code, v_multi_bad_old.reason.as_deref()),
+        (1, Some("pinned_merkle_mismatch")),
+        "older mismatched pin must be caught even when larger pin matches: {v_multi_bad_old:?}"
     );
 
     // 4. Tamper an early row in a forked export of the same grown length (valid

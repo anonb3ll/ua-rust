@@ -411,19 +411,23 @@ fn merkle_file_verification_accepts_valid_and_refuses_all_tamper_modes() {
     let valid = sample_valid_merkle_file(&leaves, 3);
 
     // Valid without pin.
-    verify_merkle_file_against_leaf_bytes(&valid, &leaves, None).unwrap();
+    verify_merkle_file_against_leaf_bytes(&valid, &leaves, &[]).unwrap();
 
     // Valid with matching prior pin (size 3).
     let pin_3 = PinnedMerkleHead { tree_size: 3, root_hash: hex::encode(mth_from_hashes(&hashes[..3])) };
-    verify_merkle_file_against_leaf_bytes(&valid, &leaves, Some(&pin_3)).unwrap();
+    verify_merkle_file_against_leaf_bytes(&valid, &leaves, std::slice::from_ref(&pin_3)).unwrap();
 
     // Valid with matching same-size pin (size 7).
     let pin_7 = PinnedMerkleHead { tree_size: 7, root_hash: hex::encode(mth_from_hashes(&hashes)) };
-    verify_merkle_file_against_leaf_bytes(&valid, &leaves, Some(&pin_7)).unwrap();
+    verify_merkle_file_against_leaf_bytes(&valid, &leaves, std::slice::from_ref(&pin_7)).unwrap();
 
     // Valid with empty-tree pin (size 0).
     let pin_0 = PinnedMerkleHead { tree_size: 0, root_hash: EMPTY_TREE_ROOT_HEX.to_string() };
-    verify_merkle_file_against_leaf_bytes(&valid, &leaves, Some(&pin_0)).unwrap();
+    verify_merkle_file_against_leaf_bytes(&valid, &leaves, std::slice::from_ref(&pin_0)).unwrap();
+
+    // Valid with multiple matching pins across sizes (0, 3, 7).
+    verify_merkle_file_against_leaf_bytes(&valid, &leaves, &[pin_0.clone(), pin_3.clone(), pin_7.clone()])
+        .unwrap();
 
     // Unknown JSON field rejected by #[serde(deny_unknown_fields)].
     let mut val = serde_json::to_value(&valid).unwrap();
@@ -434,28 +438,28 @@ fn merkle_file_verification_accepts_valid_and_refuses_all_tamper_modes() {
     let mut bad_fmt = valid.clone();
     bad_fmt.format = "ua.evidence.merkle.v99".into();
     assert_eq!(
-        verify_merkle_file_against_leaf_bytes(&bad_fmt, &leaves, None).unwrap_err().code(),
+        verify_merkle_file_against_leaf_bytes(&bad_fmt, &leaves, &[]).unwrap_err().code(),
         "merkle_metadata_mismatch"
     );
 
     let mut bad_alg = valid.clone();
     bad_alg.algorithm = "sha512".into();
     assert_eq!(
-        verify_merkle_file_against_leaf_bytes(&bad_alg, &leaves, None).unwrap_err().code(),
+        verify_merkle_file_against_leaf_bytes(&bad_alg, &leaves, &[]).unwrap_err().code(),
         "merkle_metadata_mismatch"
     );
 
     let mut bad_canon = valid.clone();
     bad_canon.leaf_canonicalization = "legacy".into();
     assert_eq!(
-        verify_merkle_file_against_leaf_bytes(&bad_canon, &leaves, None).unwrap_err().code(),
+        verify_merkle_file_against_leaf_bytes(&bad_canon, &leaves, &[]).unwrap_err().code(),
         "merkle_metadata_mismatch"
     );
 
     let mut bad_epoch = valid.clone();
     bad_epoch.epoch_id = Some("   ".into());
     assert_eq!(
-        verify_merkle_file_against_leaf_bytes(&bad_epoch, &leaves, None).unwrap_err().code(),
+        verify_merkle_file_against_leaf_bytes(&bad_epoch, &leaves, &[]).unwrap_err().code(),
         "merkle_metadata_mismatch"
     );
 
@@ -463,28 +467,28 @@ fn merkle_file_verification_accepts_valid_and_refuses_all_tamper_modes() {
     let mut bad_size = valid.clone();
     bad_size.tree_size = 6;
     assert_eq!(
-        verify_merkle_file_against_leaf_bytes(&bad_size, &leaves, None).unwrap_err().code(),
+        verify_merkle_file_against_leaf_bytes(&bad_size, &leaves, &[]).unwrap_err().code(),
         "merkle_root_mismatch"
     );
 
     let mut bad_root = valid.clone();
     bad_root.root_hash = EMPTY_TREE_ROOT_HEX.to_string();
     assert_eq!(
-        verify_merkle_file_against_leaf_bytes(&bad_root, &leaves, None).unwrap_err().code(),
+        verify_merkle_file_against_leaf_bytes(&bad_root, &leaves, &[]).unwrap_err().code(),
         "merkle_root_mismatch"
     );
 
     let mut bad_root_hex = valid.clone();
     bad_root_hex.root_hash = valid.root_hash.to_uppercase();
     assert_eq!(
-        verify_merkle_file_against_leaf_bytes(&bad_root_hex, &leaves, None).unwrap_err().code(),
+        verify_merkle_file_against_leaf_bytes(&bad_root_hex, &leaves, &[]).unwrap_err().code(),
         "merkle_root_mismatch"
     );
 
     let mut mutated_leaves = leaves.clone();
     mutated_leaves[2] = b"C";
     assert_eq!(
-        verify_merkle_file_against_leaf_bytes(&valid, &mutated_leaves, None).unwrap_err().code(),
+        verify_merkle_file_against_leaf_bytes(&valid, &mutated_leaves, &[]).unwrap_err().code(),
         "merkle_root_mismatch"
     );
 
@@ -492,21 +496,21 @@ fn merkle_file_verification_accepts_valid_and_refuses_all_tamper_modes() {
     let mut bad_inc_hex = valid.clone();
     bad_inc_hex.inclusion_proofs[0].proof_hashes[0] = "not-hex".into();
     assert_eq!(
-        verify_merkle_file_against_leaf_bytes(&bad_inc_hex, &leaves, None).unwrap_err().code(),
+        verify_merkle_file_against_leaf_bytes(&bad_inc_hex, &leaves, &[]).unwrap_err().code(),
         "merkle_inclusion_invalid"
     );
 
     let mut bad_inc_leaf = valid.clone();
     bad_inc_leaf.inclusion_proofs[0].leaf_hash = hex::encode(hashes[0]);
     assert_eq!(
-        verify_merkle_file_against_leaf_bytes(&bad_inc_leaf, &leaves, None).unwrap_err().code(),
+        verify_merkle_file_against_leaf_bytes(&bad_inc_leaf, &leaves, &[]).unwrap_err().code(),
         "merkle_inclusion_invalid"
     );
 
     let mut bad_inc_idx = valid.clone();
     bad_inc_idx.inclusion_proofs[0].leaf_index = 99;
     assert_eq!(
-        verify_merkle_file_against_leaf_bytes(&bad_inc_idx, &leaves, None).unwrap_err().code(),
+        verify_merkle_file_against_leaf_bytes(&bad_inc_idx, &leaves, &[]).unwrap_err().code(),
         "merkle_inclusion_invalid"
     );
 
@@ -514,14 +518,14 @@ fn merkle_file_verification_accepts_valid_and_refuses_all_tamper_modes() {
     let mut bad_inc_seq = valid.clone();
     bad_inc_seq.inclusion_proofs[0].seq = Some(6);
     assert_eq!(
-        verify_merkle_file_against_leaf_bytes(&bad_inc_seq, &leaves, None).unwrap_err().code(),
+        verify_merkle_file_against_leaf_bytes(&bad_inc_seq, &leaves, &[]).unwrap_err().code(),
         "merkle_inclusion_invalid"
     );
 
     let mut bad_inc_ulid = valid.clone();
     bad_inc_ulid.inclusion_proofs[0].ulid = Some("01JQZ000000000000000000006".into());
     assert_eq!(
-        verify_merkle_file_against_leaf_bytes(&bad_inc_ulid, &leaves, None).unwrap_err().code(),
+        verify_merkle_file_against_leaf_bytes(&bad_inc_ulid, &leaves, &[]).unwrap_err().code(),
         "merkle_inclusion_invalid"
     );
 
@@ -529,7 +533,7 @@ fn merkle_file_verification_accepts_valid_and_refuses_all_tamper_modes() {
     let raw_leaves: Vec<&[u8]> = vec![b"a", b"b", b"c"];
     let raw_file = sample_valid_merkle_file(&raw_leaves, 1);
     assert_eq!(
-        verify_merkle_file_against_leaf_bytes(&raw_file, &raw_leaves, None).unwrap_err().code(),
+        verify_merkle_file_against_leaf_bytes(&raw_file, &raw_leaves, &[]).unwrap_err().code(),
         "merkle_inclusion_invalid"
     );
 
@@ -537,40 +541,73 @@ fn merkle_file_verification_accepts_valid_and_refuses_all_tamper_modes() {
     let mut raw_no_meta = raw_file;
     raw_no_meta.inclusion_proofs[0].seq = None;
     raw_no_meta.inclusion_proofs[0].ulid = None;
-    verify_merkle_file_against_leaf_bytes(&raw_no_meta, &raw_leaves, None).unwrap();
+    verify_merkle_file_against_leaf_bytes(&raw_no_meta, &raw_leaves, &[]).unwrap();
 
     // Tampered consistency proof (invalid hex, forged first_root_hash, extra proof hash).
     let mut bad_cons_hex = valid.clone();
     bad_cons_hex.consistency_proof.as_mut().unwrap().first_root_hash = "zzzz".into();
     assert_eq!(
-        verify_merkle_file_against_leaf_bytes(&bad_cons_hex, &leaves, None).unwrap_err().code(),
+        verify_merkle_file_against_leaf_bytes(&bad_cons_hex, &leaves, &[]).unwrap_err().code(),
         "merkle_consistency_invalid"
     );
 
     let mut bad_cons_root = valid.clone();
     bad_cons_root.consistency_proof.as_mut().unwrap().first_root_hash = EMPTY_TREE_ROOT_HEX.to_string();
     assert_eq!(
-        verify_merkle_file_against_leaf_bytes(&bad_cons_root, &leaves, None).unwrap_err().code(),
+        verify_merkle_file_against_leaf_bytes(&bad_cons_root, &leaves, &[]).unwrap_err().code(),
         "merkle_consistency_invalid"
     );
 
-    // Pinned head failures: shortened tree, mismatched same-size root, mismatched prior root, missing consistency proof, invalid pin hex.
+    // Pinned head failures: shortened tree, mismatched same-size root, mismatched prior root, multi-pin hardening, invalid pin hex.
     let pin_8 = PinnedMerkleHead { tree_size: 8, root_hash: valid.root_hash.clone() };
     assert_eq!(
-        verify_merkle_file_against_leaf_bytes(&valid, &leaves, Some(&pin_8)).unwrap_err().code(),
+        verify_merkle_file_against_leaf_bytes(&valid, &leaves, std::slice::from_ref(&pin_8))
+            .unwrap_err()
+            .code(),
         "shortened_merkle_tree"
     );
 
     let pin_7_wrong = PinnedMerkleHead { tree_size: 7, root_hash: EMPTY_TREE_ROOT_HEX.to_string() };
     assert_eq!(
-        verify_merkle_file_against_leaf_bytes(&valid, &leaves, Some(&pin_7_wrong)).unwrap_err().code(),
+        verify_merkle_file_against_leaf_bytes(&valid, &leaves, std::slice::from_ref(&pin_7_wrong))
+            .unwrap_err()
+            .code(),
         "pinned_merkle_mismatch"
     );
 
     let pin_3_wrong = PinnedMerkleHead { tree_size: 3, root_hash: EMPTY_TREE_ROOT_HEX.to_string() };
     assert_eq!(
-        verify_merkle_file_against_leaf_bytes(&valid, &leaves, Some(&pin_3_wrong)).unwrap_err().code(),
+        verify_merkle_file_against_leaf_bytes(&valid, &leaves, std::slice::from_ref(&pin_3_wrong))
+            .unwrap_err()
+            .code(),
         "pinned_merkle_mismatch"
+    );
+
+    // Multi-pin hardening (#3411): an older mismatched pin MUST be caught even
+    // when a larger matching pin (or an oversized future pin) is also present.
+    assert_eq!(
+        verify_merkle_file_against_leaf_bytes(&valid, &leaves, &[pin_3_wrong.clone(), pin_7.clone()])
+            .unwrap_err()
+            .code(),
+        "pinned_merkle_mismatch"
+    );
+    assert_eq!(
+        verify_merkle_file_against_leaf_bytes(&valid, &leaves, &[pin_7.clone(), pin_3_wrong.clone()])
+            .unwrap_err()
+            .code(),
+        "pinned_merkle_mismatch"
+    );
+    assert_eq!(
+        verify_merkle_file_against_leaf_bytes(&valid, &leaves, &[pin_3_wrong.clone(), pin_8.clone()])
+            .unwrap_err()
+            .code(),
+        "pinned_merkle_mismatch"
+    );
+    assert_eq!(
+        verify_merkle_file_against_leaf_bytes(&valid, &leaves, &[pin_3.clone(), pin_8.clone()])
+            .unwrap_err()
+            .code(),
+        "shortened_merkle_tree"
     );
 
     // Honest longer tree without an embedded consistency_proof still verifies
@@ -578,9 +615,11 @@ fn merkle_file_verification_accepts_valid_and_refuses_all_tamper_modes() {
     // and refuses if the prefix disagrees (e.g. an older leaf was rewritten).
     let mut no_cons = valid.clone();
     no_cons.consistency_proof = None;
-    verify_merkle_file_against_leaf_bytes(&no_cons, &leaves, Some(&pin_3)).unwrap();
+    verify_merkle_file_against_leaf_bytes(&no_cons, &leaves, std::slice::from_ref(&pin_3)).unwrap();
     assert_eq!(
-        verify_merkle_file_against_leaf_bytes(&no_cons, &leaves, Some(&pin_3_wrong)).unwrap_err().code(),
+        verify_merkle_file_against_leaf_bytes(&no_cons, &leaves, std::slice::from_ref(&pin_3_wrong))
+            .unwrap_err()
+            .code(),
         "pinned_merkle_mismatch"
     );
 
@@ -590,21 +629,29 @@ fn merkle_file_verification_accepts_valid_and_refuses_all_tamper_modes() {
     let mut rewritten_no_cons = sample_valid_merkle_file(&rewritten_slices, 3);
     rewritten_no_cons.consistency_proof = None;
     assert_eq!(
-        verify_merkle_file_against_leaf_bytes(&rewritten_no_cons, &rewritten_slices, Some(&pin_3))
-            .unwrap_err()
-            .code(),
+        verify_merkle_file_against_leaf_bytes(
+            &rewritten_no_cons,
+            &rewritten_slices,
+            std::slice::from_ref(&pin_3)
+        )
+        .unwrap_err()
+        .code(),
         "pinned_merkle_mismatch"
     );
 
     let pin_bad_hex = PinnedMerkleHead { tree_size: 3, root_hash: "invalid".into() };
     assert_eq!(
-        verify_merkle_file_against_leaf_bytes(&valid, &leaves, Some(&pin_bad_hex)).unwrap_err().code(),
+        verify_merkle_file_against_leaf_bytes(&valid, &leaves, std::slice::from_ref(&pin_bad_hex))
+            .unwrap_err()
+            .code(),
         "pinned_merkle_mismatch"
     );
 
     let pin_0_wrong = PinnedMerkleHead { tree_size: 0, root_hash: valid.root_hash.clone() };
     assert_eq!(
-        verify_merkle_file_against_leaf_bytes(&valid, &leaves, Some(&pin_0_wrong)).unwrap_err().code(),
+        verify_merkle_file_against_leaf_bytes(&valid, &leaves, std::slice::from_ref(&pin_0_wrong))
+            .unwrap_err()
+            .code(),
         "pinned_merkle_mismatch"
     );
 
@@ -639,15 +686,15 @@ fn merkle_tree_matches_mth_and_inclusion_proof_exhaustively() {
 }
 
 #[test]
-fn resolve_pinned_merkle_heads_checks_all_sizes_and_picks_highest() {
-    assert_eq!(resolve_pinned_merkle_heads(std::iter::empty()).unwrap(), None);
+fn resolve_pinned_merkle_heads_checks_all_sizes_and_returns_sorted() {
+    assert!(resolve_pinned_merkle_heads(std::iter::empty()).unwrap().is_empty());
 
     let p3 = PinnedMerkleHead { tree_size: 3, root_hash: "11".repeat(32) };
     let p7 = PinnedMerkleHead { tree_size: 7, root_hash: "22".repeat(32) };
     let p3_dup = p3.clone();
     let p3_conflict = PinnedMerkleHead { tree_size: 3, root_hash: "33".repeat(32) };
 
-    assert_eq!(resolve_pinned_merkle_heads([&p3, &p7, &p3_dup]).unwrap(), Some(p7.clone()));
+    assert_eq!(resolve_pinned_merkle_heads([&p7, &p3, &p3_dup]).unwrap(), vec![p3.clone(), p7.clone()]);
     let err = resolve_pinned_merkle_heads([&p3, &p7, &p3_conflict]).unwrap_err();
     assert!(err.contains("tree_size 3"), "got: {err}");
 }
