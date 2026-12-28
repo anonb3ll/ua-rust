@@ -239,7 +239,7 @@ fn require_asker(q: &QuestionRow, caller: &Caller, label: &str) -> UaResult<()> 
 
 /// A question as callers read it. Its text is another agent's (or a
 /// person's) words, so it is marked untrusted.
-fn view(q: &QuestionRow) -> Value {
+pub(super) fn view(q: &QuestionRow) -> Value {
     let mut v = json!({
         "question_id": q.id,
         "asked_by": q.asker_label,
@@ -264,6 +264,12 @@ fn view(q: &QuestionRow) -> Value {
     });
     mark_untrusted(&mut v, "question", Some(&q.asker_label));
     v
+}
+
+/// The words of the option the asker recommends.
+pub(super) fn recommended_label(q: &QuestionRow) -> Option<String> {
+    let opts: Vec<QuestionOption> = serde_json::from_str(&q.options_json).ok()?;
+    opts.into_iter().find(|o| Some(&o.key) == q.recommended.as_ref()).map(|o| o.label)
 }
 
 // --- actions --------------------------------------------------------------------

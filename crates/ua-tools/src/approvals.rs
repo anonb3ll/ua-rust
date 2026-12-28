@@ -1139,12 +1139,73 @@ pub fn get_with_cfg(conn: &rusqlite::Connection, cfg: &Config, org: &str, id: i6
 }
 
 fn get_inner(conn: &rusqlite::Connection, cfg: Option<&Config>, org: &str, id: i64) -> UaResult<ApprovalRow> {
-    let mut row = conn
-        .query_row("SELECT * FROM approvals WHERE org_id = ?1 AND id = ?2", params![org, id], row_to_approval)
-        .optional()?
-        .ok_or_else(|| UaError::not_found(format!("approval {id}")))?;
+    let mut row = stored(conn, org, id)?;
     row.display = display(conn, cfg, &row)?;
     Ok(row)
+}
+
+/// One approval row of `org` without its display detail.
+fn stored(conn: &rusqlite::Connection, org: &str, id: i64) -> UaResult<ApprovalRow> {
+    conn.query_row("SELECT * FROM approvals WHERE org_id = ?1 AND id = ?2", params![org, id], row_to_approval)
+        .optional()?
+        .ok_or_else(|| UaError::not_found(format!("approval {id}")))
+}
+
+/// The pending approvals of the caller's organization that `caller` may
+/// approve, oldest first. For a list only: it follows the checks of
+/// [`resolve`], which decides again when the person acts.
+pub(crate) fn resolvable_by(
+    c: &rusqlite::Connection,
+    cfg: &Config,
+    caller: &Caller,
+) -> UaResult<Vec<ApprovalRow>> {
+    let org = &caller.org_id;
+    if approver_refusal_for_org(c, org, caller)?.is_some() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for id in ua_store::approvals::pending_ids(c, org)? {
+        let row = stored(c, org, id)?;
+        if may_approve(c, cfg, &row, caller)? {
+            out.push(row);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the row's own rules let `caller`, a decider of its organization,
+/// approve pending `row`: who asked, and what a release or a budget override
+/// also needs.
+fn may_approve(c: &rusqlite::Connection, cfg: &Config, row: &ApprovalRow, caller: &Caller) -> UaResult<bool> {
+    let requester =
+        is_requester(c, row, caller)? || row.requested_by.as_deref() == Some(caller.label.as_str());
+    if requester
+        && (crate::families::profiles::is_profile_definition_write_tool(&row.tool)
+            || !is_org_owner_of(c, caller, &row.org_id)?)
+    {
+        return Ok(false);
+    }
+    if row.tool == crate::families::deliverables::RELEASE_TOOL {
+        let requested_by = row.requested_by.as_deref().unwrap_or_default();
+        return Ok(crate::families::deliverables::require_independent_approver(
+            &row.payload,
+            requested_by,
+            &caller.label,
+        )
+        .is_ok());
+    }
+    if row.tool == crate::families::cost::OVERRIDE_REQUEST_TOOL {
+        return if row.org_id == ua_core::DEFAULT_ORG {
+            Ok(ua_org::authz::Authz::new(cfg).holds(
+                caller,
+                &[ua_org::authz::Authority::Operator],
+                &caller.org_id,
+            ))
+        } else {
+            ua_org::authz::holds_org_role(c, caller, ua_org::authz::OrgRole::OrgOwner, &caller.org_id)
+        };
+    }
+    Ok(true)
 }
 
 /// Set `expires_at` on an approved pass and report whether it is past its TTL.

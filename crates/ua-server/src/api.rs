@@ -193,9 +193,14 @@ async fn call_tool(
     }
 }
 
+/// Most channel names one stream request lists.
+const STREAM_CHANNELS_MAX: usize = 50;
+
 #[derive(Deserialize)]
 struct StreamQuery {
     channel_prefix: Option<String>,
+    /// Channel names separated by commas, unioned with `channel_prefix`.
+    channels: Option<String>,
     /// Resume after this seq when no `Last-Event-ID` header is sent.
     after_seq: Option<i64>,
 }
@@ -211,7 +216,22 @@ async fn event_stream(
     Query(q): Query<StreamQuery>,
 ) -> Response {
     let caller = caller_for(&state, &id, session_key(&headers), Transport::Http);
-    let scope = EventScope { channels: None, channel_prefix: q.channel_prefix.filter(|p| !p.is_empty()) };
+    let channels: Vec<String> = q
+        .channels
+        .iter()
+        .flat_map(|c| c.split(','))
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(Into::into)
+        .collect();
+    if channels.len() > STREAM_CHANNELS_MAX {
+        let e = UaError::invalid(format!("a stream names at most {STREAM_CHANNELS_MAX} channels"));
+        return (status_for(&e), Json(e.to_json())).into_response();
+    }
+    let scope = EventScope {
+        channels: (!channels.is_empty()).then_some(channels),
+        channel_prefix: q.channel_prefix.filter(|p| !p.is_empty()),
+    };
     let resume = events::resume_point(&headers, q.after_seq);
     let auth = events::StreamAuth::from_request(&headers, &caller, "/api/events/stream");
     match events::open(&state, &caller, auth, scope, resume).await {

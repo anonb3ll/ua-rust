@@ -152,7 +152,7 @@ function Shell() {
         <ul className="flex gap-1 max-md:overflow-x-auto md:flex-col">
           <li>
             <Link to="/approvals" className="nav-item" activeProps={{ className: "nav-item-active" }}>
-              Approvals
+              Needs you
             </Link>
           </li>
           <li>
