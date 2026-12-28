@@ -421,3 +421,59 @@ revokes matching active `hdl:` handles and immediately invalidates any
 registered `principal_id` (so `principal_digest` is `NULL`) cannot be matched
 by `principal_digest` during agent lifecycle revocation; their handles still
 revoke via `session_end`, `restore --revoke-sessions`, or idle/hard expiry.
+
+### MRTR `input_required` approvals
+
+`mcp_mrtr_approvals_enabled` (`UA_MCP_MRTR_APPROVALS_ENABLED`) defaults to
+`false`. When enabled, `/mcp` maps `approval_required` tool outcomes to an MCP
+`2026-07-28` Multi Round-Trip Request (SEP-2322) `input_required` response
+**only** when all four conditions hold:
+
+1. The HTTP request negotiated `MCP-Protocol-Version >= 2026-07-28` (legacy
+   `< 2026-07-28` sessions and `ua mcp` stdio never emit `input_required`).
+2. `mcp_mrtr_approvals_enabled` is `true`.
+3. The request's `_meta["io.modelcontextprotocol/clientCapabilities"]`
+   advertises URL-mode elicitation (`elicitation.url`).
+4. `public_url` is configured and parses as a valid `http`/`https` base URL
+   (without userinfo, query, or fragment). The approval URL is always built
+   exclusively from `public_url` as `{public_url}/ui/approvals/{approval_id}`,
+   never from `Host` or `X-Forwarded-Host`.
+
+Whenever any condition is unmet, `/mcp` falls back to the standard
+`CallToolResult::structured_error` (`approval_required`) payload. When a
+request meets conditions 1–3 but `public_url` is unset or invalid, the hub
+increments `mrtr_missing_public_url_fallbacks` and emits a structured
+`tracing::warn!` log (without secrets or raw tokens) so operators can spot
+missing `public_url` configuration.
+
+Security and lifecycle guarantees:
+
+- **`inputResponses` is never trusted as an approval.** Sending
+  `inputResponses: { "<key>": { "action": "accept" } }` never authorizes a
+  gated tool call; every retry re-enters `Registry::call` -> `approvals::gate`
+  in SQLite and succeeds only if an independent authorized human resolved the
+  exact approval row via `approval_resolve`. Sending `"decline"` or `"cancel"`
+  ends the MRTR loop and returns `structured_error(approval_required)` without
+  executing the tool.
+- **Cryptographic `requestState` binding.** `requestState` is signed (not
+  encrypted) via `rmcp::model::RequestStateCodec` (HMAC-SHA256) and carries
+  only non-secret metadata (`{ approval_id, gate_tool, round, expires_at_ms }`),
+  never raw tool arguments or secrets. Associated data binds
+  `(org_id, owner_key, principal_digest, tool_name, keyed HMAC-SHA256 of
+  canonicalized arguments)`. Any tampered, malformed, expired, cross-caller,
+  cross-org, wrong-tool, or mutated-argument `requestState` — as well as any
+  `requestState` sent on `< 2026-07-28` or while the flag is disabled — fails
+  closed with JSON-RPC `-32602` (`"invalid or expired requestState"`) before
+  re-entering `Registry::call`.
+- **Bounds and replay safety.** `requestState` TTL is
+  `min(approval_pass_ttl_hours, 15 minutes)` (900 seconds maximum), and MRTR
+  rounds are capped at `3` (`MAX_MRTR_APPROVAL_ROUNDS = 3`; a still-pending
+  round 3 falls back cleanly to `structured_error(approval_required)`).
+  Replaying an unexpired `requestState` after the one-shot pass has been
+  consumed never re-executes on the spent pass (`approvals::gate` parks a
+  fresh pending approval).
+- **Restart semantics.** The MRTR signing and argument-MAC keys are
+  process-scoped CSPRNG keys zeroized on drop (zero database tables or startup
+  writes). After a hub restart, any pre-restart `requestState` fails closed
+  with `-32602`, while direct non-MRTR retries without `requestState` continue
+  to succeed through `approvals::gate` once a human approves the row.

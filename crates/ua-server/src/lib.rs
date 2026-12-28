@@ -17,6 +17,8 @@ pub mod mcp;
 #[cfg(feature = "mcp-server")]
 pub mod mcp_handles;
 #[cfg(feature = "mcp-server")]
+pub mod mcp_mrtr;
+#[cfg(feature = "mcp-server")]
 pub mod mcp_sessions;
 pub mod node_api;
 pub mod oauth;
@@ -58,6 +60,10 @@ pub struct AppState {
     /// MCP tool calls in flight, each run as its own task so a shutdown can
     /// wait for it even when the MCP session it came from is torn down.
     pub calls: TaskTracker,
+    /// Process-scoped cryptographic state and observability counters for MCP
+    /// `2026-07-28` MRTR `input_required` approval transport (`#3381`).
+    #[cfg(feature = "mcp-server")]
+    pub mrtr: Arc<mcp_mrtr::McpMrtrState>,
 }
 
 impl AppState {
@@ -70,7 +76,16 @@ impl AppState {
             shutdown: CancellationToken::new(),
             readiness_probe: Arc::new(Semaphore::new(1)),
             calls: TaskTracker::new(),
+            #[cfg(feature = "mcp-server")]
+            mrtr: Arc::new(mcp_mrtr::McpMrtrState::new()),
         }
+    }
+
+    /// Count of eligible `2026-07-28` MRTR approval responses that fell back to
+    /// `structured_error` because `public_url` was unset or invalid.
+    #[cfg(feature = "mcp-server")]
+    pub fn mrtr_missing_public_url_fallbacks(&self) -> u64 {
+        self.mrtr.missing_public_url_fallbacks()
     }
 }
 
