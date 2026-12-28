@@ -566,6 +566,9 @@ pub fn schema_parts() -> Vec<Part> {
     // I8b). After the agents' rebuild: both rewrite the session credentials'
     // parent triggers, and this one drops what that one kept.
     parts.push(ua_store::node_rebuild::NODES_REBUILD_PART.into());
+    // What a session says it is doing (`sessions.v3.doing`,
+    // `docs/attention.md` slice 1, task #3405). Two nullable columns.
+    parts.push(ua_store::agent_sessions::DOING_SCHEMA.into());
     parts
 }
 

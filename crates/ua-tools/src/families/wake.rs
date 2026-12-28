@@ -173,8 +173,9 @@ const PAUSED_NO_READ: &str = "no_inbox_read";
 /// Panes one node may report on a wake poll, and the length of one id.
 pub const MAX_LIVE_SESSIONS: usize = 64;
 pub const MAX_EXTERNAL_ID_CHARS: usize = 512;
-/// The only way a pane report reopens a session: the reaper closed it.
-const REAPED_EXIT: &str = "no_heartbeat";
+/// The `exit_status` the reaper leaves on a session it closes for silence:
+/// the only way a pane report reopens one.
+pub(super) const REAPED_EXIT: &str = "no_heartbeat";
 const OPEN: &str = "'starting','running','waiting'";
 const MAX_DECLINE_REASON: usize = 500;
 /// How long a node may hold a wake poll open, and how often it is re-checked.

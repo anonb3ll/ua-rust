@@ -1157,3 +1157,165 @@ async fn crew_view_resolves_only_recent_request_pointers() {
     let v = e.ok(&lead, "crew_view", json!({ "session_id": s })).await;
     assert_eq!(v["worktree_interventions"], json!([]), "{v}");
 }
+
+// --- what a session says it is doing (docs/attention.md, slice 1) -----------------------
+
+async fn row(e: &Env, who: &Caller, sid: &str) -> Value {
+    let v = e.ok(who, "session_list", json!({})).await;
+    v["sessions"].as_array().unwrap().iter().find(|s| s["id"] == json!(sid)).cloned().unwrap()
+}
+
+fn status_set(params: Value) -> Value {
+    json!({ "action": "session_status_set", "params": params })
+}
+
+#[tokio::test]
+async fn a_claim_shows_on_the_session_it_names_and_on_no_other() {
+    let e = Env::new();
+    let (a, b) = (agent("builder-1"), agent("builder-2"));
+    let first = e.start(&a, json!({})).await;
+    let second = e.start(&a, json!({})).await;
+    let theirs = e.start(&b, json!({})).await;
+    let t = e.ok(&human(), "task_add", json!({ "title": "Fix the parser" })).await["id"].as_i64().unwrap();
+
+    // Another agent's session, a missing one and an ended one are refused
+    // before the claim is written.
+    let ended = e.start(&a, json!({})).await;
+    e.end(&a, &ended, None).await;
+    let quit = e.start(&a, json!({})).await;
+    e.ok(&a, "session_end", json!({ "session_id": quit, "status": "abandoned" })).await;
+    assert_eq!(row(&e, &a, &quit).await["activity"], "ended");
+    for sid in [theirs.as_str(), "no-such-session", ended.as_str(), quit.as_str(), " "] {
+        e.err(&a, "task_claim", json!({ "id": t, "session_id": sid })).await;
+    }
+    assert_eq!(e.count_events("agent.task.claimed"), 0);
+
+    let out = e.ok(&a, "task_claim", json!({ "id": t, "session_id": second })).await;
+    assert_eq!((&out["claimed"], &out["session_linked"]), (&json!(true), &json!(true)), "{out}");
+    let linked = row(&e, &a, &second).await;
+    assert_eq!((&linked["task_id"], &linked["task_title"]), (&json!(t), &json!("Fix the parser")));
+    assert!(row(&e, &a, &first).await["task_id"].is_null());
+    assert_eq!(e.count_events("agent.session.status"), 1);
+
+    // A renewal changes nothing, so it adds no event.
+    e.ok(&a, "task_claim", json!({ "id": t, "session_id": second })).await;
+    assert_eq!(e.count_events("agent.session.status"), 1);
+
+    // A line about one task does not follow the session to the next.
+    e.ok(&a, "coordination_manage", status_set(json!({ "session_id": second, "doing": "parser tests" })))
+        .await;
+    e.ok(&a, "task_claim", json!({ "id": t, "session_id": second })).await;
+    assert_eq!(row(&e, &a, &second).await["doing"], "parser tests", "a renewal keeps it");
+    let next = e.ok(&human(), "task_add", json!({ "title": "Next" })).await["id"].as_i64().unwrap();
+    e.ok(&a, "task_claim", json!({ "id": next, "session_id": second })).await;
+    let moved = row(&e, &a, &second).await;
+    assert_eq!(
+        (&moved["task_id"], &moved["doing"], &moved["doing_at"]),
+        (&json!(next), &Value::Null, &Value::Null)
+    );
+    assert_eq!(e.count_events("agent.session.status"), 3);
+
+    // A refused claim leaves the other agent's session alone.
+    let held = e.ok(&b, "task_claim", json!({ "id": t, "session_id": theirs })).await;
+    assert_eq!(held["claimed"], json!(false), "{held}");
+    assert!(row(&e, &b, &theirs).await["task_id"].is_null());
+
+    // Without a session the hub links none, even though it could guess.
+    let t2 = e.ok(&human(), "task_add", json!({ "title": "Second" })).await["id"].as_i64().unwrap();
+    let out = e.ok(&b, "task_claim", json!({ "id": t2 })).await;
+    assert!(out.get("session_linked").is_none(), "{out}");
+    assert!(row(&e, &b, &theirs).await["task_id"].is_null());
+}
+
+#[tokio::test]
+async fn an_agent_says_what_its_own_session_is_doing() {
+    let e = Env::new();
+    let (a, b) = (agent("builder-1"), agent("builder-2"));
+    let sid = e.start(&a, json!({ "external_session_id": "ext-1" })).await;
+    let t = e.ok(&human(), "task_add", json!({ "title": "Fix the parser" })).await["id"].as_i64().unwrap();
+    assert_eq!(row(&e, &a, &sid).await["activity"], "working");
+
+    let set = |v: Value| status_set(v);
+    let out = e
+        .ok(
+            &a,
+            "coordination_manage",
+            set(json!({ "session_id": sid, "task_id": t, "doing": " writing tests " })),
+        )
+        .await;
+    assert_eq!((&out["doing"], &out["changed"]), (&json!("writing tests"), &json!(true)), "{out}");
+    assert_eq!((&out["task_id"], &out["activity"]), (&json!(t), &json!("working")), "{out}");
+
+    // Registering the same session again keeps what it said.
+    let again = e.start(&a, json!({ "external_session_id": "ext-1" })).await;
+    assert_eq!(again, sid);
+    let kept = row(&e, &a, &sid).await;
+    assert_eq!((&kept["doing"], &kept["task_id"]), (&json!("writing tests"), &json!(t)));
+    assert_eq!(
+        (&kept["trust"]["level"], &kept["trust"]["author"]),
+        (&json!("untrusted"), &json!("builder-1"))
+    );
+
+    // The peer listing carries it too.
+    let peers = e.ok(&b, "agent_context", json!({})).await.to_string();
+    assert!(peers.contains("writing tests"), "{peers}");
+
+    // The event names what changed, never the line.
+    let payload: String = e
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT payload FROM event_log WHERE channel = 'agent.session.status'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert!(!payload.contains("writing tests") && payload.contains("\"doing_changed\":true"), "{payload}");
+    let same =
+        e.ok(&a, "coordination_manage", set(json!({ "session_id": sid, "doing": "writing tests" }))).await;
+    assert_eq!(same["changed"], json!(false));
+    assert_eq!(e.count_events("agent.session.status"), 1);
+
+    let secret = format!("using {FAKE_KEY}");
+    let out = e.ok(&a, "coordination_manage", set(json!({ "session_id": sid, "doing": secret }))).await;
+    assert!(!out.to_string().contains(FAKE_KEY) && out["redacted"].as_i64() > Some(0), "{out}");
+
+    for (who, bad) in [
+        (&b, json!({ "session_id": sid, "doing": "not mine" })),
+        (&a, json!({ "session_id": sid })),
+        (&a, json!({ "session_id": sid, "task_id": 999_999 })),
+        (&a, json!({ "session_id": sid, "doing": "two\nlines" })),
+        (&a, json!({ "session_id": sid, "doing": "back\u{202e}wards" })),
+        (&a, json!({ "session_id": sid, "doing": "x".repeat(161) })),
+    ] {
+        e.err(who, "coordination_manage", set(bad)).await;
+    }
+
+    // An empty line clears it; an ended session takes no more.
+    let out = e.ok(&a, "coordination_manage", set(json!({ "session_id": sid, "doing": "" }))).await;
+    assert!(out["doing"].is_null() && out["doing_at"].is_null(), "{out}");
+    e.end(&a, &sid, None).await;
+    assert_eq!(row(&e, &a, &sid).await["activity"], "ended");
+    e.err(&a, "coordination_manage", set(json!({ "session_id": sid, "doing": "late" }))).await;
+}
+
+#[tokio::test]
+async fn a_silent_session_reads_quiet_until_it_speaks_again() {
+    let e = Env::new();
+    let a = agent("builder-1");
+    let sid = e.start(&a, json!({})).await;
+    let id = sid.clone();
+    e.hub
+        .db()
+        .write(move |tx| {
+            let at = (jiff::Timestamp::now() - jiff::SignedDuration::from_mins(45)).to_string();
+            tx.execute("UPDATE agent_sessions SET last_heartbeat_at = ?2 WHERE id = ?1", [&id, &at])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(row(&e, &a, &sid).await["activity"], "quiet");
+    e.ok(&a, "coordination_manage", status_set(json!({ "session_id": sid, "doing": "back" }))).await;
+    assert_eq!(row(&e, &a, &sid).await["activity"], "working");
+}

@@ -140,6 +140,19 @@ pub fn scan_text(text: &str, field: &str) -> UaResult<TextScan> {
     Ok(TextScan { cleaned, stripped, phrases })
 }
 
+/// Short text a person reads in a list (a session's `doing`): trimmed,
+/// zero-width characters removed; text-direction overrides and control
+/// characters are refused, line breaks too unless `lines`.
+pub(crate) fn display_text(field: &str, raw: &str, lines: bool) -> UaResult<String> {
+    let cleaned = scan_text(raw, field)?.cleaned;
+    let t = cleaned.trim();
+    if t.chars().any(|c| (c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) && !(lines && c == '\n')) {
+        let one = if lines { "" } else { "one line " };
+        return Err(UaError::invalid(format!("{field} must be {one}without control characters")));
+    }
+    Ok(t.to_string())
+}
+
 // --- triage ---------------------------------------------------------------------------
 
 pub const BAND_REVIEW_LATER: &str = "review-later";
