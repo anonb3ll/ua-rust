@@ -79,21 +79,41 @@ pub const AGENTS_REBUILD_PART: Procedure = Procedure {
     args: &["agents", "agent_lifecycle", "session_profiles"],
 };
 
-/// One table the part re-creates.
-struct Rebuild {
-    table: &'static str,
-    /// The new table's body, its columns in their recorded order.
-    body: &'static str,
-    /// Every column, in that order.
-    columns: &'static [&'static str],
-    /// The primary key before, and after.
-    old_key: &'static [&'static str],
-    new_key: &'static [&'static str],
-    /// Indexes of the old table the new key replaces.
-    drop_indexes: &'static [&'static str],
-    /// Indexes the new table adds.
-    add_indexes: &'static [(&'static str, &'static str)],
+/// What a rebuild part does. The nodes' part ([`crate::node_rebuild`]) runs
+/// through the same steps with its own tables.
+pub(crate) struct Plan {
+    /// The part's name, for its refusals.
+    pub part: &'static str,
+    pub tables: &'static [Rebuild],
+    /// Triggers that compare a name with every other organization's, and what
+    /// each keeps: `None` drops it for good.
+    pub name_parents: &'static [(&'static str, Option<&'static str>)],
+    /// Stranded-name checks, scoped to the row's organization.
+    pub stranded: &'static [(&'static str, &'static str)],
 }
+
+/// One table a part re-creates.
+pub(crate) struct Rebuild {
+    pub table: &'static str,
+    /// The new table's body, its columns in their recorded order.
+    pub body: &'static str,
+    /// Every column, in that order.
+    pub columns: &'static [&'static str],
+    /// The primary key before, and after.
+    pub old_key: &'static [&'static str],
+    pub new_key: &'static [&'static str],
+    /// Indexes of the old table the new key replaces.
+    pub drop_indexes: &'static [&'static str],
+    /// Indexes the new table adds.
+    pub add_indexes: &'static [(&'static str, &'static str)],
+}
+
+const AGENTS: Plan = Plan {
+    part: AGENTS_REBUILD_PART_NAME,
+    tables: &REBUILDS,
+    name_parents: &LABEL_PARENTS,
+    stranded: &STRANDED,
+};
 
 const REBUILDS: [Rebuild; 3] = [
     Rebuild {
@@ -250,7 +270,11 @@ BEGIN SELECT RAISE(ABORT, 'node or item belongs to another organization'); END",
 /// The names of the triggers this part drops for good: the label parents that
 /// tested nothing but the label.
 pub fn dropped_triggers() -> impl Iterator<Item = &'static str> {
-    LABEL_PARENTS.iter().filter(|(_, kept)| kept.is_none()).map(|(name, _)| *name)
+    dropped(&LABEL_PARENTS)
+}
+
+fn dropped(parents: &'static [(&'static str, Option<&'static str>)]) -> impl Iterator<Item = &'static str> {
+    parents.iter().filter(|(_, kept)| kept.is_none()).map(|(name, _)| *name)
 }
 
 /// I4's two stranded-name checks, scoped to the row's organization.
@@ -328,21 +352,27 @@ fn flag(conn: &Connection, pragma: &str) -> anyhow::Result<bool> {
 }
 
 fn rebuild_agents(conn: &Connection, _: &'static [&'static str]) -> anyhow::Result<String> {
-    ensure!(conn.is_autocommit(), "{AGENTS_REBUILD_PART_NAME} must run outside a transaction");
+    run_plan(conn, &AGENTS)
+}
+
+/// Run `plan` in one transaction, with both pragmas restored whatever the
+/// outcome. Returns the statements it ran, for the part's record.
+pub(crate) fn run_plan(conn: &Connection, plan: &Plan) -> anyhow::Result<String> {
+    ensure!(conn.is_autocommit(), "{} must run outside a transaction", plan.part);
     let foreign_keys = flag(conn, "foreign_keys")?;
     let legacy_alter = flag(conn, "legacy_alter_table")?;
     let mut script = Script { conn, ran: Vec::new() };
     // Foreign keys off: dropping a referenced table would otherwise delete
     // its rows one by one. Legacy ALTER TABLE: the modern RENAME parses every
     // trigger in the schema and fails on the first that names a table missing
-    // at that moment, and more than a hundred name `agents`. The legacy one
-    // rewrites none of them, which is right: they name the table by the name
-    // it gets back.
+    // at that moment, and more than a hundred name `agents` or `nodes`. The
+    // legacy one rewrites none of them, which is right: they name the table by
+    // the name it gets back.
     let result = script
         .run("PRAGMA foreign_keys = OFF")
         .and_then(|()| script.run("PRAGMA legacy_alter_table = ON"))
         .and_then(|()| script.run("BEGIN IMMEDIATE"))
-        .and_then(|()| rebuild_body(&mut script))
+        .and_then(|()| rebuild_body(&mut script, plan))
         .and_then(|()| script.run("COMMIT"));
     if result.is_err() && !conn.is_autocommit() {
         let _ = conn.execute_batch("ROLLBACK;");
@@ -358,13 +388,13 @@ fn rebuild_agents(conn: &Connection, _: &'static [&'static str]) -> anyhow::Resu
     Ok(script.ran.join("\n"))
 }
 
-fn rebuild_body(script: &mut Script<'_>) -> anyhow::Result<()> {
+fn rebuild_body(script: &mut Script<'_>, plan: &Plan) -> anyhow::Result<()> {
     let conn = script.conn;
     let mut rebuilt = 0;
-    for rb in &REBUILDS {
+    for rb in plan.tables {
         let (columns, key) = shape(conn, rb.table)?;
         if columns.is_empty() {
-            bail!("{} does not exist; apply the agent family's parts first", rb.table);
+            bail!("{} does not exist; apply its family's parts first", rb.table);
         }
         if columns != rb.columns {
             bail!(
@@ -381,27 +411,27 @@ fn rebuild_body(script: &mut Script<'_>) -> anyhow::Result<()> {
         }
     }
     // Committed before (a crash between the commit and the part's record).
-    // The three move in one transaction, so finding some is a hand edit.
-    if rebuilt == REBUILDS.len() {
+    // They move in one transaction, so finding some is a hand edit.
+    if rebuilt == plan.tables.len() {
         script.ran.push("-- the tables already have their new keys; the re-run changed nothing".to_string());
         return Ok(());
     }
     ensure!(
         rebuilt == 0,
         "only {rebuilt} of the {} tables have their new key; nothing was changed",
-        REBUILDS.len()
+        plan.tables.len()
     );
 
     let before = trigger_names(conn)?;
-    for (name, _) in LABEL_PARENTS {
-        ensure!(before.contains(name), "trigger {name} does not exist; apply agents.v2.org_scope first");
+    for (name, _) in plan.name_parents {
+        ensure!(before.contains(*name), "trigger {name} does not exist; apply its org_scope part first");
     }
-    for rb in &REBUILDS {
-        rebuild_table(script, rb)?;
+    for rb in plan.tables {
+        rebuild_table(script, plan, rb)?;
     }
-    // The label parents on the three tables went with them; the rest are on
+    // The name parents on the rebuilt tables went with them; the rest are on
     // tables this part does not rebuild.
-    for (name, kept) in LABEL_PARENTS {
+    for (name, kept) in plan.name_parents {
         script.run(&format!("DROP TRIGGER IF EXISTS {name}"))?;
         if let Some(sql) = kept {
             script.run(sql)?;
@@ -409,7 +439,7 @@ fn rebuild_body(script: &mut Script<'_>) -> anyhow::Result<()> {
     }
 
     let expected: BTreeSet<String> =
-        before.into_iter().filter(|name| !dropped_triggers().any(|dropped| dropped == name)).collect();
+        before.into_iter().filter(|name| !dropped(plan.name_parents).any(|d| d == name)).collect();
     let after = trigger_names(conn)?;
     ensure!(
         after == expected,
@@ -420,7 +450,7 @@ fn rebuild_body(script: &mut Script<'_>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn rebuild_table(script: &mut Script<'_>, rb: &Rebuild) -> anyhow::Result<()> {
+fn rebuild_table(script: &mut Script<'_>, plan: &Plan, rb: &Rebuild) -> anyhow::Result<()> {
     let conn = script.conn;
     let t = rb.table;
     let indexes = objects(conn, "index", t)?;
@@ -467,11 +497,11 @@ fn rebuild_table(script: &mut Script<'_>, rb: &Rebuild) -> anyhow::Result<()> {
         (format!("{t}_org_no_move_update"), tenant_no_move_update_sql(conn, t)?),
     ];
     for trigger in &triggers {
-        if LABEL_PARENTS.iter().any(|(name, _)| *name == trigger.name) {
+        if plan.name_parents.iter().any(|(name, _)| *name == trigger.name) {
             continue;
         }
         let guard = no_move.iter().find(|(name, _)| *name == trigger.name);
-        let stranded = STRANDED.iter().find(|(name, _)| *name == trigger.name);
+        let stranded = plan.stranded.iter().find(|(name, _)| *name == trigger.name);
         let sql = match (guard, stranded) {
             (Some((name, sql)), _) => sql.as_deref().with_context(|| format!("no {name} for {t}"))?,
             (None, Some((_, sql))) => sql,

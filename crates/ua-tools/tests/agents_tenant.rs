@@ -1408,15 +1408,6 @@ fn the_triggers_keep_every_reference_in_one_organization() {
             "INSERT INTO session_handoff_notes (org_id, session_id, agent, done, next_steps, created_at, updated_at) VALUES ('{ORG_B}', 's-a', '{B_AGENT}', '[]', '[]', 't', 't')"
         ),
         format!("INSERT INTO session_wake (org_id, session_id, updated_at) VALUES ('{ORG_B}', 's-a', 't')"),
-        format!(
-            "INSERT INTO session_wake (org_id, session_id, node, updated_at) VALUES ('{ORG_B}', 's-b', '{A_NODE}', 't')"
-        ),
-        format!(
-            "INSERT INTO session_wake_offers (org_id, offer_id, session_id, node, offered_seq, offered_at, expires_at) VALUES ('{ORG_B}', 'o1', 's-b', '{A_NODE}', 1, 1.0, 2.0)"
-        ),
-        format!(
-            "INSERT INTO session_credentials (org_id, credential_id, token_sha256, agent_label, node, item_id, attempt, tools_json, issued_by, issued_at, idle_expires_at, expires_at) VALUES ('{ORG_B}', 'c1', 'h2', '{B_AGENT}', '{A_NODE}', 'nd-1', 1, '[]', 'x', 't', 't', 't')"
-        ),
         "UPDATE agents SET org_id = 'default' WHERE org_id = 'org-b'".to_string(),
     ] {
         let e = h.sql(&bad).unwrap_err();
@@ -1486,6 +1477,45 @@ fn the_triggers_keep_every_reference_in_one_organization() {
     }
     h.sql(&format!("UPDATE agent_sessions SET agent = '{A_AGENT}' WHERE id = 's-b'")).unwrap();
     assert_eq!(h.count("SELECT COUNT(*) FROM agent_sessions WHERE id = 's-b' AND agent_id IS NULL"), 1);
+
+    // The same for a node name (slice I8b), on the three tables of this family
+    // that carry one.
+    let a_node = ua_store::principals::mint_node_id();
+    h.sql(&format!("UPDATE nodes SET node_id = '{a_node}' WHERE org_id = 'default' AND node = '{A_NODE}'"))
+        .unwrap();
+    h.sql("DELETE FROM session_wake").unwrap();
+    for (table, columns, values) in [
+        ("session_wake", "session_id, updated_at", "'s-b', 't'".to_string()),
+        (
+            "session_wake_offers",
+            "offer_id, session_id, offered_seq, offered_at, expires_at",
+            "'o1', 's-b', 1, 1.0, 2.0".to_string(),
+        ),
+        (
+            "session_credentials",
+            "credential_id, token_sha256, agent_label, item_id, attempt, tools_json, issued_by, issued_at, \
+             idle_expires_at, expires_at",
+            format!("'c1', 'h2', '{B_AGENT}', 'nd-1', 1, '[]', 'x', 't', 't', 't'"),
+        ),
+    ] {
+        let e = h
+            .sql(&format!(
+                "INSERT INTO {table} (org_id, node, {columns}, node_id) VALUES ('{ORG_B}', '{A_NODE}', {values}, '{a_node}')"
+            ))
+            .unwrap_err();
+        assert!(e.contains("is not the node its node names in this organization"), "{table}: {e}");
+        h.sql(&format!(
+            "INSERT INTO {table} (org_id, node, {columns}) VALUES ('{ORG_B}', '{A_NODE}', {values})"
+        ))
+        .unwrap();
+        assert_eq!(
+            h.count(&format!(
+                "SELECT COUNT(*) FROM {table} WHERE org_id = '{ORG_B}' AND node = '{A_NODE}' AND node_id IS NULL"
+            )),
+            1,
+            "{table}"
+        );
+    }
 }
 
 #[tokio::test]
