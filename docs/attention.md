@@ -46,7 +46,7 @@ but it does not look after the person's attention. Three things are missing:
 
 `activity` is never stored, so it cannot go stale:
 
-- `ended`: its agent closed it.
+- `ended`: its agent closed it, whatever status it gave.
 - `quiet`: not seen within the live window. A session the hub marked
   `abandoned` for silence reads the same, because it can still come back.
 - `waiting_on_person`: the session has an open question with `blocks = "all"`
@@ -60,11 +60,12 @@ written. A linked claim answers `session_linked: true`. Without `session_id` the
 claim works as before. The hub does not infer the session, not even when the
 agent has only one: the caller may be a second session that never registered.
 Releasing or finishing the task leaves the link as history; the next
-claim replaces it.
+claim replaces it and clears the old task's `doing` line.
 
 A new `coordination_manage` action, `session_status_set`, takes `session_id`
 and at least one of `task_id` and `doing`. An empty `doing` clears it. The line
-is redacted like other free text and shown as untrusted text.
+is redacted like other free text, text-direction overrides are refused, and a
+session that has one carries the untrusted marker.
 
 A harness hook can do the linking without the agent's help.
 `POST /api/inbox/session` already accepts `task_id`, so a hook that sees a

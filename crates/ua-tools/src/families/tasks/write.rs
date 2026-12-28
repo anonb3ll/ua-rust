@@ -1060,7 +1060,10 @@ async fn claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
     let expected_lane = a.expected_lane.as_deref().map(|l| check_slug("expected_lane", l)).transpose()?;
     let worktree_path = opt_trim(a.worktree_path);
     let branch = opt_trim(a.branch);
-    let session_id = opt_trim(a.session_id);
+    let session_id = a.session_id.map(|s| s.trim().to_string());
+    if session_id.as_deref() == Some("") {
+        return Err(UaError::invalid("session_id must not be blank; leave it out to link no session"));
+    }
     let org = ctx.caller.org_id.clone();
     let budgets = crate::policy::loaded_budgets(ctx.hub.cfg())?;
     let now_ts = jiff::Timestamp::now();

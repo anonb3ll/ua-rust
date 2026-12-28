@@ -554,13 +554,20 @@ fn is_live(status: &str, heartbeat: Option<&str>, now: i64) -> bool {
     is_open(status) && age_s(heartbeat, now).is_some_and(|a| a <= SESSION_LIVE_MINUTES * 60)
 }
 
+/// Whether the session's agent closed it. An `abandoned` one counts unless the
+/// reaper marked it, so silence alone never reads as an end.
+fn closed_by_agent(status: &str, exit: Option<&str>) -> bool {
+    matches!(status, "completed" | "failed")
+        || (status == "abandoned" && exit != Some(super::wake::REAPED_EXIT))
+}
+
 /// What a session is doing as far as the hub can see, computed on each read
 /// so it cannot go stale: `ended` (its agent closed it), `quiet` (not seen
 /// within the live window, whether or not the reaper has marked it
 /// `abandoned`: it can still come back), `waiting` (its harness said so) or `working` (seen recently,
 /// which does not prove progress).
-fn activity(status: &str, heartbeat: &str, now: i64) -> &'static str {
-    if matches!(status, "completed" | "failed") {
+fn activity(status: &str, exit: Option<&str>, heartbeat: &str, now: i64) -> &'static str {
+    if closed_by_agent(status, exit) {
         "ended"
     } else if !is_live(status, Some(heartbeat), now) {
         "quiet"
@@ -1019,9 +1026,11 @@ fn session_json(r: &Row<'_>, now: i64) -> rusqlite::Result<Value> {
     let started: String = r.get("started_at")?;
     let ended: Option<String> = r.get("ended_at")?;
     let hb: String = r.get("last_heartbeat_at")?;
+    let exit: Option<String> = r.get("exit_status")?;
+    let doing: Option<String> = r.get("doing")?;
     let reference = ended.as_deref().and_then(parse_ts).map(|t| t.as_second()).unwrap_or(now);
     let since = |ts: &str| parse_ts(ts).map(|t| (reference - t.as_second()).max(0));
-    Ok(json!({
+    let mut v = json!({
         "id": r.get::<_, String>("id")?,
         "agent": r.get::<_, String>("agent")?,
         "kind": r.get::<_, String>("kind")?,
@@ -1043,14 +1052,25 @@ fn session_json(r: &Row<'_>, now: i64) -> rusqlite::Result<Value> {
         "transcript_path": r.get::<_, Option<String>>("transcript_path")?,
         "host": r.get::<_, Option<String>>("host")?,
         "pid": r.get::<_, Option<i64>>("pid")?,
-        "exit_status": r.get::<_, Option<String>>("exit_status")?,
+        "exit_status": exit,
         "summary": r.get::<_, Option<String>>("summary")?,
-        "doing": r.get::<_, Option<String>>("doing")?,
+        "doing": doing,
         "doing_at": r.get::<_, Option<String>>("doing_at")?,
-        "activity": activity(&status, &hb, now),
+        "activity": activity(&status, exit.as_deref(), &hb, now),
         "model": r.get::<_, Option<String>>("model")?,
         "meta": load_meta(r.get("meta")?),
-    }))
+    });
+    mark_doing(&mut v);
+    Ok(v)
+}
+
+/// A session that says what it is doing shows another agent's words, so the
+/// row carries the untrusted marker.
+fn mark_doing(session: &mut Value) {
+    if !session["doing"].is_null() {
+        let agent = session["agent"].as_str().map(str::to_string);
+        super::injection::mark_untrusted(session, "agent_session", agent.as_deref());
+    }
 }
 
 fn get_session(conn: &Connection, org: &str, id: &str) -> UaResult<Option<Value>> {
@@ -1133,7 +1153,7 @@ fn live_sessions_compact(conn: &Connection, org: &str) -> UaResult<Vec<Value>> {
                     source = json!("claim");
                 }
             }
-            json!({
+            let mut v = json!({
                 "session_id": s["id"],
                 "agent": s["agent"],
                 "kind": s["kind"],
@@ -1148,7 +1168,9 @@ fn live_sessions_compact(conn: &Connection, org: &str) -> UaResult<Vec<Value>> {
                 "started_at": s["started_at"],
                 "last_seen_at": s["last_seen_at"],
                 "heartbeat_age_s": s["heartbeat_age_s"],
-            })
+            });
+            mark_doing(&mut v);
+            v
         })
         .collect())
 }
@@ -1992,11 +2014,11 @@ pub struct SessionStatusSetArgs {
 }
 
 /// The caller's own session `id`, refused when it is missing, another
-/// agent's, or ended by its agent. An abandoned one counts: the call shows it
-/// is alive. Writes nothing.
+/// agent's, or closed by its agent. One the reaper abandoned counts as open:
+/// the call shows it is alive. Writes nothing.
 pub(crate) fn require_own_open_session(c: &Connection, org: &str, id: &str, owner: &str) -> UaResult<()> {
-    match session_ref(c, org, id)? {
-        Some(s) if s.agent == owner && !s.ended() => Ok(()),
+    match ua_store::agent_sessions::owner(c, org, id)? {
+        Some(s) if s.agent == owner && !closed_by_agent(&s.status, s.exit_status.as_deref()) => Ok(()),
         Some(s) if s.agent == owner => Err(UaError::invalid(format!("session {id:?} has ended"))),
         _ => Err(UaError::invalid(format!("session {id:?} is not a session of {owner:?}"))),
     }
@@ -2011,10 +2033,8 @@ pub(crate) async fn session_status_set(ctx: ToolCtx, a: SessionStatusSetArgs) ->
     }
     let id = a.session_id.trim().to_string();
     let task_id = a.task_id;
-    let (doing, redacted) = match a.doing.as_deref().map(str::trim) {
-        Some(d) if d.chars().any(char::is_control) => {
-            return Err(UaError::invalid("doing must be one line without control characters"));
-        }
+    let line = a.doing.as_deref().map(|d| super::injection::display_text("doing", d, false)).transpose()?;
+    let (doing, redacted) = match line.as_deref() {
         Some(d) if d.chars().count() > DOING_MAX => {
             return Err(UaError::invalid(format!("doing must be at most {DOING_MAX} characters")));
         }

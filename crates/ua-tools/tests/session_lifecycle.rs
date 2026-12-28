@@ -1182,7 +1182,10 @@ async fn a_claim_shows_on_the_session_it_names_and_on_no_other() {
     // before the claim is written.
     let ended = e.start(&a, json!({})).await;
     e.end(&a, &ended, None).await;
-    for sid in [theirs.as_str(), "no-such-session", ended.as_str()] {
+    let quit = e.start(&a, json!({})).await;
+    e.ok(&a, "session_end", json!({ "session_id": quit, "status": "abandoned" })).await;
+    assert_eq!(row(&e, &a, &quit).await["activity"], "ended");
+    for sid in [theirs.as_str(), "no-such-session", ended.as_str(), quit.as_str(), " "] {
         e.err(&a, "task_claim", json!({ "id": t, "session_id": sid })).await;
     }
     assert_eq!(e.count_events("agent.task.claimed"), 0);
@@ -1197,6 +1200,20 @@ async fn a_claim_shows_on_the_session_it_names_and_on_no_other() {
     // A renewal changes nothing, so it adds no event.
     e.ok(&a, "task_claim", json!({ "id": t, "session_id": second })).await;
     assert_eq!(e.count_events("agent.session.status"), 1);
+
+    // A line about one task does not follow the session to the next.
+    e.ok(&a, "coordination_manage", status_set(json!({ "session_id": second, "doing": "parser tests" })))
+        .await;
+    e.ok(&a, "task_claim", json!({ "id": t, "session_id": second })).await;
+    assert_eq!(row(&e, &a, &second).await["doing"], "parser tests", "a renewal keeps it");
+    let next = e.ok(&human(), "task_add", json!({ "title": "Next" })).await["id"].as_i64().unwrap();
+    e.ok(&a, "task_claim", json!({ "id": next, "session_id": second })).await;
+    let moved = row(&e, &a, &second).await;
+    assert_eq!(
+        (&moved["task_id"], &moved["doing"], &moved["doing_at"]),
+        (&json!(next), &Value::Null, &Value::Null)
+    );
+    assert_eq!(e.count_events("agent.session.status"), 3);
 
     // A refused claim leaves the other agent's session alone.
     let held = e.ok(&b, "task_claim", json!({ "id": t, "session_id": theirs })).await;
@@ -1234,6 +1251,10 @@ async fn an_agent_says_what_its_own_session_is_doing() {
     assert_eq!(again, sid);
     let kept = row(&e, &a, &sid).await;
     assert_eq!((&kept["doing"], &kept["task_id"]), (&json!("writing tests"), &json!(t)));
+    assert_eq!(
+        (&kept["trust"]["level"], &kept["trust"]["author"]),
+        (&json!("untrusted"), &json!("builder-1"))
+    );
 
     // The peer listing carries it too.
     let peers = e.ok(&b, "agent_context", json!({})).await.to_string();
@@ -1266,6 +1287,7 @@ async fn an_agent_says_what_its_own_session_is_doing() {
         (&a, json!({ "session_id": sid })),
         (&a, json!({ "session_id": sid, "task_id": 999_999 })),
         (&a, json!({ "session_id": sid, "doing": "two\nlines" })),
+        (&a, json!({ "session_id": sid, "doing": "back\u{202e}wards" })),
         (&a, json!({ "session_id": sid, "doing": "x".repeat(161) })),
     ] {
         e.err(who, "coordination_manage", set(bad)).await;

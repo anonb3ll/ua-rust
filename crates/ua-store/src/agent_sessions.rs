@@ -32,9 +32,30 @@ pub struct StatusChange<'a> {
     pub doing: Option<&'a str>,
 }
 
+/// Whose session a row is and how it stands.
+#[derive(Debug, Clone)]
+pub struct SessionOwner {
+    pub agent: String,
+    pub status: String,
+    pub exit_status: Option<String>,
+}
+
+/// The owner of session `id` of `org`; another organization's session reads
+/// as missing.
+pub fn owner(conn: &Connection, org: &str, id: &str) -> UaResult<Option<SessionOwner>> {
+    Ok(conn
+        .query_row(
+            "SELECT agent, status, exit_status FROM agent_sessions WHERE org_id = ?1 AND id = ?2",
+            params![org, id],
+            |r| Ok(SessionOwner { agent: r.get(0)?, status: r.get(1)?, exit_status: r.get(2)? }),
+        )
+        .optional()?)
+}
+
 /// Apply `change` to session `id` of organization `org` and append one
 /// [`CHANNEL_STATUS`] event when a value changed. Repeating the same line
-/// refreshes `doing_at` without an event. Returns whether a value changed;
+/// refreshes `doing_at` without an event. Moving from one task to another
+/// without a new line clears the old one. Returns whether a value changed;
 /// `false` also when `org` has no such session. The caller has checked that
 /// the session is its own and that the task is in `org`.
 pub fn set_status(
@@ -53,8 +74,10 @@ pub fn set_status(
         )
         .optional()?;
     let Some((old_task, old_doing)) = row else { return Ok(false) };
-    let new_doing = change.doing.map(|d| (!d.is_empty()).then_some(d));
     let task_changed = change.task_id.is_some_and(|t| old_task != Some(t));
+    // A line written for one task does not describe the next one.
+    let doing = change.doing.or_else(|| (task_changed && old_task.is_some()).then_some(""));
+    let new_doing = doing.map(|d| (!d.is_empty()).then_some(d));
     let doing_changed = new_doing.is_some_and(|d| old_doing.as_deref() != d);
     let now = ua_core::time::now();
     if let Some(task_id) = change.task_id.filter(|_| task_changed) {
