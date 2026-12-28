@@ -571,6 +571,7 @@ pub(crate) fn allows_in_flight(row: &Map<String, Value>) -> bool {
 /// Spend authorization `auth_id` for a merge of exactly `head` (inside the
 /// caller's write). Returns `(consumed_at, merge_policy_metadata)` where
 /// `consumed_at` is the stamp [`restore`] fences on.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn consume(
     tx: &mut WriteTx<'_>,
     cfg: &Config,

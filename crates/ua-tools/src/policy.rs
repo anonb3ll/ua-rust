@@ -423,9 +423,10 @@ impl<'de> serde::de::Visitor<'de> for StrictVisitor {
 /// policy with zero rules (which fails closed as deny-all at evaluation time).
 pub fn parse_policy(text: &str) -> Result<Policy, String> {
     if text.trim().is_empty() {
-        let mut p = Policy::default();
-        p.document_sha256 = crate::config_revisions::doc_sha(&Value::Object(serde_json::Map::new()));
-        return Ok(p);
+        return Ok(Policy {
+            document_sha256: crate::config_revisions::doc_sha(&Value::Object(serde_json::Map::new())),
+            ..Policy::default()
+        });
     }
     let data = yaml_to_value(text)?;
     parse_policy_value(&data)
@@ -461,9 +462,10 @@ fn scalar_text(v: &Value) -> Option<String> {
 /// Validate a parsed policy mapping.
 pub fn parse_policy_value(data: &Value) -> Result<Policy, String> {
     if data.is_null() {
-        let mut p = Policy::default();
-        p.document_sha256 = crate::config_revisions::doc_sha(&Value::Object(serde_json::Map::new()));
-        return Ok(p);
+        return Ok(Policy {
+            document_sha256: crate::config_revisions::doc_sha(&Value::Object(serde_json::Map::new())),
+            ..Policy::default()
+        });
     }
     let Some(map) = data.as_object() else {
         return Err("the policy file must be a YAML mapping".into());

@@ -2274,6 +2274,7 @@ struct Row {
 }
 
 impl Row {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         caller: &Caller,
         tool: Recorded<'_>,
