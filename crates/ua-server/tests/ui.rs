@@ -1839,7 +1839,8 @@ async fn slice2_control_center_computation_attestation_badges_refusal_and_csrf_v
     let (router, state) = app(cfg);
     let op = local();
 
-    // Seed tasks + execute verified, stale, pending, and failed (tampered sentinel 99999) computations.
+    // Seed tasks + execute verified, stale, pending, and failed (tampered sentinel) computations.
+    // The sentinel is 15 digits so that a random CSRF token or digest on the page cannot contain it (#3383).
     state.registry.call(&state.hub, &op, "task_add", json!({ "title": "T1" })).await.unwrap();
     let v_exec = state
         .registry
@@ -1886,7 +1887,7 @@ async fn slice2_control_center_computation_attestation_badges_refusal_and_csrf_v
             let cid_failed = cid_failed.clone();
             move |tx| {
                 tx.execute(
-                    "UPDATE computation_receipts SET result_json = '[{\"dimensions\":{},\"value\":99999}]' \
+                    "UPDATE computation_receipts SET result_json = '[{\"dimensions\":{},\"value\":987654321987654}]' \
                      WHERE computation_id = ?1",
                     [cid_failed],
                 )?;
@@ -1921,7 +1922,7 @@ async fn slice2_control_center_computation_attestation_badges_refusal_and_csrf_v
 
     let csrf_tok = csrf_cookie(&router, None).await;
 
-    // 1. /ui/computations renders all 4 states cleanly and NEVER renders tampered sentinel 99999.
+    // 1. /ui/computations renders all 4 states cleanly and NEVER renders tampered sentinel.
     let resp = send(&router, get("/ui/computations", None)).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_text(resp).await;
@@ -1930,14 +1931,20 @@ async fn slice2_control_center_computation_attestation_badges_refusal_and_csrf_v
     assert!(body.contains("Stale definition"), "{body}");
     assert!(body.contains("Not yet attested"), "{body}");
     assert!(body.contains("Attestation failed (tampered_receipt)"), "{body}");
-    assert!(!body.contains("99999"), "failed tampered value must NEVER appear in /ui/computations: {body}");
+    assert!(
+        !body.contains("987654321987654"),
+        "failed tampered value must NEVER appear in /ui/computations: {body}"
+    );
 
     // 2. /ui/computations/{failed} refuses value and never leaks sentinel or result_salt.
     let f_resp = send(&router, get(&format!("/ui/computations/{cid_failed}"), None)).await;
     assert_eq!(f_resp.status(), StatusCode::OK);
     let f_body = body_text(f_resp).await;
     assert!(f_body.contains("Attestation failed (tampered_receipt)"), "{f_body}");
-    assert!(!f_body.contains("99999"), "failed detail page must not render tampered value: {f_body}");
+    assert!(
+        !f_body.contains("987654321987654"),
+        "failed detail page must not render tampered value: {f_body}"
+    );
     assert!(!f_body.contains("result_salt"), "detail page must never leak result_salt: {f_body}");
 
     // 3. Unknown computation -> 404.
@@ -2010,7 +2017,7 @@ async fn slice2_computations_fail_closed_on_post_verify_tamper() {
             let cid = cid_tampered.clone();
             move |tx| {
                 tx.execute(
-                    "UPDATE computation_receipts SET result_json = '[{\"dimensions\":{},\"value\":88888}]' \
+                    "UPDATE computation_receipts SET result_json = '[{\"dimensions\":{},\"value\":987654321987654}]' \
                      WHERE computation_id = ?1",
                     [cid],
                 )?;
@@ -2022,12 +2029,15 @@ async fn slice2_computations_fail_closed_on_post_verify_tamper() {
 
     let html_tampered_list = body_text(send(&router, get("/ui/computations", None)).await).await;
     assert!(html_tampered_list.contains("Attestation failed (tampered_receipt)"), "{html_tampered_list}");
-    assert!(!html_tampered_list.contains("88888"), "tampered value leaked on /ui/computations");
+    assert!(!html_tampered_list.contains("987654321987654"), "tampered value leaked on /ui/computations");
 
     let html_tampered_detail =
         body_text(send(&router, get(&format!("/ui/computations/{cid_tampered}"), None)).await).await;
     assert!(html_tampered_detail.contains("Attestation failed (tampered_receipt)"), "{html_tampered_detail}");
-    assert!(!html_tampered_detail.contains("88888"), "tampered value leaked on /ui/computations/{{id}}");
+    assert!(
+        !html_tampered_detail.contains("987654321987654"),
+        "tampered value leaked on /ui/computations/{{id}}"
+    );
 }
 
 #[tokio::test]

@@ -28,11 +28,15 @@ use ua_store::evidence::{
     key_revoke, latest_signed_checkpoint, verify_checkpoint_with,
 };
 use ua_store::evidence_bundle::{
-    BUNDLE_FORMAT, BUNDLE_FORMAT_V1, BundleCheckpointFile, BundleManifest, BundleVerifyTrust, ExportAnchor,
-    ExportBundleOptions, MAX_BUNDLE_FILE_BYTES, MAX_BUNDLE_TOTAL_BYTES, PinnedHubHead, PinnedOrgHead,
-    compute_org_window_checkpoint, export_bundle_anchored, is_known_bundle_format,
-    load_verified_hub_cross_check, parse_ssh_ed25519_public_key, sha256_hex, snapshot_checkpoint,
-    snapshot_load, to_canonical_bytes, verify_bundle_dir,
+    ATTESTATION_DSSE_FILE, BUNDLE_FORMAT, BUNDLE_FORMAT_V1, BUNDLE_FORMAT_V2, BUNDLE_FORMAT_V4,
+    BundleCheckpointFile, BundleExportFormat, BundleManifest, BundleVerifyTrust,
+    CANONICALIZATION_RFC8785_JCS, DEFAULT_UA_V4_PREDICATE_TYPE, DSSE_PAYLOAD_TYPE_IN_TOTO, ExportAnchor,
+    ExportBundleOptions, LEGACY_MANIFEST_SIG_FILE, MAX_BUNDLE_FILE_BYTES, MAX_BUNDLE_TOTAL_BYTES,
+    PinnedHubHead, PinnedOrgHead, build_v4_attestation_statement, compute_org_window_checkpoint,
+    ed25519_public_key_hex_to_pem, export_bundle_anchored, is_known_bundle_format,
+    load_verified_hub_cross_check, parse_ssh_ed25519_public_key, sha256_hex, sign_dsse_ed25519,
+    snapshot_checkpoint, snapshot_load, to_canonical_bytes, to_jcs_bytes, verify_bundle_dir,
+    verify_v4_bundle_file_jcs,
 };
 use ua_tools::Hub;
 
@@ -76,12 +80,29 @@ pub enum EvidenceCmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Export an Ed25519 public key as SPKI PEM for offline verification with
+    /// standard `cosign` / `in-toto` / OpenSSL tooling. Never opens or creates
+    /// a hub database.
+    KeyExportPem {
+        /// Key file: 64 hex characters (a 32-byte Ed25519 seed). Mutually
+        /// exclusive with `--public-key`.
+        #[arg(long, conflicts_with = "public_key", required_unless_present = "public_key")]
+        key_file: Option<PathBuf>,
+        /// Hex-encoded 32-byte Ed25519 public key. Mutually exclusive with
+        /// `--key-file`.
+        #[arg(long, conflicts_with = "key_file", required_unless_present = "key_file")]
+        public_key: Option<String>,
+        /// Optional output file for the SPKI PEM (defaults to stdout).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Write a checkpoint row, print its fields and digest, and optionally
     /// write a checkpoint JSON file for offline signing.
     Checkpoint(CheckpointArgs),
     /// Export a canonical, hash-manifested evidence bundle for a checkpoint.
-    /// Never holds a signing key and never writes `manifest.sig`; sign the
-    /// exported bundle offline with `ua evidence sign --bundle`.
+    /// Never holds a signing key and never writes `manifest.sig` or
+    /// `attestation.dsse.json`; sign the exported bundle offline with
+    /// `ua evidence sign --bundle`.
     Export {
         /// Checkpoint id in `evidence_checkpoint` whose range to export.
         #[arg(long)]
@@ -89,6 +110,10 @@ pub enum EvidenceCmd {
         /// Output directory for the bundle (must not exist or must be empty).
         #[arg(long)]
         out: PathBuf,
+        /// Bundle format (`v3` default; `v4` opt-in for RFC 8785 JCS + offline
+        /// DSSE/in-toto signing).
+        #[arg(long, default_value = "v3")]
+        format: String,
         /// Optional exclusive start global `seq` for incremental `hub` exports.
         #[arg(long)]
         from_seq: Option<i64>,
@@ -376,6 +401,10 @@ pub async fn run(hub: &Hub, args: EvidenceArgs) -> anyhow::Result<ExitCode> {
             run_key_generate(&out)?;
             Ok(ExitCode::SUCCESS)
         }
+        EvidenceCmd::KeyExportPem { key_file, public_key, out } => {
+            run_key_export_pem(key_file.as_deref(), public_key.as_deref(), out.as_deref())?;
+            Ok(ExitCode::SUCCESS)
+        }
         EvidenceCmd::Checkpoint(args) => {
             let out = args.out.clone();
             let checkpoint = build_checkpoint(hub, args)?;
@@ -420,7 +449,16 @@ pub async fn run(hub: &Hub, args: EvidenceArgs) -> anyhow::Result<ExitCode> {
             println!("{}", serde_json::to_string_pretty(&summary)?);
             Ok(ExitCode::SUCCESS)
         }
-        EvidenceCmd::Export { checkpoint, out, from_seq, from_org_seq, git_anchor_repo, git_anchor_ref } => {
+        EvidenceCmd::Export {
+            checkpoint,
+            out,
+            format,
+            from_seq,
+            from_org_seq,
+            git_anchor_repo,
+            git_anchor_ref,
+        } => {
+            let export_format = BundleExportFormat::parse(&format).map_err(|e| anyhow::anyhow!("{e}"))?;
             let anchor = match (git_anchor_repo.as_deref(), git_anchor_ref.as_deref()) {
                 (Some(repo), Some(rev)) => Some(read_git_anchor(repo, rev)?),
                 _ => None,
@@ -432,6 +470,7 @@ pub async fn run(hub: &Hub, args: EvidenceArgs) -> anyhow::Result<ExitCode> {
                 exported_at: ua_core::time::now(),
                 host: std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into()),
                 tool_version: env!("CARGO_PKG_VERSION").to_string(),
+                format: export_format,
             };
             // A checkpoint written before export snapshots existed freezes its
             // snapshot on first export.
@@ -989,11 +1028,35 @@ pub fn run_sign_handoff(key_file: &Path, grant_file: &Path, out: Option<&Path>) 
     Ok(())
 }
 
+/// Export an Ed25519 public key as SPKI PEM offline without opening any hub
+/// database (`ua evidence key-export-pem`).
+pub fn run_key_export_pem(
+    key_file: Option<&Path>,
+    public_key: Option<&str>,
+    out: Option<&Path>,
+) -> anyhow::Result<()> {
+    let pk_hex = match (key_file, public_key) {
+        (Some(kf), None) => load_signing_key(kf)?.1,
+        (None, Some(pk)) => validate_hex32("--public-key", pk)?,
+        _ => anyhow::bail!("pass exactly one of --key-file or --public-key"),
+    };
+    let pem = ed25519_public_key_hex_to_pem(&pk_hex)
+        .map_err(|e| anyhow::anyhow!("encoding Ed25519 SPKI PEM: {e}"))?;
+    if let Some(path) = out {
+        reject_if_symlink(path, "PEM public key file")?;
+        write_atomic_file(path, pem.as_bytes(), false)?;
+    } else {
+        print!("{pem}");
+    }
+    Ok(())
+}
+
 /// Sign an exported evidence bundle directory offline without opening any hub
 /// database. Recomputes `manifest.json`'s digest, refuses symlinks/path
 /// traversal/oversized files, verifies every hashed file listed in
 /// `manifest.files`, displays summary fields on stderr, and writes
-/// `manifest.sig` (or `--out`).
+/// `manifest.sig` (for `v1`–`v3`) or `attestation.dsse.json` (for `v4`), or
+/// `--out`.
 pub fn run_sign_bundle(key_file: &Path, bundle_dir: &Path, out: Option<&Path>) -> anyhow::Result<()> {
     let root_meta = std::fs::symlink_metadata(bundle_dir)
         .with_context(|| format!("inspecting bundle directory {}", bundle_dir.display()))?;
@@ -1009,13 +1072,25 @@ pub fn run_sign_bundle(key_file: &Path, bundle_dir: &Path, out: Option<&Path>) -
         .with_context(|| format!("parsing bundle manifest {}", bundle_dir.join("manifest.json").display()))?;
     if !is_known_bundle_format(&manifest.format) {
         anyhow::bail!(
-            "unsupported bundle format {:?} in {} (expected {:?}, {:?}, or {:?})",
+            "unsupported bundle format {:?} in {} (expected {:?}, {:?}, {:?}, or {:?})",
             manifest.format,
             bundle_dir.join("manifest.json").display(),
             BUNDLE_FORMAT_V1,
-            ua_store::evidence_bundle::BUNDLE_FORMAT_V2,
-            BUNDLE_FORMAT
+            BUNDLE_FORMAT_V2,
+            BUNDLE_FORMAT,
+            BUNDLE_FORMAT_V4
         );
+    }
+    let is_v4 = manifest.format == BUNDLE_FORMAT_V4;
+    if is_v4 {
+        if manifest.canonicalization.as_deref() != Some(CANONICALIZATION_RFC8785_JCS) {
+            anyhow::bail!(
+                "refusing to sign v4 bundle: manifest.canonicalization must be {CANONICALIZATION_RFC8785_JCS:?}, got {:?}",
+                manifest.canonicalization
+            );
+        }
+        verify_v4_bundle_file_jcs("manifest.json", &manifest_bytes)
+            .map_err(|e| anyhow::anyhow!("refusing to sign v4 bundle: {e}"))?;
     }
     let recomputed =
         manifest.recompute_digest().map_err(|e| anyhow::anyhow!("recomputing manifest digest: {e}"))?;
@@ -1031,7 +1106,10 @@ pub fn run_sign_bundle(key_file: &Path, bundle_dir: &Path, out: Option<&Path>) -
             || rel.starts_with('/')
             || rel.contains('\\')
             || !rel.split('/').all(|s| !s.is_empty() && s != "." && s != "..")
-            || matches!(rel.as_str(), "manifest.json" | "manifest.sig" | "producer.json")
+            || matches!(
+                rel.as_str(),
+                "manifest.json" | LEGACY_MANIFEST_SIG_FILE | ATTESTATION_DSSE_FILE | "producer.json"
+            )
         {
             anyhow::bail!("refusing to sign bundle: illegal path {rel:?} in manifest.files");
         }
@@ -1044,6 +1122,10 @@ pub fn run_sign_bundle(key_file: &Path, bundle_dir: &Path, out: Option<&Path>) -
                 expected_sha.trim(),
                 actual_sha
             );
+        }
+        if is_v4 {
+            verify_v4_bundle_file_jcs(rel, &bytes)
+                .map_err(|e| anyhow::anyhow!("refusing to sign v4 bundle: {e}"))?;
         }
     }
 
@@ -1071,6 +1153,70 @@ pub fn run_sign_bundle(key_file: &Path, bundle_dir: &Path, out: Option<&Path>) -
         );
     }
 
+    if manifest.format == BUNDLE_FORMAT_V4 {
+        let key_id = cp_file.checkpoint.key_id.trim();
+        if key_id.is_empty() {
+            anyhow::bail!("refusing to sign v4 bundle: ledger/checkpoint.json carries an empty key_id");
+        }
+        let (signing_key, public_key) = load_signing_key(key_file)?;
+        let statement = build_v4_attestation_statement(
+            &manifest,
+            &manifest_bytes,
+            &cp_file,
+            DEFAULT_UA_V4_PREDICATE_TYPE,
+        )
+        .map_err(|e| anyhow::anyhow!("building v4 in-toto statement: {e}"))?;
+        let payload_bytes =
+            to_jcs_bytes(&statement).map_err(|e| anyhow::anyhow!("canonicalizing v4 statement: {e}"))?;
+        let envelope = sign_dsse_ed25519(&signing_key, key_id, DSSE_PAYLOAD_TYPE_IN_TOTO, &payload_bytes);
+        let envelope_bytes =
+            to_jcs_bytes(&envelope).map_err(|e| anyhow::anyhow!("canonicalizing DSSE envelope: {e}"))?;
+
+        eprintln!(
+            "signing v4 evidence bundle (DSSE + in-toto statement, manifest and file hashes verified locally):"
+        );
+        eprintln!("  format:            {}", manifest.format);
+        eprintln!("  predicate_type:    {DEFAULT_UA_V4_PREDICATE_TYPE}");
+        eprintln!("  class:             {}", manifest.class.as_str());
+        if let Some(org_id) = &manifest.org_id {
+            eprintln!("  org_id:            {org_id}");
+        }
+        eprintln!("  checkpoint_id:     {}", cp_file.checkpoint.checkpoint_id);
+        eprintln!("  key_id:            {key_id}");
+        eprintln!("  signing_pub_key:   {public_key}");
+        eprintln!("  window.start:      {}", manifest.window.start);
+        eprintln!("  window.end:        {}", manifest.window.end);
+        eprintln!("  events:            {}", manifest.counts.events);
+        eprintln!("  approvals:         {}", manifest.counts.approvals);
+        eprintln!("  artifacts:         {}", manifest.counts.artifacts);
+        if let Some(defs) = manifest.counts.computation_definitions {
+            eprintln!("  comp_definitions:  {defs}");
+        }
+        eprintln!("  withheld_total:    {}", manifest.counts.withheld_total);
+        if let Some(anchor) = &manifest.anchor {
+            eprintln!("  anchor:            {anchor}");
+        }
+        eprintln!("  digest (sha256):   {recomputed}");
+
+        let target = out.map(Path::to_path_buf).unwrap_or_else(|| bundle_dir.join(ATTESTATION_DSSE_FILE));
+        reject_if_symlink(&target, "bundle DSSE attestation file")?;
+        write_atomic_file(&target, &envelope_bytes, false)?;
+        println!(
+            "{}",
+            json!({
+                "bundle": bundle_dir.display().to_string(),
+                "format": manifest.format,
+                "checkpoint_id": cp_file.checkpoint.checkpoint_id,
+                "key_id": key_id,
+                "digest": recomputed,
+                "predicate_type": DEFAULT_UA_V4_PREDICATE_TYPE,
+                "attestation_sha256": sha256_hex(&envelope_bytes),
+                "out": target.display().to_string(),
+            })
+        );
+        return Ok(());
+    }
+
     let (sig, public_key) = sign_digest(key_file, &recomputed)?;
 
     eprintln!("signing evidence bundle (manifest digest and file hashes verified locally):");
@@ -1096,7 +1242,7 @@ pub fn run_sign_bundle(key_file: &Path, bundle_dir: &Path, out: Option<&Path>) -
     }
     eprintln!("  digest (sha256):   {recomputed}");
 
-    let target = out.map(Path::to_path_buf).unwrap_or_else(|| bundle_dir.join("manifest.sig"));
+    let target = out.map(Path::to_path_buf).unwrap_or_else(|| bundle_dir.join(LEGACY_MANIFEST_SIG_FILE));
     reject_if_symlink(&target, "bundle signature file")?;
     write_atomic_file(&target, sig.as_bytes(), false)?;
     println!(
@@ -1698,11 +1844,9 @@ fn generate_key_file(out: &Path) -> anyhow::Result<String> {
     Ok(hex::encode(key.verifying_key().to_bytes()))
 }
 
-/// Sign a checkpoint digest with the seed in `key_file` and return
-/// `(signature_hex, public_key_hex)`. Refuses a digest that is not 32 bytes of
-/// hex, warns when the key file is readable by others, and zeroizes all seed
-/// buffers on drop.
-fn sign_digest(key_file: &Path, digest: &str) -> anyhow::Result<(String, String)> {
+/// Load a 32-byte Ed25519 seed from `key_file` and return `(SigningKey, public_key_hex)`.
+/// Warns when the key file is readable by group/others and zeroizes all seed buffers on drop.
+fn load_signing_key(key_file: &Path) -> anyhow::Result<(SigningKey, String)> {
     let raw = Zeroizing::new(
         std::fs::read(key_file).with_context(|| format!("reading key file {}", key_file.display()))?,
     );
@@ -1722,12 +1866,21 @@ fn sign_digest(key_file: &Path, digest: &str) -> anyhow::Result<(String, String)
             eprintln!("warning: {} is readable by group or others; chmod 600 it", key_file.display());
         }
     }
+    let key = SigningKey::from_bytes(&seed);
+    let public_key = hex::encode(key.verifying_key().to_bytes());
+    Ok((key, public_key))
+}
+
+/// Sign a checkpoint digest with the seed in `key_file` and return
+/// `(signature_hex, public_key_hex)`. Refuses a digest that is not 32 bytes of
+/// hex, warns when the key file is readable by others, and zeroizes all seed
+/// buffers on drop.
+fn sign_digest(key_file: &Path, digest: &str) -> anyhow::Result<(String, String)> {
+    let (key, public_key) = load_signing_key(key_file)?;
     let digest_bytes: [u8; 32] = hex::decode(digest.trim())
         .context("digest is not hex")?
         .try_into()
         .map_err(|_| anyhow::anyhow!("digest must be 32 bytes (64 hex characters)"))?;
-    let key = SigningKey::from_bytes(&seed);
-    let public_key = hex::encode(key.verifying_key().to_bytes());
     let signature = hex::encode(key.sign(&digest_bytes).to_bytes());
     Ok((signature, public_key))
 }
