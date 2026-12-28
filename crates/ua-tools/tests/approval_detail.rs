@@ -59,8 +59,8 @@ impl Env {
     /// `label` as an agent with a recorded id, and an open session of it.
     async fn verified(&self, label: &str, task: i64, doing: &str) -> (Caller, String) {
         let bare = agent(label);
-        let s = self.ok(&bare, "session_start", json!({ "task_id": task })).await;
-        let session = s["session"]["id"].as_str().or(s["session_id"].as_str()).unwrap().to_string();
+        let s = self.ok(&bare, "session_start", json!({ "kind": "interactive", "task_id": task })).await;
+        let session = s["session_id"].as_str().unwrap().to_string();
         let set = json!({ "session_id": session, "doing": doing });
         self.ok(&bare, "coordination_manage", json!({ "action": "session_status_set", "params": set })).await;
         let id: String = self
@@ -170,7 +170,7 @@ async fn another_organizations_task_and_sessions_are_not_shown() {
     );
     let b = Caller { org_id: "org-b".into(), ..agent("b-builder") };
     let theirs = e.ok(&b, "task_add", json!({ "title": "B secret" })).await["id"].as_i64().unwrap();
-    e.ok(&b, "session_start", json!({})).await;
+    e.ok(&b, "session_start", json!({ "kind": "interactive" })).await;
     let id = e.park(&who, "task_delete", json!({ "id": theirs })).await;
     let row = e.listed(id).await;
     assert_eq!(row["display"]["effect"]["found"], json!(false), "{row}");
