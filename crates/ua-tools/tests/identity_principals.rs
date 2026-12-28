@@ -239,6 +239,7 @@ const POST_M1_PARTS: [&str; 85] = [
     ua_tools::families::code::V6_TENANT_PART.name,
     ua_store::mcp_handles::SCHEMA.name,
     ua_store::mcp_handles::TENANT_PART.name,
+    ua_store::agent_sessions::DOING_SCHEMA.name,
 ];
 
 #[test]

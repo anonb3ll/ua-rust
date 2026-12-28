@@ -124,6 +124,7 @@ const POST_M1: [&str; 85] = [
     "organization.v1.tools.code_v6",
     "mcp_handles.v1",
     "organization.v1.tools.mcp_handles",
+    "sessions.v3.doing",
 ];
 
 use std::os::unix::fs::PermissionsExt;

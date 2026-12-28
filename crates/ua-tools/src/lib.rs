@@ -561,6 +561,9 @@ pub fn schema_parts() -> Vec<Part> {
     // task #3368).
     parts.push(ua_store::mcp_handles::SCHEMA.into());
     parts.push(ua_store::mcp_handles::TENANT_PART.into());
+    // What a session says it is doing (`sessions.v3.doing`,
+    // `docs/attention.md` slice 1, task #3405). Two nullable columns.
+    parts.push(ua_store::agent_sessions::DOING_SCHEMA.into());
     parts
 }
 

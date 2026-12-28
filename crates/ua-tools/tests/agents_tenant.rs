@@ -555,6 +555,7 @@ async fn every_read_is_isolated_per_organization() {
         for (action, params) in [
             ("session_handoff_recover", json!({ "session_id": "SID" })),
             ("session_wake_status", json!({ "session_id": "SID" })),
+            ("session_status_set", json!({ "session_id": "SID", "doing": "x" })),
         ] {
             let with =
                 |id: &str| serde_json::from_str::<Value>(&params.to_string().replace("SID", id)).unwrap();

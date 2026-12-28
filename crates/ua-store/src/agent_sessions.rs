@@ -1,10 +1,86 @@
 //! Repository traits and SQLite implementation for `agent_sessions`
-//! maintenance reads (`docs/store.md`).
+//! maintenance reads (`docs/store.md`), and what a session says it is doing
+//! (`docs/attention.md`, slice 1).
 
-use rusqlite::{Connection, types::Value as SqlValue};
+use rusqlite::{Connection, OptionalExtension, params, types::Value as SqlValue};
+use serde_json::json;
 use ua_core::UaResult;
 
 use crate::WriteTx;
+use crate::ledger::{self, EventInput};
+use crate::schema::SchemaPart;
+
+/// `agent_sessions.doing` and `doing_at`: one line the agent wrote about its
+/// current step, and when it wrote it. NULL when it has said nothing.
+pub const DOING_SCHEMA: SchemaPart = SchemaPart {
+    name: "sessions.v3.doing",
+    sql: "
+ALTER TABLE agent_sessions ADD COLUMN doing TEXT;
+ALTER TABLE agent_sessions ADD COLUMN doing_at TEXT;
+",
+};
+
+/// Ledger channel for a changed task link or `doing` line. The event names
+/// ids and which fields changed, never the line itself.
+pub const CHANNEL_STATUS: &str = "agent.session.status";
+
+/// What to change on one session; `None` leaves a field as it is.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StatusChange<'a> {
+    pub task_id: Option<i64>,
+    /// `Some("")` clears the line.
+    pub doing: Option<&'a str>,
+}
+
+/// Apply `change` to session `id` of organization `org` and append one
+/// [`CHANNEL_STATUS`] event when a value changed. Repeating the same line
+/// refreshes `doing_at` without an event. Returns whether a value changed;
+/// `false` also when `org` has no such session. The caller has checked that
+/// the session is its own and that the task is in `org`.
+pub fn set_status(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    id: &str,
+    change: StatusChange<'_>,
+    source: &str,
+    originator: &str,
+) -> UaResult<bool> {
+    let row: Option<(Option<i64>, Option<String>)> = tx
+        .query_row(
+            "SELECT task_id, doing FROM agent_sessions WHERE org_id = ?1 AND id = ?2",
+            params![org, id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((old_task, old_doing)) = row else { return Ok(false) };
+    let new_doing = change.doing.map(|d| (!d.is_empty()).then_some(d));
+    let task_changed = change.task_id.is_some_and(|t| old_task != Some(t));
+    let doing_changed = new_doing.is_some_and(|d| old_doing.as_deref() != d);
+    let now = ua_core::time::now();
+    if let Some(task_id) = change.task_id.filter(|_| task_changed) {
+        tx.execute(
+            "UPDATE agent_sessions SET task_id = ?3 WHERE org_id = ?1 AND id = ?2",
+            params![org, id, task_id],
+        )?;
+    }
+    if let Some(doing) = new_doing {
+        tx.execute(
+            "UPDATE agent_sessions SET doing = ?3, doing_at = ?4 WHERE org_id = ?1 AND id = ?2",
+            params![org, id, doing, doing.map(|_| &now)],
+        )?;
+    }
+    if task_changed || doing_changed {
+        let event = json!({
+            "session_id": id,
+            "task_id": change.task_id.or(old_task),
+            "task_changed": task_changed,
+            "doing_changed": doing_changed,
+            "source": source,
+        });
+        ledger::append(tx, EventInput::new(org, CHANNEL_STATUS, event).by(originator))?;
+    }
+    Ok(task_changed || doing_changed)
+}
 
 /// Read-only queries over `agent_sessions`.
 pub trait AgentSessionsRead {

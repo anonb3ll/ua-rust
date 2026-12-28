@@ -123,6 +123,9 @@ pub struct ClaimArgs {
     pub worktree_path: Option<String>,
     /// Record the work branch. Stored as given; no branch is created.
     pub branch: Option<String>,
+    /// Your own open hub session: a successful claim shows as that session's
+    /// task (`session_linked: true`). The hub never infers it.
+    pub session_id: Option<String>,
 }
 
 pub fn register(r: &mut Registry) {
@@ -1057,6 +1060,7 @@ async fn claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
     let expected_lane = a.expected_lane.as_deref().map(|l| check_slug("expected_lane", l)).transpose()?;
     let worktree_path = opt_trim(a.worktree_path);
     let branch = opt_trim(a.branch);
+    let session_id = opt_trim(a.session_id);
     let org = ctx.caller.org_id.clone();
     let budgets = crate::policy::loaded_budgets(ctx.hub.cfg())?;
     let now_ts = jiff::Timestamp::now();
@@ -1066,6 +1070,9 @@ async fn claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
         .write_async(move |tx| {
             require_org(tx, &org)?;
             let id = a.id;
+            if let Some(sid) = &session_id {
+                agents::require_own_open_session(tx, &org, sid, &agent)?;
+            }
             let row = require_task(tx, &org, id)?;
             let status = str_field(&row, "status").unwrap_or("open").to_string();
             let lane = str_field(&row, "lane").unwrap_or("default").to_string();
@@ -1246,6 +1253,12 @@ async fn claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
             let mut reply = task_reply(tx, &org, id)?;
             reply["claimed"] = json!(true);
             reply["renewal"] = json!(renewal);
+            if let Some(sid) = &session_id {
+                agents::touch_session(tx, &org, sid, true)?;
+                let change = ua_store::agent_sessions::StatusChange { task_id: Some(id), doing: None };
+                ua_store::agent_sessions::set_status(tx, &org, sid, change, "claim", &agent)?;
+                reply["session_linked"] = json!(true);
+            }
             if !budget_warnings.is_empty() {
                 reply["budget_warnings"] = json!(budget_warnings);
             }

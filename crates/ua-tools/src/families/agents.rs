@@ -554,6 +554,23 @@ fn is_live(status: &str, heartbeat: Option<&str>, now: i64) -> bool {
     is_open(status) && age_s(heartbeat, now).is_some_and(|a| a <= SESSION_LIVE_MINUTES * 60)
 }
 
+/// What a session is doing as far as the hub can see, computed on each read
+/// so it cannot go stale: `ended` (its agent closed it), `quiet` (not seen
+/// within the live window, whether or not the reaper has marked it
+/// `abandoned`: it can still come back), `waiting` (its harness said so) or `working` (seen recently,
+/// which does not prove progress).
+fn activity(status: &str, heartbeat: &str, now: i64) -> &'static str {
+    if matches!(status, "completed" | "failed") {
+        "ended"
+    } else if !is_live(status, Some(heartbeat), now) {
+        "quiet"
+    } else if status == "waiting" {
+        "waiting"
+    } else {
+        "working"
+    }
+}
+
 fn load_meta(raw: Option<String>) -> Value {
     raw.and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .filter(Value::is_object)
@@ -1028,6 +1045,9 @@ fn session_json(r: &Row<'_>, now: i64) -> rusqlite::Result<Value> {
         "pid": r.get::<_, Option<i64>>("pid")?,
         "exit_status": r.get::<_, Option<String>>("exit_status")?,
         "summary": r.get::<_, Option<String>>("summary")?,
+        "doing": r.get::<_, Option<String>>("doing")?,
+        "doing_at": r.get::<_, Option<String>>("doing_at")?,
+        "activity": activity(&status, &hb, now),
         "model": r.get::<_, Option<String>>("model")?,
         "meta": load_meta(r.get("meta")?),
     }))
@@ -1122,6 +1142,9 @@ fn live_sessions_compact(conn: &Connection, org: &str) -> UaResult<Vec<Value>> {
                 "task_id": task_id,
                 "task_title": task_title,
                 "task_source": source,
+                "doing": s["doing"],
+                "doing_at": s["doing_at"],
+                "activity": s["activity"],
                 "started_at": s["started_at"],
                 "last_seen_at": s["last_seen_at"],
                 "heartbeat_age_s": s["heartbeat_age_s"],
@@ -1950,6 +1973,87 @@ async fn lifecycle_record(ctx: ToolCtx, a: LifecycleArgs) -> UaResult<Value> {
         tracing::warn!(error = %e, "lifecycle_record capture failed");
         json!({ "accepted": false, "reason": "capture_failed" })
     }))
+}
+
+/// Longest `doing` line, in characters.
+const DOING_MAX: usize = 160;
+
+/// `coordination_manage` `session_status_set` arguments.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionStatusSetArgs {
+    /// One of your own open hub sessions. Counts as its heartbeat.
+    pub session_id: String,
+    /// Task the session works on now.
+    pub task_id: Option<i64>,
+    /// One line on the current step, at most 160 characters. An empty string
+    /// clears it.
+    pub doing: Option<String>,
+}
+
+/// The caller's own session `id`, refused when it is missing, another
+/// agent's, or ended by its agent. An abandoned one counts: the call shows it
+/// is alive. Writes nothing.
+pub(crate) fn require_own_open_session(c: &Connection, org: &str, id: &str, owner: &str) -> UaResult<()> {
+    match session_ref(c, org, id)? {
+        Some(s) if s.agent == owner && !s.ended() => Ok(()),
+        Some(s) if s.agent == owner => Err(UaError::invalid(format!("session {id:?} has ended"))),
+        _ => Err(UaError::invalid(format!("session {id:?} is not a session of {owner:?}"))),
+    }
+}
+
+/// `coordination_manage` `session_status_set` (`docs/attention.md`): say what
+/// one of the caller's own sessions is working on. Changes no claim.
+pub(crate) async fn session_status_set(ctx: ToolCtx, a: SessionStatusSetArgs) -> UaResult<Value> {
+    let label = acting_label(&ctx.caller, None, "agent")?;
+    if a.task_id.is_none() && a.doing.is_none() {
+        return Err(UaError::invalid("pass task_id, doing or both"));
+    }
+    let id = a.session_id.trim().to_string();
+    let task_id = a.task_id;
+    let (doing, redacted) = match a.doing.as_deref().map(str::trim) {
+        Some(d) if d.chars().any(char::is_control) => {
+            return Err(UaError::invalid("doing must be one line without control characters"));
+        }
+        Some(d) if d.chars().count() > DOING_MAX => {
+            return Err(UaError::invalid(format!("doing must be at most {DOING_MAX} characters")));
+        }
+        Some(d) => {
+            let (text, n) = ua_core::redact::redact_secrets(d);
+            (Some(text.to_string()), n)
+        }
+        None => (None, 0),
+    };
+    let org = ctx.caller.org_id.clone();
+    ctx.hub
+        .db()
+        .write_async(move |tx| {
+            require_org(tx, &org)?;
+            require_own_open_session(tx, &org, &id, &label)?;
+            if let Some(t) = task_id
+                && ua_store::task_reads::task_title(tx, &org, t)?.is_none()
+            {
+                return Err(UaError::not_found(format!("no task with id {t}")));
+            }
+            touch_session(tx, &org, &id, true)?;
+            let change = ua_store::agent_sessions::StatusChange { task_id, doing: doing.as_deref() };
+            let changed = ua_store::agent_sessions::set_status(tx, &org, &id, change, "agent", &label)?;
+            let row = get_session(tx, &org, &id)?.unwrap_or_else(|| json!({}));
+            let mut out = json!({
+                "session_id": id,
+                "changed": changed,
+                "task_id": row["task_id"],
+                "task_title": row["task_title"],
+                "doing": row["doing"],
+                "doing_at": row["doing_at"],
+                "activity": row["activity"],
+            });
+            if redacted > 0 {
+                out["redacted"] = json!(redacted);
+            }
+            Ok(out)
+        })
+        .await
 }
 
 /// Ledger channel for turn-end session-owed reports (`POST /api/inbox/session/owed`).
