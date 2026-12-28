@@ -27,6 +27,10 @@ let runGetResp: (id: string) => [number, unknown];
 let approvalDetailResp: (id: string) => [number, unknown];
 let approvalActionResp: () => [number, unknown];
 let routinesResp: () => [number, unknown];
+let planListResp: () => [number, unknown];
+let delegateListResp: () => [number, unknown];
+let agentListResp: () => [number, unknown];
+let sessionListResp: () => [number, unknown];
 
 beforeEach(() => {
   resetApprovalsCache();
@@ -45,6 +49,10 @@ beforeEach(() => {
   approvalDetailResp = () => [404, { message: "unknown approval" }];
   approvalActionResp = () => [200, { ok: true }];
   routinesResp = () => [200, { routines: [] }];
+  planListResp = () => [200, { plans: [] }];
+  delegateListResp = () => [200, { delegations: [] }];
+  agentListResp = () => [200, { agents: [] }];
+  sessionListResp = () => [200, { sessions: [] }];
   vi.stubGlobal("EventSource", FakeEventSource);
   vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
     if (url === "/api/session") {
@@ -88,10 +96,22 @@ beforeEach(() => {
         const [status, body] = routinesResp();
         return Response.json(body, { status });
       }
-      if (tool === "plan_list") return Response.json({ plans: [] });
-      if (tool === "delegate_list") return Response.json({ delegations: [] });
-      if (tool === "agent_list") return Response.json({ agents: [] });
-      if (tool === "session_list") return Response.json({ sessions: [] });
+      if (tool === "plan_list") {
+        const [status, body] = planListResp();
+        return Response.json(body, { status });
+      }
+      if (tool === "delegate_list") {
+        const [status, body] = delegateListResp();
+        return Response.json(body, { status });
+      }
+      if (tool === "agent_list") {
+        const [status, body] = agentListResp();
+        return Response.json(body, { status });
+      }
+      if (tool === "session_list") {
+        const [status, body] = sessionListResp();
+        return Response.json(body, { status });
+      }
       if (tool === "message_list") return Response.json({ messages: [], unread: 0 });
       if (tool === "cost_rollup") {
         return Response.json({
@@ -442,5 +462,87 @@ it("refetches session on window focus and clears loaded data when signed out (#3
   const main = screen.getByRole("main");
   expect(await within(main).findByRole("heading", { name: "Signed out" })).toBeTruthy();
   expect(screen.queryByText("focus-cleared-run")).toBeNull();
+  expect(client.getQueryCache().getAll().map((q) => q.queryKey)).toEqual([["session"]]);
+});
+
+it("clears cached pages on 401 in Plans while keeping 403 as a panel error (#3387)", async () => {
+  runGetResp = (id) => [
+    200,
+    {
+      run: {
+        run_id: id,
+        kind: "dispatch",
+        agent: "builder-1",
+        status: "running",
+        started_at: "2026-12-27T10:00:00Z",
+        summary: "cached-run-for-plans",
+        links: { evidence: [] },
+      },
+    },
+  ];
+  planListResp = () => [
+    200,
+    { plans: [{ id: "plan-1", title: "Sensitive Plan Title", status: "active", scope: "hub", author: "lead" }] },
+  ];
+  delegateListResp = () => [403, { message: "profile reviewer cannot call delegate_list" }];
+
+  const { client } = renderShell("/ui/app/runs/run-for-plans");
+  expect(await screen.findByText("cached-run-for-plans")).toBeTruthy();
+
+  const nav = screen.getByRole("navigation", { name: "Main" });
+  fireEvent.click(within(nav).getByRole("link", { name: "Plans" }));
+  expect(await screen.findByText("Sensitive Plan Title")).toBeTruthy();
+  expect(await screen.findByRole("alert")).toBeTruthy();
+  expect(screen.queryByRole("heading", { name: "Signed out" })).toBeNull();
+  expect(client.getQueryData(["runs", "detail", "run-for-plans"])).toBeTruthy();
+
+  // Now delegate_list answers 401 on refresh: Plans must sign out and drop all cached pages.
+  delegateListResp = () => [401, { message: "sign in required" }];
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+
+  const main = screen.getByRole("main");
+  expect(await within(main).findByRole("heading", { name: "Signed out" })).toBeTruthy();
+  expect(screen.queryByText("Sensitive Plan Title")).toBeNull();
+  expect(client.getQueryCache().getAll().map((q) => q.queryKey)).toEqual([["session"]]);
+});
+
+it("clears cached pages on 401 in Agents while keeping 403 as a panel error (#3387)", async () => {
+  runGetResp = (id) => [
+    200,
+    {
+      run: {
+        run_id: id,
+        kind: "dispatch",
+        agent: "builder-1",
+        status: "running",
+        started_at: "2026-12-27T10:00:00Z",
+        summary: "cached-run-for-agents",
+        links: { evidence: [] },
+      },
+    },
+  ];
+  agentListResp = () => [
+    200,
+    { agents: [{ label: "sensitive-agent-1", status: "online", kind: "agent", host: "box-1" }] },
+  ];
+  sessionListResp = () => [403, { message: "profile denied session_list" }];
+
+  const { client } = renderShell("/ui/app/runs/run-for-agents");
+  expect(await screen.findByText("cached-run-for-agents")).toBeTruthy();
+
+  const nav = screen.getByRole("navigation", { name: "Main" });
+  fireEvent.click(within(nav).getByRole("link", { name: "Agents" }));
+  expect(await screen.findByText("sensitive-agent-1")).toBeTruthy();
+  expect(await screen.findByRole("alert")).toBeTruthy();
+  expect(screen.queryByRole("heading", { name: "Signed out" })).toBeNull();
+  expect(client.getQueryData(["runs", "detail", "run-for-agents"])).toBeTruthy();
+
+  // Now session_list answers 401 on refresh: Agents must sign out and drop all cached pages.
+  sessionListResp = () => [401, { message: "sign in required" }];
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+
+  const main = screen.getByRole("main");
+  expect(await within(main).findByRole("heading", { name: "Signed out" })).toBeTruthy();
+  expect(screen.queryByText("sensitive-agent-1")).toBeNull();
   expect(client.getQueryCache().getAll().map((q) => q.queryKey)).toEqual([["session"]]);
 });

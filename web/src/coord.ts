@@ -3,7 +3,7 @@
  * for Plans, Delegations, Agents/Sessions, and Messages.
  */
 import { queryOptions } from "@tanstack/react-query";
-import { callTool } from "./api";
+import { ApiError, callTool } from "./api";
 import { asText, formatDetailFields, type DetailField } from "./runs";
 
 /** Matches the `limit: 200` cap in `crates/ua-server/src/ui/coord.rs`. */
@@ -293,6 +293,15 @@ export const coordKeys = {
     ["messages", "list", agent ?? "", Boolean(unread)] as const,
 };
 
+/** Rethrow HTTP 401 from `Promise.allSettled` so the app-wide auth handler clears the cache. */
+function rethrowIfUnauthorized(...results: PromiseSettledResult<unknown>[]): void {
+  for (const res of results) {
+    if (res.status === "rejected" && res.reason instanceof ApiError && res.reason.status === 401) {
+      throw res.reason;
+    }
+  }
+}
+
 /** Fetch `plan_list` and `delegate_list` in parallel so a refusal on one never blocks the other. */
 export function plansPanelsQuery(status: PlanStatus, delegations: DelegationStatus) {
   return queryOptions({
@@ -306,6 +315,7 @@ export function plansPanelsQuery(status: PlanStatus, delegations: DelegationStat
           signal,
         ),
       ]);
+      rethrowIfUnauthorized(plansRes, delegationsRes);
       return {
         plans: toPanelResult(plansRes),
         delegations: toPanelResult(delegationsRes),
@@ -347,6 +357,7 @@ export function agentsPanelsQuery() {
           signal,
         ),
       ]);
+      rethrowIfUnauthorized(agentsRes, sessionsRes);
       return {
         agents: toPanelResult(agentsRes),
         sessions: toPanelResult(sessionsRes),
