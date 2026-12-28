@@ -22,7 +22,12 @@
 //! A procedure flagged `standalone` runs alone, outside the shared
 //! transaction: the pending parts before it are committed first, it runs with
 //! no transaction open (so it can, for example, turn `PRAGMA foreign_keys`
-//! off), and the parts after it resume in a new transaction.
+//! off), and the parts after it resume in a new transaction. Because its work
+//! and its record commit separately, it is recorded as **started** first: the
+//! part's row with a checksum of `started:<checksum>`. An older build refuses
+//! a database by the name alone (the unknown-part fence), so it never opens
+//! one whose procedure committed and whose record did not; this build still
+//! counts the part as not applied and runs it again.
 //!
 //! A part can be **retired** ([`Part::retired_with`]): the feature it served
 //! is gone, so a new database never gets it, but a database that already
@@ -51,10 +56,12 @@ pub type ProcedureFn = fn(&Connection, &'static [&'static str]) -> anyhow::Resul
 /// **Contract for `standalone` procedures: they must be safe to re-run.** A
 /// standalone procedure commits its own work, and [`apply`] records the part
 /// afterwards in a separate short transaction. If the process dies between
-/// the two, the part is not recorded and the procedure runs again on the
-/// next start, against the database it already changed. It must then either
-/// finish without changing anything further or fail without corrupting the
-/// database.
+/// the two, the part is recorded as started only (see the module
+/// documentation) and the procedure runs again on the next start, against the
+/// database it already changed. It must then either finish without changing
+/// anything further or fail without corrupting the database. **It must also
+/// commit once**, so that one that fails has changed nothing: [`apply`] then
+/// takes the started record back, and an older build can open the database.
 #[derive(Debug, Clone, Copy)]
 pub struct Procedure {
     pub name: &'static str,
@@ -229,12 +236,45 @@ pub fn unrecorded_parts<P: Into<Part> + Copy>(conn: &Connection, parts: &[P]) ->
     Ok(out)
 }
 
-/// Whether `schema_parts` records `name`. The tracking table must exist.
+/// Whether `schema_parts` records `name` as applied; a part that only started
+/// is not. The tracking table must exist.
 pub(crate) fn recorded(conn: &Connection, name: &str) -> anyhow::Result<bool> {
-    Ok(conn
-        .query_row("SELECT 1 FROM schema_parts WHERE name = ?1", [name], |_| Ok(true))
-        .optional()?
-        .unwrap_or(false))
+    let checksum: Option<String> = conn
+        .query_row("SELECT checksum FROM schema_parts WHERE name = ?1", [name], |r| r.get(0))
+        .optional()?;
+    Ok(checksum.is_some_and(|c| !is_started(&c)))
+}
+
+/// What the checksum of a standalone part's row starts with while the part is
+/// started and not yet applied.
+const STARTED: &str = "started:";
+
+/// Whether a `schema_parts` checksum marks a part that started and was not
+/// recorded as applied.
+pub(crate) fn is_started(checksum: &str) -> bool {
+    checksum.starts_with(STARTED)
+}
+
+fn started_checksum(part: &Part) -> String {
+    format!("{STARTED}{}", part.checksum())
+}
+
+/// Record a standalone part as started, before it runs. `false` when it
+/// already was: an earlier run may have committed its work.
+fn start(conn: &mut Connection, part: &Part) -> anyhow::Result<bool> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let placed = tx.execute(
+        "INSERT INTO schema_parts (name, checksum, applied_at) VALUES (?1, ?2, ?3) ON CONFLICT(name) DO NOTHING",
+        (part.name, started_checksum(part), ua_core::time::now()),
+    )?;
+    tx.commit()?;
+    Ok(placed > 0)
+}
+
+/// SQLite's schema cookie: a committed change to any table, index, trigger or
+/// view moves it.
+fn schema_cookie(conn: &Connection) -> anyhow::Result<i64> {
+    Ok(conn.query_row("PRAGMA schema_version", [], |r| r.get(0))?)
 }
 
 /// The refusal when a database records parts this build does not know
@@ -280,6 +320,12 @@ fn pending(conn: &Connection, part: &Part) -> anyhow::Result<bool> {
             None => Ok(true),
         },
         Some(prev) if prev == part.checksum() => Ok(false),
+        Some(prev) if prev == started_checksum(part) => Ok(true),
+        Some(prev) if is_started(&prev) => anyhow::bail!(
+            "schema part {} was started by another build, which has a different version of it, and was not \
+             finished; start that build (or a later one) to finish the upgrade, or restore a backup taken before it",
+            part.name
+        ),
         Some(_) => match part.kind {
             PartKind::Static { .. } => anyhow::bail!(
                 "schema part {} changed after it was applied; released parts are immutable, add a new part instead",
@@ -327,10 +373,15 @@ fn recorded_procedure(conn: &Connection, name: &str) -> anyhow::Result<Option<(i
 /// transaction that only records it.
 fn record(conn: &Connection, part: &Part, generated_sql: Option<&str>) -> anyhow::Result<()> {
     let now = ua_core::time::now();
-    conn.execute(
-        "INSERT INTO schema_parts (name, checksum, applied_at) VALUES (?1, ?2, ?3)",
-        (part.name, part.checksum(), &now),
+    // Only a part's own started row is replaced; any other row is an error, as
+    // before parts were recorded as started.
+    let written = conn.execute(
+        "INSERT INTO schema_parts (name, checksum, applied_at) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(name) DO UPDATE SET checksum = excluded.checksum, applied_at = excluded.applied_at \
+         WHERE schema_parts.checksum = ?4",
+        (part.name, part.checksum(), &now, started_checksum(part)),
     )?;
+    anyhow::ensure!(written == 1, "schema part {} is already recorded", part.name);
     if let (PartKind::Procedure(p), Some(sql)) = (part.kind, generated_sql) {
         conn.execute_batch(PROCEDURE_TRACKING)?;
         conn.execute(
@@ -396,8 +447,23 @@ pub fn apply_checked<P: Into<Part> + Copy>(
         let Some((alone, after)) = tail.split_first() else { break };
         if pending(conn, alone)? {
             let PartKind::Procedure(p) = alone.kind else { unreachable!("only procedures are standalone") };
-            let generated =
-                (p.run)(conn, p.args).map_err(|e| anyhow::anyhow!("schema part {}: {e:#}", alone.name))?;
+            let placed = start(conn, alone)?;
+            let cookie = schema_cookie(conn)?;
+            let generated = match (p.run)(conn, p.args) {
+                Ok(sql) => sql,
+                Err(e) => {
+                    // It failed and changed nothing: this database is still the
+                    // older build's. Not when an earlier run had started it, or
+                    // when the schema moved, since then it may not be.
+                    if placed && conn.is_autocommit() && schema_cookie(conn)? == cookie {
+                        conn.execute(
+                            "DELETE FROM schema_parts WHERE name = ?1 AND checksum = ?2",
+                            (alone.name, started_checksum(alone)),
+                        )?;
+                    }
+                    anyhow::bail!("schema part {}: {e:#}", alone.name);
+                }
+            };
             if !conn.is_autocommit() {
                 anyhow::bail!("schema part {}: a standalone procedure left a transaction open", alone.name);
             }
@@ -622,10 +688,14 @@ mod tests {
         let (_dir, mut conn) = file_db();
         apply(&mut conn, &[BEFORE]).unwrap();
         // The simulated crash: the body ran and committed, the record did not.
+        assert!(start(&mut conn, &alone_part(&[])).unwrap());
         alone(&conn, &[]).unwrap();
         conn.execute_batch("INSERT INTO alone (id) VALUES (7);").unwrap();
         let count = |c: &Connection, sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(count(&conn, "SELECT COUNT(*) FROM schema_parts WHERE name = 'alone.v1'"), 0);
+        // Not applied for this build, and unknown to the one before it.
+        let all = [Part::from(BEFORE), alone_part(&[]), Part::from(AFTER)];
+        assert_eq!(unrecorded_parts(&conn, &all).unwrap(), ["alone.v1", "after.v1"]);
+        assert_eq!(unknown_parts(&conn, &["before.v1"]).unwrap(), ["alone.v1"]);
 
         let applied = apply(&mut conn, &[Part::from(BEFORE), alone_part(&[]), Part::from(AFTER)]).unwrap();
         assert_eq!(applied, ["alone.v1", "after.v1"]);
@@ -657,7 +727,49 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
+        // The started record went with the failure: it changed nothing, so the
+        // build before may still open the database.
         assert_eq!(names, ["before.v1"]);
+    }
+
+    /// A failure keeps the started record when the procedure may have
+    /// committed: an earlier run had started it, or this one changed the schema.
+    #[test]
+    fn a_failure_after_a_possible_commit_keeps_the_older_build_out() {
+        fn commits_then_fails(conn: &Connection, _: &'static [&'static str]) -> anyhow::Result<String> {
+            conn.execute_batch("CREATE TABLE half_done (id INTEGER);")?;
+            anyhow::bail!("after its commit")
+        }
+        let (_dir, mut conn) = file_db();
+        apply(&mut conn, &[BEFORE]).unwrap();
+        start(&mut conn, &alone_part(&["fail"])).unwrap();
+        apply(&mut conn, &[Part::from(BEFORE), alone_part(&["fail"])]).unwrap_err();
+        assert_eq!(unknown_parts(&conn, &["before.v1"]).unwrap(), ["alone.v1"]);
+
+        let (_dir, mut conn) = file_db();
+        let part: Part =
+            Procedure { name: "half.v1", version: 1, standalone: true, run: commits_then_fails, args: &[] }
+                .into();
+        apply(&mut conn, &[Part::from(BEFORE), part]).unwrap_err();
+        assert_eq!(unknown_parts(&conn, &["before.v1"]).unwrap(), ["half.v1"]);
+        assert_eq!(unrecorded_parts(&conn, &[Part::from(BEFORE), part]).unwrap(), ["half.v1"]);
+    }
+
+    /// A part's record replaces its own started row and nothing else, and a
+    /// part another build started in a different version is named as that.
+    #[test]
+    fn a_record_replaces_only_its_own_started_row() {
+        let (_dir, mut conn) = file_db();
+        apply(&mut conn, &[BEFORE]).unwrap();
+        let err = record(&conn, &Part::from(BEFORE), None).unwrap_err().to_string();
+        assert!(err.contains("before.v1 is already recorded"), "{err}");
+
+        start(&mut conn, &alone_part(&["other"])).unwrap();
+        let err = apply(&mut conn, &[Part::from(BEFORE), alone_part(&[])]).unwrap_err().to_string();
+        assert!(err.contains("alone.v1 was started by another build"), "{err}");
+        assert!(record(&conn, &alone_part(&[]), None).is_err());
+        record(&conn, &alone_part(&["other"]), None).unwrap();
+        assert!(recorded(&conn, "alone.v1").unwrap());
     }
 
     #[test]

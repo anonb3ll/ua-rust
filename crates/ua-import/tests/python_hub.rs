@@ -1922,6 +1922,56 @@ fn interrupted_then_resumed_import_still_runs_native_backfill() {
     assert_native_backfill_invariants(&db, &report);
 }
 
+/// An import that stopped between the backfill's commit and its record, then a
+/// catch-up from a source that has gained a node: the backfill's re-run finds
+/// its work done and touches no row, so the new node is healed after it.
+#[test]
+fn a_catch_up_after_an_unrecorded_backfill_mints_the_new_rows_identity() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unrecorded.db");
+    // As `ua import` opens it: the backfill is known, though not among the parts.
+    let import = || {
+        let parts = ua_import::import_schema_parts(&path).unwrap();
+        assert!(!parts.iter().any(|p| p.name == ua_store::principal_backfill::BACKFILL_PART_NAME));
+        let known = [ua_store::principal_backfill::BACKFILL_PART_NAME];
+        let fence = ua_store::Fence { also_known: &known, ..Default::default() };
+        let db = Db::open_with(&path, &parts, fence).unwrap();
+        let report = ua_import::import(&db, &f.path, &opts());
+        (db, report)
+    };
+    drop(Db::open(&path, &ua_import::import_schema_parts(&path).unwrap()).unwrap());
+    let sql = |path: &std::path::Path, sql: &str| Connection::open(path).unwrap().execute_batch(sql).unwrap();
+    sql(
+        &path,
+        "CREATE TRIGGER stop BEFORE UPDATE ON schema_parts BEGIN SELECT RAISE(ABORT, 'stopped'); END;",
+    );
+    let (db, stopped) = import();
+    assert!(format!("{:#}", stopped.unwrap_err()).contains("stopped"));
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM nodes WHERE node_id IS NULL"), 0, "the backfill committed");
+    drop(db);
+    sql(&path, "DROP TRIGGER stop;");
+    sql(
+        &f.path,
+        &format!(
+            "INSERT INTO nodes (node, agent, registered_at, updated_at) VALUES ('late-1', 'agent-1', '{T0}', '{T0}');"
+        ),
+    );
+
+    let (db, report) = import();
+    let report = report.unwrap();
+    assert!(report.notes.iter().any(|note| note.contains("nodes_minted=1")), "{:?}", report.notes);
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM nodes WHERE node = 'late-1' AND node_id IS NOT NULL"), 1);
+    assert_eq!(
+        n(
+            &db,
+            "SELECT COUNT(*) FROM nodes a JOIN principal_names p ON p.id = a.node_id AND p.label = a.node \
+             AND p.to_at IS NULL WHERE a.node = 'late-1'"
+        ),
+        1
+    );
+}
+
 /// `import_schema_parts` chooses by whether `identity.v1.backfill` is recorded
 /// in `schema_parts`, not by whether the DB file exists (#2941).
 #[test]
