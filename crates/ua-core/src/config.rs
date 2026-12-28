@@ -656,7 +656,8 @@ pub struct Config {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct RetentionPolicy {
-    /// Days to retain `message_index` rows (`None` or `0` = off).
+    /// Days to retain `message_index` rows, and `agent_questions` rows after
+    /// they close (`None` or `0` = off). Open questions are never pruned.
     /// From the moment retention is enabled for an organization, new
     /// `agent.message.*` ledger rows omit free-text bodies (bodies written
     /// before retention was enabled stay in the append-only `event_log`).
@@ -668,8 +669,8 @@ pub struct RetentionPolicy {
     pub sessions_days: Option<u32>,
 }
 
-/// Storage retention settings for `message_index`, `tool_calls`, and ended
-/// `agent_sessions` (task #3074). Off by default; org-scopable via
+/// Storage retention settings for `message_index`, closed `agent_questions`,
+/// `tool_calls`, and ended `agent_sessions` (task #3074). Off by default; org-scopable via
 /// `[retention.orgs.<org_id>]`. `event_log` is append-only and never deleted.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]

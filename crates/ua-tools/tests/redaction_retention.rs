@@ -247,6 +247,20 @@ async fn retention_is_off_by_default_and_org_scoped_when_enabled() {
                        ('s-b-ended', 'org-b', 'a', 'interactive', 'completed', '{old_ts}', '{old_ts}', '{old_ts}'), \
                        ('s-c-ended', 'org-c', 'a', 'interactive', 'failed', '{old_ts}', '{old_ts}', '{old_ts}');"
                 ))?;
+                for (org, id, state, closed) in [
+                    ("default", "q-def-old", "answered", Some(&old_ts)),
+                    ("default", "q-def-new", "withdrawn", Some(&recent_ts)),
+                    ("default", "q-def-open", "open", None),
+                    ("org-b", "q-b-old", "answered", Some(&old_ts)),
+                    ("org-c", "q-c-old", "defaulted", Some(&old_ts)),
+                ] {
+                    tx.execute(
+                        "INSERT INTO agent_questions (org_id, id, asker_label, question, why, options_json, blocks, \
+                         minutes, needs_go, state, closed_at, created_at) \
+                         VALUES (?1, ?2, 'a', 'q', 'w', '[]', 'part', 5, 0, ?3, ?4, ?5)",
+                        rusqlite::params![org, id, state, closed, old_ts],
+                    )?;
+                }
                 Ok(())
             })
             .unwrap();
@@ -254,7 +268,10 @@ async fn retention_is_off_by_default_and_org_scoped_when_enabled() {
 
     seed(&hub_off);
     let sweep_off = reap_expired_leases(&hub_off).unwrap();
-    assert_eq!(sweep_off["retention"], json!({ "messages": 0, "tool_calls": 0, "sessions": 0 }));
+    assert_eq!(
+        sweep_off["retention"],
+        json!({ "messages": 0, "questions": 0, "tool_calls": 0, "sessions": 0 })
+    );
     let count_off = |sql: &str| -> i64 {
         let q = sql.to_string();
         hub_off.db().read(move |c| Ok(c.query_row(&q, [], |r| r.get(0))?)).unwrap()
@@ -355,6 +372,7 @@ async fn retention_is_off_by_default_and_org_scoped_when_enabled() {
         hub_on.db().read(|c| Ok(c.query_row("SELECT COUNT(*) FROM event_log", [], |r| r.get(0))?)).unwrap();
     let sweep = reap_expired_leases(&hub_on).unwrap();
     assert_eq!(sweep["retention"]["messages"], 2, "default old + org-c old pruned: {sweep}");
+    assert_eq!(sweep["retention"]["questions"], 2, "default old + org-c old pruned: {sweep}");
     assert_eq!(sweep["retention"]["tool_calls"], 2, "default old + org-c old pruned: {sweep}");
     assert_eq!(sweep["retention"]["sessions"], 2, "default old ended + org-c old ended pruned: {sweep}");
 
@@ -368,6 +386,8 @@ async fn retention_is_off_by_default_and_org_scoped_when_enabled() {
     assert_eq!(count_on("SELECT COUNT(*) FROM tool_calls WHERE org_id = 'org-b'"), 1);
     assert_eq!(count_on("SELECT COUNT(*) FROM tool_calls WHERE org_id = 'org-c' AND tool = 'task_list'"), 0);
     assert_eq!(count_on("SELECT COUNT(*) FROM tool_calls WHERE org_id = 'org-c'"), 2);
+    assert_eq!(count_on("SELECT COUNT(*) FROM agent_questions"), 3);
+    assert_eq!(count_on("SELECT COUNT(*) FROM agent_questions WHERE id IN ('q-c-old', 'q-def-old')"), 0);
     assert_eq!(count_on("SELECT COUNT(*) FROM agent_sessions WHERE id = 's-def-live'"), 1);
     assert_eq!(count_on("SELECT COUNT(*) FROM agent_sessions WHERE id = 's-def-new'"), 1);
     assert_eq!(count_on("SELECT COUNT(*) FROM agent_sessions WHERE id = 's-b-ended'"), 1);

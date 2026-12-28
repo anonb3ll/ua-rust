@@ -140,9 +140,10 @@ pub fn scan_text(text: &str, field: &str) -> UaResult<TextScan> {
     Ok(TextScan { cleaned, stripped, phrases })
 }
 
-/// Short text a person reads in a list (a session's `doing`): trimmed,
-/// zero-width characters removed; text-direction overrides and control
-/// characters are refused, line breaks too unless `lines`.
+/// Short text a person reads in a list or a button (a session's `doing`, a
+/// question): trimmed, zero-width characters removed; text-direction
+/// overrides and control characters are refused, line breaks too unless
+/// `lines`.
 pub(crate) fn display_text(field: &str, raw: &str, lines: bool) -> UaResult<String> {
     let cleaned = scan_text(raw, field)?.cleaned;
     let t = cleaned.trim();

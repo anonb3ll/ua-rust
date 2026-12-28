@@ -562,13 +562,22 @@ fn closed_by_agent(status: &str, exit: Option<&str>) -> bool {
 }
 
 /// What a session is doing as far as the hub can see, computed on each read
-/// so it cannot go stale: `ended` (its agent closed it), `quiet` (not seen
-/// within the live window, whether or not the reaper has marked it
-/// `abandoned`: it can still come back), `waiting` (its harness said so) or `working` (seen recently,
-/// which does not prove progress).
-fn activity(status: &str, exit: Option<&str>, heartbeat: &str, now: i64) -> &'static str {
+/// so it cannot go stale: `ended` (its agent closed it), `waiting_on_person`
+/// (an open question blocks all its work, which also explains a silence),
+/// `quiet` (not seen within the live window, whether or not the reaper has
+/// marked it `abandoned`: it can still come back), `waiting` (its harness said
+/// so) or `working` (seen recently, which does not prove progress).
+fn activity(
+    status: &str,
+    exit: Option<&str>,
+    heartbeat: &str,
+    waiting_on_person: bool,
+    now: i64,
+) -> &'static str {
     if closed_by_agent(status, exit) {
         "ended"
+    } else if waiting_on_person {
+        "waiting_on_person"
     } else if !is_live(status, Some(heartbeat), now) {
         "quiet"
     } else if status == "waiting" {
@@ -1015,10 +1024,13 @@ pub(crate) fn availability(conn: &Connection, org: &str, label: &str) -> UaResul
 
 // --- session rows ---------------------------------------------------------------
 
-/// A session row with its task's title and status. `?1` is the reader's
+/// A session row with its task's title and status, and whether an open question
+/// blocks all of its work. `?1` is the reader's
 /// organization: every query adds `s.org_id = ?1`, and another
 /// organization's task shows no title or status.
-const SESSION_SELECT: &str = "SELECT s.*, t.title AS task_title, t.status AS task_status \
+const SESSION_SELECT: &str = "SELECT s.*, t.title AS task_title, t.status AS task_status, \
+                              EXISTS (SELECT 1 FROM agent_questions q WHERE q.org_id = ?1 AND q.session_id = s.id \
+                              AND q.state = 'open' AND q.blocks = 'all') AS waiting_on_person \
                               FROM agent_sessions s LEFT JOIN tasks t ON t.id = s.task_id AND t.org_id = ?1";
 
 fn session_json(r: &Row<'_>, now: i64) -> rusqlite::Result<Value> {
@@ -1056,7 +1068,7 @@ fn session_json(r: &Row<'_>, now: i64) -> rusqlite::Result<Value> {
         "summary": r.get::<_, Option<String>>("summary")?,
         "doing": doing,
         "doing_at": r.get::<_, Option<String>>("doing_at")?,
-        "activity": activity(&status, exit.as_deref(), &hb, now),
+        "activity": activity(&status, exit.as_deref(), &hb, r.get("waiting_on_person")?, now),
         "model": r.get::<_, Option<String>>("model")?,
         "meta": load_meta(r.get("meta")?),
     });
@@ -1357,7 +1369,7 @@ pub struct LifecycleArgs {
 
 /// The label a call acts as: the verified identity, else the named one, else
 /// the local caller's configured label.
-fn acting_label(caller: &Caller, named: Option<&str>, field: &str) -> UaResult<String> {
+pub(crate) fn acting_label(caller: &Caller, named: Option<&str>, field: &str) -> UaResult<String> {
     if ua_org::authz::ordinary_person(caller) {
         return Err(UaError::denied(
             "agent_identity_required",

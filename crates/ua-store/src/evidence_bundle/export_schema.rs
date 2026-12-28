@@ -861,6 +861,7 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
     stub_family("agent.profile"),
     stub_family("agent.project"),
     stub_family("agent.python_lint"),
+    stub_family("agent.question"),
     stub_family("agent.queue"),
     stub_family("agent.routine"),
     stub_family("agent.session"),

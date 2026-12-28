@@ -32,6 +32,8 @@ but it does not look after the person's attention. Three things are missing:
   a view over them.
 - Every new table carries `org_id`; every write appends a ledger event in the
   same transaction. The event names ids and states, not question or answer text.
+  The mail that carries an answer is an ordinary message: its own
+  `agent.message.inform` event holds the text, unless message retention is on.
 
 ## Slice 1: sessions say what they are doing
 
@@ -42,15 +44,15 @@ but it does not look after the person's attention. Three things are missing:
 | `task_id`, `task_title` | Set by a claim or by `session_status_set` |
 | `doing` | One line, at most 160 characters, written by the agent |
 | `doing_at` | When that line was written, so an old one looks old |
-| `activity` | Computed on read: `ended`, `quiet`, `waiting_on_person`, `waiting` or `working` |
+| `activity` | Computed on read: `ended`, `waiting_on_person`, `quiet`, `waiting` or `working` |
 
 `activity` is never stored, so it cannot go stale:
 
 - `ended`: its agent closed it, whatever status it gave.
+- `waiting_on_person`: the session has an open question with `blocks = "all"`
+  (from slice 2 on), also while it is silent.
 - `quiet`: not seen within the live window. A session the hub marked
   `abandoned` for silence reads the same, because it can still come back.
-- `waiting_on_person`: the session has an open question with `blocks = "all"`
-  (from slice 2 on).
 - `waiting`: its harness set the session's status to `waiting`.
 - `working`: everything else. It means "seen recently", not "making progress".
 
@@ -94,7 +96,7 @@ A question has:
 | `blocks` | `nothing`, `part` or `all` of the asker's work |
 | `minutes` | Estimated effort for the person, 1 to 480 |
 | `needs_go` | The step after the answer needs a person's go; forbids a default |
-| `default_option`, `default_after` | Both or neither: what the agent will do, and when |
+| `default_option`, `default_after` | Both or neither: what the agent will do, and when, from 15 minutes to 30 days ahead |
 | `task_id`, `session_id` | The work it belongs to |
 
 **States.** `open`, then exactly one of `answered`, `defaulted` or `withdrawn`.
@@ -112,10 +114,20 @@ transaction:
 
 1. to the asking session, while it is open;
 2. otherwise to the agent that holds the task now;
-3. otherwise to the asking agent's label.
+3. otherwise to the asking agent.
 
-It arrives as an `inform` message, with the question id. Existing mail hooks
-and wake grants apply unchanged; an answer wakes nobody without a grant.
+Agents are found by id, so an answer follows a rename. If the asker no longer
+exists and nobody holds the task, the answer is stored, nothing is mailed, and the
+reply says so in `not_delivered`.
+
+It arrives as an `inform` message from `hub-questions`, with the question id,
+and says that an answer approves nothing: a gated call still needs its own
+approval. Existing mail hooks and wake grants apply unchanged; an answer wakes
+nobody without a grant. An answer too long for one message is cut in the mail,
+which then points to `question_list` for the whole of it.
+
+**Retention.** `messages_days` also covers questions, counted from when they
+closed. An open question is never pruned.
 
 **Limits.** At most 5 open questions per session and 20 per agent. Past that,
 `question_ask` is refused and lists the open ones, so the agent must group or

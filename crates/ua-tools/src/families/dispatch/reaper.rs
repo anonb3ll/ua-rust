@@ -237,6 +237,7 @@ pub fn reap_expired_leases(hub: &Hub) -> UaResult<Value> {
         "pruned_logs": pruned_logs,
         "retention": {
             "messages": retention.messages,
+            "questions": retention.questions,
             "tool_calls": retention.tool_calls,
             "sessions": retention.sessions,
         },
