@@ -1151,6 +1151,12 @@ impl McpTaskBridge {
         // 2. Stop backing durable primitive and verify cancellation succeeded
         //    before marking `mcp_tasks` as `cancelled`.
         let mut cancel_status_message: &'static str = "task cancelled";
+        // True ONLY when this call's own `dispatch_cancel` won `ok: true`
+        // without `already_finalized` (exclusive CAS in `cancel_run_in` +
+        // `finalize_cancellation_with_class`), so a concurrent reaper tick or
+        // `tasks/get` poll that already marked the row `cancelled` without an
+        // audit event cannot drop `mcp.task.cancelled`.
+        let mut record_event_if_already_cancelled = false;
         match row.backing_kind {
             McpTaskBackingKind::InProcess => {}
             McpTaskBackingKind::DispatchRun => {
@@ -1187,6 +1193,9 @@ impl McpTaskBridge {
                         }
                         Ok(val) => {
                             if val.get("ok") == Some(&json!(true)) {
+                                if val.get("already_finalized") != Some(&json!(true)) {
+                                    record_event_if_already_cancelled = true;
+                                }
                                 if val.get("cessation").and_then(Value::as_str) == Some("unknown") {
                                     cancel_status_message = mcp_tasks::UNCONFIRMED_NODE_STOP_MESSAGE;
                                 }
@@ -1286,6 +1295,7 @@ impl McpTaskBridge {
                     &now_owned,
                     &actor_label,
                     operator_override,
+                    record_event_if_already_cancelled,
                 )
             }),
         )

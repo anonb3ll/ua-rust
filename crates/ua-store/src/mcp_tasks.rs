@@ -800,6 +800,13 @@ pub const CHANNEL_TASK_CANCELLED: &str = "mcp.task.cancelled";
 /// Transition an active task to terminal `cancelled`, starting its
 /// post-terminal retention window (`now + ttl_ms`), and atomically append an
 /// org-scoped `mcp.task.cancelled` ledger event on the task row's organization.
+///
+/// When `record_event_if_already_cancelled` is `true` and the row is already
+/// `cancelled` (for example when a reaper tick or `tasks/get` poll marked a
+/// dispatch-backed task `cancelled` after this caller's own `dispatch_cancel`
+/// won `ok: true` without `already_finalized`), leave the row untouched and
+/// still append the attributed `mcp.task.cancelled` event. All other terminal
+/// states (`completed`, `failed`) still return `Ok(false)` with no event.
 #[allow(clippy::too_many_arguments)]
 pub fn transition_cancelled_with_event(
     tx: &mut WriteTx<'_>,
@@ -809,22 +816,25 @@ pub fn transition_cancelled_with_event(
     now: &str,
     actor_label: &str,
     operator_override: bool,
+    record_event_if_already_cancelled: bool,
 ) -> UaResult<bool> {
     let Some(row) = get_by_id(tx, org_id, task_id)? else {
         return Ok(false);
     };
-    if row.status.is_terminal() {
-        return Ok(false);
-    }
-    let retention_expires_at = add_ms_to_ts(now, row.ttl_ms);
-    let n = tx.execute(
-        "UPDATE mcp_tasks \
-         SET status = 'cancelled', approval_id = NULL, result_json = NULL, error_json = NULL, \
-             status_message = ?3, updated_at = ?4, expires_at = ?5 \
-         WHERE org_id = ?1 AND task_id = ?2 AND status IN ('working', 'input_required')",
-        params![row.org_id, task_id, status_message, now, retention_expires_at],
-    )?;
-    if n == 1 {
+    let should_append_event = if row.status.is_terminal() {
+        record_event_if_already_cancelled && row.status == McpTaskStatus::Cancelled
+    } else {
+        let retention_expires_at = add_ms_to_ts(now, row.ttl_ms);
+        let n = tx.execute(
+            "UPDATE mcp_tasks \
+             SET status = 'cancelled', approval_id = NULL, result_json = NULL, error_json = NULL, \
+                 status_message = ?3, updated_at = ?4, expires_at = ?5 \
+             WHERE org_id = ?1 AND task_id = ?2 AND status IN ('working', 'input_required')",
+            params![row.org_id, task_id, status_message, now, retention_expires_at],
+        )?;
+        n == 1
+    };
+    if should_append_event {
         let payload = json!({
             "task_id": row.task_id,
             "tool_name": row.tool_name,
@@ -888,6 +898,7 @@ pub fn cancel_workflow_task_with_event(
         now,
         actor_label,
         operator_override,
+        false,
     )?;
     if transitioned {
         Ok(CancelWorkflowTaskOutcome::Cancelled)
@@ -2138,5 +2149,145 @@ mod tests {
         let expired_row = db.read(|c| get_by_id(c, DEFAULT_ORG, "task-late-approved")).unwrap().unwrap();
         assert_eq!(expired_row.status, McpTaskStatus::Failed);
         assert!(expired_row.error_json.as_deref().unwrap().contains("wf-late-approved"));
+    }
+
+    #[test]
+    fn transition_cancelled_with_event_records_attributed_event_when_already_cancelled_only_with_flag() {
+        let db = test_db();
+        let owner = hex64(0x9a);
+        let t0 = "2026-12-27T10:00:00+00:00";
+        let t1 = "2026-12-27T10:01:00+00:00";
+        let t2 = "2026-12-27T10:02:00+00:00";
+        let exp = add_ms_to_ts(t0, DEFAULT_DURABLE_TTL_MS);
+
+        db.write(|tx| {
+            for (tid, bid) in [("t-disp", "disp-1"), ("t-done", "disp-2"), ("t-fail", "disp-3")] {
+                insert_checked(
+                    tx,
+                    &NewMcpTask {
+                        task_id: tid,
+                        org_id: DEFAULT_ORG,
+                        owner_key: &owner,
+                        principal_digest: None,
+                        tool_name: "dispatch_task",
+                        backing_kind: McpTaskBackingKind::DispatchRun,
+                        backing_id: Some(bid),
+                        status_message: Some("running"),
+                        now: t0,
+                        ttl_ms: DEFAULT_DURABLE_TTL_MS,
+                        expires_at: &exp,
+                    },
+                    TaskCapacityLimits::default(),
+                )?;
+            }
+            // Simulate a reaper tick or `tasks/get` poll transitioning the
+            // dispatch task to `cancelled` without an audit event after
+            // `dispatch_cancel` committed.
+            assert!(transition_cancelled(tx, DEFAULT_ORG, "t-disp", Some("reaped cancelled"), t1)?);
+            assert!(transition_completed(
+                tx,
+                DEFAULT_ORG,
+                "t-done",
+                "{\"content\":[],\"isError\":false}",
+                Some("finished"),
+                t1,
+            )?);
+            assert!(transition_failed(tx, DEFAULT_ORG, "t-fail", "{\"code\":-32000}", Some("boom"), t1)?);
+            Ok(())
+        })
+        .unwrap();
+
+        let count_cancel_events = || -> Vec<(String, String, Value)> {
+            db.read(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT org_id, originator, payload FROM event_log \
+                     WHERE channel = ?1 ORDER BY seq ASC",
+                )?;
+                let rows = stmt
+                    .query_map([CHANNEL_TASK_CANCELLED], |r| {
+                        let org: String = r.get(0)?;
+                        let actor: String = r.get(1)?;
+                        let raw: String = r.get(2)?;
+                        Ok((org, actor, serde_json::from_str::<Value>(&raw).unwrap()))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .unwrap()
+        };
+
+        let before = db.read(|c| get_by_id(c, DEFAULT_ORG, "t-disp")).unwrap().unwrap();
+        assert_eq!(before.status, McpTaskStatus::Cancelled);
+        assert!(count_cancel_events().is_empty());
+
+        // Without the flag, an already-cancelled row writes no event and stays unchanged.
+        assert!(
+            !db.write(|tx| {
+                transition_cancelled_with_event(
+                    tx,
+                    DEFAULT_ORG,
+                    "t-disp",
+                    Some("task cancelled"),
+                    t2,
+                    "operator-1",
+                    true,
+                    false,
+                )
+            })
+            .unwrap()
+        );
+        assert!(count_cancel_events().is_empty());
+        assert_eq!(db.read(|c| get_by_id(c, DEFAULT_ORG, "t-disp")).unwrap().unwrap(), before);
+
+        // With the flag set (only when this caller's `dispatch_cancel` won `ok: true`
+        // without `already_finalized`), append the attributed audit event while
+        // leaving the already-cancelled row untouched.
+        assert!(
+            db.write(|tx| {
+                transition_cancelled_with_event(
+                    tx,
+                    DEFAULT_ORG,
+                    "t-disp",
+                    Some("task cancelled"),
+                    t2,
+                    "operator-1",
+                    true,
+                    true,
+                )
+            })
+            .unwrap()
+        );
+        assert_eq!(db.read(|c| get_by_id(c, DEFAULT_ORG, "t-disp")).unwrap().unwrap(), before);
+        let events = count_cancel_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, DEFAULT_ORG);
+        assert_eq!(events[0].1, "operator-1");
+        assert_eq!(events[0].2["task_id"], "t-disp");
+        assert_eq!(events[0].2["backing_id"], "disp-1");
+        assert_eq!(events[0].2["actor_label"], "operator-1");
+        assert_eq!(events[0].2["operator_override"], true);
+
+        // Other terminal states (`completed`, `failed`) still return early with
+        // no event even when the flag is true.
+        for tid in ["t-done", "t-fail"] {
+            let snap = db.read(|c| get_by_id(c, DEFAULT_ORG, tid)).unwrap().unwrap();
+            assert!(
+                !db.write(|tx| {
+                    transition_cancelled_with_event(
+                        tx,
+                        DEFAULT_ORG,
+                        tid,
+                        Some("task cancelled"),
+                        t2,
+                        "operator-1",
+                        true,
+                        true,
+                    )
+                })
+                .unwrap()
+            );
+            assert_eq!(db.read(|c| get_by_id(c, DEFAULT_ORG, tid)).unwrap().unwrap(), snap);
+        }
+        assert_eq!(count_cancel_events().len(), 1);
     }
 }
