@@ -5,6 +5,7 @@
 //! yet. Rows that are not built have no test here and are not claimed to
 //! pass. Every value here is fake.
 //!
+//! - Rows 1, 3, 15 and 17 (slice I9): the same label in A and in B.
 //! - Row 8 (slices I7b, I7c): forget `agent-1` in A, then register the label
 //!   again.
 
@@ -176,6 +177,91 @@ impl H {
     }
 }
 
+/// §10 rows 1, 3, 15 and 17 (slice I9): `agent-1` registers in A and in B, as
+/// two principals. Each one's token resolves to its own agent; a pause,
+/// retire and forget in A leave B's agent, its credentials and its work alone;
+/// and hub recovery reaches B's agent by its id only.
+#[tokio::test]
+async fn rows_1_3_15_and_17_the_same_label_is_two_agents() {
+    let h = H::new();
+    let op = operator();
+    let (a, b) = (agent(AGENT, ORG_A), agent(AGENT, ORG_B));
+    for who in [&a, &b] {
+        h.ok(who, "agent_heartbeat", json!({})).await;
+        h.ok(who, "session_start", json!({ "kind": "interactive" })).await;
+        h.ok(who, "profile_activate", json!({ "profile": "developer" })).await;
+    }
+    let (x, y) = (h.agent_id(ORG_A, AGENT), h.agent_id(ORG_B, AGENT));
+    assert_ne!(x, y);
+    h.ok(&op, "agent_token_issue", json!({ "agent_label": AGENT, "value": OLD_TOKEN })).await;
+    h.ok(
+        &caller("operator-b", ActorKind::Human, Profile::Operator, ORG_B),
+        "agent_token_issue",
+        json!({ "agent_label": AGENT, "value": B_TOKEN }),
+    )
+    .await;
+    h.credentials(ORG_A, AGENT, "a");
+    h.credentials(ORG_B, AGENT, "b");
+    let holder = |id: &str| Some((AGENT.to_string(), Some(id.to_string())));
+    assert_eq!((h.token_holder(OLD_TOKEN), h.token_holder(B_TOKEN)), (holder(&x), holder(&y)));
+    h.sql(&format!(
+        "INSERT INTO tasks (org_id, id, title, status, claimed_by, created_at, updated_at) VALUES
+             ('{ORG_B}', 91, 'B work', 'doing', '{AGENT}', 't0', 't0'),
+             ('{ORG_B}', 92, 'B next', 'open', NULL, 't0', 't0'),
+             ('{ORG_A}', 93, 'A next', 'open', NULL, 't0', 't0');"
+    ));
+    // Everything the hub keeps of B's agent.
+    let of_b = || {
+        h.text(&format!(
+            "SELECT (SELECT group_concat(agent_id || label || updated_at) FROM agents WHERE org_id = '{ORG_B}')
+                 || (SELECT group_concat(agent_id || status) FROM agent_sessions WHERE org_id = '{ORG_B}')
+                 || (SELECT group_concat(status) FROM agent_tokens WHERE org_id = '{ORG_B}')
+                 || (SELECT COUNT(*) FROM session_profiles WHERE org_id = '{ORG_B}')
+                 || (SELECT COUNT(*) FROM agent_lifecycle WHERE org_id = '{ORG_B}')
+                 || (SELECT COUNT(*) FROM session_credentials WHERE org_id = '{ORG_B}' AND revoked_at IS NULL)
+                 || (SELECT COUNT(*) FROM oauth_grants WHERE org_id = '{ORG_B}' AND revoked_at IS NULL)
+                 || (SELECT status || claimed_by FROM tasks WHERE id = 91)"
+        ))
+    };
+    let before = of_b();
+
+    // B's doing claim neither holds up A's retire nor is released by it.
+    for (action, state) in [("agent_pause", "paused"), ("agent_retire", "retired")] {
+        h.manage(&op, action, json!({ "agent": AGENT, "reason": "x" })).await;
+        assert_eq!(h.manage(&a, "agent_state", json!({ "agent": AGENT })).await["state"], state);
+        assert_eq!(h.manage(&b, "agent_state", json!({ "agent": AGENT })).await["state"], "active");
+        let e = h.call(&a, "task_claim", json!({ "id": 93 })).await.unwrap_err();
+        assert_eq!(e.reason_code(), Some(format!("agent_{state}").as_str()), "{e:?}");
+        assert_eq!(of_b(), before, "{action}");
+    }
+    assert_eq!((h.token_holder(OLD_TOKEN), h.token_holder(B_TOKEN)), (None, holder(&y)));
+    h.manage(&op, "agent_forget", json!({ "agent": AGENT, "reason": "x" })).await;
+    assert_eq!(of_b(), before, "forget");
+    h.ok(&b, "task_claim", json!({ "id": 92 })).await;
+
+    // A's next `agent-1` is a third principal; B's is reached by id only.
+    h.ok(&a, "agent_heartbeat", json!({})).await;
+    let z = h.agent_id(ORG_A, AGENT);
+    assert!(z != x && z != y);
+    h.sql("UPDATE tasks SET status = 'open', claimed_by = NULL WHERE id IN (91, 92);");
+    let e = h
+        .call(
+            &op,
+            "coordination_manage",
+            json!({ "action": "agent_retire", "params": { "agent": AGENT, "reason": "x", "any_org": true } }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.reason_code(), Some("ambiguous_target"), "{e:?}");
+    let by_id = json!({ "org_id": ORG_B, "agent_id": y, "reason": "x", "any_org": true });
+    let out = h.manage(&op, "agent_retire", by_id).await;
+    assert_eq!(out["agent_id"], y.as_str(), "{out}");
+    assert!(!out.to_string().contains(AGENT), "{out}");
+    assert_eq!(h.token_holder(B_TOKEN), None);
+    assert_eq!(h.manage(&a, "agent_state", json!({ "agent": AGENT })).await["state"], "active");
+    h.ok(&a, "task_claim", json!({ "id": 93 })).await;
+}
+
 /// §10 row 8: forget `agent-1` in A, then register the label again.
 ///
 /// Built by I7b, and asserted here: the forget acts on the agent's id. It
@@ -331,7 +417,7 @@ async fn row_8_forget_then_register_again_inherits_nothing_of_the_forgotten_id()
     assert_eq!(h.count(&format!("SELECT COUNT(*) FROM session_profiles WHERE identity = '{AGENT}'")), 0);
     let state = h.manage(&op, "agent_state", json!({ "agent": AGENT })).await;
     assert_eq!(state["state"], "active", "{state}");
-    assert!(!h.hub.db().read(|c| ua_tools::families::governance::is_retired(c, AGENT)).unwrap());
+    assert!(!h.hub.db().read(|c| ua_tools::families::governance::is_retired(c, DEFAULT_ORG, AGENT)).unwrap());
 
     // B is untouched.
     assert_eq!(h.agent_id(ORG_B, B_AGENT), b_id);
@@ -421,7 +507,11 @@ async fn row_8_in_a_second_organization_revokes_its_sign_ins_by_id() {
     assert_eq!(h.text("SELECT subject_id FROM oauth_grants WHERE family_id = 'grant-b'"), x);
     for action in ["agent_retire", "agent_forget"] {
         let out = h
-            .manage(&op, action, json!({ "agent": B_AGENT, "reason": "decommissioned", "any_org": true }))
+            .manage(
+                &op,
+                action,
+                json!({ "org_id": ORG_B, "agent_id": x, "reason": "decommissioned", "any_org": true }),
+            )
             .await;
         assert_eq!((out["org_id"].as_str(), out["changed"].as_bool()), (Some(ORG_B), Some(true)), "{out}");
     }

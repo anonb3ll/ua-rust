@@ -23,9 +23,8 @@ Lifecycle operators retire, un-retire, reassign and forget nodes through
 `coordination_manage`. None of these is allowed while the node has queued or
 claimed work.
 
-A node name is hub-wide only as a compatibility rule while existing data is
-migrated. The contract is a node name that is local to one organization and
-resource type, with an immutable node id behind it
+A node name is local to one organization and resource type, with an immutable
+node id behind it: two organizations may each hold `node-1`
 ([organization.md](organization.md#3-names-are-local-to-one-organization-and-one-resource-type)).
 
 ## The work queue

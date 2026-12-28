@@ -203,7 +203,7 @@ fn active_agents(c: &Connection, org: &str) -> UaResult<Vec<ua_org::Active>> {
 }
 
 /// The agent a grant or seat for `label` is bound to: the id of the agent row
-/// of `org` that holds the label now (`agents::label_holder`, one lookup), or
+/// of `org` that holds the label now (`agents::holder_id`, one lookup), or
 /// `None` for a reserved human identity of `org`, a label no agent of `org`
 /// holds, and an agent row without an id. The registry's verified subject
 /// source (open question 14): an agent row in the caller's organization, never
@@ -212,10 +212,7 @@ fn holder(c: &Connection, cfg: &Config, org: &str, label: &str) -> UaResult<Opti
     if ua_org::people::reserved_agent_subject(c, cfg, org, label)? {
         return Ok(None);
     }
-    Ok(match super::agents::label_holder(c, label.trim())? {
-        Some((held_in, Some(id))) if held_in == org => Some(id),
-        _ => None,
-    })
+    super::agents::holder_id(c, org, label.trim())
 }
 
 pub(crate) fn registry_health(c: &Connection, org: &str) -> UaResult<ua_org::Health> {

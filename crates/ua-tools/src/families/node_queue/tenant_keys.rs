@@ -17,8 +17,9 @@
 //! [`ORG_SCOPE`] and [`DISPATCH_ORG_SCOPE`] add the indexes led by `org_id`
 //! and the same-organization reference triggers.
 //!
-//! No other key needs the organization: a node name is one hub namespace
-//! (like an agent label, and a node serves one organization), an item, a
+//! No other key needed the organization then: a node name was one hub
+//! namespace (`identity.v2.nodes.rebuild` has since put the organization in
+//! front of it, and slice I9 made names local), an item, a
 //! follow-up and a run id are hub-generated, and every other key is led by
 //! one of those (`node_claim_ops (node, op_id)`, `node_followups (item_id,
 //! …)`, `node_command_notice (item_id, attempt, terminal)`). Every existing

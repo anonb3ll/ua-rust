@@ -118,7 +118,7 @@ const SQL_BASELINE: &[(&str, &str, usize)] = &[
     ("ua-tools", "src/families/node_queue/receipt.rs", 3),
     ("ua-tools", "src/families/node_queue/relay.rs", 14),
     ("ua-tools", "src/families/node_queue/tenant_keys.rs", 28),
-    ("ua-tools", "src/families/nodes.rs", 18),
+    ("ua-tools", "src/families/nodes.rs", 17),
     ("ua-tools", "src/families/notify.rs", 8),
     ("ua-tools", "src/families/observability.rs", 25),
     ("ua-tools", "src/families/org.rs", 1),

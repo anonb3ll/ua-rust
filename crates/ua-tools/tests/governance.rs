@@ -346,7 +346,8 @@ async fn retire_is_refused_with_doing_claims_and_revokes_the_agents_tokens() {
     assert_eq!(reason(&e), "agent_retired");
     let e = h.err(&builder(), "task_claim", json!({ "id": h.task("Next", None).await })).await;
     assert_eq!(reason(&e), "agent_retired");
-    let is_retired = h.hub.db().read(|c| ua_tools::families::governance::is_retired(c, "Builder-1")).unwrap();
+    let is_retired =
+        h.hub.db().read(|c| ua_tools::families::governance::is_retired(c, "default", "Builder-1")).unwrap();
     assert!(is_retired, "matched without regard to case");
 
     // Unretire is explicit and re-issues nothing.

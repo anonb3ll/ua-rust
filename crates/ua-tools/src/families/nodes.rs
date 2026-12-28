@@ -47,12 +47,15 @@
 //! [`RETIRE_BLOCKERS`].
 //!
 //! Organizations: every operator action works in the caller's organization,
-//! and a node is reassigned only to an agent of its own organization (an
-//! agent row of another organization, or a label with node work there, is
-//! refused `agent_org_mismatch`). Since node names are one hub namespace, a default-organization
-//! lifecycle operator can recover a name any organization holds with
-//! `node_retire` / `node_forget` `any_org=true` (hub recovery), acting in the
-//! node's own organization and answering without its fields.
+//! and node names are local to it (slice I9 of `docs/identity-migration.md`):
+//! two organizations may each hold `node-1`, two nodes with their own ids,
+//! and no answer here says that another one does. A node is reassigned only
+//! to a label of its own organization, so a label hub configuration reserves
+//! is refused outside the default one (`label_reserved`). A
+//! default-organization lifecycle operator can recover another organization's
+//! node with `node_retire` / `node_forget` `any_org=true` (hub recovery),
+//! naming it by `(org_id, node_id)`, never by name; it acts in the node's own
+//! organization and answers without its fields.
 
 use std::collections::BTreeSet;
 
@@ -959,16 +962,22 @@ pub struct NodeListArgs {}
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RetireArgs {
-    /// Node name.
-    pub node: String,
+    /// Node name, in the caller's organization. Required, except under hub
+    /// recovery, which names no node by name.
+    pub node: Option<String>,
     /// Why, 1-500 characters. Required; recorded on the ledger (and, for a
     /// retirement, on the row).
     pub reason: Option<String>,
     /// Hub recovery, `node_retire` and `node_forget` only, for the default
-    /// organization's lifecycle operators: act on the node of whichever
-    /// organization holds the name, in that organization. Default false (the
-    /// caller's own organization only).
+    /// organization's lifecycle operators: act on the node `node_id` of
+    /// organization `org_id`, there. Both are required; a name is refused
+    /// (`ambiguous_target`). Default false (the caller's own organization
+    /// only).
     pub any_org: Option<bool>,
+    /// Hub recovery only: the node's organization.
+    pub org_id: Option<String>,
+    /// Hub recovery only: the node's id.
+    pub node_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -989,8 +998,8 @@ pub struct ReassignArgs {
 /// id.
 type BeatRow = (String, Option<String>, String, Option<String>, Option<String>);
 
-/// A registered node's owner (label, id), retirement, version, facts,
-/// organization and id.
+/// A registered node's owner (label, id), retirement, version, facts, name
+/// as stored and id.
 type RegisteredRow =
     ((String, Option<String>), Option<String>, Option<String>, String, String, Option<String>);
 
@@ -1023,30 +1032,25 @@ async fn node_register(ctx: ToolCtx, a: RegisterArgs) -> UaResult<Value> {
         .db()
         .write_async(move |tx| {
             super::node_queue::require_org(tx, &org)?;
-            // The owning label must be free for the caller's organization:
-            // another organization's agent label, or (outside the default
-            // organization) a configuration-reserved one, never owns a node
-            // here, so no label-keyed setting follows the node.
+            // Outside the default organization a configuration-reserved label
+            // never owns a node, so no label-keyed setting follows the node.
             super::agents::require_label_free(tx, &reserved, &org, &agent)?;
             // The caller's id, by its label (the lookup key): ownership and
             // the node count key on it (slice I7c).
             let agent_id = super::agents::holder_id(tx, &org, &agent)?;
             let existing: Option<RegisteredRow> = tx
                 .query_row(
-                    "SELECT agent, retired_at, version, facts_json, org_id, node_id, agent_id FROM nodes WHERE node = ?1",
-                    [&name],
+                    "SELECT agent, retired_at, version, facts_json, node, node_id, agent_id FROM nodes \
+                     WHERE org_id = ?1 AND node = ?2 COLLATE NOCASE",
+                    params![org, name],
                     |r| Ok(((r.get(0)?, r.get(6)?), r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
                 )
                 .optional()?;
-            if let Some((owner, retired_at, _, _, node_org, _)) = &existing {
-                // Node names are one hub namespace (like agent labels):
-                // another organization's node is refused as bound to a
-                // different agent, before its retirement is revealed.
-                if *node_org != org {
-                    return Err(UaError::denied(
-                        "node_owned_elsewhere",
-                        format!("node {name:?} is bound to a different agent"),
-                    ));
+            if let Some((owner, retired_at, _, _, held, _)) = &existing {
+                // Another letter case of a name this organization holds is
+                // refused, as [`super::agents::touch_agent`] refuses a label's.
+                if *held != name {
+                    return Err(super::agents::name_taken("node name", &name, Some(held)));
                 }
                 check_owner(
                     (&owner.0, owner.1.as_deref()),
@@ -1109,9 +1113,8 @@ async fn node_register(ctx: ToolCtx, a: RegisterArgs) -> UaResult<Value> {
             // un-retire is no longer needed.
             // The conflict branch is reached only for the caller's own
             // organization's row (the key's `org_id`), and updates it only
-            // under the same spelling: another letter case of a held name
-            // writes nothing and is refused below. That no other
-            // organization's node holds the name was checked above.
+            // under the same spelling: another letter case of a held name,
+            // refused above, would write nothing.
             // A first registration carries a fresh id, and the
             // `nodes_name_open` trigger opens its name interval in this
             // statement (slice I4); the conflict branch never touches
@@ -1448,66 +1451,96 @@ fn hub_recovery(ctx: &ToolCtx, any_org: Option<bool>, verb: &str) -> UaResult<bo
     Ok(true)
 }
 
-/// The organization an operator action works in: the caller's own, or under
-/// hub recovery the one holding `name` (the caller's own when none does, so
-/// a missing node answers as it always has).
-fn action_org(tx: &WriteTx<'_>, caller_org: &str, name: &str, hub: bool) -> UaResult<String> {
-    if !hub {
-        return Ok(caller_org.to_string());
-    }
-    let held: Option<String> =
-        tx.query_row("SELECT org_id FROM nodes WHERE node = ?1", [name], |r| r.get(0)).optional()?;
-    Ok(held.unwrap_or_else(|| caller_org.to_string()))
+/// The node an operator action names.
+enum Target {
+    /// A name of the caller's own organization.
+    Name(String),
+    /// Hub recovery: a node id of a named organization.
+    Id { org: String, node_id: String },
 }
 
-/// A hub-recovery answer about another organization's node: the name the
-/// operator gave, what changed, the event and the organization, but none of
-/// the node's own fields (agent, retirement history).
-fn recovery_answer(out: Value, org: &str) -> Value {
+/// The node a retire, un-retire or forget names ([`Target`]); `hub` is
+/// [`hub_recovery`]'s answer, so the authority is checked before the target.
+fn action_target(a: &RetireArgs, hub: bool) -> UaResult<Target> {
+    let id = super::governance::recovery_target(
+        "node",
+        hub,
+        a.node.as_deref(),
+        a.org_id.as_deref(),
+        a.node_id.as_deref(),
+    )?;
+    Ok(match id {
+        Some((org, node_id)) => Target::Id { org, node_id },
+        None => Target::Name(validate_node_name(a.node.as_deref().unwrap_or_default())?),
+    })
+}
+
+/// The organization and node name an operator action works on. An id that is
+/// not a node of the named organization answers as a missing one.
+fn resolve(tx: &WriteTx<'_>, caller_org: &str, target: &Target) -> UaResult<(String, String)> {
+    match target {
+        Target::Name(name) => Ok((caller_org.to_string(), name.clone())),
+        Target::Id { org, node_id } => {
+            tx.query_row("SELECT node FROM nodes WHERE org_id = ?1 AND node_id = ?2", [org, node_id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .map(|name| (org.clone(), name))
+            .ok_or_else(|| UaError::not_found(format!("no node with id {node_id:?} in organization {org:?}")))
+        }
+    }
+}
+
+/// A hub-recovery answer about another organization's node: the ids the
+/// operator gave, what changed and the event, but none of the node's own
+/// fields (name, agent, retirement history).
+fn recovery_answer(out: Value, org: &str, node_id: Option<&str>) -> Value {
     let mut kept: Map<String, Value> = out
         .as_object()
         .map(|m| {
             m.iter()
-                .filter(|(k, _)| {
-                    matches!(k.as_str(), "node" | "retired" | "changed" | "forgotten" | "event_ulid")
-                })
+                .filter(|(k, _)| matches!(k.as_str(), "retired" | "changed" | "forgotten" | "event_ulid"))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
         })
         .unwrap_or_default();
+    kept.insert("node_id".into(), json!(node_id));
     kept.insert("org_id".into(), json!(org));
     kept.insert("hub_recovery".into(), json!(true));
     Value::Object(kept)
 }
 
-/// Run an operator action on `name` in [`action_org`], shaping another
-/// organization's answer with [`recovery_answer`]. The action's own `emit`
+/// Run an operator action on the node `target` names ([`resolve`]), in that
+/// node's organization, shaping another organization's answer with [`recovery_answer`]. The action's own `emit`
 /// records the transition in the node's organization; under cross-org hub
 /// recovery (`org != caller_org`) the default-org operator's label is replaced
 /// with `"system"` so it never enters another organization's rows or ledger
 /// payloads, and a matching `agent.node.hub_recovery` audit event is emitted
-/// in [`ua_core::DEFAULT_ORG`] carrying the actor, target organization, verb,
-/// and target `event_ulid` (with no target-organization content) whenever the
+/// in [`ua_core::DEFAULT_ORG`] carrying the actor, target organization and
+/// node id, verb, and target `event_ulid` (with no target-organization content) whenever the
 /// action mutates state.
 async fn operator_action<F>(
     ctx: &ToolCtx,
-    name: String,
+    target: Target,
     who: String,
-    hub: bool,
     verb: &'static str,
     act: F,
 ) -> UaResult<Value>
 where
-    F: FnOnce(&mut WriteTx<'_>, &str, &str) -> UaResult<Value> + Send + 'static,
+    F: FnOnce(&mut WriteTx<'_>, &str, &str, &str) -> UaResult<Value> + Send + 'static,
 {
     let caller_org = ctx.caller.org_id.clone();
     ctx.hub
         .db()
         .write_async(move |tx| {
-            let org = action_org(tx, &caller_org, &name, hub)?;
+            let (org, name) = resolve(tx, &caller_org, &target)?;
+            let node_id = match &target {
+                Target::Id { node_id, .. } => Some(node_id.as_str()),
+                Target::Name(_) => None,
+            };
             let cross_org = org != caller_org;
             let actor = if cross_org { "system" } else { who.as_str() };
-            let out = act(tx, &org, actor)?;
+            let out = act(tx, &org, &name, actor)?;
             if !cross_org {
                 return Ok(out);
             }
@@ -1521,13 +1554,14 @@ where
                         "verb": verb,
                         "actor_label": who,
                         "target_org_id": org,
+                        "target_id": node_id,
                         "target_event_ulid": target_event_ulid,
                     }),
                     &who,
                     None,
                 )?;
             }
-            Ok(recovery_answer(out, &org))
+            Ok(recovery_answer(out, &org, node_id))
         })
         .await
 }
@@ -1540,11 +1574,10 @@ async fn change_retirement(ctx: ToolCtx, a: RetireArgs, retire: bool) -> UaResul
         return Err(UaError::invalid("any_org applies to node_retire and node_forget only"));
     }
     let hub = hub_recovery(&ctx, a.any_org, verb)?;
-    let name = validate_node_name(&a.node)?;
+    let target = action_target(&a, hub)?;
     let reason = retire_reason(a.reason.as_deref())?;
-    let n = name.clone();
-    operator_action(&ctx, name, who, hub, audit_verb, move |tx, org, actor| {
-        set_retired(tx, org, &n, actor, &reason, retire)
+    operator_action(&ctx, target, who, audit_verb, move |tx, org, name, actor| {
+        set_retired(tx, org, name, actor, &reason, retire)
     })
     .await
 }
@@ -1576,14 +1609,9 @@ fn reassign(
     if from == to {
         return Ok(json!({ "node": name, "agent": to, "changed": false }));
     }
-    // An agent belongs to one organization (`agents.org_id`); a label with
-    // no agent row is still refused when it owns a node, has node work or
-    // has a dispatch run in another organization.
-    if super::agents::foreign_label(tx, reserved, org, to)? || agent_orgs(tx, to)?.iter().any(|o| o != org) {
-        return Err(UaError::denied(
-            "agent_org_mismatch",
-            format!("agent {to:?} works in another organization; a node is reassigned only within its own"),
-        ));
+    // `to` is a label of the node's organization, registered there or not yet.
+    if reserved.refuses(org, to) {
+        return Err(super::agents::label_reserved(to));
     }
     refuse_open_work(tx, org, name, node_id.as_deref(), "reassigning")?;
     let now = ua_core::time::now();
@@ -1624,21 +1652,6 @@ fn reassign(
         "retired": retired_at.is_some(),
         "event_ulid": event,
     }))
-}
-
-/// The organizations `agent` is known to work in through rows that name it
-/// without an agent row behind them: the nodes it owns, the node work
-/// queued for it and its dispatch runs. `node_reassign` reads the agent's
-/// own organization from `agents.org_id` first ([`super::agents::foreign_label`]);
-/// this covers a label that never registered as an agent.
-fn agent_orgs(c: &Connection, agent: &str) -> UaResult<BTreeSet<String>> {
-    let mut stmt = c.prepare(
-        "SELECT org_id FROM nodes WHERE agent = ?1 COLLATE NOCASE \
-         UNION SELECT org_id FROM node_dispatch WHERE agent = ?1 COLLATE NOCASE \
-         UNION SELECT org_id FROM dispatch_runs WHERE agent_label = ?1 COLLATE NOCASE",
-    )?;
-    let orgs = stmt.query_map([agent], |r| r.get(0))?.collect::<Result<_, _>>()?;
-    Ok(orgs)
 }
 
 fn forget(tx: &mut WriteTx<'_>, org: &str, name: &str, who: &str, reason: &str) -> UaResult<Value> {
@@ -1701,11 +1714,12 @@ pub(crate) async fn node_reassign(ctx: ToolCtx, a: ReassignArgs) -> UaResult<Val
 pub(crate) async fn node_forget(ctx: ToolCtx, a: RetireArgs) -> UaResult<Value> {
     let who = lifecycle_operator(&ctx, "forget")?;
     let hub = hub_recovery(&ctx, a.any_org, "forget")?;
-    let name = validate_node_name(&a.node)?;
+    let target = action_target(&a, hub)?;
     let reason = retire_reason(a.reason.as_deref())?;
-    let n = name.clone();
-    operator_action(&ctx, name, who, hub, "forget", move |tx, org, actor| forget(tx, org, &n, actor, &reason))
-        .await
+    operator_action(&ctx, target, who, "forget", move |tx, org, name, actor| {
+        forget(tx, org, name, actor, &reason)
+    })
+    .await
 }
 
 pub fn register(r: &mut Registry) {

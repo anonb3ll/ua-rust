@@ -486,8 +486,7 @@ fn caller(label: &str, kind: ActorKind, org: &str) -> Caller {
 }
 
 /// The node's agent. The same label in both organizations, so only the
-/// organization filter tells their rows apart (labels are one hub namespace
-/// in practice; this isolates the `org_id` scoping). A node belongs to the
+/// organization filter tells their rows apart. A node belongs to the
 /// organization that registered it (`organization.v1.tools.nodes`), so each
 /// organization registers its own node ([`NODE`], [`NODE_B`]).
 fn device(org: &str) -> Caller {
@@ -511,8 +510,7 @@ fn human() -> Caller {
 }
 
 const NODE: &str = "node-a";
-/// Organization B's node: node names are one hub namespace, so B cannot hold
-/// a node named [`NODE`] too.
+/// Organization B's node.
 const NODE_B: &str = "node-b";
 
 fn reason(e: &UaError) -> String {
@@ -1004,18 +1002,27 @@ async fn harness_config_events_carry_own_node_names_and_isolate_across_orgs_and_
     )
     .await
     .unwrap();
-    h.ok(
-        &human(),
-        "coordination_manage",
-        json!({ "action": "node_retire", "params": { "node": NODE_B, "reason": "retire", "any_org": true } }),
-    )
-    .await;
-    h.ok(
-        &human(),
-        "coordination_manage",
-        json!({ "action": "node_forget", "params": { "node": NODE_B, "reason": "forget", "any_org": true } }),
-    )
-    .await;
+    let b_id: String = h
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT node_id FROM nodes WHERE org_id = ?1 AND node = ?2",
+                [ORG_B, NODE_B],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    for action in ["node_retire", "node_forget"] {
+        h.ok(
+            &human(),
+            "coordination_manage",
+            json!({ "action": action, "params": {
+                "org_id": ORG_B, "node_id": b_id, "reason": "recovery", "any_org": true
+            } }),
+        )
+        .await;
+    }
 
     let org_b_op = Caller {
         label: "ops-b".into(),

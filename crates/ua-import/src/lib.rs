@@ -54,7 +54,6 @@ use ua_core::names::{NameKind, clean_name};
 use ua_core::{UaError, UaResult};
 use ua_store::identity::{collect_agent_labels_folded, is_hub_reserved_sender, seed_import_agents};
 use ua_store::ledger::{self, GENESIS_HASH, VerifyReport};
-use ua_store::principal_ids::{agent_label_held_elsewhere, node_name_held_elsewhere};
 use ua_store::{Db, Part, SchemaPart};
 use ua_tools::families::governance::{check_default_branch, normalize_repo};
 use ua_tools::families::tasks::check_slug;
@@ -1163,7 +1162,6 @@ fn check_target(
             per_table.join(", ")
         );
     }
-    check_registered_labels(db, imap_ctx)?;
     for map in MAPS {
         let Some(rep) = report.tables.iter().find(|t| t.table == map.source).filter(|t| t.present) else {
             continue;
@@ -1488,15 +1486,7 @@ fn check_key_overlap(
     // organization would fail the copy.
     let active_hold_probe_sql = (map.kind == Kind::TaskHolds)
         .then_some("SELECT 1 FROM task_holds WHERE root_task_id = ?1 AND status = 'active' LIMIT 1");
-    // Hub-wide too, until slice I9: agent labels and node names are each one
-    // hub-wide namespace, and since slices I8a and I8b no key says so.
-    let held_col = match map.kind {
-        Kind::Agents => Some(("label", HeldName::Agent)),
-        Kind::Tokens => Some(("agent_label", HeldName::Agent)),
-        Kind::Nodes => Some(("node", HeldName::Node)),
-        _ => None,
-    };
-    if keys.is_empty() && active_hold_probe_sql.is_none() && held_col.is_none() {
+    if keys.is_empty() && active_hold_probe_sql.is_none() {
         return Ok(());
     }
     let sel = format!(
@@ -1531,7 +1521,6 @@ fn check_key_overlap(
     let mut seen_names: BTreeMap<String, (i64, String)> = BTreeMap::new();
     let mut seen_mapped_agents: BTreeSet<String> = BTreeSet::new();
     let mut name_clash: Option<NameClash> = None;
-    let mut held_elsewhere: Option<(i64, String, HeldName)> = None;
     db.read(|c| {
         let mut prepared = probes.iter().map(|p| c.prepare(p)).collect::<Result<Vec<_>, _>>()?;
         let mut active_hold_probe = active_hold_probe_sql.map(|p| c.prepare(p)).transpose()?;
@@ -1629,13 +1618,6 @@ fn check_key_overlap(
                 }
                 seen_names.insert(folded, (rowid, n.to_string()));
             }
-            if let Some((col, what)) = held_col
-                && let Some(name) = as_text(col_value(&plan.cols, &vals, col))
-                && what.held_elsewhere(c, name)?
-            {
-                held_elsewhere = Some((rowid, name.to_string(), what));
-                break 'rows;
-            }
             if let Some(probe) = active_hold_probe.as_mut() {
                 let eff_status = as_text(col_value(&plan.cols, &vals, "status"));
                 if eff_status == Some("active")
@@ -1661,13 +1643,6 @@ fn check_key_overlap(
         // The same code as the copy's own refusal of an org-local name clash.
         return Err(UaError::conflict_code("name_taken", nc.message(map.target)).into());
     }
-    if let Some((rowid, name, held)) = held_elsewhere {
-        return Err(held_elsewhere_refusal(
-            held,
-            &format!("{} row with source rowid {rowid} ({name:?})", map.target),
-            "Import into a fresh database",
-        ));
-    }
     if let Some(root) = active_hold_clash {
         bail!(
             "task_holds already holds an active hold for root_task_id = {root:?} that this import would copy; \
@@ -1675,64 +1650,6 @@ fn check_key_overlap(
         );
     }
     Ok(())
-}
-
-/// Refuse an identity map that would register, in the default organization, a
-/// label an agent of another organization holds in the target.
-fn check_registered_labels(db: &Db, imap_ctx: &IdentityMapCtx<'_>) -> anyhow::Result<()> {
-    let Some(imap) = imap_ctx.map else { return Ok(()) };
-    let held = db.read(|c| {
-        for label in imap.register_retired.iter().chain(&imap.register_agents) {
-            if agent_label_held_elsewhere(c, ua_core::DEFAULT_ORG, label)? {
-                return Ok(Some(label.clone()));
-            }
-        }
-        Ok(None)
-    })?;
-    match held {
-        Some(label) => Err(held_elsewhere_refusal(
-            HeldName::Agent,
-            &format!("identity-map label {label:?}"),
-            "Drop it from the identity map, or import into a fresh database",
-        )),
-        None => Ok(()),
-    }
-}
-
-/// A name that is one hub-wide namespace until slice I9.
-#[derive(Clone, Copy)]
-enum HeldName {
-    Agent,
-    Node,
-}
-
-impl HeldName {
-    /// Whether the target holds `name` outside the default organization.
-    fn held_elsewhere(self, c: &Connection, name: &str) -> UaResult<bool> {
-        match self {
-            Self::Agent => agent_label_held_elsewhere(c, ua_core::DEFAULT_ORG, name),
-            Self::Node => node_name_held_elsewhere(c, ua_core::DEFAULT_ORG, name),
-        }
-    }
-}
-
-/// The refusal of a name the target holds outside the default organization.
-/// It does not name that organization.
-fn held_elsewhere_refusal(held: HeldName, what: &str, fix: &str) -> anyhow::Error {
-    let (holder, names) = match held {
-        HeldName::Agent => {
-            ("an agent of another organization in the target holds that label", "agent labels")
-        }
-        HeldName::Node => ("a node of another organization in the target holds that name", "node names"),
-    };
-    UaError::conflict_code(
-        "name_taken",
-        format!(
-            "{what} cannot be imported: {holder}, and {names} are one hub-wide namespace. {fix} (nothing was \
-             written)"
-        ),
-    )
-    .into()
 }
 
 #[derive(Default)]

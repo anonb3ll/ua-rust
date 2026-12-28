@@ -199,10 +199,10 @@ pub(crate) fn record_completion(tx: &WriteTx<'_>, item: &Item, status: &str, sto
 pub(crate) enum NoticeScope<'a> {
     /// One item's notices (after its receipt): the item's organization and id.
     Item(&'a str, &'a str),
-    /// Notices for one node's items (an idle claim, a node's sweep). Node
-    /// names are one hub namespace, so each notice is matched to the node
-    /// within the notice's own organization.
-    Node(&'a str),
+    /// Notices for one node's items (an idle claim, a node's sweep): the
+    /// node's organization and name. A node name is local to its
+    /// organization.
+    Node(&'a str, &'a str),
     /// Any node's (the `ua serve` sweep).
     All,
 }
@@ -224,7 +224,7 @@ pub(crate) enum NoticeScope<'a> {
 pub(crate) fn deliver_pending(hub: &Hub, scope: NoticeScope<'_>) -> UaResult<usize> {
     let (org, item, node) = match scope {
         NoticeScope::Item(o, i) => (Some(o.to_string()), Some(i.to_string()), None),
-        NoticeScope::Node(n) => (None, None, Some(n.to_string())),
+        NoticeScope::Node(o, n) => (Some(o.to_string()), None, Some(n.to_string())),
         NoticeScope::All => (None, None, None),
     };
     type Owed = (String, String, i64, String, String, String, Option<i64>);

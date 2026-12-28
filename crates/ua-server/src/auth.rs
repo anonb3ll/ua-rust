@@ -131,11 +131,9 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 /// `agent_tokens` and `agents`.
 ///
 /// A static token is hub configuration and always resolves to the default
-/// organization; it is refused while another organization's agent holds
-/// its label, and is bound to the default organization's agent row its
-/// label names. A managed token resolves to its own organization, which
-/// must be its agent's, and, when its row carries an agent id, to that
-/// agent under the label it holds now
+/// organization, bound to the agent row its label names there. A managed
+/// token resolves to its own organization, which must be its agent's, and,
+/// when its row carries an agent id, to that agent under the label it holds now
 /// ([`ua_tools::families::tokens::resolve_managed_token`]).
 pub fn lookup_token(state: &AppState, token: &str) -> Option<TokenIdentity> {
     let presented = token.as_bytes();
@@ -146,16 +144,10 @@ pub fn lookup_token(state: &AppState, token: &str) -> Option<TokenIdentity> {
             found = Some(label);
         }
     }
-    let reserved = ua_tools::families::agents::Reserved::of(state.hub.cfg());
     if let Some(label) = found {
-        let bound = state.hub.db().read(|c| {
-            if ua_tools::families::tokens::held_outside_default(c, &reserved, &label)? {
-                return Ok(None);
-            }
-            Ok(Some(ua_tools::families::tokens::static_token_agent_id(c, &label)?))
-        });
         // Fails closed: an unreadable state refuses the token.
-        let agent_id = bound.ok().flatten()?;
+        let agent_id =
+            state.hub.db().read(|c| ua_tools::families::tokens::static_token_agent_id(c, &label)).ok()?;
         return Some(TokenIdentity {
             label,
             org_id: ua_core::DEFAULT_ORG.to_string(),
@@ -163,6 +155,7 @@ pub fn lookup_token(state: &AppState, token: &str) -> Option<TokenIdentity> {
             recorded: None,
         });
     }
+    let reserved = ua_tools::families::agents::Reserved::of(state.hub.cfg());
     let found = state
         .hub
         .db()
@@ -177,31 +170,18 @@ fn path_is(path: &str, prefix: &str) -> bool {
     path == prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Whether a row of another organization holds `label`, for a credential
-/// that always resolves to the default organization (a Control Center
-/// session, a Slack human). Fails closed: an unreadable state refuses.
-pub async fn held_outside_default(state: &AppState, label: &str) -> bool {
-    let label = label.to_string();
-    let reserved = ua_tools::families::agents::Reserved::of(state.hub.cfg());
-    state
-        .hub
-        .db()
-        .read_async(move |c| ua_tools::families::tokens::held_outside_default(c, &reserved, &label))
-        .await
-        .unwrap_or(true)
-}
-
 /// Whether `label`, or the agent `agent_id` names, is a retired agent
-/// identity. A lifecycle row keeps the label it was written under, so a
-/// renamed agent is found by its id too: the credential's own id (slice
-/// I7a), and `label`'s holder's id inside `is_retired` (slice I7c). Fails closed: an
-/// unreadable lifecycle state refuses the credential for now.
-fn retired(state: &AppState, label: &str, agent_id: Option<&str>) -> bool {
+/// identity of organization `org`, the credential's own. A lifecycle row keeps
+/// the label it was written under, so a renamed agent is found by its id too:
+/// the credential's own id (slice I7a), and `label`'s holder's id inside
+/// `is_retired` (slice I7c). Fails closed: an unreadable lifecycle state
+/// refuses the credential for now.
+fn retired(state: &AppState, org: &str, label: &str, agent_id: Option<&str>) -> bool {
     state
         .hub
         .db()
         .read(|c| {
-            Ok(ua_tools::families::governance::is_retired(c, label)?
+            Ok(ua_tools::families::governance::is_retired(c, org, label)?
                 || match agent_id {
                     Some(id) => ua_store::principal_ids::agent_retired_by_id(c, id)?,
                     None => false,
@@ -245,8 +225,8 @@ pub fn resolve_bearer_blocking(state: &AppState, token: &str, path: &str) -> Opt
             && state.hub.db().read(|c| ua_tools::people::hub_owner_label(c, cfg, &label)).unwrap_or(false);
         let kind = if human { ActorKind::Human } else { ActorKind::Agent };
         if !human
-            && (retired(state, &label, agent_id.as_deref())
-                || recorded.as_deref().is_some_and(|r| retired(state, r, None)))
+            && (retired(state, &org_id, &label, agent_id.as_deref())
+                || recorded.as_deref().is_some_and(|r| retired(state, &org_id, r, None)))
         {
             return None;
         }
@@ -286,15 +266,7 @@ pub fn resolve_bearer_blocking(state: &AppState, token: &str, path: &str) -> Opt
     let audience_ok = hub_wide || (access.resource == oauth::mcp_resource(cfg) && path_is(path, "/mcp"));
     // OAuth grants never act as a human, even if the configuration changed,
     // and never fall back to the `developer` default: an identity whose
-    // explicit profile was removed from configuration is refused. A grant
-    // carries no organization yet, so it resolves to the default one and is
-    // refused for a subject another organization's agent holds.
-    let reserved = ua_tools::families::agents::Reserved::of(cfg);
-    let elsewhere = state
-        .hub
-        .db()
-        .read(|c| ua_tools::families::tokens::held_outside_default(c, &reserved, &subject))
-        .unwrap_or(true);
+    // explicit profile was removed from configuration is refused.
     // Configuration and bootstrap tombstones reserve human credential
     // subjects. A failed lookup refuses the OAuth credential.
     let reserved_subject = state
@@ -313,9 +285,8 @@ pub fn resolve_bearer_blocking(state: &AppState, token: &str, path: &str) -> Opt
         && access.org_id == ua_core::DEFAULT_ORG
         && !reserved_subject
         && cfg.explicit_profile(&subject).is_some()
-        && !elsewhere
-        && !retired(state, &subject, access.subject_id.as_deref())
-        && (subject == access.subject || !retired(state, &access.subject, None)))
+        && !retired(state, &access.org_id, &subject, access.subject_id.as_deref())
+        && (subject == access.subject || !retired(state, &access.org_id, &access.subject, None)))
     .then(|| {
         oauth::store::touch_grant_last_used(state, &access.family_id, access.last_used_at.as_deref());
         AuthIdentity {

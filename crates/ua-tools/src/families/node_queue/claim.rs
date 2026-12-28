@@ -214,17 +214,19 @@ fn settled(tx: &WriteTx<'_>, org: &str, op_id: &str, row: &OpRow) -> UaResult<(V
     Ok((disposition, item))
 }
 
-/// Remove expired operations, keeping a bound one whose claim is still live.
-/// A hub job (the sweep): it spans every organization, and an operation's
-/// item is matched in the operation's own organization.
-pub(crate) fn cleanup_ops(tx: &WriteTx<'_>, node: Option<&str>) -> UaResult<()> {
+/// Remove expired operations, keeping a bound one whose claim is still live:
+/// those of `node`, an `(organization, name)`, or every node's (the serve
+/// sweep, a hub job). An operation's item is matched in the operation's own
+/// organization.
+pub(crate) fn cleanup_ops(tx: &WriteTx<'_>, node: Option<(&str, &str)>) -> UaResult<()> {
+    let (org, node) = node.unzip();
     tx.execute(
         "DELETE FROM node_claim_ops WHERE rowid IN (SELECT o.rowid FROM node_claim_ops o \
-         WHERE o.fence_expires_at < ?1 AND (?2 IS NULL OR o.node = ?2) AND NOT (o.state = 'bound' AND EXISTS ( \
+         WHERE o.fence_expires_at < ?1 AND (?2 IS NULL OR (o.org_id = ?4 AND o.node = ?2)) AND NOT (o.state = 'bound' AND EXISTS ( \
            SELECT 1 FROM node_dispatch d WHERE d.id = o.item_id AND d.org_id = o.org_id \
            AND d.status = 'claimed' AND d.attempts = o.attempt)) \
          LIMIT ?3)",
-        params![unix_now(), node, OP_CLEANUP_LIMIT],
+        params![unix_now(), node, OP_CLEANUP_LIMIT, org],
     )?;
     Ok(())
 }
@@ -287,7 +289,7 @@ fn claim_once(
     require_org(tx, org)?;
     let row = owned_node(tx, org, node, agent)?;
     let node = row.node.clone();
-    sweep_tx(tx, Some(&node), "node-queue-claim")?;
+    sweep_tx(tx, Some((org, &node)), "node-queue-claim")?;
     // Queued work whose run went away is cancelled before it can be chosen.
     for item in items_where(
         tx,
@@ -688,8 +690,9 @@ async fn node_claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
                 // Nothing to run: retry any command notice still owed for
                 // this node's items (the serve sweep covers every node).
                 let (hub, node) = (ctx.hub.clone(), nodes::validate_node_name(&a.node)?);
+                let org = ctx.caller.org_id.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    command::deliver_pending(&hub, command::NoticeScope::Node(&node))
+                    command::deliver_pending(&hub, command::NoticeScope::Node(&org, &node))
                 })
                 .await;
             }

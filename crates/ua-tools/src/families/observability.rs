@@ -150,8 +150,12 @@ fn pragma_i64(c: &Connection, name: &str) -> UaResult<i64> {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ActivityArgs {
-    /// Exact agent label (the ledger originator).
+    /// Exact agent label (the ledger originator). A label is local to one
+    /// organization, so a hub-wide reader pairs it with `org_id`.
     pub agent: Option<String>,
+    /// Only events of this organization, for a hub-wide reader; anyone else
+    /// reads their own organization's in any case.
+    pub org_id: Option<String>,
     /// ISO-8601 lower bound, e.g. `2026-07-10` or `2026-07-10T12:00:00+00:00`.
     pub since: Option<String>,
     /// Event kind: the ledger channel's noun, e.g. `task`, `memory`, `plan`.
@@ -162,11 +166,15 @@ pub struct ActivityArgs {
 
 fn agent_activity(c: &Connection, reader: &EventReader, a: ActivityArgs) -> UaResult<Value> {
     let mut sql =
-        String::from("SELECT seq, originator, created_at, channel, payload FROM event_log WHERE 1=1");
+        String::from("SELECT seq, originator, created_at, channel, payload, org_id FROM event_log WHERE 1=1");
     let mut args: Vec<String> = Vec::new();
     if let Some(agent) = a.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         sql.push_str(" AND originator = ?");
         args.push(agent.to_string());
+    }
+    if let Some(org) = a.org_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        sql.push_str(" AND org_id = ?");
+        args.push(org.to_string());
     }
     if let Some(since) = a.since.as_deref() {
         sql.push_str(" AND created_at >= ?");
@@ -191,15 +199,17 @@ fn agent_activity(c: &Connection, reader: &EventReader, a: ActivityArgs) -> UaRe
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
             r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
         ))
     })?;
     let mut events = Vec::new();
     for row in rows {
-        let (seq, agent, ts, channel, payload) = row?;
+        let (seq, agent, ts, channel, payload, org) = row?;
         let payload: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
         events.push(json!({
             "id": seq,
             "agent": agent,
+            "org_id": org,
             "ts": ts,
             "kind": channel_kind(&channel),
             "ref_id": payload_ref(&payload),
@@ -218,7 +228,10 @@ fn agent_activity(c: &Connection, reader: &EventReader, a: ActivityArgs) -> UaRe
 #[serde(deny_unknown_fields)]
 pub struct NoArgs {}
 
-/// `org` is the reader's organization: the task counts are its own.
+/// `org` is the reader's organization: the task counts are its own. The event
+/// counts cover every organization the reader may read; an agent of another
+/// one is counted as `<org id>/<label>`, since two organizations may each
+/// hold the label.
 fn metrics_snapshot(
     c: &Connection,
     org: &str,
@@ -232,16 +245,17 @@ fn metrics_snapshot(
     let mut events: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
     {
         let sql = format!(
-            "SELECT COALESCE(originator, '(unattributed)'), channel, COUNT(*) FROM event_log \
-             WHERE created_at >= ?1 AND ({VISIBLE_EVENT}) GROUP BY 1, 2"
+            "SELECT COALESCE(originator, '(unattributed)'), channel, COUNT(*), org_id FROM event_log \
+             WHERE created_at >= ?1 AND ({VISIBLE_EVENT}) GROUP BY 1, 2, 4"
         );
         let mut stmt = c.prepare(&sql)?;
         let args = std::iter::once(&week as &dyn rusqlite::ToSql).chain(reader.bindings());
         let rows = stmt.query_map(params_from_iter(args), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
         })?;
         for row in rows {
-            let (agent, channel, n) = row?;
+            let (agent, channel, n, event_org) = row?;
+            let agent = if event_org == org { agent } else { format!("{event_org}/{agent}") };
             *events.entry(agent).or_default().entry(channel_kind(&channel)).or_default() += n;
         }
     }
@@ -579,38 +593,47 @@ fn check_anomalies(
     }
 
     // Claims from the ledger: (task, agent, created_at), renewals excluded.
-    let mut claims: Vec<(i64, String, String)> = Vec::new();
+    let mut claims: Vec<(i64, String, String, bool)> = Vec::new();
     {
         let mut stmt = c.prepare(
-            "SELECT payload, COALESCE(originator, ''), created_at FROM event_log WHERE channel = 'agent.task.claimed'",
+            "SELECT payload, COALESCE(originator, ''), created_at, org_id FROM event_log \
+             WHERE channel = 'agent.task.claimed'",
         )?;
         let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
         })?;
         for row in rows {
-            let (payload, originator, at) = row?;
+            let (payload, originator, at, event_org) = row?;
             let p: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
             if p.get("renewal").and_then(Value::as_bool) == Some(true) {
                 continue;
             }
             let Some(task) = p.get("task_id").and_then(Value::as_i64) else { continue };
             let agent = p.get("agent").and_then(Value::as_str).map(str::to_string).unwrap_or(originator);
-            claims.push((task, agent, at));
+            claims.push((task, agent, at, event_org == org));
         }
     }
-    // Claims of another organization's tasks are not this reader's (a
-    // deleted task has no organization left and stays counted, as before).
-    {
+    // Claims of another organization's tasks are not this reader's. A
+    // deleted task has no organization left: its claim is this reader's when
+    // the event is, so another organization's same-named agent never counts
+    // against this one's.
+    let claims: Vec<(i64, String, String)> = {
         let mut foreign = BTreeSet::new();
-        for (task, _, _) in &claims {
+        for (task, _, _, own_event) in &claims {
             let owner: Option<String> =
                 c.query_row("SELECT org_id FROM tasks WHERE id = ?1", [task], |r| r.get(0)).optional()?;
-            if owner.is_some_and(|o| o != org) {
+            if owner.map_or(!own_event, |o| o != org) {
                 foreign.insert(*task);
             }
         }
-        claims.retain(|(task, _, _)| !foreign.contains(task));
-    }
+        claims.retain(|(task, _, _, _)| !foreign.contains(task));
+        claims.into_iter().map(|(task, agent, at, _)| (task, agent, at)).collect()
+    };
     let task_status = |id: i64| -> UaResult<Option<String>> {
         Ok(c.query_row(
             "SELECT status FROM tasks WHERE org_id = ?1 AND id = ?2",

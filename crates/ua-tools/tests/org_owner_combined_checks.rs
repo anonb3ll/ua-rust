@@ -251,8 +251,9 @@ async fn org_owner_cannot_lift_hub_recovery_stop_and_hub_operator_still_can() {
 }
 
 /// An owner is refused `agent_retire` and `agent_forget`
-/// (`not_lifecycle_operator`), is refused `any_org`, and gets `label_taken`
-/// for an agent that another organization holds.
+/// (`not_lifecycle_operator`) and is refused `any_org`. A label only another
+/// organization holds is one its own holds no agent under: pausing it leaves
+/// the other organization's agent as it was.
 #[tokio::test]
 async fn org_owner_refused_retire_forget_any_org_and_other_org_agent() {
     let h = H::new();
@@ -277,9 +278,20 @@ async fn org_owner_refused_retire_forget_any_org_and_other_org_agent() {
         .await;
     assert_eq!(reason(&e), "not_lifecycle_operator", "{e}");
 
-    let e =
-        h.manage_err(&owner, "agent_pause", json!({ "agent": "agent-default", "reason": "cross-org" })).await;
-    assert_eq!(reason(&e), "agent_label_taken", "{e}");
+    let args = json!({ "agent": "agent-default", "reason": "cross-org" });
+    h.manage_ok(&owner, "agent_pause", args).await;
+    let rows = h
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT group_concat(org_id || ':' || COALESCE(agent_id, '-')) FROM agent_lifecycle",
+                [],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(rows, format!("{ORG_B}:-"), "a row of B's own, bound to no agent");
 }
 
 /// An `org_admin`, a demoted owner, and a suspended organization's owner are
