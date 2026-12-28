@@ -2,6 +2,15 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { agentsPanelsQuery, asInt } from "./coord";
 import { asText, isTruthy, parseTaskId } from "./runs";
+import { timeAgo } from "./time";
+
+const ACTIVITY: Record<string, { label: string; chip: string }> = {
+  working: { label: "working", chip: "chip chip-ok" },
+  waiting: { label: "waiting", chip: "chip" },
+  waiting_on_person: { label: "waits for a person", chip: "chip chip-warn" },
+  quiet: { label: "quiet", chip: "chip chip-warn" },
+  ended: { label: "ended", chip: "chip" },
+};
 
 function livenessChipClass(status: string): string {
   const lower = status.toLowerCase();
@@ -132,6 +141,7 @@ export function AgentsPage() {
                       <th scope="col" className="px-3 py-2 font-medium">Agent</th>
                       <th scope="col" className="px-3 py-2 font-medium">Kind</th>
                       <th scope="col" className="px-3 py-2 font-medium">Status</th>
+                      <th scope="col" className="px-3 py-2 font-medium">Doing</th>
                       <th scope="col" className="px-3 py-2 font-medium">Task</th>
                       <th scope="col" className="px-3 py-2 font-medium">Branch</th>
                       <th scope="col" className="px-3 py-2 font-medium">Heartbeat</th>
@@ -143,6 +153,10 @@ export function AgentsPage() {
                       const taskId = parseTaskId(s.task_id);
                       const taskTitle = asText(s.task_title);
                       const heartbeat = asText(s.last_heartbeat_at);
+                      const activity = ACTIVITY[asText(s.activity)] ?? {
+                        label: live ? "live" : "quiet",
+                        chip: live ? "chip chip-ok" : "chip chip-warn",
+                      };
                       return (
                         <tr
                           key={s.id}
@@ -153,10 +167,24 @@ export function AgentsPage() {
                           <td className="px-3 py-2">{asText(s.kind)}</td>
                           <td className="px-3 py-2 whitespace-nowrap">
                             <span className="chip">{asText(s.status)}</span>{" "}
-                            {live ? (
-                              <span className="chip chip-ok">live</span>
+                            <span className={activity.chip}>{activity.label}</span>
+                          </td>
+                          <td className="max-w-80 px-3 py-2">
+                            {s.doing ? (
+                              <>
+                                <bdi className="break-words">{s.doing}</bdi>
+                                {s.doing_at && (
+                                  <time
+                                    className="block text-xs text-muted"
+                                    dateTime={s.doing_at}
+                                    title={s.doing_at}
+                                  >
+                                    said {timeAgo(s.doing_at)}
+                                  </time>
+                                )}
+                              </>
                             ) : (
-                              <span className="chip chip-warn">quiet</span>
+                              <span className="text-muted">not said</span>
                             )}
                           </td>
                           <td className="px-3 py-2">

@@ -1,0 +1,80 @@
+/** What waits on the signed-in person: approvals, questions and tasks in one list. */
+import { queryOptions } from "@tanstack/react-query";
+import { approvalKeys } from "./approvals";
+import { ApiError, callTool } from "./api";
+
+export interface QuestionOption {
+  key: string;
+  label: string;
+  effect?: string | null;
+}
+
+export interface Question {
+  question_id: string;
+  asked_by: string;
+  task_id?: number | null;
+  question: string;
+  why: string;
+  options: QuestionOption[];
+  recommended?: string | null;
+  needs_go?: boolean;
+  default_option?: string | null;
+  default_after?: string | null;
+}
+
+export interface NeedsYouRow {
+  kind: "approval" | "question" | "task";
+  id: number | string;
+  title: string;
+  from?: string | null;
+  why?: string | null;
+  recommendation?: string | null;
+  blocks?: string | null;
+  minutes?: number | null;
+  created_at: string;
+  link: string;
+  question?: Question;
+}
+
+export interface NeedsYouSource {
+  total?: number;
+  shown?: number;
+  error?: string;
+}
+
+export interface NeedsYouResponse {
+  rows: NeedsYouRow[];
+  total: number | null;
+  complete: boolean;
+  sources: Record<string, NeedsYouSource>;
+}
+
+export interface AnswerResult {
+  delivered?: { to_agent?: string | null } | null;
+  not_delivered?: string;
+}
+
+/** Under the approvals key, so a decision made on this page refreshes the queue too. */
+export const needsYouKey = [...approvalKeys.all, "needs-you"] as const;
+
+async function fetchNeedsYou(signal?: AbortSignal): Promise<NeedsYouResponse> {
+  const v = await callTool<NeedsYouResponse>("coordination_manage", { action: "needs_you", params: {} }, signal);
+  // An unreadable queue is an error of its own; it must not take the approvals below it down.
+  if (!Array.isArray(v.rows)) throw new ApiError(502, "the hub's answer has no list");
+  return v;
+}
+
+export const needsYouQuery = (pollMs: number | false = false) =>
+  queryOptions({
+    queryKey: needsYouKey,
+    queryFn: ({ signal }) => fetchNeedsYou(signal),
+    refetchInterval: pollMs,
+  });
+
+export function answerQuestion(vars: { id: string; option?: string; text?: string }): Promise<AnswerResult> {
+  const params: Record<string, unknown> = { question_id: vars.id };
+  if (vars.option) params.option = vars.option;
+  const text = vars.text?.trim();
+  if (text) params.text = text;
+  return callTool<AnswerResult>("coordination_manage", { action: "question_answer", params });
+}

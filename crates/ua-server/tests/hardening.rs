@@ -292,6 +292,23 @@ async fn streams_apply_the_channel_scope_live() {
 }
 
 #[tokio::test]
+async fn a_stream_can_name_several_channels() {
+    let hub = TestHub::new(stream_config());
+    let resp = hub.send(get("/api/events/stream?channels=test.keep,test.also", None, Some(AGENT_A))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let one = append(&hub, "test.keep", 0);
+    // Names are exact: a longer name is another channel.
+    append(&hub, "test.keep.not", 1);
+    let two = append(&hub, "test.also", 2);
+    let text = read_sse(resp, |t| t.contains(&format!("id: {two}"))).await;
+    assert_eq!(sse_ids(&text), vec![one, two], "{text}");
+
+    let many = vec!["test.keep"; 51].join(",");
+    let resp = hub.send(get(&format!("/api/events/stream?channels={many}"), None, Some(AGENT_A))).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn a_reconnect_with_last_event_id_gets_the_missed_rows() {
     let hub = TestHub::new(stream_config());
     let seen = append(&hub, "test.keep", 0);

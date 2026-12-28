@@ -306,6 +306,14 @@ pub fn set_requested_session_anchor_if_empty(
     Ok(())
 }
 
+/// Ids of every pending approval of `org`, oldest first.
+pub fn pending_ids(conn: &Connection, org: &str) -> UaResult<Vec<i64>> {
+    let mut stmt =
+        conn.prepare("SELECT id FROM approvals WHERE org_id = ?1 AND status = 'pending' ORDER BY id")?;
+    let ids = stmt.query_map([org], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    Ok(ids)
+}
+
 /// Read the server-verified session anchor recorded when `approval_id` was
 /// parked, returning `None` (fail closed) unless the row was explicitly marked
 /// reusable-eligible (`approval_tools`-gated, non-policy-gated).

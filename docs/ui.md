@@ -40,7 +40,7 @@ are instructions for the assistants, not a policy enforcement mechanism.
 
 | Page | Path | What it shows and does |
 |---|---|---|
-| Approvals | `/ui/app/approvals`, `/ui/app/approvals/{id}` | React approvals inbox and detail view (legacy `/ui/inbox` and `/ui/approvals/{id}` answer `302 Found` to them): pending approvals with approve/deny (`POST /api/action/approval`), live one-shot passes, active reusable passes with CSRF-protected revoke (`POST /api/action/approval-pass` → `approval_pass_revoke`), expired passes, client-asserted caller provenance, separate attestation receipt strip, and live SSE updates (`agent.approval.`). |
+| Needs you | `/ui/app/approvals`, `/ui/app/approvals/{id}` | The queue of approvals, questions and tasks that wait for the signed-in person (`coordination_manage` `needs_you`; questions are answered in place), then the React approvals inbox and detail view (legacy `/ui/inbox` and `/ui/approvals/{id}` answer `302 Found` to them): pending approvals with approve/deny (`POST /api/action/approval`), live one-shot passes, active reusable passes with CSRF-protected revoke (`POST /api/action/approval-pass` → `approval_pass_revoke`), expired passes, client-asserted caller provenance, separate attestation receipt strip, and live SSE updates. |
 | Work | `/ui/work` | Task board grouped by status, filtered by project, priority and search; a form to create a task. |
 | Task | `/ui/tasks/{id}` | Detail with notes, comments and dependencies; update fields, append a note, comment, add or remove a dependency. |
 | Plans | `/ui/plans`, `/ui/plans/{id}` | Plans and delegations filtered by status; a plan's steps, next actionable step and checkpoint count. |
@@ -116,14 +116,16 @@ UI prints JSON.
 
 `/ui/app` is the React Control Center. It serves:
 
-- **Approvals** (`/ui/app/approvals`, detail at `/ui/app/approvals/{id}`): the
-  approvals inbox replacing the classic server-rendered `/ui/inbox` and
+- **Needs you** (`/ui/app/approvals`, detail at `/ui/app/approvals/{id}`): what
+  waits for the signed-in person ([attention.md](attention.md), slice 3), then
+  the approvals inbox replacing the classic server-rendered `/ui/inbox` and
   `/ui/approvals/{id}` pages (which return `302 Found` redirects so existing
   bookmarks and notification links keep working). It reads from
   `GET /api/approvals` and `GET /api/approvals/{id}`, resolves decisions via
   `POST /api/action/approval`, revokes reusable passes via
   `POST /api/action/approval-pass`, subscribes to live updates on
-  `/api/events/stream?channel_prefix=agent.approval.` with polling fallback
+  `/api/events/stream?channels=…` (approval, question and task events; the
+  detail page listens to `channel_prefix=agent.approval.`) with polling fallback
   when offline, keeps the pending heading as the live `approval_pending` row
   count with a separate attestation receipt strip, and labels
   `caller_provenance` as `Client-asserted (unverified)`.

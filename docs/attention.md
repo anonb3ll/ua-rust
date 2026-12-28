@@ -1,8 +1,7 @@
 # People and agents working in parallel
 
-> **Status.** Design for epic #3404. The hub side of slice 1 is built; its
-> column on the Agents page comes with slice 3. The rest is not built. Slice 4
-> changes what an approver is shown, so the maintainer reads it at its exact
+> **Status.** Design for epic #3404. Slices 1 to 3 are built. Slice 4 is not:
+> it changes what an approver is shown, so the maintainer reads it at its exact
 > version.
 
 One person runs several agents at once. The hub coordinates the agents well,
@@ -138,7 +137,8 @@ withdraw.
 `question_list` answers for questions only. A read tool action, `needs_you`,
 combines three sources for a verified person:
 
-1. pending approvals the caller may resolve;
+1. pending approvals the caller may approve, by the checks `approval_resolve`
+   makes (it decides again when the person acts);
 2. open questions;
 3. tasks whose `next_owner` is that person, or whose lane is `operator-only`,
    and that are not finished, parked or archived.
@@ -148,13 +148,20 @@ inside each group, oldest first. Each row has a kind, a title, why it matters,
 a recommendation when there is one, what it blocks, minutes, age and a link.
 A missing field is shown as missing, never filled in by the hub. Each source
 returns its own total, and a source that fails is named, so a short list is
-never mistaken for an empty one.
+never mistaken for an empty one. `limit` (50 by default, 200 at most) cuts the
+rows of each source, never its total.
 
 The queue goes at the top of the existing Approvals page, which is renamed
 **Needs you**. Its address stays `/ui/app/approvals`, so old links work.
-Questions are answered in place. Approvals keep their card and their own
-approve and deny buttons; one click never covers two of them. The page uses the
-present live stream and polling fallback.
+Questions are answered in place, with the recommendation marked but not chosen.
+An approval row only links to the approval, which keeps its card and its own
+buttons; one click never covers two of them. Another agent's words are shown
+with their text direction isolated. When nobody could be told of an answer, the
+page says so.
+
+The page keeps one live stream, which names the approval, question and task
+events it needs (`/api/events/stream?channels=…`), and the polling fallback.
+Task events refresh the queue at most every 15 seconds.
 
 ## Slice 4: approvals that explain themselves
 
