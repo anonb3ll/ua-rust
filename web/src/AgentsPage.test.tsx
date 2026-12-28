@@ -56,6 +56,9 @@ beforeEach(() => {
               live: true,
               task_id: 42,
               task_title: "Build React pages",
+              activity: "waiting_on_person",
+              doing: "Wiring the queue",
+              doing_at: "2026-06-01T10:04:00Z",
               branch: "feat/slice-5a",
               last_heartbeat_at: "2026-06-01T10:05:00Z",
             },
@@ -128,7 +131,10 @@ it("calls agent_list and session_list with CSRF, renders live/quiet chips, task 
 
   const sessionsSection = screen.getByRole("region", { name: "Open sessions" });
   expect(within(sessionsSection).getByText("sess-1")).toBeTruthy();
-  expect(within(sessionsSection).getByText("live")).toBeTruthy();
+  expect(within(sessionsSection).getByText("waits for a person")).toBeTruthy();
+  // The agent's own line keeps its text direction to itself.
+  expect(within(sessionsSection).getByText("Wiring the queue").tagName).toBe("BDI");
+  expect(within(sessionsSection).getByText("not said")).toBeTruthy();
   expect(within(sessionsSection).getByText("quiet")).toBeTruthy();
   expect(within(sessionsSection).getByRole("link", { name: "#42" }).getAttribute("href")).toBe(
     "/ui/app/work?task=42",

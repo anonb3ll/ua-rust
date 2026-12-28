@@ -30,6 +30,17 @@ code index starts empty.
 
 ### Added
 
+- Check distinct agent identities, shared tasks and private note visibility
+  through the factory fixture's HTTP router across two organizations
+  (task #3429).
+- The Approvals page is now **Needs you** (task #3407, `docs/attention.md`; same
+  address). It opens with one list of what waits for the signed-in person:
+  approvals they may approve, open questions, answered in place, and tasks that
+  name them as next owner or are in the `operator-only` lane. New read-only
+  `coordination_manage` action `needs_you`, for verified people only, with a
+  total per source; a source that cannot be read is named. The Agents page shows
+  what each session says it is doing. `/api/events/stream` accepts `channels`, a
+  comma-separated list of up to 50 names, beside `channel_prefix`.
 - Exercise a worker interruption between the disposable release target's
   commit and its reply, then verify retry and stale report handling through
   the factory scenario (task #3427).
@@ -873,6 +884,21 @@ code index starts empty.
 
 ### Security
 
+- Hardened OAuth 2.1 authorization and redirect handling across DCR and CIMD
+  clients (tasks #3422, #3423, #3424):
+  - Restricted `redirect_uri` registration and authorization to `https` with a
+    non-empty host or loopback `http` (`localhost`, `127.0.0.0/8`, `::1`),
+    rejecting arbitrary custom schemes (MCP 2026-07-28), embedded userinfo,
+    backslashes, whitespace/control characters, and malformed authority
+    separators that URL parsers otherwise repair (`https:/...`, `https:...`,
+    `https:///...`, `http:/...`).
+  - Updated the `/oauth/authorize` consent page to display the `client_id` and
+    full `redirect_uri`, label the client name as self-reported and unverified,
+    show an explicit warning for loopback redirect URIs, and refuse hostless
+    redirect URIs.
+  - Stopped redirecting `/oauth/authorize` request errors to a client before
+    the caller is signed in as a hub owner, closing unauthenticated open
+    redirects for both DCR and CIMD clients.
 - Hardened `ua.evidence.bundle.v4` Merkle pin verification across `ua-verify`
   and `ua evidence verify --bundle` (task #3411): when multiple prior Merkle
   heads are supplied via `--trust-file` (`pinned_merkle_heads`) and/or CLI

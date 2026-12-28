@@ -54,24 +54,47 @@ fn reg_error(code: &str, description: &str) -> Response {
         .into_response()
 }
 
-/// A redirect URI a client may register: `https`, `http` on a loopback host,
-/// or a private-use scheme for native apps. No fragments.
+/// A redirect URI a client may register: `https` with a non-empty host, or
+/// `http` on a loopback host (`localhost`, `127.0.0.0/8`, `::1`). No fragments,
+/// no custom/private-use schemes (MCP 2026-07-28), no embedded userinfo, no
+/// backslashes, whitespace, or control characters, and no parser-repaired
+/// authority separators (`https:/...`, `https:...`, `https:///...`).
 pub fn check_redirect_uri(raw: &str) -> Result<(), String> {
     if raw.len() > 2048 {
         return Err("redirect_uri is too long".into());
+    }
+    if raw.chars().any(|c| c == '\\' || c.is_ascii_whitespace() || c.is_control()) {
+        return Err("redirect_uri may not contain backslashes, whitespace, or control characters".into());
+    }
+    let after_scheme = if raw.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+        &raw[8..]
+    } else if raw.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
+        &raw[7..]
+    } else {
+        return Err("redirect_uri must start with https:// or loopback http:// (case-insensitive)".into());
+    };
+    if after_scheme.is_empty() || after_scheme.starts_with('/') || after_scheme.starts_with('\\') {
+        return Err("redirect_uri must have a host immediately after ://".into());
+    }
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return Err("redirect_uri may not contain a username or password".into());
     }
     let url = url::Url::parse(raw).map_err(|_| format!("redirect_uri {raw:?} is not an absolute URI"))?;
     if url.fragment().is_some() {
         return Err("redirect_uri may not contain a fragment".into());
     }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("redirect_uri may not contain a username or password".into());
+    }
     match url.scheme() {
-        "https" => Ok(()),
+        "https" if url.host_str().is_some_and(|h| !h.is_empty()) => Ok(()),
+        "https" => Err("https redirect_uri must have a host".into()),
         "http" if is_loopback_host(&url) => Ok(()),
         "http" => Err("http redirect_uris are allowed only on loopback hosts".into()),
-        "javascript" | "data" | "file" | "vbscript" | "blob" | "about" | "ws" | "wss" | "ftp" => {
-            Err(format!("redirect_uri scheme {} is not allowed", url.scheme()))
-        }
-        _ => Ok(()),
+        scheme => Err(format!(
+            "redirect_uri scheme {scheme} is not allowed; only https and loopback http are supported"
+        )),
     }
 }
 

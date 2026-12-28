@@ -106,6 +106,9 @@ export interface SessionRow {
   live?: boolean | number | null;
   task_id?: number | string | null;
   task_title?: string | null;
+  doing?: string | null;
+  doing_at?: string | null;
+  activity?: string | null;
   branch?: string | null;
   last_heartbeat_at?: string | null;
 }
