@@ -117,11 +117,33 @@ discard the temporary directory. Treat I/O errors or missing records as
 inconclusive. The fixture assumes trusted local storage and simulates a lost
 reply. Host power loss is outside this drill. Run labels are supplied by the caller.
 Compare them with authenticated hub events and investigate every unexpected
-call, even when the target deduplicates it. The real interruption, fence
-refusal and independent review still need the two-harness run. The scorecard
-below stays unchanged.
+call, even when the target deduplicates it.
 
 Run the fixture tests with `cargo test -p ua-server --test factory_effect_sink`.
+
+## Interrupt a worker before it reports
+
+```sh
+cargo test -p ua-server --test factory_scenario interrupted_worker_replays_one_effect -- --nocapture
+```
+
+The test checks the in-process hub's committed dispatch record, then starts
+a disposable child with the run ID, attempt and fence from that record.
+The child applies the synthetic release and needs a byte from the parent to
+return its receipt. Once the target commits the effect, the parent kills
+and reaps only that child, without sending the byte.
+
+The test expires the fixture lease, runs the reaper and approves
+`dispatch_resume` through the registry. The run must keep its task, advance
+to attempt 2 and fence 2, and refuse a late fence 1 report with
+`stale_fence`. A second process retries the same intent. Expect
+`calls=2 effects=1`, the original target receipt from attempt 1 and one
+finished hub receipt at fence 2.
+
+The test controls the child processes and lease clock. The hub accepts the
+worker's reported evidence but cannot independently attribute the external
+effect to an attempt. Keep the scorecard unchanged until the two-harness
+drill demonstrates that binding.
 
 ## The ratchet
 

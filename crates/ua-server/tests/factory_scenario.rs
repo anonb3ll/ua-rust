@@ -28,6 +28,8 @@
 //! `cargo test -p ua-server --test factory_scenario -- --nocapture`.
 
 mod common;
+#[path = "factory_scenario/interrupt.rs"]
+mod interrupt;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1117,6 +1119,96 @@ async fn plan_and_delegate(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
 
 // --- step 2: resume and review ----------------------------------------------------------
 
+async fn dispatch_fixture_task(s: &Scenario, title: &str) -> i64 {
+    let id = s.must(&s.lead(), "task_add", json!({ "title": title })).await["id"].as_i64().unwrap();
+    let dir = s.ws.join(".worktrees").join(format!("dispatch-{id}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    s.sql(&format!("UPDATE tasks SET worktree_path = '{}' WHERE id = {id}", dir.display()));
+    id
+}
+
+/// This checks a caller-controlled target. Keep the scorecard separate until
+/// the hub can authenticate which attempt produced the external effect.
+#[tokio::test]
+async fn interrupted_worker_replays_one_effect() {
+    let s = Scenario::new();
+    let dir = Scratch::new("effect");
+    let head = git(&s.ws, &["rev-parse", "HEAD"]);
+    let task = dispatch_fixture_task(&s, "Exercise the disposable target").await;
+    let worker = s.worker();
+    let first =
+        s.gated(&worker, "dispatch_task", json!({"task_id": task, "agent": "worker-1"})).await.unwrap();
+    let run = first["run_id"].as_str().unwrap();
+    let human = s.human();
+    let delivery = || s.must(&human, "dispatch_delivery_receipt", json!({"run_id": run}));
+    let claimed = delivery().await;
+    assert_eq!(claimed["task_id"], task);
+    assert_eq!(claimed["run_state"], "launched");
+    assert_eq!(claimed["attempt"], 1);
+    assert_eq!(claimed["fence"], 1);
+    interrupt::stop_before_reply(
+        &dir.0,
+        &head,
+        run,
+        claimed["attempt"].as_u64().unwrap(),
+        claimed["fence"].as_u64().unwrap(),
+    );
+
+    // Advance the fixture lease only after observing the commit and reaping
+    // the child. The hub must not infer a successful delivery from its death.
+    s.sql(&format!(
+        "UPDATE dispatch_runs SET lease_expires_at = '2000-01-01T00:00:00+00:00' WHERE run_id = '{run}'"
+    ));
+    let swept = reap_expired_leases(s.hub()).unwrap();
+    assert_eq!(swept["reclaimed"][0]["run_id"], run);
+    let resumed = s.gated(&worker, "dispatch_resume", json!({"run_id": run})).await.unwrap();
+    assert_eq!(resumed["run_id"], run);
+    let current = delivery().await;
+    assert_eq!(current["task_id"], task);
+    assert_eq!(current["run_state"], "launched");
+    assert_eq!(current["attempt"], 2);
+    assert_eq!(current["fence"], 2);
+    let stale = s
+        .must(
+            &worker,
+            "dispatch_report_self",
+            json!({
+                "run_id": run, "state": "finished", "fence": claimed["fence"], "evidence": "late"
+            }),
+        )
+        .await;
+    assert_eq!(stale["ok"], false);
+    assert_eq!(stale["outcome"]["reason"], "stale_fence");
+
+    let receipt = interrupt::replay(
+        &dir.0,
+        &head,
+        run,
+        current["attempt"].as_u64().unwrap(),
+        current["fence"].as_u64().unwrap(),
+    );
+    let fresh = s
+        .must(
+            &worker,
+            "dispatch_report_self",
+            json!({
+                "run_id": run, "state": "finished", "fence": current["fence"], "evidence": receipt
+            }),
+        )
+        .await;
+    assert_eq!(fresh["ok"], true);
+    let done = delivery().await;
+    assert_eq!(done["run_state"], "finished");
+    assert_eq!(done["evidence_ref"], receipt);
+    let finished: Vec<_> =
+        done["receipts"].as_array().unwrap().iter().filter(|r| r["state"] == "finished").collect();
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0]["fence"], 2);
+    assert_eq!(finished[0]["evidence_ref"], receipt);
+    let transitions = done["transitions"].as_array().unwrap();
+    assert_eq!(transitions.iter().filter(|t| t["state"] == "finished").count(), 1);
+}
+
 async fn resume_and_review(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
     // The first harness lets go and hands the task to the reviewer's lane;
     // the second harness opens the same task.
@@ -1317,14 +1409,7 @@ async fn resume_and_review(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
     );
 
     // A dispatched worker is interrupted after its durable claim and resumed.
-    let make_task = |title: &'static str| async move {
-        let id = s.must(&s.lead(), "task_add", json!({ "title": title })).await["id"].as_i64().unwrap();
-        let dir = s.ws.join(".worktrees").join(format!("dispatch-{id}"));
-        std::fs::create_dir_all(&dir).unwrap();
-        s.sql(&format!("UPDATE tasks SET worktree_path = '{}' WHERE id = {id}", dir.display()));
-        id
-    };
-    let run_task = make_task("Run the release checks").await;
+    let run_task = dispatch_fixture_task(s, "Run the release checks").await;
     let dispatched =
         s.gated(&s.worker(), "dispatch_task", json!({ "task_id": run_task, "agent": "worker-1" })).await;
     let rid = dispatched.as_ref().ok().and_then(|d| d["run_id"].as_str()).unwrap_or_default().to_string();
@@ -1400,7 +1485,7 @@ async fn resume_and_review(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
     );
 
     // An attempt whose outcome cannot be known is left for reconciliation.
-    let unsure_task = make_task("Publish the release notes").await;
+    let unsure_task = dispatch_fixture_task(s, "Publish the release notes").await;
     let unsure =
         s.gated(&s.worker(), "dispatch_task", json!({ "task_id": unsure_task, "agent": "worker-1" })).await;
     let urid = unsure.as_ref().ok().and_then(|d| d["run_id"].as_str()).unwrap_or_default().to_string();
