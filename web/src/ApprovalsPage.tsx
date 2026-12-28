@@ -17,7 +17,9 @@ import {
   revokeApprovalPass,
   verifyComputation,
 } from "./approvals";
-import { type LiveState, POLL_FALLBACK_MS, useApprovalsLive } from "./live";
+import { type LiveState, POLL_FALLBACK_MS, useNeedsYouLive } from "./live";
+import { NeedsYouQueue } from "./NeedsYouQueue";
+import { needsYouKey } from "./needsYou";
 import { timeAgo } from "./time";
 
 const PENDING_CAP = 100;
@@ -280,7 +282,7 @@ export function AuthOrFetchError({ error, onRetry }: { error: Error; onRetry: ()
 
 export function ApprovalsPage() {
   const queryClient = useQueryClient();
-  const live = useApprovalsLive(queryClient);
+  const live = useNeedsYouLive(queryClient);
   const pollMs = live === "offline" ? POLL_FALLBACK_MS : false;
 
   const list = useQuery(approvalsListQuery(pollMs));
@@ -379,7 +381,7 @@ export function ApprovalsPage() {
     <>
       <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-semibold">Approvals</h1>
+          <h1 className="text-2xl font-semibold">Needs you</h1>
           <LiveBanner live={live} />
         </div>
         <button
@@ -389,11 +391,14 @@ export function ApprovalsPage() {
           onClick={() => {
             void list.refetch();
             void attestation.refetch();
+            void queryClient.invalidateQueries({ queryKey: needsYouKey });
           }}
         >
           {list.isFetching ? "Refreshing…" : "Refresh"}
         </button>
       </div>
+
+      <NeedsYouQueue pollMs={pollMs} />
 
       {data && (
         <p className="mb-4 text-sm text-muted">

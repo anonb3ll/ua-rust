@@ -209,6 +209,7 @@ pub const MANAGERS: &[Manager] = &[
             ("lineage", Standalone("lineage")),
             ("message_ack", Own),
             ("message_inbox", Own),
+            ("needs_you", Own),
             ("node_acceptance_attest", Own),
             ("node_acceptance_evaluate", Own),
             ("node_acceptance_start", Own),
