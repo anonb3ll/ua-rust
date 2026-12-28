@@ -817,11 +817,40 @@ pub(crate) fn substitute(v: &Value, scope: &Value) -> UaResult<Value> {
 // ---------------------------------------------------------------------------
 // Runs
 
-/// Optional task-local slot that captures the `workflow_runs.run_id` as soon
-/// as a workflow run is created or resumed, allowing cooperative callers
-/// (such as the MCP SEP-2663 task bridge) to cancel the backing `workflow_runs`
-/// row even if cancelled mid-step before `workflow_run` returns.
-pub type RunIdObserver = std::sync::Arc<std::sync::Mutex<Option<String>>>;
+/// Optional task-local observer notified as soon as a `workflow_runs.run_id`
+/// is proposed (before `create_run` submits its write) or resumed, allowing
+/// cooperative callers (such as the MCP SEP-2663 task bridge) to persist
+/// `backing_id` immediately and cancel the backing `workflow_runs` row even if
+/// cancelled mid-create or mid-step before `workflow_run` returns.
+#[derive(Clone)]
+pub struct RunIdObserver {
+    tx: tokio::sync::watch::Sender<Option<String>>,
+}
+
+impl RunIdObserver {
+    /// Create a fresh observer paired with a receiver notified as soon as the
+    /// workflow run ID is proposed or resumed.
+    pub fn channel() -> (Self, tokio::sync::watch::Receiver<Option<String>>) {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        (Self { tx }, rx)
+    }
+
+    /// Create an observer pre-populated with a known resumed `run_id`.
+    pub fn with_initial(run_id: String) -> Self {
+        let (tx, _rx) = tokio::sync::watch::channel(Some(run_id));
+        Self { tx }
+    }
+
+    /// Publish `run_id` to any attached listeners.
+    pub fn notify(&self, run_id: &str) {
+        let _ = self.tx.send(Some(run_id.to_string()));
+    }
+
+    /// The latest observed `run_id`, if any.
+    pub fn current(&self) -> Option<String> {
+        self.tx.borrow().clone()
+    }
+}
 
 tokio::task_local! {
     static RUN_ID_OBSERVER: Option<RunIdObserver>;
@@ -843,12 +872,14 @@ pub fn current_run_id_observer() -> Option<RunIdObserver> {
 
 pub(crate) fn notify_run_id(run_id: &str) {
     let _ = RUN_ID_OBSERVER.try_with(|obs| {
-        if let Some(obs) = obs
-            && let Ok(mut guard) = obs.lock()
-        {
-            *guard = Some(run_id.to_string());
+        if let Some(obs) = obs {
+            obs.notify(run_id);
         }
     });
+}
+
+fn workflow_cancelled_err() -> UaError {
+    UaError::conflict_code("cancelled", "workflow cancelled")
 }
 
 /// Store a new run in organization `org` (the caller's, or for a routine's
@@ -864,15 +895,28 @@ pub(crate) async fn create_run(
     inputs: &Map<String, Value>,
     task_id: Option<i64>,
 ) -> UaResult<()> {
+    if crate::registry::is_cancelled() {
+        return Err(workflow_cancelled_err());
+    }
+    // Pre-publish the proposed `run_id` BEFORE submitting the SQLite insert so
+    // an early cancellation always knows the exact run_id to clean up, and
+    // check the cancellation token inside the write transaction itself so a
+    // dropped/cancelled future can never orphan a newly inserted `running` row.
+    notify_run_id(run_id);
+    let cancel = crate::registry::current_cancel_token();
+    let _coop = crate::registry::enter_cooperative_section();
+
     let (owner, owner_profile) = (caller.label.clone(), caller.profile.as_str().to_string());
     let (run_id, kind, org) = (run_id.to_string(), kind.to_string(), org.to_string());
-    let run_id_obs = run_id.clone();
     let (name, digest) = (def.name.clone(), def.digest());
     let definition = serde_json::to_string(def)?;
     let inputs_text = serde_json::to_string(inputs)?;
     let inputs_sha256 = sha256_hex(&inputs_text);
     hub.db()
         .write_async(move |tx| {
+            if cancel.as_ref().is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+                return Err(workflow_cancelled_err());
+            }
             store::create_run(
                 tx,
                 &NewRun {
@@ -891,7 +935,9 @@ pub(crate) async fn create_run(
             )
         })
         .await?;
-    notify_run_id(&run_id_obs);
+    if crate::registry::is_cancelled() {
+        return Err(workflow_cancelled_err());
+    }
     Ok(())
 }
 
@@ -1107,12 +1153,25 @@ fn prepare_step_args(
 /// denied or waits on an approval.
 pub(crate) async fn execute(hub: &Hub, caller: &Caller, run: &RunRow, def: &Definition) -> UaResult<Report> {
     notify_run_id(&run.run_id);
+    if crate::registry::is_cancelled() {
+        return Err(workflow_cancelled_err());
+    }
     // Before the lease: a refused run is left exactly as it was.
     require_caller_in_run_org(caller, &run.org_id)?;
     let token = new_run_id();
     let (rid, tok, org, deadline) = (run.run_id.clone(), token.clone(), run.org_id.clone(), lease_deadline());
-    let acquired =
-        hub.db().write_async(move |tx| store::acquire_lease(tx, &org, &rid, &tok, &deadline)).await?;
+    let cancel = crate::registry::current_cancel_token();
+    let acquired = {
+        let _coop = crate::registry::enter_cooperative_section();
+        hub.db()
+            .write_async(move |tx| {
+                if cancel.as_ref().is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+                    return Err(workflow_cancelled_err());
+                }
+                store::acquire_lease(tx, &org, &rid, &tok, &deadline)
+            })
+            .await?
+    };
     match acquired {
         AcquireLease::Held => {}
         AcquireLease::Finished => return finished_report(hub, run, def, "done", None, true).await,
@@ -1126,13 +1185,19 @@ pub(crate) async fn execute(hub: &Hub, caller: &Caller, run: &RunRow, def: &Defi
     match run_steps(hub, caller, run, def, &token).await {
         Ok(report) => Ok(report),
         Err(e) => {
-            // Best effort: release the lease so a retry is not blocked for the
-            // lease period by an internal error.
-            let (rid, tok, msg, org) = (run.run_id.clone(), token.clone(), e.to_string(), run.org_id.clone());
-            let _ = hub
-                .db()
-                .write_async(move |tx| store::release_lease_on_error(tx, &org, &rid, &tok, &msg))
-                .await;
+            // Do not overwrite `workflow_runs.status` to `failed` on cooperative
+            // cancellation — the cancelling bridge transitions `workflow_runs`
+            // and `mcp_tasks` atomically in one transaction.
+            if e.reason_code() != Some("cancelled") {
+                // Best effort: release the lease so a retry is not blocked for
+                // the lease period by an internal error.
+                let (rid, tok, msg, org) =
+                    (run.run_id.clone(), token.clone(), e.to_string(), run.org_id.clone());
+                let _ = hub
+                    .db()
+                    .write_async(move |tx| store::release_lease_on_error(tx, &org, &rid, &tok, &msg))
+                    .await;
+            }
             Err(e)
         }
     }
@@ -1423,6 +1488,9 @@ async fn run_non_mutating(
     let mut attempts = 0;
     let mut last_error = String::new();
     while attempts < max_attempts {
+        if crate::registry::is_cancelled() {
+            return (Outcome::Failed("workflow cancelled".into()), attempts);
+        }
         attempts += 1;
         match registry().call(hub, caller, tool, args.clone()).await {
             Ok(v) => {
@@ -1439,6 +1507,9 @@ async fn run_non_mutating(
                 return (Outcome::Done(v), attempts);
             }
             Err(e) => {
+                if crate::registry::is_cancelled() || e.reason_code() == Some("cancelled") {
+                    return (Outcome::Failed(e.to_string()), attempts);
+                }
                 if let Some(outcome) = classify(&e) {
                     return (outcome, attempts);
                 }
@@ -2064,6 +2135,10 @@ async fn execute_step_instance(
         }
     };
 
+    if crate::registry::is_cancelled() {
+        return Err(workflow_cancelled_err());
+    }
+
     // Enforce cumulative run output cap (`MAX_RUN_OUTPUT_BYTES = 8 MiB`, §5b).
     let mut done_size = 0usize;
     if let Outcome::Done(ref v) = result.0 {
@@ -2172,6 +2247,9 @@ async fn run_steps(
 
     if !stop_immediately {
         'run: loop {
+            if crate::registry::is_cancelled() {
+                return Err(workflow_cancelled_err());
+            }
             if !drain_skips(hub, caller, run, def, token, &mut terminals).await? {
                 return lease_lost_report(hub, run, def).await;
             }
@@ -2364,6 +2442,9 @@ async fn run_steps(
                 let mut stopped_early = false;
 
                 for (k, item) in items.iter().enumerate() {
+                    if crate::registry::is_cancelled() {
+                        return Err(workflow_cancelled_err());
+                    }
                     let key = (step.name.clone(), k as i64);
                     if let Some(cp) = resume.latest_by_iter.get(&key)
                         && cp.status == "done"
@@ -2459,6 +2540,9 @@ async fn run_steps(
                 let mut iter_err: Option<String> = None;
 
                 for k in 0..repeat.max_iterations as usize {
+                    if crate::registry::is_cancelled() {
+                        return Err(workflow_cancelled_err());
+                    }
                     let key = (step.name.clone(), k as i64);
                     if let Some(cp) = resume.latest_by_iter.get(&key)
                         && cp.status == "done"

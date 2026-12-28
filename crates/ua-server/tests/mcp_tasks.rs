@@ -662,6 +662,11 @@ steps:
     let (key, req) = reqs.iter().next().expect("one elicitation request");
     let approval_id: i64 = key.strip_prefix("ua_approval_").unwrap().parse().unwrap();
     assert_eq!(req["params"]["url"], format!("{PUBLIC_URL}/ui/approvals/{approval_id}"));
+    let elicit_msg = req["params"]["message"].as_str().unwrap_or("");
+    assert!(
+        elicit_msg.contains("tasks/update") && !elicit_msg.contains("or poll tasks/get"),
+        "approval elicitation message must name tasks/update only: {elicit_msg:?}"
+    );
 
     // Agent sends forged `tasks/update` claiming `action: "accept"` without human approval!
     let (st, upd) =
@@ -746,10 +751,11 @@ async fn ttl_expiry_pruning_startup_sweep_and_256kib_payload_cap() {
     let hub0 = Hub::open(cfg0.clone()).unwrap();
     hub0.db()
         .write(|tx| {
-            for (tid, kind) in [
-                ("task-ttl", McpTaskBackingKind::WorkflowRun),
-                ("task-restart", McpTaskBackingKind::InProcess),
-                ("task-big", McpTaskBackingKind::InProcess),
+            for (tid, kind, backing_id) in [
+                ("task-ttl", McpTaskBackingKind::WorkflowRun, Some("wf-missing-for-ttl")),
+                ("task-restart", McpTaskBackingKind::InProcess, None),
+                ("task-wf-unbacked", McpTaskBackingKind::WorkflowRun, None),
+                ("task-big", McpTaskBackingKind::InProcess, None),
             ] {
                 mcp_tasks::insert_checked(
                     tx,
@@ -760,7 +766,7 @@ async fn ttl_expiry_pruning_startup_sweep_and_256kib_payload_cap() {
                         principal_digest: None,
                         tool_name: "run_cmd",
                         backing_kind: kind,
-                        backing_id: None,
+                        backing_id,
                         status_message: None,
                         now: t0,
                         ttl_ms: 60_000,
@@ -795,9 +801,15 @@ async fn ttl_expiry_pruning_startup_sweep_and_256kib_payload_cap() {
         "AppState::new must not fail in-process tasks before serve lock: {still_working}"
     );
 
-    assert_eq!(state1.tasks.run_startup_sweep(), 1);
+    // Sweeps both `task-restart` (`in_process`) and `task-wf-unbacked`
+    // (`workflow_run` with `backing_id IS NULL`), while leaving `task-ttl`
+    // (`workflow_run` with persisted `backing_id`) intact.
+    assert_eq!(state1.tasks.run_startup_sweep(), 2);
     let (_, restarted) = mcp_2026_get_task(&app1, BUILDER1_TOKEN, 2, "task-restart").await;
     assert_eq!(restarted["result"]["status"], "failed", "{restarted}");
+    let (_, unbacked) = mcp_2026_get_task(&app1, BUILDER1_TOKEN, 21, "task-wf-unbacked").await;
+    assert_eq!(unbacked["result"]["status"], "failed", "{unbacked}");
+    assert_eq!(unbacked["result"]["statusMessage"], RESTART_INTERRUPTED_MESSAGE);
     assert_eq!(restarted["result"]["statusMessage"], RESTART_INTERRUPTED_MESSAGE);
 
     let (_, big) = mcp_2026_get_task(&app1, BUILDER1_TOKEN, 3, "task-big").await;
@@ -1968,4 +1980,271 @@ async fn malformed_args_without_approval_return_invalid_argument_sync_with_zero_
         0,
         "malformed args must create zero mcp_tasks rows"
     );
+}
+
+#[tokio::test]
+async fn workflow_cancel_aborts_nested_rate_limited_run_cmd_kills_child_and_records_tool_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("work");
+    let wf_dir = dir.path().join("workflows");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&wf_dir).unwrap();
+
+    // Script run as a direct child of `run_cmd`: records its PID, then ticks
+    // a marker file repeatedly until killed.
+    let pid_file = ws.join("marker.pid");
+    let log_file = ws.join("marker.log");
+    std::fs::write(
+        ws.join("tick.sh"),
+        "echo $$ > marker.pid\nwhile :; do\n  echo tick >> marker.log\n  sleep 0.05\ndone\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        wf_dir.join("nested_slow_wf.yaml"),
+        r#"description: workflow with nested rate-limited run_cmd step
+steps:
+  - name: tick_loop
+    tool: run_cmd
+    args:
+      command: sh tick.sh
+  - name: should_never_run
+    tool: run_cmd
+    args:
+      command: echo should-never-run
+"#,
+    )
+    .unwrap();
+
+    let policy_path = dir.path().join("policy.yaml");
+    std::fs::write(
+        &policy_path,
+        "rules:\n  - {name: run_cmd_rate, type: rate_limit, tool: run_cmd, max_calls: 60, window_seconds: 60}\n",
+    )
+    .unwrap();
+
+    let mut cfg = tasks_config(dir.path(), &ws, true);
+    cfg.workflow_dir = Some(wf_dir);
+    cfg.policy_file = Some(policy_path);
+    cfg.shell_allowlist.push("sh".into());
+    let (hub, _state, app) = open_app(cfg);
+
+    let (_, created) = mcp_2026_call_tool(
+        &app,
+        BUILDER1_TOKEN,
+        1,
+        "workflow_run",
+        json!({ "name": "nested_slow_wf" }),
+        tasks_caps(),
+    )
+    .await;
+    assert_eq!(created["result"]["resultType"], "task", "{created}");
+    let task_id = created["result"]["taskId"].as_str().unwrap().to_string();
+
+    // Wait until the nested `run_cmd` child process is running (marker.pid + at
+    // least one tick written) AND `mcp_tasks.backing_id` has already been
+    // eagerly persisted while the workflow is still running!
+    let mut child_pid: Option<i32> = None;
+    let mut persisted_backing: Option<String> = None;
+    for _ in 0..200 {
+        if child_pid.is_none()
+            && let Ok(txt) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = txt.trim().parse::<i32>()
+            && std::fs::read_to_string(&log_file).is_ok_and(|s| !s.is_empty())
+        {
+            child_pid = Some(pid);
+        }
+        if persisted_backing.is_none() {
+            let tid = task_id.clone();
+            persisted_backing = hub
+                .db()
+                .read(move |c| Ok(mcp_tasks::get_by_id(c, DEFAULT_ORG, &tid)?.and_then(|r| r.backing_id)))
+                .unwrap();
+        }
+        if child_pid.is_some() && persisted_backing.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let child_pid = child_pid.expect("nested run_cmd child should have started and written marker.pid");
+    let run_id =
+        persisted_backing.expect("workflow backing_id should be eagerly persisted while step is running");
+
+    // Cancel the workflow task!
+    let (st, cancel_ack) = mcp_2026_cancel_task(&app, BUILDER1_TOKEN, 2, &task_id).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(cancel_ack.get("error").is_none(), "{cancel_ack}");
+
+    let final_res = poll_until_terminal(&app, BUILDER1_TOKEN, &task_id).await;
+    assert_eq!(final_res["status"], "cancelled", "{final_res}");
+
+    // (a) Child process is actually gone and stops writing ticks.
+    let size_after_cancel = std::fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let size_later = std::fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(
+        size_after_cancel, size_later,
+        "nested run_cmd child process must stop writing markers after workflow cancel"
+    );
+    #[cfg(unix)]
+    {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &child_pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(!alive, "nested run_cmd child pid {child_pid} must be gone after workflow cancel");
+    }
+
+    // (b) `tool_calls` has a `'cancelled'` row for the nested `run_cmd` step
+    //     itself and zero lingering `'running'` rows!
+    let (run_cmd_cancelled, run_cmd_running): (i64, i64) = hub
+        .db()
+        .read(|c| {
+            let c1: i64 = c.query_row(
+                "SELECT COUNT(*) FROM tool_calls WHERE tool = 'run_cmd' AND outcome = 'cancelled'",
+                [],
+                |r| r.get(0),
+            )?;
+            let c2: i64 = c.query_row(
+                "SELECT COUNT(*) FROM tool_calls WHERE tool = 'run_cmd' AND outcome = 'running'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((c1, c2))
+        })
+        .unwrap();
+    assert_eq!(
+        run_cmd_cancelled, 1,
+        "nested rate-limited run_cmd step must record a 'cancelled' tool_calls row"
+    );
+    assert_eq!(run_cmd_running, 0, "nested run_cmd reservation must not remain 'running'");
+
+    // (c) Backing `workflow_runs` row is stopped with no lease, and step 2 never ran.
+    let (wf_status, lease): (String, Option<String>) = hub
+        .db()
+        .read({
+            let rid = run_id.clone();
+            move |c| {
+                Ok(c.query_row(
+                    "SELECT status, lease_token FROM workflow_runs WHERE run_id = ?1",
+                    [rid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            }
+        })
+        .unwrap();
+    assert_ne!(wf_status, "running");
+    assert!(lease.is_none());
+}
+
+#[tokio::test]
+async fn live_durable_dispatch_past_ttl_stays_working_across_get_reap_and_insert_then_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("work");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let b1_owner = CallerOwner::from_identity(&AuthIdentity {
+        label: "builder-1".into(),
+        kind: ActorKind::Agent,
+        verified: true,
+        grant: None,
+        org_id: DEFAULT_ORG.into(),
+        principal: None,
+        hub_bearer: true,
+        transport: ua_server::uds::Transport::Tcp,
+    });
+
+    // Clock is at 10:05:00Z, strictly past the task's `expires_at` (10:01:00Z).
+    let mut cfg = tasks_config(dir.path(), &ws, true);
+    cfg.clock = Clock::fixed("2026-12-27T10:05:00Z").unwrap();
+    let (hub, state, app) = open_app(cfg);
+
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO tasks (org_id, title, status, priority, created_at, updated_at) \
+                 VALUES ('default', 'long dispatch', 'doing', 'med', '2026-12-27T10:00:00+00:00', '2026-12-27T10:00:00+00:00')",
+                [],
+            )?;
+            let task_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO dispatch_runs (run_id, task_id, agent_label, state, actor, attempt, fence, created_at, updated_at, org_id) \
+                 VALUES ('run-still-live', ?1, 'builder-1', 'running', 'builder-1', 1, 1, '2026-12-27T10:00:00+00:00', '2026-12-27T10:00:00+00:00', 'default')",
+                [task_id],
+            )?;
+            mcp_tasks::insert_checked(
+                tx,
+                &NewMcpTask {
+                    task_id: "task-live-past-ttl",
+                    org_id: DEFAULT_ORG,
+                    owner_key: &b1_owner.owner_key,
+                    principal_digest: None,
+                    tool_name: "dispatch_task",
+                    backing_kind: McpTaskBackingKind::DispatchRun,
+                    backing_id: Some("run-still-live"),
+                    status_message: None,
+                    now: "2026-12-27T10:00:00+00:00",
+                    ttl_ms: 60_000,
+                    expires_at: "2026-12-27T10:01:00+00:00",
+                },
+                TaskCapacityLimits::default(),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // 1. `tasks/get` past TTL while backing dispatch is still `running` MUST stay `working`!
+    let (_, got_live) = mcp_2026_get_task(&app, BUILDER1_TOKEN, 1, "task-live-past-ttl").await;
+    assert_eq!(
+        got_live["result"]["status"], "working",
+        "live durable dispatch past expires_at must stay working on tasks/get: {got_live}"
+    );
+
+    // 2. Background `reap_expired` MUST NOT expire it either!
+    let (expired, pruned) = state.tasks.reap_expired().await;
+    assert_eq!((expired, pruned), (0, 0), "reap_expired must not expire a live durable dispatch");
+    let (_, after_reap) = mcp_2026_get_task(&app, BUILDER1_TOKEN, 2, "task-live-past-ttl").await;
+    assert_eq!(after_reap["result"]["status"], "working", "{after_reap}");
+
+    // 3. Spawning a brand-new task (running `insert_checked_returning_expired`) MUST NOT expire it!
+    let (_, spawned_new) = mcp_2026_call_tool(
+        &app,
+        BUILDER1_TOKEN,
+        3,
+        "run_cmd",
+        json!({ "command": "echo sibling-task" }),
+        tasks_caps(),
+    )
+    .await;
+    assert_eq!(spawned_new["result"]["resultType"], "task", "{spawned_new}");
+    let new_tid = spawned_new["result"]["taskId"].as_str().unwrap();
+    let _ = poll_until_terminal(&app, BUILDER1_TOKEN, new_tid).await;
+
+    let (_, still_live) = mcp_2026_get_task(&app, BUILDER1_TOKEN, 4, "task-live-past-ttl").await;
+    assert_eq!(
+        still_live["result"]["status"], "working",
+        "insert_checked must not expire a live durable dispatch: {still_live}"
+    );
+
+    // 4. Once the backing `dispatch_runs` row finishes, `tasks/get` reports `completed`!
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE dispatch_runs SET state = 'finished', evidence_ref = 'ev-live-done', exit_code = 0 \
+                 WHERE run_id = 'run-still-live'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let (_, completed) = mcp_2026_get_task(&app, BUILDER1_TOKEN, 5, "task-live-past-ttl").await;
+    assert_eq!(
+        completed["result"]["status"], "completed",
+        "once live backing dispatch finishes, tasks/get must report completed: {completed}"
+    );
+    assert_eq!(completed["result"]["result"]["structuredContent"]["state"], "finished");
+    assert_eq!(completed["result"]["result"]["structuredContent"]["evidence_ref"], "ev-live-done");
 }

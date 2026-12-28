@@ -509,10 +509,10 @@ the `mcp_tasks` row is durably committed.
   in a compact `payload_too_large` structured error). Concurrent active
   (`working` / `input_required`) tasks are capped at **16** per caller
   (`owner_key`), **64** per organization, and **512** hub-wide; typed argument
-  validation runs before touching capacity, and slot reservation is serialized
-  ahead of `Registry::start_deferred` so excess creation fails closed with
-  JSON-RPC `-32000` (`resource_exhausted`) without consuming a one-time
-  approval pass.
+  validation runs before touching capacity, and slot reservation runs
+  atomically in SQLite (`insert_checked_returning_expired`) ahead of
+  `Registry::start_deferred` so excess creation fails closed with JSON-RPC
+  `-32000` (`resource_exhausted`) without consuming a one-time approval pass.
 - **Tenant & caller isolation.** `mcp_tasks` stores only hashed `owner_key` and
   `principal_digest` (zero cleartext principal labels). `tasks/get`,
   `tasks/update`, and `tasks/cancel` enforce `(org_id, owner)` ownership;
@@ -540,23 +540,34 @@ the `mcp_tasks` row is durably committed.
   human resolves the approval via `approval_resolve`.
 - **Cooperative cancellation, audit trail, TTL expiry, and restart sweep.**
   `tasks/cancel` only marks `mcp_tasks` as `cancelled` once the underlying work
-  has actually stopped: in-process workers are explicitly aborted and awaited
-  even under a policy reservation (killing child processes and recording a
-  `tool_calls` row with outcome `cancelled`), `dispatch_run` backing checks the
-  governed `dispatch_cancel` result (keeping the task active on approval/error
-  so cancellation can be retried), and `workflow_run` backing clears the active
-  `workflow_runs` row and lease. Confirmed cancellations append an attributed
-  org-scoped `mcp.task.cancelled` ledger event (recording `operator_override`
-  when a same-org operator cancels another caller's task). On `tasks/get`,
-  durable `dispatch_run` / `workflow_run` backing state is refreshed **before**
-  checking active TTL expiry so finished runs polled late return their real
-  terminal state. Overdue active tasks transition to `failed` (firing active
-  in-process cancellation tokens immediately) and expired terminal rows past
-  retention are pruned both on read and by the background reaper (which runs
-  regardless of `mcp_tasks_extension_enabled`). Only `ua serve`, after
-  acquiring the serve lock, runs the startup sweep marking interrupted
-  `in_process` `working` tasks as `failed` (`"hub restarted while task was in
-  progress"`), so short-lived CLI commands never disrupt live server tasks.
+  has actually stopped: in-process workers and nested workflow steps (such as
+  `run_cmd` under a policy rate limit) are cooperatively aborted and awaited
+  even under policy reservations (killing child processes and recording
+  `tool_calls` rows with outcome `cancelled`), `dispatch_run` backing checks
+  the governed `dispatch_cancel` result (keeping the task active on
+  approval/error so cancellation can be retried, and recording
+  `"cancelled; node has not confirmed the stop"` on node dispatches with
+  `cessation: "unknown"`), and `workflow_run` backing atomically cancels the
+  active `workflow_runs` row/lease and transitions `mcp_tasks` in a single
+  SQLite transaction (persisting `backing_id` as soon as the workflow run ID is
+  proposed). Confirmed cancellations append an attributed org-scoped
+  `mcp.task.cancelled` ledger event (recording `operator_override` when a
+  same-org operator cancels another caller's task). Across all expiry paths
+  (`tasks/get`, background reaper, and capacity pre-insert sweep), durable
+  `dispatch_run` / `workflow_run` tasks with a known `backing_id` refresh
+  backing state **before** expiry and are **never expired** while their backing
+  run is still live (`dispatch_runs`: `claimed|launched|running`;
+  `workflow_runs`: `running|pending-approval`) — those runs keep their own
+  timeout/reaper and settle to their true terminal state when finished.
+  Overdue `in_process` tasks (and durable tasks without a live backing run)
+  transition to `failed` (firing active in-process cancellation tokens
+  immediately), and expired terminal rows past retention are pruned both on
+  read and by the background reaper (which runs regardless of
+  `mcp_tasks_extension_enabled`). Only `ua serve`, after acquiring the serve
+  lock, runs the startup sweep marking interrupted `in_process` `working` tasks
+  — and durable `working` tasks with `backing_id IS NULL` — as `failed`
+  (`"hub restarted while task was in progress"`), while leaving durable tasks
+  with a recorded `backing_id` intact.
 
 ### OpenTelemetry MCP spans
 
