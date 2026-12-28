@@ -148,8 +148,16 @@ pub async fn show(
     if !client.redirect_uris.iter().any(|r| redirect_matches(r, &redirect_uri)) {
         return error_page(StatusCode::BAD_REQUEST, "redirect_uri is not registered for this client");
     }
+    if let Err(reason) = super::register::check_redirect_uri(&redirect_uri) {
+        return error_page(StatusCode::BAD_REQUEST, &reason);
+    }
+    let Ok(redirect_url) = url::Url::parse(&redirect_uri) else {
+        return error_page(StatusCode::BAD_REQUEST, "invalid redirect_uri");
+    };
+    let Some(redirect_host) = redirect_url.host_str().filter(|h| !h.is_empty()).map(str::to_string) else {
+        return error_page(StatusCode::BAD_REQUEST, "redirect_uri must have a host");
+    };
 
-    // From here on, errors go back to the client.
     let mut p = Pending {
         client_id: client.client_id.clone(),
         client_name: client.client_name.clone(),
@@ -159,41 +167,40 @@ pub async fn show(
         scope: SCOPE.into(),
         resource: String::new(),
     };
-    if q.response_type.as_deref() != Some("code") {
-        return redirect_error(&p, &iss, "unsupported_response_type", "only response_type=code is supported");
-    }
-    if !client.allows_grant("authorization_code") {
-        return redirect_error(
-            &p,
-            &iss,
-            "unauthorized_client",
-            "client is not registered for authorization_code",
-        );
-    }
-    match (q.code_challenge.as_deref(), q.code_challenge_method.as_deref()) {
-        (Some(c), Some("S256")) if pkce_shaped(c) => p.code_challenge = c.to_string(),
-        _ => {
-            return redirect_error(
-                &p,
-                &iss,
-                "invalid_request",
-                "PKCE with code_challenge_method=S256 is required",
-            );
+    let request_error: Option<(&'static str, &'static str)> = if q.response_type.as_deref() != Some("code") {
+        Some(("unsupported_response_type", "only response_type=code is supported"))
+    } else if !client.allows_grant("authorization_code") {
+        Some(("unauthorized_client", "client is not registered for authorization_code"))
+    } else {
+        match (q.code_challenge.as_deref(), q.code_challenge_method.as_deref()) {
+            (Some(c), Some("S256")) if pkce_shaped(c) => {
+                p.code_challenge = c.to_string();
+                match accepted_resource(cfg, q.resource.as_deref()) {
+                    Some(r) => {
+                        p.resource = r;
+                        None
+                    }
+                    None => Some(("invalid_target", "resource is not served by this hub")),
+                }
+            }
+            _ => Some(("invalid_request", "PKCE with code_challenge_method=S256 is required")),
         }
-    }
-    match accepted_resource(cfg, q.resource.as_deref()) {
-        Some(r) => p.resource = r,
-        None => return redirect_error(&p, &iss, "invalid_target", "resource is not served by this hub"),
-    }
+    };
     // Unknown scopes are dropped; the hub grants `mcp` (tools are filtered by profile).
     let _ = q.scope;
 
     // OAuth identities are hub configuration, the default organization's:
     // only a session of the default organization consents for one (slice
     // M2). A session switched to another organization signs in again.
+    // Never redirect request errors back to a client before the caller has
+    // signed in as a hub owner (#3424): doing so turns open registration or
+    // CIMD into an unauthenticated open redirect.
     let Some(session) =
         session_from_headers(&state, &headers).await.filter(|s| s.org_id == ua_core::DEFAULT_ORG)
     else {
+        if let Some((_, desc)) = request_error {
+            return error_page(StatusCode::BAD_REQUEST, desc);
+        }
         let next = uri.path_and_query().map(|pq| pq.as_str().to_string()).unwrap_or_default();
         let target = url::form_urlencoded::Serializer::new(String::new()).append_pair("next", &next).finish();
         return Redirect::to(&format!("/login?{target}")).into_response();
@@ -202,6 +209,9 @@ pub async fn show(
     // hub owner's, decided by the session's user id, never by its name.
     if !session.hub_owner {
         return error_page(StatusCode::FORBIDDEN, "only a hub owner may authorize an OAuth client");
+    }
+    if let Some((code, desc)) = request_error {
+        return redirect_error(&p, &iss, code, desc);
     }
     let mut identities: Vec<&String> = Vec::new();
     for l in &cfg.oauth_identities {
@@ -242,18 +252,23 @@ pub async fn show(
         return error_page(StatusCode::INTERNAL_SERVER_ERROR, "could not start the authorization");
     }
 
-    let redirect_host = url::Url::parse(&p.redirect_uri)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_string))
-        .unwrap_or_default();
     let options: String = identities
         .iter()
         .map(|l| format!("<option value=\"{0}\">{0}</option>", html_escape(l)))
         .collect::<Vec<_>>()
         .join("");
     let source = match client.kind {
-        ClientKind::MetadataDocument => "identified by its metadata document URL",
-        _ => "registered with this hub",
+        ClientKind::MetadataDocument => {
+            "identified by its metadata document URL; client name is self-reported and unverified"
+        }
+        _ => "dynamically registered; client name is self-reported and unverified",
+    };
+    let loopback_warning = if super::register::is_loopback_host(&redirect_url) {
+        "<p class=\"hint\"><strong>Loopback redirect warning:</strong> this redirect URI points to a \
+loopback address on your machine; another local process able to bind that port may receive the \
+authorization code.</p>"
+    } else {
+        ""
     };
     // What the grant reaches: the MCP endpoint, or the whole hub (the JSON API
     // and tools; the only resource of a build without the mcp-server feature).
@@ -265,8 +280,10 @@ pub async fn show(
     let body = format!(
         "<h1>Authorize {name}</h1>\
 <p><strong>{name}</strong> ({source}) asks to use {reach}.</p>\
+<p class=\"hint\">Client ID: <code>{client_id}</code></p>\
 <p class=\"hint\">Resource: <code>{resource}</code></p>\
-<p class=\"hint\">After approval you are sent back to <code>{host}</code>. Signed in as <strong>{human}</strong>.</p>\
+<p class=\"hint\">Redirect URI: <code>{redirect_uri}</code> (host <code>{host}</code>). Signed in as <strong>{human}</strong>.</p>\
+{loopback_warning}\
 <form method=\"post\" action=\"/oauth/authorize\">\
 <input type=\"hidden\" name=\"request_id\" value=\"{rid}\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
 <label for=\"identity\">Act as identity</label><select id=\"identity\" name=\"identity\">{options}</select>\
@@ -274,7 +291,9 @@ pub async fn show(
 <button type=\"submit\" name=\"decision\" value=\"approve\">Approve</button>\
 <button class=\"secondary\" type=\"submit\" name=\"decision\" value=\"deny\">Deny</button></form>",
         name = html_escape(&client.client_name),
+        client_id = html_escape(&p.client_id),
         resource = html_escape(&p.resource),
+        redirect_uri = html_escape(&p.redirect_uri),
         host = html_escape(&redirect_host),
         human = html_escape(&session.label),
         rid = html_escape(&request_id),
