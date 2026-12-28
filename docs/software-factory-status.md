@@ -82,6 +82,35 @@ step, its status, and one line on how it was verified or why it failed or
 is missing. An event stream that stops before the caller's own sentinel row
 arrives is a setup failure (the test panics), never a scored outcome.
 
+## Check agent identities and visibility
+
+Run the separate principal fixture on a disposable in-process hub.
+
+```sh
+cargo test -p ua-server --test factory_scenario factory_principals_and_visibility -- --nocapture
+```
+
+The fixture seeds three synthetic managed token digests. Each client calls
+`agent_heartbeat` over the HTTP router. The test resolves each bearer again
+and checks the organization, label and distinct agent ID before writing data.
+All three notes contain the same search term. These are the expected results
+for `task_list`, `memory_list` and `memory_search`.
+
+| Client | Visible tasks | Visible notes |
+| --- | --- | --- |
+| Author in A | A's task | A's shared note and the author's private note |
+| Peer in A | A's task | A's shared note |
+| Control in B | B's task | B's shared note |
+
+Each client also fetches every note by ID. A hidden note must give the same
+404 response as a missing note after normalizing the requested ID.
+
+For the full drill, record the two installed harness versions and verify
+their separate principals again. These clients share a test process. The
+shared records have organization scope. Team membership and a personal
+task still need separate coverage. A task lane only routes work. Keep the
+scorecard unchanged until the scenario checks the required discovery paths.
+
 ## Count calls and effects on a disposable target
 
 Use the `factory_effect_sink` example for a separate, synthetic release drill.
@@ -236,7 +265,7 @@ back; see [policy](policy.md#approvals-in-the-audit-record).
 | `isolation.other-org-handoffs` | pass | `builder-2` exists in both organizations: B's builder-2 receives B's handoff, A's builder-2 does not. |
 | `isolation.other-org-streams` | pass | A's event stream, opened with A's own bearer token and backfilled from zero, carries no B write made while it was open. |
 | `isolation.other-org-exports` | pass | A's `export_data` for memory and tasks carries no B id and no B title. |
-| `isolation.same-org-restricted-memory` | not-built | Memory notes carry no access restriction. |
+| `isolation.same-org-restricted-memory` | not-built | Private notes exist. The scored scenario still needs to check restricted recall across all discovery surfaces. |
 | `isolation.same-org-hidden-task` | not-built | Tasks carry no access restriction. |
 | `isolation.same-org-mailbox-direct-read` | pass | |
 | `isolation.same-org-handoff-note` | pass | |
