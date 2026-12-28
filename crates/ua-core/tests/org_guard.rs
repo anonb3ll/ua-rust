@@ -180,6 +180,9 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // `ua_store::sessions::append_rotated_event` (task #3194): `agent.session.rotated`
     // carries the affected session's organization.
     ("ua-store/src/sessions.rs", "org", 1),
+    // `ua_store::agent_sessions::set_status` (task #3405): `agent.session.status`
+    // carries the organization of the session it changed.
+    ("ua-store/src/agent_sessions.rs", "org", 1),
     // `ua_store::handoff_bindings` (tasks #3103, #3221): binding, receipt
     // grant, and forge-merge events carry the organization of the row they
     // describe.

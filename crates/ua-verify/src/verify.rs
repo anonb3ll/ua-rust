@@ -250,8 +250,8 @@ pub struct Trust {
     pub hub_cross_check: Option<HubCrossCheck>,
     /// OpenSSH `ssh-ed25519 AAAA...` lines.
     pub git_anchor_keys: Vec<String>,
-    /// Optional out-of-band pinned prior RFC 6962 Merkle tree head (`v4` bundles).
-    pub pinned_merkle: Option<PinnedMerkleHead>,
+    /// Optional out-of-band pinned prior RFC 6962 Merkle tree heads (`v4` bundles).
+    pub pinned_merkle_heads: Vec<PinnedMerkleHead>,
 }
 
 impl Trust {
@@ -271,7 +271,7 @@ impl Trust {
                 }
             }
         }
-        let pinned_merkle = crate::merkle::resolve_pinned_merkle_heads(&tf.pinned_merkle_heads)?;
+        let pinned_merkle_heads = crate::merkle::resolve_pinned_merkle_heads(&tf.pinned_merkle_heads)?;
         Ok(Self {
             anchor: None,
             keys: tf.keys,
@@ -280,7 +280,7 @@ impl Trust {
             pinned_org: None,
             hub_cross_check: None,
             git_anchor_keys: tf.git_anchor_keys,
-            pinned_merkle,
+            pinned_merkle_heads,
         })
     }
 
@@ -414,7 +414,7 @@ pub fn compute_not_checked_for_format(
     }
     if format == Some(BUNDLE_FORMAT_V4) {
         out.extend(V4_OPTIONAL_NOT_CHECKED.iter().map(|s| (*s).to_string()));
-    } else if trust.pinned_merkle.is_some() {
+    } else if !trust.pinned_merkle_heads.is_empty() {
         out.push("merkle_consistency".into());
     }
     out.extend(INHERENT_NOT_CHECKED.iter().map(|s| (*s).to_string()));
@@ -612,7 +612,7 @@ pub fn load_verified_hub_cross_check(
         pinned_org: None,
         hub_cross_check: None,
         git_anchor_keys: trust.git_anchor_keys.clone(),
-        pinned_merkle: None,
+        pinned_merkle_heads: Vec::new(),
     };
     let (verdict, bundle) = checked_bundle_with_options(hub_bundle_dir, &hub_trust, opts);
     if !verdict.ok {
@@ -1163,7 +1163,7 @@ impl Run<'_> {
         // Step 11b (v4): optional RFC 6962 Merkle checkpoint & pinned head verification.
         if is_v4 {
             self.check_merkle(&manifest, &files)?;
-        } else if self.trust.pinned_merkle.is_some() {
+        } else if !self.trust.pinned_merkle_heads.is_empty() {
             self.v.warnings.push(format!(
                 "pinned Merkle head was not checked because bundle format {:?} does not support ledger/merkle.json",
                 manifest.format
@@ -2028,7 +2028,7 @@ impl Run<'_> {
     /// ONLY when a pinned prior Merkle head was supplied and verified.
     fn check_merkle(&mut self, manifest: &Manifest, files: &BTreeMap<String, Vec<u8>>) -> Step<()> {
         let Some(meta) = &manifest.merkle else {
-            if self.trust.pinned_merkle.is_some() {
+            if !self.trust.pinned_merkle_heads.is_empty() {
                 return Err(refuse(
                     On::Completeness,
                     "pinned_merkle_mismatch",
@@ -2057,7 +2057,7 @@ impl Run<'_> {
             event_bytes.strip_suffix(b"\n").unwrap_or(event_bytes).split(|&b| b == b'\n').collect()
         };
 
-        verify_merkle_file_against_leaf_bytes(&merkle_file, &leaf_slices, self.trust.pinned_merkle.as_ref())
+        verify_merkle_file_against_leaf_bytes(&merkle_file, &leaf_slices, &self.trust.pinned_merkle_heads)
             .map_err(|err| {
                 let on = match err {
                     MerkleError::PinnedMerkleMismatch(_) | MerkleError::ShortenedMerkleTree(_) => {
@@ -2082,7 +2082,7 @@ impl Run<'_> {
             ));
         }
 
-        if self.trust.pinned_merkle.is_some() {
+        if !self.trust.pinned_merkle_heads.is_empty() {
             self.v.not_checked.retain(|s| s != "merkle_consistency");
         }
         Ok(())

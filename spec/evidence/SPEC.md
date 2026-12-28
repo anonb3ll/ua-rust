@@ -925,18 +925,22 @@ refused on `v1`–`v3` with `merkle_requires_v4`):
      `algorithm`, `leaf_canonicalization`, `tree_size`, `root_hash`,
      `epoch_id`), or `ledger/merkle.json` carries unsupported metadata:
      `merkle_metadata_mismatch`.
-  6. Out-of-band verifier-pinned prior Merkle head (`pinned_merkle_heads` in
-     trust file or `--pinned-merkle-size` / `--pinned-merkle-root`):
-     `shortened_merkle_tree` when `tree_size < pinned.tree_size`, or
-     `pinned_merkle_mismatch` when the root (for `tree_size == pinned.tree_size`)
+  6. Out-of-band verifier-pinned prior Merkle heads (`pinned_merkle_heads` in
+     trust file and/or `--pinned-merkle-size` / `--pinned-merkle-root`):
+     conflicting roots at the same `tree_size` fail before verification
+     (exit `2`); otherwise the verifier checks every supplied pin against the
+     bundle — refusing with `pinned_merkle_mismatch` when any pin with
+     `pinned.tree_size <= tree_size` disagrees with the root (for
+     `tree_size == pinned.tree_size`), `SHA-256("")` (for `pinned.tree_size == 0`),
      or the recomputed RFC 6962 prefix root `MTH(D[0..pinned.tree_size])` (for
-     `0 < pinned.tree_size < tree_size`) disagrees with `pinned.root_hash`, or
-     when a `v4` bundle omits `ledger/merkle.json` while a Merkle head is
-     pinned. Because the verifier holds every exported leaf in
-     `ledger/events.jsonl`, verifying `MTH(D[0..pinned.tree_size]) ==
-     pinned.root_hash` proves append-only consistency against an older pin even
+     `0 < pinned.tree_size < tree_size`), or when a `v4` bundle omits
+     `ledger/merkle.json` while any Merkle head is pinned, and refusing with
+     `shortened_merkle_tree` when any pin has `tree_size < pinned.tree_size`.
+     Because the verifier holds every exported leaf in `ledger/events.jsonl`,
+     verifying `MTH(D[0..pinned.tree_size]) == pinned.root_hash` for each
+     fitting pin proves append-only consistency against every pinned head even
      when `ledger/merkle.json` carries no embedded `consistency_proof` (while
-     any embedded `consistency_proof` is still validated per item 4). If a
+     any embedded `consistency_proof` is still validated per item 4). If any
      Merkle pin is supplied when verifying a `v1`–`v3` bundle (which has no
      `ledger/merkle.json`), the verifier keeps `"merkle_consistency"` in
      `verdict.not_checked` and emits a warning instead of silently ignoring

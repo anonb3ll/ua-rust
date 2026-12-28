@@ -1,0 +1,171 @@
+# People and agents working in parallel
+
+> **Status.** Design for epic #3404. The hub side of slice 1 is built; its
+> column on the Agents page comes with slice 3. The rest is not built. Slice 4
+> changes what an approver is shown, so the maintainer reads it at its exact
+> version.
+
+One person runs several agents at once. The hub coordinates the agents well,
+but it does not look after the person's attention. Three things are missing:
+
+1. A session does not say what it is doing. `agent_sessions` has `task_id`,
+   but hook-registered sessions leave it empty.
+2. A question for a person has nowhere to go. It waits in one chat window, and
+   the agent often stops until somebody finds it.
+3. There is no single list of what needs a person. Approvals have a page.
+   Questions and manual steps do not.
+
+## Rules
+
+- **An answer is information, never authority.** Answering a question approves
+  nothing. A gated call still parks an approval bound to its exact payload,
+  and no tool reads an answer to admit a call.
+- **A default never stands in for a go.** A question marked `needs_go` can have
+  no default. The hub cannot tell whether an unmarked question should have been
+  marked, so the first rule is the real protection.
+- **Only a verified person answers.** An agent can ask, read and withdraw its
+  own questions. It cannot answer one, its own included.
+- **The hub never guesses.** If it cannot tell which session made a claim, it
+  links none.
+- **No second task list.** Questions are a small record of their own. Tasks,
+  messages, sessions and approvals keep their present meaning, and the queue is
+  a view over them.
+- Every new table carries `org_id`; every write appends a ledger event in the
+  same transaction. The event names ids and states, not question or answer text.
+
+## Slice 1: sessions say what they are doing
+
+`session_list`, `agent_context` and the Agents page gain, per session:
+
+| Field | Source |
+|---|---|
+| `task_id`, `task_title` | Set by a claim or by `session_status_set` |
+| `doing` | One line, at most 160 characters, written by the agent |
+| `doing_at` | When that line was written, so an old one looks old |
+| `activity` | Computed on read: `ended`, `quiet`, `waiting_on_person`, `waiting` or `working` |
+
+`activity` is never stored, so it cannot go stale:
+
+- `ended`: its agent closed it, whatever status it gave.
+- `quiet`: not seen within the live window. A session the hub marked
+  `abandoned` for silence reads the same, because it can still come back.
+- `waiting_on_person`: the session has an open question with `blocks = "all"`
+  (from slice 2 on).
+- `waiting`: its harness set the session's status to `waiting`.
+- `working`: everything else. It means "seen recently", not "making progress".
+
+**Linking a claim.** `task_claim` takes an optional `session_id`, which must be
+the caller's own open session; another session is refused before anything is
+written. A linked claim answers `session_linked: true`. Without `session_id` the
+claim works as before. The hub does not infer the session, not even when the
+agent has only one: the caller may be a second session that never registered.
+Releasing or finishing the task leaves the link as history; the next
+claim replaces it and clears the old task's `doing` line.
+
+A new `coordination_manage` action, `session_status_set`, takes `session_id`
+and at least one of `task_id` and `doing`. An empty `doing` clears it. The line
+is redacted like other free text, text-direction overrides are refused, and a
+session that has one carries the untrusted marker.
+
+A harness hook can do the linking without the agent's help.
+`POST /api/inbox/session` already accepts `task_id`, so a hook that sees a
+successful `task_claim` can report it for the right session.
+
+## Slice 2: ask and keep working
+
+Five `coordination_manage` actions:
+
+| Action | Who | What |
+|---|---|---|
+| `question_ask` | An agent, from its own session | File a question |
+| `question_list` | Anyone in the organization | Open questions, or one task's or session's |
+| `question_take_default` | The asking agent | Take the default once its time has passed |
+| `question_withdraw` | The asking agent, a person | Close a question that no longer matters |
+| `question_answer` | A verified person | Choose an option or write an answer |
+
+A question has:
+
+| Field | Rule |
+|---|---|
+| `question` | Required, at most 300 characters |
+| `why` | Required, at most 600 characters: why it matters, in plain words |
+| `options` | 0 to 4 of `{key, label, effect?}`; with none, the answer is free text |
+| `recommended` | An option key |
+| `blocks` | `nothing`, `part` or `all` of the asker's work |
+| `minutes` | Estimated effort for the person, 1 to 480 |
+| `needs_go` | The step after the answer needs a person's go; forbids a default |
+| `default_option`, `default_after` | Both or neither: what the agent will do, and when |
+| `task_id`, `session_id` | The work it belongs to |
+
+**States.** `open`, then exactly one of `answered`, `defaulted` or `withdrawn`.
+The first change wins. A later one gets a conflict that names the final state,
+so a person who answers just after a default is told so.
+
+**Defaults.** The hub runs no timer. When `default_after` has passed, the
+asking agent calls `question_take_default`; the question moves to `defaulted`
+and the reply names the option. Before that time the call is refused. Until the
+agent makes it, the person can still answer. The default is recorded as the agent's choice, never
+as the person's.
+
+**Delivery.** An answer is sent through the existing mailbox in the same
+transaction:
+
+1. to the asking session, while it is open;
+2. otherwise to the agent that holds the task now;
+3. otherwise to the asking agent's label.
+
+It arrives as an `inform` message, with the question id. Existing mail hooks
+and wake grants apply unchanged; an answer wakes nobody without a grant.
+
+**Limits.** At most 5 open questions per session and 20 per agent. Past that,
+`question_ask` is refused and lists the open ones, so the agent must group or
+withdraw.
+
+## Slice 3: the Needs-you queue
+
+`question_list` answers for questions only. A read tool action, `needs_you`,
+combines three sources for a verified person:
+
+1. pending approvals the caller may resolve;
+2. open questions;
+3. tasks whose `next_owner` is that person, or whose lane is `operator-only`,
+   and that are not finished, parked or archived.
+
+Order: what blocks all of an agent's work, then part of it, then the rest;
+inside each group, oldest first. Each row has a kind, a title, why it matters,
+a recommendation when there is one, what it blocks, minutes, age and a link.
+A missing field is shown as missing, never filled in by the hub. Each source
+returns its own total, and a source that fails is named, so a short list is
+never mistaken for an empty one.
+
+The queue goes at the top of the existing Approvals page, which is renamed
+**Needs you**. Its address stays `/ui/app/approvals`, so old links work.
+Questions are answered in place. Approvals keep their card and their own
+approve and deny buttons; one click never covers two of them. The page uses the
+present live stream and polling fallback.
+
+## Slice 4: approvals that explain themselves
+
+`ApprovalRow.display` already carries display-only detail for some tools. This
+slice adds it for the gated tools that show only an id today, starting with
+`task_delete`: the title, status and number of subtasks of the row that would
+go. The approver also sees the requester's session, its task and its `doing`
+line, marked as the agent's own words.
+
+The approval still binds the payload alone. `display` is never compared, and a
+row that cannot be read is shown as "not found", not left out.
+
+## Measuring it
+
+From the ledger, per week: the median time from question to answer, how many
+questions were answered, defaulted and withdrawn, and how many open sessions
+name a task. After two weeks of use, keep, change or drop each slice.
+
+Starting point, one hub, 25 newest sessions: none named a task. Of 140 open
+tasks, 2 said what they were waiting on.
+
+## Not in this epic
+
+Phone and desktop notifications, quiet hours, a "since you were away" page,
+grouped approvals, a level of involvement per mission, claims by a person on
+files, and takeover by a backup agent. Each builds on the records above.
