@@ -17,6 +17,879 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+## [0.2.0] - 2026-12-28
+
+Everything on `main` since 0.1.1, newest task first.
+
+**Upgrading is one way.** The first start of 0.2.0 changes the database, and
+0.1.1 then refuses to open it. Take a backup with `ua backup` before you
+upgrade: restoring it is the only way back, and anything written after it is
+lost. Read "Behaviour changes" below first, and run `ua doctor` on a restored
+copy. Afterwards, run `fs_index_symbols` once for each workspace, because the
+code index starts empty.
+
+### Added
+
+- Control Center React Knowledge Graph views (task #3409, Slice 7A of #2671 —
+  completes 100% React Control Center navigation): added `/ui/app/kg`,
+  `/ui/app/kg/entities/{id}`, `/ui/app/kg/review`, and `/ui/app/kg/graph`
+  routes with Classic view fallbacks and emptied `CLASSIC` in `router.tsx`;
+  local/global `kg_search` with bounded episode lookups (cap 32) and
+  independent overview panels (`kg_ontology_get`, `kg_review_queue`); entity
+  detail with `resolved_from` survivor banners, predicate-grouped facts,
+  world/record-time timeline, and React cross-surface neighbour links; governed
+  review queue with explicit click-only `kg_fact_review`, `kg_entity_merge`,
+  and `kg_ontology_publish` actions (per-call CSRF, `202` pending-approval
+  banners linking to `/ui/app/approvals/{id}`, and inline `403` refusals);
+  pure-React JSX inline-SVG `kg_path` and `k_hop` (`graph_traverse`) renderer
+  capped at 36 nodes / 72 edges with strict `safeSegment` / `safeInternalHref`
+  validation; verbatim untrusted-data framing on all four screens; 401 cache
+  clearing out of every `Promise.allSettled` helper; tightened the `Activity`
+  `auth_revoked` 20-repeat race regression test; updated `docs/ui.md`; and
+  rebuilt embedded assets in `crates/ua-server/static/app/`.
+- Sessions say what they are doing (task #3405, `docs/attention.md`).
+  `task_claim` takes an optional `session_id` and shows the claimed task on
+  that session. The new `coordination_manage` action `session_status_set` sets
+  a session's task and a one-line `doing`. `session_list` and `agent_context`
+  return `doing`, `doing_at` and a computed `activity`. Schema part
+  `sessions.v3.doing` adds two columns; a changed value appends
+  `agent.session.status`, which never holds the line itself.
+- MCP `2026-07-28` OpenTelemetry GenAI MCP server spans, SEP-414 trace
+  propagation, and OAuth CIMD dual-mode coverage (task #3403):
+  - Pinned OpenTelemetry Semantic Conventions (`OTEL_MCP_SEMCONV_VERSION =
+    "1.39.0"`, `OTEL_SEMCONV_SCHEMA_URL =
+    "https://opentelemetry.io/schemas/1.39.0"`) on exported OTLP `Resource`
+    metadata in `ua-server` behind `--features otel`, keeping `rmcp` spans
+    excluded from export.
+  - Added `attach_mcp_parent` extracting W3C `traceparent`/`tracestate` from
+    JSON-RPC `params._meta` (SEP-414) first with HTTP header fallback, gated to
+    authenticated callers only (`#3041`).
+  - Instrumented `UaMcp` handlers (`server/discover`, `tools/list`,
+    `tools/call`, `resources/list`, `resources/templates/list`,
+    `resources/read`, `prompts/list`, `prompts/get`) with compliant `mcp.*` and
+    `gen_ai.*` server span attributes, hashed 16-hex `mcp.session.id` digests,
+    template-only `mcp.resource.uri`, bounded tool/prompt/error names, and
+    optional `ua.mcp.mrtr_round` without exporting raw tokens, session IDs,
+    handles, `requestState`, arguments, results, or query strings.
+  - Added end-to-end OAuth CIMD + PKCE `S256` dual-mode `2026-07-28` tests and
+    updated `docs/mcp.md`, `docs/telemetry.md`, and `docs/auth.md`.
+- Control Center React Memory, Computations, and Activity views (task #3392,
+  Slice 6A of #2671): added `/ui/app/memory`, `/ui/app/memory/{id}`,
+  `/ui/app/computations`, `/ui/app/computations/{id}`, and `/ui/app/activity`
+  routes with navigation links and Classic view fallbacks; read-only memory
+  search/list and detail (`memory_get` with `count_access: false`, untrusted
+  content framing, `superseded_by` and `computation:` cross-links); attested
+  computations preserving the fail-closed display gate, 401 rethrow out of
+  `Promise.allSettled`, click-only `computation_verify` with `202` pending
+  approval banners, and React computation links from Approvals; Activity
+  newest-page backfill (`event_log_query`), `fetch()` + `ReadableStream` SSE
+  live stream over `/api/events/stream` handling dynamic channel names,
+  `sdk.*` untrusted labels, `gap` warnings, and terminal cache clearing on
+  `401`/`auth_revoked`, plus click-only `event_log_verify`; Vitest coverage,
+  updated `docs/ui.md`, and rebuilt embedded assets in
+  `crates/ua-server/static/app/`.
+- Wired opt-in RFC 6962 SHA-256 Merkle checkpoints (`ledger/merkle.json`,
+  `ua.evidence.merkle.v1`) into `ua.evidence.bundle.v4` export, offline DSSE
+  signing, and unified offline verification, and enforced strict 64 lowercase
+  hex `manifest.files` digests in `v4` (task #3390, Slice S4b + #3384 Part 2):
+  - **Opt-in `--merkle` export (`v4` only; `v3` default unchanged):**
+    `ua evidence export --format v4 --merkle` and `evidence_bundle_export`
+    (`format: "v4"`, `merkle: true`) build an RFC 6962 SHA-256 Merkle tree over
+    the exact exported JCS row bytes of `ledger/events.jsonl` (including
+    redacted stubs while `entry_hash` preserves the ledger hash form), emit
+    canonical JCS `ledger/merkle.json` with deterministic inclusion proofs for
+    high-value events, record `manifest.merkle`, and include
+    `ledger/merkle.json` in `manifest.files` and DSSE attestation subjects.
+    Passing `--merkle` / `merkle: true` on non-`v4` exports fails closed with
+    `merkle_requires_v4`.
+  - **Unified Merkle verification & pinned prior heads:** `ua-verify` (Core and
+    Extended) and `ua evidence verify --bundle` verify `ledger/merkle.json`
+    roots (`merkle_root_mismatch`), inclusion proofs
+    (`merkle_inclusion_invalid`), consistency proofs
+    (`merkle_consistency_invalid`), metadata consistency with `manifest.merkle`
+    (`merkle_metadata_mismatch`), malformed schemas (`invalid_merkle_file`),
+    inconsistent file/manifest declarations (`missing_required_file`,
+    `unexpected_bundle_file`), and verifier-pinned prior Merkle heads via
+    `--pinned-merkle-size` / `--pinned-merkle-root` or `pinned_merkle_heads` in
+    `--trust-file` (`pinned_merkle_mismatch`, `shortened_merkle_tree`).
+    `"merkle_consistency"` is dropped from `verdict.not_checked` only when a
+    pinned prior Merkle head is supplied and verified;
+    `"external_transparency_log"` and `"rfc3161_timestamp"` remain honestly in
+    `not_checked`.
+  - **Strict `v4` `manifest.files` hex digests (#3384 Part 2):** Both the
+    offline verifier (`ua-verify`) and the offline signer (`build_v4_subjects`,
+    `build_v4_statement`, `build_v4_attestation_statement`, and
+    `ua evidence sign --bundle`) enforce strictly 64 lowercase ASCII hex
+    characters on every `manifest.files` digest in `ua.evidence.bundle.v4` (no
+    whitespace padding, no trimming, no uppercase hex; refused with
+    `invalid_file_digest`). Formats `v1`–`v3` remain unchanged.
+  - **Frozen vectors, parity ratchet, and spec:** Added 8 deterministic `v4`
+    vectors under `spec/evidence/vectors/v4/` (`v4-valid-hub-merkle`,
+    `v4-merkle-root-mismatch`, `v4-merkle-inclusion-tamper`,
+    `v4-merkle-consistency-tamper`, `v4-merkle-pinned-mismatch`,
+    `v4-merkle-shortened-tree`, `v4-padded-file-digest`,
+    `v4-uppercase-file-digest`) plus Merkle trust pins, updated
+    `spec/evidence/SPEC.md` (§14.2, §14.4–§14.5) and `docs/evidence-export.md`,
+    and expanded parity and bundle-level refusal tests.
+- Control Center React Plans, Delegations, Agents, Messages, and Costs views
+  (task #3385, Slice 5A of #2671): added read-only `/ui/app/plans`,
+  `/ui/app/plans/{id}`, `/ui/app/delegations/{id}`, `/ui/app/agents`,
+  `/ui/app/messages`, and `/ui/app/costs` routes backed by governed
+  `plan_list`, `delegate_list`, `plan_get`, `delegation_manage`, `agent_list`,
+  `session_list`, `message_list`, and `cost_rollup` tool calls over
+  `/api/tools/{name}` with per-call CSRF tokens, URL-synced filters with
+  unknown-enum normalization, parallel `Promise.allSettled` independent panel
+  refusal alerts on Plans and Agents, distinct 403 vs 404 detail error states,
+  client-side canonical positive-integer validation and recursive secret-key
+  redaction on delegation details, verbatim read-only mail banner and
+  newest-first HTML-escaped message bodies, exact micro-USD formatting and
+  incomplete-run indicators on Costs, React navigation and `RunDetailPage`
+  delegation cross-links, Classic view fallback links, Vitest coverage, and
+  rebuilt embedded assets in `crates/ua-server/static/app/`.
+- MCP `2026-07-28` MRTR `input_required` approval transport (SEP-2322, Slice S3,
+  task #3381, child of #3317): added `mcp_mrtr_approvals_enabled`
+  (`UA_MCP_MRTR_APPROVALS_ENABLED`, default `false`); enabled `rmcp`
+  `request-state` and `elicitation` features in `ua-server`; added
+  `ua_server::mcp_mrtr` with process-scoped CSPRNG HMAC-SHA256
+  `RequestStateCodec` sealing over non-secret metadata
+  (`{ approval_id, gate_tool, round, expires_at_ms }`), associated-data binding
+  over `(org_id, owner_key, principal_digest, tool_name, keyed HMAC-SHA256 of
+  canonical args)`, TTL clamped to `min(approval_pass_ttl_hours, 15 minutes)`,
+  and a 3-round cap (`MAX_MRTR_APPROVAL_ROUNDS = 3`). Eligible `2026-07-28`
+  requests advertising `elicitation.url` with a valid configured `public_url`
+  receive `resultType: "input_required"` pointing strictly to
+  `{public_url}/ui/approvals/{approval_id}` (never `Host` or
+  `X-Forwarded-Host`); missing/invalid `public_url` falls back cleanly to
+  `structured_error(approval_required)` while incrementing
+  `mrtr_missing_public_url_fallbacks` and emitting a structured warning log.
+  Client `inputResponses` is never trusted as an approval; every retry
+  re-enters `Registry::call` -> `approvals::gate` in SQLite, `"decline"` /
+  `"cancel"` ends the loop without executing, and invalid/tampered/expired/
+  mismatched `requestState` fails closed with JSON-RPC `-32602`.
+- Control Center React Runs and Routines views (task #3380, Slice 4A of #2671):
+  added read-only `/ui/app/runs`, `/ui/app/runs/{id}`, and `/ui/app/routines`
+  pages backed by governed `run_list`, `run_get`, and `routine_list` tool calls
+  over `/api/tools/{name}` with per-call CSRF tokens, URL-synced Runs filters
+  (agent, kind, client-side status over the newest 200 runs), client-side
+  `run_id` length validation (`<= 128`), recursive secret-key redaction in run
+  detail fields matching `ui/mod.rs`, routine fire receipt tables with task and
+  workflow-run links, React navigation links, Classic view fallback links,
+  Vitest coverage, and rebuilt embedded assets in
+  `crates/ua-server/static/app/`.
+- React Control Center Work parity (`/ui/app/work`): added inline task creation
+  (`task_add`), the guided `?example=welcome` flow and two-assistant handoff
+  prompts, full task metadata and untruncated notes via `platform_object_get`,
+  diff-only task editing (`task_update`, including `clear_due_at`), appending
+  notes, threaded comment reply metadata, and full dependency management
+  (`dependency_list`, `dependency_add`, `dependency_remove`, and incoming
+  `graph_neighbors` blockers) using existing governed tools.
+- Added opt-in Evidence Bundle v4 (`ua.evidence.bundle.v4`) export, offline
+  DSSE/in-toto signing, SPKI PEM key export, unified verification, and pinned
+  bundle vectors (task #3376, Slice S3 of #3318):
+  - **Opt-in export (`v3` default unchanged):** `ua evidence export --format v4`
+    and `evidence_bundle_export` (`format: "v4"`) emit `ua.evidence.bundle.v4`
+    bundles serialized with RFC 8785 safe-integer JCS (keeping `entry_hash` and
+    `ua.evidence.checkpoint.v1` digests in ledger hash form, and refusing
+    out-of-safe-range integers with `integer_out_of_safe_range` and floats with
+    `unsupported_json_float`).
+  - **Offline DSSE signing & SPKI PEM export:** `ua evidence sign --bundle`
+    writes `<bundle>/attestation.dsse.json` for `v4` bundles using canonical
+    JCS in-toto Statement v1 (`predicateType:
+    "https://anonb3ll.dev/evidence/bundle/v4"`) and PureEdDSA over raw DSSE PAE
+    bytes (keeping `manifest.sig` for `v1`–`v3`), enforcing
+    `manifest.canonicalization == "rfc8785-jcs"` and full bundle-file JCS
+    canonicality before signing. Added offline `ua evidence key-export-pem`
+    (`--key-file` or `--public-key`) emitting RFC 8410 Ed25519 SPKI PEM without
+    opening or creating a hub database (built to the DSSE v1.0, in-toto
+    Statement v1, and RFC 8410 SPKI formats; not yet tested directly with the
+    `cosign` binary).
+  - **Unified verification & handoff:** `ua-verify` (Core, Extended, and
+    `handoff`) and `ua evidence verify --bundle` verify `v4` bundles including
+    byte-for-byte RFC 8785 safe-integer JCS enforcement across `manifest.json`
+    and every listed structured JSON/JSONL file (`bundle_not_canonical_jcs`,
+    `integer_out_of_safe_range`, `unsupported_json_float`, explicitly excluding
+    opaque `anchor/commit` and unhashed `producer.json`),
+    DSSE envelope/PAE/statement canonicality, subject bijection, full
+    `verify_predicate_matches_bundle` cross-checks, Check 1–12 and Check 10b
+    attested computations, legacy `manifest.sig` ignorance, and honest
+    `not_checked` reporting (`merkle_consistency`, `external_transparency_log`,
+    `rfc3161_timestamp`).
+  - **Spec, vectors, and docs:** Frozen deterministic `v4` bundle vectors in
+    `spec/evidence/vectors/v4/bundles/` and `expected.json`, updated
+    `spec/evidence/SPEC.md` (§14), `docs/evidence-export.md`, and
+    `docs/evidence-v4-design.md` with the settled `predicateType` URI.
+- Pure-Rust RFC 6962 / RFC 9162 Merkle tree primitives and pinned vectors in
+  `crates/ua-verify` (task #3375, Slice S4a of #3318): added `ua_verify::merkle`
+  with domain-separated SHA-256 `leaf_hash`, `node_hash`, `mth`,
+  `mth_from_hashes`, `mth_hex`, inclusion proof generation and bit-walk
+  verification (`PATH(m, D[n])`), consistency proof generation and verification
+  (`PROOF(m, D[n])`), and `UaV4MerkleFile` (`ua.evidence.merkle.v1`)
+  verification against canonical leaf bytes and optional `PinnedMerkleHead`
+  anchors with zero new crate dependencies. Added pinned MTH, inclusion, and
+  consistency test vectors in `spec/evidence/vectors/v4/merkle.json` and
+  exhaustive round-trip and tamper tests in
+  `crates/ua-verify/tests/merkle_vectors.rs`.
+- Added Evidence Bundle v4 cryptographic canonicalization and attestation
+  primitives to `crates/ua-verify` (task #3373, Slice S2 of #3318):
+  - `ua_verify::jcs`: RFC 8785 JCS for the `v4` schema (UTF-16 code-unit key
+    sorting and safe integers in `[-(2^53 - 1), 2^53 - 1]`; floating-point
+    numbers are refused with `unsupported_json_float` and out-of-range integers
+    with `integer_out_of_safe_range`), adding zero new dependencies.
+  - `ua_verify::dsse`: DSSE v1.0 envelope types, a single shared `dsse_pae`
+    builder for signing and verification, strict RFC 8032 PureEdDSA
+    verification over raw PAE bytes, in-toto Statement v1 and `UaV4BundlePredicate`
+    validation (with one consistent `invalid_attestation_envelope` refusal code
+    for bad base64 in `payload`, duplicate `keyid` refusal, revoked co-signer
+    reporting, and `manifest.sig` ignored for `v4`), and zero-dependency SPKI
+    Ed25519 PEM encoding/decoding.
+  - Pinned primitive vectors in `spec/evidence/vectors/v4/primitives.json` and
+    blocking invariant tests in `crates/ua-verify/tests/{jcs_vectors,dsse_vectors}.rs`.
+    Existing `v1`–`v3` bundle export and verification are unchanged.
+- MCP `2026-07-28` sessionless context handles (Slice S2, task #3368, child of
+  #3317): added `mcp_stateless_handles_enabled`
+  (`UA_MCP_STATELESS_HANDLES_ENABLED`, default `false`); added SQLite schema
+  parts `mcp_handles.v1` (`mcp_handle_keys` + `mcp_context_handles`) and
+  `organization.v1.tools.mcp_handles`; implemented `McpHandleRegistry` with
+  HMAC-SHA256-authenticated `uah_<id>.<mac>` handles, constant-time
+  verification, persisted signing key across hub restarts, per-process
+  `Zeroizing` live-handle cache with serialized mint/rollback coordination,
+  single-live-handle enforcement (`409` / `-32020` on explicit
+  `X-UA-Context-Handle: new` or `profile_activate` after restart, while plain
+  `session_start` without a handle header runs without a handle and adds
+  `context_handle_note`), sliding idle expiry (60 s write throttle) + 24 h hard
+  cap + 4,096-handle LRU cap; wired explicit opt-in issuance, fail-closed `400`
+  / `-32602` anti-downgrade validation, HTTP `500` / `-32603` fail-closed
+  storage error reporting (preserving the live cache entry), `hdl:` approval
+  anchor liveness checks in `ua_store::approvals::session_anchor_is_live`, and
+  immediate handle revocation on `session_end`, `restore --revoke-sessions`
+  (both full and sessions-only/rehearsal modes), and agent lifecycle transitions
+  (`agent_pause`, `agent_terminate`, `agent_retire`, `agent_forget`) via shared
+  `principal_digest`.
+- Dual-mode MCP `2026-07-28` outbound `mcp_gateway` client (task #3364, child of
+  #3317): `mcp_gateway` now probes downstream Streamable HTTP and stdio MCP
+  servers with `2026-07-28` (`server/discover`, per-request `_meta`, and
+  SEP-2243 `Mcp-Method`/`Mcp-Name` headers, sessionless over HTTP) and falls
+  back to the legacy `initialize` + `Mcp-Session-Id` handshake (`<= 2025-11-25`)
+  when the downstream returns a `server/discover` version list without
+  `2026-07-28`, returns any JSON-RPC error other than the modern rejections
+  `-32020`/`-32021` (covering servers such as Go SDK v1.0.0 that return code
+  `0`), or (on stdio) closes immediately or stays silent past the bounded probe
+  timeout (`min(10 s, timeout / 2)`), re-verifying `binary_sha256` before the
+  second stdio start. Transport/HTTP failures (`401`/`403`/`429`, non-JSON
+  `5xx`) and modern rejections (`-32020`/`-32021`) fail closed without fallback,
+  while preserving `address_scope` pinning, managed secret redaction, write
+  approval binding, `tool_sha256` drift enforcement, and the 20-page
+  `tools/list` cap.
+- MCP `2026-07-28` dual-mode foundation (Slice S1, task #3363, child of #3317):
+  upgraded `rmcp` from `=3.11.0` to `=3.12.1`; added `mcp_protocol_2026_enabled`
+  (`UA_MCP_PROTOCOL_2026_ENABLED`, default `true` as an off-switch; turning it
+  off restricts `/mcp` to `<= 2025-11-25` and requires already connected
+  `2026-07-28` clients to reconnect) while preserving `2025-06-18` /
+  `2025-11-25` sessionful behavior unchanged; implemented
+  `UaMcp::supported_protocol_versions` and `UaMcp::discover`
+  (`cacheScope: "private"`, numeric `ttlMs: 300000`, `serverInfo`, multi-org
+  stdio fail-closed check); enforced fail-closed HTTP `400` rejection on
+  cross-mode header mixing (`2026-07-28` + `Mcp-Session-Id`), disabled
+  `2026-07-28` requests, and missing stateless protocol metadata; and added
+  dual-mode `server/discover` + `2025-06-18` fallback negotiation to
+  `McpProbeClient` (`ua connect --check`, `ua ops usage`).
+- Require an active (non-suspended) organization inside `skill_registry` `install` audit writes (before swapping staged files into place) and close remaining in-transaction active-organization write-gate gaps across `ua-graph` (`code_links`), `kg_model_extract`, `approvals`, `deliverables/files`, `relay`, `node_queue/acceptance`, `workflows`, `evidence` (`state_sync_verify`), and `governance/lifecycle` (`agent_rename`) (#3362).
+- Require an active (non-suspended) organization inside `ua-graph` write paths (`communities`, `entity`, `facts`, `ingest`, `interchange`, `merge`, `ontology`, `write`), `skill_registry` / `skill_sources` write transactions, and `code_views::refresh` / `code_views::mark_refused`, while keeping `ua-graph` read paths (`query.rs`) and `MigrationGraph` backfills on the existence-only check (#3360).
+- Cap the SQLite WAL file size on reset (`PRAGMA journal_size_limit = 33554432`) on the writer connection so long-reader spikes are truncated back down instead of remaining at their high-water mark (#3359).
+- Update `system_doctor`'s `database` check to run a non-blocking `PRAGMA wal_checkpoint(PASSIVE)` probe and degrade on uncheckpointed WAL pages rather than file size alone, noting when a large WAL file only reflects a past peak (#3359).
+- Enable `flaky-result = "fail"` in `.config/nextest.toml` `[profile.ci]` after verifying four consecutive override-free CI runs (29,066 test executions across 32 shard JUnit reports, 0 flaky), so retries remain diagnostic without hiding new flakes (#3357).
+- `system_doctor` `search_provider` check now shares `web_search`'s configuration and keyless DuckDuckGo (`ddg`) provider resolution instead of reporting `DORMANT` when no API key is set (#3356).
+- Removed the per-test `nextest` `ci` retry overrides after verifying both historical flake causes were resolved and removing wall-clock sleep jitter from the `events` burst re-check test (#3347).
+- Added an OAuth sign-ins view (`/ui/app/sign-ins`) to the React Control Center listing active OAuth grants with client name, agent label, scope, and last use, with one-at-a-time revocation through `oauth_device_manage` (#3353).
+- Recorded per-grant `last_used_at` on `oauth_grants` (`oauth.v4.grant_last_used_at`) and allowed verified org operators (using the existing `holds_org_operator` + live browser session fence authorization) to revoke an OAuth grant directly without a self-approval deadlock (#3353).
+- `ua connect --check` now verifies RFC 9728 and RFC 8414 OAuth discovery readiness on `--auth oauth` harness configurations instead of failing with HTTP `401`, ignores ambient `UA_TOKEN` unless `--token-env` or `--token-file` is passed explicitly, and still runs the full MCP handshake when an explicit token override is supplied (#3352).
+- `fs_symbol_history` lists the vault notes that name the code in backticks,
+  for callers that may search the vault (task #3334).
+- `coordination_manage(action="code_index_forget")` lists indexed workspaces the
+  hub is no longer configured to read, and lets an operator drop the index of
+  one by name (task #3354).
+- Code links forge pagination tests (task #3322): added fake-forge HTTP
+  integration tests in `crates/ua-tools/tests/code_links.rs` covering two-page
+  commit listings (100 + 25 files recorded exactly once with zero duplicates or
+  drops) and cross-page `merge_too_large` refusal past `MAX_FILES_PER_MERGE`
+  with early pagination stop and zero partial links written.
+- Added org-scoped resolver index `idx_approvals_org_resolver` on
+  `approvals(org_id, resolved_by, id)` via schema part
+  `approvals.v8.resolver_index` (keeping `idx_approvals_org_status` intact),
+  letting `GET /api/platform/provenance-graph?query=by_human` read one
+  resolver's approvals newest-first without a temporary B-tree on both fresh
+  and upgraded stores (task #3297 item 2).
+- Added a 30-second per-request SQLite wall-clock deadline (`progress_handler`
+  on `Db::read_mut_async`, always cleared on exit or panic) to
+  `GET /api/platform/provenance-graph`, returning `503` with
+  `code: "query_deadline_exceeded"` when a slow read exceeds its budget
+  (task #3297 item 3).
+- Added partial expression index `idx_approvals_org_resolver_window` on
+  `approvals(org_id, resolved_by, COALESCE(resolved_at, updated_at, created_at), id) WHERE status IN ('approved', 'consumed')`
+  via additive schema part `approvals.v9.resolver_window_index` (keeping
+  `idx_approvals_org_status` and `idx_approvals_org_resolver` intact), and
+  split the optional `since`/`until` predicates in
+  `approved_task_ids_for_resolver` so windowed `query=by_human` reads
+  range-seek the expression index in reverse effective-timestamp order without
+  a temporary B-tree and count only in-window accepted approvals against the
+  2,000-row cap (task #3297 follow-ups).
+- `fs_contracts` (task #3289): which code serves an HTTP route and which code
+  calls it, within and between the repositories a caller may read, and where
+  environment names are set and read. Rust, Python, TypeScript, JavaScript and
+  Go. `orphans=true` lists routes without a use and calls without a route. It
+  covers the workspace and `read_roots`; views elsewhere are only counted.
+  Hosts, queries and path segments that look like keys are never stored, nor
+  are the values and defaults written with an environment name. A default handed
+  over in another way (returned by a later statement, or given to a helper whose
+  name does not say `env`) is indexed like any other string if it is a path. See
+  [docs/code-intelligence.md](docs/code-intelligence.md#contracts-between-repositories-cg7).
+- `ua code bench --contracts` scores it over two repositories.
+- Shared token budgeting (`max_tokens`), stateless index-bound continuation
+  cursors (`cursor`), and lossless tab-separated `format: "compact"` output
+  across `fs_call_graph`, `fs_reference_candidates`, `fs_search_symbols`, and
+  `fs_list_symbols` (code graph CG5, task #3287): trims only whole rows while
+  preserving counts, `degraded_reasons`, and `absence`, refuses budgets too
+  small for one row with the exact minimum needed, refuses `cursor` with
+  `fs_call_graph(to=...)` as well as cross-tool, mismatched-query, and
+  post-reindex cursors, and leaves default answers byte-for-byte unchanged when
+  none of the three arguments is set.
+- `ua code bench` now measures `format: "compact"` answer tokens alongside
+  default JSON tokens (`tokens.compact` and `tokens.compact_ratio`) and records
+  the fixture results in `docs/evals/code-bench.md`.
+- "Why is this code the way it is?" (task #3286): when a pull request that a
+  task links is merged, the hub records which functions and types the merge
+  changed. The new read-only tool `fs_symbol_history` takes a symbol or a path
+  and returns the tasks that changed it, newest first, with commit, goal, runs
+  and approvals, then the notes that name it and the facts drawn from them, all
+  cited. `context_pack` adds the same history for code named in backticks.
+  `system_doctor` gains a `code_links` row, and `coordination_manage` gains
+  `code_links_withdraw` and `code_links_retry` for operators. Earlier merges are
+  not filled in. See `docs/graph.md`, "Code symbols".
+- Memory notes index the code names they hold in backticks (task #3286). Run
+  `ua memory backfill-entities --org <id>` once to index older notes.
+- Worktrees in the code index (task #3285): `fs_index_symbols` on a worktree
+  gives it its own view, and files it has in common with another checkout of
+  the repository are stored once. A path in a worktree is answered from that
+  worktree, and moving the main checkout does not change it. Answers name the
+  `view` they came from. `fs_search_symbols` takes an optional `path`.
+- Code answers say whether the index is behind (task #3285): every tool that
+  reads the code index compares the files its question covers with the disk
+  first and returns `freshness` with `current`, `stale` or `unknown`, counts
+  and paths. It writes nothing; run `fs_index_symbols` when it says `stale`.
+- `[code_index] refresh_secs` (task #3285) refreshes the checkouts that are
+  already indexed in the background, at most 500 parsed files at a time. It is
+  off by default.
+- `fs_change_impact` (task #3284): send a diff, applied or not, or a list of
+  files, and get the declarations it changes, their callers by distance and the
+  tests that reach them. What could not be compared or was left out is said,
+  and an answer never claims that a change is safe. `ua code bench` scores it.
+- `fs_call_graph` (tasks #3283, #3288): who calls a symbol, what it calls, and
+  one call chain between two symbols, from the code index. Each row is `scoped`
+  (one declaration fits) or `syntactic` (only the name matches), test callers
+  are marked, and everything left out is counted. `fs_index_symbols` stores
+  call sites and imports in new tables (`code.v3.calls`) and reads files
+  indexed before this once more.
+- `ua code bench` (task #3288): caller recall and precision, index cost and
+  answer size on a labelled source tree. The fixture's floors gate CI.
+- Early test results on pull requests (task #3270): the `likely-tests` CI job
+  runs the tests a change most likely breaks, picked by
+  `scripts/likely-tests.py`, beside the full shards. The merge gate is
+  unchanged.
+- React Control Center approvals inbox (`/ui/app/approvals`) and detail
+  (`/ui/app/approvals/{id}`) screens with live SSE updates
+  (`agent.approval.`), offline poll fallback, client-asserted caller provenance
+  labelling, separate attestation receipt strip, and second-approval parked
+  state handling (task #3263).
+- `POST /api/action/approval-pass` compat route (`approval_pass_revoke`,
+  verified human only, CSRF-protected, unknown fields refused) and
+  `reusable_passes` on `GET /api/approvals` (task #3263).
+- `ua kg bench` now includes the live `extraction` section (task #3257 Slice S3):
+  ingests synthetic memory notes (organization-visible, private, and
+  non-default organization) and vault notes through `kg_ingest` on a scratch
+  hub, checks hash-gate idempotency on unchanged re-ingest, scores structural
+  entity and episode-cited fact precision and recall against `floor.json`
+  (1.0 / 1.0, above the 0.98 / 0.95 gate), and folds private and
+  cross-organization extraction isolation checks into `leaks`. All six
+  `ua kg bench` sections are now live.
+- `GET /api/platform/provenance-graph` now serves the derived read-only
+  `schema_version: "1.0"` provenance graph over `evidence_report` in a single
+  pass with one ledger chain verification per request (task #3257 Slice S2,
+  zero schema changes and zero new MCP tools): governed through
+  `event_log_query`, org-scoped with `EventReader` visibility, rejecting
+  unknown and cross-mode parameters (`400`), supporting task/project/time-window
+  scope (reporting applied `limit`), `query=by_human` (bounded to 2,000
+  accepted approvals for that resolver via exact historical `resolved_by`
+  lookup in `ua-store`), and `query=by_release` (up to 100 deduplicated sorted
+  task IDs, reporting `omitted_task_count` without naming hidden IDs), with
+  deterministic `canonical_hash` and `scope_hash`.
+- Agent sandbox rows (task #3255): `ua doctor` and `system_doctor` say
+  whether the sandbox of each installed agent harness (Codex, Claude Code) is
+  on, partly on, off or unknown, and which setting says so. The check is
+  read-only, prints no settings contents, and `ua doctor --strict` does not
+  count it. A Codex `requirements.toml` makes its row unknown, and the Claude
+  Code row says when a command can be retried outside the sandbox.
+- `task_update` now accepts an optional `run_usage` object and records it
+  atomically into `cost_events` (`source = "harness_reported"`) in the same
+  write transaction with no schema change, enforcing `cost_record` profile
+  permission, the run fence, and matching budgets (task #3249 item (b)).
+- Added optional `--identity-map <json-path>` to `ua import python-hub` (`IdentityMap`: `label_map`, `register_retired`, `register_agents`) so operators can fold legacy nonconforming agent labels and pre-register retired automation or dormant roster labels before `identity.v1.backfill` runs without modifying `event_log` or storing deployment labels in source (#3241).
+- Implemented C3c Slice 3 bounded single-step `repeat` (`docs/workflow-graph.md` §5b, #3232): added `repeat.over` and `repeat.until` (`max_iterations` in `1..=16`, static total execution cap `256`, cumulative `8 MiB` run output cap, canonical digest normalization, `loop.index`/`loop.item`/`loop.prev` substitution, explicit `idempotency_arg` guard requiring `{{ loop.index }}`), per-iteration approval payload binding (`iteration: k` on repeated steps only), empty `over` `repeat_stop` skip and scope reconstruction, mid-repeat resume, and per-iteration G4 deterministic replay keys (`wf:{run_id}:{step}:{k}`).
+- React Control Center, first page (task #3231): `/ui/app/work` lists tasks as
+  a sortable table or a board, keeps filters and the open task in the URL,
+  shows notes, comments and dependencies, changes status, adds comments and
+  updates live. It is built from `web/`, embedded in the binary, and sits
+  beside the existing pages. Building the hub needs no Node.
+- Implemented C3c Slice 2 workflow skip persistence and conditional steps (`docs/workflow-graph.md` §§4-5, #3230): added `when: { step, is }` (`done | failed | skipped`) validation and digest binding, deterministic fixed-point persistence of `workflow_node_skips` (`need_failed`, `need_skipped`, `condition`) via lease-fenced `ua_store::workflows::record_skip` (`agent.workflow.step_skipped`), `report.skips` (omitted when empty for linear parity), and natural (non-seeded) L41/L42 terminal-failure resume and reconciliation tests.
+- Added `docs/steering-halts.md`: design note for automated steering halt/cancellation rules (`silence_watchdog`, `duplicate_claim_guard`) covering safety boundaries, composite silence signals, deterministic duplicate-claim winner/loser precedence, board-claim griefing immunity, three-phase stop confirmation, circuit breaker, schema/audit contract, and slice plan (#3226).
+- Implemented steering halts Slice 1 (telemetry, schema, and `warn`-only mode with zero cancellations): added `dispatch.v7.output_activity` (`dispatch_runs.last_output_at` stamped alongside lease renewal when child output advances), `organization.v3.steering_halt` (`org_settings_update` opt-in settings defaulting off / `warn`), `steering.v2.actions` + `organization.v1.steering_actions`, `agent.steering.halt` clear evidence export schema, and `warn`-only `silence_watchdog` and `duplicate_claim_guard` detectors (#3226).
+- Implemented C3c + G4 Slice 1 (`docs/workflow-graph.md` §4 & §5c, tasks #3224 and #3208):
+  - Added `crates/ua-store/src/workflows.rs` with the shared additive schema slot `workflows.v4.graph_and_attempts` (`workflow_checkpoints.iteration`, `workflow_node_skips`, `workflow_step_attempts`) and `organization.v1.workflows_v4`, migrating all 11 workflow engine SQL sites out of `ua-tools` and moving workflow ledger events (`agent.workflow.*`) to the run's own organization partition (retiring `workflows/engine.rs` from `sql_guard` and `org_guard::LEGACY_DEFAULT_EVENT_FILES`).
+  - Added `ToolDef::idempotency_arg` and declared `idempotency_key` on `task_add`, `task_update`, `delegate`, and `memory_save`.
+  - Added two-transaction lease-fenced write-ahead attempt logging (`workflow_step_attempts`) for state-changing workflow steps, deterministic `wf:{run_id}:{step_name}:{iteration}` idempotent replay (Case A), fail-closed `step_outcome_unknown` resume blocking (Case B), and terminal-failure precedence checks.
+  - Added `workflow_step_reconcile` (`done` / `failed` / `not_run`, excluded from `STEP_TOOLS`, placed in `REVIEWER_DENIED_TOOLS` and `OPERATOR_ALLOWED_TOOLS` in `profiles.json`) and forwarded `report.code` on `indeterminate` runs in `langgraph.rs`.
+- `message_list`, `coordination_manage(action="message_inbox")`, and `session_packet` (`prior_handoff`) now include `handoff_binding` on a bound handoff message when read by its verified recipient (honoring session restriction, non-sender/non-producer, non-superseded seal, and organization boundaries), omitting the field for all other readers so non-recipients see no difference before and after a seal (#3222).
+- Approvals now record optional, strictly non-authoritative client-asserted
+  caller provenance (`approvals.v7.caller_provenance`, `docs/approvals.md` §3,
+  task #3186 Slice 1) from MCP `clientInfo` (Streamable HTTP, resumed sessions,
+  and stdio), HTTP headers (`X-UA-Client`, `X-UA-Client-Version`,
+  `X-UA-Harness`, or `User-Agent` fallback), CLI, Control Center UI, and Slack,
+  with ingress secret stripping and label normalization, clear evidence-bundle
+  export on `agent.approval.requested` and `agent.approval.consumed`, and
+  `Client-asserted (unverified)` display on `/ui/inbox` and `/ui/approvals/{id}`.
+- **Scoped reusable approval passes (`#3185` Slice 1, red tier):** Added opt-in, default-off (`approval_reusable_passes_enabled = false`) `session`-scoped reusable approval passes (`approvals.v6.reusable_passes`, `organization.v1.tools.approval_passes`, `organization.v4.approval_reusable_passes`). Eligibility requires both compiled tool opt-in (`ToolDef::reusable_pass_allowed`, set on the 7 bounded tools `board_post`, `computation_execute`, `git_worktree_add`, `python_lint_and_format`, `task_add`, `task_comment`, `vault_journal`; never combinable with `always_gated`, `secret_args`, or `gates_in_handler`) and explicit per-organization allow-listing via `org_settings_update(approval_reusable_pass_tools = [...])` (default `[]`). Enforces server-verified session anchors (`cred:` or `mcp:`, never raw `X-UA-Session`), resolved `(org_id, requester_kind, requester_id)`, unconditional refusal of self-grants (including for non-default `org_owner`), live approver/requester/session re-checks on every spend, per-use `agent.approval.consumed` ledgering, immediate revocation via `approval_pass_revoke` and Control Center `/ui/inbox`, and `export_schema.rs` allow-lists for `agent.approval.pass_granted` and `agent.approval.pass_revoked`.
+- Attested computations Slice 1 (`computation.v1` + `organization.v1.computation`, deterministic `SqliteAttester` with zero-LLM 7-step fail-closed verification, salted `result_commitment` with 128-bit OS-CSPRNG `result_salt`, `agent.computation.{executed,verified,failed}` clear-export egress rules with `FieldType::Watermark`, and governed tools `computation_execute`, `computation_verify`, `computation_get`, `computation_list`) (task #3158).
+- Attested computations Slice 2 (green tier): `"computation"` evidence ref kind in `memory_save`, `context_pack` attestation gating (`attested_computations` vs metadata-only `unattested_computations`, `stale_after` staleness flagging, and 128-bit fenced `## Attested Computations` hook rendering), and Control Center `/ui/computations`, `/ui/computations/{id}`, `/ui/computations/{id}/verify`, `/ui/inbox` attestation badges/refusal banners, and `/ui/memory/{id}` computation links (task #3158).
+- Attested computations Slice 3a (red tier): `StoreDefinitionResolver` wiring org-governed `metric_definitions` (published, superseded, and retired pinned versions; drafts refused; `definition_lifecycle` surfaced beside verdicts) into `computation_{execute,verify,get,list}` and `context_pack`, custom `tool_calls` watermark replay, strict exact-key `ReceiptScopeSpec` parser separating `cost_operator` / `own_principal` from `tool_calls` unrestrictedness with dataset cross-checks, TOCTOU-free `metric_scope_on_conn` inside Path B write transactions, and attested `cost_events` execution (`cost_spend_microusd` and custom cost metrics). Also rejects `stale_after_days: 0` during `metric_import` (including `dry_run`) and refuses publishing older drafts even after a newer revision is retired (task #3158, follow-up to #3123).
+- Attested computations Slice 3b (red tier): evidence bundle format `ua.evidence.bundle.v3` (`computations/definitions.json` with closed-enum `unavailable_reason` for older catalog versions, egress-withheld definitions, and non-default org custom definitions in hub bundles, `counts.computation_definitions`, `agent.computation.*` rows in `evidence/rows.jsonl`), offline `verify_computations` (Check 10b) + `BundleVerdict.computations` / `computations_detail` (refusing tampered definitions/verdicts while keeping authentic failed/unattested receipts at exit 0 with `Unverified` + warnings and omitted definitions at exit 0 with `Partial`), identifier egress-shape rejection on `metric_propose` / `metric_import`, and lockstep updates to `ua-verify` (core verifier + handoff corroboration) and `spec/evidence/SPEC.md` while keeping full `v1`/`v2` compatibility. **Compatibility:** verifiers from `v0.1.x` and earlier cannot read `ua.evidence.bundle.v3` bundles (they refuse fail-closed as `invalid_manifest`, exit 1, because `ManifestCounts` uses `deny_unknown_fields` and rejects `counts.computation_definitions` before format dispatch) (task #3158).
+- Evidence bundles name who was assigned a task and who claimed it (task
+  #3155): `agent.delegation.created`, `agent.delegation.claimed` and
+  `agent.task.claimed` export in clear with typed fields only. Task titles,
+  results and reasons stay hash-only stubs. A build of `ua evidence verify`
+  from before this rule refuses a bundle that carries these rows (release
+  0.1.1 already refuses any `ua.evidence.bundle.v3` bundle); `ua-verify`
+  accepts it.
+- Added Slice 1 declarative metric definitions, deterministic SQLite compiler, and read-only `metric_list` / `metric_query` tools (`crates/ua-store/src/metrics.rs`, `crates/ua-tools/src/families/metrics.rs`) covering the 6 first-wave operational metrics (`tasks_by_status`, `done_task_cycle_days`, `tool_call_count`, `tool_call_error_rate`, `delegation_completion_rate`, `approval_queue_pending`) with unconditional org/dataset/`CALL_SCOPE` visibility fences, `as_of`/`since` UTC canonicalization, Monday ISO UTC `time_grain`, deterministic `ORDER BY`/`truncated` grouped limits, `explain` mode, and lossless Apache Ossie `0.1.1` YAML/JSON export (#3123).
+- Added org-governed declarative metric definitions (`metrics.v1`, `organization.v1.metrics`), the `metric_propose`, `metric_import`, `metric_publish`, and `metric_retire` tools (draft-only Ossie `0.1.1` YAML/JSON and OKF stage-2 Markdown import, verified-human `OrgAdmin` publication emitting `agent.computation.definition_published`, immutable historical versions queryable by `semantic_model_version`), and the built-in `cost_spend_microusd` metric in the `ua_hub_cost` semantic model with sticky-API effective billing and `cost_rollup` parity (`#3123` Slice 3).
+- Releases carry the standalone evidence verifier on its own, as
+  `ua-verify-<target>.tar.gz` for the same three platforms as `ua` (task
+  #2999). Each archive holds the binary, a guide (`docs/verify-evidence.md`),
+  the bundle specification and two sample bundles, one valid and one altered.
+  `SHA256SUMS`, its signature and the build provenance cover it. `ua-verify
+  --version` prints the version.
+- User-defined session profiles Slice 1 (`[profile_definitions.<name>]` in `config.toml` with strict registry validation at startup, `ProfileCatalog` + exact capability subset containment replacing `Profile::rank()`, retirement of all 8 hardcoded `Profile::` behavioral sites into declarative constraints/actions, and unified `Registry::visible_to` + `Registry::admit` overlay resolution). An unknown profile name in `[profiles]` or `oauth_profile` now stops the hub from starting instead of silently falling back. A policy `profile_defaults` entry that lowers an agent now also applies to the Control Center and compatibility API access checks, so an agent lowered to `research` can no longer use `POST /api/approvals/request` (task #2743).
+- User-defined session profiles Slice 2: tenant-scoped `org_profiles` and append-only `org_profile_revisions` tables (`profiles.v1`, `organization.v1.profiles`), governed tools (`profile_definition_list`, `profile_definition_get`, `profile_definition_put`, `profile_definition_delete`, `profile_definition_rollback`) with `org_owner` authority, unconditional independent human approval (even when `approval_tools` is empty, `reusable_pass_allowed = false`, self-approval refused), explicit non-default organization ceiling (union of allowed built-ins excluding `coordinator`, `operator`, and `acp-session`, enforced at commit and resolution), explicit `allowed_profiles` management in `org_settings_update` with reference/ceiling guards, clear `agent.profile.revision` evidence export, and live version-keyed per-organization profile catalog resolution across tools, offices, seats, memberships, skill assignments, and policy overlays (task #2743).
+
+### Fixed
+
+- Build MCP MRTR approval links (`mcp_mrtr::approval_url`, task #3386) from the
+  normalized parsed `public_url` rather than the raw string, rejecting inner
+  control characters (tabs/newlines), and avoid cloning `tools/call` arguments
+  when no MRTR `requestState` can be sealed.
+- Added integration test coverage verifying `resources/read` and `prompts/get`
+  reject unexpected `requestState` with `-32602`, added an explicit same-owner
+  org-only isolation assertion in `mcp_mrtr` unit tests, and corrected the
+  cross-org replay test comment in `mcp_mrtr_approvals.rs`.
+- Clear loaded React Control Center query data and the approvals ETag cache
+  app-wide whenever any query or mutation receives HTTP `401` (or an SSE
+  `auth_revoked` event), refetch the session on window focus, and replace the
+  page outlet with a signed-out screen linking to `/login?next=...` while
+  leaving other pages' cached data intact on `403`/`404` (task #3387).
+- The tamper tests for computation receipts look for a 15-digit value, which
+  a random token or digest on the page cannot contain (task #3383).
+- Allow bare filenames in `ua` CLI atomic file writes (`write_atomic_file`,
+  task #3384 part 1) by resolving an empty parent directory to `.` while still
+  rejecting non-file paths such as `.`, `..`, `/`, and empty strings.
+- Document in `docs/mcp.md` that `mcp_handle_keys` stores plaintext HMAC key
+  material in the hub SQLite database (same class as `ui_keys`), so the
+  database file must remain operator-only at rest.
+- Control Center shell polish (task #3374): aligned classic and React
+  navigation (`Computations` in React nav, `OAuth sign-ins` in classic nav),
+  added CSRF-protected `POST /logout` sign-out and consistent signed-out
+  `Sign in` visibility on `/ui/app/approvals`, switched React approval links
+  in the task drawer and OAuth sign-ins page to SPA router links, scoped the
+  Work SSE subscription to `/work`, and fixed a broken markdown line in
+  `docs/ui.md`.
+- Hardened CI `embeddings` and `otel` jobs against warm-cache link failures and
+  silent hangs (tasks #3372, #3366):
+  - Cached `~/.cache/ort.pyke.io` in the `embeddings` job keyed by `ort-sys`'s
+    pinned version and checksum from `Cargo.lock`, invalidated stale
+    `target/*/build/ort-sys` and `target/*/build/ort-sys-*` build-script
+    outputs when the ONNX Runtime library is absent from cache, and asserted
+    library presence after the first build so warm-cache rebuilds cannot fail
+    with missing `libonnxruntime` or silently skip caching.
+  - Switched the `otel` job's test steps to pinned `cargo-nextest` with per-step
+    `timeout-minutes: 15` so `.config/nextest.toml`'s `slow-timeout` names and
+    terminates any hung test with its output instead of hitting the 40-minute
+    job limit.
+- A source file that does not parse no longer makes every code answer `stale`
+  for good (task #3355). `freshness` names it in `unparsed` and
+  `unparsed_paths` instead, and the background refresh does not parse the same
+  contents again.
+- `fs_change_impact` gives `copy` as the reason for a copied file in a diff,
+  not `not_text`. Calls left out by name are counted one by one, also when two
+  are on one line and fit declarations at different steps (task #3350).
+- Exclude retired agents (`agent_lifecycle.state = 'retired'`) from
+  `org_registry_read` and `system_doctor`'s `org_registry` check so retiring an
+  identity clears `active_identity_without_office` without requiring
+  `agent_forget` (task #3348).
+- Workflow pin checker (`scripts/check-workflow-pins.sh`) now parses workflow
+  YAML with PyYAML (`yaml.compose_all`) instead of line-by-line regex matching,
+  catching multiline, flow-style, duplicate, and anchor-merged `uses:` entries
+  on `jobs.<id>.uses` and `jobs.<id>.steps[].uses` while ignoring `uses:` text
+  inside `run:` blocks, comments, and unrelated fields, and failing closed when
+  PyYAML is missing or a workflow fails to parse; added
+  `scripts/check-workflow-pins-selftest.sh` (task #3346).
+- Check typed tool arguments (`check_args`) and `delegate`'s business rules
+  (caller kind, agent labels, priority, callback, deadline, idempotency key,
+  and the Delegation Spec Standard) before parking or consuming a registry
+  approval, so a malformed gated call fails `invalid_argument` immediately
+  instead of wasting a human approval (task #3339).
+- A pull request landed by rebase is linked to its task with the changes of all
+  its commits, not only the last (task #3334). This needs a GitHub token for the
+  organization, and merges recorded earlier are not read again.
+- Warn in `ua doctor` and `system_doctor` when a configured or active registered
+  downstream MCP server's `read_profiles` names a profile that does not exist
+  (validating built-ins, legacy aliases, `[profile_definitions]`, and default-org
+  `org_profiles`).
+- Redact secrets in `routines.notes` and `routines.title` on write in
+  `routine_add`, matching task write-time redaction.
+- Reword the first next step printed after a fresh `ua init` so `ua serve` says
+  to start the hub rather than restart one that is already running.
+- Remove the unused `ua_store::handoff_bindings::bundle_ordinals` helper and
+  reuse `ua_store::graph::DEADLINE_REASON_CODE` in `ua-tools` instead of
+  defining a duplicate constant (task #3324).
+- CLI output (task #3315): a command whose stdout reader goes away
+  (`ua tools --names | head`) exits quietly with status 141 (as a shell
+  reports SIGPIPE, so `set -o pipefail` still sees it) instead of panicking with
+  "failed printing to stdout: Broken pipe". `ua serve`, `ua mcp` and every
+  other command write log lines without ANSI colour when stderr is not a
+  terminal, or when `NO_COLOR` is set. The startup warning about a hub with
+  no tokens now says that a token issued with `ua token issue` works without
+  a restart.
+- First run (task #3314): the README's Quick start installs, puts
+  `~/.local/bin` on `PATH`, runs `ua init` and starts the hub; it says that
+  the install line needs `curl` (and exits 0 without it), that a running hub
+  must be restarted to read new config, that the release binaries include
+  `embeddings`, and which embedding model `ua init` downloads. First run
+  makes a first governed call over `/mcp` (`ua connect claude --check`, or
+  any MCP client with the shown config) and documents approving from the
+  Control Center, over an SSH port forward, or at a terminal with
+  `ua call approval_resolve`. The next steps `ua init` prints are the
+  README's First run, in its order, with the same agent label (`builder-1`),
+  and a test keeps them in step. The README's "Not yet ported" list no
+  longer names tenancy and the usage ledger, which are in.
+- `POST /api/inbox/session` records the harness as the session kind for ids
+  the `hub-inbox` hook sends as `<harness>:<id>` (`codex`, `devin`, `cursor`,
+  `agy`, `hermes`) instead of `claude_code` for every session; bare ids keep
+  `claude_code` (task #3308).
+- `docs/stack.md` matches the code again: schema parts are about 400 lines,
+  `UA_LOG_FORMAT=json` writes JSON logs, agent, node, user and organization
+  ids are v7 UUIDs, ed25519-dalek is a dependency, and the React app in
+  `web/` is listed. `docs/self-host.md` names the current builder image
+  (task #3307).
+- `fs_reference_candidates` reads its rows, counts, index status and file records in one read snapshot, so an index run that commits during the request can no longer return reference rows together with `absence: "declared_without_references"`, or a `total` below the number of rows. `absence` is also null whenever a returned row is a reference. (#3296)
+- `fs_reference_candidates` and `fs_call_graph` check for changed files by size first and hash a file only when its size still matches the index record. (#3296)
+- The code index no longer counts a use of a name on its own declaring line as part of the definition: one-line recursion now gives a `reference` row. The extractor version moves to 2, so the next `fs_index_symbols` run re-reads every file. Until that run, `fs_call_graph` counts every indexed file under `files_without_calls` and answers `degraded`. (#3296)
+- `fs_call_graph` counts the calls it does not follow past the first step
+  because only their name matches, as `omitted.name_only_past_first_step`
+  (task #3284). They were left out without being counted.
+- The anomaly check's memory reading uses `bool::then_some`, which the clippy
+  in Rust 1.101 asks for; results are unchanged (task #3273).
+- `ua doctor`'s `tailscale_exposure` check now inspects `Self.CapMap` from
+  `tailscale status --json` when `OperatorUser` matches the hub user: it stops
+  warning on the operator setting alone when the tailnet policy does not grant
+  the `funnel` node attribute to the machine, while failing closed (warning) if
+  `funnel` is granted or `tailscale status --json` cannot be read, and
+  continuing to report any tailnet-only serve entries targeting the hub port
+  (task #3269).
+- Retired `/api/session-capture` route (task #3261): `POST /api/session-capture`
+  now returns `404` (`route_not_ported`) pointing callers to
+  `POST /api/tools/memory_save` instead of falling through to the UI CSRF gate
+  with `403`, restoring the `memory_save` fallback in session-capture hooks.
+- Skill registry profile assignments now resolve and validate the target
+  profile inside the write transaction (`profile_target_on_conn`), closing
+  the TOCTOU race where a profile deleted before commit could leave a
+  dangling `skill_assignments` row (task #3259).
+- Updated `profile_definition_delete`'s tool description to accurately state
+  that deleting an override of a built-in or default-org `config.toml`
+  profile removes the override and reverts to the underlying definition
+  (task #3259).
+- `ua evidence verify` now reports `invalid_computation_definitions` (matching
+  `spec/evidence/SPEC.md` and `ua-verify`) when `computations/definitions.json`
+  contains malformed JSON, and refuses non-null `published_by_pair` on
+  `withheld_by_egress` and `version_not_in_catalog` definition entries
+  (task #3259).
+- `GET /api/platform/provenance-graph?query=by_human` now applies `since` and
+  `until` to the resolver approval lookup via
+  `COALESCE(resolved_at, updated_at, created_at)` before applying the 2,000-row
+  cap (so newer out-of-window approvals no longer crowd out older windows),
+  accepts positive integer `task_id` / `parent_task_id` values stored as numeric
+  strings in approval payloads to match `evidence_report`, and documents both
+  windows in `docs/sdk.md`.
+- Exempted hub-reserved system senders (`pr-watch` and `hub-*`, matching `messaging.rs`) on `message_index.sender` in `ua org identity-preflight`, while keeping all other principal reference columns strict (#3241).
+- Added a regression test pinning that `queue_close_merged` leaves a task with an unresolved dispatch run open (`blocked`) and notifies with the unresolved-run refusal until cancellation is confirmed (task #3229).
+- Guarded raw `json_each(tags)` predicates across `ua-memory` (`note.rs`, `maintenance.rs`) and `ua-store` (`memory_lexical.rs`, `memory_conflicts.rs`) with `MEMORY_NOT_DELETED_M`/`MEMORY_NOT_DELETED_S`/`MEMORY_NOT_INDEX_M` and `json_valid(..., 3)` so one malformed `memory.tags` row cannot fail listing, search, maintenance, backfill, or contradiction queries (#3228).
+- Corrected `scripts/changelog-compile.sh`'s header comment to cite `docs/operations.md` section 10 instead of section 9 (#3228).
+- `handoff_receipt_grant` now refuses with `handoff_task_deleted` if the released task itself no longer exists in the organization, and emits `ordinal_warning` when an older task in the organization was deleted after release (covering both root and cascaded subtree deletions) or a post-release `org` checkpoint snapshot recorded a different task ordinal, so operators know to export a fresh evidence bundle before granting while offline `ua-verify` continues to fail closed (`#3223`).
+- One active-organization check for every tenant write
+  (`ua_store::org::require_active_org`, task #2790): a suspension that commits
+  while a call is already running now stops that call's write
+  (`organization_suspended`). Before, eleven families' in-transaction checks
+  only looked for the organization's row, so `task_add`, `plan_create`,
+  `routine_add`, `batch_notify`, `graph_canvas_write`, `evidence_append` and
+  others could still write into an organization suspended mid-call.
+- The routines, notify, graph canvas and workflow families refuse an unknown
+  organization with `unknown_organization` (`denied`), like the others, instead
+  of `invalid_argument`. The registry refuses it first, so tool callers see no
+  change (task #2790).
+- An upgrade stopped between a table rebuild's commit and its record no longer
+  opens in the older build (task #2790). The schema parts that commit their own
+  work were recorded only afterwards, so for that moment the older
+  build took the rebuilt database for its own, and its writes to the rebuilt
+  tables failed. Such a part is now recorded as started before it runs: the
+  older build refuses the database, and starting the newer one finishes the
+  upgrade. A part that fails and changed nothing still leaves the database to
+  the older build.
+- `ua import` run again after it stopped at that same point gives agents and
+  nodes added to the source since then their ids and name history (task #2790).
+  They were copied without either.
+- Custom session profiles in lean (`--no-default-features`) builds now accept and ignore valid `allow_actions` entries for compiled-out managers admitted by the profile (such as `mcp_gateway`), while continuing to fail closed on unknown action names, denied managers, or managers absent from the profile, and preventing compiled-out managers from entering `manager_actions` via `extends + allow_tools` (task #2743).
+
+### Changed
+
+- `fs_search_symbols` takes several words (task #3379): `agent identity` finds
+  `agent_identity`, and `verify agent identity token principal` ranks the
+  declarations that hold at least half of the words in their name, qualified
+  name, signature or docstring. These rows follow the substring matches, and
+  `words` says what was searched and how many rows it added. A query without a
+  space answers as before. `ua code bench` scores it as `search_recall`.
+- Release builds compile the workspace crates with one codegen unit (task
+  #3371), which makes the `ua` binary smaller. The binary had reached its
+  115 MB size budget.
+- Unified offline evidence bundle verification onto `crates/ua-verify`
+  (task #3370, Slice S1 of #3318): moved the 8 open-schema extended checks
+  (`policy_revisions`, `policy_citation`, `receipt_covers`, `artifact_trace`,
+  `evidence_rows`, `hub_cross_check`, `org_pinned_checkpoint`, and Check 10b
+  `computations`) into `ua-verify` behind `ConformanceProfile::{Core, Extended}`
+  and a zero-dependency `EgressPolicy` trait. Both `ua-verify` and
+  `BundleVerdict` JSON now report a `not_checked` array listing the four
+  inherent offline limits (`hub_ledger_live_comparison`,
+  `omission_after_checkpoint`, `wall_clock_time`, and `sql_reexecution`) plus
+  any unconfigured optional checks (`egress_allow_list` in `ua-verify --extended`,
+  and the extended checks in core mode). Replaced the duplicated
+  `ua-store/src/evidence_bundle/verify.rs` and deleted
+  `ua-store/src/evidence_bundle/anchor.rs` with a thin `StoreEgressPolicy`
+  adapter delegating `ua evidence verify --bundle`, `ua evidence sign --bundle`,
+  and compliance pack evaluation to `ua-verify` while preserving `v1`–`v3`
+  verification behavior and `ua-verify`'s zero-workspace-dependency isolation
+  (`spec/evidence/SPEC.md` §11 and `tests/boundary.rs`). In core mode, a pinned
+  hub head is now still checked even when the bundle format is unknown
+  (reporting a refusal with exit `1` instead of exit `2`).
+- `fs_call_graph` and `fs_change_impact` read up to 50 files edited, added or
+  removed since the last index refresh, so a new caller shows in the next
+  answer without `fs_index_symbols` (task #3361). `freshness` counts them in
+  `read_now`. With more edits the answer still says `stale`. Nothing is
+  written.
+- CI workflows (task #3327): every Rust build cache is saved only from main;
+  pull requests restore main's cache and no longer write their own, which
+  were evicting main's under the 10 GB Actions cache cap. Every job has a
+  `timeout-minutes`. The `sdk`, `sdk-live` and `web` workflows cancel only a
+  pull request's superseded run, never a run on main. Tool downloads retry
+  (`curl --retry 5 --retry-all-errors`) and so do crate downloads
+  (`CARGO_NET_RETRY=10`). The workspace shards run nextest's new `ci` profile
+  (`.config/nextest.toml`): a failed test is retried twice, a pass on a retry
+  is reported as flaky instead of failing the shard, two known flaky tests get
+  four retries, and each shard uploads its JUnit reports (kept 7 days). The
+  shards are split with `--partition hash:K/4` instead of the deprecated
+  `count:`, so a test stays on its shard as tests are added;
+  `check-shard-coverage` still proves the split is exact. `binaries.yml`
+  builds release binaries without a build cache, and the manual mixed-workload
+  benchmark never saves one when it builds a baseline commit.
+- Releases (task #3331): the `publish-npm` job runs only when the repository
+  variable `NPM_PUBLISH` is `true`, so a publish run without it is green and
+  leaves the SDK unpublished. `docs/operations.md` ("Releasing") says how to
+  turn it on, with npm trusted publishing (OIDC) as the intended credential.
+- Shared dependencies (rmcp, still pinned to `=3.11.0`, serde-saphyr, base64,
+  reqwest, rustls, url, regex, globset, tokio-util, axum, libc) are declared
+  once in the workspace `Cargo.toml`; crates keep their own features and the
+  resolved versions are unchanged (task #3307).
+- The Docker builder image is pinned to `rust:1.100.1-trixie`, the exact
+  release CI uses, and the Cloud Build image moves to the same release.
+  `scripts/check-rust-version.py` now compares the full X.Y.Z of container
+  images, so a floating `rust:X.Y` tag fails the check (task #3307).
+- Documented in `docs/sdk.md` that keeping the `event_log_query` gate on
+  `GET /api/platform/provenance-graph` (exposing evidence-derived task titles,
+  approvals with `reason`, PR URLs/commits, and `device` from
+  `tasks.source_host` to `research` and `operator` while refusing `public` and
+  remote profiles) is intentional legacy-hub parity, and pinned those fields in
+  the profile-matrix API test (task #3297 item 1).
+- The code index reads every file once more after this upgrade
+  (`code.v6.contracts`, extractor version 3). Until then answers say
+  `older_extractor`; run `fs_index_symbols` once per workspace.
+- The schema part `graph.v5.code_symbols` rebuilds the two graph tables once at
+  the first start, keeping every row (task #3286). Take a backup first.
+- The first `fs_index_symbols` after upgrading from a build without the code
+  graph is slow once, because every file is read again (task #3283).
+- The schema part `code.v4.views` replaces the code index tables and starts
+  them empty (task #3285). Run `fs_index_symbols` once per workspace after
+  upgrading; until then the code tools answer `nothing_indexed` and say so.
+- `fs_reference_candidates` answers now say how sure they are (#3277, ua-rust#561): `total` (the count before the 100-row limit) and `truncated`, `index` (`files_indexed`, `files_with_truncated_refs`, `files_without_records`, `latest_indexed_at`), `changed_files` (result files edited or removed since indexing), `degraded` with `degraded_reasons` (`nothing_indexed`, `references_truncated`, `files_without_records`, `files_changed`), an `evidence` tier on every row (`syntactic`), and `absence` (`nothing_indexed`, `name_not_indexed`, `declared_without_references`) when no reference was found. An empty answer is never presented as proof that a symbol is unused.
+- CI and release builds use Rust 1.100.1 instead of the newest stable, so a new
+  Rust release no longer changes lints or the release compiler until a pull
+  request raises the version. `scripts/check-rust-version.py` keeps the
+  workflows and the container images on the same release (task #3274).
+- Replaced the classic server-rendered `/ui/inbox` and `/ui/approvals/{id}`
+  handlers and templates with `302 Found` redirects to `/ui/app/approvals` and
+  `/ui/app/approvals/{id}`, preserving query strings for notification deep
+  links and switching navigation links to `/ui/app/approvals` (task #3263).
+- **Task dependency creator display names (#3260):** `dependency_add`, `dependency_list`, and the Control Center task detail page (`/ui/tasks/{id}`) now resolve non-default organization dependency `created_by` immutable principal IDs (`agent`, `node`, and `person` -> `principal_names.kind = 'user'`) to their human-readable display names within the edge's organization (current name after rename, last held name when forgotten or removed), preserve migrated `legacy_created_by` labels verbatim, and fall back safely to the raw principal ID when no `principal_names` interval exists.
+- CI test shards report every failure in one run (task #3254): `check-shard`
+  no longer stops at the first failing test, and it still lists, uploads and
+  runs the `--no-default-features` tests when the default tests fail. A
+  failing test still fails the shard and the `check-shards` gate.
+- `ua doctor` and `system_doctor` name keys in `policy.yaml` that are not
+  settings, such as a misspelled `action` or a rule that lost its indentation.
+  They were ignored without a word. Which calls are allowed or refused does not
+  change (task #3251).
+- Added an org-scoped SQLite index on `handoff_bindings (org_id, message_id)`
+  (`handoff.bindings.v3.message_index`, task #3243) so
+  `valid_binding_for_message` uses an index lookup rather than scanning the
+  table.
+- Graduated workflow crash/lease-expiry safety gap G4 out of `docs/dispatch-leases.md` §11 into §10 invariants L40–L43 and updated `docs/workflow-graph.md` for C3c/C3d completion (task #3233).
+- The README quick start installs the released `ua` binary with `install.sh`
+  and keeps building from source as the alternative (task #3227).
+- Dropped the stale unregistered `review_and_notify` entry from `STEP_TOOLS` in `crates/ua-tools/src/families/workflows/engine.rs`.
+- A pull request merged on GitHub now links to its sealed handoff
+  (`docs/artifact-handoff.md`, task #3221). The one task its pull-request link
+  resolves on the project's merge branch is written to the new exportable
+  `agent.github.pr_merged` row whether or not a handoff links; its cited
+  binding is frozen with `merge_evidence` `"forge"` in the additive
+  `handoff.bindings.v2` column; `ua.handoff.v2` statements carry
+  `merge_evidence` and `ua-verify` checks a `forge` receipt only against a
+  clear `agent.github.pr_merged` row (and a v1 or `"git"` receipt only
+  against `agent.git.merged`), with a forge `trust_limit` that says the hub
+  relied on GitHub's report. An unlinked release warns on that pull request's
+  own merge notice, matched by repository and pull-request number, with the
+  constant `UNLINKED_WARNING` text.
+- Named the structured filter predicate field `operand` in `docs/metrics.md` (`metric_query` `filters`) so `approval_contract.rs`'s secret-name check stays strict without special-casing read-only filters (#3123).
+- Cut over `metrics_snapshot`, `perf_summary` totals, `delegation_stats` completion rates, `check_anomalies` tool error rate, `mcp_health_telemetry`, and Control Center `/ui/inbox` pending summary chip to source counts and rates from the built-in metric registry (`#3123` Slice 2).
+- Agent rows are keyed by the agent's id, and `agent_lifecycle` and
+  `session_profiles` by the name inside its organization
+  (`identity.v2.agents.rebuild`, slice I8a of `docs/identity-migration.md`,
+  task #2790). The upgrade rebuilds the three tables in one transaction and
+  keeps every row. It has no down-migration: an earlier build refuses the
+  upgraded database, so take a backup first. Agent labels stay one hub-wide
+  namespace, and `ua import` refuses a label another organization holds in the
+  target.
+- Node rows are keyed by the node's id, and `node_claim_ops` and
+  `node_acceptance` by the name inside its organization
+  (`identity.v2.nodes.rebuild`, slice I8b of `docs/identity-migration.md`,
+  task #2790). The upgrade rebuilds the three tables in one transaction and
+  keeps every row. It has no down-migration: an earlier build refuses the
+  upgraded database, so take a backup first. Node names stay one hub-wide
+  namespace, and `ua import` refuses a node whose name another organization
+  holds in the target.
+- All-organization graph cutover for task dependencies and goal links (task
+  #2717): `tasks.v4.depends_on_graph_all_orgs` and
+  `goals.v4.serves_goal_graph_all_orgs` migrate remaining non-default
+  organization rows from `task_dependencies` and `task_goal_links` into
+  `graph_edges` (`depends_on`, `serves_goal`), freeze both legacy tables
+  across all organizations, and surface migration summaries in
+  `system_doctor` for default-organization readers. Non-default organization
+  dependency and goal-link writes and retractions now use `ua-graph` and
+  require an active verified immutable principal id (`AgentId`, `NodeId`, or
+  active member `UserId`, refusing label-only or deactivated callers with
+  `principal_id_required`). Non-default organizations now also enforce the
+  graph limits (`graph_max_live_edges_per_node` default 5,000,
+  `graph_max_nodes_per_org`, `graph_max_edges_per_org`, and write-time
+  cycle-check bounds returning `cycle_check_bound_exceeded`). For newly
+  created non-default organization dependencies, `created_by` in
+  `dependency_add`, `dependency_list`, and the task detail page records the
+  creator's immutable principal id (migrated legacy rows keep their recorded
+  label).
+
+### Behaviour changes
+
+- `/mcp` now refuses the `X-UA-Session` header with HTTP `400` (`-32602`) on
+  MCP `2026-07-28` requests even when `mcp_stateless_handles_enabled` is
+  `false` (this takes effect immediately because `mcp_protocol_2026_enabled`
+  defaults to `true`; task #3368).
+- A policy file with a key that is not a setting (a misspelled `action`, or a
+  rule that lost its indentation) now fails the load instead of being ignored
+  with a warning (task #3307). The error names each key by position, never
+  its value; as with any invalid file, governed calls are refused with
+  `policy_unavailable` until it is fixed, `ua doctor` fails the `policy_file`
+  check and `system_doctor` reports `MISCONFIGURED`.
+- `fs_repo_map` no longer builds the index. It is now marked read-only, so
+  members with a read-only role may call it, and on an empty index it answers
+  `nothing_indexed` (task #3285).
+- In a workspace that holds several repositories, qualified names of Python and
+  JavaScript symbols no longer start with the repository's directory
+  (task #3285).
+- `files_without_records` is gone from `fs_index_status` and
+  `fs_reference_candidates` (task #3285). A page cursor is refused only when
+  the view that answers has changed.
+- `profile_definition_list` and `profile_definition_get` are now denied for
+  `developer`, `lead`, and `reviewer` profiles (`coordinator` and `operator`
+  retain definition read access; all profiles retain `profile_status`) (task
+  #3259).
+- `profile_activate` (`sessions::bind`) and session profile resolution now
+  enforce `orgs.allowed_profiles` uniformly (including default-organization
+  `config.toml` custom profiles) inside the write transaction alongside an
+  `_on_conn` catalog re-check, failing closed (`profile_not_allowed`) with no
+  silent fallback to `developer` for existing disallowed `session_profiles`
+  rows (task #3259).
+
+### Security
+
+- Hardened `ua.evidence.bundle.v4` Merkle pin verification across `ua-verify`
+  and `ua evidence verify --bundle` (task #3411): when multiple prior Merkle
+  heads are supplied via `--trust-file` (`pinned_merkle_heads`) and/or CLI
+  `--pinned-merkle-size` / `--pinned-merkle-root`, the verifier now verifies
+  every fitting pin (`pinned.tree_size <= tree_size`) against the exported
+  leaves rather than checking only the largest pin, while still rejecting
+  conflicting roots at any size and refusing any pin larger than the bundle
+  with `shortened_merkle_tree`. Updated `spec/evidence/SPEC.md` §14.4 and
+  `docs/evidence-export.md`.
+- Owner-only evidence bundle and export modes (task #3323): `ua evidence
+  export` (and `export_bundle` / `export_bundle_anchored`) now creates the
+  bundle directory, missing parent directories, and all bundle subdirectories
+  with mode `0700`, tightens a pre-existing empty output directory to `0700`
+  (refusing symlinks), and creates every bundle file directly with mode `0600`
+  via `ua_store::private_fs` instead of the process umask. Offline
+  `ua evidence sign` / `checkpoint` atomic writes and workspace file exports
+  (`export_tasks`, `export_memory`, `export_journal`,
+  `export_migration_manifest`, `export_data`) likewise create new parent /
+  `exports/` directories `0700` and files `0600`.
+- Owner-only hub home and database (task #3313): a hub home is created
+  `0700` and a new database `0600` with explicit modes, whatever the umask,
+  by whichever command creates it first (`ua serve`, `ua init`, `ua call`,
+  ...); SQLite gives the `-wal` and `-shm` files the database's mode, and
+  missing parent directories are created `0700` too. `ua init` and
+  `ua serve` remove group and other access from an existing home, config
+  (inside the home) and database files that an older build left wider
+  (`0755` home, `0644` database), and print or log each change; a path they
+  cannot change is reported, never fatal. A home that is the account's own
+  home directory is left alone.
+- Passkey dependencies move to `webauthn-rs` 0.6.3 and `crypto-glue` 0.2.3, which use the fixed `rsa` 0.10.0 release. The `cargo-deny` exception for RUSTSEC-2023-0071 is removed (task #3265).
+
+## [0.1.1] - 2026-12-24
+
+A patch release: 0.1.0 plus the fixes below. The other work on `main` since
+0.1.0 is not in it.
+
+### Fixed
+
+- `ua init --with-policy` wrote its starter rule without YAML indentation, so
+  the rule matched every tool and the hub refused every call with "requires a
+  valid episode_id" (task #3246). **If you ran it with v0.1.0**, indent the
+  lines under `rules:` in `policy.yaml` as in `docs/policy.md`, then restart
+  the hub.
+- Opening the hub's bare address in a browser now goes to `/ui` instead of
+  answering 401 (task #3245).
+- `ua backup`, `ua restore` and `ua doctor` accept the two tables Litestream
+  adds to a replicated database (task #3244).
+
 ## [0.1.0] - 2026-12-22
 
 The first release. The project is alpha: tools, schemas and configuration can
@@ -3871,5 +4744,7 @@ at this version, newest task first.
 - Deleted elements in a planning canvas are not parsed as live shapes, and
   canvas history is bounded by `graph_canvas_history_max_bytes` per board.
 
-[Unreleased]: https://github.com/anonb3ll/ua-rust/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/anonb3ll/ua-rust/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/anonb3ll/ua-rust/compare/v0.1.1...v0.2.0
+[0.1.1]: https://github.com/anonb3ll/ua-rust/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/anonb3ll/ua-rust/releases/tag/v0.1.0
