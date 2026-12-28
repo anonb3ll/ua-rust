@@ -19,8 +19,8 @@ use serde_json::Value;
 use ua_core::UaResult;
 use ua_verify::model::{Class, Event};
 use ua_verify::{
-    EgressPolicy, EgressRefusal, PinnedHub, PinnedOrg, Trust, TrustKey, Verdict, VerifyOptions,
-    load_verified_hub_cross_check as uv_load_hub_cross_check,
+    EgressPolicy, EgressRefusal, PinnedHub, PinnedMerkleHead, PinnedOrg, Trust, TrustKey, Verdict,
+    VerifyOptions, load_verified_hub_cross_check as uv_load_hub_cross_check,
     verify_bundle_with_options as uv_verify_bundle_with_options,
 };
 
@@ -83,6 +83,8 @@ pub struct BundleVerifyTrust {
     /// Pinned git anchor keys (S6), OpenSSH `ssh-ed25519 AAAA...` lines
     /// (`--git-anchor-key`, or `git_anchor_keys` in `--trust-file`).
     pub git_anchor_keys: Vec<String>,
+    /// Optional verifier-pinned prior RFC 6962 Merkle tree head (`v4` bundles).
+    pub pinned_merkle: Option<PinnedMerkleHead>,
 }
 
 impl BundleVerifyTrust {
@@ -268,6 +270,7 @@ fn trust_to_uv(trust: &BundleVerifyTrust) -> Trust {
             .as_ref()
             .map(|cc| ua_verify::HubCrossCheck { events: cc.events.iter().map(event_to_uv).collect() }),
         git_anchor_keys: trust.git_anchor_keys.clone(),
+        pinned_merkle: trust.pinned_merkle.clone(),
     }
 }
 

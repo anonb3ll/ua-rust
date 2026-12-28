@@ -843,7 +843,17 @@ wrapping an in-toto Statement v1.
 - `manifest.format` is `"ua.evidence.bundle.v4"`.
 - `manifest.canonicalization` is REQUIRED and MUST be `"rfc8785-jcs"`
   (forbidden in `v1`–`v3`, refused with `invalid_manifest`).
-- `manifest.merkle` is OPTIONAL in `v4` (forbidden in `v1`–`v3`).
+- `manifest.merkle` is OPTIONAL in `v4` (forbidden in `v1`–`v3`, refused with
+  `invalid_manifest`). When present, `manifest.files` MUST list
+  `ledger/merkle.json` (`missing_required_file`, exit `1`); conversely,
+  `ledger/merkle.json` MUST NOT appear in `manifest.files` unless
+  `manifest.merkle` is present (`unexpected_bundle_file`, exit `1`).
+- Every digest value in `manifest.files` MUST be strictly 64 lowercase ASCII
+  hex characters (`[0-9a-f]{64}` — no whitespace padding, no trimming, no
+  uppercase hex). Non-conforming `manifest.files` digests are refused by both
+  the verifier and the offline signer (`invalid_file_digest`, exit `1`).
+  Formats `v1`–`v3` keep their §3.4 trimmed, case-insensitive comparison
+  unchanged.
 - `manifest.counts.computation_definitions` and `computations/definitions.json`
   are REQUIRED, following the `v3` rules.
 - `attestation.dsse.json` MUST NOT appear in `manifest.files`
@@ -882,9 +892,66 @@ wrapping an in-toto Statement v1.
 - Detached handoff corroboration (`HANDOFF.md`) accepts `v2`, `v3`, and `v4`
   `org` bundles.
 
-### 14.4 v4 test vectors
+### 14.4 Optional RFC 6962 Merkle checkpoint (`ledger/merkle.json`, `ua.evidence.merkle.v1`)
+
+A `v4` bundle MAY include an opt-in RFC 6962 SHA-256 Merkle tree checkpoint
+at `ledger/merkle.json` (emitted with `--merkle` / `merkle: true` on `v4`;
+refused on `v1`–`v3` with `merkle_requires_v4`):
+
+- **Leaf preimage:** Each leaf `d(i)` is the exact canonical RFC 8785 JCS row
+  bytes of line `i` in `ledger/events.jsonl` (without trailing `\n`),
+  including redacted stubs in their exact exported JCS form while
+  `entry_hash` continues to preserve the §1.3 ledger hash form.
+- **Hashing:** Domain-separated RFC 6962 §2.1 SHA-256 (`MTH({}) = SHA-256("")`,
+  `leaf_hash(d) = SHA-256(0x00 || d)`, `node_hash(l, r) = SHA-256(0x01 || l || r)`).
+- **Schema (`ua.evidence.merkle.v1`):** `format` (`"ua.evidence.merkle.v1"`),
+  `algorithm` (`"rfc6962-sha256"`), `leaf_canonicalization` (`"rfc8785-jcs"`),
+  `tree_size` (integer in JCS safe range), `root_hash` (64 lowercase hex),
+  optional `epoch_id`, optional `inclusion_proofs` (`[{leaf_index, leaf_hash,
+  proof_hashes, seq?, ulid?}]`), and optional `consistency_proof`
+  (`{first_tree_size, first_root_hash, proof_hashes}`). Unknown fields are
+  refused (`invalid_merkle_file`, exit `1`).
+- **Verification & refusal codes (all exit `1`):**
+  1. Malformed JSON / unknown field: `invalid_merkle_file`.
+  2. Recomputed `MTH` or `tree_size` disagrees with `ledger/events.jsonl`:
+     `merkle_root_mismatch`.
+  3. Any `inclusion_proofs` entry fails RFC 6962 §2.1.1 verification or
+     disagrees with the leaf's hash, `seq`, or `ulid`:
+     `merkle_inclusion_invalid`.
+  4. Present `consistency_proof` fails RFC 6962 §2.1.2 verification:
+     `merkle_consistency_invalid` (or `shortened_merkle_tree` if
+     `tree_size < first_tree_size`).
+  5. `manifest.merkle` disagrees with `ledger/merkle.json` (`file`,
+     `algorithm`, `leaf_canonicalization`, `tree_size`, `root_hash`,
+     `epoch_id`), or `ledger/merkle.json` carries unsupported metadata:
+     `merkle_metadata_mismatch`.
+  6. Out-of-band verifier-pinned prior Merkle head (`pinned_merkle_heads` in
+     trust file or `--pinned-merkle-size` / `--pinned-merkle-root`):
+     `shortened_merkle_tree` when `tree_size < pinned.tree_size`, or
+     `pinned_merkle_mismatch` when the root (for `tree_size == pinned.tree_size`)
+     or the recomputed RFC 6962 prefix root `MTH(D[0..pinned.tree_size])` (for
+     `0 < pinned.tree_size < tree_size`) disagrees with `pinned.root_hash`, or
+     when a `v4` bundle omits `ledger/merkle.json` while a Merkle head is
+     pinned. Because the verifier holds every exported leaf in
+     `ledger/events.jsonl`, verifying `MTH(D[0..pinned.tree_size]) ==
+     pinned.root_hash` proves append-only consistency against an older pin even
+     when `ledger/merkle.json` carries no embedded `consistency_proof` (while
+     any embedded `consistency_proof` is still validated per item 4). If a
+     Merkle pin is supplied when verifying a `v1`–`v3` bundle (which has no
+     `ledger/merkle.json`), the verifier keeps `"merkle_consistency"` in
+     `verdict.not_checked` and emits a warning instead of silently ignoring
+     the pin.
+- **Honest `not_checked`:** `"merkle_consistency"` is removed from
+  `verdict.not_checked` ONLY when a verifier-pinned prior Merkle head was
+  supplied and verified on a `v4` bundle. Without a pin, `"merkle_consistency"`
+  stays in `not_checked` even if `ledger/merkle.json` includes a self-reported
+  `consistency_proof`. `"external_transparency_log"` and `"rfc3161_timestamp"`
+  remain in `not_checked`.
+
+### 14.5 v4 test vectors
 
 [`vectors/v4/`](vectors/v4/) holds pinned JCS, PAE, and SPKI PEM primitive
-vectors (`primitives.json`) plus deterministic `v4` bundle vectors
-(`bundles/` and `expected.json`) signed with the published `k-fixture-1`
-test seed (`0x42 * 32`).
+vectors (`primitives.json`), pinned RFC 6962 Merkle primitive vectors
+(`merkle.json`), Merkle trust pins (`trust/`), plus deterministic `v4` bundle
+vectors (`bundles/` and `expected.json`) signed with the published
+`k-fixture-1` test seed (`0x42 * 32`).

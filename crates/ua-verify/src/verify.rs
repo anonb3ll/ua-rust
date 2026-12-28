@@ -28,9 +28,9 @@ use crate::canonical::{
     same_instant, sha256_hex,
 };
 use crate::dsse::{
-    DEFAULT_UA_V4_PREDICATE_TYPE, DsseAuthorship, V4AuthorshipFile, parse_and_verify_in_toto_statement,
-    v4_authorship_file, verify_dsse_envelope, verify_predicate_matches_bundle,
-    verify_statement_binds_manifest,
+    DEFAULT_UA_V4_PREDICATE_TYPE, DsseAuthorship, V4AuthorshipFile, is_strict_lower_sha256_hex,
+    parse_and_verify_in_toto_statement, v4_authorship_file, verify_dsse_envelope,
+    verify_predicate_matches_bundle, verify_statement_binds_manifest,
 };
 use crate::extended::{
     DeferredFinding, PolicyTimeline, bundle_complete_from_genesis, config_policy_events,
@@ -39,6 +39,7 @@ use crate::extended::{
     verify_receipts_and_cross_links_extended,
 };
 use crate::jcs::{BundleJcsFailure, verify_v4_bundle_file_jcs};
+use crate::merkle::{MerkleError, verify_merkle_file_against_leaf_bytes};
 use crate::model::*;
 
 /// Largest single file read.
@@ -207,6 +208,8 @@ pub struct TrustFile {
     pub signed_checkpoints: Vec<PinnedCheckpoint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub git_anchor_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_merkle_heads: Vec<PinnedMerkleHead>,
 }
 
 /// A pinned `hub` head: the highest pinned `seq`.
@@ -247,11 +250,14 @@ pub struct Trust {
     pub hub_cross_check: Option<HubCrossCheck>,
     /// OpenSSH `ssh-ed25519 AAAA...` lines.
     pub git_anchor_keys: Vec<String>,
+    /// Optional out-of-band pinned prior RFC 6962 Merkle tree head (`v4` bundles).
+    pub pinned_merkle: Option<PinnedMerkleHead>,
 }
 
 impl Trust {
-    /// Trust from a trust file. Two pins at one `seq` with different hashes
-    /// cannot both be true, so they are an error (exit 2).
+    /// Trust from a trust file. Two pins at one `seq` (or one Merkle
+    /// `tree_size`) with different hashes cannot both be true, so they are an
+    /// error (exit 2).
     pub fn from_file(tf: TrustFile) -> Result<Self, String> {
         let mut pins: BTreeMap<i64, String> = BTreeMap::new();
         for p in &tf.signed_checkpoints {
@@ -265,6 +271,7 @@ impl Trust {
                 }
             }
         }
+        let pinned_merkle = crate::merkle::resolve_pinned_merkle_heads(&tf.pinned_merkle_heads)?;
         Ok(Self {
             anchor: None,
             keys: tf.keys,
@@ -273,6 +280,7 @@ impl Trust {
             pinned_org: None,
             hub_cross_check: None,
             git_anchor_keys: tf.git_anchor_keys,
+            pinned_merkle,
         })
     }
 
@@ -406,6 +414,8 @@ pub fn compute_not_checked_for_format(
     }
     if format == Some(BUNDLE_FORMAT_V4) {
         out.extend(V4_OPTIONAL_NOT_CHECKED.iter().map(|s| (*s).to_string()));
+    } else if trust.pinned_merkle.is_some() {
+        out.push("merkle_consistency".into());
     }
     out.extend(INHERENT_NOT_CHECKED.iter().map(|s| (*s).to_string()));
     out
@@ -602,6 +612,7 @@ pub fn load_verified_hub_cross_check(
         pinned_org: None,
         hub_cross_check: None,
         git_anchor_keys: trust.git_anchor_keys.clone(),
+        pinned_merkle: None,
     };
     let (verdict, bundle) = checked_bundle_with_options(hub_bundle_dir, &hub_trust, opts);
     if !verdict.ok {
@@ -913,11 +924,14 @@ impl Run<'_> {
 
         // Step 5: manifest paths and the file set.
         check_paths(&manifest)?;
+        let has_merkle = is_v4 && manifest.merkle.is_some();
         for rel in manifest.files.keys() {
-            if (anchor.is_some() && rel == ANCHOR_COMMIT_FILE) || is_bundle_file(rel, &manifest.format) {
+            if (anchor.is_some() && rel == ANCHOR_COMMIT_FILE)
+                || is_bundle_file(rel, &manifest.format, has_merkle)
+            {
                 continue;
             }
-            if anchor_unknown.is_some() && !rel.starts_with("approvals/") {
+            if anchor_unknown.is_some() && !rel.starts_with("approvals/") && rel != MERKLE_FILE {
                 self.v.warnings.push(format!(
                     "file {rel:?} is digest-checked but not read: it belongs to an anchor this verifier cannot check"
                 ));
@@ -944,6 +958,13 @@ impl Run<'_> {
                 "missing_required_file",
                 "manifest.anchor is set but anchor/commit is not listed",
                 file(ANCHOR_COMMIT_FILE),
+            ));
+        }
+        if has_merkle && !manifest.files.contains_key(MERKLE_FILE) {
+            return Err(integrity(
+                "missing_required_file",
+                "manifest.merkle is set but ledger/merkle.json is not listed",
+                file(MERKLE_FILE),
             ));
         }
         for rel in &disk {
@@ -976,7 +997,7 @@ impl Run<'_> {
         }
         let files = self.read_listed(&manifest)?;
         if is_v4 {
-            check_v4_listed_files_jcs(&files, anchor_unknown.is_some())?;
+            check_v4_listed_files_jcs(&files, has_merkle, anchor_unknown.is_some())?;
         }
 
         // Step 7: the checkpoint.
@@ -1138,6 +1159,16 @@ impl Run<'_> {
 
         // Step 11: rows.
         let payload_verified = self.check_rows(&manifest, &events, &withheld)?;
+
+        // Step 11b (v4): optional RFC 6962 Merkle checkpoint & pinned head verification.
+        if is_v4 {
+            self.check_merkle(&manifest, &files)?;
+        } else if self.trust.pinned_merkle.is_some() {
+            self.v.warnings.push(format!(
+                "pinned Merkle head was not checked because bundle format {:?} does not support ledger/merkle.json",
+                manifest.format
+            ));
+        }
 
         // Step 12: the manifest window.
         let expected = match manifest.class {
@@ -1342,7 +1373,8 @@ impl Run<'_> {
             {
                 continue;
             }
-            if has_unknown_anchor && !is_bundle_file(rel, &manifest.format) {
+            let has_merkle = manifest.format == BUNDLE_FORMAT_V4 && manifest.merkle.is_some();
+            if has_unknown_anchor && !is_bundle_file(rel, &manifest.format, has_merkle) {
                 if let Ok(text) = std::str::from_utf8(bytes)
                     && let Err(r) = egress.scan_text(rel, text)
                 {
@@ -1420,7 +1452,7 @@ impl Run<'_> {
         check_paths(manifest)?;
         let files = self.read_listed(manifest)?;
         if manifest.format == BUNDLE_FORMAT_V4 {
-            check_v4_listed_files_jcs(&files, false)?;
+            check_v4_listed_files_jcs(&files, manifest.merkle.is_some(), false)?;
         }
         let Some(cp_bytes) = files.get("ledger/checkpoint.json") else {
             return Err(integrity(
@@ -1480,7 +1512,21 @@ impl Run<'_> {
                 }
             };
             let actual = sha256_hex(&bytes);
-            if !actual.eq_ignore_ascii_case(expected.trim()) {
+            let matched = if manifest.format == BUNDLE_FORMAT_V4 {
+                if !is_strict_lower_sha256_hex(expected) {
+                    return Err(integrity(
+                        "invalid_file_digest",
+                        format!(
+                            "{rel:?} digest in manifest.files must be 64 lowercase hex characters (got {expected:?})"
+                        ),
+                        file(rel),
+                    ));
+                }
+                actual == *expected
+            } else {
+                actual.eq_ignore_ascii_case(expected.trim())
+            };
+            if !matched {
                 return Err(integrity(
                     "file_digest_mismatch",
                     format!("{rel:?} hashes to {actual}, manifest lists {}", expected.trim()),
@@ -1973,6 +2019,73 @@ impl Run<'_> {
         self.v.unhashed_legacy_prefix_detail = legacy;
         self.v.redacted_events_detail = redacted;
         Ok(verified)
+    }
+
+    /// Step 11b (`ua.evidence.bundle.v4`): verify optional `ledger/merkle.json`
+    /// (`ua.evidence.merkle.v1`) against the exact canonical JCS lines of
+    /// `ledger/events.jsonl`, `manifest.merkle`, and any verifier-pinned prior
+    /// Merkle head. Drops `"merkle_consistency"` from `verdict.not_checked`
+    /// ONLY when a pinned prior Merkle head was supplied and verified.
+    fn check_merkle(&mut self, manifest: &Manifest, files: &BTreeMap<String, Vec<u8>>) -> Step<()> {
+        let Some(meta) = &manifest.merkle else {
+            if self.trust.pinned_merkle.is_some() {
+                return Err(refuse(
+                    On::Completeness,
+                    "pinned_merkle_mismatch",
+                    "verifier pinned a prior Merkle head, but this v4 bundle carries no ledger/merkle.json",
+                    Some(json!({ "field": "merkle" })),
+                ));
+            }
+            return Ok(());
+        };
+
+        let merkle_bytes = files.get(MERKLE_FILE).ok_or_else(|| {
+            integrity(
+                "missing_required_file",
+                "manifest.merkle is set but ledger/merkle.json is not listed",
+                file(MERKLE_FILE),
+            )
+        })?;
+        let merkle_file: UaV4MerkleFile = parse_strict(merkle_bytes).map_err(|e| {
+            integrity("invalid_merkle_file", format!("invalid {MERKLE_FILE}: {e}"), file(MERKLE_FILE))
+        })?;
+
+        let event_bytes = &files["ledger/events.jsonl"];
+        let leaf_slices: Vec<&[u8]> = if event_bytes.is_empty() {
+            Vec::new()
+        } else {
+            event_bytes.strip_suffix(b"\n").unwrap_or(event_bytes).split(|&b| b == b'\n').collect()
+        };
+
+        verify_merkle_file_against_leaf_bytes(&merkle_file, &leaf_slices, self.trust.pinned_merkle.as_ref())
+            .map_err(|err| {
+                let on = match err {
+                    MerkleError::PinnedMerkleMismatch(_) | MerkleError::ShortenedMerkleTree(_) => {
+                        On::Completeness
+                    }
+                    _ => On::Integrity,
+                };
+                refuse(on, err.code(), err.to_string(), file(MERKLE_FILE))
+            })?;
+
+        if meta.file != MERKLE_FILE
+            || meta.algorithm != merkle_file.algorithm
+            || meta.leaf_canonicalization != merkle_file.leaf_canonicalization
+            || meta.tree_size != merkle_file.tree_size
+            || meta.root_hash != merkle_file.root_hash
+            || meta.epoch_id != merkle_file.epoch_id
+        {
+            return Err(integrity(
+                "merkle_metadata_mismatch",
+                format!("manifest.merkle disagrees with {MERKLE_FILE}"),
+                Some(json!({ "file": MERKLE_FILE, "field": "merkle" })),
+            ));
+        }
+
+        if self.trust.pinned_merkle.is_some() {
+            self.v.not_checked.retain(|s| s != "merkle_consistency");
+        }
+        Ok(())
     }
 
     fn check_hub_chain(&mut self, cp: &Checkpoint, events: &[Event]) -> Step<()> {
@@ -2847,9 +2960,13 @@ fn bundle_jcs_stop(f: BundleJcsFailure) -> Stop {
     integrity(f.reason, f.detail, offending)
 }
 
-fn check_v4_listed_files_jcs(files: &BTreeMap<String, Vec<u8>>, has_unknown_anchor: bool) -> Step<()> {
+fn check_v4_listed_files_jcs(
+    files: &BTreeMap<String, Vec<u8>>,
+    has_merkle: bool,
+    has_unknown_anchor: bool,
+) -> Step<()> {
     for (rel, bytes) in files {
-        if has_unknown_anchor && !is_bundle_file(rel, BUNDLE_FORMAT_V4) {
+        if has_unknown_anchor && !is_bundle_file(rel, BUNDLE_FORMAT_V4, has_merkle) {
             continue;
         }
         verify_v4_bundle_file_jcs(rel, bytes).map_err(bundle_jcs_stop)?;
@@ -2920,9 +3037,13 @@ fn check_paths(m: &Manifest) -> Step<()> {
     Ok(())
 }
 
-/// A required file for `format`, or `approvals/<id>.json` with a positive canonical id.
-fn is_bundle_file(rel: &str, format: &str) -> bool {
-    required_files(format).contains(&rel) || receipt_file_id(rel).is_some()
+/// A required file for `format`, `approvals/<id>.json` with a positive
+/// canonical id, or `ledger/merkle.json` when `format` is `v4` and
+/// `manifest.merkle` is present.
+fn is_bundle_file(rel: &str, format: &str, has_merkle: bool) -> bool {
+    required_files(format).contains(&rel)
+        || receipt_file_id(rel).is_some()
+        || (format == BUNDLE_FORMAT_V4 && has_merkle && rel == MERKLE_FILE)
 }
 
 fn receipt_file_id(rel: &str) -> Option<i64> {

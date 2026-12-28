@@ -170,6 +170,70 @@
       "trust": "../trust/trust.json",
       "exit": 1,
       "reason": "bundle_not_canonical_jcs"
+    },
+    {
+      "name": "v4-valid-hub-merkle",
+      "description": "Valid signed ua.evidence.bundle.v4 hub bundle with ledger/merkle.json (inclusion + consistency proofs) verified against a pinned prior Merkle head.",
+      "rule": "§14.4",
+      "trust": "trust/merkle-pin-valid.json",
+      "exit": 0,
+      "reason": null
+    },
+    {
+      "name": "v4-merkle-root-mismatch",
+      "description": "v4 Merkle bundle whose ledger/merkle.json root_hash disagrees with recomputed MTH(events.jsonl) is refused (merkle_root_mismatch).",
+      "rule": "§14.4",
+      "trust": "../trust/trust.json",
+      "exit": 1,
+      "reason": "merkle_root_mismatch"
+    },
+    {
+      "name": "v4-merkle-inclusion-tamper",
+      "description": "v4 Merkle bundle whose ledger/merkle.json inclusion_proofs[0] has a flipped bit is refused (merkle_inclusion_invalid).",
+      "rule": "§14.4",
+      "trust": "../trust/trust.json",
+      "exit": 1,
+      "reason": "merkle_inclusion_invalid"
+    },
+    {
+      "name": "v4-merkle-consistency-tamper",
+      "description": "v4 Merkle bundle carrying a forged consistency_proof is refused (merkle_consistency_invalid).",
+      "rule": "§14.4",
+      "trust": "../trust/trust.json",
+      "exit": 1,
+      "reason": "merkle_consistency_invalid"
+    },
+    {
+      "name": "v4-merkle-pinned-mismatch",
+      "description": "Valid self-consistent v4 Merkle bundle contradicting verifier's pinned prior Merkle head is refused (pinned_merkle_mismatch).",
+      "rule": "§14.4",
+      "trust": "trust/merkle-pin-mismatch.json",
+      "exit": 1,
+      "reason": "pinned_merkle_mismatch"
+    },
+    {
+      "name": "v4-merkle-shortened-tree",
+      "description": "Valid self-consistent v4 Merkle bundle with tree_size smaller than verifier's pinned Merkle head is refused (shortened_merkle_tree).",
+      "rule": "§14.4",
+      "trust": "trust/merkle-pin-shortened.json",
+      "exit": 1,
+      "reason": "shortened_merkle_tree"
+    },
+    {
+      "name": "v4-padded-file-digest",
+      "description": "v4 bundle whose manifest.files entry carries whitespace padding around a 64-hex digest is refused (invalid_file_digest).",
+      "rule": "§14.2",
+      "trust": "../trust/trust.json",
+      "exit": 1,
+      "reason": "invalid_file_digest"
+    },
+    {
+      "name": "v4-uppercase-file-digest",
+      "description": "v4 bundle whose manifest.files entry carries uppercase hex characters is refused (invalid_file_digest).",
+      "rule": "§14.2",
+      "trust": "../trust/trust.json",
+      "exit": 1,
+      "reason": "invalid_file_digest"
     }
   ]
 }

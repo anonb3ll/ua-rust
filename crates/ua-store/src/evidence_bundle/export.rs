@@ -36,17 +36,18 @@ use super::{
     BundleCheckpointFile, BundleLedgerEvent, BundleManifest, CANONICALIZATION_RFC8785_JCS,
     COMPUTATION_DEFINITIONS_FILE, ComputationDefinitionRecord, CoveredArtifact,
     DEF_UNAVAILABLE_OTHER_ORGANIZATION, DEF_UNAVAILABLE_VERSION_NOT_IN_CATALOG,
-    DEF_UNAVAILABLE_WITHHELD_BY_EGRESS, EvidenceRow, GitCommitAnchor, LABEL_PLACEHOLDER, ManifestCounts,
-    PolicyRevisionRecord, PolicyTimeline, ProducerInfo, REDACTED_CHANNEL, RELEASE_NOT_IN_BUNDLE,
-    RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE, RELEASE_RELEASED, RELEASE_REVOKED, RELEASE_UNRELEASED,
-    REQUESTED_ID_BY_APPROVAL_ID, REQUESTER_PAIR_SOURCE_BUNDLE, REQUESTER_PAIR_SOURCE_LEDGER,
-    REQUESTER_PAIR_SOURCE_LEGACY_DEFAULT, REQUESTER_PAIR_UNAVAILABLE, ReceiptActor, ReceiptLedgerRef,
-    ReceiptPair, ReceiptPairRef, ReceiptResolver, ReleaseEvent, ReleaseState, RowOwner, WithheldReport,
-    bundle_complete_from_genesis, check_git_anchor, cmp_ts, config_policy_events, derive_evidence_row,
-    extract_sod_tools_from_doc, git_commit_id_sha1, is_evidence_channel, is_strict_rfc3339,
-    normalize_decision, normalize_ts_utc, receipt_resolver_is_requester,
-    receipt_resolver_is_requester_source, release_events, release_state, requested_approval_id_and_source,
-    revised_event_positions, row_owner, serialize_bundle_json,
+    DEF_UNAVAILABLE_WITHHELD_BY_EGRESS, EvidenceRow, GitCommitAnchor, LABEL_PLACEHOLDER,
+    MERKLE_ALGORITHM_RFC6962_SHA256, MERKLE_FILE, MERKLE_FILE_FORMAT, MERKLE_LEAF_CANONICALIZATION_JCS,
+    ManifestCounts, MerkleInclusionProofEntry, PolicyRevisionRecord, PolicyTimeline, ProducerInfo,
+    REDACTED_CHANNEL, RELEASE_NOT_IN_BUNDLE, RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE, RELEASE_RELEASED,
+    RELEASE_REVOKED, RELEASE_UNRELEASED, REQUESTED_ID_BY_APPROVAL_ID, REQUESTER_PAIR_SOURCE_BUNDLE,
+    REQUESTER_PAIR_SOURCE_LEDGER, REQUESTER_PAIR_SOURCE_LEGACY_DEFAULT, REQUESTER_PAIR_UNAVAILABLE,
+    ReceiptActor, ReceiptLedgerRef, ReceiptPair, ReceiptPairRef, ReceiptResolver, ReleaseEvent, ReleaseState,
+    RowOwner, UaV4MerkleFile, UaV4MerkleRef, WithheldReport, bundle_complete_from_genesis, check_git_anchor,
+    cmp_ts, config_policy_events, derive_evidence_row, extract_sod_tools_from_doc, git_commit_id_sha1,
+    is_evidence_channel, is_strict_rfc3339, merkle, normalize_decision, normalize_ts_utc,
+    receipt_resolver_is_requester, receipt_resolver_is_requester_source, release_events, release_state,
+    requested_approval_id_and_source, revised_event_positions, row_owner, serialize_bundle_json,
 };
 
 /// Target bundle format for export (`v3` default; `v4` opt-in).
@@ -145,6 +146,10 @@ pub struct ExportBundleOptions {
     pub tool_version: String,
     /// Target bundle format (`V3` default; `V4` opt-in).
     pub format: BundleExportFormat,
+    /// Opt-in RFC 6962 SHA-256 Merkle tree checkpoint (`ledger/merkle.json`,
+    /// `ua.evidence.merkle.v1`). Requires [`BundleExportFormat::V4`]; defaults
+    /// to `false`.
+    pub merkle: bool,
 }
 
 /// Summary returned by [`export_bundle`].
@@ -389,6 +394,10 @@ pub struct OrgBundleExportOptions {
     pub tool_version: String,
     /// Target bundle format (`V3` default; `V4` opt-in).
     pub format: BundleExportFormat,
+    /// Opt-in RFC 6962 SHA-256 Merkle tree checkpoint (`ledger/merkle.json`,
+    /// `ua.evidence.merkle.v1`). Requires [`BundleExportFormat::V4`]; defaults
+    /// to `false`.
+    pub merkle: bool,
 }
 
 /// Inline unsigned `ua.evidence.bundle.v2` bundle returned by [`export_org_bundle_in_memory`].
@@ -418,11 +427,22 @@ pub fn export_org_bundle_in_memory(
     export_org_bundle_in_memory_with_limit(conn, opts, INLINE_BUNDLE_MAX_BYTES)
 }
 
+fn validate_merkle_export_option(format: BundleExportFormat, merkle: bool) -> UaResult<()> {
+    if merkle && format != BundleExportFormat::V4 {
+        return Err(UaError::invalid_code(
+            "merkle_requires_v4",
+            "opt-in --merkle checkpoints are only supported for ua.evidence.bundle.v4 (pass --format v4)",
+        ));
+    }
+    Ok(())
+}
+
 fn export_org_bundle_in_memory_with_limit(
     conn: &Connection,
     opts: &OrgBundleExportOptions,
     max_bytes: usize,
 ) -> UaResult<InlineOrgBundle> {
+    validate_merkle_export_option(opts.format, opts.merkle)?;
     if opts.org_id.trim().is_empty() {
         return Err(UaError::invalid("org_id must not be empty"));
     }
@@ -523,6 +543,7 @@ fn export_org_bundle_in_memory_with_limit(
         &opts.host,
         &opts.tool_version,
         opts.format,
+        opts.merkle,
         None,
         Some(max_bytes),
     )?;
@@ -561,6 +582,7 @@ pub fn export_bundle_anchored(
     opts: &ExportBundleOptions,
     anchor: Option<&ExportAnchor>,
 ) -> UaResult<ExportBundleResult> {
+    validate_merkle_export_option(opts.format, opts.merkle)?;
     match std::fs::symlink_metadata(out_dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -625,6 +647,7 @@ pub fn export_bundle_anchored(
         &opts.host,
         &opts.tool_version,
         opts.format,
+        opts.merkle,
         anchor,
         None,
     )?;
@@ -660,9 +683,11 @@ fn assemble_bundle_files(
     host: &str,
     tool_version: &str,
     export_format: BundleExportFormat,
+    emit_merkle: bool,
     anchor: Option<&ExportAnchor>,
     max_bytes: Option<usize>,
 ) -> UaResult<AssembledBundle> {
+    validate_merkle_export_option(export_format, emit_merkle)?;
     let format_str = export_format.as_manifest_format();
     let mut budget = max_bytes.map(ByteBudget::new);
     let anchor_record = match anchor {
@@ -886,6 +911,82 @@ fn assemble_bundle_files(
     };
 
     // ledger/events.jsonl (already serialized and charged row-by-row during collect_ledger_events)
+    // Optional RFC 6962 Merkle tree (`ledger/merkle.json`, `ua.evidence.merkle.v1`):
+    // each leaf commits to the exact exported JCS row bytes in `ledger/events.jsonl`
+    // (including redacted stubs in their exported form, while `entry_hash` preserves
+    // the ledger hash form).
+    let merkle_ref = if emit_merkle {
+        let leaf_slices: Vec<&[u8]> = if ledger_data.events_bytes.is_empty() {
+            Vec::new()
+        } else {
+            ledger_data
+                .events_bytes
+                .strip_suffix(b"\n")
+                .unwrap_or(&ledger_data.events_bytes)
+                .split(|&b| b == b'\n')
+                .collect()
+        };
+        if leaf_slices.len() != ledger_data.events.len() {
+            return Err(UaError::internal(format!(
+                "merkle leaf count ({}) disagrees with exported event count ({})",
+                leaf_slices.len(),
+                ledger_data.events.len()
+            )));
+        }
+        let leaf_hashes: Vec<[u8; 32]> = leaf_slices.iter().map(|leaf| merkle::leaf_hash(leaf)).collect();
+        let tree = merkle::MerkleTree::from_leaf_hashes(&leaf_hashes);
+        let root_hash = hex::encode(tree.root());
+        let tree_size =
+            u64::try_from(tree.len()).map_err(|_| UaError::internal("merkle tree_size exceeds u64::MAX"))?;
+
+        let mut inclusion_proofs = Vec::new();
+        for (idx, ev) in ledger_data.events.iter().enumerate() {
+            if !ev.redacted
+                && matches!(
+                    ev.channel.as_str(),
+                    "agent.approval.resolved"
+                        | "agent.computation.verified"
+                        | "agent.computation.failed"
+                        | "agent.deliverable.released"
+                )
+            {
+                let proof = tree
+                    .inclusion_proof(idx)
+                    .map_err(|e| UaError::internal(format!("building merkle inclusion proof: {e}")))?;
+                inclusion_proofs.push(MerkleInclusionProofEntry {
+                    leaf_index: idx as u64,
+                    leaf_hash: hex::encode(leaf_hashes[idx]),
+                    proof_hashes: proof.iter().map(hex::encode).collect(),
+                    seq: ev.seq,
+                    ulid: Some(ev.ulid.clone()),
+                });
+            }
+        }
+
+        let merkle_file = UaV4MerkleFile {
+            format: MERKLE_FILE_FORMAT.to_string(),
+            algorithm: MERKLE_ALGORITHM_RFC6962_SHA256.to_string(),
+            leaf_canonicalization: MERKLE_LEAF_CANONICALIZATION_JCS.to_string(),
+            tree_size,
+            root_hash: root_hash.clone(),
+            epoch_id: None,
+            inclusion_proofs,
+            consistency_proof: None,
+        };
+        let merkle_bytes = serialize_bundle_json(&merkle_file, format_str)?;
+        charge_bytes(&mut budget, merkle_bytes.len())?;
+        staged.insert(MERKLE_FILE.into(), merkle_bytes);
+        Some(UaV4MerkleRef {
+            algorithm: MERKLE_ALGORITHM_RFC6962_SHA256.to_string(),
+            epoch_id: None,
+            file: MERKLE_FILE.to_string(),
+            leaf_canonicalization: MERKLE_LEAF_CANONICALIZATION_JCS.to_string(),
+            root_hash,
+            tree_size,
+        })
+    } else {
+        None
+    };
     staged.insert("ledger/events.jsonl".into(), ledger_data.events_bytes);
 
     // ledger/checkpoint.json
@@ -979,7 +1080,7 @@ fn assemble_bundle_files(
             ),
             None => None,
         },
-        merkle: None,
+        merkle: merkle_ref,
     };
     manifest.digest = manifest.recompute_digest()?;
     let manifest_bytes = serialize_bundle_json(&manifest, format_str)?;
@@ -2736,6 +2837,7 @@ mod tests {
             tool_version: "0.1.0-test".into(),
             key_id: None,
             format: BundleExportFormat::V3,
+            merkle: false,
         };
 
         // Exact boundary: limit == total_bytes succeeds; limit == total_bytes - 1 fails with bundle_too_large.
@@ -2901,6 +3003,7 @@ mod tests {
             host: "test-host".into(),
             tool_version: "0.1.0-test".into(),
             format: BundleExportFormat::V3,
+            merkle: false,
         };
 
         // 1. Fresh nested output path outside the hub directory.

@@ -5,9 +5,10 @@ use serde::Deserialize;
 use ua_verify::merkle::{
     EMPTY_TREE_ROOT, EMPTY_TREE_ROOT_HEX, MAX_MERKLE_PROOF_LEN, MAX_SAFE_TREE_SIZE,
     MERKLE_ALGORITHM_RFC6962_SHA256, MERKLE_FILE_FORMAT, MERKLE_LEAF_CANONICALIZATION_JCS,
-    MerkleConsistencyProofEntry, MerkleError, MerkleInclusionProofEntry, PinnedMerkleHead, UaV4MerkleFile,
-    consistency_proof, inclusion_proof, leaf_hash, mth, mth_from_hashes, mth_hex, node_hash,
-    verify_consistency_proof, verify_inclusion_proof, verify_merkle_file_against_leaf_bytes,
+    MerkleConsistencyProofEntry, MerkleError, MerkleInclusionProofEntry, MerkleTree, PinnedMerkleHead,
+    UaV4MerkleFile, consistency_proof, inclusion_proof, leaf_hash, mth, mth_from_hashes, mth_hex, node_hash,
+    resolve_pinned_merkle_heads, verify_consistency_proof, verify_inclusion_proof,
+    verify_merkle_file_against_leaf_bytes,
 };
 
 const VECTORS_JSON: &str = include_str!("../../../spec/evidence/vectors/v4/merkle.json");
@@ -572,10 +573,26 @@ fn merkle_file_verification_accepts_valid_and_refuses_all_tamper_modes() {
         "pinned_merkle_mismatch"
     );
 
+    // Honest longer tree without an embedded consistency_proof still verifies
+    // against an older matching pin by recomputing the prefix root directly,
+    // and refuses if the prefix disagrees (e.g. an older leaf was rewritten).
     let mut no_cons = valid.clone();
     no_cons.consistency_proof = None;
+    verify_merkle_file_against_leaf_bytes(&no_cons, &leaves, Some(&pin_3)).unwrap();
     assert_eq!(
-        verify_merkle_file_against_leaf_bytes(&no_cons, &leaves, Some(&pin_3)).unwrap_err().code(),
+        verify_merkle_file_against_leaf_bytes(&no_cons, &leaves, Some(&pin_3_wrong)).unwrap_err().code(),
+        "pinned_merkle_mismatch"
+    );
+
+    let mut rewritten_leaves = leaf_strings.clone();
+    rewritten_leaves[0] = r#"{"event":"ev-1-rewritten","seq":1,"ulid":"01JQZ000000000000000000001"}"#.into();
+    let rewritten_slices: Vec<&[u8]> = rewritten_leaves.iter().map(String::as_bytes).collect();
+    let mut rewritten_no_cons = sample_valid_merkle_file(&rewritten_slices, 3);
+    rewritten_no_cons.consistency_proof = None;
+    assert_eq!(
+        verify_merkle_file_against_leaf_bytes(&rewritten_no_cons, &rewritten_slices, Some(&pin_3))
+            .unwrap_err()
+            .code(),
         "pinned_merkle_mismatch"
     );
 
@@ -594,4 +611,43 @@ fn merkle_file_verification_accepts_valid_and_refuses_all_tamper_modes() {
     // Error Display includes the machine-readable code.
     let err = MerkleError::ShortenedMerkleTree("shrunk".into());
     assert!(err.to_string().contains("shortened_merkle_tree"));
+}
+
+#[test]
+fn merkle_tree_matches_mth_and_inclusion_proof_exhaustively() {
+    let empty = MerkleTree::from_leaf_hashes(&[]);
+    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
+    assert_eq!(empty.root(), EMPTY_TREE_ROOT);
+    assert_eq!(empty.inclusion_proof(0).unwrap_err().code(), "merkle_inclusion_invalid");
+
+    let leaves: Vec<String> = (0..33).map(|i| format!(r#"{{"seq":{i}}}"#)).collect();
+    let hashes: Vec<[u8; 32]> = leaves.iter().map(|s| leaf_hash(s.as_bytes())).collect();
+
+    for n in 1..=33 {
+        let slice = &hashes[..n];
+        let tree = MerkleTree::from_leaf_hashes(slice);
+        assert_eq!(tree.len(), n);
+        assert_eq!(tree.root(), mth_from_hashes(slice), "root mismatch for n={n}");
+        assert_eq!(tree.inclusion_proof(n).unwrap_err().code(), "merkle_inclusion_invalid");
+        for m in 0..n {
+            let fast = tree.inclusion_proof(m).expect("fast proof");
+            let reference = inclusion_proof(m, slice).expect("reference proof");
+            assert_eq!(fast, reference, "proof mismatch for m={m}, n={n}");
+        }
+    }
+}
+
+#[test]
+fn resolve_pinned_merkle_heads_checks_all_sizes_and_picks_highest() {
+    assert_eq!(resolve_pinned_merkle_heads(std::iter::empty()).unwrap(), None);
+
+    let p3 = PinnedMerkleHead { tree_size: 3, root_hash: "11".repeat(32) };
+    let p7 = PinnedMerkleHead { tree_size: 7, root_hash: "22".repeat(32) };
+    let p3_dup = p3.clone();
+    let p3_conflict = PinnedMerkleHead { tree_size: 3, root_hash: "33".repeat(32) };
+
+    assert_eq!(resolve_pinned_merkle_heads([&p3, &p7, &p3_dup]).unwrap(), Some(p7.clone()));
+    let err = resolve_pinned_merkle_heads([&p3, &p7, &p3_conflict]).unwrap_err();
+    assert!(err.contains("tree_size 3"), "got: {err}");
 }

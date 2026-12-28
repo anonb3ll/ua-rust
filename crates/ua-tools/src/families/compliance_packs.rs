@@ -308,7 +308,16 @@ pub fn load_trust_file(path: &Path) -> UaResult<BundleVerifyTrust> {
         git_anchor_keys.push(trimmed);
     }
 
-    Ok(BundleVerifyTrust { trust_keys, revoked_key_ids, git_anchor_keys, ..BundleVerifyTrust::default() })
+    let pinned_merkle = ua_store::evidence_bundle::resolve_pinned_merkle_heads(&parsed.pinned_merkle_heads)
+        .map_err(|e| UaError::invalid(format!("trust file {}: {e}", path.display())))?;
+
+    Ok(BundleVerifyTrust {
+        trust_keys,
+        revoked_key_ids,
+        git_anchor_keys,
+        pinned_merkle,
+        ..BundleVerifyTrust::default()
+    })
 }
 
 /// Parse a YAML compliance pack and validate every cited channel, field, and

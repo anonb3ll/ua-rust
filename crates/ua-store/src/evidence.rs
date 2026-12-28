@@ -359,6 +359,8 @@ pub struct PinnedCheckpoint {
     pub digest: String,
 }
 
+pub use ua_verify::merkle::PinnedMerkleHead;
+
 /// Verifier-side trust material loaded from a local trust file
 /// (`--trust-file`). Keeps older public keys across rotations, holds an
 /// authoritative list of revoked key ids independent of the database's
@@ -377,6 +379,10 @@ pub struct TrustFile {
     /// `ssh-ed25519 AAAA...` lines. Not used by checkpoint verification.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub git_anchor_keys: Vec<String>,
+    /// Optional verifier-pinned prior RFC 6962 Merkle tree heads for `v4`
+    /// bundle verification. Not used by live database checkpoint verification.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_merkle_heads: Vec<PinnedMerkleHead>,
 }
 
 /// Verifier-side trust options passed to [`verify_checkpoint_with`].

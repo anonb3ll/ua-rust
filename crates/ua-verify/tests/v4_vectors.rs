@@ -20,13 +20,18 @@ use ua_verify::canonical::{parse_strict, sha256_hex, to_canonical_bytes};
 use ua_verify::dsse::{
     ATTESTATION_DSSE_FILE, BUNDLE_FORMAT_V4, CANONICALIZATION_RFC8785_JCS, DEFAULT_UA_V4_PREDICATE_TYPE,
     DSSE_PAYLOAD_TYPE_IN_TOTO, DsseAuthorship, DsseEnvelope, DsseSignature, IN_TOTO_STATEMENT_V1_TYPE,
-    LEGACY_MANIFEST_SIG_FILE, UaV4MerkleRef, build_v4_statement, dsse_pae, ed25519_public_key_hex_to_pem,
-    ed25519_spki_pem_to_public_key_hex, sign_dsse_ed25519, verify_dsse_envelope,
-    verify_predicate_matches_bundle,
+    LEGACY_MANIFEST_SIG_FILE, UaV4MerkleRef, build_v4_statement, build_v4_subjects, dsse_pae,
+    ed25519_public_key_hex_to_pem, ed25519_spki_pem_to_public_key_hex, sign_dsse_ed25519,
+    verify_dsse_envelope, verify_predicate_matches_bundle,
 };
 use ua_verify::jcs::{to_jcs_bytes, verify_v4_bundle_file_jcs};
+use ua_verify::merkle::{
+    MERKLE_ALGORITHM_RFC6962_SHA256, MERKLE_FILE, MERKLE_FILE_FORMAT, MERKLE_LEAF_CANONICALIZATION_JCS,
+    MerkleConsistencyProofEntry, MerkleInclusionProofEntry, PinnedMerkleHead, UaV4MerkleFile,
+    consistency_proof, inclusion_proof, leaf_hash, mth_from_hashes,
+};
 use ua_verify::model::{
-    BUNDLE_FORMAT_V3, COMPUTATION_DEFINITIONS_FILE, CheckpointFile, Class, Manifest, Receipt,
+    BUNDLE_FORMAT_V3, COMPUTATION_DEFINITIONS_FILE, CheckpointFile, Class, Event, Manifest, Receipt,
 };
 use ua_verify::{
     Trust, TrustFile, TrustKey, V4_OPTIONAL_NOT_CHECKED, VerifyOptions, verify_bundle,
@@ -115,13 +120,30 @@ fn v4_vectors_match_expected() {
                     "{} ({label}): not_checked must be non-empty",
                     v.name
                 );
-                for opt in V4_OPTIONAL_NOT_CHECKED {
+                if trust.pinned_merkle.is_some() {
                     assert!(
-                        verdict.not_checked.iter().any(|s| s == opt),
-                        "{} ({label}): missing {opt:?} in not_checked: {:?}",
+                        !verdict.not_checked.iter().any(|s| s == "merkle_consistency"),
+                        "{} ({label}): merkle_consistency must be omitted when pinned Merkle head verified: {:?}",
                         v.name,
                         verdict.not_checked
                     );
+                    for opt in ["external_transparency_log", "rfc3161_timestamp"] {
+                        assert!(
+                            verdict.not_checked.iter().any(|s| s == opt),
+                            "{} ({label}): missing {opt:?} in not_checked: {:?}",
+                            v.name,
+                            verdict.not_checked
+                        );
+                    }
+                } else {
+                    for opt in V4_OPTIONAL_NOT_CHECKED {
+                        assert!(
+                            verdict.not_checked.iter().any(|s| s == opt),
+                            "{} ({label}): missing {opt:?} in not_checked: {:?}",
+                            v.name,
+                            verdict.not_checked
+                        );
+                    }
                 }
                 if v.name == "v4-valid-hub-ignores-legacy-sig" {
                     assert!(
@@ -346,6 +368,110 @@ fn v4_bundle_file_jcs_handles_opaque_files_and_jsonl_edges() {
     assert_eq!(big_int.reason, "integer_out_of_safe_range");
 }
 
+/// Without a pinned prior Merkle head, `merkle_consistency` MUST stay in
+/// `not_checked` even when `ledger/merkle.json` carries a valid self-reported
+/// `consistency_proof`. With a matching pin, `merkle_consistency` is dropped
+/// while `external_transparency_log` and `rfc3161_timestamp` remain listed.
+#[test]
+fn v4_valid_hub_merkle_not_checked_depends_on_pinned_head_and_cli_flags() {
+    let dir = v4_root().join("bundles/v4-valid-hub-merkle");
+    let no_pin_trust = load_trust(Some("../trust/trust.json"));
+    let v_no_pin = verify_bundle(&dir, &no_pin_trust);
+    assert!(v_no_pin.ok, "{v_no_pin:?}");
+    for opt in V4_OPTIONAL_NOT_CHECKED {
+        assert!(v_no_pin.not_checked.iter().any(|s| s == opt), "missing {opt:?}: {:?}", v_no_pin.not_checked);
+    }
+
+    let pin_trust = load_trust(Some("trust/merkle-pin-valid.json"));
+    let pin = pin_trust.pinned_merkle.as_ref().expect("valid merkle pin");
+    let v_pin = verify_bundle(&dir, &pin_trust);
+    assert!(v_pin.ok, "{v_pin:?}");
+    assert!(!v_pin.not_checked.iter().any(|s| s == "merkle_consistency"), "{:?}", v_pin.not_checked);
+    assert!(v_pin.not_checked.iter().any(|s| s == "external_transparency_log"));
+    assert!(v_pin.not_checked.iter().any(|s| s == "rfc3161_timestamp"));
+
+    // Exercise standalone `ua-verify` CLI `--pinned-merkle-size` / `--pinned-merkle-root`.
+    let base_trust_path = v4_root().join("../trust/trust.json");
+    let run = |extra: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_ua-verify"))
+            .arg(&dir)
+            .arg("--trust-file")
+            .arg(&base_trust_path)
+            .arg("--json")
+            .args(extra)
+            .output()
+            .expect("run ua-verify")
+    };
+
+    let size_s = pin.tree_size.to_string();
+    let ok_out = run(&["--pinned-merkle-size", &size_s, "--pinned-merkle-root", &pin.root_hash]);
+    assert_eq!(ok_out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&ok_out.stderr));
+    let ok_json: Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    let nc: Vec<&str> = ok_json["not_checked"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(!nc.contains(&"merkle_consistency"), "not_checked={nc:?}");
+    assert!(nc.contains(&"external_transparency_log"));
+    assert!(nc.contains(&"rfc3161_timestamp"));
+
+    let wrong_root = "00".repeat(32);
+    let bad_out = run(&["--pinned-merkle-size", &size_s, "--pinned-merkle-root", &wrong_root]);
+    assert_eq!(bad_out.status.code(), Some(1));
+    let bad_json: Value = serde_json::from_slice(&bad_out.stdout).unwrap();
+    assert_eq!(bad_json["reason"].as_str(), Some("pinned_merkle_mismatch"));
+
+    let merkle_file: UaV4MerkleFile = parse_strict(&std::fs::read(dir.join(MERKLE_FILE)).unwrap()).unwrap();
+    let bigger = (merkle_file.tree_size + 1).to_string();
+    let short_out = run(&["--pinned-merkle-size", &bigger, "--pinned-merkle-root", &merkle_file.root_hash]);
+    assert_eq!(short_out.status.code(), Some(1));
+    let short_json: Value = serde_json::from_slice(&short_out.stdout).unwrap();
+    assert_eq!(short_json["reason"].as_str(), Some("shortened_merkle_tree"));
+}
+
+/// #3384 Part 2 (CTO ruling (b)): `build_v4_subjects` and `build_v4_statement`
+/// must refuse whitespace-padded, uppercase, and malformed `manifest.files`
+/// digests with `invalid_file_digest` instead of silently trimming/lowercasing.
+#[test]
+fn build_v4_subjects_and_statement_refuse_non_strict_hex_digests() {
+    let dir = v4_root().join("bundles/v4-valid-hub");
+    let manifest_bytes = std::fs::read(dir.join("manifest.json")).unwrap();
+    let manifest: Manifest = parse_strict(&manifest_bytes).unwrap();
+    let cp_file: CheckpointFile =
+        parse_strict(&std::fs::read(dir.join("ledger/checkpoint.json")).unwrap()).unwrap();
+    let good = manifest.files["withheld.json"].clone();
+
+    let alpha_pos = good
+        .char_indices()
+        .find(|(_, ch)| ch.is_ascii_alphabetic())
+        .map(|(i, _)| i)
+        .expect("sha256 hex has at least one a-f letter");
+    let mixed_case = format!(
+        "{}{}{}",
+        &good[..alpha_pos],
+        good[alpha_pos..alpha_pos + 1].to_ascii_uppercase(),
+        &good[alpha_pos + 1..]
+    );
+    for (label, bad_digest) in [
+        ("leading space", format!(" {good}")),
+        ("trailing space", format!("{good} ")),
+        ("leading and trailing whitespace", format!("  {good}\n")),
+        ("uppercase hex", good.to_ascii_uppercase()),
+        ("mixed case hex", mixed_case),
+        ("too short", good[..63].to_string()),
+        ("non-hex char", format!("{}z", &good[..63])),
+    ] {
+        let mut files = manifest.files.clone();
+        files.insert("withheld.json".into(), bad_digest.clone());
+        let err = build_v4_subjects(&manifest_bytes, &files)
+            .expect_err(&format!("build_v4_subjects must refuse {label}"));
+        assert_eq!((err.exit_code, err.reason), (1, "invalid_file_digest"), "{label}");
+
+        let mut m = manifest.clone();
+        m.files = files;
+        let err = build_v4_statement(&m, &manifest_bytes, &cp_file, DEFAULT_UA_V4_PREDICATE_TYPE)
+            .expect_err(&format!("build_v4_statement must refuse {label}"));
+        assert_eq!((err.exit_code, err.reason), (1, "invalid_file_digest"), "{label}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Deterministic v4 bundle vector generator.
 // ---------------------------------------------------------------------------
@@ -415,6 +541,56 @@ impl Bundle {
         let env =
             sign_dsse_ed25519(&sk, &cp_file.checkpoint.key_id, DSSE_PAYLOAD_TYPE_IN_TOTO, &payload_bytes);
         self.dsse_bytes = Some(to_jcs_bytes(&env).unwrap());
+    }
+
+    fn with_merkle(&mut self, prior_size: usize) -> (UaV4MerkleFile, [u8; 32]) {
+        let ev_bytes = self.files["ledger/events.jsonl"].clone();
+        let leaves: Vec<&[u8]> =
+            ev_bytes.strip_suffix(b"\n").expect("events.jsonl ends with LF").split(|&b| b == b'\n').collect();
+        let leaf_hashes: Vec<[u8; 32]> = leaves.iter().map(|l| leaf_hash(l)).collect();
+        let root = mth_from_hashes(&leaf_hashes);
+        let prior_root = mth_from_hashes(&leaf_hashes[..prior_size]);
+
+        let mut inclusion_proofs = Vec::new();
+        for (idx, leaf) in leaves.iter().enumerate() {
+            let ev: Event = parse_strict(leaf).unwrap();
+            if idx == leaves.len() - 1 || (!ev.redacted && ev.channel == "agent.approval.resolved") {
+                let proof = inclusion_proof(idx, &leaf_hashes).unwrap();
+                inclusion_proofs.push(MerkleInclusionProofEntry {
+                    leaf_index: idx as u64,
+                    leaf_hash: hex::encode(leaf_hashes[idx]),
+                    proof_hashes: proof.iter().map(hex::encode).collect(),
+                    seq: ev.seq,
+                    ulid: Some(ev.ulid),
+                });
+            }
+        }
+        let cons = consistency_proof(prior_size, &leaf_hashes).unwrap();
+        let merkle_file = UaV4MerkleFile {
+            format: MERKLE_FILE_FORMAT.into(),
+            algorithm: MERKLE_ALGORITHM_RFC6962_SHA256.into(),
+            leaf_canonicalization: MERKLE_LEAF_CANONICALIZATION_JCS.into(),
+            tree_size: leaf_hashes.len() as u64,
+            root_hash: hex::encode(root),
+            epoch_id: None,
+            inclusion_proofs,
+            consistency_proof: Some(MerkleConsistencyProofEntry {
+                first_tree_size: prior_size as u64,
+                first_root_hash: hex::encode(prior_root),
+                proof_hashes: cons.iter().map(hex::encode).collect(),
+            }),
+        };
+        self.files.insert(MERKLE_FILE.into(), to_jcs_bytes(&merkle_file).unwrap());
+        self.manifest.merkle = Some(UaV4MerkleRef {
+            algorithm: MERKLE_ALGORITHM_RFC6962_SHA256.into(),
+            epoch_id: None,
+            file: MERKLE_FILE.into(),
+            leaf_canonicalization: MERKLE_LEAF_CANONICALIZATION_JCS.into(),
+            root_hash: hex::encode(root),
+            tree_size: leaf_hashes.len() as u64,
+        });
+        self.reseal_v4(FIXTURE_SEED, DEFAULT_UA_V4_PREDICATE_TYPE);
+        (merkle_file, prior_root)
     }
 
     fn write_to(&self, dir: &Path) {
@@ -853,9 +1029,170 @@ fn regenerate_v4_vectors() {
             "v4-jsonl-missing-trailing-newline",
             "v4 bundle whose non-empty ledger/events.jsonl omits its trailing LF newline is refused (bundle_not_canonical_jcs).",
             "§14.1",
-            trust,
+            trust.clone(),
             1,
             Some("bundle_not_canonical_jcs"),
+            &b,
+        );
+    }
+
+    // 22. Valid v4 hub bundle with RFC 6962 Merkle checkpoint (inclusion + consistency proofs) + pinned Merkle trust.
+    let v4_trust_dir = root.join("trust");
+    std::fs::create_dir_all(&v4_trust_dir).unwrap();
+    let sk = SigningKey::from_bytes(&FIXTURE_SEED);
+    let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+    let write_merkle_trust = |filename: &str, pin: PinnedMerkleHead| -> String {
+        let tf = TrustFile {
+            keys: vec![TrustKey { key_id: FIXTURE_KEY_ID.into(), public_key: pk_hex.clone() }],
+            revoked_key_ids: Vec::new(),
+            signed_checkpoints: Vec::new(),
+            git_anchor_keys: Vec::new(),
+            pinned_merkle_heads: vec![pin],
+        };
+        let json = serde_json::to_string_pretty(&tf).unwrap() + "\n";
+        std::fs::write(v4_trust_dir.join(filename), json).unwrap();
+        format!("trust/{filename}")
+    };
+
+    let mut merkle_hub = Bundle::from_v3_vector("valid-hub-v3");
+    let prior_size = 3usize;
+    let (merkle_file, prior_root) = merkle_hub.with_merkle(prior_size);
+    let pin_valid_rel = write_merkle_trust(
+        "merkle-pin-valid.json",
+        PinnedMerkleHead { tree_size: prior_size as u64, root_hash: hex::encode(prior_root) },
+    );
+    let pin_mismatch_rel = write_merkle_trust(
+        "merkle-pin-mismatch.json",
+        PinnedMerkleHead { tree_size: prior_size as u64, root_hash: "00".repeat(32) },
+    );
+    let pin_shortened_rel = write_merkle_trust(
+        "merkle-pin-shortened.json",
+        PinnedMerkleHead { tree_size: merkle_file.tree_size + 1, root_hash: merkle_file.root_hash.clone() },
+    );
+
+    add(
+        "v4-valid-hub-merkle",
+        "Valid signed ua.evidence.bundle.v4 hub bundle with ledger/merkle.json (inclusion + consistency proofs) verified against a pinned prior Merkle head.",
+        "§14.4",
+        Some(pin_valid_rel),
+        0,
+        None,
+        &merkle_hub,
+    );
+
+    // 23. Tampered Merkle root hash -> merkle_root_mismatch (exit 1).
+    {
+        let mut b = Bundle::from_v3_vector("valid-hub-v3");
+        let (mut mf, _) = b.with_merkle(prior_size);
+        let bad_root = "ff".repeat(32);
+        mf.root_hash = bad_root.clone();
+        b.files.insert(MERKLE_FILE.into(), to_jcs_bytes(&mf).unwrap());
+        b.manifest.merkle.as_mut().unwrap().root_hash = bad_root;
+        b.reseal_v4(FIXTURE_SEED, DEFAULT_UA_V4_PREDICATE_TYPE);
+        add(
+            "v4-merkle-root-mismatch",
+            "v4 Merkle bundle whose ledger/merkle.json root_hash disagrees with recomputed MTH(events.jsonl) is refused (merkle_root_mismatch).",
+            "§14.4",
+            trust.clone(),
+            1,
+            Some("merkle_root_mismatch"),
+            &b,
+        );
+    }
+
+    // 24. Tampered Merkle inclusion proof hash -> merkle_inclusion_invalid (exit 1).
+    {
+        let mut b = Bundle::from_v3_vector("valid-hub-v3");
+        let (mut mf, _) = b.with_merkle(prior_size);
+        let first_proof = &mut mf.inclusion_proofs[0].proof_hashes[0];
+        let mut raw = hex::decode(&first_proof).unwrap();
+        raw[0] ^= 0x01;
+        *first_proof = hex::encode(raw);
+        b.files.insert(MERKLE_FILE.into(), to_jcs_bytes(&mf).unwrap());
+        b.reseal_v4(FIXTURE_SEED, DEFAULT_UA_V4_PREDICATE_TYPE);
+        add(
+            "v4-merkle-inclusion-tamper",
+            "v4 Merkle bundle whose ledger/merkle.json inclusion_proofs[0] has a flipped bit is refused (merkle_inclusion_invalid).",
+            "§14.4",
+            trust.clone(),
+            1,
+            Some("merkle_inclusion_invalid"),
+            &b,
+        );
+    }
+
+    // 25. Tampered Merkle consistency proof -> merkle_consistency_invalid (exit 1).
+    {
+        let mut b = Bundle::from_v3_vector("valid-hub-v3");
+        let (mut mf, _) = b.with_merkle(prior_size);
+        mf.consistency_proof.as_mut().unwrap().first_root_hash = "00".repeat(32);
+        b.files.insert(MERKLE_FILE.into(), to_jcs_bytes(&mf).unwrap());
+        b.reseal_v4(FIXTURE_SEED, DEFAULT_UA_V4_PREDICATE_TYPE);
+        add(
+            "v4-merkle-consistency-tamper",
+            "v4 Merkle bundle carrying a forged consistency_proof is refused (merkle_consistency_invalid).",
+            "§14.4",
+            trust.clone(),
+            1,
+            Some("merkle_consistency_invalid"),
+            &b,
+        );
+    }
+
+    // 26. Valid self-consistent Merkle bundle contradicting verifier-pinned prior root -> pinned_merkle_mismatch (exit 1).
+    add(
+        "v4-merkle-pinned-mismatch",
+        "Valid self-consistent v4 Merkle bundle contradicting verifier's pinned prior Merkle head is refused (pinned_merkle_mismatch).",
+        "§14.4",
+        Some(pin_mismatch_rel),
+        1,
+        Some("pinned_merkle_mismatch"),
+        &merkle_hub,
+    );
+
+    // 27. Valid self-consistent Merkle bundle smaller than verifier-pinned tree_size -> shortened_merkle_tree (exit 1).
+    add(
+        "v4-merkle-shortened-tree",
+        "Valid self-consistent v4 Merkle bundle with tree_size smaller than verifier's pinned Merkle head is refused (shortened_merkle_tree).",
+        "§14.4",
+        Some(pin_shortened_rel),
+        1,
+        Some("shortened_merkle_tree"),
+        &merkle_hub,
+    );
+
+    // 28. v4 bundle whose manifest.files carries whitespace-padded SHA-256 digest -> invalid_file_digest (exit 1).
+    {
+        let mut b = Bundle::from_v3_vector("valid-hub-v3");
+        let good = b.manifest.files["withheld.json"].clone();
+        b.manifest.files.insert("withheld.json".into(), format!("  {good}  "));
+        b.manifest.digest = b.manifest.compute_digest().unwrap();
+        b.manifest_bytes = to_jcs_bytes(&b.manifest).unwrap();
+        add(
+            "v4-padded-file-digest",
+            "v4 bundle whose manifest.files entry carries whitespace padding around a 64-hex digest is refused (invalid_file_digest).",
+            "§14.2",
+            trust.clone(),
+            1,
+            Some("invalid_file_digest"),
+            &b,
+        );
+    }
+
+    // 29. v4 bundle whose manifest.files carries uppercase SHA-256 hex digest -> invalid_file_digest (exit 1).
+    {
+        let mut b = Bundle::from_v3_vector("valid-hub-v3");
+        let good = b.manifest.files["withheld.json"].clone();
+        b.manifest.files.insert("withheld.json".into(), good.to_ascii_uppercase());
+        b.manifest.digest = b.manifest.compute_digest().unwrap();
+        b.manifest_bytes = to_jcs_bytes(&b.manifest).unwrap();
+        add(
+            "v4-uppercase-file-digest",
+            "v4 bundle whose manifest.files entry carries uppercase hex characters is refused (invalid_file_digest).",
+            "§14.2",
+            trust,
+            1,
+            Some("invalid_file_digest"),
             &b,
         );
     }

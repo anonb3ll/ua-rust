@@ -23,11 +23,14 @@ fn trust(root: &Path, rel: Option<&str>) -> BundleVerifyTrust {
         .iter()
         .max_by_key(|p| p.seq)
         .map(|p| PinnedHubHead { seq: p.seq, hash: p.hash.clone() });
+    let pinned_merkle =
+        ua_store::evidence_bundle::resolve_pinned_merkle_heads(&tf.pinned_merkle_heads).unwrap();
     BundleVerifyTrust {
         trust_keys: tf.keys,
         revoked_key_ids: tf.revoked_key_ids,
         pinned_hub,
         git_anchor_keys: tf.git_anchor_keys,
+        pinned_merkle,
         ..BundleVerifyTrust::default()
     }
 }
@@ -120,4 +123,49 @@ fn store_verifier_with_egress_policy_keeps_non_empty_inherent_not_checked() {
             org_verdict.not_checked
         );
     }
+}
+
+#[test]
+fn reference_verifier_matches_v4_spec_vectors() {
+    let root = vectors_root().join("v4");
+    let expected: Value =
+        serde_json::from_slice(&std::fs::read(root.join("expected.json")).unwrap()).unwrap();
+    let vectors = expected["vectors"].as_array().unwrap();
+    assert!(vectors.len() >= 29, "v4 vector set shrank: {}", vectors.len());
+    let mut failures = Vec::new();
+    for v in vectors {
+        let name = v["name"].as_str().unwrap();
+        let trust_cfg = trust(&root, v["trust"].as_str());
+        let verdict = verify_bundle_dir(&root.join("bundles").join(name), &trust_cfg).unwrap();
+        let exit = v["exit"].as_u64().unwrap() as u8;
+        let reason = v["reason"].as_str();
+        if verdict.exit_code != exit || verdict.reason.as_deref() != reason {
+            failures.push(format!(
+                "{name}: expected exit {exit} {reason:?}, got exit {} {:?} ({})",
+                verdict.exit_code,
+                verdict.reason,
+                verdict.detail.as_deref().unwrap_or("")
+            ));
+        }
+        if exit == 0 {
+            if trust_cfg.pinned_merkle.is_some() {
+                assert!(
+                    !verdict.not_checked.iter().any(|s| s == "merkle_consistency"),
+                    "{name}: merkle_consistency should be omitted when pinned Merkle head verified"
+                );
+            } else {
+                assert!(
+                    verdict.not_checked.iter().any(|s| s == "merkle_consistency"),
+                    "{name}: merkle_consistency must stay in not_checked without a Merkle pin"
+                );
+            }
+            assert!(verdict.not_checked.iter().any(|s| s == "external_transparency_log"));
+            assert!(verdict.not_checked.iter().any(|s| s == "rfc3161_timestamp"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "reference verifier disagrees with v4 spec vectors:\n{}",
+        failures.join("\n")
+    );
 }

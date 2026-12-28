@@ -83,7 +83,7 @@ fn sample_statement_and_manifest() -> (Vec<u8>, BTreeMap<String, String>, InToto
 
     let stmt = InTotoStatement {
         statement_type: IN_TOTO_STATEMENT_V1_TYPE.into(),
-        subject: build_v4_subjects(&manifest_raw, &files),
+        subject: build_v4_subjects(&manifest_raw, &files).expect("valid v4 subjects"),
         predicate_type: DEFAULT_UA_V4_PREDICATE_TYPE.into(),
         predicate: UaV4BundlePredicate {
             anchor: None,

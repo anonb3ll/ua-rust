@@ -14,6 +14,10 @@ pub use crate::dsse::{
     ATTESTATION_DSSE_FILE, BUNDLE_FORMAT_V4, CANONICALIZATION_RFC8785_JCS, LEGACY_MANIFEST_SIG_FILE,
     UaV4MerkleRef,
 };
+pub use crate::merkle::{
+    MERKLE_ALGORITHM_RFC6962_SHA256, MERKLE_FILE, MERKLE_FILE_FORMAT, MERKLE_LEAF_CANONICALIZATION_JCS,
+    PinnedMerkleHead, UaV4MerkleFile,
+};
 
 /// Bundle format 1: receipts carry no principal pairs.
 pub const BUNDLE_FORMAT_V1: &str = "ua.evidence.bundle.v1";

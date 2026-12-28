@@ -1563,3 +1563,317 @@ fn cli_v4_export_dsse_sign_verify_and_offline_key_export_pem() {
         assert!(!unsafe_int_file.join("attestation.dsse.json").exists());
     }
 }
+
+/// Slice S4b (#3390) + #3384 Part 2: CLI `--merkle` export (refused on v3,
+/// emitted on v4), offline DSSE signing, offline `verify --bundle` with
+/// `--pinned-merkle-size/--pinned-merkle-root` and `--trust-file`
+/// `pinned_merkle_heads`, and `sign --bundle` refusing padded/uppercase
+/// `manifest.files` digests in `v4`.
+#[test]
+fn cli_v4_merkle_export_sign_verify_and_strict_digest_sign_refusals() {
+    use ua_store::evidence_bundle::{BundleManifest, MERKLE_FILE, UaV4MerkleFile, to_jcs_bytes};
+
+    let hub_home = tempdir().unwrap();
+    let offline_home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+    let key_file = work.path().join("operator.key");
+    let cp_file = work.path().join("cp.json");
+
+    let keygen =
+        run_ua(offline_home.path(), &["evidence", "key-generate", "--out", key_file.to_str().unwrap()]);
+    assert_eq!(keygen.status.code(), Some(0));
+    let pub_key = json_stdout(&keygen)["public_key"].as_str().unwrap().to_string();
+
+    let add =
+        run_ua(hub_home.path(), &["evidence", "key-add", "--key-id", "k-s4b-cli", "--public-key", &pub_key]);
+    assert_eq!(add.status.code(), Some(0));
+
+    let conn = rusqlite::Connection::open(hub_home.path().join("ua.db")).unwrap();
+    let (seq, hash): (i64, String) = conn
+        .query_row(
+            "SELECT seq, entry_hash FROM event_log WHERE entry_hash IS NOT NULL ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    drop(conn);
+
+    assert_eq!(
+        run_ua(
+            hub_home.path(),
+            &[
+                "evidence",
+                "checkpoint",
+                "--id",
+                "cp-s4b-cli",
+                "--class",
+                "hub",
+                "--key-id",
+                "k-s4b-cli",
+                "--seq",
+                &seq.to_string(),
+                "--hash",
+                &hash,
+                "--out",
+                cp_file.to_str().unwrap(),
+            ],
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let cp_sig_out = run_ua(
+        offline_home.path(),
+        &[
+            "evidence",
+            "sign",
+            "--key-file",
+            key_file.to_str().unwrap(),
+            "--checkpoint-file",
+            cp_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(cp_sig_out.status.code(), Some(0));
+    let cp_sig = String::from_utf8_lossy(&cp_sig_out.stdout).trim().to_string();
+    assert_eq!(
+        run_ua(
+            hub_home.path(),
+            &["evidence", "attach", "--checkpoint", "cp-s4b-cli", "--signature", &cp_sig]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+
+    // 1. `--merkle` refused on default `v3` export.
+    let bad_v3_dir = work.path().join("bad-v3-merkle");
+    let bad_v3 = run_ua(
+        hub_home.path(),
+        &[
+            "evidence",
+            "export",
+            "--checkpoint",
+            "cp-s4b-cli",
+            "--out",
+            bad_v3_dir.to_str().unwrap(),
+            "--merkle",
+        ],
+    );
+    assert_ne!(bad_v3.status.code(), Some(0), "--merkle on v3 must fail");
+    assert!(
+        String::from_utf8_lossy(&bad_v3.stderr).contains("v4"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_v3.stderr)
+    );
+    assert!(!bad_v3_dir.exists());
+
+    // 2. `--format v4 --merkle` exports `ledger/merkle.json` + `manifest.merkle`.
+    let v4_merkle_dir = work.path().join("v4-merkle");
+    let exp = run_ua(
+        hub_home.path(),
+        &[
+            "evidence",
+            "export",
+            "--checkpoint",
+            "cp-s4b-cli",
+            "--out",
+            v4_merkle_dir.to_str().unwrap(),
+            "--format",
+            "v4",
+            "--merkle",
+        ],
+    );
+    assert_eq!(exp.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&exp.stderr));
+    let exp_json = json_stdout(&exp);
+    assert_eq!(exp_json["format"].as_str(), Some("ua.evidence.bundle.v4"));
+    assert_eq!(exp_json["merkle"]["file"].as_str(), Some(MERKLE_FILE));
+    let merkle_file: UaV4MerkleFile =
+        serde_json::from_slice(&std::fs::read(v4_merkle_dir.join(MERKLE_FILE)).unwrap()).unwrap();
+
+    // 3. Offline `sign --bundle` signs the `--merkle` v4 bundle cleanly.
+    let sign_out = run_ua(
+        offline_home.path(),
+        &[
+            "evidence",
+            "sign",
+            "--key-file",
+            key_file.to_str().unwrap(),
+            "--bundle",
+            v4_merkle_dir.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(sign_out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&sign_out.stderr));
+    assert!(v4_merkle_dir.join("attestation.dsse.json").exists());
+
+    // 4. Verify without Merkle pin -> exit 0, `merkle_consistency` stays in `not_checked`.
+    let ver_no_pin = run_ua(
+        offline_home.path(),
+        &[
+            "evidence",
+            "verify",
+            "--bundle",
+            v4_merkle_dir.to_str().unwrap(),
+            "--anchor-key",
+            &pub_key,
+            "--anchor-key-id",
+            "k-s4b-cli",
+        ],
+    );
+    assert_eq!(ver_no_pin.status.code(), Some(0));
+    let nc_no_pin: Vec<String> = json_stdout(&ver_no_pin)["not_checked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert!(nc_no_pin.iter().any(|s| s == "merkle_consistency"), "{nc_no_pin:?}");
+
+    // 5. Verify with CLI `--pinned-merkle-size` + `--pinned-merkle-root` -> exit 0, `merkle_consistency` dropped.
+    let size_s = merkle_file.tree_size.to_string();
+    let ver_cli_pin = run_ua(
+        offline_home.path(),
+        &[
+            "evidence",
+            "verify",
+            "--bundle",
+            v4_merkle_dir.to_str().unwrap(),
+            "--anchor-key",
+            &pub_key,
+            "--anchor-key-id",
+            "k-s4b-cli",
+            "--pinned-merkle-size",
+            &size_s,
+            "--pinned-merkle-root",
+            &merkle_file.root_hash,
+        ],
+    );
+    assert_eq!(
+        ver_cli_pin.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&ver_cli_pin.stderr)
+    );
+    let nc_cli_pin: Vec<String> = json_stdout(&ver_cli_pin)["not_checked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert!(!nc_cli_pin.iter().any(|s| s == "merkle_consistency"), "{nc_cli_pin:?}");
+    assert!(nc_cli_pin.iter().any(|s| s == "external_transparency_log"));
+    assert!(nc_cli_pin.iter().any(|s| s == "rfc3161_timestamp"));
+
+    // 6. Verify with `--trust-file` containing `pinned_merkle_heads` -> exit 0, `merkle_consistency` dropped.
+    let trust_path = work.path().join("trust-merkle.json");
+    std::fs::write(
+        &trust_path,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "keys": [{ "key_id": "k-s4b-cli", "public_key": pub_key }],
+            "pinned_merkle_heads": [{ "tree_size": merkle_file.tree_size, "root_hash": merkle_file.root_hash }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ver_tf_pin = run_ua(
+        offline_home.path(),
+        &[
+            "evidence",
+            "verify",
+            "--bundle",
+            v4_merkle_dir.to_str().unwrap(),
+            "--trust-file",
+            trust_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(ver_tf_pin.status.code(), Some(0));
+    let nc_tf_pin: Vec<String> = json_stdout(&ver_tf_pin)["not_checked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert!(!nc_tf_pin.iter().any(|s| s == "merkle_consistency"), "{nc_tf_pin:?}");
+
+    // 7. Wrong pinned root -> exit 1 `pinned_merkle_mismatch`; oversized pin -> exit 1 `shortened_merkle_tree`.
+    let bad_root = "00".repeat(32);
+    let ver_bad_pin = run_ua(
+        offline_home.path(),
+        &[
+            "evidence",
+            "verify",
+            "--bundle",
+            v4_merkle_dir.to_str().unwrap(),
+            "--anchor-key",
+            &pub_key,
+            "--anchor-key-id",
+            "k-s4b-cli",
+            "--pinned-merkle-size",
+            &size_s,
+            "--pinned-merkle-root",
+            &bad_root,
+        ],
+    );
+    assert_eq!(ver_bad_pin.status.code(), Some(1));
+    assert_eq!(json_stdout(&ver_bad_pin)["reason"].as_str(), Some("pinned_merkle_mismatch"));
+
+    let bigger_s = (merkle_file.tree_size + 1).to_string();
+    let ver_short = run_ua(
+        offline_home.path(),
+        &[
+            "evidence",
+            "verify",
+            "--bundle",
+            v4_merkle_dir.to_str().unwrap(),
+            "--anchor-key",
+            &pub_key,
+            "--anchor-key-id",
+            "k-s4b-cli",
+            "--pinned-merkle-size",
+            &bigger_s,
+            "--pinned-merkle-root",
+            &merkle_file.root_hash,
+        ],
+    );
+    assert_eq!(ver_short.status.code(), Some(1));
+    assert_eq!(json_stdout(&ver_short)["reason"].as_str(), Some("shortened_merkle_tree"));
+
+    // 8. Offline `sign --bundle` refuses padded and uppercase `manifest.files` digests in `v4` (#3384 Part 2).
+    for (label, mutate) in [
+        ("padded", Box::new(|d: &str| format!("  {d}  ")) as Box<dyn Fn(&str) -> String>),
+        ("uppercase", Box::new(|d: &str| d.to_ascii_uppercase())),
+    ] {
+        let dst = work.path().join(format!("sign-refuse-{label}-digest"));
+        copy_dir_recursive(&v4_merkle_dir, &dst);
+        std::fs::remove_file(dst.join("attestation.dsse.json")).unwrap();
+        let mut m: BundleManifest =
+            serde_json::from_slice(&std::fs::read(dst.join("manifest.json")).unwrap()).unwrap();
+        let orig = m.files["withheld.json"].clone();
+        m.files.insert("withheld.json".into(), mutate(&orig));
+        m.digest = m.recompute_digest().unwrap();
+        std::fs::write(dst.join("manifest.json"), to_jcs_bytes(&m).unwrap()).unwrap();
+
+        let out = run_ua(
+            offline_home.path(),
+            &[
+                "evidence",
+                "sign",
+                "--key-file",
+                key_file.to_str().unwrap(),
+                "--bundle",
+                dst.to_str().unwrap(),
+            ],
+        );
+        assert_ne!(out.status.code(), Some(0), "v4 sign must refuse {label} digest");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("invalid_file_digest"),
+            "{label} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!dst.join("attestation.dsse.json").exists());
+    }
+
+    assert!(
+        std::fs::read_dir(offline_home.path()).unwrap().next().is_none(),
+        "UA_HOME must remain empty after offline v4 Merkle CLI commands"
+    );
+}

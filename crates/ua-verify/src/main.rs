@@ -8,10 +8,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ua_verify::handoff::{MAX_BYTES, verify_handoff};
-use ua_verify::{Trust, TrustFile, TrustKey, VerifyOptions, verify_bundle_with_options};
+use ua_verify::{PinnedMerkleHead, Trust, TrustFile, TrustKey, VerifyOptions, verify_bundle_with_options};
 
 const USAGE: &str = "usage: ua-verify <bundle_dir> [--extended] [--trust-file PATH] [--anchor-key-id ID --anchor-key HEX] \
-[--revoked-key-id ID]... [--git-anchor-key 'ssh-ed25519 AAAA...']... [--json]\n\
+[--revoked-key-id ID]... [--git-anchor-key 'ssh-ed25519 AAAA...']... \
+[--pinned-merkle-size N --pinned-merkle-root HEX] [--json]\n\
        ua-verify [bundle_dir] --handoff-target PATH --handoff-receipt PATH [trust options] [--json]\n\
        ua-verify --version";
 
@@ -37,6 +38,8 @@ fn main() -> ExitCode {
     let mut key: Option<String> = None;
     let mut revoked = Vec::new();
     let mut git_keys = Vec::new();
+    let mut pinned_merkle_size: Option<u64> = None;
+    let mut pinned_merkle_root: Option<String> = None;
     let mut extended = false;
     let mut json = false;
     let mut target: Option<PathBuf> = None;
@@ -55,6 +58,12 @@ fn main() -> ExitCode {
             "--anchor-key" => value("--anchor-key").map(|v| key = Some(v)),
             "--revoked-key-id" => value("--revoked-key-id").map(|v| revoked.push(v)),
             "--git-anchor-key" => value("--git-anchor-key").map(|v| git_keys.push(v)),
+            "--pinned-merkle-size" => value("--pinned-merkle-size").and_then(|v| {
+                v.parse::<u64>()
+                    .map(|n| pinned_merkle_size = Some(n))
+                    .map_err(|_| format!("invalid --pinned-merkle-size {v:?}"))
+            }),
+            "--pinned-merkle-root" => value("--pinned-merkle-root").map(|v| pinned_merkle_root = Some(v)),
             "--extended" => {
                 extended = true;
                 Ok(())
@@ -82,21 +91,30 @@ fn main() -> ExitCode {
             return fail(&e);
         }
     }
-    let mut trust = match &trust_file {
+    let cli_merkle_pin = match (pinned_merkle_size, pinned_merkle_root) {
+        (Some(tree_size), Some(root_hash)) => Some(PinnedMerkleHead { tree_size, root_hash }),
+        (None, None) => None,
+        _ => return fail("--pinned-merkle-size and --pinned-merkle-root go together"),
+    };
+    let mut tf = match &trust_file {
         Some(p) => {
-            let parsed = std::fs::read(p)
-                .map_err(|e| format!("cannot read trust file: {e}"))
-                .and_then(|b| {
-                    ua_verify::canonical::parse_strict::<TrustFile>(&b)
-                        .map_err(|e| format!("invalid trust file: {e}"))
-                })
-                .and_then(Trust::from_file);
+            let parsed = std::fs::read(p).map_err(|e| format!("cannot read trust file: {e}")).and_then(|b| {
+                ua_verify::canonical::parse_strict::<TrustFile>(&b)
+                    .map_err(|e| format!("invalid trust file: {e}"))
+            });
             match parsed {
-                Ok(t) => t,
+                Ok(tf) => tf,
                 Err(e) => return fail(&e),
             }
         }
-        None => Trust::default(),
+        None => TrustFile::default(),
+    };
+    if let Some(pin) = cli_merkle_pin {
+        tf.pinned_merkle_heads.push(pin);
+    }
+    let mut trust = match Trust::from_file(tf) {
+        Ok(t) => t,
+        Err(e) => return fail(&e),
     };
     match (key_id, key) {
         (Some(key_id), Some(public_key)) => trust.anchor = Some(TrustKey { key_id, public_key }),
