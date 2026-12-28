@@ -1,10 +1,11 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { type FormEvent, useEffect, useState } from "react";
 import {
   KG_COMMUNITY_UNTRUSTED_BANNER,
   KG_SEARCH_UNTRUSTED_BANNER,
   type KgIndexSearch,
+  kgNodeKeys,
   kgOverviewQuery,
   kgSearchQuery,
   type KgSearchMode,
@@ -20,6 +21,7 @@ export function KgIndexPage({
   search: KgIndexSearch;
   onSearch: (next: KgIndexSearch) => void;
 }) {
+  const queryClient = useQueryClient();
   const [q, setQ] = useState(search.q ?? "");
   const [cls, setCls] = useState(search.class ?? "");
   const [predicate, setPredicate] = useState(search.predicate ?? "");
@@ -114,7 +116,10 @@ export function KgIndexPage({
             type="button"
             className="btn"
             disabled={isFetching}
-            onClick={() => void (hasQuery ? searchQuery.refetch() : overviewQuery.refetch())}
+            onClick={() => {
+              queryClient.removeQueries({ queryKey: kgNodeKeys.all });
+              void (hasQuery ? searchQuery.refetch() : overviewQuery.refetch());
+            }}
           >
             {isFetching ? "Refreshing…" : "Refresh"}
           </button>
@@ -497,9 +502,13 @@ export function KgIndexPage({
                               className="border-b border-line last:border-b-0 hover:bg-hover"
                             >
                               <td className="px-2 py-1.5">
-                                <Link to="/kg" search={{ q: c.name, class: c.name }}>
+                                {c.state === "published" ? (
+                                  <Link to="/kg" search={{ q: c.name, class: c.name }}>
+                                    <code>{c.name}</code>
+                                  </Link>
+                                ) : (
                                   <code>{c.name}</code>
-                                </Link>
+                                )}
                               </td>
                               <td className="px-2 py-1.5">
                                 <code>{c.parent}</code>

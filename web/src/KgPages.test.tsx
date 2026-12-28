@@ -1,4 +1,4 @@
-import { QueryClientProvider } from "@tanstack/react-query";
+import { focusManager, QueryClientProvider } from "@tanstack/react-query";
 import {
   createMemoryHistory,
   createRootRoute,
@@ -7,8 +7,9 @@ import {
   Outlet,
   RouterProvider,
 } from "@tanstack/react-router";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { clearSignedOutCache } from "./authCache";
 import {
   KG_COMMUNITY_UNTRUSTED_BANNER,
   KG_ENTITY_UNTRUSTED_BANNER,
@@ -16,6 +17,8 @@ import {
   KG_GRAPH_PATH_UNTRUSTED_BANNER,
   KG_REVIEW_UNTRUSTED_BANNER,
   KG_SEARCH_UNTRUSTED_BANNER,
+  kgNodeKeys,
+  kgReviewReasonsKey,
   MAX_ENTITY_EPISODE_LOOKUPS,
   MAX_REVIEW_NODE_LOOKUPS,
   parseKgEntitySearch,
@@ -421,6 +424,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -766,4 +770,221 @@ it("renders /kg/graph path and k_hop modes with pure-React SVG, truncation, and 
   expect(screen.getAllByRole("link", { name: "Architecture Note" })[0]!.getAttribute("href")).toBe(
     "/memory/note-42",
   );
+});
+
+it("does not refetch Knowledge queries on window focus past staleTime", async () => {
+  let now = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  const routes = [
+    { path: "/kg", readyText: "1 proposed facts" },
+    { path: "/kg?q=Billing&explain=1", readyText: "Billing API" },
+    { path: "/kg/entities/ent-api", readyText: "Billing API" },
+    { path: "/kg/review", readyText: "fact-1" },
+    { path: "/kg/graph?mode=path&from=ent-api&to=ent-db", readyText: "1 hops" },
+    { path: "/kg/graph?mode=khop&seed=ent-api", readyText: "Visited edges: 10." },
+  ];
+
+  for (const { path, readyText } of routes) {
+    cleanup();
+    calls = [];
+    renderKg(path);
+    expect((await screen.findAllByText(readyText)).length).toBeGreaterThan(0);
+
+    const callsAfterLoad = calls.length;
+    expect(callsAfterLoad).toBeGreaterThan(0);
+
+    // Advance past the default 30s staleTime and simulate window focus.
+    now += 60_000;
+    act(() => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+      window.dispatchEvent(new Event("focus"));
+    });
+
+    // Flush microtasks/timers briefly and confirm zero new KG tool calls fired.
+    await new Promise((r) => setTimeout(r, 25));
+    expect(calls.length, `expected no window-focus refetch for ${path}`).toBe(callsAfterLoad);
+  }
+});
+
+it("caches graph_node_get across kgKeys.all invalidations and clears cache on Refresh and sign-out", async () => {
+  const { client } = renderKg("/kg/review");
+  expect(await screen.findByText("fact-1")).toBeTruthy();
+
+  const initialNodeCalls = calls.filter((c) => c.tool === "graph_node_get");
+  expect(initialNodeCalls.length).toBeGreaterThan(0);
+  expect(client.getQueryCache().findAll({ queryKey: kgNodeKeys.all }).length).toBeGreaterThan(0);
+
+  // Accept fact-1 -> invalidates kgKeys.all, refetches kg_review_queue & kg_ontology_get,
+  // and must repeat ZERO graph_node_get calls for already-seen nodes.
+  calls = [];
+  const factCard = document.getElementById("fact-fact-1")!;
+  fireEvent.click(within(factCard).getByRole("button", { name: "Accept" }));
+  expect(await screen.findByText("Fact accepted.")).toBeTruthy();
+  await waitFor(() => {
+    expect(calls.some((c) => c.tool === "kg_review_queue")).toBe(true);
+    expect(calls.some((c) => c.tool === "kg_ontology_get")).toBe(true);
+  });
+  expect(calls.filter((c) => c.tool === "graph_node_get")).toHaveLength(0);
+
+  // Explicit Refresh clears kgNodeKeys.all and DOES re-fetch graph_node_get.
+  calls = [];
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await waitFor(() => {
+    expect(calls.filter((c) => c.tool === "graph_node_get").length).toBe(initialNodeCalls.length);
+  });
+
+  // Sign-out cache clear drops all ["kg-nodes", ...] entries.
+  clearSignedOutCache(client);
+  expect(client.getQueryCache().findAll({ queryKey: kgNodeKeys.all })).toHaveLength(0);
+});
+
+it("preserves review reasons across 202 ApprovalPending and route navigation, clears on 200 and sign-out", async () => {
+  handlers.kg_fact_review = () => [202, { approval_id: 902, status: "pending" }];
+  const { client, router } = renderKg("/kg/review");
+  expect(await screen.findByText("fact-1")).toBeTruthy();
+
+  const factCard = document.getElementById("fact-fact-1")!;
+  fireEvent.change(within(factCard).getByLabelText("Reason"), {
+    target: { value: "needs human signoff" },
+  });
+  fireEvent.click(within(factCard).getByRole("button", { name: "Accept" }));
+  expect(await screen.findByRole("status", { name: "Approval required" })).toBeTruthy();
+  expect(calls.find((c) => c.tool === "kg_fact_review")?.args).toEqual({
+    fact_id: "fact-1",
+    decision: "accept",
+    reason: "needs human signoff",
+  });
+
+  // Navigate to /approvals/902 (unmounts KgReviewPage).
+  fireEvent.click(screen.getByRole("link", { name: "Open approval #902" }));
+  expect(await screen.findByText("Approval")).toBeTruthy();
+
+  // Reasons entry stays cached with gcTime: Infinity while unmounted.
+  const cachedReasonsQuery = client.getQueryCache().find({ queryKey: kgReviewReasonsKey });
+  expect(cachedReasonsQuery?.options.gcTime).toBe(Infinity);
+  expect(client.getQueryData(kgReviewReasonsKey)).toEqual({ "fact-1": "needs human signoff" });
+
+  // Navigate back to /kg/review: reason is still populated and no automatic resubmit occurs.
+  calls = [];
+  await act(async () => {
+    await router.navigate({ to: "/kg/review" });
+  });
+  expect(await screen.findByText("fact-1")).toBeTruthy();
+  const returnedCard = document.getElementById("fact-fact-1")!;
+  const input = within(returnedCard).getByLabelText("Reason") as HTMLInputElement;
+  expect(input.value).toBe("needs human signoff");
+  expect(calls.some((c) => c.tool === "kg_fact_review")).toBe(false);
+
+  // Explicit Accept click after approval now completes (200) with exact same reason and clears it.
+  handlers.kg_fact_review = () => [200, { ok: true }];
+  fireEvent.click(within(returnedCard).getByRole("button", { name: "Accept" }));
+  expect(await screen.findByText("Fact accepted.")).toBeTruthy();
+  expect(calls.find((c) => c.tool === "kg_fact_review")?.args).toEqual({
+    fact_id: "fact-1",
+    decision: "accept",
+    reason: "needs human signoff",
+  });
+  await waitFor(() => {
+    expect((within(document.getElementById("fact-fact-1")!).getByLabelText("Reason") as HTMLInputElement).value).toBe("");
+  });
+
+  // Type a new reason, then sign out (clearSignedOutCache) -> saved reasons are cleared.
+  fireEvent.change(within(document.getElementById("fact-fact-1")!).getByLabelText("Reason"), {
+    target: { value: "draft reason before logout" },
+  });
+  expect(client.getQueryData(kgReviewReasonsKey)).toEqual({
+    "fact-1": "draft reason before logout",
+  });
+  await act(async () => {
+    await router.navigate({ to: "/approvals/$id", params: { id: "902" } });
+  });
+  clearSignedOutCache(client);
+  expect(client.getQueryCache().findAll({ queryKey: kgReviewReasonsKey })).toHaveLength(0);
+  await act(async () => {
+    await router.navigate({ to: "/kg/review" });
+  });
+  expect(await screen.findByText("fact-1")).toBeTruthy();
+  expect(
+    (within(document.getElementById("fact-fact-1")!).getByLabelText("Reason") as HTMLInputElement)
+      .value,
+  ).toBe("");
+});
+
+it("links only published ontology classes on /kg and renders draft classes as plain text", async () => {
+  renderKg("/kg");
+  const classesSection = (await screen.findByRole("heading", { name: /^Classes/ })).closest(
+    "section",
+  )!;
+
+  const publishedLink = within(classesSection).getByRole("link", { name: "Service" });
+  expect(publishedLink.getAttribute("href")).toBe("/kg?q=Service&class=Service");
+
+  expect(within(classesSection).getByText("DraftCluster")).toBeTruthy();
+  expect(within(classesSection).queryByRole("link", { name: "DraftCluster" })).toBeNull();
+});
+
+it("disambiguates merge buttons when both entity labels match and keeps distinct labels concise", async () => {
+  handlers.kg_review_queue = () => [
+    200,
+    {
+      proposed_facts: [],
+      proposed_merges: [
+        {
+          edge_id: "merge-same-ext",
+          src_id: "ent-a1",
+          src_label: "Acme",
+          src_external_id: "ext-1",
+          dst_id: "ent-a2",
+          dst_label: " acme ",
+          dst_external_id: "ext-2",
+          score: 0.99,
+          asserted_by: "extractor-1",
+          valid_from: "2026-12-27T10:00:00Z",
+          details: {},
+        },
+        {
+          edge_id: "merge-same-id-fallback",
+          src_id: "ent-b1",
+          src_label: "Widget",
+          dst_id: "ent-b2",
+          dst_label: "Widget",
+          score: 0.95,
+          asserted_by: "extractor-1",
+          valid_from: "2026-12-27T10:05:00Z",
+          details: {},
+        },
+        {
+          edge_id: "merge-distinct",
+          src_id: "ent-c1",
+          src_label: "Billing API",
+          src_external_id: "Service:billing-api",
+          dst_id: "ent-c2",
+          dst_label: "Billing Service",
+          dst_external_id: "Service:billing-svc",
+          score: 0.91,
+          asserted_by: "extractor-1",
+          valid_from: "2026-12-27T10:10:00Z",
+          details: {},
+        },
+      ],
+      proposed_contradictions: [],
+    },
+  ];
+
+  renderKg("/kg/review");
+  expect(await screen.findByText("merge-same-ext")).toBeTruthy();
+
+  const sameExtCard = document.getElementById("merge-merge-same-ext")!;
+  expect(within(sameExtCard).getByRole("button", { name: "Merge into Acme (ext-1)" })).toBeTruthy();
+  expect(within(sameExtCard).getByRole("button", { name: "Merge into acme (ext-2)" })).toBeTruthy();
+
+  const fallbackCard = document.getElementById("merge-merge-same-id-fallback")!;
+  expect(within(fallbackCard).getByRole("button", { name: "Merge into Widget (ent-b1)" })).toBeTruthy();
+  expect(within(fallbackCard).getByRole("button", { name: "Merge into Widget (ent-b2)" })).toBeTruthy();
+
+  const distinctCard = document.getElementById("merge-merge-distinct")!;
+  expect(within(distinctCard).getByRole("button", { name: "Merge into Billing API" })).toBeTruthy();
+  expect(within(distinctCard).getByRole("button", { name: "Merge into Billing Service" })).toBeTruthy();
 });

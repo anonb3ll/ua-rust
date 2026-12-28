@@ -1,12 +1,15 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ApprovalPending } from "./api";
 import {
   KG_REVIEW_UNTRUSTED_BANNER,
   kgKeys,
+  kgNodeKeys,
   kgReviewQuery,
+  kgReviewReasonsKey,
   mergeKgEntitiesAction,
+  mergeTargetLabels,
   publishKgOntologyAction,
   reviewKgFactAction,
 } from "./kg";
@@ -47,11 +50,48 @@ function KgApprovalParkedBanner({
 
 export function KgReviewPage() {
   const queryClient = useQueryClient();
-  const [reasons, setReasons] = useState<Record<string, string>>({});
+  const reasonsQuery = useQuery<Record<string, string>>({
+    queryKey: kgReviewReasonsKey,
+    queryFn: () => ({}),
+    initialData: () => queryClient.getQueryData<Record<string, string>>(kgReviewReasonsKey) ?? {},
+    enabled: false,
+    staleTime: Infinity,
+    gcTime: Infinity,
+    refetchOnWindowFocus: false,
+    refetchOnMount: false,
+    refetchOnReconnect: false,
+  });
+  const [reasons, setReasonsState] = useState<Record<string, string>>(
+    () => queryClient.getQueryData<Record<string, string>>(kgReviewReasonsKey) ?? {},
+  );
   const [notice, setNotice] = useState<string | null>(null);
   const [parked, setParked] = useState<{ id: number; actionLabel: string } | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    setReasonsState(reasonsQuery.data);
+  }, [reasonsQuery.data]);
+
+  function updateReasons(updater: (prev: Record<string, string>) => Record<string, string>) {
+    const next = updater(
+      queryClient.getQueryData<Record<string, string>>(kgReviewReasonsKey) ?? {},
+    );
+    queryClient.setQueryData<Record<string, string>>(kgReviewReasonsKey, next);
+    setReasonsState(next);
+  }
+
+  function setReason(factId: string, value: string) {
+    updateReasons((prev) => {
+      const next = { ...prev };
+      if (value) {
+        next[factId] = value;
+      } else {
+        delete next[factId];
+      }
+      return next;
+    });
+  }
 
   const reviewQuery = useQuery(kgReviewQuery());
 
@@ -70,7 +110,8 @@ export function KgReviewPage() {
     },
     onSuccess: (_res, vars) => {
       setNotice(vars.decision === "accept" ? "Fact accepted." : "Fact rejected.");
-      setReasons((prev) => {
+      updateReasons((prev) => {
+        if (!(vars.factId in prev)) return prev;
         const next = { ...prev };
         delete next[vars.factId];
         return next;
@@ -150,7 +191,10 @@ export function KgReviewPage() {
             type="button"
             className="btn"
             disabled={reviewQuery.isFetching}
-            onClick={() => void reviewQuery.refetch()}
+            onClick={() => {
+              queryClient.removeQueries({ queryKey: kgNodeKeys.all });
+              void reviewQuery.refetch();
+            }}
           >
             {reviewQuery.isFetching ? "Refreshing…" : "Refresh"}
           </button>
@@ -278,9 +322,7 @@ export function KgReviewPage() {
                                 autoComplete="off"
                                 className="field w-64"
                                 value={reason}
-                                onChange={(e) =>
-                                  setReasons((prev) => ({ ...prev, [f.id]: e.target.value }))
-                                }
+                                onChange={(e) => setReason(f.id, e.target.value)}
                               />
                             </label>
                             <button
@@ -338,6 +380,7 @@ export function KgReviewPage() {
                         busyKey === `merge:${m.edge_id}:${m.src_id}` && mergeMutation.isPending;
                       const mergingDst =
                         busyKey === `merge:${m.edge_id}:${m.dst_id}` && mergeMutation.isPending;
+                      const [srcButtonLabel, dstButtonLabel] = mergeTargetLabels(m);
                       return (
                         <article
                           key={m.edge_id}
@@ -376,7 +419,7 @@ export function KgReviewPage() {
                                 })
                               }
                             >
-                              {mergingSrc ? "Merging…" : `Merge into ${m.src_label}`}
+                              {mergingSrc ? "Merging…" : `Merge into ${srcButtonLabel}`}
                             </button>
                             <button
                               type="button"
@@ -390,7 +433,7 @@ export function KgReviewPage() {
                                 })
                               }
                             >
-                              {mergingDst ? "Merging…" : `Merge into ${m.dst_label}`}
+                              {mergingDst ? "Merging…" : `Merge into ${dstButtonLabel}`}
                             </button>
                           </div>
                         </article>

@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { type FormEvent, useEffect, useState } from "react";
 import {
@@ -9,6 +9,7 @@ import {
   type KgGraphDirection,
   type KgGraphSearch,
   kgKHopQuery,
+  kgNodeKeys,
   kgPathQuery,
   type KgRouteTarget,
   parseKgGraphSearch,
@@ -24,6 +25,7 @@ export function KgGraphPage({
   search: KgGraphSearch;
   onSearch: (next: KgGraphSearch) => void;
 }) {
+  const queryClient = useQueryClient();
   const navigate = useNavigate();
   const activeMode = effectiveGraphMode(search);
 
@@ -102,6 +104,7 @@ export function KgGraphPage({
       : false;
 
   function handleRefresh() {
+    queryClient.removeQueries({ queryKey: kgNodeKeys.all });
     if (pathEnabled) void pathQuery.refetch();
     else if (khopEnabled) void khopQuery.refetch();
   }

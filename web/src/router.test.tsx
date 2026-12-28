@@ -41,6 +41,7 @@ let kgReviewQueueResp: () => [number, unknown];
 let kgEntityGetResp: () => [number, unknown];
 let kgEntityTimelineResp: () => [number, unknown];
 let graphNeighborsResp: () => [number, unknown];
+let graphNodeGetResp: (nodeId: string) => [number, unknown];
 let kgFactReviewResp: () => [number, unknown];
 
 beforeEach(() => {
@@ -82,6 +83,10 @@ beforeEach(() => {
   ];
   kgEntityTimelineResp = () => [200, { truncated: false, timeline: [] }];
   graphNeighborsResp = () => [200, { truncated: false, neighbors: [] }];
+  graphNodeGetResp = (nodeId) => [
+    200,
+    { node: { id: nodeId, kind: "entity", display_label: nodeId } },
+  ];
   kgFactReviewResp = () => [200, { ok: true }];
   eventStreamResp = () =>
     new Response(
@@ -165,7 +170,8 @@ beforeEach(() => {
         return Response.json(body, { status });
       }
       if (tool === "graph_node_get") {
-        return Response.json({ node: { id: args.node_id, kind: "entity", display_label: String(args.node_id ?? "") } });
+        const [status, body] = graphNodeGetResp(String(args.node_id ?? ""));
+        return Response.json(body, { status });
       }
       if (tool === "kg_fact_review") {
         const [status, body] = kgFactReviewResp();
@@ -793,7 +799,22 @@ it("clears cached pages on 401 from Knowledge Graph Promise.allSettled queries a
     await revApp.router.navigate({ to: "/kg/review" });
   });
   const acceptBtn = await screen.findByRole("button", { name: "Accept" });
+  fireEvent.change(screen.getByLabelText("Reason"), {
+    target: { value: "unsent-reason-before-401" },
+  });
   fireEvent.click(acceptBtn);
   expect(await within(screen.getByRole("main")).findByRole("heading", { name: "Signed out" })).toBeTruthy();
   expect(revApp.client.getQueryCache().getAll().map((q) => q.queryKey)).toEqual([["session"]]);
+
+  // 4. /kg/review: graph_node_get 401 inside resolveNodes rethrows and clears cache (no cached 401).
+  cleanup();
+  kgFactReviewResp = () => [200, { ok: true }];
+  graphNodeGetResp = () => [401, { message: "sign in required" }];
+  const nodeApp = renderShell("/ui/app/runs/run-kg-node-401");
+  expect(await screen.findByText("cached-run-slice-7a")).toBeTruthy();
+  await act(async () => {
+    await nodeApp.router.navigate({ to: "/kg/review" });
+  });
+  expect(await within(screen.getByRole("main")).findByRole("heading", { name: "Signed out" })).toBeTruthy();
+  expect(nodeApp.client.getQueryCache().getAll().map((q) => q.queryKey)).toEqual([["session"]]);
 });

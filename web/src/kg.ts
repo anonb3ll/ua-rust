@@ -3,7 +3,7 @@
  * validators, bounded node/episode lookups, link safety, and deterministic SVG
  * layouts (Slice 7A, #3409).
  */
-import { queryOptions } from "@tanstack/react-query";
+import { type QueryClient, queryOptions } from "@tanstack/react-query";
 import { ApiError, callTool } from "./api";
 import { asInt, clipText, parseCanonicalPositiveInt, type PanelResult } from "./coord";
 import { asText, redactValue } from "./runs";
@@ -342,12 +342,15 @@ export function rethrowIfUnauthorized(...results: PromiseSettledResult<unknown>[
 
 /**
  * Bounded `graph_node_get` fan-out (cap 32 for episodes, 64 for review nodes).
+ * Caches resolved nodes under `kgNodeKeys` (outside `kgKeys.all`) so mutations
+ * invalidating `kgKeys.all` do not repeat already-seen node lookups.
  * Rethrows HTTP 401 immediately; treats 403/404 per-node misses cleanly.
  */
 export async function resolveNodes(
   ids: Iterable<string>,
   cap: number,
   signal?: AbortSignal,
+  queryClient?: QueryClient,
 ): Promise<Map<string, RawGraphNode>> {
   const unique: string[] = [];
   const seen = new Set<string>();
@@ -360,17 +363,42 @@ export async function resolveNodes(
 
   const out = new Map<string, RawGraphNode>();
   for (let i = 0; i < unique.length; i += NODE_LOOKUP_CONCURRENCY) {
+    if (signal?.aborted) break;
     const batch = unique.slice(i, i + NODE_LOOKUP_CONCURRENCY);
     const settled = await Promise.allSettled(
-      batch.map((nodeId) =>
-        callTool<{ node?: RawGraphNode | null }>("graph_node_get", { node_id: nodeId }, signal),
-      ),
+      batch.map((nodeId) => {
+        const fetchNode = async (fetchSignal?: AbortSignal): Promise<RawGraphNode | null> => {
+          try {
+            const res = await callTool<{ node?: RawGraphNode | null }>(
+              "graph_node_get",
+              { node_id: nodeId },
+              fetchSignal,
+            );
+            return res.node && typeof res.node === "object" ? res.node : null;
+          } catch (err) {
+            if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
+              return null;
+            }
+            throw err;
+          }
+        };
+        if (!queryClient) {
+          return fetchNode(signal);
+        }
+        return queryClient.fetchQuery({
+          queryKey: kgNodeKeys.byId(nodeId),
+          queryFn: ({ signal: qSignal }) => fetchNode(qSignal),
+          staleTime: Infinity,
+          gcTime: 10 * 60_000,
+          retry: false,
+        });
+      }),
     );
     rethrowIfUnauthorized(...settled);
     for (let j = 0; j < batch.length; j += 1) {
       const res = settled[j]!;
-      if (res.status === "fulfilled" && res.value.node && typeof res.value.node === "object") {
-        out.set(batch[j]!, res.value.node);
+      if (res.status === "fulfilled" && res.value !== null) {
+        out.set(batch[j]!, res.value);
       }
     }
   }
@@ -737,12 +765,35 @@ export interface ProposedMergeRow {
   edge_id: string;
   src_id: string;
   src_label: string;
+  src_external_id: string;
   dst_id: string;
   dst_label: string;
+  dst_external_id: string;
   score: string;
   asserted_by: string;
   valid_from: string;
   details: string;
+}
+
+/**
+ * Format merge button targets for a `same_as` candidate.
+ * Keeps concise labels when distinct; appends external ID (or node ID fallback)
+ * when both labels match after trim/case normalization so the surviving entity
+ * is unambiguous.
+ */
+export function mergeTargetLabels(m: ProposedMergeRow): [string, string] {
+  const sameLabel = m.src_label.trim().toLowerCase() === m.dst_label.trim().toLowerCase();
+  if (!sameLabel) return [m.src_label, m.dst_label];
+  let srcTag = m.src_external_id || m.src_id;
+  let dstTag = m.dst_external_id || m.dst_id;
+  if (srcTag.trim().toLowerCase() === dstTag.trim().toLowerCase() && m.src_id !== m.dst_id) {
+    srcTag = m.src_id;
+    dstTag = m.dst_id;
+  }
+  return [
+    srcTag ? `${m.src_label} (${srcTag})` : m.src_label,
+    dstTag ? `${m.dst_label} (${dstTag})` : m.dst_label,
+  ];
 }
 
 export interface ProposedContradictionRow {
@@ -1061,6 +1112,13 @@ export function layoutKHopSvg(
 // Query keys & query options
 // ---------------------------------------------------------------------------
 
+export const kgNodeKeys = {
+  all: ["kg-nodes"] as const,
+  byId: (id: string) => ["kg-nodes", id] as const,
+};
+
+export const kgReviewReasonsKey = ["kg-review-reasons"] as const;
+
 export const kgKeys = {
   all: ["kg"] as const,
   overview: () => ["kg", "overview"] as const,
@@ -1121,6 +1179,7 @@ export const kgKeys = {
 export function kgOverviewQuery() {
   return queryOptions({
     queryKey: kgKeys.overview(),
+    refetchOnWindowFocus: false,
     queryFn: async ({ signal }): Promise<OverviewPanelsData> => {
       const [ontRes, rqRes] = await Promise.allSettled([
         callTool<Record<string, unknown>>(
@@ -1173,7 +1232,8 @@ export function kgOverviewQuery() {
 export function kgSearchQuery(search: KgIndexSearch) {
   return queryOptions({
     queryKey: kgKeys.search(search),
-    queryFn: async ({ signal }): Promise<SearchView> => {
+    refetchOnWindowFocus: false,
+    queryFn: async ({ signal, client }): Promise<SearchView> => {
       const args: Record<string, unknown> = {
         query: search.q ?? "",
         mode: search.mode ?? "local",
@@ -1202,7 +1262,7 @@ export function kgSearchQuery(search: KgIndexSearch) {
           }
         }
       }
-      const episodes = await resolveNodes(epIds, MAX_ENTITY_EPISODE_LOOKUPS, signal);
+      const episodes = await resolveNodes(epIds, MAX_ENTITY_EPISODE_LOOKUPS, signal, client);
 
       const legsObj = asObj(v.legs);
       const legs: LegsView = {
@@ -1274,7 +1334,8 @@ export function kgEntityQuery(id: string, search: KgEntitySearch) {
   const trimmed = id.trim();
   return queryOptions({
     queryKey: kgKeys.entity(trimmed, search),
-    queryFn: async ({ signal }): Promise<EntityDetailData> => {
+    refetchOnWindowFocus: false,
+    queryFn: async ({ signal, client }): Promise<EntityDetailData> => {
       const v = await callTool<Record<string, unknown>>("kg_entity_get", { id: trimmed }, signal);
       const ent = asObj(v.entity);
       const canonicalId = asText(ent.id) || trimmed;
@@ -1314,7 +1375,7 @@ export function kgEntityQuery(id: string, search: KgEntitySearch) {
             if (ep) epIds.push(ep);
           }
         }
-        const episodes = await resolveNodes(epIds, MAX_ENTITY_EPISODE_LOOKUPS, signal);
+        const episodes = await resolveNodes(epIds, MAX_ENTITY_EPISODE_LOOKUPS, signal, client);
 
         const rows: EntityFactRow[] = [];
         const byPred = new Map<string, EntityFactRow[]>();
@@ -1426,7 +1487,8 @@ export function kgEntityQuery(id: string, search: KgEntitySearch) {
 export function kgReviewQuery() {
   return queryOptions({
     queryKey: kgKeys.review(),
-    queryFn: async ({ signal }): Promise<ReviewPanelsData> => {
+    refetchOnWindowFocus: false,
+    queryFn: async ({ signal, client }): Promise<ReviewPanelsData> => {
       const [queueRes, ontRes] = await Promise.allSettled([
         callTool<Record<string, unknown>>("kg_review_queue", { limit: REVIEW_QUEUE_LIMIT }, signal),
         callTool<Record<string, unknown>>(
@@ -1455,8 +1517,8 @@ export function kgReviewQuery() {
           }
         }
         const [episodes, factNodes] = await Promise.all([
-          resolveNodes(epIds, MAX_ENTITY_EPISODE_LOOKUPS, signal),
-          resolveNodes(nodeIds, MAX_REVIEW_NODE_LOOKUPS, signal),
+          resolveNodes(epIds, MAX_ENTITY_EPISODE_LOOKUPS, signal, client),
+          resolveNodes(nodeIds, MAX_REVIEW_NODE_LOOKUPS, signal, client),
         ]);
 
         const proposed_facts: ProposedFactRow[] = rawFacts.map((fRaw) => {
@@ -1481,16 +1543,20 @@ export function kgReviewQuery() {
 
         const proposed_merges: ProposedMergeRow[] = asArray(v.proposed_merges).map((mRaw) => {
           const m = asObj(mRaw);
+          const srcId = asText(m.src_id);
           const srcL = asText(m.src_label);
           const srcExt = asText(m.src_external_id);
+          const dstId = asText(m.dst_id);
           const dstL = asText(m.dst_label);
           const dstExt = asText(m.dst_external_id);
           return {
             edge_id: asText(m.edge_id),
-            src_id: asText(m.src_id),
-            src_label: srcL || srcExt || asText(m.src_id),
-            dst_id: asText(m.dst_id),
-            dst_label: dstL || dstExt || asText(m.dst_id),
+            src_id: srcId,
+            src_label: srcL || srcExt || srcId,
+            src_external_id: srcExt,
+            dst_id: dstId,
+            dst_label: dstL || dstExt || dstId,
+            dst_external_id: dstExt,
             score: formatScore(m.score),
             asserted_by: asText(m.asserted_by),
             valid_from: asText(m.valid_from),
@@ -1552,7 +1618,8 @@ export function kgReviewQuery() {
 export function kgPathQuery(search: KgGraphSearch) {
   return queryOptions({
     queryKey: kgKeys.graphPath(search),
-    queryFn: async ({ signal }): Promise<PathView> => {
+    refetchOnWindowFocus: false,
+    queryFn: async ({ signal, client }): Promise<PathView> => {
       const args: Record<string, unknown> = {
         from: search.from ?? "",
         to: search.to ?? "",
@@ -1573,7 +1640,7 @@ export function kgPathQuery(search: KgGraphSearch) {
           if (ep) epIds.push(ep);
         }
       }
-      const episodes = await resolveNodes(epIds, MAX_ENTITY_EPISODE_LOOKUPS, signal);
+      const episodes = await resolveNodes(epIds, MAX_ENTITY_EPISODE_LOOKUPS, signal, client);
 
       const fromObj = asObj(v.from);
       const toObj = asObj(v.to);
@@ -1603,6 +1670,7 @@ export function kgPathQuery(search: KgGraphSearch) {
 export function kgKHopQuery(search: KgGraphSearch) {
   return queryOptions({
     queryKey: kgKeys.graphKHop(search),
+    refetchOnWindowFocus: false,
     queryFn: async ({ signal }): Promise<KHopView> => {
       const seeds = splitCsv(search.seed) ?? [];
       const seedSet = new Set(seeds);

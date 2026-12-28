@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { type FormEvent, useEffect, useState } from "react";
 import { ApiError } from "./api";
@@ -6,6 +6,7 @@ import {
   KG_ENTITY_UNTRUSTED_BANNER,
   kgEntityQuery,
   type KgEntitySearch,
+  kgNodeKeys,
   parseKgEntitySearch,
   safeSegment,
 } from "./kg";
@@ -21,6 +22,7 @@ export function KgEntityPage({
   search: KgEntitySearch;
   onSearch: (next: KgEntitySearch) => void;
 }) {
+  const queryClient = useQueryClient();
   const trimmed = id.trim();
   const validId = safeSegment(trimmed);
 
@@ -88,7 +90,10 @@ export function KgEntityPage({
             type="button"
             className="btn"
             disabled={entityQuery.isFetching}
-            onClick={() => void entityQuery.refetch()}
+            onClick={() => {
+              queryClient.removeQueries({ queryKey: kgNodeKeys.all });
+              void entityQuery.refetch();
+            }}
           >
             {entityQuery.isFetching ? "Refreshing…" : "Refresh"}
           </button>
