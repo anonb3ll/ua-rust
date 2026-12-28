@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use ua_verify::handoff::{MAX_BYTES, verify_handoff};
 use ua_verify::{PinnedMerkleHead, Trust, TrustFile, TrustKey, VerifyOptions, verify_bundle_with_options};
 
-const USAGE: &str = "usage: ua-verify <bundle_dir> [--extended] [--trust-file PATH] [--anchor-key-id ID --anchor-key HEX] \
+const USAGE: &str = "usage: ua-verify <bundle_dir> [--extended] [--require-proven-match] [--trust-file PATH] [--anchor-key-id ID --anchor-key HEX] \
 [--revoked-key-id ID]... [--git-anchor-key 'ssh-ed25519 AAAA...']... \
 [--pinned-merkle-size N --pinned-merkle-root HEX] [--json]\n\
        ua-verify [bundle_dir] --handoff-target PATH --handoff-receipt PATH [trust options] [--json]\n\
@@ -41,6 +41,7 @@ fn main() -> ExitCode {
     let mut pinned_merkle_size: Option<u64> = None;
     let mut pinned_merkle_root: Option<String> = None;
     let mut extended = false;
+    let mut require_proven_match = false;
     let mut json = false;
     let mut target: Option<PathBuf> = None;
     let mut receipt: Option<PathBuf> = None;
@@ -66,6 +67,10 @@ fn main() -> ExitCode {
             "--pinned-merkle-root" => value("--pinned-merkle-root").map(|v| pinned_merkle_root = Some(v)),
             "--extended" => {
                 extended = true;
+                Ok(())
+            }
+            "--require-proven-match" => {
+                require_proven_match = true;
                 Ok(())
             }
             "--json" => {
@@ -142,7 +147,8 @@ fn main() -> ExitCode {
         return ExitCode::from(v.exit_code);
     }
     let Some(dir) = dir else { return fail("missing <bundle_dir>") };
-    let opts = if extended { VerifyOptions::extended(None) } else { VerifyOptions::core() };
+    let opts = if extended { VerifyOptions::extended(None) } else { VerifyOptions::core() }
+        .with_require_proven_match(require_proven_match);
     let verdict = verify_bundle_with_options(&dir, &trust, &opts);
     if json {
         match serde_json::to_string_pretty(&verdict) {
@@ -151,6 +157,9 @@ fn main() -> ExitCode {
         }
     } else if verdict.ok {
         println!("verified (exit 0)");
+        if let Some(pt) = &verdict.policy_trace {
+            println!("policy_trace: {} ({})", pt.result.as_str(), pt.reason);
+        }
         for w in &verdict.warnings {
             println!("warning: {w}");
         }

@@ -230,6 +230,10 @@ pub struct Config {
     pub approval_reusable_pass_default_max_uses: u32,
     /// Policy rules file (YAML).
     pub policy_file: Option<PathBuf>,
+    /// Opt-in gate refusing governed calls and policy authorizations when the
+    /// live evaluated policy does not match the latest captured
+    /// `config_revisions` (`kind = 'policy'`) row (default `false`; `#3416`, `#3397` Q1).
+    pub require_captured_policy: bool,
     /// Agents revoked from every always-gated (prod) action, whatever approvals they hold.
     #[serde(deserialize_with = "string_or_list")]
     pub revoked_agents: Vec<String>,
@@ -1211,6 +1215,7 @@ impl Default for Config {
             approval_reusable_pass_max_hours: 8.0,
             approval_reusable_pass_default_max_uses: 10,
             policy_file: None,
+            require_captured_policy: false,
             revoked_agents: Vec::new(),
             agent_scopes: BTreeMap::new(),
             profiles: BTreeMap::new(),

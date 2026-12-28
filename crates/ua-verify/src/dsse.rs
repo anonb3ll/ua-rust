@@ -29,11 +29,15 @@ use crate::verify::Trust;
 
 /// Bundle format 4 identifier (`docs/evidence-v4-design.md` §3.3).
 pub const BUNDLE_FORMAT_V4: &str = "ua.evidence.bundle.v4";
-/// Canonicalization identifier carried by `v4` manifests and predicates.
+/// Bundle format 5 identifier (`docs/artifact-policy-attempt-binding.md` §2 R1):
+/// extends `v4` (RFC 8785 JCS + DSSE/in-toto + optional Merkle) with recorded
+/// policy and run-attempt bindings without changing `v1`–`v4`.
+pub const BUNDLE_FORMAT_V5: &str = "ua.evidence.bundle.v5";
+/// Canonicalization identifier carried by `v4`/`v5` manifests and predicates.
 pub const CANONICALIZATION_RFC8785_JCS: &str = "rfc8785-jcs";
-/// Authorship envelope filename in `v4` bundles (replaces `manifest.sig`).
+/// Authorship envelope filename in `v4`/`v5` bundles (replaces `manifest.sig`).
 pub const ATTESTATION_DSSE_FILE: &str = "attestation.dsse.json";
-/// Legacy `v1`–`v3` signature filename, explicitly ignored in `v4`.
+/// Legacy `v1`–`v3` signature filename, explicitly ignored in `v4`/`v5`.
 pub const LEGACY_MANIFEST_SIG_FILE: &str = "manifest.sig";
 /// DSSE v1.0 payloadType for in-toto Statement v1 payloads.
 pub const DSSE_PAYLOAD_TYPE_IN_TOTO: &str = "application/vnd.in-toto+json";
@@ -41,6 +45,20 @@ pub const DSSE_PAYLOAD_TYPE_IN_TOTO: &str = "application/vnd.in-toto+json";
 pub const IN_TOTO_STATEMENT_V1_TYPE: &str = "https://in-toto.io/Statement/v1";
 /// Default `v4` in-toto `predicateType` URI (`docs/evidence-v4-design.md` §8 ruling 4).
 pub const DEFAULT_UA_V4_PREDICATE_TYPE: &str = "https://anonb3ll.dev/evidence/bundle/v4";
+/// Default `v5` in-toto `predicateType` URI (`docs/artifact-policy-attempt-binding.md` §2 R1).
+pub const DEFAULT_UA_V5_PREDICATE_TYPE: &str = "https://anonb3ll.dev/evidence/bundle/v5";
+
+/// Whether `format` uses RFC 8785 JCS canonicalization, DSSE/in-toto authorship,
+/// strict lowercase SHA-256 digests, and optional RFC 6962 Merkle checkpoints
+/// (`v4` and `v5`).
+pub fn is_jcs_bundle_format(format: &str) -> bool {
+    matches!(format, BUNDLE_FORMAT_V4 | BUNDLE_FORMAT_V5)
+}
+
+/// Default in-toto `predicateType` URI for a JCS bundle format (`v4` or `v5`).
+pub fn default_predicate_type_for_format(format: &str) -> &'static str {
+    if format == BUNDLE_FORMAT_V5 { DEFAULT_UA_V5_PREDICATE_TYPE } else { DEFAULT_UA_V4_PREDICATE_TYPE }
+}
 
 /// Fixed 12-byte ASN.1 DER SubjectPublicKeyInfo header for Ed25519
 /// (OID `1.3.101.112`, RFC 8410 §4).
@@ -660,11 +678,11 @@ pub fn build_v4_statement(
     cp_file: &CheckpointFile,
     predicate_type: &str,
 ) -> Result<InTotoStatement<UaV4BundlePredicate>, DsseFailure> {
-    if manifest.format != BUNDLE_FORMAT_V4 {
+    if !is_jcs_bundle_format(&manifest.format) {
         return Err(DsseFailure::refuse(
             "invalid_manifest",
             format!(
-                "v4 attestation statement requires format {BUNDLE_FORMAT_V4:?}, got {:?}",
+                "v4/v5 attestation statement requires format {BUNDLE_FORMAT_V4:?} or {BUNDLE_FORMAT_V5:?}, got {:?}",
                 manifest.format
             ),
         ));
@@ -717,7 +735,7 @@ pub fn verify_predicate_matches_bundle(
             format!("in-toto predicate.{field} disagrees with bundle: {detail}"),
         )
     };
-    if predicate.format != BUNDLE_FORMAT_V4 || predicate.format != manifest.format {
+    if !is_jcs_bundle_format(&predicate.format) || predicate.format != manifest.format {
         return Err(mismatch(
             "format",
             format!("predicate has {:?}, manifest has {:?}", predicate.format, manifest.format),

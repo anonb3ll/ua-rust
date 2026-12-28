@@ -276,27 +276,44 @@ async fn record(ctx: ToolCtx, a: RecordArgs) -> UaResult<Value> {
             }
             let now = ua_core::time::now();
             let expires = after_hours(hours);
+            let snap = crate::policy_binding::resolve_live_fresh(tx, &cfg)?;
+            crate::policy_binding::require_captured_if_configured(&cfg, &snap)?;
+            crate::policy_binding::observe_in_tx(tx, &snap)?;
             tx.execute(
                 "INSERT INTO policy_authorizations (org_id, repo, pr, head_sha, task_id, policy_ref, authorized_by, \
-                 task_claimant, status, created_at, expires_at, allow_in_flight) \
-                 VALUES (?11, ?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?9, ?10)",
-                params![repo, pr.map(|p| p as i64), head, id, policy, who, claimant, now, expires, in_flight, org],
+                 task_claimant, status, created_at, expires_at, allow_in_flight, \
+                 policy_revision, policy_document_sha256, policy_binding_mode) \
+                 VALUES (?11, ?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?9, ?10, ?12, ?13, ?14)",
+                params![
+                    repo,
+                    pr.map(|p| p as i64),
+                    head,
+                    id,
+                    policy,
+                    who,
+                    claimant,
+                    now,
+                    expires,
+                    in_flight,
+                    org,
+                    snap.revision,
+                    snap.digest,
+                    snap.mode.as_str(),
+                ],
             )?;
             let auth_id = tx.last_insert_rowid();
             let sha = binding_sha256(&binding(id, Some(&repo), &head));
+            let mut rec_event = json!({
+                "authorization_id": auth_id, "repo": repo, "pr": pr, "head_sha": head,
+                "task_id": id,
+                "policy_ref": policy, "expires_at": expires, "allow_in_flight": in_flight,
+                "payload_sha256": sha,
+            });
+            crate::policy_binding::put_event_fields(&mut rec_event, &snap);
             ledger::append(
                 tx,
-                EventInput::new(
-                    &org,
-                    "agent.github.policy_authorization.recorded",
-                    json!({
-                        "authorization_id": auth_id, "repo": repo, "pr": pr, "head_sha": head,
-                        "task_id": id,
-                        "policy_ref": policy, "expires_at": expires, "allow_in_flight": in_flight,
-                        "payload_sha256": sha,
-                    }),
-                )
-                .by(who.clone()),
+                EventInput::new(&org, "agent.github.policy_authorization.recorded", rec_event)
+                    .by(who.clone()),
             )?;
             let row = get(tx, &org, auth_id)?.unwrap_or_default();
             Ok(json!({ "status": "recorded", "authorization": public(row) }))
@@ -501,6 +518,25 @@ pub(crate) fn covering(
         );
         return Err(refuse(tx, org, caller, r, err));
     }
+    let live_policy = crate::policy_binding::resolve_live_fresh(tx, cfg)?;
+    crate::policy_binding::require_captured_if_configured(cfg, &live_policy)?;
+    crate::policy_binding::observe_in_tx(tx, &live_policy)?;
+    if let Some(recorded_sha) = str_field(&row, "policy_document_sha256")
+        && !recorded_sha.eq_ignore_ascii_case(&live_policy.digest)
+    {
+        let r = base(RefusalReason::BindingChanged)
+            .detail("policy_changed")
+            .policy_hashes(Some(recorded_sha.to_string()), Some(live_policy.digest.clone()));
+        let err = UaError::denied(
+            "binding_changed",
+            format!(
+                "policy authorization {auth_id} was recorded under policy digest {recorded_sha}, \
+                 but the live policy digest is {} (policy_changed); record a new authorization",
+                live_policy.digest
+            ),
+        );
+        return Err(refuse(tx, org, caller, r, err));
+    }
     Ok(row)
 }
 
@@ -533,38 +569,71 @@ pub(crate) fn allows_in_flight(row: &Map<String, Value>) -> bool {
 }
 
 /// Spend authorization `auth_id` for a merge of exactly `head` (inside the
-/// caller's write). Returns the `consumed_at` stamp [`restore`] fences on.
+/// caller's write). Returns `(consumed_at, merge_policy_metadata)` where
+/// `consumed_at` is the stamp [`restore`] fences on.
 pub(crate) fn consume(
     tx: &mut WriteTx<'_>,
+    cfg: &Config,
     org: &str,
     auth: &Map<String, Value>,
     auth_id: i64,
     task_id: i64,
     head: &str,
     caller: &str,
-) -> UaResult<String> {
+) -> UaResult<(String, Option<crate::policy_binding::PolicySnapshot>)> {
     let now = crate::families::continuity::now_micros();
+    let live_policy = crate::policy_binding::resolve_live_fresh(tx, cfg)?;
+    let recorded_sha = str_field(auth, "policy_document_sha256").map(str::to_string);
+    let recorded_rev = auth.get("policy_revision").and_then(Value::as_i64);
+    let recorded_mode = str_field(auth, "policy_binding_mode").map(str::to_string);
     let n = tx.execute(
-        "UPDATE policy_authorizations SET status = 'consumed', consumed_at = ?2, consumed_by = ?3 \
+        "UPDATE policy_authorizations SET status = 'consumed', consumed_at = ?2, consumed_by = ?3, \
+         consumed_policy_document_sha256 = ?7, consumed_policy_revision = ?8, \
+         consumed_policy_binding_mode = ?9 \
          WHERE org_id = ?6 AND id = ?1 AND status = 'active' AND head_sha = ?4 AND task_id = ?5",
-        params![auth_id, now, caller, head, task_id, org],
+        params![
+            auth_id,
+            now,
+            caller,
+            head,
+            task_id,
+            org,
+            live_policy.digest,
+            live_policy.revision,
+            live_policy.mode.as_str(),
+        ],
     )?;
     if n != 1 {
         return Err(UaError::conflict(format!("policy authorization {auth_id} was spent meanwhile")));
     }
+    let mut ev = json!({
+        "authorization_id": auth_id, "task_id": task_id, "head_sha": head, "tool": MERGE_TOOL,
+        "payload_sha256": binding_sha256(&row_binding(auth)),
+    });
+    let spent_snap = if let Some(sha) = recorded_sha {
+        let mode_str = recorded_mode.as_deref().unwrap_or(live_policy.mode.as_str());
+        crate::policy_binding::put_stored_event_fields(&mut ev, Some(&sha), recorded_rev, Some(mode_str));
+        Some(crate::policy_binding::PolicySnapshot {
+            digest: sha,
+            revision: recorded_rev,
+            mode: match mode_str {
+                "config_revision" => crate::policy_binding::PolicyBindingMode::ConfigRevision,
+                "unregistered_drift" => crate::policy_binding::PolicyBindingMode::UnregisteredDrift,
+                "unregistered_builtin" => crate::policy_binding::PolicyBindingMode::UnregisteredBuiltin,
+                _ => crate::policy_binding::PolicyBindingMode::LegacyLabelOnly,
+            },
+            latest_captured_revision: live_policy.latest_captured_revision,
+        })
+    } else {
+        // Historical row recorded before policy_binding.v1 (only free-text policy_ref).
+        ev["policy_binding_mode"] = json!(crate::policy_binding::PolicyBindingMode::LegacyLabelOnly.as_str());
+        None
+    };
     ledger::append(
         tx,
-        EventInput::new(
-            org,
-            "agent.github.policy_authorization.consumed",
-            json!({
-                "authorization_id": auth_id, "task_id": task_id, "head_sha": head, "tool": MERGE_TOOL,
-                "payload_sha256": binding_sha256(&row_binding(auth)),
-            }),
-        )
-        .by(caller.to_string()),
+        EventInput::new(org, "agent.github.policy_authorization.consumed", ev).by(caller.to_string()),
     )?;
-    Ok(now)
+    Ok((now, spent_snap))
 }
 
 /// Put an authorization this merge consumed back to active after the merge

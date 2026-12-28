@@ -6,13 +6,15 @@ Design and synthetic acceptance test specification for hub task `#3397`
 explained in [software-factory-status.md](software-factory-status.md):197–202).
 
 **Status:** Slice 0 design specification incorporating CTO design review
-rulings **R1–R8** (no production code, schema, ledger, approval, or scorecard
-changes in this document). Implementation slices that change authority,
-approvals, ledger events, bundle formats, or verifier semantics are **red
-tier** and require CTO review, maintainer review, and explicit owner approval on
-the exact revision before landing. A scorecard row in `factory_scenario.txt`
-flips from `not-built` to `pass` **only** in the change whose acceptance
-T-cases run and pass in CI at the exact head.
+rulings **R1–R8** and maintainer review notes (1–3). **Slice S1** (gateway
+policy identity `#3416`, request-vs-consume policy binding, `ua doctor` drift
+reporting, opt-in `ua.evidence.bundle.v5`, and offline `ua-verify`
+`policy_trace` with `--require-proven-match`) is implemented in this branch;
+**Slice S2** (run-attempt binding) remains separate and follows after S1 lands.
+A scorecard row in `factory_scenario.txt` flips from `not-built` to `pass`
+**only** in the change whose acceptance T-cases run and pass in CI at the exact
+head (S1 gates `verify.trace-artifact-to-policy` on the policy column of T1,
+T3, T5, T6, T7, T8, T9, and T10; `attempt_trace` arrives in S2).
 
 ## 1. Problem statement and existing gaps
 
@@ -136,7 +138,8 @@ or free-text labels.**
      Always exits `1` (`Refused`).
    - `missing-legacy`: required recorded binding fields are absent (historical
      records, free-text `policy_ref` only, non-dispatch unbound artifact, or
-     `v1`–`v4` time-inferred bundle). Never a silent `proven-match`.
+     any `v1`–`v4` time-inferred bundle — the single pinned answer for
+     pre-`v5` bundles). Never a silent `proven-match`.
 
 ## 3. Immutable policy binding design (`verify.trace-artifact-to-policy`)
 
@@ -186,9 +189,9 @@ To ground every governed call and merge release in the exact policy evaluated:
 | Condition | Result | `independently_verified` | Reason / Detail |
 | --- | --- | --- | --- |
 | **`v5` hub bundle:** hash-verified `agent.git.merged` (hub-observed merge) names `policy_authorization_id` (or `approval_id`), `policy_revision`, `policy_document_sha256`, and `policy_binding_mode = "config_revision"`; matching hash-verified `recorded` + `consumed` (or `requested` + `resolved`) events carry the exact same `policy_revision` and `policy_document_sha256`; `policy_revisions.json` contains `(kind="policy", revision)` with clear `document` whose independently recomputed canonical `sha256(document)` equals `policy_document_sha256`; and `PolicyTimeline` confirms that revision was in force at decision and spend ledger indices with an unbroken `agent.config.revision` chain | `proven-match` | `true` | `verified` |
-| All recorded digests match, **but** any of: (a) bundle is an **`org` bundle** (raw `document` intentionally withheld per R2), (b) `policy_binding_mode` is `unregistered_drift` or `unregistered_builtin`, (c) merge is forge-reported (`agent.github.pr_merged`), or (d) bundle is `v1`–`v4` with time-inferred fields | `hub-assertion` | `false` | `org_bundle_policy_withheld` / `unregistered_drift` / `unregistered_builtin` / `forge_merge_assertion` / `inferred_pre_v5_bundle` |
+| All recorded digests match, **but** any of: (a) bundle is an **`org` bundle** (raw `document` intentionally withheld per R2), (b) `policy_binding_mode` is `unregistered_drift` or `unregistered_builtin`, or (c) merge is forge-reported (`agent.github.pr_merged`) | `hub-assertion` | `false` | `org_bundle_policy_withheld` / `unregistered_drift` / `unregistered_builtin` / `forge_merge_assertion` |
 | Any disagreement: recomputed `sha256(document) != policy_document_sha256`; recorded vs. consumed vs. merge digests differ; `policy_revision` was not in force at decision/spend index; authorization belongs to another task/head/org; or digest is malformed | `mismatch` | `false` | `exit_code = 1` (`policy_digest_mismatch` / `policy_revision_not_in_force` / `policy_authorization_binding_mismatch`) |
-| Historical release without `policy_document_sha256` (only free-text `policy_ref` / `legacy_label_only`) or `v1`–`v4` bundle without recorded policy binding | `missing-legacy` | `false` | `legacy_label_only` / `missing_policy_binding` (`exit_code = 2` under `--require-proven-match`) |
+| Historical release without `policy_document_sha256` (only free-text `policy_ref` / `legacy_label_only`), or any `v1`–`v4` bundle carrying time-inferred fields | `missing-legacy` | `false` | `legacy_label_only` / `missing_policy_binding` / `inferred_pre_v5_bundle` (`exit_code = 2` under `--require-proven-match`) |
 
 ## 4. Exact run-attempt binding design (`verify.trace-artifact-to-run-attempt`)
 
@@ -246,9 +249,9 @@ inside the SQLite write transaction (never guessed from "latest run"):
 | Condition | Result | `independently_verified` | Reason / Detail |
 | --- | --- | --- | --- |
 | **`v5` bundle:** hash-verified `agent.git.merged` (hub-observed merge) names `(run_id, attempt, fence, binding_origin)` with `binding_origin IN ('run_credential', 'live_run', 'carried_from_revision')`; hash-verified `agent.deliverable.revised` for `(revision_id, reviewed_head)` names the identical `(run_id, attempt, fence)` and `task_id`; hash-verified `agent.dispatch.transition` rows in the same org confirm `(run_id, task_id, attempt, fence)` ran for that task (and was not fenced out prior to producing the revision); and any `policy_authorization` attempt tuple agrees identically | `proven-match` | `true` | `verified` |
-| Tuple agrees across events, **but** any of: (a) `binding_origin == "operator_cited"` (R5), (b) merge is forge-reported (`agent.github.pr_merged`), (c) bundle is `v1`–`v4` with time-inferred `snapshot.rs` `artifact_runs` (R7), or (d) private attempt links come only from a hub-signed detached receipt | `hub-assertion` | `false` | `operator_cited_attempt` / `forge_merge_assertion` / `inferred_pre_v5_bundle` |
+| Tuple agrees across events, **but** any of: (a) `binding_origin == "operator_cited"` (R5), (b) merge is forge-reported (`agent.github.pr_merged`), or (c) private attempt links come only from a hub-signed detached receipt | `hub-assertion` | `false` | `operator_cited_attempt` / `forge_merge_assertion` |
 | Any disagreement: merge cites attempt 1 while deliverable revision cites attempt 2; `run_id` belongs to another task or org; `fence` disagrees with `agent.dispatch.transition`; `reviewed_head` disagrees; or a ledger row is tampered | `mismatch` | `false` | `exit_code = 1` (`run_attempt_mismatch` / `attempt_fence_mismatch` / `attempt_task_mismatch`) |
-| Historical merge/revision without recorded attempt binding, or standalone non-dispatch workflow/node artifact without a parent `dispatch_runs` record (R6) | `missing-legacy` | `false` | `missing_attempt_binding` / `unbound_non_dispatch_artifact` (`exit_code = 2` under `--require-proven-match`) |
+| Historical merge/revision without recorded attempt binding, standalone non-dispatch workflow/node artifact without a parent `dispatch_runs` record (R6), or any `v1`–`v4` bundle carrying time-inferred fields (R7) | `missing-legacy` | `false` | `missing_attempt_binding` / `unbound_non_dispatch_artifact` / `inferred_pre_v5_bundle` (`exit_code = 2` under `--require-proven-match`) |
 
 ## 5. Offline verifier output contract (`ua-verify`)
 
@@ -301,8 +304,8 @@ zero hub DB access):
 | T3 | **Tampered policy document or mid-approval policy edit (R4):** (a) Alter a rule in exported `policy_revisions.json` for rev 1 -> offline `mismatch`; (b) Edit policy to rev 2 *between* approval request and consume -> live hub refuses `binding_changed` (`detail: "policy_changed"`). | `hub` `v5` | `mismatch` (`policy_digest_mismatch`) / hub refusal `policy_changed` | `proven-match` | `1` (`1`) |
 | T4 | **Wrong reviewed revision (`head_sha`):** Authorization binds `head_1`, merge cites `head_2` (or tampered `deliverable.revised` identity). | `hub` `v5` | `mismatch` (`policy_authorization_binding_mismatch`) | `mismatch` (`artifact_mismatch`) | `1` (`1`) |
 | T5 | **Missing / dropped ledger row:** Drop `agent.config.revision`, `agent.dispatch.transition`, or `agent.github.policy_authorization.consumed` from exported events. | `hub` `v5` | `mismatch` (integrity failure) | `mismatch` (integrity failure) | `1` (`1`) |
-| T6 | **Legacy / free-text `policy_ref` only & `v1`–`v4` inferred bundle (R1, R7):** Historical `policy_authorizations` with `policy_ref = "release-policy-1"` and `policy_document_sha256 = NULL`, historical merge without attempt metadata, and a `v4` bundle carrying time-inferred fields. | `hub` `v5` (legacy rows) / `v4` | `missing-legacy` (`legacy_label_only`) / `hub-assertion` (`inferred_pre_v5_bundle`) | `missing-legacy` (`missing_attempt_binding`) / `hub-assertion` (`inferred_pre_v5_bundle`) | `0` with explicit non-proven status (`2` strict) |
-| T7 | **Uncaptured policy drift (R3) & forge-reported merge (R8):** Merge under `unregistered_drift` (hub records digest without failing closed by default) or forge `agent.github.pr_merged`. | `hub` `v5` | `hub-assertion` (`unregistered_drift`, `independently_verified: false`) | `hub-assertion` (`forge_merge_assertion`, `independently_verified: false`) | `0` (`2` strict) |
+| T6 | **Legacy / free-text `policy_ref` only & `v1`–`v4` inferred bundle (R1, R7):** Historical `policy_authorizations` with `policy_ref = "release-policy-1"` and `policy_document_sha256 = NULL`, historical merge without attempt metadata, and a pinned `v4` bundle carrying time-inferred fields. | `hub` `v5` (legacy rows) / `v4` | `missing-legacy` (`legacy_label_only` / `inferred_pre_v5_bundle`) | `missing-legacy` (`missing_attempt_binding` / `inferred_pre_v5_bundle`) | `0` with explicit non-proven status (`2` strict) |
+| T7 | **Split — (a) Uncaptured policy drift (R3) with hub-observed merge vs. (b) forge-reported merge (R8):** (a) Hub-observed `git_merge_task` under `unregistered_drift` caps `policy_trace` at `hub-assertion` (`unregistered_drift`) while S2 `attempt_trace` can still prove an authenticated attempt; (b) forge `agent.github.pr_merged` caps both at `hub-assertion` (`forge_merge_assertion`). | `hub` `v5` | (a) `hub-assertion` (`unregistered_drift`); (b) `hub-assertion` (`forge_merge_assertion`) | (a) `proven-match` (in S2); (b) `hub-assertion` (`forge_merge_assertion`) | `0` (`2` strict) |
 | T8 | **Two-organization isolation + `org` bundle cap (R2):** Run identical actor labels and task ordinals in org A and org B. (a) Export **hub `v5` bundle** -> org A release verifies `proven-match`; splicing org B's `run_id` or authorization into org A fails `mismatch`. (b) Export **org A `v5` bundle** -> policy document is withheld (`policy_trace = hub-assertion`), `attempt_trace = proven-match`, and zero org B identifiers/records appear anywhere in exported bytes. | `hub` `v5` + `org` `v5` | `hub`: `proven-match` (splice `mismatch`); `org`: `hub-assertion` (`org_bundle_policy_withheld`) | `proven-match` (splice `mismatch`) | `hub`: `0` (splice `1`); `org`: `0` (`2` strict for policy) |
 | T9 | **Separate-machine offline verification:** Copy only the exported **hub `v5` bundle** directory and independent public trust file to a clean isolated directory (simulating a separate auditor host with zero hub DB/config) and run standalone `ua-verify --require-proven-match`. | `hub` `v5` | `proven-match` | `proven-match` | `0` (`0`) |
 | T10 | **Backward compatibility (`v1`–`v4`):** All existing `spec_vectors`, `evidence_bundle`, and `v4_vectors` tests pass byte-for-byte unchanged. | `v1`–`v4` | Unchanged (`v1`–`v3` output untouched; `v4` frozen) | Unchanged | Existing suite green |
@@ -314,7 +317,7 @@ zero hub DB access):
 | Slice | Scope | Tier & Gates |
 | --- | --- | --- |
 | **S0 (this PR)** | Design doc (`docs/artifact-policy-attempt-binding.md`) and synthetic acceptance test specification (T1–T12) incorporating CTO rulings R1–R8. Zero production code, schema, or scorecard changes. | **Green tier** (docs only; CTO review complete). |
-| **S1 — Gateway & approval policy binding (with companion `#3416`)** | Record evaluated `(policy_digest, policy_revision, policy_binding_mode, matched_rule)` at gateway (`tool_calls`, `approvals`, `policy_authorizations`, `agent.git.merged`), enforce R4 request-vs-consume policy-change refusal (`binding_changed`, `detail: "policy_changed"`), emit new-digest observation event + `ua doctor` drift reporting, add `v5` bundle format & `ua-verify` `policy_trace` (keeping `v1`–`v4` frozen), and flip `verify.trace-artifact-to-policy` to `pass` in `factory_scenario.txt` only when T1, T3, T5, T6, T7, T8, T9, T10 pass in CI at the exact head. | **Red tier** (authority + approvals + ledger + evidence): CTO read, maintainer read, and owner exact-head go. |
+| **S1 — Gateway & approval policy binding (with companion `#3416`)** | Record evaluated `(policy_digest, policy_revision, policy_binding_mode, matched_rule)` at gateway (`tool_calls`, `approvals`, `policy_authorizations`, `agent.git.merged`), enforce R4 request-vs-consume policy-change refusal (`binding_changed`, `detail: "policy_changed"`), emit new-digest observation event + `ua doctor` drift reporting, add `v5` bundle format & `ua-verify` `policy_trace` (keeping `v1`–`v4` frozen with `missing-legacy` for pre-`v5` inferred bundles), and flip `verify.trace-artifact-to-policy` to `pass` in `factory_scenario.txt` gating on the **policy column** of T1, T3, T5, T6, T7, T8, T9, and T10 passing in CI at the exact head (`attempt_trace` arrives in S2). | **Red tier** (authority + approvals + ledger + evidence): CTO read, maintainer read, and owner exact-head go. |
 | **S2 — Run-attempt binding** | Enforce R5 provenance checks (`run_credential` / `live_run` / `carried_from_revision` / `operator_cited`; refuse stale citations with `run_attempt_not_live`), persist `(run_id, attempt, fence, binding_origin)` on `deliverable_revisions`, `handoff_bindings`, `policy_authorizations`, and merges, add `v5` `attempt_trace` in `ua-verify` (with `--require-proven-match`), document R6 non-dispatch unbound behavior and R7 `v1`–`v4` time-inference in `spec/evidence/SPEC.md` (alongside the two non-blocking §14.4 multi-pin doc notes from `#3411`), and flip `verify.trace-artifact-to-run-attempt` to `pass` in `factory_scenario.txt` only when T1, T2, T4, T5, T6, T8, T9, T11, T12 pass in CI at the exact head. | **Red tier** (ledger + evidence): CTO read, maintainer read, and owner exact-head go. |
 
 ## 8. Settled CTO rulings summary

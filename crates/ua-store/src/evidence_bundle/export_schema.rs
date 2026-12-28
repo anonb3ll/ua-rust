@@ -437,6 +437,13 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
             ("client_name", Label),
             ("client_version", Label),
             ("harness", Label),
+            ("policy_revision", Int),
+            ("policy_document_sha256", Hex),
+            (
+                "policy_binding_mode",
+                Enum(&["config_revision", "unregistered_drift", "unregistered_builtin", "legacy_label_only"]),
+            ),
+            ("policy_rule", Label),
             ("actor", Actor),
         ],
     ),
@@ -459,6 +466,12 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
             // An org_owner approving its own request in its own organization
             // (owner decision 2026-12-16, #3102). Absent otherwise.
             ("self_approved", Bool),
+            ("policy_revision", Int),
+            ("policy_document_sha256", Hex),
+            (
+                "policy_binding_mode",
+                Enum(&["config_revision", "unregistered_drift", "unregistered_builtin", "legacy_label_only"]),
+            ),
             ("actor", Actor),
         ],
     ),
@@ -476,6 +489,12 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
             ("client_name", Label),
             ("client_version", Label),
             ("harness", Label),
+            ("policy_revision", Int),
+            ("policy_document_sha256", Hex),
+            (
+                "policy_binding_mode",
+                Enum(&["config_revision", "unregistered_drift", "unregistered_builtin", "legacy_label_only"]),
+            ),
             ("actor", Actor),
         ],
     ),
@@ -529,6 +548,18 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
         ],
     ),
     stub_exact("agent.config"),
+    // Unregistered live policy digest observation (`ua-tools/src/policy_binding.rs`,
+    // `#3416`, `#3397` R3): canonical digest, closed binding mode enum, and optional
+    // latest captured policy revision only.
+    export(
+        "agent.policy.observed",
+        &[
+            ("policy_digest", Hex),
+            ("policy_binding_mode", Enum(&["config_revision", "unregistered_drift", "unregistered_builtin"])),
+            ("latest_captured_revision", Int),
+            ("actor", Actor),
+        ],
+    ),
     // Deliverables (`ua-deliverables`).
     export(
         "agent.deliverable.created",
@@ -722,6 +753,14 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
             ("commit_hash", Hex),
             ("cleanup_skipped", FreeText),
             ("branch_retained", FreeText),
+            ("policy_authorization_id", Int),
+            ("approval_id", Int),
+            ("policy_revision", Int),
+            ("policy_document_sha256", Hex),
+            (
+                "policy_binding_mode",
+                Enum(&["config_revision", "unregistered_drift", "unregistered_builtin", "legacy_label_only"]),
+            ),
             ("actor", Actor),
         ],
     ),
@@ -755,6 +794,12 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
             ("expires_at", Timestamp),
             ("allow_in_flight", Bool),
             ("payload_sha256", Hex),
+            ("policy_revision", Int),
+            ("policy_document_sha256", Hex),
+            (
+                "policy_binding_mode",
+                Enum(&["config_revision", "unregistered_drift", "unregistered_builtin", "legacy_label_only"]),
+            ),
             ("actor", Actor),
         ],
     ),
@@ -766,6 +811,12 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
             ("head_sha", Hex),
             ("tool", Label),
             ("payload_sha256", Hex),
+            ("policy_revision", Int),
+            ("policy_document_sha256", Hex),
+            (
+                "policy_binding_mode",
+                Enum(&["config_revision", "unregistered_drift", "unregistered_builtin", "legacy_label_only"]),
+            ),
             ("actor", Actor),
         ],
     ),

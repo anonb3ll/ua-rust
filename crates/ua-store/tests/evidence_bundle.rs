@@ -5520,6 +5520,11 @@ fn verification_is_linear_on_large_unsigned_bundles() {
             approval_id: None,
             release_status: "unreleased".into(),
             recorded_at: "2026-11-20T00:00:00Z".into(),
+            recorded_policy_revision: None,
+            recorded_policy_document_sha256: None,
+            recorded_policy_binding_mode: None,
+            recorded_policy_authorization_id: None,
+            recorded_approval_id: None,
         });
     }
     let dir = tempdir().unwrap();
@@ -6298,6 +6303,11 @@ fn shared_identity_artifact_bindings_are_constant_time() {
             approval_id: None,
             release_status: "unreleased".into(),
             recorded_at: "2026-11-20T00:00:00Z".into(),
+            recorded_policy_revision: None,
+            recorded_policy_document_sha256: None,
+            recorded_policy_binding_mode: None,
+            recorded_policy_authorization_id: None,
+            recorded_approval_id: None,
         })
         .collect();
     let dir = tempdir().unwrap();

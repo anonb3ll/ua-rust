@@ -43,6 +43,7 @@ pub mod harness_sandbox;
 pub mod hub;
 pub mod people;
 pub mod policy;
+pub mod policy_binding;
 pub mod registry;
 mod retired;
 pub mod routes;
@@ -578,6 +579,10 @@ pub fn schema_parts() -> Vec<Part> {
     // `docs/mcp-2026-07-28-design.md` §6, task #3412).
     parts.push(ua_store::mcp_tasks::SCHEMA.into());
     parts.push(ua_store::mcp_tasks::TENANT_PART.into());
+    // Gateway policy identity and approval/authorization policy binding
+    // (`policy_binding.v1`, `docs/artifact-policy-attempt-binding.md`,
+    // tasks `#3416` & `#3397` S1). Additive nullable columns only.
+    parts.push(policy_binding::SCHEMA.into());
     parts
 }
 

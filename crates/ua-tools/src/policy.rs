@@ -310,6 +310,9 @@ pub struct Policy {
     pub budgets: Vec<ua_cost::BudgetRule>,
     /// Optional sync fail-safe threshold overrides (`docs/policy.md`, task #3119).
     pub sync_guard: Option<SyncGuardPolicy>,
+    /// Canonical SHA-256 (`config_revisions::doc_sha`) of the parsed policy
+    /// mapping (`#3416`, `#3397` S1).
+    pub document_sha256: String,
 }
 
 impl Policy {
@@ -332,6 +335,7 @@ impl Default for Policy {
             profile_defaults: BTreeMap::new(),
             budgets: Vec::new(),
             sync_guard: None,
+            document_sha256: crate::policy_binding::builtin_default_sha256(),
         }
     }
 }
@@ -419,7 +423,9 @@ impl<'de> serde::de::Visitor<'de> for StrictVisitor {
 /// policy with zero rules (which fails closed as deny-all at evaluation time).
 pub fn parse_policy(text: &str) -> Result<Policy, String> {
     if text.trim().is_empty() {
-        return Ok(Policy::default());
+        let mut p = Policy::default();
+        p.document_sha256 = crate::config_revisions::doc_sha(&Value::Object(serde_json::Map::new()));
+        return Ok(p);
     }
     let data = yaml_to_value(text)?;
     parse_policy_value(&data)
@@ -455,11 +461,14 @@ fn scalar_text(v: &Value) -> Option<String> {
 /// Validate a parsed policy mapping.
 pub fn parse_policy_value(data: &Value) -> Result<Policy, String> {
     if data.is_null() {
-        return Ok(Policy::default());
+        let mut p = Policy::default();
+        p.document_sha256 = crate::config_revisions::doc_sha(&Value::Object(serde_json::Map::new()));
+        return Ok(p);
     }
     let Some(map) = data.as_object() else {
         return Err("the policy file must be a YAML mapping".into());
     };
+    let document_sha256 = crate::config_revisions::doc_sha(&Value::Object(map.clone()));
     // A key that is not a setting (`aciton`, or a rule that lost its
     // indentation) would leave the meant setting at its default, so it fails
     // the load instead of being ignored.
@@ -568,7 +577,17 @@ pub fn parse_policy_value(data: &Value) -> Result<Policy, String> {
     let rules = preset_rules.into_iter().chain(rules).collect::<Vec<_>>();
     let budgets = ua_cost::parse_budgets_value(map.get("budgets"))?;
     let sync_guard = parse_sync_guard_value(map.get("sync_guard"))?;
-    Ok(Policy { version, enabled, default_deny, preset, rules, profile_defaults, budgets, sync_guard })
+    Ok(Policy {
+        version,
+        enabled,
+        default_deny,
+        preset,
+        rules,
+        profile_defaults,
+        budgets,
+        sync_guard,
+        document_sha256,
+    })
 }
 
 /// The keys [`parse_policy_value`] and [`parse_rule`] do not read, by

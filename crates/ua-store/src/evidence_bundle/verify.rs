@@ -37,7 +37,7 @@ pub const MAX_BUNDLE_TOTAL_BYTES: u64 = ua_verify::MAX_TOTAL_BYTES;
 
 pub use ua_verify::{
     AnchorDetail as AnchorReport, Claim as ClaimReport, ComputationsReport, LegacyPrefixReport,
-    RedactedEventsReport, Status as ClaimStatus,
+    PolicyTraceReport, RedactedEventsReport, Status as ClaimStatus, TraceResult,
 };
 
 /// Pinned prior `hub` checkpoint head held out of band by the verifier.
@@ -126,6 +126,8 @@ pub struct BundleVerdict {
     pub computations: ClaimReport,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub computations_detail: Option<ComputationsReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_trace: Option<PolicyTraceReport>,
     pub unhashed_legacy_prefix: LegacyPrefixReport,
     #[serde(default)]
     pub redacted_events: RedactedEventsReport,
@@ -312,6 +314,7 @@ fn verdict_from_uv(v: Verdict) -> BundleVerdict {
         anchor_detail: v.anchor_detail,
         computations: v.computations.unwrap_or_else(unchecked_claim),
         computations_detail: v.computations_detail,
+        policy_trace: v.policy_trace,
         unhashed_legacy_prefix: v.unhashed_legacy_prefix_detail,
         redacted_events: v.redacted_events_detail,
         withheld: v.withheld.map(|w| WithheldReport { classes: w.classes, total: w.total }),
@@ -356,8 +359,22 @@ pub fn verify_bundle_dir_with_limits(
     max_file_bytes: u64,
     max_total_bytes: u64,
 ) -> UaResult<BundleVerdict> {
+    verify_bundle_dir_with_options(bundle_dir, trust, max_file_bytes, max_total_bytes, false)
+}
+
+/// Like [`verify_bundle_dir_with_limits`], with optional strict
+/// `--require-proven-match` enforcement (`#3397`).
+pub fn verify_bundle_dir_with_options(
+    bundle_dir: &Path,
+    trust: &BundleVerifyTrust,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+    require_proven_match: bool,
+) -> UaResult<BundleVerdict> {
     let uv_trust = trust_to_uv(trust);
-    let opts = VerifyOptions::extended(Some(&StoreEgressPolicy)).with_limits(max_file_bytes, max_total_bytes);
+    let opts = VerifyOptions::extended(Some(&StoreEgressPolicy))
+        .with_limits(max_file_bytes, max_total_bytes)
+        .with_require_proven_match(require_proven_match);
     let verdict = uv_verify_bundle_with_options(bundle_dir, &uv_trust, &opts);
     Ok(verdict_from_uv(verdict))
 }
@@ -498,6 +515,7 @@ mod tests {
             anchor_detail: None,
             computations: None,
             computations_detail: None,
+            policy_trace: None,
             unhashed_legacy_prefix: 0,
             redacted_events: 0,
             unhashed_legacy_prefix_detail: LegacyPrefixReport::default(),
