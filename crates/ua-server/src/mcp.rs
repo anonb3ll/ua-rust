@@ -17,11 +17,11 @@ use axum::http::{Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rmcp::model::{
-    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, DiscoverResult,
+    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, DiscoverResult, ErrorCode,
     GetPromptRequestParams, GetPromptResponse, GetPromptResult, Implementation, JsonRpcError,
-    ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
+    ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, NumberOrString,
     PaginatedRequestParams, Prompt, PromptMessage, ProtocolVersion, ReadResourceRequestParams,
-    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate, Role,
+    ReadResourceResponse, ReadResourceResult, RequestId, Resource, ResourceContents, ResourceTemplate, Role,
     ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
 use rmcp::service::RequestContext;
@@ -30,6 +30,7 @@ use rmcp::transport::streamable_http_server::session::local::LocalSessionManager
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Value, json};
+use sha2::Digest as _;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 use ua_core::identity::Transport;
@@ -159,6 +160,8 @@ const RESOURCE_TEMPLATES: &[ResourceTemplateSpec] = &[
 /// Parsed route for a `ua://` MCP resource URI (tasks, memory, plans, vault, and org).
 #[derive(Debug, PartialEq, Eq)]
 struct ResourceRoute {
+    /// Low-cardinality static URI or template (never raw query strings, ids, or paths).
+    template_uri: &'static str,
     tool: &'static str,
     args: Value,
 }
@@ -239,8 +242,12 @@ impl UaMcp {
         result: Result<Value, UaError>,
     ) -> CallToolResponse {
         match result {
-            Ok(v) => CallToolResult::structured(v).into(),
+            Ok(v) => {
+                record_mcp_ok(&tracing::Span::current());
+                CallToolResult::structured(v).into()
+            }
             Err(UaError::ApprovalRequired { tool: gate_tool, approval_id }) => {
+                record_mcp_error_code(&tracing::Span::current(), "approval_required");
                 let err_json = UaError::ApprovalRequired { tool: gate_tool.clone(), approval_id }.to_json();
                 let Some(saved_args) = mrtr_args else {
                     return CallToolResult::structured_error(err_json).into();
@@ -265,6 +272,7 @@ impl UaMcp {
 
                 match self.state.mrtr.seal_approval(cfg, binding, approval_id, &gate_tool, next_round) {
                     Ok(sealed) => {
+                        tracing::Span::current().record("ua.mcp.mrtr_round", i64::from(next_round));
                         crate::mcp_mrtr::build_input_required(approval_id, &gate_tool, url, sealed).into()
                     }
                     Err(e) => {
@@ -278,7 +286,10 @@ impl UaMcp {
                     }
                 }
             }
-            Err(e) => CallToolResult::structured_error(e.to_json()).into(),
+            Err(e) => {
+                record_mcp_error_code(&tracing::Span::current(), e.code());
+                CallToolResult::structured_error(e.to_json()).into()
+            }
         }
     }
 
@@ -392,22 +403,205 @@ impl UaMcp {
             ),
         );
         let span = tracing::Span::current();
-        #[cfg(feature = "otel")]
-        let span = if ua_tools::telemetry::active() {
-            let request = tracing::info_span!("mcp_request", otel.kind = "server");
-            if let Some(parts) = ctx.extensions.get::<axum::http::request::Parts>() {
-                crate::telemetry::attach_parent(&request, &parts.headers, parts.extensions.get());
-            }
-            request.or_current()
-        } else {
-            span
-        };
         self.state
             .calls
             .spawn(call.instrument(span))
             .await
             .unwrap_or_else(|e| Err(UaError::internal(format!("tool call task failed: {e}"))))
     }
+
+    fn mcp_protocol_version(&self, ctx: &RequestContext<RoleServer>) -> Option<String> {
+        ctx.protocol_version()
+            .map(|v| v.as_str().to_string())
+            .or_else(|| self.is_http_2026(ctx).then(|| ProtocolVersion::V_2026_07_28.as_str().to_string()))
+    }
+
+    fn mcp_mode(&self, ctx: &RequestContext<RoleServer>) -> &'static str {
+        if self.is_http_2026(ctx)
+            || ctx.protocol_version().is_some_and(|v| v.as_str() >= ProtocolVersion::V_2026_07_28.as_str())
+        {
+            "sessionless"
+        } else {
+            "sessionful"
+        }
+    }
+
+    /// Non-reversible 16-hex correlation digest for `mcp.session.id`. Never
+    /// emits raw `Mcp-Session-Id` or `X-UA-Context-Handle`.
+    fn redacted_session_id(&self, ctx: &RequestContext<RoleServer>) -> Option<String> {
+        if self.fixed_caller.is_some() {
+            return None;
+        }
+        let parts = ctx.extensions.get::<axum::http::request::Parts>()?;
+        if self.is_http_2026(ctx) {
+            parts.extensions.get::<VerifiedMcpContextHandle>().map(|h| sha256_prefix_16(&h.0))
+        } else {
+            parts
+                .headers
+                .get(MCP_SESSION_ID_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(sha256_prefix_16)
+        }
+    }
+
+    /// Build the pinned OpenTelemetry GenAI MCP server span (`target: "ua_server"`,
+    /// `otel.kind = "server"`) for an `UaMcp` handler and attach SEP-414 `_meta`
+    /// or HTTP W3C trace context for authenticated HTTP callers (`#3041`).
+    #[allow(clippy::too_many_arguments)]
+    fn mcp_server_span(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        method: &'static str,
+        target: Option<&str>,
+        gen_ai_operation: Option<&'static str>,
+        gen_ai_tool: Option<&'static str>,
+        gen_ai_prompt: Option<&str>,
+        resource_uri: Option<&'static str>,
+    ) -> tracing::Span {
+        let otel_name = match target {
+            Some(t) => Cow::Owned(format!("{method} {t}")),
+            None => Cow::Borrowed(method),
+        };
+        let protocol_version = self.mcp_protocol_version(ctx);
+        let mode = self.mcp_mode(ctx);
+        let request_id = sanitize_request_id(&ctx.id);
+        let session_id = self.redacted_session_id(ctx);
+
+        let span = if self.fixed_caller.is_none() {
+            tracing::info_span!(
+                target: "ua_server",
+                parent: None,
+                "mcp_request",
+                otel.name = %otel_name,
+                otel.kind = "server",
+                otel.status_code = tracing::field::Empty,
+                otel.status_message = tracing::field::Empty,
+                otel.status_description = tracing::field::Empty,
+                mcp.method.name = method,
+                mcp.protocol.version = protocol_version.as_deref(),
+                ua.mcp.mode = mode,
+                jsonrpc.request.id = request_id.as_deref(),
+                mcp.session.id = session_id.as_deref(),
+                gen_ai.operation.name = gen_ai_operation,
+                gen_ai.tool.name = gen_ai_tool,
+                gen_ai.prompt.name = gen_ai_prompt,
+                mcp.resource.uri = resource_uri,
+                ua.mcp.mrtr_round = tracing::field::Empty,
+                error.type = tracing::field::Empty,
+            )
+        } else {
+            tracing::info_span!(
+                target: "ua_server",
+                "mcp_request",
+                otel.name = %otel_name,
+                otel.kind = "server",
+                otel.status_code = tracing::field::Empty,
+                otel.status_message = tracing::field::Empty,
+                otel.status_description = tracing::field::Empty,
+                mcp.method.name = method,
+                mcp.protocol.version = protocol_version.as_deref(),
+                ua.mcp.mode = mode,
+                jsonrpc.request.id = request_id.as_deref(),
+                mcp.session.id = session_id.as_deref(),
+                gen_ai.operation.name = gen_ai_operation,
+                gen_ai.tool.name = gen_ai_tool,
+                gen_ai.prompt.name = gen_ai_prompt,
+                mcp.resource.uri = resource_uri,
+                ua.mcp.mrtr_round = tracing::field::Empty,
+                error.type = tracing::field::Empty,
+            )
+        };
+
+        #[cfg(feature = "otel")]
+        if self.fixed_caller.is_none() {
+            let parts = ctx.extensions.get::<axum::http::request::Parts>();
+            crate::telemetry::attach_mcp_parent(
+                &span,
+                ctx.meta.get_traceparent(),
+                ctx.meta.get_tracestate(),
+                parts.map(|p| &p.headers),
+                parts.and_then(|p| p.extensions.get()),
+            );
+        }
+
+        span
+    }
+}
+
+fn sha256_prefix_16(raw: &str) -> String {
+    let digest = sha2::Sha256::digest(raw.as_bytes());
+    hex::encode(&digest[..8])
+}
+
+fn sanitize_request_id(id: &RequestId) -> Option<String> {
+    let raw = match id {
+        NumberOrString::Number(n) => Cow::Owned(n.to_string()),
+        NumberOrString::String(s) => Cow::Borrowed(s.as_ref()),
+    };
+    let cleaned: String = raw.chars().filter(|c| c.is_ascii() && !c.is_ascii_control()).take(64).collect();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn bounded_ua_error_code(raw: &str) -> Option<&'static str> {
+    match raw {
+        "invalid_argument" => Some("invalid_argument"),
+        "not_found" => Some("not_found"),
+        "denied" => Some("denied"),
+        "approval_required" => Some("approval_required"),
+        "conflict" => Some("conflict"),
+        "unauthenticated" => Some("unauthenticated"),
+        "not_implemented" => Some("not_implemented"),
+        "internal" => Some("internal"),
+        _ => None,
+    }
+}
+
+fn bounded_mcp_error_type(err: &ErrorData) -> &'static str {
+    if let Some(code) =
+        err.data.as_ref().and_then(|d| d.get("error")).and_then(Value::as_str).and_then(bounded_ua_error_code)
+    {
+        return code;
+    }
+    match err.code {
+        ErrorCode::PARSE_ERROR => "parse_error",
+        ErrorCode::INVALID_REQUEST => "invalid_request",
+        ErrorCode::METHOD_NOT_FOUND => "method_not_found",
+        ErrorCode::INVALID_PARAMS => "invalid_params",
+        ErrorCode::INTERNAL_ERROR => "internal_error",
+        ErrorCode::RESOURCE_NOT_FOUND => "resource_not_found",
+        ErrorCode::HEADER_MISMATCH => "header_mismatch",
+        ErrorCode::UNSUPPORTED_PROTOCOL_VERSION => "unsupported_protocol_version",
+        _ => "jsonrpc_error",
+    }
+}
+
+fn record_mcp_ok(span: &tracing::Span) {
+    span.record("otel.status_code", "OK");
+}
+
+fn record_mcp_error_code(span: &tracing::Span, code: &'static str) {
+    span.record("error.type", code);
+    span.record("otel.status_code", "ERROR");
+    span.record("otel.status_message", code);
+    span.record("otel.status_description", code);
+}
+
+fn record_mcp_result<T>(span: &tracing::Span, result: &Result<T, ErrorData>) {
+    match result {
+        Ok(_) => record_mcp_ok(span),
+        Err(err) => record_mcp_error_code(span, bounded_mcp_error_type(err)),
+    }
+}
+
+fn span_prompt_name(skill: &SkillPromptRef) -> Option<String> {
+    if skill.name.len() > 64
+        || !skill.name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return None;
+    }
+    Some(format!("skill:{}@{}", skill.name, skill.version))
 }
 
 pub fn to_mcp_tool(def: &ToolDef) -> Tool {
@@ -476,23 +670,42 @@ fn parse_resource_uri(uri: &str) -> Result<ResourceRoute, ErrorData> {
         ErrorData::resource_not_found(format!("unsupported resource URI scheme: {uri:?}"), None)
     })?;
     match rest {
-        "tasks/open" => {
-            Ok(ResourceRoute { tool: "task_list", args: json!({ "status": "open", "fields": "compact" }) })
-        }
-        "tasks/doing" => {
-            Ok(ResourceRoute { tool: "task_list", args: json!({ "status": "doing", "fields": "compact" }) })
-        }
-        "memory/recent" => Ok(ResourceRoute { tool: "memory_list", args: json!({ "limit": 25 }) }),
-        "memory/context-pack" => {
-            Ok(ResourceRoute { tool: "context_pack", args: json!({ "budget": 4_000, "format": "hook" }) })
-        }
+        "tasks/open" => Ok(ResourceRoute {
+            template_uri: "ua://tasks/open",
+            tool: "task_list",
+            args: json!({ "status": "open", "fields": "compact" }),
+        }),
+        "tasks/doing" => Ok(ResourceRoute {
+            template_uri: "ua://tasks/doing",
+            tool: "task_list",
+            args: json!({ "status": "doing", "fields": "compact" }),
+        }),
+        "memory/recent" => Ok(ResourceRoute {
+            template_uri: "ua://memory/recent",
+            tool: "memory_list",
+            args: json!({ "limit": 25 }),
+        }),
+        "memory/context-pack" => Ok(ResourceRoute {
+            template_uri: "ua://memory/context-pack",
+            tool: "context_pack",
+            args: json!({ "budget": 4_000, "format": "hook" }),
+        }),
         "plans" => Ok(ResourceRoute {
+            template_uri: "ua://plans",
             tool: "plan_manage",
             args: json!({ "action": "list", "params": { "status": "active" } }),
         }),
-        "vault/notes" => Ok(ResourceRoute { tool: "vault_list", args: json!({ "glob": "**/*.md" }) }),
-        "org/chart" => Ok(ResourceRoute { tool: "org_registry_read", args: json!({}) }),
-        "org/members" => Ok(ResourceRoute { tool: "org_member_list", args: json!({}) }),
+        "vault/notes" => Ok(ResourceRoute {
+            template_uri: "ua://vault/notes",
+            tool: "vault_list",
+            args: json!({ "glob": "**/*.md" }),
+        }),
+        "org/chart" => {
+            Ok(ResourceRoute { template_uri: "ua://org/chart", tool: "org_registry_read", args: json!({}) })
+        }
+        "org/members" => {
+            Ok(ResourceRoute { template_uri: "ua://org/members", tool: "org_member_list", args: json!({}) })
+        }
         _ => {
             if let Some(tail) = rest.strip_prefix("tasks/")
                 && let Some(raw_id) = tail.strip_suffix("/packet")
@@ -506,7 +719,11 @@ fn parse_resource_uri(uri: &str) -> Result<ResourceRoute, ErrorData> {
                         None,
                     ));
                 }
-                return Ok(ResourceRoute { tool: "session_packet", args: json!({ "task_id": id }) });
+                return Ok(ResourceRoute {
+                    template_uri: "ua://tasks/{id}/packet",
+                    tool: "session_packet",
+                    args: json!({ "task_id": id }),
+                });
             }
             if let Some(tail) = rest.strip_prefix("tasks/")
                 && let Some(raw_id) = tail.strip_suffix("/context-pack")
@@ -521,6 +738,7 @@ fn parse_resource_uri(uri: &str) -> Result<ResourceRoute, ErrorData> {
                     ));
                 }
                 return Ok(ResourceRoute {
+                    template_uri: "ua://tasks/{id}/context-pack",
                     tool: "context_pack",
                     args: json!({ "task_id": id, "budget": 4_000 }),
                 });
@@ -531,6 +749,7 @@ fn parse_resource_uri(uri: &str) -> Result<ResourceRoute, ErrorData> {
                     return Err(ErrorData::invalid_params("context_pack query must not be empty", None));
                 }
                 return Ok(ResourceRoute {
+                    template_uri: "ua://memory/context-pack/{query}",
                     tool: "context_pack",
                     args: json!({ "query": query, "budget": 4_000 }),
                 });
@@ -540,7 +759,11 @@ fn parse_resource_uri(uri: &str) -> Result<ResourceRoute, ErrorData> {
                 if query.trim().is_empty() {
                     return Err(ErrorData::invalid_params("memory search query must not be empty", None));
                 }
-                return Ok(ResourceRoute { tool: "memory_search", args: json!({ "query": query }) });
+                return Ok(ResourceRoute {
+                    template_uri: "ua://memory/search/{query}",
+                    tool: "memory_search",
+                    args: json!({ "query": query }),
+                });
             }
             if let Some(raw_id) = rest.strip_prefix("memory/") {
                 let id = percent_decode(raw_id).map_err(|m| ErrorData::invalid_params(m, None))?;
@@ -550,7 +773,11 @@ fn parse_resource_uri(uri: &str) -> Result<ResourceRoute, ErrorData> {
                         None,
                     ));
                 }
-                return Ok(ResourceRoute { tool: "memory_get", args: json!({ "id": id }) });
+                return Ok(ResourceRoute {
+                    template_uri: "ua://memory/{id}",
+                    tool: "memory_get",
+                    args: json!({ "id": id }),
+                });
             }
             if let Some(raw_id) = rest.strip_prefix("plans/") {
                 let id = percent_decode(raw_id).map_err(|m| ErrorData::invalid_params(m, None))?;
@@ -561,6 +788,7 @@ fn parse_resource_uri(uri: &str) -> Result<ResourceRoute, ErrorData> {
                     ));
                 }
                 return Ok(ResourceRoute {
+                    template_uri: "ua://plans/{id}",
                     tool: "plan_manage",
                     args: json!({ "action": "get", "params": { "plan_id": id } }),
                 });
@@ -570,7 +798,11 @@ fn parse_resource_uri(uri: &str) -> Result<ResourceRoute, ErrorData> {
                 if path.trim().is_empty() {
                     return Err(ErrorData::invalid_params("vault note path must not be empty", None));
                 }
-                return Ok(ResourceRoute { tool: "vault_read", args: json!({ "path": path }) });
+                return Ok(ResourceRoute {
+                    template_uri: "ua://vault/notes/{path}",
+                    tool: "vault_read",
+                    args: json!({ "path": path }),
+                });
             }
             Err(ErrorData::resource_not_found(format!("unknown resource URI: {uri:?}"), None))
         }
@@ -650,12 +882,22 @@ impl ServerHandler for UaMcp {
         }
     }
 
-    async fn discover(&self, _ctx: RequestContext<RoleServer>) -> Result<DiscoverResult, ErrorData> {
-        self.ensure_stdio_allowed().await?;
-        let versions = self.supported_protocol_versions().into_owned();
-        Ok(DiscoverResult::from_server_info(versions, self.get_info())
-            .with_ttl_ms(DISCOVER_TTL_MS)
-            .with_cache_scope(CacheScope::Private))
+    async fn discover(&self, ctx: RequestContext<RoleServer>) -> Result<DiscoverResult, ErrorData> {
+        let span = self.mcp_server_span(&ctx, "server/discover", None, None, None, None, None);
+        async {
+            let result = async {
+                self.ensure_stdio_allowed().await?;
+                let versions = self.supported_protocol_versions().into_owned();
+                Ok(DiscoverResult::from_server_info(versions, self.get_info())
+                    .with_ttl_ms(DISCOVER_TTL_MS)
+                    .with_cache_scope(CacheScope::Private))
+            }
+            .await;
+            record_mcp_result(&tracing::Span::current(), &result);
+            result
+        }
+        .instrument(span)
+        .await
     }
 
     async fn list_tools(
@@ -663,14 +905,24 @@ impl ServerHandler for UaMcp {
         _request: Option<PaginatedRequestParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        self.ensure_stdio_allowed().await?;
-        let caller = self.caller(&ctx);
-        let registry = &self.state.registry;
-        let tools = grant::scope(self.grant(&ctx), async {
-            registry.visible_to(&self.state.hub, &caller).into_iter().map(to_mcp_tool).collect()
-        })
-        .await;
-        Ok(ListToolsResult::with_all_items(tools))
+        let span = self.mcp_server_span(&ctx, "tools/list", None, None, None, None, None);
+        async {
+            let result = async {
+                self.ensure_stdio_allowed().await?;
+                let caller = self.caller(&ctx);
+                let registry = &self.state.registry;
+                let tools = grant::scope(self.grant(&ctx), async {
+                    registry.visible_to(&self.state.hub, &caller).into_iter().map(to_mcp_tool).collect()
+                })
+                .await;
+                Ok(ListToolsResult::with_all_items(tools))
+            }
+            .await;
+            record_mcp_result(&tracing::Span::current(), &result);
+            result
+        }
+        .instrument(span)
+        .await
     }
 
     async fn call_tool(
@@ -678,130 +930,168 @@ impl ServerHandler for UaMcp {
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let args = request.arguments.map(Value::Object).unwrap_or(Value::Null);
-        let cfg = self.state.hub.cfg();
-        let is_http_2026 = self.is_http_2026(&ctx);
+        let registered_tool = self.state.registry.get(&request.name).map(|d| d.name);
+        let gen_ai_tool = registered_tool.unwrap_or("<unknown>");
+        let span = self.mcp_server_span(
+            &ctx,
+            "tools/call",
+            registered_tool,
+            Some("execute_tool"),
+            Some(gen_ai_tool),
+            None,
+            None,
+        );
+        async {
+            let result: Result<CallToolResponse, ErrorData> = async {
+                let args = request.arguments.map(Value::Object).unwrap_or(Value::Null);
+                let cfg = self.state.hub.cfg();
+                let is_http_2026 = self.is_http_2026(&ctx);
 
-        // Verify any client-supplied MRTR `requestState` BEFORE entering
-        // `Registry::call` or minting any handle. Never trust `inputResponses`
-        // as an approval decision.
-        let prior_mrtr_state = if let Some(raw_state) = request.request_state.as_deref() {
-            if !is_http_2026 || !cfg.mcp_mrtr_approvals_enabled {
-                return Err(ErrorData::invalid_params(INVALID_REQUEST_STATE_MESSAGE, None));
-            }
-            let identity = self.identity(&ctx);
-            let owner = CallerOwner::from_identity(&identity);
-            let binding = MrtrCallBinding {
-                org_id: &identity.org_id,
-                owner: &owner,
-                tool_name: &request.name,
-                args: &args,
-            };
-            let opened = self
-                .state
-                .mrtr
-                .open_approval(cfg.clock, binding, raw_state)
-                .ok_or_else(|| ErrorData::invalid_params(INVALID_REQUEST_STATE_MESSAGE, None))?;
-            if crate::mcp_mrtr::is_declined_or_cancelled(request.input_responses.as_ref(), opened.approval_id)
-            {
-                let err =
-                    UaError::ApprovalRequired { tool: opened.gate_tool, approval_id: opened.approval_id };
-                return Ok(CallToolResult::structured_error(err.to_json()).into());
-            }
-            Some(opened)
-        } else {
-            None
-        };
-
-        let next_round = prior_mrtr_state.as_ref().map_or(1, |s| s.round.saturating_add(1));
-        let can_seal_mrtr = is_http_2026
-            && cfg.mcp_mrtr_approvals_enabled
-            && crate::mcp_mrtr::client_supports_url_elicitation(&ctx.meta)
-            && next_round < MAX_MRTR_APPROVAL_ROUNDS;
-        // Only clone arguments when this call could actually seal an MRTR requestState.
-        let mrtr_args = can_seal_mrtr.then(|| args.clone());
-
-        let handle_ctx = ctx
-            .extensions
-            .get::<axum::http::request::Parts>()
-            .and_then(|p| p.extensions.get::<Mcp2026HandleContext>().cloned());
-
-        // Explicit opt-in mint on `profile_activate` / `session_start` when
-        // running on MCP 2026-07-28 with `mcp_stateless_handles_enabled = true`
-        // and no `X-UA-Context-Handle` header was provided.
-        if (request.name == "profile_activate" || request.name == "session_start")
-            && let Some(ref hctx) = handle_ctx
-            && hctx.active_handle_hash.is_none()
-            && hctx.eligible
-        {
-            match hctx.registry.mint_or_reuse(&hctx.org_id, &hctx.owner).await {
-                Ok(minted) => {
-                    let result =
-                        self.invoke_with_handle(&ctx, &request.name, args, Some(&minted.handle_hash)).await;
-                    if result.is_ok() || !minted.newly_minted {
-                        hctx.set_outcome(HandleResponseOutcome::Emit(minted.raw_handle));
-                    } else {
-                        hctx.registry
-                            .rollback_fresh_mint(&hctx.org_id, &hctx.owner, &minted.handle_hash)
-                            .await;
+                // Verify any client-supplied MRTR `requestState` BEFORE entering
+                // `Registry::call` or minting any handle. Never trust `inputResponses`
+                // as an approval decision.
+                let prior_mrtr_state = if let Some(raw_state) = request.request_state.as_deref() {
+                    if !is_http_2026 || !cfg.mcp_mrtr_approvals_enabled {
+                        return Err(ErrorData::invalid_params(INVALID_REQUEST_STATE_MESSAGE, None));
                     }
-                    return Ok(self.map_tool_call_result(
-                        &ctx,
-                        &request.name,
-                        mrtr_args.as_ref(),
-                        next_round,
-                        result,
-                    ));
-                }
-                Err(HandleMintError::LiveHandleExistsElsewhere) => {
-                    if request.name == "session_start" {
-                        // Plain `session_start` without an `X-UA-Context-Handle`
-                        // header is not an explicit handle request; when a live
-                        // handle already exists in SQLite (e.g. after hub restart)
-                        // and the caller did not present a handle, run
-                        // `session_start` without a handle (same as flag off —
-                        // not a downgrade because no handle was presented) and
-                        // note the existing handle in the payload.
-                        let result = self.invoke(&ctx, &request.name, args).await;
-                        let result = result.map(|mut v| {
-                            if let Some(obj) = v.as_object_mut() {
-                                obj.insert("context_handle_note".into(), json!(HANDLE_CONFLICT_MESSAGE));
+                    let identity = self.identity(&ctx);
+                    let owner = CallerOwner::from_identity(&identity);
+                    let binding = MrtrCallBinding {
+                        org_id: &identity.org_id,
+                        owner: &owner,
+                        tool_name: &request.name,
+                        args: &args,
+                    };
+                    let opened = self
+                        .state
+                        .mrtr
+                        .open_approval(cfg.clock, binding, raw_state)
+                        .ok_or_else(|| ErrorData::invalid_params(INVALID_REQUEST_STATE_MESSAGE, None))?;
+                    tracing::Span::current().record("ua.mcp.mrtr_round", i64::from(opened.round));
+                    if crate::mcp_mrtr::is_declined_or_cancelled(
+                        request.input_responses.as_ref(),
+                        opened.approval_id,
+                    ) {
+                        record_mcp_error_code(&tracing::Span::current(), "approval_required");
+                        let err = UaError::ApprovalRequired {
+                            tool: opened.gate_tool,
+                            approval_id: opened.approval_id,
+                        };
+                        return Ok(CallToolResult::structured_error(err.to_json()).into());
+                    }
+                    Some(opened)
+                } else {
+                    None
+                };
+
+                let next_round = prior_mrtr_state.as_ref().map_or(1, |s| s.round.saturating_add(1));
+                let can_seal_mrtr = is_http_2026
+                    && cfg.mcp_mrtr_approvals_enabled
+                    && crate::mcp_mrtr::client_supports_url_elicitation(&ctx.meta)
+                    && next_round < MAX_MRTR_APPROVAL_ROUNDS;
+                // Only clone arguments when this call could actually seal an MRTR requestState.
+                let mrtr_args = can_seal_mrtr.then(|| args.clone());
+
+                let handle_ctx = ctx
+                    .extensions
+                    .get::<axum::http::request::Parts>()
+                    .and_then(|p| p.extensions.get::<Mcp2026HandleContext>().cloned());
+
+                // Explicit opt-in mint on `profile_activate` / `session_start` when
+                // running on MCP 2026-07-28 with `mcp_stateless_handles_enabled = true`
+                // and no `X-UA-Context-Handle` header was provided.
+                if (request.name == "profile_activate" || request.name == "session_start")
+                    && let Some(ref hctx) = handle_ctx
+                    && hctx.active_handle_hash.is_none()
+                    && hctx.eligible
+                {
+                    match hctx.registry.mint_or_reuse(&hctx.org_id, &hctx.owner).await {
+                        Ok(minted) => {
+                            let minted_digest = sha256_prefix_16(&minted.handle_hash);
+                            tracing::Span::current().record("mcp.session.id", minted_digest.as_str());
+                            let result = self
+                                .invoke_with_handle(&ctx, &request.name, args, Some(&minted.handle_hash))
+                                .await;
+                            if result.is_ok() || !minted.newly_minted {
+                                hctx.set_outcome(HandleResponseOutcome::Emit(minted.raw_handle));
+                            } else {
+                                hctx.registry
+                                    .rollback_fresh_mint(&hctx.org_id, &hctx.owner, &minted.handle_hash)
+                                    .await;
                             }
-                            v
-                        });
-                        return Ok(self.map_tool_call_result(
-                            &ctx,
-                            &request.name,
-                            mrtr_args.as_ref(),
-                            next_round,
-                            result,
-                        ));
+                            return Ok(self.map_tool_call_result(
+                                &ctx,
+                                &request.name,
+                                mrtr_args.as_ref(),
+                                next_round,
+                                result,
+                            ));
+                        }
+                        Err(HandleMintError::LiveHandleExistsElsewhere) => {
+                            if request.name == "session_start" {
+                                // Plain `session_start` without an `X-UA-Context-Handle`
+                                // header is not an explicit handle request; when a live
+                                // handle already exists in SQLite (e.g. after hub restart)
+                                // and the caller did not present a handle, run
+                                // `session_start` without a handle (same as flag off —
+                                // not a downgrade because no handle was presented) and
+                                // note the existing handle in the payload.
+                                let result = self.invoke(&ctx, &request.name, args).await;
+                                let result = result.map(|mut v| {
+                                    if let Some(obj) = v.as_object_mut() {
+                                        obj.insert(
+                                            "context_handle_note".into(),
+                                            json!(HANDLE_CONFLICT_MESSAGE),
+                                        );
+                                    }
+                                    v
+                                });
+                                return Ok(self.map_tool_call_result(
+                                    &ctx,
+                                    &request.name,
+                                    mrtr_args.as_ref(),
+                                    next_round,
+                                    result,
+                                ));
+                            }
+                            hctx.set_outcome(HandleResponseOutcome::Conflict409);
+                            return Err(ErrorData::header_mismatch(HANDLE_CONFLICT_MESSAGE, None));
+                        }
+                        Err(HandleMintError::OrgInactiveOrDenied(msg)) => {
+                            record_mcp_error_code(&tracing::Span::current(), "denied");
+                            return Ok(CallToolResult::structured_error(
+                                UaError::denied("org_inactive", msg).to_json(),
+                            )
+                            .into());
+                        }
+                        Err(HandleMintError::Internal(msg)) => {
+                            record_mcp_error_code(&tracing::Span::current(), "internal");
+                            return Ok(
+                                CallToolResult::structured_error(UaError::internal(msg).to_json()).into()
+                            );
+                        }
                     }
-                    hctx.set_outcome(HandleResponseOutcome::Conflict409);
-                    return Err(ErrorData::header_mismatch(HANDLE_CONFLICT_MESSAGE, None));
                 }
-                Err(HandleMintError::OrgInactiveOrDenied(msg)) => {
-                    return Ok(CallToolResult::structured_error(
-                        UaError::denied("org_inactive", msg).to_json(),
-                    )
-                    .into());
-                }
-                Err(HandleMintError::Internal(msg)) => {
-                    return Ok(CallToolResult::structured_error(UaError::internal(msg).to_json()).into());
-                }
-            }
-        }
 
-        let result = self.invoke(&ctx, &request.name, args).await;
-        if request.name == "session_end"
-            && result.is_ok()
-            && let Some(ref hctx) = handle_ctx
-            && let Some(ref hash) = hctx.active_handle_hash
-        {
-            hctx.registry.forget_cached(&hctx.org_id, &hctx.owner, hash).await;
-            hctx.set_outcome(HandleResponseOutcome::Revoked);
+                let result = self.invoke(&ctx, &request.name, args).await;
+                if request.name == "session_end"
+                    && result.is_ok()
+                    && let Some(ref hctx) = handle_ctx
+                    && let Some(ref hash) = hctx.active_handle_hash
+                {
+                    hctx.registry.forget_cached(&hctx.org_id, &hctx.owner, hash).await;
+                    hctx.set_outcome(HandleResponseOutcome::Revoked);
+                }
+                Ok(self.map_tool_call_result(&ctx, &request.name, mrtr_args.as_ref(), next_round, result))
+            }
+            .await;
+            if let Err(ref err) = result {
+                record_mcp_error_code(&tracing::Span::current(), bounded_mcp_error_type(err));
+            }
+            result
         }
-        Ok(self.map_tool_call_result(&ctx, &request.name, mrtr_args.as_ref(), next_round, result))
+        .instrument(span)
+        .await
     }
 
     async fn list_resources(
@@ -809,18 +1099,28 @@ impl ServerHandler for UaMcp {
         _request: Option<PaginatedRequestParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
-        self.ensure_stdio_allowed().await?;
-        let visible = self.visible_tool_names(&ctx).await;
-        let items = STATIC_RESOURCES
-            .iter()
-            .filter(|spec| visible.contains(spec.backing_tool))
-            .map(|spec| {
-                Resource::new(spec.uri, spec.name)
-                    .with_description(spec.description)
-                    .with_mime_type(MIME_JSON)
-            })
-            .collect();
-        Ok(ListResourcesResult::with_all_items(items))
+        let span = self.mcp_server_span(&ctx, "resources/list", None, None, None, None, None);
+        async {
+            let result = async {
+                self.ensure_stdio_allowed().await?;
+                let visible = self.visible_tool_names(&ctx).await;
+                let items = STATIC_RESOURCES
+                    .iter()
+                    .filter(|spec| visible.contains(spec.backing_tool))
+                    .map(|spec| {
+                        Resource::new(spec.uri, spec.name)
+                            .with_description(spec.description)
+                            .with_mime_type(MIME_JSON)
+                    })
+                    .collect();
+                Ok(ListResourcesResult::with_all_items(items))
+            }
+            .await;
+            record_mcp_result(&tracing::Span::current(), &result);
+            result
+        }
+        .instrument(span)
+        .await
     }
 
     async fn list_resource_templates(
@@ -828,18 +1128,28 @@ impl ServerHandler for UaMcp {
         _request: Option<PaginatedRequestParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
-        self.ensure_stdio_allowed().await?;
-        let visible = self.visible_tool_names(&ctx).await;
-        let items = RESOURCE_TEMPLATES
-            .iter()
-            .filter(|spec| visible.contains(spec.backing_tool))
-            .map(|spec| {
-                ResourceTemplate::new(spec.uri_template, spec.name)
-                    .with_description(spec.description)
-                    .with_mime_type(MIME_JSON)
-            })
-            .collect();
-        Ok(ListResourceTemplatesResult::with_all_items(items))
+        let span = self.mcp_server_span(&ctx, "resources/templates/list", None, None, None, None, None);
+        async {
+            let result = async {
+                self.ensure_stdio_allowed().await?;
+                let visible = self.visible_tool_names(&ctx).await;
+                let items = RESOURCE_TEMPLATES
+                    .iter()
+                    .filter(|spec| visible.contains(spec.backing_tool))
+                    .map(|spec| {
+                        ResourceTemplate::new(spec.uri_template, spec.name)
+                            .with_description(spec.description)
+                            .with_mime_type(MIME_JSON)
+                    })
+                    .collect();
+                Ok(ListResourceTemplatesResult::with_all_items(items))
+            }
+            .await;
+            record_mcp_result(&tracing::Span::current(), &result);
+            result
+        }
+        .instrument(span)
+        .await
     }
 
     async fn read_resource(
@@ -847,21 +1157,42 @@ impl ServerHandler for UaMcp {
         request: ReadResourceRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
-        if request.request_state.is_some() {
-            return Err(ErrorData::invalid_params(INVALID_REQUEST_STATE_MESSAGE, None));
+        let parsed = parse_resource_uri(&request.uri);
+        let template_uri = parsed.as_ref().ok().map(|route| route.template_uri);
+        let span = self.mcp_server_span(
+            &ctx,
+            "resources/read",
+            template_uri,
+            None,
+            None,
+            None,
+            Some(template_uri.unwrap_or("<unknown>")),
+        );
+        async {
+            let result = async {
+                if request.request_state.is_some() {
+                    return Err(ErrorData::invalid_params(INVALID_REQUEST_STATE_MESSAGE, None));
+                }
+                let uri = request.uri;
+                let route = parsed?;
+                let value = self.invoke(&ctx, route.tool, route.args).await.map_err(ua_error_to_mcp)?;
+                let text = serde_json::to_string_pretty(&value).map_err(|e| {
+                    ErrorData::internal_error(format!("failed to serialize resource: {e}"), None)
+                })?;
+                let content = ResourceContents::TextResourceContents {
+                    uri,
+                    mime_type: Some(MIME_JSON.to_string()),
+                    text,
+                    meta: None,
+                };
+                Ok(ReadResourceResult::new(vec![content]).into())
+            }
+            .await;
+            record_mcp_result(&tracing::Span::current(), &result);
+            result
         }
-        let uri = request.uri;
-        let route = parse_resource_uri(&uri)?;
-        let value = self.invoke(&ctx, route.tool, route.args).await.map_err(ua_error_to_mcp)?;
-        let text = serde_json::to_string_pretty(&value)
-            .map_err(|e| ErrorData::internal_error(format!("failed to serialize resource: {e}"), None))?;
-        let content = ResourceContents::TextResourceContents {
-            uri,
-            mime_type: Some(MIME_JSON.to_string()),
-            text,
-            meta: None,
-        };
-        Ok(ReadResourceResult::new(vec![content]).into())
+        .instrument(span)
+        .await
     }
 
     async fn list_prompts(
@@ -869,37 +1200,50 @@ impl ServerHandler for UaMcp {
         _request: Option<PaginatedRequestParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, ErrorData> {
-        self.ensure_stdio_allowed().await?;
-        let visible = self.visible_tool_names(&ctx).await;
-        if !visible.contains("skill_registry") {
-            return Ok(ListPromptsResult::with_all_items(Vec::new()));
+        let span = self.mcp_server_span(&ctx, "prompts/list", None, None, None, None, None);
+        async {
+            let result = async {
+                self.ensure_stdio_allowed().await?;
+                let visible = self.visible_tool_names(&ctx).await;
+                if !visible.contains("skill_registry") {
+                    return Ok(ListPromptsResult::with_all_items(Vec::new()));
+                }
+                let value = self
+                    .invoke(&ctx, "skill_registry", json!({ "action": "list", "params": {} }))
+                    .await
+                    .map_err(ua_error_to_mcp)?;
+                let mut prompts: Vec<Prompt> = value["skills"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|s| s["yanked"] != json!(true))
+                    .filter_map(|s| {
+                        let name = s["name"].as_str()?;
+                        let version = s["version"].as_i64().filter(|&v| v > 0)?;
+                        let hash = s["content_hash"].as_str().unwrap_or("");
+                        let desc = if hash.is_empty() {
+                            format!("Reviewed organization skill {name} v{version}")
+                        } else {
+                            format!(
+                                "Reviewed organization skill {name} v{version} (sha256:{})",
+                                short_hash(hash)
+                            )
+                        };
+                        Some(
+                            Prompt::new(format!("skill:{name}@{version}"), Some(desc), None)
+                                .with_title(format!("{name} v{version}")),
+                        )
+                    })
+                    .collect();
+                prompts.sort_by(|a, b| a.name.cmp(&b.name));
+                Ok(ListPromptsResult::with_all_items(prompts))
+            }
+            .await;
+            record_mcp_result(&tracing::Span::current(), &result);
+            result
         }
-        let value = self
-            .invoke(&ctx, "skill_registry", json!({ "action": "list", "params": {} }))
-            .await
-            .map_err(ua_error_to_mcp)?;
-        let mut prompts: Vec<Prompt> = value["skills"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|s| s["yanked"] != json!(true))
-            .filter_map(|s| {
-                let name = s["name"].as_str()?;
-                let version = s["version"].as_i64().filter(|&v| v > 0)?;
-                let hash = s["content_hash"].as_str().unwrap_or("");
-                let desc = if hash.is_empty() {
-                    format!("Reviewed organization skill {name} v{version}")
-                } else {
-                    format!("Reviewed organization skill {name} v{version} (sha256:{})", short_hash(hash))
-                };
-                Some(
-                    Prompt::new(format!("skill:{name}@{version}"), Some(desc), None)
-                        .with_title(format!("{name} v{version}")),
-                )
-            })
-            .collect();
-        prompts.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(ListPromptsResult::with_all_items(prompts))
+        .instrument(span)
+        .await
     }
 
     async fn get_prompt(
@@ -907,33 +1251,58 @@ impl ServerHandler for UaMcp {
         request: GetPromptRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<GetPromptResponse, ErrorData> {
-        if request.request_state.is_some() {
-            return Err(ErrorData::invalid_params(INVALID_REQUEST_STATE_MESSAGE, None));
+        let parsed = parse_prompt_name(&request.name);
+        let validated_prompt = parsed.as_ref().ok().and_then(span_prompt_name);
+        let span = self.mcp_server_span(
+            &ctx,
+            "prompts/get",
+            validated_prompt.as_deref(),
+            None,
+            None,
+            Some(validated_prompt.as_deref().unwrap_or("<invalid>")),
+            None,
+        );
+        async {
+            let result = async {
+                if request.request_state.is_some() {
+                    return Err(ErrorData::invalid_params(INVALID_REQUEST_STATE_MESSAGE, None));
+                }
+                let skill = parsed?;
+                if request.arguments.as_ref().is_some_and(|m| !m.is_empty()) {
+                    return Err(ErrorData::invalid_params("skill prompts do not accept arguments", None));
+                }
+                let value = self
+                    .invoke(
+                        &ctx,
+                        "skill_registry",
+                        json!({ "action": "get", "params": { "name": skill.name, "version": skill.version } }),
+                    )
+                    .await
+                    .map_err(ua_error_to_mcp)?;
+                let content = value["content"].as_str().ok_or_else(|| {
+                    ErrorData::internal_error("skill_registry response missing content", None)
+                })?;
+                let version = value["version"].as_i64().unwrap_or(skill.version);
+                let hash = value["content_hash"].as_str().unwrap_or("");
+                let desc = if hash.is_empty() {
+                    format!("Reviewed organization skill {} v{}", skill.name, version)
+                } else {
+                    format!(
+                        "Reviewed organization skill {} v{} (sha256:{})",
+                        skill.name,
+                        version,
+                        short_hash(hash)
+                    )
+                };
+                let msg = PromptMessage::new_text(Role::User, content);
+                Ok(GetPromptResult::new(vec![msg]).with_description(desc).into())
+            }
+            .await;
+            record_mcp_result(&tracing::Span::current(), &result);
+            result
         }
-        let skill = parse_prompt_name(&request.name)?;
-        if request.arguments.as_ref().is_some_and(|m| !m.is_empty()) {
-            return Err(ErrorData::invalid_params("skill prompts do not accept arguments", None));
-        }
-        let value = self
-            .invoke(
-                &ctx,
-                "skill_registry",
-                json!({ "action": "get", "params": { "name": skill.name, "version": skill.version } }),
-            )
-            .await
-            .map_err(ua_error_to_mcp)?;
-        let content = value["content"]
-            .as_str()
-            .ok_or_else(|| ErrorData::internal_error("skill_registry response missing content", None))?;
-        let version = value["version"].as_i64().unwrap_or(skill.version);
-        let hash = value["content_hash"].as_str().unwrap_or("");
-        let desc = if hash.is_empty() {
-            format!("Reviewed organization skill {} v{}", skill.name, version)
-        } else {
-            format!("Reviewed organization skill {} v{} (sha256:{})", skill.name, version, short_hash(hash))
-        };
-        let msg = PromptMessage::new_text(Role::User, content);
-        Ok(GetPromptResult::new(vec![msg]).with_description(desc).into())
+        .instrument(span)
+        .await
     }
 }
 
@@ -1414,42 +1783,75 @@ mod tests {
     fn resource_uri_parser_accepts_known_task_and_memory_routes() {
         assert_eq!(
             parse_resource_uri("ua://tasks/open").unwrap(),
-            ResourceRoute { tool: "task_list", args: json!({ "status": "open", "fields": "compact" }) }
+            ResourceRoute {
+                template_uri: "ua://tasks/open",
+                tool: "task_list",
+                args: json!({ "status": "open", "fields": "compact" }),
+            }
         );
         assert_eq!(
             parse_resource_uri("ua://tasks/doing").unwrap(),
-            ResourceRoute { tool: "task_list", args: json!({ "status": "doing", "fields": "compact" }) }
+            ResourceRoute {
+                template_uri: "ua://tasks/doing",
+                tool: "task_list",
+                args: json!({ "status": "doing", "fields": "compact" }),
+            }
         );
         assert_eq!(
             parse_resource_uri("ua://tasks/42/packet").unwrap(),
-            ResourceRoute { tool: "session_packet", args: json!({ "task_id": 42 }) }
+            ResourceRoute {
+                template_uri: "ua://tasks/{id}/packet",
+                tool: "session_packet",
+                args: json!({ "task_id": 42 }),
+            }
         );
         assert_eq!(
             parse_resource_uri("ua://tasks/42/context-pack").unwrap(),
-            ResourceRoute { tool: "context_pack", args: json!({ "task_id": 42, "budget": 4_000 }) }
+            ResourceRoute {
+                template_uri: "ua://tasks/{id}/context-pack",
+                tool: "context_pack",
+                args: json!({ "task_id": 42, "budget": 4_000 }),
+            }
         );
         assert_eq!(
             parse_resource_uri("ua://memory/context-pack").unwrap(),
-            ResourceRoute { tool: "context_pack", args: json!({ "budget": 4_000, "format": "hook" }) }
+            ResourceRoute {
+                template_uri: "ua://memory/context-pack",
+                tool: "context_pack",
+                args: json!({ "budget": 4_000, "format": "hook" }),
+            }
         );
         assert_eq!(
             parse_resource_uri("ua://memory/context-pack/ledger%20anchor").unwrap(),
             ResourceRoute {
+                template_uri: "ua://memory/context-pack/{query}",
                 tool: "context_pack",
-                args: json!({ "query": "ledger anchor", "budget": 4_000 })
+                args: json!({ "query": "ledger anchor", "budget": 4_000 }),
             }
         );
         assert_eq!(
             parse_resource_uri("ua://memory/recent").unwrap(),
-            ResourceRoute { tool: "memory_list", args: json!({ "limit": 25 }) }
+            ResourceRoute {
+                template_uri: "ua://memory/recent",
+                tool: "memory_list",
+                args: json!({ "limit": 25 }),
+            }
         );
         assert_eq!(
             parse_resource_uri("ua://memory/mem-abc").unwrap(),
-            ResourceRoute { tool: "memory_get", args: json!({ "id": "mem-abc" }) }
+            ResourceRoute {
+                template_uri: "ua://memory/{id}",
+                tool: "memory_get",
+                args: json!({ "id": "mem-abc" }),
+            }
         );
         assert_eq!(
             parse_resource_uri("ua://memory/search/ledger%20anchor").unwrap(),
-            ResourceRoute { tool: "memory_search", args: json!({ "query": "ledger anchor" }) }
+            ResourceRoute {
+                template_uri: "ua://memory/search/{query}",
+                tool: "memory_search",
+                args: json!({ "query": "ledger anchor" }),
+            }
         );
     }
 
@@ -1510,6 +1912,7 @@ mod tests {
         assert_eq!(
             parse_resource_uri("ua://plans").unwrap(),
             ResourceRoute {
+                template_uri: "ua://plans",
                 tool: "plan_manage",
                 args: json!({ "action": "list", "params": { "status": "active" } }),
             }
@@ -1517,29 +1920,42 @@ mod tests {
         assert_eq!(
             parse_resource_uri("ua://plans/plan-abc").unwrap(),
             ResourceRoute {
+                template_uri: "ua://plans/{id}",
                 tool: "plan_manage",
                 args: json!({ "action": "get", "params": { "plan_id": "plan-abc" } }),
             }
         );
         assert_eq!(
             parse_resource_uri("ua://vault/notes").unwrap(),
-            ResourceRoute { tool: "vault_list", args: json!({ "glob": "**/*.md" }) }
+            ResourceRoute {
+                template_uri: "ua://vault/notes",
+                tool: "vault_list",
+                args: json!({ "glob": "**/*.md" }),
+            }
         );
         assert_eq!(
             parse_resource_uri("ua://vault/notes/Wiki/Architecture.md").unwrap(),
-            ResourceRoute { tool: "vault_read", args: json!({ "path": "Wiki/Architecture.md" }) }
+            ResourceRoute {
+                template_uri: "ua://vault/notes/{path}",
+                tool: "vault_read",
+                args: json!({ "path": "Wiki/Architecture.md" }),
+            }
         );
         assert_eq!(
             parse_resource_uri("ua://vault/notes/Wiki%2FDesign%20Doc.md").unwrap(),
-            ResourceRoute { tool: "vault_read", args: json!({ "path": "Wiki/Design Doc.md" }) }
+            ResourceRoute {
+                template_uri: "ua://vault/notes/{path}",
+                tool: "vault_read",
+                args: json!({ "path": "Wiki/Design Doc.md" }),
+            }
         );
         assert_eq!(
             parse_resource_uri("ua://org/chart").unwrap(),
-            ResourceRoute { tool: "org_registry_read", args: json!({}) }
+            ResourceRoute { template_uri: "ua://org/chart", tool: "org_registry_read", args: json!({}) }
         );
         assert_eq!(
             parse_resource_uri("ua://org/members").unwrap(),
-            ResourceRoute { tool: "org_member_list", args: json!({}) }
+            ResourceRoute { template_uri: "ua://org/members", tool: "org_member_list", args: json!({}) }
         );
         for bad in [
             "ua://plans/",
@@ -1554,6 +1970,33 @@ mod tests {
         ] {
             assert!(parse_resource_uri(bad).is_err(), "expected refusal for {bad:?}");
         }
+    }
+
+    #[test]
+    fn mcp_span_redaction_helpers_cap_and_bound_values() {
+        // Request id sanitization strips control chars & non-ASCII and caps at 64 chars.
+        assert_eq!(sanitize_request_id(&NumberOrString::Number(42)).as_deref(), Some("42"));
+        assert_eq!(
+            sanitize_request_id(&NumberOrString::String("req-\n\t\x00-ok-é".into())).as_deref(),
+            Some("req--ok-")
+        );
+        let long_id = "a".repeat(120);
+        assert_eq!(sanitize_request_id(&NumberOrString::String(long_id.into())).map(|s| s.len()), Some(64));
+        assert_eq!(sanitize_request_id(&NumberOrString::String("\x00\r\n".into())), None);
+
+        // Session digest is deterministic 16 lowercase hex chars, never the raw session value.
+        let raw_sid = "mcp-session-secret-raw-id-0123456789";
+        let digest = sha256_prefix_16(raw_sid);
+        assert_eq!(digest.len(), 16);
+        assert!(digest.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+        assert_ne!(digest, raw_sid);
+        assert_eq!(digest, sha256_prefix_16(raw_sid));
+
+        // Error types are strictly bounded static codes, never raw error messages.
+        let secret_err = ErrorData::invalid_params("raw secret detail must never appear", None);
+        assert_eq!(bounded_mcp_error_type(&secret_err), "invalid_params");
+        let ua_err = ua_error_to_mcp(UaError::denied("profile_denied", "sensitive detail"));
+        assert_eq!(bounded_mcp_error_type(&ua_err), "denied");
     }
 
     /// Regression test (CTO review on ua-rust#462): once a live session's

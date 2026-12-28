@@ -23,14 +23,14 @@ fn trust(root: &Path, rel: Option<&str>) -> BundleVerifyTrust {
         .iter()
         .max_by_key(|p| p.seq)
         .map(|p| PinnedHubHead { seq: p.seq, hash: p.hash.clone() });
-    let pinned_merkle =
+    let pinned_merkle_heads =
         ua_store::evidence_bundle::resolve_pinned_merkle_heads(&tf.pinned_merkle_heads).unwrap();
     BundleVerifyTrust {
         trust_keys: tf.keys,
         revoked_key_ids: tf.revoked_key_ids,
         pinned_hub,
         git_anchor_keys: tf.git_anchor_keys,
-        pinned_merkle,
+        pinned_merkle_heads,
         ..BundleVerifyTrust::default()
     }
 }
@@ -148,7 +148,7 @@ fn reference_verifier_matches_v4_spec_vectors() {
             ));
         }
         if exit == 0 {
-            if trust_cfg.pinned_merkle.is_some() {
+            if !trust_cfg.pinned_merkle_heads.is_empty() {
                 assert!(
                     !verdict.not_checked.iter().any(|s| s == "merkle_consistency"),
                     "{name}: merkle_consistency should be omitted when pinned Merkle head verified"

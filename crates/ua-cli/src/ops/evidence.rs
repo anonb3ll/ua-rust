@@ -756,7 +756,7 @@ pub fn run_verify_bundle(
             return Ok(ExitCode::from(2));
         }
     };
-    let pinned_merkle = match pinned_merkle_head(pinned_merkle_size, pinned_merkle_root, trust_file) {
+    let pinned_merkle_heads = match pinned_merkle_heads(pinned_merkle_size, pinned_merkle_root, trust_file) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("cannot verify: {e:#}");
@@ -963,7 +963,7 @@ pub fn run_verify_bundle(
         pinned_org,
         hub_cross_check: None,
         git_anchor_keys,
-        pinned_merkle,
+        pinned_merkle_heads,
     };
 
     if let Some(hub_dir) = hub_bundle {
@@ -1624,14 +1624,14 @@ fn pinned_git_anchor_keys(flags: Vec<String>, trust_file: Option<&Path>) -> anyh
     Ok(keys)
 }
 
-/// Resolve the highest verifier-pinned prior Merkle head across
-/// `--trust-file` (`pinned_merkle_heads`) and optional CLI
-/// `--pinned-merkle-size` / `--pinned-merkle-root` flags.
-fn pinned_merkle_head(
+/// Resolve all verifier-pinned prior Merkle heads across `--trust-file`
+/// (`pinned_merkle_heads`) and optional CLI `--pinned-merkle-size` /
+/// `--pinned-merkle-root` flags (rejecting conflicting roots at any size).
+fn pinned_merkle_heads(
     size: Option<u64>,
     root: Option<String>,
     trust_file: Option<&Path>,
-) -> anyhow::Result<Option<PinnedMerkleHead>> {
+) -> anyhow::Result<Vec<PinnedMerkleHead>> {
     let cli_pin = match (size, root) {
         (Some(tree_size), Some(root_hash)) => Some(PinnedMerkleHead { tree_size, root_hash }),
         (None, None) => None,

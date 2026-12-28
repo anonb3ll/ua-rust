@@ -120,7 +120,7 @@ fn v4_vectors_match_expected() {
                     "{} ({label}): not_checked must be non-empty",
                     v.name
                 );
-                if trust.pinned_merkle.is_some() {
+                if !trust.pinned_merkle_heads.is_empty() {
                     assert!(
                         !verdict.not_checked.iter().any(|s| s == "merkle_consistency"),
                         "{} ({label}): merkle_consistency must be omitted when pinned Merkle head verified: {:?}",
@@ -383,7 +383,7 @@ fn v4_valid_hub_merkle_not_checked_depends_on_pinned_head_and_cli_flags() {
     }
 
     let pin_trust = load_trust(Some("trust/merkle-pin-valid.json"));
-    let pin = pin_trust.pinned_merkle.as_ref().expect("valid merkle pin");
+    let pin = pin_trust.pinned_merkle_heads.first().expect("valid merkle pin");
     let v_pin = verify_bundle(&dir, &pin_trust);
     assert!(v_pin.ok, "{v_pin:?}");
     assert!(!v_pin.not_checked.iter().any(|s| s == "merkle_consistency"), "{:?}", v_pin.not_checked);
@@ -424,6 +424,37 @@ fn v4_valid_hub_merkle_not_checked_depends_on_pinned_head_and_cli_flags() {
     assert_eq!(short_out.status.code(), Some(1));
     let short_json: Value = serde_json::from_slice(&short_out.stdout).unwrap();
     assert_eq!(short_json["reason"].as_str(), Some("shortened_merkle_tree"));
+
+    // Multi-pin CLI check (#3411): when the trust file already carries a larger
+    // valid pin and CLI supplies a smaller mismatched pin, the smaller pin must
+    // still be checked and refused (`pinned_merkle_mismatch`).
+    assert!(merkle_file.tree_size >= 2);
+    let pin_trust_path = v4_root().join("trust/merkle-pin-valid.json");
+    let events_raw = std::fs::read(dir.join("ledger/events.jsonl")).unwrap();
+    let first_leaf = events_raw.split(|&b| b == b'\n').next().unwrap();
+    let first_leaf_root = hex::encode(ua_verify::merkle::leaf_hash(first_leaf));
+
+    let multi_ok = std::process::Command::new(env!("CARGO_BIN_EXE_ua-verify"))
+        .arg(&dir)
+        .arg("--trust-file")
+        .arg(&pin_trust_path)
+        .arg("--json")
+        .args(["--pinned-merkle-size", "1", "--pinned-merkle-root", &first_leaf_root])
+        .output()
+        .expect("run ua-verify multi-pin ok");
+    assert_eq!(multi_ok.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&multi_ok.stderr));
+
+    let multi_bad = std::process::Command::new(env!("CARGO_BIN_EXE_ua-verify"))
+        .arg(&dir)
+        .arg("--trust-file")
+        .arg(&pin_trust_path)
+        .arg("--json")
+        .args(["--pinned-merkle-size", "1", "--pinned-merkle-root", &wrong_root])
+        .output()
+        .expect("run ua-verify multi-pin bad");
+    assert_eq!(multi_bad.status.code(), Some(1));
+    let multi_bad_json: Value = serde_json::from_slice(&multi_bad.stdout).unwrap();
+    assert_eq!(multi_bad_json["reason"].as_str(), Some("pinned_merkle_mismatch"));
 }
 
 /// #3384 Part 2 (CTO ruling (b)): `build_v4_subjects` and `build_v4_statement`
