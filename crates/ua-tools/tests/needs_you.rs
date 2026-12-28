@@ -111,7 +111,7 @@ async fn it_lists_what_waits_on_the_person_with_the_most_blocking_first() {
     e.task(&a, "Someone else's", json!({ "next_owner": "builder-2" })).await;
     // A closing call may not name a next owner, so these states are set on the row.
     for (title, state) in
-        [("Finished", "status = 'done'"), ("Filed away", "archived = 1"), ("Parked", "parked_at = 't'")]
+        [("Finished", "status = 'done'"), ("Filed away", "archived_at = 't'"), ("Parked", "parked_at = 't'")]
     {
         let id = e.task(&a, title, json!({ "next_owner": "operator" })).await;
         e.sql(&format!("UPDATE tasks SET {state} WHERE id = {id};"));
