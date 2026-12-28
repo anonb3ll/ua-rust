@@ -22,7 +22,7 @@ treats it differently (§2 below, *Attribution*).
 
 Fourteen tables use a name as their key or as their lookup index. None of them
 is keyed by an immutable id. (As measured at `347f8e0`; I8a has since rebuilt the
-first three.)
+first three, and I8b `nodes`, `node_claim_ops` and `node_acceptance`.)
 
 | Table | Key | Where | Note |
 |---|---|---|---|
@@ -1296,8 +1296,8 @@ Each slice moves one subsystem's reads from label to id, keeps the name as a
 lookup key, lowers the I2 ratchet and adds a **rename-by-SQL** test: rename the
 principal's label directly in the database and prove the binding still holds.
 (Same-label-in-two-organizations tests could not exist then, because
-`agents.label` and `nodes.node` were hub-wide primary keys; I8a removed the
-first.) Rollback for each: revert;
+`agents.label` and `nodes.node` were hub-wide primary keys; I8a and I8b removed
+them.) Rollback for each: revert;
 the schema is unchanged and dual-write continues.
 
 - **I7a. Credentials and sessions.** The resolver sets `Caller.principal_id`
@@ -1998,6 +1998,53 @@ interrupted, a failed and a refused rebuild; `agent-1` in two organizations by
 SQL with a session, token, lifecycle row, profile binding and session credential
 in each; the tools still refusing the second), and `agents_tenant.rs`.
 
+*As built for I8b.* One standalone procedure part, `identity.v2.nodes.rebuild`
+(`ua_store::node_rebuild::NODES_REBUILD_PART`), registered after I8a's and
+running the same steps (`ua_store::principal_rebuild::run_plan`): one
+transaction, every row, rowid and value kept and compared, an unknown column
+refused, a re-run that changes nothing, no down-migration. It differs from the
+sketch above, or adds to it, in five places:
+
+- **Three tables, not four.** `harness_config_report_window` was already keyed by
+  `(org_id, node)` (`harness_config.v3.tenant_keys`), which is the key the other
+  two dependent tables get here.
+- **Twelve node-name checks had to go**, for the reason I8a gives. Six come from
+  `node_queue.v2.org_scope` (`node_dispatch`, `node_acceptance`,
+  `node_claim_ops`) and six from `agents.v2.org_scope` (`session_credentials`,
+  `session_wake`, `session_wake_offers`). None tested a node name alone, so none
+  is dropped: each keeps its task, run, item or session test. I5's
+  `*_node_id_org_parent` triggers still refuse a row bound to an id its node name
+  does not have in its own organization.
+- **The dependent tables are keyed by name inside the organization**, not by id:
+  `node_claim_ops (org_id, node, op_id)` and `node_acceptance (org_id, node)`. A
+  row whose node was forgotten before the backfill has no id.
+- **`nodes.node_id` is the key but not yet required**, for `ua import`, as with
+  `agents.agent_id`.
+- **`idx_nodes_node (node, org_id)`** leads with the name, so it serves the
+  lookups by exact name both across the hub and inside one organization.
+
+*Behaviour is unchanged until I9.* `node_register` still asks across the hub and
+answers `node_owned_elsewhere`; no tool will put one name in two organizations.
+Its upsert now conflicts on `(org_id, node COLLATE NOCASE)` and updates only the
+same spelling, so another letter case of a held name writes nothing and answers
+`name_taken`. `ua import` relied on the old key: it now refuses, before any
+write, a node whose name another organization's node holds in the target. SQL can
+write a queue item, claim operation or acceptance that names another
+organization's node, but not bind it to that node's id.
+
+These still find a node by its name across the hub, so I9 must scope them in the
+change that lets two organizations hold one name: `node_register`'s lookup of
+the existing row, hub recovery's `action_org` (`nodes.rs`), and the sweeps of one
+node's queue (`node_queue::sweep_tx`, its pending notices, and
+`claim::cleanup_ops`), which would take in the other organization's rows of that
+name too.
+
+Tests: `crates/ua-tools/tests/nodes_rebuild.rs` (the upgrade, value for value,
+and the exact schema difference; an interrupted, a failed and a refused rebuild;
+`node-1` in two organizations by SQL with a queue item, claim operation,
+acceptance, node credential, wake and wake offer in each; `node_register` still
+refusing the second), `nodes_tenant.rs` and `ua-import`'s `python_hub.rs`.
+
 **I9. Org-local names.** Remove the hub-wide refusals (`label_org` and
 `require_label_free`'s cross-organization branch, `agents.rs:258`–`:330`;
 `node_owned_elsewhere` across organizations, `nodes.rs:991`,
@@ -2010,12 +2057,10 @@ Rollback: revert (the keys already permit both behaviours).
 
 *Until I9 lands,* the node lookup in registration stays the hub-wide exact one
 that `node_owned_elsewhere` depends on. A same-organization node case variant
-is therefore refused only by the org-local key `nodes_org_node_nocase` (I4).
-That raw-constraint error is mapped to `name_taken` by its SQLite message text
-(`agents::case_variant`), and would surface as the raw UNIQUE error if that
-text changed. This is expected and not a defect: I9 replaces the lookup with
-the org-local, case-insensitive one, as I4 already does for agent labels in
-`touch_agent`.
+passes it and is refused by the upsert: it conflicts on the org-local key
+`nodes_org_node_nocase` (I4), updates only the same spelling, and answers
+`name_taken` when it wrote nothing. I9 replaces the lookup with the org-local,
+case-insensitive one, as I4 already does for agent labels in `touch_agent`.
 
 **I10. Rename.** `coordination_manage` actions `agent_rename` and
 `node_rename` (open question 10): update one name column, close and open

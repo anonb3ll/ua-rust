@@ -262,11 +262,13 @@ pub fn client_supports_url_elicitation(meta: &RequestMetaObject) -> bool {
 }
 
 /// Build `{public_url}/ui/approvals/{approval_id}` exclusively from configured
-/// `cfg.public_url`. Returns `None` when unset, blank, non-`http`/`https`,
-/// missing a host, or carrying userinfo/query/fragment.
+/// `cfg.public_url`, serialized from the parsed URL (never the raw input string).
+/// Returns `None` when unset, blank, containing inner control characters
+/// (tabs/newlines), non-`http`/`https`, missing a host, or carrying
+/// userinfo/query/fragment.
 pub fn approval_url(public_url: Option<&str>, approval_id: i64) -> Option<String> {
     let raw = public_url?.trim();
-    if raw.is_empty() {
+    if raw.is_empty() || raw.chars().any(char::is_control) {
         return None;
     }
     let parsed = url::Url::parse(raw).ok()?;
@@ -279,7 +281,7 @@ pub fn approval_url(public_url: Option<&str>, approval_id: i64) -> Option<String
     {
         return None;
     }
-    Some(format!("{}/ui/approvals/{approval_id}", raw.trim_end_matches('/')))
+    Some(format!("{}/ui/approvals/{approval_id}", parsed.as_str().trim_end_matches('/')))
 }
 
 /// True when `inputResponses` carries a `"decline"` or `"cancel"` elicitation
@@ -414,6 +416,8 @@ mod tests {
         assert!(
             mrtr.open_approval(cfg.clock, bind("org-b", &owner_org_b, "task_add", &args), &sealed).is_none()
         );
+        // Even with identical CallerOwner bytes, differing org_id alone fails closed.
+        assert!(mrtr.open_approval(cfg.clock, bind("org-b", &owner_a, "task_add", &args), &sealed).is_none());
 
         let mut tampered = sealed.clone();
         let last = tampered.pop().unwrap();
@@ -472,6 +476,10 @@ mod tests {
             Some("https://hub.example.com/ui/approvals/42")
         );
         assert_eq!(
+            approval_url(Some("https:hub.example.com"), 42).as_deref(),
+            Some("https://hub.example.com/ui/approvals/42")
+        );
+        assert_eq!(
             approval_url(Some("http://127.0.0.1:8765/prefix/"), 9).as_deref(),
             Some("http://127.0.0.1:8765/prefix/ui/approvals/9")
         );
@@ -485,6 +493,8 @@ mod tests {
             Some("https://user:pass@hub.example.com"),
             Some("https://hub.example.com?x=1"),
             Some("https://hub.example.com#frag"),
+            Some("https://hub.example.com/\tprefix"),
+            Some("https://hub.example.com/\nprefix"),
         ] {
             assert_eq!(approval_url(bad, 42), None, "expected None for {bad:?}");
         }

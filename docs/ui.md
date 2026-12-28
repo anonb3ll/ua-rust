@@ -166,11 +166,36 @@ UI prints JSON.
   URL-synced `group_by`, `since`, and `until` filters, exact micro-USD
   formatting, unknown-cost and incomplete-run indicators, and a direct
   `/api/costs` JSON link (classic `/ui/costs` remains available as fallback).
+- **Memory** (`/ui/app/memory`, detail at `/ui/app/memory/{id}`): read-only
+  note listing and search from `memory_list` and `memory_search` with
+  URL-synced `?q=&tag=` filters, clickable tag chips, untrusted-data framing,
+  `memory_get` with `count_access: false`, `superseded_by` cross-links, and
+  `computation:` evidence links into `/ui/app/computations/{id}` (classic
+  `/ui/memory` and `/ui/memory/{id}` remain available as fallback).
+- **Computations** (`/ui/app/computations`, detail at
+  `/ui/app/computations/{id}`): attested computation list and detail views
+  from `computation_list` and `computation_get` preserving the fail-closed
+  display gate (`Attested`, `Stale definition`, `Unattested` with withheld
+  values, and failure refusal banners with `mismatch_code` and receipt/verdict
+  IDs that never render values or rows), plus explicit click-only
+  `computation_verify` with per-call CSRF and pending-approval banners linking
+  to `/ui/app/approvals/{id}` (classic `/ui/computations` and
+  `/ui/computations/{id}` remain available as fallback).
+- **Activity** (`/ui/app/activity`): newest-page ledger backfill from
+  `event_log_query`, live updates over `/api/events/stream` via a `fetch()`
+  `ReadableStream` SSE parser handling arbitrary dynamic channel names
+  (including untrusted-data labels on `sdk.*` rows, `gap` banners, bounded
+  `Last-Event-ID` reconnects, and terminal cache clearing on HTTP `401` or
+  `auth_revoked`), channel-prefix presets, and explicit click-only hash-chain
+  verification via `event_log_verify` (classic `/ui/activity` remains
+  available as fallback).
 
-Every other page is still in the classic pages above (classic `/ui/work`,
-`/ui/tasks/{id}`, `/ui/plans`, `/ui/plans/{id}`, `/ui/delegations/{id}`,
-`/ui/agents`, `/ui/messages`, `/ui/runs`, `/ui/runs/{id}`, `/ui/routines`, and
-`/ui/costs` also remain available).
+Every other page is still in the classic pages above (Knowledge at `/ui/kg`,
+plus classic `/ui/work`, `/ui/tasks/{id}`, `/ui/plans`, `/ui/plans/{id}`,
+`/ui/delegations/{id}`, `/ui/agents`, `/ui/messages`, `/ui/runs`,
+`/ui/runs/{id}`, `/ui/routines`, `/ui/costs`, `/ui/memory`, `/ui/memory/{id}`,
+`/ui/computations`, `/ui/computations/{id}`, and `/ui/activity` remain
+available).
 
 The source is in [`web/`](../web): React, Vite, Tailwind, and TanStack Router,
 Query and Table. The build is committed in `crates/ua-server/static/app`, so

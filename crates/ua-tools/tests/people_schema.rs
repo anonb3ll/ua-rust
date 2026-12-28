@@ -230,6 +230,7 @@ fn the_legacy_store_through_i6_takes_m1_and_keeps_every_row() {
             ua_tools::families::code::V6_TENANT_PART.name,
             ua_store::mcp_handles::SCHEMA.name,
             ua_store::mcp_handles::TENANT_PART.name,
+            ua_store::node_rebuild::NODES_REBUILD_PART.name,
             ua_store::agent_sessions::DOING_SCHEMA.name,
             ua_store::questions::SCHEMA.name,
             ua_store::questions::TENANT_PART.name,

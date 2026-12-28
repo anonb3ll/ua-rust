@@ -561,6 +561,11 @@ pub fn schema_parts() -> Vec<Part> {
     // task #3368).
     parts.push(ua_store::mcp_handles::SCHEMA.into());
     parts.push(ua_store::mcp_handles::TENANT_PART.into());
+    // Nodes keyed by `node_id`, and their claim operations and device
+    // acceptance keyed inside their organization, as I8a did for agents (slice
+    // I8b). After the agents' rebuild: both rewrite the session credentials'
+    // parent triggers, and this one drops what that one kept.
+    parts.push(ua_store::node_rebuild::NODES_REBUILD_PART.into());
     // What a session says it is doing (`sessions.v3.doing`,
     // `docs/attention.md` slice 1, task #3405). Two nullable columns.
     parts.push(ua_store::agent_sessions::DOING_SCHEMA.into());

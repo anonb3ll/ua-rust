@@ -40,9 +40,7 @@ use ua_tools::grant::{self, SessionGrant};
 use crate::AppState;
 use crate::auth::{AuthIdentity, LOCAL_LABEL, caller_for, session_key};
 use crate::mcp_handles::{HandleMintError, HandleVerifyError, McpHandleRegistry};
-use crate::mcp_mrtr::{
-    INVALID_REQUEST_STATE_MESSAGE, MAX_MRTR_APPROVAL_ROUNDS, MrtrApprovalState, MrtrCallBinding,
-};
+use crate::mcp_mrtr::{INVALID_REQUEST_STATE_MESSAGE, MAX_MRTR_APPROVAL_ROUNDS, MrtrCallBinding};
 use crate::mcp_sessions::{CallerOwner, McpSessionRegistry, SESSIONS_FILE_NAME};
 
 const MIME_JSON: &str = "application/json";
@@ -235,25 +233,19 @@ impl UaMcp {
     fn map_tool_call_result(
         &self,
         ctx: &RequestContext<RoleServer>,
-        binding: MrtrCallBinding<'_>,
-        prior_mrtr_state: Option<&MrtrApprovalState>,
+        tool_name: &str,
+        mrtr_args: Option<&Value>,
+        next_round: u8,
         result: Result<Value, UaError>,
     ) -> CallToolResponse {
         match result {
             Ok(v) => CallToolResult::structured(v).into(),
             Err(UaError::ApprovalRequired { tool: gate_tool, approval_id }) => {
                 let err_json = UaError::ApprovalRequired { tool: gate_tool.clone(), approval_id }.to_json();
-                let cfg = self.state.hub.cfg();
-                let next_round = prior_mrtr_state.map_or(1, |s| s.round.saturating_add(1));
-
-                let eligible_without_url = self.is_http_2026(ctx)
-                    && cfg.mcp_mrtr_approvals_enabled
-                    && crate::mcp_mrtr::client_supports_url_elicitation(&ctx.meta)
-                    && next_round < MAX_MRTR_APPROVAL_ROUNDS;
-
-                if !eligible_without_url {
+                let Some(saved_args) = mrtr_args else {
                     return CallToolResult::structured_error(err_json).into();
-                }
+                };
+                let cfg = self.state.hub.cfg();
 
                 let Some(url) = crate::mcp_mrtr::approval_url(cfg.public_url.as_deref(), approval_id) else {
                     let count = self.state.mrtr.record_missing_public_url_fallback();
@@ -265,6 +257,11 @@ impl UaMcp {
                     );
                     return CallToolResult::structured_error(err_json).into();
                 };
+
+                let identity = self.identity(ctx);
+                let owner = CallerOwner::from_identity(&identity);
+                let binding =
+                    MrtrCallBinding { org_id: &identity.org_id, owner: &owner, tool_name, args: saved_args };
 
                 match self.state.mrtr.seal_approval(cfg, binding, approval_id, &gate_tool, next_round) {
                     Ok(sealed) => {
@@ -683,23 +680,23 @@ impl ServerHandler for UaMcp {
     ) -> Result<CallToolResponse, ErrorData> {
         let args = request.arguments.map(Value::Object).unwrap_or(Value::Null);
         let cfg = self.state.hub.cfg();
-        let identity = self.identity(&ctx);
-        let owner = CallerOwner::from_identity(&identity);
-
-        let binding = MrtrCallBinding {
-            org_id: &identity.org_id,
-            owner: &owner,
-            tool_name: &request.name,
-            args: &args,
-        };
+        let is_http_2026 = self.is_http_2026(&ctx);
 
         // Verify any client-supplied MRTR `requestState` BEFORE entering
         // `Registry::call` or minting any handle. Never trust `inputResponses`
         // as an approval decision.
         let prior_mrtr_state = if let Some(raw_state) = request.request_state.as_deref() {
-            if !self.is_http_2026(&ctx) || !cfg.mcp_mrtr_approvals_enabled {
+            if !is_http_2026 || !cfg.mcp_mrtr_approvals_enabled {
                 return Err(ErrorData::invalid_params(INVALID_REQUEST_STATE_MESSAGE, None));
             }
+            let identity = self.identity(&ctx);
+            let owner = CallerOwner::from_identity(&identity);
+            let binding = MrtrCallBinding {
+                org_id: &identity.org_id,
+                owner: &owner,
+                tool_name: &request.name,
+                args: &args,
+            };
             let opened = self
                 .state
                 .mrtr
@@ -716,6 +713,14 @@ impl ServerHandler for UaMcp {
             None
         };
 
+        let next_round = prior_mrtr_state.as_ref().map_or(1, |s| s.round.saturating_add(1));
+        let can_seal_mrtr = is_http_2026
+            && cfg.mcp_mrtr_approvals_enabled
+            && crate::mcp_mrtr::client_supports_url_elicitation(&ctx.meta)
+            && next_round < MAX_MRTR_APPROVAL_ROUNDS;
+        // Only clone arguments when this call could actually seal an MRTR requestState.
+        let mrtr_args = can_seal_mrtr.then(|| args.clone());
+
         let handle_ctx = ctx
             .extensions
             .get::<axum::http::request::Parts>()
@@ -731,9 +736,8 @@ impl ServerHandler for UaMcp {
         {
             match hctx.registry.mint_or_reuse(&hctx.org_id, &hctx.owner).await {
                 Ok(minted) => {
-                    let result = self
-                        .invoke_with_handle(&ctx, &request.name, args.clone(), Some(&minted.handle_hash))
-                        .await;
+                    let result =
+                        self.invoke_with_handle(&ctx, &request.name, args, Some(&minted.handle_hash)).await;
                     if result.is_ok() || !minted.newly_minted {
                         hctx.set_outcome(HandleResponseOutcome::Emit(minted.raw_handle));
                     } else {
@@ -741,7 +745,13 @@ impl ServerHandler for UaMcp {
                             .rollback_fresh_mint(&hctx.org_id, &hctx.owner, &minted.handle_hash)
                             .await;
                     }
-                    return Ok(self.map_tool_call_result(&ctx, binding, prior_mrtr_state.as_ref(), result));
+                    return Ok(self.map_tool_call_result(
+                        &ctx,
+                        &request.name,
+                        mrtr_args.as_ref(),
+                        next_round,
+                        result,
+                    ));
                 }
                 Err(HandleMintError::LiveHandleExistsElsewhere) => {
                     if request.name == "session_start" {
@@ -752,7 +762,7 @@ impl ServerHandler for UaMcp {
                         // `session_start` without a handle (same as flag off —
                         // not a downgrade because no handle was presented) and
                         // note the existing handle in the payload.
-                        let result = self.invoke(&ctx, &request.name, args.clone()).await;
+                        let result = self.invoke(&ctx, &request.name, args).await;
                         let result = result.map(|mut v| {
                             if let Some(obj) = v.as_object_mut() {
                                 obj.insert("context_handle_note".into(), json!(HANDLE_CONFLICT_MESSAGE));
@@ -761,8 +771,9 @@ impl ServerHandler for UaMcp {
                         });
                         return Ok(self.map_tool_call_result(
                             &ctx,
-                            binding,
-                            prior_mrtr_state.as_ref(),
+                            &request.name,
+                            mrtr_args.as_ref(),
+                            next_round,
                             result,
                         ));
                     }
@@ -781,7 +792,7 @@ impl ServerHandler for UaMcp {
             }
         }
 
-        let result = self.invoke(&ctx, &request.name, args.clone()).await;
+        let result = self.invoke(&ctx, &request.name, args).await;
         if request.name == "session_end"
             && result.is_ok()
             && let Some(ref hctx) = handle_ctx
@@ -790,7 +801,7 @@ impl ServerHandler for UaMcp {
             hctx.registry.forget_cached(&hctx.org_id, &hctx.owner, hash).await;
             hctx.set_outcome(HandleResponseOutcome::Revoked);
         }
-        Ok(self.map_tool_call_result(&ctx, binding, prior_mrtr_state.as_ref(), result))
+        Ok(self.map_tool_call_result(&ctx, &request.name, mrtr_args.as_ref(), next_round, result))
     }
 
     async fn list_resources(

@@ -928,16 +928,41 @@ async fn the_organization_and_reference_triggers_refuse_bad_rows() {
         ),
         "unknown organization",
     );
-    // Organization B pointing at the default organization's node, item,
-    // task and run.
-    refuse(
-        format!(
-            "INSERT INTO node_dispatch (org_id, id, node, agent, backend, prompt, cwd, timeout_s, created_by, \
-             created_at, updated_at) VALUES ('{ORG_B}', 'nd-00000000000000bb', '{NODE_A}', 'x', 'codex', 'p', '/c', 1, \
-             'x', 't', 't')"
+    // Organization B pointing at the default organization's node by its id. By
+    // name alone SQL can write the row (a node name is the row's own
+    // organization's since slice I8b), and it is bound to no node.
+    let a_node = h.text(&format!("SELECT node_id FROM nodes WHERE node = '{NODE_A}'"));
+    for (table, cols, vals) in [
+        (
+            "node_dispatch",
+            "id, node, agent, backend, prompt, cwd, timeout_s, created_by, created_at, updated_at",
+            format!("'nd-00000000000000bb', '{NODE_A}', 'x', 'codex', 'p', '/c', 1, 'x', 't', 't'"),
         ),
-        "another organization",
-    );
+        (
+            "node_claim_ops",
+            "node, op_id, identity, issued_at, state, created_at, updated_at, fence_expires_at",
+            format!("'{NODE_A}', 'op', 'x', 1, 'no_claim', 't', 't', 1"),
+        ),
+        (
+            "node_acceptance",
+            "node, run_id, agent, state, started_by, started_at, updated_at",
+            format!("'{NODE_A}', 'acc', 'x', 'failed', 'x', 't', 't'"),
+        ),
+    ] {
+        refuse(
+            format!("INSERT INTO {table} (org_id, node_id, {cols}) VALUES ('{ORG_B}', '{a_node}', {vals})"),
+            "is not the node its node names in this organization",
+        );
+        h.sql(&format!("INSERT INTO {table} (org_id, {cols}) VALUES ('{ORG_B}', {vals})")).unwrap();
+        assert_eq!(
+            h.count(&format!(
+                "SELECT COUNT(*) FROM {table} WHERE org_id = '{ORG_B}' AND node = '{NODE_A}' AND node_id IS NULL"
+            )),
+            1,
+            "{table}"
+        );
+    }
+    // Organization B pointing at the default organization's item, task and run.
     for (table, cols, vals) in [
         (
             "node_command",
@@ -955,14 +980,20 @@ async fn the_organization_and_reference_triggers_refuse_bad_rows() {
             format!("'nf-00000000000000bb', '{a_item}', 1, 'queue', 'b', 'k', 'x', 't', 't'"),
         ),
         (
+            "node_dispatch",
+            "id, node, agent, backend, prompt, cwd, timeout_s, task_id, created_by, created_at, updated_at",
+            format!("'nd-00000000000000bc', '{NODE_B}', 'x', 'codex', 'p', '/c', 1, {a_task}, 'x', 't', 't'"),
+        ),
+        (
             "node_claim_ops",
-            "node, op_id, identity, issued_at, state, created_at, updated_at, fence_expires_at",
-            format!("'{NODE_A}', 'op', 'x', 1, 'no_claim', 't', 't', 1"),
+            "node, op_id, identity, issued_at, state, item_id, attempt, snapshot_json, created_at, updated_at, \
+             fence_expires_at",
+            format!("'{NODE_B}', 'op', 'x', 1, 'bound', '{a_item}', 1, '{{}}', 't', 't', 1"),
         ),
         (
             "node_acceptance",
-            "node, run_id, agent, state, started_by, started_at, updated_at",
-            format!("'{NODE_A}', 'acc', 'x', 'failed', 'x', 't', 't'"),
+            "node, run_id, agent, state, complete_item_id, started_by, started_at, updated_at",
+            format!("'{NODE_B}', 'acc', 'x', 'failed', '{a_item}', 'x', 't', 't'"),
         ),
         (
             "dispatch_runs",
