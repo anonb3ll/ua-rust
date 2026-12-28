@@ -2082,7 +2082,8 @@ rows. What changed:
   `node_forget` with `any_org=true` take `org_id` and `agent_id` or `node_id`; a
   name, alone or beside them, is refused `ambiguous_target`, and an id that is
   not in the named organization is `not_found`. The answer for another
-  organization's row carries its id in place of its name, and the
+  organization's row carries its id in place of its name, a refusal about
+  it keeps its codes but names no label, node or work, and the
   `agent.governance.hub_recovery` event gains `target_id`. No tool lists another
   organization's ids: whoever runs the hub reads `agents` and `nodes` on the
   host.
@@ -2104,6 +2105,10 @@ Not in this slice:
 - **Events read as raw rows** (`event_log_query` and the event streams) do not
   give an event's `org_id`, so a hub-wide reader still sees two `agent-1`
   originators as one there.
+- **Session and lifecycle events** of an agent outside `'default'` are still
+  recorded in `'default'` as `system` (`ORG-EVENT-DEFAULT`), so the `org_id`
+  filter and the per-organization counts leave them out of that agent's
+  organization.
 - **The evidence export's default-only `sdk.*` originators** are recognized by
   label. A label two organizations hold fails closed: such a row is left out.
 

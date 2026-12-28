@@ -1285,6 +1285,24 @@ async fn a_default_operator_recovers_another_organizations_node_by_id() {
     );
 }
 
+/// A refused hub recovery names the id the operator gave, never the node's
+/// name or its work.
+#[tokio::test]
+async fn a_refused_recovery_names_only_the_id() {
+    let h = H::new();
+    h.register(&device_b(), NODE_B, ROOT_B).await;
+    let b_id = h.text(&format!("SELECT node_id FROM nodes WHERE node = '{NODE_B}'"));
+    let recover = json!({ "org_id": ORG_B, "node_id": b_id, "reason": B_REASON, "any_org": true });
+    let queued = h.queue(&lead_b(), NODE_B, B_PROMPT, json!({})).await;
+    for action in ["node_retire", "node_forget"] {
+        let e = h.manage(&human(), action, recover.clone()).await.unwrap_err();
+        let text = format!("{e} {e:?}");
+        assert_eq!(e.code(), "conflict", "{text}");
+        assert!(text.contains(&b_id), "{text}");
+        assert!(!text.contains(NODE_B) && !text.contains(&queued), "{text}");
+    }
+}
+
 #[tokio::test]
 async fn a_node_is_reassigned_only_within_its_organization() {
     let h = H::new();

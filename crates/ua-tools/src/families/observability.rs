@@ -154,7 +154,10 @@ pub struct ActivityArgs {
     /// organization, so a hub-wide reader pairs it with `org_id`.
     pub agent: Option<String>,
     /// Only events of this organization, for a hub-wide reader; anyone else
-    /// reads their own organization's in any case.
+    /// reads their own organization's in any case. A session or lifecycle
+    /// event of an agent outside the default organization is still recorded
+    /// in the default one, as `system`, so it is not among that
+    /// organization's.
     pub org_id: Option<String>,
     /// ISO-8601 lower bound, e.g. `2026-07-10` or `2026-07-10T12:00:00+00:00`.
     pub since: Option<String>,

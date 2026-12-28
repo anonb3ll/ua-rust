@@ -912,6 +912,45 @@ pub(crate) fn recovery_target(
     }
 }
 
+/// A hub-recovery refusal about another organization's agent or node, in
+/// place of the action's own `e`: that one is written for the organization's
+/// own operators and names the target, its claims or its nodes, which the hub
+/// operator, who gave only `(org_id, id)`, is not shown. The code and reason
+/// code stay. The text is fixed here, so a refusal added to an action later
+/// carries nothing across either. A denial is the organization's own state
+/// (suspended, unknown) and names only the id the operator gave.
+pub(crate) fn recovery_refusal(what: &str, org: &str, id: &str, verb: &str, e: UaError) -> UaError {
+    let text = |code: Option<&str>| {
+        let why = match (code, what, verb) {
+            (Some("agent_has_doing_claims"), ..) => {
+                "it holds doing claims; they are released or cancelled first"
+            }
+            (Some("agent_not_retired"), ..) => "it is not retired; retire it first",
+            (Some("agent_owns_nodes"), ..) => "it still owns nodes in service; retire them first",
+            (None, "node", "retire") => "it has queued or claimed work; that is cancelled first",
+            (None, "node", "forget") => "it is retired first, with no queued or claimed work left",
+            _ => "its state there does not allow it",
+        };
+        format!("cannot {verb} {what} {id:?} of organization {org:?}: {why}. Nothing was changed")
+    };
+    match e {
+        UaError::ConflictCode { reason_code, .. } => {
+            let text = text(Some(&reason_code));
+            UaError::conflict_code(reason_code, text)
+        }
+        UaError::Conflict(_) => UaError::conflict(text(None)),
+        UaError::InvalidArgumentCode { reason_code, .. } => {
+            let text = text(Some(&reason_code));
+            UaError::invalid_code(reason_code, text)
+        }
+        UaError::InvalidArgument(_) => UaError::invalid(text(None)),
+        UaError::NotFound(_) => {
+            UaError::not_found(format!("no {what} with id {id:?} in organization {org:?}"))
+        }
+        other => other,
+    }
+}
+
 /// The organization and label a change works on: the caller's own and the
 /// label it named, or under hub recovery the agent the id names. An id that
 /// is not an agent of the named organization answers as a missing one.
@@ -983,9 +1022,9 @@ async fn change(
         ));
     }
     let (w2, r2, co) = (who.clone(), reason.clone(), caller_org.clone());
-    let recovered_id = match &target {
-        Target::Id { agent_id, .. } => Some(agent_id.clone()),
-        Target::Label(_) => None,
+    let recovered = match &target {
+        Target::Id { org, agent_id } if *org != caller_org => Some((org.clone(), agent_id.clone())),
+        _ => None,
     };
     let cfg = ctx.hub.cfg().clone();
     let caller = ctx.caller.clone();
@@ -1212,7 +1251,11 @@ async fn change(
             let state = state_json(&stored, row.as_ref());
             Ok(Changed { state, changed: true, stops, runs, revoked, org, label })
         })
-        .await?;
+        .await
+        .map_err(|e| match &recovered {
+            Some((org, id)) => recovery_refusal("agent", org, id, verb.as_str(), e),
+            None => e,
+        })?;
 
     let stop_actor = if out.org == caller_org { who.as_str() } else { "system" };
     let mut stops = out.stops;
@@ -1236,7 +1279,7 @@ async fn change(
     // agent's own fields (its reasons, actors, owner, stops, credentials).
     if out.org != caller_org {
         let mut answer = json!({
-            "agent_id": recovered_id,
+            "agent_id": recovered.map(|(_, id)| id),
             "org_id": out.org,
             "changed": out.changed,
             "hub_recovery": true,

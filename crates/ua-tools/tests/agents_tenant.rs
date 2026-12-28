@@ -2034,6 +2034,24 @@ async fn lifecycle_stops_and_the_retire_refusal_stay_in_the_agents_organization(
         .await
         .unwrap_err();
     assert_eq!(reason(&e), "agent_has_doing_claims", "{e:?}");
+    // A refusal names the id the operator gave, never the label or the claim.
+    let says = |e: &UaError| {
+        let text = format!("{e} {e:?}");
+        assert!(text.contains(&h.agent_id(B_PEER)), "{text}");
+        assert!(!text.contains(B_PEER) && !text.contains("#78"), "{text}");
+    };
+    says(&e);
+    let recover =
+        json!({ "org_id": ORG_B, "agent_id": h.agent_id(B_PEER), "reason": B_REASON, "any_org": true });
+    let e = h.manage(&fleet, "agent_forget", recover.clone()).await.unwrap_err();
+    assert_eq!(reason(&e), "agent_not_retired", "{e:?}");
+    says(&e);
+    h.sql("UPDATE tasks SET status = 'open', claimed_by = NULL WHERE id = 78;").unwrap();
+    h.ok(&agent(B_PEER, ORG_B), "node_register", json!({ "node": B_NODE, "facts": facts(B_ROOT) })).await;
+    h.manage(&fleet, "agent_retire", recover.clone()).await.unwrap();
+    let e = h.manage(&fleet, "agent_forget", recover).await.unwrap_err();
+    assert_eq!(reason(&e), "agent_owns_nodes", "{e:?}");
+    says(&e);
 }
 
 #[tokio::test]

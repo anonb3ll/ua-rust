@@ -1511,7 +1511,9 @@ fn recovery_answer(out: Value, org: &str, node_id: Option<&str>) -> Value {
 }
 
 /// Run an operator action on the node `target` names ([`resolve`]), in that
-/// node's organization, shaping another organization's answer with [`recovery_answer`]. The action's own `emit`
+/// node's organization, shaping another organization's answer with
+/// [`recovery_answer`] and its refusal with
+/// [`super::governance::recovery_refusal`]. The action's own `emit`
 /// records the transition in the node's organization; under cross-org hub
 /// recovery (`org != caller_org`) the default-org operator's label is replaced
 /// with `"system"` so it never enters another organization's rows or ledger
@@ -1530,6 +1532,10 @@ where
     F: FnOnce(&mut WriteTx<'_>, &str, &str, &str) -> UaResult<Value> + Send + 'static,
 {
     let caller_org = ctx.caller.org_id.clone();
+    let recovered = match &target {
+        Target::Id { org, node_id } if *org != caller_org => Some((org.clone(), node_id.clone())),
+        _ => None,
+    };
     ctx.hub
         .db()
         .write_async(move |tx| {
@@ -1564,6 +1570,10 @@ where
             Ok(recovery_answer(out, &org, node_id))
         })
         .await
+        .map_err(|e| match &recovered {
+            Some((org, id)) => super::governance::recovery_refusal("node", org, id, verb, e),
+            None => e,
+        })
 }
 
 async fn change_retirement(ctx: ToolCtx, a: RetireArgs, retire: bool) -> UaResult<Value> {
