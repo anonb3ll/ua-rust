@@ -102,8 +102,6 @@ pub enum TaskSpawnOutcome {
 struct ActiveTaskHandle {
     cancel: CancellationToken,
     done_rx: watch::Receiver<bool>,
-    #[allow(dead_code)]
-    resuming_approval_id: Option<i64>,
 }
 
 impl ActiveTaskHandle {
@@ -257,48 +255,99 @@ impl McpTaskBridge {
         }
     }
 
-    /// Background reaper tick: refresh overdue durable backing runs before
-    /// expiring active tasks past their TTL, stop active in-process tokens for
-    /// any newly expired tasks, and prune expired terminal rows past retention.
-    /// Runs regardless of `mcp_tasks_extension_enabled` so rows created before
-    /// disabling the extension still get expired and pruned.
-    pub async fn reap_expired(&self) -> (u64, u64) {
-        let now = self.hub.cfg().clock.now();
+    /// Reconcile all overdue backed tasks (and `input_required` workflow tasks
+    /// whose approval may have been denied, revoked, or expired) against their
+    /// backing `dispatch_runs` / `workflow_runs` rows. Returns
+    /// `(expired_backed, settled_backed)` where `expired_backed` counts overdue
+    /// non-live backed tasks transitioned to `failed` via TTL expiry and
+    /// `settled_backed` counts backed tasks transitioned to a terminal state
+    /// from their backing run or unusable approval.
+    async fn reconcile_reapable_backed_tasks(&self, now: &str) -> (u64, u64) {
+        let now_list = now.to_string();
+        let backed =
+            match self.hub.db().read_async(move |c| mcp_tasks::list_overdue_backed_tasks(c, &now_list)).await
+            {
+                Ok(rows) => rows,
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not list overdue backed MCP tasks during reap");
+                    return (0, 0);
+                }
+            };
 
-        // First reconcile any overdue active durable tasks (that do not have an
-        // in-flight worker handle) against their backing `dispatch_runs` /
-        // `workflow_runs` rows so completed work settles to its true terminal
-        // state and live runs are never expired.
-        let now_list = now.clone();
-        match self.hub.db().read_async(move |c| mcp_tasks::list_overdue_backed_tasks(c, &now_list)).await {
-            Ok(backed) => {
-                for row in backed {
-                    if self.has_active_worker(&row.task_id) {
-                        continue;
+        let mut expired_backed = 0u64;
+        let mut settled_backed = 0u64;
+        for row in backed {
+            if self.has_active_worker(&row.task_id) {
+                continue;
+            }
+            let was_active = row.status.is_active();
+            let (refreshed, backing_is_live) = match self.refresh_backing_state_checked(row, now).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    tracing::warn!(error = %err.message, "could not refresh overdue backed MCP task during reap");
+                    continue;
+                }
+            };
+            if was_active && refreshed.status.is_terminal() {
+                settled_backed += 1;
+                continue;
+            }
+            if refreshed.status.is_active()
+                && !backing_is_live
+                && mcp_tasks::is_expired(&refreshed.expires_at, now)
+            {
+                let org_owned = refreshed.org_id.clone();
+                let tid_owned = refreshed.task_id.clone();
+                let now_owned = now.to_string();
+                match self
+                    .hub
+                    .db()
+                    .write_async(move |tx| {
+                        mcp_tasks::expire_single_active_task(tx, &org_owned, &tid_owned, &now_owned)
+                    })
+                    .await
+                {
+                    Ok(true) => {
+                        self.cancel_in_memory_tokens(std::slice::from_ref(&refreshed.task_id));
+                        expired_backed += 1;
                     }
-                    if let Err(err) = self.refresh_backing_state(row, &now).await {
-                        tracing::warn!(error = %err.message, "could not refresh overdue backed MCP task during reap");
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            task_id = %refreshed.task_id,
+                            error = %err,
+                            "could not expire overdue non-live backed MCP task during reap"
+                        );
                     }
                 }
             }
-            Err(err) => {
-                tracing::warn!(error = %err, "could not list overdue backed MCP tasks during reap");
-            }
         }
+        (expired_backed, settled_backed)
+    }
+
+    /// Background reaper tick: refresh overdue durable backing runs (and
+    /// paused workflow approvals) before expiring non-live overdue tasks, stop
+    /// active in-process tokens for any newly expired tasks, and prune expired
+    /// terminal rows past retention. Runs regardless of
+    /// `mcp_tasks_extension_enabled` so rows created before disabling the
+    /// extension still get expired and pruned.
+    pub async fn reap_expired(&self) -> (u64, u64) {
+        let now = self.hub.cfg().clock.now();
+        let (expired_backed, settled_backed) = self.reconcile_reapable_backed_tasks(&now).await;
 
         let now_sweep = now.clone();
         match self.hub.db().write_async(move |tx| mcp_tasks::expire_and_prune_tasks(tx, &now_sweep)).await {
             Ok(report) => {
-                let expired = report.expired_count();
+                let expired = expired_backed + report.expired_count();
                 self.cancel_in_memory_tokens(&report.expired_task_ids);
-                if expired > 0 || report.pruned > 0 {
-                    tracing::info!(expired, pruned = report.pruned, "MCP tasks reaper sweep");
+                if expired > 0 || settled_backed > 0 || report.pruned > 0 {
+                    tracing::info!(expired, settled_backed, pruned = report.pruned, "MCP tasks reaper sweep");
                 }
                 (expired, report.pruned)
             }
             Err(err) => {
                 tracing::warn!(error = %err, "MCP tasks expiry/prune sweep failed");
-                (0, 0)
+                (expired_backed, 0)
             }
         }
     }
@@ -414,7 +463,7 @@ impl McpTaskBridge {
         let expires_at = mcp_tasks::add_ms_to_ts(&commit_now, ttl_ms);
         let limits = self.limits;
 
-        let insert_res = {
+        let try_insert = || {
             let task_id_owned = task_id.clone();
             let org_owned = req.identity.org_id.clone();
             let owner_key_owned = req.owner.owner_key.clone();
@@ -422,38 +471,58 @@ impl McpTaskBridge {
             let tool_owned = req.tool_name.clone();
             let now_owned = commit_now.clone();
             let exp_owned = expires_at.clone();
-            self.hub
-                .db()
-                .write_async(move |tx| {
-                    mcp_tasks::insert_checked_returning_expired(
-                        tx,
-                        &NewMcpTask {
-                            task_id: &task_id_owned,
-                            org_id: &org_owned,
-                            owner_key: &owner_key_owned,
-                            principal_digest: principal_owned.as_deref(),
-                            tool_name: &tool_owned,
-                            backing_kind,
-                            backing_id: None,
-                            status_message: None,
-                            now: &now_owned,
-                            ttl_ms,
-                            expires_at: &exp_owned,
-                        },
-                        limits,
-                    )
-                })
-                .await
+            self.hub.db().write_async(move |tx| {
+                mcp_tasks::insert_checked_returning_expired(
+                    tx,
+                    &NewMcpTask {
+                        task_id: &task_id_owned,
+                        org_id: &org_owned,
+                        owner_key: &owner_key_owned,
+                        principal_digest: principal_owned.as_deref(),
+                        tool_name: &tool_owned,
+                        backing_kind,
+                        backing_id: None,
+                        status_message: None,
+                        now: &now_owned,
+                        ttl_ms,
+                        expires_at: &exp_owned,
+                    },
+                    limits,
+                )
+            })
         };
 
-        let row = match insert_res {
+        let row = match try_insert().await {
             Ok((InsertTaskOutcome::Inserted(row), expired_ids)) => {
                 self.cancel_in_memory_tokens(&expired_ids);
                 row
             }
             Ok((InsertTaskOutcome::CapacityExceeded(scope), expired_ids)) => {
                 self.cancel_in_memory_tokens(&expired_ids);
-                return Err(resource_exhausted_error(scope));
+                // `expire_and_prune_tasks` skips tasks with `backing_id IS NOT NULL`
+                // so `ua-store` does not duplicate backing-state logic. Before
+                // refusing on capacity, reconcile any overdue or unusable-approval
+                // backed tasks once so abandoned/finished runs never falsely lock
+                // out a caller between reaper ticks.
+                let (expired_backed, settled_backed) =
+                    self.reconcile_reapable_backed_tasks(&commit_now).await;
+                if expired_backed + settled_backed > 0 {
+                    match try_insert().await {
+                        Ok((InsertTaskOutcome::Inserted(row), retry_expired)) => {
+                            self.cancel_in_memory_tokens(&retry_expired);
+                            row
+                        }
+                        Ok((InsertTaskOutcome::CapacityExceeded(retry_scope), retry_expired)) => {
+                            self.cancel_in_memory_tokens(&retry_expired);
+                            return Err(resource_exhausted_error(retry_scope));
+                        }
+                        Err(e) => {
+                            return Ok(TaskSpawnOutcome::SyncResult(Err(e)));
+                        }
+                    }
+                } else {
+                    return Err(resource_exhausted_error(scope));
+                }
             }
             Err(e) => {
                 return Ok(TaskSpawnOutcome::SyncResult(Err(e)));
@@ -492,10 +561,7 @@ impl McpTaskBridge {
         let (done_tx, done_rx) = watch::channel(false);
         {
             let mut guard = self.active_tasks.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert(
-                task_id.clone(),
-                ActiveTaskHandle { cancel: cancel_token.clone(), done_rx, resuming_approval_id: None },
-            );
+            guard.insert(task_id.clone(), ActiveTaskHandle { cancel: cancel_token.clone(), done_rx });
         }
 
         let hub = self.hub.clone();
@@ -780,35 +846,8 @@ impl McpTaskBridge {
         match approval_status.as_deref() {
             // Never trust client inputResponses — while SQLite says pending,
             // stay in `input_required` and return a clean ack.
-            Some("pending") | None => {
+            Some("pending") => {
                 tracing::Span::current().record("ua.mcp.task_status", McpTaskStatus::InputRequired.as_str());
-                Ok(())
-            }
-            Some("denied") => {
-                let org_owned = identity.org_id.clone();
-                let tid_owned = row.task_id.clone();
-                let now_owned = now.clone();
-                let err_json = serde_json::to_string(&json!({
-                    "code": -32000,
-                    "message": format!("approval #{approval_id} was denied"),
-                    "data": { "error": "approval_denied", "approval_id": approval_id },
-                }))
-                .unwrap_or_else(|_| "{\"code\":-32000,\"message\":\"approval denied\"}".to_string());
-                self.hub
-                    .db()
-                    .write_async(move |tx| {
-                        mcp_tasks::transition_failed(
-                            tx,
-                            &org_owned,
-                            &tid_owned,
-                            &err_json,
-                            Some("approval denied"),
-                            &now_owned,
-                        )
-                    })
-                    .await
-                    .map_err(|e| ErrorData::internal_error(format!("task update failed: {e}"), None))?;
-                tracing::Span::current().record("ua.mcp.task_status", McpTaskStatus::Failed.as_str());
                 Ok(())
             }
             Some("approved") => {
@@ -851,11 +890,7 @@ impl McpTaskBridge {
                         let mut guard = self.active_tasks.lock().unwrap_or_else(|e| e.into_inner());
                         match guard.entry(row.task_id.clone()) {
                             std::collections::hash_map::Entry::Vacant(e) => {
-                                e.insert(ActiveTaskHandle {
-                                    cancel: cancel_token.clone(),
-                                    done_rx,
-                                    resuming_approval_id: Some(approval_id),
-                                });
+                                e.insert(ActiveTaskHandle { cancel: cancel_token.clone(), done_rx });
                                 true
                             }
                             std::collections::hash_map::Entry::Occupied(_) => false,
@@ -982,8 +1017,22 @@ impl McpTaskBridge {
                 }
                 Ok(())
             }
-            Some(_) => {
-                tracing::Span::current().record("ua.mcp.task_status", row.status.as_str());
+            other => {
+                // Any approval state that can no longer be used (`denied`,
+                // `revoked`, `expired`, `consumed`, missing row, etc.) settles
+                // the task as `failed` naming the state so it frees its slot.
+                fail_unusable_approval(
+                    &self.hub,
+                    &identity.org_id,
+                    &row.task_id,
+                    Some(approval_id),
+                    row.backing_id.as_deref(),
+                    other,
+                    &now,
+                )
+                .await
+                .map_err(|e| ErrorData::internal_error(format!("task update failed: {e}"), None))?;
+                tracing::Span::current().record("ua.mcp.task_status", McpTaskStatus::Failed.as_str());
                 Ok(())
             }
         }
@@ -1259,7 +1308,7 @@ impl McpTaskBridge {
         }
     }
 
-    async fn is_backing_run_live(&self, row: &McpTaskRow) -> Result<bool, ErrorData> {
+    async fn is_backing_run_live(&self, row: &McpTaskRow, now: &str) -> Result<bool, ErrorData> {
         let Some(ref backing_id) = row.backing_id else {
             return Ok(false);
         };
@@ -1285,15 +1334,16 @@ impl McpTaskBridge {
                     .read_async(move |c| mcp_tasks::lookup_workflow_run_state(c, &org_owned, &rid_owned))
                     .await
                     .map_err(|e| ErrorData::internal_error(format!("workflow lookup failed: {e}"), None))?;
-                Ok(snap.is_some_and(|s| s.is_live()))
+                let has_worker = self.has_active_worker(&row.task_id);
+                Ok(snap.is_some_and(|s| s.is_live(has_worker, now)))
             }
         }
     }
 
     /// Reconcile a single loaded row against terminal retention, durable
     /// backing state (checked BEFORE expiry, and never expiring while a backing
-    /// run is live!), and active TTL expiry (stopping expired in-process work
-    /// immediately).
+    /// run is genuinely live), and active TTL expiry (stopping expired
+    /// in-process work immediately).
     async fn reconcile_row_for_read(&self, row: McpTaskRow, now: &str) -> Result<McpTaskRow, ErrorData> {
         if row.status.is_terminal() {
             if mcp_tasks::is_expired(&row.expires_at, now) {
@@ -1320,16 +1370,16 @@ impl McpTaskBridge {
         // `acquire_lease`), skip refreshing from the backing row so we never
         // revert `working` back to a stale `input_required` state.
         let (row, backing_is_live) = if self.has_active_worker(&row.task_id) {
-            let live = self.is_backing_run_live(&row).await?;
+            let live = self.is_backing_run_live(&row, now).await?;
             (row, live)
         } else {
             self.refresh_backing_state_checked(row, now).await?
         };
 
-        // Never expire a durable task while its backing run is still live
+        // Never expire a durable task while its backing run is genuinely live
         // (`dispatch_runs`: `claimed|launched|running`; `workflow_runs`:
-        // `running|pending-approval`). The backing run owns its own timeout
-        // and reaper.
+        // `running` with active worker or live lease, or `pending-approval`
+        // while the approval row is still `pending`).
         if row.status.is_active() && !backing_is_live && mcp_tasks::is_expired(&row.expires_at, now) {
             let org_owned = row.org_id.clone();
             let tid_owned = row.task_id.clone();
@@ -1500,7 +1550,31 @@ impl McpTaskBridge {
                 let Some(snap) = snap else {
                     return Ok((row, false));
                 };
-                let is_live = snap.is_live();
+                let has_worker = self.has_active_worker(&row.task_id);
+                let is_live = snap.is_live(has_worker, now);
+
+                // If a paused workflow's approval row can no longer be used
+                // (`denied`, `revoked`, `expired`, `consumed`, or missing),
+                // settle the MCP task immediately as `failed` so its slot is
+                // freed even if the client never calls `tasks/update`.
+                if snap.status == "pending-approval"
+                    && let Some(aid) = snap.pending_approval_id.or(row.approval_id)
+                    && !matches!(snap.pending_approval_status.as_deref(), Some("pending" | "approved"))
+                {
+                    fail_unusable_approval(
+                        &self.hub,
+                        &row.org_id,
+                        &row.task_id,
+                        Some(aid),
+                        Some(backing_id.as_str()),
+                        snap.pending_approval_status.as_deref(),
+                        now,
+                    )
+                    .await
+                    .map_err(|e| ErrorData::internal_error(format!("task sync failed: {e}"), None))?;
+                    return Ok((self.reload_row(&row.org_id, &row.task_id).await?, false));
+                }
+
                 let transition = classify_workflow_outcome(
                     &row.tool_name,
                     Some(backing_id.as_str()),
@@ -1806,6 +1880,55 @@ async fn apply_workflow_transition(
                 .await
         }
     }
+}
+
+async fn fail_unusable_approval(
+    hub: &Hub,
+    org_id: &str,
+    task_id: &str,
+    approval_id: Option<i64>,
+    run_id: Option<&str>,
+    approval_status: Option<&str>,
+    now: &str,
+) -> ua_core::UaResult<()> {
+    let (state_label, err_code, detail) = match approval_status {
+        Some("denied") => ("denied", "approval_denied", "was denied"),
+        Some("revoked") => ("revoked", "approval_revoked", "was revoked"),
+        Some("expired") => ("expired", "approval_expired", "expired"),
+        Some("consumed") => ("consumed", "approval_consumed", "was already consumed"),
+        None => ("missing", "approval_missing", "is missing"),
+        Some(other) => (other, "approval_unusable", "is no longer usable"),
+    };
+    let msg = match approval_id {
+        Some(aid) => format!("approval #{aid} {detail} (state: {state_label})"),
+        None => format!("approval {detail} (state: {state_label})"),
+    };
+    let status_msg = format!("approval {state_label}");
+    let mut data = json!({
+        "error": err_code,
+        "approval_state": state_label,
+        "approval_id": approval_id,
+    });
+    if let Some(rid) = run_id
+        && let Some(obj) = data.as_object_mut()
+    {
+        obj.insert("run_id".into(), json!(rid));
+    }
+    let err_json = serde_json::to_string(&json!({
+        "code": -32000,
+        "message": msg,
+        "data": data,
+    }))
+    .unwrap_or_else(|_| format!("{{\"code\":-32000,\"message\":\"approval {state_label}\"}}"));
+    let org_owned = org_id.to_string();
+    let tid_owned = task_id.to_string();
+    let now_owned = now.to_string();
+    hub.db()
+        .write_async(move |tx| {
+            mcp_tasks::transition_failed(tx, &org_owned, &tid_owned, &err_json, Some(&status_msg), &now_owned)
+        })
+        .await?;
+    Ok(())
 }
 
 fn backing_kind_for_tool(tool_name: &str) -> McpTaskBackingKind {
@@ -2243,10 +2366,11 @@ mod tests {
 
         let cancel_token = CancellationToken::new();
         let (_done_tx, done_rx) = watch::channel(false);
-        bridge.active_tasks.lock().unwrap().insert(
-            "overdue-active".into(),
-            ActiveTaskHandle { cancel: cancel_token.clone(), done_rx, resuming_approval_id: None },
-        );
+        bridge
+            .active_tasks
+            .lock()
+            .unwrap()
+            .insert("overdue-active".into(), ActiveTaskHandle { cancel: cancel_token.clone(), done_rx });
 
         let (expired, pruned) = bridge.reap_expired().await;
         assert_eq!((expired, pruned), (1, 1));
@@ -2603,5 +2727,89 @@ mod tests {
         let got = bridge.get_task(&id, &owner, "task-node-cancel").await.unwrap();
         assert_eq!(got.task.status(), TaskStatus::Cancelled);
         assert_eq!(got.task.task.status_message.as_deref(), Some(mcp_tasks::UNCONFIRMED_NODE_STOP_MESSAGE));
+    }
+
+    #[tokio::test]
+    async fn overdue_running_workflow_with_lapsed_lease_stays_working_while_active_worker_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_home(dir.path().to_path_buf());
+        cfg.clock = ua_core::time::Clock::fixed("2026-12-27T11:30:00Z").unwrap();
+        let hub = Hub::open(cfg).unwrap();
+        let bridge =
+            McpTaskBridge::new(hub.clone(), Arc::new(ua_tools::builtin_registry()), TaskTracker::new());
+        let id = agent_identity(DEFAULT_ORG, "builder-1", None);
+        let owner = CallerOwner::from_identity(&id);
+
+        hub.db()
+            .write(|tx| {
+                ua_store::workflows::create_run(
+                    tx,
+                    &ua_store::workflows::NewRun {
+                        org_id: DEFAULT_ORG,
+                        run_id: "wf-long-step",
+                        kind: "workflow",
+                        name: "demo",
+                        definition_digest: "d1",
+                        definition: "{}",
+                        inputs_text: "{}",
+                        inputs_sha256: "i1",
+                        task_id: None,
+                        owner: "builder-1",
+                        owner_profile: "developer",
+                    },
+                )?;
+                // Lease lapsed at 10:10, task TTL lapsed at 11:00, now is 11:30.
+                ua_store::workflows::acquire_lease(
+                    tx,
+                    DEFAULT_ORG,
+                    "wf-long-step",
+                    "lease-old",
+                    "2026-12-27T10:10:00+00:00",
+                )?;
+                mcp_tasks::insert_checked(
+                    tx,
+                    &NewMcpTask {
+                        task_id: "task-wf-long-step",
+                        org_id: DEFAULT_ORG,
+                        owner_key: &owner.owner_key,
+                        principal_digest: None,
+                        tool_name: "workflow_run",
+                        backing_kind: McpTaskBackingKind::WorkflowRun,
+                        backing_id: Some("wf-long-step"),
+                        status_message: None,
+                        now: "2026-12-27T10:00:00+00:00",
+                        ttl_ms: DEFAULT_DURABLE_TTL_MS,
+                        expires_at: "2026-12-27T11:00:00+00:00",
+                    },
+                    TaskCapacityLimits::default(),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Register an active worker handle in this process (simulating a single
+        // long step that outlasted both the 10-minute lease and 1-hour TTL).
+        let cancel_token = CancellationToken::new();
+        let (_done_tx, done_rx) = watch::channel(false);
+        bridge
+            .active_tasks
+            .lock()
+            .unwrap()
+            .insert("task-wf-long-step".into(), ActiveTaskHandle { cancel: cancel_token, done_rx });
+
+        let got = bridge.get_task(&id, &owner, "task-wf-long-step").await.unwrap();
+        assert_eq!(got.task.status(), TaskStatus::Working, "active worker keeps long workflow step live");
+        assert_eq!(bridge.reap_expired().await, (0, 0), "reaper must not expire active worker");
+
+        // Once the active worker is gone (e.g. after a restart), the lapsed
+        // lease + expired TTL ends the task with `run_id` in the error.
+        bridge.active_tasks.lock().unwrap().remove("task-wf-long-step");
+        let after = bridge.get_task(&id, &owner, "task-wf-long-step").await.unwrap();
+        assert_eq!(after.task.status(), TaskStatus::Failed);
+        assert!(
+            after.task.task.status_message.as_deref().unwrap_or_default().contains("wf-long-step"),
+            "expired workflow status_message must include run_id: {:?}",
+            after.task.task.status_message
+        );
     }
 }

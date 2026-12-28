@@ -552,18 +552,24 @@ the `mcp_tasks` row is durably committed.
   SQLite transaction (persisting `backing_id` as soon as the workflow run ID is
   proposed). Confirmed cancellations append an attributed org-scoped
   `mcp.task.cancelled` ledger event (recording `operator_override` when a
-  same-org operator cancels another caller's task). Across all expiry paths
-  (`tasks/get`, background reaper, and capacity pre-insert sweep), durable
+  same-org operator cancels another caller's task). On reads (`tasks/get`,
+  `tasks/update`, `tasks/cancel`) and in the background reaper, durable
   `dispatch_run` / `workflow_run` tasks with a known `backing_id` refresh
-  backing state **before** expiry and are **never expired** while their backing
-  run is still live (`dispatch_runs`: `claimed|launched|running`;
-  `workflow_runs`: `running|pending-approval`) — those runs keep their own
-  timeout/reaper and settle to their true terminal state when finished.
-  Overdue `in_process` tasks (and durable tasks without a live backing run)
-  transition to `failed` (firing active in-process cancellation tokens
-  immediately), and expired terminal rows past retention are pruned both on
-  read and by the background reaper (which runs regardless of
-  `mcp_tasks_extension_enabled`). Only `ua serve`, after acquiring the serve
+  backing state **before** expiry (the capacity pre-insert sweep skips tasks
+  with a `backing_id` so backing-state logic stays in one place, retrying once
+  after a backed reconciliation if capacity is hit): `dispatch_runs` stay live
+  while `claimed|launched|running`; `workflow_runs` stay live only while
+  `running` with an active worker or live lease (`workflows::lease_is_live`) or
+  `pending-approval` with an approval row still `pending`. A paused workflow
+  whose approval is `denied`, `revoked`, `expired`, `consumed`, or missing
+  settles immediately as `failed` (naming the state) and frees its capacity
+  slot; an abandoned lapsed-lease workflow or an `approved` workflow that is
+  never resumed expires at TTL with `run_id` in the error so the durable run
+  can still be resumed. Overdue `in_process` tasks (and durable tasks without
+  a live backing run) transition to `failed` (firing active in-process
+  cancellation tokens immediately), and expired terminal rows past retention
+  are pruned both on read and by the background reaper (which runs regardless
+  of `mcp_tasks_extension_enabled`). Only `ua serve`, after acquiring the serve
   lock, runs the startup sweep marking interrupted `in_process` `working` tasks
   — and durable `working` tasks with `backing_id IS NULL` — as `failed`
   (`"hub restarted while task was in progress"`), while leaving durable tasks

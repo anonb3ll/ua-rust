@@ -243,14 +243,38 @@ pub struct WorkflowRunSnapshot {
     pub name: String,
     pub status: String,
     pub error: Option<String>,
+    pub lease_token: Option<String>,
+    pub lease_expires_at: Option<String>,
     pub pending_approval_id: Option<i64>,
+    pub pending_approval_status: Option<String>,
 }
 
 impl WorkflowRunSnapshot {
-    /// True while the backing workflow run is still live (running or paused on
-    /// human approval).
-    pub fn is_live(&self) -> bool {
-        matches!(self.status.as_str(), "running" | "pending-approval")
+    /// True while the backing workflow run is genuinely live:
+    /// - `running`: ONLY while this process has an active worker for the task
+    ///   OR the run's lease is live ([`crate::workflows::lease_is_live`]).
+    ///   Checking both ensures a single long step that outlasts the 10-minute
+    ///   lease stays live while an abandoned post-restart row with a lapsed
+    ///   lease and no worker expires at TTL.
+    /// - `pending-approval`: ONLY while this process has an active resume
+    ///   worker for the task OR the approval row in SQLite is still `pending`.
+    ///   Denied/revoked/expired/missing approvals settle as `failed`; approved
+    ///   approvals that are never resumed expire at TTL so the slot is freed.
+    pub fn is_live(&self, has_active_worker: bool, now: &str) -> bool {
+        match self.status.as_str() {
+            "running" => {
+                has_active_worker
+                    || crate::workflows::lease_is_live(
+                        self.lease_token.as_deref(),
+                        self.lease_expires_at.as_deref(),
+                        now,
+                    )
+            }
+            "pending-approval" => {
+                has_active_worker || self.pending_approval_status.as_deref() == Some("pending")
+            }
+            _ => false,
+        }
     }
 }
 
@@ -844,6 +868,10 @@ pub fn delete_expired_terminal_task(
 /// Expire a single overdue active task (`working` / `input_required`) to
 /// `failed` (`EXPIRED_TASK_MESSAGE`) with a fresh post-terminal retention
 /// window (`now + ttl_ms`).
+///
+/// For backed `workflow_run` tasks, the error message and structured error
+/// data include `run_id` because the durable workflow run itself remains
+/// resumable even after the MCP task wrapper expires.
 pub fn expire_single_active_task(
     tx: &mut WriteTx<'_>,
     org_id: &str,
@@ -856,7 +884,23 @@ pub fn expire_single_active_task(
     if row.status.is_terminal() || !is_expired(&row.expires_at, now) {
         return Ok(false);
     }
-    let err_json = jsonrpc_internal_error_json(EXPIRED_TASK_MESSAGE);
+    let (status_msg, err_json) = if row.backing_kind == McpTaskBackingKind::WorkflowRun
+        && let Some(ref rid) = row.backing_id
+    {
+        let msg = format!("{EXPIRED_TASK_MESSAGE} (workflow run `{rid}` can still be resumed)");
+        let err_json = serde_json::to_string(&json!({
+            "code": -32603,
+            "message": msg,
+            "data": {
+                "error": "task_expired",
+                "run_id": rid,
+            },
+        }))
+        .unwrap_or_else(|_| jsonrpc_internal_error_json(EXPIRED_TASK_MESSAGE));
+        (msg, err_json)
+    } else {
+        (EXPIRED_TASK_MESSAGE.to_string(), jsonrpc_internal_error_json(EXPIRED_TASK_MESSAGE))
+    };
     let retention_expires_at = add_ms_to_ts(now, row.ttl_ms);
     let n = tx.execute(
         "UPDATE mcp_tasks \
@@ -864,69 +908,46 @@ pub fn expire_single_active_task(
              updated_at = ?5, expires_at = ?6 \
          WHERE org_id = ?1 AND task_id = ?2 \
            AND status IN ('working', 'input_required')",
-        params![org_id, task_id, EXPIRED_TASK_MESSAGE, err_json, now, retention_expires_at],
+        params![org_id, task_id, status_msg, err_json, now, retention_expires_at],
     )?;
     Ok(n == 1)
 }
 
 /// List active (`working` / `input_required`) rows backed by durable
-/// `dispatch_run` / `workflow_run` primitives whose `expires_at <= now` so
-/// the reaper can refresh backing state BEFORE expiring them.
+/// `dispatch_run` / `workflow_run` primitives that the reaper should reconcile:
+/// every overdue backed row (`expires_at <= now`), plus every `input_required`
+/// `workflow_run` row so denied, revoked, or expired approvals settle and free
+/// their capacity slot promptly even before the 1-hour TTL elapses.
 pub fn list_overdue_backed_tasks(conn: &Connection, now: &str) -> UaResult<Vec<McpTaskRow>> {
     let sql = format!(
         "SELECT {TASK_COLUMNS} FROM mcp_tasks \
          WHERE backing_kind IN ('dispatch_run', 'workflow_run') \
            AND backing_id IS NOT NULL \
-           AND status IN ('working', 'input_required') \
-           AND expires_at <= ?1"
+           AND ( \
+               (status IN ('working', 'input_required') AND expires_at <= ?1) \
+               OR (backing_kind = 'workflow_run' AND status = 'input_required') \
+           )"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params![now], row_to_task)?.collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
-fn table_exists(conn: &Connection, table: &str) -> bool {
-    conn.query_row(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
-        params![table],
-        |_| Ok(()),
-    )
-    .optional()
-    .ok()
-    .flatten()
-    .is_some()
-}
-
-fn structured_call_tool_result_json(val: &Value) -> String {
-    let text = serde_json::to_string(val).unwrap_or_else(|_| "{}".to_string());
-    let wrapped = json!({
-        "content": [{ "type": "text", "text": text }],
-        "structuredContent": val,
-        "isError": false,
-    });
-    serialize_bounded_result(&wrapped)
-}
-
-/// Expire overdue active tasks and prune terminal tasks past their retention
-/// window. Returns an [`ExpirePruneReport`] listing the expired task IDs and
-/// count of pruned terminal rows.
+/// Expire overdue unbacked active tasks and prune terminal tasks past their
+/// retention window. Returns an [`ExpirePruneReport`] listing the expired task
+/// IDs and count of pruned terminal rows.
 ///
 /// Order and durable-backing invariant:
 /// 1. Terminal tasks whose retention window (`expires_at <= now`) elapsed are
 ///    deleted.
-/// 2. For overdue active (`working` / `input_required`) rows:
-///    - Durable `dispatch_run` and `workflow_run` tasks with `backing_id IS NOT NULL`
-///      check their backing run FIRST. While the backing run is STILL LIVE
-///      (`dispatch_runs.state IN ('claimed', 'launched', 'running')` or
-///      `workflow_runs.status IN ('running', 'pending-approval')`), the
-///      `mcp_tasks` row is **never expired** (the backing primitive owns its
-///      own timeout/reaper). If the backing run has already finished or ended,
-///      the `mcp_tasks` row settles to that real terminal state (freeing
-///      capacity cleanly without falsely reporting TTL expiry). Only if the
-///      backing row is missing does the task expire.
-///    - `in_process` tasks and durable tasks with `backing_id IS NULL` whose
-///      active TTL (`expires_at <= now`) elapsed transition to `failed` with a
-///      fresh post-terminal retention window (`now + ttl_ms`).
+/// 2. Overdue active (`working` / `input_required`) rows with `backing_id IS
+///    NULL` (`in_process` tasks and durable tasks that have not yet recorded a
+///    backing run ID) transition to `failed` with a fresh post-terminal
+///    retention window (`now + ttl_ms`).
+/// 3. Active tasks with `backing_id IS NOT NULL` are intentionally skipped
+///    here and left to `McpTaskBridge::reap_expired` and read reconciliation,
+///    which own the single authoritative status mapping and active-worker
+///    checks.
 pub fn expire_and_prune_tasks(tx: &mut WriteTx<'_>, now: &str) -> UaResult<ExpirePruneReport> {
     let pruned = tx.execute(
         "DELETE FROM mcp_tasks \
@@ -936,128 +957,17 @@ pub fn expire_and_prune_tasks(tx: &mut WriteTx<'_>, now: &str) -> UaResult<Expir
 
     let err_json = jsonrpc_internal_error_json(EXPIRED_TASK_MESSAGE);
     let mut stmt = tx.prepare(
-        "SELECT task_id, org_id, ttl_ms, backing_kind, backing_id FROM mcp_tasks \
-         WHERE status IN ('working', 'input_required') AND expires_at <= ?1",
+        "SELECT task_id, org_id, ttl_ms FROM mcp_tasks \
+         WHERE status IN ('working', 'input_required') \
+           AND backing_id IS NULL \
+           AND expires_at <= ?1",
     )?;
-    let overdue: Vec<(String, String, i64, String, Option<String>)> = stmt
-        .query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
-        .collect::<Result<_, _>>()?;
+    let overdue: Vec<(String, String, i64)> =
+        stmt.query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
     drop(stmt);
 
-    let has_dispatch_table = table_exists(tx, "dispatch_runs");
-    let has_workflow_table = table_exists(tx, "workflow_runs");
-
     let mut expired_task_ids = Vec::new();
-    for (task_id, org_id, ttl_i64, backing_raw, backing_id) in overdue {
-        let backing_kind = McpTaskBackingKind::parse(&backing_raw)?;
-        if let Some(ref rid) = backing_id {
-            match backing_kind {
-                McpTaskBackingKind::DispatchRun if has_dispatch_table => {
-                    if let Some(snap) = lookup_dispatch_run_state(tx, &org_id, rid)? {
-                        if snap.is_live() {
-                            continue;
-                        }
-                        match snap.state.as_str() {
-                            "finished" => {
-                                let result_val = json!({
-                                    "ok": true,
-                                    "run_id": rid,
-                                    "state": snap.state,
-                                    "evidence_ref": snap.evidence_ref,
-                                    "exit_code": snap.exit_code,
-                                });
-                                let result_json = structured_call_tool_result_json(&result_val);
-                                transition_completed(
-                                    tx,
-                                    &org_id,
-                                    &task_id,
-                                    &result_json,
-                                    Some("dispatch run finished"),
-                                    now,
-                                )?;
-                            }
-                            "cancelled" => {
-                                let msg = if snap.termination_outcome.as_deref() == Some("unknown") {
-                                    UNCONFIRMED_NODE_STOP_MESSAGE
-                                } else {
-                                    "dispatch run cancelled"
-                                };
-                                transition_cancelled(tx, &org_id, &task_id, Some(msg), now)?;
-                            }
-                            other => {
-                                let msg = snap
-                                    .failure_reason
-                                    .clone()
-                                    .unwrap_or_else(|| format!("dispatch run ended in state `{other}`"));
-                                let fail_json = serde_json::to_string(&json!({
-                                    "code": -32000,
-                                    "message": msg,
-                                    "data": {
-                                        "run_id": rid,
-                                        "state": other,
-                                        "failure_reason": snap.failure_reason,
-                                    },
-                                }))
-                                .unwrap_or_else(|_| {
-                                    "{\"code\":-32000,\"message\":\"dispatch run failed\"}".to_string()
-                                });
-                                transition_failed(tx, &org_id, &task_id, &fail_json, Some(&msg), now)?;
-                            }
-                        }
-                        continue;
-                    }
-                }
-                McpTaskBackingKind::WorkflowRun if has_workflow_table => {
-                    if let Some(snap) = lookup_workflow_run_state(tx, &org_id, rid)? {
-                        if snap.is_live() {
-                            continue;
-                        }
-                        match snap.status.as_str() {
-                            "done" | "completed" => {
-                                let result_val = json!({
-                                    "run_id": rid,
-                                    "status": "done",
-                                });
-                                let result_json = structured_call_tool_result_json(&result_val);
-                                transition_completed(
-                                    tx,
-                                    &org_id,
-                                    &task_id,
-                                    &result_json,
-                                    Some("workflow completed"),
-                                    now,
-                                )?;
-                            }
-                            "cancelled" => {
-                                transition_cancelled(tx, &org_id, &task_id, Some("workflow cancelled"), now)?;
-                            }
-                            other => {
-                                let msg = snap
-                                    .error
-                                    .clone()
-                                    .unwrap_or_else(|| format!("workflow run ended in status `{other}`"));
-                                let fail_json = serde_json::to_string(&json!({
-                                    "code": -32000,
-                                    "message": msg,
-                                    "data": {
-                                        "run_id": rid,
-                                        "status": other,
-                                        "error": snap.error,
-                                    },
-                                }))
-                                .unwrap_or_else(|_| {
-                                    "{\"code\":-32000,\"message\":\"workflow failed\"}".to_string()
-                                });
-                                transition_failed(tx, &org_id, &task_id, &fail_json, Some(&msg), now)?;
-                            }
-                        }
-                        continue;
-                    }
-                }
-                _ => {}
-            }
-        }
-
+    for (task_id, org_id, ttl_i64) in overdue {
         let ttl_ms = u64::try_from(ttl_i64).unwrap_or(DEFAULT_TTL_MS);
         let retention_expires_at = add_ms_to_ts(now, ttl_ms);
         let n = tx.execute(
@@ -1065,7 +975,7 @@ pub fn expire_and_prune_tasks(tx: &mut WriteTx<'_>, now: &str) -> UaResult<Expir
              SET status = 'failed', approval_id = NULL, status_message = ?3, error_json = ?4, \
                  updated_at = ?5, expires_at = ?6 \
              WHERE org_id = ?1 AND task_id = ?2 \
-               AND status IN ('working', 'input_required') AND expires_at <= ?5",
+               AND status IN ('working', 'input_required') AND backing_id IS NULL AND expires_at <= ?5",
             params![org_id, task_id, EXPIRED_TASK_MESSAGE, err_json, now, retention_expires_at],
         )?;
         if n == 1 {
@@ -1101,24 +1011,35 @@ pub fn lookup_dispatch_run_state(
         .optional()?)
 }
 
-/// Read the live status of a backing `workflow_runs` row (and its latest
-/// pending-approval checkpoint `approval_id`, if any) strictly inside `org_id`.
+/// Read the live status, lease metadata, and pending approval status of a
+/// backing `workflow_runs` row strictly inside `org_id`.
 pub fn lookup_workflow_run_state(
     conn: &Connection,
     org_id: &str,
     run_id: &str,
 ) -> UaResult<Option<WorkflowRunSnapshot>> {
-    let base: Option<(String, String, Option<String>)> = conn
+    let Some(mut snap) = conn
         .query_row(
-            "SELECT name, status, error FROM workflow_runs WHERE org_id = ?1 AND run_id = ?2",
+            "SELECT name, status, error, lease_token, lease_expires_at \
+             FROM workflow_runs WHERE org_id = ?1 AND run_id = ?2",
             params![org_id, run_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| {
+                Ok(WorkflowRunSnapshot {
+                    name: r.get(0)?,
+                    status: r.get(1)?,
+                    error: r.get(2)?,
+                    lease_token: r.get(3)?,
+                    lease_expires_at: r.get(4)?,
+                    pending_approval_id: None,
+                    pending_approval_status: None,
+                })
+            },
         )
-        .optional()?;
-    let Some((name, status, error)) = base else {
+        .optional()?
+    else {
         return Ok(None);
     };
-    let pending_approval_id: Option<i64> = conn
+    snap.pending_approval_id = conn
         .query_row(
             "SELECT approval_id FROM workflow_checkpoints \
              WHERE org_id = ?1 AND run_id = ?2 AND status = 'pending-approval' \
@@ -1129,7 +1050,11 @@ pub fn lookup_workflow_run_state(
         )
         .optional()?
         .flatten();
-    Ok(Some(WorkflowRunSnapshot { name, status, error, pending_approval_id }))
+    snap.pending_approval_status = match snap.pending_approval_id {
+        Some(aid) => lookup_approval_status(conn, org_id, aid)?,
+        None => None,
+    };
+    Ok(Some(snap))
 }
 
 /// Read the live status of an approval row strictly inside `org_id`.
@@ -1543,7 +1468,7 @@ mod tests {
     }
 
     #[test]
-    fn insert_checked_never_falsely_expires_live_or_finished_durable_dispatch_tasks() {
+    fn insert_checked_skips_backed_durable_tasks_and_expires_unbacked_overdue_tasks() {
         let db = test_db();
         let owner = hex64(0x66);
         let t0 = "2026-12-27T10:00:00+00:00";
@@ -1552,27 +1477,11 @@ mod tests {
         let exp_new = add_ms_to_ts(t_past, 60_000);
 
         db.write(|tx| {
-            tx.execute_batch(
-                "CREATE TABLE dispatch_runs ( \
-                    run_id TEXT PRIMARY KEY, \
-                    org_id TEXT NOT NULL, \
-                    state TEXT NOT NULL, \
-                    failure_reason TEXT, \
-                    evidence_ref TEXT, \
-                    exit_code INTEGER, \
-                    termination_outcome TEXT \
-                );",
-            )?;
-            tx.execute(
-                "INSERT INTO dispatch_runs (run_id, org_id, state) VALUES ('disp-live', ?1, 'running')",
-                [DEFAULT_ORG],
-            )?;
-            tx.execute(
-                "INSERT INTO dispatch_runs (run_id, org_id, state, evidence_ref, exit_code) \
-                 VALUES ('disp-finished', ?1, 'finished', 'ev-ok', 0)",
-                [DEFAULT_ORG],
-            )?;
-            for (tid, rid) in [("task-live", "disp-live"), ("task-finished", "disp-finished")] {
+            for (tid, kind, rid) in [
+                ("task-disp-backed", McpTaskBackingKind::DispatchRun, Some("disp-live")),
+                ("task-wf-backed", McpTaskBackingKind::WorkflowRun, Some("wf-live")),
+                ("task-unbacked", McpTaskBackingKind::InProcess, None),
+            ] {
                 insert_checked(
                     tx,
                     &NewMcpTask {
@@ -1581,8 +1490,8 @@ mod tests {
                         owner_key: &owner,
                         principal_digest: None,
                         tool_name: "dispatch_task",
-                        backing_kind: McpTaskBackingKind::DispatchRun,
-                        backing_id: Some(rid),
+                        backing_kind: kind,
+                        backing_id: rid,
                         status_message: None,
                         now: t0,
                         ttl_ms: 60_000,
@@ -1595,9 +1504,11 @@ mod tests {
         })
         .unwrap();
 
-        // Inserting a brand-new task AFTER both durable tasks' `expires_at` has passed:
-        // - `task-live` (backing `dispatch_runs` still `running`) MUST stay `working` (NOT expired!).
-        // - `task-finished` (backing `dispatch_runs` `finished`) MUST settle to `completed` (NOT failed/expired!).
+        // Inserting a brand-new task AFTER `expires_at` has passed:
+        // - Backed tasks (`backing_id IS NOT NULL`) are skipped by the insert
+        //   sweep and left to `McpTaskBridge::reap_expired` and read
+        //   reconciliation (never falsely expired in `ua-store`).
+        // - Unbacked overdue tasks (`backing_id IS NULL`) expire cleanly.
         let (outcome, expired_ids) = db
             .write(|tx| {
                 insert_checked_returning_expired(
@@ -1620,14 +1531,14 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(outcome, InsertTaskOutcome::Inserted(_)));
-        assert!(expired_ids.is_empty(), "neither live nor finished durable task should expire");
+        assert_eq!(expired_ids, vec!["task-unbacked".to_string()]);
 
-        let live = db.read(|c| get_by_id(c, DEFAULT_ORG, "task-live")).unwrap().unwrap();
-        assert_eq!(live.status, McpTaskStatus::Working);
-
-        let finished = db.read(|c| get_by_id(c, DEFAULT_ORG, "task-finished")).unwrap().unwrap();
-        assert_eq!(finished.status, McpTaskStatus::Completed);
-        assert!(finished.result_json.as_deref().unwrap().contains("ev-ok"));
+        let disp = db.read(|c| get_by_id(c, DEFAULT_ORG, "task-disp-backed")).unwrap().unwrap();
+        assert_eq!(disp.status, McpTaskStatus::Working);
+        let wf = db.read(|c| get_by_id(c, DEFAULT_ORG, "task-wf-backed")).unwrap().unwrap();
+        assert_eq!(wf.status, McpTaskStatus::Working);
+        let unbacked = db.read(|c| get_by_id(c, DEFAULT_ORG, "task-unbacked")).unwrap().unwrap();
+        assert_eq!(unbacked.status, McpTaskStatus::Failed);
     }
 
     #[test]

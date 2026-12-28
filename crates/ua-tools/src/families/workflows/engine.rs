@@ -878,6 +878,15 @@ pub(crate) fn notify_run_id(run_id: &str) {
     });
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Test-only hook fired immediately after `run_mutating_call` returns in
+    /// `execute_step_instance`, inside the gap between nested `finish()` and
+    /// `checkpoint()`, so cancellation tests can deterministically trigger a
+    /// cancel right after a mutating step succeeds.
+    static AFTER_MUTATING_CALL_HOOK: Option<std::sync::Arc<dyn Fn() + Send + Sync>>;
+}
+
 fn workflow_cancelled_err() -> UaError {
     UaError::conflict_code("cancelled", "workflow cancelled")
 }
@@ -1966,6 +1975,7 @@ async fn execute_step_instance(
         (t, read_only, idempotency_arg)
     });
 
+    let mut mutating_coop = None;
     let (mut result, attempt_id, is_mutating) = match tool_meta {
         // Local step or read-only tool: no write-ahead attempt row.
         None | Some((_, true, _)) => {
@@ -2129,13 +2139,32 @@ async fn execute_step_instance(
                 return Ok(InstanceResult::Halt(InstanceHalt::LeaseLost));
             };
 
+            // Hold ONE cooperative section from before `run_mutating_call`
+            // until after the checkpoint commits below: the nested `finish()`
+            // drops its own guard on return, so holding this guard prevents a
+            // cancellation arriving in that gap from aborting the workflow at
+            // depth 0 before a known `Outcome::Done` settles its attempt.
+            mutating_coop = crate::registry::enter_cooperative_section();
+
             // Execute the tool call, then settle in Tx 2 below.
             let res = run_mutating_call(ctx.hub, ctx.caller, tool_name, final_args).await;
+            #[cfg(test)]
+            let _ = AFTER_MUTATING_CALL_HOOK.try_with(|h| {
+                if let Some(f) = h {
+                    f();
+                }
+            });
             (res, Some(aid), true)
         }
     };
 
-    if crate::registry::is_cancelled() {
+    // If cancellation fired and the step did NOT produce a known `Outcome::Done`,
+    // honor cancellation immediately without writing a checkpoint (leaving a
+    // cancelled or unknown mutating attempt open for G4 reconciliation as
+    // designed). If the step DID return `Outcome::Done`, commit its checkpoint
+    // under the active lease first, then honor cancellation before any next
+    // step or iteration runs.
+    if crate::registry::is_cancelled() && !matches!(result.0, Outcome::Done(_)) {
         return Err(workflow_cancelled_err());
     }
 
@@ -2157,7 +2186,12 @@ async fn execute_step_instance(
     let next_step = if matches!(result.0, Outcome::Done(_)) { next_step_on_done } else { idx as i64 };
     let cp =
         StepCheckpoint { token: ctx.token, idx, step, iteration, result: &result, next_step, attempt_id };
-    if !checkpoint(ctx.hub, ctx.caller, ctx.run, &cp).await? {
+    let committed = checkpoint(ctx.hub, ctx.caller, ctx.run, &cp).await?;
+    drop(mutating_coop);
+    if crate::registry::is_cancelled() {
+        return Err(workflow_cancelled_err());
+    }
+    if !committed {
         return Ok(InstanceResult::Halt(InstanceHalt::LeaseLost));
     }
 
@@ -3212,5 +3246,133 @@ steps:
             big_rep.error.as_deref().unwrap_or_default().contains("cumulative run output limit"),
             "{big_rep:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn mutating_step_returning_success_during_cancel_checkpoints_done_and_stops_before_next_step() {
+        use ua_core::{ActorKind, Config, Profile, identity::Transport};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let wf_dir = dir.path().join("workflows");
+        std::fs::create_dir_all(&wf_dir).unwrap();
+        std::fs::write(
+            wf_dir.join("cancel-after-write.yaml"),
+            r#"steps:
+  - name: write_one
+    tool: fs_write
+    args:
+      path: step1.txt
+      content: written-by-step-1
+  - name: write_two
+    needs: [write_one]
+    tool: fs_write
+    args:
+      path: step2.txt
+      content: written-by-step-2
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = Config::for_home(dir.path());
+        cfg.workspace = Some(ws.clone());
+        let hub = Hub::open(cfg).unwrap();
+        let caller = Caller {
+            label: "builder-1".into(),
+            kind: ActorKind::Agent,
+            profile: Profile::Developer,
+            enforce_profile: true,
+            session_key: None,
+            transport: Transport::Internal,
+            org_id: ua_core::DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
+        };
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let cancel_hook = cancel.clone();
+        let (obs, _obs_rx) = super::super::RunIdObserver::channel();
+        let obs_for_read = obs.clone();
+
+        let deferred = registry()
+            .start_deferred(&hub, &caller, "workflow_run", json!({ "name": "cancel-after-write" }))
+            .await
+            .unwrap();
+
+        let hook: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || cancel_hook.cancel());
+        let outcome = AFTER_MUTATING_CALL_HOOK
+            .scope(
+                Some(hook),
+                super::super::scope_run_id_observer(Some(obs), deferred.finish_cancellable(cancel)),
+            )
+            .await;
+
+        assert!(
+            outcome.is_none(),
+            "workflow should honor cancellation after checkpointing step 1; got {outcome:?}"
+        );
+        let run_id = obs_for_read.current().expect("workflow run_id should have been recorded");
+
+        // Step 1 wrote its file; step 2 MUST NOT have run.
+        assert_eq!(std::fs::read_to_string(ws.join("step1.txt")).unwrap(), "written-by-step-1");
+        assert!(!ws.join("step2.txt").exists(), "next step must never run after cancellation");
+
+        // Step 1 MUST have a committed `done` checkpoint and a settled `done`
+        // attempt (NOT left `'started'`), and zero checkpoints for step 2.
+        let (cps, attempt_statuses) = hub
+            .db()
+            .read({
+                let rid = run_id.clone();
+                move |c| {
+                    let cps = store::latest_checkpoints(c, ua_core::DEFAULT_ORG, &rid)?;
+                    let mut stmt = c.prepare(
+                        "SELECT step_name, status FROM workflow_step_attempts \
+                         WHERE org_id = ?1 AND run_id = ?2 ORDER BY id",
+                    )?;
+                    let atts: Vec<(String, String)> = stmt
+                        .query_map(rusqlite::params![ua_core::DEFAULT_ORG, rid], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })?
+                        .collect::<Result<_, _>>()?;
+                    Ok((cps, atts))
+                }
+            })
+            .unwrap();
+        assert_eq!(cps.len(), 1, "only step 1 should be checkpointed: {cps:?}");
+        assert_eq!(cps.get("write_one").map(|c| c.status.as_str()), Some("done"));
+        assert!(!cps.contains_key("write_two"), "step 2 must not be checkpointed");
+        assert_eq!(
+            attempt_statuses,
+            vec![("write_one".to_string(), "done".to_string())],
+            "step 1 attempt must settle to 'done' rather than staying open"
+        );
+
+        // Resuming the workflow later (after clearing the lease) MUST complete
+        // cleanly without hitting `step_outcome_unknown` and now execute step 2.
+        hub.db()
+            .write({
+                let rid = run_id.clone();
+                move |tx| {
+                    tx.execute(
+                        "UPDATE workflow_runs SET lease_token = NULL, lease_expires_at = NULL \
+                         WHERE org_id = ?1 AND run_id = ?2",
+                        rusqlite::params![ua_core::DEFAULT_ORG, rid],
+                    )?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+        let resumed = registry()
+            .call(
+                &hub,
+                &caller,
+                "workflow_run",
+                json!({ "name": "cancel-after-write", "run_id": run_id, "resume": true }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed["status"], "done", "resume must not block on step_outcome_unknown: {resumed}");
+        assert_eq!(std::fs::read_to_string(ws.join("step2.txt")).unwrap(), "written-by-step-2");
     }
 }

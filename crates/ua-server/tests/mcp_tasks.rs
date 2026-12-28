@@ -2248,3 +2248,362 @@ async fn live_durable_dispatch_past_ttl_stays_working_across_get_reap_and_insert
     assert_eq!(completed["result"]["result"]["structuredContent"]["state"], "finished");
     assert_eq!(completed["result"]["result"]["structuredContent"]["evidence_ref"], "ev-live-done");
 }
+
+#[tokio::test]
+async fn overdue_workflow_lapsed_lease_ends_and_frees_slot_while_live_lease_stays_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let mut cfg = tasks_config(dir.path(), &ws, true);
+    cfg.clock = ua_core::time::Clock::fixed("2026-12-27T11:30:00Z").unwrap();
+    let (hub, state, app) = open_app(cfg);
+
+    let b1_id = AuthIdentity {
+        label: "builder-1".into(),
+        kind: ActorKind::Agent,
+        verified: true,
+        grant: None,
+        org_id: DEFAULT_ORG.into(),
+        principal: None,
+        hub_bearer: true,
+        transport: ua_server::uds::Transport::Tcp,
+    };
+    let b1_owner = CallerOwner::from_identity(&b1_id);
+    let b2_id = AuthIdentity { label: "builder-2".into(), ..b1_id.clone() };
+    let b2_owner = CallerOwner::from_identity(&b2_id);
+
+    // Fill builder-1's full 16-task per-owner cap with backed workflow tasks
+    // whose TTL elapsed (`11:00 < 11:30`), whose workflow lease lapsed
+    // (`10:10 < 11:30`), and which have NO active worker in this process
+    // (simulating a hub restart mid-workflow). Also seed one backed workflow
+    // task for builder-2 past TTL (`11:00 < 11:30`) with a LIVE lease
+    // (`11:45 > 11:30`).
+    hub.db()
+        .write(|tx| {
+            for i in 0..mcp_tasks::MAX_ACTIVE_PER_OWNER {
+                let rid = format!("wf-abandoned-{i}");
+                let tid = format!("task-wf-abandoned-{i}");
+                ua_store::workflows::create_run(
+                    tx,
+                    &ua_store::workflows::NewRun {
+                        org_id: DEFAULT_ORG,
+                        run_id: &rid,
+                        kind: "workflow",
+                        name: "demo",
+                        definition_digest: "d1",
+                        definition: "{}",
+                        inputs_text: "{}",
+                        inputs_sha256: "i1",
+                        task_id: None,
+                        owner: "builder-1",
+                        owner_profile: "developer",
+                    },
+                )?;
+                ua_store::workflows::acquire_lease(
+                    tx,
+                    DEFAULT_ORG,
+                    &rid,
+                    &format!("lease-old-{i}"),
+                    "2026-12-27T10:10:00+00:00",
+                )?;
+                mcp_tasks::insert_checked(
+                    tx,
+                    &NewMcpTask {
+                        task_id: &tid,
+                        org_id: DEFAULT_ORG,
+                        owner_key: &b1_owner.owner_key,
+                        principal_digest: None,
+                        tool_name: "workflow_run",
+                        backing_kind: McpTaskBackingKind::WorkflowRun,
+                        backing_id: Some(&rid),
+                        status_message: None,
+                        now: "2026-12-27T10:00:00+00:00",
+                        ttl_ms: mcp_tasks::DEFAULT_DURABLE_TTL_MS,
+                        expires_at: "2026-12-27T11:00:00+00:00",
+                    },
+                    TaskCapacityLimits::default(),
+                )?;
+            }
+
+            ua_store::workflows::create_run(
+                tx,
+                &ua_store::workflows::NewRun {
+                    org_id: DEFAULT_ORG,
+                    run_id: "wf-live-lease",
+                    kind: "workflow",
+                    name: "demo",
+                    definition_digest: "d1",
+                    definition: "{}",
+                    inputs_text: "{}",
+                    inputs_sha256: "i1",
+                    task_id: None,
+                    owner: "builder-2",
+                    owner_profile: "developer",
+                },
+            )?;
+            ua_store::workflows::acquire_lease(
+                tx,
+                DEFAULT_ORG,
+                "wf-live-lease",
+                "lease-live",
+                "2026-12-27T11:45:00+00:00",
+            )?;
+            mcp_tasks::insert_checked(
+                tx,
+                &NewMcpTask {
+                    task_id: "task-wf-live-lease",
+                    org_id: DEFAULT_ORG,
+                    owner_key: &b2_owner.owner_key,
+                    principal_digest: None,
+                    tool_name: "workflow_run",
+                    backing_kind: McpTaskBackingKind::WorkflowRun,
+                    backing_id: Some("wf-live-lease"),
+                    status_message: None,
+                    now: "2026-12-27T10:00:00+00:00",
+                    ttl_ms: mcp_tasks::DEFAULT_DURABLE_TTL_MS,
+                    expires_at: "2026-12-27T11:00:00+00:00",
+                },
+                TaskCapacityLimits::default(),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // 1. Live-lease workflow past TTL stays `working` on both `tasks/get` and `reap_expired`.
+    let (_, got_live) = mcp_2026_get_task(&app, BUILDER2_TOKEN, 1, "task-wf-live-lease").await;
+    assert_eq!(got_live["result"]["status"], "working", "{got_live}");
+
+    // 2. Single `tasks/get` on one abandoned lapsed-lease workflow ends it as
+    //    `failed` and includes `run_id` in the error so the run can still be resumed.
+    let (_, got_one) = mcp_2026_get_task(&app, BUILDER1_TOKEN, 2, "task-wf-abandoned-0").await;
+    assert_eq!(got_one["result"]["status"], "failed", "{got_one}");
+    assert_eq!(got_one["result"]["error"]["data"]["run_id"], "wf-abandoned-0", "{got_one}");
+    assert!(
+        got_one["result"]["error"]["message"].as_str().unwrap_or_default().contains("wf-abandoned-0"),
+        "error message must include run_id: {got_one}"
+    );
+
+    // 3. `reap_expired()` expires the remaining 15 abandoned lapsed-lease
+    //    workflow tasks without touching builder-2's live-lease task!
+    let (expired, pruned) = state.tasks.reap_expired().await;
+    assert_eq!((expired, pruned), (15, 0), "all 15 remaining abandoned workflow tasks should expire");
+
+    let (_, still_live) = mcp_2026_get_task(&app, BUILDER2_TOKEN, 3, "task-wf-live-lease").await;
+    assert_eq!(still_live["result"]["status"], "working", "{still_live}");
+
+    // 4. Capacity slots are genuinely freed: builder-1 can now spawn a new task!
+    let (_, spawned) = mcp_2026_call_tool(
+        &app,
+        BUILDER1_TOKEN,
+        4,
+        "run_cmd",
+        json!({ "command": "echo slot-freed" }),
+        tasks_caps(),
+    )
+    .await;
+    assert_eq!(spawned["result"]["resultType"], "task", "slots must be freed after expiry: {spawned}");
+    let new_tid = spawned["result"]["taskId"].as_str().unwrap();
+    let done = poll_until_terminal(&app, BUILDER1_TOKEN, new_tid).await;
+    assert_eq!(done["status"], "completed", "{done}");
+}
+
+#[tokio::test]
+async fn workflow_approval_denied_revoked_pending_and_approved_unresumed_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let mut cfg = tasks_config(dir.path(), &ws, true);
+    cfg.clock = ua_core::time::Clock::fixed("2026-12-27T11:30:00Z").unwrap();
+    let (hub, state, app) = open_app(cfg);
+
+    let b1_id = AuthIdentity {
+        label: "builder-1".into(),
+        kind: ActorKind::Agent,
+        verified: true,
+        grant: None,
+        org_id: DEFAULT_ORG.into(),
+        principal: None,
+        hub_bearer: true,
+        transport: ua_server::uds::Transport::Tcp,
+    };
+    let b1_owner = CallerOwner::from_identity(&b1_id);
+    let now_seed = "2026-12-27T10:00:00+00:00";
+
+    let seed_paused = |tx: &mut ua_store::WriteTx<'_>,
+                       tid: &str,
+                       rid: &str,
+                       approval_status: Option<&str>,
+                       expires_at: &str|
+     -> ua_core::UaResult<i64> {
+        let aid = if let Some(st) = approval_status {
+            tx.execute(
+                "INSERT INTO approvals (org_id, tool, payload, status, requested_by, created_at, updated_at) \
+                 VALUES (?1, 'task_add', '{}', ?2, 'builder-1', ?3, ?3)",
+                rusqlite::params![DEFAULT_ORG, st, now_seed],
+            )?;
+            tx.last_insert_rowid()
+        } else {
+            999_999
+        };
+        ua_store::workflows::create_run(
+            tx,
+            &ua_store::workflows::NewRun {
+                org_id: DEFAULT_ORG,
+                run_id: rid,
+                kind: "workflow",
+                name: "demo",
+                definition_digest: "d1",
+                definition: "{}",
+                inputs_text: "{}",
+                inputs_sha256: "i1",
+                task_id: None,
+                owner: "builder-1",
+                owner_profile: "developer",
+            },
+        )?;
+        tx.execute("UPDATE workflow_runs SET status = 'pending-approval' WHERE run_id = ?1", [rid])?;
+        tx.execute(
+            "INSERT INTO workflow_checkpoints \
+                (org_id, run_id, seq, step_index, step_name, iteration, tool, status, attempts, approval_id, created_at) \
+             VALUES (?1, ?2, 1, 0, 'step1', 0, 'task_add', 'pending-approval', 1, ?3, ?4)",
+            rusqlite::params![DEFAULT_ORG, rid, aid, now_seed],
+        )?;
+        mcp_tasks::insert_checked(
+            tx,
+            &NewMcpTask {
+                task_id: tid,
+                org_id: DEFAULT_ORG,
+                owner_key: &b1_owner.owner_key,
+                principal_digest: None,
+                tool_name: "workflow_run",
+                backing_kind: McpTaskBackingKind::WorkflowRun,
+                backing_id: Some(rid),
+                status_message: None,
+                now: now_seed,
+                ttl_ms: mcp_tasks::DEFAULT_DURABLE_TTL_MS,
+                expires_at,
+            },
+            TaskCapacityLimits::default(),
+        )?;
+        mcp_tasks::transition_input_required(tx, DEFAULT_ORG, tid, aid, Some("awaiting approval"), now_seed)?;
+        Ok(aid)
+    };
+
+    hub.db()
+        .write(|tx| {
+            // 1. Pending approval past TTL (`11:00 < 11:30`) -> MUST stay `input_required`.
+            seed_paused(
+                tx,
+                "task-pending-overdue",
+                "wf-pending",
+                Some("pending"),
+                "2026-12-27T11:00:00+00:00",
+            )?;
+            // 2. Denied approval past TTL -> MUST settle as `failed` and free slot.
+            seed_paused(tx, "task-denied-reap", "wf-denied", Some("denied"), "2026-12-27T11:00:00+00:00")?;
+            // 3. Revoked approval (one checked via `tasks/update`, one via `reap_expired`).
+            seed_paused(
+                tx,
+                "task-revoked-update",
+                "wf-revoked-1",
+                Some("revoked"),
+                "2026-12-27T12:00:00+00:00",
+            )?;
+            seed_paused(
+                tx,
+                "task-revoked-reap",
+                "wf-revoked-2",
+                Some("revoked"),
+                "2026-12-27T11:00:00+00:00",
+            )?;
+            // 4. Missing approval row checked via `tasks/update`.
+            seed_paused(tx, "task-missing-approval", "wf-missing", None, "2026-12-27T12:00:00+00:00")?;
+            // 5. Approved-but-never-resumed: one before TTL (stays `input_required`),
+            //    one past TTL (expires to `failed` with `run_id` in error).
+            seed_paused(
+                tx,
+                "task-approved-fresh",
+                "wf-approved-fresh",
+                Some("approved"),
+                "2026-12-27T12:00:00+00:00",
+            )?;
+            seed_paused(
+                tx,
+                "task-approved-overdue",
+                "wf-approved-overdue",
+                Some("approved"),
+                "2026-12-27T11:00:00+00:00",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // A. `tasks/update` on a revoked approval settles as `failed` naming `revoked`.
+    let (st_rev, _) = mcp_2026_update_task(&app, BUILDER1_TOKEN, 1, "task-revoked-update", json!({})).await;
+    assert_eq!(st_rev, StatusCode::OK);
+    let (_, got_rev) = mcp_2026_get_task(&app, BUILDER1_TOKEN, 2, "task-revoked-update").await;
+    assert_eq!(got_rev["result"]["status"], "failed", "{got_rev}");
+    assert_eq!(got_rev["result"]["error"]["data"]["approval_state"], "revoked", "{got_rev}");
+    assert!(
+        got_rev["result"]["error"]["message"].as_str().unwrap_or_default().contains("revoked"),
+        "revoked error must name state: {got_rev}"
+    );
+
+    // B. `tasks/update` on a missing approval row settles as `failed` naming `missing`.
+    let (st_miss, _) =
+        mcp_2026_update_task(&app, BUILDER1_TOKEN, 3, "task-missing-approval", json!({})).await;
+    assert_eq!(st_miss, StatusCode::OK);
+    let (_, got_miss) = mcp_2026_get_task(&app, BUILDER1_TOKEN, 4, "task-missing-approval").await;
+    assert_eq!(got_miss["result"]["status"], "failed", "{got_miss}");
+    assert_eq!(got_miss["result"]["error"]["data"]["approval_state"], "missing", "{got_miss}");
+
+    // C. Background reaper settles `task-denied-reap` and `task-revoked-reap` as
+    //    `failed`, expires `task-approved-overdue` with `run_id`, and keeps
+    //    `task-pending-overdue` and `task-approved-fresh` in `input_required`!
+    let (expired, pruned) = state.tasks.reap_expired().await;
+    assert_eq!((expired, pruned), (1, 0), "only task-approved-overdue expires via TTL");
+
+    let (_, got_pending) = mcp_2026_get_task(&app, BUILDER1_TOKEN, 5, "task-pending-overdue").await;
+    assert_eq!(
+        got_pending["result"]["status"], "input_required",
+        "still-pending approval past TTL must stay input_required: {got_pending}"
+    );
+
+    let (_, got_denied) = mcp_2026_get_task(&app, BUILDER1_TOKEN, 6, "task-denied-reap").await;
+    assert_eq!(got_denied["result"]["status"], "failed", "{got_denied}");
+    assert_eq!(got_denied["result"]["error"]["data"]["approval_state"], "denied", "{got_denied}");
+
+    let (_, got_rev_reap) = mcp_2026_get_task(&app, BUILDER1_TOKEN, 7, "task-revoked-reap").await;
+    assert_eq!(got_rev_reap["result"]["status"], "failed", "{got_rev_reap}");
+    assert_eq!(got_rev_reap["result"]["error"]["data"]["approval_state"], "revoked", "{got_rev_reap}");
+
+    let (_, got_app_fresh) = mcp_2026_get_task(&app, BUILDER1_TOKEN, 8, "task-approved-fresh").await;
+    assert_eq!(
+        got_app_fresh["result"]["status"], "input_required",
+        "approved approval before TTL stays input_required until resumed: {got_app_fresh}"
+    );
+
+    let (_, got_app_over) = mcp_2026_get_task(&app, BUILDER1_TOKEN, 9, "task-approved-overdue").await;
+    assert_eq!(got_app_over["result"]["status"], "failed", "{got_app_over}");
+    assert_eq!(got_app_over["result"]["error"]["data"]["run_id"], "wf-approved-overdue", "{got_app_over}");
+    assert!(
+        got_app_over["result"]["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("wf-approved-overdue"),
+        "approved-but-unresumed expiry must include run_id: {got_app_over}"
+    );
+
+    // Verify only the 2 live `input_required` tasks still occupy active capacity slots.
+    let active_count: i64 = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM mcp_tasks WHERE owner_key = ?1 AND status IN ('working', 'input_required')",
+                [&b1_owner.owner_key],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(active_count, 2, "denied, revoked, missing, and overdue-approved tasks must free slots");
+}
