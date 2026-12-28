@@ -678,6 +678,7 @@ fn regenerate_checked_in_fixtures() {
         revoked_key_ids: Vec::new(),
         signed_checkpoints: Vec::new(),
         git_anchor_keys: Vec::new(),
+        pinned_merkle_heads: Vec::new(),
     };
     std::fs::write(root.join("trust.json"), serde_json::to_vec_pretty(&trust_file).unwrap()).unwrap();
 
@@ -10208,8 +10209,9 @@ const MAIN_PATH_REFUSALS: &[(&str, &str, usize, Parity)] = &[
         1,
         Parity::Exempt("the file layout belongs to the format; an unknown anchor class owns unknown files"),
     ),
-    // A required file, and `anchor/commit` when the manifest names an anchor.
-    (MAIN_PATH, "missing_required_file", 2, Parity::Row),
+    // A required file, `anchor/commit` when the manifest names an anchor, and
+    // `ledger/merkle.json` when a v4 manifest sets `manifest.merkle`.
+    (MAIN_PATH, "missing_required_file", 3, Parity::Row),
     (
         "check_anchor",
         "via check_git_anchor_with_egress",
@@ -10250,6 +10252,14 @@ const MAIN_PATH_REFUSALS: &[(&str, &str, usize, Parity)] = &[
     ),
     ("read_listed", "invalid_file_type", 1, Parity::Row),
     ("read_listed", "missing_file", 1, Parity::Row),
+    (
+        "read_listed",
+        "invalid_file_digest",
+        1,
+        Parity::Exempt(
+            "v4-only strict 64 lowercase ASCII hex check on manifest.files digests (#3384 Part 2); format_independent_gate calls read_listed for v4 bundles before exit 2 on unknown artifact_content, and v4_strict_file_digest_refusals_and_parity exercises padded and uppercase digests directly and behind unknown artifact_content",
+        ),
+    ),
     ("read_listed", "file_digest_mismatch", 1, Parity::Row),
     ("check_checkpoint", "invalid_checkpoint_fields", 1, Parity::Row),
     ("check_checkpoint", "manifest_checkpoint_mismatch", 1, Parity::Row),
@@ -10329,6 +10339,7 @@ const ROWS_REGION_REFUSALS: &[(&str, usize)] = &[
 const ROW_CHECKS: &[&str] = &[
     "check_egress",
     "check_hub_chain",
+    "check_merkle",
     "check_org_chain",
     "check_receipts",
     "check_rows",
@@ -15538,5 +15549,373 @@ fn v4_signatures_refusal_coverage_and_unknown_artifact_content_parity() {
             Some(ATTESTATION_DSSE_FILE),
             "artifact_content={artifact_content:?}: {v:?}"
         );
+    }
+}
+
+/// Slice S4b (#3390): opt-in `--merkle` export (`ledger/merkle.json`,
+/// `ua.evidence.merkle.v1`) on `v4` hub + org bundles (including redacted stubs),
+/// refusal on `v3`, DSSE signing, pinned Merkle head `not_checked` behavior,
+/// and direct bundle-level coverage of every Merkle refusal site.
+#[test]
+fn v4_merkle_export_sign_verify_and_all_refusal_sites() {
+    use ua_store::evidence_bundle::{
+        BundleExportFormat, MERKLE_FILE, MerkleConsistencyProofEntry, PinnedMerkleHead, UaV4MerkleFile,
+        merkle, to_jcs_bytes,
+    };
+
+    let (_db_dir, db) = open_test_db();
+    let sk = SigningKey::from_bytes(&FIXTURE_KEY_SEED);
+    let (hub_cp_id, org_cp_id) = populate_sample_db(&db, &sk, FIXTURE_KEY_ID);
+    let pk = hex::encode(sk.verifying_key().to_bytes());
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+
+    // 1. `--merkle` is refused on v3 (default format unchanged).
+    let v3_err_dir = tempdir().unwrap();
+    let mut v3_opts = export_opts(&hub_cp_id);
+    v3_opts.merkle = true;
+    let err = db.read(|c| export_bundle(c, v3_err_dir.path(), &v3_opts)).unwrap_err();
+    assert_eq!(err.reason_code(), Some("merkle_requires_v4"), "got: {err}");
+    assert!(!v3_err_dir.path().join("manifest.json").exists());
+
+    // 2. Opt-in v4 + merkle hub export -> DSSE sign -> verify without & with pinned Merkle head.
+    let hub_merkle = tempdir().unwrap();
+    let mut hub_opts = export_opts(&hub_cp_id);
+    hub_opts.format = BundleExportFormat::V4;
+    hub_opts.merkle = true;
+    let hub_res = db.read(|c| export_bundle(c, hub_merkle.path(), &hub_opts)).unwrap();
+    assert!(hub_res.manifest.merkle.is_some(), "manifest.merkle must be populated");
+    assert!(hub_res.manifest.files.contains_key(MERKLE_FILE));
+    assert!(hub_merkle.path().join(MERKLE_FILE).exists());
+
+    // Confirm leaf hashes commit to the exact exported JCS lines (including any redacted stubs).
+    let ev_raw = std::fs::read(hub_merkle.path().join("ledger/events.jsonl")).unwrap();
+    let leaf_slices: Vec<&[u8]> = ev_raw.strip_suffix(b"\n").unwrap().split(|&b| b == b'\n').collect();
+    let leaf_hashes: Vec<[u8; 32]> = leaf_slices.iter().map(|l| merkle::leaf_hash(l)).collect();
+    let expected_root = hex::encode(merkle::mth_from_hashes(&leaf_hashes));
+    let mf: UaV4MerkleFile =
+        serde_json::from_slice(&std::fs::read(hub_merkle.path().join(MERKLE_FILE)).unwrap()).unwrap();
+    assert_eq!(mf.tree_size, leaf_hashes.len() as u64);
+    assert_eq!(mf.root_hash, expected_root);
+    assert!(!mf.inclusion_proofs.is_empty(), "fixture approvals/releases must yield inclusion proofs");
+
+    // 2b. Verify a v4 --merkle bundle containing a redacted hash-only stub commits
+    //     the stub by its exact exported JCS line while `entry_hash` preserves
+    //     the ledger hash form.
+    {
+        let (stub_seq, stub_hash): (i64, String) = db
+            .write(|tx| {
+                let hash = append_legacy_actor_row(
+                    tx,
+                    ua_core::DEFAULT_ORG,
+                    "agent.message.sent",
+                    &json!({"body": "private-body-must-be-stubbed", "to": "reviewer-1"}),
+                    "builder-1",
+                );
+                let seq: i64 = tx.query_row("SELECT MAX(seq) FROM event_log", [], |r| r.get(0))?;
+                Ok((seq, hash))
+            })
+            .unwrap();
+        let stub_cp_id = "cp-hub-merkle-stub";
+        let stub_cp = Checkpoint {
+            checkpoint_id: stub_cp_id.into(),
+            class: CheckpointClass::Hub,
+            org_id: None,
+            seq: Some(stub_seq),
+            hash: Some(stub_hash),
+            window: None,
+            global_from_hash: None,
+            global_head_hash: None,
+            org_row_count: None,
+            org_chain_hash: None,
+            key_id: FIXTURE_KEY_ID.into(),
+            signed_at: "2026-11-29T12:31:05Z".into(),
+        };
+        let stub_digest = db
+            .write(|tx| {
+                let d = checkpoint_write(tx, &stub_cp, "2026-11-29T12:31:05Z")?;
+                let sig = sign_hex_digest(&sk, &d);
+                checkpoint_attach(tx, stub_cp_id, &sig)?;
+                Ok(d)
+            })
+            .unwrap();
+        assert!(!stub_digest.is_empty());
+
+        let stub_dir = tempdir().unwrap();
+        let mut stub_opts = export_opts(stub_cp_id);
+        stub_opts.format = BundleExportFormat::V4;
+        stub_opts.merkle = true;
+        let stub_res = db.read(|c| export_bundle(c, stub_dir.path(), &stub_opts)).unwrap();
+        assert!(stub_res.manifest.counts.redacted_events >= 1, "expected redacted stub in bundle");
+        sign_v4_bundle_dir(stub_dir.path(), FIXTURE_KEY_SEED);
+        let stub_v = verify_bundle_dir(stub_dir.path(), &trust).unwrap();
+        assert!(stub_v.ok, "redacted-stub v4 Merkle bundle must verify: {stub_v:?}");
+        assert!(stub_v.redacted_events.count >= 1);
+    }
+
+    sign_v4_bundle_dir(hub_merkle.path(), FIXTURE_KEY_SEED);
+
+    // Without pinned Merkle head -> exit 0, `merkle_consistency` STAYS in `not_checked`.
+    let v_no_pin = verify_bundle_dir(hub_merkle.path(), &trust).unwrap();
+    assert!(v_no_pin.ok, "{v_no_pin:?}");
+    assert!(v_no_pin.not_checked.iter().any(|s| s == "merkle_consistency"));
+    assert!(v_no_pin.not_checked.iter().any(|s| s == "external_transparency_log"));
+    assert!(v_no_pin.not_checked.iter().any(|s| s == "rfc3161_timestamp"));
+
+    // With same-size pinned Merkle head -> exit 0, `merkle_consistency` DROPPED from `not_checked`.
+    let mut same_pin_trust = trust.clone();
+    same_pin_trust.pinned_merkle =
+        Some(PinnedMerkleHead { tree_size: mf.tree_size, root_hash: mf.root_hash.clone() });
+    let v_same_pin = verify_bundle_dir(hub_merkle.path(), &same_pin_trust).unwrap();
+    assert!(v_same_pin.ok, "{v_same_pin:?}");
+    assert!(!v_same_pin.not_checked.iter().any(|s| s == "merkle_consistency"));
+    assert!(v_same_pin.not_checked.iter().any(|s| s == "external_transparency_log"));
+    assert!(v_same_pin.not_checked.iter().any(|s| s == "rfc3161_timestamp"));
+
+    // 3. Opt-in v4 + merkle org export -> DSSE sign -> verify with hub cross-check.
+    let org_merkle = tempdir().unwrap();
+    let mut org_opts = export_opts(&org_cp_id);
+    org_opts.format = BundleExportFormat::V4;
+    org_opts.merkle = true;
+    let org_res = db.read(|c| export_bundle(c, org_merkle.path(), &org_opts)).unwrap();
+    assert!(org_res.manifest.merkle.is_some());
+    sign_v4_bundle_dir(org_merkle.path(), FIXTURE_KEY_SEED);
+    let hub_cc = load_verified_hub_cross_check(hub_merkle.path(), &trust).unwrap().unwrap();
+    let mut org_trust = trust.clone();
+    org_trust.hub_cross_check = Some(hub_cc);
+    let v_org = verify_bundle_dir(org_merkle.path(), &org_trust).unwrap();
+    assert!(v_org.ok, "signed v4 org Merkle bundle must verify: {v_org:?}");
+
+    // Helper: copy hub_merkle, apply mutations to ledger/merkle.json + manifest, reseal DSSE.
+    let reseal = |dir: &Path, mut m: BundleManifest, merkle_raw: Option<Vec<u8>>| {
+        if let Some(bytes) = merkle_raw {
+            std::fs::write(dir.join(MERKLE_FILE), &bytes).unwrap();
+            m.files.insert(MERKLE_FILE.into(), sha256_hex(&bytes));
+        }
+        m.digest = m.recompute_digest().unwrap();
+        std::fs::write(dir.join("manifest.json"), to_jcs_bytes(&m).unwrap()).unwrap();
+        sign_v4_bundle_dir(dir, FIXTURE_KEY_SEED);
+    };
+    let base_manifest: BundleManifest =
+        serde_json::from_slice(&std::fs::read(hub_merkle.path().join("manifest.json")).unwrap()).unwrap();
+
+    // 4. `manifest.merkle` present without `ledger/merkle.json` in `manifest.files` -> `missing_required_file`.
+    {
+        let dir = tempdir().unwrap();
+        copy_dir_recursive(hub_merkle.path(), dir.path());
+        std::fs::remove_file(dir.path().join(MERKLE_FILE)).unwrap();
+        let mut m = base_manifest.clone();
+        m.files.remove(MERKLE_FILE);
+        reseal(dir.path(), m, None);
+        let v = verify_bundle_dir(dir.path(), &trust).unwrap();
+        assert_eq!((v.exit_code, v.reason.as_deref()), (1, Some("missing_required_file")), "{v:?}");
+    }
+
+    // 5. `ledger/merkle.json` listed in `manifest.files` without `manifest.merkle` -> `unexpected_bundle_file`
+    //    (both normal and behind an unknown anchor class).
+    for unknown_anchor in [false, true] {
+        let dir = tempdir().unwrap();
+        copy_dir_recursive(hub_merkle.path(), dir.path());
+        let mut m = base_manifest.clone();
+        m.merkle = None;
+        if unknown_anchor {
+            m.anchor = Some(json!({ "class": "future_anchor_v99" }));
+        }
+        reseal(dir.path(), m, None);
+        let v = verify_bundle_dir(dir.path(), &trust).unwrap();
+        assert_eq!(
+            (v.exit_code, v.reason.as_deref()),
+            (1, Some("unexpected_bundle_file")),
+            "unknown_anchor={unknown_anchor}: {v:?}"
+        );
+    }
+
+    // 6. Malformed `ledger/merkle.json` (valid JCS JSON but unknown field) -> `invalid_merkle_file`.
+    {
+        let dir = tempdir().unwrap();
+        copy_dir_recursive(hub_merkle.path(), dir.path());
+        let mut val = serde_json::to_value(&mf).unwrap();
+        val.as_object_mut().unwrap().insert("unexpected_field".into(), json!(true));
+        reseal(dir.path(), base_manifest.clone(), Some(to_jcs_bytes(&val).unwrap()));
+        let v = verify_bundle_dir(dir.path(), &trust).unwrap();
+        assert_eq!((v.exit_code, v.reason.as_deref()), (1, Some("invalid_merkle_file")), "{v:?}");
+    }
+
+    // 7. `manifest.merkle` disagrees with valid `ledger/merkle.json` -> `merkle_metadata_mismatch`
+    //    (cover `file`, `root_hash`, `tree_size`, and `epoch_id`).
+    for (label, mutate_meta) in [
+        (
+            "file",
+            Box::new(|r: &mut ua_store::evidence_bundle::UaV4MerkleRef| r.file = "other.json".into())
+                as Box<dyn Fn(&mut ua_store::evidence_bundle::UaV4MerkleRef)>,
+        ),
+        ("root_hash", Box::new(|r| r.root_hash = "00".repeat(32))),
+        ("tree_size", Box::new(|r| r.tree_size += 1)),
+        ("epoch_id", Box::new(|r| r.epoch_id = Some("ep-other".into()))),
+    ] {
+        let dir = tempdir().unwrap();
+        copy_dir_recursive(hub_merkle.path(), dir.path());
+        let mut m = base_manifest.clone();
+        mutate_meta(m.merkle.as_mut().unwrap());
+        reseal(dir.path(), m, None);
+        let v = verify_bundle_dir(dir.path(), &trust).unwrap();
+        assert_eq!(
+            (v.exit_code, v.reason.as_deref()),
+            (1, Some("merkle_metadata_mismatch")),
+            "{label}: {v:?}"
+        );
+    }
+
+    // 8. `ledger/merkle.json` bad `format` -> `merkle_metadata_mismatch`.
+    {
+        let dir = tempdir().unwrap();
+        copy_dir_recursive(hub_merkle.path(), dir.path());
+        let mut bad_mf = mf.clone();
+        bad_mf.format = "ua.evidence.merkle.v99".into();
+        reseal(dir.path(), base_manifest.clone(), Some(to_jcs_bytes(&bad_mf).unwrap()));
+        let v = verify_bundle_dir(dir.path(), &trust).unwrap();
+        assert_eq!((v.exit_code, v.reason.as_deref()), (1, Some("merkle_metadata_mismatch")), "{v:?}");
+    }
+
+    // 9. `merkle_root_mismatch`, `merkle_inclusion_invalid`, `merkle_consistency_invalid`,
+    //    `pinned_merkle_mismatch` (wrong root AND missing ledger/merkle.json downgrade), `shortened_merkle_tree`.
+    {
+        let dir = tempdir().unwrap();
+        copy_dir_recursive(hub_merkle.path(), dir.path());
+        let mut bad_mf = mf.clone();
+        bad_mf.root_hash = "aa".repeat(32);
+        let mut m = base_manifest.clone();
+        m.merkle.as_mut().unwrap().root_hash = "aa".repeat(32);
+        reseal(dir.path(), m, Some(to_jcs_bytes(&bad_mf).unwrap()));
+        let v = verify_bundle_dir(dir.path(), &trust).unwrap();
+        assert_eq!((v.exit_code, v.reason.as_deref()), (1, Some("merkle_root_mismatch")), "{v:?}");
+    }
+    {
+        let dir = tempdir().unwrap();
+        copy_dir_recursive(hub_merkle.path(), dir.path());
+        let mut bad_mf = mf.clone();
+        bad_mf.inclusion_proofs[0].leaf_hash = "bb".repeat(32);
+        reseal(dir.path(), base_manifest.clone(), Some(to_jcs_bytes(&bad_mf).unwrap()));
+        let v = verify_bundle_dir(dir.path(), &trust).unwrap();
+        assert_eq!((v.exit_code, v.reason.as_deref()), (1, Some("merkle_inclusion_invalid")), "{v:?}");
+    }
+    {
+        let dir = tempdir().unwrap();
+        copy_dir_recursive(hub_merkle.path(), dir.path());
+        let prior_size = (leaf_hashes.len() / 2).max(1);
+        let cons = merkle::consistency_proof(prior_size, &leaf_hashes).unwrap();
+        let mut bad_mf = mf.clone();
+        bad_mf.consistency_proof = Some(MerkleConsistencyProofEntry {
+            first_tree_size: prior_size as u64,
+            first_root_hash: "cc".repeat(32),
+            proof_hashes: cons.iter().map(hex::encode).collect(),
+        });
+        reseal(dir.path(), base_manifest.clone(), Some(to_jcs_bytes(&bad_mf).unwrap()));
+        let v = verify_bundle_dir(dir.path(), &trust).unwrap();
+        assert_eq!((v.exit_code, v.reason.as_deref()), (1, Some("merkle_consistency_invalid")), "{v:?}");
+    }
+    {
+        let mut bad_pin = trust.clone();
+        bad_pin.pinned_merkle =
+            Some(PinnedMerkleHead { tree_size: mf.tree_size, root_hash: "dd".repeat(32) });
+        let v = verify_bundle_dir(hub_merkle.path(), &bad_pin).unwrap();
+        assert_eq!((v.exit_code, v.reason.as_deref()), (1, Some("pinned_merkle_mismatch")), "{v:?}");
+    }
+    {
+        let mut short_pin = trust.clone();
+        short_pin.pinned_merkle =
+            Some(PinnedMerkleHead { tree_size: mf.tree_size + 1, root_hash: mf.root_hash.clone() });
+        let v = verify_bundle_dir(hub_merkle.path(), &short_pin).unwrap();
+        assert_eq!((v.exit_code, v.reason.as_deref()), (1, Some("shortened_merkle_tree")), "{v:?}");
+    }
+    {
+        // Merkle-stripping downgrade attack: verifier pinned a Merkle head, bundle omits ledger/merkle.json.
+        let no_merkle_v4 = tempdir().unwrap();
+        let mut opts = export_opts(&hub_cp_id);
+        opts.format = BundleExportFormat::V4;
+        db.read(|c| export_bundle(c, no_merkle_v4.path(), &opts)).unwrap();
+        sign_v4_bundle_dir(no_merkle_v4.path(), FIXTURE_KEY_SEED);
+        let v = verify_bundle_dir(no_merkle_v4.path(), &same_pin_trust).unwrap();
+        assert_eq!((v.exit_code, v.reason.as_deref()), (1, Some("pinned_merkle_mismatch")), "{v:?}");
+    }
+}
+
+/// #3384 Part 2 (CTO ruling (b)): `ua.evidence.bundle.v4` enforces strict
+/// 64 lowercase ASCII hex digests in `manifest.files` (no whitespace padding,
+/// no trimming, no uppercase hex) in both verifier (directly and behind unknown
+/// `artifact_content`) and statement builder, while leaving `v3` unchanged.
+#[test]
+fn v4_strict_file_digest_refusals_and_parity() {
+    use ua_store::evidence_bundle::{
+        BundleExportFormat, DEFAULT_UA_V4_PREDICATE_TYPE, build_v4_attestation_statement, to_jcs_bytes,
+    };
+
+    let (_db_dir, db) = open_test_db();
+    let sk = SigningKey::from_bytes(&FIXTURE_KEY_SEED);
+    let (hub_cp_id, _) = populate_sample_db(&db, &sk, FIXTURE_KEY_ID);
+    let pk = hex::encode(sk.verifying_key().to_bytes());
+    let trust = BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk });
+
+    let base_v4 = tempdir().unwrap();
+    let mut opts = export_opts(&hub_cp_id);
+    opts.format = BundleExportFormat::V4;
+    db.read(|c| export_bundle(c, base_v4.path(), &opts)).unwrap();
+    sign_v4_bundle_dir(base_v4.path(), FIXTURE_KEY_SEED);
+
+    let base_manifest: BundleManifest =
+        serde_json::from_slice(&std::fs::read(base_v4.path().join("manifest.json")).unwrap()).unwrap();
+    let base_cp: BundleCheckpointFile =
+        serde_json::from_slice(&std::fs::read(base_v4.path().join("ledger/checkpoint.json")).unwrap())
+            .unwrap();
+    let good = base_manifest.files["withheld.json"].clone();
+
+    for (label, bad_digest) in [("padded", format!("  {good}  ")), ("uppercase", good.to_ascii_uppercase())] {
+        // 1. Statement builder refuses non-strict digest directly.
+        let mut bad_m = base_manifest.clone();
+        bad_m.files.insert("withheld.json".into(), bad_digest.clone());
+        bad_m.digest = bad_m.recompute_digest().unwrap();
+        let bad_bytes = to_jcs_bytes(&bad_m).unwrap();
+        let err = build_v4_attestation_statement(&bad_m, &bad_bytes, &base_cp, DEFAULT_UA_V4_PREDICATE_TYPE)
+            .expect_err(&format!("statement builder must refuse {label}"));
+        assert_eq!(err.reason_code(), Some("invalid_file_digest"), "{label}: {err}");
+
+        // 2. Verifier refuses directly AND behind unknown `artifact_content` (parity).
+        for artifact_content in [None, Some("future_inline")] {
+            let dir = tempdir().unwrap();
+            copy_dir_recursive(base_v4.path(), dir.path());
+            let mut m = base_manifest.clone();
+            m.files.insert("withheld.json".into(), bad_digest.clone());
+            if let Some(ac) = artifact_content {
+                m.artifact_content = ac.into();
+            }
+            m.digest = m.recompute_digest().unwrap();
+            std::fs::write(dir.path().join("manifest.json"), to_jcs_bytes(&m).unwrap()).unwrap();
+            let v = verify_bundle_dir(dir.path(), &trust).unwrap();
+            assert_eq!(
+                (v.exit_code, v.reason.as_deref()),
+                (1, Some("invalid_file_digest")),
+                "{label} artifact_content={artifact_content:?}: {v:?}"
+            );
+        }
+    }
+
+    // 3. v3 continues to accept padded and uppercase `manifest.files` digests unchanged.
+    let base_v3 = tempdir().unwrap();
+    db.read(|c| export_bundle(c, base_v3.path(), &export_opts(&hub_cp_id))).unwrap();
+    type DigestVariant = (&'static str, fn(&str) -> String);
+    let v3_variants: &[DigestVariant] =
+        &[("padded", |d| format!("  {d}  ")), ("uppercase", |d| d.to_ascii_uppercase())];
+    for &(label, variant) in v3_variants {
+        let dir = tempdir().unwrap();
+        copy_dir_recursive(base_v3.path(), dir.path());
+        let mut m: BundleManifest =
+            serde_json::from_slice(&std::fs::read(dir.path().join("manifest.json")).unwrap()).unwrap();
+        let orig = m.files["withheld.json"].clone();
+        m.files.insert("withheld.json".into(), variant(&orig));
+        m.digest = m.recompute_digest().unwrap();
+        std::fs::write(dir.path().join("manifest.json"), to_canonical_bytes(&m).unwrap()).unwrap();
+        sign_bundle_offline(dir.path(), &sk);
+        let v = verify_bundle_dir(dir.path(), &trust).unwrap();
+        assert!(v.ok, "v3 must remain unchanged for {label} digest: {v:?}");
     }
 }

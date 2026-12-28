@@ -42,11 +42,15 @@ pub use ua_verify::dsse::{
     DEFAULT_UA_V4_PREDICATE_TYPE, DSSE_PAYLOAD_TYPE_IN_TOTO, DsseEnvelope, DsseSignature,
     IN_TOTO_STATEMENT_V1_TYPE, InTotoStatement, InTotoSubject, LEGACY_MANIFEST_SIG_FILE, UaV4BundlePredicate,
     UaV4CheckpointSummary, UaV4MerkleRef, build_v4_subjects, dsse_pae, ed25519_public_key_hex_to_pem,
-    ed25519_spki_pem_to_public_key_hex, sign_dsse_ed25519,
+    ed25519_spki_pem_to_public_key_hex, is_strict_lower_sha256_hex, sign_dsse_ed25519,
 };
 pub use ua_verify::jcs::{
     self, BundleJcsFailure, JcsError, is_opaque_bundle_file, to_jcs_bytes, to_jcs_string, to_jcs_value_bytes,
     verify_v4_bundle_file_jcs,
+};
+pub use ua_verify::merkle::{
+    self, MERKLE_ALGORITHM_RFC6962_SHA256, MERKLE_FILE, MERKLE_FILE_FORMAT, MERKLE_LEAF_CANONICALIZATION_JCS,
+    MerkleConsistencyProofEntry, MerkleError, MerkleInclusionProofEntry, PinnedMerkleHead, UaV4MerkleFile,
 };
 
 /// Check a `git_commit_ssh` anchor with the hub's [`StoreEgressPolicy`]
@@ -172,10 +176,12 @@ pub fn build_v4_attestation_statement(
         CheckpointClass::Hub => ua_verify::model::Class::Hub,
         CheckpointClass::Org => ua_verify::model::Class::Org,
     };
+    let subject = build_v4_subjects(manifest_raw_bytes, &manifest.files)
+        .map_err(|e| UaError::invalid_code(e.reason, e.detail))?;
     let cp = &cp_file.checkpoint;
     Ok(InTotoStatement {
         statement_type: IN_TOTO_STATEMENT_V1_TYPE.to_string(),
-        subject: build_v4_subjects(manifest_raw_bytes, &manifest.files),
+        subject,
         predicate_type: predicate_type.to_string(),
         predicate: UaV4BundlePredicate {
             anchor: manifest.anchor.clone(),

@@ -1513,30 +1513,36 @@ and `anchor_unknown_class` (exit `2`, `unknown_anchor_class`), all derived from
 `ua.evidence.bundle.v3` remains the default export format. Operators and
 auditors can opt into `ua.evidence.bundle.v4` per export:
 
-- **CLI export:** `ua evidence export --checkpoint <id> --out <dir> --format v4`
-  (default `--format v3`).
+- **CLI export:** `ua evidence export --checkpoint <id> --out <dir> --format v4 [--merkle]`
+  (default `--format v3`; `--merkle` requires `--format v4` and is off by
+  default).
 - **MCP / HTTP org export:** `evidence_bundle_export` accepts optional
-  `"format": "v4"` (default `"v3"`).
+  `"format": "v4"` (default `"v3"`) and optional `"merkle": true` (requires
+  `"format": "v4"`, default `false`).
 
 What changes in `v4`:
 
-1. **RFC 8785 JCS serialization (safe integers):** Every structured bundle JSON
-   file (`manifest.json` and every listed `.json` file), every listed `.jsonl`
-   line (LF-only, no blank lines, trailing `\n` required on non-empty files),
-   `manifest.digest`, and `receipt_id` is serialized and verified byte-for-byte
-   under RFC 8785 JCS (UTF-16 code-unit key sorting; floats refused with
-   `unsupported_json_float`; integers outside `[-(2^53 - 1), 2^53 - 1]` refused
-   with `integer_out_of_safe_range`; non-canonical bytes refused with
-   `bundle_not_canonical_jcs`). Opaque `anchor/commit` and unhashed
-   informational `producer.json` are excluded from JCS enforcement. Immutable
-   ledger row hashes (`entry_hash`) and `ua.evidence.checkpoint.v1` digests stay
-   in the ledger hash form.
+1. **RFC 8785 JCS serialization (safe integers) & strict file digests:** Every
+   structured bundle JSON file (`manifest.json` and every listed `.json` file),
+   every listed `.jsonl` line (LF-only, no blank lines, trailing `\n` required
+   on non-empty files), `manifest.digest`, and `receipt_id` is serialized and
+   verified byte-for-byte under RFC 8785 JCS (UTF-16 code-unit key sorting;
+   floats refused with `unsupported_json_float`; integers outside
+   `[-(2^53 - 1), 2^53 - 1]` refused with `integer_out_of_safe_range`;
+   non-canonical bytes refused with `bundle_not_canonical_jcs`). Every digest
+   in `manifest.files` MUST be strictly 64 lowercase ASCII hex characters (no
+   whitespace padding, no trimming, no uppercase hex; refused in both verifier
+   and offline signer with `invalid_file_digest`; `v1`–`v3` unchanged). Opaque
+   `anchor/commit` and unhashed informational `producer.json` are excluded from
+   JCS enforcement. Immutable ledger row hashes (`entry_hash`) and
+   `ua.evidence.checkpoint.v1` digests stay in the ledger hash form.
 2. **Offline DSSE v1.0 + in-toto Statement v1 signing (`attestation.dsse.json`):**
    `ua evidence sign --key-file <seed> --bundle <dir>` detects `v4` manifests,
    verifies the bundle locally, builds a canonical JCS in-toto Statement v1
    (`predicateType: "https://anonb3ll.dev/evidence/bundle/v4"`) binding
-   `manifest.json` plus every entry in `manifest.files` and mirroring manifest
-   and checkpoint metadata, signs raw `PAE` bytes with RFC 8032 PureEdDSA
+   `manifest.json` plus every entry in `manifest.files` (including
+   `ledger/merkle.json` when present) and mirroring manifest and checkpoint
+   metadata, signs raw `PAE` bytes with RFC 8032 PureEdDSA
    (`keyid = checkpoint.key_id`), and writes `<bundle>/attestation.dsse.json`
    (or `--out`). Legacy `manifest.sig` is ignored for authorship in `v4`.
 3. **Offline Ed25519 SPKI PEM export (`ua evidence key-export-pem`):**
@@ -1545,9 +1551,26 @@ What changes in `v4`:
    creating a hub database. The exported PEM and `attestation.dsse.json` are
    built to the DSSE v1.0, in-toto Statement v1, and RFC 8410 Ed25519 SPKI
    formats (not yet tested directly with the `cosign` binary).
-4. **Unified verification:** Both `ua-verify` (`--extended` or core) and
+4. **Opt-in RFC 6962 Merkle checkpoints (`ledger/merkle.json`, `ua.evidence.merkle.v1`):**
+   When `--merkle` / `merkle: true` is passed on a `v4` export, the exporter
+   commits each leaf to the exact exported JCS row bytes in `ledger/events.jsonl`
+   (including redacted stubs in their exact exported JCS form while `entry_hash`
+   preserves the ledger form), emits canonical JCS `ledger/merkle.json` with
+   precomputed inclusion proofs for high-value events (approval resolutions,
+   computation verdicts, deliverable releases), records `manifest.merkle`, and
+   lists `ledger/merkle.json` in `manifest.files`. Both `ua-verify` and
+   `ua evidence verify --bundle` accept optional verifier-pinned prior Merkle
+   heads via `--pinned-merkle-size <N> --pinned-merkle-root <HEX>` or
+   `pinned_merkle_heads` in `--trust-file`, refusing tampered roots
+   (`merkle_root_mismatch`), inclusion proofs (`merkle_inclusion_invalid`),
+   consistency proofs (`merkle_consistency_invalid`), metadata disagreements
+   (`merkle_metadata_mismatch`), malformed files (`invalid_merkle_file`),
+   mismatched or stripped pins (`pinned_merkle_mismatch`), and tree shrinkage
+   (`shortened_merkle_tree`).
+5. **Unified verification:** Both `ua-verify` (`--extended` or core) and
    `ua evidence verify --bundle` verify `v4` bundles across all Core and
-   Extended checks (Checks 1–12, Check 10b attested computations, and detached
-   handoff corroboration) while reporting unrun optional `v4` checks
-   (`merkle_consistency`, `external_transparency_log`, `rfc3161_timestamp`) in
-   `not_checked`.
+   Extended checks (Checks 1–12, Check 10b attested computations, Merkle
+   checkpoints, and detached handoff corroboration). `"merkle_consistency"` is
+   removed from `not_checked` only when a verifier-pinned prior Merkle head was
+   supplied and verified; `"external_transparency_log"` and
+   `"rfc3161_timestamp"` always remain honestly in `not_checked`.

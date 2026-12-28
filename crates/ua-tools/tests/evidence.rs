@@ -1914,3 +1914,84 @@ async fn evidence_tool_call_windows_match_distinct_windows_and_overlapping_calle
         assert_eq!(r["tool_calls"]["by_tool"], json!({}));
     }
 }
+
+/// Slice S4b (#3390): `evidence_bundle_export` refuses `merkle: true` on
+/// default `v3` (`merkle_requires_v4`) and emits canonical JCS
+/// `ledger/merkle.json` + `manifest.merkle` on `format: "v4"`.
+#[tokio::test]
+async fn evidence_bundle_export_v4_merkle_opt_in_and_v3_refusal() {
+    use ua_store::evidence_bundle::{
+        BUNDLE_FORMAT_V4, BundleManifest, BundleVerifyTrust, MERKLE_FILE, UaV4MerkleFile, verify_bundle_dir,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::for_home(dir.path());
+    cfg.human_identities = vec!["operator".into()];
+    let hub = Hub::in_memory(cfg).unwrap();
+    let reg = builtin_registry();
+    let op = Caller {
+        label: "operator".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: true,
+        session_key: Some("op-s".into()),
+        transport: Transport::Http,
+        org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+
+    // Seed at least one event.
+    let _ = call(
+        &reg,
+        &hub,
+        &op,
+        "evidence_append",
+        json!({ "channel": "sdk.note", "payload": { "msg": "merkle-test" } }),
+    )
+    .await;
+
+    // 1. `merkle: true` on default v3 is refused cleanly.
+    let err = reg
+        .call(&hub, &op, "evidence_bundle_export", json!({ "merkle": true }))
+        .await
+        .expect_err("merkle: true on default v3 must fail");
+    assert_eq!(err.reason_code(), Some("merkle_requires_v4"), "got: {err}");
+
+    // 2. `merkle: true` with `format: "v4"` emits `ledger/merkle.json` and verifies offline.
+    let out = call(
+        &reg,
+        &hub,
+        &op,
+        "evidence_bundle_export",
+        json!({ "format": "v4", "merkle": true, "key_id": "k-tool-merkle" }),
+    )
+    .await;
+    assert_eq!(out["format"].as_str(), Some(BUNDLE_FORMAT_V4));
+    let files = out["files"].as_object().unwrap();
+    assert!(files.contains_key(MERKLE_FILE), "missing {MERKLE_FILE}");
+
+    let manifest: BundleManifest = serde_json::from_str(files["manifest.json"].as_str().unwrap()).unwrap();
+    let merkle_file: UaV4MerkleFile = serde_json::from_str(files[MERKLE_FILE].as_str().unwrap()).unwrap();
+    let meta = manifest.merkle.as_ref().expect("manifest.merkle set");
+    assert_eq!(meta.file, MERKLE_FILE);
+    assert_eq!(meta.root_hash, merkle_file.root_hash);
+    assert_eq!(meta.tree_size, merkle_file.tree_size);
+
+    // Write inline bundle to a temp dir and verify offline (unsigned holds back exit 2
+    // after passing all JCS, digest, row, and Merkle checks).
+    let tmp = tempfile::tempdir().unwrap();
+    for (rel, content) in files {
+        let dest = tmp.path().join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(dest, content.as_str().unwrap()).unwrap();
+    }
+    let verdict = verify_bundle_dir(tmp.path(), &BundleVerifyTrust::default()).unwrap();
+    assert_eq!(
+        (verdict.exit_code, verdict.reason.as_deref()),
+        (2, Some("unsigned_checkpoint")),
+        "expected unsigned_checkpoint (after passing Merkle checks), got {verdict:?}"
+    );
+}

@@ -12,6 +12,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+/// Relative path of the optional RFC 6962 Merkle file in `v4` bundles.
+pub const MERKLE_FILE: &str = "ledger/merkle.json";
 /// Format identifier for `ledger/merkle.json`.
 pub const MERKLE_FILE_FORMAT: &str = "ua.evidence.merkle.v1";
 /// Hash tree algorithm identifier.

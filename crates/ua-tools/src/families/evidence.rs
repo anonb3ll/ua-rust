@@ -1253,6 +1253,10 @@ pub struct EvidenceBundleExportArgs {
     /// Optional bundle format (`"v3"` default; `"v4"` opt-in for RFC 8785 JCS
     /// + offline DSSE/in-toto signing).
     pub format: Option<String>,
+    /// Optional RFC 6962 SHA-256 Merkle tree checkpoint (`ledger/merkle.json`,
+    /// `ua.evidence.merkle.v1`). Requires `format: "v4"`; defaults to `false`.
+    #[serde(default)]
+    pub merkle: bool,
 }
 
 async fn evidence_bundle_export(ctx: ToolCtx, a: EvidenceBundleExportArgs) -> UaResult<Value> {
@@ -1274,6 +1278,7 @@ async fn evidence_bundle_export(ctx: ToolCtx, a: EvidenceBundleExportArgs) -> Ua
         host: "hub".to_string(),
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
         format,
+        merkle: a.merkle,
     };
     let bundle = ctx
         .hub
@@ -1304,7 +1309,8 @@ pub fn register(r: &mut Registry) {
         tool(
             "evidence_bundle_export",
             "Read-only, organization-scoped evidence bundle export (`ua.evidence.bundle.v3` default; \
-             opt-in `format: \"v4\"` for `ua.evidence.bundle.v4`, `org` class). \
+             opt-in `format: \"v4\"` for `ua.evidence.bundle.v4`, optional `merkle: true` on `v4` for \
+             `ledger/merkle.json`, `org` class). \
              Gated to verified humans holding OrgOwner, OrgAdmin, or Auditor in the caller's organization \
              (or hub Operator in `default`); all agents and cross-org callers are refused. Writes nothing \
              to the database or disk and never holds a signing key (inline payload capped at 2 MiB; sign \

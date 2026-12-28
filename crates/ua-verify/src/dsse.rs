@@ -483,7 +483,10 @@ pub fn verify_dsse_envelope(
     })
 }
 
-fn is_lower_sha256_hex(s: &str) -> bool {
+/// Strict 64-character lowercase ASCII hexadecimal SHA-256 digest predicate
+/// (`ua.evidence.bundle.v4` `manifest.files` and in-toto `subject` digests:
+/// no whitespace padding, no trimming, no uppercase hex).
+pub fn is_strict_lower_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
@@ -563,7 +566,7 @@ pub fn parse_and_verify_in_toto_statement(
             ));
         }
         prev_name = Some(subj.name.as_str());
-        if subj.digest.get("sha256").is_none_or(|d| !is_lower_sha256_hex(d)) {
+        if subj.digest.get("sha256").is_none_or(|d| !is_strict_lower_sha256_hex(d)) {
             return Err(DsseFailure::refuse(
                 "attestation_subject_mismatch",
                 format!("in-toto subject {:?} missing valid lowercase 64-hex sha256 digest", subj.name),
@@ -577,21 +580,35 @@ pub fn parse_and_verify_in_toto_statement(
 /// Build the canonically sorted `subject` list for a `v4` bundle:
 /// `"manifest.json"` (SHA-256 of raw `manifest.json` bytes) plus every entry
 /// in `manifest_files`.
+///
+/// Enforces strict 64 lowercase ASCII hex digests on every `manifest_files`
+/// entry (no whitespace padding, no trimming, no uppercase hex), refusing
+/// non-conforming digests with `"invalid_file_digest"`.
 pub fn build_v4_subjects(
     manifest_raw_bytes: &[u8],
     manifest_files: &BTreeMap<String, String>,
-) -> Vec<InTotoSubject> {
-    let mut combined: BTreeMap<String, String> =
-        manifest_files.iter().map(|(k, v)| (k.clone(), v.to_ascii_lowercase())).collect();
+) -> Result<Vec<InTotoSubject>, DsseFailure> {
+    let mut combined: BTreeMap<String, String> = BTreeMap::new();
+    for (name, digest) in manifest_files {
+        if !is_strict_lower_sha256_hex(digest) {
+            return Err(DsseFailure::refuse(
+                "invalid_file_digest",
+                format!(
+                    "v4 manifest.files[{name:?}] digest must be 64 lowercase hex characters (got {digest:?})"
+                ),
+            ));
+        }
+        combined.insert(name.clone(), digest.clone());
+    }
     combined.insert("manifest.json".into(), sha256_hex(manifest_raw_bytes));
-    combined
+    Ok(combined
         .into_iter()
         .map(|(name, sha)| {
             let mut digest = BTreeMap::new();
             digest.insert("sha256".into(), sha);
             InTotoSubject { name, digest }
         })
-        .collect()
+        .collect())
 }
 
 /// Verify exact 1-to-1 bijection between `statement.subject` and
@@ -601,7 +618,7 @@ pub fn verify_statement_binds_manifest(
     manifest_raw_bytes: &[u8],
     manifest_files: &BTreeMap<String, String>,
 ) -> Result<(), DsseFailure> {
-    let expected = build_v4_subjects(manifest_raw_bytes, manifest_files);
+    let expected = build_v4_subjects(manifest_raw_bytes, manifest_files)?;
     if statement.subject != expected {
         return Err(DsseFailure::refuse(
             "attestation_subject_mismatch",
@@ -665,7 +682,7 @@ pub fn build_v4_statement(
     };
     Ok(InTotoStatement {
         statement_type: IN_TOTO_STATEMENT_V1_TYPE.into(),
-        subject: build_v4_subjects(manifest_raw_bytes, &manifest.files),
+        subject: build_v4_subjects(manifest_raw_bytes, &manifest.files)?,
         predicate_type: predicate_type.into(),
         predicate: UaV4BundlePredicate {
             anchor: manifest.anchor.clone(),

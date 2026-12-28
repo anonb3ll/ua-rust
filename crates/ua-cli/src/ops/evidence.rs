@@ -32,11 +32,11 @@ use ua_store::evidence_bundle::{
     BundleCheckpointFile, BundleExportFormat, BundleManifest, BundleVerifyTrust,
     CANONICALIZATION_RFC8785_JCS, DEFAULT_UA_V4_PREDICATE_TYPE, DSSE_PAYLOAD_TYPE_IN_TOTO, ExportAnchor,
     ExportBundleOptions, LEGACY_MANIFEST_SIG_FILE, MAX_BUNDLE_FILE_BYTES, MAX_BUNDLE_TOTAL_BYTES,
-    PinnedHubHead, PinnedOrgHead, build_v4_attestation_statement, compute_org_window_checkpoint,
-    ed25519_public_key_hex_to_pem, export_bundle_anchored, is_known_bundle_format,
-    load_verified_hub_cross_check, parse_ssh_ed25519_public_key, sha256_hex, sign_dsse_ed25519,
-    snapshot_checkpoint, snapshot_load, to_canonical_bytes, to_jcs_bytes, verify_bundle_dir,
-    verify_v4_bundle_file_jcs,
+    PinnedHubHead, PinnedMerkleHead, PinnedOrgHead, build_v4_attestation_statement,
+    compute_org_window_checkpoint, ed25519_public_key_hex_to_pem, export_bundle_anchored,
+    is_known_bundle_format, is_strict_lower_sha256_hex, load_verified_hub_cross_check,
+    parse_ssh_ed25519_public_key, sha256_hex, sign_dsse_ed25519, snapshot_checkpoint, snapshot_load,
+    to_canonical_bytes, to_jcs_bytes, verify_bundle_dir, verify_v4_bundle_file_jcs,
 };
 use ua_tools::Hub;
 
@@ -114,6 +114,10 @@ pub enum EvidenceCmd {
         /// DSSE/in-toto signing).
         #[arg(long, default_value = "v3")]
         format: String,
+        /// Opt-in RFC 6962 SHA-256 Merkle tree checkpoint (`ledger/merkle.json`,
+        /// `ua.evidence.merkle.v1`). Requires `--format v4`.
+        #[arg(long, default_value_t = false)]
+        merkle: bool,
         /// Optional exclusive start global `seq` for incremental `hub` exports.
         #[arg(long)]
         from_seq: Option<i64>,
@@ -214,6 +218,14 @@ pub enum EvidenceCmd {
         /// `--anchor-key`, which pins the checkpoint signing key.
         #[arg(long = "git-anchor-key")]
         git_anchor_keys: Vec<String>,
+        /// For `--bundle` (`v4` Merkle bundles): verifier-pinned prior RFC 6962
+        /// Merkle tree size. Requires `--pinned-merkle-root`.
+        #[arg(long, requires = "pinned_merkle_root")]
+        pinned_merkle_size: Option<u64>,
+        /// For `--bundle` (`v4` Merkle bundles): verifier-pinned prior RFC 6962
+        /// Merkle root hash (64 lowercase hex). Requires `--pinned-merkle-size`.
+        #[arg(long, requires = "pinned_merkle_size")]
+        pinned_merkle_root: Option<String>,
     },
     /// Publish the next hashes-only ledger range anchor `(from_seq, to_seq,
     /// count, first_prev_hash, first_hash, head_hash)` to the configured
@@ -453,12 +465,18 @@ pub async fn run(hub: &Hub, args: EvidenceArgs) -> anyhow::Result<ExitCode> {
             checkpoint,
             out,
             format,
+            merkle,
             from_seq,
             from_org_seq,
             git_anchor_repo,
             git_anchor_ref,
         } => {
             let export_format = BundleExportFormat::parse(&format).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if merkle && export_format != BundleExportFormat::V4 {
+                anyhow::bail!(
+                    "opt-in --merkle checkpoints are only supported for ua.evidence.bundle.v4 (pass --format v4)"
+                );
+            }
             let anchor = match (git_anchor_repo.as_deref(), git_anchor_ref.as_deref()) {
                 (Some(repo), Some(rev)) => Some(read_git_anchor(repo, rev)?),
                 _ => None,
@@ -471,6 +489,7 @@ pub async fn run(hub: &Hub, args: EvidenceArgs) -> anyhow::Result<ExitCode> {
                 host: std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into()),
                 tool_version: env!("CARGO_PKG_VERSION").to_string(),
                 format: export_format,
+                merkle,
             };
             // A checkpoint written before export snapshots existed freezes its
             // snapshot on first export.
@@ -483,6 +502,7 @@ pub async fn run(hub: &Hub, args: EvidenceArgs) -> anyhow::Result<ExitCode> {
             let result = hub.db().read(|c| export_bundle_anchored(c, &out, &opts, anchor.as_ref()))?;
             let summary = json!({
                 "anchor": result.manifest.anchor,
+                "merkle": result.manifest.merkle,
                 "format": result.manifest.format,
                 "class": result.manifest.class.as_str(),
                 "org_id": result.manifest.org_id,
@@ -521,6 +541,8 @@ pub async fn run(hub: &Hub, args: EvidenceArgs) -> anyhow::Result<ExitCode> {
             prev_checkpoints,
             hub_bundle,
             git_anchor_keys,
+            pinned_merkle_size,
+            pinned_merkle_root,
         } => {
             if let Some(bundle_dir) = bundle {
                 return run_verify_bundle(
@@ -532,10 +554,18 @@ pub async fn run(hub: &Hub, args: EvidenceArgs) -> anyhow::Result<ExitCode> {
                     prev_checkpoints,
                     hub_bundle.as_deref(),
                     git_anchor_keys,
+                    pinned_merkle_size,
+                    pinned_merkle_root,
                 );
             }
             if !git_anchor_keys.is_empty() {
                 eprintln!("cannot verify: --git-anchor-key is only valid with --bundle");
+                return Ok(ExitCode::from(2));
+            }
+            if pinned_merkle_size.is_some() || pinned_merkle_root.is_some() {
+                eprintln!(
+                    "cannot verify: --pinned-merkle-size/--pinned-merkle-root are only valid with --bundle"
+                );
                 return Ok(ExitCode::from(2));
             }
             if hub_bundle.is_some() {
@@ -716,9 +746,18 @@ pub fn run_verify_bundle(
     prev_checkpoints: Vec<PathBuf>,
     hub_bundle: Option<&Path>,
     git_anchor_keys: Vec<String>,
+    pinned_merkle_size: Option<u64>,
+    pinned_merkle_root: Option<String>,
 ) -> anyhow::Result<ExitCode> {
     let git_anchor_keys = match pinned_git_anchor_keys(git_anchor_keys, trust_file) {
         Ok(k) => k,
+        Err(e) => {
+            eprintln!("cannot verify: {e:#}");
+            return Ok(ExitCode::from(2));
+        }
+    };
+    let pinned_merkle = match pinned_merkle_head(pinned_merkle_size, pinned_merkle_root, trust_file) {
+        Ok(p) => p,
         Err(e) => {
             eprintln!("cannot verify: {e:#}");
             return Ok(ExitCode::from(2));
@@ -924,6 +963,7 @@ pub fn run_verify_bundle(
         pinned_org,
         hub_cross_check: None,
         git_anchor_keys,
+        pinned_merkle,
     };
 
     if let Some(hub_dir) = hub_bundle {
@@ -1116,16 +1156,25 @@ pub fn run_sign_bundle(key_file: &Path, bundle_dir: &Path, out: Option<&Path>) -
         let bytes = read_bundle_file_for_sign(bundle_dir, rel, &mut total_read)
             .with_context(|| format!("refusing to sign bundle: reading hashed file {rel:?}"))?;
         let actual_sha = sha256_hex(&bytes);
-        if !actual_sha.eq_ignore_ascii_case(expected_sha.trim()) {
+        if is_v4 {
+            if !is_strict_lower_sha256_hex(expected_sha) {
+                anyhow::bail!(
+                    "refusing to sign v4 bundle: invalid_file_digest: manifest.files[{rel:?}] digest must be 64 lowercase hex characters (got {expected_sha:?})"
+                );
+            }
+            if actual_sha != *expected_sha {
+                anyhow::bail!(
+                    "refusing to sign bundle: hashed file {rel:?} digest mismatch (manifest {expected_sha}, actual {actual_sha})"
+                );
+            }
+            verify_v4_bundle_file_jcs(rel, &bytes)
+                .map_err(|e| anyhow::anyhow!("refusing to sign v4 bundle: {e}"))?;
+        } else if !actual_sha.eq_ignore_ascii_case(expected_sha.trim()) {
             anyhow::bail!(
                 "refusing to sign bundle: hashed file {rel:?} digest mismatch (manifest {}, actual {})",
                 expected_sha.trim(),
                 actual_sha
             );
-        }
-        if is_v4 {
-            verify_v4_bundle_file_jcs(rel, &bytes)
-                .map_err(|e| anyhow::anyhow!("refusing to sign v4 bundle: {e}"))?;
         }
     }
 
@@ -1195,6 +1244,10 @@ pub fn run_sign_bundle(key_file: &Path, bundle_dir: &Path, out: Option<&Path>) -
         eprintln!("  withheld_total:    {}", manifest.counts.withheld_total);
         if let Some(anchor) = &manifest.anchor {
             eprintln!("  anchor:            {anchor}");
+        }
+        if let Some(merkle) = &manifest.merkle {
+            eprintln!("  merkle_tree_size:  {}", merkle.tree_size);
+            eprintln!("  merkle_root_hash:  {}", merkle.root_hash);
         }
         eprintln!("  digest (sha256):   {recomputed}");
 
@@ -1569,6 +1622,51 @@ fn pinned_git_anchor_keys(flags: Vec<String>, trust_file: Option<&Path>) -> anyh
         parse_ssh_ed25519_public_key(k).map_err(|e| anyhow::anyhow!("invalid git anchor key: {e}"))?;
     }
     Ok(keys)
+}
+
+/// Resolve the highest verifier-pinned prior Merkle head across
+/// `--trust-file` (`pinned_merkle_heads`) and optional CLI
+/// `--pinned-merkle-size` / `--pinned-merkle-root` flags.
+fn pinned_merkle_head(
+    size: Option<u64>,
+    root: Option<String>,
+    trust_file: Option<&Path>,
+) -> anyhow::Result<Option<PinnedMerkleHead>> {
+    let mut pins: BTreeMap<u64, String> = BTreeMap::new();
+    if let Some(path) = trust_file {
+        let bytes = std::fs::read(path).with_context(|| format!("reading trust file {}", path.display()))?;
+        let parsed: TrustFile = serde_json::from_slice(&bytes)
+            .with_context(|| format!("parsing trust file {}", path.display()))?;
+        for head in parsed.pinned_merkle_heads {
+            match pins.get(&head.tree_size) {
+                Some(existing) if existing != &head.root_hash => {
+                    anyhow::bail!(
+                        "trust file {} defines conflicting pinned_merkle_heads at tree_size {}",
+                        path.display(),
+                        head.tree_size
+                    );
+                }
+                Some(_) => {}
+                None => {
+                    pins.insert(head.tree_size, head.root_hash);
+                }
+            }
+        }
+    }
+    match (size, root) {
+        (Some(tree_size), Some(root_hash)) => match pins.get(&tree_size) {
+            Some(existing) if existing != &root_hash => {
+                anyhow::bail!("conflicting pinned Merkle head at tree_size {tree_size}");
+            }
+            Some(_) => {}
+            None => {
+                pins.insert(tree_size, root_hash);
+            }
+        },
+        (None, None) => {}
+        _ => anyhow::bail!("--pinned-merkle-size and --pinned-merkle-root must be passed together"),
+    }
+    Ok(pins.into_iter().next_back().map(|(tree_size, root_hash)| PinnedMerkleHead { tree_size, root_hash }))
 }
 
 /// Read the anchor commit for `ua evidence export --git-anchor-repo/--git-anchor-ref`:

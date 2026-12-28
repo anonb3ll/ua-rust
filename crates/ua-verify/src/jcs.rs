@@ -156,6 +156,8 @@ fn invalid_json_reason_for_file(rel: &str) -> &'static str {
         "invalid_manifest"
     } else if rel == "ledger/checkpoint.json" {
         "invalid_checkpoint"
+    } else if rel == crate::merkle::MERKLE_FILE {
+        "invalid_merkle_file"
     } else if rel == "ledger/events.jsonl" {
         "invalid_event_json"
     } else if rel == "evidence/rows.jsonl" {

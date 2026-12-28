@@ -774,6 +774,8 @@ async fn run_cmd(
                     prev_checkpoints,
                     hub_bundle,
                     git_anchor_keys,
+                    pinned_merkle_size,
+                    pinned_merkle_root,
                 },
         }) => ops::evidence::run_verify_bundle(
             &bundle,
@@ -784,6 +786,8 @@ async fn run_cmd(
             prev_checkpoints,
             hub_bundle.as_deref(),
             git_anchor_keys,
+            pinned_merkle_size,
+            pinned_merkle_root,
         ),
         cmd => {
             let cfg = load_config(explicit_config.as_deref())?;

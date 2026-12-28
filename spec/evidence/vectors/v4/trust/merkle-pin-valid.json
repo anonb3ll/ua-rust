@@ -1,0 +1,16 @@
+{
+  "keys": [
+    {
+      "key_id": "k-fixture-1",
+      "public_key": "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
+    }
+  ],
+  "revoked_key_ids": [],
+  "signed_checkpoints": [],
+  "pinned_merkle_heads": [
+    {
+      "tree_size": 3,
+      "root_hash": "f9377def3e3dd27e43e0082599bd28e4c975b18199c29d06491e1d359f60ec86"
+    }
+  ]
+}

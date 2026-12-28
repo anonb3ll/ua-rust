@@ -8,10 +8,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ua_verify::handoff::{MAX_BYTES, verify_handoff};
-use ua_verify::{Trust, TrustFile, TrustKey, VerifyOptions, verify_bundle_with_options};
+use ua_verify::{PinnedMerkleHead, Trust, TrustFile, TrustKey, VerifyOptions, verify_bundle_with_options};
 
 const USAGE: &str = "usage: ua-verify <bundle_dir> [--extended] [--trust-file PATH] [--anchor-key-id ID --anchor-key HEX] \
-[--revoked-key-id ID]... [--git-anchor-key 'ssh-ed25519 AAAA...']... [--json]\n\
+[--revoked-key-id ID]... [--git-anchor-key 'ssh-ed25519 AAAA...']... \
+[--pinned-merkle-size N --pinned-merkle-root HEX] [--json]\n\
        ua-verify [bundle_dir] --handoff-target PATH --handoff-receipt PATH [trust options] [--json]\n\
        ua-verify --version";
 
@@ -37,6 +38,8 @@ fn main() -> ExitCode {
     let mut key: Option<String> = None;
     let mut revoked = Vec::new();
     let mut git_keys = Vec::new();
+    let mut pinned_merkle_size: Option<u64> = None;
+    let mut pinned_merkle_root: Option<String> = None;
     let mut extended = false;
     let mut json = false;
     let mut target: Option<PathBuf> = None;
@@ -55,6 +58,12 @@ fn main() -> ExitCode {
             "--anchor-key" => value("--anchor-key").map(|v| key = Some(v)),
             "--revoked-key-id" => value("--revoked-key-id").map(|v| revoked.push(v)),
             "--git-anchor-key" => value("--git-anchor-key").map(|v| git_keys.push(v)),
+            "--pinned-merkle-size" => value("--pinned-merkle-size").and_then(|v| {
+                v.parse::<u64>()
+                    .map(|n| pinned_merkle_size = Some(n))
+                    .map_err(|_| format!("invalid --pinned-merkle-size {v:?}"))
+            }),
+            "--pinned-merkle-root" => value("--pinned-merkle-root").map(|v| pinned_merkle_root = Some(v)),
             "--extended" => {
                 extended = true;
                 Ok(())
@@ -105,6 +114,21 @@ fn main() -> ExitCode {
     }
     trust.revoked_key_ids.extend(revoked);
     trust.git_anchor_keys.extend(git_keys);
+    match (pinned_merkle_size, pinned_merkle_root) {
+        (Some(tree_size), Some(root_hash)) => {
+            if let Some(existing) = &trust.pinned_merkle
+                && existing.tree_size == tree_size
+                && existing.root_hash != root_hash
+            {
+                return fail(&format!("conflicting pinned Merkle head at tree_size {tree_size}"));
+            }
+            if trust.pinned_merkle.as_ref().is_none_or(|existing| tree_size >= existing.tree_size) {
+                trust.pinned_merkle = Some(PinnedMerkleHead { tree_size, root_hash });
+            }
+        }
+        (None, None) => {}
+        _ => return fail("--pinned-merkle-size and --pinned-merkle-root go together"),
+    }
 
     if target.is_some() || receipt.is_some() {
         let (Some(target), Some(receipt)) = (target, receipt) else {
