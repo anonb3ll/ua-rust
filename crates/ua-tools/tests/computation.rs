@@ -728,7 +728,7 @@ async fn slice2_context_pack_attestation_gating_staleness_hook_fence_and_isolati
             let cid_failed = cid_failed.clone();
             move |tx| {
                 tx.execute(
-                    "UPDATE computation_receipts SET result_json = '[{\"dimensions\":{},\"value\":77777}]' \
+                    "UPDATE computation_receipts SET result_json = '[{\"dimensions\":{},\"value\":987654321987654}]' \
                      WHERE computation_id = ?1",
                     params![cid_failed],
                 )?;
@@ -806,7 +806,10 @@ async fn slice2_context_pack_attestation_gating_staleness_hook_fence_and_isolati
     let u_failed = unattested.iter().find(|u| u["computation_id"] == cid_failed).unwrap();
     assert_eq!(u_failed["status"], json!("failed"));
     assert_eq!(u_failed["mismatch_code"], json!("tampered_receipt"));
-    assert!(!pack.to_string().contains("77777"), "failed tampered value must never appear in context_pack");
+    assert!(
+        !pack.to_string().contains("987654321987654"),
+        "failed tampered value must never appear in context_pack"
+    );
 
     // 4. Staleness: evaluating > 90 days after `as_of` classifies verified receipt as `stale` with warning.
     let stale_pack = reg
@@ -851,7 +854,10 @@ async fn slice2_context_pack_attestation_gating_staleness_hook_fence_and_isolati
     assert!(block.contains(&format!("[ATTESTED verified] tasks_by_status (id={cid_verified}")), "{block}");
     assert!(!block.contains(&cid_pending), "pending must not render inside hook_block: {block}");
     assert!(!block.contains(&cid_failed), "failed must not render inside hook_block: {block}");
-    assert!(!block.contains("77777"), "tampered failed value must not render inside hook_block: {block}");
+    assert!(
+        !block.contains("987654321987654"),
+        "tampered failed value must not render inside hook_block: {block}"
+    );
 
     // Marker scrubbing inside hook block: hostile fence marker in rows/warning is scrubbed.
     let hostile_marker = "deadbeefcafebabe0123456789abcdef";
@@ -995,7 +1001,7 @@ async fn slice2_post_verify_tamper_profile_gating_and_combined_id_cap() {
             let cid = cid.clone();
             move |tx| {
                 tx.execute(
-                    "UPDATE computation_receipts SET result_json = '[{\"dimensions\":{},\"value\":88888}]' \
+                    "UPDATE computation_receipts SET result_json = '[{\"dimensions\":{},\"value\":987654321987654}]' \
                      WHERE computation_id = ?1",
                     [cid],
                 )?;
@@ -1020,7 +1026,7 @@ async fn slice2_post_verify_tamper_profile_gating_and_combined_id_cap() {
     assert_eq!(row["attestation_status"], json!("failed"), "{row}");
     assert_eq!(row["mismatch_code"], json!("tampered_receipt"), "{row}");
 
-    // context_pack JSON + hook modes must withhold tampered rows and never leak 88888.
+    // context_pack JSON + hook modes must withhold tampered rows and never leak the tampered value.
     let pack_json = reg
         .call(&hub, &coord, "context_pack", json!({ "query": "Verified then tampered", "budget": 4000 }))
         .await
@@ -1030,7 +1036,7 @@ async fn slice2_post_verify_tamper_profile_gating_and_combined_id_cap() {
     assert_eq!(unatt.len(), 1, "{pack_json}");
     assert_eq!(unatt[0]["status"], json!("failed"));
     assert_eq!(unatt[0]["mismatch_code"], json!("tampered_receipt"));
-    assert!(!pack_json.to_string().contains("88888"), "{pack_json}");
+    assert!(!pack_json.to_string().contains("987654321987654"), "{pack_json}");
 
     let pack_hook = reg
         .call(
@@ -1042,7 +1048,7 @@ async fn slice2_post_verify_tamper_profile_gating_and_combined_id_cap() {
         .await
         .unwrap();
     let block = pack_hook["hook_block"].as_str().unwrap();
-    assert!(!block.contains("88888"), "{block}");
+    assert!(!block.contains("987654321987654"), "{block}");
     assert!(!block.contains("[ATTESTED"), "{block}");
 
     // Post-verdict metadata tamper: editing `as_of` or relabelling `metric` after verification
