@@ -36,6 +36,7 @@ pub mod ledger;
 pub mod ledger_anchor;
 pub mod lock;
 pub mod mcp_handles;
+pub mod mcp_tasks;
 pub mod memory_conflicts;
 pub mod memory_entities;
 pub mod memory_episodes;

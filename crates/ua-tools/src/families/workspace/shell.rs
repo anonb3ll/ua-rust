@@ -1434,6 +1434,7 @@ pub fn register(r: &mut Registry) {
             run_cmd,
         )
         .handler_may_gate(crate::HandlerGate::Always)
+        .task_eligible()
         .family("workspace"),
     );
     r.add(

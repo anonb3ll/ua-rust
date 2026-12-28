@@ -17,12 +17,14 @@ use axum::http::{Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rmcp::model::{
-    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, DiscoverResult, ErrorCode,
-    GetPromptRequestParams, GetPromptResponse, GetPromptResult, Implementation, JsonRpcError,
+    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskMethod, CancelTaskParams,
+    DiscoverResult, ErrorCode, GetPromptRequestParams, GetPromptResponse, GetPromptResult, GetTaskMethod,
+    GetTaskParams, GetTaskResult, Implementation, InitializeRequestParams, InitializeResult, JsonRpcError,
     ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, NumberOrString,
     PaginatedRequestParams, Prompt, PromptMessage, ProtocolVersion, ReadResourceRequestParams,
     ReadResourceResponse, ReadResourceResult, RequestId, Resource, ResourceContents, ResourceTemplate, Role,
-    ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+    ServerCapabilities, ServerConfig, TASKS_EXTENSION_ID, TaskStatus, Tool, ToolAnnotations,
+    UpdateTaskMethod, UpdateTaskParams,
 };
 use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_server::session::SessionStore;
@@ -43,6 +45,7 @@ use crate::auth::{AuthIdentity, LOCAL_LABEL, caller_for, session_key};
 use crate::mcp_handles::{HandleMintError, HandleVerifyError, McpHandleRegistry};
 use crate::mcp_mrtr::{INVALID_REQUEST_STATE_MESSAGE, MAX_MRTR_APPROVAL_ROUNDS, MrtrCallBinding};
 use crate::mcp_sessions::{CallerOwner, McpSessionRegistry, SESSIONS_FILE_NAME};
+use crate::mcp_tasks::{TaskSpawnOutcome, TaskSpawnRequest};
 
 const MIME_JSON: &str = "application/json";
 const DISCOVER_TTL_MS: u64 = 300_000;
@@ -489,6 +492,7 @@ impl UaMcp {
                 gen_ai.prompt.name = gen_ai_prompt,
                 mcp.resource.uri = resource_uri,
                 ua.mcp.mrtr_round = tracing::field::Empty,
+                ua.mcp.task_status = tracing::field::Empty,
                 error.type = tracing::field::Empty,
             )
         } else {
@@ -510,6 +514,7 @@ impl UaMcp {
                 gen_ai.prompt.name = gen_ai_prompt,
                 mcp.resource.uri = resource_uri,
                 ua.mcp.mrtr_round = tracing::field::Empty,
+                ua.mcp.task_status = tracing::field::Empty,
                 error.type = tracing::field::Empty,
             )
         };
@@ -554,7 +559,19 @@ fn bounded_ua_error_code(raw: &str) -> Option<&'static str> {
         "unauthenticated" => Some("unauthenticated"),
         "not_implemented" => Some("not_implemented"),
         "internal" => Some("internal"),
+        "resource_exhausted" => Some("resource_exhausted"),
         _ => None,
+    }
+}
+
+fn bounded_task_status(status: TaskStatus) -> &'static str {
+    match status {
+        TaskStatus::Working => "working",
+        TaskStatus::InputRequired => "input_required",
+        TaskStatus::Completed => "completed",
+        TaskStatus::Failed => "failed",
+        TaskStatus::Cancelled => "cancelled",
+        _ => "unknown",
     }
 }
 
@@ -867,11 +884,34 @@ fn ua_error_to_mcp(err: UaError) -> ErrorData {
 
 impl ServerHandler for UaMcp {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(
-            ServerCapabilities::builder().enable_tools().enable_resources().enable_prompts().build(),
-        )
-        .with_server_info(Implementation::new("ua-rust", env!("CARGO_PKG_VERSION")))
-        .with_instructions(crate::INSTRUCTIONS)
+        let builder = ServerCapabilities::builder().enable_tools().enable_resources().enable_prompts();
+        let capabilities = if self.fixed_caller.is_none() && self.state.hub.cfg().mcp_tasks_extension_enabled
+        {
+            builder.enable_tasks().build()
+        } else {
+            builder.build()
+        };
+        ServerConfig::new(capabilities)
+            .with_server_info(Implementation::new("ua-rust", env!("CARGO_PKG_VERSION")))
+            .with_instructions(crate::INSTRUCTIONS)
+    }
+
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, ErrorData> {
+        context.peer.set_peer_info(request.clone());
+        let mut result = self.negotiate_initialize(&request)?;
+        // SEP-2663 tasks extension is never advertised on legacy `initialize`
+        // (<= 2025-11-25); only `2026-07-28` `server/discover` advertises it.
+        if let Some(exts) = result.capabilities.extensions.as_mut() {
+            exts.remove(TASKS_EXTENSION_ID);
+            if exts.is_empty() {
+                result.capabilities.extensions = None;
+            }
+        }
+        Ok(result)
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
@@ -1073,6 +1113,45 @@ impl ServerHandler for UaMcp {
                     }
                 }
 
+                let client_supports_tasks =
+                    ctx.client_capabilities().is_some_and(|caps| caps.supports_tasks());
+                let is_task_eligible =
+                    self.state.registry.get(&request.name).is_some_and(|def| def.task_eligible);
+
+                if is_http_2026
+                    && cfg.mcp_tasks_extension_enabled
+                    && client_supports_tasks
+                    && is_task_eligible
+                {
+                    let identity = self.identity(&ctx);
+                    let owner = CallerOwner::from_identity(&identity);
+                    let spawn_req = TaskSpawnRequest {
+                        identity,
+                        owner,
+                        caller: self.caller(&ctx),
+                        grant: self.grant(&ctx),
+                        session_anchor: self.session_anchor(&ctx, None),
+                        provenance: self.provenance(&ctx),
+                        tool_name: request.name.to_string(),
+                        args,
+                    };
+                    return match self.state.tasks.spawn_task(spawn_req).await? {
+                        TaskSpawnOutcome::Task(created) => {
+                            let current = tracing::Span::current();
+                            current.record("ua.mcp.task_status", bounded_task_status(created.task.status));
+                            record_mcp_ok(&current);
+                            Ok(CallToolResponse::Task(*created))
+                        }
+                        TaskSpawnOutcome::SyncResult(result) => Ok(self.map_tool_call_result(
+                            &ctx,
+                            &request.name,
+                            mrtr_args.as_ref(),
+                            next_round,
+                            result,
+                        )),
+                    };
+                }
+
                 let result = self.invoke(&ctx, &request.name, args).await;
                 if request.name == "session_end"
                     && result.is_ok()
@@ -1088,6 +1167,110 @@ impl ServerHandler for UaMcp {
             if let Err(ref err) = result {
                 record_mcp_error_code(&tracing::Span::current(), bounded_mcp_error_type(err));
             }
+            result
+        }
+        .instrument(span)
+        .await
+    }
+
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, ErrorData> {
+        let span = self.mcp_server_span(&ctx, "tasks/get", None, None, None, None, None);
+        async {
+            let result = async {
+                if !self.state.hub.cfg().mcp_tasks_extension_enabled || !self.is_http_2026(&ctx) {
+                    return Err(ErrorData::method_not_found::<GetTaskMethod>());
+                }
+                let identity = self.identity(&ctx);
+                let owner = CallerOwner::from_identity(&identity);
+                self.state.tasks.get_task(&identity, &owner, &request.task_id).await
+            }
+            .await;
+            let current = tracing::Span::current();
+            if let Ok(ref got) = result {
+                current.record("ua.mcp.task_status", bounded_task_status(got.task.status()));
+            }
+            record_mcp_result(&current, &result);
+            result
+        }
+        .instrument(span)
+        .await
+    }
+
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        let span = self.mcp_server_span(&ctx, "tasks/update", None, None, None, None, None);
+        async {
+            let result = async {
+                if !self.state.hub.cfg().mcp_tasks_extension_enabled || !self.is_http_2026(&ctx) {
+                    return Err(ErrorData::method_not_found::<UpdateTaskMethod>());
+                }
+                let identity = self.identity(&ctx);
+                let owner = CallerOwner::from_identity(&identity);
+                let caller = self.caller(&ctx);
+                let grant = self.grant(&ctx);
+                let session_anchor = self.session_anchor(&ctx, None);
+                let provenance = self.provenance(&ctx);
+                self.state
+                    .tasks
+                    .update_task(
+                        &identity,
+                        &owner,
+                        caller,
+                        grant,
+                        session_anchor,
+                        provenance,
+                        &request.task_id,
+                        &request.input_responses,
+                    )
+                    .await
+            }
+            .await;
+            record_mcp_result(&tracing::Span::current(), &result);
+            result
+        }
+        .instrument(span)
+        .await
+    }
+
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        let span = self.mcp_server_span(&ctx, "tasks/cancel", None, None, None, None, None);
+        async {
+            let result = async {
+                if !self.state.hub.cfg().mcp_tasks_extension_enabled || !self.is_http_2026(&ctx) {
+                    return Err(ErrorData::method_not_found::<CancelTaskMethod>());
+                }
+                let identity = self.identity(&ctx);
+                let owner = CallerOwner::from_identity(&identity);
+                let caller = self.caller(&ctx);
+                let grant = self.grant(&ctx);
+                let session_anchor = self.session_anchor(&ctx, None);
+                let provenance = self.provenance(&ctx);
+                self.state
+                    .tasks
+                    .cancel_task(
+                        &identity,
+                        &owner,
+                        caller,
+                        grant,
+                        session_anchor,
+                        provenance,
+                        &request.task_id,
+                    )
+                    .await
+            }
+            .await;
+            record_mcp_result(&tracing::Span::current(), &result);
             result
         }
         .instrument(span)

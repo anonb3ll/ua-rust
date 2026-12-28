@@ -998,7 +998,8 @@ pub fn register(r: &mut Registry) {
             handle_computation_execute,
         )
         .family("observability")
-        .reusable_pass_allowed(),
+        .reusable_pass_allowed()
+        .task_eligible(),
     );
     r.add(
         tool(

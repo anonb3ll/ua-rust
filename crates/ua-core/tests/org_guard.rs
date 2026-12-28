@@ -164,6 +164,9 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // `ua_store::workflows::append_workflow_event` (task #3224): workflow run,
     // step, finish, and reconciliation events carry the run's organization.
     ("ua-store/src/workflows.rs", "org_id", 1),
+    // `ua_store::mcp_tasks::transition_cancelled_with_event` (task #3412):
+    // `mcp.task.cancelled` carries the cancelled MCP task row's organization.
+    ("ua-store/src/mcp_tasks.rs", "&row.org_id", 1),
     // `ua_store::computation::append_computation_event` (task #3158 Slice 1):
     // attested computation receipt and verdict events carry the receipt's organization.
     ("ua-store/src/computation.rs", "org_id", 1),
