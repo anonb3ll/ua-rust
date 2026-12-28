@@ -412,13 +412,34 @@ mod tests {
         assert!(parse_document(ID, "app.example.com", confidential.as_bytes()).is_err());
         let no_redirects = format!(r#"{{"client_id":"{ID}"}}"#);
         assert!(parse_document(ID, "app.example.com", no_redirects.as_bytes()).is_err());
-        for bad_redirect in ["anything:/cb", "x:/cb", "myapp://callback", "http://evil.example.com/cb"] {
-            let doc = format!(
-                r#"{{"client_id":"{ID}","client_name":"Editor","redirect_uris":["{bad_redirect}"]}}"#
-            );
+        for bad_redirect in [
+            "anything:/cb",
+            "x:/cb",
+            "myapp://callback",
+            "http://evil.example.com/cb",
+            "https:/callback",
+            "https:callback",
+            "https:///callback",
+            r"https:\\callback",
+            "http:/127.0.0.1/cb",
+            "https://a.example.com/\tcb",
+            " https://a.example.com/cb",
+            "https://a.example.com/cb\n",
+            "https://a.example.com/cb\x1f",
+            r"https://a.example.com/cb\x",
+            "https://known.example@other.example/cb",
+            "https://user:pass@other.example/cb",
+            "https://@other.example/cb",
+        ] {
+            let doc = serde_json::json!({
+                "client_id": ID,
+                "client_name": "Editor",
+                "redirect_uris": [bad_redirect],
+            })
+            .to_string();
             assert!(
                 parse_document(ID, "app.example.com", doc.as_bytes()).is_err(),
-                "expected CIMD redirect refusal for {bad_redirect}"
+                "expected CIMD redirect refusal for {bad_redirect:?}"
             );
         }
         let big = vec![b' '; MAX_DOCUMENT_BYTES + 1];

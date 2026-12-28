@@ -650,6 +650,19 @@ async fn dynamic_registration_rules() {
         json!({ "redirect_uris": ["anything:/cb"] }),
         json!({ "redirect_uris": ["x:/cb"] }),
         json!({ "redirect_uris": ["myapp://callback"] }),
+        json!({ "redirect_uris": ["https:/callback"] }),
+        json!({ "redirect_uris": ["https:callback"] }),
+        json!({ "redirect_uris": ["https:///callback"] }),
+        json!({ "redirect_uris": [r"https:\\callback"] }),
+        json!({ "redirect_uris": ["http:/127.0.0.1/cb"] }),
+        json!({ "redirect_uris": ["https://a.example.com/\tcb"] }),
+        json!({ "redirect_uris": [" https://a.example.com/cb"] }),
+        json!({ "redirect_uris": ["https://a.example.com/cb\n"] }),
+        json!({ "redirect_uris": ["https://a.example.com/cb\x1f"] }),
+        json!({ "redirect_uris": [r"https://a.example.com/cb\x"] }),
+        json!({ "redirect_uris": ["https://known.example@other.example/cb"] }),
+        json!({ "redirect_uris": ["https://user:pass@other.example/cb"] }),
+        json!({ "redirect_uris": ["https://@other.example/cb"] }),
         json!({ "redirect_uris": [REDIRECT], "grant_types": ["client_credentials"] }),
     ] {
         let (status, _) = register(&hub, bad.clone()).await;
@@ -1605,11 +1618,15 @@ async fn oauth_f1_f2_f3_redirect_allowlist_consent_details_and_no_unauth_error_r
     let hub = TestHub::new(config());
     let cookie = hub.sign_in("operator").await;
 
-    // F1: loopback http variants and https are accepted; custom schemes are refused.
+    // F1: loopback http variants and https (case-insensitive scheme) are accepted;
+    // custom schemes and malformed/userinfo redirect URIs are refused.
     for ok_uri in [
         "https://client.example.com/cb",
+        "HTTPS://client.example.com/cb",
+        "https://client.example.com/@me/cb",
         "http://localhost:8080/cb",
         "http://127.0.0.1:4321/cb",
+        "HTTP://127.0.0.1:4321/cb",
         "http://[::1]:4321/cb",
     ] {
         let (status, v) =
@@ -1654,8 +1671,9 @@ async fn oauth_f1_f2_f3_redirect_allowlist_consent_details_and_no_unauth_error_r
     assert!(html.contains("self-reported and unverified"), "{html}");
     assert!(html.contains("Loopback redirect warning:"), "{html}");
 
-    // F2 defense-in-depth: a pre-existing DB row carrying a hostless custom scheme (`x:/cb`)
-    // is refused on `/oauth/authorize` with 400 (no blank host rendered, no redirect).
+    // F2 defense-in-depth: pre-existing DB rows carrying a hostless custom scheme (`x:/cb`)
+    // or a parser-repaired single-slash `https:/callback` are refused on `/oauth/authorize`
+    // with 400 (no blank host rendered, no redirect).
     hub.state
         .hub
         .db()
@@ -1665,21 +1683,28 @@ async fn oauth_f1_f2_f3_redirect_allowlist_consent_details_and_no_unauth_error_r
                  VALUES ('legacy-custom', 'Legacy', '[\"x:/cb\"]', '[\"authorization_code\"]', '2026-01-01T00:00:00+00:00')",
                 [],
             )?;
+            tx.execute(
+                "INSERT INTO oauth_clients (client_id, client_name, redirect_uris, grant_types, created_at) \
+                 VALUES ('legacy-repaired', 'Legacy Repaired', '[\"https:/callback\"]', '[\"authorization_code\"]', '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
             Ok(())
         })
         .unwrap();
-    let legacy_q = url::form_urlencoded::Serializer::new(String::new())
-        .extend_pairs([
-            ("response_type", "code"),
-            ("client_id", "legacy-custom"),
-            ("redirect_uri", "x:/cb"),
-            ("code_challenge", &challenge(VERIFIER)),
-            ("code_challenge_method", "S256"),
-        ])
-        .finish();
-    let resp = hub.send(get(&format!("/oauth/authorize?{legacy_q}"), Some(&cookie), None)).await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert!(resp.headers().get(header::LOCATION).is_none());
+    for (legacy_client, legacy_uri) in [("legacy-custom", "x:/cb"), ("legacy-repaired", "https:/callback")] {
+        let legacy_q = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([
+                ("response_type", "code"),
+                ("client_id", legacy_client),
+                ("redirect_uri", legacy_uri),
+                ("code_challenge", &challenge(VERIFIER)),
+                ("code_challenge_method", "S256"),
+            ])
+            .finish();
+        let resp = hub.send(get(&format!("/oauth/authorize?{legacy_q}"), Some(&cookie), None)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{legacy_client}: {legacy_uri}");
+        assert!(resp.headers().get(header::LOCATION).is_none(), "{legacy_client}: {legacy_uri}");
+    }
 
     // F3: unauthenticated `/oauth/authorize` with bad response_type, missing PKCE, or bad resource
     // MUST return 400 with NO Location header (never an open redirect to the registered URL).

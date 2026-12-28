@@ -239,8 +239,11 @@ Rules the server enforces:
 - **Exact redirect URIs (https and loopback http only).** Both dynamic
   registration and CIMD documents allow only `https` URIs with a non-empty host
   or loopback `http` (`localhost`, `127.0.0.0/8`, `::1`, any port for native
-  apps); custom schemes and fragments are refused. An unregistered, disallowed,
-  or hostless redirect URI gets an error page, never a redirect.
+  apps). Custom schemes, fragments, embedded userinfo (`user@host`),
+  backslashes, whitespace/control characters, and malformed authority
+  separators (`https:/...`, `https:...`, `https:///...`, `http:/...`) are
+  refused. An unregistered, disallowed, malformed, or hostless redirect URI
+  gets an error page, never a redirect.
 - **`iss` on every authorization response** (RFC 9207), success or error.
   Request errors are redirected back to the client only after the caller is
   signed in as a hub owner; unauthenticated request errors render a `400` page
