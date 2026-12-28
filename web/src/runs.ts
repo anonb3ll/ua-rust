@@ -171,17 +171,21 @@ export function redactValue(value: unknown): unknown {
 }
 
 /**
- * Format every top-level key of a run except `"links"`, sorted alphabetically,
- * with recursive secret-key redaction and `<pre>` formatting for multiline or
- * object/array JSON values.
+ * Format every top-level key of a record except `excludeKeys` (default `["links"]`),
+ * sorted alphabetically, with recursive secret-key redaction and `<pre>` formatting
+ * for multiline or object/array JSON values.
  */
-export function formatDetailFields(run: Record<string, unknown>): DetailField[] {
-  const keys = Object.keys(run)
-    .filter((k) => k !== "links")
+export function formatDetailFields(
+  record: Record<string, unknown>,
+  excludeKeys: readonly string[] = ["links"],
+): DetailField[] {
+  const excluded = new Set(excludeKeys);
+  const keys = Object.keys(record)
+    .filter((k) => !excluded.has(k))
     .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
   return keys.map((key) => {
-    const raw = run[key];
+    const raw = record[key];
     if (isSecretKey(key)) {
       return { key, value: "[redacted]", pre: false };
     }

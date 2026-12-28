@@ -65,6 +65,21 @@ beforeEach(() => {
       if (tool === "run_list") return Response.json({ runs: [], count: 0, truncated: false, next_cursor: null });
       if (tool === "run_get") return Response.json({ message: "unknown run" }, { status: 404 });
       if (tool === "routine_list") return Response.json({ routines: [] });
+      if (tool === "plan_list") return Response.json({ plans: [] });
+      if (tool === "delegate_list") return Response.json({ delegations: [] });
+      if (tool === "agent_list") return Response.json({ agents: [] });
+      if (tool === "session_list") return Response.json({ sessions: [] });
+      if (tool === "message_list") return Response.json({ messages: [], unread: 0 });
+      if (tool === "cost_rollup") {
+        return Response.json({
+          org_id: "default",
+          scope: "org",
+          since: "2026-06-01T00:00:00Z",
+          until: "2026-07-01T00:00:00Z",
+          totals: { priced_microusd: 0, runs: 0, unknown_cost_runs: 0, incomplete_runs: 0 },
+          groups: [],
+        });
+      }
     }
     return Response.json({});
   });
@@ -86,16 +101,21 @@ function renderShell(initialPath: string) {
   return { client, router };
 }
 
-it("keeps nav parity by including Runs, Routines and Computations in the React navigation", async () => {
+it("keeps nav parity with React links for Plans, Agents, Messages, Runs, Routines, and Costs", async () => {
   renderShell("/ui/app/sign-ins");
   const nav = await screen.findByRole("navigation", { name: "Main" });
-  const computations = within(nav).getByRole("link", { name: "Computations" });
-  expect(computations.getAttribute("href")).toBe("/ui/computations");
   expect(within(nav).getByRole("link", { name: "Approvals" }).getAttribute("href")).toBe("/ui/app/approvals");
   expect(within(nav).getByRole("link", { name: "Work" }).getAttribute("href")).toBe("/ui/app/work");
   expect(within(nav).getByRole("link", { name: "OAuth sign-ins" }).getAttribute("href")).toBe("/ui/app/sign-ins");
+  expect(within(nav).getByRole("link", { name: "Plans" }).getAttribute("href")).toBe("/ui/app/plans");
+  expect(within(nav).getByRole("link", { name: "Agents" }).getAttribute("href")).toBe("/ui/app/agents");
+  expect(within(nav).getByRole("link", { name: "Messages" }).getAttribute("href")).toBe("/ui/app/messages");
   expect(within(nav).getByRole("link", { name: "Runs" }).getAttribute("href")).toBe("/ui/app/runs");
   expect(within(nav).getByRole("link", { name: "Routines" }).getAttribute("href")).toBe("/ui/app/routines");
+  expect(within(nav).getByRole("link", { name: "Costs" }).getAttribute("href")).toBe("/ui/app/costs");
+  expect(within(nav).getByRole("link", { name: "Memory" }).getAttribute("href")).toBe("/ui/memory");
+  expect(within(nav).getByRole("link", { name: "Knowledge" }).getAttribute("href")).toBe("/ui/kg");
+  expect(within(nav).getByRole("link", { name: "Computations" }).getAttribute("href")).toBe("/ui/computations");
   expect(within(nav).getByRole("link", { name: "Activity" }).getAttribute("href")).toBe("/ui/activity");
 });
 
@@ -209,6 +229,33 @@ it("subscribes to agent.task. SSE only on /work and not on /sign-ins or /approva
   renderShell("/ui/app/routines");
   await screen.findByRole("heading", { name: "Routines" });
   expect(FakeEventSource.instances).toHaveLength(0);
+
+  // /plans, /agents, /messages, and /costs open no SSE stream and normalize unknown enums.
+  cleanup();
+  FakeEventSource.instances = [];
+  const plansApp = renderShell("/ui/app/plans?status=bogus&delegations=nope");
+  await screen.findByRole("heading", { name: "Plans and delegations" });
+  expect(FakeEventSource.instances).toHaveLength(0);
+  expect(plansApp.router.state.matches.at(-1)?.search).toEqual({ status: "active", delegations: "all" });
+
+  cleanup();
+  FakeEventSource.instances = [];
+  renderShell("/ui/app/agents");
+  await screen.findByRole("heading", { name: "Agents and sessions" });
+  expect(FakeEventSource.instances).toHaveLength(0);
+
+  cleanup();
+  FakeEventSource.instances = [];
+  renderShell("/ui/app/messages?unread=1");
+  await screen.findByRole("heading", { name: "Messages" });
+  expect(FakeEventSource.instances).toHaveLength(0);
+
+  cleanup();
+  FakeEventSource.instances = [];
+  const costsApp = renderShell("/ui/app/costs?group_by=invalid");
+  await screen.findByRole("heading", { name: "Costs" });
+  expect(FakeEventSource.instances).toHaveLength(0);
+  expect(costsApp.router.state.matches.at(-1)?.search).toEqual({ group_by: "org" });
 });
 
 it("validates Work search params for example=welcome and created=1 while dropping invalid values", async () => {

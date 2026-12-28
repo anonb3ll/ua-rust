@@ -9,11 +9,26 @@ import {
   type RouterHistory,
   useRouterState,
 } from "@tanstack/react-router";
+import { AgentsPage } from "./AgentsPage";
 import { ApiError, fetchSession, type Session } from "./api";
 import { ApprovalDetailPage } from "./ApprovalDetailPage";
 import { ApprovalsPage } from "./ApprovalsPage";
+import {
+  type MessagesSearch,
+  type PlansSearch,
+  parseMessagesSearch,
+  parsePlansSearch,
+  validateMessagesSearch,
+  validatePlansSearch,
+} from "./coord";
+import { type CostsSearch, parseCostsSearch, validateCostsSearch } from "./costs";
+import { CostsPage } from "./CostsPage";
+import { DelegationDetailPage } from "./DelegationDetailPage";
 import { type LiveState, useLive } from "./live";
+import { MessagesPage } from "./MessagesPage";
 import { OAuthPage } from "./OAuthPage";
+import { PlanDetailPage } from "./PlanDetailPage";
+import { PlansPage } from "./PlansPage";
 import { RoutinesPage } from "./RoutinesPage";
 import { RunDetailPage } from "./RunDetailPage";
 import { parseRunsSearch, type RunsSearch, validateRunsSearch } from "./runs";
@@ -32,14 +47,7 @@ export const queryClient = new QueryClient({
 });
 
 /** Pages still served by the classic interface. */
-const CLASSIC_TOP = [
-  ["Plans", "/ui/plans"],
-  ["Agents", "/ui/agents"],
-  ["Messages", "/ui/messages"],
-] as const;
-
-const CLASSIC_BOTTOM = [
-  ["Costs", "/ui/costs"],
+const CLASSIC = [
   ["Memory", "/ui/memory"],
   ["Knowledge", "/ui/kg"],
   ["Computations", "/ui/computations"],
@@ -93,13 +101,21 @@ function Shell() {
               OAuth sign-ins
             </Link>
           </li>
-          {CLASSIC_TOP.map(([label, href]) => (
-            <li key={href}>
-              <a href={href} className="nav-item">
-                {label}
-              </a>
-            </li>
-          ))}
+          <li>
+            <Link to="/plans" className="nav-item" activeProps={{ className: "nav-item-active" }}>
+              Plans
+            </Link>
+          </li>
+          <li>
+            <Link to="/agents" className="nav-item" activeProps={{ className: "nav-item-active" }}>
+              Agents
+            </Link>
+          </li>
+          <li>
+            <Link to="/messages" className="nav-item" activeProps={{ className: "nav-item-active" }}>
+              Messages
+            </Link>
+          </li>
           <li>
             <Link to="/runs" className="nav-item" activeProps={{ className: "nav-item-active" }}>
               Runs
@@ -110,7 +126,12 @@ function Shell() {
               Routines
             </Link>
           </li>
-          {CLASSIC_BOTTOM.map(([label, href]) => (
+          <li>
+            <Link to="/costs" className="nav-item" activeProps={{ className: "nav-item-active" }}>
+              Costs
+            </Link>
+          </li>
+          {CLASSIC.map(([label, href]) => (
             <li key={href}>
               <a href={href} className="nav-item">
                 {label}
@@ -260,15 +281,99 @@ export const routinesRoute = createRoute({
   component: RoutinesPage,
 });
 
+export const plansRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/plans",
+  validateSearch: (raw: Record<string, unknown>): PlansSearch => validatePlansSearch(raw),
+  component: function Plans() {
+    const navigate = plansRoute.useNavigate();
+    const search = parsePlansSearch(plansRoute.useSearch() as Record<string, unknown>);
+    return (
+      <PlansPage
+        search={search}
+        onSearch={(next) =>
+          void navigate({ search: parsePlansSearch(next as unknown as Record<string, unknown>) })
+        }
+      />
+    );
+  },
+});
+
+export const planDetailRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/plans/$id",
+  component: function PlanDetail() {
+    const { id } = planDetailRoute.useParams();
+    return <PlanDetailPage key={id} id={id} />;
+  },
+});
+
+export const delegationDetailRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/delegations/$id",
+  component: function DelegationDetail() {
+    const { id } = delegationDetailRoute.useParams();
+    return <DelegationDetailPage key={id} id={id} />;
+  },
+});
+
+export const agentsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/agents",
+  component: AgentsPage,
+});
+
+export const messagesRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/messages",
+  validateSearch: (raw: Record<string, unknown>): MessagesSearch => validateMessagesSearch(raw),
+  component: function Messages() {
+    const navigate = messagesRoute.useNavigate();
+    const search = parseMessagesSearch(messagesRoute.useSearch() as Record<string, unknown>);
+    return (
+      <MessagesPage
+        search={search}
+        onSearch={(next) =>
+          void navigate({ search: parseMessagesSearch(next as unknown as Record<string, unknown>) })
+        }
+      />
+    );
+  },
+});
+
+export const costsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/costs",
+  validateSearch: (raw: Record<string, unknown>): CostsSearch => validateCostsSearch(raw),
+  component: function Costs() {
+    const navigate = costsRoute.useNavigate();
+    const search = parseCostsSearch(costsRoute.useSearch() as Record<string, unknown>);
+    return (
+      <CostsPage
+        search={search}
+        onSearch={(next) =>
+          void navigate({ search: parseCostsSearch(next as unknown as Record<string, unknown>) })
+        }
+      />
+    );
+  },
+});
+
 export const routeTree = rootRoute.addChildren([
   indexRoute,
   approvalsRoute,
   approvalDetailRoute,
   workRoute,
   oauthRoute,
+  plansRoute,
+  planDetailRoute,
+  delegationDetailRoute,
+  agentsRoute,
+  messagesRoute,
   runsRoute,
   runDetailRoute,
   routinesRoute,
+  costsRoute,
 ]);
 
 export function createAppRouter(history?: RouterHistory) {

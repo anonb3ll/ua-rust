@@ -136,6 +136,22 @@ UI prints JSON.
   updates (`agent.task.`).
 - **OAuth sign-ins** (`/ui/app/sign-ins`): active OAuth sessions and
   single-grant revocation.
+- **Plans and Delegations** (`/ui/app/plans`, `/ui/app/plans/{id}`,
+  `/ui/app/delegations/{id}`): read-only plans and delegations from
+  `plan_list`, `delegate_list`, `plan_get`, and `delegation_manage` with
+  URL-synced status filters, independent panel refusal alerts, distinct 403 vs
+  404 error states, client-side positive-integer validation for delegation ids,
+  and recursive secret-key redaction in delegation details (classic
+  `/ui/plans`, `/ui/plans/{id}`, and `/ui/delegations/{id}` remain available
+  as fallback).
+- **Agents** (`/ui/app/agents`): read-only agent roster and open sessions from
+  `agent_list` and `session_list` with independent panel refusal alerts,
+  liveness and live-session chips, and task links (classic `/ui/agents` remains
+  available as fallback).
+- **Messages** (`/ui/app/messages`): read-only mailbox view from `message_list`
+  with URL-synced recipient and unread filters, newest-first ordering,
+  expandable HTML-escaped bodies, trust levels, and task links (classic
+  `/ui/messages` remains available as fallback).
 - **Runs** (`/ui/app/runs`, detail at `/ui/app/runs/{id}`): read-only run
   receipts from `run_list` and `run_get` with URL-synced agent, kind, and
   client-side status filters (newest 200 runs), abandoned indicators, task /
@@ -146,10 +162,15 @@ UI prints JSON.
   showing active and paused routines with their newest five fire receipts and
   links to created tasks and workflow runs (classic `/ui/routines` remains
   available as fallback).
+- **Costs** (`/ui/app/costs`): read-only spend rollups from `cost_rollup` with
+  URL-synced `group_by`, `since`, and `until` filters, exact micro-USD
+  formatting, unknown-cost and incomplete-run indicators, and a direct
+  `/api/costs` JSON link (classic `/ui/costs` remains available as fallback).
 
 Every other page is still in the classic pages above (classic `/ui/work`,
-`/ui/tasks/{id}`, `/ui/runs`, `/ui/runs/{id}`, and `/ui/routines` also remain
-available).
+`/ui/tasks/{id}`, `/ui/plans`, `/ui/plans/{id}`, `/ui/delegations/{id}`,
+`/ui/agents`, `/ui/messages`, `/ui/runs`, `/ui/runs/{id}`, `/ui/routines`, and
+`/ui/costs` also remain available).
 
 The source is in [`web/`](../web): React, Vite, Tailwind, and TanStack Router,
 Query and Table. The build is committed in `crates/ua-server/static/app`, so
