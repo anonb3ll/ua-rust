@@ -266,3 +266,5 @@ mcp_handles.v1
 organization.v1.tools.mcp_handles
 identity.v2.nodes.rebuild
 sessions.v3.doing
+questions.v1
+organization.v1.questions

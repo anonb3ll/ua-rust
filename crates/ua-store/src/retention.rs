@@ -1,5 +1,5 @@
-//! Storage retention sweeps for `message_index`, `tool_calls`, and ended
-//! `agent_sessions` (task #3074).
+//! Storage retention sweeps for `message_index`, closed `agent_questions`,
+//! `tool_calls`, and ended `agent_sessions` (task #3074).
 //!
 //! Retention is opt-in (off by default) and evaluated per organization so
 //! hosted tenants can pick independent windows (e.g. 30/90/365 days or
@@ -14,6 +14,7 @@ use crate::WriteTx;
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RetentionSummary {
     pub messages: usize,
+    pub questions: usize,
     pub tool_calls: usize,
     pub sessions: usize,
 }
@@ -35,8 +36,9 @@ fn cutoff_iso(now: jiff::Timestamp, days: u32) -> String {
 
 /// Delete expired rows from `message_index`, `tool_calls`, and ended
 /// `agent_sessions` according to each organization's effective retention
-/// policy. Live sessions (`starting`, `running`, `waiting`) and `event_log`
-/// are never deleted.
+/// policy. Closed `agent_questions` follow the message window, because their
+/// answers are mailed. Open questions, live sessions (`starting`, `running`,
+/// `waiting`) and `event_log` are never deleted.
 pub fn prune_retained(
     tx: &mut WriteTx<'_>,
     now: jiff::Timestamp,
@@ -54,6 +56,7 @@ pub fn prune_retained(
     };
 
     let has_messages = table_exists(tx, "message_index")?;
+    let has_questions = table_exists(tx, "agent_questions")?;
     let has_tool_calls = table_exists(tx, "tool_calls")?;
     let has_sessions = table_exists(tx, "agent_sessions")?;
 
@@ -65,6 +68,9 @@ pub fn prune_retained(
                 "DELETE FROM message_index WHERE org_id = ?1 AND created_at < ?2",
                 params![org, cutoff],
             )?;
+        }
+        if has_questions && let Some(days) = retention.messages_days_for(org) {
+            summary.questions += crate::questions::prune_closed(tx, org, &cutoff_iso(now, days))?;
         }
         if has_tool_calls && let Some(days) = retention.tool_calls_days_for(org) {
             let cutoff = cutoff_iso(now, days);
