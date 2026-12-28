@@ -1284,3 +1284,45 @@ fn row_12_two_org_backup_and_restore_preserves_both_orgs_and_verifies_ledger() {
     let doc_rep = parse_stdout_json(&doc);
     assert_eq!(doc_rep["ok"], true, "{doc_rep}");
 }
+
+#[test]
+fn write_atomic_file_accepts_bare_filename_in_current_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let work = root.path().join("cwd");
+    fs::create_dir_all(&work).unwrap();
+
+    // `ua evidence key-generate --out <bare-file>` writes through `write_atomic_file`
+    // strictly offline; passing a bare filename must resolve its parent to `.`.
+    let out = ua_cmd(&home)
+        .current_dir(&work)
+        .args(["evidence", "key-generate", "--out", "operator.key"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "bare --out filename failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let key_path = work.join("operator.key");
+    assert!(key_path.is_file(), "expected {} to exist", key_path.display());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&key_path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    // Without overwrite, a second run on the same bare filename must still refuse.
+    let second = ua_cmd(&home)
+        .current_dir(&work)
+        .args(["evidence", "key-generate", "--out", "operator.key"])
+        .output()
+        .unwrap();
+    assert!(!second.status.success(), "second write to existing bare file should refuse");
+    assert!(
+        String::from_utf8_lossy(&second.stderr).contains("already exists"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+}

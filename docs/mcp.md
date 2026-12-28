@@ -404,7 +404,10 @@ handle (no `X-UA-Context-Handle` response header, no new handle minted) and
 adds a `context_handle_note` to the tool result noting that an active handle
 already exists for the caller. Only SHA-256 digests (`hdl:<64-hex>`) are
 persisted in SQLite (`mcp_context_handles`, `session_profiles`,
-`approval_passes`), never raw handles. Presenting an invalid, tampered,
+`approval_passes`), never raw handles; the HMAC signing key in
+`mcp_handle_keys` is stored in the hub database (counted in the restore
+credential inventory, same class as `ui_keys`), so the database file must stay
+operator-only at rest. Presenting an invalid, tampered,
 expired, revoked, or foreign `X-UA-Context-Handle` — or sending
 `X-UA-Context-Handle` while the flag is disabled, or `X-UA-Session` on a
 `2026-07-28` request — fails closed with HTTP `400` (`-32602`) rather than

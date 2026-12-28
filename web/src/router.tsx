@@ -14,6 +14,10 @@ import { ApprovalDetailPage } from "./ApprovalDetailPage";
 import { ApprovalsPage } from "./ApprovalsPage";
 import { type LiveState, useLive } from "./live";
 import { OAuthPage } from "./OAuthPage";
+import { RoutinesPage } from "./RoutinesPage";
+import { RunDetailPage } from "./RunDetailPage";
+import { parseRunsSearch, type RunsSearch, validateRunsSearch } from "./runs";
+import { RunsPage } from "./RunsPage";
 import { parseWorkSearch, type WorkSearch } from "./tasks";
 import { WorkPage } from "./WorkPage";
 
@@ -28,12 +32,13 @@ export const queryClient = new QueryClient({
 });
 
 /** Pages still served by the classic interface. */
-const CLASSIC = [
+const CLASSIC_TOP = [
   ["Plans", "/ui/plans"],
   ["Agents", "/ui/agents"],
   ["Messages", "/ui/messages"],
-  ["Runs", "/ui/runs"],
-  ["Routines", "/ui/routines"],
+] as const;
+
+const CLASSIC_BOTTOM = [
   ["Costs", "/ui/costs"],
   ["Memory", "/ui/memory"],
   ["Knowledge", "/ui/kg"],
@@ -88,7 +93,24 @@ function Shell() {
               OAuth sign-ins
             </Link>
           </li>
-          {CLASSIC.map(([label, href]) => (
+          {CLASSIC_TOP.map(([label, href]) => (
+            <li key={href}>
+              <a href={href} className="nav-item">
+                {label}
+              </a>
+            </li>
+          ))}
+          <li>
+            <Link to="/runs" className="nav-item" activeProps={{ className: "nav-item-active" }}>
+              Runs
+            </Link>
+          </li>
+          <li>
+            <Link to="/routines" className="nav-item" activeProps={{ className: "nav-item-active" }}>
+              Routines
+            </Link>
+          </li>
+          {CLASSIC_BOTTOM.map(([label, href]) => (
             <li key={href}>
               <a href={href} className="nav-item">
                 {label}
@@ -207,12 +229,46 @@ export const oauthRoute = createRoute({
   component: OAuthPage,
 });
 
+export const runsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/runs",
+  validateSearch: (raw: Record<string, unknown>): RunsSearch => validateRunsSearch(raw),
+  component: function Runs() {
+    const navigate = runsRoute.useNavigate();
+    const search = parseRunsSearch(runsRoute.useSearch() as Record<string, unknown>);
+    return (
+      <RunsPage
+        search={search}
+        onSearch={(next) => void navigate({ search: parseRunsSearch(next as Record<string, unknown>) })}
+      />
+    );
+  },
+});
+
+export const runDetailRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/runs/$id",
+  component: function RunDetail() {
+    const { id } = runDetailRoute.useParams();
+    return <RunDetailPage key={id} id={id} />;
+  },
+});
+
+export const routinesRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/routines",
+  component: RoutinesPage,
+});
+
 export const routeTree = rootRoute.addChildren([
   indexRoute,
   approvalsRoute,
   approvalDetailRoute,
   workRoute,
   oauthRoute,
+  runsRoute,
+  runDetailRoute,
+  routinesRoute,
 ]);
 
 export function createAppRouter(history?: RouterHistory) {

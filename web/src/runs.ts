@@ -1,0 +1,228 @@
+/** Run receipts queries, URL filter validation, and secret-key redaction through `run_list` / `run_get`. */
+import { queryOptions } from "@tanstack/react-query";
+import { callTool } from "./api";
+
+/** Matches `RUN_PAGE` in `crates/ua-server/src/ui/runs.rs`. */
+export const RUN_PAGE_SIZE = 200;
+
+/** Matches `MAX_RUN_ID` in `crates/ua-server/src/ui/runs.rs`. */
+export const MAX_RUN_ID = 128;
+
+/** Matches `RUN_KINDS` in `crates/ua-server/src/ui/runs.rs`; empty means every kind. */
+export const RUN_KINDS = ["", "dispatch", "session", "workflow", "node"] as const;
+export type RunKindFilter = (typeof RUN_KINDS)[number];
+export type RunKind = Exclude<RunKindFilter, "">;
+
+/** Matches `SECRET_HINTS` in `crates/ua-server/src/ui/mod.rs`. */
+export const SECRET_HINTS = [
+  "token",
+  "secret",
+  "password",
+  "passwd",
+  "api_key",
+  "apikey",
+  "authorization",
+  "cookie",
+] as const;
+
+export interface RunLinkRef {
+  kind?: string;
+  id?: string;
+  uri?: string;
+}
+
+export interface RunLinks {
+  self?: RunLinkRef | null;
+  task?: RunLinkRef | null;
+  delegation?: RunLinkRef | null;
+  dispatch_run?: RunLinkRef | null;
+  evidence?: unknown[];
+}
+
+export interface RunRow {
+  run_id: string;
+  kind: string;
+  task_id?: number | string | null;
+  agent?: string | null;
+  status?: string | null;
+  outcome?: string | null;
+  started_at?: string | null;
+  ended_at?: string | null;
+  lease_expires_at?: string | null;
+  abandoned?: boolean | number | null;
+  abandon_reason?: string | null;
+  delegation_id?: number | string | null;
+  links?: RunLinks | null;
+  [key: string]: unknown;
+}
+
+export interface RunListResponse {
+  runs: RunRow[];
+  count?: number;
+  truncated?: boolean | number;
+  next_cursor?: string | null;
+  limit?: number;
+  kinds?: string[];
+}
+
+export interface RunGetResponse {
+  run: RunRow;
+}
+
+export interface RunsSearch {
+  agent?: string;
+  kind?: RunKind;
+  status?: string;
+}
+
+export interface DetailField {
+  key: string;
+  value: string;
+  pre: boolean;
+}
+
+const VALID_KINDS: readonly RunKind[] = ["dispatch", "session", "workflow", "node"];
+
+function cleanText(v: unknown): string | undefined {
+  if (typeof v !== "string" && typeof v !== "number") return undefined;
+  const trimmed = String(v).trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/** Parse and sanitize Runs URL search parameters; unknown `kind` is dropped silently. */
+export function parseRunsSearch(raw: Record<string, unknown>): RunsSearch {
+  const agent = cleanText(raw.agent);
+  const rawKind = cleanText(raw.kind);
+  const kind = VALID_KINDS.find((k) => k === rawKind);
+  const status = cleanText(raw.status);
+  const out: RunsSearch = {};
+  if (agent) out.agent = agent;
+  if (kind) out.kind = kind;
+  if (status) out.status = status;
+  return out;
+}
+
+/**
+ * TanStack Router `validateSearch` adapter: returns explicit `undefined` keys so
+ * invalid raw search params (like an unknown `kind`) are cleared from match state.
+ */
+export function validateRunsSearch(raw: Record<string, unknown>): RunsSearch {
+  const parsed = parseRunsSearch(raw);
+  return {
+    agent: parsed.agent,
+    kind: parsed.kind,
+    status: parsed.status,
+  };
+}
+
+/** Guard matching `ui/runs.rs`: empty or >128-char ids are rejected without calling `run_get`. */
+export function isValidRunId(id: string): boolean {
+  const trimmed = id.trim();
+  return trimmed.length > 0 && trimmed.length <= MAX_RUN_ID;
+}
+
+/** Matches `truthy` in `crates/ua-server/src/ui/runs.rs` (handles booleans and SQLite 0/1 ints). */
+export function isTruthy(v: unknown): boolean {
+  if (typeof v === "boolean") return v;
+  if (typeof v === "number") return v !== 0;
+  return false;
+}
+
+/** Render a scalar JSON field as text, or empty string when absent. */
+export function asText(v: unknown): string {
+  if (typeof v === "string") return v;
+  if (typeof v === "number") return String(v);
+  return "";
+}
+
+/** Parse a positive integer task id from a JSON number or numeric string. */
+export function parseTaskId(v: unknown): number | null {
+  if (typeof v === "number") {
+    return Number.isSafeInteger(v) && v > 0 ? v : null;
+  }
+  if (typeof v === "string") {
+    const trimmed = v.trim();
+    if (!/^[1-9]\d*$/.test(trimmed)) return null;
+    const n = Number(trimmed);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
+/** ASCII case-insensitive substring check matching `ui/mod.rs:333-348`. */
+export function isSecretKey(key: string): boolean {
+  const lower = key.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  return SECRET_HINTS.some((hint) => lower.includes(hint));
+}
+
+/** Replace values under secret-shaped keys with `"[redacted]"` at any depth. */
+export function redactValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(redactValue);
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = isSecretKey(k) ? "[redacted]" : redactValue(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Format every top-level key of a run except `"links"`, sorted alphabetically,
+ * with recursive secret-key redaction and `<pre>` formatting for multiline or
+ * object/array JSON values.
+ */
+export function formatDetailFields(run: Record<string, unknown>): DetailField[] {
+  const keys = Object.keys(run)
+    .filter((k) => k !== "links")
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  return keys.map((key) => {
+    const raw = run[key];
+    if (isSecretKey(key)) {
+      return { key, value: "[redacted]", pre: false };
+    }
+    if (raw === null || raw === undefined) {
+      return { key, value: "", pre: false };
+    }
+    if (typeof raw === "string") {
+      return { key, value: raw, pre: raw.includes("\n") };
+    }
+    if (typeof raw === "object") {
+      const redacted = redactValue(raw);
+      return { key, value: JSON.stringify(redacted, null, 2), pre: true };
+    }
+    return { key, value: String(raw), pre: false };
+  });
+}
+
+export function runListArgs(search: Pick<RunsSearch, "agent" | "kind">): Record<string, unknown> {
+  const args: Record<string, unknown> = { limit: RUN_PAGE_SIZE };
+  if (search.agent) args.agent = search.agent;
+  if (search.kind) args.kind = search.kind;
+  return args;
+}
+
+export const runKeys = {
+  all: ["runs"] as const,
+  list: (agent?: string, kind?: string) => ["runs", "list", agent ?? "", kind ?? ""] as const,
+  detail: (runId: string) => ["runs", "detail", runId] as const,
+};
+
+export function runListQuery(agent?: string, kind?: RunKind) {
+  return queryOptions({
+    queryKey: runKeys.list(agent, kind),
+    queryFn: ({ signal }) => callTool<RunListResponse>("run_list", runListArgs({ agent, kind }), signal),
+  });
+}
+
+export function runDetailQuery(runId: string) {
+  const trimmed = runId.trim();
+  return queryOptions({
+    queryKey: runKeys.detail(trimmed),
+    queryFn: ({ signal }) => callTool<RunGetResponse>("run_get", { run_id: trimmed }, signal),
+  });
+}
