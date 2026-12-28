@@ -314,8 +314,8 @@ Only tools explicitly marked `ToolDef::task_eligible(true)` (default `false`) ma
 - **Pinned convention**: OpenTelemetry GenAI Semantic Conventions for MCP (`open-telemetry/semantic-conventions-genai`, status: *Development*), pinned explicitly in code via:
   ```rust
   /// Pinned OpenTelemetry Semantic Conventions schema version for MCP + GenAI spans.
-  pub const OTEL_MCP_SEMCONV_VERSION: &str = "1.37.0";
-  pub const OTEL_SEMCONV_SCHEMA_URL: &str = "https://opentelemetry.io/schemas/1.37.0";
+  pub const OTEL_MCP_SEMCONV_VERSION: &str = "1.39.0";
+  pub const OTEL_SEMCONV_SCHEMA_URL: &str = "https://opentelemetry.io/schemas/1.39.0";
   ```
   (Recorded on the OTel `Resource` schema URL in `crates/ua-server/src/telemetry.rs:146-154` when `otel` is active, so downstream collectors know the exact convention revision.)
 - **Feature & runtime gating**: Strictly behind `--features otel` AND `[telemetry].enabled = true` (zero crates/overhead when off; unchanged `docs/telemetry.md` §1 guarantees).

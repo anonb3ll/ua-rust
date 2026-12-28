@@ -31,11 +31,11 @@ use url::Url;
 use crate::auth::AuthIdentity;
 
 /// Pinned OpenTelemetry Semantic Conventions version for MCP and GenAI spans.
-pub const OTEL_MCP_SEMCONV_VERSION: &str = "1.37.0";
+pub const OTEL_MCP_SEMCONV_VERSION: &str = "1.39.0";
 
 /// Pinned OpenTelemetry Semantic Conventions schema URL recorded on exported
 /// OpenTelemetry resources so downstream collectors know the exact revision.
-pub const OTEL_SEMCONV_SCHEMA_URL: &str = "https://opentelemetry.io/schemas/1.37.0";
+pub const OTEL_SEMCONV_SCHEMA_URL: &str = "https://opentelemetry.io/schemas/1.39.0";
 
 type ExportFilter = tracing_subscriber::filter::FilterFn<fn(&tracing::Metadata<'_>) -> bool>;
 
@@ -506,8 +506,8 @@ mod tests {
 
     #[test]
     fn semconv_constants_and_resource_schema_url_are_pinned() {
-        assert_eq!(OTEL_MCP_SEMCONV_VERSION, "1.37.0");
-        assert_eq!(OTEL_SEMCONV_SCHEMA_URL, "https://opentelemetry.io/schemas/1.37.0");
+        assert_eq!(OTEL_MCP_SEMCONV_VERSION, "1.39.0");
+        assert_eq!(OTEL_SEMCONV_SCHEMA_URL, "https://opentelemetry.io/schemas/1.39.0");
         let resource = Resource::builder_empty()
             .with_schema_url(
                 [

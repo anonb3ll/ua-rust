@@ -485,7 +485,7 @@ When compiled with `--features otel` and enabled via `[telemetry].enabled = true
 `target = "ua_server"` for `server/discover`, `tools/list`, `tools/call`,
 `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`,
 and `prompts/get` using the pinned OpenTelemetry GenAI MCP semantic conventions
-(`1.37.0`, resource schema URL `https://opentelemetry.io/schemas/1.37.0`):
+(`1.39.0`, resource schema URL `https://opentelemetry.io/schemas/1.39.0`):
 
 - **Trace context propagation (SEP-414 + `#3041`).** For authenticated callers
   only (`!anonymous_kind(id.kind)`), `/mcp` extracts W3C `traceparent` and

@@ -165,11 +165,11 @@ Semantic Conventions over OTLP/HTTP-protobuf.
 | `ua.approval.outcome` | `string` | `"pass"`, `"pending"`, or `"denied"` (from `GateOutcome` or handler-raised `UaError::ApprovalRequired`). Omitted when `ua.approval.gated == false`. |
 | `ua.approval.id` | `int` | Approval row id when an approval gate passed, parked (`pending`), or denied the call. Omitted when no approval row was involved. |
 
-### MCP server span attributes (`1.37.0`)
+### MCP server span attributes (`1.39.0`)
 
 `crates/ua-server/src/telemetry.rs` pins the OpenTelemetry Semantic Conventions
-revision via `OTEL_MCP_SEMCONV_VERSION = "1.37.0"` and attaches
-`OTEL_SEMCONV_SCHEMA_URL = "https://opentelemetry.io/schemas/1.37.0"` to the
+revision via `OTEL_MCP_SEMCONV_VERSION = "1.39.0"` and attaches
+`OTEL_SEMCONV_SCHEMA_URL = "https://opentelemetry.io/schemas/1.39.0"` to the
 exported `Resource`. Each instrumented `UaMcp` handler emits:
 
 | Attribute | Type | Source / redaction rule |
@@ -188,10 +188,14 @@ exported `Resource`. Each instrumented `UaMcp` handler emits:
 | `ua.mcp.mrtr_round` | `int` | Optional MRTR approval round number when `input_required` or `requestState` is active. |
 | `error.type` | `string` | Bounded `UaError::code()` or static JSON-RPC error code name (never raw error text). |
 
+Where OpenTelemetry Semantic Conventions `1.39.0` suggests `error.type = "tool_error"`,
+`ua-server` records its bounded `UaError::code()` (or static JSON-RPC error code
+name) so collectors keep fine-grained error classification without raw error text.
+
 ### Resource attributes
 
 The OpenTelemetry `Resource` attached to exported telemetry records schema URL
-`https://opentelemetry.io/schemas/1.37.0` (`OTEL_SEMCONV_SCHEMA_URL`) and
+`https://opentelemetry.io/schemas/1.39.0` (`OTEL_SEMCONV_SCHEMA_URL`) and
 contains only:
 
 | Resource attribute | Value |
