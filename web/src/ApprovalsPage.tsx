@@ -6,6 +6,7 @@ import {
   type ApprovalAttestation,
   type ApprovalDecision,
   type ApprovalDisplay,
+  type ApprovalEffect,
   type ApprovalListRow,
   approvalKeys,
   approvalsListQuery,
@@ -229,6 +230,88 @@ export function AttestationStrip({
         ) : null}
         .
       </span>
+    </p>
+  );
+}
+
+/** Beside a pending approval: what it would change now, and what the agent that asked says it is doing. */
+export function ApprovalContext({ display }: { display: ApprovalDisplay | null | undefined }) {
+  const effect = display?.effect;
+  const asks = display?.requester;
+  if (!effect && !asks) return null;
+  const sessions = asks?.sessions ?? [];
+  const live = asks?.live_sessions ?? sessions.length;
+  return (
+    <div className="my-2 grid gap-2 text-sm">
+      {effect && <Effect effect={effect} />}
+      {asks && (
+        <div>
+          <p className="m-0 text-muted">
+            {asks.error
+              ? "What the requester is doing could not be read."
+              : live === 0
+                ? "The requester has no live session, so what it is doing is not known."
+                : `What the requester says it is doing (its own words, not checked)${
+                    live > 1 ? `. It has ${live} live sessions; which one asked is not recorded` : ""
+                  }:`}
+          </p>
+          {sessions.length > 0 && (
+            <ul className="m-0 mt-1 list-disc pl-5">
+              {sessions.map((s) => (
+                <li key={s.session_id}>
+                  {s.doing ? (
+                    <bdi className="break-words">{s.doing}</bdi>
+                  ) : (
+                    <span className="text-muted">not said</span>
+                  )}
+                  {s.doing && s.doing_at && (
+                    <time className="text-muted" dateTime={s.doing_at} title={s.doing_at}>
+                      {" "}
+                      (said {timeAgo(s.doing_at)})
+                    </time>
+                  )}
+                  {typeof s.task_id === "number" && (
+                    <>
+                      {" · task "}
+                      <Link to="/work" search={{ task: s.task_id }}>
+                        #{s.task_id}
+                      </Link>
+                      {s.task_title && (
+                        <>
+                          {" "}
+                          <bdi className="break-words">{s.task_title}</bdi>
+                        </>
+                      )}
+                    </>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+          {live > sessions.length && sessions.length > 0 && (
+            <p className="m-0 mt-1 text-muted">Showing the {sessions.length} seen last.</p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Effect({ effect: e }: { effect: ApprovalEffect }) {
+  if (e.error) return <p className="m-0 text-warn">What this would change could not be read.</p>;
+  if (e.kind !== "task_delete") return null;
+  if (!e.found) return <p className="m-0 text-warn">Would delete task #{e.task_id}: not found.</p>;
+  const n = e.subtasks ?? 0;
+  return (
+    <p className="m-0">
+      Would delete task{" "}
+      <Link to="/work" search={{ task: Number(e.task_id) }}>
+        #{e.task_id}
+      </Link>{" "}
+      <strong>
+        <bdi className="break-words">{e.title}</bdi>
+      </strong>{" "}
+      ({e.status}){n > 0 ? ` and its ${n} ${n === 1 ? "subtask" : "subtasks"}` : ", which has no subtasks"}.
     </p>
   );
 }
@@ -631,6 +714,7 @@ function PendingCard({
       <p className="mt-1 text-sm text-muted">
         Client-asserted (unverified): <code>{formatCallerProvenance(a.caller_provenance)}</code>
       </p>
+      <ApprovalContext display={a.display} />
       <DiffBlock display={a.display} />
       <div className="mt-3 flex flex-wrap items-center gap-2">
         <label className="flex flex-1 items-center gap-2 text-sm text-muted">

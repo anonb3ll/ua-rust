@@ -199,7 +199,8 @@ const STREAM_CHANNELS_MAX: usize = 50;
 #[derive(Deserialize)]
 struct StreamQuery {
     channel_prefix: Option<String>,
-    /// Channel names separated by commas, unioned with `channel_prefix`.
+    /// Channel names separated by commas, unioned with `channel_prefix`. A
+    /// trailing `*` makes a name a prefix, as in `event_log_query`.
     channels: Option<String>,
     /// Resume after this seq when no `Last-Event-ID` header is sent.
     after_seq: Option<i64>,

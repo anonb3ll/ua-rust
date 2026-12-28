@@ -1071,8 +1071,9 @@ pub struct ApprovalRow {
     /// What the approver is shown beside the payload (in `approval_pending`
     /// for pending requests, and in [`get`]) for a tool that keeps more than
     /// its approval binds (the full diff of a
-    /// `harness_config_apply`). Never compared: the payload alone is the
-    /// binding.
+    /// `harness_config_apply`), what the call would change now (`effect`) and
+    /// what the requester says it is doing (`requester`). Never compared: the
+    /// payload alone is the binding.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display: Option<Value>,
     /// Client-asserted (unverified) caller provenance recorded when the
@@ -1081,8 +1082,24 @@ pub struct ApprovalRow {
     pub caller_provenance: Option<CallerProvenance>,
 }
 
-/// Display-only detail for a pending approval ([`ApprovalRow::display`]).
+/// Display-only detail for a pending approval ([`ApprovalRow::display`]): the
+/// tool's own, and for a reader that shows the row to a person (it passes
+/// `cfg`) what a pending call would change and who asks. A decision reads the
+/// row without `cfg`, so it never depends on that part.
 fn display(c: &rusqlite::Connection, cfg: Option<&Config>, row: &ApprovalRow) -> UaResult<Option<Value>> {
+    let shown = tool_display(c, cfg, row)?;
+    Ok(if cfg.is_some() && row.status == "pending" {
+        crate::families::approval_detail::add(c, row, shown)
+    } else {
+        shown
+    })
+}
+
+fn tool_display(
+    c: &rusqlite::Connection,
+    cfg: Option<&Config>,
+    row: &ApprovalRow,
+) -> UaResult<Option<Value>> {
     if row.tool == crate::families::harness_config::APPLY_TOOL {
         return crate::families::harness_config::approval_display(c, &row.org_id, row.id, &row.payload);
     }
