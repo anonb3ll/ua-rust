@@ -299,11 +299,14 @@ impl McpTaskBridge {
                 let org_owned = refreshed.org_id.clone();
                 let tid_owned = refreshed.task_id.clone();
                 let now_owned = now.to_string();
+                let has_worker = self.has_active_worker(&refreshed.task_id);
                 match self
                     .hub
                     .db()
                     .write_async(move |tx| {
-                        mcp_tasks::expire_single_active_task(tx, &org_owned, &tid_owned, &now_owned)
+                        mcp_tasks::expire_single_active_task(
+                            tx, &org_owned, &tid_owned, has_worker, &now_owned,
+                        )
                     })
                     .await
                 {
@@ -1020,19 +1023,30 @@ impl McpTaskBridge {
             other => {
                 // Any approval state that can no longer be used (`denied`,
                 // `revoked`, `expired`, `consumed`, missing row, etc.) settles
-                // the task as `failed` naming the state so it frees its slot.
-                fail_unusable_approval(
+                // the task as `failed` naming the state ONLY if inside the
+                // write transaction the task is still `input_required` on this
+                // same `approval_id` AND (for backed workflow runs) the run is
+                // still `pending-approval`. Otherwise (e.g. direct
+                // `workflow_run(resume=true)` or a concurrent `tasks/update`
+                // already consumed the approval and moved the run on),
+                // acknowledge cleanly without failing the executing task.
+                let failed = fail_unusable_approval(
                     &self.hub,
                     &identity.org_id,
                     &row.task_id,
                     Some(approval_id),
                     row.backing_id.as_deref(),
+                    true,
                     other,
                     &now,
                 )
                 .await
                 .map_err(|e| ErrorData::internal_error(format!("task update failed: {e}"), None))?;
-                tracing::Span::current().record("ua.mcp.task_status", McpTaskStatus::Failed.as_str());
+                if failed {
+                    tracing::Span::current().record("ua.mcp.task_status", McpTaskStatus::Failed.as_str());
+                } else if let Ok(current) = self.reload_row(&identity.org_id, &row.task_id).await {
+                    tracing::Span::current().record("ua.mcp.task_status", current.status.as_str());
+                }
                 Ok(())
             }
         }
@@ -1335,7 +1349,7 @@ impl McpTaskBridge {
                     .await
                     .map_err(|e| ErrorData::internal_error(format!("workflow lookup failed: {e}"), None))?;
                 let has_worker = self.has_active_worker(&row.task_id);
-                Ok(snap.is_some_and(|s| s.is_live(has_worker, now)))
+                Ok(snap.is_some_and(|s| s.is_live(has_worker, row.ttl_ms, now)))
             }
         }
     }
@@ -1379,16 +1393,19 @@ impl McpTaskBridge {
         // Never expire a durable task while its backing run is genuinely live
         // (`dispatch_runs`: `claimed|launched|running`; `workflow_runs`:
         // `running` with active worker or live lease, or `pending-approval`
-        // while the approval row is still `pending`).
+        // while `pending` or within the `approved` resume TTL window).
+        // `expire_single_active_task` also re-checks backing liveness inside
+        // the write transaction so a concurrent resume is never failed.
         if row.status.is_active() && !backing_is_live && mcp_tasks::is_expired(&row.expires_at, now) {
             let org_owned = row.org_id.clone();
             let tid_owned = row.task_id.clone();
             let now_owned = now.to_string();
+            let has_worker = self.has_active_worker(&row.task_id);
             let expired = self
                 .hub
                 .db()
                 .write_async(move |tx| {
-                    mcp_tasks::expire_single_active_task(tx, &org_owned, &tid_owned, &now_owned)
+                    mcp_tasks::expire_single_active_task(tx, &org_owned, &tid_owned, has_worker, &now_owned)
                 })
                 .await
                 .map_err(|e| ErrorData::internal_error(format!("task expiry update failed: {e}"), None))?;
@@ -1551,28 +1568,32 @@ impl McpTaskBridge {
                     return Ok((row, false));
                 };
                 let has_worker = self.has_active_worker(&row.task_id);
-                let is_live = snap.is_live(has_worker, now);
+                let is_live = snap.is_live(has_worker, row.ttl_ms, now);
 
                 // If a paused workflow's approval row can no longer be used
                 // (`denied`, `revoked`, `expired`, `consumed`, or missing),
-                // settle the MCP task immediately as `failed` so its slot is
-                // freed even if the client never calls `tasks/update`.
+                // settle the MCP task immediately as `failed` (guarded in the
+                // write transaction so a run that moved out of
+                // `pending-approval` or a task that already moved out of
+                // `input_required` is never failed).
                 if snap.status == "pending-approval"
                     && let Some(aid) = snap.pending_approval_id.or(row.approval_id)
                     && !matches!(snap.pending_approval_status.as_deref(), Some("pending" | "approved"))
                 {
-                    fail_unusable_approval(
+                    let failed = fail_unusable_approval(
                         &self.hub,
                         &row.org_id,
                         &row.task_id,
                         Some(aid),
                         Some(backing_id.as_str()),
+                        row.status == McpTaskStatus::InputRequired,
                         snap.pending_approval_status.as_deref(),
                         now,
                     )
                     .await
                     .map_err(|e| ErrorData::internal_error(format!("task sync failed: {e}"), None))?;
-                    return Ok((self.reload_row(&row.org_id, &row.task_id).await?, false));
+                    let reloaded = self.reload_row(&row.org_id, &row.task_id).await?;
+                    return Ok((reloaded, !failed && is_live));
                 }
 
                 let transition = classify_workflow_outcome(
@@ -1586,6 +1607,30 @@ impl McpTaskBridge {
                     None,
                 );
                 if matches!(transition, WorkflowTaskTransition::KeepWorking) {
+                    // If the backing workflow resumed directly (e.g. via
+                    // `workflow_run(run_id, resume=true)`) while `mcp_tasks`
+                    // still held `input_required`, move `mcp_tasks` back to
+                    // `working` so `tasks/get` and `tasks/update` reflect the
+                    // live run rather than a stale approval prompt.
+                    if row.status == McpTaskStatus::InputRequired {
+                        let org_owned = row.org_id.clone();
+                        let tid_owned = row.task_id.clone();
+                        let now_owned = now.to_string();
+                        self.hub
+                            .db()
+                            .write_async(move |tx| {
+                                mcp_tasks::cas_input_required_to_working(
+                                    tx,
+                                    &org_owned,
+                                    &tid_owned,
+                                    Some("workflow resumed"),
+                                    &now_owned,
+                                )
+                            })
+                            .await
+                            .map_err(|e| ErrorData::internal_error(format!("task sync failed: {e}"), None))?;
+                        return Ok((self.reload_row(&row.org_id, &row.task_id).await?, is_live));
+                    }
                     return Ok((row, is_live));
                 }
                 if let WorkflowTaskTransition::InputRequired { approval_id, .. } = &transition
@@ -1882,15 +1927,17 @@ async fn apply_workflow_transition(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fail_unusable_approval(
     hub: &Hub,
     org_id: &str,
     task_id: &str,
     approval_id: Option<i64>,
     run_id: Option<&str>,
+    require_input_required: bool,
     approval_status: Option<&str>,
     now: &str,
-) -> ua_core::UaResult<()> {
+) -> ua_core::UaResult<bool> {
     let (state_label, err_code, detail) = match approval_status {
         Some("denied") => ("denied", "approval_denied", "was denied"),
         Some("revoked") => ("revoked", "approval_revoked", "was revoked"),
@@ -1925,10 +1972,18 @@ async fn fail_unusable_approval(
     let now_owned = now.to_string();
     hub.db()
         .write_async(move |tx| {
-            mcp_tasks::transition_failed(tx, &org_owned, &tid_owned, &err_json, Some(&status_msg), &now_owned)
+            mcp_tasks::fail_if_approval_unusable(
+                tx,
+                &org_owned,
+                &tid_owned,
+                approval_id,
+                require_input_required,
+                &err_json,
+                Some(&status_msg),
+                &now_owned,
+            )
         })
-        .await?;
-    Ok(())
+        .await
 }
 
 fn backing_kind_for_tool(tool_name: &str) -> McpTaskBackingKind {

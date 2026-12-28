@@ -558,14 +558,19 @@ the `mcp_tasks` row is durably committed.
   backing state **before** expiry (the capacity pre-insert sweep skips tasks
   with a `backing_id` so backing-state logic stays in one place, retrying once
   after a backed reconciliation if capacity is hit): `dispatch_runs` stay live
-  while `claimed|launched|running`; `workflow_runs` stay live only while
-  `running` with an active worker or live lease (`workflows::lease_is_live`) or
-  `pending-approval` with an approval row still `pending`. A paused workflow
-  whose approval is `denied`, `revoked`, `expired`, `consumed`, or missing
-  settles immediately as `failed` (naming the state) and frees its capacity
-  slot; an abandoned lapsed-lease workflow or an `approved` workflow that is
-  never resumed expires at TTL with `run_id` in the error so the durable run
-  can still be resumed. Overdue `in_process` tasks (and durable tasks without
+  while `claimed|launched|running`; `workflow_runs` stay live while `running`
+  with an active worker or live lease (`workflows::lease_is_live`), while
+  `pending-approval` with an approval row still `pending`, or while
+  `pending-approval` with an `approved` row until the later of `expires_at`
+  and `approval_resolved_at + ttl_ms` (and winning `tasks/update` CAS resets
+  `expires_at = now + ttl_ms`). A paused workflow whose approval is `denied`,
+  `revoked`, `expired`, `consumed`, or missing settles as `failed` (naming
+  the state) only when checked inside the write transaction to still be
+  `pending-approval` on that approval, freeing its capacity slot without
+  failing a directly or concurrently resumed run; an abandoned lapsed-lease
+  workflow or an `approved` workflow left unresumed past its resume deadline
+  expires (re-checking liveness inside the write transaction) with `run_id` in
+  the error so the durable run can still be resumed. Overdue `in_process` tasks (and durable tasks without
   a live backing run) transition to `failed` (firing active in-process
   cancellation tokens immediately), and expired terminal rows past retention
   are pruned both on read and by the background reaper (which runs regardless

@@ -247,6 +247,7 @@ pub struct WorkflowRunSnapshot {
     pub lease_expires_at: Option<String>,
     pub pending_approval_id: Option<i64>,
     pub pending_approval_status: Option<String>,
+    pub pending_approval_decided_at: Option<String>,
 }
 
 impl WorkflowRunSnapshot {
@@ -256,11 +257,16 @@ impl WorkflowRunSnapshot {
     ///   Checking both ensures a single long step that outlasts the 10-minute
     ///   lease stays live while an abandoned post-restart row with a lapsed
     ///   lease and no worker expires at TTL.
-    /// - `pending-approval`: ONLY while this process has an active resume
-    ///   worker for the task OR the approval row in SQLite is still `pending`.
-    ///   Denied/revoked/expired/missing approvals settle as `failed`; approved
-    ///   approvals that are never resumed expire at TTL so the slot is freed.
-    pub fn is_live(&self, has_active_worker: bool, now: &str) -> bool {
+    /// - `pending-approval`:
+    ///   - while this process has an active resume worker for the task;
+    ///   - while the approval row in SQLite is still `pending`; OR
+    ///   - while the approval row is `approved` and `now < decided_at + task_ttl_ms`
+    ///     (combined with `is_expired(row.expires_at, now)`, an approved
+    ///     workflow stays live until the later of `row.expires_at` and
+    ///     `decided_at + task_ttl_ms`, so a late approval always gets a full
+    ///     TTL resume window, and if left unresumed past that deadline it
+    ///     expires with `run_id` in the error).
+    pub fn is_live(&self, has_active_worker: bool, task_ttl_ms: u64, now: &str) -> bool {
         match self.status.as_str() {
             "running" => {
                 has_active_worker
@@ -271,7 +277,17 @@ impl WorkflowRunSnapshot {
                     )
             }
             "pending-approval" => {
-                has_active_worker || self.pending_approval_status.as_deref() == Some("pending")
+                if has_active_worker {
+                    return true;
+                }
+                match self.pending_approval_status.as_deref() {
+                    Some("pending") => true,
+                    Some("approved") => self
+                        .pending_approval_decided_at
+                        .as_deref()
+                        .is_some_and(|decided| !is_expired(&add_ms_to_ts(decided, task_ttl_ms), now)),
+                    _ => false,
+                }
             }
             _ => false,
         }
@@ -577,8 +593,10 @@ pub fn set_backing(
 }
 
 /// Compare-and-set transition from `input_required` to `working` (e.g., when
-/// resuming a human-approved workflow step). Returns `Ok(true)` only when this
-/// call actually moved the row out of `input_required` (`rows_changed == 1`).
+/// resuming a human-approved workflow step), resetting `expires_at = now +
+/// ttl_ms` so the resumed task starts with a fresh deadline. Returns
+/// `Ok(true)` only when this call actually moved the row out of
+/// `input_required` (`rows_changed == 1`).
 pub fn cas_input_required_to_working(
     tx: &mut WriteTx<'_>,
     org_id: &str,
@@ -586,11 +604,19 @@ pub fn cas_input_required_to_working(
     status_message: Option<&str>,
     now: &str,
 ) -> UaResult<bool> {
+    let Some(row) = get_by_id(tx, org_id, task_id)? else {
+        return Ok(false);
+    };
+    if row.status != McpTaskStatus::InputRequired {
+        return Ok(false);
+    }
+    let fresh_expires_at = add_ms_to_ts(now, row.ttl_ms);
     let n = tx.execute(
         "UPDATE mcp_tasks \
-         SET status = 'working', approval_id = NULL, status_message = ?3, updated_at = ?4 \
+         SET status = 'working', approval_id = NULL, status_message = ?3, \
+             updated_at = ?4, expires_at = ?5 \
          WHERE org_id = ?1 AND task_id = ?2 AND status = 'input_required'",
-        params![org_id, task_id, status_message, now],
+        params![org_id, task_id, status_message, now, fresh_expires_at],
     )?;
     Ok(n == 1)
 }
@@ -680,6 +706,91 @@ pub fn transition_failed(
          WHERE org_id = ?1 AND task_id = ?2 AND status IN ('working', 'input_required')",
         params![org_id, task_id, bounded, status_message, now, retention_expires_at],
     )?;
+    Ok(n == 1)
+}
+
+/// Atomically transition an active task to `failed` because its linked
+/// approval row is unusable, guarded inside the same SQLite write transaction:
+/// - When `require_input_required` is `true` (e.g. from `tasks/update`), the
+///   `mcp_tasks` row MUST still be `status = 'input_required'` on that exact
+///   `expected_approval_id`, so a concurrent `tasks/update` that already won
+///   CAS to `working` is never overwritten.
+/// - When the task is backed by a `workflow_run` (`backing_id = Some(rid)`),
+///   the backing `workflow_runs` row MUST still be in `status =
+///   'pending-approval'`, so a direct `workflow_run(run_id, resume=true)` that
+///   already consumed the approval and moved the run to `running` or `done`
+///   is never failed.
+///
+/// Returns `Ok(true)` only when this transaction transitioned the row to
+/// `failed`.
+#[allow(clippy::too_many_arguments)]
+pub fn fail_if_approval_unusable(
+    tx: &mut WriteTx<'_>,
+    org_id: &str,
+    task_id: &str,
+    expected_approval_id: Option<i64>,
+    require_input_required: bool,
+    error_json: &str,
+    status_message: Option<&str>,
+    now: &str,
+) -> UaResult<bool> {
+    let Some(row) = get_by_id(tx, org_id, task_id)? else {
+        return Ok(false);
+    };
+    if require_input_required {
+        if row.status != McpTaskStatus::InputRequired {
+            return Ok(false);
+        }
+        if expected_approval_id.is_some() && row.approval_id != expected_approval_id {
+            return Ok(false);
+        }
+    } else if row.status.is_terminal() {
+        return Ok(false);
+    }
+
+    if row.backing_kind == McpTaskBackingKind::WorkflowRun
+        && let Some(ref rid) = row.backing_id
+    {
+        let wf_status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM workflow_runs WHERE org_id = ?1 AND run_id = ?2",
+                params![org_id, rid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if wf_status.as_deref() != Some("pending-approval") {
+            return Ok(false);
+        }
+    }
+
+    let bounded = bound_error_json(error_json);
+    let retention_expires_at = add_ms_to_ts(now, row.ttl_ms);
+    let n = if require_input_required {
+        tx.execute(
+            "UPDATE mcp_tasks \
+             SET status = 'failed', approval_id = NULL, result_json = NULL, error_json = ?3, \
+                 status_message = ?4, updated_at = ?5, expires_at = ?6 \
+             WHERE org_id = ?1 AND task_id = ?2 AND status = 'input_required' \
+               AND (?7 IS NULL OR approval_id = ?7)",
+            params![
+                org_id,
+                task_id,
+                bounded,
+                status_message,
+                now,
+                retention_expires_at,
+                expected_approval_id
+            ],
+        )?
+    } else {
+        tx.execute(
+            "UPDATE mcp_tasks \
+             SET status = 'failed', approval_id = NULL, result_json = NULL, error_json = ?3, \
+                 status_message = ?4, updated_at = ?5, expires_at = ?6 \
+             WHERE org_id = ?1 AND task_id = ?2 AND status IN ('working', 'input_required')",
+            params![org_id, task_id, bounded, status_message, now, retention_expires_at],
+        )?
+    };
     Ok(n == 1)
 }
 
@@ -869,6 +980,12 @@ pub fn delete_expired_terminal_task(
 /// `failed` (`EXPIRED_TASK_MESSAGE`) with a fresh post-terminal retention
 /// window (`now + ttl_ms`).
 ///
+/// Re-checks live backing run state (`dispatch_runs` / `workflow_runs`,
+/// including lease liveness and late approval resume windows) INSIDE the write
+/// transaction so a concurrent resume, late approval, or backing run
+/// completion between read reconciliation and this write can never be falsely
+/// marked as expired.
+///
 /// For backed `workflow_run` tasks, the error message and structured error
 /// data include `run_id` because the durable workflow run itself remains
 /// resumable even after the MCP task wrapper expires.
@@ -876,6 +993,7 @@ pub fn expire_single_active_task(
     tx: &mut WriteTx<'_>,
     org_id: &str,
     task_id: &str,
+    has_active_worker: bool,
     now: &str,
 ) -> UaResult<bool> {
     let Some(row) = get_by_id(tx, org_id, task_id)? else {
@@ -884,6 +1002,29 @@ pub fn expire_single_active_task(
     if row.status.is_terminal() || !is_expired(&row.expires_at, now) {
         return Ok(false);
     }
+
+    if let Some(ref rid) = row.backing_id {
+        match row.backing_kind {
+            McpTaskBackingKind::DispatchRun => {
+                if lookup_dispatch_run_state(tx, org_id, rid)?.is_some() {
+                    // Backing dispatch row exists (either live or already
+                    // terminal and awaiting reconciliation); never overwrite
+                    // it with TTL expiry.
+                    return Ok(false);
+                }
+            }
+            McpTaskBackingKind::WorkflowRun => {
+                if let Some(snap) = lookup_workflow_run_state(tx, org_id, rid)?
+                    && (snap.is_live(has_active_worker, row.ttl_ms, now)
+                        || !matches!(snap.status.as_str(), "running" | "pending-approval"))
+                {
+                    return Ok(false);
+                }
+            }
+            McpTaskBackingKind::InProcess => {}
+        }
+    }
+
     let (status_msg, err_json) = if row.backing_kind == McpTaskBackingKind::WorkflowRun
         && let Some(ref rid) = row.backing_id
     {
@@ -1032,6 +1173,7 @@ pub fn lookup_workflow_run_state(
                     lease_expires_at: r.get(4)?,
                     pending_approval_id: None,
                     pending_approval_status: None,
+                    pending_approval_decided_at: None,
                 })
             },
         )
@@ -1050,22 +1192,35 @@ pub fn lookup_workflow_run_state(
         )
         .optional()?
         .flatten();
-    snap.pending_approval_status = match snap.pending_approval_id {
-        Some(aid) => lookup_approval_status(conn, org_id, aid)?,
-        None => None,
-    };
+    if let Some(aid) = snap.pending_approval_id
+        && let Some((st, decided_at)) = lookup_approval_decision(conn, org_id, aid)?
+    {
+        snap.pending_approval_status = Some(st);
+        snap.pending_approval_decided_at = decided_at;
+    }
     Ok(Some(snap))
+}
+
+/// Read the live status and decision timestamp (`COALESCE(resolved_at,
+/// updated_at)`) of an approval row strictly inside `org_id`.
+pub fn lookup_approval_decision(
+    conn: &Connection,
+    org_id: &str,
+    approval_id: i64,
+) -> UaResult<Option<(String, Option<String>)>> {
+    Ok(conn
+        .query_row(
+            "SELECT status, COALESCE(resolved_at, updated_at) FROM approvals \
+             WHERE org_id = ?1 AND id = ?2",
+            params![org_id, approval_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
 }
 
 /// Read the live status of an approval row strictly inside `org_id`.
 pub fn lookup_approval_status(conn: &Connection, org_id: &str, approval_id: i64) -> UaResult<Option<String>> {
-    Ok(conn
-        .query_row(
-            "SELECT status FROM approvals WHERE org_id = ?1 AND id = ?2",
-            params![org_id, approval_id],
-            |r| r.get(0),
-        )
-        .optional()?)
+    Ok(lookup_approval_decision(conn, org_id, approval_id)?.map(|(s, _)| s))
 }
 
 /// Count all rows in `mcp_tasks`.
@@ -1603,5 +1758,389 @@ mod tests {
         let parsed_err: Value = serde_json::from_str(&bounded_err).unwrap();
         assert_eq!(parsed_err["code"], -32603);
         assert_eq!(parsed_err["data"]["error"], "payload_too_large");
+    }
+
+    #[test]
+    fn fail_if_approval_unusable_guards_running_workflow_and_input_required_cas() {
+        let db = test_db();
+        let owner = hex64(0x77);
+        let t0 = "2026-12-27T10:00:00+00:00";
+        let exp = add_ms_to_ts(t0, DEFAULT_DURABLE_TTL_MS);
+
+        db.write(|tx| {
+            tx.execute_batch(
+                "CREATE TABLE workflow_runs ( \
+                    run_id TEXT PRIMARY KEY, \
+                    org_id TEXT NOT NULL, \
+                    kind TEXT NOT NULL, \
+                    name TEXT NOT NULL, \
+                    definition_digest TEXT NOT NULL, \
+                    definition TEXT NOT NULL, \
+                    inputs TEXT NOT NULL DEFAULT '{}', \
+                    task_id INTEGER, \
+                    owner TEXT NOT NULL, \
+                    owner_id TEXT, \
+                    owner_profile TEXT NOT NULL, \
+                    status TEXT NOT NULL, \
+                    next_step INTEGER NOT NULL DEFAULT 0, \
+                    error TEXT, \
+                    lease_token TEXT, \
+                    lease_expires_at TEXT, \
+                    created_at TEXT NOT NULL, \
+                    updated_at TEXT NOT NULL, \
+                    completed_at TEXT \
+                );",
+            )?;
+            crate::workflows::create_run(
+                tx,
+                &crate::workflows::NewRun {
+                    org_id: DEFAULT_ORG,
+                    run_id: "wf-guard-1",
+                    kind: "workflow",
+                    name: "demo",
+                    definition_digest: "d1",
+                    definition: "{}",
+                    inputs_text: "{}",
+                    inputs_sha256: "i1",
+                    task_id: None,
+                    owner: "builder-1",
+                    owner_profile: "developer",
+                },
+            )?;
+            // Workflow is `running` (e.g., direct `workflow_run(resume=true)` consumed approval).
+            tx.execute("UPDATE workflow_runs SET status = 'running' WHERE run_id = 'wf-guard-1'", [])?;
+            insert_checked(
+                tx,
+                &NewMcpTask {
+                    task_id: "task-wf-guard",
+                    org_id: DEFAULT_ORG,
+                    owner_key: &owner,
+                    principal_digest: None,
+                    tool_name: "workflow_run",
+                    backing_kind: McpTaskBackingKind::WorkflowRun,
+                    backing_id: Some("wf-guard-1"),
+                    status_message: None,
+                    now: t0,
+                    ttl_ms: DEFAULT_DURABLE_TTL_MS,
+                    expires_at: &exp,
+                },
+                TaskCapacityLimits::default(),
+            )?;
+            transition_input_required(tx, DEFAULT_ORG, "task-wf-guard", 42, Some("awaiting"), t0)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let err_json = "{\"code\":-32000,\"message\":\"approval #42 was already consumed\"}";
+
+        // 1. Backing workflow is `running` (not `pending-approval`): MUST refuse to fail!
+        let failed_running = db
+            .write(|tx| {
+                fail_if_approval_unusable(
+                    tx,
+                    DEFAULT_ORG,
+                    "task-wf-guard",
+                    Some(42),
+                    true,
+                    err_json,
+                    Some("approval consumed"),
+                    t0,
+                )
+            })
+            .unwrap();
+        assert!(!failed_running, "must not fail a task whose workflow run is executing");
+        assert_eq!(
+            db.read(|c| get_by_id(c, DEFAULT_ORG, "task-wf-guard")).unwrap().unwrap().status,
+            McpTaskStatus::InputRequired
+        );
+
+        // 2. Workflow is `pending-approval`, but expected approval_id does NOT match: MUST refuse!
+        db.write(|tx| {
+            tx.execute(
+                "UPDATE workflow_runs SET status = 'pending-approval' WHERE run_id = 'wf-guard-1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let failed_wrong_aid = db
+            .write(|tx| {
+                fail_if_approval_unusable(
+                    tx,
+                    DEFAULT_ORG,
+                    "task-wf-guard",
+                    Some(99),
+                    true,
+                    err_json,
+                    Some("approval consumed"),
+                    t0,
+                )
+            })
+            .unwrap();
+        assert!(!failed_wrong_aid, "must not fail when approval_id no longer matches");
+
+        // 3. Task already transitioned to `working` (e.g. concurrent tasks/update won CAS): MUST refuse!
+        db.write(|tx| cas_input_required_to_working(tx, DEFAULT_ORG, "task-wf-guard", Some("resuming"), t0))
+            .unwrap();
+        let failed_working = db
+            .write(|tx| {
+                fail_if_approval_unusable(
+                    tx,
+                    DEFAULT_ORG,
+                    "task-wf-guard",
+                    Some(42),
+                    true,
+                    err_json,
+                    Some("approval consumed"),
+                    t0,
+                )
+            })
+            .unwrap();
+        assert!(!failed_working, "must not fail a task that already moved out of input_required");
+
+        // 4. Both `workflow_runs.status = 'pending-approval'` AND `mcp_tasks.status = 'input_required'`
+        //    on the same `approval_id`: transitions cleanly to `failed`.
+        db.write(|tx| transition_input_required(tx, DEFAULT_ORG, "task-wf-guard", 42, Some("awaiting"), t0))
+            .unwrap();
+        let failed_ok = db
+            .write(|tx| {
+                fail_if_approval_unusable(
+                    tx,
+                    DEFAULT_ORG,
+                    "task-wf-guard",
+                    Some(42),
+                    true,
+                    err_json,
+                    Some("approval consumed"),
+                    t0,
+                )
+            })
+            .unwrap();
+        assert!(failed_ok);
+        assert_eq!(
+            db.read(|c| get_by_id(c, DEFAULT_ORG, "task-wf-guard")).unwrap().unwrap().status,
+            McpTaskStatus::Failed
+        );
+    }
+
+    #[test]
+    fn expire_single_active_task_rechecks_live_lease_and_late_approval_in_write_tx() {
+        let db = test_db();
+        let owner = hex64(0x88);
+        let t0 = "2026-12-27T10:00:00+00:00";
+        let exp = add_ms_to_ts(t0, DEFAULT_DURABLE_TTL_MS); // 11:00
+
+        db.write(|tx| {
+            tx.execute_batch(
+                "CREATE TABLE workflow_runs ( \
+                    run_id TEXT PRIMARY KEY, \
+                    org_id TEXT NOT NULL, \
+                    kind TEXT NOT NULL, \
+                    name TEXT NOT NULL, \
+                    definition_digest TEXT NOT NULL, \
+                    definition TEXT NOT NULL, \
+                    inputs TEXT NOT NULL DEFAULT '{}', \
+                    task_id INTEGER, \
+                    owner TEXT NOT NULL, \
+                    owner_id TEXT, \
+                    owner_profile TEXT NOT NULL, \
+                    status TEXT NOT NULL, \
+                    next_step INTEGER NOT NULL DEFAULT 0, \
+                    error TEXT, \
+                    lease_token TEXT, \
+                    lease_expires_at TEXT, \
+                    created_at TEXT NOT NULL, \
+                    updated_at TEXT NOT NULL, \
+                    completed_at TEXT \
+                ); \
+                CREATE TABLE workflow_checkpoints ( \
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                    org_id TEXT NOT NULL, \
+                    run_id TEXT NOT NULL, \
+                    seq INTEGER NOT NULL, \
+                    status TEXT NOT NULL, \
+                    approval_id INTEGER \
+                ); \
+                CREATE TABLE approvals ( \
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                    org_id TEXT NOT NULL, \
+                    status TEXT NOT NULL, \
+                    updated_at TEXT NOT NULL, \
+                    resolved_at TEXT \
+                );",
+            )?;
+            // 1. Running workflow whose lease was just renewed (`11:40 > 11:30`).
+            crate::workflows::create_run(
+                tx,
+                &crate::workflows::NewRun {
+                    org_id: DEFAULT_ORG,
+                    run_id: "wf-renewed",
+                    kind: "workflow",
+                    name: "demo",
+                    definition_digest: "d1",
+                    definition: "{}",
+                    inputs_text: "{}",
+                    inputs_sha256: "i1",
+                    task_id: None,
+                    owner: "builder-1",
+                    owner_profile: "developer",
+                },
+            )?;
+            crate::workflows::acquire_lease(
+                tx,
+                DEFAULT_ORG,
+                "wf-renewed",
+                "lease-fresh",
+                "2026-12-27T11:40:00+00:00",
+            )?;
+            insert_checked(
+                tx,
+                &NewMcpTask {
+                    task_id: "task-renewed",
+                    org_id: DEFAULT_ORG,
+                    owner_key: &owner,
+                    principal_digest: None,
+                    tool_name: "workflow_run",
+                    backing_kind: McpTaskBackingKind::WorkflowRun,
+                    backing_id: Some("wf-renewed"),
+                    status_message: None,
+                    now: t0,
+                    ttl_ms: DEFAULT_DURABLE_TTL_MS,
+                    expires_at: &exp,
+                },
+                TaskCapacityLimits::default(),
+            )?;
+
+            // 2. Workflow that already finished (`done`) before the expiry write runs.
+            crate::workflows::create_run(
+                tx,
+                &crate::workflows::NewRun {
+                    org_id: DEFAULT_ORG,
+                    run_id: "wf-just-done",
+                    kind: "workflow",
+                    name: "demo",
+                    definition_digest: "d1",
+                    definition: "{}",
+                    inputs_text: "{}",
+                    inputs_sha256: "i1",
+                    task_id: None,
+                    owner: "builder-1",
+                    owner_profile: "developer",
+                },
+            )?;
+            tx.execute("UPDATE workflow_runs SET status = 'done' WHERE run_id = 'wf-just-done'", [])?;
+            insert_checked(
+                tx,
+                &NewMcpTask {
+                    task_id: "task-just-done",
+                    org_id: DEFAULT_ORG,
+                    owner_key: &owner,
+                    principal_digest: None,
+                    tool_name: "workflow_run",
+                    backing_kind: McpTaskBackingKind::WorkflowRun,
+                    backing_id: Some("wf-just-done"),
+                    status_message: None,
+                    now: t0,
+                    ttl_ms: DEFAULT_DURABLE_TTL_MS,
+                    expires_at: &exp,
+                },
+                TaskCapacityLimits::default(),
+            )?;
+
+            // 3. Workflow approved LATE at `11:05` (original task TTL elapsed at `11:00`).
+            tx.execute(
+                "INSERT INTO approvals (org_id, status, updated_at, resolved_at) \
+                 VALUES (?1, 'approved', '2026-12-27T11:05:00+00:00', '2026-12-27T11:05:00+00:00')",
+                [DEFAULT_ORG],
+            )?;
+            let aid = tx.last_insert_rowid();
+            crate::workflows::create_run(
+                tx,
+                &crate::workflows::NewRun {
+                    org_id: DEFAULT_ORG,
+                    run_id: "wf-late-approved",
+                    kind: "workflow",
+                    name: "demo",
+                    definition_digest: "d1",
+                    definition: "{}",
+                    inputs_text: "{}",
+                    inputs_sha256: "i1",
+                    task_id: None,
+                    owner: "builder-1",
+                    owner_profile: "developer",
+                },
+            )?;
+            tx.execute(
+                "UPDATE workflow_runs SET status = 'pending-approval' WHERE run_id = 'wf-late-approved'",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO workflow_checkpoints (org_id, run_id, seq, status, approval_id) \
+                 VALUES (?1, 'wf-late-approved', 1, 'pending-approval', ?2)",
+                params![DEFAULT_ORG, aid],
+            )?;
+            insert_checked(
+                tx,
+                &NewMcpTask {
+                    task_id: "task-late-approved",
+                    org_id: DEFAULT_ORG,
+                    owner_key: &owner,
+                    principal_digest: None,
+                    tool_name: "workflow_run",
+                    backing_kind: McpTaskBackingKind::WorkflowRun,
+                    backing_id: Some("wf-late-approved"),
+                    status_message: None,
+                    now: t0,
+                    ttl_ms: DEFAULT_DURABLE_TTL_MS,
+                    expires_at: &exp,
+                },
+                TaskCapacityLimits::default(),
+            )?;
+            transition_input_required(tx, DEFAULT_ORG, "task-late-approved", aid, Some("awaiting"), t0)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let t_1130 = "2026-12-27T11:30:00+00:00";
+
+        // Renewed lease MUST NOT expire in write tx.
+        assert!(
+            !db.write(|tx| expire_single_active_task(tx, DEFAULT_ORG, "task-renewed", false, t_1130))
+                .unwrap()
+        );
+        assert_eq!(
+            db.read(|c| get_by_id(c, DEFAULT_ORG, "task-renewed")).unwrap().unwrap().status,
+            McpTaskStatus::Working
+        );
+
+        // Finished run MUST NOT be overwritten as TTL-expired in write tx.
+        assert!(
+            !db.write(|tx| expire_single_active_task(tx, DEFAULT_ORG, "task-just-done", false, t_1130))
+                .unwrap()
+        );
+        assert_eq!(
+            db.read(|c| get_by_id(c, DEFAULT_ORG, "task-just-done")).unwrap().unwrap().status,
+            McpTaskStatus::Working
+        );
+
+        // Late approval at 11:05 with 1h TTL stays live until 12:05 (NOT expired at 11:30).
+        assert!(
+            !db.write(|tx| expire_single_active_task(tx, DEFAULT_ORG, "task-late-approved", false, t_1130))
+                .unwrap()
+        );
+        assert_eq!(
+            db.read(|c| get_by_id(c, DEFAULT_ORG, "task-late-approved")).unwrap().unwrap().status,
+            McpTaskStatus::InputRequired
+        );
+
+        // Once another full TTL elapses (`12:06 > 12:05`), it expires with `run_id`.
+        let t_1206 = "2026-12-27T12:06:00+00:00";
+        assert!(
+            db.write(|tx| expire_single_active_task(tx, DEFAULT_ORG, "task-late-approved", false, t_1206))
+                .unwrap()
+        );
+        let expired_row = db.read(|c| get_by_id(c, DEFAULT_ORG, "task-late-approved")).unwrap().unwrap();
+        assert_eq!(expired_row.status, McpTaskStatus::Failed);
+        assert!(expired_row.error_json.as_deref().unwrap().contains("wf-late-approved"));
     }
 }

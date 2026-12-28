@@ -2607,3 +2607,321 @@ async fn workflow_approval_denied_revoked_pending_and_approved_unresumed_lifecyc
         .unwrap();
     assert_eq!(active_count, 2, "denied, revoked, missing, and overdue-approved tasks must free slots");
 }
+
+#[tokio::test]
+async fn direct_workflow_resume_followed_by_tasks_update_never_fails_running_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let mut cfg = tasks_config(dir.path(), &ws, true);
+    cfg.clock = ua_core::time::Clock::fixed("2026-12-27T10:05:00Z").unwrap();
+    let (hub, _state, app) = open_app(cfg);
+
+    let b1_id = AuthIdentity {
+        label: "builder-1".into(),
+        kind: ActorKind::Agent,
+        verified: true,
+        grant: None,
+        org_id: DEFAULT_ORG.into(),
+        principal: None,
+        hub_bearer: true,
+        transport: ua_server::uds::Transport::Tcp,
+    };
+    let b1_owner = CallerOwner::from_identity(&b1_id);
+    let now_seed = "2026-12-27T10:00:00+00:00";
+
+    // Simulate a workflow paused on approval that the client resumed directly
+    // via `workflow_run(run_id, resume=true)`:
+    // - `approvals.status = 'consumed'` (the direct resume used the pass),
+    // - `workflow_runs.status = 'running'` with a live lease,
+    // - `mcp_tasks.status` is still `'input_required'` on that approval_id.
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO approvals (org_id, tool, payload, status, requested_by, created_at, updated_at) \
+                 VALUES (?1, 'task_add', '{}', 'consumed', 'builder-1', ?2, ?2)",
+                rusqlite::params![DEFAULT_ORG, now_seed],
+            )?;
+            let aid = tx.last_insert_rowid();
+            ua_store::workflows::create_run(
+                tx,
+                &ua_store::workflows::NewRun {
+                    org_id: DEFAULT_ORG,
+                    run_id: "wf-direct-resumed",
+                    kind: "workflow",
+                    name: "demo",
+                    definition_digest: "d1",
+                    definition: "{}",
+                    inputs_text: "{}",
+                    inputs_sha256: "i1",
+                    task_id: None,
+                    owner: "builder-1",
+                    owner_profile: "developer",
+                },
+            )?;
+            ua_store::workflows::acquire_lease(
+                tx,
+                DEFAULT_ORG,
+                "wf-direct-resumed",
+                "lease-direct",
+                "2026-12-27T10:15:00+00:00",
+            )?;
+            tx.execute(
+                "INSERT INTO workflow_checkpoints \
+                    (org_id, run_id, seq, step_index, step_name, iteration, tool, status, attempts, approval_id, created_at) \
+                 VALUES (?1, 'wf-direct-resumed', 1, 0, 'step1', 0, 'task_add', 'pending-approval', 1, ?2, ?3)",
+                rusqlite::params![DEFAULT_ORG, aid, now_seed],
+            )?;
+            mcp_tasks::insert_checked(
+                tx,
+                &NewMcpTask {
+                    task_id: "task-direct-resumed",
+                    org_id: DEFAULT_ORG,
+                    owner_key: &b1_owner.owner_key,
+                    principal_digest: None,
+                    tool_name: "workflow_run",
+                    backing_kind: McpTaskBackingKind::WorkflowRun,
+                    backing_id: Some("wf-direct-resumed"),
+                    status_message: None,
+                    now: now_seed,
+                    ttl_ms: mcp_tasks::DEFAULT_DURABLE_TTL_MS,
+                    expires_at: "2026-12-27T11:00:00+00:00",
+                },
+                TaskCapacityLimits::default(),
+            )?;
+            mcp_tasks::transition_input_required(
+                tx,
+                DEFAULT_ORG,
+                "task-direct-resumed",
+                aid,
+                Some("awaiting approval"),
+                now_seed,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Calling `tasks/update` after the direct resume MUST acknowledge cleanly
+    // and MUST NOT mark the running task as `failed` (`approval_consumed`)!
+    let (st_upd, _) = mcp_2026_update_task(&app, BUILDER1_TOKEN, 1, "task-direct-resumed", json!({})).await;
+    assert_eq!(st_upd, StatusCode::OK);
+
+    let (_, got_running) = mcp_2026_get_task(&app, BUILDER1_TOKEN, 2, "task-direct-resumed").await;
+    assert_eq!(
+        got_running["result"]["status"], "working",
+        "direct workflow resume followed by tasks/update must keep task working, not failed: {got_running}"
+    );
+
+    // Once the directly resumed workflow finishes, `tasks/get` reports `completed`.
+    hub.db()
+        .write(|tx| {
+            tx.execute("UPDATE workflow_runs SET status = 'done' WHERE run_id = 'wf-direct-resumed'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let (_, got_done) = mcp_2026_get_task(&app, BUILDER1_TOKEN, 3, "task-direct-resumed").await;
+    assert_eq!(got_done["result"]["status"], "completed", "{got_done}");
+}
+
+#[tokio::test]
+async fn late_approval_after_ttl_resumes_and_completes_while_unresumed_expires_after_fresh_ttl() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let wf_dir = dir.path().join("workflows");
+    std::fs::create_dir_all(&wf_dir).unwrap();
+    std::fs::write(
+        wf_dir.join("late-approval-wf.yaml"),
+        r#"steps:
+  - name: step_gated
+    tool: task_add
+    args:
+      title: "created after late approval"
+"#,
+    )
+    .unwrap();
+
+    // Part A: Human approves AFTER the original 1-hour task TTL elapsed
+    // (task created 10:00, expires_at 11:00, approved at 11:05). Both reaper
+    // and reads keep it `input_required`, and `tasks/update` resumes with a
+    // fresh deadline (`now + ttl_ms`) and completes!
+    let mut cfg = tasks_config(dir.path(), &ws, true);
+    cfg.workflow_dir = Some(wf_dir);
+    cfg.approval_tools = vec!["task_add".into()];
+    cfg.clock = ua_core::time::Clock::fixed("2026-12-27T11:05:00Z").unwrap();
+    let (hub, state, app) = open_app(cfg);
+
+    let (_, created) = mcp_2026_call_tool(
+        &app,
+        BUILDER1_TOKEN,
+        1,
+        "workflow_run",
+        json!({ "name": "late-approval-wf" }),
+        tasks_caps(),
+    )
+    .await;
+    assert_eq!(created["result"]["resultType"], "task", "{created}");
+    let tid = created["result"]["taskId"].as_str().unwrap().to_string();
+
+    // Wait for workflow to park at `input_required`.
+    let mut approval_id = None;
+    for i in 0..100 {
+        let (_, r) = mcp_2026_get_task(&app, BUILDER1_TOKEN, 10 + i, &tid).await;
+        if r["result"]["status"] == "input_required" {
+            let reqs = r["result"]["inputRequests"].as_object().unwrap();
+            let first = reqs.values().next().unwrap();
+            let url = first["params"]["url"].as_str().unwrap();
+            approval_id = url.rsplit('/').next().and_then(|s| s.parse::<i64>().ok());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let aid = approval_id.expect("workflow task should reach input_required");
+
+    // Backdate the task so its original 1-hour TTL ALREADY elapsed at `11:00`
+    // while clock is `11:05`.
+    hub.db()
+        .write({
+            let tid_db = tid.clone();
+            move |tx| {
+                tx.execute(
+                    "UPDATE mcp_tasks SET created_at = '2026-12-27T10:00:00+00:00', \
+                        expires_at = '2026-12-27T11:00:00+00:00' WHERE task_id = ?1",
+                    [tid_db],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    // Human approves late at `11:05` (resolved_at = `11:05`, so resume window runs until `12:05`).
+    state
+        .registry
+        .call(&hub, &human_caller(), "approval_resolve", json!({ "id": aid, "decision": "approve" }))
+        .await
+        .unwrap();
+
+    // Reaper AND `tasks/get` MUST keep the task alive in `input_required` (NOT expire it!).
+    assert_eq!(state.tasks.reap_expired().await, (0, 0), "late approval must stay live for a full TTL");
+    let (_, still_waiting) = mcp_2026_get_task(&app, BUILDER1_TOKEN, 200, &tid).await;
+    assert_eq!(
+        still_waiting["result"]["status"], "input_required",
+        "late approval must remain resumable: {still_waiting}"
+    );
+
+    // `tasks/update` wins CAS (refreshing `expires_at = 11:05 + 1h = 12:05`),
+    // resumes the workflow, and completes cleanly!
+    let (upd_st, _) = mcp_2026_update_task(&app, BUILDER1_TOKEN, 201, &tid, json!({})).await;
+    assert_eq!(upd_st, StatusCode::OK);
+    let done = poll_until_terminal(&app, BUILDER1_TOKEN, &tid).await;
+    assert_eq!(done["status"], "completed", "late-approved workflow must resume and complete: {done}");
+
+    // Verify `expires_at` was refreshed forward beyond the old `11:00` deadline.
+    let final_row = hub
+        .db()
+        .read({
+            let tid_db = tid.clone();
+            move |c| mcp_tasks::get_by_id(c, DEFAULT_ORG, &tid_db)
+        })
+        .unwrap()
+        .unwrap();
+    assert!(
+        final_row.expires_at.as_str() > "2026-12-27T11:05:00+00:00",
+        "resumed task must carry refreshed deadline, got {}",
+        final_row.expires_at
+    );
+
+    // Part B: A second task approved late at `11:05` (original expires_at `11:00`)
+    // and left unresumed past another full TTL (`12:06 > 12:05`) expires with `run_id`!
+    let dir_b = tempfile::tempdir().unwrap();
+    let ws_b = dir_b.path().join("ws");
+    std::fs::create_dir_all(&ws_b).unwrap();
+    let mut cfg_b = tasks_config(dir_b.path(), &ws_b, true);
+    cfg_b.clock = ua_core::time::Clock::fixed("2026-12-27T12:06:00Z").unwrap();
+    let (hub_b, state_b, app_b) = open_app(cfg_b);
+
+    let b1_id = AuthIdentity {
+        label: "builder-1".into(),
+        kind: ActorKind::Agent,
+        verified: true,
+        grant: None,
+        org_id: DEFAULT_ORG.into(),
+        principal: None,
+        hub_bearer: true,
+        transport: ua_server::uds::Transport::Tcp,
+    };
+    let b1_owner = CallerOwner::from_identity(&b1_id);
+    hub_b
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO approvals (org_id, tool, payload, status, requested_by, created_at, updated_at, resolved_at) \
+                 VALUES (?1, 'task_add', '{}', 'approved', 'builder-1', '2026-12-27T10:00:00+00:00', \
+                         '2026-12-27T11:05:00+00:00', '2026-12-27T11:05:00+00:00')",
+                [DEFAULT_ORG],
+            )?;
+            let aid_b = tx.last_insert_rowid();
+            ua_store::workflows::create_run(
+                tx,
+                &ua_store::workflows::NewRun {
+                    org_id: DEFAULT_ORG,
+                    run_id: "wf-late-abandoned",
+                    kind: "workflow",
+                    name: "demo",
+                    definition_digest: "d1",
+                    definition: "{}",
+                    inputs_text: "{}",
+                    inputs_sha256: "i1",
+                    task_id: None,
+                    owner: "builder-1",
+                    owner_profile: "developer",
+                },
+            )?;
+            tx.execute(
+                "UPDATE workflow_runs SET status = 'pending-approval' WHERE run_id = 'wf-late-abandoned'",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO workflow_checkpoints \
+                    (org_id, run_id, seq, step_index, step_name, iteration, tool, status, attempts, approval_id, created_at) \
+                 VALUES (?1, 'wf-late-abandoned', 1, 0, 'step1', 0, 'task_add', 'pending-approval', 1, ?2, '2026-12-27T10:00:00+00:00')",
+                rusqlite::params![DEFAULT_ORG, aid_b],
+            )?;
+            mcp_tasks::insert_checked(
+                tx,
+                &NewMcpTask {
+                    task_id: "task-late-abandoned",
+                    org_id: DEFAULT_ORG,
+                    owner_key: &b1_owner.owner_key,
+                    principal_digest: None,
+                    tool_name: "workflow_run",
+                    backing_kind: McpTaskBackingKind::WorkflowRun,
+                    backing_id: Some("wf-late-abandoned"),
+                    status_message: None,
+                    now: "2026-12-27T10:00:00+00:00",
+                    ttl_ms: mcp_tasks::DEFAULT_DURABLE_TTL_MS,
+                    expires_at: "2026-12-27T11:00:00+00:00",
+                },
+                TaskCapacityLimits::default(),
+            )?;
+            mcp_tasks::transition_input_required(
+                tx,
+                DEFAULT_ORG,
+                "task-late-abandoned",
+                aid_b,
+                Some("awaiting approval"),
+                "2026-12-27T10:00:00+00:00",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(state_b.tasks.reap_expired().await, (1, 0));
+    let (_, got_exp) = mcp_2026_get_task(&app_b, BUILDER1_TOKEN, 1, "task-late-abandoned").await;
+    assert_eq!(got_exp["result"]["status"], "failed", "{got_exp}");
+    assert_eq!(got_exp["result"]["error"]["data"]["run_id"], "wf-late-abandoned", "{got_exp}");
+    assert!(
+        got_exp["result"]["error"]["message"].as_str().unwrap_or_default().contains("wf-late-abandoned"),
+        "late-approved unresumed expiry must include run_id: {got_exp}"
+    );
+}
