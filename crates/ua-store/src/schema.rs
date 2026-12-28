@@ -321,6 +321,11 @@ fn pending(conn: &Connection, part: &Part) -> anyhow::Result<bool> {
         },
         Some(prev) if prev == part.checksum() => Ok(false),
         Some(prev) if prev == started_checksum(part) => Ok(true),
+        Some(prev) if is_started(&prev) => anyhow::bail!(
+            "schema part {} was started by another build, which has a different version of it, and was not \
+             finished; start that build (or a later one) to finish the upgrade, or restore a backup taken before it",
+            part.name
+        ),
         Some(_) => match part.kind {
             PartKind::Static { .. } => anyhow::bail!(
                 "schema part {} changed after it was applied; released parts are immutable, add a new part instead",
@@ -368,11 +373,15 @@ fn recorded_procedure(conn: &Connection, name: &str) -> anyhow::Result<Option<(i
 /// transaction that only records it.
 fn record(conn: &Connection, part: &Part, generated_sql: Option<&str>) -> anyhow::Result<()> {
     let now = ua_core::time::now();
-    conn.execute(
+    // Only a part's own started row is replaced; any other row is an error, as
+    // before parts were recorded as started.
+    let written = conn.execute(
         "INSERT INTO schema_parts (name, checksum, applied_at) VALUES (?1, ?2, ?3) \
-         ON CONFLICT(name) DO UPDATE SET checksum = excluded.checksum, applied_at = excluded.applied_at",
-        (part.name, part.checksum(), &now),
+         ON CONFLICT(name) DO UPDATE SET checksum = excluded.checksum, applied_at = excluded.applied_at \
+         WHERE schema_parts.checksum = ?4",
+        (part.name, part.checksum(), &now, started_checksum(part)),
     )?;
+    anyhow::ensure!(written == 1, "schema part {} is already recorded", part.name);
     if let (PartKind::Procedure(p), Some(sql)) = (part.kind, generated_sql) {
         conn.execute_batch(PROCEDURE_TRACKING)?;
         conn.execute(
@@ -744,6 +753,23 @@ mod tests {
         apply(&mut conn, &[Part::from(BEFORE), part]).unwrap_err();
         assert_eq!(unknown_parts(&conn, &["before.v1"]).unwrap(), ["half.v1"]);
         assert_eq!(unrecorded_parts(&conn, &[Part::from(BEFORE), part]).unwrap(), ["half.v1"]);
+    }
+
+    /// A part's record replaces its own started row and nothing else, and a
+    /// part another build started in a different version is named as that.
+    #[test]
+    fn a_record_replaces_only_its_own_started_row() {
+        let (_dir, mut conn) = file_db();
+        apply(&mut conn, &[BEFORE]).unwrap();
+        let err = record(&conn, &Part::from(BEFORE), None).unwrap_err().to_string();
+        assert!(err.contains("before.v1 is already recorded"), "{err}");
+
+        start(&mut conn, &alone_part(&["other"])).unwrap();
+        let err = apply(&mut conn, &[Part::from(BEFORE), alone_part(&[])]).unwrap_err().to_string();
+        assert!(err.contains("alone.v1 was started by another build"), "{err}");
+        assert!(record(&conn, &alone_part(&[]), None).is_err());
+        record(&conn, &alone_part(&["other"]), None).unwrap();
+        assert!(recorded(&conn, "alone.v1").unwrap());
     }
 
     #[test]

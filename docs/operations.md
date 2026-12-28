@@ -343,7 +343,9 @@ work (a table rebuild) is recorded as started before it runs, with a
 `checksum` of `started:<checksum>`, and as applied after it. If the upgrade
 stops in between, an older build refuses the database, and starting the
 newer build again finishes the part. A part that fails and changed nothing
-takes its started row back, so an older build can still open the database.
+takes its started row back, so an older build can still open the database. (A
+build from before started rows existed that does know the part refuses too, but
+says the part "changed after it was applied"; the way out is the same.)
 The refusal names the unknown parts, says a newer build wrote the database and
 what to do:
 
