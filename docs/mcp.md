@@ -500,14 +500,19 @@ the `mcp_tasks` row is durably committed.
   tool — including security-critical and synchronous tools (`approval_resolve`,
   `managed_secret_*`, `agent_token_*`, `org_*`, `profile_*`) — always runs
   synchronously and never materializes a task.
-- **Bounds and capacity caps.** Default `ttlMs` is `300_000` (5 minutes; hard
-  cap `3_600_000` / 1 hour), `pollIntervalMs` is `1_000` (minimum `500`), and
-  stored `result_json` / `error_json` payloads are capped at `256 KiB`
-  (oversized results are wrapped in a compact `payload_too_large` structured
-  error). Concurrent active (`working` / `input_required`) tasks are capped at
-  **16** per caller (`owner_key`), **64** per organization, and **512**
-  hub-wide; excess creation fails closed before spawning with JSON-RPC `-32000`
-  (`resource_exhausted`).
+- **Bounds and capacity caps.** Default `ttlMs` is `300_000` (5 minutes) for
+  `in_process` tasks and `3_600_000` (1 hour, matching the hard cap and harness
+  run defaults) for durable `dispatch_run` and `workflow_run` tasks (`rmcp
+  3.12.1` `CallToolRequestParams` does not carry a client-requested TTL field).
+  `pollIntervalMs` is `1_000` (minimum `500`), and stored `result_json` /
+  `error_json` payloads are capped at `256 KiB` (oversized results are wrapped
+  in a compact `payload_too_large` structured error). Concurrent active
+  (`working` / `input_required`) tasks are capped at **16** per caller
+  (`owner_key`), **64** per organization, and **512** hub-wide; typed argument
+  validation runs before touching capacity, and slot reservation is serialized
+  ahead of `Registry::start_deferred` so excess creation fails closed with
+  JSON-RPC `-32000` (`resource_exhausted`) without consuming a one-time
+  approval pass.
 - **Tenant & caller isolation.** `mcp_tasks` stores only hashed `owner_key` and
   `principal_digest` (zero cleartext principal labels). `tasks/get`,
   `tasks/update`, and `tasks/cancel` enforce `(org_id, owner)` ownership;
@@ -516,23 +521,42 @@ the `mcp_tasks` row is durably committed.
   (`RESOURCE_NOT_FOUND` `-32002`, mapped to `-32602` on `2026-07-28` per
   SEP-2164/SEP-2663) and never leak task existence.
 - **Approval gate priority and `tasks/update` non-bypass.** Pre-execution
-  admission and `approvals::gate` run *before* allocating an `mcp_tasks` slot
-  or spawning background work, so unapproved callers cannot exhaust active task
-  quotas. If a running workflow or handler-gated tool later hits an approval
-  gate, the task transitions to `input_required` with a URL elicitation to
-  `{public_url}/ui/approvals/{approval_id}` when `public_url` is configured (or
-  a structured error otherwise). `tasks/update` **never** trusts client
-  `inputResponses` as an approval decision; it only re-checks live SQLite
-  approval state (resuming a backing `workflow_run` through `Registry::call`
-  only after an independent human resolves the approval via `approval_resolve`).
-- **Cooperative cancellation, TTL expiry, and restart sweep.** `tasks/cancel`
-  signals the in-memory `CancellationToken` for `in_process` tasks, invokes
-  governed `dispatch_cancel` under the caller's identity/grant for
-  `dispatch_run` backing, and transitions the row to `cancelled`. Overdue
-  active tasks (`now >= expires_at`) transition to `failed` on `tasks/get` and
-  expired terminal tasks beyond retention are pruned. On startup, any
-  `in_process` task left `working` across a hub restart is swept to `failed`
-  (`"hub restarted while task was in progress"`).
+  admission, typed argument checks, and `approvals::gate` run before spawning
+  background work (releasing any temporary reserved slot immediately if
+  refused or pending), so unapproved or malformed calls retain zero active task
+  slots. Inside background execution, durable `workflow_run` tasks that pause
+  on a step approval (`status = 'pending-approval'`) transition to
+  `input_required` with a URL elicitation to
+  `{public_url}/ui/approvals/{approval_id}` when `public_url` is configured;
+  non-workflow-resume tools (`dispatch_task`, `run_cmd`,
+  `langgraph_workflow_run`, `computation_execute`) and `workflow_run` without
+  `public_url` settle cleanly as `completed` with a `CallToolResult` structured
+  `approval_required` error (`isError: true`) so clients receive `approval_id`
+  and retry cleanly after approval instead of hanging in `input_required`.
+  `tasks/update` **never** trusts client `inputResponses` as an approval
+  decision; it only re-checks live SQLite approval state and uses an atomic
+  compare-and-set (`input_required` -> `working`) to resume a backing
+  `workflow_run` through `Registry::call` at most once after an independent
+  human resolves the approval via `approval_resolve`.
+- **Cooperative cancellation, audit trail, TTL expiry, and restart sweep.**
+  `tasks/cancel` only marks `mcp_tasks` as `cancelled` once the underlying work
+  has actually stopped: in-process workers are explicitly aborted and awaited
+  even under a policy reservation (killing child processes and recording a
+  `tool_calls` row with outcome `cancelled`), `dispatch_run` backing checks the
+  governed `dispatch_cancel` result (keeping the task active on approval/error
+  so cancellation can be retried), and `workflow_run` backing clears the active
+  `workflow_runs` row and lease. Confirmed cancellations append an attributed
+  org-scoped `mcp.task.cancelled` ledger event (recording `operator_override`
+  when a same-org operator cancels another caller's task). On `tasks/get`,
+  durable `dispatch_run` / `workflow_run` backing state is refreshed **before**
+  checking active TTL expiry so finished runs polled late return their real
+  terminal state. Overdue active tasks transition to `failed` (firing active
+  in-process cancellation tokens immediately) and expired terminal rows past
+  retention are pruned both on read and by the background reaper (which runs
+  regardless of `mcp_tasks_extension_enabled`). Only `ua serve`, after
+  acquiring the serve lock, runs the startup sweep marking interrupted
+  `in_process` `working` tasks as `failed` (`"hub restarted while task was in
+  progress"`), so short-lived CLI commands never disrupt live server tasks.
 
 ### OpenTelemetry MCP spans
 

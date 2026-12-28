@@ -25,8 +25,9 @@ use ua_server::auth::AuthIdentity;
 use ua_server::mcp_sessions::CallerOwner;
 use ua_server::{AppState, router};
 use ua_store::mcp_tasks::{
-    self, DEFAULT_POLL_INTERVAL_MS, DEFAULT_TTL_MS, MAX_ACTIVE_PER_OWNER, MAX_TASK_PAYLOAD_BYTES,
-    McpTaskBackingKind, NewMcpTask, RESTART_INTERRUPTED_MESSAGE, TaskCapacityLimits,
+    self, DEFAULT_DURABLE_TTL_MS, DEFAULT_POLL_INTERVAL_MS, DEFAULT_TTL_MS, EXPIRED_TASK_MESSAGE,
+    MAX_ACTIVE_PER_OWNER, MAX_TASK_PAYLOAD_BYTES, McpTaskBackingKind, NewMcpTask,
+    RESTART_INTERRUPTED_MESSAGE, TaskCapacityLimits,
 };
 use ua_tools::{Hub, builtin_registry};
 
@@ -780,17 +781,26 @@ async fn ttl_expiry_pruning_startup_sweep_and_256kib_payload_cap() {
         .unwrap();
     drop(hub0);
 
-    // 2. Restart hub at T0 + 10s: startup sweep fails `task-restart` (`in_process`)
-    //    while leaving `task-ttl` (`workflow_run`) working and `task-big` completed & capped.
+    // 2. Opening a second AppState at T0 + 10s (like `ua call` beside a live
+    //    `ua serve`) MUST NOT sweep `task-restart`; it stays `working` until
+    //    `run_startup_sweep()` is explicitly invoked by `ua serve` after the
+    //    serve lock is held.
     let mut cfg1 = tasks_config(dir.path(), &ws, true);
     cfg1.clock = Clock::fixed("2026-12-27T10:00:10Z").unwrap();
-    let (_hub1, _state1, app1) = open_app(cfg1);
+    let (_hub1, state1, app1) = open_app(cfg1);
 
-    let (_, restarted) = mcp_2026_get_task(&app1, BUILDER1_TOKEN, 1, "task-restart").await;
+    let (_, still_working) = mcp_2026_get_task(&app1, BUILDER1_TOKEN, 1, "task-restart").await;
+    assert_eq!(
+        still_working["result"]["status"], "working",
+        "AppState::new must not fail in-process tasks before serve lock: {still_working}"
+    );
+
+    assert_eq!(state1.tasks.run_startup_sweep(), 1);
+    let (_, restarted) = mcp_2026_get_task(&app1, BUILDER1_TOKEN, 2, "task-restart").await;
     assert_eq!(restarted["result"]["status"], "failed", "{restarted}");
     assert_eq!(restarted["result"]["statusMessage"], RESTART_INTERRUPTED_MESSAGE);
 
-    let (_, big) = mcp_2026_get_task(&app1, BUILDER1_TOKEN, 2, "task-big").await;
+    let (_, big) = mcp_2026_get_task(&app1, BUILDER1_TOKEN, 3, "task-big").await;
     assert_eq!(big["result"]["status"], "completed", "{big}");
     assert_eq!(big["result"]["result"]["isError"], true, "{big}");
     assert_eq!(big["result"]["result"]["structuredContent"]["error"], "payload_too_large");
@@ -799,7 +809,7 @@ async fn ttl_expiry_pruning_startup_sweep_and_256kib_payload_cap() {
     let mut cfg2 = tasks_config(dir.path(), &ws, true);
     cfg2.clock = Clock::fixed("2026-12-27T10:01:05Z").unwrap();
     let (_hub2, _state2, app2) = open_app(cfg2);
-    let (_, expired) = mcp_2026_get_task(&app2, BUILDER1_TOKEN, 3, "task-ttl").await;
+    let (_, expired) = mcp_2026_get_task(&app2, BUILDER1_TOKEN, 4, "task-ttl").await;
     assert_eq!(expired["result"]["status"], "failed", "{expired}");
     assert!(expired["result"]["statusMessage"].as_str().unwrap_or("").contains("expired"), "{expired}");
 
@@ -807,6 +817,1155 @@ async fn ttl_expiry_pruning_startup_sweep_and_256kib_payload_cap() {
     let mut cfg3 = tasks_config(dir.path(), &ws, true);
     cfg3.clock = Clock::fixed("2026-12-27T10:02:10Z").unwrap();
     let (_hub3, _state3, app3) = open_app(cfg3);
-    let (_, pruned) = mcp_2026_get_task(&app3, BUILDER1_TOKEN, 4, "task-ttl").await;
+    let (_, pruned) = mcp_2026_get_task(&app3, BUILDER1_TOKEN, 5, "task-ttl").await;
     assert_eq!(pruned["error"]["data"]["error"], "not_found", "{pruned}");
+}
+
+#[tokio::test]
+async fn dispatch_cancel_approval_failure_keeps_task_active_and_allows_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let ws = dir.path().join("work");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let mut cfg = tasks_config(&home, &ws, true);
+    cfg.approval_tools = vec!["dispatch_cancel".into()];
+    cfg.harnesses.insert(
+        "sleep".into(),
+        ua_core::config::HarnessConfig {
+            argv: vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()],
+            workdir: Some(ws.clone()),
+            timeout_s: 60,
+            ..ua_core::config::HarnessConfig::default()
+        },
+    );
+    let (hub, _state, app) = open_app(cfg);
+
+    // Create a hub task to dispatch.
+    let b1_caller = Caller {
+        label: "builder-1".into(),
+        kind: ActorKind::Agent,
+        profile: Profile::Developer,
+        enforce_profile: true,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    let hub_task_id = builtin_registry()
+        .call(&hub, &b1_caller, "task_add", json!({ "title": "dispatch cancel test" }))
+        .await
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    // First call to `dispatch_task` via MCP tasks hits in-handler approval and
+    // settles cleanly as `completed` with structured `approval_required` (Item 5).
+    let (_, first) = mcp_2026_call_tool(
+        &app,
+        BUILDER1_TOKEN,
+        1,
+        "dispatch_task",
+        json!({ "task_id": hub_task_id, "agent": "builder-1", "harness": "sleep" }),
+        tasks_caps(),
+    )
+    .await;
+    assert_eq!(first["result"]["resultType"], "task", "{first}");
+    assert_eq!(first["result"]["ttlMs"], DEFAULT_DURABLE_TTL_MS, "dispatch_task must get 1h TTL: {first}");
+    let first_tid = first["result"]["taskId"].as_str().unwrap().to_string();
+    let first_done = poll_until_terminal(&app, BUILDER1_TOKEN, &first_tid).await;
+    assert_eq!(first_done["status"], "completed", "in-handler approval_required must not hang: {first_done}");
+    assert_eq!(first_done["result"]["isError"], true, "{first_done}");
+    assert_eq!(first_done["result"]["structuredContent"]["error"], "approval_required", "{first_done}");
+    let dispatch_approval_id = first_done["result"]["structuredContent"]["approval_id"].as_i64().unwrap();
+
+    // Human approves `dispatch_task`; second call launches a live dispatch run.
+    builtin_registry()
+        .call(
+            &hub,
+            &human_caller(),
+            "approval_resolve",
+            json!({ "id": dispatch_approval_id, "decision": "approve" }),
+        )
+        .await
+        .unwrap();
+    let (_, launched) = mcp_2026_call_tool(
+        &app,
+        BUILDER1_TOKEN,
+        2,
+        "dispatch_task",
+        json!({ "task_id": hub_task_id, "agent": "builder-1", "harness": "sleep" }),
+        tasks_caps(),
+    )
+    .await;
+    assert_eq!(launched["result"]["resultType"], "task", "{launched}");
+    let task_id = launched["result"]["taskId"].as_str().unwrap().to_string();
+
+    // Wait until `backing_id` is stored on `mcp_tasks`.
+    let run_id = {
+        let mut found = None;
+        for _ in 0..100 {
+            let tid = task_id.clone();
+            if let Some(row) = hub.db().read(move |c| mcp_tasks::get_by_id(c, DEFAULT_ORG, &tid)).unwrap()
+                && let Some(rid) = row.backing_id
+            {
+                found = Some(rid);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        found.expect("dispatch_task should persist backing_id")
+    };
+
+    // First `tasks/cancel`: `dispatch_cancel` is gated in `approval_tools`, so
+    // `tasks/cancel` MUST return an error and MUST NOT mark `mcp_tasks` cancelled.
+    let (_, cancel_err) = mcp_2026_cancel_task(&app, BUILDER1_TOKEN, 3, &task_id).await;
+    assert!(cancel_err.get("error").is_some(), "gated dispatch_cancel must return error: {cancel_err}");
+    assert_eq!(cancel_err["error"]["data"]["error"], "approval_required", "{cancel_err}");
+    let cancel_approval_id = cancel_err["error"]["data"]["approval_id"].as_i64().unwrap();
+
+    let (_, still_working) = mcp_2026_get_task(&app, BUILDER1_TOKEN, 4, &task_id).await;
+    assert_eq!(
+        still_working["result"]["status"], "working",
+        "failed dispatch_cancel must keep mcp_tasks active: {still_working}"
+    );
+
+    // Approve `dispatch_cancel` and retry `tasks/cancel`: now it succeeds!
+    builtin_registry()
+        .call(
+            &hub,
+            &human_caller(),
+            "approval_resolve",
+            json!({ "id": cancel_approval_id, "decision": "approve" }),
+        )
+        .await
+        .unwrap();
+    let (st, cancel_ok) = mcp_2026_cancel_task(&app, BUILDER1_TOKEN, 5, &task_id).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(cancel_ok.get("error").is_none(), "retry cancel after approval must succeed: {cancel_ok}");
+
+    let final_res = poll_until_terminal(&app, BUILDER1_TOKEN, &task_id).await;
+    assert_eq!(final_res["status"], "cancelled", "{final_res}");
+    let run_state: String = hub
+        .db()
+        .read(move |c| {
+            Ok(c.query_row("SELECT state FROM dispatch_runs WHERE run_id = ?1", [run_id], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(run_state, "cancelled");
+}
+
+#[tokio::test]
+async fn in_process_cancel_with_policy_reservation_stops_handler_and_records_tool_call() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("work");
+    std::fs::create_dir_all(&ws).unwrap();
+    let policy_path = dir.path().join("policy.yaml");
+    std::fs::write(&policy_path, "rules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n")
+        .unwrap();
+
+    let mut cfg = tasks_config(dir.path(), &ws, true);
+    cfg.policy_file = Some(policy_path);
+    let hub = Hub::open(cfg).unwrap();
+    ua_tools::people::bootstrap(&hub).unwrap();
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let started_tool = started.clone();
+    let dropped_tool = dropped.clone();
+    let mut reg = builtin_registry();
+    reg.add(
+        ua_tools::tool("slow_policy_probe", "blocks until cancelled", move |_ctx, _: Value| {
+            let started_tool = started_tool.clone();
+            let dropped_tool = dropped_tool.clone();
+            async move {
+                let _guard = DropFlag(dropped_tool);
+                started_tool.notify_one();
+                std::future::pending::<ua_core::UaResult<Value>>().await
+            }
+        })
+        .task_eligible(),
+    );
+
+    // Override `builder-1` to operator/unrestricted? `slow_policy_probe` is not
+    // in `developer` profile allowlist; use `run_cmd` with policy file AND also
+    // test `slow_policy_probe` via `McpTaskBridge` directly with `enforce_profile = false`.
+    let state = AppState::new(hub.clone(), Arc::new(reg));
+    let app = router(state.clone(), CancellationToken::new());
+
+    // Part A: Custom task-eligible handler with loaded policy reservation is
+    // genuinely aborted & dropped when cancelled (not detached!).
+    let id = AuthIdentity {
+        label: "builder-1".into(),
+        kind: ActorKind::Agent,
+        verified: true,
+        grant: None,
+        org_id: DEFAULT_ORG.into(),
+        principal: None,
+        hub_bearer: true,
+        transport: ua_server::uds::Transport::Tcp,
+    };
+    let owner = CallerOwner::from_identity(&id);
+    let caller = Caller {
+        label: "builder-1".into(),
+        kind: ActorKind::Agent,
+        profile: Profile::Developer,
+        enforce_profile: false,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    let spawned = state
+        .tasks
+        .spawn_task(ua_server::mcp_tasks::TaskSpawnRequest {
+            identity: id.clone(),
+            owner: owner.clone(),
+            caller: caller.clone(),
+            grant: None,
+            session_anchor: None,
+            provenance: None,
+            tool_name: "slow_policy_probe".into(),
+            args: json!({}),
+        })
+        .await
+        .unwrap();
+    let ua_server::mcp_tasks::TaskSpawnOutcome::Task(created) = spawned else {
+        panic!("expected Task outcome");
+    };
+    tokio::time::timeout(Duration::from_secs(5), started.notified()).await.expect("handler should start");
+
+    state.tasks.cancel_task(&id, &owner, caller, None, None, None, &created.task.task_id).await.unwrap();
+
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "policy-reserved in-process handler must be aborted and unwound before tasks/cancel returns"
+    );
+    let (cancelled_rows, running_rows): (i64, i64) = hub
+        .db()
+        .read(|c| {
+            let c1: i64 = c.query_row(
+                "SELECT COUNT(*) FROM tool_calls WHERE tool = 'slow_policy_probe' AND outcome = 'cancelled'",
+                [],
+                |r| r.get(0),
+            )?;
+            let c2: i64 = c.query_row(
+                "SELECT COUNT(*) FROM tool_calls WHERE tool = 'slow_policy_probe' AND outcome = 'running'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((c1, c2))
+        })
+        .unwrap();
+    assert_eq!(cancelled_rows, 1, "cancelled policy-reserved call must record tool_calls row");
+    assert_eq!(running_rows, 0, "policy reservation must not remain running after cancel");
+
+    // Part B: Same-org operator cancels `builder-1`'s `run_cmd` task (with
+    // policy file loaded) -> records `tool_calls` row AND attributed
+    // `mcp.task.cancelled` ledger event!
+    let (_, rc_created) = mcp_2026_call_tool(
+        &app,
+        BUILDER1_TOKEN,
+        10,
+        "run_cmd",
+        json!({ "command": "sleep 10" }),
+        tasks_caps(),
+    )
+    .await;
+    let rc_tid = rc_created["result"]["taskId"].as_str().unwrap().to_string();
+    let (st, op_can) = mcp_2026_cancel_task(&app, HUMAN_TOKEN, 11, &rc_tid).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(op_can.get("error").is_none(), "{op_can}");
+
+    let rc_outcome: String = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT outcome FROM tool_calls WHERE tool = 'run_cmd' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(rc_outcome, "cancelled", "cancelled run_cmd must write tool_calls row");
+
+    let (originator, payload_str): (Option<String>, String) = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT originator, payload FROM event_log WHERE channel = 'mcp.task.cancelled' ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    let payload: Value = serde_json::from_str(&payload_str).unwrap();
+    assert_eq!(originator.as_deref(), Some("operator"));
+    assert_eq!(payload["task_id"], rc_tid);
+    assert_eq!(payload["tool_name"], "run_cmd");
+    assert_eq!(payload["backing_kind"], "in_process");
+    assert_eq!(payload["operator_override"], true);
+    assert_eq!(payload["actor_label"], "operator");
+    assert!(hub.db().read(ua_store::ledger::verify).unwrap().ok);
+}
+
+#[tokio::test]
+async fn cancel_racing_before_dispatch_backing_id_stored_cancels_backing_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("work");
+    std::fs::create_dir_all(&ws).unwrap();
+    let cfg = tasks_config(dir.path(), &ws, true);
+    let hub = Hub::open(cfg).unwrap();
+    ua_tools::people::bootstrap(&hub).unwrap();
+
+    // Seed a real hub task + live dispatch_runs row inside a custom
+    // `dispatch_task` handler that pauses BEFORE returning `{ run_id }`, so
+    // `tasks/cancel` is guaranteed to arrive while `mcp_tasks.backing_id IS NULL`.
+    let created_run = Arc::new(tokio::sync::Notify::new());
+    let release_create = Arc::new(tokio::sync::Notify::new());
+    let cancel_called_with = Arc::new(std::sync::Mutex::new(None::<String>));
+
+    let created_run_h = created_run.clone();
+    let release_create_h = release_create.clone();
+    let cancel_called_h = cancel_called_with.clone();
+
+    let mut reg = ua_tools::Registry::default();
+    reg.add(
+        ua_tools::tool("dispatch_task", "simulated slow dispatch_task", move |ctx, _: Value| {
+            let created_run_h = created_run_h.clone();
+            let release_create_h = release_create_h.clone();
+            async move {
+                let run_id = "run-race-before-backing-id".to_string();
+                let rid = run_id.clone();
+                ctx.hub
+                    .db()
+                    .write_async(move |tx| {
+                        tx.execute(
+                            "INSERT INTO tasks (org_id, title, status, priority, created_at, updated_at) \
+                             VALUES ('default', 'race task', 'doing', 'med', '2026-12-27T10:00:00+00:00', '2026-12-27T10:00:00+00:00')",
+                            [],
+                        )?;
+                        let task_id = tx.last_insert_rowid();
+                        tx.execute(
+                            "INSERT INTO dispatch_runs (run_id, task_id, agent_label, state, actor, attempt, fence, created_at, updated_at, org_id) \
+                             VALUES (?1, ?2, 'builder-1', 'launched', 'builder-1', 1, 1, '2026-12-27T10:00:00+00:00', '2026-12-27T10:00:00+00:00', 'default')",
+                            params![rid, task_id],
+                        )?;
+                        Ok(())
+                    })
+                    .await?;
+                created_run_h.notify_one();
+                release_create_h.notified().await;
+                Ok(json!({ "ok": true, "run_id": run_id, "state": "launched" }))
+            }
+        })
+        .task_eligible(),
+    );
+    reg.add(ua_tools::tool(
+        "dispatch_cancel",
+        "simulated dispatch_cancel",
+        move |ctx, args: Value| {
+            let cancel_called_h = cancel_called_h.clone();
+            async move {
+                let rid = args["run_id"].as_str().unwrap().to_string();
+                *cancel_called_h.lock().unwrap() = Some(rid.clone());
+                let rid_db = rid.clone();
+                ctx.hub
+                    .db()
+                    .write_async(move |tx| {
+                        tx.execute(
+                            "UPDATE dispatch_runs SET state = 'cancelled', termination_outcome = 'confirmed' WHERE run_id = ?1",
+                            [rid_db],
+                        )?;
+                        Ok(())
+                    })
+                    .await?;
+                Ok(json!({ "ok": true, "run_id": rid, "state": "cancelled", "cessation": "confirmed" }))
+            }
+        },
+    ));
+
+    let state = AppState::new(hub.clone(), Arc::new(reg));
+    let id = AuthIdentity {
+        label: "builder-1".into(),
+        kind: ActorKind::Agent,
+        verified: true,
+        grant: None,
+        org_id: DEFAULT_ORG.into(),
+        principal: None,
+        hub_bearer: true,
+        transport: ua_server::uds::Transport::Tcp,
+    };
+    let owner = CallerOwner::from_identity(&id);
+    let caller = Caller {
+        label: "builder-1".into(),
+        kind: ActorKind::Agent,
+        profile: Profile::Developer,
+        enforce_profile: false,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+
+    let spawned = state
+        .tasks
+        .spawn_task(ua_server::mcp_tasks::TaskSpawnRequest {
+            identity: id.clone(),
+            owner: owner.clone(),
+            caller: caller.clone(),
+            grant: None,
+            session_anchor: None,
+            provenance: None,
+            tool_name: "dispatch_task".into(),
+            args: json!({}),
+        })
+        .await
+        .unwrap();
+    let ua_server::mcp_tasks::TaskSpawnOutcome::Task(created) = spawned else {
+        panic!("expected Task outcome");
+    };
+    let task_id = created.task.task_id.clone();
+
+    // Wait until the backing `dispatch_runs` row exists while `mcp_tasks.backing_id` is STILL `None`.
+    tokio::time::timeout(Duration::from_secs(5), created_run.notified())
+        .await
+        .expect("dispatch_task should reach barrier");
+    let before = hub
+        .db()
+        .read({
+            let tid = task_id.clone();
+            move |c| mcp_tasks::get_by_id(c, DEFAULT_ORG, &tid)
+        })
+        .unwrap()
+        .unwrap();
+    assert!(before.backing_id.is_none(), "precondition: backing_id must still be None");
+
+    // Start `tasks/cancel` concurrently with releasing `dispatch_task`.
+    let cancel_fut = state.tasks.cancel_task(&id, &owner, caller, None, None, None, &task_id);
+    let release_fut = async {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        release_create.notify_one();
+    };
+    let (cancel_res, ()) = tokio::join!(cancel_fut, release_fut);
+    cancel_res.unwrap();
+
+    assert_eq!(
+        cancel_called_with.lock().unwrap().as_deref(),
+        Some("run-race-before-backing-id"),
+        "tasks/cancel racing before backing_id is stored must await creation and cancel the backing run"
+    );
+    let dispatch_state: String = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT state FROM dispatch_runs WHERE run_id = 'run-race-before-backing-id'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(dispatch_state, "cancelled");
+}
+
+#[tokio::test]
+async fn cancelling_running_workflow_run_clears_workflow_runs_status_and_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("work");
+    let wf_dir = dir.path().join("workflows");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&wf_dir).unwrap();
+    std::fs::write(
+        wf_dir.join("slow_wf.yaml"),
+        r#"description: slow workflow for cancel test
+steps:
+  - name: snooze
+    tool: run_cmd
+    args:
+      command: sleep 10
+"#,
+    )
+    .unwrap();
+
+    let mut cfg = tasks_config(dir.path(), &ws, true);
+    cfg.workflow_dir = Some(wf_dir);
+    let (hub, _state, app) = open_app(cfg);
+
+    let (_, created) = mcp_2026_call_tool(
+        &app,
+        BUILDER1_TOKEN,
+        1,
+        "workflow_run",
+        json!({ "name": "slow_wf" }),
+        tasks_caps(),
+    )
+    .await;
+    assert_eq!(created["result"]["resultType"], "task", "{created}");
+    assert_eq!(created["result"]["ttlMs"], DEFAULT_DURABLE_TTL_MS, "workflow_run must get 1h TTL: {created}");
+    let task_id = created["result"]["taskId"].as_str().unwrap().to_string();
+
+    // Wait until `workflow_runs` has a live `running` row with an active lease.
+    let run_id = {
+        let mut found = None;
+        for _ in 0..100 {
+            let row: Option<(String, String, Option<String>)> = hub
+                .db()
+                .read(|c| {
+                    let mut stmt = c.prepare(
+                        "SELECT run_id, status, lease_token FROM workflow_runs WHERE name = 'slow_wf' LIMIT 1",
+                    )?;
+                    let mut rows = stmt.query([])?;
+                    if let Some(r) = rows.next()? {
+                        Ok(Some((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .unwrap();
+            if let Some((rid, st, lease)) = row
+                && st == "running"
+                && lease.is_some()
+            {
+                found = Some(rid);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        found.expect("workflow_runs row should become running with live lease")
+    };
+
+    let (st, cancel_ack) = mcp_2026_cancel_task(&app, BUILDER1_TOKEN, 2, &task_id).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(cancel_ack.get("error").is_none(), "{cancel_ack}");
+
+    let final_res = poll_until_terminal(&app, BUILDER1_TOKEN, &task_id).await;
+    assert_eq!(final_res["status"], "cancelled", "{final_res}");
+
+    let (wf_status, lease_token, lease_expires_at): (String, Option<String>, Option<String>) = hub
+        .db()
+        .read(move |c| {
+            Ok(c.query_row(
+                "SELECT status, lease_token, lease_expires_at FROM workflow_runs WHERE run_id = ?1",
+                [run_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    assert_ne!(wf_status, "running", "cancelling workflow task must clear running state");
+    assert!(lease_token.is_none(), "cancelling workflow task must clear lease_token");
+    assert!(lease_expires_at.is_none(), "cancelling workflow task must clear lease_expires_at");
+}
+
+#[tokio::test]
+async fn finished_dispatch_polled_after_ttl_returns_completed_and_expired_in_process_stops() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("work");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let b1_owner = CallerOwner::from_identity(&AuthIdentity {
+        label: "builder-1".into(),
+        kind: ActorKind::Agent,
+        verified: true,
+        grant: None,
+        org_id: DEFAULT_ORG.into(),
+        principal: None,
+        hub_bearer: true,
+        transport: ua_server::uds::Transport::Tcp,
+    });
+
+    // Part A: A `dispatch_run` that finished before being polled past TTL must
+    // return `completed`, NOT a false TTL expiry `failed`.
+    let mut cfg = tasks_config(dir.path(), &ws, true);
+    cfg.clock = Clock::fixed("2026-12-27T10:05:00Z").unwrap();
+    let (hub, _state, app) = open_app(cfg);
+
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO tasks (org_id, title, status, priority, created_at, updated_at) \
+                 VALUES ('default', 'done dispatch', 'done', 'med', '2026-12-27T10:00:00+00:00', '2026-12-27T10:00:30+00:00')",
+                [],
+            )?;
+            let task_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO dispatch_runs (run_id, task_id, agent_label, state, actor, attempt, fence, evidence_ref, exit_code, created_at, updated_at, org_id) \
+                 VALUES ('run-done-late', ?1, 'builder-1', 'finished', 'builder-1', 1, 1, 'ev-123', 0, '2026-12-27T10:00:00+00:00', '2026-12-27T10:00:30+00:00', 'default')",
+                [task_id],
+            )?;
+            mcp_tasks::insert_checked(
+                tx,
+                &NewMcpTask {
+                    task_id: "task-dispatch-late-poll",
+                    org_id: DEFAULT_ORG,
+                    owner_key: &b1_owner.owner_key,
+                    principal_digest: None,
+                    tool_name: "dispatch_task",
+                    backing_kind: McpTaskBackingKind::DispatchRun,
+                    backing_id: Some("run-done-late"),
+                    status_message: None,
+                    now: "2026-12-27T10:00:00+00:00",
+                    ttl_ms: 60_000,
+                    expires_at: "2026-12-27T10:01:00+00:00",
+                },
+                TaskCapacityLimits::default(),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let (_, got) = mcp_2026_get_task(&app, BUILDER1_TOKEN, 1, "task-dispatch-late-poll").await;
+    assert_eq!(
+        got["result"]["status"], "completed",
+        "finished dispatch polled past TTL must return completed, not expired failed: {got}"
+    );
+    assert_eq!(got["result"]["result"]["structuredContent"]["state"], "finished", "{got}");
+    assert_eq!(got["result"]["result"]["structuredContent"]["evidence_ref"], "ev-123", "{got}");
+
+    // Part B: An active `in_process` task whose TTL elapses fires its
+    // cancellation token and stops the running handler immediately on `get_task`.
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let started_h = started.clone();
+    let dropped_h = dropped.clone();
+    let mut reg = ua_tools::Registry::default();
+    reg.add(
+        ua_tools::tool("slow_ttl_probe", "blocks until expired", move |_ctx, _: Value| {
+            let started_h = started_h.clone();
+            let dropped_h = dropped_h.clone();
+            async move {
+                let _g = DropFlag(dropped_h);
+                started_h.notify_one();
+                std::future::pending::<ua_core::UaResult<Value>>().await
+            }
+        })
+        .task_eligible(),
+    );
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let ws2 = dir2.path().join("work");
+    std::fs::create_dir_all(&ws2).unwrap();
+    let mut cfg2 = tasks_config(dir2.path(), &ws2, true);
+    cfg2.clock = Clock::fixed("2026-12-27T10:00:00Z").unwrap();
+    let hub2 = Hub::open(cfg2).unwrap();
+    let bridge = ua_server::mcp_tasks::McpTaskBridge::with_limits(
+        hub2.clone(),
+        Arc::new(reg),
+        tokio_util::task::TaskTracker::new(),
+        TaskCapacityLimits::default(),
+        60_000,
+    );
+    let id = AuthIdentity {
+        label: "builder-1".into(),
+        kind: ActorKind::Agent,
+        verified: true,
+        grant: None,
+        org_id: DEFAULT_ORG.into(),
+        principal: None,
+        hub_bearer: true,
+        transport: ua_server::uds::Transport::Tcp,
+    };
+    let owner = CallerOwner::from_identity(&id);
+    let caller = Caller {
+        label: "builder-1".into(),
+        kind: ActorKind::Agent,
+        profile: Profile::Developer,
+        enforce_profile: false,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    let spawned = bridge
+        .spawn_task(ua_server::mcp_tasks::TaskSpawnRequest {
+            identity: id.clone(),
+            owner: owner.clone(),
+            caller,
+            grant: None,
+            session_anchor: None,
+            provenance: None,
+            tool_name: "slow_ttl_probe".into(),
+            args: json!({}),
+        })
+        .await
+        .unwrap();
+    let ua_server::mcp_tasks::TaskSpawnOutcome::Task(created) = spawned else {
+        panic!("expected Task");
+    };
+    tokio::time::timeout(Duration::from_secs(5), started.notified()).await.unwrap();
+
+    // Force expires_at into the past relative to clock (10:00:00Z) so `get_task` expires it.
+    let tid = created.task.task_id.clone();
+    hub2.db()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE mcp_tasks SET expires_at = '2026-12-27T09:59:00+00:00' WHERE task_id = ?1",
+                [tid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let expired_res = bridge.get_task(&id, &owner, &created.task.task_id).await.unwrap();
+    assert_eq!(expired_res.task.status(), rmcp::model::TaskStatus::Failed);
+    assert_eq!(expired_res.task.task.status_message.as_deref(), Some(EXPIRED_TASK_MESSAGE));
+    // Give the aborted worker task a moment to drop its DropFlag.
+    for _ in 0..50 {
+        if dropped.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(dropped.load(Ordering::SeqCst), "expiring an in-process task must stop its running worker");
+}
+
+#[tokio::test]
+async fn in_handler_approval_on_run_cmd_and_langgraph_settles_cleanly_and_retry_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("work");
+    std::fs::create_dir_all(&ws).unwrap();
+    let cfg = tasks_config(dir.path(), &ws, true);
+    let (hub, _state, app) = open_app(cfg);
+
+    // 1. `run_cmd` with `../outside` triggers in-handler `path-escape` approval
+    //    (even though `run_cmd` is NOT in `approval_tools`). It MUST settle as
+    //    `completed` with structured `approval_required` (NOT hang in `input_required`).
+    let (_, created) = mcp_2026_call_tool(
+        &app,
+        BUILDER1_TOKEN,
+        1,
+        "run_cmd",
+        json!({ "command": "echo ../outside" }),
+        tasks_caps(),
+    )
+    .await;
+    assert_eq!(created["result"]["resultType"], "task", "{created}");
+    let task_id = created["result"]["taskId"].as_str().unwrap().to_string();
+    let settled = poll_until_terminal(&app, BUILDER1_TOKEN, &task_id).await;
+    assert_eq!(settled["status"], "completed", "{settled}");
+    assert_eq!(settled["result"]["isError"], true, "{settled}");
+    assert_eq!(settled["result"]["structuredContent"]["error"], "approval_required", "{settled}");
+    let approval_id = settled["result"]["structuredContent"]["approval_id"].as_i64().unwrap();
+
+    // Human approves -> retry succeeds!
+    builtin_registry()
+        .call(&hub, &human_caller(), "approval_resolve", json!({ "id": approval_id, "decision": "approve" }))
+        .await
+        .unwrap();
+    let (_, retry) = mcp_2026_call_tool(
+        &app,
+        BUILDER1_TOKEN,
+        2,
+        "run_cmd",
+        json!({ "command": "echo ../outside" }),
+        tasks_caps(),
+    )
+    .await;
+    let retry_tid = retry["result"]["taskId"].as_str().unwrap().to_string();
+    let retry_done = poll_until_terminal(&app, BUILDER1_TOKEN, &retry_tid).await;
+    assert_eq!(retry_done["status"], "completed", "{retry_done}");
+    assert_eq!(retry_done["result"]["isError"], false, "{retry_done}");
+    assert!(
+        retry_done["result"]["structuredContent"]["stdout"].as_str().unwrap_or("").contains("../outside"),
+        "{retry_done}"
+    );
+
+    // 2. `langgraph_workflow_run` hitting `langgraph_governed_call` approval
+    //    MUST settle cleanly as `completed` with structured `approval_required`
+    //    (NOT hang in `input_required`).
+    let b1 = Caller {
+        label: "builder-1".into(),
+        kind: ActorKind::Agent,
+        profile: Profile::Developer,
+        enforce_profile: true,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    let lg_task_id = builtin_registry()
+        .call(&hub, &b1, "task_add", json!({ "title": "langgraph task" }))
+        .await
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    builtin_registry().call(&hub, &b1, "task_claim", json!({ "id": lg_task_id })).await.unwrap();
+    let (_, lg_created) = mcp_2026_call_tool(
+        &app,
+        BUILDER1_TOKEN,
+        3,
+        "langgraph_workflow_run",
+        json!({ "task_id": lg_task_id, "query": "verify release" }),
+        tasks_caps(),
+    )
+    .await;
+    assert_eq!(lg_created["result"]["resultType"], "task", "{lg_created}");
+    let lg_tid = lg_created["result"]["taskId"].as_str().unwrap().to_string();
+    let lg_done = poll_until_terminal(&app, BUILDER1_TOKEN, &lg_tid).await;
+    assert_eq!(
+        lg_done["status"], "completed",
+        "langgraph approval must not hang in input_required: {lg_done}"
+    );
+    assert_eq!(lg_done["result"]["isError"], true, "{lg_done}");
+    assert_eq!(lg_done["result"]["structuredContent"]["error"], "approval_required", "{lg_done}");
+    assert!(lg_done["result"]["structuredContent"]["approval_id"].as_i64().is_some(), "{lg_done}");
+    assert!(lg_done["result"]["structuredContent"]["run_id"].as_str().is_some(), "{lg_done}");
+}
+
+#[tokio::test]
+async fn concurrent_tasks_update_resumes_approved_workflow_exactly_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("work");
+    let wf_dir = dir.path().join("workflows");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&wf_dir).unwrap();
+    std::fs::write(
+        wf_dir.join("cas_demo.yaml"),
+        r#"description: CAS resume test
+steps:
+  - name: add_one
+    tool: task_add
+    args:
+      title: cas-created-exactly-once
+"#,
+    )
+    .unwrap();
+
+    let mut cfg = tasks_config(dir.path(), &ws, true);
+    cfg.workflow_dir = Some(wf_dir);
+    cfg.approval_tools = vec!["task_add".into()];
+    let (hub, _state, app) = open_app(cfg);
+
+    let (_, wf_created) = mcp_2026_call_tool(
+        &app,
+        BUILDER1_TOKEN,
+        1,
+        "workflow_run",
+        json!({ "name": "cas_demo" }),
+        tasks_caps(),
+    )
+    .await;
+    let wf_task_id = wf_created["result"]["taskId"].as_str().unwrap().to_string();
+
+    // Poll until `input_required`.
+    let approval_id = {
+        let mut aid = None;
+        for i in 0..100 {
+            let (_, r) = mcp_2026_get_task(&app, BUILDER1_TOKEN, 10 + i, &wf_task_id).await;
+            if r["result"]["status"] == "input_required" {
+                let key = r["result"]["inputRequests"].as_object().unwrap().keys().next().unwrap().clone();
+                aid = Some(key.strip_prefix("ua_approval_").unwrap().parse::<i64>().unwrap());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        aid.expect("workflow should reach input_required")
+    };
+
+    builtin_registry()
+        .call(&hub, &human_caller(), "approval_resolve", json!({ "id": approval_id, "decision": "approve" }))
+        .await
+        .unwrap();
+
+    // Race two concurrent `tasks/update` calls!
+    let ((st1, r1), (st2, r2)) = tokio::join!(
+        mcp_2026_update_task(&app, BUILDER1_TOKEN, 200, &wf_task_id, json!({})),
+        mcp_2026_update_task(&app, BUILDER1_TOKEN, 201, &wf_task_id, json!({}))
+    );
+    assert_eq!(st1, StatusCode::OK);
+    assert_eq!(st2, StatusCode::OK);
+    assert!(r1.get("error").is_none(), "{r1}");
+    assert!(r2.get("error").is_none(), "{r2}");
+
+    let done = poll_until_terminal(&app, BUILDER1_TOKEN, &wf_task_id).await;
+    assert_eq!(done["status"], "completed", "CAS resume must complete without conflict: {done}");
+    assert_eq!(done["result"]["structuredContent"]["status"], "done", "{done}");
+
+    let created_count: i64 = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM tasks WHERE title = 'cas-created-exactly-once'", [], |r| {
+                r.get(0)
+            })?)
+        })
+        .unwrap();
+    assert_eq!(created_count, 1, "workflow step must execute exactly once");
+}
+
+#[tokio::test]
+async fn failed_workflow_direct_path_matches_polled_refresh_backing_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("work");
+    let wf_dir = dir.path().join("workflows");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&wf_dir).unwrap();
+    // Step fails because `does-not-exist.txt` does not exist (`fs_read` is read-only -> workflow status `failed`).
+    std::fs::write(
+        wf_dir.join("failing_wf.yaml"),
+        r#"description: failing workflow
+steps:
+  - name: missing_file
+    tool: fs_read
+    args:
+      path: does-not-exist.txt
+"#,
+    )
+    .unwrap();
+
+    let mut cfg = tasks_config(dir.path(), &ws, true);
+    cfg.workflow_dir = Some(wf_dir);
+    let (hub, _state, app) = open_app(cfg);
+
+    // 1. Direct path (`persist_ok_outcome`): must record `status = "failed"`.
+    let (_, created) = mcp_2026_call_tool(
+        &app,
+        BUILDER1_TOKEN,
+        1,
+        "workflow_run",
+        json!({ "name": "failing_wf" }),
+        tasks_caps(),
+    )
+    .await;
+    let direct_tid = created["result"]["taskId"].as_str().unwrap().to_string();
+    let direct_done = poll_until_terminal(&app, BUILDER1_TOKEN, &direct_tid).await;
+    assert_eq!(
+        direct_done["status"], "failed",
+        "direct path for failed workflow must record TaskStatus::Failed: {direct_done}"
+    );
+    assert_eq!(direct_done["error"]["code"], -32000, "{direct_done}");
+    assert_eq!(direct_done["error"]["data"]["status"], "failed", "{direct_done}");
+
+    let wf_run_id = hub
+        .db()
+        .read({
+            let tid = direct_tid.clone();
+            move |c| Ok(mcp_tasks::get_by_id(c, DEFAULT_ORG, &tid)?.and_then(|r| r.backing_id))
+        })
+        .unwrap()
+        .expect("workflow backing_id must be stored");
+
+    // 2. Polled path (`refresh_backing_state`): seed a second `working` task
+    //    pointing at the same `workflow_runs` row and verify identical `failed` status.
+    let b1_owner = CallerOwner::from_identity(&AuthIdentity {
+        label: "builder-1".into(),
+        kind: ActorKind::Agent,
+        verified: true,
+        grant: None,
+        org_id: DEFAULT_ORG.into(),
+        principal: None,
+        hub_bearer: true,
+        transport: ua_server::uds::Transport::Tcp,
+    });
+    let now = ua_core::time::now();
+    let exp = mcp_tasks::add_ms_to_ts(&now, DEFAULT_DURABLE_TTL_MS);
+    hub.db()
+        .write(|tx| {
+            mcp_tasks::insert_checked(
+                tx,
+                &NewMcpTask {
+                    task_id: "task-polled-failed-wf",
+                    org_id: DEFAULT_ORG,
+                    owner_key: &b1_owner.owner_key,
+                    principal_digest: None,
+                    tool_name: "workflow_run",
+                    backing_kind: McpTaskBackingKind::WorkflowRun,
+                    backing_id: Some(&wf_run_id),
+                    status_message: None,
+                    now: &now,
+                    ttl_ms: DEFAULT_DURABLE_TTL_MS,
+                    expires_at: &exp,
+                },
+                TaskCapacityLimits::default(),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let (_, polled) = mcp_2026_get_task(&app, BUILDER1_TOKEN, 2, "task-polled-failed-wf").await;
+    assert_eq!(polled["result"]["status"], direct_done["status"], "{polled}");
+    assert_eq!(polled["result"]["error"]["code"], direct_done["error"]["code"], "{polled}");
+    assert_eq!(polled["result"]["error"]["data"]["status"], "failed", "{polled}");
+}
+
+#[tokio::test]
+async fn capacity_exhausted_race_preserves_one_time_approval_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("work");
+    std::fs::create_dir_all(&ws).unwrap();
+    let mut cfg = tasks_config(dir.path(), &ws, true);
+    cfg.approval_tools = vec!["run_cmd".into()];
+    let (hub, _state, app) = open_app(cfg);
+
+    // Park and approve two distinct long-running `run_cmd` calls so whichever
+    // wins slot 16 stays `working` while the other hits `insert_checked`.
+    let mut approvals = Vec::new();
+    for (idx, cmd) in ["sleep 5", "sleep 6"].iter().enumerate() {
+        let (_, parked) = mcp_2026_call_tool(
+            &app,
+            BUILDER1_TOKEN,
+            1 + idx as u64,
+            "run_cmd",
+            json!({ "command": cmd }),
+            tasks_caps(),
+        )
+        .await;
+        assert_eq!(parked["result"]["resultType"], "complete", "{parked}");
+        let aid = parked["result"]["structuredContent"]["approval_id"].as_i64().unwrap();
+        builtin_registry()
+            .call(&hub, &human_caller(), "approval_resolve", json!({ "id": aid, "decision": "approve" }))
+            .await
+            .unwrap();
+        approvals.push((cmd.to_string(), aid));
+    }
+
+    // Fill 15 of 16 active slots for `builder-1`.
+    let b1_owner = CallerOwner::from_identity(&AuthIdentity {
+        label: "builder-1".into(),
+        kind: ActorKind::Agent,
+        verified: true,
+        grant: None,
+        org_id: DEFAULT_ORG.into(),
+        principal: None,
+        hub_bearer: true,
+        transport: ua_server::uds::Transport::Tcp,
+    });
+    let now = ua_core::time::now();
+    let exp = mcp_tasks::add_ms_to_ts(&now, DEFAULT_TTL_MS);
+    hub.db()
+        .write(|tx| {
+            for i in 0..(MAX_ACTIVE_PER_OWNER - 1) {
+                let tid = format!("cap-race-seed-{i}");
+                mcp_tasks::insert_checked(
+                    tx,
+                    &NewMcpTask {
+                        task_id: &tid,
+                        org_id: DEFAULT_ORG,
+                        owner_key: &b1_owner.owner_key,
+                        principal_digest: None,
+                        tool_name: "run_cmd",
+                        backing_kind: McpTaskBackingKind::InProcess,
+                        backing_id: None,
+                        status_message: None,
+                        now: &now,
+                        ttl_ms: DEFAULT_TTL_MS,
+                        expires_at: &exp,
+                    },
+                    TaskCapacityLimits::default(),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // Race both approved calls for the 16th slot!
+    let ((_, r1), (_, r2)) = tokio::join!(
+        mcp_2026_call_tool(
+            &app,
+            BUILDER1_TOKEN,
+            10,
+            "run_cmd",
+            json!({ "command": approvals[0].0 }),
+            tasks_caps(),
+        ),
+        mcp_2026_call_tool(
+            &app,
+            BUILDER1_TOKEN,
+            11,
+            "run_cmd",
+            json!({ "command": approvals[1].0 }),
+            tasks_caps(),
+        ),
+    );
+
+    let (_won_idx, won_rpc, lost_idx, lost_rpc) =
+        if r1["result"]["resultType"] == "task" { (0, r1, 1, r2) } else { (1, r2, 0, r1) };
+    assert_eq!(won_rpc["result"]["resultType"], "task", "one call must win slot 16: {won_rpc}");
+    assert_eq!(lost_rpc["error"]["code"], -32000, "loser must fail resource_exhausted: {lost_rpc}");
+    assert_eq!(lost_rpc["error"]["data"]["error"], "resource_exhausted", "{lost_rpc}");
+
+    // The rejected call's one-time approval pass MUST still be `approved` (unconsumed!).
+    let lost_aid = approvals[lost_idx].1;
+    let lost_status: String = hub
+        .db()
+        .read(move |c| {
+            Ok(c.query_row("SELECT status FROM approvals WHERE id = ?1", [lost_aid], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(
+        lost_status, "approved",
+        "capacity-exhausted call must NOT consume its one-time approval pass"
+    );
+
+    // Cancel the winner to free slot 16, then retry the loser — it MUST succeed
+    // using its preserved one-time approval pass!
+    let won_tid = won_rpc["result"]["taskId"].as_str().unwrap();
+    let (_, can_ack) = mcp_2026_cancel_task(&app, BUILDER1_TOKEN, 12, won_tid).await;
+    assert!(can_ack.get("error").is_none(), "{can_ack}");
+    let won_done = poll_until_terminal(&app, BUILDER1_TOKEN, won_tid).await;
+    assert_eq!(won_done["status"], "cancelled", "{won_done}");
+
+    let (_, retry_rpc) = mcp_2026_call_tool(
+        &app,
+        BUILDER1_TOKEN,
+        13,
+        "run_cmd",
+        json!({ "command": approvals[lost_idx].0 }),
+        tasks_caps(),
+    )
+    .await;
+    assert_eq!(
+        retry_rpc["result"]["resultType"], "task",
+        "retried call must succeed using its preserved one-time pass: {retry_rpc}"
+    );
+    let retry_tid = retry_rpc["result"]["taskId"].as_str().unwrap();
+    let (_, can_retry) = mcp_2026_cancel_task(&app, BUILDER1_TOKEN, 14, retry_tid).await;
+    assert!(can_retry.get("error").is_none(), "{can_retry}");
+    let retry_done = poll_until_terminal(&app, BUILDER1_TOKEN, retry_tid).await;
+    assert_eq!(retry_done["status"], "cancelled", "{retry_done}");
+}
+
+#[tokio::test]
+async fn malformed_args_without_approval_return_invalid_argument_sync_with_zero_task_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("work");
+    std::fs::create_dir_all(&ws).unwrap();
+    let cfg = tasks_config(dir.path(), &ws, true);
+    let (hub, _state, app) = open_app(cfg);
+
+    // `run_cmd` without `approval_tools`, missing required `command` field.
+    let (st, rpc) = mcp_2026_call_tool(&app, BUILDER1_TOKEN, 1, "run_cmd", json!({}), tasks_caps()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        rpc["result"]["resultType"], "complete",
+        "malformed args must fail synchronously without spawning a task: {rpc}"
+    );
+    assert_eq!(rpc["result"]["isError"], true, "{rpc}");
+    assert_eq!(rpc["result"]["structuredContent"]["error"], "invalid_argument", "{rpc}");
+    assert_eq!(
+        hub.db().read(mcp_tasks::count_rows).unwrap(),
+        0,
+        "malformed args must create zero mcp_tasks rows"
+    );
 }

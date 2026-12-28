@@ -7,10 +7,11 @@
 //! - Only tools explicitly opted in via `ToolDef::task_eligible = true` may
 //!   materialize a task (`dispatch_task`, `workflow_run`,
 //!   `langgraph_workflow_run`, `run_cmd`, `computation_execute`).
-//! - Pre-execution admission and `approvals::gate` (`Registry::start_deferred`)
-//!   run **before** allocating an `mcp_tasks` slot or spawning background work,
-//!   so unapproved callers cannot exhaust active task quotas and existing
-//!   MRTR / `structured_error` approval semantics stay intact.
+//! - Typed argument validation (`Registry::check_tool_args` + `prepare_call`)
+//!   runs before allocating any `mcp_tasks` slot; capacity reservation is
+//!   serialized ahead of `Registry::start_deferred` so a lost capacity race
+//!   never consumes a one-time approval pass, and any failed/unapproved
+//!   `start_deferred` immediately deletes its reserved row.
 //! - Every `tasks/get`, `tasks/update`, and `tasks/cancel` enforces `(org_id,
 //!   CallerOwner::matches)` isolation (with same-org operator override on
 //!   `tasks/cancel` only). Unknown, foreign-caller, and cross-org task IDs
@@ -18,16 +19,26 @@
 //!   `rmcp` to `-32602` on `2026-07-28` per SEP-2164/SEP-2663) error carrying
 //!   `{"error": "not_found"}`.
 //! - `tasks/update` NEVER trusts client `inputResponses` as an approval
-//!   decision; it only re-checks live SQLite approval state.
+//!   decision; it only re-checks live SQLite approval state and uses an atomic
+//!   compare-and-set (`input_required` -> `working`) to prevent duplicate
+//!   workflow resumes.
+//! - `tasks/cancel` only transitions `mcp_tasks` to `cancelled` once the
+//!   underlying work has actually stopped (aborting and awaiting in-process
+//!   handlers even under policy reservations, checking governed
+//!   `dispatch_cancel` results, and clearing active `workflow_runs` rows/leases)
+//!   and records an attributed org-scoped `mcp.task.cancelled` ledger event.
 //! - Active task concurrency caps (16 per owner, 64 per org, 512 hub-wide),
-//!   TTL bounds (default 5 min, max 1 h), poll interval (1 s, min 500 ms), and
+//!   TTL bounds (5 min default for `in_process`, 1 h default/max for durable
+//!   `dispatch_run`/`workflow_run`), poll interval (1 s, min 500 ms), and
 //!   result/error payload caps (256 KiB) are strictly enforced.
 //! - Durability: the `mcp_tasks` row is committed in SQLite before returning
-//!   `CreateTaskResult`; on startup, any `in_process` task left `working`
-//!   across a restart is marked `failed`.
+//!   `CreateTaskResult`; only the serving process (after acquiring the serve
+//!   lock) runs [`McpTaskBridge::run_startup_sweep`] to mark interrupted
+//!   `in_process` `working` tasks as `failed`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rmcp::ErrorData;
 use rmcp::model::{
@@ -35,14 +46,16 @@ use rmcp::model::{
     GetTaskResult, InputRequest, InputRequests, InputResponses, JsonObject, Task, TaskPayload, TaskStatus,
 };
 use serde_json::{Value, json};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::Instrument as _;
 use ua_core::{Caller, CallerProvenance, UaError};
 use ua_store::mcp_tasks::{
-    self, DEFAULT_POLL_INTERVAL_MS, DEFAULT_TTL_MS, InsertTaskOutcome, MAX_TTL_MS, MIN_POLL_INTERVAL_MS,
-    McpTaskBackingKind, McpTaskRow, McpTaskStatus, NewMcpTask, TaskCapacityLimits,
+    self, DEFAULT_DURABLE_TTL_MS, DEFAULT_POLL_INTERVAL_MS, DEFAULT_TTL_MS, InsertTaskOutcome, MAX_TTL_MS,
+    MIN_POLL_INTERVAL_MS, McpTaskBackingKind, McpTaskRow, McpTaskStatus, NewMcpTask, TaskCapacityLimits,
 };
+use ua_store::workflows::CancelWorkflowOutcome;
 use ua_tools::grant::{self, SessionGrant};
 use ua_tools::{Hub, Registry};
 
@@ -57,6 +70,9 @@ pub const TASK_NOT_FOUND_MESSAGE: &str = "not_found";
 /// JSON-RPC server error code returned when active task capacity limits are
 /// exceeded before spawning work.
 pub const RESOURCE_EXHAUSTED_CODE: ErrorCode = ErrorCode(-32000);
+
+/// Org-scoped ledger channel recorded whenever an active MCP task is cancelled.
+pub const CHANNEL_TASK_CANCELLED: &str = mcp_tasks::CHANNEL_TASK_CANCELLED;
 
 /// Context carried into [`McpTaskBridge::spawn_task`] from the authenticated
 /// HTTP `2026-07-28` MCP request.
@@ -76,8 +92,88 @@ pub enum TaskSpawnOutcome {
     /// Task durably committed in `mcp_tasks` and background execution spawned.
     Task(Box<CreateTaskResult>),
     /// Pre-execution admission, argument check, or approval gate returned
-    /// synchronously before allocating any `mcp_tasks` slot.
+    /// synchronously before spawning background work (zero `mcp_tasks` rows retained).
     SyncResult(Result<Value, UaError>),
+}
+
+/// Handle tracking an in-flight background worker spawned by [`McpTaskBridge`].
+#[derive(Clone)]
+struct ActiveTaskHandle {
+    cancel: CancellationToken,
+    done_rx: watch::Receiver<bool>,
+}
+
+impl ActiveTaskHandle {
+    async fn wait_stopped(&self) {
+        let mut rx = self.done_rx.clone();
+        let _ = rx.wait_for(|&done| done).await;
+    }
+}
+
+/// Drop guard that removes an entry from `active_tasks` and notifies any
+/// cancellation waiter as soon as the background worker exits (including on
+/// panic or early return).
+struct ActiveTaskCleanup {
+    active_tasks: Arc<Mutex<HashMap<String, ActiveTaskHandle>>>,
+    task_id: String,
+    done_tx: watch::Sender<bool>,
+}
+
+impl Drop for ActiveTaskCleanup {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.active_tasks.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.task_id);
+        }
+        let _ = self.done_tx.send(true);
+    }
+}
+
+/// Drop guard ensuring a reserved `mcp_tasks` capacity slot is deleted if
+/// `spawn_task` fails or is dropped before spawning background execution.
+struct ReservedTaskGuard {
+    hub: Hub,
+    org_id: String,
+    task_id: Option<String>,
+}
+
+impl ReservedTaskGuard {
+    fn new(hub: Hub, org_id: String, task_id: String) -> Self {
+        Self { hub, org_id, task_id: Some(task_id) }
+    }
+
+    fn disarm(&mut self) {
+        self.task_id = None;
+    }
+
+    async fn release(mut self) {
+        let Some(tid) = self.task_id.take() else { return };
+        let org = self.org_id.clone();
+        if let Err(err) =
+            self.hub.db().write_async(move |tx| mcp_tasks::delete_reserved_task(tx, &org, &tid)).await
+        {
+            tracing::warn!(error = %err, "could not delete unspawned reserved mcp_tasks row");
+        }
+    }
+}
+
+impl Drop for ReservedTaskGuard {
+    fn drop(&mut self) {
+        let Some(tid) = self.task_id.take() else { return };
+        let hub = self.hub.clone();
+        let org = self.org_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Err(err) =
+                    hub.db().write_async(move |tx| mcp_tasks::delete_reserved_task(tx, &org, &tid)).await
+                {
+                    tracing::warn!(error = %err, "could not delete dropped reserved mcp_tasks row");
+                }
+            });
+        } else if let Err(err) = hub.db().write(|tx| mcp_tasks::delete_reserved_task(tx, &org, &tid)) {
+            tracing::warn!(error = %err, "could not delete dropped reserved mcp_tasks row");
+        }
+    }
 }
 
 /// Tenant-scoped runtime bridge for MCP `2026-07-28` SEP-2663 tasks.
@@ -85,20 +181,37 @@ pub struct McpTaskBridge {
     hub: Hub,
     registry: Arc<Registry>,
     calls: TaskTracker,
-    active_tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    active_tasks: Arc<Mutex<HashMap<String, ActiveTaskHandle>>>,
+    capacity_gate: Arc<tokio::sync::Mutex<()>>,
     limits: TaskCapacityLimits,
-    ttl_ms: u64,
+    in_process_ttl_ms: u64,
+    durable_ttl_ms: u64,
     poll_interval_ms: u64,
 }
 
 impl McpTaskBridge {
-    /// Construct a new bridge and run the once-per-startup sweep marking any
-    /// interrupted `in_process` `working` tasks as `failed`.
+    /// Construct a new bridge with default capacity limits and TTLs (5 minutes
+    /// for `in_process`, 1 hour for durable `dispatch_run`/`workflow_run`).
+    ///
+    /// Does **not** run the startup sweep automatically so short-lived CLI
+    /// commands (`ua call`, `ua mcp`, etc.) never fail live tasks of a running
+    /// `ua serve`. Call [`Self::run_startup_sweep`] once in `ua serve` after
+    /// acquiring the serve lock.
     pub fn new(hub: Hub, registry: Arc<Registry>, calls: TaskTracker) -> Self {
-        Self::with_limits(hub, registry, calls, TaskCapacityLimits::default(), DEFAULT_TTL_MS)
+        Self {
+            hub,
+            registry,
+            calls,
+            active_tasks: Arc::new(Mutex::new(HashMap::new())),
+            capacity_gate: Arc::new(tokio::sync::Mutex::new(())),
+            limits: TaskCapacityLimits::default(),
+            in_process_ttl_ms: DEFAULT_TTL_MS,
+            durable_ttl_ms: DEFAULT_DURABLE_TTL_MS,
+            poll_interval_ms: DEFAULT_POLL_INTERVAL_MS.max(MIN_POLL_INTERVAL_MS),
+        }
     }
 
-    /// Construct a bridge with explicit capacity limits and TTL (for tests).
+    /// Construct a bridge with explicit capacity limits and uniform TTL (for tests).
     pub fn with_limits(
         hub: Hub,
         registry: Arc<Registry>,
@@ -106,25 +219,102 @@ impl McpTaskBridge {
         limits: TaskCapacityLimits,
         ttl_ms: u64,
     ) -> Self {
-        let now = hub.cfg().clock.now();
-        match hub.db().write(|tx| mcp_tasks::fail_interrupted_in_process_tasks(tx, &now)) {
-            Ok(0) => {}
-            Ok(n) => {
-                tracing::warn!(count = n, "marked interrupted in-process MCP tasks as failed on startup");
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "could not sweep interrupted in-process MCP tasks on startup");
-            }
-        }
+        let clamped = ttl_ms.clamp(1, MAX_TTL_MS);
         Self {
             hub,
             registry,
             calls,
-            active_tokens: Arc::new(Mutex::new(HashMap::new())),
+            active_tasks: Arc::new(Mutex::new(HashMap::new())),
+            capacity_gate: Arc::new(tokio::sync::Mutex::new(())),
             limits,
-            ttl_ms: ttl_ms.clamp(1, MAX_TTL_MS),
+            in_process_ttl_ms: clamped,
+            durable_ttl_ms: clamped,
             poll_interval_ms: DEFAULT_POLL_INTERVAL_MS.max(MIN_POLL_INTERVAL_MS),
         }
+    }
+
+    /// Startup sweep: mark any `in_process` task left `working` across a hub
+    /// restart as `failed`. Must only be called once by the serving process
+    /// after acquiring the serve lock.
+    pub fn run_startup_sweep(&self) -> u64 {
+        let now = self.hub.cfg().clock.now();
+        match self.hub.db().write(|tx| mcp_tasks::fail_interrupted_in_process_tasks(tx, &now)) {
+            Ok(0) => 0,
+            Ok(n) => {
+                tracing::warn!(count = n, "marked interrupted in-process MCP tasks as failed on startup");
+                n
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not sweep interrupted in-process MCP tasks on startup");
+                0
+            }
+        }
+    }
+
+    /// Background reaper tick: refresh overdue durable backing runs before
+    /// expiring active tasks past their TTL, stop active in-process tokens for
+    /// any newly expired tasks, and prune expired terminal rows past retention.
+    /// Runs regardless of `mcp_tasks_extension_enabled` so rows created before
+    /// disabling the extension still get expired and pruned.
+    pub async fn reap_expired(&self) -> (u64, u64) {
+        let now = self.hub.cfg().clock.now();
+
+        // First reconcile any overdue active durable tasks against their
+        // backing `dispatch_runs` / `workflow_runs` rows so completed work
+        // settles to its true terminal state rather than a false timeout.
+        let now_list = now.clone();
+        match self.hub.db().read_async(move |c| mcp_tasks::list_overdue_backed_tasks(c, &now_list)).await {
+            Ok(backed) => {
+                for row in backed {
+                    if let Err(err) = self.refresh_backing_state(row, &now).await {
+                        tracing::warn!(error = %err.message, "could not refresh overdue backed MCP task during reap");
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "could not list overdue backed MCP tasks during reap");
+            }
+        }
+
+        let now_sweep = now.clone();
+        match self.hub.db().write_async(move |tx| mcp_tasks::expire_and_prune_tasks(tx, &now_sweep)).await {
+            Ok(report) => {
+                let expired = report.expired_count();
+                self.cancel_in_memory_tokens(&report.expired_task_ids);
+                if expired > 0 || report.pruned > 0 {
+                    tracing::info!(expired, pruned = report.pruned, "MCP tasks reaper sweep");
+                }
+                (expired, report.pruned)
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "MCP tasks expiry/prune sweep failed");
+                (0, 0)
+            }
+        }
+    }
+
+    /// Spawn the background MCP task reaper loop alongside the dispatch reaper
+    /// (unless `dispatch_reaper_interval_s` is 0). Runs regardless of
+    /// `mcp_tasks_extension_enabled` and stops cleanly on `ct.cancelled()`.
+    pub fn spawn_reaper(self: &Arc<Self>, ct: CancellationToken) -> Option<tokio::task::JoinHandle<()>> {
+        let secs = self.hub.cfg().dispatch_reaper_interval();
+        if secs == 0 {
+            return None;
+        }
+        let bridge = Arc::clone(self);
+        Some(tokio::spawn(async move {
+            let period = Duration::from_secs(secs);
+            let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = ct.cancelled() => return,
+                    _ = tick.tick() => {}
+                }
+                let _ = bridge.reap_expired().await;
+            }
+        }))
     }
 
     /// Return the configured active task capacity limits.
@@ -132,69 +322,90 @@ impl McpTaskBridge {
         self.limits
     }
 
-    /// Return the effective TTL (ms) assigned to newly created tasks.
+    /// Return the effective default TTL (ms) for `in_process` tasks.
     pub fn ttl_ms(&self) -> u64 {
-        self.ttl_ms
+        self.in_process_ttl_ms
     }
 
-    /// Run pre-execution admission and approval gating via
-    /// [`Registry::start_deferred`], durably commit an `mcp_tasks` row
-    /// enforcing active concurrency caps, and spawn cooperative background
-    /// execution.
-    pub async fn spawn_task(&self, req: TaskSpawnRequest) -> Result<TaskSpawnOutcome, ErrorData> {
-        let now = self.hub.cfg().clock.now();
+    /// Return the effective default TTL (ms) for tasks backed by `kind`.
+    pub fn ttl_ms_for(&self, kind: McpTaskBackingKind) -> u64 {
+        match kind {
+            McpTaskBackingKind::InProcess => self.in_process_ttl_ms,
+            McpTaskBackingKind::DispatchRun | McpTaskBackingKind::WorkflowRun => self.durable_ttl_ms,
+        }
+    }
 
-        // Step 1: Non-allocating capacity peek before `start_deferred` so a
-        // caller already at capacity never burns a one-shot approval pass.
-        {
-            let org = req.identity.org_id.clone();
-            let owner_key = req.owner.owner_key.clone();
-            let now_owned = now.clone();
-            let limits = self.limits;
-            let cap = self
-                .hub
-                .db()
-                .read_async(move |c| mcp_tasks::check_capacity(c, &org, &owner_key, &now_owned, limits))
-                .await
-                .map_err(|e| ErrorData::internal_error(format!("task capacity check failed: {e}"), None))?;
-            if let Err(scope) = cap {
-                return Err(resource_exhausted_error(scope));
-            }
+    /// Validate typed arguments, reserve a capacity slot before any approval
+    /// gate can consume a one-time pass, run pre-execution admission and
+    /// approval gating via [`Registry::start_deferred`], and spawn cooperative
+    /// background execution.
+    pub async fn spawn_task(&self, req: TaskSpawnRequest) -> Result<TaskSpawnOutcome, ErrorData> {
+        Box::pin(self.spawn_task_inner(req)).await
+    }
+
+    async fn start_deferred_scoped(
+        &self,
+        caller: Caller,
+        grant: Option<Arc<SessionGrant>>,
+        session_anchor: Option<String>,
+        provenance: Option<CallerProvenance>,
+        tool_name: String,
+        args: Value,
+    ) -> ua_core::UaResult<ua_tools::registry::DeferredCall> {
+        let registry = self.registry.clone();
+        let hub = self.hub.clone();
+        Box::pin(ua_tools::approvals::with_caller_provenance(
+            provenance,
+            ua_tools::approvals::with_verified_session_anchor(
+                session_anchor,
+                grant::scope(
+                    grant,
+                    async move { registry.start_deferred(&hub, &caller, &tool_name, args).await },
+                ),
+            ),
+        ))
+        .await
+    }
+
+    async fn spawn_task_inner(&self, req: TaskSpawnRequest) -> Result<TaskSpawnOutcome, ErrorData> {
+        // Step 1: Stateless typed argument pre-check BEFORE touching capacity
+        // or inserting an `mcp_tasks` row. If arguments fail typed validation,
+        // delegate directly to `start_deferred` so `admit` (org/profile/policy)
+        // and `check_args` run in canonical order and record `tool_calls`
+        // without ever creating an `mcp_tasks` row or burning an approval pass.
+        if self.registry.check_tool_args(&req.tool_name, &req.args).is_err() {
+            let res = self
+                .start_deferred_scoped(
+                    req.caller,
+                    req.grant,
+                    req.session_anchor,
+                    req.provenance,
+                    req.tool_name,
+                    req.args,
+                )
+                .await;
+            return match res {
+                Err(err) => Ok(TaskSpawnOutcome::SyncResult(Err(err))),
+                Ok(deferred) => {
+                    deferred.abort().await;
+                    Ok(TaskSpawnOutcome::SyncResult(Err(UaError::invalid("invalid tool arguments"))))
+                }
+            };
         }
 
-        // Step 2: Run admission, pre_gate, typed arg checks, and any
-        // pre-execution `approvals::gate` synchronously BEFORE allocating an
-        // `mcp_tasks` slot or spawning background work.
-        let deferred = match ua_tools::approvals::with_caller_provenance(
-            req.provenance.clone(),
-            ua_tools::approvals::with_verified_session_anchor(
-                req.session_anchor.clone(),
-                grant::scope(req.grant.clone(), {
-                    let registry = self.registry.clone();
-                    let hub = self.hub.clone();
-                    let caller = req.caller.clone();
-                    let tool_name = req.tool_name.clone();
-                    let args = req.args.clone();
-                    async move { registry.start_deferred(&hub, &caller, &tool_name, args).await }
-                }),
-            ),
-        )
-        .await
-        {
-            Ok(d) => d,
-            Err(err) => return Ok(TaskSpawnOutcome::SyncResult(Err(err))),
-        };
+        // Step 2: Serialize capacity slot reservation BEFORE `start_deferred`
+        // so a caller losing a capacity race NEVER consumes a one-time
+        // approval pass.
+        let _cap_guard = self.capacity_gate.lock().await;
 
-        // Step 3: Commit the `mcp_tasks` row atomically BEFORE returning
-        // `CreateTaskResult` (SEP-2663 durability guarantee).
         let backing_kind = backing_kind_for_tool(&req.tool_name);
         let task_id = format!("task_{}", uuid::Uuid::new_v4().simple());
         let commit_now = self.hub.cfg().clock.now();
-        let ttl_ms = self.ttl_ms;
+        let ttl_ms = self.ttl_ms_for(backing_kind);
         let expires_at = mcp_tasks::add_ms_to_ts(&commit_now, ttl_ms);
         let limits = self.limits;
 
-        let insert_outcome = {
+        let insert_res = {
             let task_id_owned = task_id.clone();
             let org_owned = req.identity.org_id.clone();
             let owner_key_owned = req.owner.owner_key.clone();
@@ -205,7 +416,7 @@ impl McpTaskBridge {
             self.hub
                 .db()
                 .write_async(move |tx| {
-                    mcp_tasks::insert_checked(
+                    mcp_tasks::insert_checked_returning_expired(
                         tx,
                         &NewMcpTask {
                             task_id: &task_id_owned,
@@ -226,28 +437,57 @@ impl McpTaskBridge {
                 .await
         };
 
-        let row = match insert_outcome {
-            Ok(InsertTaskOutcome::Inserted(row)) => row,
-            Ok(InsertTaskOutcome::CapacityExceeded(scope)) => {
-                deferred.abort().await;
+        let row = match insert_res {
+            Ok((InsertTaskOutcome::Inserted(row), expired_ids)) => {
+                self.cancel_in_memory_tokens(&expired_ids);
+                row
+            }
+            Ok((InsertTaskOutcome::CapacityExceeded(scope), expired_ids)) => {
+                self.cancel_in_memory_tokens(&expired_ids);
                 return Err(resource_exhausted_error(scope));
             }
             Err(e) => {
-                deferred.abort().await;
                 return Ok(TaskSpawnOutcome::SyncResult(Err(e)));
             }
         };
 
-        // Step 4: Register cooperative cancellation token and spawn tracked
-        // background execution.
-        let cancel_token = CancellationToken::new();
+        let mut reserved_guard =
+            ReservedTaskGuard::new(self.hub.clone(), req.identity.org_id.clone(), task_id.clone());
+
+        // Step 3: Run admission, pre_gate, typed arg checks, and any
+        // pre-execution `approvals::gate` synchronously while holding the
+        // reserved slot. If rejected or awaiting approval, delete the reserved
+        // `mcp_tasks` row immediately so unapproved/denied callers retain zero
+        // slots.
+        let deferred = match self
+            .start_deferred_scoped(
+                req.caller.clone(),
+                req.grant.clone(),
+                req.session_anchor.clone(),
+                req.provenance.clone(),
+                req.tool_name.clone(),
+                req.args.clone(),
+            )
+            .await
         {
-            let mut guard = self.active_tokens.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert(task_id.clone(), cancel_token.clone());
+            Ok(d) => d,
+            Err(err) => {
+                reserved_guard.release().await;
+                return Ok(TaskSpawnOutcome::SyncResult(Err(err)));
+            }
+        };
+
+        // Step 4: Register cooperative cancellation + completion handle and
+        // spawn tracked background execution.
+        let cancel_token = CancellationToken::new();
+        let (done_tx, done_rx) = watch::channel(false);
+        {
+            let mut guard = self.active_tasks.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(task_id.clone(), ActiveTaskHandle { cancel: cancel_token.clone(), done_rx });
         }
 
         let hub = self.hub.clone();
-        let active_tokens = self.active_tokens.clone();
+        let active_tasks = self.active_tasks.clone();
         let org_id = req.identity.org_id.clone();
         let tool_name = req.tool_name.clone();
         let task_id_bg = task_id.clone();
@@ -257,111 +497,138 @@ impl McpTaskBridge {
         let span = tracing::Span::current();
 
         let fut = async move {
-            let work = ua_tools::approvals::with_caller_provenance(
-                provenance_bg,
-                ua_tools::approvals::with_verified_session_anchor(
-                    anchor_bg,
-                    grant::scope(grant_bg, deferred.finish()),
-                ),
-            );
-            let outcome = tokio::select! {
-                biased;
-                _ = cancel_token.cancelled() => None,
-                res = work => Some(res),
-            };
+            let _cleanup = ActiveTaskCleanup { active_tasks, task_id: task_id_bg.clone(), done_tx };
 
-            {
-                let mut guard = active_tokens.lock().unwrap_or_else(|e| e.into_inner());
-                guard.remove(&task_id_bg);
-            }
-
-            let done_now = hub.cfg().clock.now();
-            match outcome {
-                None => {
-                    let _ = hub
-                        .db()
-                        .write_async(move |tx| {
-                            mcp_tasks::transition_cancelled(
-                                tx,
-                                &org_id,
-                                &task_id_bg,
-                                Some("task cancelled"),
-                                &done_now,
-                            )
-                        })
-                        .await;
-                }
-                Some(Ok(value)) => {
-                    persist_ok_outcome(
-                        &hub,
-                        &org_id,
-                        &task_id_bg,
-                        &tool_name,
-                        backing_kind,
-                        value,
-                        &done_now,
+            match backing_kind {
+                McpTaskBackingKind::DispatchRun => {
+                    // If cancellation already fired before `dispatch_task`
+                    // started, abort cleanly without creating a `dispatch_runs`
+                    // row; otherwise let `dispatch_task` complete its fast
+                    // launch step so any created `run_id` is durably stored in
+                    // `mcp_tasks.backing_id` before `cancel_task` runs
+                    // `dispatch_cancel`.
+                    if cancel_token.is_cancelled() {
+                        deferred.abort().await;
+                        return;
+                    }
+                    let outcome = ua_tools::approvals::with_caller_provenance(
+                        provenance_bg,
+                        ua_tools::approvals::with_verified_session_anchor(
+                            anchor_bg,
+                            grant::scope(grant_bg, deferred.finish()),
+                        ),
                     )
                     .await;
-                }
-                Some(Err(UaError::ApprovalRequired { tool: gate_tool, approval_id })) => {
-                    let has_url = approval_url(hub.cfg().public_url.as_deref(), approval_id).is_some();
-                    if has_url {
-                        let msg = format!("Human approval #{approval_id} is required for `{gate_tool}`");
-                        let _ = hub
-                            .db()
-                            .write_async(move |tx| {
-                                mcp_tasks::transition_input_required(
-                                    tx,
-                                    &org_id,
-                                    &task_id_bg,
-                                    approval_id,
-                                    Some(&msg),
-                                    &done_now,
-                                )
-                            })
-                            .await;
-                    } else {
-                        let err_val = UaError::ApprovalRequired { tool: gate_tool, approval_id }.to_json();
-                        let result_json =
-                            serialize_call_tool_result(&CallToolResult::structured_error(err_val));
-                        let _ = hub
-                            .db()
-                            .write_async(move |tx| {
-                                mcp_tasks::transition_completed(
-                                    tx,
-                                    &org_id,
-                                    &task_id_bg,
-                                    &result_json,
-                                    None,
-                                    &done_now,
-                                )
-                            })
-                            .await;
-                    }
-                }
-                Some(Err(err)) => {
-                    // Per SEP-2663, domain tool errors settle as `completed`
-                    // with a `CallToolResult` carrying `isError: true`.
-                    let result_json =
-                        serialize_call_tool_result(&CallToolResult::structured_error(err.to_json()));
-                    let _ = hub
-                        .db()
-                        .write_async(move |tx| {
-                            mcp_tasks::transition_completed(
-                                tx,
+                    let done_now = hub.cfg().clock.now();
+                    match outcome {
+                        Ok(value) => {
+                            persist_ok_outcome(
+                                &hub,
                                 &org_id,
                                 &task_id_bg,
-                                &result_json,
-                                None,
+                                &tool_name,
+                                backing_kind,
+                                value,
                                 &done_now,
                             )
-                        })
-                        .await;
+                            .await;
+                        }
+                        Err(err) => {
+                            persist_tool_error(&hub, &org_id, &task_id_bg, err, &done_now).await;
+                        }
+                    }
+                }
+                McpTaskBackingKind::WorkflowRun => {
+                    let run_id_slot: ua_tools::families::workflows::RunIdObserver =
+                        Arc::new(Mutex::new(None));
+                    let outcome = ua_tools::families::workflows::scope_run_id_observer(
+                        Some(run_id_slot.clone()),
+                        ua_tools::approvals::with_caller_provenance(
+                            provenance_bg,
+                            ua_tools::approvals::with_verified_session_anchor(
+                                anchor_bg,
+                                grant::scope(grant_bg, deferred.finish_cancellable(cancel_token)),
+                            ),
+                        ),
+                    )
+                    .await;
+                    let done_now = hub.cfg().clock.now();
+                    match outcome {
+                        None => {
+                            let captured_run_id = run_id_slot.lock().ok().and_then(|g| g.clone());
+                            if let Some(run_id) = captured_run_id {
+                                persist_workflow_backing_on_cancel(
+                                    &hub,
+                                    &org_id,
+                                    &task_id_bg,
+                                    &run_id,
+                                    &done_now,
+                                )
+                                .await;
+                            }
+                        }
+                        Some(Ok(value)) => {
+                            persist_ok_outcome(
+                                &hub,
+                                &org_id,
+                                &task_id_bg,
+                                &tool_name,
+                                backing_kind,
+                                value,
+                                &done_now,
+                            )
+                            .await;
+                        }
+                        Some(Err(err)) => {
+                            persist_tool_error(&hub, &org_id, &task_id_bg, err, &done_now).await;
+                        }
+                    }
+                }
+                McpTaskBackingKind::InProcess => {
+                    let outcome = ua_tools::approvals::with_caller_provenance(
+                        provenance_bg,
+                        ua_tools::approvals::with_verified_session_anchor(
+                            anchor_bg,
+                            grant::scope(grant_bg, deferred.finish_cancellable(cancel_token)),
+                        ),
+                    )
+                    .await;
+                    let done_now = hub.cfg().clock.now();
+                    match outcome {
+                        None => {
+                            // `finish_cancellable` already aborted & awaited
+                            // the handler and recorded `tool_calls` as
+                            // `'cancelled'`. `cancel_task` (or expiry) owns
+                            // the `mcp_tasks` status transition.
+                        }
+                        Some(Ok(value)) => {
+                            persist_ok_outcome(
+                                &hub,
+                                &org_id,
+                                &task_id_bg,
+                                &tool_name,
+                                backing_kind,
+                                value,
+                                &done_now,
+                            )
+                            .await;
+                        }
+                        Some(Err(err)) => {
+                            // Including `ApprovalRequired`: non-workflow-resume
+                            // tools settle as `completed` with structured error
+                            // so the client receives `approval_id` and retries
+                            // cleanly after approval rather than hanging in
+                            // `input_required`.
+                            persist_tool_error(&hub, &org_id, &task_id_bg, err, &done_now).await;
+                        }
+                    }
                 }
             }
         };
 
         self.calls.spawn(fut.instrument(span));
+        reserved_guard.disarm();
+        drop(_cap_guard);
 
         let task = Task::new(row.task_id, TaskStatus::Working, row.created_at, row.updated_at)
             .with_ttl_ms(row.ttl_ms)
@@ -371,9 +638,10 @@ impl McpTaskBridge {
 
     /// Handle SEP-2663 `tasks/get`.
     ///
-    /// Enforces `(org_id, owner)` isolation, sweeps expired tasks, refreshes
-    /// durable `dispatch_run` / `workflow_run` backing state, and returns a
-    /// [`GetTaskResult`].
+    /// Enforces `(org_id, owner)` isolation, checks durable backing run state
+    /// **before** expiring overdue tasks so finished runs polled late return
+    /// their real terminal state, stops expired in-process workers immediately,
+    /// and prunes expired terminal rows past retention.
     pub async fn get_task(
         &self,
         identity: &AuthIdentity,
@@ -381,10 +649,8 @@ impl McpTaskBridge {
         task_id: &str,
     ) -> Result<GetTaskResult, ErrorData> {
         let now = self.hub.cfg().clock.now();
-        self.sweep_expired(&now).await?;
-
         let row = self.load_owned_row(&identity.org_id, owner, task_id).await?;
-        let row = self.refresh_backing_state(row, &now).await?;
+        let row = self.reconcile_row_for_read(row, &now).await?;
         let detailed = self.row_to_detailed_task(&row)?;
         Ok(GetTaskResult::new(detailed))
     }
@@ -395,9 +661,35 @@ impl McpTaskBridge {
     /// non-bypass rule: client-supplied `inputResponses` is NEVER trusted as an
     /// approval decision. Instead, live SQLite approval state is re-checked,
     /// and a backing `workflow_run` is resumed through `Registry::call` ONLY
-    /// when an independent human has already approved the approval row.
+    /// after an atomic compare-and-set (`input_required` -> `working`) succeeds
+    /// and SQLite confirms an independent human already approved the row.
     #[allow(clippy::too_many_arguments)]
     pub async fn update_task(
+        &self,
+        identity: &AuthIdentity,
+        owner: &CallerOwner,
+        caller: Caller,
+        grant: Option<Arc<SessionGrant>>,
+        session_anchor: Option<String>,
+        provenance: Option<CallerProvenance>,
+        task_id: &str,
+        input_responses: &InputResponses,
+    ) -> Result<(), ErrorData> {
+        Box::pin(self.update_task_inner(
+            identity,
+            owner,
+            caller,
+            grant,
+            session_anchor,
+            provenance,
+            task_id,
+            input_responses,
+        ))
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn update_task_inner(
         &self,
         identity: &AuthIdentity,
         owner: &CallerOwner,
@@ -409,9 +701,8 @@ impl McpTaskBridge {
         _input_responses: &InputResponses,
     ) -> Result<(), ErrorData> {
         let now = self.hub.cfg().clock.now();
-        self.sweep_expired(&now).await?;
-
         let row = self.load_owned_row(&identity.org_id, owner, task_id).await?;
+        let row = self.reconcile_row_for_read(row, &now).await?;
         if row.status != McpTaskStatus::InputRequired {
             tracing::Span::current().record("ua.mcp.task_status", row.status.as_str());
             return Ok(());
@@ -466,8 +757,8 @@ impl McpTaskBridge {
             }
             Some("approved") => {
                 // Only resume durable `workflow_run` when SQLite confirms the
-                // human approval row is already `approved`; resume re-enters
-                // `Registry::call` -> `approvals::gate` to consume the pass.
+                // human approval row is already `approved` AND this caller wins
+                // the atomic CAS (`input_required` -> `working`).
                 if row.backing_kind == McpTaskBackingKind::WorkflowRun
                     && row.tool_name == "workflow_run"
                     && let Some(run_id) = row.backing_id.clone()
@@ -492,10 +783,11 @@ impl McpTaskBridge {
                     let org_owned = identity.org_id.clone();
                     let tid_owned = row.task_id.clone();
                     let now_owned = now.clone();
-                    self.hub
+                    let won_cas = self
+                        .hub
                         .db()
                         .write_async(move |tx| {
-                            mcp_tasks::transition_working(
+                            mcp_tasks::cas_input_required_to_working(
                                 tx,
                                 &org_owned,
                                 &tid_owned,
@@ -507,29 +799,45 @@ impl McpTaskBridge {
                         .map_err(|e| {
                             ErrorData::internal_error(format!("task resume update failed: {e}"), None)
                         })?;
+                    if !won_cas {
+                        // Another concurrent `tasks/update` (or cancel/expiry)
+                        // already transitioned this task out of `input_required`.
+                        tracing::Span::current()
+                            .record("ua.mcp.task_status", McpTaskStatus::Working.as_str());
+                        return Ok(());
+                    }
 
                     let cancel_token = CancellationToken::new();
+                    let (done_tx, done_rx) = watch::channel(false);
                     {
-                        let mut guard = self.active_tokens.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.insert(row.task_id.clone(), cancel_token.clone());
+                        let mut guard = self.active_tasks.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.insert(
+                            row.task_id.clone(),
+                            ActiveTaskHandle { cancel: cancel_token.clone(), done_rx },
+                        );
                     }
 
                     let hub = self.hub.clone();
                     let registry = self.registry.clone();
-                    let active_tokens = self.active_tokens.clone();
+                    let active_tasks = self.active_tasks.clone();
                     let org_bg = identity.org_id.clone();
                     let tid_bg = row.task_id.clone();
+                    let run_id_bg = run_id.clone();
                     let span = tracing::Span::current();
 
                     self.calls.spawn(
                         async move {
-                            let call = ua_tools::approvals::with_caller_provenance(
-                                provenance,
+                            let _cleanup =
+                                ActiveTaskCleanup { active_tasks, task_id: tid_bg.clone(), done_tx };
+                            let run_id_slot: ua_tools::families::workflows::RunIdObserver =
+                                Arc::new(Mutex::new(Some(run_id_bg.clone())));
+                            let prepared = ua_tools::approvals::with_caller_provenance(
+                                provenance.clone(),
                                 ua_tools::approvals::with_verified_session_anchor(
-                                    session_anchor,
-                                    grant::scope(grant, async {
+                                    session_anchor.clone(),
+                                    grant::scope(grant.clone(), async {
                                         registry
-                                            .call(
+                                            .start_deferred(
                                                 &hub,
                                                 &caller,
                                                 "workflow_run",
@@ -538,31 +846,34 @@ impl McpTaskBridge {
                                             .await
                                     }),
                                 ),
-                            );
-                            let outcome = tokio::select! {
-                                biased;
-                                _ = cancel_token.cancelled() => None,
-                                res = call => Some(res),
+                            )
+                            .await;
+                            let outcome = match prepared {
+                                Ok(deferred) => {
+                                    ua_tools::families::workflows::scope_run_id_observer(
+                                        Some(run_id_slot.clone()),
+                                        ua_tools::approvals::with_caller_provenance(
+                                            provenance,
+                                            ua_tools::approvals::with_verified_session_anchor(
+                                                session_anchor,
+                                                grant::scope(
+                                                    grant,
+                                                    deferred.finish_cancellable(cancel_token),
+                                                ),
+                                            ),
+                                        ),
+                                    )
+                                    .await
+                                }
+                                Err(e) => Some(Err(e)),
                             };
-                            {
-                                let mut guard = active_tokens.lock().unwrap_or_else(|e| e.into_inner());
-                                guard.remove(&tid_bg);
-                            }
                             let done_now = hub.cfg().clock.now();
                             match outcome {
                                 None => {
-                                    let _ = hub
-                                        .db()
-                                        .write_async(move |tx| {
-                                            mcp_tasks::transition_cancelled(
-                                                tx,
-                                                &org_bg,
-                                                &tid_bg,
-                                                Some("task cancelled"),
-                                                &done_now,
-                                            )
-                                        })
-                                        .await;
+                                    persist_workflow_backing_on_cancel(
+                                        &hub, &org_bg, &tid_bg, &run_id_bg, &done_now,
+                                    )
+                                    .await;
                                 }
                                 Some(Ok(value)) => {
                                     persist_ok_outcome(
@@ -576,23 +887,8 @@ impl McpTaskBridge {
                                     )
                                     .await;
                                 }
-                                Some(Err(e)) => {
-                                    let result_json = serialize_call_tool_result(
-                                        &CallToolResult::structured_error(e.to_json()),
-                                    );
-                                    let _ = hub
-                                        .db()
-                                        .write_async(move |tx| {
-                                            mcp_tasks::transition_completed(
-                                                tx,
-                                                &org_bg,
-                                                &tid_bg,
-                                                &result_json,
-                                                None,
-                                                &done_now,
-                                            )
-                                        })
-                                        .await;
+                                Some(Err(err)) => {
+                                    persist_tool_error(&hub, &org_bg, &tid_bg, err, &done_now).await;
                                 }
                             }
                         }
@@ -615,7 +911,9 @@ impl McpTaskBridge {
     ///
     /// Permits cancellation by the owning caller OR a same-org operator.
     /// Foreign callers and cross-org callers receive the identical opaque
-    /// `not_found` error.
+    /// `not_found` error. Transitions `mcp_tasks` to `cancelled` **only** once
+    /// the backing execution has actually stopped, and records an attributed
+    /// org-scoped `mcp.task.cancelled` ledger event.
     #[allow(clippy::too_many_arguments)]
     pub async fn cancel_task(
         &self,
@@ -627,8 +925,22 @@ impl McpTaskBridge {
         provenance: Option<CallerProvenance>,
         task_id: &str,
     ) -> Result<(), ErrorData> {
+        Box::pin(self.cancel_task_inner(identity, owner, caller, grant, session_anchor, provenance, task_id))
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn cancel_task_inner(
+        &self,
+        identity: &AuthIdentity,
+        owner: &CallerOwner,
+        caller: Caller,
+        grant: Option<Arc<SessionGrant>>,
+        session_anchor: Option<String>,
+        provenance: Option<CallerProvenance>,
+        task_id: &str,
+    ) -> Result<(), ErrorData> {
         let now = self.hub.cfg().clock.now();
-        self.sweep_expired(&now).await?;
 
         let org_owned = identity.org_id.clone();
         let tid_owned = task_id.to_string();
@@ -657,76 +969,224 @@ impl McpTaskBridge {
                 return Err(task_not_found_error());
             }
         }
+        let operator_override = !is_owner;
 
+        let row = self.reconcile_row_for_read(row, &now).await?;
         if row.status.is_terminal() {
             tracing::Span::current().record("ua.mcp.task_status", row.status.as_str());
             return Ok(());
         }
 
-        // 1. Trigger in-memory cooperative CancellationToken for any active
-        //    background execution.
-        let token = {
-            let mut guard = self.active_tokens.lock().unwrap_or_else(|e| e.into_inner());
-            guard.remove(&row.task_id)
+        // 1. Signal any active in-memory worker and WAIT for it to unwind/stop
+        //    (and persist any newly created `backing_id` for `dispatch_run` /
+        //    `workflow_run`) before touching the backing primitive or marking
+        //    `mcp_tasks` cancelled.
+        let maybe_handle = {
+            let guard = self.active_tasks.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(&row.task_id).cloned()
         };
-        if let Some(tok) = token {
-            tok.cancel();
-        }
+        let row = if let Some(handle) = maybe_handle {
+            handle.cancel.cancel();
+            handle.wait_stopped().await;
+            let reloaded = self.reload_row(&identity.org_id, &row.task_id).await?;
+            if reloaded.status.is_terminal() {
+                tracing::Span::current().record("ua.mcp.task_status", reloaded.status.as_str());
+                return Ok(());
+            }
+            reloaded
+        } else {
+            row
+        };
 
-        // 2. For `dispatch_run` backing, invoke governed `dispatch_cancel`
-        //    under the caller's identity and session grant.
-        if row.backing_kind == McpTaskBackingKind::DispatchRun
-            && let Some(ref run_id) = row.backing_id
-        {
-            let run_id_val = run_id.clone();
-            let _ = ua_tools::approvals::with_caller_provenance(
-                provenance,
-                ua_tools::approvals::with_verified_session_anchor(
-                    session_anchor,
-                    grant::scope(grant, {
-                        let registry = self.registry.clone();
-                        let hub = self.hub.clone();
-                        let caller = caller.clone();
-                        async move {
-                            registry
-                                .call(&hub, &caller, "dispatch_cancel", json!({ "run_id": run_id_val }))
-                                .await
+        // 2. Stop backing durable primitive and verify cancellation succeeded
+        //    before marking `mcp_tasks` as `cancelled`.
+        match row.backing_kind {
+            McpTaskBackingKind::InProcess => {}
+            McpTaskBackingKind::DispatchRun => {
+                if let Some(ref run_id) = row.backing_id {
+                    let run_id_val = run_id.clone();
+                    let cancel_res = ua_tools::approvals::with_caller_provenance(
+                        provenance,
+                        ua_tools::approvals::with_verified_session_anchor(
+                            session_anchor,
+                            grant::scope(grant, {
+                                let registry = self.registry.clone();
+                                let hub = self.hub.clone();
+                                let caller = caller.clone();
+                                async move {
+                                    registry
+                                        .call(
+                                            &hub,
+                                            &caller,
+                                            "dispatch_cancel",
+                                            json!({ "run_id": run_id_val }),
+                                        )
+                                        .await
+                                }
+                            }),
+                        ),
+                    )
+                    .await;
+                    match cancel_res {
+                        Err(err) => {
+                            // Do NOT mark `mcp_tasks` cancelled — keep it
+                            // active so the caller can resolve (e.g. approve)
+                            // and retry `tasks/cancel`.
+                            return Err(cancel_refused_error(err));
                         }
-                    }),
-                ),
-            )
-            .await;
+                        Ok(val) => {
+                            if val.get("ok") != Some(&json!(true)) {
+                                let reason =
+                                    val.get("reason").and_then(Value::as_str).unwrap_or("cancel_refused");
+                                match reason {
+                                    "already_finalized" => {}
+                                    "already_terminal" => {
+                                        // Reconcile the task to the backing
+                                        // run's true terminal state rather
+                                        // than falsely marking it cancelled.
+                                        let refresh_now = self.hub.cfg().clock.now();
+                                        let refreshed = self.refresh_backing_state(row, &refresh_now).await?;
+                                        tracing::Span::current()
+                                            .record("ua.mcp.task_status", refreshed.status.as_str());
+                                        return Ok(());
+                                    }
+                                    _ => {
+                                        return Err(ErrorData::invalid_request(
+                                            format!("dispatch cancellation did not complete: {reason}"),
+                                            Some(val),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            McpTaskBackingKind::WorkflowRun => {
+                if let Some(ref run_id) = row.backing_id {
+                    let org_wf = identity.org_id.clone();
+                    let rid_wf = run_id.clone();
+                    let orig_wf = caller.label.clone();
+                    let wf_outcome = ua_store::ledger::scope_actor(
+                        ua_store::ledger::LedgerActor::of(&caller),
+                        self.hub.db().write_async(move |tx| {
+                            ua_store::workflows::cancel_run(
+                                tx,
+                                &org_wf,
+                                &rid_wf,
+                                &orig_wf,
+                                "cancelled via MCP tasks/cancel",
+                            )
+                        }),
+                    )
+                    .await
+                    .map_err(|e| {
+                        ErrorData::internal_error(format!("workflow cancellation failed: {e}"), None)
+                    })?;
+                    match wf_outcome {
+                        CancelWorkflowOutcome::Cancelled | CancelWorkflowOutcome::NotFound => {}
+                        CancelWorkflowOutcome::AlreadyTerminal(_) => {
+                            let refresh_now = self.hub.cfg().clock.now();
+                            let refreshed = self.refresh_backing_state(row, &refresh_now).await?;
+                            tracing::Span::current().record("ua.mcp.task_status", refreshed.status.as_str());
+                            return Ok(());
+                        }
+                    }
+                }
+            }
         }
 
-        // 3. Transition `mcp_tasks` row to `cancelled`.
+        // 3. Atomically transition `mcp_tasks` to `cancelled` and append an
+        //    attributed org-scoped `mcp.task.cancelled` ledger event.
         let org_owned = identity.org_id.clone();
         let tid_owned = row.task_id.clone();
+        let actor_label = caller.label.clone();
         let now_owned = self.hub.cfg().clock.now();
-        self.hub
-            .db()
-            .write_async(move |tx| {
-                mcp_tasks::transition_cancelled(
+        let transitioned = ua_store::ledger::scope_actor(
+            ua_store::ledger::LedgerActor::of(&caller),
+            self.hub.db().write_async(move |tx| {
+                mcp_tasks::transition_cancelled_with_event(
                     tx,
                     &org_owned,
                     &tid_owned,
                     Some("task cancelled"),
                     &now_owned,
+                    &actor_label,
+                    operator_override,
                 )
-            })
-            .await
-            .map_err(|e| ErrorData::internal_error(format!("task cancel failed: {e}"), None))?;
-        tracing::Span::current().record("ua.mcp.task_status", McpTaskStatus::Cancelled.as_str());
+            }),
+        )
+        .await
+        .map_err(|e| ErrorData::internal_error(format!("task cancel failed: {e}"), None))?;
+
+        if transitioned {
+            tracing::Span::current().record("ua.mcp.task_status", McpTaskStatus::Cancelled.as_str());
+        } else if let Ok(final_row) = self.reload_row(&identity.org_id, &row.task_id).await {
+            tracing::Span::current().record("ua.mcp.task_status", final_row.status.as_str());
+        }
         Ok(())
     }
 
-    async fn sweep_expired(&self, now: &str) -> Result<(), ErrorData> {
-        let now_owned = now.to_string();
-        self.hub
-            .db()
-            .write_async(move |tx| mcp_tasks::expire_and_prune_tasks(tx, &now_owned))
-            .await
-            .map_err(|e| ErrorData::internal_error(format!("task expiry sweep failed: {e}"), None))?;
-        Ok(())
+    fn cancel_in_memory_tokens(&self, task_ids: &[String]) {
+        if task_ids.is_empty() {
+            return;
+        }
+        let handles: Vec<ActiveTaskHandle> = {
+            let guard = self.active_tasks.lock().unwrap_or_else(|e| e.into_inner());
+            task_ids.iter().filter_map(|id| guard.get(id).cloned()).collect()
+        };
+        for h in handles {
+            h.cancel.cancel();
+        }
+    }
+
+    /// Reconcile a single loaded row against terminal retention, durable
+    /// backing state (checked BEFORE expiry!), and active TTL expiry (stopping
+    /// expired in-process work immediately).
+    async fn reconcile_row_for_read(&self, row: McpTaskRow, now: &str) -> Result<McpTaskRow, ErrorData> {
+        if row.status.is_terminal() {
+            if mcp_tasks::is_expired(&row.expires_at, now) {
+                let org_owned = row.org_id.clone();
+                let tid_owned = row.task_id.clone();
+                let now_owned = now.to_string();
+                if let Err(err) = self
+                    .hub
+                    .db()
+                    .write_async(move |tx| {
+                        mcp_tasks::delete_expired_terminal_task(tx, &org_owned, &tid_owned, &now_owned)
+                    })
+                    .await
+                {
+                    tracing::warn!(task_id = %row.task_id, error = %err, "could not prune expired terminal MCP task");
+                }
+                return Err(task_not_found_error());
+            }
+            return Ok(row);
+        }
+
+        // For durable `dispatch_run` / `workflow_run` tasks with a known
+        // `backing_id`, ALWAYS refresh backing state BEFORE checking active TTL
+        // expiry so a run that finished before polling returns its true
+        // terminal state instead of a false timeout.
+        let row = self.refresh_backing_state(row, now).await?;
+        if row.status.is_active() && mcp_tasks::is_expired(&row.expires_at, now) {
+            let org_owned = row.org_id.clone();
+            let tid_owned = row.task_id.clone();
+            let now_owned = now.to_string();
+            let expired = self
+                .hub
+                .db()
+                .write_async(move |tx| {
+                    mcp_tasks::expire_single_active_task(tx, &org_owned, &tid_owned, &now_owned)
+                })
+                .await
+                .map_err(|e| ErrorData::internal_error(format!("task expiry update failed: {e}"), None))?;
+            if expired {
+                self.cancel_in_memory_tokens(std::slice::from_ref(&row.task_id));
+            }
+            return self.reload_row(&row.org_id, &row.task_id).await;
+        }
+        Ok(row)
     }
 
     async fn load_owned_row(
@@ -866,92 +1326,29 @@ impl McpTaskBridge {
                 let Some(snap) = snap else {
                     return Ok(row);
                 };
-                match snap.status.as_str() {
-                    "running" => Ok(row),
-                    "pending-approval" => {
-                        if row.status != McpTaskStatus::InputRequired
-                            && let Some(aid) = snap.pending_approval_id
-                            && approval_url(self.hub.cfg().public_url.as_deref(), aid).is_some()
-                        {
-                            let org_owned = row.org_id.clone();
-                            let tid_owned = row.task_id.clone();
-                            let now_owned = now.to_string();
-                            let msg = format!("Human approval #{aid} is required to continue workflow");
-                            self.hub
-                                .db()
-                                .write_async(move |tx| {
-                                    mcp_tasks::transition_input_required(
-                                        tx,
-                                        &org_owned,
-                                        &tid_owned,
-                                        aid,
-                                        Some(&msg),
-                                        &now_owned,
-                                    )
-                                })
-                                .await
-                                .map_err(|e| {
-                                    ErrorData::internal_error(format!("task sync failed: {e}"), None)
-                                })?;
-                            return self.reload_row(&row.org_id, &row.task_id).await;
-                        }
-                        Ok(row)
-                    }
-                    "done" => {
-                        let result_json = serialize_call_tool_result(&CallToolResult::structured(json!({
-                            "run_id": backing_id,
-                            "status": "done",
-                        })));
-                        let org_owned = row.org_id.clone();
-                        let tid_owned = row.task_id.clone();
-                        let now_owned = now.to_string();
-                        self.hub
-                            .db()
-                            .write_async(move |tx| {
-                                mcp_tasks::transition_completed(
-                                    tx,
-                                    &org_owned,
-                                    &tid_owned,
-                                    &result_json,
-                                    Some("workflow completed"),
-                                    &now_owned,
-                                )
-                            })
-                            .await
-                            .map_err(|e| ErrorData::internal_error(format!("task sync failed: {e}"), None))?;
-                        self.reload_row(&row.org_id, &row.task_id).await
-                    }
-                    other => {
-                        let msg = snap
-                            .error
-                            .clone()
-                            .unwrap_or_else(|| format!("workflow run ended in status `{other}`"));
-                        let err_json = serde_json::to_string(&json!({
-                            "code": -32000,
-                            "message": msg,
-                            "data": { "run_id": backing_id, "status": other, "error": snap.error },
-                        }))
-                        .unwrap_or_else(|_| "{\"code\":-32000,\"message\":\"workflow failed\"}".to_string());
-                        let org_owned = row.org_id.clone();
-                        let tid_owned = row.task_id.clone();
-                        let now_owned = now.to_string();
-                        self.hub
-                            .db()
-                            .write_async(move |tx| {
-                                mcp_tasks::transition_failed(
-                                    tx,
-                                    &org_owned,
-                                    &tid_owned,
-                                    &err_json,
-                                    Some(&msg),
-                                    &now_owned,
-                                )
-                            })
-                            .await
-                            .map_err(|e| ErrorData::internal_error(format!("task sync failed: {e}"), None))?;
-                        self.reload_row(&row.org_id, &row.task_id).await
-                    }
+                let transition = classify_workflow_outcome(
+                    &row.tool_name,
+                    Some(backing_id.as_str()),
+                    &snap.status,
+                    snap.error.as_deref(),
+                    None,
+                    snap.pending_approval_id,
+                    self.hub.cfg().public_url.as_deref(),
+                    None,
+                );
+                if matches!(transition, WorkflowTaskTransition::KeepWorking) {
+                    return Ok(row);
                 }
+                if let WorkflowTaskTransition::InputRequired { approval_id, .. } = &transition
+                    && row.status == McpTaskStatus::InputRequired
+                    && row.approval_id == Some(*approval_id)
+                {
+                    return Ok(row);
+                }
+                apply_workflow_transition(&self.hub, &row.org_id, &row.task_id, transition, now)
+                    .await
+                    .map_err(|e| ErrorData::internal_error(format!("task sync failed: {e}"), None))?;
+                self.reload_row(&row.org_id, &row.task_id).await
             }
         }
     }
@@ -1006,8 +1403,6 @@ impl McpTaskBridge {
                     );
                     TaskPayload::InputRequired { input_requests: requests }
                 } else {
-                    // Fail closed to a structured error payload rather than
-                    // emitting an invalid `input_required` without `inputRequests`.
                     let err_obj = serde_json::from_value(json!({
                         "code": -32000,
                         "message": "approval required but public_url is not configured",
@@ -1055,6 +1450,189 @@ impl McpTaskBridge {
     }
 }
 
+/// Unified transition computed from a workflow report or `workflow_runs` row
+/// so the direct completion path and the polled `refresh_backing_state` path
+/// always map workflow statuses identically.
+enum WorkflowTaskTransition {
+    KeepWorking,
+    InputRequired { approval_id: i64, status_message: String },
+    Completed { result_json: String, status_message: Option<String> },
+    Cancelled { status_message: String },
+    Failed { error_json: String, status_message: String },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_workflow_outcome(
+    tool_name: &str,
+    run_id: Option<&str>,
+    status: &str,
+    error: Option<&str>,
+    code: Option<&str>,
+    approval_id: Option<i64>,
+    public_url: Option<&str>,
+    direct_value: Option<Value>,
+) -> WorkflowTaskTransition {
+    match status {
+        "running" => WorkflowTaskTransition::KeepWorking,
+        "done" | "completed" => {
+            let val = direct_value.unwrap_or_else(|| {
+                json!({
+                    "run_id": run_id,
+                    "status": "done",
+                })
+            });
+            let result_json = serialize_call_tool_result(&CallToolResult::structured(val));
+            WorkflowTaskTransition::Completed {
+                result_json,
+                status_message: Some("workflow completed".to_string()),
+            }
+        }
+        "pending-approval" | "interrupted" => {
+            // Only durable `workflow_run` (which `tasks/update` can resume via
+            // `workflow_run(name, run_id, resume=true)`) with a valid
+            // `public_url` enters `input_required`. `langgraph_workflow_run`
+            // and unconfigured `public_url` settle cleanly as `completed` with
+            // a structured `approval_required` error so the caller receives
+            // `approval_id` and `run_id` and retries without stranding.
+            if tool_name == "workflow_run"
+                && run_id.is_some()
+                && let Some(aid) = approval_id
+                && approval_url(public_url, aid).is_some()
+            {
+                return WorkflowTaskTransition::InputRequired {
+                    approval_id: aid,
+                    status_message: format!("Human approval #{aid} is required for `{tool_name}`"),
+                };
+            }
+            let gate_tool = direct_value
+                .as_ref()
+                .and_then(|v| v.pointer("/interrupted_by/tool").and_then(Value::as_str))
+                .unwrap_or(tool_name)
+                .to_string();
+            let mut err_val = match approval_id {
+                Some(aid) => UaError::ApprovalRequired { tool: gate_tool, approval_id: aid }.to_json(),
+                None => json!({
+                    "ok": false,
+                    "error": "approval_required",
+                    "tool": gate_tool,
+                    "status": "pending",
+                    "message": error.unwrap_or("human approval is required before workflow can continue"),
+                }),
+            };
+            if let Some(obj) = err_val.as_object_mut() {
+                if let Some(rid) = run_id {
+                    obj.insert("run_id".into(), json!(rid));
+                }
+                if let Some(val) = direct_value {
+                    obj.insert("workflow_report".into(), val);
+                }
+            }
+            let result_json = serialize_call_tool_result(&CallToolResult::structured_error(err_val));
+            WorkflowTaskTransition::Completed { result_json, status_message: None }
+        }
+        "cancelled" => WorkflowTaskTransition::Cancelled { status_message: "workflow cancelled".to_string() },
+        other => {
+            let msg = error
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("workflow run ended in status `{other}`"));
+            let mut data = json!({
+                "run_id": run_id,
+                "status": other,
+                "error": error,
+            });
+            if let Some(obj) = data.as_object_mut() {
+                if let Some(c) = code {
+                    obj.insert("code".into(), json!(c));
+                }
+                if let Some(val) = direct_value {
+                    obj.insert("report".into(), val);
+                }
+            }
+            let err_json = serde_json::to_string(&json!({
+                "code": -32000,
+                "message": msg,
+                "data": data,
+            }))
+            .unwrap_or_else(|_| "{\"code\":-32000,\"message\":\"workflow failed\"}".to_string());
+            WorkflowTaskTransition::Failed { error_json: err_json, status_message: msg }
+        }
+    }
+}
+
+async fn apply_workflow_transition(
+    hub: &Hub,
+    org_id: &str,
+    task_id: &str,
+    transition: WorkflowTaskTransition,
+    now: &str,
+) -> ua_core::UaResult<()> {
+    let org_owned = org_id.to_string();
+    let tid_owned = task_id.to_string();
+    let now_owned = now.to_string();
+    match transition {
+        WorkflowTaskTransition::KeepWorking => Ok(()),
+        WorkflowTaskTransition::InputRequired { approval_id, status_message } => {
+            hub.db()
+                .write_async(move |tx| {
+                    mcp_tasks::transition_input_required(
+                        tx,
+                        &org_owned,
+                        &tid_owned,
+                        approval_id,
+                        Some(&status_message),
+                        &now_owned,
+                    )?;
+                    Ok(())
+                })
+                .await
+        }
+        WorkflowTaskTransition::Completed { result_json, status_message } => {
+            hub.db()
+                .write_async(move |tx| {
+                    mcp_tasks::transition_completed(
+                        tx,
+                        &org_owned,
+                        &tid_owned,
+                        &result_json,
+                        status_message.as_deref(),
+                        &now_owned,
+                    )?;
+                    Ok(())
+                })
+                .await
+        }
+        WorkflowTaskTransition::Cancelled { status_message } => {
+            hub.db()
+                .write_async(move |tx| {
+                    mcp_tasks::transition_cancelled(
+                        tx,
+                        &org_owned,
+                        &tid_owned,
+                        Some(&status_message),
+                        &now_owned,
+                    )?;
+                    Ok(())
+                })
+                .await
+        }
+        WorkflowTaskTransition::Failed { error_json, status_message } => {
+            hub.db()
+                .write_async(move |tx| {
+                    mcp_tasks::transition_failed(
+                        tx,
+                        &org_owned,
+                        &tid_owned,
+                        &error_json,
+                        Some(&status_message),
+                        &now_owned,
+                    )?;
+                    Ok(())
+                })
+                .await
+        }
+    }
+}
+
 fn backing_kind_for_tool(tool_name: &str) -> McpTaskBackingKind {
     match tool_name {
         "dispatch_task" => McpTaskBackingKind::DispatchRun,
@@ -1085,9 +1663,79 @@ fn resource_exhausted_error(scope: &'static str) -> ErrorData {
     )
 }
 
+fn cancel_refused_error(err: UaError) -> ErrorData {
+    let msg = format!("task cancellation could not complete: {err}");
+    let data = Some(err.to_json());
+    match err.code() {
+        "not_found" => ErrorData::resource_not_found(msg, data),
+        "invalid_argument" => ErrorData::invalid_params(msg, data),
+        "unauthenticated" | "denied" | "conflict" | "approval_required" => {
+            ErrorData::invalid_request(msg, data)
+        }
+        _ => ErrorData::internal_error(msg, data),
+    }
+}
+
 fn serialize_call_tool_result(result: &CallToolResult) -> String {
     let val = serde_json::to_value(result).unwrap_or_else(|_| json!({ "content": [], "isError": true }));
     mcp_tasks::serialize_bounded_result(&val)
+}
+
+async fn persist_tool_error(hub: &Hub, org_id: &str, task_id: &str, err: UaError, now: &str) {
+    // Per SEP-2663, domain tool errors (including in-handler `ApprovalRequired`
+    // on non-workflow-resume tools) settle as `completed` with a
+    // `CallToolResult` carrying `isError: true`.
+    let result_json = serialize_call_tool_result(&CallToolResult::structured_error(err.to_json()));
+    let org_owned = org_id.to_string();
+    let tid_owned = task_id.to_string();
+    let now_owned = now.to_string();
+    if let Err(db_err) = hub
+        .db()
+        .write_async(move |tx| {
+            mcp_tasks::transition_completed(tx, &org_owned, &tid_owned, &result_json, None, &now_owned)
+        })
+        .await
+    {
+        tracing::warn!(task_id = %task_id, error = %db_err, "could not persist MCP task tool error outcome");
+    }
+}
+
+async fn persist_workflow_backing_on_cancel(hub: &Hub, org_id: &str, task_id: &str, run_id: &str, now: &str) {
+    let org_owned = org_id.to_string();
+    let tid_owned = task_id.to_string();
+    let rid_owned = run_id.to_string();
+    let now_owned = now.to_string();
+    let res = hub
+        .db()
+        .write_async(move |tx| {
+            mcp_tasks::set_backing(
+                tx,
+                &org_owned,
+                &tid_owned,
+                McpTaskBackingKind::WorkflowRun,
+                &rid_owned,
+                &now_owned,
+            )?;
+            // If cancellation was triggered by TTL expiry (`status = 'failed'`),
+            // release the backing `workflow_runs` lease immediately because no
+            // `cancel_task` caller is waiting to clean it up.
+            if let Some(row) = mcp_tasks::get_by_id(tx, &org_owned, &tid_owned)?
+                && row.status == McpTaskStatus::Failed
+            {
+                let _ = ua_store::workflows::cancel_run(
+                    tx,
+                    &org_owned,
+                    &rid_owned,
+                    "system",
+                    mcp_tasks::EXPIRED_TASK_MESSAGE,
+                )?;
+            }
+            Ok(())
+        })
+        .await;
+    if let Err(err) = res {
+        tracing::warn!(task_id = %task_id, error = %err, "could not record cancelled workflow backing_id");
+    }
 }
 
 async fn persist_ok_outcome(
@@ -1106,7 +1754,7 @@ async fn persist_ok_outcome(
                 let tid_owned = task_id.to_string();
                 let rid_owned = run_id.to_string();
                 let now_owned = now.to_string();
-                let _ = hub
+                if let Err(err) = hub
                     .db()
                     .write_async(move |tx| {
                         mcp_tasks::set_backing(
@@ -1118,7 +1766,10 @@ async fn persist_ok_outcome(
                             &now_owned,
                         )
                     })
-                    .await;
+                    .await
+                {
+                    tracing::warn!(task_id = %task_id, error = %err, "could not persist dispatch backing_id");
+                }
                 let state = value.get("state").and_then(Value::as_str).unwrap_or("");
                 if matches!(state, "claimed" | "launched" | "running") {
                     // Stay `working`; subsequent `tasks/get` polls `dispatch_runs`.
@@ -1129,7 +1780,7 @@ async fn persist_ok_outcome(
             let org_owned = org_id.to_string();
             let tid_owned = task_id.to_string();
             let now_owned = now.to_string();
-            let _ = hub
+            if let Err(err) = hub
                 .db()
                 .write_async(move |tx| {
                     mcp_tasks::transition_completed(
@@ -1141,15 +1792,19 @@ async fn persist_ok_outcome(
                         &now_owned,
                     )
                 })
-                .await;
+                .await
+            {
+                tracing::warn!(task_id = %task_id, error = %err, "could not persist dispatch task completion");
+            }
         }
         McpTaskBackingKind::WorkflowRun => {
-            if let Some(run_id) = value.get("run_id").and_then(Value::as_str) {
+            let run_id = value.get("run_id").and_then(Value::as_str).map(str::to_string);
+            if let Some(ref rid) = run_id {
                 let org_owned = org_id.to_string();
                 let tid_owned = task_id.to_string();
-                let rid_owned = run_id.to_string();
+                let rid_owned = rid.clone();
                 let now_owned = now.to_string();
-                let _ = hub
+                if let Err(err) = hub
                     .db()
                     .write_async(move |tx| {
                         mcp_tasks::set_backing(
@@ -1161,60 +1816,42 @@ async fn persist_ok_outcome(
                             &now_owned,
                         )
                     })
-                    .await;
+                    .await
+                {
+                    tracing::warn!(task_id = %task_id, error = %err, "could not persist workflow backing_id");
+                }
             }
-            let status_str = value.get("status").and_then(Value::as_str).unwrap_or("");
+            let status_str = value.get("status").and_then(Value::as_str).unwrap_or("done").to_string();
+            let error_str = value
+                .get("error")
+                .or_else(|| value.get("reason"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let code_str = value.get("code").and_then(Value::as_str).map(str::to_string);
             let approval_id = value
                 .get("approval_id")
                 .and_then(Value::as_i64)
                 .or_else(|| value.pointer("/interrupted_by/approval_id").and_then(Value::as_i64));
-            if matches!(status_str, "pending-approval" | "interrupted")
-                && let Some(aid) = approval_id
-                && approval_url(hub.cfg().public_url.as_deref(), aid).is_some()
-            {
-                let msg = format!("Human approval #{aid} is required for `{tool_name}`");
-                let org_owned = org_id.to_string();
-                let tid_owned = task_id.to_string();
-                let now_owned = now.to_string();
-                let _ = hub
-                    .db()
-                    .write_async(move |tx| {
-                        mcp_tasks::transition_input_required(
-                            tx,
-                            &org_owned,
-                            &tid_owned,
-                            aid,
-                            Some(&msg),
-                            &now_owned,
-                        )
-                    })
-                    .await;
-                return;
+            let transition = classify_workflow_outcome(
+                tool_name,
+                run_id.as_deref(),
+                &status_str,
+                error_str.as_deref(),
+                code_str.as_deref(),
+                approval_id,
+                hub.cfg().public_url.as_deref(),
+                Some(value),
+            );
+            if let Err(err) = apply_workflow_transition(hub, org_id, task_id, transition, now).await {
+                tracing::warn!(task_id = %task_id, error = %err, "could not persist workflow task outcome");
             }
-            let result_json = serialize_call_tool_result(&CallToolResult::structured(value));
-            let org_owned = org_id.to_string();
-            let tid_owned = task_id.to_string();
-            let now_owned = now.to_string();
-            let _ = hub
-                .db()
-                .write_async(move |tx| {
-                    mcp_tasks::transition_completed(
-                        tx,
-                        &org_owned,
-                        &tid_owned,
-                        &result_json,
-                        None,
-                        &now_owned,
-                    )
-                })
-                .await;
         }
         McpTaskBackingKind::InProcess => {
             let result_json = serialize_call_tool_result(&CallToolResult::structured(value));
             let org_owned = org_id.to_string();
             let tid_owned = task_id.to_string();
             let now_owned = now.to_string();
-            let _ = hub
+            if let Err(err) = hub
                 .db()
                 .write_async(move |tx| {
                     mcp_tasks::transition_completed(
@@ -1226,7 +1863,10 @@ async fn persist_ok_outcome(
                         &now_owned,
                     )
                 })
-                .await;
+                .await
+            {
+                tracing::warn!(task_id = %task_id, error = %err, "could not persist in-process task completion");
+            }
         }
     }
 }
@@ -1305,11 +1945,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_sweep_marks_in_process_tasks_failed() {
+    async fn constructing_second_app_state_leaves_working_in_process_task_intact_until_startup_sweep() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::for_home(dir.path().to_path_buf());
         cfg.clock = ua_core::time::Clock::fixed("2026-12-27T10:00:00Z").unwrap();
-        let hub = Hub::open(cfg).unwrap();
+        let hub = Hub::open(cfg.clone()).unwrap();
         let id = agent_identity(DEFAULT_ORG, "builder-1", None);
         let owner = CallerOwner::from_identity(&id);
 
@@ -1338,11 +1978,112 @@ mod tests {
             })
             .unwrap();
 
-        // Constructing a new bridge simulates hub restart and sweeps interrupted tasks.
-        let bridge =
-            McpTaskBridge::new(hub.clone(), Arc::new(ua_tools::builtin_registry()), TaskTracker::new());
-        let res = bridge.get_task(&id, &owner, "task-before-restart").await.unwrap();
+        // Constructing a second AppState (like `ua call` beside a live `ua serve`)
+        // MUST NOT fail the live `working` in-process task.
+        let second_state = crate::AppState::new(hub.clone(), Arc::new(ua_tools::builtin_registry()));
+        let still_working = second_state.tasks.get_task(&id, &owner, "task-before-restart").await.unwrap();
+        assert_eq!(still_working.task.status(), TaskStatus::Working);
+
+        // Explicitly invoking `run_startup_sweep` (only called by `ua serve`
+        // after acquiring the serve lock) transitions the interrupted task to `failed`.
+        assert_eq!(second_state.tasks.run_startup_sweep(), 1);
+        let res = second_state.tasks.get_task(&id, &owner, "task-before-restart").await.unwrap();
         assert_eq!(res.task.status(), TaskStatus::Failed);
         assert_eq!(res.task.task.status_message.as_deref(), Some(mcp_tasks::RESTART_INTERRUPTED_MESSAGE));
+    }
+
+    #[tokio::test]
+    async fn default_ttls_give_durable_tasks_one_hour_and_in_process_five_minutes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::for_home(dir.path().to_path_buf());
+        let hub = Hub::open(cfg).unwrap();
+        let bridge = McpTaskBridge::new(hub, Arc::new(ua_tools::builtin_registry()), TaskTracker::new());
+        assert_eq!(bridge.ttl_ms_for(McpTaskBackingKind::InProcess), DEFAULT_TTL_MS);
+        assert_eq!(bridge.ttl_ms_for(McpTaskBackingKind::DispatchRun), DEFAULT_DURABLE_TTL_MS);
+        assert_eq!(bridge.ttl_ms_for(McpTaskBackingKind::WorkflowRun), DEFAULT_DURABLE_TTL_MS);
+    }
+
+    #[tokio::test]
+    async fn reap_expired_expires_overdue_cancels_active_token_and_prunes_even_when_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_home(dir.path().to_path_buf());
+        cfg.mcp_tasks_extension_enabled = false;
+        cfg.clock = ua_core::time::Clock::fixed("2026-12-27T10:05:00Z").unwrap();
+        let hub = Hub::open(cfg).unwrap();
+        let bridge =
+            McpTaskBridge::new(hub.clone(), Arc::new(ua_tools::builtin_registry()), TaskTracker::new());
+
+        let id = agent_identity(DEFAULT_ORG, "builder-1", None);
+        let owner = CallerOwner::from_identity(&id);
+
+        // Seed one overdue active task (`expires_at = 10:01:00`) and one
+        // expired terminal task (`expires_at = 10:02:00`).
+        hub.db()
+            .write(|tx| {
+                mcp_tasks::insert_checked(
+                    tx,
+                    &NewMcpTask {
+                        task_id: "overdue-active",
+                        org_id: DEFAULT_ORG,
+                        owner_key: &owner.owner_key,
+                        principal_digest: None,
+                        tool_name: "run_cmd",
+                        backing_kind: McpTaskBackingKind::InProcess,
+                        backing_id: None,
+                        status_message: None,
+                        now: "2026-12-27T10:00:00+00:00",
+                        ttl_ms: 60_000,
+                        expires_at: "2026-12-27T10:01:00+00:00",
+                    },
+                    TaskCapacityLimits::default(),
+                )?;
+                mcp_tasks::insert_checked(
+                    tx,
+                    &NewMcpTask {
+                        task_id: "expired-terminal",
+                        org_id: DEFAULT_ORG,
+                        owner_key: &owner.owner_key,
+                        principal_digest: None,
+                        tool_name: "run_cmd",
+                        backing_kind: McpTaskBackingKind::InProcess,
+                        backing_id: None,
+                        status_message: None,
+                        now: "2026-12-27T10:00:00+00:00",
+                        ttl_ms: 60_000,
+                        expires_at: "2026-12-27T10:01:00+00:00",
+                    },
+                    TaskCapacityLimits::default(),
+                )?;
+                mcp_tasks::transition_completed(
+                    tx,
+                    DEFAULT_ORG,
+                    "expired-terminal",
+                    "{\"content\":[],\"isError\":false}",
+                    None,
+                    "2026-12-27T10:01:00+00:00",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let cancel_token = CancellationToken::new();
+        let (_done_tx, done_rx) = watch::channel(false);
+        bridge
+            .active_tasks
+            .lock()
+            .unwrap()
+            .insert("overdue-active".into(), ActiveTaskHandle { cancel: cancel_token.clone(), done_rx });
+
+        let (expired, pruned) = bridge.reap_expired().await;
+        assert_eq!((expired, pruned), (1, 1));
+        assert!(cancel_token.is_cancelled(), "reap_expired must fire active in-process CancellationToken");
+
+        let active_row =
+            hub.db().read(|c| mcp_tasks::get_by_id(c, DEFAULT_ORG, "overdue-active")).unwrap().unwrap();
+        assert_eq!(active_row.status, McpTaskStatus::Failed);
+        assert_eq!(active_row.status_message.as_deref(), Some(mcp_tasks::EXPIRED_TASK_MESSAGE));
+        assert!(
+            hub.db().read(|c| mcp_tasks::get_by_id(c, DEFAULT_ORG, "expired-terminal")).unwrap().is_none()
+        );
     }
 }

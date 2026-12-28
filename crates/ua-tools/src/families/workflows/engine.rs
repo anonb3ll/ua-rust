@@ -817,6 +817,40 @@ pub(crate) fn substitute(v: &Value, scope: &Value) -> UaResult<Value> {
 // ---------------------------------------------------------------------------
 // Runs
 
+/// Optional task-local slot that captures the `workflow_runs.run_id` as soon
+/// as a workflow run is created or resumed, allowing cooperative callers
+/// (such as the MCP SEP-2663 task bridge) to cancel the backing `workflow_runs`
+/// row even if cancelled mid-step before `workflow_run` returns.
+pub type RunIdObserver = std::sync::Arc<std::sync::Mutex<Option<String>>>;
+
+tokio::task_local! {
+    static RUN_ID_OBSERVER: Option<RunIdObserver>;
+}
+
+/// Run `fut` with `observer` attached so [`create_run`] and [`execute`] record
+/// the active `workflow_runs.run_id` as soon as it is known.
+pub async fn scope_run_id_observer<F: std::future::Future>(
+    observer: Option<RunIdObserver>,
+    fut: F,
+) -> F::Output {
+    RUN_ID_OBSERVER.scope(observer, fut).await
+}
+
+/// The workflow run-id observer attached to the current task, if any.
+pub fn current_run_id_observer() -> Option<RunIdObserver> {
+    RUN_ID_OBSERVER.try_with(Clone::clone).ok().flatten()
+}
+
+pub(crate) fn notify_run_id(run_id: &str) {
+    let _ = RUN_ID_OBSERVER.try_with(|obs| {
+        if let Some(obs) = obs
+            && let Ok(mut guard) = obs.lock()
+        {
+            *guard = Some(run_id.to_string());
+        }
+    });
+}
+
 /// Store a new run in organization `org` (the caller's, or for a routine's
 /// fire the routine's). Nothing executes until [`execute`].
 #[allow(clippy::too_many_arguments)]
@@ -832,6 +866,7 @@ pub(crate) async fn create_run(
 ) -> UaResult<()> {
     let (owner, owner_profile) = (caller.label.clone(), caller.profile.as_str().to_string());
     let (run_id, kind, org) = (run_id.to_string(), kind.to_string(), org.to_string());
+    let run_id_obs = run_id.clone();
     let (name, digest) = (def.name.clone(), def.digest());
     let definition = serde_json::to_string(def)?;
     let inputs_text = serde_json::to_string(inputs)?;
@@ -855,7 +890,9 @@ pub(crate) async fn create_run(
                 },
             )
         })
-        .await
+        .await?;
+    notify_run_id(&run_id_obs);
+    Ok(())
 }
 
 /// What happened to one run of [`execute`].
@@ -1069,6 +1106,7 @@ fn prepare_step_args(
 /// Execute (or continue) a run as `caller` until it finishes, fails, is
 /// denied or waits on an approval.
 pub(crate) async fn execute(hub: &Hub, caller: &Caller, run: &RunRow, def: &Definition) -> UaResult<Report> {
+    notify_run_id(&run.run_id);
     // Before the lease: a refused run is left exactly as it was.
     require_caller_in_run_org(caller, &run.org_id)?;
     let token = new_run_id();

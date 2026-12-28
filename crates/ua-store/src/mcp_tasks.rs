@@ -16,8 +16,12 @@ use ua_core::{UaError, UaResult};
 
 use crate::{Procedure, SchemaPart, WriteTx};
 
-/// Default TTL (5 minutes, in milliseconds) for newly created MCP tasks.
+/// Default TTL (5 minutes, in milliseconds) for newly created `in_process` MCP tasks.
 pub const DEFAULT_TTL_MS: u64 = 300_000;
+
+/// Default TTL (1 hour, in milliseconds) for durable `dispatch_run` and
+/// `workflow_run` MCP tasks, matching harness run defaults.
+pub const DEFAULT_DURABLE_TTL_MS: u64 = 3_600_000;
 
 /// Hard upper bound (1 hour, in milliseconds) on any MCP task TTL.
 pub const MAX_TTL_MS: u64 = 3_600_000;
@@ -264,6 +268,41 @@ fn row_to_task(r: &Row<'_>) -> rusqlite::Result<McpTaskRow> {
     })
 }
 
+/// Default TTL (ms) for a task of `backing_kind`: 5 minutes for `in_process`,
+/// 1 hour for durable `dispatch_run` and `workflow_run` tasks.
+pub const fn default_ttl_for_backing(kind: McpTaskBackingKind) -> u64 {
+    match kind {
+        McpTaskBackingKind::InProcess => DEFAULT_TTL_MS,
+        McpTaskBackingKind::DispatchRun | McpTaskBackingKind::WorkflowRun => DEFAULT_DURABLE_TTL_MS,
+    }
+}
+
+/// Summary returned by [`expire_and_prune_tasks`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExpirePruneReport {
+    /// Active task IDs that just transitioned from `working`/`input_required`
+    /// to `failed` because their active TTL elapsed.
+    pub expired_task_ids: Vec<String>,
+    /// Number of expired terminal rows deleted past retention.
+    pub pruned: u64,
+}
+
+impl ExpirePruneReport {
+    /// Count of overdue active tasks transitioned to `failed`.
+    pub fn expired_count(&self) -> u64 {
+        self.expired_task_ids.len() as u64
+    }
+}
+
+/// Whether `expires_at` is at or before `now` (comparing parsed timestamps when
+/// possible, falling back to lexicographical order).
+pub fn is_expired(expires_at: &str, now: &str) -> bool {
+    match (parse_ts(expires_at), parse_ts(now)) {
+        (Some(exp), Some(cur)) => exp <= cur,
+        _ => expires_at <= now,
+    }
+}
+
 /// Clamp `requested_ttl_ms` into `[1, MAX_TTL_MS]`, defaulting to
 /// [`DEFAULT_TTL_MS`].
 pub fn clamp_ttl_ms(requested_ttl_ms: Option<u64>) -> u64 {
@@ -387,13 +426,24 @@ pub fn insert_checked(
     new_task: &NewMcpTask<'_>,
     limits: TaskCapacityLimits,
 ) -> UaResult<InsertTaskOutcome> {
+    Ok(insert_checked_returning_expired(tx, new_task, limits)?.0)
+}
+
+/// Same as [`insert_checked`], also returning the list of overdue active task
+/// IDs expired during the pre-insert sweep so the runtime bridge can cancel
+/// any active in-memory tokens immediately.
+pub fn insert_checked_returning_expired(
+    tx: &mut WriteTx<'_>,
+    new_task: &NewMcpTask<'_>,
+    limits: TaskCapacityLimits,
+) -> UaResult<(InsertTaskOutcome, Vec<String>)> {
     crate::org::require_active_org(tx, new_task.org_id, "no MCP task created")?;
 
     // Sweep expired rows first so dead tasks never consume active slots.
-    expire_and_prune_tasks(tx, new_task.now)?;
+    let report = expire_and_prune_tasks(tx, new_task.now)?;
 
     if let Err(scope) = check_capacity(tx, new_task.org_id, new_task.owner_key, new_task.now, limits)? {
-        return Ok(InsertTaskOutcome::CapacityExceeded(scope));
+        return Ok((InsertTaskOutcome::CapacityExceeded(scope), report.expired_task_ids));
     }
 
     let ttl_i64 = i64::try_from(new_task.ttl_ms.clamp(1, MAX_TTL_MS)).unwrap_or(DEFAULT_TTL_MS as i64);
@@ -420,7 +470,19 @@ pub fn insert_checked(
 
     let row = get_by_id(tx, new_task.org_id, new_task.task_id)?
         .ok_or_else(|| UaError::internal("mcp task missing after insert"))?;
-    Ok(InsertTaskOutcome::Inserted(Box::new(row)))
+    Ok((InsertTaskOutcome::Inserted(Box::new(row)), report.expired_task_ids))
+}
+
+/// Delete an unspawned reserved `mcp_tasks` slot (for example when
+/// `Registry::start_deferred` fails admission, arg validation, or approval
+/// gating after reserving a capacity slot).
+pub fn delete_reserved_task(tx: &mut WriteTx<'_>, org_id: &str, task_id: &str) -> UaResult<bool> {
+    let n = tx.execute(
+        "DELETE FROM mcp_tasks \
+         WHERE org_id = ?1 AND task_id = ?2 AND status = 'working' AND backing_id IS NULL",
+        params![org_id, task_id],
+    )?;
+    Ok(n == 1)
 }
 
 /// Look up one task strictly inside `org_id`.
@@ -448,9 +510,10 @@ pub fn set_backing(
     Ok(n == 1)
 }
 
-/// Transition an active task back to `working` (e.g., after a human-approved
-/// workflow step resumes).
-pub fn transition_working(
+/// Compare-and-set transition from `input_required` to `working` (e.g., when
+/// resuming a human-approved workflow step). Returns `Ok(true)` only when this
+/// call actually moved the row out of `input_required` (`rows_changed == 1`).
+pub fn cas_input_required_to_working(
     tx: &mut WriteTx<'_>,
     org_id: &str,
     task_id: &str,
@@ -460,10 +523,22 @@ pub fn transition_working(
     let n = tx.execute(
         "UPDATE mcp_tasks \
          SET status = 'working', approval_id = NULL, status_message = ?3, updated_at = ?4 \
-         WHERE org_id = ?1 AND task_id = ?2 AND status IN ('working', 'input_required')",
+         WHERE org_id = ?1 AND task_id = ?2 AND status = 'input_required'",
         params![org_id, task_id, status_message, now],
     )?;
     Ok(n == 1)
+}
+
+/// Alias for [`cas_input_required_to_working`] (strictly requires
+/// `status = 'input_required'`).
+pub fn transition_working(
+    tx: &mut WriteTx<'_>,
+    org_id: &str,
+    task_id: &str,
+    status_message: Option<&str>,
+    now: &str,
+) -> UaResult<bool> {
+    cas_input_required_to_working(tx, org_id, task_id, status_message, now)
 }
 
 /// Transition an active task to `input_required`, storing `approval_id`.
@@ -542,6 +617,55 @@ pub fn transition_failed(
     Ok(n == 1)
 }
 
+/// Org-scoped ledger channel recorded whenever an active MCP task is cancelled.
+pub const CHANNEL_TASK_CANCELLED: &str = "mcp.task.cancelled";
+
+/// Transition an active task to terminal `cancelled`, starting its
+/// post-terminal retention window (`now + ttl_ms`), and atomically append an
+/// org-scoped `mcp.task.cancelled` ledger event on the task row's organization.
+#[allow(clippy::too_many_arguments)]
+pub fn transition_cancelled_with_event(
+    tx: &mut WriteTx<'_>,
+    org_id: &str,
+    task_id: &str,
+    status_message: Option<&str>,
+    now: &str,
+    actor_label: &str,
+    operator_override: bool,
+) -> UaResult<bool> {
+    let Some(row) = get_by_id(tx, org_id, task_id)? else {
+        return Ok(false);
+    };
+    if row.status.is_terminal() {
+        return Ok(false);
+    }
+    let retention_expires_at = add_ms_to_ts(now, row.ttl_ms);
+    let n = tx.execute(
+        "UPDATE mcp_tasks \
+         SET status = 'cancelled', approval_id = NULL, result_json = NULL, error_json = NULL, \
+             status_message = ?3, updated_at = ?4, expires_at = ?5 \
+         WHERE org_id = ?1 AND task_id = ?2 AND status IN ('working', 'input_required')",
+        params![row.org_id, task_id, status_message, now, retention_expires_at],
+    )?;
+    if n == 1 {
+        let payload = json!({
+            "task_id": row.task_id,
+            "tool_name": row.tool_name,
+            "backing_kind": row.backing_kind.as_str(),
+            "backing_id": row.backing_id,
+            "operator_override": operator_override,
+            "actor_label": actor_label,
+        });
+        crate::ledger::append(
+            tx,
+            crate::EventInput::new(&row.org_id, CHANNEL_TASK_CANCELLED, payload).by(actor_label),
+        )?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 /// Transition an active task to terminal `cancelled`, starting its
 /// post-terminal retention window (`now + ttl_ms`).
 pub fn transition_cancelled(
@@ -599,8 +723,70 @@ pub fn fail_interrupted_in_process_tasks(tx: &mut WriteTx<'_>, now: &str) -> UaR
     Ok(updated)
 }
 
+/// Delete a single terminal task whose post-terminal retention window has
+/// elapsed (`expires_at <= now`).
+pub fn delete_expired_terminal_task(
+    tx: &mut WriteTx<'_>,
+    org_id: &str,
+    task_id: &str,
+    now: &str,
+) -> UaResult<bool> {
+    let n = tx.execute(
+        "DELETE FROM mcp_tasks \
+         WHERE org_id = ?1 AND task_id = ?2 \
+           AND status IN ('completed', 'failed', 'cancelled') AND expires_at <= ?3",
+        params![org_id, task_id, now],
+    )?;
+    Ok(n == 1)
+}
+
+/// Expire a single overdue active task (`working` / `input_required`) to
+/// `failed` (`EXPIRED_TASK_MESSAGE`) with a fresh post-terminal retention
+/// window (`now + ttl_ms`).
+pub fn expire_single_active_task(
+    tx: &mut WriteTx<'_>,
+    org_id: &str,
+    task_id: &str,
+    now: &str,
+) -> UaResult<bool> {
+    let Some(row) = get_by_id(tx, org_id, task_id)? else {
+        return Ok(false);
+    };
+    if row.status.is_terminal() || !is_expired(&row.expires_at, now) {
+        return Ok(false);
+    }
+    let err_json = jsonrpc_internal_error_json(EXPIRED_TASK_MESSAGE);
+    let retention_expires_at = add_ms_to_ts(now, row.ttl_ms);
+    let n = tx.execute(
+        "UPDATE mcp_tasks \
+         SET status = 'failed', approval_id = NULL, status_message = ?3, error_json = ?4, \
+             updated_at = ?5, expires_at = ?6 \
+         WHERE org_id = ?1 AND task_id = ?2 \
+           AND status IN ('working', 'input_required')",
+        params![org_id, task_id, EXPIRED_TASK_MESSAGE, err_json, now, retention_expires_at],
+    )?;
+    Ok(n == 1)
+}
+
+/// List active (`working` / `input_required`) rows backed by durable
+/// `dispatch_run` / `workflow_run` primitives whose `expires_at <= now` so
+/// the reaper can refresh backing state BEFORE expiring them.
+pub fn list_overdue_backed_tasks(conn: &Connection, now: &str) -> UaResult<Vec<McpTaskRow>> {
+    let sql = format!(
+        "SELECT {TASK_COLUMNS} FROM mcp_tasks \
+         WHERE backing_kind IN ('dispatch_run', 'workflow_run') \
+           AND backing_id IS NOT NULL \
+           AND status IN ('working', 'input_required') \
+           AND expires_at <= ?1"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![now], row_to_task)?.collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 /// Expire overdue active tasks and prune terminal tasks past their retention
-/// window. Returns `(expired_to_failed, pruned_terminal)`.
+/// window. Returns an [`ExpirePruneReport`] listing the expired task IDs and
+/// count of pruned terminal rows.
 ///
 /// Order matters:
 /// 1. Terminal tasks whose retention window (`expires_at <= now`) elapsed are
@@ -609,7 +795,7 @@ pub fn fail_interrupted_in_process_tasks(tx: &mut WriteTx<'_>, now: &str) -> UaR
 ///    (`expires_at <= now`) elapsed transition to `failed` with a fresh
 ///    post-terminal retention window (`now + ttl_ms`) so the next `tasks/get`
 ///    observes the `failed` status cleanly.
-pub fn expire_and_prune_tasks(tx: &mut WriteTx<'_>, now: &str) -> UaResult<(u64, u64)> {
+pub fn expire_and_prune_tasks(tx: &mut WriteTx<'_>, now: &str) -> UaResult<ExpirePruneReport> {
     let pruned = tx.execute(
         "DELETE FROM mcp_tasks \
          WHERE status IN ('completed', 'failed', 'cancelled') AND expires_at <= ?1",
@@ -625,7 +811,7 @@ pub fn expire_and_prune_tasks(tx: &mut WriteTx<'_>, now: &str) -> UaResult<(u64,
         stmt.query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
     drop(stmt);
 
-    let mut expired = 0u64;
+    let mut expired_task_ids = Vec::new();
     for (task_id, org_id, ttl_i64) in overdue {
         let ttl_ms = u64::try_from(ttl_i64).unwrap_or(DEFAULT_TTL_MS);
         let retention_expires_at = add_ms_to_ts(now, ttl_ms);
@@ -637,10 +823,12 @@ pub fn expire_and_prune_tasks(tx: &mut WriteTx<'_>, now: &str) -> UaResult<(u64,
                AND status IN ('working', 'input_required') AND expires_at <= ?5",
             params![org_id, task_id, EXPIRED_TASK_MESSAGE, err_json, now, retention_expires_at],
         )?;
-        expired += n as u64;
+        if n == 1 {
+            expired_task_ids.push(task_id);
+        }
     }
 
-    Ok((expired, pruned))
+    Ok(ExpirePruneReport { expired_task_ids, pruned })
 }
 
 /// Read the live status of a backing `dispatch_runs` row strictly inside
@@ -953,17 +1141,16 @@ mod tests {
         .unwrap();
 
         // At 10:01:05 (> 10:01:00): active task transitions to failed, retained until 10:02:05.
-        let (expired, pruned) =
-            db.write(|tx| expire_and_prune_tasks(tx, "2026-12-27T10:01:05+00:00")).unwrap();
-        assert_eq!((expired, pruned), (1, 0));
+        let report1 = db.write(|tx| expire_and_prune_tasks(tx, "2026-12-27T10:01:05+00:00")).unwrap();
+        assert_eq!((report1.expired_count(), report1.pruned), (1, 0));
+        assert_eq!(report1.expired_task_ids, vec!["exp-1".to_string()]);
         let failed = db.read(|c| get_by_id(c, DEFAULT_ORG, "exp-1")).unwrap().unwrap();
         assert_eq!(failed.status, McpTaskStatus::Failed);
         assert_eq!(failed.status_message.as_deref(), Some(EXPIRED_TASK_MESSAGE));
 
         // At 10:02:06 (> 10:02:05): terminal task is pruned.
-        let (expired2, pruned2) =
-            db.write(|tx| expire_and_prune_tasks(tx, "2026-12-27T10:02:06+00:00")).unwrap();
-        assert_eq!((expired2, pruned2), (0, 1));
+        let report2 = db.write(|tx| expire_and_prune_tasks(tx, "2026-12-27T10:02:06+00:00")).unwrap();
+        assert_eq!((report2.expired_count(), report2.pruned), (0, 1));
         assert!(db.read(|c| get_by_id(c, DEFAULT_ORG, "exp-1")).unwrap().is_none());
     }
 
