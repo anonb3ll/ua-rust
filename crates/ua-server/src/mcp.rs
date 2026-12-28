@@ -40,6 +40,9 @@ use ua_tools::grant::{self, SessionGrant};
 use crate::AppState;
 use crate::auth::{AuthIdentity, LOCAL_LABEL, caller_for, session_key};
 use crate::mcp_handles::{HandleMintError, HandleVerifyError, McpHandleRegistry};
+use crate::mcp_mrtr::{
+    INVALID_REQUEST_STATE_MESSAGE, MAX_MRTR_APPROVAL_ROUNDS, MrtrApprovalState, MrtrCallBinding,
+};
 use crate::mcp_sessions::{CallerOwner, McpSessionRegistry, SESSIONS_FILE_NAME};
 
 const MIME_JSON: &str = "application/json";
@@ -191,6 +194,21 @@ impl UaMcp {
         self.caller_with_handle(ctx, None)
     }
 
+    fn is_http_2026(&self, ctx: &RequestContext<RoleServer>) -> bool {
+        self.fixed_caller.is_none()
+            && ctx
+                .extensions
+                .get::<axum::http::request::Parts>()
+                .is_some_and(|p| p.extensions.get::<McpProtocol2026Marker>().is_some())
+    }
+
+    fn identity(&self, ctx: &RequestContext<RoleServer>) -> AuthIdentity {
+        let parts = ctx.extensions.get::<axum::http::request::Parts>();
+        parts
+            .and_then(|p| p.extensions.get::<AuthIdentity>().cloned())
+            .unwrap_or_else(|| AuthIdentity::in_default(LOCAL_LABEL, ua_core::ActorKind::Anonymous, false))
+    }
+
     fn caller_with_handle(
         &self,
         ctx: &RequestContext<RoleServer>,
@@ -200,9 +218,7 @@ impl UaMcp {
             return (**c).clone();
         }
         let parts = ctx.extensions.get::<axum::http::request::Parts>();
-        let id = parts
-            .and_then(|p| p.extensions.get::<AuthIdentity>().cloned())
-            .unwrap_or_else(|| AuthIdentity::in_default(LOCAL_LABEL, ua_core::ActorKind::Anonymous, false));
+        let id = self.identity(ctx);
         let is_2026 = parts.is_some_and(|p| p.extensions.get::<McpProtocol2026Marker>().is_some());
         let key = if is_2026 {
             handle_hash_override
@@ -214,6 +230,59 @@ impl UaMcp {
             parts.and_then(|p| session_key(&p.headers))
         };
         caller_for(&self.state, &id, key, Transport::Mcp)
+    }
+
+    fn map_tool_call_result(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        binding: MrtrCallBinding<'_>,
+        prior_mrtr_state: Option<&MrtrApprovalState>,
+        result: Result<Value, UaError>,
+    ) -> CallToolResponse {
+        match result {
+            Ok(v) => CallToolResult::structured(v).into(),
+            Err(UaError::ApprovalRequired { tool: gate_tool, approval_id }) => {
+                let err_json = UaError::ApprovalRequired { tool: gate_tool.clone(), approval_id }.to_json();
+                let cfg = self.state.hub.cfg();
+                let next_round = prior_mrtr_state.map_or(1, |s| s.round.saturating_add(1));
+
+                let eligible_without_url = self.is_http_2026(ctx)
+                    && cfg.mcp_mrtr_approvals_enabled
+                    && crate::mcp_mrtr::client_supports_url_elicitation(&ctx.meta)
+                    && next_round < MAX_MRTR_APPROVAL_ROUNDS;
+
+                if !eligible_without_url {
+                    return CallToolResult::structured_error(err_json).into();
+                }
+
+                let Some(url) = crate::mcp_mrtr::approval_url(cfg.public_url.as_deref(), approval_id) else {
+                    let count = self.state.mrtr.record_missing_public_url_fallback();
+                    tracing::warn!(
+                        tool = %gate_tool,
+                        approval_id,
+                        fallback_count = count,
+                        "MCP MRTR approval transport fell back to structured_error because public_url is unset or invalid"
+                    );
+                    return CallToolResult::structured_error(err_json).into();
+                };
+
+                match self.state.mrtr.seal_approval(cfg, binding, approval_id, &gate_tool, next_round) {
+                    Ok(sealed) => {
+                        crate::mcp_mrtr::build_input_required(approval_id, &gate_tool, url, sealed).into()
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            tool = %gate_tool,
+                            approval_id,
+                            error = %e,
+                            "MCP MRTR failed to seal requestState; falling back to structured_error"
+                        );
+                        CallToolResult::structured_error(err_json).into()
+                    }
+                }
+            }
+            Err(e) => CallToolResult::structured_error(e.to_json()).into(),
+        }
     }
 
     /// The session-credential grant of this request, if it carries one.
@@ -613,6 +682,40 @@ impl ServerHandler for UaMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let args = request.arguments.map(Value::Object).unwrap_or(Value::Null);
+        let cfg = self.state.hub.cfg();
+        let identity = self.identity(&ctx);
+        let owner = CallerOwner::from_identity(&identity);
+
+        let binding = MrtrCallBinding {
+            org_id: &identity.org_id,
+            owner: &owner,
+            tool_name: &request.name,
+            args: &args,
+        };
+
+        // Verify any client-supplied MRTR `requestState` BEFORE entering
+        // `Registry::call` or minting any handle. Never trust `inputResponses`
+        // as an approval decision.
+        let prior_mrtr_state = if let Some(raw_state) = request.request_state.as_deref() {
+            if !self.is_http_2026(&ctx) || !cfg.mcp_mrtr_approvals_enabled {
+                return Err(ErrorData::invalid_params(INVALID_REQUEST_STATE_MESSAGE, None));
+            }
+            let opened = self
+                .state
+                .mrtr
+                .open_approval(cfg.clock, binding, raw_state)
+                .ok_or_else(|| ErrorData::invalid_params(INVALID_REQUEST_STATE_MESSAGE, None))?;
+            if crate::mcp_mrtr::is_declined_or_cancelled(request.input_responses.as_ref(), opened.approval_id)
+            {
+                let err =
+                    UaError::ApprovalRequired { tool: opened.gate_tool, approval_id: opened.approval_id };
+                return Ok(CallToolResult::structured_error(err.to_json()).into());
+            }
+            Some(opened)
+        } else {
+            None
+        };
+
         let handle_ctx = ctx
             .extensions
             .get::<axum::http::request::Parts>()
@@ -628,8 +731,9 @@ impl ServerHandler for UaMcp {
         {
             match hctx.registry.mint_or_reuse(&hctx.org_id, &hctx.owner).await {
                 Ok(minted) => {
-                    let result =
-                        self.invoke_with_handle(&ctx, &request.name, args, Some(&minted.handle_hash)).await;
+                    let result = self
+                        .invoke_with_handle(&ctx, &request.name, args.clone(), Some(&minted.handle_hash))
+                        .await;
                     if result.is_ok() || !minted.newly_minted {
                         hctx.set_outcome(HandleResponseOutcome::Emit(minted.raw_handle));
                     } else {
@@ -637,11 +741,7 @@ impl ServerHandler for UaMcp {
                             .rollback_fresh_mint(&hctx.org_id, &hctx.owner, &minted.handle_hash)
                             .await;
                     }
-                    return Ok(match result {
-                        Ok(v) => CallToolResult::structured(v),
-                        Err(e) => CallToolResult::structured_error(e.to_json()),
-                    }
-                    .into());
+                    return Ok(self.map_tool_call_result(&ctx, binding, prior_mrtr_state.as_ref(), result));
                 }
                 Err(HandleMintError::LiveHandleExistsElsewhere) => {
                     if request.name == "session_start" {
@@ -652,17 +752,19 @@ impl ServerHandler for UaMcp {
                         // `session_start` without a handle (same as flag off —
                         // not a downgrade because no handle was presented) and
                         // note the existing handle in the payload.
-                        let result = self.invoke(&ctx, &request.name, args).await;
-                        return Ok(match result {
-                            Ok(mut v) => {
-                                if let Some(obj) = v.as_object_mut() {
-                                    obj.insert("context_handle_note".into(), json!(HANDLE_CONFLICT_MESSAGE));
-                                }
-                                CallToolResult::structured(v)
+                        let result = self.invoke(&ctx, &request.name, args.clone()).await;
+                        let result = result.map(|mut v| {
+                            if let Some(obj) = v.as_object_mut() {
+                                obj.insert("context_handle_note".into(), json!(HANDLE_CONFLICT_MESSAGE));
                             }
-                            Err(e) => CallToolResult::structured_error(e.to_json()),
-                        }
-                        .into());
+                            v
+                        });
+                        return Ok(self.map_tool_call_result(
+                            &ctx,
+                            binding,
+                            prior_mrtr_state.as_ref(),
+                            result,
+                        ));
                     }
                     hctx.set_outcome(HandleResponseOutcome::Conflict409);
                     return Err(ErrorData::header_mismatch(HANDLE_CONFLICT_MESSAGE, None));
@@ -679,7 +781,7 @@ impl ServerHandler for UaMcp {
             }
         }
 
-        let result = self.invoke(&ctx, &request.name, args).await;
+        let result = self.invoke(&ctx, &request.name, args.clone()).await;
         if request.name == "session_end"
             && result.is_ok()
             && let Some(ref hctx) = handle_ctx
@@ -688,11 +790,7 @@ impl ServerHandler for UaMcp {
             hctx.registry.forget_cached(&hctx.org_id, &hctx.owner, hash).await;
             hctx.set_outcome(HandleResponseOutcome::Revoked);
         }
-        Ok(match result {
-            Ok(v) => CallToolResult::structured(v),
-            Err(e) => CallToolResult::structured_error(e.to_json()),
-        }
-        .into())
+        Ok(self.map_tool_call_result(&ctx, binding, prior_mrtr_state.as_ref(), result))
     }
 
     async fn list_resources(
@@ -738,6 +836,9 @@ impl ServerHandler for UaMcp {
         request: ReadResourceRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
+        if request.request_state.is_some() {
+            return Err(ErrorData::invalid_params(INVALID_REQUEST_STATE_MESSAGE, None));
+        }
         let uri = request.uri;
         let route = parse_resource_uri(&uri)?;
         let value = self.invoke(&ctx, route.tool, route.args).await.map_err(ua_error_to_mcp)?;
@@ -795,6 +896,9 @@ impl ServerHandler for UaMcp {
         request: GetPromptRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<GetPromptResponse, ErrorData> {
+        if request.request_state.is_some() {
+            return Err(ErrorData::invalid_params(INVALID_REQUEST_STATE_MESSAGE, None));
+        }
         let skill = parse_prompt_name(&request.name)?;
         if request.arguments.as_ref().is_some_and(|m| !m.is_empty()) {
             return Err(ErrorData::invalid_params("skill prompts do not accept arguments", None));

@@ -65,7 +65,7 @@ hex.workspace = true
 subtle.workspace = true
 secrecy.workspace = true
 rusqlite.workspace = true
-rmcp = { workspace = true, optional = true, default-features = true, features = ["server", "transport-io", "transport-streamable-http-server", "transport-streamable-http-server-session"] }
+rmcp = { workspace = true, optional = true, default-features = true, features = ["server", "transport-io", "transport-streamable-http-server", "transport-streamable-http-server-session", "request-state", "elicitation"] }
 jiff.workspace = true
 rand.workspace = true
 ulid.workspace = true

@@ -251,6 +251,12 @@ autonomy_max_cost_cents = 1000.0
 # profile_activate/profile_reset and hdl:-anchored reusable approval passes.
 # Off by default; UA_MCP_STATELESS_HANDLES_ENABLED also sets it.
 # mcp_stateless_handles_enabled = false
+# Enable MCP 2026-07-28 MRTR (SEP-2322) input_required approval transport on
+# /mcp for clients advertising elicitation.url when public_url is configured.
+# Emits URL-mode elicitation to {public_url}/ui/approvals/{approval_id} plus an
+# HMAC-sealed requestState; inputResponses is never trusted as an approval.
+# Off by default; UA_MCP_MRTR_APPROVALS_ENABLED also sets it.
+# mcp_mrtr_approvals_enabled = false
 
 # Public relay (relay_manage): GitHub repositories it may comment on, and the
 # managed secret (consumer "relay:github") holding its token. See docs/relay.md.
