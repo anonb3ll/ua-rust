@@ -12,11 +12,14 @@
 //!    spawn site; a file below its baseline migrated or removed a site without
 //!    lowering the ratchet in the same change. Moving a spawn from one file to
 //!    another fails both sides.
-//! 2. **Bypass-resistance check:** no non-test file outside [`BASELINE`] may
-//!    reference `std::process::Command`, `tokio::process::Command`,
-//!    `process::Command`, `CommandExt`, `libc::exec`, `libc::posix_spawn`, or
-//!    `nix::unistd::exec` (so aliasing `use std::process::Command as Cmd;` or
-//!    calling raw `exec*` cannot evade the `Command::new(` count).
+//! 2. **Bypass-resistance check:**
+//!    - In **every** non-test file (baselined or unlisted), refuse aliased
+//!      `Command as ` imports and raw exec calls (`libc::exec`,
+//!      `libc::posix_spawn`, `nix::unistd::exec`) so neither grouped imports
+//!      (`use std::process::{Command as Cmd, Stdio};`) nor raw execs inside a
+//!      baselined file can evade the ratchet.
+//!    - In **unlisted** non-test files, also refuse `std::process::Command`,
+//!      `tokio::process::Command`, `process::Command`, and `CommandExt`.
 //! 3. **Written justification:** every [`BASELINE`] entry must carry a
 //!    non-empty `reason` and unique `file` path.
 //!
@@ -116,17 +119,16 @@ const BASELINE: &[BaselineEntry] = &[
     },
 ];
 
-/// Escape-hatch patterns that must never appear in any non-test file outside
-/// [`BASELINE`] (prevents aliasing `Command` or invoking raw `exec*`).
-const ESCAPE_PATTERNS: &[&str] = &[
-    "std::process::Command",
-    "tokio::process::Command",
-    "process::Command",
-    "CommandExt",
-    "libc::exec",
-    "libc::posix_spawn",
-    "nix::unistd::exec",
-];
+/// Patterns forbidden in EVERY non-test file (baselined or unlisted):
+/// prevents aliasing `Command` (including grouped imports like
+/// `use std::process::{Command as Cmd, Stdio};`) or invoking raw `exec*` even
+/// inside a baselined file.
+const GLOBAL_FORBIDDEN_PATTERNS: &[&str] =
+    &["Command as ", "libc::exec", "libc::posix_spawn", "nix::unistd::exec"];
+
+/// Additional patterns forbidden in any non-test file outside [`BASELINE`].
+const UNLISTED_ONLY_PATTERNS: &[&str] =
+    &["std::process::Command", "tokio::process::Command", "process::Command", "CommandExt"];
 
 fn rel_path(path: &Path) -> String {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -137,9 +139,9 @@ fn scan_command_new(masked_non_test: &str) -> Vec<usize> {
     find_all(masked_non_test, "Command::new(").map(|at| line_of(masked_non_test, at)).collect()
 }
 
-fn scan_escape_refs(masked_non_test: &str) -> Vec<(&'static str, usize)> {
+fn scan_patterns(masked_non_test: &str, patterns: &[&'static str]) -> Vec<(&'static str, usize)> {
     let mut hits = Vec::new();
-    for &pat in ESCAPE_PATTERNS {
+    for &pat in patterns {
         for at in find_all(masked_non_test, pat) {
             hits.push((pat, line_of(masked_non_test, at)));
         }
@@ -178,6 +180,13 @@ fn check_sources(files: &[(String, String)], baseline: &[BaselineEntry]) -> Vec<
             observed.insert(rel.as_str(), lines.clone());
         }
 
+        let global_escapes = scan_patterns(&masked, GLOBAL_FORBIDDEN_PATTERNS);
+        if !global_escapes.is_empty() {
+            errors.push(format!(
+                "{rel}: forbidden process-spawn alias or raw exec reference(s) {global_escapes:?}; do not alias `Command` or invoke raw `exec*` in non-test code"
+            ));
+        }
+
         if let Some(entry) = expected.get(rel.as_str()) {
             if lines.len() != entry.count {
                 errors.push(format!(
@@ -194,10 +203,10 @@ fn check_sources(files: &[(String, String)], baseline: &[BaselineEntry]) -> Vec<
                     "{rel}: unlisted `Command::new(` site(s) at lines {lines:?}; route untrusted spawns through the isolated launcher or add a justified allowlist entry"
                 ));
             }
-            let escapes = scan_escape_refs(&masked);
+            let escapes = scan_patterns(&masked, UNLISTED_ONLY_PATTERNS);
             if !escapes.is_empty() {
                 errors.push(format!(
-                    "{rel}: unlisted process-spawn reference(s) {escapes:?}; do not alias `process::Command` or invoke raw `exec*` outside baselined files"
+                    "{rel}: unlisted process-spawn reference(s) {escapes:?}; do not reference `process::Command` or `CommandExt` outside baselined files"
                 ));
             }
         }
@@ -302,6 +311,38 @@ fn the_guard_catches_unlisted_spawns_aliases_raw_exec_and_moved_sites() {
     assert!(
         errs.iter().any(|e| e.contains("ua-tools/src/aliased.rs") && e.contains("std::process::Command")),
         "{errs:?}"
+    );
+
+    // 3b. Grouped import alias `use std::process::{Command as Cmd, Stdio};` in an
+    //     unlisted file MUST be caught even without `std::process::Command`.
+    let mut grouped_alias = clean.clone();
+    grouped_alias.push((
+        "ua-tools/src/grouped_alias.rs".to_string(),
+        "use std::process::{Command as Cmd, Stdio};\npub fn f() { let _ = Cmd::new(\"sh\").stdout(Stdio::null()); }"
+            .to_string(),
+    ));
+    let errs = check_sources(&grouped_alias, baseline);
+    assert!(
+        errs.iter().any(|e| e.contains("ua-tools/src/grouped_alias.rs") && e.contains("Command as ")),
+        "expected grouped alias to be caught: {errs:?}"
+    );
+
+    // 3c. Alias (or raw exec) inside a BASELINED file MUST also be caught.
+    let baselined_alias = vec![(
+        "ua-tools/src/legit.rs".to_string(),
+        r#"
+        use std::process::{Command, Command as Cmd};
+        pub fn run() {
+            let _ = Command::new("true");
+            let _ = Cmd::new("sh");
+        }
+        "#
+        .to_string(),
+    )];
+    let errs = check_sources(&baselined_alias, baseline);
+    assert!(
+        errs.iter().any(|e| e.contains("ua-tools/src/legit.rs") && e.contains("Command as ")),
+        "expected alias in baselined file to be caught: {errs:?}"
     );
 
     // 4. Raw `libc::execvp` fails.

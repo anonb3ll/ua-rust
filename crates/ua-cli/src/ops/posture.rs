@@ -601,20 +601,25 @@ pub(crate) fn strict_warnings(checks: &[CheckResult]) -> usize {
         .count()
 }
 
-/// Active unisolated spawn paths reported explicitly by `ua doctor`
-/// (`exec_posture`) until isolated execution lands (`docs/execution-isolation.md`
-/// §3.4 and `#3418`).
+/// Active unisolated subprocess paths started by the hub itself, reported
+/// explicitly by `ua doctor` (`exec_posture`) until isolated execution lands
+/// (`docs/execution-isolation.md` §3.4 and `#3418`).
 pub(crate) const UNISOLATED_EXEC_PATHS: &[&str] = &[
     "dispatch_task harnesses (dispatch/executor.rs)",
     "workspace run_cmd/git/build/lint (workspace/mod.rs)",
     "downstream stdio MCP servers (mcp/gateway.rs)",
-    "local node execution on the hub host",
-    "skill_sources git fetch (skill_sources/fetch.rs, Phase 1 allowlisted RR5)",
+    "skill_sources git fetch (skill_sources/fetch.rs)",
 ];
 
+/// Separate posture note for a node client running on the hub host (which runs
+/// under its own OS account rather than the hub's).
+pub(crate) const LOCAL_NODE_POSTURE_NOTE: &str = "A node client on this host runs its work under its own \
+    account, also without an OS sandbox; give it an account other than the hub's.";
+
 /// What the hub's child processes run with. There is no OS sandbox yet, so
-/// this always warns; it enumerates every active unisolated path explicitly
-/// and says whether the serving process hides its memory.
+/// this always warns; it enumerates every active unisolated path started by
+/// the hub explicitly, notes same-host node clients separately, and says
+/// whether the serving process hides its memory.
 pub(crate) fn exec_posture_verdict(uid: Option<u32>, undumpable_supported: bool) -> CheckResult {
     let who = uid.map_or_else(|| "the hub's OS user".to_string(), |u| format!("uid {u}"));
     let paths = UNISOLATED_EXEC_PATHS.join("; ");
@@ -630,8 +635,8 @@ pub(crate) fn exec_posture_verdict(uid: Option<u32>, undumpable_supported: bool)
         Status::Warn,
         format!(
             "plain launcher: unisolated paths running as {who} with the host's network and filesystem: \
-             {paths}. There is no OS sandbox, so any of them can read UA_HOME. {memory}. Run agents under \
-             a separate OS user (SECURITY.md)"
+             {paths}. There is no OS sandbox, so any of them can read UA_HOME. {memory}. \
+             {LOCAL_NODE_POSTURE_NOTE} Run agents under a separate OS user (SECURITY.md)"
         ),
     )
 }
@@ -1058,7 +1063,17 @@ mod tests {
         assert!(linux.detail.contains("non-dumpable"), "{}", linux.detail);
         for path in UNISOLATED_EXEC_PATHS {
             assert!(linux.detail.contains(path), "missing unisolated path `{path}` in {}", linux.detail);
+            assert!(
+                !path.contains("node"),
+                "same-host node client must not be grouped under hub-uid UNISOLATED_EXEC_PATHS: {path}"
+            );
+            assert!(!path.contains("RR5"), "doctor output must not expose internal risk codes: {path}");
         }
+        assert!(
+            linux.detail.contains(LOCAL_NODE_POSTURE_NOTE),
+            "missing separate local-node posture sentence in {}",
+            linux.detail
+        );
         let other = exec_posture_verdict(None, false);
         assert_eq!(other.status, Status::Warn);
         assert!(other.detail.contains("no non-dumpable switch"), "{}", other.detail);
