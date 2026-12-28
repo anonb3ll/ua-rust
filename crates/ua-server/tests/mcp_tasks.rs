@@ -2925,3 +2925,225 @@ async fn late_approval_after_ttl_resumes_and_completes_while_unresumed_expires_a
         "late-approved unresumed expiry must include run_id: {got_exp}"
     );
 }
+
+#[tokio::test]
+async fn direct_resume_second_gate_denial_reaper_settlement_and_abandoned_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let mut cfg = tasks_config(dir.path(), &ws, true);
+    cfg.clock = ua_core::time::Clock::fixed("2026-12-27T11:30:00Z").unwrap();
+    let (hub, state, app) = open_app(cfg);
+
+    let b1_id = AuthIdentity {
+        label: "builder-1".into(),
+        kind: ActorKind::Agent,
+        verified: true,
+        grant: None,
+        org_id: DEFAULT_ORG.into(),
+        principal: None,
+        hub_bearer: true,
+        transport: ua_server::uds::Transport::Tcp,
+    };
+    let b1_owner = CallerOwner::from_identity(&b1_id);
+    let now_seed = "2026-12-27T10:00:00+00:00";
+
+    // 1. Approve A (consumed via direct resume), workflow hits second gate B which
+    //    is denied, while `mcp_tasks` still holds `input_required` on A.
+    // 2. Direct resume finished (`done`) BEFORE the task's TTL (`12:00 > 11:30`):
+    //    `reap_expired()` must settle it to `completed` and free its slot.
+    // 3. Direct resume abandoned (`running` with lapsed lease `10:10 < 11:30`,
+    //    no worker) on an overdue `input_required` task (`11:00 < 11:30`):
+    //    `tasks/get` must expire it with `run_id` rather than resetting TTL to `working`.
+    let approval_b: i64 = hub
+        .db()
+        .write(|tx| {
+            // Case 1: A consumed, B denied.
+            tx.execute(
+                "INSERT INTO approvals (org_id, tool, payload, status, requested_by, created_at, updated_at) \
+                 VALUES (?1, 'task_add', '{}', 'consumed', 'builder-1', ?2, ?2)",
+                rusqlite::params![DEFAULT_ORG, now_seed],
+            )?;
+            let aid_a = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO approvals (org_id, tool, payload, status, requested_by, created_at, updated_at) \
+                 VALUES (?1, 'task_add', '{}', 'denied', 'builder-1', ?2, ?2)",
+                rusqlite::params![DEFAULT_ORG, now_seed],
+            )?;
+            let aid_b = tx.last_insert_rowid();
+            ua_store::workflows::create_run(
+                tx,
+                &ua_store::workflows::NewRun {
+                    org_id: DEFAULT_ORG,
+                    run_id: "wf-two-gates",
+                    kind: "workflow",
+                    name: "demo",
+                    definition_digest: "d1",
+                    definition: "{}",
+                    inputs_text: "{}",
+                    inputs_sha256: "i1",
+                    task_id: None,
+                    owner: "builder-1",
+                    owner_profile: "developer",
+                },
+            )?;
+            tx.execute(
+                "UPDATE workflow_runs SET status = 'pending-approval' WHERE run_id = 'wf-two-gates'",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO workflow_checkpoints \
+                    (org_id, run_id, seq, step_index, step_name, iteration, tool, status, attempts, approval_id, created_at) \
+                 VALUES (?1, 'wf-two-gates', 1, 0, 'step_a', 0, 'task_add', 'done', 1, ?2, ?3), \
+                        (?1, 'wf-two-gates', 2, 1, 'step_b', 0, 'task_add', 'pending-approval', 1, ?4, ?3)",
+                rusqlite::params![DEFAULT_ORG, aid_a, now_seed, aid_b],
+            )?;
+            mcp_tasks::insert_checked(
+                tx,
+                &NewMcpTask {
+                    task_id: "task-two-gates",
+                    org_id: DEFAULT_ORG,
+                    owner_key: &b1_owner.owner_key,
+                    principal_digest: None,
+                    tool_name: "workflow_run",
+                    backing_kind: McpTaskBackingKind::WorkflowRun,
+                    backing_id: Some("wf-two-gates"),
+                    status_message: None,
+                    now: now_seed,
+                    ttl_ms: mcp_tasks::DEFAULT_DURABLE_TTL_MS,
+                    expires_at: "2026-12-27T12:00:00+00:00",
+                },
+                TaskCapacityLimits::default(),
+            )?;
+            mcp_tasks::transition_input_required(
+                tx,
+                DEFAULT_ORG,
+                "task-two-gates",
+                aid_a,
+                Some("awaiting A"),
+                now_seed,
+            )?;
+
+            // Case 2: finished direct resume before TTL (`12:00 > 11:30`).
+            ua_store::workflows::create_run(
+                tx,
+                &ua_store::workflows::NewRun {
+                    org_id: DEFAULT_ORG,
+                    run_id: "wf-finished-unpolled",
+                    kind: "workflow",
+                    name: "demo",
+                    definition_digest: "d1",
+                    definition: "{}",
+                    inputs_text: "{}",
+                    inputs_sha256: "i1",
+                    task_id: None,
+                    owner: "builder-1",
+                    owner_profile: "developer",
+                },
+            )?;
+            tx.execute("UPDATE workflow_runs SET status = 'done' WHERE run_id = 'wf-finished-unpolled'", [])?;
+            mcp_tasks::insert_checked(
+                tx,
+                &NewMcpTask {
+                    task_id: "task-finished-unpolled",
+                    org_id: DEFAULT_ORG,
+                    owner_key: &b1_owner.owner_key,
+                    principal_digest: None,
+                    tool_name: "workflow_run",
+                    backing_kind: McpTaskBackingKind::WorkflowRun,
+                    backing_id: Some("wf-finished-unpolled"),
+                    status_message: None,
+                    now: now_seed,
+                    ttl_ms: mcp_tasks::DEFAULT_DURABLE_TTL_MS,
+                    expires_at: "2026-12-27T12:00:00+00:00",
+                },
+                TaskCapacityLimits::default(),
+            )?;
+
+            // Case 3: overdue `input_required` whose direct resume was abandoned (lapsed lease `10:10`).
+            ua_store::workflows::create_run(
+                tx,
+                &ua_store::workflows::NewRun {
+                    org_id: DEFAULT_ORG,
+                    run_id: "wf-abandoned-direct",
+                    kind: "workflow",
+                    name: "demo",
+                    definition_digest: "d1",
+                    definition: "{}",
+                    inputs_text: "{}",
+                    inputs_sha256: "i1",
+                    task_id: None,
+                    owner: "builder-1",
+                    owner_profile: "developer",
+                },
+            )?;
+            ua_store::workflows::acquire_lease(
+                tx,
+                DEFAULT_ORG,
+                "wf-abandoned-direct",
+                "lease-lapsed",
+                "2026-12-27T10:10:00+00:00",
+            )?;
+            mcp_tasks::insert_checked(
+                tx,
+                &NewMcpTask {
+                    task_id: "task-abandoned-direct",
+                    org_id: DEFAULT_ORG,
+                    owner_key: &b1_owner.owner_key,
+                    principal_digest: None,
+                    tool_name: "workflow_run",
+                    backing_kind: McpTaskBackingKind::WorkflowRun,
+                    backing_id: Some("wf-abandoned-direct"),
+                    status_message: None,
+                    now: now_seed,
+                    ttl_ms: mcp_tasks::DEFAULT_DURABLE_TTL_MS,
+                    expires_at: "2026-12-27T11:00:00+00:00",
+                },
+                TaskCapacityLimits::default(),
+            )?;
+            mcp_tasks::transition_input_required(
+                tx,
+                DEFAULT_ORG,
+                "task-abandoned-direct",
+                aid_a,
+                Some("awaiting A"),
+                now_seed,
+            )?;
+
+            Ok(aid_b)
+        })
+        .unwrap();
+
+    // 1. `tasks/get` must report `failed` with `denied` for approval B (not stale prompt for A).
+    let (_, got_two) = mcp_2026_get_task(&app, BUILDER1_TOKEN, 1, "task-two-gates").await;
+    assert_eq!(got_two["result"]["status"], "failed", "{got_two}");
+    assert_eq!(got_two["result"]["error"]["data"]["approval_state"], "denied", "{got_two}");
+    assert_eq!(got_two["result"]["error"]["data"]["approval_id"], approval_b, "{got_two}");
+
+    // 3. `tasks/get` on overdue abandoned direct resume expires with `run_id` instead of refreshing TTL.
+    let (_, got_abandoned) = mcp_2026_get_task(&app, BUILDER1_TOKEN, 2, "task-abandoned-direct").await;
+    assert_eq!(got_abandoned["result"]["status"], "failed", "{got_abandoned}");
+    assert_eq!(got_abandoned["result"]["error"]["data"]["run_id"], "wf-abandoned-direct", "{got_abandoned}");
+
+    // 2. `reap_expired()` settles finished unpolled workflow BEFORE TTL and frees all slots!
+    let _ = state.tasks.reap_expired().await;
+    let settled =
+        hub.db().read(|c| mcp_tasks::get_by_id(c, DEFAULT_ORG, "task-finished-unpolled")).unwrap().unwrap();
+    assert_eq!(
+        settled.status,
+        mcp_tasks::McpTaskStatus::Completed,
+        "reaper must settle finished unpolled workflow"
+    );
+
+    let active_left: i64 = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM mcp_tasks WHERE owner_key = ?1 AND status IN ('working', 'input_required')",
+                [&b1_owner.owner_key],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(active_left, 0, "all three tasks must have freed their slots");
+}

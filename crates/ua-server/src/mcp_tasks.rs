@@ -255,24 +255,19 @@ impl McpTaskBridge {
         }
     }
 
-    /// Reconcile all overdue backed tasks (and `input_required` workflow tasks
-    /// whose approval may have been denied, revoked, or expired) against their
-    /// backing `dispatch_runs` / `workflow_runs` rows. Returns
-    /// `(expired_backed, settled_backed)` where `expired_backed` counts overdue
-    /// non-live backed tasks transitioned to `failed` via TTL expiry and
-    /// `settled_backed` counts backed tasks transitioned to a terminal state
-    /// from their backing run or unusable approval.
+    /// Reconcile every active backed task (`dispatch_run` / `workflow_run`
+    /// with a known `backing_id`, at most `MAX_ACTIVE_HUB` rows) against its
+    /// backing run so finished dispatches, directly resumed workflows,
+    /// unusable approvals, and overdue abandoned runs settle promptly.
+    /// Returns `(expired_backed, settled_backed)`.
     async fn reconcile_reapable_backed_tasks(&self, now: &str) -> (u64, u64) {
-        let now_list = now.to_string();
-        let backed =
-            match self.hub.db().read_async(move |c| mcp_tasks::list_overdue_backed_tasks(c, &now_list)).await
-            {
-                Ok(rows) => rows,
-                Err(err) => {
-                    tracing::warn!(error = %err, "could not list overdue backed MCP tasks during reap");
-                    return (0, 0);
-                }
-            };
+        let backed = match self.hub.db().read_async(mcp_tasks::list_active_backed_tasks).await {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!(error = %err, "could not list active backed MCP tasks during reap");
+                return (0, 0);
+            }
+        };
 
         let mut expired_backed = 0u64;
         let mut settled_backed = 0u64;
@@ -1035,6 +1030,7 @@ impl McpTaskBridge {
                     &identity.org_id,
                     &row.task_id,
                     Some(approval_id),
+                    Some(approval_id),
                     row.backing_id.as_deref(),
                     true,
                     other,
@@ -1585,6 +1581,7 @@ impl McpTaskBridge {
                         &row.org_id,
                         &row.task_id,
                         Some(aid),
+                        row.approval_id,
                         Some(backing_id.as_str()),
                         row.status == McpTaskStatus::InputRequired,
                         snap.pending_approval_status.as_deref(),
@@ -1608,11 +1605,12 @@ impl McpTaskBridge {
                 );
                 if matches!(transition, WorkflowTaskTransition::KeepWorking) {
                     // If the backing workflow resumed directly (e.g. via
-                    // `workflow_run(run_id, resume=true)`) while `mcp_tasks`
-                    // still held `input_required`, move `mcp_tasks` back to
-                    // `working` so `tasks/get` and `tasks/update` reflect the
-                    // live run rather than a stale approval prompt.
-                    if row.status == McpTaskStatus::InputRequired {
+                    // `workflow_run(run_id, resume=true)`) and is STILL LIVE
+                    // while `mcp_tasks` still held `input_required`, move
+                    // `mcp_tasks` back to `working`. If the run is NOT live
+                    // (abandoned lapsed lease), leave the row unchanged so
+                    // normal expiry handles it instead of granting a fresh TTL.
+                    if row.status == McpTaskStatus::InputRequired && is_live {
                         let org_owned = row.org_id.clone();
                         let tid_owned = row.task_id.clone();
                         let now_owned = now.to_string();
@@ -1932,7 +1930,8 @@ async fn fail_unusable_approval(
     hub: &Hub,
     org_id: &str,
     task_id: &str,
-    approval_id: Option<i64>,
+    reported_approval_id: Option<i64>,
+    expected_task_approval_id: Option<i64>,
     run_id: Option<&str>,
     require_input_required: bool,
     approval_status: Option<&str>,
@@ -1946,7 +1945,7 @@ async fn fail_unusable_approval(
         None => ("missing", "approval_missing", "is missing"),
         Some(other) => (other, "approval_unusable", "is no longer usable"),
     };
-    let msg = match approval_id {
+    let msg = match reported_approval_id {
         Some(aid) => format!("approval #{aid} {detail} (state: {state_label})"),
         None => format!("approval {detail} (state: {state_label})"),
     };
@@ -1954,7 +1953,7 @@ async fn fail_unusable_approval(
     let mut data = json!({
         "error": err_code,
         "approval_state": state_label,
-        "approval_id": approval_id,
+        "approval_id": reported_approval_id,
     });
     if let Some(rid) = run_id
         && let Some(obj) = data.as_object_mut()
@@ -1976,7 +1975,7 @@ async fn fail_unusable_approval(
                 tx,
                 &org_owned,
                 &tid_owned,
-                approval_id,
+                expected_task_approval_id,
                 require_input_required,
                 &err_json,
                 Some(&status_msg),

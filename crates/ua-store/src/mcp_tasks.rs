@@ -1054,23 +1054,19 @@ pub fn expire_single_active_task(
     Ok(n == 1)
 }
 
-/// List active (`working` / `input_required`) rows backed by durable
-/// `dispatch_run` / `workflow_run` primitives that the reaper should reconcile:
-/// every overdue backed row (`expires_at <= now`), plus every `input_required`
-/// `workflow_run` row so denied, revoked, or expired approvals settle and free
-/// their capacity slot promptly even before the 1-hour TTL elapses.
-pub fn list_overdue_backed_tasks(conn: &Connection, now: &str) -> UaResult<Vec<McpTaskRow>> {
+/// List every active (`working` / `input_required`) row backed by a durable
+/// `dispatch_run` or `workflow_run` primitive (at most [`MAX_ACTIVE_HUB`]
+/// rows) so the reaper reconciles finished dispatches, directly resumed
+/// workflows, denied/revoked approvals, and overdue abandoned runs promptly.
+pub fn list_active_backed_tasks(conn: &Connection) -> UaResult<Vec<McpTaskRow>> {
     let sql = format!(
         "SELECT {TASK_COLUMNS} FROM mcp_tasks \
          WHERE backing_kind IN ('dispatch_run', 'workflow_run') \
            AND backing_id IS NOT NULL \
-           AND ( \
-               (status IN ('working', 'input_required') AND expires_at <= ?1) \
-               OR (backing_kind = 'workflow_run' AND status = 'input_required') \
-           )"
+           AND status IN ('working', 'input_required')"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![now], row_to_task)?.collect::<Result<Vec<_>, _>>()?;
+    let rows = stmt.query_map([], row_to_task)?.collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
