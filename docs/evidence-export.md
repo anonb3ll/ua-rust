@@ -1507,3 +1507,47 @@ if its anchor were absent.
 and `anchor_unknown_class` (exit `2`, `unknown_anchor_class`), all derived from
 `good_hub`. A CLI test makes a real SSH-signed commit with git and
 `ssh-keygen` and verifies it; it skips where either tool is missing.
+
+## Bundle format v4 (`ua.evidence.bundle.v4`, opt-in)
+
+`ua.evidence.bundle.v3` remains the default export format. Operators and
+auditors can opt into `ua.evidence.bundle.v4` per export:
+
+- **CLI export:** `ua evidence export --checkpoint <id> --out <dir> --format v4`
+  (default `--format v3`).
+- **MCP / HTTP org export:** `evidence_bundle_export` accepts optional
+  `"format": "v4"` (default `"v3"`).
+
+What changes in `v4`:
+
+1. **RFC 8785 JCS serialization (safe integers):** Every structured bundle JSON
+   file (`manifest.json` and every listed `.json` file), every listed `.jsonl`
+   line (LF-only, no blank lines, trailing `\n` required on non-empty files),
+   `manifest.digest`, and `receipt_id` is serialized and verified byte-for-byte
+   under RFC 8785 JCS (UTF-16 code-unit key sorting; floats refused with
+   `unsupported_json_float`; integers outside `[-(2^53 - 1), 2^53 - 1]` refused
+   with `integer_out_of_safe_range`; non-canonical bytes refused with
+   `bundle_not_canonical_jcs`). Opaque `anchor/commit` and unhashed
+   informational `producer.json` are excluded from JCS enforcement. Immutable
+   ledger row hashes (`entry_hash`) and `ua.evidence.checkpoint.v1` digests stay
+   in the ledger hash form.
+2. **Offline DSSE v1.0 + in-toto Statement v1 signing (`attestation.dsse.json`):**
+   `ua evidence sign --key-file <seed> --bundle <dir>` detects `v4` manifests,
+   verifies the bundle locally, builds a canonical JCS in-toto Statement v1
+   (`predicateType: "https://anonb3ll.dev/evidence/bundle/v4"`) binding
+   `manifest.json` plus every entry in `manifest.files` and mirroring manifest
+   and checkpoint metadata, signs raw `PAE` bytes with RFC 8032 PureEdDSA
+   (`keyid = checkpoint.key_id`), and writes `<bundle>/attestation.dsse.json`
+   (or `--out`). Legacy `manifest.sig` is ignored for authorship in `v4`.
+3. **Offline Ed25519 SPKI PEM export (`ua evidence key-export-pem`):**
+   Exports a 32-byte Ed25519 public key (from `--key-file <seed>` or
+   `--public-key <hex>`) as standard RFC 8410 SPKI PEM without opening or
+   creating a hub database. The exported PEM and `attestation.dsse.json` are
+   built to the DSSE v1.0, in-toto Statement v1, and RFC 8410 Ed25519 SPKI
+   formats (not yet tested directly with the `cosign` binary).
+4. **Unified verification:** Both `ua-verify` (`--extended` or core) and
+   `ua evidence verify --bundle` verify `v4` bundles across all Core and
+   Extended checks (Checks 1–12, Check 10b attested computations, and detached
+   handoff corroboration) while reporting unrun optional `v4` checks
+   (`merkle_consistency`, `external_transparency_log`, `rfc3161_timestamp`) in
+   `not_checked`.

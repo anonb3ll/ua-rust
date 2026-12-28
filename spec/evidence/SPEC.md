@@ -2,9 +2,9 @@
 
 - **Version:** 1.0
 - **Status:** published. It describes the bundles the reference exporter
-  writes today (`ua evidence export-bundle`), bundle formats
-  `ua.evidence.bundle.v1`, `ua.evidence.bundle.v2`, and
-  `ua.evidence.bundle.v3`, checkpoint format
+  writes (`ua evidence export`), bundle formats
+  `ua.evidence.bundle.v1`, `ua.evidence.bundle.v2`, `ua.evidence.bundle.v3`
+  (default), and `ua.evidence.bundle.v4` (opt-in), and checkpoint format
   `ua.evidence.checkpoint.v1`.
 - **Test vectors:** [`vectors/`](vectors/README.md).
 - **Independent verifier:** `crates/ua-verify`, built from this document
@@ -799,3 +799,92 @@ from. Where it and the code differ, this spec follows the code:
    `null`.
 6. The org running hash concatenates hex text, and an empty organization's
    expected `org_chain_hash` is SHA-256 of the empty string.
+
+## 14. Bundle format v4 (`ua.evidence.bundle.v4`)
+
+`ua.evidence.bundle.v4` is an additive bundle format beside `v1`–`v3` (which
+stay immutable). It upgrades bundle serialization to RFC 8785 JCS (for the
+`v4` safe-integer schema) and replaces the bespoke raw-digest signature
+(`manifest.sig`) with a standard DSSE v1.0 envelope (`attestation.dsse.json`)
+wrapping an in-toto Statement v1.
+
+### 14.1 Canonicalization (RFC 8785 JCS, safe integers)
+
+- **Bundle files, `manifest.json`, `manifest.digest`, `receipt_id`, and in-toto
+  Statement payload bytes** in `v4` use RFC 8785 JCS:
+  1. Object members are sorted lexicographically by **UTF-16 code units**
+     (`RFC 8785 §3.2.3`), not UTF-8 bytes (`U+1F600` sorts before `U+FB33`).
+  2. No whitespace between tokens; strings follow `RFC 8785 §3.2.2.2`
+     escaping (`\"`, `\\`, `\b`, `\t`, `\n`, `\f`, `\r`, `\u00xx` for other
+     `U+0000..=U+001F`; `/` is unescaped).
+  3. Numbers MUST be integers within IEEE 754 exact safe integer range
+     `[-(2^53 - 1), 2^53 - 1]` (`[-9007199254740991, 9007199254740991]`).
+     Floating-point numbers are refused with `unsupported_json_float` (exit
+     `1`) and out-of-range integers with `integer_out_of_safe_range` (exit
+     `1`).
+  4. `manifest.json` and every listed structured `.json` file in
+     `manifest.files` MUST equal its RFC 8785 safe-integer JCS bytes
+     byte-for-byte (no pretty-printing, no non-canonical ASCII escapes such as
+     `"\u0074otal"`, no trailing whitespace or newline); every listed
+     structured `.jsonl` file MUST be empty or LF-only ending in a trailing
+     `\n` (no `\r`, no blank lines, no missing final newline) with each line
+     matching its RFC 8785 safe-integer JCS bytes byte-for-byte. Any
+     non-canonical structured file refuses with `bundle_not_canonical_jcs`
+     (exit `1`).
+  5. **Explicit exclusions:** Opaque `anchor/commit` and unhashed informational
+     `producer.json` (never listed in `manifest.files`) are excluded from JCS
+     enforcement.
+- **Ledger row hashes (`entry_hash` under `hash_v = 1 | 2`) and
+  `ua.evidence.checkpoint.v1` digests** stay in the §1.3 ledger hash form
+  inside `v4` bundles so immutable ledger history is unchanged.
+
+### 14.2 `manifest.json` and layout
+
+- `manifest.format` is `"ua.evidence.bundle.v4"`.
+- `manifest.canonicalization` is REQUIRED and MUST be `"rfc8785-jcs"`
+  (forbidden in `v1`–`v3`, refused with `invalid_manifest`).
+- `manifest.merkle` is OPTIONAL in `v4` (forbidden in `v1`–`v3`).
+- `manifest.counts.computation_definitions` and `computations/definitions.json`
+  are REQUIRED, following the `v3` rules.
+- `attestation.dsse.json` MUST NOT appear in `manifest.files`
+  (`invalid_manifest_path`, exit `1`).
+- `manifest.sig` is ignored for authorship in `v4` (a warning is emitted if
+  present on disk, and it never substitutes for `attestation.dsse.json`).
+
+### 14.3 `attestation.dsse.json` (DSSE v1.0 + in-toto Statement v1)
+
+- `attestation.dsse.json` is a DSSE v1.0 envelope (`payloadType =
+  "application/vnd.in-toto+json"`, canonical padded standard base64 `payload`,
+  non-empty `signatures` with unique non-empty `keyid`s and 64-byte canonical
+  padded standard base64 `sig`s).
+- Signatures are RFC 8032 **PureEdDSA** over raw DSSE Pre-Authentication
+  Encoding bytes `PAE(payloadType, decoded_payload_bytes)` — never
+  `SHA-256(PAE)` — built to the DSSE v1.0, in-toto Statement v1, and RFC 8410
+  Ed25519 SPKI PEM formats (not yet tested directly with the `cosign` binary).
+- Decoded `payload` bytes MUST equal `JCS(parsed_statement)` byte-for-byte
+  (`attestation_not_canonical_jcs`, exit `1`).
+- Statement `_type` MUST be `"https://in-toto.io/Statement/v1"`
+  (`invalid_attestation_statement`, exit `1`), and `predicateType` MUST be
+  `"https://anonb3ll.dev/evidence/bundle/v4"` (`unsupported_predicate_type`,
+  exit `2` held back if another non-empty URI carries a valid signature).
+- `subject` MUST be sorted strictly by `name` and form an exact 1-to-1
+  bijection with `("manifest.json", SHA-256(raw manifest.json bytes))` union
+  `manifest.files` (`attestation_subject_mismatch`, exit `1`).
+- Every field of `predicate` (`format`, `canonicalization`, `class`, `org_id`,
+  `artifact_content`, `manifest_digest`, `window`, `counts`, `merkle`,
+  `anchor`, and `checkpoint` summary) MUST match `manifest.json` and
+  `ledger/checkpoint.json` (`attestation_predicate_mismatch`, exit `1`).
+- Absence of `attestation.dsse.json` holds back `unsigned_bundle` (exit `2`),
+  while later integrity/tamper checks still run so any exit `1` refusal wins.
+- `verdict.not_checked` for `v4` bundles additionally lists
+  `merkle_consistency`, `external_transparency_log`, and `rfc3161_timestamp`
+  when those optional checks are not performed.
+- Detached handoff corroboration (`HANDOFF.md`) accepts `v2`, `v3`, and `v4`
+  `org` bundles.
+
+### 14.4 v4 test vectors
+
+[`vectors/v4/`](vectors/v4/) holds pinned JCS, PAE, and SPKI PEM primitive
+vectors (`primitives.json`) plus deterministic `v4` bundle vectors
+(`bundles/` and `expected.json`) signed with the published `k-fixture-1`
+test seed (`0x42 * 32`).

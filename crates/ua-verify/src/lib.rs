@@ -29,9 +29,10 @@ mod verify;
 pub use verify::{
     AnchorDetail, Claim, ComputationsReport, ConformanceProfile, EgressPolicy, EgressRefusal, HubCrossCheck,
     INHERENT_NOT_CHECKED, LegacyPrefixReport, MAX_FILE_BYTES, MAX_TOTAL_BYTES, NOT_CHECKED, PinnedCheckpoint,
-    PinnedHub, PinnedOrg, RedactedEventsReport, Status, Trust, TrustFile, TrustKey, Verdict, VerifyOptions,
-    compute_not_checked, load_verified_hub_cross_check, verify_bundle, verify_bundle_with_limits,
-    verify_bundle_with_options, verify_ed25519,
+    PinnedHub, PinnedOrg, RedactedEventsReport, Status, Trust, TrustFile, TrustKey, V4_OPTIONAL_NOT_CHECKED,
+    Verdict, VerifyOptions, compute_not_checked, compute_not_checked_for_format,
+    load_verified_hub_cross_check, verify_bundle, verify_bundle_with_limits, verify_bundle_with_options,
+    verify_ed25519,
 };
 
 /// The spec version this verifier implements.

@@ -463,3 +463,72 @@ fn v3_bundle_verifies_core_and_handoff_corroboration_and_enforces_format_rules()
         );
     }
 }
+
+#[test]
+fn v4_bundle_verifies_core_and_handoff_corroboration() {
+    use ua_verify::dsse::{
+        ATTESTATION_DSSE_FILE, BUNDLE_FORMAT_V4, CANONICALIZATION_RFC8785_JCS, DEFAULT_UA_V4_PREDICATE_TYPE,
+        DSSE_PAYLOAD_TYPE_IN_TOTO, build_v4_statement, sign_dsse_ed25519,
+    };
+    use ua_verify::jcs::to_jcs_bytes;
+    use ua_verify::model::{COMPUTATION_DEFINITIONS_FILE, CheckpointFile};
+
+    let (tmp, mut t) = bundle(Some(101));
+    let dir = tmp.path();
+
+    // Upgrade the org bundle to v4 (re-canonicalize all structured files with
+    // RFC 8785 JCS + DSSE attestation, removing manifest.sig).
+    let defs_bytes = b"[]";
+    fs::create_dir_all(dir.join("computations")).unwrap();
+    fs::write(dir.join(COMPUTATION_DEFINITIONS_FILE), defs_bytes).unwrap();
+    let mp = dir.join("manifest.json");
+    let mut m: Manifest = serde_json::from_slice(&fs::read(&mp).unwrap()).unwrap();
+    let mut new_files = std::collections::BTreeMap::new();
+    for rel in m.files.keys() {
+        let raw = fs::read(dir.join(rel)).unwrap();
+        let recanon = if rel.ends_with(".jsonl") {
+            let text = std::str::from_utf8(&raw).unwrap();
+            let mut out = Vec::new();
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                let v: Value = ua_verify::canonical::parse_strict(line.as_bytes()).unwrap();
+                out.extend_from_slice(&to_jcs_bytes(&v).unwrap());
+                out.push(b'\n');
+            }
+            out
+        } else {
+            let v: Value = ua_verify::canonical::parse_strict(&raw).unwrap();
+            to_jcs_bytes(&v).unwrap()
+        };
+        fs::write(dir.join(rel), &recanon).unwrap();
+        new_files.insert(rel.clone(), sha256_hex(&recanon));
+    }
+    new_files.insert(COMPUTATION_DEFINITIONS_FILE.into(), sha256_hex(defs_bytes));
+    m.format = BUNDLE_FORMAT_V4.into();
+    m.canonicalization = Some(CANONICALIZATION_RFC8785_JCS.into());
+    m.counts.computation_definitions = Some(0);
+    m.files = new_files;
+    m.digest = m.compute_digest().unwrap();
+    let manifest_bytes = to_jcs_bytes(&m).unwrap();
+    fs::write(&mp, &manifest_bytes).unwrap();
+    let _ = fs::remove_file(dir.join("manifest.sig"));
+
+    let cp_file: CheckpointFile =
+        serde_json::from_slice(&fs::read(dir.join("ledger/checkpoint.json")).unwrap()).unwrap();
+    let stmt = build_v4_statement(&m, &manifest_bytes, &cp_file, DEFAULT_UA_V4_PREDICATE_TYPE).unwrap();
+    let payload_bytes = to_jcs_bytes(&stmt).unwrap();
+    let sk = signing_key();
+    let env = sign_dsse_ed25519(&sk, &cp_file.checkpoint.key_id, DSSE_PAYLOAD_TYPE_IN_TOTO, &payload_bytes);
+    fs::write(dir.join(ATTESTATION_DSSE_FILE), to_jcs_bytes(&env).unwrap()).unwrap();
+    t["manifest_digest"] = json!(m.digest);
+
+    let core = verify_bundle(dir, &trust());
+    assert_eq!((core.exit_code, core.reason.as_deref()), (0, None), "{core:?}");
+    assert!(
+        core.not_checked.iter().any(|c| c == "merkle_consistency"),
+        "v4 verdict must list merkle_consistency in not_checked: {:?}",
+        core.not_checked
+    );
+
+    let hv = verify_handoff(&bytes(&t), &receipt(&t), Some(dir), &trust());
+    assert_eq!((hv.exit_code, hv.reason), (0, "hub_attested"), "{hv:?}");
+}

@@ -736,6 +736,12 @@ async fn run_cmd(
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Evidence(ops::evidence::EvidenceArgs {
+            cmd: ops::evidence::EvidenceCmd::KeyExportPem { key_file, public_key, out },
+        }) => {
+            ops::evidence::run_key_export_pem(key_file.as_deref(), public_key.as_deref(), out.as_deref())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Evidence(ops::evidence::EvidenceArgs {
             cmd:
                 ops::evidence::EvidenceCmd::Sign {
                     key_file,

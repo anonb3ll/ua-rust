@@ -1216,6 +1216,7 @@ fn export_hub_bundle(h: &H, id: i64) -> (Value, ua_store::evidence_bundle::Bundl
         exported_at: ua_core::time::now(),
         host: "approvals-host.example.com".into(),
         tool_version: "approvals-test".into(),
+        ..Default::default()
     };
     h.hub.db().read(|c| export_bundle(c, &out, &opts)).unwrap();
     let m: BundleManifest =

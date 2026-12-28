@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ua_core::{DEFAULT_ORG, UaError, UaResult};
 
@@ -18,7 +19,7 @@ use crate::evidence::{
 };
 use crate::ledger::GENESIS_HASH;
 
-use super::canonical::{empty_org_chain_hash, org_chain_fold, sha256_hex, to_canonical_bytes};
+use super::canonical::{empty_org_chain_hash, org_chain_fold, sha256_hex};
 use super::egress::{
     CLASS_APPROVALS_IN_DEFAULT_LEDGER, CLASS_CROSS_ORG_EVENTS, CLASS_DELIVERABLES_IN_DEFAULT_LEDGER,
     CLASS_SCANNER_WITHHELD, EgressFilter, LedgerEgressAction, find_forbidden_in_text,
@@ -31,9 +32,10 @@ use super::snapshot::{
 };
 use super::{
     ANCHOR_CLASS_GIT_COMMIT_SSH, ANCHOR_COMMIT_FILE, ANCHOR_OBJECT_FORMAT_SHA1, ARTIFACT_CONTENT_HASH_ONLY,
-    ApprovalHistory, ApprovalReceipt, ArtifactIndexEntry, BUNDLE_FORMAT, BundleCheckpointFile,
-    BundleLedgerEvent, BundleManifest, COMPUTATION_DEFINITIONS_FILE, ComputationDefinitionRecord,
-    CoveredArtifact, DEF_UNAVAILABLE_OTHER_ORGANIZATION, DEF_UNAVAILABLE_VERSION_NOT_IN_CATALOG,
+    ApprovalHistory, ApprovalReceipt, ArtifactIndexEntry, BUNDLE_FORMAT_V3, BUNDLE_FORMAT_V4,
+    BundleCheckpointFile, BundleLedgerEvent, BundleManifest, CANONICALIZATION_RFC8785_JCS,
+    COMPUTATION_DEFINITIONS_FILE, ComputationDefinitionRecord, CoveredArtifact,
+    DEF_UNAVAILABLE_OTHER_ORGANIZATION, DEF_UNAVAILABLE_VERSION_NOT_IN_CATALOG,
     DEF_UNAVAILABLE_WITHHELD_BY_EGRESS, EvidenceRow, GitCommitAnchor, LABEL_PLACEHOLDER, ManifestCounts,
     PolicyRevisionRecord, PolicyTimeline, ProducerInfo, REDACTED_CHANNEL, RELEASE_NOT_IN_BUNDLE,
     RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE, RELEASE_RELEASED, RELEASE_REVOKED, RELEASE_UNRELEASED,
@@ -44,8 +46,48 @@ use super::{
     extract_sod_tools_from_doc, git_commit_id_sha1, is_evidence_channel, is_strict_rfc3339,
     normalize_decision, normalize_ts_utc, receipt_resolver_is_requester,
     receipt_resolver_is_requester_source, release_events, release_state, requested_approval_id_and_source,
-    revised_event_positions, row_owner,
+    revised_event_positions, row_owner, serialize_bundle_json,
 };
+
+/// Target bundle format for export (`v3` default; `v4` opt-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BundleExportFormat {
+    /// `ua.evidence.bundle.v3` (default).
+    #[default]
+    V3,
+    /// `ua.evidence.bundle.v4` (opt-in RFC 8785 JCS + offline DSSE/in-toto signing).
+    V4,
+}
+
+impl BundleExportFormat {
+    /// Full manifest format identifier (`ua.evidence.bundle.v3` or `ua.evidence.bundle.v4`).
+    pub fn as_manifest_format(self) -> &'static str {
+        match self {
+            Self::V3 => BUNDLE_FORMAT_V3,
+            Self::V4 => BUNDLE_FORMAT_V4,
+        }
+    }
+
+    /// Short CLI/tool format name (`"v3"` or `"v4"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::V3 => "v3",
+            Self::V4 => "v4",
+        }
+    }
+
+    /// Parse a CLI or tool format string (`"v3"`, `"v4"`, or full manifest format URI).
+    pub fn parse(raw: &str) -> UaResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "v3" | "ua.evidence.bundle.v3" => Ok(Self::V3),
+            "v4" | "ua.evidence.bundle.v4" => Ok(Self::V4),
+            other => Err(UaError::invalid(format!(
+                "unsupported bundle export format {other:?}; expected \"v3\" or \"v4\""
+            ))),
+        }
+    }
+}
 
 /// Maximum total byte size of all UTF-8 files returned inline by
 /// [`export_org_bundle_in_memory`] (`evidence_bundle_export` MCP/HTTP tool).
@@ -84,7 +126,7 @@ fn bundle_too_large_error(limit: usize) -> UaError {
 }
 
 /// Options for [`export_bundle`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ExportBundleOptions {
     /// Existing checkpoint id in `evidence_checkpoint` whose range this bundle
     /// covers.
@@ -101,6 +143,8 @@ pub struct ExportBundleOptions {
     pub host: String,
     /// Tool version written into unhashed `producer.json`.
     pub tool_version: String,
+    /// Target bundle format (`V3` default; `V4` opt-in).
+    pub format: BundleExportFormat,
 }
 
 /// Summary returned by [`export_bundle`].
@@ -323,7 +367,7 @@ pub fn export_bundle(
 }
 
 /// Options for [`export_org_bundle_in_memory`] (pure-read governed org bundle export).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct OrgBundleExportOptions {
     /// Target organization id (caller's organization).
     pub org_id: String,
@@ -343,6 +387,8 @@ pub struct OrgBundleExportOptions {
     pub host: String,
     /// Tool version written into unhashed `producer.json`.
     pub tool_version: String,
+    /// Target bundle format (`V3` default; `V4` opt-in).
+    pub format: BundleExportFormat,
 }
 
 /// Inline unsigned `ua.evidence.bundle.v2` bundle returned by [`export_org_bundle_in_memory`].
@@ -476,6 +522,7 @@ fn export_org_bundle_in_memory_with_limit(
         &opts.exported_at,
         &opts.host,
         &opts.tool_version,
+        opts.format,
         None,
         Some(max_bytes),
     )?;
@@ -577,6 +624,7 @@ pub fn export_bundle_anchored(
         &opts.exported_at,
         &opts.host,
         &opts.tool_version,
+        opts.format,
         anchor,
         None,
     )?;
@@ -611,9 +659,11 @@ fn assemble_bundle_files(
     exported_at: &str,
     host: &str,
     tool_version: &str,
+    export_format: BundleExportFormat,
     anchor: Option<&ExportAnchor>,
     max_bytes: Option<usize>,
 ) -> UaResult<AssembledBundle> {
+    let format_str = export_format.as_manifest_format();
     let mut budget = max_bytes.map(ByteBudget::new);
     let anchor_record = match anchor {
         None => None,
@@ -645,6 +695,7 @@ fn assemble_bundle_files(
         from_seq,
         from_org_seq,
         snapshot,
+        format_str,
         &mut filter,
         budget.as_mut(),
     )?;
@@ -744,6 +795,7 @@ fn assemble_bundle_files(
         checkpoint.class,
         checkpoint.org_id.as_deref(),
         ledger_data.window_seqs.1,
+        format_str,
         &approval_event_refs,
         &timeline,
         &all_policy_revisions,
@@ -843,14 +895,14 @@ fn assemble_bundle_files(
         digest: stored_digest,
         signature,
     };
-    let cp_bytes = to_canonical_bytes(&cp_file)?;
+    let cp_bytes = serialize_bundle_json(&cp_file, format_str)?;
     charge_bytes(&mut budget, cp_bytes.len())?;
     staged.insert("ledger/checkpoint.json".into(), cp_bytes);
 
     // approvals/<id>.json (sorted by approval_id via BTreeMap)
     for receipt in &approvals {
         let rel = format!("approvals/{}.json", receipt.approval_id);
-        let bytes = to_canonical_bytes(receipt)?;
+        let bytes = serialize_bundle_json(receipt, format_str)?;
         charge_bytes(&mut budget, bytes.len())?;
         staged.insert(rel, bytes);
     }
@@ -858,7 +910,7 @@ fn assemble_bundle_files(
     // evidence/rows.jsonl
     let mut ev_rows_bytes = Vec::new();
     for row in &evidence_rows {
-        let line = to_canonical_bytes(row)?;
+        let line = serialize_bundle_json(row, format_str)?;
         charge_bytes(&mut budget, line.len().saturating_add(1))?;
         ev_rows_bytes.extend_from_slice(&line);
         ev_rows_bytes.push(b'\n');
@@ -866,22 +918,22 @@ fn assemble_bundle_files(
     staged.insert("evidence/rows.jsonl".into(), ev_rows_bytes);
 
     // policy/revisions.json
-    let policy_bytes = to_canonical_bytes(&policy_revisions)?;
+    let policy_bytes = serialize_bundle_json(&policy_revisions, format_str)?;
     charge_bytes(&mut budget, policy_bytes.len())?;
     staged.insert("policy/revisions.json".into(), policy_bytes);
 
     // artifacts/index.json
-    let artifacts_bytes = to_canonical_bytes(&artifacts)?;
+    let artifacts_bytes = serialize_bundle_json(&artifacts, format_str)?;
     charge_bytes(&mut budget, artifacts_bytes.len())?;
     staged.insert("artifacts/index.json".into(), artifacts_bytes);
 
-    // computations/definitions.json (ua.evidence.bundle.v3; always emitted, `[]` when empty)
-    let comp_defs_bytes = to_canonical_bytes(&computation_definitions)?;
+    // computations/definitions.json (ua.evidence.bundle.v3/v4; always emitted, `[]` when empty)
+    let comp_defs_bytes = serialize_bundle_json(&computation_definitions, format_str)?;
     charge_bytes(&mut budget, comp_defs_bytes.len())?;
     staged.insert(COMPUTATION_DEFINITIONS_FILE.into(), comp_defs_bytes);
 
     // withheld.json
-    let withheld_bytes = to_canonical_bytes(&withheld)?;
+    let withheld_bytes = serialize_bundle_json(&withheld, format_str)?;
     charge_bytes(&mut budget, withheld_bytes.len())?;
     staged.insert("withheld.json".into(), withheld_bytes);
 
@@ -910,7 +962,9 @@ fn assemble_bundle_files(
     };
 
     let mut manifest = BundleManifest {
-        format: BUNDLE_FORMAT.to_string(),
+        format: format_str.to_string(),
+        canonicalization: (export_format == BundleExportFormat::V4)
+            .then(|| CANONICALIZATION_RFC8785_JCS.to_string()),
         class: checkpoint.class,
         org_id: checkpoint.org_id.clone(),
         artifact_content: ARTIFACT_CONTENT_HASH_ONLY.to_string(),
@@ -925,9 +979,10 @@ fn assemble_bundle_files(
             ),
             None => None,
         },
+        merkle: None,
     };
     manifest.digest = manifest.recompute_digest()?;
-    let manifest_bytes = to_canonical_bytes(&manifest)?;
+    let manifest_bytes = serialize_bundle_json(&manifest, format_str)?;
     charge_bytes(&mut budget, manifest_bytes.len())?;
 
     let producer = ProducerInfo {
@@ -1192,9 +1247,10 @@ fn push_serialized_event(
     out: &mut Vec<BundleLedgerEvent>,
     events_bytes: &mut Vec<u8>,
     budget: &mut Option<&mut ByteBudget>,
+    format_str: &str,
     ev: BundleLedgerEvent,
 ) -> UaResult<()> {
-    let line = to_canonical_bytes(&ev)?;
+    let line = serialize_bundle_json(&ev, format_str)?;
     if let Some(b) = budget.as_deref_mut() {
         b.charge(line.len().saturating_add(1))?;
     }
@@ -1204,12 +1260,14 @@ fn push_serialized_event(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_ledger_events(
     conn: &Connection,
     checkpoint: &Checkpoint,
     from_seq: Option<i64>,
     from_org_seq: Option<i64>,
     snapshot: &ExportSnapshot,
+    format_str: &str,
     filter: &mut EgressFilter,
     mut budget: Option<&mut ByteBudget>,
 ) -> UaResult<CollectedLedger> {
@@ -1273,6 +1331,7 @@ fn collect_ledger_events(
                                     &mut out,
                                     &mut events_bytes,
                                     &mut budget,
+                                    format_str,
                                     BundleLedgerEvent {
                                         seq: Some(seq),
                                         org_seq: None,
@@ -1314,6 +1373,7 @@ fn collect_ledger_events(
                                     &mut out,
                                     &mut events_bytes,
                                     &mut budget,
+                                    format_str,
                                     make_redacted_stub(
                                         Some(seq),
                                         None,
@@ -1467,6 +1527,7 @@ fn collect_ledger_events(
                                 &mut out,
                                 &mut events_bytes,
                                 &mut budget,
+                                format_str,
                                 BundleLedgerEvent {
                                     seq: None,
                                     org_seq: Some(cumulative_org_seq),
@@ -1511,6 +1572,7 @@ fn collect_ledger_events(
                                 &mut out,
                                 &mut events_bytes,
                                 &mut budget,
+                                format_str,
                                 make_redacted_stub(
                                     None,
                                     Some(cumulative_org_seq),
@@ -2019,6 +2081,7 @@ fn collect_approval_receipts(
     class: CheckpointClass,
     org_id: Option<&str>,
     head_seq: i64,
+    format_str: &str,
     approval_event_refs: &BTreeMap<i64, ApprovalEventRef>,
     timeline: &PolicyTimeline,
     policy_revisions: &[PolicyRevisionRecord],
@@ -2286,7 +2349,7 @@ fn collect_approval_receipts(
             attempt,
             covers,
         };
-        receipt.receipt_id = receipt.compute_receipt_id()?;
+        receipt.receipt_id = receipt.compute_receipt_id_for_format(format_str)?;
         let val = serde_json::to_value(&receipt).map_err(|e| UaError::internal(e.to_string()))?;
         filter.check_structured_record(&format!("approval receipt {mapped_aid}"), &val)?;
         out.push(receipt);
@@ -2672,6 +2735,7 @@ mod tests {
             host: "test-host".into(),
             tool_version: "0.1.0-test".into(),
             key_id: None,
+            format: BundleExportFormat::V3,
         };
 
         // Exact boundary: limit == total_bytes succeeds; limit == total_bytes - 1 fails with bundle_too_large.
@@ -2709,7 +2773,16 @@ mod tests {
             .read(|conn| {
                 let mut filter = EgressFilter::new();
                 let mut budget = ByteBudget::new(512);
-                collect_ledger_events(conn, &bogus_cp, None, None, &snapshot, &mut filter, Some(&mut budget))
+                collect_ledger_events(
+                    conn,
+                    &bogus_cp,
+                    None,
+                    None,
+                    &snapshot,
+                    BUNDLE_FORMAT_V3,
+                    &mut filter,
+                    Some(&mut budget),
+                )
             })
             .err()
             .expect("tiny budget should fail early");
@@ -2722,7 +2795,16 @@ mod tests {
         let unbounded_err = db
             .read(|conn| {
                 let mut filter = EgressFilter::new();
-                collect_ledger_events(conn, &bogus_cp, None, None, &snapshot, &mut filter, None)
+                collect_ledger_events(
+                    conn,
+                    &bogus_cp,
+                    None,
+                    None,
+                    &snapshot,
+                    BUNDLE_FORMAT_V3,
+                    &mut filter,
+                    None,
+                )
             })
             .err()
             .expect("unbounded scan should hit count mismatch");
@@ -2818,6 +2900,7 @@ mod tests {
             exported_at: "2026-11-20T00:02:00Z".into(),
             host: "test-host".into(),
             tool_version: "0.1.0-test".into(),
+            format: BundleExportFormat::V3,
         };
 
         // 1. Fresh nested output path outside the hub directory.

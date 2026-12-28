@@ -284,6 +284,7 @@ fn supporting_channel_only_bundle_marks_cc8_and_art12_3_partial_never_evidenced(
         exported_at: "2026-12-01T00:10:00Z".into(),
         host: "test-host.example.com".into(),
         tool_version: "0.1.0-test".into(),
+        ..Default::default()
     };
     hub.db().read(|c| export_bundle(c, &bundle_dir, &opts)).unwrap();
     sign_bundle_offline(&bundle_dir, &sk);

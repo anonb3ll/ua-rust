@@ -850,6 +850,7 @@ async fn hub_bundle_withholds_non_default_org_custom_definition_while_org_bundle
                     exported_at: "2026-12-24T00:00:01Z".into(),
                     host: "test-host".into(),
                     tool_version: "0.1.1-test".into(),
+                    ..Default::default()
                 },
             )
         })
@@ -1126,4 +1127,97 @@ async fn malformed_definitions_json_reports_invalid_computation_definitions_and_
             "unavailable_reason={unavailable_reason} with published_by_pair must be refused: {v:?}"
         );
     }
+}
+
+/// Slice S3 (#3376): opt-in `ua.evidence.bundle.v4` export via
+/// `evidence_bundle_export` (`format: "v4"`), offline DSSE signing, full
+/// Check 10b attested computation verification (`receipt -> verdict` +
+/// definition hash binding), and tamper refusal.
+#[tokio::test]
+async fn v4_attested_computation_export_dsse_sign_verify_and_tamper() {
+    use ua_store::evidence_bundle::{
+        ATTESTATION_DSSE_FILE, BUNDLE_FORMAT_V4, CANONICALIZATION_RFC8785_JCS, DEFAULT_UA_V4_PREDICATE_TYPE,
+        DSSE_PAYLOAD_TYPE_IN_TOTO, build_v4_attestation_statement, sign_dsse_ed25519, to_jcs_bytes,
+    };
+
+    let (hub, reg) = clean_default_hub();
+    let op = operator_caller(&hub);
+    seed_task_sql(&hub, DEFAULT_ORG, "v4 computation task");
+
+    reg.call(&hub, &op, "computation_execute", json!({ "metric": "tasks_by_status" })).await.unwrap();
+
+    let exported = reg
+        .call(&hub, &op, "evidence_bundle_export", json!({ "key_id": TEST_KEY_ID, "format": "v4" }))
+        .await
+        .unwrap();
+    assert_eq!(exported["format"].as_str(), Some(BUNDLE_FORMAT_V4));
+
+    let sk = signing_key();
+    let trust = trust_for(&sk);
+
+    let sign_v4_dir = |dir: &Path, resign_cp: bool| {
+        if resign_cp {
+            let cp_path = dir.join("ledger/checkpoint.json");
+            let mut cp: BundleCheckpointFile =
+                serde_json::from_slice(&std::fs::read(&cp_path).unwrap()).unwrap();
+            let d = cp.checkpoint.digest();
+            cp.digest = d.clone();
+            cp.signature = Some(sign_hex(&sk, &d));
+            std::fs::write(&cp_path, to_jcs_bytes(&cp).unwrap()).unwrap();
+        }
+        let mp = dir.join("manifest.json");
+        let mut m: BundleManifest = serde_json::from_slice(&std::fs::read(&mp).unwrap()).unwrap();
+        let mut new_files = BTreeMap::new();
+        for rel in m.files.keys() {
+            new_files.insert(rel.clone(), sha256_hex(&std::fs::read(dir.join(rel)).unwrap()));
+        }
+        m.files = new_files;
+        m.digest = m.recompute_digest().unwrap();
+        let manifest_bytes = to_jcs_bytes(&m).unwrap();
+        std::fs::write(&mp, &manifest_bytes).unwrap();
+
+        let cp_file: BundleCheckpointFile =
+            serde_json::from_slice(&std::fs::read(dir.join("ledger/checkpoint.json")).unwrap()).unwrap();
+        let stmt =
+            build_v4_attestation_statement(&m, &manifest_bytes, &cp_file, DEFAULT_UA_V4_PREDICATE_TYPE)
+                .unwrap();
+        let payload = to_jcs_bytes(&stmt).unwrap();
+        let env = sign_dsse_ed25519(&sk, &cp_file.checkpoint.key_id, DSSE_PAYLOAD_TYPE_IN_TOTO, &payload);
+        std::fs::write(dir.join(ATTESTATION_DSSE_FILE), to_jcs_bytes(&env).unwrap()).unwrap();
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    for (rel, content) in exported["files"].as_object().unwrap() {
+        let p = dir.path().join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&p, content.as_str().unwrap().as_bytes()).unwrap();
+    }
+    let m: BundleManifest =
+        serde_json::from_slice(&std::fs::read(dir.path().join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(m.format, BUNDLE_FORMAT_V4);
+    assert_eq!(m.canonicalization.as_deref(), Some(CANONICALIZATION_RFC8785_JCS));
+
+    sign_v4_dir(dir.path(), true);
+    let v = verify_bundle_dir(dir.path(), &trust).unwrap();
+    assert!(v.ok, "signed v4 computation bundle must verify: {v:?}");
+    assert_eq!(v.computations.status, ClaimStatus::Verified);
+    assert_eq!(v.computations_detail.as_ref().map(|d| d.verified_count), Some(1));
+
+    // Tamper computations/definitions.json and re-seal v4 DSSE -> Check 10b refuses.
+    let defs_path = dir.path().join(COMPUTATION_DEFINITIONS_FILE);
+    let mut defs: Vec<ComputationDefinitionRecord> =
+        serde_json::from_slice(&std::fs::read(&defs_path).unwrap()).unwrap();
+    assert_eq!(defs.len(), 1);
+    defs[0].definition_canonical_json = Some(r#"{"tampered":true}"#.into());
+    std::fs::write(&defs_path, to_jcs_bytes(&defs).unwrap()).unwrap();
+    sign_v4_dir(dir.path(), false);
+
+    let v_bad = verify_bundle_dir(dir.path(), &trust).unwrap();
+    assert_eq!(
+        (v_bad.exit_code, v_bad.reason.as_deref()),
+        (1, Some("computation_definition_mismatch")),
+        "tampered v4 computation definition must be refused: {v_bad:?}"
+    );
 }
