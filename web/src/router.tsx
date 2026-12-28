@@ -10,11 +10,21 @@ import {
   useRouterState,
 } from "@tanstack/react-router";
 import { useEffect } from "react";
+import { type ActivitySearch, parseActivitySearch, validateActivitySearch } from "./activity";
+import { ActivityPage } from "./ActivityPage";
 import { AgentsPage } from "./AgentsPage";
 import { ApiError, fetchSession, type Session } from "./api";
 import { resetApprovalsCache } from "./approvals";
 import { ApprovalDetailPage } from "./ApprovalDetailPage";
 import { ApprovalsPage } from "./ApprovalsPage";
+import { clearSignedOutCache } from "./authCache";
+import { ComputationDetailPage } from "./ComputationDetailPage";
+import {
+  type ComputationsSearch,
+  parseComputationsSearch,
+  validateComputationsSearch,
+} from "./computations";
+import { ComputationsPage } from "./ComputationsPage";
 import {
   type MessagesSearch,
   type PlansSearch,
@@ -27,6 +37,9 @@ import { type CostsSearch, parseCostsSearch, validateCostsSearch } from "./costs
 import { CostsPage } from "./CostsPage";
 import { DelegationDetailPage } from "./DelegationDetailPage";
 import { type LiveState, useLive } from "./live";
+import { type MemorySearch, parseMemorySearch, validateMemorySearch } from "./memory";
+import { MemoryNotePage } from "./MemoryNotePage";
+import { MemoryPage } from "./MemoryPage";
 import { MessagesPage } from "./MessagesPage";
 import { OAuthPage } from "./OAuthPage";
 import { PlanDetailPage } from "./PlanDetailPage";
@@ -38,16 +51,7 @@ import { RunsPage } from "./RunsPage";
 import { parseWorkSearch, type WorkSearch } from "./tasks";
 import { WorkPage } from "./WorkPage";
 
-/**
- * Drop all loaded data except the session entry and mark the tab signed out.
- * Called once at the app cache boundary whenever any query or mutation gets 401.
- */
-export function clearSignedOutCache(client: QueryClient): void {
-  resetApprovalsCache();
-  client.setQueryData(["session"], null);
-  void client.cancelQueries({ predicate: (query) => query.queryKey[0] !== "session" });
-  client.removeQueries({ predicate: (query) => query.queryKey[0] !== "session" });
-}
+export { clearSignedOutCache } from "./authCache";
 
 export function createQueryClient(options?: { retry?: boolean }): QueryClient {
   let client: QueryClient;
@@ -76,12 +80,7 @@ export function createQueryClient(options?: { retry?: boolean }): QueryClient {
 export const queryClient = createQueryClient();
 
 /** Pages still served by the classic interface. */
-const CLASSIC = [
-  ["Memory", "/ui/memory"],
-  ["Knowledge", "/ui/kg"],
-  ["Computations", "/ui/computations"],
-  ["Activity", "/ui/activity"],
-] as const;
+const CLASSIC = [["Knowledge", "/ui/kg"]] as const;
 
 const LIVE_LABEL: Record<LiveState, string> = {
   connecting: "Connecting…",
@@ -179,6 +178,29 @@ function Shell() {
           <li>
             <Link to="/costs" className="nav-item" activeProps={{ className: "nav-item-active" }}>
               Costs
+            </Link>
+          </li>
+          <li>
+            <Link to="/memory" className="nav-item" activeProps={{ className: "nav-item-active" }}>
+              Memory
+            </Link>
+          </li>
+          <li>
+            <Link
+              to="/computations"
+              className="nav-item"
+              activeProps={{ className: "nav-item-active" }}
+            >
+              Computations
+            </Link>
+          </li>
+          <li>
+            <Link
+              to="/activity"
+              className="nav-item"
+              activeProps={{ className: "nav-item-active" }}
+            >
+              Activity
             </Link>
           </li>
           {CLASSIC.map(([label, href]) => (
@@ -421,6 +443,83 @@ export const costsRoute = createRoute({
   },
 });
 
+export const memoryRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/memory",
+  validateSearch: (raw: Record<string, unknown>): MemorySearch => validateMemorySearch(raw),
+  component: function Memory() {
+    const navigate = memoryRoute.useNavigate();
+    const search = parseMemorySearch(memoryRoute.useSearch() as Record<string, unknown>);
+    return (
+      <MemoryPage
+        search={search}
+        onSearch={(next) =>
+          void navigate({ search: parseMemorySearch(next as unknown as Record<string, unknown>) })
+        }
+      />
+    );
+  },
+});
+
+export const memoryNoteRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/memory/$id",
+  component: function MemoryNote() {
+    const { id } = memoryNoteRoute.useParams();
+    return <MemoryNotePage key={id} id={id} />;
+  },
+});
+
+export const computationsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/computations",
+  validateSearch: (raw: Record<string, unknown>): ComputationsSearch =>
+    validateComputationsSearch(raw),
+  component: function Computations() {
+    const navigate = computationsRoute.useNavigate();
+    const search = parseComputationsSearch(computationsRoute.useSearch() as Record<string, unknown>);
+    return (
+      <ComputationsPage
+        search={search}
+        onSearch={(next) =>
+          void navigate({
+            search: parseComputationsSearch(next as unknown as Record<string, unknown>),
+          })
+        }
+      />
+    );
+  },
+});
+
+export const computationDetailRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/computations/$id",
+  component: function ComputationDetail() {
+    const { id } = computationDetailRoute.useParams();
+    return <ComputationDetailPage key={id} id={id} />;
+  },
+});
+
+export const activityRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/activity",
+  validateSearch: (raw: Record<string, unknown>): ActivitySearch => validateActivitySearch(raw),
+  component: function Activity() {
+    const navigate = activityRoute.useNavigate();
+    const search = parseActivitySearch(activityRoute.useSearch() as Record<string, unknown>);
+    return (
+      <ActivityPage
+        search={search}
+        onSearch={(next) =>
+          void navigate({
+            search: parseActivitySearch(next as unknown as Record<string, unknown>),
+          })
+        }
+      />
+    );
+  },
+});
+
 export const routeTree = rootRoute.addChildren([
   indexRoute,
   approvalsRoute,
@@ -436,6 +535,11 @@ export const routeTree = rootRoute.addChildren([
   runDetailRoute,
   routinesRoute,
   costsRoute,
+  memoryRoute,
+  memoryNoteRoute,
+  computationsRoute,
+  computationDetailRoute,
+  activityRoute,
 ]);
 
 export function createAppRouter(history?: RouterHistory) {

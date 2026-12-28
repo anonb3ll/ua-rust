@@ -88,9 +88,13 @@ export function AttestationStrip({
   if (attestation.status === "verified" && attestation.headline_value) {
     return (
       <p className="my-2 flex flex-wrap items-center gap-2 rounded-md border border-line bg-surface px-3 py-2 text-sm">
-        <a href={`/ui/computations/${attestation.id}`} className="font-medium text-ok">
+        <Link
+          to="/computations/$id"
+          params={{ id: attestation.id }}
+          className="font-medium text-ok"
+        >
           Attested
-        </a>
+        </Link>
         <span>
           <code>approval_queue_pending</code>: <strong>{attestation.headline_value}</strong>
         </span>
@@ -110,9 +114,13 @@ export function AttestationStrip({
         role="status"
         className="my-2 flex flex-wrap items-center gap-2 rounded-md border border-warn/60 bg-surface px-3 py-2 text-sm"
       >
-        <a href={`/ui/computations/${attestation.id}`} className="font-medium text-warn">
+        <Link
+          to="/computations/$id"
+          params={{ id: attestation.id }}
+          className="font-medium text-warn"
+        >
           Stale definition
-        </a>
+        </Link>
         <span className="opacity-70">
           <code>approval_queue_pending</code>: <strong>{attestation.headline_value}</strong>
         </span>
@@ -137,9 +145,13 @@ export function AttestationStrip({
         role="status"
         className="my-2 flex flex-wrap items-center gap-2 rounded-md border border-warn/60 bg-surface px-3 py-2 text-sm"
       >
-        <a href={`/ui/computations/${attestation.id}`} className="font-medium text-warn">
+        <Link
+          to="/computations/$id"
+          params={{ id: attestation.id }}
+          className="font-medium text-warn"
+        >
           Unattested
-        </a>
+        </Link>
         <span className="text-muted">
           Latest <code>approval_queue_pending</code> computation is not yet attested
           {attestation.as_of ? (
@@ -170,9 +182,13 @@ export function AttestationStrip({
         role="alert"
         className="my-2 flex flex-wrap items-center gap-2 rounded-md border border-danger bg-surface px-3 py-2 text-sm text-danger"
       >
-        <a href={`/ui/computations/${attestation.id}`} className="font-medium text-danger">
+        <Link
+          to="/computations/$id"
+          params={{ id: attestation.id }}
+          className="font-medium text-danger"
+        >
           Attestation failed{attestation.mismatch_code ? ` (${attestation.mismatch_code})` : ""}
-        </a>
+        </Link>
         <span>
           Latest <code>approval_queue_pending</code> computation failed attestation
           {attestation.receipt_ulid ? (
@@ -198,7 +214,9 @@ export function AttestationStrip({
       role="status"
       className="my-2 flex flex-wrap items-center gap-2 rounded-md border border-line bg-surface px-3 py-2 text-sm text-muted"
     >
-      <a href={`/ui/computations/${attestation.id}`}>Attestation unavailable</a>
+      <Link to="/computations/$id" params={{ id: attestation.id }}>
+        Attestation unavailable
+      </Link>
       <span>
         Latest <code>approval_queue_pending</code> receipt value is unavailable
         {attestation.as_of ? (
