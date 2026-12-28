@@ -30,6 +30,8 @@
 mod common;
 #[path = "factory_scenario/interrupt.rs"]
 mod interrupt;
+#[path = "factory_scenario/principals.rs"]
+mod principals;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -2354,7 +2356,7 @@ async fn check_isolation(s: &Scenario, card: &mut Card) {
     card.not_built(
         4,
         "isolation.same-org-restricted-memory",
-        "memory notes carry no access restriction: every caller in the organization can read and retrieve every note",
+        "private notes exist, but this scenario does not yet check restricted recall across all discovery surfaces",
     );
     card.not_built(
         4,

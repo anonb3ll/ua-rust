@@ -412,6 +412,36 @@ mod tests {
         assert!(parse_document(ID, "app.example.com", confidential.as_bytes()).is_err());
         let no_redirects = format!(r#"{{"client_id":"{ID}"}}"#);
         assert!(parse_document(ID, "app.example.com", no_redirects.as_bytes()).is_err());
+        for bad_redirect in [
+            "anything:/cb",
+            "x:/cb",
+            "myapp://callback",
+            "http://evil.example.com/cb",
+            "https:/callback",
+            "https:callback",
+            "https:///callback",
+            r"https:\\callback",
+            "http:/127.0.0.1/cb",
+            "https://a.example.com/\tcb",
+            " https://a.example.com/cb",
+            "https://a.example.com/cb\n",
+            "https://a.example.com/cb\x1f",
+            r"https://a.example.com/cb\x",
+            "https://known.example@other.example/cb",
+            "https://user:pass@other.example/cb",
+            "https://@other.example/cb",
+        ] {
+            let doc = serde_json::json!({
+                "client_id": ID,
+                "client_name": "Editor",
+                "redirect_uris": [bad_redirect],
+            })
+            .to_string();
+            assert!(
+                parse_document(ID, "app.example.com", doc.as_bytes()).is_err(),
+                "expected CIMD redirect refusal for {bad_redirect:?}"
+            );
+        }
         let big = vec![b' '; MAX_DOCUMENT_BYTES + 1];
         assert!(parse_document(ID, "app.example.com", &big).is_err());
     }
@@ -660,7 +690,21 @@ mod tests {
             .unwrap()
             .to_string();
 
-        // 3. Drive `/oauth/authorize` with the CIMD URL client_id + PKCE S256.
+        // 3a. Unauthenticated request error for a CIMD client must NOT redirect (#3424).
+        let bad_q = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([
+                ("response_type", "token"),
+                ("client_id", CIMD_CLIENT_ID),
+                ("redirect_uri", CIMD_REDIRECT),
+                ("state", "unauth-cimd"),
+            ])
+            .finish();
+        let unauth_err =
+            send(Request::get(format!("/oauth/authorize?{bad_q}")).body(Body::empty()).unwrap()).await;
+        assert_eq!(unauth_err.status(), StatusCode::BAD_REQUEST);
+        assert!(unauth_err.headers().get(header::LOCATION).is_none());
+
+        // 3b. Drive `/oauth/authorize` with the CIMD URL client_id + PKCE S256.
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(VERIFIER.as_bytes()));
         let auth_q = url::form_urlencoded::Serializer::new(String::new())
             .extend_pairs([
@@ -683,6 +727,10 @@ mod tests {
         assert_eq!(page_resp.status(), StatusCode::OK);
         let html = body_text(page_resp).await;
         assert!(html.contains("CIMD 2026 Client (cimd-2026.example.com)"), "{html}");
+        assert!(html.contains(&format!("Client ID: <code>{CIMD_CLIENT_ID}</code>")), "{html}");
+        assert!(html.contains(&format!("Redirect URI: <code>{CIMD_REDIRECT}</code>")), "{html}");
+        assert!(html.contains("self-reported and unverified"), "{html}");
+        assert!(!html.contains("Loopback redirect warning:"), "{html}");
         let extract_hidden = |name: &str| -> String {
             let marker = format!("name=\"{name}\" value=\"");
             let start = html.find(&marker).unwrap() + marker.len();
