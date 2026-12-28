@@ -2,7 +2,8 @@
 //! slice 4): display only, never part of the binding.
 
 use serde_json::{Value, json};
-use ua_core::identity::{PrincipalKind, Transport};
+use ua_core::identity::Transport;
+use ua_core::names::PrincipalKind;
 use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, Profile, UaError};
 use ua_tools::{Hub, Registry, approvals, builtin_registry};
 
