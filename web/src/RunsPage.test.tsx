@@ -181,8 +181,13 @@ function openApp(initialPath: string) {
     path: "/work",
     component: () => <p data-testid="work-page">Work</p>,
   });
+  const delegationDetail = createRoute({
+    getParentRoute: () => root,
+    path: "/delegations/$id",
+    component: () => <p data-testid="delegation-page">Delegation</p>,
+  });
   const router = createRouter({
-    routeTree: root.addChildren([runs, runDetail, work]),
+    routeTree: root.addChildren([runs, runDetail, work, delegationDetail]),
     basepath: "/ui/app",
     history: createMemoryHistory({ initialEntries: [initialPath] }),
   });
@@ -330,7 +335,7 @@ it("renders RunDetailPage with summary, evidence count, cross-links, redacted al
   expect(screen.getByRole("link", { name: "← Runs" }).getAttribute("href")).toBe("/ui/app/runs");
   expect(screen.getByRole("link", { name: "Classic view" }).getAttribute("href")).toBe("/ui/runs/node-item-7");
   expect(screen.getByRole("link", { name: "#42" }).getAttribute("href")).toBe("/ui/app/work?task=42");
-  expect(screen.getByRole("link", { name: "#17" }).getAttribute("href")).toBe("/ui/delegations/17");
+  expect(screen.getByRole("link", { name: "#17" }).getAttribute("href")).toBe("/ui/app/delegations/17");
   expect(screen.getByRole("link", { name: "disp-parent-1" }).getAttribute("href")).toBe("/ui/app/runs/disp-parent-1");
 
   expect(calls[0]).toEqual({

@@ -146,7 +146,9 @@ function RunDetailBody({ run }: { run: NonNullable<ReturnType<typeof Object> & R
         {delegationId && (
           <p>
             Delegation:{" "}
-            <a href={`/ui/delegations/${encodeURIComponent(delegationId)}`}>#{delegationId}</a>
+            <Link to="/delegations/$id" params={{ id: delegationId }}>
+              #{delegationId}
+            </Link>
           </p>
         )}
         {dispatchRunId && (

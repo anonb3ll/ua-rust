@@ -1,9 +1,9 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { resetApprovalsCache } from "./approvals";
-import { createAppRouter } from "./router";
+import { createAppRouter, createQueryClient } from "./router";
 
 class FakeEventSource extends EventTarget {
   static CLOSED = 2;
@@ -23,6 +23,14 @@ class FakeEventSource extends EventTarget {
 }
 
 let sessionResp: () => [number, unknown];
+let runGetResp: (id: string) => [number, unknown];
+let approvalDetailResp: (id: string) => [number, unknown];
+let approvalActionResp: () => [number, unknown];
+let routinesResp: () => [number, unknown];
+let planListResp: () => [number, unknown];
+let delegateListResp: () => [number, unknown];
+let agentListResp: () => [number, unknown];
+let sessionListResp: () => [number, unknown];
 
 beforeEach(() => {
   resetApprovalsCache();
@@ -37,6 +45,14 @@ beforeEach(() => {
       csrf_token: "csrf-shell-tok",
     },
   ];
+  runGetResp = () => [404, { message: "unknown run" }];
+  approvalDetailResp = () => [404, { message: "unknown approval" }];
+  approvalActionResp = () => [200, { ok: true }];
+  routinesResp = () => [200, { routines: [] }];
+  planListResp = () => [200, { plans: [] }];
+  delegateListResp = () => [200, { delegations: [] }];
+  agentListResp = () => [200, { agents: [] }];
+  sessionListResp = () => [200, { sessions: [] }];
   vi.stubGlobal("EventSource", FakeEventSource);
   vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
     if (url === "/api/session") {
@@ -54,6 +70,15 @@ beforeEach(() => {
         gated_tools: [],
       });
     }
+    if (url.startsWith("/api/approvals/")) {
+      const id = url.replace("/api/approvals/", "");
+      const [status, body] = approvalDetailResp(id);
+      return Response.json(body, { status });
+    }
+    if (url === "/api/action/approval") {
+      const [status, body] = approvalActionResp();
+      return Response.json(body, { status });
+    }
     if (url.startsWith("/api/tools/")) {
       const tool = url.replace("/api/tools/", "");
       const args = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
@@ -63,8 +88,41 @@ beforeEach(() => {
       }
       if (tool === "computation_list") return Response.json({ computations: [] });
       if (tool === "run_list") return Response.json({ runs: [], count: 0, truncated: false, next_cursor: null });
-      if (tool === "run_get") return Response.json({ message: "unknown run" }, { status: 404 });
-      if (tool === "routine_list") return Response.json({ routines: [] });
+      if (tool === "run_get") {
+        const [status, body] = runGetResp(String(args.run_id ?? ""));
+        return Response.json(body, { status });
+      }
+      if (tool === "routine_list") {
+        const [status, body] = routinesResp();
+        return Response.json(body, { status });
+      }
+      if (tool === "plan_list") {
+        const [status, body] = planListResp();
+        return Response.json(body, { status });
+      }
+      if (tool === "delegate_list") {
+        const [status, body] = delegateListResp();
+        return Response.json(body, { status });
+      }
+      if (tool === "agent_list") {
+        const [status, body] = agentListResp();
+        return Response.json(body, { status });
+      }
+      if (tool === "session_list") {
+        const [status, body] = sessionListResp();
+        return Response.json(body, { status });
+      }
+      if (tool === "message_list") return Response.json({ messages: [], unread: 0 });
+      if (tool === "cost_rollup") {
+        return Response.json({
+          org_id: "default",
+          scope: "org",
+          since: "2026-06-01T00:00:00Z",
+          until: "2026-07-01T00:00:00Z",
+          totals: { priced_microusd: 0, runs: 0, unknown_cost_runs: 0, incomplete_runs: 0 },
+          groups: [],
+        });
+      }
     }
     return Response.json({});
   });
@@ -76,7 +134,7 @@ afterEach(() => {
 });
 
 function renderShell(initialPath: string) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const client = createQueryClient({ retry: false });
   const router = createAppRouter(createMemoryHistory({ initialEntries: [initialPath] }));
   render(
     <QueryClientProvider client={client}>
@@ -86,16 +144,21 @@ function renderShell(initialPath: string) {
   return { client, router };
 }
 
-it("keeps nav parity by including Runs, Routines and Computations in the React navigation", async () => {
+it("keeps nav parity with React links for Plans, Agents, Messages, Runs, Routines, and Costs", async () => {
   renderShell("/ui/app/sign-ins");
   const nav = await screen.findByRole("navigation", { name: "Main" });
-  const computations = within(nav).getByRole("link", { name: "Computations" });
-  expect(computations.getAttribute("href")).toBe("/ui/computations");
   expect(within(nav).getByRole("link", { name: "Approvals" }).getAttribute("href")).toBe("/ui/app/approvals");
   expect(within(nav).getByRole("link", { name: "Work" }).getAttribute("href")).toBe("/ui/app/work");
   expect(within(nav).getByRole("link", { name: "OAuth sign-ins" }).getAttribute("href")).toBe("/ui/app/sign-ins");
+  expect(within(nav).getByRole("link", { name: "Plans" }).getAttribute("href")).toBe("/ui/app/plans");
+  expect(within(nav).getByRole("link", { name: "Agents" }).getAttribute("href")).toBe("/ui/app/agents");
+  expect(within(nav).getByRole("link", { name: "Messages" }).getAttribute("href")).toBe("/ui/app/messages");
   expect(within(nav).getByRole("link", { name: "Runs" }).getAttribute("href")).toBe("/ui/app/runs");
   expect(within(nav).getByRole("link", { name: "Routines" }).getAttribute("href")).toBe("/ui/app/routines");
+  expect(within(nav).getByRole("link", { name: "Costs" }).getAttribute("href")).toBe("/ui/app/costs");
+  expect(within(nav).getByRole("link", { name: "Memory" }).getAttribute("href")).toBe("/ui/memory");
+  expect(within(nav).getByRole("link", { name: "Knowledge" }).getAttribute("href")).toBe("/ui/kg");
+  expect(within(nav).getByRole("link", { name: "Computations" }).getAttribute("href")).toBe("/ui/computations");
   expect(within(nav).getByRole("link", { name: "Activity" }).getAttribute("href")).toBe("/ui/activity");
 });
 
@@ -209,6 +272,33 @@ it("subscribes to agent.task. SSE only on /work and not on /sign-ins or /approva
   renderShell("/ui/app/routines");
   await screen.findByRole("heading", { name: "Routines" });
   expect(FakeEventSource.instances).toHaveLength(0);
+
+  // /plans, /agents, /messages, and /costs open no SSE stream and normalize unknown enums.
+  cleanup();
+  FakeEventSource.instances = [];
+  const plansApp = renderShell("/ui/app/plans?status=bogus&delegations=nope");
+  await screen.findByRole("heading", { name: "Plans and delegations" });
+  expect(FakeEventSource.instances).toHaveLength(0);
+  expect(plansApp.router.state.matches.at(-1)?.search).toEqual({ status: "active", delegations: "all" });
+
+  cleanup();
+  FakeEventSource.instances = [];
+  renderShell("/ui/app/agents");
+  await screen.findByRole("heading", { name: "Agents and sessions" });
+  expect(FakeEventSource.instances).toHaveLength(0);
+
+  cleanup();
+  FakeEventSource.instances = [];
+  renderShell("/ui/app/messages?unread=1");
+  await screen.findByRole("heading", { name: "Messages" });
+  expect(FakeEventSource.instances).toHaveLength(0);
+
+  cleanup();
+  FakeEventSource.instances = [];
+  const costsApp = renderShell("/ui/app/costs?group_by=invalid");
+  await screen.findByRole("heading", { name: "Costs" });
+  expect(FakeEventSource.instances).toHaveLength(0);
+  expect(costsApp.router.state.matches.at(-1)?.search).toEqual({ group_by: "org" });
 });
 
 it("validates Work search params for example=welcome and created=1 while dropping invalid values", async () => {
@@ -225,4 +315,234 @@ it("validates Work search params for example=welcome and created=1 while droppin
   expect(badSearch.example).toBeUndefined();
   expect(badSearch.created).toBeUndefined();
   expect(screen.queryByRole("heading", { name: "Try a draft and review" })).toBeNull();
+});
+
+it("clears a loaded run and all non-session cache when refresh gets 401 (#3387)", async () => {
+  runGetResp = (id) => [
+    200,
+    {
+      run: {
+        run_id: id,
+        kind: "dispatch",
+        agent: "builder-1",
+        status: "running",
+        started_at: "2026-12-27T10:00:00Z",
+        summary: "sensitive-run-detail-payload",
+        links: { evidence: [] },
+      },
+    },
+  ];
+  const { client } = renderShell("/ui/app/runs/run-secret-42");
+  expect(await screen.findByText("sensitive-run-detail-payload")).toBeTruthy();
+
+  // Another tab signed out: the next /api/session or tool call answers 401.
+  sessionResp = () => [401, { message: "sign in required" }];
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+
+  const main = screen.getByRole("main");
+  expect(await within(main).findByRole("heading", { name: "Signed out" })).toBeTruthy();
+  expect(within(main).getByRole("link", { name: "Sign in" }).getAttribute("href")).toContain("/login?next=");
+  expect(screen.queryByText("sensitive-run-detail-payload")).toBeNull();
+  expect(client.getQueryCache().getAll().map((q) => q.queryKey)).toEqual([["session"]]);
+});
+
+it("clears a loaded approval when refresh or a mutation gets 401 (#3387)", async () => {
+  approvalDetailResp = () => [
+    200,
+    {
+      id: 77,
+      tool: "task_delete",
+      status: "pending",
+      requested_by: "builder-1",
+      created_at: "2026-12-27T10:00:00Z",
+      payload: { task_id: 999, note: "sensitive-approval-payload" },
+      approver: { may_approve: "yes", reason: "eligible" },
+    },
+  ];
+  const { client } = renderShell("/ui/app/approvals/77");
+  expect(await screen.findByText(/sensitive-approval-payload/)).toBeTruthy();
+
+  // Signed out in another tab: query refetch hits 401 on /api/approvals/77.
+  approvalDetailResp = () => [401, { message: "sign in required" }];
+  sessionResp = () => [401, { message: "sign in required" }];
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: ["approvals"] });
+  });
+
+  const main = screen.getByRole("main");
+  expect(await within(main).findByRole("heading", { name: "Signed out" })).toBeTruthy();
+  expect(screen.queryByText(/sensitive-approval-payload/)).toBeNull();
+  expect(client.getQueryCache().getAll().map((q) => q.queryKey)).toEqual([["session"]]);
+
+  // Also verify a 401 on a mutation clears cached data and shows Signed out.
+  cleanup();
+  sessionResp = () => [
+    200,
+    { identity: "operator", kind: "human", verified: true, auth: "cookie", csrf_token: "csrf-shell-tok" },
+  ];
+  approvalDetailResp = () => [
+    200,
+    {
+      id: 77,
+      tool: "task_delete",
+      status: "pending",
+      requested_by: "builder-1",
+      created_at: "2026-12-27T10:00:00Z",
+      payload: { task_id: 999, note: "sensitive-mutation-payload" },
+      approver: { may_approve: "yes", reason: "eligible" },
+    },
+  ];
+  const mutApp = renderShell("/ui/app/approvals/77");
+  expect(await screen.findByText(/sensitive-mutation-payload/)).toBeTruthy();
+
+  approvalActionResp = () => [401, { message: "sign in required" }];
+  fireEvent.click(screen.getByRole("button", { name: "Deny" }));
+
+  const mutMain = screen.getByRole("main");
+  expect(await within(mutMain).findByRole("heading", { name: "Signed out" })).toBeTruthy();
+  expect(screen.queryByText(/sensitive-mutation-payload/)).toBeNull();
+  expect(mutApp.client.getQueryCache().getAll().map((q) => q.queryKey)).toEqual([["session"]]);
+});
+
+it("leaves other pages cached when a page gets 403 or 404 (#3387)", async () => {
+  runGetResp = (id) => [
+    200,
+    {
+      run: {
+        run_id: id,
+        kind: "dispatch",
+        agent: "builder-1",
+        status: "running",
+        started_at: "2026-12-27T10:00:00Z",
+        summary: "kept-run-data",
+        links: { evidence: [] },
+      },
+    },
+  ];
+  routinesResp = () => [403, { message: "profile reviewer cannot call routine_list" }];
+
+  const { client } = renderShell("/ui/app/runs/run-keep-1");
+  expect(await screen.findByText("kept-run-data")).toBeTruthy();
+
+  // Navigate to Routines which fails with 403.
+  const nav = screen.getByRole("navigation", { name: "Main" });
+  fireEvent.click(within(nav).getByRole("link", { name: "Routines" }));
+  expect(await screen.findByRole("alert")).toBeTruthy();
+  expect(screen.queryByRole("heading", { name: "Signed out" })).toBeNull();
+
+  // Cached run detail from the other page must still be present in QueryClient.
+  const runCached = client.getQueryData(["runs", "detail", "run-keep-1"]);
+  expect(runCached).toBeTruthy();
+});
+
+it("refetches session on window focus and clears loaded data when signed out (#3387)", async () => {
+  runGetResp = (id) => [
+    200,
+    {
+      run: {
+        run_id: id,
+        kind: "dispatch",
+        agent: "builder-1",
+        status: "running",
+        started_at: "2026-12-27T10:00:00Z",
+        summary: "focus-cleared-run",
+        links: { evidence: [] },
+      },
+    },
+  ];
+  const { client } = renderShell("/ui/app/runs/run-focus-1");
+  expect(await screen.findByText("focus-cleared-run")).toBeTruthy();
+
+  // Sign out in another tab, then switch focus back to this tab.
+  sessionResp = () => [401, { message: "sign in required" }];
+  act(() => {
+    window.dispatchEvent(new Event("focus"));
+  });
+
+  const main = screen.getByRole("main");
+  expect(await within(main).findByRole("heading", { name: "Signed out" })).toBeTruthy();
+  expect(screen.queryByText("focus-cleared-run")).toBeNull();
+  expect(client.getQueryCache().getAll().map((q) => q.queryKey)).toEqual([["session"]]);
+});
+
+it("clears cached pages on 401 in Plans while keeping 403 as a panel error (#3387)", async () => {
+  runGetResp = (id) => [
+    200,
+    {
+      run: {
+        run_id: id,
+        kind: "dispatch",
+        agent: "builder-1",
+        status: "running",
+        started_at: "2026-12-27T10:00:00Z",
+        summary: "cached-run-for-plans",
+        links: { evidence: [] },
+      },
+    },
+  ];
+  planListResp = () => [
+    200,
+    { plans: [{ id: "plan-1", title: "Sensitive Plan Title", status: "active", scope: "hub", author: "lead" }] },
+  ];
+  delegateListResp = () => [403, { message: "profile reviewer cannot call delegate_list" }];
+
+  const { client } = renderShell("/ui/app/runs/run-for-plans");
+  expect(await screen.findByText("cached-run-for-plans")).toBeTruthy();
+
+  const nav = screen.getByRole("navigation", { name: "Main" });
+  fireEvent.click(within(nav).getByRole("link", { name: "Plans" }));
+  expect(await screen.findByText("Sensitive Plan Title")).toBeTruthy();
+  expect(await screen.findByRole("alert")).toBeTruthy();
+  expect(screen.queryByRole("heading", { name: "Signed out" })).toBeNull();
+  expect(client.getQueryData(["runs", "detail", "run-for-plans"])).toBeTruthy();
+
+  // Now delegate_list answers 401 on refresh: Plans must sign out and drop all cached pages.
+  delegateListResp = () => [401, { message: "sign in required" }];
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+
+  const main = screen.getByRole("main");
+  expect(await within(main).findByRole("heading", { name: "Signed out" })).toBeTruthy();
+  expect(screen.queryByText("Sensitive Plan Title")).toBeNull();
+  expect(client.getQueryCache().getAll().map((q) => q.queryKey)).toEqual([["session"]]);
+});
+
+it("clears cached pages on 401 in Agents while keeping 403 as a panel error (#3387)", async () => {
+  runGetResp = (id) => [
+    200,
+    {
+      run: {
+        run_id: id,
+        kind: "dispatch",
+        agent: "builder-1",
+        status: "running",
+        started_at: "2026-12-27T10:00:00Z",
+        summary: "cached-run-for-agents",
+        links: { evidence: [] },
+      },
+    },
+  ];
+  agentListResp = () => [
+    200,
+    { agents: [{ label: "sensitive-agent-1", status: "online", kind: "agent", host: "box-1" }] },
+  ];
+  sessionListResp = () => [403, { message: "profile denied session_list" }];
+
+  const { client } = renderShell("/ui/app/runs/run-for-agents");
+  expect(await screen.findByText("cached-run-for-agents")).toBeTruthy();
+
+  const nav = screen.getByRole("navigation", { name: "Main" });
+  fireEvent.click(within(nav).getByRole("link", { name: "Agents" }));
+  expect(await screen.findByText("sensitive-agent-1")).toBeTruthy();
+  expect(await screen.findByRole("alert")).toBeTruthy();
+  expect(screen.queryByRole("heading", { name: "Signed out" })).toBeNull();
+  expect(client.getQueryData(["runs", "detail", "run-for-agents"])).toBeTruthy();
+
+  // Now session_list answers 401 on refresh: Agents must sign out and drop all cached pages.
+  sessionListResp = () => [401, { message: "sign in required" }];
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+
+  const main = screen.getByRole("main");
+  expect(await within(main).findByRole("heading", { name: "Signed out" })).toBeTruthy();
+  expect(screen.queryByText("sensitive-agent-1")).toBeNull();
+  expect(client.getQueryCache().getAll().map((q) => q.queryKey)).toEqual([["session"]]);
 });

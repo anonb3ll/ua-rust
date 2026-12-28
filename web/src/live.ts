@@ -1,7 +1,7 @@
 /** Live updates: ledger events tell the page which reads are out of date. */
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { approvalKeys } from "./approvals";
+import { approvalKeys, resetApprovalsCache } from "./approvals";
 import { taskKeys } from "./tasks";
 
 export type LiveState = "connecting" | "live" | "offline" | "signed-out";
@@ -57,7 +57,9 @@ function connectStream(
     clearTimeout(timer);
     timer = undefined;
     source.close();
+    resetApprovalsCache();
     client.setQueryData(["session"], null);
+    client.removeQueries({ predicate: (query) => query.queryKey[0] !== "session" });
     onState("signed-out");
   });
   return () => {

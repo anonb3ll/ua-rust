@@ -1,4 +1,4 @@
-import { QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
+import { MutationCache, QueryCache, QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   createRootRoute,
   createRoute,
@@ -9,11 +9,28 @@ import {
   type RouterHistory,
   useRouterState,
 } from "@tanstack/react-router";
+import { useEffect } from "react";
+import { AgentsPage } from "./AgentsPage";
 import { ApiError, fetchSession, type Session } from "./api";
+import { resetApprovalsCache } from "./approvals";
 import { ApprovalDetailPage } from "./ApprovalDetailPage";
 import { ApprovalsPage } from "./ApprovalsPage";
+import {
+  type MessagesSearch,
+  type PlansSearch,
+  parseMessagesSearch,
+  parsePlansSearch,
+  validateMessagesSearch,
+  validatePlansSearch,
+} from "./coord";
+import { type CostsSearch, parseCostsSearch, validateCostsSearch } from "./costs";
+import { CostsPage } from "./CostsPage";
+import { DelegationDetailPage } from "./DelegationDetailPage";
 import { type LiveState, useLive } from "./live";
+import { MessagesPage } from "./MessagesPage";
 import { OAuthPage } from "./OAuthPage";
+import { PlanDetailPage } from "./PlanDetailPage";
+import { PlansPage } from "./PlansPage";
 import { RoutinesPage } from "./RoutinesPage";
 import { RunDetailPage } from "./RunDetailPage";
 import { parseRunsSearch, type RunsSearch, validateRunsSearch } from "./runs";
@@ -21,25 +38,45 @@ import { RunsPage } from "./RunsPage";
 import { parseWorkSearch, type WorkSearch } from "./tasks";
 import { WorkPage } from "./WorkPage";
 
-export const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      staleTime: 30_000,
-      // A refusal does not change on retry; a dropped connection might.
-      retry: (count, error) => !(error instanceof ApiError && error.status < 500) && count < 2,
+/**
+ * Drop all loaded data except the session entry and mark the tab signed out.
+ * Called once at the app cache boundary whenever any query or mutation gets 401.
+ */
+export function clearSignedOutCache(client: QueryClient): void {
+  resetApprovalsCache();
+  client.setQueryData(["session"], null);
+  void client.cancelQueries({ predicate: (query) => query.queryKey[0] !== "session" });
+  client.removeQueries({ predicate: (query) => query.queryKey[0] !== "session" });
+}
+
+export function createQueryClient(options?: { retry?: boolean }): QueryClient {
+  let client: QueryClient;
+  const onAuthError = (error: unknown) => {
+    if (error instanceof ApiError && error.status === 401) {
+      clearSignedOutCache(client);
+    }
+  };
+  client = new QueryClient({
+    queryCache: new QueryCache({ onError: onAuthError }),
+    mutationCache: new MutationCache({ onError: onAuthError }),
+    defaultOptions: {
+      queries: {
+        staleTime: 30_000,
+        // A refusal does not change on retry; a dropped connection might.
+        retry:
+          options?.retry === false
+            ? false
+            : (count, error) => !(error instanceof ApiError && error.status < 500) && count < 2,
+      },
     },
-  },
-});
+  });
+  return client;
+}
+
+export const queryClient = createQueryClient();
 
 /** Pages still served by the classic interface. */
-const CLASSIC_TOP = [
-  ["Plans", "/ui/plans"],
-  ["Agents", "/ui/agents"],
-  ["Messages", "/ui/messages"],
-] as const;
-
-const CLASSIC_BOTTOM = [
-  ["Costs", "/ui/costs"],
+const CLASSIC = [
   ["Memory", "/ui/memory"],
   ["Knowledge", "/ui/kg"],
   ["Computations", "/ui/computations"],
@@ -56,20 +93,41 @@ const LIVE_LABEL: Record<LiveState, string> = {
 function Shell() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const onWork = pathname === "/work" || pathname.startsWith("/work/");
-  const live = useLive(useQueryClient(), onWork);
+  const client = useQueryClient();
+  const live = useLive(client, onWork);
   const session = useQuery<Session | null>({
     queryKey: ["session"],
     queryFn: ({ signal }) => fetchSession(signal),
+    refetchOnWindowFocus: "always",
   });
   const next = encodeURIComponent(window.location.pathname + window.location.search);
-  const sessionSignedOut =
+  const sessionUnauthorized =
     session.data === null ||
     (session.error instanceof ApiError && session.error.status === 401) ||
-    session.data?.auth === "none" ||
-    session.data?.verified === false;
-  const signedOut = (onWork && live === "signed-out") || sessionSignedOut;
+    (onWork && live === "signed-out");
+  const sessionSignedOut =
+    sessionUnauthorized || session.data?.auth === "none" || session.data?.verified === false;
+  const signedOut = sessionSignedOut;
   const canSignOut =
     !signedOut && session.data?.auth === "cookie" && Boolean(session.data.csrf_token);
+
+  // Drop any remaining non-session entries once the signed-out state unmounts <Outlet />.
+  useEffect(() => {
+    if (!sessionUnauthorized) return;
+    resetApprovalsCache();
+    void client.cancelQueries({ predicate: (query) => query.queryKey[0] !== "session" });
+    client.removeQueries({ predicate: (query) => query.queryKey[0] !== "session" });
+  }, [client, sessionUnauthorized]);
+
+  // Refetch session on window focus as well as visibilitychange so side-by-side windows
+  // also drop loaded data promptly after sign-out in another window.
+  useEffect(() => {
+    const onFocus = () => {
+      void client.invalidateQueries({ queryKey: ["session"] });
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [client]);
   return (
     <div className="min-h-dvh md:grid md:grid-cols-[13rem_minmax(0,1fr)]">
       <a href="#main" className="sr-only focus:not-sr-only focus:absolute focus:z-20 focus:bg-raised focus:p-3">
@@ -93,13 +151,21 @@ function Shell() {
               OAuth sign-ins
             </Link>
           </li>
-          {CLASSIC_TOP.map(([label, href]) => (
-            <li key={href}>
-              <a href={href} className="nav-item">
-                {label}
-              </a>
-            </li>
-          ))}
+          <li>
+            <Link to="/plans" className="nav-item" activeProps={{ className: "nav-item-active" }}>
+              Plans
+            </Link>
+          </li>
+          <li>
+            <Link to="/agents" className="nav-item" activeProps={{ className: "nav-item-active" }}>
+              Agents
+            </Link>
+          </li>
+          <li>
+            <Link to="/messages" className="nav-item" activeProps={{ className: "nav-item-active" }}>
+              Messages
+            </Link>
+          </li>
           <li>
             <Link to="/runs" className="nav-item" activeProps={{ className: "nav-item-active" }}>
               Runs
@@ -110,7 +176,12 @@ function Shell() {
               Routines
             </Link>
           </li>
-          {CLASSIC_BOTTOM.map(([label, href]) => (
+          <li>
+            <Link to="/costs" className="nav-item" activeProps={{ className: "nav-item-active" }}>
+              Costs
+            </Link>
+          </li>
+          {CLASSIC.map(([label, href]) => (
             <li key={href}>
               <a href={href} className="nav-item">
                 {label}
@@ -151,7 +222,19 @@ function Shell() {
           )}
         </header>
         <main id="main" tabIndex={-1} className="p-5 outline-none">
-          <Outlet />
+          {sessionUnauthorized ? (
+            <section role="alert" className="panel max-w-lg">
+              <h1 className="m-0 text-lg font-semibold">Signed out</h1>
+              <p className="mt-2 text-sm text-muted">
+                Your session ended. Loaded data has been cleared from this tab.
+              </p>
+              <p className="mt-3 text-sm">
+                <a href={`/login?next=${next}`}>Sign in</a>
+              </p>
+            </section>
+          ) : (
+            <Outlet />
+          )}
         </main>
       </div>
     </div>
@@ -260,15 +343,99 @@ export const routinesRoute = createRoute({
   component: RoutinesPage,
 });
 
+export const plansRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/plans",
+  validateSearch: (raw: Record<string, unknown>): PlansSearch => validatePlansSearch(raw),
+  component: function Plans() {
+    const navigate = plansRoute.useNavigate();
+    const search = parsePlansSearch(plansRoute.useSearch() as Record<string, unknown>);
+    return (
+      <PlansPage
+        search={search}
+        onSearch={(next) =>
+          void navigate({ search: parsePlansSearch(next as unknown as Record<string, unknown>) })
+        }
+      />
+    );
+  },
+});
+
+export const planDetailRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/plans/$id",
+  component: function PlanDetail() {
+    const { id } = planDetailRoute.useParams();
+    return <PlanDetailPage key={id} id={id} />;
+  },
+});
+
+export const delegationDetailRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/delegations/$id",
+  component: function DelegationDetail() {
+    const { id } = delegationDetailRoute.useParams();
+    return <DelegationDetailPage key={id} id={id} />;
+  },
+});
+
+export const agentsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/agents",
+  component: AgentsPage,
+});
+
+export const messagesRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/messages",
+  validateSearch: (raw: Record<string, unknown>): MessagesSearch => validateMessagesSearch(raw),
+  component: function Messages() {
+    const navigate = messagesRoute.useNavigate();
+    const search = parseMessagesSearch(messagesRoute.useSearch() as Record<string, unknown>);
+    return (
+      <MessagesPage
+        search={search}
+        onSearch={(next) =>
+          void navigate({ search: parseMessagesSearch(next as unknown as Record<string, unknown>) })
+        }
+      />
+    );
+  },
+});
+
+export const costsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/costs",
+  validateSearch: (raw: Record<string, unknown>): CostsSearch => validateCostsSearch(raw),
+  component: function Costs() {
+    const navigate = costsRoute.useNavigate();
+    const search = parseCostsSearch(costsRoute.useSearch() as Record<string, unknown>);
+    return (
+      <CostsPage
+        search={search}
+        onSearch={(next) =>
+          void navigate({ search: parseCostsSearch(next as unknown as Record<string, unknown>) })
+        }
+      />
+    );
+  },
+});
+
 export const routeTree = rootRoute.addChildren([
   indexRoute,
   approvalsRoute,
   approvalDetailRoute,
   workRoute,
   oauthRoute,
+  plansRoute,
+  planDetailRoute,
+  delegationDetailRoute,
+  agentsRoute,
+  messagesRoute,
   runsRoute,
   runDetailRoute,
   routinesRoute,
+  costsRoute,
 ]);
 
 export function createAppRouter(history?: RouterHistory) {
