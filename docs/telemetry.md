@@ -66,8 +66,8 @@ Semantic Conventions over OTLP/HTTP-protobuf.
   │     └── HTTP server span (SpanKind::Server, custom INFO TraceLayer in ua-server)
   │           └── execute_tool {gen_ai.tool.name} (SpanKind::Internal, ua-tools)
   │                 └── Downstream handler work (store queries, approvals, guarded egress)
-  └── Streamable HTTP MCP (/mcp): W3C traceparent / tracestate on RequestContext Parts
-        └── MCP request span (SpanKind::Server, UaMcp::invoke in ua-server, S2)
+  └── Streamable HTTP MCP (/mcp): SEP-414 params._meta traceparent/tracestate, else HTTP headers
+        └── {mcp.method.name}[ {target}] (SpanKind::Server, UaMcp handlers in ua-server)
               └── execute_tool {gen_ai.tool.name} (SpanKind::Internal, ua-tools)
                     └── Downstream handler work (store queries, approvals, guarded egress)
 ```
@@ -108,20 +108,19 @@ Semantic Conventions over OTLP/HTTP-protobuf.
      `crates/ua-tools/src/registry.rs`) preserves parent-child linkage for
      stdio and in-process callers and prevents `calls.spawn` from detaching
      from any span opened inside `invoke`.
-   - **S2 (Streamable HTTP W3C trace extraction):** `UaMcp::invoke` must
-     extract W3C `traceparent` and `tracestate` directly from the per-request
-     `axum::http::request::Parts` headers that `rmcp` places in
-     `RequestContext.extensions` (the same `Parts` already read at
-     `crates/ua-server/src/mcp.rs:164` for `AuthIdentity` and `session_key`).
-     Do **not** rely on the ambient span for `/mcp`. When `otel` and runtime
-     export are enabled, `UaMcp::invoke` opens an `INFO`-level MCP request span
-     around `invoke`, attaches the extracted remote parent context to that span
-     (via `TraceContextPropagator` and `OpenTelemetrySpanExt::set_parent`), and
-     instruments `self.state.calls.spawn(call)` with that span so
-     `execute_tool` inherits the upstream agent's trace ID. S2 includes a
-     regression test posting `/mcp` `tools/call` with a `traceparent` header
-     under `TraceLayer` and asserting that the `execute_tool` span shares that
-     upstream trace ID rather than starting a new root trace.
+   - **S2 + MCP `2026-07-28` SEP-414 W3C trace extraction (`attach_mcp_parent`):**
+     Every `UaMcp` handler (`discover`, `list_tools`, `call_tool`,
+     `list_resources`, `list_resource_templates`, `read_resource`,
+     `list_prompts`, `get_prompt`) opens an `INFO`-level `SpanKind::Server`
+     span on `target = "ua_server"` and runs its body (including
+     `self.state.calls.spawn(call.instrument(Span::current()))` in
+     `UaMcp::invoke`) inside that span so `execute_tool` inherits it directly.
+     For authenticated HTTP callers only (`!anonymous_kind(id.kind)`, `#3041`),
+     `attach_mcp_parent` checks JSON-RPC `params._meta.traceparent` (and
+     optional `params._meta.tracestate`, SEP-414) first and falls back to the
+     per-request HTTP `Parts` headers (`HeaderExtractor`) when `_meta` lacks a
+     valid `traceparent`. Anonymous and refused callers never continue a
+     caller-supplied trace.
 3. **Tool span (`SpanKind::Internal`).** Emitted inside
    `Registry::call_scoped` and `Registry::run_read` in
    `crates/ua-tools/src/registry.rs`. Its OpenTelemetry span name follows the
@@ -166,9 +165,34 @@ Semantic Conventions over OTLP/HTTP-protobuf.
 | `ua.approval.outcome` | `string` | `"pass"`, `"pending"`, or `"denied"` (from `GateOutcome` or handler-raised `UaError::ApprovalRequired`). Omitted when `ua.approval.gated == false`. |
 | `ua.approval.id` | `int` | Approval row id when an approval gate passed, parked (`pending`), or denied the call. Omitted when no approval row was involved. |
 
+### MCP server span attributes (`1.37.0`)
+
+`crates/ua-server/src/telemetry.rs` pins the OpenTelemetry Semantic Conventions
+revision via `OTEL_MCP_SEMCONV_VERSION = "1.37.0"` and attaches
+`OTEL_SEMCONV_SCHEMA_URL = "https://opentelemetry.io/schemas/1.37.0"` to the
+exported `Resource`. Each instrumented `UaMcp` handler emits:
+
+| Attribute | Type | Source / redaction rule |
+|---|---|---|
+| `otel.name` | `string` | `"{mcp.method.name} {target}"` when a low-cardinality target exists (`tools/call <registered_tool>`, `prompts/get <validated_prompt>`, `resources/read <template_uri>`), else `"{mcp.method.name}"`. |
+| `otel.kind` | `string` | Constant `"server"`. |
+| `mcp.method.name` | `string` | Exact JSON-RPC method (`server/discover`, `tools/list`, `tools/call`, `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`, `prompts/get`). |
+| `mcp.protocol.version` | `string` | Effective negotiated version (`"2025-06-18"`, `"2025-11-25"`, `"2026-07-28"`, ...). |
+| `ua.mcp.mode` | `string` | `"sessionful"` (legacy `< 2026-07-28`) or `"sessionless"` (`>= 2026-07-28`). |
+| `jsonrpc.request.id` | `string` | Stringified JSON-RPC `id`, stripped of control/non-ASCII characters and capped at 64 chars. |
+| `mcp.session.id` | `string` | Non-reversible 16-hex SHA-256 correlation digest when a session or verified context handle is active; omitted otherwise. Never raw `Mcp-Session-Id` or `X-UA-Context-Handle`. |
+| `gen_ai.operation.name` | `string` | `"execute_tool"` on `tools/call`; omitted on other MCP methods. |
+| `gen_ai.tool.name` | `string` | Registered tool name on `tools/call`, or `"<unknown>"` when unregistered. |
+| `gen_ai.prompt.name` | `string` | Validated `skill:<name>@<version>` on `prompts/get`, or `"<invalid>"` on parse/character failure. |
+| `mcp.resource.uri` | `string` | Static route or template URI only on `resources/read` (e.g. `"ua://memory/search/{query}"`, `"ua://vault/notes/{path}"`), or `"<unknown>"`. Never raw query strings, memory IDs, or vault paths. |
+| `ua.mcp.mrtr_round` | `int` | Optional MRTR approval round number when `input_required` or `requestState` is active. |
+| `error.type` | `string` | Bounded `UaError::code()` or static JSON-RPC error code name (never raw error text). |
+
 ### Resource attributes
 
-The OpenTelemetry `Resource` attached to exported telemetry contains only:
+The OpenTelemetry `Resource` attached to exported telemetry records schema URL
+`https://opentelemetry.io/schemas/1.37.0` (`OTEL_SEMCONV_SCHEMA_URL`) and
+contains only:
 
 | Resource attribute | Value |
 |---|---|
@@ -219,8 +243,9 @@ tests in S1 and S2:
      `otel.status_message`, or events; only `err.code()` and
      `err.reason_code()` are exported.
    - Never attach URL query strings, HTTP `Authorization`, `Cookie`,
-     `X-API-Key`, or other credential headers, or raw `caller.session_key`
-     values.
+     `X-API-Key`, or other credential headers, raw `caller.session_key`, raw
+     `Mcp-Session-Id`, raw `X-UA-Context-Handle`, raw MRTR `requestState`, or
+     raw `resources/read` query/path parameters.
    - HTTP server spans record only the HTTP method and matched route template
      without query strings (preventing leaks such as `/login/link?token=...`).
 3. **Explicit target allowlist for OTel export.**

@@ -477,3 +477,34 @@ Security and lifecycle guarantees:
   writes). After a hub restart, any pre-restart `requestState` fails closed
   with `-32602`, while direct non-MRTR retries without `requestState` continue
   to succeed through `approvals::gate` once a human approves the row.
+
+### OpenTelemetry MCP spans
+
+When compiled with `--features otel` and enabled via `[telemetry].enabled = true`
+([telemetry.md](telemetry.md)), the hub emits `SpanKind::Server` spans on
+`target = "ua_server"` for `server/discover`, `tools/list`, `tools/call`,
+`resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`,
+and `prompts/get` using the pinned OpenTelemetry GenAI MCP semantic conventions
+(`1.37.0`, resource schema URL `https://opentelemetry.io/schemas/1.37.0`):
+
+- **Trace context propagation (SEP-414 + `#3041`).** For authenticated callers
+  only (`!anonymous_kind(id.kind)`), `/mcp` extracts W3C `traceparent` and
+  `tracestate` from JSON-RPC `params._meta` first and falls back to HTTP
+  headers when `_meta` lacks a valid `traceparent`. Anonymous and refused
+  requests never continue a caller-supplied trace. Child `execute_tool
+  {gen_ai.tool.name}` spans inherit the handler's MCP server span.
+- **Span names and attributes.** Spans emit `otel.name` (`"{mcp.method.name}
+  {target}"` when a low-cardinality target exists, otherwise
+  `"{mcp.method.name}"`), `mcp.method.name`, `mcp.protocol.version`,
+  `ua.mcp.mode` (`"sessionful"` or `"sessionless"`), sanitized
+  `jsonrpc.request.id` (printable ASCII, <= 64 chars), `gen_ai.operation.name`
+  and `gen_ai.tool.name` (`"<unknown>"` for unregistered names),
+  `gen_ai.prompt.name` (validated `skill:<name>@<version>` or `"<invalid>"`),
+  `mcp.resource.uri` (template/route URI only, or `"<unknown>"`), optional
+  `ua.mcp.mrtr_round`, and bounded `error.type` codes.
+- **Strict redaction.** `mcp.session.id` emits only a non-reversible 16-hex
+  SHA-256 correlation digest (or is omitted when no session/handle is active).
+  Raw `Mcp-Session-Id`, raw `X-UA-Context-Handle`, raw `requestState`, tool
+  arguments and results, raw `resources/read` query strings or paths,
+  credentials, and raw error text are never exported, and `rmcp` spans remain
+  excluded from the export target allowlist.
