@@ -36,6 +36,21 @@ import {
 import { type CostsSearch, parseCostsSearch, validateCostsSearch } from "./costs";
 import { CostsPage } from "./CostsPage";
 import { DelegationDetailPage } from "./DelegationDetailPage";
+import {
+  type KgEntitySearch,
+  type KgGraphSearch,
+  type KgIndexSearch,
+  parseKgEntitySearch,
+  parseKgGraphSearch,
+  parseKgIndexSearch,
+  validateKgEntitySearch,
+  validateKgGraphSearch,
+  validateKgIndexSearch,
+} from "./kg";
+import { KgEntityPage } from "./KgEntityPage";
+import { KgGraphPage } from "./KgGraphPage";
+import { KgIndexPage } from "./KgIndexPage";
+import { KgReviewPage } from "./KgReviewPage";
 import { type LiveState, useLive } from "./live";
 import { type MemorySearch, parseMemorySearch, validateMemorySearch } from "./memory";
 import { MemoryNotePage } from "./MemoryNotePage";
@@ -79,8 +94,8 @@ export function createQueryClient(options?: { retry?: boolean }): QueryClient {
 
 export const queryClient = createQueryClient();
 
-/** Pages still served by the classic interface. */
-const CLASSIC = [["Knowledge", "/ui/kg"]] as const;
+/** Pages still served only by the classic interface (now empty: 100% React Control Center nav). */
+const CLASSIC: readonly (readonly [string, string])[] = [];
 
 const LIVE_LABEL: Record<LiveState, string> = {
   connecting: "Connecting…",
@@ -201,6 +216,15 @@ function Shell() {
               activeProps={{ className: "nav-item-active" }}
             >
               Activity
+            </Link>
+          </li>
+          <li>
+            <Link
+              to="/kg"
+              className="nav-item"
+              activeProps={{ className: "nav-item-active" }}
+            >
+              Knowledge
             </Link>
           </li>
           {CLASSIC.map(([label, href]) => (
@@ -520,6 +544,75 @@ export const activityRoute = createRoute({
   },
 });
 
+export const kgRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/kg",
+  validateSearch: (raw: Record<string, unknown>): KgIndexSearch => validateKgIndexSearch(raw),
+  component: function KgIndex() {
+    const navigate = kgRoute.useNavigate();
+    const search = parseKgIndexSearch(kgRoute.useSearch() as Record<string, unknown>);
+    return (
+      <KgIndexPage
+        search={search}
+        onSearch={(next) =>
+          void navigate({
+            search: parseKgIndexSearch(next as unknown as Record<string, unknown>),
+          })
+        }
+      />
+    );
+  },
+});
+
+export const kgEntityRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/kg/entities/$id",
+  validateSearch: (raw: Record<string, unknown>): KgEntitySearch => validateKgEntitySearch(raw),
+  component: function KgEntity() {
+    const { id } = kgEntityRoute.useParams();
+    const navigate = kgEntityRoute.useNavigate();
+    const search = parseKgEntitySearch(kgEntityRoute.useSearch() as Record<string, unknown>);
+    return (
+      <KgEntityPage
+        key={id}
+        id={id}
+        search={search}
+        onSearch={(next) =>
+          void navigate({
+            search: parseKgEntitySearch(next as unknown as Record<string, unknown>),
+          })
+        }
+      />
+    );
+  },
+});
+
+export const kgReviewRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/kg/review",
+  component: KgReviewPage,
+});
+
+export const kgGraphRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/kg/graph",
+  validateSearch: (raw: Record<string, unknown>): KgGraphSearch => validateKgGraphSearch(raw),
+  component: function KgGraph() {
+    const navigate = kgGraphRoute.useNavigate();
+    const search = parseKgGraphSearch(kgGraphRoute.useSearch() as Record<string, unknown>);
+    return (
+      <KgGraphPage
+        search={search}
+        onSearch={(next) =>
+          void navigate({
+            search: parseKgGraphSearch(next as unknown as Record<string, unknown>),
+          })
+        }
+      />
+    );
+  },
+});
+
 export const routeTree = rootRoute.addChildren([
   indexRoute,
   approvalsRoute,
@@ -540,6 +633,10 @@ export const routeTree = rootRoute.addChildren([
   computationsRoute,
   computationDetailRoute,
   activityRoute,
+  kgRoute,
+  kgEntityRoute,
+  kgReviewRoute,
+  kgGraphRoute,
 ]);
 
 export function createAppRouter(history?: RouterHistory) {

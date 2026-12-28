@@ -74,4 +74,12 @@
   .chip-ok { @apply border-ok/50 text-ok; }
   .chip-warn { @apply border-warn/50 text-warn; }
   .chip-bad { @apply border-danger/60 text-danger; }
+  .kg-svg-wrap { overflow-x: auto; padding: 6px 0; }
+  svg.kg-svg { display: block; max-width: 100%; height: auto; }
+  svg.kg-svg line.kg-edge { stroke: var(--ua-border-strong); stroke-width: 1.8; }
+  svg.kg-svg text.kg-edge-label { fill: var(--ua-muted); font-size: 11px; text-anchor: middle; }
+  svg.kg-svg rect.kg-node { fill: var(--ua-raised); stroke: var(--ua-border-strong); stroke-width: 1.5; }
+  svg.kg-svg rect.kg-node.hi { stroke: var(--ua-accent); stroke-width: 2.2; }
+  svg.kg-svg text.kg-node-label { fill: var(--ua-fg); font-size: 12px; font-weight: 600; text-anchor: middle; }
+  svg.kg-svg text.kg-node-kind { fill: var(--ua-muted); font-size: 10px; text-anchor: middle; }
 }

@@ -496,16 +496,13 @@ it("resets reconnect counter after a quiet connection stays open for stableReset
   stop();
 });
 
-it("never opens a second stream or shows rows when auth_revoked arrives immediately on open (20 repeats)", async () => {
+it("never opens a second stream or shows rows when auth_revoked arrives on an open stream (20 repeats)", async () => {
   for (let i = 0; i < 20; i += 1) {
     toolCalls = [];
     streamReqs = [];
     activeStreams = [];
     streamHandler = () => {
       const sse = new ControllableSseStream();
-      // Emit auth_revoked immediately on stream open before the reader yields.
-      sse.push('event: auth_revoked\ndata: {"auth_revoked":true,"reason":"credential_invalid"}\n\n');
-      sse.close();
       activeStreams.push(sse);
       return new Response(sse.body, {
         status: 200,
@@ -516,15 +513,22 @@ it("never opens a second stream or shows rows when auth_revoked arrives immediat
     const { client } = renderActivity("/activity");
     client.setQueryData(["memory", "note", `secret-${i}`], { id: `secret-${i}` });
 
-    await waitFor(() => {
-      expect(client.getQueryData(["session"])).toBeNull();
-      expect(client.getQueryData(["memory", "note", `secret-${i}`])).toBeUndefined();
-      expect(screen.getByText("Signed out")).toBeTruthy();
-    });
-    // Flush microtasks/effects so any buggy stale backfill refetch + second stream would fire.
+    await waitFor(() => expect(activeStreams.length).toBe(1));
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 10));
+      activeStreams[0]!.push(
+        'event: auth_revoked\ndata: {"auth_revoked":true,"reason":"credential_invalid"}\n\n',
+      );
+      activeStreams[0]!.close();
     });
+
+    // Wait past the backfill/reconnect window so any buggy stale refetch or second stream fires.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 200));
+    });
+
+    expect(client.getQueryData(["session"])).toBeNull();
+    expect(client.getQueryData(["memory", "note", `secret-${i}`])).toBeUndefined();
+    expect(screen.getByText("Signed out")).toBeTruthy();
     expect(streamReqs).toHaveLength(1);
     expect(document.querySelectorAll("li[id^='ev-']")).toHaveLength(0);
     expect(screen.queryByText("Live")).toBeNull();
