@@ -478,14 +478,117 @@ Security and lifecycle guarantees:
   with `-32602`, while direct non-MRTR retries without `requestState` continue
   to succeed through `approvals::gate` once a human approves the row.
 
+### `io.modelcontextprotocol/tasks` extension (SEP-2663)
+
+`mcp_tasks_extension_enabled` (`UA_MCP_TASKS_EXTENSION_ENABLED`) defaults to
+`false`. When enabled on `/mcp` for `MCP-Protocol-Version >= 2026-07-28`,
+`server/discover` advertises `extensions["io.modelcontextprotocol/tasks"] = {}`
+(legacy `initialize` and `ua mcp` stdio never advertise it and reject
+`tasks/*` with `-32601` Method not found).
+
+When a `2026-07-28` client declares `io.modelcontextprotocol/tasks` in its
+per-request `_meta["io.modelcontextprotocol/clientCapabilities"].extensions` and
+invokes a tool explicitly opted in via `ToolDef::task_eligible = true`, `/mcp`
+materializes an asynchronous task (`resultType: "task"`) backed by the
+tenant-scoped SQLite `mcp_tasks` index (`mcp_tasks.v1` +
+`organization.v1.tools.mcp_tasks`) and returns `CreateTaskResult` only after
+the `mcp_tasks` row is durably committed.
+
+- **Curated eligible tool set.** Only long-running tools explicitly marked
+  `task_eligible` may materialize a task: `dispatch_task`, `workflow_run`,
+  `langgraph_workflow_run`, `run_cmd`, and `computation_execute`. Every other
+  tool — including security-critical and synchronous tools (`approval_resolve`,
+  `managed_secret_*`, `agent_token_*`, `org_*`, `profile_*`) — always runs
+  synchronously and never materializes a task.
+- **Bounds and capacity caps.** Default `ttlMs` is `300_000` (5 minutes) for
+  `in_process` tasks and `3_600_000` (1 hour, matching the hard cap and harness
+  run defaults) for durable `dispatch_run` and `workflow_run` tasks (`rmcp
+  3.12.1` `CallToolRequestParams` does not carry a client-requested TTL field).
+  `pollIntervalMs` is `1_000` (minimum `500`), and stored `result_json` /
+  `error_json` payloads are capped at `256 KiB` (oversized results are wrapped
+  in a compact `payload_too_large` structured error). Concurrent active
+  (`working` / `input_required`) tasks are capped at **16** per caller
+  (`owner_key`), **64** per organization, and **512** hub-wide; typed argument
+  validation runs before touching capacity, and slot reservation runs
+  atomically in SQLite (`insert_checked_returning_expired`) ahead of
+  `Registry::start_deferred` so excess creation fails closed with JSON-RPC
+  `-32000` (`resource_exhausted`) without consuming a one-time approval pass.
+- **Tenant & caller isolation.** `mcp_tasks` stores only hashed `owner_key` and
+  `principal_digest` (zero cleartext principal labels). `tasks/get`,
+  `tasks/update`, and `tasks/cancel` enforce `(org_id, owner)` ownership;
+  same-org operators may also cancel via `tasks/cancel`. Unknown, foreign, and
+  cross-organization task IDs return an identical opaque `not_found` error
+  (`RESOURCE_NOT_FOUND` `-32002`, mapped to `-32602` on `2026-07-28` per
+  SEP-2164/SEP-2663) and never leak task existence.
+- **Approval gate priority and `tasks/update` non-bypass.** Pre-execution
+  admission, typed argument checks, and `approvals::gate` run before spawning
+  background work (releasing any temporary reserved slot immediately if
+  refused or pending), so unapproved or malformed calls retain zero active task
+  slots. Inside background execution, durable `workflow_run` tasks that pause
+  on a step approval (`status = 'pending-approval'`) transition to
+  `input_required` with a URL elicitation to
+  `{public_url}/ui/approvals/{approval_id}` when `public_url` is configured;
+  non-workflow-resume tools (`dispatch_task`, `run_cmd`,
+  `langgraph_workflow_run`, `computation_execute`) and `workflow_run` without
+  `public_url` settle cleanly as `completed` with a `CallToolResult` structured
+  `approval_required` error (`isError: true`) so clients receive `approval_id`
+  and retry cleanly after approval instead of hanging in `input_required`.
+  `tasks/update` **never** trusts client `inputResponses` as an approval
+  decision; it only re-checks live SQLite approval state and uses an atomic
+  compare-and-set (`input_required` -> `working`) to resume a backing
+  `workflow_run` through `Registry::call` at most once after an independent
+  human resolves the approval via `approval_resolve`.
+- **Cooperative cancellation, audit trail, TTL expiry, and restart sweep.**
+  `tasks/cancel` only marks `mcp_tasks` as `cancelled` once the underlying work
+  has actually stopped: in-process workers and nested workflow steps (such as
+  `run_cmd` under a policy rate limit) are cooperatively aborted and awaited
+  even under policy reservations (killing child processes and recording
+  `tool_calls` rows with outcome `cancelled`), `dispatch_run` backing checks
+  the governed `dispatch_cancel` result (keeping the task active on
+  approval/error so cancellation can be retried, and recording
+  `"cancelled; node has not confirmed the stop"` on node dispatches with
+  `cessation: "unknown"`), and `workflow_run` backing atomically cancels the
+  active `workflow_runs` row/lease and transitions `mcp_tasks` in a single
+  SQLite transaction (persisting `backing_id` as soon as the workflow run ID is
+  proposed). Confirmed cancellations append an attributed org-scoped
+  `mcp.task.cancelled` ledger event (recording `operator_override` when a
+  same-org operator cancels another caller's task). On reads (`tasks/get`,
+  `tasks/update`, `tasks/cancel`) and in the background reaper, durable
+  `dispatch_run` / `workflow_run` tasks with a known `backing_id` refresh
+  backing state **before** expiry (the capacity pre-insert sweep skips tasks
+  with a `backing_id` so backing-state logic stays in one place, retrying once
+  after a backed reconciliation if capacity is hit): `dispatch_runs` stay live
+  while `claimed|launched|running`; `workflow_runs` stay live while `running`
+  with an active worker or live lease (`workflows::lease_is_live`), while
+  `pending-approval` with an approval row still `pending`, or while
+  `pending-approval` with an `approved` row until the later of `expires_at`
+  and `approval_resolved_at + ttl_ms` (and winning `tasks/update` CAS resets
+  `expires_at = now + ttl_ms`). A paused workflow whose approval is `denied`,
+  `revoked`, `expired`, `consumed`, or missing settles as `failed` (naming
+  the state) only when checked inside the write transaction to still be
+  `pending-approval` on that approval, freeing its capacity slot without
+  failing a directly or concurrently resumed run; an abandoned lapsed-lease
+  workflow or an `approved` workflow left unresumed past its resume deadline
+  expires (re-checking liveness inside the write transaction) with `run_id` in
+  the error so the durable run can still be resumed. Overdue `in_process` tasks (and durable tasks without
+  a live backing run) transition to `failed` (firing active in-process
+  cancellation tokens immediately), and expired terminal rows past retention
+  are pruned both on read and by the background reaper (which runs regardless
+  of `mcp_tasks_extension_enabled`). Only `ua serve`, after acquiring the serve
+  lock, runs the startup sweep marking interrupted `in_process` `working` tasks
+  — and durable `working` tasks with `backing_id IS NULL` — as `failed`
+  (`"hub restarted while task was in progress"`), while leaving durable tasks
+  with a recorded `backing_id` intact.
+
 ### OpenTelemetry MCP spans
 
 When compiled with `--features otel` and enabled via `[telemetry].enabled = true`
 ([telemetry.md](telemetry.md)), the hub emits `SpanKind::Server` spans on
 `target = "ua_server"` for `server/discover`, `tools/list`, `tools/call`,
-`resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`,
-and `prompts/get` using the pinned OpenTelemetry GenAI MCP semantic conventions
-(`1.39.0`, resource schema URL `https://opentelemetry.io/schemas/1.39.0`):
+`tasks/get`, `tasks/update`, `tasks/cancel`, `resources/list`,
+`resources/templates/list`, `resources/read`, `prompts/list`, and `prompts/get`
+using the pinned OpenTelemetry GenAI MCP semantic conventions (`1.39.0`,
+resource schema URL `https://opentelemetry.io/schemas/1.39.0`):
 
 - **Trace context propagation (SEP-414 + `#3041`).** For authenticated callers
   only (`!anonymous_kind(id.kind)`), `/mcp` extracts W3C `traceparent` and
@@ -501,10 +604,12 @@ and `prompts/get` using the pinned OpenTelemetry GenAI MCP semantic conventions
   and `gen_ai.tool.name` (`"<unknown>"` for unregistered names),
   `gen_ai.prompt.name` (validated `skill:<name>@<version>` or `"<invalid>"`),
   `mcp.resource.uri` (template/route URI only, or `"<unknown>"`), optional
-  `ua.mcp.mrtr_round`, and bounded `error.type` codes.
+  `ua.mcp.mrtr_round`, optional bounded `ua.mcp.task_status`
+  (`"working"`, `"input_required"`, `"completed"`, `"failed"`, or `"cancelled"`),
+  and bounded `error.type` codes.
 - **Strict redaction.** `mcp.session.id` emits only a non-reversible 16-hex
   SHA-256 correlation digest (or is omitted when no session/handle is active).
   Raw `Mcp-Session-Id`, raw `X-UA-Context-Handle`, raw `requestState`, tool
-  arguments and results, raw `resources/read` query strings or paths,
-  credentials, and raw error text are never exported, and `rmcp` spans remain
-  excluded from the export target allowlist.
+  arguments and results, task payloads and IDs, raw `resources/read` query
+  strings or paths, credentials, and raw error text are never exported, and
+  `rmcp` spans remain excluded from the export target allowlist.

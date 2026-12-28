@@ -942,6 +942,19 @@ async fn run_cmd(
                             // stdio session must not judge another process's children.
                             ua_tools::families::dispatch::startup_sweep(&hub).await;
                             background.extend(ua_tools::families::dispatch::spawn_reaper(&hub, ct.clone()));
+                            // Only the serving process (after acquiring the serve lock) sweeps
+                            // interrupted in-process MCP tasks and runs the background MCP task
+                            // expiry/pruning reaper (regardless of `mcp_tasks_extension_enabled`).
+                            #[cfg(feature = "mcp-server")]
+                            {
+                                let tasks = state.tasks.clone();
+                                if let Err(e) =
+                                    tokio::task::spawn_blocking(move || tasks.run_startup_sweep()).await
+                                {
+                                    tracing::warn!(error = %e, "MCP tasks startup sweep task failed");
+                                }
+                                background.extend(state.tasks.spawn_reaper(ct.clone()));
+                            }
                             // Expire waits and lapsed node leases, and retry owed command
                             // notices, for every node.
                             background

@@ -257,6 +257,10 @@ autonomy_max_cost_cents = 1000.0
 # HMAC-sealed requestState; inputResponses is never trusted as an approval.
 # Off by default; UA_MCP_MRTR_APPROVALS_ENABLED also sets it.
 # mcp_mrtr_approvals_enabled = false
+# Enable MCP 2026-07-28 tasks extension (SEP-2663) on /mcp for explicitly
+# task-eligible long-running tools, backed by the tenant-scoped mcp_tasks index.
+# Off by default; UA_MCP_TASKS_EXTENSION_ENABLED also sets it.
+# mcp_tasks_extension_enabled = false
 
 # Public relay (relay_manage): GitHub repositories it may comment on, and the
 # managed secret (consumer "relay:github") holding its token. See docs/relay.md.

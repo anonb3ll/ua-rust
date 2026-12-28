@@ -87,6 +87,78 @@ tokio::task_local! {
     static REGISTRY_GATED: bool;
 }
 
+/// Active cooperative cancellation context for an outer cancellable call.
+///
+/// Each [`DeferredCall::finish_cancellable`] creates its own fresh
+/// `cooperative_depth` counter so leaf handlers abort immediately when `token`
+/// fires (`cooperative_depth == 0`), while parent handlers (such as
+/// `workflow_run`) with an active nested [`DeferredCall::finish`] or guarded
+/// write (`cooperative_depth > 0`) grant a brief grace window for the child to
+/// abort cleanly, kill child processes, release reservations, and record its
+/// own `'cancelled'` `tool_calls` row before falling back to abort.
+#[derive(Clone)]
+struct CancelScope {
+    token: tokio_util::sync::CancellationToken,
+    cooperative_depth: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+tokio::task_local! {
+    static CANCEL_SCOPE: Option<CancelScope>;
+}
+
+/// Cooperative grace window an outer cancellable call waits for active nested
+/// calls to unwind and record `'cancelled'` before forcefully aborting.
+const NESTED_CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Scope `token` as the cooperative cancellation token for `f`.
+pub async fn scope_cancel_token<F: Future>(token: tokio_util::sync::CancellationToken, f: F) -> F::Output {
+    let scope = CancelScope { token, cooperative_depth: Arc::new(std::sync::atomic::AtomicUsize::new(0)) };
+    CANCEL_SCOPE.scope(Some(scope), f).await
+}
+
+/// The cooperative cancellation token attached to the current task, if any.
+pub fn current_cancel_token() -> Option<tokio_util::sync::CancellationToken> {
+    CANCEL_SCOPE.try_with(|s| s.as_ref().map(|c| c.token.clone())).ok().flatten()
+}
+
+/// True when the current task has an active cancellation token that has fired.
+pub(crate) fn is_cancelled() -> bool {
+    current_cancel_token().is_some_and(|t| t.is_cancelled())
+}
+
+/// RAII guard incrementing a parent [`CancelScope`]'s `cooperative_depth` while
+/// a nested call or critical DB write is actively unwinding on cancellation.
+pub(crate) struct CooperativeGuard {
+    depth: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CooperativeGuard {
+    fn new(depth: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        depth.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self { depth }
+    }
+}
+
+impl Drop for CooperativeGuard {
+    fn drop(&mut self) {
+        self.depth.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Enter a brief cooperative section within the current [`CancelScope`] (if
+/// any) so an outer [`DeferredCall::finish_cancellable`] waits briefly for it
+/// to settle cleanly rather than dropping it mid-write.
+pub(crate) fn enter_cooperative_section() -> Option<CooperativeGuard> {
+    CANCEL_SCOPE
+        .try_with(|s| s.as_ref().map(|c| CooperativeGuard::new(c.cooperative_depth.clone())))
+        .ok()
+        .flatten()
+}
+
+fn is_cancelled_err(err: &UaError) -> bool {
+    err.reason_code() == Some("cancelled")
+}
+
 /// True while running a tool handler whose registry gate plan requires approval
 /// (via `always_gated`, `approval_tools`, or a policy `require_approval` rule).
 pub(crate) fn registry_gated() -> bool {
@@ -114,6 +186,11 @@ pub struct ToolDef {
     /// True when the tool always needs a one-time human approval, whatever
     /// the configuration says (merges, deletes, restarts).
     pub always_gated: bool,
+    /// True when this tool explicitly opts in to asynchronous execution under
+    /// the MCP `2026-07-28` `io.modelcontextprotocol/tasks` extension
+    /// (SEP-2663, task `#3412`). Default `false`; never combinable with
+    /// `always_gated` or `secret_args`.
+    pub task_eligible: bool,
     /// True when this tool explicitly opts in to reusable approval passes
     /// (`docs/approvals.md` §2.3, `#3185` Slice 1). Default `false`; never
     /// combinable with `always_gated`, `secret_args`, or `gates_in_handler`.
@@ -223,7 +300,21 @@ impl ToolDef {
             "tool {} cannot combine always_gated with reusable_pass_allowed",
             self.name
         );
+        assert!(!self.task_eligible, "tool {} cannot combine always_gated with task_eligible", self.name);
         self.always_gated = true;
+        self
+    }
+
+    /// Opt this tool into asynchronous execution under the MCP `2026-07-28`
+    /// `io.modelcontextprotocol/tasks` extension (SEP-2663, task `#3412`).
+    /// Default `false`; never combinable with `always_gated` or `secret_args`.
+    pub fn task_eligible(mut self) -> Self {
+        assert!(
+            !self.always_gated && !self.secret_args,
+            "tool {} cannot enable task_eligible alongside always_gated or secret_args",
+            self.name
+        );
+        self.task_eligible = true;
         self
     }
 
@@ -286,6 +377,7 @@ impl ToolDef {
             "tool {} cannot combine secret_args with reusable_pass_allowed",
             self.name
         );
+        assert!(!self.task_eligible, "tool {} cannot combine secret_args with task_eligible", self.name);
         self.secret_args = true;
         self
     }
@@ -371,6 +463,7 @@ where
         read_only: false,
         idempotency_arg: None,
         always_gated: false,
+        task_eligible: false,
         reusable_pass_allowed: false,
         never_gated: false,
         gates_in_handler: false,
@@ -481,6 +574,503 @@ fn extract_full_output(def: &ToolDef, args: &mut Value) -> UaResult<bool> {
 #[derive(Default, Clone)]
 pub struct Registry {
     tools: BTreeMap<&'static str, ToolDef>,
+}
+
+/// An admitted, pre-gated, approval-checked tool call ready to execute its
+/// handler ([`Registry::start_deferred`]).
+pub struct DeferredCall {
+    hub: Hub,
+    caller: Caller,
+    actor: Option<ua_store::ledger::LedgerActor>,
+    def: ToolDef,
+    name: String,
+    args: Value,
+    resolved_profile: Arc<ua_core::ResolvedProfile>,
+    reservation: ReservationGuard,
+    routed: Option<String>,
+    routed_def: Option<ToolDef>,
+    gated: bool,
+    page: bool,
+    full_output: bool,
+    span: tracing::Span,
+}
+
+/// Task-local context captured once before spawning a policy-reserved work task
+/// so both [`DeferredCall::finish`] and [`DeferredCall::finish_cancellable`]
+/// forward the identical scope without duplicating task-local reads.
+struct SpawnedCallScope {
+    grant: Option<Arc<crate::grant::SessionGrant>>,
+    crew: Option<String>,
+    ui_session: Option<crate::people::UiSessionFence>,
+    session_anchor: Option<String>,
+    caller_provenance: Option<ua_core::CallerProvenance>,
+    wf_observer: Option<crate::families::workflows::RunIdObserver>,
+    cancel_scope: Option<CancelScope>,
+}
+
+impl SpawnedCallScope {
+    fn capture() -> Self {
+        Self::capture_with_cancel(CANCEL_SCOPE.try_with(Clone::clone).ok().flatten())
+    }
+
+    fn capture_with_cancel(cancel_scope: Option<CancelScope>) -> Self {
+        Self {
+            grant: crate::grant::current(),
+            crew: crate::families::messaging::current_crew_delivery(),
+            ui_session: crate::people::current_ui_session(),
+            session_anchor: approvals::current_verified_session_anchor(),
+            caller_provenance: approvals::current_caller_provenance(),
+            wf_observer: crate::families::workflows::current_run_id_observer(),
+            cancel_scope,
+        }
+    }
+
+    async fn run<F>(self, actor: Option<ua_store::ledger::LedgerActor>, fut: F) -> F::Output
+    where
+        F: Future + Send,
+    {
+        let Self { grant, crew, ui_session, session_anchor, caller_provenance, wf_observer, cancel_scope } =
+            self;
+        let work = Box::pin(async move {
+            match crew {
+                Some(session_id) => crate::families::messaging::as_crew_delivery(session_id, fut).await,
+                None => fut.await,
+            }
+        });
+        CANCEL_SCOPE
+            .scope(
+                cancel_scope,
+                crate::families::workflows::scope_run_id_observer(
+                    wf_observer,
+                    approvals::with_caller_provenance(
+                        caller_provenance,
+                        approvals::with_verified_session_anchor(
+                            session_anchor,
+                            crate::people::scope_ui_session(
+                                ui_session,
+                                crate::grant::scope(grant, ua_store::ledger::scope_actor(actor, work)),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            .await
+    }
+}
+
+impl DeferredCall {
+    /// Release any held policy reservation without executing the tool handler.
+    pub async fn abort(mut self) {
+        release_reservation(&mut self.reservation).await;
+    }
+
+    /// Execute the prepared tool handler, record its `tool_calls` row and
+    /// span outcome, and apply output-spill capping identically to
+    /// [`Registry::call`].
+    ///
+    /// When running inside a [`scope_cancel_token`] / [`Self::finish_cancellable`]
+    /// context (for example a workflow step calling `run_cmd` under a policy
+    /// rate-limit), delegates to [`Self::finish_cancellable`] so nested steps
+    /// abort cleanly, kill child processes, release reservations, and record
+    /// their own `'cancelled'` `tool_calls` row instead of detaching.
+    pub async fn finish(self) -> UaResult<Value> {
+        if let Some(parent_scope) = CANCEL_SCOPE.try_with(Clone::clone).ok().flatten() {
+            let _coop = CooperativeGuard::new(parent_scope.cooperative_depth);
+            return match Box::pin(self.finish_cancellable(parent_scope.token)).await {
+                Some(res) => res,
+                None => Err(UaError::conflict_code("cancelled", "tool call cancelled")),
+            };
+        }
+        let Self {
+            hub,
+            caller,
+            actor,
+            def,
+            name,
+            args,
+            resolved_profile,
+            mut reservation,
+            routed,
+            routed_def,
+            gated,
+            page,
+            full_output,
+            span,
+        } = self;
+
+        let actor_for_work = actor.clone();
+        let work = async {
+            let ctx = ToolCtx {
+                hub: hub.clone(),
+                caller: caller.clone(),
+                resolved_profile: Some(resolved_profile),
+            };
+            let started_at = ua_core::time::now();
+            let clock = std::time::Instant::now();
+            let result = if reservation.id().is_some() {
+                // Ownership transfer: once all pre-execution gates pass and the
+                // handler starts, the task running the work owns the reservation
+                // until completion and `record_call`. If the caller (e.g. an HTTP
+                // connection) disconnects while work is in flight, dropping the
+                // JoinHandle detaches the task without releasing the reservation,
+                // so already-started work that can still commit continues to count
+                // against cooldowns and rate limits until it finishes.
+                let scope = SpawnedCallScope::capture();
+                let hub_owned = hub.clone();
+                let caller_owned = caller.clone();
+                let tool_name = name.clone();
+                let action_tool = routed.clone();
+                let actor_owned = actor_for_work;
+                reservation.transfer_to_work();
+                let handler_fut = (def.handler)(ctx, args);
+                let work = async move {
+                    let result = REGISTRY_GATED.scope(gated, handler_fut).await;
+                    if let Err(UaError::ApprovalRequired { tool, approval_id }) = &result {
+                        crate::approvals::notify_pending(
+                            &hub_owned,
+                            caller_owned.org_id.as_str(),
+                            tool,
+                            *approval_id,
+                        )
+                        .await;
+                        release_reservation(&mut reservation).await;
+                        return result;
+                    }
+                    let rec = Recorded { tool: &tool_name, action_tool: action_tool.as_deref() };
+                    record_call(
+                        &hub_owned,
+                        &caller_owned,
+                        rec,
+                        started_at,
+                        clock.elapsed(),
+                        &result,
+                        &mut reservation,
+                        false,
+                    )
+                    .await;
+                    result
+                };
+                tokio::spawn(scope.run(actor_owned, work).instrument(tracing::Span::current()))
+                    .await
+                    .unwrap_or_else(|e| Err(UaError::internal(format!("tool call task failed: {e}"))))
+            } else {
+                let result = REGISTRY_GATED.scope(gated, (def.handler)(ctx, args)).await;
+                if let Err(UaError::ApprovalRequired { tool, approval_id }) = &result {
+                    crate::approvals::notify_pending(&hub, caller.org_id.as_str(), tool, *approval_id).await;
+                    return result;
+                }
+                let rec = Recorded { tool: &name, action_tool: routed.as_deref() };
+                match (&result, page) {
+                    (Ok(_), true) => {}
+                    (Err(e), true) => {
+                        let _ = PAGE_READS.try_with(|s| {
+                            s.first_failure
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .get_or_insert(e.code().to_string());
+                        });
+                        record_call(
+                            &hub,
+                            &caller,
+                            rec,
+                            started_at,
+                            clock.elapsed(),
+                            &result,
+                            &mut reservation,
+                            true,
+                        )
+                        .await;
+                    }
+                    _ => {
+                        record_call(
+                            &hub,
+                            &caller,
+                            rec,
+                            started_at,
+                            clock.elapsed(),
+                            &result,
+                            &mut reservation,
+                            false,
+                        )
+                        .await
+                    }
+                }
+                result
+            };
+
+            match result {
+                Ok(value) if !full_output => Ok(crate::families::workspace::outputs::maybe_spill_result(
+                    &hub,
+                    &caller,
+                    &def,
+                    routed_def.as_ref(),
+                    value,
+                )
+                .await),
+                other => other,
+            }
+        };
+
+        let result = ua_store::ledger::scope_actor(actor, Box::pin(work).instrument(span.clone())).await;
+        record_span_outcome(&span, &result);
+        result
+    }
+
+    /// Execute the prepared tool handler with explicit cooperative cancellation.
+    ///
+    /// Unlike [`Self::finish`], when `cancel` fires this method explicitly
+    /// aborts and awaits any spawned handler task (even when a policy
+    /// reservation is held) so in-process work and child processes genuinely
+    /// unwind and stop, finalizes the reserved or new `tool_calls` row with
+    /// outcome `"cancelled"`, and returns `None`.
+    pub async fn finish_cancellable(
+        self,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Option<UaResult<Value>> {
+        let Self {
+            hub,
+            caller,
+            actor,
+            def,
+            name,
+            args,
+            resolved_profile,
+            mut reservation,
+            routed,
+            routed_def,
+            gated,
+            page,
+            full_output,
+            span,
+        } = self;
+
+        let actor_for_work = actor.clone();
+        let work = async {
+            let started_at = ua_core::time::now();
+            let clock = std::time::Instant::now();
+            let rec = Recorded { tool: &name, action_tool: routed.as_deref() };
+
+            if cancel.is_cancelled() {
+                record_call_outcome(
+                    &hub,
+                    &caller,
+                    rec,
+                    started_at,
+                    clock.elapsed(),
+                    "cancelled",
+                    &mut reservation,
+                    false,
+                )
+                .await;
+                return None;
+            }
+
+            let ctx = ToolCtx {
+                hub: hub.clone(),
+                caller: caller.clone(),
+                resolved_profile: Some(resolved_profile),
+            };
+            let my_depth = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let my_scope = CancelScope { token: cancel.clone(), cooperative_depth: my_depth.clone() };
+
+            let maybe_result = if reservation.id().is_some() {
+                let scope = SpawnedCallScope::capture_with_cancel(Some(my_scope));
+                let actor_owned = actor_for_work;
+                reservation.transfer_to_work();
+                let handler_fut = REGISTRY_GATED.scope(gated, (def.handler)(ctx, args));
+                let mut handle =
+                    tokio::spawn(scope.run(actor_owned, handler_fut).instrument(tracing::Span::current()));
+                let outcome = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        if my_depth.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                            match tokio::time::timeout(NESTED_CANCEL_GRACE, &mut handle).await {
+                                Ok(Ok(Err(e))) if is_cancelled_err(&e) => None,
+                                Ok(Ok(res)) => Some(res),
+                                Ok(Err(e)) => Some(Err(UaError::internal(format!("tool call task failed: {e}")))),
+                                Err(_elapsed) => {
+                                    handle.abort();
+                                    match handle.await {
+                                        Ok(Err(e)) if is_cancelled_err(&e) => None,
+                                        Ok(res) => Some(res),
+                                        Err(_) => None,
+                                    }
+                                }
+                            }
+                        } else {
+                            handle.abort();
+                            // Await the aborted task so its future drops completely
+                            // (e.g., killing child processes via kill_on_drop)
+                            // before returning control to the caller. If the
+                            // handler had already finished before abort took
+                            // effect, preserve and record its real result.
+                            match handle.await {
+                                Ok(Err(e)) if is_cancelled_err(&e) => None,
+                                Ok(res) => Some(res),
+                                Err(_) => None,
+                            }
+                        }
+                    }
+                    joined = &mut handle => {
+                        match joined {
+                            Ok(Err(e)) if is_cancelled_err(&e) && cancel.is_cancelled() => None,
+                            Ok(res) => Some(res),
+                            Err(e) => Some(Err(UaError::internal(format!("tool call task failed: {e}")))),
+                        }
+                    }
+                };
+                match outcome {
+                    None => {
+                        record_call_outcome(
+                            &hub,
+                            &caller,
+                            rec,
+                            started_at,
+                            clock.elapsed(),
+                            "cancelled",
+                            &mut reservation,
+                            false,
+                        )
+                        .await;
+                        None
+                    }
+                    Some(result) => {
+                        if let Err(UaError::ApprovalRequired { tool, approval_id }) = &result {
+                            crate::approvals::notify_pending(
+                                &hub,
+                                caller.org_id.as_str(),
+                                tool,
+                                *approval_id,
+                            )
+                            .await;
+                            release_reservation(&mut reservation).await;
+                            return Some(result);
+                        }
+                        record_call(
+                            &hub,
+                            &caller,
+                            rec,
+                            started_at,
+                            clock.elapsed(),
+                            &result,
+                            &mut reservation,
+                            false,
+                        )
+                        .await;
+                        Some(result)
+                    }
+                }
+            } else {
+                let mut handler_fut = Box::pin(
+                    CANCEL_SCOPE.scope(Some(my_scope), REGISTRY_GATED.scope(gated, (def.handler)(ctx, args))),
+                );
+                let outcome = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        if my_depth.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                            match tokio::time::timeout(NESTED_CANCEL_GRACE, &mut handler_fut).await {
+                                Ok(Err(e)) if is_cancelled_err(&e) => None,
+                                Ok(res) => Some(res),
+                                Err(_elapsed) => None,
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    res = &mut handler_fut => match res {
+                        Err(e) if is_cancelled_err(&e) && cancel.is_cancelled() => None,
+                        other => Some(other),
+                    },
+                };
+                drop(handler_fut);
+                match outcome {
+                    None => {
+                        record_call_outcome(
+                            &hub,
+                            &caller,
+                            rec,
+                            started_at,
+                            clock.elapsed(),
+                            "cancelled",
+                            &mut reservation,
+                            false,
+                        )
+                        .await;
+                        None
+                    }
+                    Some(result) => {
+                        if let Err(UaError::ApprovalRequired { tool, approval_id }) = &result {
+                            crate::approvals::notify_pending(
+                                &hub,
+                                caller.org_id.as_str(),
+                                tool,
+                                *approval_id,
+                            )
+                            .await;
+                            return Some(result);
+                        }
+                        match (&result, page) {
+                            (Ok(_), true) => {}
+                            (Err(e), true) => {
+                                let _ = PAGE_READS.try_with(|s| {
+                                    s.first_failure
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .get_or_insert(e.code().to_string());
+                                });
+                                record_call(
+                                    &hub,
+                                    &caller,
+                                    rec,
+                                    started_at,
+                                    clock.elapsed(),
+                                    &result,
+                                    &mut reservation,
+                                    true,
+                                )
+                                .await;
+                            }
+                            _ => {
+                                record_call(
+                                    &hub,
+                                    &caller,
+                                    rec,
+                                    started_at,
+                                    clock.elapsed(),
+                                    &result,
+                                    &mut reservation,
+                                    false,
+                                )
+                                .await
+                            }
+                        }
+                        Some(result)
+                    }
+                }
+            };
+
+            match maybe_result {
+                Some(Ok(value)) if !full_output => {
+                    Some(Ok(crate::families::workspace::outputs::maybe_spill_result(
+                        &hub,
+                        &caller,
+                        &def,
+                        routed_def.as_ref(),
+                        value,
+                    )
+                    .await))
+                }
+                other => other,
+            }
+        };
+
+        let result = ua_store::ledger::scope_actor(actor, Box::pin(work).instrument(span.clone())).await;
+        match &result {
+            Some(res) => record_span_outcome(&span, res),
+            None => record_span_cancelled(&span),
+        }
+        result
+    }
 }
 
 /// Result of resolving a caller's effective profile and policy overlay
@@ -640,44 +1230,74 @@ impl Registry {
     /// `actor`. A task the call spawns does not inherit the scope, and its
     /// events carry none.
     pub async fn call(&self, hub: &Hub, caller: &Caller, name: &str, args: Value) -> UaResult<Value> {
-        let actor = ua_store::ledger::LedgerActor::of(caller);
-        ua_store::ledger::scope_actor(actor.clone(), self.call_scoped(hub, caller, actor, name, args)).await
+        let deferred = self.start_deferred(hub, caller, name, args).await?;
+        deferred.finish().await
     }
 
-    async fn call_scoped(
-        &self,
-        hub: &Hub,
-        caller: &Caller,
-        actor: Option<ua_store::ledger::LedgerActor>,
-        name: &str,
-        args: Value,
-    ) -> UaResult<Value> {
+    /// Stateless typed argument check for `name` (after stripping any valid
+    /// generic `full_output` presentation flag). Does not run admission,
+    /// policy checks, or approval gating.
+    pub fn check_tool_args(&self, name: &str, args: &Value) -> UaResult<()> {
         let Some(def) = self.tools.get(name) else {
             return Err(crate::routes::missing_tool(name));
         };
-        let span = tool_call_span(def, caller);
-        let result =
-            self.call_scoped_inner(hub, caller, actor, def, name, args, &span).instrument(span.clone()).await;
-        record_span_outcome(&span, &result);
-        result
+        let mut cloned = args.clone();
+        let _ = extract_full_output(def, &mut cloned)?;
+        def.check_args(&cloned)
+    }
+
+    /// Run admission, pre-gate checks, typed argument validation, and any
+    /// pre-execution registry approval gate (`approvals::gate`) without yet
+    /// invoking the tool handler.
+    ///
+    /// Used by the MCP `2026-07-28` tasks extension bridge (`McpTaskBridge`,
+    /// task `#3412`) so approval gates and admission refusals run *before*
+    /// allocating an `mcp_tasks` slot or spawning background work, while
+    /// preserving exact one-shot pass consumption and policy reservations.
+    pub async fn start_deferred(
+        &self,
+        hub: &Hub,
+        caller: &Caller,
+        name: &str,
+        args: Value,
+    ) -> UaResult<DeferredCall> {
+        let actor = ua_store::ledger::LedgerActor::of(caller);
+        let Some(def) = self.tools.get(name).cloned() else {
+            return Err(crate::routes::missing_tool(name));
+        };
+        let span = tool_call_span(&def, caller);
+        let prepared = ua_store::ledger::scope_actor(
+            actor.clone(),
+            Box::pin(self.prepare_call(hub, caller, actor, def, name, args, span.clone()))
+                .instrument(span.clone()),
+        )
+        .await;
+        match prepared {
+            Ok(deferred) => Ok(deferred),
+            Err(err) => {
+                let err_res: UaResult<Value> = Err(err);
+                record_span_outcome(&span, &err_res);
+                err_res.map(|_| unreachable!())
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn call_scoped_inner(
+    async fn prepare_call(
         &self,
         hub: &Hub,
         caller: &Caller,
         actor: Option<ua_store::ledger::LedgerActor>,
-        def: &ToolDef,
+        def: ToolDef,
         name: &str,
         mut args: Value,
-        span: &tracing::Span,
-    ) -> UaResult<Value> {
+        span: tracing::Span,
+    ) -> UaResult<DeferredCall> {
         // Strip the presentation flag before `admit` so route resolution and
         // approval payloads never carry it (a retry with `full_output` toggled
         // matches the same one-time approval). Defer an invalid-type error
         // until after `admit` so org/profile/grant/policy refusals run first.
-        let full_output_res = extract_full_output(def, &mut args);
+        let full_output_res = extract_full_output(&def, &mut args);
         let Admitted {
             caller,
             resolved_profile,
@@ -686,8 +1306,7 @@ impl Registry {
             mut reservation,
             route,
             route_policy_gated,
-        } = self.admit(hub, caller, name, args, true, Some(span)).await?;
-        let caller = &caller;
+        } = self.admit(hub, caller, name, args, true, Some(&span)).await?;
         let routed = route.as_ref().and_then(Route::recorded);
         if let Some(act) = routed.as_deref() {
             span.record("ua.tool.action", act);
@@ -695,11 +1314,11 @@ impl Registry {
         let full_output = match full_output_res {
             Ok(b) => b,
             Err(e) => {
-                let result = Err(e);
+                let result: UaResult<Value> = Err(e);
                 let rec = Recorded { tool: name, action_tool: routed.as_deref() };
                 record_call(
                     hub,
-                    caller,
+                    &caller,
                     rec,
                     ua_core::time::now(),
                     std::time::Duration::ZERO,
@@ -708,19 +1327,19 @@ impl Registry {
                     false,
                 )
                 .await;
-                return result;
+                return result.map(|_| unreachable!());
             }
         };
 
         // A refusal the tool decides on the caller and arguments alone comes
         // before any approval is parked, and is recorded as the call's failure.
-        if let Err(e) = pre_gate_check(self, def, route.as_ref(), caller, &args) {
-            let result = Err(e);
+        if let Err(e) = pre_gate_check(self, &def, route.as_ref(), &caller, &args) {
+            let result: UaResult<Value> = Err(e);
             let rec = Recorded { tool: name, action_tool: routed.as_deref() };
             let started_at = ua_core::time::now();
             record_call(
                 hub,
-                caller,
+                &caller,
                 rec,
                 started_at,
                 std::time::Duration::ZERO,
@@ -729,29 +1348,51 @@ impl Registry {
                 false,
             )
             .await;
-            return result;
+            return result.map(|_| unreachable!());
         }
 
         let plan =
-            self.gate_plan(hub.cfg(), def, name, &args, policy_gated, route.as_ref(), route_policy_gated);
+            self.gate_plan(hub.cfg(), &def, name, &args, policy_gated, route.as_ref(), route_policy_gated);
         span.record("ua.approval.gated", plan.gated);
+        let page = skip_eligible(&def, &args, plan.gated, reservation.id());
+        // Every call (gated or ungated, direct or deferred) must deserialize
+        // into the tool's typed arguments before parking/consuming an approval
+        // or allocating an async MCP task slot.
+        if let Err(e) = def.check_args(&args) {
+            if page {
+                let _ = PAGE_READS.try_with(|s| {
+                    s.first_failure
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_or_insert(e.code().to_string());
+                });
+            }
+            let result: UaResult<Value> = Err(e);
+            let rec = Recorded { tool: name, action_tool: routed.as_deref() };
+            record_call(
+                hub,
+                &caller,
+                rec,
+                ua_core::time::now(),
+                std::time::Duration::ZERO,
+                &result,
+                &mut reservation,
+                page,
+            )
+            .await;
+            return result.map(|_| unreachable!());
+        }
         if let Some(bind) = &plan.bind {
-            // A gated call must deserialize into the tool's typed arguments
-            // (and, for a routed call, the standalone tool's typed arguments)
-            // before an approval is parked or consumed, matching
-            // `approval_request` so a human never approves a call that cannot
-            // even parse.
             let standalone =
                 route.as_ref().and_then(|r| r.standalone().and_then(|s| self.tools.get(s)).zip(Some(r)));
-            if let Err(e) = def.check_args(&args).and_then(|()| match standalone {
-                Some((d, r)) => d.check_args(&r.args),
-                None => Ok(()),
-            }) {
-                let result = Err(e);
+            if let Some((d, r)) = standalone
+                && let Err(e) = d.check_args(&r.args)
+            {
+                let result: UaResult<Value> = Err(e);
                 let rec = Recorded { tool: name, action_tool: routed.as_deref() };
                 record_call(
                     hub,
-                    caller,
+                    &caller,
                     rec,
                     ua_core::time::now(),
                     std::time::Duration::ZERO,
@@ -760,7 +1401,7 @@ impl Registry {
                     false,
                 )
                 .await;
-                return result;
+                return result.map(|_| unreachable!());
             }
             let gate_args = match bind.payload(hub.cfg()) {
                 Ok(p) => p,
@@ -817,152 +1458,32 @@ impl Registry {
                         "approval_denied",
                         format!("approval {approval_id} was denied: {}", reason.unwrap_or_default()),
                     );
-                    record_decision_routed(hub, caller, name, routed.as_deref(), &err, "").await;
+                    record_decision_routed(hub, &caller, name, routed.as_deref(), &err, "").await;
                     release_reservation(&mut reservation).await;
                     return Err(err);
                 }
             }
         }
 
-        let page = skip_eligible(def, &args, plan.gated, reservation.id());
         span.record("ua.tool.page_skip", page);
-        let ctx =
-            ToolCtx { hub: hub.clone(), caller: caller.clone(), resolved_profile: Some(resolved_profile) };
-        let started_at = ua_core::time::now();
-        let clock = std::time::Instant::now();
-        let result = if reservation.id().is_some() {
-            // Ownership transfer: once all pre-execution gates pass and the
-            // handler starts, the task running the work owns the reservation
-            // until completion and `record_call`. If the caller (e.g. an HTTP
-            // connection) disconnects while work is in flight, dropping the
-            // JoinHandle detaches the task without releasing the reservation,
-            // so already-started work that can still commit continues to count
-            // against cooldowns and rate limits until it finishes.
-            let grant = crate::grant::current();
-            let crew = crate::families::messaging::current_crew_delivery();
-            let ui_session = crate::people::current_ui_session();
-            let session_anchor = approvals::current_verified_session_anchor();
-            let caller_provenance = approvals::current_caller_provenance();
-            let hub_owned = hub.clone();
-            let caller_owned = caller.clone();
-            let tool_name = name.to_string();
-            let action_tool = routed.clone();
-            let gated = plan.gated;
-            reservation.transfer_to_work();
-            let handler_fut = (def.handler)(ctx, args);
-            let work = async move {
-                let result = REGISTRY_GATED.scope(gated, handler_fut).await;
-                if let Err(UaError::ApprovalRequired { tool, approval_id }) = &result {
-                    // Any handler returning ApprovalRequired has parked before
-                    // side effects (matching pre-handler GateOutcome::Pending):
-                    // release the reservation without writing a tool_calls row
-                    // so cooldowns and rate limits do not block the approved retry.
-                    // The notice is a second write; its failure does not change
-                    // this result.
-                    crate::approvals::notify_pending(
-                        &hub_owned,
-                        caller_owned.org_id.as_str(),
-                        tool,
-                        *approval_id,
-                    )
-                    .await;
-                    release_reservation(&mut reservation).await;
-                    return result;
-                }
-                let rec = Recorded { tool: &tool_name, action_tool: action_tool.as_deref() };
-                record_call(
-                    &hub_owned,
-                    &caller_owned,
-                    rec,
-                    started_at,
-                    clock.elapsed(),
-                    &result,
-                    &mut reservation,
-                    false,
-                )
-                .await;
-                result
-            };
-            let scoped = async move {
-                let work = async move {
-                    match crew {
-                        Some(session_id) => {
-                            crate::families::messaging::as_crew_delivery(session_id, work).await
-                        }
-                        None => work.await,
-                    }
-                };
-                approvals::with_caller_provenance(
-                    caller_provenance,
-                    approvals::with_verified_session_anchor(
-                        session_anchor,
-                        crate::people::scope_ui_session(
-                            ui_session,
-                            crate::grant::scope(grant, ua_store::ledger::scope_actor(actor, work)),
-                        ),
-                    ),
-                )
-                .await
-            };
-            tokio::spawn(scoped.instrument(tracing::Span::current()))
-                .await
-                .unwrap_or_else(|e| Err(UaError::internal(format!("tool call task failed: {e}"))))
-        } else {
-            let result = REGISTRY_GATED.scope(plan.gated, (def.handler)(ctx, args)).await;
-            if let Err(UaError::ApprovalRequired { tool, approval_id }) = &result {
-                // Same notice as the reserved path. This branch has no
-                // reservation to release; a failed enqueue still leaves the
-                // parked approval as it is.
-                crate::approvals::notify_pending(hub, caller.org_id.as_str(), tool, *approval_id).await;
-                return result;
-            }
-            let rec = Recorded { tool: name, action_tool: routed.as_deref() };
-            match (&result, page) {
-                (Ok(_), true) => {}
-                (Err(e), true) => {
-                    let _ = PAGE_READS.try_with(|s| {
-                        s.first_failure
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .get_or_insert(e.code().to_string());
-                    });
-                    record_call(
-                        hub,
-                        caller,
-                        rec,
-                        started_at,
-                        clock.elapsed(),
-                        &result,
-                        &mut reservation,
-                        true,
-                    )
-                    .await;
-                }
-                _ => {
-                    record_call(
-                        hub,
-                        caller,
-                        rec,
-                        started_at,
-                        clock.elapsed(),
-                        &result,
-                        &mut reservation,
-                        false,
-                    )
-                    .await
-                }
-            }
-            result
-        };
-
-        let routed_def = route.as_ref().and_then(|r| r.standalone()).and_then(|s| self.tools.get(s));
-        match result {
-            Ok(value) if !full_output => Ok(crate::families::workspace::outputs::maybe_spill_result(
-                hub, caller, def, routed_def, value,
-            )
-            .await),
-            other => other,
-        }
+        let routed_def = route.as_ref().and_then(|r| r.standalone()).and_then(|s| self.tools.get(s)).cloned();
+        let gated = plan.gated;
+        Ok(DeferredCall {
+            hub: hub.clone(),
+            caller,
+            actor,
+            def,
+            name: name.to_string(),
+            args,
+            resolved_profile,
+            reservation,
+            routed,
+            routed_def,
+            gated,
+            page,
+            full_output,
+            span,
+        })
     }
 
     /// Which approval, if any, a call that passed [`Registry::admit`] must
@@ -1768,10 +2289,27 @@ async fn record_call<T>(
     page: bool,
 ) {
     let outcome = match result {
-        Ok(_) => "ok".to_string(),
-        Err(e) => e.code().to_string(),
+        Ok(_) => "ok",
+        Err(e) => e.code(),
     };
-    let row = Row::new(caller, tool, started_at, elapsed, outcome, page);
+    record_call_outcome(hub, caller, tool, started_at, elapsed, outcome, reservation, page).await;
+}
+
+/// Record a `tool_calls` row with an explicit outcome string (`"ok"`,
+/// `"cancelled"`, or `UaError::code()`), updating and disarming any held
+/// policy reservation.
+#[allow(clippy::too_many_arguments)]
+async fn record_call_outcome(
+    hub: &Hub,
+    caller: &Caller,
+    tool: Recorded<'_>,
+    started_at: String,
+    elapsed: std::time::Duration,
+    outcome: &str,
+    reservation: &mut ReservationGuard,
+    page: bool,
+) {
+    let row = Row::new(caller, tool, started_at, elapsed, outcome.to_string(), page);
     let Some(id) = reservation.id() else { return insert_row(hub, row).await };
     let res = hub
         .db()
@@ -1934,6 +2472,14 @@ fn tool_call_span(def: &ToolDef, caller: &Caller) -> tracing::Span {
         ua.error.reason_code = tracing::field::Empty,
         error.type = tracing::field::Empty,
     )
+}
+
+fn record_span_cancelled(span: &tracing::Span) {
+    span.record("ua.outcome", "cancelled");
+    span.record("error.type", "cancelled");
+    span.record("otel.status_code", "ERROR");
+    span.record("otel.status_message", "cancelled");
+    span.record("otel.status_description", "cancelled");
 }
 
 /// Record bounded completion attributes (`ua.outcome`, `error.type`,
@@ -2649,6 +3195,80 @@ mod tests {
                 .expect_err("anonymous local caller must fail closed when orgs table is missing");
             assert_eq!(err.reason_code(), Some("auth_required_multi_org"), "{err:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn finish_cancellable_preserves_handler_result_completed_before_abort() {
+        use std::sync::Arc;
+
+        use serde_json::Value;
+
+        use super::{Registry, tool};
+
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("policy.yaml");
+        std::fs::write(
+            &policy_path,
+            "rules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n",
+        )
+        .unwrap();
+        let mut cfg = ua_core::Config::for_home(dir.path());
+        cfg.policy_file = Some(policy_path);
+        let hub = crate::Hub::in_memory(cfg).unwrap();
+
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let done_tx = Arc::new(std::sync::Mutex::new(Some(done_tx)));
+        let mut reg = Registry::default();
+        reg.add(tool("fast_reserved_tool", "returns immediately", move |_ctx, _: Value| {
+            let done_tx = done_tx.clone();
+            async move {
+                if let Some(tx) = done_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                Ok(json!({ "kept": 42 }))
+            }
+        }));
+
+        let caller = ua_core::Caller::local("builder-1", ua_core::identity::Transport::Cli);
+        let deferred = reg.start_deferred(&hub, &caller, "fast_reserved_tool", json!({})).await.unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut fut = Box::pin(deferred.finish_cancellable(cancel.clone()));
+
+        // Poll once so `finish_cancellable` spawns the policy-reserved work task
+        // and enters the `tokio::select!`.
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let first = fut.as_mut().poll(&mut cx);
+        assert!(first.is_pending(), "initial poll should spawn handler and park");
+
+        // Wait until the spawned task has finished producing `Ok({ kept: 42 })`.
+        done_rx.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        // Now cancel BEFORE polling `fut` again: because `select!` is `biased;`
+        // with `cancel.cancelled()` first, it deterministically enters the cancel
+        // branch, calls `handle.abort()`, and awaits `handle`. Because the task
+        // already finished, `finish_cancellable` MUST preserve `Ok({ kept: 42 })`
+        // and record `outcome = 'ok'` in `tool_calls`.
+        cancel.cancel();
+        let outcome = fut.await.expect("completed handler result must not be overwritten with cancelled");
+        let val = outcome.expect("handler returned Ok");
+        assert_eq!(val["kept"], 42);
+
+        let recorded_outcome: String = hub
+            .db()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT outcome FROM tool_calls WHERE tool = 'fast_reserved_tool' ORDER BY id DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(
+            recorded_outcome, "ok",
+            "tool_calls must record 'ok' rather than 'cancelled' when handler finished before abort"
+        );
     }
 }
 

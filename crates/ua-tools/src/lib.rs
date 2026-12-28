@@ -573,6 +573,11 @@ pub fn schema_parts() -> Vec<Part> {
     // `organization.v1.questions`, `docs/attention.md` slice 2, task #3406).
     parts.push(ua_store::questions::SCHEMA.into());
     parts.push(ua_store::questions::TENANT_PART.into());
+    // MCP 2026-07-28 `io.modelcontextprotocol/tasks` extension index
+    // (`mcp_tasks.v1`, `organization.v1.tools.mcp_tasks`,
+    // `docs/mcp-2026-07-28-design.md` §6, task #3412).
+    parts.push(ua_store::mcp_tasks::SCHEMA.into());
+    parts.push(ua_store::mcp_tasks::TENANT_PART.into());
     parts
 }
 

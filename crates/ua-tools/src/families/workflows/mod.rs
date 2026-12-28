@@ -55,6 +55,7 @@ use ua_core::{UaError, UaResult};
 use ua_store::{Procedure, SchemaPart};
 
 pub(crate) use engine::{Report, check_inputs, load_definition as load, registry as step_registry};
+pub use engine::{RunIdObserver, current_run_id_observer, scope_run_id_observer};
 
 use crate::families::plans::write_identity;
 use crate::registry::{Registry, ToolCtx, blocking, tool};
@@ -560,6 +561,7 @@ pub fn register(r: &mut Registry) {
             workflow_run,
         )
         .handler_may_gate(crate::HandlerGate::Always)
+        .task_eligible()
         .family("workflows"),
     );
     r.add(

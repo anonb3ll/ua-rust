@@ -20,6 +20,8 @@ pub mod mcp_handles;
 pub mod mcp_mrtr;
 #[cfg(feature = "mcp-server")]
 pub mod mcp_sessions;
+#[cfg(feature = "mcp-server")]
+pub mod mcp_tasks;
 pub mod node_api;
 pub mod oauth;
 pub mod platform_api;
@@ -64,10 +66,17 @@ pub struct AppState {
     /// `2026-07-28` MRTR `input_required` approval transport (`#3381`).
     #[cfg(feature = "mcp-server")]
     pub mrtr: Arc<mcp_mrtr::McpMrtrState>,
+    /// Tenant-scoped bridge for the MCP `2026-07-28`
+    /// `io.modelcontextprotocol/tasks` extension (SEP-2663, `#3412`).
+    #[cfg(feature = "mcp-server")]
+    pub tasks: Arc<mcp_tasks::McpTaskBridge>,
 }
 
 impl AppState {
     pub fn new(hub: Hub, registry: Arc<Registry>) -> Self {
+        let calls = TaskTracker::new();
+        #[cfg(feature = "mcp-server")]
+        let tasks = Arc::new(mcp_tasks::McpTaskBridge::new(hub.clone(), registry.clone(), calls.clone()));
         Self {
             hub,
             registry,
@@ -75,9 +84,11 @@ impl AppState {
             auth_policy: Arc::new(auth::AuthPolicyCache::new()),
             shutdown: CancellationToken::new(),
             readiness_probe: Arc::new(Semaphore::new(1)),
-            calls: TaskTracker::new(),
+            calls,
             #[cfg(feature = "mcp-server")]
             mrtr: Arc::new(mcp_mrtr::McpMrtrState::new()),
+            #[cfg(feature = "mcp-server")]
+            tasks,
         }
     }
 

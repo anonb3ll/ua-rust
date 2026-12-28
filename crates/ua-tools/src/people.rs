@@ -156,3 +156,16 @@ pub fn require_live_org_operator_session(
     }
     Ok(())
 }
+
+/// True when `caller` holds operator authority over `org_id` (hub operator in
+/// `default`, active `org_owner` in any other organization). Thin adapter over
+/// `ua_org::authz::holds_org_operator` so `ua-server` stays decoupled from
+/// `ua-org`.
+pub fn holds_org_operator(
+    c: &Connection,
+    cfg: &ua_core::Config,
+    caller: &ua_core::Caller,
+    org_id: &str,
+) -> UaResult<bool> {
+    ua_org::authz::holds_org_operator(c, cfg, caller, org_id)
+}
