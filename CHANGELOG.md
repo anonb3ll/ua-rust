@@ -30,6 +30,8 @@ code index starts empty.
 
 ### Added
 
+- Add a disposable release target for the software factory drill. It records
+  each call and returns the original receipt on a retry (task #3419).
 - Control Center React Knowledge Graph views (task #3409, Slice 7A of #2671 —
   completes 100% React Control Center navigation): added `/ui/app/kg`,
   `/ui/app/kg/entities/{id}`, `/ui/app/kg/review`, and `/ui/app/kg/graph`
