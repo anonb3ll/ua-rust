@@ -921,6 +921,62 @@ pub fn mark_attempt_outcome_unknown(tx: &mut WriteTx<'_>, m: &MarkOutcomeUnknown
     Ok(true)
 }
 
+/// Outcome of [`cancel_run`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelWorkflowOutcome {
+    /// Active (`running` or `pending-approval`) run transitioned to `failed`
+    /// with its lease cleared and `agent.workflow.finished` ledgered.
+    Cancelled,
+    /// Run had already reached a terminal status (`done`, `failed`, `denied`,
+    /// or `indeterminate`) and was not modified.
+    AlreadyTerminal(String),
+    /// No such run exists in `org_id`.
+    NotFound,
+}
+
+/// Cancel an active (`running` or `pending-approval`) workflow run in `org_id`,
+/// clearing any live lease so no in-flight executor can settle further steps,
+/// and appending `agent.workflow.finished` in the run's organization ledger.
+pub fn cancel_run(
+    tx: &mut WriteTx<'_>,
+    org_id: &str,
+    run_id: &str,
+    originator: &str,
+    reason: &str,
+) -> UaResult<CancelWorkflowOutcome> {
+    require_org(tx, org_id)?;
+    let Some(run) = load_run(tx, org_id, run_id)? else {
+        return Ok(CancelWorkflowOutcome::NotFound);
+    };
+    if !matches!(run.status.as_str(), "running" | "pending-approval") {
+        return Ok(CancelWorkflowOutcome::AlreadyTerminal(run.status));
+    }
+    let now = ua_core::time::now();
+    let updated = tx.execute(
+        "UPDATE workflow_runs \
+         SET status = 'failed', error = ?3, lease_token = NULL, lease_expires_at = NULL, updated_at = ?4 \
+         WHERE run_id = ?1 AND org_id = ?2 AND status IN ('running', 'pending-approval')",
+        params![run_id, org_id, reason, now],
+    )?;
+    if updated == 0 {
+        let current = load_run(tx, org_id, run_id)?.map(|r| r.status).unwrap_or_else(|| "failed".into());
+        return Ok(CancelWorkflowOutcome::AlreadyTerminal(current));
+    }
+    append_workflow_event(
+        tx,
+        org_id,
+        "agent.workflow.finished",
+        json!({
+            "run_id": run_id,
+            "status": "failed",
+            "cancelled": true,
+            "reason": reason,
+        }),
+        originator,
+    )?;
+    Ok(CancelWorkflowOutcome::Cancelled)
+}
+
 /// Release the lease, record the run's terminal/paused status, and append
 /// `agent.workflow.finished` in the run's organization ledger partition.
 pub fn finish_run(tx: &mut WriteTx<'_>, f: &FinishRun<'_>) -> UaResult<bool> {

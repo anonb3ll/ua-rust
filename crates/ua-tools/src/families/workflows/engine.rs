@@ -817,6 +817,80 @@ pub(crate) fn substitute(v: &Value, scope: &Value) -> UaResult<Value> {
 // ---------------------------------------------------------------------------
 // Runs
 
+/// Optional task-local observer notified as soon as a `workflow_runs.run_id`
+/// is proposed (before `create_run` submits its write) or resumed, allowing
+/// cooperative callers (such as the MCP SEP-2663 task bridge) to persist
+/// `backing_id` immediately and cancel the backing `workflow_runs` row even if
+/// cancelled mid-create or mid-step before `workflow_run` returns.
+#[derive(Clone)]
+pub struct RunIdObserver {
+    tx: tokio::sync::watch::Sender<Option<String>>,
+}
+
+impl RunIdObserver {
+    /// Create a fresh observer paired with a receiver notified as soon as the
+    /// workflow run ID is proposed or resumed.
+    pub fn channel() -> (Self, tokio::sync::watch::Receiver<Option<String>>) {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        (Self { tx }, rx)
+    }
+
+    /// Create an observer pre-populated with a known resumed `run_id`.
+    pub fn with_initial(run_id: String) -> Self {
+        let (tx, _rx) = tokio::sync::watch::channel(Some(run_id));
+        Self { tx }
+    }
+
+    /// Publish `run_id` to any attached listeners.
+    pub fn notify(&self, run_id: &str) {
+        let _ = self.tx.send(Some(run_id.to_string()));
+    }
+
+    /// The latest observed `run_id`, if any.
+    pub fn current(&self) -> Option<String> {
+        self.tx.borrow().clone()
+    }
+}
+
+tokio::task_local! {
+    static RUN_ID_OBSERVER: Option<RunIdObserver>;
+}
+
+/// Run `fut` with `observer` attached so [`create_run`] and [`execute`] record
+/// the active `workflow_runs.run_id` as soon as it is known.
+pub async fn scope_run_id_observer<F: std::future::Future>(
+    observer: Option<RunIdObserver>,
+    fut: F,
+) -> F::Output {
+    RUN_ID_OBSERVER.scope(observer, fut).await
+}
+
+/// The workflow run-id observer attached to the current task, if any.
+pub fn current_run_id_observer() -> Option<RunIdObserver> {
+    RUN_ID_OBSERVER.try_with(Clone::clone).ok().flatten()
+}
+
+pub(crate) fn notify_run_id(run_id: &str) {
+    let _ = RUN_ID_OBSERVER.try_with(|obs| {
+        if let Some(obs) = obs {
+            obs.notify(run_id);
+        }
+    });
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Test-only hook fired immediately after `run_mutating_call` returns in
+    /// `execute_step_instance`, inside the gap between nested `finish()` and
+    /// `checkpoint()`, so cancellation tests can deterministically trigger a
+    /// cancel right after a mutating step succeeds.
+    static AFTER_MUTATING_CALL_HOOK: Option<std::sync::Arc<dyn Fn() + Send + Sync>>;
+}
+
+fn workflow_cancelled_err() -> UaError {
+    UaError::conflict_code("cancelled", "workflow cancelled")
+}
+
 /// Store a new run in organization `org` (the caller's, or for a routine's
 /// fire the routine's). Nothing executes until [`execute`].
 #[allow(clippy::too_many_arguments)]
@@ -830,6 +904,17 @@ pub(crate) async fn create_run(
     inputs: &Map<String, Value>,
     task_id: Option<i64>,
 ) -> UaResult<()> {
+    if crate::registry::is_cancelled() {
+        return Err(workflow_cancelled_err());
+    }
+    // Pre-publish the proposed `run_id` BEFORE submitting the SQLite insert so
+    // an early cancellation always knows the exact run_id to clean up, and
+    // check the cancellation token inside the write transaction itself so a
+    // dropped/cancelled future can never orphan a newly inserted `running` row.
+    notify_run_id(run_id);
+    let cancel = crate::registry::current_cancel_token();
+    let _coop = crate::registry::enter_cooperative_section();
+
     let (owner, owner_profile) = (caller.label.clone(), caller.profile.as_str().to_string());
     let (run_id, kind, org) = (run_id.to_string(), kind.to_string(), org.to_string());
     let (name, digest) = (def.name.clone(), def.digest());
@@ -838,6 +923,9 @@ pub(crate) async fn create_run(
     let inputs_sha256 = sha256_hex(&inputs_text);
     hub.db()
         .write_async(move |tx| {
+            if cancel.as_ref().is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+                return Err(workflow_cancelled_err());
+            }
             store::create_run(
                 tx,
                 &NewRun {
@@ -855,7 +943,11 @@ pub(crate) async fn create_run(
                 },
             )
         })
-        .await
+        .await?;
+    if crate::registry::is_cancelled() {
+        return Err(workflow_cancelled_err());
+    }
+    Ok(())
 }
 
 /// What happened to one run of [`execute`].
@@ -1069,12 +1161,26 @@ fn prepare_step_args(
 /// Execute (or continue) a run as `caller` until it finishes, fails, is
 /// denied or waits on an approval.
 pub(crate) async fn execute(hub: &Hub, caller: &Caller, run: &RunRow, def: &Definition) -> UaResult<Report> {
+    notify_run_id(&run.run_id);
+    if crate::registry::is_cancelled() {
+        return Err(workflow_cancelled_err());
+    }
     // Before the lease: a refused run is left exactly as it was.
     require_caller_in_run_org(caller, &run.org_id)?;
     let token = new_run_id();
     let (rid, tok, org, deadline) = (run.run_id.clone(), token.clone(), run.org_id.clone(), lease_deadline());
-    let acquired =
-        hub.db().write_async(move |tx| store::acquire_lease(tx, &org, &rid, &tok, &deadline)).await?;
+    let cancel = crate::registry::current_cancel_token();
+    let acquired = {
+        let _coop = crate::registry::enter_cooperative_section();
+        hub.db()
+            .write_async(move |tx| {
+                if cancel.as_ref().is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+                    return Err(workflow_cancelled_err());
+                }
+                store::acquire_lease(tx, &org, &rid, &tok, &deadline)
+            })
+            .await?
+    };
     match acquired {
         AcquireLease::Held => {}
         AcquireLease::Finished => return finished_report(hub, run, def, "done", None, true).await,
@@ -1088,13 +1194,19 @@ pub(crate) async fn execute(hub: &Hub, caller: &Caller, run: &RunRow, def: &Defi
     match run_steps(hub, caller, run, def, &token).await {
         Ok(report) => Ok(report),
         Err(e) => {
-            // Best effort: release the lease so a retry is not blocked for the
-            // lease period by an internal error.
-            let (rid, tok, msg, org) = (run.run_id.clone(), token.clone(), e.to_string(), run.org_id.clone());
-            let _ = hub
-                .db()
-                .write_async(move |tx| store::release_lease_on_error(tx, &org, &rid, &tok, &msg))
-                .await;
+            // Do not overwrite `workflow_runs.status` to `failed` on cooperative
+            // cancellation — the cancelling bridge transitions `workflow_runs`
+            // and `mcp_tasks` atomically in one transaction.
+            if e.reason_code() != Some("cancelled") {
+                // Best effort: release the lease so a retry is not blocked for
+                // the lease period by an internal error.
+                let (rid, tok, msg, org) =
+                    (run.run_id.clone(), token.clone(), e.to_string(), run.org_id.clone());
+                let _ = hub
+                    .db()
+                    .write_async(move |tx| store::release_lease_on_error(tx, &org, &rid, &tok, &msg))
+                    .await;
+            }
             Err(e)
         }
     }
@@ -1385,6 +1497,9 @@ async fn run_non_mutating(
     let mut attempts = 0;
     let mut last_error = String::new();
     while attempts < max_attempts {
+        if crate::registry::is_cancelled() {
+            return (Outcome::Failed("workflow cancelled".into()), attempts);
+        }
         attempts += 1;
         match registry().call(hub, caller, tool, args.clone()).await {
             Ok(v) => {
@@ -1401,6 +1516,9 @@ async fn run_non_mutating(
                 return (Outcome::Done(v), attempts);
             }
             Err(e) => {
+                if crate::registry::is_cancelled() || e.reason_code() == Some("cancelled") {
+                    return (Outcome::Failed(e.to_string()), attempts);
+                }
                 if let Some(outcome) = classify(&e) {
                     return (outcome, attempts);
                 }
@@ -1857,6 +1975,7 @@ async fn execute_step_instance(
         (t, read_only, idempotency_arg)
     });
 
+    let mut mutating_coop = None;
     let (mut result, attempt_id, is_mutating) = match tool_meta {
         // Local step or read-only tool: no write-ahead attempt row.
         None | Some((_, true, _)) => {
@@ -2020,11 +2139,34 @@ async fn execute_step_instance(
                 return Ok(InstanceResult::Halt(InstanceHalt::LeaseLost));
             };
 
+            // Hold ONE cooperative section from before `run_mutating_call`
+            // until after the checkpoint commits below: the nested `finish()`
+            // drops its own guard on return, so holding this guard prevents a
+            // cancellation arriving in that gap from aborting the workflow at
+            // depth 0 before a known `Outcome::Done` settles its attempt.
+            mutating_coop = crate::registry::enter_cooperative_section();
+
             // Execute the tool call, then settle in Tx 2 below.
             let res = run_mutating_call(ctx.hub, ctx.caller, tool_name, final_args).await;
+            #[cfg(test)]
+            let _ = AFTER_MUTATING_CALL_HOOK.try_with(|h| {
+                if let Some(f) = h {
+                    f();
+                }
+            });
             (res, Some(aid), true)
         }
     };
+
+    // If cancellation fired and the step did NOT produce a known `Outcome::Done`,
+    // honor cancellation immediately without writing a checkpoint (leaving a
+    // cancelled or unknown mutating attempt open for G4 reconciliation as
+    // designed). If the step DID return `Outcome::Done`, commit its checkpoint
+    // under the active lease first, then honor cancellation before any next
+    // step or iteration runs.
+    if crate::registry::is_cancelled() && !matches!(result.0, Outcome::Done(_)) {
+        return Err(workflow_cancelled_err());
+    }
 
     // Enforce cumulative run output cap (`MAX_RUN_OUTPUT_BYTES = 8 MiB`, §5b).
     let mut done_size = 0usize;
@@ -2044,7 +2186,12 @@ async fn execute_step_instance(
     let next_step = if matches!(result.0, Outcome::Done(_)) { next_step_on_done } else { idx as i64 };
     let cp =
         StepCheckpoint { token: ctx.token, idx, step, iteration, result: &result, next_step, attempt_id };
-    if !checkpoint(ctx.hub, ctx.caller, ctx.run, &cp).await? {
+    let committed = checkpoint(ctx.hub, ctx.caller, ctx.run, &cp).await?;
+    drop(mutating_coop);
+    if crate::registry::is_cancelled() {
+        return Err(workflow_cancelled_err());
+    }
+    if !committed {
         return Ok(InstanceResult::Halt(InstanceHalt::LeaseLost));
     }
 
@@ -2134,6 +2281,9 @@ async fn run_steps(
 
     if !stop_immediately {
         'run: loop {
+            if crate::registry::is_cancelled() {
+                return Err(workflow_cancelled_err());
+            }
             if !drain_skips(hub, caller, run, def, token, &mut terminals).await? {
                 return lease_lost_report(hub, run, def).await;
             }
@@ -2326,6 +2476,9 @@ async fn run_steps(
                 let mut stopped_early = false;
 
                 for (k, item) in items.iter().enumerate() {
+                    if crate::registry::is_cancelled() {
+                        return Err(workflow_cancelled_err());
+                    }
                     let key = (step.name.clone(), k as i64);
                     if let Some(cp) = resume.latest_by_iter.get(&key)
                         && cp.status == "done"
@@ -2421,6 +2574,9 @@ async fn run_steps(
                 let mut iter_err: Option<String> = None;
 
                 for k in 0..repeat.max_iterations as usize {
+                    if crate::registry::is_cancelled() {
+                        return Err(workflow_cancelled_err());
+                    }
                     let key = (step.name.clone(), k as i64);
                     if let Some(cp) = resume.latest_by_iter.get(&key)
                         && cp.status == "done"
@@ -3090,5 +3246,133 @@ steps:
             big_rep.error.as_deref().unwrap_or_default().contains("cumulative run output limit"),
             "{big_rep:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn mutating_step_returning_success_during_cancel_checkpoints_done_and_stops_before_next_step() {
+        use ua_core::{ActorKind, Config, Profile, identity::Transport};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let wf_dir = dir.path().join("workflows");
+        std::fs::create_dir_all(&wf_dir).unwrap();
+        std::fs::write(
+            wf_dir.join("cancel-after-write.yaml"),
+            r#"steps:
+  - name: write_one
+    tool: fs_write
+    args:
+      path: step1.txt
+      content: written-by-step-1
+  - name: write_two
+    needs: [write_one]
+    tool: fs_write
+    args:
+      path: step2.txt
+      content: written-by-step-2
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = Config::for_home(dir.path());
+        cfg.workspace = Some(ws.clone());
+        let hub = Hub::open(cfg).unwrap();
+        let caller = Caller {
+            label: "builder-1".into(),
+            kind: ActorKind::Agent,
+            profile: Profile::Developer,
+            enforce_profile: true,
+            session_key: None,
+            transport: Transport::Internal,
+            org_id: ua_core::DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
+        };
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let cancel_hook = cancel.clone();
+        let (obs, _obs_rx) = super::super::RunIdObserver::channel();
+        let obs_for_read = obs.clone();
+
+        let deferred = registry()
+            .start_deferred(&hub, &caller, "workflow_run", json!({ "name": "cancel-after-write" }))
+            .await
+            .unwrap();
+
+        let hook: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || cancel_hook.cancel());
+        let outcome = AFTER_MUTATING_CALL_HOOK
+            .scope(
+                Some(hook),
+                super::super::scope_run_id_observer(Some(obs), deferred.finish_cancellable(cancel)),
+            )
+            .await;
+
+        assert!(
+            outcome.is_none(),
+            "workflow should honor cancellation after checkpointing step 1; got {outcome:?}"
+        );
+        let run_id = obs_for_read.current().expect("workflow run_id should have been recorded");
+
+        // Step 1 wrote its file; step 2 MUST NOT have run.
+        assert_eq!(std::fs::read_to_string(ws.join("step1.txt")).unwrap(), "written-by-step-1");
+        assert!(!ws.join("step2.txt").exists(), "next step must never run after cancellation");
+
+        // Step 1 MUST have a committed `done` checkpoint and a settled `done`
+        // attempt (NOT left `'started'`), and zero checkpoints for step 2.
+        let (cps, attempt_statuses) = hub
+            .db()
+            .read({
+                let rid = run_id.clone();
+                move |c| {
+                    let cps = store::latest_checkpoints(c, ua_core::DEFAULT_ORG, &rid)?;
+                    let mut stmt = c.prepare(
+                        "SELECT step_name, status FROM workflow_step_attempts \
+                         WHERE org_id = ?1 AND run_id = ?2 ORDER BY id",
+                    )?;
+                    let atts: Vec<(String, String)> = stmt
+                        .query_map(rusqlite::params![ua_core::DEFAULT_ORG, rid], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })?
+                        .collect::<Result<_, _>>()?;
+                    Ok((cps, atts))
+                }
+            })
+            .unwrap();
+        assert_eq!(cps.len(), 1, "only step 1 should be checkpointed: {cps:?}");
+        assert_eq!(cps.get("write_one").map(|c| c.status.as_str()), Some("done"));
+        assert!(!cps.contains_key("write_two"), "step 2 must not be checkpointed");
+        assert_eq!(
+            attempt_statuses,
+            vec![("write_one".to_string(), "done".to_string())],
+            "step 1 attempt must settle to 'done' rather than staying open"
+        );
+
+        // Resuming the workflow later (after clearing the lease) MUST complete
+        // cleanly without hitting `step_outcome_unknown` and now execute step 2.
+        hub.db()
+            .write({
+                let rid = run_id.clone();
+                move |tx| {
+                    tx.execute(
+                        "UPDATE workflow_runs SET lease_token = NULL, lease_expires_at = NULL \
+                         WHERE org_id = ?1 AND run_id = ?2",
+                        rusqlite::params![ua_core::DEFAULT_ORG, rid],
+                    )?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+        let resumed = registry()
+            .call(
+                &hub,
+                &caller,
+                "workflow_run",
+                json!({ "name": "cancel-after-write", "run_id": run_id, "resume": true }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed["status"], "done", "resume must not block on step_outcome_unknown: {resumed}");
+        assert_eq!(std::fs::read_to_string(ws.join("step2.txt")).unwrap(), "written-by-step-2");
     }
 }
