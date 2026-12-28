@@ -570,4 +570,249 @@ mod tests {
         assert_eq!(err.0, "client_id host resolves to a non-public address (127.0.0.1)");
         assert_eq!(seen.lock().unwrap().len(), before);
     }
+
+    /// Task #3403 (Slice S5): full end-to-end CIMD (`ClientKind::MetadataDocument`)
+    /// + PKCE `S256` flow -> `uao_` bearer token calling MCP `2026-07-28`
+    /// `server/discover` and stateless `tools/call` (`profile_status`), plus
+    /// confirming `<issuer>/mcp` audience mismatch is refused on `/api`.
+    #[cfg(feature = "mcp-server")]
+    #[tokio::test]
+    async fn cimd_client_pkce_s256_end_to_end_2026_07_28_and_audience_refusal() {
+        use std::sync::Arc;
+
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode, header};
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use http_body_util::BodyExt as _;
+        use serde_json::json;
+        use sha2::{Digest as _, Sha256};
+        use tokio_util::sync::CancellationToken;
+        use tower::ServiceExt as _;
+
+        const CIMD_CLIENT_ID: &str = "https://cimd-2026.example.com/oauth/client.json";
+        const CIMD_REDIRECT: &str = "https://cimd-2026.example.com/callback";
+        const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk-cimd-s5-verifier";
+        const BASE: &str = "https://hub.example.com";
+
+        let doc = format!(
+            r#"{{"client_id":"{CIMD_CLIENT_ID}","client_name":"CIMD 2026 Client","redirect_uris":["{CIMD_REDIRECT}"],"token_endpoint_auth_method":"none"}}"#
+        );
+        let parsed = parse_document(CIMD_CLIENT_ID, "cimd-2026.example.com", doc.as_bytes()).unwrap();
+        store(CIMD_CLIENT_ID, Ok(parsed));
+
+        let mut cfg = ua_core::Config::for_home(std::env::temp_dir());
+        cfg.public_url = Some(BASE.into());
+        cfg.enforce_auth = true;
+        cfg.oauth_enabled = true;
+        cfg.oauth_dcr_enabled = false;
+        cfg.oauth_cimd_enabled = true;
+        cfg.oauth_cimd_allow = vec![".example.com".into()];
+        cfg.mcp_protocol_2026_enabled = true;
+        cfg.human_identities = vec!["operator".into()];
+        cfg.oauth_identities = vec!["remote-agent".into()];
+        cfg.apply_oauth_profiles();
+
+        let hub = ua_tools::Hub::in_memory(cfg).unwrap();
+        ua_tools::people::bootstrap(&hub).unwrap();
+        let state = crate::AppState::new(hub, Arc::new(ua_tools::builtin_registry()));
+        let app = crate::router(state.clone(), CancellationToken::new());
+
+        let send = |req: Request<Body>| {
+            let app = app.clone();
+            async move { app.oneshot(req).await.unwrap() }
+        };
+        let body_text = |resp: axum::response::Response| async move {
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            String::from_utf8(bytes.to_vec()).unwrap()
+        };
+
+        // 1. Metadata advertises CIMD without DCR when `oauth_dcr_enabled = false`.
+        let meta_resp =
+            send(Request::get("/.well-known/oauth-authorization-server").body(Body::empty()).unwrap()).await;
+        assert_eq!(meta_resp.status(), StatusCode::OK);
+        let meta: Value = serde_json::from_str(&body_text(meta_resp).await).unwrap();
+        assert_eq!(meta["client_id_metadata_document_supported"], true);
+        assert!(meta.get("registration_endpoint").is_none());
+
+        // 2. Sign in operator via login link.
+        let link = crate::login::create_login_link(&state.hub, "operator", "cimd-test").unwrap();
+        let link_token = link.split("token=").nth(1).unwrap();
+        let login_body =
+            url::form_urlencoded::Serializer::new(String::new()).append_pair("token", link_token).finish();
+        let login_resp = send(
+            Request::post("/login/link")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(login_body))
+                .unwrap(),
+        )
+        .await;
+        assert!(login_resp.status().is_redirection());
+        let cookie = login_resp
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find(|v| v.starts_with("ua_session="))
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // 3. Drive `/oauth/authorize` with the CIMD URL client_id + PKCE S256.
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(VERIFIER.as_bytes()));
+        let auth_q = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([
+                ("response_type", "code"),
+                ("client_id", CIMD_CLIENT_ID),
+                ("redirect_uri", CIMD_REDIRECT),
+                ("scope", "mcp"),
+                ("state", "cimd-state"),
+                ("code_challenge", &challenge),
+                ("code_challenge_method", "S256"),
+            ])
+            .finish();
+        let page_resp = send(
+            Request::get(format!("/oauth/authorize?{auth_q}"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(page_resp.status(), StatusCode::OK);
+        let html = body_text(page_resp).await;
+        assert!(html.contains("CIMD 2026 Client (cimd-2026.example.com)"), "{html}");
+        let extract_hidden = |name: &str| -> String {
+            let marker = format!("name=\"{name}\" value=\"");
+            let start = html.find(&marker).unwrap() + marker.len();
+            html[start..].split('"').next().unwrap().to_string()
+        };
+        let (rid, csrf) = (extract_hidden("request_id"), extract_hidden("csrf"));
+        let decide_body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([
+                ("request_id", rid.as_str()),
+                ("csrf", csrf.as_str()),
+                ("decision", "approve"),
+                ("identity", "remote-agent"),
+            ])
+            .finish();
+        let decide_resp = send(
+            Request::post("/oauth/authorize")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(decide_body))
+                .unwrap(),
+        )
+        .await;
+        assert!(decide_resp.status().is_redirection());
+        let loc = decide_resp.headers().get(header::LOCATION).unwrap().to_str().unwrap().to_string();
+        assert!(loc.starts_with(CIMD_REDIRECT), "{loc}");
+        let parsed_loc = url::Url::parse(&loc).unwrap();
+        let code = parsed_loc.query_pairs().find(|(k, _)| k == "code").unwrap().1.to_string();
+        assert!(code.starts_with("uac_"));
+
+        // 4. Exchange code with PKCE verifier -> `uao_` bearer token.
+        let tok_body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([
+                ("grant_type", "authorization_code"),
+                ("client_id", CIMD_CLIENT_ID),
+                ("code", code.as_str()),
+                ("redirect_uri", CIMD_REDIRECT),
+                ("code_verifier", VERIFIER),
+            ])
+            .finish();
+        let tok_resp = send(
+            Request::post("/oauth/token")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(tok_body))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(tok_resp.status(), StatusCode::OK);
+        let tok_json: Value = serde_json::from_str(&body_text(tok_resp).await).unwrap();
+        let access = tok_json["access_token"].as_str().unwrap();
+        assert!(access.starts_with("uao_"));
+        let bearer = format!("Bearer {access}");
+
+        // 5. Call `2026-07-28` `server/discover` and stateless `tools/call` (`profile_status`).
+        let disc_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "server/discover",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        });
+        let disc_resp = send(
+            Request::post("/mcp")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::ACCEPT, "application/json, text/event-stream")
+                .header("mcp-protocol-version", "2026-07-28")
+                .header("mcp-method", "server/discover")
+                .header(header::HOST, "localhost")
+                .body(Body::from(disc_body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(disc_resp.status(), StatusCode::OK);
+        assert!(disc_resp.headers().get("mcp-session-id").is_none());
+
+        let call_body = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "profile_status",
+                "arguments": {},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        });
+        let call_resp = send(
+            Request::post("/mcp")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::ACCEPT, "application/json, text/event-stream")
+                .header("mcp-protocol-version", "2026-07-28")
+                .header("mcp-method", "tools/call")
+                .header("mcp-name", "profile_status")
+                .header(header::HOST, "localhost")
+                .body(Body::from(call_body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(call_resp.status(), StatusCode::OK);
+        assert!(call_resp.headers().get("mcp-session-id").is_none());
+        let call_text = body_text(call_resp).await;
+        let call_rpc: Value = serde_json::from_str(call_text.trim())
+            .or_else(|_| {
+                call_text
+                    .lines()
+                    .find_map(|l| l.strip_prefix("data:").map(str::trim))
+                    .map(serde_json::from_str)
+                    .unwrap()
+            })
+            .unwrap();
+        let ps = ua_tools::connect_probe::parse_tool_call_result(&call_rpc, "profile_status").unwrap();
+        assert_eq!(ps["identity"], "remote-agent");
+        assert_eq!(ps["profile"], "public");
+
+        // 6. Audience mismatch: `<issuer>/mcp` CIMD token is refused on `/api/whoami`.
+        let api_resp = send(
+            Request::get("/api/whoami")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::HOST, "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(api_resp.status(), StatusCode::UNAUTHORIZED);
+    }
 }

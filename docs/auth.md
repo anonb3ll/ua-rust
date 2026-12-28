@@ -302,7 +302,14 @@ Rules the server enforces:
   rebinding cannot swap it. No redirects, no proxy, 5 s timeout, 5 KiB cap, at
   most four fetches in flight; results cached for an hour, failures for a
   minute. The document must repeat the same `client_id`, list
-  `redirect_uris`, and describe a public client.
+  `redirect_uris`, and describe a public client. During the MCP `2026-07-28`
+  dual-mode transition, `oauth_cimd_enabled = true` can run alongside
+  `oauth_dcr_enabled = true` (advertising both
+  `client_id_metadata_document_supported` and `registration_endpoint` in RFC
+  8414 metadata); `uao_` bearer tokens issued via CIMD + PKCE `S256` work
+  identically on stateless `2026-07-28` (`server/discover`, `tools/call`) and
+  legacy sessionful `/mcp` requests while keeping RFC 8707 audience
+  enforcement (`<public_url>/mcp` tokens refused on `/api`).
 
 Tokens are opaque: `uao_` (access), `uar_` (refresh), `uac_` (code), each
 followed by 32 random bytes in base64url.

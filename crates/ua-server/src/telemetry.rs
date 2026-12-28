@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::{HeaderMap, Request, Response};
 use opentelemetry::Context;
-use opentelemetry::propagation::TextMapPropagator;
+use opentelemetry::propagation::{Extractor, TextMapPropagator};
 use opentelemetry::trace::{SpanBuilder, TraceContextExt, Tracer, TracerProvider};
 use opentelemetry_http::{Bytes, HeaderExtractor, HttpClient, HttpError};
 use opentelemetry_otlp::{Protocol, RetryPolicy, WithExportConfig, WithHttpConfig};
@@ -29,6 +29,13 @@ use ua_ingress::{Outbound, policy};
 use url::Url;
 
 use crate::auth::AuthIdentity;
+
+/// Pinned OpenTelemetry Semantic Conventions version for MCP and GenAI spans.
+pub const OTEL_MCP_SEMCONV_VERSION: &str = "1.39.0";
+
+/// Pinned OpenTelemetry Semantic Conventions schema URL recorded on exported
+/// OpenTelemetry resources so downstream collectors know the exact revision.
+pub const OTEL_SEMCONV_SCHEMA_URL: &str = "https://opentelemetry.io/schemas/1.39.0";
 
 type ExportFilter = tracing_subscriber::filter::FilterFn<fn(&tracing::Metadata<'_>) -> bool>;
 
@@ -145,11 +152,13 @@ impl Telemetry {
             .with_sampler(Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(cfg.sample_ratio))))
             .with_resource(
                 Resource::builder_empty()
-                    .with_service_name(cfg.service_name.clone())
-                    .with_attribute(opentelemetry::KeyValue::new(
-                        "service.version",
-                        env!("CARGO_PKG_VERSION"),
-                    ))
+                    .with_schema_url(
+                        [
+                            opentelemetry::KeyValue::new("service.name", cfg.service_name.clone()),
+                            opentelemetry::KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
+                        ],
+                        OTEL_SEMCONV_SCHEMA_URL,
+                    )
                     .build(),
             )
             .build();
@@ -185,6 +194,82 @@ pub(crate) fn attach_parent(span: &tracing::Span, headers: &HeaderMap, caller: O
         if parent.span().span_context().is_valid() {
             let _ = span.set_parent(parent);
         }
+    }
+}
+
+/// W3C Trace Context extractor over JSON-RPC `params._meta` fields (SEP-414).
+struct MetaTraceExtractor<'a> {
+    traceparent: Option<&'a str>,
+    tracestate: Option<&'a str>,
+}
+
+impl Extractor for MetaTraceExtractor<'_> {
+    fn get(&self, key: &str) -> Option<&str> {
+        if key.eq_ignore_ascii_case("traceparent") {
+            self.traceparent
+        } else if key.eq_ignore_ascii_case("tracestate") {
+            self.tracestate
+        } else {
+            None
+        }
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        let mut keys = Vec::with_capacity(2);
+        if self.traceparent.is_some() {
+            keys.push("traceparent");
+        }
+        if self.tracestate.is_some() {
+            keys.push("tracestate");
+        }
+        keys
+    }
+}
+
+fn extract_mcp_parent_context(
+    propagator: &TraceContextPropagator,
+    meta_traceparent: Option<&str>,
+    meta_tracestate: Option<&str>,
+    headers: Option<&HeaderMap>,
+) -> Option<Context> {
+    if meta_traceparent.is_some() {
+        let from_meta = propagator
+            .extract(&MetaTraceExtractor { traceparent: meta_traceparent, tracestate: meta_tracestate });
+        if from_meta.span().span_context().is_valid() {
+            return Some(from_meta);
+        }
+    }
+    if let Some(headers) = headers {
+        let from_headers = propagator.extract(&HeaderExtractor(headers));
+        if from_headers.span().span_context().is_valid() {
+            return Some(from_headers);
+        }
+    }
+    None
+}
+
+/// Continue the caller's W3C trace (`traceparent`, `tracestate`) on an MCP
+/// server `span`, for an authenticated caller only (#3041).
+///
+/// Checks JSON-RPC `params._meta` (SEP-414) first; if `_meta` lacks a valid
+/// `traceparent`, falls back to HTTP `headers` (preserving legacy `2025-06-18`
+/// behavior). Call before `span` is first entered.
+#[cfg_attr(not(feature = "mcp-server"), allow(dead_code))]
+pub(crate) fn attach_mcp_parent(
+    span: &tracing::Span,
+    meta_traceparent: Option<&str>,
+    meta_tracestate: Option<&str>,
+    headers: Option<&HeaderMap>,
+    caller: Option<&AuthIdentity>,
+) {
+    let authenticated = caller.is_some_and(|id| !ua_tools::people::anonymous_kind(id.kind));
+    if !authenticated || !ua_tools::telemetry::active() {
+        return;
+    }
+    let propagator = TraceContextPropagator::new();
+    if let Some(parent) = extract_mcp_parent_context(&propagator, meta_traceparent, meta_tracestate, headers)
+    {
+        let _ = span.set_parent(parent);
     }
 }
 
@@ -417,5 +502,79 @@ mod tests {
             }),
         };
         exercise_failing_collector(StatusCode::OK, partial.encode_to_vec()).await;
+    }
+
+    #[test]
+    fn semconv_constants_and_resource_schema_url_are_pinned() {
+        assert_eq!(OTEL_MCP_SEMCONV_VERSION, "1.39.0");
+        assert_eq!(OTEL_SEMCONV_SCHEMA_URL, "https://opentelemetry.io/schemas/1.39.0");
+        let resource = Resource::builder_empty()
+            .with_schema_url(
+                [
+                    opentelemetry::KeyValue::new("service.name", "ua-rust"),
+                    opentelemetry::KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
+                ],
+                OTEL_SEMCONV_SCHEMA_URL,
+            )
+            .build();
+        assert_eq!(resource.schema_url(), Some(OTEL_SEMCONV_SCHEMA_URL));
+        assert_eq!(resource.len(), 2);
+    }
+
+    #[test]
+    fn allow_export_admits_hub_targets_and_rejects_rmcp() {
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry());
+        assert!(allow_export(tracing::info_span!(target: "ua_server", "mcp_probe").metadata().unwrap()));
+        assert!(allow_export(tracing::info_span!(target: "ua_tools", "tool_probe").metadata().unwrap()));
+        assert!(!allow_export(tracing::info_span!(target: "rmcp", "rmcp_probe").metadata().unwrap()));
+        assert!(!allow_export(
+            tracing::info_span!(target: "rmcp::service", "rmcp_nested").metadata().unwrap()
+        ));
+    }
+
+    #[test]
+    fn mcp_parent_extraction_prefers_meta_and_falls_back_to_http_headers() {
+        let prop = TraceContextPropagator::new();
+        let meta_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let http_tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+
+        let mut headers = HeaderMap::new();
+        headers.insert("traceparent", http_tp.parse().unwrap());
+        headers.insert("tracestate", "http=1".parse().unwrap());
+
+        // 1. Both present: _meta wins, and does not borrow unrelated HTTP tracestate.
+        let ctx = extract_mcp_parent_context(&prop, Some(meta_tp), Some("meta=1"), Some(&headers)).unwrap();
+        let span = ctx.span();
+        let sc = span.span_context();
+        assert_eq!(sc.trace_id().to_string(), "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert_eq!(sc.span_id().to_string(), "00f067aa0ba902b7");
+        assert_eq!(sc.trace_state().header(), "meta=1");
+
+        let ctx_no_state = extract_mcp_parent_context(&prop, Some(meta_tp), None, Some(&headers)).unwrap();
+        let span_no_state = ctx_no_state.span();
+        let sc_no_state = span_no_state.span_context();
+        assert_eq!(sc_no_state.trace_id().to_string(), "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert_eq!(sc_no_state.trace_state().header(), "");
+
+        // 2. Absent _meta: falls back to HTTP headers.
+        let ctx_http = extract_mcp_parent_context(&prop, None, None, Some(&headers)).unwrap();
+        let span_http = ctx_http.span();
+        let sc_http = span_http.span_context();
+        assert_eq!(sc_http.trace_id().to_string(), "0af7651916cd43dd8448eb211c80319c");
+        assert_eq!(sc_http.span_id().to_string(), "b7ad6b7169203331");
+        assert_eq!(sc_http.trace_state().header(), "http=1");
+
+        // 3. Invalid _meta: falls back to HTTP headers.
+        let ctx_fallback =
+            extract_mcp_parent_context(&prop, Some("not-a-valid-traceparent"), Some("bad=1"), Some(&headers))
+                .unwrap();
+        assert_eq!(
+            ctx_fallback.span().span_context().trace_id().to_string(),
+            "0af7651916cd43dd8448eb211c80319c"
+        );
+
+        // 4. Both invalid/absent: None.
+        assert!(extract_mcp_parent_context(&prop, Some("bad"), None, None).is_none());
+        assert!(extract_mcp_parent_context(&prop, None, None, None).is_none());
     }
 }

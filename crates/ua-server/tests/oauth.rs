@@ -1448,3 +1448,141 @@ async fn control_center_lists_and_revokes_single_oauth_grant_without_mcp_server(
     assert_eq!(after["session_count"], 1, "{after}");
     assert_eq!(after["sessions"][0]["session_id"], fam2, "{after}");
 }
+
+/// Task #3403 (Slice S5): OAuth 2.1 CIMD + DCR dual-mode discovery, SSRF and
+/// host-allowlist refusal at `/oauth/authorize`, PKCE `S256` -> `uao_` bearer
+/// token working across BOTH MCP `2026-07-28` (`server/discover` + stateless
+/// `tools/call`) and legacy `2025-06-18`, plus RFC 8707 audience enforcement
+/// (`<issuer>/mcp` token refused on `/api`) in `2026-07-28` mode.
+#[cfg(feature = "mcp-server")]
+#[tokio::test]
+async fn oauth_cimd_enabled_dual_mode_2026_07_28_and_audience_mismatch() {
+    let mut cfg = config();
+    cfg.oauth_cimd_enabled = true;
+    cfg.oauth_dcr_enabled = true;
+    cfg.oauth_cimd_allow = vec![".example.com".into()];
+    cfg.mcp_protocol_2026_enabled = true;
+    let hub = TestHub::new(cfg);
+
+    // 1. Authorization server metadata advertises both CIMD and DCR during dual-mode transition.
+    let meta = json_body(hub.send(get("/.well-known/oauth-authorization-server", None, None)).await).await;
+    assert_eq!(meta["client_id_metadata_document_supported"], true, "{meta}");
+    assert_eq!(meta["registration_endpoint"], "https://hub.example.com/oauth/register", "{meta}");
+    assert_eq!(meta["code_challenge_methods_supported"], json!(["S256"]));
+
+    // 2. SSRF / non-DNS / non-allowlisted CIMD URLs fail closed at `/oauth/authorize`.
+    let cookie = hub.sign_in("operator").await;
+    for bad_client_id in [
+        "https://127.0.0.1/oauth/client.json",
+        "https://localhost/oauth/client.json",
+        "https://evil.test/oauth/client.json",
+    ] {
+        let resp = hub.send(get(&authorize_url(bad_client_id, VERIFIER, None), Some(&cookie), None)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad_client_id}");
+    }
+
+    // 3. PKCE S256 authorization code flow mints a `/mcp`-scoped `uao_` bearer token.
+    let client_id = public_client(&hub).await;
+    let code = authorize(&hub, &cookie, &client_id, VERIFIER, None).await;
+    let (status, t) = exchange(&hub, &client_id, &code, VERIFIER).await;
+    assert_eq!(status, StatusCode::OK, "{t}");
+    let access = t["access_token"].as_str().unwrap();
+    assert!(access.starts_with("uao_"));
+    let auth = format!("Bearer {access}");
+
+    // 4. `2026-07-28` `server/discover` succeeds statelessly without `Mcp-Session-Id`.
+    let discover_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "server/discover",
+        "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": { "name": "oauth-2026-test", "version": "0.1" }
+            }
+        }
+    });
+    let resp = hub
+        .send(post_json(
+            "/mcp",
+            &discover_req,
+            &[
+                ("authorization", &auth),
+                ("accept", "application/json, text/event-stream"),
+                ("mcp-protocol-version", "2026-07-28"),
+                ("mcp-method", "server/discover"),
+                ("host", "localhost"),
+            ],
+        ))
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers().get("mcp-session-id").is_none());
+    let disc_body = text_body(resp).await;
+    let disc_json: Value = serde_json::from_str(disc_body.trim())
+        .or_else(|_| {
+            disc_body
+                .lines()
+                .find_map(|l| l.strip_prefix("data:").map(str::trim))
+                .map(serde_json::from_str)
+                .unwrap()
+        })
+        .unwrap();
+    let versions: Vec<&str> = disc_json["result"]["supportedVersions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(versions.contains(&"2026-07-28"), "{disc_json}");
+
+    // 5. `2026-07-28` stateless `tools/call` (`profile_status`) succeeds under OAuth identity/profile.
+    let call_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "profile_status",
+            "arguments": {},
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {}
+            }
+        }
+    });
+    let resp = hub
+        .send(post_json(
+            "/mcp",
+            &call_req,
+            &[
+                ("authorization", &auth),
+                ("accept", "application/json, text/event-stream"),
+                ("mcp-protocol-version", "2026-07-28"),
+                ("mcp-method", "tools/call"),
+                ("mcp-name", "profile_status"),
+                ("host", "localhost"),
+            ],
+        ))
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers().get("mcp-session-id").is_none());
+    let call_body = text_body(resp).await;
+    let call_json: Value = serde_json::from_str(call_body.trim())
+        .or_else(|_| {
+            call_body
+                .lines()
+                .find_map(|l| l.strip_prefix("data:").map(str::trim))
+                .map(serde_json::from_str)
+                .unwrap()
+        })
+        .unwrap();
+    let ps = ua_tools::connect_probe::parse_tool_call_result(&call_json, "profile_status").unwrap();
+    assert_eq!(ps["identity"], "remote-agent");
+    assert_eq!(ps["profile"], "public");
+
+    // 6. Legacy `2025-06-18` still works concurrently with the same `uao_` token.
+    assert_eq!(mcp_initialize_status(&hub, access).await, StatusCode::OK);
+
+    // 7. RFC 8707 audience mismatch (`<issuer>/mcp` token refused on `/api`) holds in 2026-07-28 mode.
+    assert_eq!(hub.send(get("/api/whoami", None, Some(access))).await.status(), StatusCode::UNAUTHORIZED);
+}

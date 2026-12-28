@@ -952,118 +952,806 @@ async fn mcp_plans_vault_and_org_resources_match_tool_authorization_and_visibili
 }
 
 #[cfg(feature = "otel")]
-#[tokio::test]
-async fn telemetry_mcp_tools_call_inherits_traceparent() {
+mod otel_tests {
+    use std::sync::OnceLock;
+    use std::time::Duration;
+
     use axum::body::Bytes;
+    use axum::http::StatusCode;
     use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+    use opentelemetry_proto::tonic::common::v1::any_value;
+    use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, Span, span::SpanKind};
     use prost::Message;
+    use secrecy::SecretString;
+    use serde_json::{Value, json};
+    use tokio::sync::{Mutex, MutexGuard, mpsc};
     use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-    let collector = axum::Router::new().route(
-        "/collect",
-        axum::routing::post(move |body: Bytes| {
-            let sender = sender.clone();
-            async move {
-                sender.send(body).unwrap();
-                StatusCode::OK
+    use super::{TOKEN_A1, common, mcp_open, parse_mcp_body};
+    use crate::common::{TestHub, post_json, text_body};
+
+    fn global_telemetry() -> &'static Mutex<ua_server::telemetry::Telemetry> {
+        static TELEMETRY: OnceLock<Mutex<ua_server::telemetry::Telemetry>> = OnceLock::new();
+        TELEMETRY.get_or_init(|| {
+            // An rmcp worker is detached from the request's current span and dispatcher.
+            // Install the same global subscriber topology as the CLI once per test binary.
+            let (layer, telemetry) = ua_server::telemetry::layer();
+            tracing_subscriber::registry().with(layer).init();
+            Mutex::new(telemetry)
+        })
+    }
+
+    struct OtelCollectorHarness {
+        telemetry: MutexGuard<'static, ua_server::telemetry::Telemetry>,
+        endpoint: String,
+        receiver: mpsc::UnboundedReceiver<Bytes>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl OtelCollectorHarness {
+        async fn start(sample_ratio: f64) -> Self {
+            let mut telemetry = global_telemetry().lock().await;
+            let (sender, receiver) = mpsc::unbounded_channel();
+            let collector = axum::Router::new().route(
+                "/collect",
+                axum::routing::post(move |body: Bytes| {
+                    let sender = sender.clone();
+                    async move {
+                        let _ = sender.send(body);
+                        StatusCode::OK
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind(("localhost", 0)).await.unwrap();
+            let endpoint = format!("http://{}/collect", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, collector).await.unwrap() });
+            let cfg = ua_core::TelemetryConfig {
+                enabled: true,
+                otlp_endpoint: Some(endpoint.clone()),
+                sample_ratio,
+                ..Default::default()
+            };
+            telemetry.activate(&cfg);
+            assert!(ua_tools::telemetry::active());
+            Self { telemetry, endpoint, receiver, server }
+        }
+
+        fn telemetry_config(&self, sample_ratio: f64) -> ua_core::TelemetryConfig {
+            ua_core::TelemetryConfig {
+                enabled: true,
+                otlp_endpoint: Some(self.endpoint.clone()),
+                sample_ratio,
+                ..Default::default()
             }
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind(("localhost", 0)).await.unwrap();
-    let endpoint = format!("http://{}/collect", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, collector).await.unwrap() });
+        }
 
-    // An rmcp worker is detached from the request's current span and dispatcher.
-    // Install the same global subscriber topology as the CLI.
-    let (layer, mut telemetry) = ua_server::telemetry::layer();
-    tracing_subscriber::registry().with(layer).init();
-    let mut config = common::config();
-    config.agent_tokens = Some(SecretString::from(format!("builder-1:{TOKEN_A1}")));
-    config.telemetry = ua_core::TelemetryConfig {
-        enabled: true,
-        otlp_endpoint: Some(endpoint),
-        sample_ratio: 0.0, // A sampled remote parent must override this root ratio.
-        ..Default::default()
-    };
-    telemetry.activate(&config.telemetry);
-    let hub = TestHub::new(config);
-    // #3041: an anonymous request (a public route, no credential) and a
-    // refused one (a wrong token) carry a sampled parent of another trace.
-    // Neither may continue it, so under a root ratio of 0 nothing of that
-    // trace is exported.
-    const UNTRUSTED_PARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
-    let mut healthz = common::get("/healthz", None, None);
-    healthz.headers_mut().insert("traceparent", UNTRUSTED_PARENT.parse().unwrap());
-    assert_eq!(hub.send(healthz).await.status(), StatusCode::OK);
-    let refused = hub
-        .send(post_json(
-            "/mcp",
-            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "profile_status", "arguments": {}}}),
-            &[
-                ("authorization", "Bearer wrong-token"),
-                ("accept", "application/json, text/event-stream"),
-                ("host", "localhost"),
-                ("traceparent", UNTRUSTED_PARENT),
-            ],
-        ))
-        .await;
-    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
-    let (session, _) = mcp_open(&hub, TOKEN_A1).await;
-    let response = hub
-        .send(post_json(
-            "/mcp?token=trace-query-must-stay-private",
-            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": {"name": "profile_status", "arguments": {}}}),
-            &[
-                ("authorization", &format!("Bearer {TOKEN_A1}")),
-                ("accept", "application/json, text/event-stream"),
-                ("mcp-session-id", &session),
-                ("host", "localhost"),
-                ("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
-                ("tracestate", "example=sampled"),
-            ],
-        ))
-        .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let result = parse_mcp_body(&text_body(response).await);
-    assert!(result.get("result").is_some(), "{result}");
-    telemetry.shutdown(std::time::Duration::from_secs(5)).await;
+        async fn finish(mut self) -> (Vec<Bytes>, Vec<ResourceSpans>, Vec<Span>) {
+            self.telemetry.shutdown(Duration::from_secs(5)).await;
+            self.server.abort();
+            let mut raw_batches = Vec::new();
+            let mut resource_spans = Vec::new();
+            let mut spans = Vec::new();
+            while let Ok(body) = self.receiver.try_recv() {
+                let decoded = ExportTraceServiceRequest::decode(body.as_ref()).unwrap();
+                raw_batches.push(body);
+                for rs in decoded.resource_spans {
+                    for ss in &rs.scope_spans {
+                        spans.extend(ss.spans.iter().cloned());
+                    }
+                    resource_spans.push(rs);
+                }
+            }
+            (raw_batches, resource_spans, spans)
+        }
+    }
 
-    let mut spans = Vec::new();
-    while let Ok(body) = receiver.try_recv() {
+    fn span_attr_str(span: &Span, key: &str) -> Option<String> {
+        span.attributes.iter().find(|kv| kv.key == key).and_then(|kv| match &kv.value {
+            Some(v) => match &v.value {
+                Some(any_value::Value::StringValue(s)) => Some(s.clone()),
+                _ => None,
+            },
+            None => None,
+        })
+    }
+
+    fn span_attr_int(span: &Span, key: &str) -> Option<i64> {
+        span.attributes.iter().find(|kv| kv.key == key).and_then(|kv| match &kv.value {
+            Some(v) => match &v.value {
+                Some(any_value::Value::IntValue(i)) => Some(*i),
+                _ => None,
+            },
+            None => None,
+        })
+    }
+
+    fn has_attr(span: &Span, key: &str) -> bool {
+        span.attributes.iter().any(|kv| kv.key == key)
+    }
+
+    fn assert_bytes_exclude(batches: &[Bytes], sentinel: &str, label: &str) {
+        let needle = sentinel.as_bytes();
+        for batch in batches {
+            assert!(
+                !batch.windows(needle.len()).any(|w| w == needle),
+                "forbidden sentinel ({label}) leaked into exported OTLP protobuf bytes"
+            );
+        }
+    }
+
+    fn meta_2026(traceparent: Option<&str>, tracestate: Option<&str>, elicit_url: bool) -> Value {
+        let caps = if elicit_url { json!({ "elicitation": { "url": {} } }) } else { json!({}) };
+        let mut meta = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": caps,
+            "io.modelcontextprotocol/clientInfo": { "name": "mcp-otel-test", "version": "0.1" }
+        });
+        if let Some(tp) = traceparent {
+            meta["traceparent"] = json!(tp);
+        }
+        if let Some(ts) = tracestate {
+            meta["tracestate"] = json!(ts);
+        }
+        meta
+    }
+
+    #[tokio::test]
+    async fn telemetry_mcp_tools_call_inherits_traceparent() {
+        let harness = OtelCollectorHarness::start(0.0).await;
+        let mut config = common::config();
+        config.agent_tokens = Some(SecretString::from(format!("builder-1:{TOKEN_A1}")));
+        config.telemetry = harness.telemetry_config(0.0);
+        let hub = TestHub::new(config);
+
+        // #3041: an anonymous request (a public route, no credential) and a
+        // refused one (a wrong token) carry a sampled parent of another trace.
+        // Neither may continue it, so under a root ratio of 0 nothing of that
+        // trace is exported.
+        const UNTRUSTED_PARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        let mut healthz = common::get("/healthz", None, None);
+        healthz.headers_mut().insert("traceparent", UNTRUSTED_PARENT.parse().unwrap());
+        assert_eq!(hub.send(healthz).await.status(), StatusCode::OK);
+        let refused = hub
+            .send(post_json(
+                "/mcp",
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "profile_status", "arguments": {}}}),
+                &[
+                    ("authorization", "Bearer wrong-token"),
+                    ("accept", "application/json, text/event-stream"),
+                    ("host", "localhost"),
+                    ("traceparent", UNTRUSTED_PARENT),
+                ],
+            ))
+            .await;
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+
+        let (session, _) = mcp_open(&hub, TOKEN_A1).await;
+        let response = hub
+            .send(post_json(
+                "/mcp?token=trace-query-must-stay-private",
+                &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "profile_status", "arguments": {}}}),
+                &[
+                    ("authorization", &format!("Bearer {TOKEN_A1}")),
+                    ("accept", "application/json, text/event-stream"),
+                    ("mcp-session-id", &session),
+                    ("host", "localhost"),
+                    ("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+                    ("tracestate", "example=sampled"),
+                ],
+            ))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let result = parse_mcp_body(&text_body(response).await);
+        assert!(result.get("result").is_some(), "{result}");
+
+        let (raw_batches, resource_spans, spans) = harness.finish().await;
+        assert_bytes_exclude(&raw_batches, "trace-query-must-stay-private", "query param");
+        assert_bytes_exclude(&raw_batches, TOKEN_A1, "bearer token");
+        assert_bytes_exclude(&raw_batches, &session, "raw Mcp-Session-Id");
+        assert!(!resource_spans.is_empty(), "expected exported ResourceSpans");
+        for rs in &resource_spans {
+            assert_eq!(rs.schema_url, ua_server::telemetry::OTEL_SEMCONV_SCHEMA_URL);
+        }
+
+        let untrusted = hex::decode("0af7651916cd43dd8448eb211c80319c").unwrap();
         assert!(
-            !body
-                .windows(b"trace-query-must-stay-private".len())
-                .any(|s| s == b"trace-query-must-stay-private")
+            spans.iter().all(|span| span.trace_id != untrusted),
+            "an anonymous or refused request continued its caller's trace"
         );
-        assert!(!body.windows(TOKEN_A1.len()).any(|s| s == TOKEN_A1.as_bytes()));
-        spans.extend(
-            ExportTraceServiceRequest::decode(body)
-                .unwrap()
-                .resource_spans
-                .into_iter()
-                .flat_map(|resource| resource.scope_spans)
-                .flat_map(|scope| scope.spans),
+        let trace_id = hex::decode("4bf92f3577b34da6a3ce929d0e0e4736").unwrap();
+        let parent_id = hex::decode("00f067aa0ba902b7").unwrap();
+        let mcp = spans
+            .iter()
+            .find(|span| span.name == "tools/call profile_status")
+            .expect("MCP server span (tools/call profile_status)");
+        let tool = spans.iter().find(|span| span.name == "execute_tool profile_status").expect("tool span");
+        let http = spans.iter().find(|span| span.name == "http_request").expect("outer HTTP span");
+        assert_eq!(mcp.kind, SpanKind::Server as i32);
+        assert_eq!(mcp.parent_span_id, parent_id);
+        assert_eq!(http.parent_span_id, parent_id);
+        assert_eq!(tool.parent_span_id, mcp.span_id);
+        assert_eq!(span_attr_str(mcp, "mcp.method.name").as_deref(), Some("tools/call"));
+        assert_eq!(span_attr_str(mcp, "mcp.protocol.version").as_deref(), Some("2025-06-18"));
+        assert_eq!(span_attr_str(mcp, "ua.mcp.mode").as_deref(), Some("sessionful"));
+        assert_eq!(span_attr_str(mcp, "jsonrpc.request.id").as_deref(), Some("2"));
+        assert_eq!(span_attr_str(mcp, "gen_ai.operation.name").as_deref(), Some("execute_tool"));
+        assert_eq!(span_attr_str(mcp, "gen_ai.tool.name").as_deref(), Some("profile_status"));
+        let session_digest =
+            span_attr_str(mcp, "mcp.session.id").expect("hashed mcp.session.id on sessionful call");
+        assert_eq!(session_digest.len(), 16);
+        assert_ne!(session_digest, session);
+        for span in [mcp, tool, http] {
+            assert_eq!(span.trace_id, trace_id);
+            assert_eq!(span.trace_state, "example=sampled");
+        }
+    }
+
+    #[tokio::test]
+    async fn telemetry_mcp_2026_sep414_meta_traceparent_precedence_and_auth_gate() {
+        let harness = OtelCollectorHarness::start(0.0).await;
+
+        let mut auth_cfg = common::config();
+        auth_cfg.agent_tokens = Some(SecretString::from(format!("builder-1:{TOKEN_A1}")));
+        auth_cfg.telemetry = harness.telemetry_config(0.0);
+        let auth_hub = TestHub::new(auth_cfg);
+
+        // Separate anonymous hub (`enforce_auth = false`) to test #3041 on `_meta.traceparent`.
+        let mut anon_cfg = common::config();
+        anon_cfg.enforce_auth = false;
+        anon_cfg.oauth_enabled = false;
+        anon_cfg.telemetry = harness.telemetry_config(0.0);
+        let anon_hub = TestHub::new(anon_cfg);
+
+        let auth = format!("Bearer {TOKEN_A1}");
+        const DISC_TRACE: &str = "11111111111111111111111111111111";
+        const DISC_PARENT: &str = "1111111111111111";
+        const META_TRACE: &str = "22222222222222222222222222222222";
+        const META_PARENT: &str = "2222222222222222";
+        const HTTP_OVERRIDDEN_TRACE: &str = "33333333333333333333333333333333";
+        const HTTP_OVERRIDDEN_PARENT: &str = "3333333333333333";
+        const HTTP_FALLBACK_TRACE: &str = "44444444444444444444444444444444";
+        const HTTP_FALLBACK_PARENT: &str = "4444444444444444";
+        const ANON_TRACE: &str = "55555555555555555555555555555555";
+        const REFUSED_TRACE: &str = "66666666666666666666666666666666";
+
+        // 1. 2026-07-28 `server/discover` inherits SEP-414 `_meta.traceparent` (no HTTP header).
+        let resp = auth_hub
+            .send(post_json(
+                "/mcp",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": "disc-1",
+                    "method": "server/discover",
+                    "params": {
+                        "_meta": meta_2026(
+                            Some(&format!("00-{DISC_TRACE}-{DISC_PARENT}-01")),
+                            Some("disc=1"),
+                            false
+                        )
+                    }
+                }),
+                &[
+                    ("authorization", &auth),
+                    ("accept", "application/json, text/event-stream"),
+                    ("mcp-protocol-version", "2026-07-28"),
+                    ("mcp-method", "server/discover"),
+                    ("host", "localhost"),
+                ],
+            ))
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 2. 2026-07-28 `tools/call` with BOTH `_meta.traceparent` and HTTP `traceparent`:
+        //    `_meta` MUST take precedence for MCP + `execute_tool` spans.
+        let resp = auth_hub
+            .send(post_json(
+                "/mcp",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "profile_status",
+                        "arguments": {},
+                        "_meta": meta_2026(
+                            Some(&format!("00-{META_TRACE}-{META_PARENT}-01")),
+                            Some("meta=preferred"),
+                            false
+                        )
+                    }
+                }),
+                &[
+                    ("authorization", &auth),
+                    ("accept", "application/json, text/event-stream"),
+                    ("mcp-protocol-version", "2026-07-28"),
+                    ("mcp-method", "tools/call"),
+                    ("mcp-name", "profile_status"),
+                    ("traceparent", &format!("00-{HTTP_OVERRIDDEN_TRACE}-{HTTP_OVERRIDDEN_PARENT}-01")),
+                    ("tracestate", "http=overridden"),
+                    ("host", "localhost"),
+                ],
+            ))
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 3. 2026-07-28 `tools/call` WITHOUT `_meta.traceparent` falls back to HTTP `traceparent`.
+        let resp = auth_hub
+            .send(post_json(
+                "/mcp",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "profile_status",
+                        "arguments": {},
+                        "_meta": meta_2026(None, None, false)
+                    }
+                }),
+                &[
+                    ("authorization", &auth),
+                    ("accept", "application/json, text/event-stream"),
+                    ("mcp-protocol-version", "2026-07-28"),
+                    ("mcp-method", "tools/call"),
+                    ("mcp-name", "profile_status"),
+                    ("traceparent", &format!("00-{HTTP_FALLBACK_TRACE}-{HTTP_FALLBACK_PARENT}-01")),
+                    ("tracestate", "http=fallback"),
+                    ("host", "localhost"),
+                ],
+            ))
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 4. #3041: anonymous caller (`enforce_auth = false`) carrying sampled `_meta.traceparent`
+        //    must NOT continue the trace on `server/discover` or `tools/call`.
+        let anon_disc = anon_hub
+            .send(post_json(
+                "/mcp",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "server/discover",
+                    "params": {
+                        "_meta": meta_2026(Some(&format!("00-{ANON_TRACE}-5555555555555555-01")), None, false)
+                    }
+                }),
+                &[
+                    ("accept", "application/json, text/event-stream"),
+                    ("mcp-protocol-version", "2026-07-28"),
+                    ("mcp-method", "server/discover"),
+                    ("host", "localhost"),
+                ],
+            ))
+            .await;
+        assert_eq!(anon_disc.status(), StatusCode::OK);
+        let anon_call = anon_hub
+            .send(post_json(
+                "/mcp",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 13,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "profile_status",
+                        "arguments": {},
+                        "_meta": meta_2026(Some(&format!("00-{ANON_TRACE}-5555555555555556-01")), None, false)
+                    }
+                }),
+                &[
+                    ("accept", "application/json, text/event-stream"),
+                    ("mcp-protocol-version", "2026-07-28"),
+                    ("mcp-method", "tools/call"),
+                    ("mcp-name", "profile_status"),
+                    ("host", "localhost"),
+                ],
+            ))
+            .await;
+        assert_eq!(anon_call.status(), StatusCode::OK);
+
+        // 5. #3041: refused caller (bad bearer token) carrying `_meta.traceparent` must NOT export.
+        let refused = auth_hub
+            .send(post_json(
+                "/mcp",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 14,
+                    "method": "server/discover",
+                    "params": {
+                        "_meta": meta_2026(Some(&format!("00-{REFUSED_TRACE}-6666666666666666-01")), None, false)
+                    }
+                }),
+                &[
+                    ("authorization", "Bearer wrong-token"),
+                    ("accept", "application/json, text/event-stream"),
+                    ("mcp-protocol-version", "2026-07-28"),
+                    ("mcp-method", "server/discover"),
+                    ("host", "localhost"),
+                ],
+            ))
+            .await;
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+
+        let (_raw_batches, resource_spans, spans) = harness.finish().await;
+        assert!(!resource_spans.is_empty());
+        for rs in &resource_spans {
+            assert_eq!(rs.schema_url, ua_server::telemetry::OTEL_SEMCONV_SCHEMA_URL);
+        }
+
+        // Anonymous and refused traces must never appear.
+        for forbidden_hex in [ANON_TRACE, REFUSED_TRACE] {
+            let forbidden = hex::decode(forbidden_hex).unwrap();
+            assert!(
+                spans.iter().all(|s| s.trace_id != forbidden),
+                "unauthenticated/refused caller continued trace {forbidden_hex}"
+            );
+        }
+
+        // Verify `server/discover` span inherited `_meta.traceparent`.
+        let disc_trace = hex::decode(DISC_TRACE).unwrap();
+        let disc_parent = hex::decode(DISC_PARENT).unwrap();
+        let disc = spans
+            .iter()
+            .find(|s| s.name == "server/discover" && s.trace_id == disc_trace)
+            .expect("2026-07-28 server/discover span");
+        assert_eq!(disc.kind, SpanKind::Server as i32);
+        assert_eq!(disc.parent_span_id, disc_parent);
+        assert_eq!(disc.trace_state, "disc=1");
+        assert_eq!(span_attr_str(disc, "mcp.method.name").as_deref(), Some("server/discover"));
+        assert_eq!(span_attr_str(disc, "mcp.protocol.version").as_deref(), Some("2026-07-28"));
+        assert_eq!(span_attr_str(disc, "ua.mcp.mode").as_deref(), Some("sessionless"));
+        assert_eq!(span_attr_str(disc, "jsonrpc.request.id").as_deref(), Some("disc-1"));
+        assert!(!has_attr(disc, "mcp.session.id"), "stateless discover without handle must omit session id");
+
+        // Verify `_meta` won over HTTP header on `tools/call` -> `execute_tool`.
+        let meta_trace = hex::decode(META_TRACE).unwrap();
+        let meta_parent = hex::decode(META_PARENT).unwrap();
+        let mcp_meta = spans
+            .iter()
+            .find(|s| s.name == "tools/call profile_status" && s.trace_id == meta_trace)
+            .expect("tools/call span inheriting _meta.traceparent");
+        let tool_meta = spans
+            .iter()
+            .find(|s| s.name == "execute_tool profile_status" && s.trace_id == meta_trace)
+            .expect("execute_tool span inheriting _meta.traceparent");
+        assert_eq!(mcp_meta.parent_span_id, meta_parent);
+        assert_eq!(mcp_meta.trace_state, "meta=preferred");
+        assert_eq!(tool_meta.parent_span_id, mcp_meta.span_id);
+        assert_eq!(tool_meta.trace_state, "meta=preferred");
+        assert_eq!(span_attr_str(mcp_meta, "mcp.protocol.version").as_deref(), Some("2026-07-28"));
+        assert_eq!(span_attr_str(mcp_meta, "ua.mcp.mode").as_deref(), Some("sessionless"));
+
+        // Overridden HTTP trace must NOT own any MCP or tool span.
+        let http_overridden = hex::decode(HTTP_OVERRIDDEN_TRACE).unwrap();
+        assert!(
+            spans.iter().filter(|s| s.trace_id == http_overridden).all(|s| s.name == "http_request"),
+            "HTTP header trace must not override valid _meta.traceparent on MCP/tool spans"
         );
+
+        // Verify HTTP header fallback when `_meta` lacks `traceparent`.
+        let fallback_trace = hex::decode(HTTP_FALLBACK_TRACE).unwrap();
+        let fallback_parent = hex::decode(HTTP_FALLBACK_PARENT).unwrap();
+        let mcp_fb = spans
+            .iter()
+            .find(|s| s.name == "tools/call profile_status" && s.trace_id == fallback_trace)
+            .expect("tools/call span falling back to HTTP traceparent");
+        let tool_fb = spans
+            .iter()
+            .find(|s| s.name == "execute_tool profile_status" && s.trace_id == fallback_trace)
+            .expect("execute_tool span falling back to HTTP traceparent");
+        assert_eq!(mcp_fb.parent_span_id, fallback_parent);
+        assert_eq!(mcp_fb.trace_state, "http=fallback");
+        assert_eq!(tool_fb.parent_span_id, mcp_fb.span_id);
     }
-    let untrusted = hex::decode("0af7651916cd43dd8448eb211c80319c").unwrap();
-    assert!(
-        spans.iter().all(|span| span.trace_id != untrusted),
-        "an anonymous or refused request continued its caller's trace"
-    );
-    let trace_id = hex::decode("4bf92f3577b34da6a3ce929d0e0e4736").unwrap();
-    let parent_id = hex::decode("00f067aa0ba902b7").unwrap();
-    let mcp = spans.iter().find(|span| span.name == "mcp_request").expect("MCP request span");
-    let tool = spans.iter().find(|span| span.name == "execute_tool profile_status").expect("tool span");
-    let http = spans.iter().find(|span| span.name == "http_request").expect("outer HTTP span");
-    assert_eq!(mcp.parent_span_id, parent_id);
-    assert_eq!(http.parent_span_id, parent_id);
-    assert_eq!(tool.parent_span_id, mcp.span_id);
-    for span in [mcp, tool, http] {
-        assert_eq!(span.trace_id, trace_id);
-        assert_eq!(span.trace_state, "example=sampled");
+
+    #[tokio::test]
+    async fn telemetry_mcp_semconv_attributes_mrtr_and_strict_redaction() {
+        let harness = OtelCollectorHarness::start(1.0).await;
+        let mut config = common::config();
+        config.agent_tokens = Some(SecretString::from(format!("builder-1:{TOKEN_A1}")));
+        config.mcp_stateless_handles_enabled = true;
+        config.mcp_mrtr_approvals_enabled = true;
+        config.approval_tools = vec!["task_add".into()];
+        config.telemetry = harness.telemetry_config(1.0);
+        let hub = TestHub::new(config);
+        let auth = format!("Bearer {TOKEN_A1}");
+
+        const ARG_SENTINEL: &str = "arg-secret-sentinel-9f8e7d";
+        const QUERY_SENTINEL: &str = "super-secret-search-query-sentinel";
+        const BAD_URI_SENTINEL: &str = "ua://unknown/secret-uri-sentinel";
+        const UNKNOWN_TOOL_SENTINEL: &str = "unknown_secret_tool_sentinel";
+        const BAD_PROMPT_SENTINEL: &str = "not-a-valid-prompt-sentinel";
+
+        // 1. Mint a 2026-07-28 context handle via `X-UA-Context-Handle: new` and save a memory note.
+        let save_resp = hub
+            .send(post_json(
+                "/mcp",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 100,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "memory_save",
+                        "arguments": {
+                            "title": "telemetry redaction probe",
+                            "content": ARG_SENTINEL,
+                            "kind": "note"
+                        },
+                        "_meta": meta_2026(None, None, false)
+                    }
+                }),
+                &[
+                    ("authorization", &auth),
+                    ("accept", "application/json, text/event-stream"),
+                    ("mcp-protocol-version", "2026-07-28"),
+                    ("mcp-method", "tools/call"),
+                    ("mcp-name", "memory_save"),
+                    ("x-ua-context-handle", "new"),
+                    ("host", "localhost"),
+                ],
+            ))
+            .await;
+        assert_eq!(save_resp.status(), StatusCode::OK);
+        let raw_handle = save_resp
+            .headers()
+            .get("x-ua-context-handle")
+            .and_then(|v| v.to_str().ok())
+            .expect("minted X-UA-Context-Handle header")
+            .to_string();
+        assert!(raw_handle.starts_with("uah_"));
+        let _ = text_body(save_resp).await;
+
+        // 2. Listing handlers (`tools/list`, `resources/list`, `resources/templates/list`, `prompts/list`).
+        for (id, method) in [
+            (101, "tools/list"),
+            (102, "resources/list"),
+            (103, "resources/templates/list"),
+            (104, "prompts/list"),
+        ] {
+            let resp = hub
+                .send(post_json(
+                    "/mcp",
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": method,
+                        "params": { "_meta": meta_2026(None, None, false) }
+                    }),
+                    &[
+                        ("authorization", &auth),
+                        ("accept", "application/json, text/event-stream"),
+                        ("mcp-protocol-version", "2026-07-28"),
+                        ("mcp-method", method),
+                        ("x-ua-context-handle", &raw_handle),
+                        ("host", "localhost"),
+                    ],
+                ))
+                .await;
+            assert_eq!(resp.status(), StatusCode::OK, "{method}");
+        }
+
+        // 3. `resources/read` with sensitive query param -> must record template URI only.
+        let search_uri = format!("ua://memory/search/{QUERY_SENTINEL}");
+        let res_resp = hub
+            .send(post_json(
+                "/mcp",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 105,
+                    "method": "resources/read",
+                    "params": {
+                        "uri": search_uri,
+                        "_meta": meta_2026(None, None, false)
+                    }
+                }),
+                &[
+                    ("authorization", &auth),
+                    ("accept", "application/json, text/event-stream"),
+                    ("mcp-protocol-version", "2026-07-28"),
+                    ("mcp-method", "resources/read"),
+                    ("mcp-name", &search_uri),
+                    ("host", "localhost"),
+                ],
+            ))
+            .await;
+        assert_eq!(res_resp.status(), StatusCode::OK);
+
+        // 4. `resources/read` on unknown URI -> `<unknown>` template, raw URI never leaked.
+        let bad_res_resp = hub
+            .send(post_json(
+                "/mcp",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 106,
+                    "method": "resources/read",
+                    "params": {
+                        "uri": BAD_URI_SENTINEL,
+                        "_meta": meta_2026(None, None, false)
+                    }
+                }),
+                &[
+                    ("authorization", &auth),
+                    ("accept", "application/json, text/event-stream"),
+                    ("mcp-protocol-version", "2026-07-28"),
+                    ("mcp-method", "resources/read"),
+                    ("mcp-name", BAD_URI_SENTINEL),
+                    ("host", "localhost"),
+                ],
+            ))
+            .await;
+        assert_eq!(bad_res_resp.status(), StatusCode::OK);
+
+        // 5. `tools/call` on unknown tool -> `<unknown>` tool name, raw name never leaked.
+        let bad_tool_resp = hub
+            .send(post_json(
+                "/mcp",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 107,
+                    "method": "tools/call",
+                    "params": {
+                        "name": UNKNOWN_TOOL_SENTINEL,
+                        "arguments": {},
+                        "_meta": meta_2026(None, None, false)
+                    }
+                }),
+                &[
+                    ("authorization", &auth),
+                    ("accept", "application/json, text/event-stream"),
+                    ("mcp-protocol-version", "2026-07-28"),
+                    ("mcp-method", "tools/call"),
+                    ("mcp-name", UNKNOWN_TOOL_SENTINEL),
+                    ("host", "localhost"),
+                ],
+            ))
+            .await;
+        assert_eq!(bad_tool_resp.status(), StatusCode::OK);
+
+        // 6. `prompts/get` with invalid prompt name -> `<invalid>`, raw name never leaked.
+        let bad_prompt_resp = hub
+            .send(post_json(
+                "/mcp",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 108,
+                    "method": "prompts/get",
+                    "params": {
+                        "name": BAD_PROMPT_SENTINEL,
+                        "_meta": meta_2026(None, None, false)
+                    }
+                }),
+                &[
+                    ("authorization", &auth),
+                    ("accept", "application/json, text/event-stream"),
+                    ("mcp-protocol-version", "2026-07-28"),
+                    ("mcp-method", "prompts/get"),
+                    ("mcp-name", BAD_PROMPT_SENTINEL),
+                    ("host", "localhost"),
+                ],
+            ))
+            .await;
+        assert_eq!(bad_prompt_resp.status(), StatusCode::OK);
+
+        // 7. MRTR `input_required` approval round 1 -> emits `ua.mcp.mrtr_round = 1`,
+        //    never leaks raw `requestState` or tool arguments.
+        let mrtr_resp = hub
+            .send(post_json(
+                "/mcp",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 109,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "task_add",
+                        "arguments": { "title": "mrtr-secret-arg-sentinel" },
+                        "_meta": meta_2026(None, None, true)
+                    }
+                }),
+                &[
+                    ("authorization", &auth),
+                    ("accept", "application/json, text/event-stream"),
+                    ("mcp-protocol-version", "2026-07-28"),
+                    ("mcp-method", "tools/call"),
+                    ("mcp-name", "task_add"),
+                    ("host", "localhost"),
+                ],
+            ))
+            .await;
+        assert_eq!(mrtr_resp.status(), StatusCode::OK);
+        let mrtr_rpc = parse_mcp_body(&text_body(mrtr_resp).await);
+        assert_eq!(mrtr_rpc["result"]["resultType"], "input_required", "{mrtr_rpc}");
+        let raw_request_state =
+            mrtr_rpc["result"]["requestState"].as_str().expect("requestState").to_string();
+        assert!(!raw_request_state.is_empty());
+
+        let (raw_batches, resource_spans, spans) = harness.finish().await;
+        assert!(!resource_spans.is_empty());
+        for rs in &resource_spans {
+            assert_eq!(rs.schema_url, ua_server::telemetry::OTEL_SEMCONV_SCHEMA_URL);
+        }
+
+        // Strict redaction: NONE of these sentinels may appear anywhere in exported OTLP protobuf bytes.
+        for (sentinel, label) in [
+            (TOKEN_A1, "bearer token"),
+            (raw_handle.as_str(), "raw X-UA-Context-Handle"),
+            (raw_request_state.as_str(), "raw requestState"),
+            (ARG_SENTINEL, "tool argument/result"),
+            ("mrtr-secret-arg-sentinel", "MRTR tool argument"),
+            (QUERY_SENTINEL, "resources/read search query"),
+            (BAD_URI_SENTINEL, "unknown resources/read URI"),
+            (UNKNOWN_TOOL_SENTINEL, "unknown tool name"),
+            (BAD_PROMPT_SENTINEL, "invalid prompt name"),
+        ] {
+            assert_bytes_exclude(&raw_batches, sentinel, label);
+        }
+
+        // Forbidden GenAI argument/result attributes must never exist on any span.
+        for span in &spans {
+            assert!(!has_attr(span, "gen_ai.tool.call.arguments"), "span {} leaked arguments", span.name);
+            assert!(!has_attr(span, "gen_ai.tool.call.result"), "span {} leaked result", span.name);
+        }
+
+        // Verify handle correlation digest on `memory_save` and `tools/list` matches and is 16-hex.
+        let save_span =
+            spans.iter().find(|s| s.name == "tools/call memory_save").expect("tools/call memory_save span");
+        let list_span = spans.iter().find(|s| s.name == "tools/list").expect("tools/list span");
+        let save_sid = span_attr_str(save_span, "mcp.session.id").expect("hashed handle digest on save");
+        let list_sid = span_attr_str(list_span, "mcp.session.id").expect("hashed handle digest on list");
+        assert_eq!(save_sid.len(), 16);
+        assert_eq!(save_sid, list_sid, "same context handle must produce stable correlation digest");
+        assert_ne!(save_sid, raw_handle);
+
+        // Verify listing handlers emitted exact server spans.
+        for method in ["tools/list", "resources/list", "resources/templates/list", "prompts/list"] {
+            let s = spans.iter().find(|s| s.name == method).unwrap_or_else(|| panic!("missing {method}"));
+            assert_eq!(s.kind, SpanKind::Server as i32);
+            assert_eq!(span_attr_str(s, "mcp.method.name").as_deref(), Some(method));
+            assert_eq!(span_attr_str(s, "mcp.protocol.version").as_deref(), Some("2026-07-28"));
+            assert_eq!(span_attr_str(s, "ua.mcp.mode").as_deref(), Some("sessionless"));
+        }
+
+        // Verify `resources/read` template URI redaction and unknown URI handling.
+        let res_span = spans
+            .iter()
+            .find(|s| s.name == "resources/read ua://memory/search/{query}")
+            .expect("templated resources/read span");
+        assert_eq!(
+            span_attr_str(res_span, "mcp.resource.uri").as_deref(),
+            Some("ua://memory/search/{query}")
+        );
+        let bad_res_span = spans
+            .iter()
+            .find(|s| {
+                s.name == "resources/read" && span_attr_str(s, "jsonrpc.request.id").as_deref() == Some("106")
+            })
+            .expect("unknown resources/read span");
+        assert_eq!(span_attr_str(bad_res_span, "mcp.resource.uri").as_deref(), Some("<unknown>"));
+        assert_eq!(span_attr_str(bad_res_span, "error.type").as_deref(), Some("resource_not_found"));
+
+        // Verify unknown tool and invalid prompt bounding.
+        let bad_tool_span = spans
+            .iter()
+            .find(|s| {
+                s.name == "tools/call" && span_attr_str(s, "jsonrpc.request.id").as_deref() == Some("107")
+            })
+            .expect("unknown tools/call span");
+        assert_eq!(span_attr_str(bad_tool_span, "gen_ai.tool.name").as_deref(), Some("<unknown>"));
+        assert_eq!(span_attr_str(bad_tool_span, "error.type").as_deref(), Some("not_found"));
+
+        let bad_prompt_span = spans
+            .iter()
+            .find(|s| {
+                s.name == "prompts/get" && span_attr_str(s, "jsonrpc.request.id").as_deref() == Some("108")
+            })
+            .expect("invalid prompts/get span");
+        assert_eq!(span_attr_str(bad_prompt_span, "gen_ai.prompt.name").as_deref(), Some("<invalid>"));
+        assert_eq!(span_attr_str(bad_prompt_span, "error.type").as_deref(), Some("invalid_params"));
+
+        // Verify MRTR round attribute on `tools/call task_add`.
+        let mrtr_span =
+            spans.iter().find(|s| s.name == "tools/call task_add").expect("MRTR tools/call task_add span");
+        assert_eq!(span_attr_int(mrtr_span, "ua.mcp.mrtr_round"), Some(1));
+        assert_eq!(span_attr_str(mrtr_span, "error.type").as_deref(), Some("approval_required"));
     }
-    server.abort();
 }
