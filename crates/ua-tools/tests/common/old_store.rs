@@ -133,5 +133,7 @@ pub fn people_parts() -> Vec<&'static str> {
     names.push(ua_store::mcp_handles::SCHEMA.name);
     names.push(ua_store::mcp_handles::TENANT_PART.name);
     names.push(ua_store::agent_sessions::DOING_SCHEMA.name);
+    names.push(ua_store::questions::SCHEMA.name);
+    names.push(ua_store::questions::TENANT_PART.name);
     names
 }

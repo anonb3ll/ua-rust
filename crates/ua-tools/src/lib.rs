@@ -564,6 +564,10 @@ pub fn schema_parts() -> Vec<Part> {
     // What a session says it is doing (`sessions.v3.doing`,
     // `docs/attention.md` slice 1, task #3405). Two nullable columns.
     parts.push(ua_store::agent_sessions::DOING_SCHEMA.into());
+    // Questions an agent asks a person (`questions.v1`,
+    // `organization.v1.questions`, `docs/attention.md` slice 2, task #3406).
+    parts.push(ua_store::questions::SCHEMA.into());
+    parts.push(ua_store::questions::TENANT_PART.into());
     parts
 }
 
