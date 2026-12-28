@@ -1065,19 +1065,38 @@ pub fn expire_single_active_task(
     Ok(n == 1)
 }
 
-/// List every active (`working` / `input_required`) row backed by a durable
-/// `dispatch_run` or `workflow_run` primitive (at most [`MAX_ACTIVE_HUB`]
-/// rows) so the reaper reconciles finished dispatches, directly resumed
-/// workflows, denied/revoked approvals, and overdue abandoned runs promptly.
-pub fn list_active_backed_tasks(conn: &Connection) -> UaResult<Vec<McpTaskRow>> {
+/// Maximum number of active backed tasks (`dispatch_run` / `workflow_run`)
+/// inspected per background reaper tick. Bounding each tick caps SQLite
+/// read/write work across organizations while a keyset cursor on `task_id`
+/// ensures every active row is visited across consecutive ticks without
+/// starvation.
+pub const REAPER_BACKED_BATCH_LIMIT: usize = 64;
+
+/// List up to `limit` active (`working` / `input_required`) rows backed by a
+/// durable `dispatch_run` or `workflow_run` primitive strictly after
+/// `after_task_id` (ordered by `task_id ASC`) so the reaper bounds work per
+/// tick and advances a keyset cursor across all organizations without
+/// starving later rows.
+pub fn list_active_backed_tasks(
+    conn: &Connection,
+    after_task_id: Option<&str>,
+    limit: usize,
+) -> UaResult<Vec<McpTaskRow>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let sql = format!(
         "SELECT {TASK_COLUMNS} FROM mcp_tasks \
          WHERE backing_kind IN ('dispatch_run', 'workflow_run') \
            AND backing_id IS NOT NULL \
-           AND status IN ('working', 'input_required')"
+           AND status IN ('working', 'input_required') \
+           AND (?1 IS NULL OR task_id > ?1) \
+         ORDER BY task_id ASC \
+         LIMIT ?2"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([], row_to_task)?.collect::<Result<Vec<_>, _>>()?;
+    let rows =
+        stmt.query_map(params![after_task_id, limit as i64], row_to_task)?.collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
@@ -2289,5 +2308,62 @@ mod tests {
             assert_eq!(db.read(|c| get_by_id(c, DEFAULT_ORG, tid)).unwrap().unwrap(), snap);
         }
         assert_eq!(count_cancel_events().len(), 1);
+    }
+
+    #[test]
+    fn list_active_backed_tasks_paginates_across_orgs_with_keyset_cursor() {
+        let db = test_db();
+        let owner = hex64(0x7c);
+        let t0 = "2026-12-27T10:00:00+00:00";
+        let exp = add_ms_to_ts(t0, DEFAULT_DURABLE_TTL_MS);
+
+        db.write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
+                 VALUES ('org-b', 'org-b', 'Org B', 'active', '[]', ?1)",
+                params![t0],
+            )?;
+            for (tid, org, kind, bid) in [
+                ("task-01", DEFAULT_ORG, McpTaskBackingKind::DispatchRun, Some("run-1")),
+                ("task-02", "org-b", McpTaskBackingKind::WorkflowRun, Some("wf-2")),
+                ("task-03", DEFAULT_ORG, McpTaskBackingKind::DispatchRun, Some("run-3")),
+                ("task-04", "org-b", McpTaskBackingKind::DispatchRun, Some("run-4")),
+                ("task-05", DEFAULT_ORG, McpTaskBackingKind::InProcess, None),
+                ("task-06", DEFAULT_ORG, McpTaskBackingKind::DispatchRun, None),
+            ] {
+                insert_checked(
+                    tx,
+                    &NewMcpTask {
+                        task_id: tid,
+                        org_id: org,
+                        owner_key: &owner,
+                        principal_digest: None,
+                        tool_name: "dispatch_task",
+                        backing_kind: kind,
+                        backing_id: bid,
+                        status_message: None,
+                        now: t0,
+                        ttl_ms: DEFAULT_DURABLE_TTL_MS,
+                        expires_at: &exp,
+                    },
+                    TaskCapacityLimits::default(),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(db.read(|c| list_active_backed_tasks(c, None, 0)).unwrap().is_empty());
+
+        let page1 = db.read(|c| list_active_backed_tasks(c, None, 2)).unwrap();
+        let ids1: Vec<&str> = page1.iter().map(|r| r.task_id.as_str()).collect();
+        assert_eq!(ids1, vec!["task-01", "task-02"]);
+
+        let page2 = db.read(|c| list_active_backed_tasks(c, Some("task-02"), 2)).unwrap();
+        let ids2: Vec<&str> = page2.iter().map(|r| r.task_id.as_str()).collect();
+        assert_eq!(ids2, vec!["task-03", "task-04"]);
+
+        let page3 = db.read(|c| list_active_backed_tasks(c, Some("task-04"), 2)).unwrap();
+        assert!(page3.is_empty());
     }
 }
