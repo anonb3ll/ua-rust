@@ -119,7 +119,7 @@ impl CallerOwner {
     /// kind, label, grant)` now carries a `principal_digest`, access is allowed
     /// and the caller's principal is pinned onto the session going forward.
     /// Once pinned, a missing or different principal is always refused.
-    fn matches(&self, stored_key: &str, stored_principal: &Option<String>) -> bool {
+    pub(crate) fn matches(&self, stored_key: &str, stored_principal: &Option<String>) -> bool {
         if !ct_eq_str(&self.owner_key, stored_key) {
             return false;
         }

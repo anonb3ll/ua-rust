@@ -1754,4 +1754,231 @@ mod otel_tests {
         assert_eq!(span_attr_int(mrtr_span, "ua.mcp.mrtr_round"), Some(1));
         assert_eq!(span_attr_str(mrtr_span, "error.type").as_deref(), Some("approval_required"));
     }
+
+    #[tokio::test]
+    async fn telemetry_mcp_tasks_spans_and_redaction() {
+        let harness = OtelCollectorHarness::start(1.0).await;
+        let ws = tempfile::tempdir().unwrap();
+        let mut config = common::config();
+        config.workspace = Some(ws.path().to_path_buf());
+        config.shell_allowlist = vec!["sleep".into()];
+        config.mcp_tasks_extension_enabled = true;
+        config.agent_tokens = Some(SecretString::from(format!("builder-1:{TOKEN_A1}")));
+        config.telemetry = harness.telemetry_config(1.0);
+        let hub = TestHub::new(config);
+        let auth = format!("Bearer {TOKEN_A1}");
+
+        const TASK_TRACE: &str = "77777777777777777777777777777777";
+        const TASK_PARENT: &str = "7777777777777777";
+        const UNKNOWN_TASK_SENTINEL: &str = "task_unknown_secret_id_sentinel";
+        const INPUT_RESP_SENTINEL: &str = "task-update-secret-payload-sentinel";
+
+        let task_meta = |tp: Option<&str>| {
+            let mut meta = json!({
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {
+                    "extensions": { "io.modelcontextprotocol/tasks": {} },
+                    "elicitation": { "url": {} }
+                },
+                "io.modelcontextprotocol/clientInfo": { "name": "mcp-otel-tasks-test", "version": "0.1" }
+            });
+            if let Some(tp) = tp {
+                meta["traceparent"] = json!(tp);
+            }
+            meta
+        };
+
+        // 1. `tools/call run_cmd` materializes a SEP-2663 task and inherits SEP-414 `_meta.traceparent`.
+        let create_resp = hub
+            .send(post_json(
+                "/mcp",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 200,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "run_cmd",
+                        "arguments": { "command": "sleep 10" },
+                        "_meta": task_meta(Some(&format!("00-{TASK_TRACE}-{TASK_PARENT}-01")))
+                    }
+                }),
+                &[
+                    ("authorization", &auth),
+                    ("accept", "application/json, text/event-stream"),
+                    ("mcp-protocol-version", "2026-07-28"),
+                    ("mcp-method", "tools/call"),
+                    ("mcp-name", "run_cmd"),
+                    ("host", "localhost"),
+                ],
+            ))
+            .await;
+        assert_eq!(create_resp.status(), StatusCode::OK);
+        let create_rpc = parse_mcp_body(&text_body(create_resp).await);
+        assert_eq!(create_rpc["result"]["resultType"], "task", "{create_rpc}");
+        let task_id = create_rpc["result"]["taskId"].as_str().expect("taskId").to_string();
+
+        // 2. `tasks/get` while working.
+        let get_resp = hub
+            .send(post_json(
+                "/mcp",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 201,
+                    "method": "tasks/get",
+                    "params": {
+                        "taskId": task_id,
+                        "_meta": task_meta(None)
+                    }
+                }),
+                &[
+                    ("authorization", &auth),
+                    ("accept", "application/json, text/event-stream"),
+                    ("mcp-protocol-version", "2026-07-28"),
+                    ("mcp-method", "tasks/get"),
+                    ("mcp-name", &task_id),
+                    ("host", "localhost"),
+                ],
+            ))
+            .await;
+        assert_eq!(get_resp.status(), StatusCode::OK);
+
+        // 3. `tasks/update` (no-op on working task, carries secret input response that must not leak).
+        let upd_resp = hub
+            .send(post_json(
+                "/mcp",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 202,
+                    "method": "tasks/update",
+                    "params": {
+                        "taskId": task_id,
+                        "inputResponses": {
+                            "k": { "action": "accept", "content": { "secret": INPUT_RESP_SENTINEL } }
+                        },
+                        "_meta": task_meta(None)
+                    }
+                }),
+                &[
+                    ("authorization", &auth),
+                    ("accept", "application/json, text/event-stream"),
+                    ("mcp-protocol-version", "2026-07-28"),
+                    ("mcp-method", "tasks/update"),
+                    ("mcp-name", &task_id),
+                    ("host", "localhost"),
+                ],
+            ))
+            .await;
+        assert_eq!(upd_resp.status(), StatusCode::OK);
+
+        // 4. `tasks/cancel` cancels the working task.
+        let cancel_resp = hub
+            .send(post_json(
+                "/mcp",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 203,
+                    "method": "tasks/cancel",
+                    "params": {
+                        "taskId": task_id,
+                        "_meta": task_meta(None)
+                    }
+                }),
+                &[
+                    ("authorization", &auth),
+                    ("accept", "application/json, text/event-stream"),
+                    ("mcp-protocol-version", "2026-07-28"),
+                    ("mcp-method", "tasks/cancel"),
+                    ("mcp-name", &task_id),
+                    ("host", "localhost"),
+                ],
+            ))
+            .await;
+        assert_eq!(cancel_resp.status(), StatusCode::OK);
+
+        // 5. `tasks/get` on unknown task ID -> bounded `error.type = "not_found"`, no task ID leaked.
+        let miss_resp = hub
+            .send(post_json(
+                "/mcp",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 204,
+                    "method": "tasks/get",
+                    "params": {
+                        "taskId": UNKNOWN_TASK_SENTINEL,
+                        "_meta": task_meta(None)
+                    }
+                }),
+                &[
+                    ("authorization", &auth),
+                    ("accept", "application/json, text/event-stream"),
+                    ("mcp-protocol-version", "2026-07-28"),
+                    ("mcp-method", "tasks/get"),
+                    ("mcp-name", UNKNOWN_TASK_SENTINEL),
+                    ("host", "localhost"),
+                ],
+            ))
+            .await;
+        assert_eq!(miss_resp.status(), StatusCode::OK);
+
+        let (raw_batches, _resource_spans, spans) = harness.finish().await;
+        for (sentinel, label) in [
+            (task_id.as_str(), "task_id"),
+            (UNKNOWN_TASK_SENTINEL, "unknown task_id"),
+            (INPUT_RESP_SENTINEL, "tasks/update inputResponses"),
+        ] {
+            assert_bytes_exclude(&raw_batches, sentinel, label);
+        }
+
+        let task_trace = hex::decode(TASK_TRACE).unwrap();
+        let task_parent = hex::decode(TASK_PARENT).unwrap();
+        let create_span = spans
+            .iter()
+            .find(|s| s.name == "tools/call run_cmd" && s.trace_id == task_trace)
+            .expect("tools/call run_cmd span");
+        assert_eq!(create_span.kind, SpanKind::Server as i32);
+        assert_eq!(create_span.parent_span_id, task_parent);
+        assert_eq!(span_attr_str(create_span, "ua.mcp.task_status").as_deref(), Some("working"));
+        assert_eq!(span_attr_str(create_span, "gen_ai.tool.name").as_deref(), Some("run_cmd"));
+
+        let get_span = spans
+            .iter()
+            .find(|s| {
+                s.name == "tasks/get" && span_attr_str(s, "jsonrpc.request.id").as_deref() == Some("201")
+            })
+            .expect("tasks/get span");
+        assert_eq!(get_span.kind, SpanKind::Server as i32);
+        assert_eq!(span_attr_str(get_span, "mcp.method.name").as_deref(), Some("tasks/get"));
+        assert_eq!(span_attr_str(get_span, "mcp.protocol.version").as_deref(), Some("2026-07-28"));
+        assert_eq!(span_attr_str(get_span, "ua.mcp.mode").as_deref(), Some("sessionless"));
+        assert_eq!(span_attr_str(get_span, "ua.mcp.task_status").as_deref(), Some("working"));
+
+        let upd_span = spans
+            .iter()
+            .find(|s| {
+                s.name == "tasks/update" && span_attr_str(s, "jsonrpc.request.id").as_deref() == Some("202")
+            })
+            .expect("tasks/update span");
+        assert_eq!(upd_span.kind, SpanKind::Server as i32);
+        assert_eq!(span_attr_str(upd_span, "mcp.method.name").as_deref(), Some("tasks/update"));
+        assert_eq!(span_attr_str(upd_span, "ua.mcp.task_status").as_deref(), Some("working"));
+
+        let cancel_span = spans
+            .iter()
+            .find(|s| {
+                s.name == "tasks/cancel" && span_attr_str(s, "jsonrpc.request.id").as_deref() == Some("203")
+            })
+            .expect("tasks/cancel span");
+        assert_eq!(cancel_span.kind, SpanKind::Server as i32);
+        assert_eq!(span_attr_str(cancel_span, "mcp.method.name").as_deref(), Some("tasks/cancel"));
+        assert_eq!(span_attr_str(cancel_span, "ua.mcp.task_status").as_deref(), Some("cancelled"));
+
+        let miss_span = spans
+            .iter()
+            .find(|s| {
+                s.name == "tasks/get" && span_attr_str(s, "jsonrpc.request.id").as_deref() == Some("204")
+            })
+            .expect("missing tasks/get span");
+        assert_eq!(span_attr_str(miss_span, "error.type").as_deref(), Some("not_found"));
+        assert!(!has_attr(miss_span, "ua.mcp.task_status"));
+    }
 }

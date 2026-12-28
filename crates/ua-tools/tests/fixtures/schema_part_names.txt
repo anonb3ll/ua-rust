@@ -265,3 +265,5 @@ organization.v1.tools.code_v6
 mcp_handles.v1
 organization.v1.tools.mcp_handles
 identity.v2.nodes.rebuild
+mcp_tasks.v1
+organization.v1.tools.mcp_tasks

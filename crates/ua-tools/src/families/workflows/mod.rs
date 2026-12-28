@@ -560,6 +560,7 @@ pub fn register(r: &mut Registry) {
             workflow_run,
         )
         .handler_may_gate(crate::HandlerGate::Always)
+        .task_eligible()
         .family("workflows"),
     );
     r.add(

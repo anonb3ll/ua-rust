@@ -1,0 +1,989 @@
+//! SQLite storage for the MCP `2026-07-28` `io.modelcontextprotocol/tasks`
+//! extension bridge (`docs/mcp-2026-07-28-design.md` §6, SEP-2663, task
+//! `#3412`).
+//!
+//! Only non-secret cryptographic caller digests (`owner_key`,
+//! `principal_digest`) are persisted — never cleartext principal labels,
+//! bearer tokens, or raw secrets (`tests/label_key_guard.rs`). Every row is
+//! tenant-scoped via `org_id REFERENCES orgs(id)` and protected by the
+//! generated triggers in [`TENANT_PART`].
+
+use jiff::SignedDuration;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde_json::{Value, json};
+use ua_core::time::{format_ts, parse_ts};
+use ua_core::{UaError, UaResult};
+
+use crate::{Procedure, SchemaPart, WriteTx};
+
+/// Default TTL (5 minutes, in milliseconds) for newly created MCP tasks.
+pub const DEFAULT_TTL_MS: u64 = 300_000;
+
+/// Hard upper bound (1 hour, in milliseconds) on any MCP task TTL.
+pub const MAX_TTL_MS: u64 = 3_600_000;
+
+/// Suggested polling interval (milliseconds) advertised on MCP tasks.
+pub const DEFAULT_POLL_INTERVAL_MS: u64 = 1_000;
+
+/// Minimum polling interval (milliseconds) permitted on MCP tasks.
+pub const MIN_POLL_INTERVAL_MS: u64 = 500;
+
+/// Hard cap on stored `result_json` / `error_json` payload size (256 KiB).
+pub const MAX_TASK_PAYLOAD_BYTES: usize = 256 * 1024;
+
+/// Maximum concurrent active (`working` / `input_required`) tasks per caller
+/// (`owner_key`) inside an organization.
+pub const MAX_ACTIVE_PER_OWNER: usize = 16;
+
+/// Maximum concurrent active tasks per organization.
+pub const MAX_ACTIVE_PER_ORG: usize = 64;
+
+/// Maximum concurrent active tasks hub-wide.
+pub const MAX_ACTIVE_HUB: usize = 512;
+
+/// Status message recorded by [`fail_interrupted_in_process_tasks`] on startup.
+pub const RESTART_INTERRUPTED_MESSAGE: &str = "hub restarted while task was in progress";
+
+/// Status message recorded when an active task exceeds its TTL.
+pub const EXPIRED_TASK_MESSAGE: &str = "task expired: TTL elapsed before completion";
+
+/// `mcp_tasks.v1`: tenant-scoped index for MCP `2026-07-28` SEP-2663 tasks.
+pub const SCHEMA: SchemaPart = SchemaPart {
+    name: "mcp_tasks.v1",
+    sql: "
+CREATE TABLE IF NOT EXISTS mcp_tasks (
+    task_id          TEXT PRIMARY KEY,
+    org_id           TEXT NOT NULL REFERENCES orgs(id),
+    owner_key        TEXT NOT NULL
+                     CHECK (length(owner_key) = 64 AND owner_key NOT GLOB '*[^0-9a-f]*'),
+    principal_digest TEXT
+                     CHECK (principal_digest IS NULL OR (length(principal_digest) = 64 AND principal_digest NOT GLOB '*[^0-9a-f]*')),
+    tool_name        TEXT NOT NULL,
+    backing_kind     TEXT NOT NULL
+                     CHECK (backing_kind IN ('dispatch_run', 'workflow_run', 'in_process')),
+    backing_id       TEXT,
+    status           TEXT NOT NULL
+                     CHECK (status IN ('working', 'input_required', 'completed', 'failed', 'cancelled')),
+    status_message   TEXT,
+    approval_id      INTEGER,
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    ttl_ms           INTEGER NOT NULL CHECK (ttl_ms > 0),
+    expires_at       TEXT NOT NULL,
+    result_json      TEXT,
+    error_json       TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_mcp_tasks_org_owner_status
+    ON mcp_tasks(org_id, owner_key, status);
+CREATE INDEX IF NOT EXISTS idx_mcp_tasks_org_status
+    ON mcp_tasks(org_id, status);
+CREATE INDEX IF NOT EXISTS idx_mcp_tasks_status_expires
+    ON mcp_tasks(status, expires_at);
+",
+};
+
+/// `organization.v1.tools.mcp_tasks`: generated org-existence,
+/// org-immutability, and no-move triggers on `mcp_tasks`.
+pub const TENANT_PART: Procedure = crate::org::tenant_part("organization.v1.tools.mcp_tasks", &["mcp_tasks"]);
+
+/// Underlying execution primitive backing an MCP task row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpTaskBackingKind {
+    DispatchRun,
+    WorkflowRun,
+    InProcess,
+}
+
+impl McpTaskBackingKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DispatchRun => "dispatch_run",
+            Self::WorkflowRun => "workflow_run",
+            Self::InProcess => "in_process",
+        }
+    }
+
+    pub fn parse(raw: &str) -> UaResult<Self> {
+        match raw {
+            "dispatch_run" => Ok(Self::DispatchRun),
+            "workflow_run" => Ok(Self::WorkflowRun),
+            "in_process" => Ok(Self::InProcess),
+            other => Err(UaError::internal(format!("unknown mcp_tasks backing_kind {other:?}"))),
+        }
+    }
+}
+
+/// Persisted lifecycle state of an MCP task row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpTaskStatus {
+    Working,
+    InputRequired,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl McpTaskStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::InputRequired => "input_required",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Working | Self::InputRequired)
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        !self.is_active()
+    }
+
+    pub fn parse(raw: &str) -> UaResult<Self> {
+        match raw {
+            "working" => Ok(Self::Working),
+            "input_required" => Ok(Self::InputRequired),
+            "completed" => Ok(Self::Completed),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(UaError::internal(format!("unknown mcp_tasks status {other:?}"))),
+        }
+    }
+}
+
+/// One persisted row from `mcp_tasks`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpTaskRow {
+    pub task_id: String,
+    pub org_id: String,
+    pub owner_key: String,
+    pub principal_digest: Option<String>,
+    pub tool_name: String,
+    pub backing_kind: McpTaskBackingKind,
+    pub backing_id: Option<String>,
+    pub status: McpTaskStatus,
+    pub status_message: Option<String>,
+    pub approval_id: Option<i64>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub ttl_ms: u64,
+    pub expires_at: String,
+    pub result_json: Option<String>,
+    pub error_json: Option<String>,
+}
+
+/// Parameters for inserting a newly created MCP task row.
+pub struct NewMcpTask<'a> {
+    pub task_id: &'a str,
+    pub org_id: &'a str,
+    pub owner_key: &'a str,
+    pub principal_digest: Option<&'a str>,
+    pub tool_name: &'a str,
+    pub backing_kind: McpTaskBackingKind,
+    pub backing_id: Option<&'a str>,
+    pub status_message: Option<&'a str>,
+    pub now: &'a str,
+    pub ttl_ms: u64,
+    pub expires_at: &'a str,
+}
+
+/// Concurrency limits enforced on active (`working` / `input_required`) tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskCapacityLimits {
+    pub max_per_owner: usize,
+    pub max_per_org: usize,
+    pub max_hub: usize,
+}
+
+impl Default for TaskCapacityLimits {
+    fn default() -> Self {
+        Self { max_per_owner: MAX_ACTIVE_PER_OWNER, max_per_org: MAX_ACTIVE_PER_ORG, max_hub: MAX_ACTIVE_HUB }
+    }
+}
+
+/// Outcome of [`insert_checked`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InsertTaskOutcome {
+    Inserted(Box<McpTaskRow>),
+    CapacityExceeded(&'static str),
+}
+
+/// Snapshot of a backing `dispatch_runs` row inside the caller's organization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchRunSnapshot {
+    pub state: String,
+    pub failure_reason: Option<String>,
+    pub evidence_ref: Option<String>,
+    pub exit_code: Option<i64>,
+}
+
+/// Snapshot of a backing `workflow_runs` row inside the caller's organization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowRunSnapshot {
+    pub name: String,
+    pub status: String,
+    pub error: Option<String>,
+    pub pending_approval_id: Option<i64>,
+}
+
+const TASK_COLUMNS: &str = "task_id, org_id, owner_key, principal_digest, tool_name, \
+    backing_kind, backing_id, status, status_message, approval_id, \
+    created_at, updated_at, ttl_ms, expires_at, result_json, error_json";
+
+fn row_to_task(r: &Row<'_>) -> rusqlite::Result<McpTaskRow> {
+    let backing_raw: String = r.get(5)?;
+    let status_raw: String = r.get(7)?;
+    let ttl_i64: i64 = r.get(12)?;
+    let backing_kind = McpTaskBackingKind::parse(&backing_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let status = McpTaskStatus::parse(&status_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    Ok(McpTaskRow {
+        task_id: r.get(0)?,
+        org_id: r.get(1)?,
+        owner_key: r.get(2)?,
+        principal_digest: r.get(3)?,
+        tool_name: r.get(4)?,
+        backing_kind,
+        backing_id: r.get(6)?,
+        status,
+        status_message: r.get(8)?,
+        approval_id: r.get(9)?,
+        created_at: r.get(10)?,
+        updated_at: r.get(11)?,
+        ttl_ms: u64::try_from(ttl_i64).unwrap_or(DEFAULT_TTL_MS),
+        expires_at: r.get(13)?,
+        result_json: r.get(14)?,
+        error_json: r.get(15)?,
+    })
+}
+
+/// Clamp `requested_ttl_ms` into `[1, MAX_TTL_MS]`, defaulting to
+/// [`DEFAULT_TTL_MS`].
+pub fn clamp_ttl_ms(requested_ttl_ms: Option<u64>) -> u64 {
+    requested_ttl_ms.unwrap_or(DEFAULT_TTL_MS).clamp(1, MAX_TTL_MS)
+}
+
+/// Add `delta_ms` milliseconds to an RFC 3339 timestamp string `now`.
+pub fn add_ms_to_ts(now: &str, delta_ms: u64) -> String {
+    match parse_ts(now) {
+        Some(ts) => {
+            let ms = i64::try_from(delta_ms).unwrap_or(i64::MAX);
+            format_ts(ts + SignedDuration::from_millis(ms))
+        }
+        None => now.to_string(),
+    }
+}
+
+/// Enforce [`MAX_TASK_PAYLOAD_BYTES`] on a serialized `CallToolResult` JSON
+/// string. Oversized payloads are replaced with a compact structured
+/// `CallToolResult` error payload guaranteed to fit under the cap.
+pub fn bound_result_json(raw: &str) -> String {
+    if raw.len() <= MAX_TASK_PAYLOAD_BYTES {
+        return raw.to_string();
+    }
+    let structured = json!({
+        "ok": false,
+        "error": "payload_too_large",
+        "message": format!(
+            "task result exceeded maximum payload size of {} bytes",
+            MAX_TASK_PAYLOAD_BYTES
+        ),
+        "original_bytes": raw.len(),
+        "max_bytes": MAX_TASK_PAYLOAD_BYTES,
+    });
+    let text = serde_json::to_string(&structured)
+        .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"payload_too_large\"}".to_string());
+    let fallback = json!({
+        "content": [{ "type": "text", "text": text }],
+        "structuredContent": structured,
+        "isError": true,
+    });
+    serde_json::to_string(&fallback).unwrap_or_else(|_| "{\"content\":[],\"isError\":true}".to_string())
+}
+
+/// Enforce [`MAX_TASK_PAYLOAD_BYTES`] on a serialized JSON-RPC error object.
+pub fn bound_error_json(raw: &str) -> String {
+    if raw.len() <= MAX_TASK_PAYLOAD_BYTES {
+        return raw.to_string();
+    }
+    let fallback = json!({
+        "code": -32603,
+        "message": format!(
+            "task error payload exceeded maximum size of {} bytes",
+            MAX_TASK_PAYLOAD_BYTES
+        ),
+        "data": {
+            "error": "payload_too_large",
+            "original_bytes": raw.len(),
+            "max_bytes": MAX_TASK_PAYLOAD_BYTES,
+        }
+    });
+    serde_json::to_string(&fallback)
+        .unwrap_or_else(|_| "{\"code\":-32603,\"message\":\"task error payload too large\"}".to_string())
+}
+
+fn jsonrpc_internal_error_json(message: &str) -> String {
+    serde_json::to_string(&json!({
+        "code": -32603,
+        "message": message,
+    }))
+    .unwrap_or_else(|_| "{\"code\":-32603,\"message\":\"internal error\"}".to_string())
+}
+
+/// Non-writing capacity peek for active unexpired tasks against `limits`.
+pub fn check_capacity(
+    conn: &Connection,
+    org_id: &str,
+    owner_key: &str,
+    now: &str,
+    limits: TaskCapacityLimits,
+) -> UaResult<Result<(), &'static str>> {
+    let owner_active: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM mcp_tasks \
+         WHERE org_id = ?1 AND owner_key = ?2 \
+           AND status IN ('working', 'input_required') AND expires_at > ?3",
+        params![org_id, owner_key, now],
+        |r| r.get(0),
+    )?;
+    if owner_active >= i64::try_from(limits.max_per_owner).unwrap_or(i64::MAX) {
+        return Ok(Err("owner"));
+    }
+
+    let org_active: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM mcp_tasks \
+         WHERE org_id = ?1 AND status IN ('working', 'input_required') AND expires_at > ?2",
+        params![org_id, now],
+        |r| r.get(0),
+    )?;
+    if org_active >= i64::try_from(limits.max_per_org).unwrap_or(i64::MAX) {
+        return Ok(Err("org"));
+    }
+
+    let hub_active: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM mcp_tasks \
+         WHERE status IN ('working', 'input_required') AND expires_at > ?1",
+        params![now],
+        |r| r.get(0),
+    )?;
+    if hub_active >= i64::try_from(limits.max_hub).unwrap_or(i64::MAX) {
+        return Ok(Err("hub"));
+    }
+
+    Ok(Ok(()))
+}
+
+/// Atomically expire overdue tasks, check active capacity caps (`owner`,
+/// `org`, `hub`), verify the organization is active, and insert a new
+/// `mcp_tasks` row.
+pub fn insert_checked(
+    tx: &mut WriteTx<'_>,
+    new_task: &NewMcpTask<'_>,
+    limits: TaskCapacityLimits,
+) -> UaResult<InsertTaskOutcome> {
+    crate::org::require_active_org(tx, new_task.org_id, "no MCP task created")?;
+
+    // Sweep expired rows first so dead tasks never consume active slots.
+    expire_and_prune_tasks(tx, new_task.now)?;
+
+    if let Err(scope) = check_capacity(tx, new_task.org_id, new_task.owner_key, new_task.now, limits)? {
+        return Ok(InsertTaskOutcome::CapacityExceeded(scope));
+    }
+
+    let ttl_i64 = i64::try_from(new_task.ttl_ms.clamp(1, MAX_TTL_MS)).unwrap_or(DEFAULT_TTL_MS as i64);
+    tx.execute(
+        "INSERT INTO mcp_tasks ( \
+            task_id, org_id, owner_key, principal_digest, tool_name, \
+            backing_kind, backing_id, status, status_message, approval_id, \
+            created_at, updated_at, ttl_ms, expires_at, result_json, error_json \
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'working', ?8, NULL, ?9, ?9, ?10, ?11, NULL, NULL)",
+        params![
+            new_task.task_id,
+            new_task.org_id,
+            new_task.owner_key,
+            new_task.principal_digest,
+            new_task.tool_name,
+            new_task.backing_kind.as_str(),
+            new_task.backing_id,
+            new_task.status_message,
+            new_task.now,
+            ttl_i64,
+            new_task.expires_at,
+        ],
+    )?;
+
+    let row = get_by_id(tx, new_task.org_id, new_task.task_id)?
+        .ok_or_else(|| UaError::internal("mcp task missing after insert"))?;
+    Ok(InsertTaskOutcome::Inserted(Box::new(row)))
+}
+
+/// Look up one task strictly inside `org_id`.
+pub fn get_by_id(conn: &Connection, org_id: &str, task_id: &str) -> UaResult<Option<McpTaskRow>> {
+    let sql = format!("SELECT {TASK_COLUMNS} FROM mcp_tasks WHERE org_id = ?1 AND task_id = ?2");
+    Ok(conn.query_row(&sql, params![org_id, task_id], row_to_task).optional()?)
+}
+
+/// Record the backing primitive (`dispatch_run` / `workflow_run`) id once
+/// known, without changing terminal status.
+pub fn set_backing(
+    tx: &mut WriteTx<'_>,
+    org_id: &str,
+    task_id: &str,
+    backing_kind: McpTaskBackingKind,
+    backing_id: &str,
+    now: &str,
+) -> UaResult<bool> {
+    let n = tx.execute(
+        "UPDATE mcp_tasks \
+         SET backing_kind = ?3, backing_id = ?4, updated_at = ?5 \
+         WHERE org_id = ?1 AND task_id = ?2",
+        params![org_id, task_id, backing_kind.as_str(), backing_id, now],
+    )?;
+    Ok(n == 1)
+}
+
+/// Transition an active task back to `working` (e.g., after a human-approved
+/// workflow step resumes).
+pub fn transition_working(
+    tx: &mut WriteTx<'_>,
+    org_id: &str,
+    task_id: &str,
+    status_message: Option<&str>,
+    now: &str,
+) -> UaResult<bool> {
+    let n = tx.execute(
+        "UPDATE mcp_tasks \
+         SET status = 'working', approval_id = NULL, status_message = ?3, updated_at = ?4 \
+         WHERE org_id = ?1 AND task_id = ?2 AND status IN ('working', 'input_required')",
+        params![org_id, task_id, status_message, now],
+    )?;
+    Ok(n == 1)
+}
+
+/// Transition an active task to `input_required`, storing `approval_id`.
+pub fn transition_input_required(
+    tx: &mut WriteTx<'_>,
+    org_id: &str,
+    task_id: &str,
+    approval_id: i64,
+    status_message: Option<&str>,
+    now: &str,
+) -> UaResult<bool> {
+    let n = tx.execute(
+        "UPDATE mcp_tasks \
+         SET status = 'input_required', approval_id = ?3, status_message = ?4, updated_at = ?5 \
+         WHERE org_id = ?1 AND task_id = ?2 AND status IN ('working', 'input_required')",
+        params![org_id, task_id, approval_id, status_message, now],
+    )?;
+    Ok(n == 1)
+}
+
+/// Transition an active task to terminal `completed`, enforcing
+/// [`MAX_TASK_PAYLOAD_BYTES`] on `result_json` and starting its post-terminal
+/// retention window (`now + ttl_ms`).
+pub fn transition_completed(
+    tx: &mut WriteTx<'_>,
+    org_id: &str,
+    task_id: &str,
+    result_json: &str,
+    status_message: Option<&str>,
+    now: &str,
+) -> UaResult<bool> {
+    let Some(row) = get_by_id(tx, org_id, task_id)? else {
+        return Ok(false);
+    };
+    if row.status.is_terminal() {
+        return Ok(false);
+    }
+    let bounded = bound_result_json(result_json);
+    let retention_expires_at = add_ms_to_ts(now, row.ttl_ms);
+    let n = tx.execute(
+        "UPDATE mcp_tasks \
+         SET status = 'completed', approval_id = NULL, result_json = ?3, error_json = NULL, \
+             status_message = ?4, updated_at = ?5, expires_at = ?6 \
+         WHERE org_id = ?1 AND task_id = ?2 AND status IN ('working', 'input_required')",
+        params![org_id, task_id, bounded, status_message, now, retention_expires_at],
+    )?;
+    Ok(n == 1)
+}
+
+/// Transition an active task to terminal `failed`, enforcing
+/// [`MAX_TASK_PAYLOAD_BYTES`] on `error_json` and starting its post-terminal
+/// retention window (`now + ttl_ms`).
+pub fn transition_failed(
+    tx: &mut WriteTx<'_>,
+    org_id: &str,
+    task_id: &str,
+    error_json: &str,
+    status_message: Option<&str>,
+    now: &str,
+) -> UaResult<bool> {
+    let Some(row) = get_by_id(tx, org_id, task_id)? else {
+        return Ok(false);
+    };
+    if row.status.is_terminal() {
+        return Ok(false);
+    }
+    let bounded = bound_error_json(error_json);
+    let retention_expires_at = add_ms_to_ts(now, row.ttl_ms);
+    let n = tx.execute(
+        "UPDATE mcp_tasks \
+         SET status = 'failed', approval_id = NULL, result_json = NULL, error_json = ?3, \
+             status_message = ?4, updated_at = ?5, expires_at = ?6 \
+         WHERE org_id = ?1 AND task_id = ?2 AND status IN ('working', 'input_required')",
+        params![org_id, task_id, bounded, status_message, now, retention_expires_at],
+    )?;
+    Ok(n == 1)
+}
+
+/// Transition an active task to terminal `cancelled`, starting its
+/// post-terminal retention window (`now + ttl_ms`).
+pub fn transition_cancelled(
+    tx: &mut WriteTx<'_>,
+    org_id: &str,
+    task_id: &str,
+    status_message: Option<&str>,
+    now: &str,
+) -> UaResult<bool> {
+    let Some(row) = get_by_id(tx, org_id, task_id)? else {
+        return Ok(false);
+    };
+    if row.status.is_terminal() {
+        return Ok(false);
+    }
+    let retention_expires_at = add_ms_to_ts(now, row.ttl_ms);
+    let n = tx.execute(
+        "UPDATE mcp_tasks \
+         SET status = 'cancelled', approval_id = NULL, result_json = NULL, error_json = NULL, \
+             status_message = ?3, updated_at = ?4, expires_at = ?5 \
+         WHERE org_id = ?1 AND task_id = ?2 AND status IN ('working', 'input_required')",
+        params![org_id, task_id, status_message, now, retention_expires_at],
+    )?;
+    Ok(n == 1)
+}
+
+/// Startup sweep: mark any `in_process` task left in `working` state across a
+/// hub restart as `failed` (`"hub restarted while task was in progress"`).
+/// Tasks backed by durable `dispatch_run` or `workflow_run` primitives are
+/// left intact so they remain observable/resumable across restarts.
+pub fn fail_interrupted_in_process_tasks(tx: &mut WriteTx<'_>, now: &str) -> UaResult<u64> {
+    let err_json = jsonrpc_internal_error_json(RESTART_INTERRUPTED_MESSAGE);
+    let mut stmt = tx.prepare(
+        "SELECT task_id, org_id, ttl_ms FROM mcp_tasks \
+         WHERE backing_kind = 'in_process' AND status = 'working'",
+    )?;
+    let rows: Vec<(String, String, i64)> =
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+    drop(stmt);
+
+    let mut updated = 0u64;
+    for (task_id, org_id, ttl_i64) in rows {
+        let ttl_ms = u64::try_from(ttl_i64).unwrap_or(DEFAULT_TTL_MS);
+        let retention_expires_at = add_ms_to_ts(now, ttl_ms);
+        let n = tx.execute(
+            "UPDATE mcp_tasks \
+             SET status = 'failed', status_message = ?3, error_json = ?4, \
+                 updated_at = ?5, expires_at = ?6 \
+             WHERE org_id = ?1 AND task_id = ?2 \
+               AND backing_kind = 'in_process' AND status = 'working'",
+            params![org_id, task_id, RESTART_INTERRUPTED_MESSAGE, err_json, now, retention_expires_at],
+        )?;
+        updated += n as u64;
+    }
+    Ok(updated)
+}
+
+/// Expire overdue active tasks and prune terminal tasks past their retention
+/// window. Returns `(expired_to_failed, pruned_terminal)`.
+///
+/// Order matters:
+/// 1. Terminal tasks whose retention window (`expires_at <= now`) elapsed are
+///    deleted.
+/// 2. Active (`working` / `input_required`) tasks whose active TTL
+///    (`expires_at <= now`) elapsed transition to `failed` with a fresh
+///    post-terminal retention window (`now + ttl_ms`) so the next `tasks/get`
+///    observes the `failed` status cleanly.
+pub fn expire_and_prune_tasks(tx: &mut WriteTx<'_>, now: &str) -> UaResult<(u64, u64)> {
+    let pruned = tx.execute(
+        "DELETE FROM mcp_tasks \
+         WHERE status IN ('completed', 'failed', 'cancelled') AND expires_at <= ?1",
+        params![now],
+    )? as u64;
+
+    let err_json = jsonrpc_internal_error_json(EXPIRED_TASK_MESSAGE);
+    let mut stmt = tx.prepare(
+        "SELECT task_id, org_id, ttl_ms FROM mcp_tasks \
+         WHERE status IN ('working', 'input_required') AND expires_at <= ?1",
+    )?;
+    let overdue: Vec<(String, String, i64)> =
+        stmt.query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+    drop(stmt);
+
+    let mut expired = 0u64;
+    for (task_id, org_id, ttl_i64) in overdue {
+        let ttl_ms = u64::try_from(ttl_i64).unwrap_or(DEFAULT_TTL_MS);
+        let retention_expires_at = add_ms_to_ts(now, ttl_ms);
+        let n = tx.execute(
+            "UPDATE mcp_tasks \
+             SET status = 'failed', approval_id = NULL, status_message = ?3, error_json = ?4, \
+                 updated_at = ?5, expires_at = ?6 \
+             WHERE org_id = ?1 AND task_id = ?2 \
+               AND status IN ('working', 'input_required') AND expires_at <= ?5",
+            params![org_id, task_id, EXPIRED_TASK_MESSAGE, err_json, now, retention_expires_at],
+        )?;
+        expired += n as u64;
+    }
+
+    Ok((expired, pruned))
+}
+
+/// Read the live status of a backing `dispatch_runs` row strictly inside
+/// `org_id`.
+pub fn lookup_dispatch_run_state(
+    conn: &Connection,
+    org_id: &str,
+    run_id: &str,
+) -> UaResult<Option<DispatchRunSnapshot>> {
+    Ok(conn
+        .query_row(
+            "SELECT state, failure_reason, evidence_ref, exit_code \
+             FROM dispatch_runs WHERE org_id = ?1 AND run_id = ?2",
+            params![org_id, run_id],
+            |r| {
+                Ok(DispatchRunSnapshot {
+                    state: r.get(0)?,
+                    failure_reason: r.get(1)?,
+                    evidence_ref: r.get(2)?,
+                    exit_code: r.get(3)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Read the live status of a backing `workflow_runs` row (and its latest
+/// pending-approval checkpoint `approval_id`, if any) strictly inside `org_id`.
+pub fn lookup_workflow_run_state(
+    conn: &Connection,
+    org_id: &str,
+    run_id: &str,
+) -> UaResult<Option<WorkflowRunSnapshot>> {
+    let base: Option<(String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT name, status, error FROM workflow_runs WHERE org_id = ?1 AND run_id = ?2",
+            params![org_id, run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((name, status, error)) = base else {
+        return Ok(None);
+    };
+    let pending_approval_id: Option<i64> = conn
+        .query_row(
+            "SELECT approval_id FROM workflow_checkpoints \
+             WHERE org_id = ?1 AND run_id = ?2 AND status = 'pending-approval' \
+               AND approval_id IS NOT NULL \
+             ORDER BY seq DESC LIMIT 1",
+            params![org_id, run_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(Some(WorkflowRunSnapshot { name, status, error, pending_approval_id }))
+}
+
+/// Read the live status of an approval row strictly inside `org_id`.
+pub fn lookup_approval_status(conn: &Connection, org_id: &str, approval_id: i64) -> UaResult<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT status FROM approvals WHERE org_id = ?1 AND id = ?2",
+            params![org_id, approval_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Count all rows in `mcp_tasks`.
+pub fn count_rows(conn: &Connection) -> UaResult<i64> {
+    Ok(conn.query_row("SELECT COUNT(*) FROM mcp_tasks", [], |r| r.get(0))?)
+}
+
+/// Serialize a `CallToolResult`-like JSON value for persistence, enforcing
+/// [`MAX_TASK_PAYLOAD_BYTES`].
+pub fn serialize_bounded_result(val: &Value) -> String {
+    let raw = serde_json::to_string(val).unwrap_or_else(|_| "{}".to_string());
+    bound_result_json(&raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use ua_core::DEFAULT_ORG;
+
+    use super::*;
+    use crate::Db;
+
+    fn test_db() -> Db {
+        let parts: Vec<crate::Part> = vec![
+            crate::ledger::SCHEMA.into(),
+            crate::org::STORE_PART.into(),
+            SCHEMA.into(),
+            TENANT_PART.into(),
+        ];
+        Db::open_in_memory(&parts).unwrap()
+    }
+
+    fn hex64(tag: u8) -> String {
+        format!("{tag:02x}").repeat(32)
+    }
+
+    #[test]
+    fn insert_lookup_transitions_and_org_isolation() {
+        let db = test_db();
+        let owner = hex64(0x11);
+        let principal = hex64(0x22);
+        let t0 = "2026-12-27T10:00:00+00:00";
+        let exp = add_ms_to_ts(t0, DEFAULT_TTL_MS);
+
+        let inserted = db
+            .write(|tx| {
+                insert_checked(
+                    tx,
+                    &NewMcpTask {
+                        task_id: "task-1",
+                        org_id: DEFAULT_ORG,
+                        owner_key: &owner,
+                        principal_digest: Some(&principal),
+                        tool_name: "computation_execute",
+                        backing_kind: McpTaskBackingKind::InProcess,
+                        backing_id: None,
+                        status_message: Some("queued"),
+                        now: t0,
+                        ttl_ms: DEFAULT_TTL_MS,
+                        expires_at: &exp,
+                    },
+                    TaskCapacityLimits::default(),
+                )
+            })
+            .unwrap();
+        let InsertTaskOutcome::Inserted(row) = inserted else {
+            panic!("expected Inserted");
+        };
+        assert_eq!(row.status, McpTaskStatus::Working);
+        assert_eq!(row.ttl_ms, DEFAULT_TTL_MS);
+
+        // Foreign org cannot read the task.
+        assert!(db.read(|c| get_by_id(c, "org-other", "task-1")).unwrap().is_none());
+
+        // Transition working -> input_required -> working -> completed.
+        assert!(
+            db.write(|tx| {
+                transition_input_required(tx, DEFAULT_ORG, "task-1", 42, Some("awaiting approval"), t0)
+            })
+            .unwrap()
+        );
+        let row = db.read(|c| get_by_id(c, DEFAULT_ORG, "task-1")).unwrap().unwrap();
+        assert_eq!(row.status, McpTaskStatus::InputRequired);
+        assert_eq!(row.approval_id, Some(42));
+
+        assert!(db.write(|tx| transition_working(tx, DEFAULT_ORG, "task-1", Some("resumed"), t0)).unwrap());
+        assert!(
+            db.write(|tx| {
+                transition_completed(
+                    tx,
+                    DEFAULT_ORG,
+                    "task-1",
+                    "{\"content\":[],\"isError\":false}",
+                    Some("done"),
+                    "2026-12-27T10:01:00+00:00",
+                )
+            })
+            .unwrap()
+        );
+        let done = db.read(|c| get_by_id(c, DEFAULT_ORG, "task-1")).unwrap().unwrap();
+        assert_eq!(done.status, McpTaskStatus::Completed);
+        assert_eq!(done.result_json.as_deref(), Some("{\"content\":[],\"isError\":false}"));
+
+        // Once terminal, further transitions are rejected.
+        assert!(
+            !db.write(|tx| {
+                transition_cancelled(tx, DEFAULT_ORG, "task-1", Some("too late"), "2026-12-27T10:02:00+00:00")
+            })
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn capacity_caps_enforced_per_owner_org_and_hub() {
+        let db = test_db();
+        let t0 = "2026-12-27T10:00:00+00:00";
+        let exp = add_ms_to_ts(t0, DEFAULT_TTL_MS);
+        db.write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
+                 VALUES ('org-b', 'org-b', 'Org B', 'active', '[]', ?1)",
+                params![t0],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let limits = TaskCapacityLimits { max_per_owner: 2, max_per_org: 3, max_hub: 4 };
+        let o1 = hex64(0xa1);
+        let o2 = hex64(0xa2);
+        let o3 = hex64(0xa3);
+
+        let insert = |id: &str, org: &str, owner: &str| {
+            db.write(|tx| {
+                insert_checked(
+                    tx,
+                    &NewMcpTask {
+                        task_id: id,
+                        org_id: org,
+                        owner_key: owner,
+                        principal_digest: None,
+                        tool_name: "run_cmd",
+                        backing_kind: McpTaskBackingKind::InProcess,
+                        backing_id: None,
+                        status_message: None,
+                        now: t0,
+                        ttl_ms: DEFAULT_TTL_MS,
+                        expires_at: &exp,
+                    },
+                    limits,
+                )
+            })
+            .unwrap()
+        };
+
+        assert!(matches!(insert("t1", DEFAULT_ORG, &o1), InsertTaskOutcome::Inserted(_)));
+        assert!(matches!(insert("t2", DEFAULT_ORG, &o1), InsertTaskOutcome::Inserted(_)));
+        assert_eq!(insert("t3", DEFAULT_ORG, &o1), InsertTaskOutcome::CapacityExceeded("owner"));
+
+        assert!(matches!(insert("t4", DEFAULT_ORG, &o2), InsertTaskOutcome::Inserted(_)));
+        assert_eq!(insert("t5", DEFAULT_ORG, &o2), InsertTaskOutcome::CapacityExceeded("org"));
+
+        assert!(matches!(insert("t6", "org-b", &o3), InsertTaskOutcome::Inserted(_)));
+        assert_eq!(insert("t7", "org-b", &o3), InsertTaskOutcome::CapacityExceeded("hub"));
+    }
+
+    #[test]
+    fn startup_sweep_fails_in_process_working_tasks_only() {
+        let db = test_db();
+        let owner = hex64(0x33);
+        let t0 = "2026-12-27T10:00:00+00:00";
+        let exp = add_ms_to_ts(t0, DEFAULT_TTL_MS);
+
+        db.write(|tx| {
+            for (id, kind) in [
+                ("inproc-1", McpTaskBackingKind::InProcess),
+                ("wf-1", McpTaskBackingKind::WorkflowRun),
+                ("disp-1", McpTaskBackingKind::DispatchRun),
+            ] {
+                insert_checked(
+                    tx,
+                    &NewMcpTask {
+                        task_id: id,
+                        org_id: DEFAULT_ORG,
+                        owner_key: &owner,
+                        principal_digest: None,
+                        tool_name: "run_cmd",
+                        backing_kind: kind,
+                        backing_id: None,
+                        status_message: None,
+                        now: t0,
+                        ttl_ms: DEFAULT_TTL_MS,
+                        expires_at: &exp,
+                    },
+                    TaskCapacityLimits::default(),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let swept =
+            db.write(|tx| fail_interrupted_in_process_tasks(tx, "2026-12-27T10:01:00+00:00")).unwrap();
+        assert_eq!(swept, 1);
+
+        let inproc = db.read(|c| get_by_id(c, DEFAULT_ORG, "inproc-1")).unwrap().unwrap();
+        assert_eq!(inproc.status, McpTaskStatus::Failed);
+        assert_eq!(inproc.status_message.as_deref(), Some(RESTART_INTERRUPTED_MESSAGE));
+        assert!(inproc.error_json.as_deref().unwrap().contains(RESTART_INTERRUPTED_MESSAGE));
+
+        let wf = db.read(|c| get_by_id(c, DEFAULT_ORG, "wf-1")).unwrap().unwrap();
+        assert_eq!(wf.status, McpTaskStatus::Working);
+        let disp = db.read(|c| get_by_id(c, DEFAULT_ORG, "disp-1")).unwrap().unwrap();
+        assert_eq!(disp.status, McpTaskStatus::Working);
+    }
+
+    #[test]
+    fn expire_and_prune_transitions_overdue_active_then_prunes_after_retention() {
+        let db = test_db();
+        let owner = hex64(0x44);
+        let t0 = "2026-12-27T10:00:00+00:00";
+        let ttl_ms = 60_000;
+        let exp = add_ms_to_ts(t0, ttl_ms);
+
+        db.write(|tx| {
+            insert_checked(
+                tx,
+                &NewMcpTask {
+                    task_id: "exp-1",
+                    org_id: DEFAULT_ORG,
+                    owner_key: &owner,
+                    principal_digest: None,
+                    tool_name: "run_cmd",
+                    backing_kind: McpTaskBackingKind::InProcess,
+                    backing_id: None,
+                    status_message: None,
+                    now: t0,
+                    ttl_ms,
+                    expires_at: &exp,
+                },
+                TaskCapacityLimits::default(),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        // At 10:01:05 (> 10:01:00): active task transitions to failed, retained until 10:02:05.
+        let (expired, pruned) =
+            db.write(|tx| expire_and_prune_tasks(tx, "2026-12-27T10:01:05+00:00")).unwrap();
+        assert_eq!((expired, pruned), (1, 0));
+        let failed = db.read(|c| get_by_id(c, DEFAULT_ORG, "exp-1")).unwrap().unwrap();
+        assert_eq!(failed.status, McpTaskStatus::Failed);
+        assert_eq!(failed.status_message.as_deref(), Some(EXPIRED_TASK_MESSAGE));
+
+        // At 10:02:06 (> 10:02:05): terminal task is pruned.
+        let (expired2, pruned2) =
+            db.write(|tx| expire_and_prune_tasks(tx, "2026-12-27T10:02:06+00:00")).unwrap();
+        assert_eq!((expired2, pruned2), (0, 1));
+        assert!(db.read(|c| get_by_id(c, DEFAULT_ORG, "exp-1")).unwrap().is_none());
+    }
+
+    #[test]
+    fn payload_cap_enforces_256_kib_limit() {
+        let ok = "x".repeat(MAX_TASK_PAYLOAD_BYTES);
+        assert_eq!(bound_result_json(&ok).len(), MAX_TASK_PAYLOAD_BYTES);
+        assert_eq!(bound_error_json(&ok).len(), MAX_TASK_PAYLOAD_BYTES);
+
+        let oversized = "x".repeat(MAX_TASK_PAYLOAD_BYTES + 1);
+        let bounded_res = bound_result_json(&oversized);
+        assert!(bounded_res.len() < 1024);
+        let parsed: Value = serde_json::from_str(&bounded_res).unwrap();
+        assert_eq!(parsed["isError"], true);
+        assert_eq!(parsed["structuredContent"]["error"], "payload_too_large");
+
+        let bounded_err = bound_error_json(&oversized);
+        assert!(bounded_err.len() < 1024);
+        let parsed_err: Value = serde_json::from_str(&bounded_err).unwrap();
+        assert_eq!(parsed_err["code"], -32603);
+        assert_eq!(parsed_err["data"]["error"], "payload_too_large");
+    }
+}

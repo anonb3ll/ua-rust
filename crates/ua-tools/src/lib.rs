@@ -566,6 +566,11 @@ pub fn schema_parts() -> Vec<Part> {
     // I8b). After the agents' rebuild: both rewrite the session credentials'
     // parent triggers, and this one drops what that one kept.
     parts.push(ua_store::node_rebuild::NODES_REBUILD_PART.into());
+    // MCP 2026-07-28 `io.modelcontextprotocol/tasks` extension index
+    // (`mcp_tasks.v1`, `organization.v1.tools.mcp_tasks`,
+    // `docs/mcp-2026-07-28-design.md` §6, task #3412).
+    parts.push(ua_store::mcp_tasks::SCHEMA.into());
+    parts.push(ua_store::mcp_tasks::TENANT_PART.into());
     parts
 }
 

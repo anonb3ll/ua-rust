@@ -602,6 +602,15 @@ pub struct Config {
     /// `requestState`. `inputResponses` is never trusted as an approval;
     /// every retry re-enters `approvals::gate` in SQLite.
     pub mcp_mrtr_approvals_enabled: bool,
+    /// Enable the MCP `2026-07-28` `io.modelcontextprotocol/tasks` extension
+    /// bridge (SEP-2663) on `/mcp` (`UA_MCP_TASKS_EXTENSION_ENABLED`). Default
+    /// `false`. When enabled on `MCP-Protocol-Version >= 2026-07-28`, `server/discover`
+    /// advertises `io.modelcontextprotocol/tasks`, `tools/call` materializes
+    /// asynchronous tasks ONLY for tools explicitly marked `task_eligible`, and
+    /// `tasks/get`, `tasks/update`, and `tasks/cancel` operate over the
+    /// tenant-scoped `mcp_tasks` index with active task caps, bounded TTL/payloads,
+    /// and strict approval non-bypass.
+    pub mcp_tasks_extension_enabled: bool,
     /// GitHub repositories (`owner/repo`) the public relay (`relay_manage`)
     /// may comment on. Empty means the relay sends nowhere.
     #[serde(deserialize_with = "string_or_list")]
@@ -1297,6 +1306,7 @@ impl Default for Config {
             mcp_protocol_2026_enabled: true,
             mcp_stateless_handles_enabled: false,
             mcp_mrtr_approvals_enabled: false,
+            mcp_tasks_extension_enabled: false,
             relay_github_repos: Vec::new(),
             relay_github_secret: None,
             relay_github_api_url: "https://api.github.com".into(),
@@ -2934,5 +2944,21 @@ provider_fallback = true
         std::fs::write(&file, "mcp_mrtr_approvals_enabled = false\n").unwrap();
         let disabled = Config::load_inner(Some(&file), false).unwrap();
         assert!(!disabled.mcp_mrtr_approvals_enabled);
+    }
+
+    #[test]
+    fn mcp_tasks_extension_enabled_defaults_false_and_parses_toml() {
+        let def = Config::default();
+        assert!(!def.mcp_tasks_extension_enabled, "mcp_tasks_extension_enabled must default to false");
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mcp-tasks.toml");
+        std::fs::write(&file, "mcp_tasks_extension_enabled = true\n").unwrap();
+        let enabled = Config::load_inner(Some(&file), false).unwrap();
+        assert!(enabled.mcp_tasks_extension_enabled);
+
+        std::fs::write(&file, "mcp_tasks_extension_enabled = false\n").unwrap();
+        let disabled = Config::load_inner(Some(&file), false).unwrap();
+        assert!(!disabled.mcp_tasks_extension_enabled);
     }
 }

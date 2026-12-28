@@ -109,9 +109,10 @@ Semantic Conventions over OTLP/HTTP-protobuf.
      stdio and in-process callers and prevents `calls.spawn` from detaching
      from any span opened inside `invoke`.
    - **S2 + MCP `2026-07-28` SEP-414 W3C trace extraction (`attach_mcp_parent`):**
-     Every `UaMcp` handler (`discover`, `list_tools`, `call_tool`,
-     `list_resources`, `list_resource_templates`, `read_resource`,
-     `list_prompts`, `get_prompt`) opens an `INFO`-level `SpanKind::Server`
+     Every `UaMcp` handler (`discover`, `list_tools`, `call_tool`, `get_task`,
+     `update_task`, `cancel_task`, `list_resources`, `list_resource_templates`,
+     `read_resource`, `list_prompts`, `get_prompt`) opens an `INFO`-level
+     `SpanKind::Server`
      span on `target = "ua_server"` and runs its body (including
      `self.state.calls.spawn(call.instrument(Span::current()))` in
      `UaMcp::invoke`) inside that span so `execute_tool` inherits it directly.
@@ -176,7 +177,7 @@ exported `Resource`. Each instrumented `UaMcp` handler emits:
 |---|---|---|
 | `otel.name` | `string` | `"{mcp.method.name} {target}"` when a low-cardinality target exists (`tools/call <registered_tool>`, `prompts/get <validated_prompt>`, `resources/read <template_uri>`), else `"{mcp.method.name}"`. |
 | `otel.kind` | `string` | Constant `"server"`. |
-| `mcp.method.name` | `string` | Exact JSON-RPC method (`server/discover`, `tools/list`, `tools/call`, `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`, `prompts/get`). |
+| `mcp.method.name` | `string` | Exact JSON-RPC method (`server/discover`, `tools/list`, `tools/call`, `tasks/get`, `tasks/update`, `tasks/cancel`, `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`, `prompts/get`). |
 | `mcp.protocol.version` | `string` | Effective negotiated version (`"2025-06-18"`, `"2025-11-25"`, `"2026-07-28"`, ...). |
 | `ua.mcp.mode` | `string` | `"sessionful"` (legacy `< 2026-07-28`) or `"sessionless"` (`>= 2026-07-28`). |
 | `jsonrpc.request.id` | `string` | Stringified JSON-RPC `id`, stripped of control/non-ASCII characters and capped at 64 chars. |
@@ -186,6 +187,7 @@ exported `Resource`. Each instrumented `UaMcp` handler emits:
 | `gen_ai.prompt.name` | `string` | Validated `skill:<name>@<version>` on `prompts/get`, or `"<invalid>"` on parse/character failure. |
 | `mcp.resource.uri` | `string` | Static route or template URI only on `resources/read` (e.g. `"ua://memory/search/{query}"`, `"ua://vault/notes/{path}"`), or `"<unknown>"`. Never raw query strings, memory IDs, or vault paths. |
 | `ua.mcp.mrtr_round` | `int` | Optional MRTR approval round number when `input_required` or `requestState` is active. |
+| `ua.mcp.task_status` | `string` | Optional bounded SEP-2663 task status (`"working"`, `"input_required"`, `"completed"`, `"failed"`, or `"cancelled"`) on `tools/call` task materialization and `tasks/*`. Never exports task payloads or task IDs. |
 | `error.type` | `string` | Bounded `UaError::code()` or static JSON-RPC error code name (never raw error text). |
 
 Where OpenTelemetry Semantic Conventions `1.39.0` suggests `error.type = "tool_error"`,

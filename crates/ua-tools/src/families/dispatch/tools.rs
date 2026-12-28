@@ -133,6 +133,7 @@ pub fn register(r: &mut Registry) {
         // Gated in the handler, not by the registry: the approval must cover
         // values resolved from the task and config, not just the arguments.
         .handler_may_gate(crate::HandlerGate::Always)
+        .task_eligible()
         .family("dispatch"),
     );
     r.add(
