@@ -140,15 +140,23 @@ fn exclusive_create_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     res
 }
 
+fn atomic_file_parent(path: &Path) -> anyhow::Result<&Path> {
+    if path.file_name().is_none() {
+        bail!("path {} must name a file", path.display());
+    }
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => Ok(p),
+        Some(_) => Ok(Path::new(".")),
+        None => bail!("path {} must have a parent directory", path.display()),
+    }
+}
+
 pub(crate) fn write_atomic_file(path: &Path, bytes: &[u8], force: bool) -> anyhow::Result<()> {
     reject_if_symlink(path, "target")?;
     if !force && fs::symlink_metadata(path).is_ok() {
         bail!("file {} already exists (pass --force to overwrite)", path.display());
     }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| anyhow::anyhow!("path {} must have a parent directory", path.display()))?;
+    let parent = atomic_file_parent(path)?;
     ua_store::private_fs::create_private_dir_all(parent)
         .with_context(|| format!("creating directory {}", parent.display()))?;
 
@@ -234,4 +242,20 @@ pub(crate) fn backup_existing_file(path: &Path) -> anyhow::Result<Option<PathBuf
     File::open(path)?.read_to_end(&mut bytes)?;
     write_atomic_file(&bak, &bytes, false)?;
     Ok(Some(bak))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_file_parent_treats_bare_filename_as_current_dir_and_rejects_non_files() {
+        assert_eq!(atomic_file_parent(Path::new("operator.pub.pem")).unwrap(), Path::new("."));
+        assert_eq!(atomic_file_parent(Path::new("keys/operator.pub.pem")).unwrap(), Path::new("keys"));
+        assert_eq!(atomic_file_parent(Path::new("/tmp/operator.pub.pem")).unwrap(), Path::new("/tmp"));
+        assert!(atomic_file_parent(Path::new("")).is_err());
+        assert!(atomic_file_parent(Path::new("/")).is_err());
+        assert!(atomic_file_parent(Path::new(".")).is_err());
+        assert!(atomic_file_parent(Path::new("..")).is_err());
+    }
 }
