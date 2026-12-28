@@ -1100,6 +1100,57 @@ pub fn list_active_backed_tasks(
     Ok(rows)
 }
 
+/// Scope for admission-time capacity reconciliation when `insert_checked`
+/// reports `CapacityExceeded(scope)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackedReconcileScope<'a> {
+    /// Active backed tasks owned by `(org_id, owner_key)` (bounded by `max_per_owner`).
+    Owner { org_id: &'a str, owner_key: &'a str },
+    /// Active backed tasks inside `org_id` (bounded by `max_per_org`).
+    Org { org_id: &'a str },
+    /// All active backed tasks hub-wide (bounded by [`MAX_ACTIVE_HUB`]).
+    Hub,
+}
+
+/// List active (`working` / `input_required`) backed tasks strictly within the
+/// exhausted capacity `scope` for an admission retry, without touching the
+/// background reaper cursor.
+pub fn list_active_backed_tasks_for_scope(
+    conn: &Connection,
+    scope: BackedReconcileScope<'_>,
+) -> UaResult<Vec<McpTaskRow>> {
+    match scope {
+        BackedReconcileScope::Owner { org_id, owner_key } => {
+            let sql = format!(
+                "SELECT {TASK_COLUMNS} FROM mcp_tasks \
+                 WHERE org_id = ?1 AND owner_key = ?2 \
+                   AND backing_kind IN ('dispatch_run', 'workflow_run') \
+                   AND backing_id IS NOT NULL \
+                   AND status IN ('working', 'input_required') \
+                 ORDER BY task_id ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows =
+                stmt.query_map(params![org_id, owner_key], row_to_task)?.collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }
+        BackedReconcileScope::Org { org_id } => {
+            let sql = format!(
+                "SELECT {TASK_COLUMNS} FROM mcp_tasks \
+                 WHERE org_id = ?1 \
+                   AND backing_kind IN ('dispatch_run', 'workflow_run') \
+                   AND backing_id IS NOT NULL \
+                   AND status IN ('working', 'input_required') \
+                 ORDER BY task_id ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![org_id], row_to_task)?.collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }
+        BackedReconcileScope::Hub => list_active_backed_tasks(conn, None, MAX_ACTIVE_HUB),
+    }
+}
+
 /// Expire overdue unbacked active tasks and prune terminal tasks past their
 /// retention window. Returns an [`ExpirePruneReport`] listing the expired task
 /// IDs and count of pruned terminal rows.
@@ -2365,5 +2416,33 @@ mod tests {
 
         let page3 = db.read(|c| list_active_backed_tasks(c, Some("task-04"), 2)).unwrap();
         assert!(page3.is_empty());
+
+        // Scoped admission queries return only rows matching the exhausted scope.
+        let owner_rows = db
+            .read(|c| {
+                list_active_backed_tasks_for_scope(
+                    c,
+                    BackedReconcileScope::Owner { org_id: DEFAULT_ORG, owner_key: &owner },
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            owner_rows.iter().map(|r| r.task_id.as_str()).collect::<Vec<_>>(),
+            vec!["task-01", "task-03"]
+        );
+
+        let org_b_rows = db
+            .read(|c| list_active_backed_tasks_for_scope(c, BackedReconcileScope::Org { org_id: "org-b" }))
+            .unwrap();
+        assert_eq!(
+            org_b_rows.iter().map(|r| r.task_id.as_str()).collect::<Vec<_>>(),
+            vec!["task-02", "task-04"]
+        );
+
+        let hub_rows = db.read(|c| list_active_backed_tasks_for_scope(c, BackedReconcileScope::Hub)).unwrap();
+        assert_eq!(
+            hub_rows.iter().map(|r| r.task_id.as_str()).collect::<Vec<_>>(),
+            vec!["task-01", "task-02", "task-03", "task-04"]
+        );
     }
 }

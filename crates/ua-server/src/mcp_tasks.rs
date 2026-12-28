@@ -53,9 +53,9 @@ use tokio_util::task::TaskTracker;
 use tracing::Instrument as _;
 use ua_core::{Caller, CallerProvenance, UaError};
 use ua_store::mcp_tasks::{
-    self, CancelWorkflowTaskOutcome, DEFAULT_DURABLE_TTL_MS, DEFAULT_POLL_INTERVAL_MS, DEFAULT_TTL_MS,
-    DispatchRunSnapshot, InsertTaskOutcome, MAX_TTL_MS, MIN_POLL_INTERVAL_MS, McpTaskBackingKind, McpTaskRow,
-    McpTaskStatus, NewMcpTask, REAPER_BACKED_BATCH_LIMIT, TaskCapacityLimits,
+    self, BackedReconcileScope, CancelWorkflowTaskOutcome, DEFAULT_DURABLE_TTL_MS, DEFAULT_POLL_INTERVAL_MS,
+    DEFAULT_TTL_MS, DispatchRunSnapshot, InsertTaskOutcome, MAX_TTL_MS, MIN_POLL_INTERVAL_MS,
+    McpTaskBackingKind, McpTaskRow, McpTaskStatus, NewMcpTask, REAPER_BACKED_BATCH_LIMIT, TaskCapacityLimits,
 };
 use ua_tools::grant::{self, SessionGrant};
 use ua_tools::{Hub, Registry};
@@ -317,6 +317,45 @@ impl McpTaskBridge {
             }
         }
 
+        self.reconcile_backed_rows(backed, now).await
+    }
+
+    /// Admission-time capacity retry pass: reconcile active backed tasks
+    /// strictly within the exhausted `scope` (`"owner"`, `"org"`, or `"hub"`),
+    /// without reading or mutating [`Self::reaper_cursor`].
+    async fn reconcile_backed_tasks_for_capacity(
+        &self,
+        scope: &str,
+        org_id: &str,
+        owner_key: &str,
+        now: &str,
+    ) -> (u64, u64) {
+        let scope_owned = scope.to_string();
+        let org_owned = org_id.to_string();
+        let owner_owned = owner_key.to_string();
+        let backed = match self
+            .hub
+            .db()
+            .read_async(move |c| {
+                let s = match scope_owned.as_str() {
+                    "owner" => BackedReconcileScope::Owner { org_id: &org_owned, owner_key: &owner_owned },
+                    "org" => BackedReconcileScope::Org { org_id: &org_owned },
+                    _ => BackedReconcileScope::Hub,
+                };
+                mcp_tasks::list_active_backed_tasks_for_scope(c, s)
+            })
+            .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!(error = %err, scope, "could not list scoped backed MCP tasks for capacity retry");
+                return (0, 0);
+            }
+        };
+        self.reconcile_backed_rows(backed, now).await
+    }
+
+    async fn reconcile_backed_rows(&self, backed: Vec<McpTaskRow>, now: &str) -> (u64, u64) {
         let mut expired_backed = 0u64;
         let mut settled_backed = 0u64;
         for row in backed {
@@ -547,11 +586,18 @@ impl McpTaskBridge {
                 self.cancel_in_memory_tokens(&expired_ids);
                 // `expire_and_prune_tasks` skips tasks with `backing_id IS NOT NULL`
                 // so `ua-store` does not duplicate backing-state logic. Before
-                // refusing on capacity, reconcile any overdue or unusable-approval
-                // backed tasks once so abandoned/finished runs never falsely lock
-                // out a caller between reaper ticks.
-                let (expired_backed, settled_backed) =
-                    self.reconcile_reapable_backed_tasks(&commit_now).await;
+                // refusing on capacity, reconcile backed tasks within the
+                // exhausted scope (`owner`, `org`, or `hub`) without touching
+                // the background reaper cursor, so abandoned/finished runs
+                // never falsely lock out a caller between reaper ticks.
+                let (expired_backed, settled_backed) = self
+                    .reconcile_backed_tasks_for_capacity(
+                        scope,
+                        &req.identity.org_id,
+                        &req.owner.owner_key,
+                        &commit_now,
+                    )
+                    .await;
                 if expired_backed + settled_backed > 0 {
                     match try_insert().await {
                         Ok((InsertTaskOutcome::Inserted(row), retry_expired)) => {
@@ -3183,5 +3229,125 @@ mod tests {
         assert_eq!(status_of(DEFAULT_ORG, "t-05"), McpTaskStatus::Completed);
         assert_eq!(status_of(DEFAULT_ORG, "t-01"), McpTaskStatus::Working);
         assert_eq!(status_of("org-b", "t-02"), McpTaskStatus::Working);
+    }
+
+    #[tokio::test]
+    async fn admission_capacity_retry_reconciles_exhausted_owner_past_reaper_page_without_moving_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_home(dir.path().to_path_buf());
+        cfg.clock = ua_core::time::Clock::fixed("2026-12-27T10:05:00Z").unwrap();
+        let hub = Hub::open(cfg).unwrap();
+
+        let mut reg = ua_tools::Registry::default();
+        reg.add(
+            ua_tools::tool("run_cmd", "instant test command", |_ctx, _args: Value| async {
+                Ok(json!({ "ok": true }))
+            })
+            .task_eligible(),
+        );
+
+        let limits = TaskCapacityLimits { max_per_owner: 2, max_per_org: 64, max_hub: 512 };
+        let bridge = McpTaskBridge::with_limits(
+            hub.clone(),
+            Arc::new(reg),
+            TaskTracker::new(),
+            limits,
+            DEFAULT_DURABLE_TTL_MS,
+        )
+        .with_reaper_backed_batch_limit(2);
+
+        let other_id = agent_identity(DEFAULT_ORG, "other-agent", Some("ag-other"));
+        let other_owner = CallerOwner::from_identity(&other_id);
+        let target_id = agent_identity(DEFAULT_ORG, "target-agent", Some("ag-target"));
+        let target_owner = CallerOwner::from_identity(&target_id);
+
+        hub.db()
+            .write(|tx| {
+                // 3 unrelated live (`running`) backed rows with earlier task IDs
+                // (> 1 reaper page of size 2), plus 2 finished backed rows for
+                // `target_owner` (putting `target_owner` at its `max_per_owner = 2` cap).
+                let specs = [
+                    ("a-01", &other_owner, "run-a-01", "running"),
+                    ("a-02", &other_owner, "run-a-02", "running"),
+                    ("a-03", &other_owner, "run-a-03", "running"),
+                    ("z-01", &target_owner, "run-z-01", "finished"),
+                    ("z-02", &target_owner, "run-z-02", "finished"),
+                ];
+                for (task_id, owner, run_id, state) in specs {
+                    tx.execute(
+                        "INSERT INTO tasks (org_id, title, status, priority, created_at, updated_at) \
+                         VALUES ('default', ?1, 'doing', 'med', '2026-12-27T10:00:00+00:00', '2026-12-27T10:00:00+00:00')",
+                        [task_id],
+                    )?;
+                    let hub_tid = tx.last_insert_rowid();
+                    tx.execute(
+                        "INSERT INTO dispatch_runs (run_id, task_id, agent_label, state, actor, attempt, fence, created_at, updated_at, org_id) \
+                         VALUES (?1, ?2, 'builder-1', ?3, 'builder-1', 1, 1, '2026-12-27T10:00:00+00:00', '2026-12-27T10:00:00+00:00', 'default')",
+                        rusqlite::params![run_id, hub_tid, state],
+                    )?;
+                    mcp_tasks::insert_checked(
+                        tx,
+                        &NewMcpTask {
+                            task_id,
+                            org_id: DEFAULT_ORG,
+                            owner_key: &owner.owner_key,
+                            principal_digest: owner.principal_digest.as_deref(),
+                            tool_name: "dispatch_task",
+                            backing_kind: McpTaskBackingKind::DispatchRun,
+                            backing_id: Some(run_id),
+                            status_message: None,
+                            now: "2026-12-27T10:00:00+00:00",
+                            ttl_ms: DEFAULT_DURABLE_TTL_MS,
+                            expires_at: "2026-12-27T11:00:00+00:00",
+                        },
+                        TaskCapacityLimits { max_per_owner: 16, max_per_org: 64, max_hub: 512 },
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // Seed a reaper cursor to prove admission retry neither relies on nor mutates it.
+        *bridge.reaper_cursor.lock().unwrap() = Some("a-01".to_string());
+
+        let target_caller = Caller {
+            label: "target-agent".into(),
+            kind: ActorKind::Agent,
+            profile: ua_core::Profile::Developer,
+            enforce_profile: false,
+            session_key: None,
+            transport: ua_core::identity::Transport::Http,
+            org_id: DEFAULT_ORG.into(),
+            principal_kind: Some(PrincipalKind::Agent),
+            principal_id: Some("ag-target".into()),
+        };
+
+        let outcome = bridge
+            .spawn_task(TaskSpawnRequest {
+                identity: target_id.clone(),
+                owner: target_owner.clone(),
+                caller: target_caller,
+                grant: None,
+                session_anchor: None,
+                provenance: None,
+                tool_name: "run_cmd".into(),
+                args: json!({}),
+            })
+            .await
+            .expect("admission retry must reconcile target_owner's finished runs past the reaper page");
+
+        assert!(matches!(outcome, TaskSpawnOutcome::Task(_)));
+        assert_eq!(
+            *bridge.reaper_cursor.lock().unwrap(),
+            Some("a-01".to_string()),
+            "admission capacity retry must not move the background reaper cursor"
+        );
+        let status_of =
+            |tid: &str| hub.db().read(|c| mcp_tasks::get_by_id(c, DEFAULT_ORG, tid)).unwrap().unwrap().status;
+        assert_eq!(status_of("z-01"), McpTaskStatus::Completed);
+        assert_eq!(status_of("z-02"), McpTaskStatus::Completed);
+        assert_eq!(status_of("a-01"), McpTaskStatus::Working);
+        assert_eq!(status_of("a-02"), McpTaskStatus::Working);
+        assert_eq!(status_of("a-03"), McpTaskStatus::Working);
     }
 }
