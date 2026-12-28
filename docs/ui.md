@@ -136,9 +136,20 @@ UI prints JSON.
   updates (`agent.task.`).
 - **OAuth sign-ins** (`/ui/app/sign-ins`): active OAuth sessions and
   single-grant revocation.
+- **Runs** (`/ui/app/runs`, detail at `/ui/app/runs/{id}`): read-only run
+  receipts from `run_list` and `run_get` with URL-synced agent, kind, and
+  client-side status filters (newest 200 runs), abandoned indicators, task /
+  delegation / dispatch-run cross-links, and recursive secret-key redaction in
+  run details (classic `/ui/runs` and `/ui/runs/{id}` remain available as
+  fallback).
+- **Routines** (`/ui/app/routines`): read-only routine list from `routine_list`
+  showing active and paused routines with their newest five fire receipts and
+  links to created tasks and workflow runs (classic `/ui/routines` remains
+  available as fallback).
 
-Every other page is still in the classic pages above (classic `/ui/work` and
-`/ui/tasks/{id}` also remain available).
+Every other page is still in the classic pages above (classic `/ui/work`,
+`/ui/tasks/{id}`, `/ui/runs`, `/ui/runs/{id}`, and `/ui/routines` also remain
+available).
 
 The source is in [`web/`](../web): React, Vite, Tailwind, and TanStack Router,
 Query and Table. The build is committed in `crates/ua-server/static/app`, so
