@@ -272,10 +272,10 @@ impl MerkleTree {
 /// as a trust file's `pinned_merkle_heads` and CLI `--pinned-merkle-*` flags).
 ///
 /// Rejects conflicting roots at any `tree_size` (including older, smaller
-/// sizes) and returns the pin with the largest `tree_size`, if any.
+/// sizes) and returns all deduplicated pins sorted ascending by `tree_size`.
 pub fn resolve_pinned_merkle_heads<'a>(
     heads: impl IntoIterator<Item = &'a PinnedMerkleHead>,
-) -> Result<Option<PinnedMerkleHead>, String> {
+) -> Result<Vec<PinnedMerkleHead>, String> {
     let mut pins: BTreeMap<u64, &str> = BTreeMap::new();
     for head in heads {
         match pins.get(&head.tree_size) {
@@ -290,8 +290,8 @@ pub fn resolve_pinned_merkle_heads<'a>(
     }
     Ok(pins
         .into_iter()
-        .next_back()
-        .map(|(tree_size, root_hash)| PinnedMerkleHead { tree_size, root_hash: root_hash.to_string() }))
+        .map(|(tree_size, root_hash)| PinnedMerkleHead { tree_size, root_hash: root_hash.to_string() })
+        .collect())
 }
 
 /// RFC 6962 §2.1 Merkle Tree Hash `MTH(D[n])` over raw leaf byte slices.
@@ -563,12 +563,20 @@ fn parse_hash_hex(hex_str: &str) -> Result<[u8; 32], String> {
 }
 
 /// Verify a parsed `UaV4MerkleFile` (`ledger/merkle.json`) against the exact
-/// canonical leaf bytes (`JCS(row)` for each exported ledger row) and an
-/// optional verifier-pinned prior Merkle head.
+/// canonical leaf bytes (`JCS(row)` for each exported ledger row) and any
+/// verifier-pinned prior Merkle heads.
+///
+/// Every supplied pin is validated and checked:
+/// - Each pin with `pin.tree_size <= file.tree_size` must match the exported
+///   tree's root (when equal), `EMPTY_TREE_ROOT` (when `0`), or the recomputed
+///   RFC 6962 prefix root `MTH(leaf_hashes[..pin.tree_size])` (`pinned_merkle_mismatch`
+///   otherwise).
+/// - Any pin with `pin.tree_size > file.tree_size` is refused with
+///   `shortened_merkle_tree` once all fitting pins have been checked.
 pub fn verify_merkle_file_against_leaf_bytes(
     file: &UaV4MerkleFile,
     leaves: &[&[u8]],
-    pinned: Option<&PinnedMerkleHead>,
+    pinned: &[PinnedMerkleHead],
 ) -> Result<(), MerkleError> {
     if file.format != MERKLE_FILE_FORMAT {
         return Err(MerkleError::MetadataMismatch(format!("unsupported merkle format {:?}", file.format)));
@@ -724,7 +732,9 @@ pub fn verify_merkle_file_against_leaf_bytes(
         })?;
     }
 
-    if let Some(pin) = pinned {
+    // Validate every supplied pin first so malformed pins cannot slip past.
+    let mut parsed_pins: Vec<(u64, &str, [u8; 32])> = Vec::with_capacity(pinned.len());
+    for pin in pinned {
         if pin.tree_size > MAX_SAFE_TREE_SIZE {
             return Err(MerkleError::PinnedMerkleMismatch(format!(
                 "pinned tree_size {} exceeds JCS safe integer bound {MAX_SAFE_TREE_SIZE}",
@@ -733,47 +743,60 @@ pub fn verify_merkle_file_against_leaf_bytes(
         }
         let pinned_root = parse_hash_hex(&pin.root_hash)
             .map_err(|e| MerkleError::PinnedMerkleMismatch(format!("invalid pinned root_hash: {e}")))?;
-        if file.tree_size < pin.tree_size {
-            return Err(MerkleError::ShortenedMerkleTree(format!(
-                "tree_size {} is smaller than pinned tree_size {}",
-                file.tree_size, pin.tree_size
-            )));
+        parsed_pins.push((pin.tree_size, pin.root_hash.as_str(), pinned_root));
+    }
+
+    // Check every pin that fits within the exported tree first so prefix
+    // tampering is caught even when another larger pin is also present.
+    for &(pin_tree_size, pin_root_hex, pinned_root) in &parsed_pins {
+        if pin_tree_size > file.tree_size {
+            continue;
         }
-        if file.tree_size == pin.tree_size {
+        if file.tree_size == pin_tree_size {
             if claimed_root != pinned_root {
                 return Err(MerkleError::PinnedMerkleMismatch(format!(
                     "tree_size {} root {} disagrees with pinned root {}",
-                    file.tree_size, file.root_hash, pin.root_hash
+                    file.tree_size, file.root_hash, pin_root_hex
                 )));
             }
-        } else if pin.tree_size == 0 {
+        } else if pin_tree_size == 0 {
             if pinned_root != EMPTY_TREE_ROOT {
                 return Err(MerkleError::PinnedMerkleMismatch(
                     "pinned empty tree head root_hash does not match SHA-256(\"\")".into(),
                 ));
             }
         } else {
-            // Recompute the prefix root over the first `pin.tree_size` exported
+            // Recompute the prefix root over the first `pin_tree_size` exported
             // leaves directly. Because `claimed_root` already matches every
             // leaf hash in `leaf_hashes`, verifying `MTH(leaf_hashes[..pin]) == pinned_root`
             // proves append-only consistency from the pinned head even when
             // `ledger/merkle.json` carries no embedded `consistency_proof` (while
             // any embedded `consistency_proof` was still verified above).
-            let pin_size = usize::try_from(pin.tree_size).map_err(|_| {
+            let pin_size = usize::try_from(pin_tree_size).map_err(|_| {
                 MerkleError::PinnedMerkleMismatch(format!(
                     "pinned tree_size {} exceeds platform index range",
-                    pin.tree_size
+                    pin_tree_size
                 ))
             })?;
             let prefix_root = mth_from_hashes(&leaf_hashes[..pin_size]);
             if prefix_root != pinned_root {
                 return Err(MerkleError::PinnedMerkleMismatch(format!(
                     "prefix of {} leaves hashes to {}, disagrees with pinned root {}",
-                    pin.tree_size,
+                    pin_tree_size,
                     hex::encode(prefix_root),
-                    pin.root_hash
+                    pin_root_hex
                 )));
             }
+        }
+    }
+
+    // Refuse if any supplied pin is larger than the exported tree.
+    for &(pin_tree_size, _, _) in &parsed_pins {
+        if file.tree_size < pin_tree_size {
+            return Err(MerkleError::ShortenedMerkleTree(format!(
+                "tree_size {} is smaller than pinned tree_size {}",
+                file.tree_size, pin_tree_size
+            )));
         }
     }
 

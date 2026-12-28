@@ -1566,7 +1566,11 @@ What changes in `v4`:
    consistency proofs (`merkle_consistency_invalid`), metadata disagreements
    (`merkle_metadata_mismatch`), malformed files (`invalid_merkle_file`),
    mismatched or stripped pins (`pinned_merkle_mismatch`), and tree shrinkage
-   (`shortened_merkle_tree`). When a `v4` bundle has grown past an older pin
+   (`shortened_merkle_tree`). When multiple pins are supplied across
+   `--trust-file` and/or CLI flags, conflicting roots at any `tree_size` fail
+   before verification (exit `2`) and every fitting pin
+   (`pinned.tree_size <= tree_size`) is checked against the exported leaves,
+   not only the largest. When a `v4` bundle has grown past an older pin
    (`0 < pinned.tree_size < tree_size`), the verifier recomputes the RFC 6962
    prefix root `MTH(D[0..pinned.tree_size])` directly over the exported leaves
    so honest re-exports verify without requiring an embedded
