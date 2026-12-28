@@ -1,0 +1,204 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from "@tanstack/react-router";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { connectNeedsYouLive } from "./live";
+import { NeedsYouQueue } from "./NeedsYouQueue";
+import type { NeedsYouResponse, NeedsYouRow } from "./needsYou";
+
+const question = (over: Partial<NeedsYouRow> = {}): NeedsYouRow => ({
+  kind: "question",
+  id: "Q1",
+  title: "Keep the old parser?",
+  from: "builder-1",
+  why: "Two formats depend on it.",
+  recommendation: "Drop it",
+  blocks: "all",
+  minutes: 5,
+  created_at: "2026-12-20T12:00:00Z",
+  link: "/ui/app/approvals#question-Q1",
+  question: {
+    question_id: "Q1",
+    asked_by: "builder-1",
+    question: "Keep the old parser?",
+    why: "Two formats depend on it.",
+    options: [
+      { key: "keep", label: "Keep both", effect: "More code" },
+      { key: "drop", label: "Drop it" },
+    ],
+    recommended: "drop",
+  },
+  ...over,
+});
+
+const bare = (kind: "approval" | "task", id: number, title: string): NeedsYouRow => ({
+  kind,
+  id,
+  title,
+  from: null,
+  why: null,
+  recommendation: null,
+  blocks: null,
+  minutes: null,
+  created_at: "2026-12-20T12:00:00Z",
+  link: "",
+});
+
+const queueOf = (rows: NeedsYouRow[]): NeedsYouResponse => ({
+  rows,
+  total: rows.length,
+  complete: true,
+  sources: {},
+});
+
+let queue: [number, unknown];
+let answer: [number, unknown];
+let answers: Record<string, unknown>[];
+
+beforeEach(() => {
+  queue = [200, queueOf([question(), bare("approval", 7, "task_delete"), bare("task", 42, "Sign the form")])];
+  answer = [200, { delivered: { to_agent: "builder-1" } }];
+  answers = [];
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    if (url === "/api/session") return Response.json({ identity: "operator", csrf_token: "csrf-tok-1" });
+    const body = JSON.parse(String(init?.body)) as { action: string; params: Record<string, unknown> };
+    if (body.action === "question_answer") answers.push(body.params);
+    const [status, data] = body.action === "question_answer" ? answer : queue;
+    return Response.json(data, { status });
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+function show() {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const root = createRootRoute({ component: () => <NeedsYouQueue pollMs={false} /> });
+  const router = createRouter({ routeTree: root, history: createMemoryHistory() });
+  render(
+    <QueryClientProvider client={client}>
+      {/* The test tree has none of the app's routes. */}
+      <RouterProvider router={router as never} />
+    </QueryClientProvider>,
+  );
+}
+
+it("lists each kind in the hub's order and shows what nobody said as missing", async () => {
+  show();
+  expect(await screen.findByRole("heading", { name: "Waiting for you (3)" })).toBeTruthy();
+  const cards = await screen.findAllByRole("article");
+  expect(cards.map((c) => within(c).getByRole("heading").textContent)).toEqual([
+    "Question Keep the old parser?",
+    "Approval task_delete",
+    "Task Sign the form",
+  ]);
+  expect(cards[0]!.textContent).toContain("Blocks all of the agent's work · about 5 min");
+  expect(cards[1]!.textContent).toContain("Not said what it blocks · no time estimate");
+  expect(cards[1]!.textContent).toContain("No reason given.");
+  expect(within(cards[1]!).getByRole("link", { name: "Open approval #7" }).getAttribute("href")).toBe("/approvals/7");
+  expect(within(cards[2]!).getByRole("link", { name: "Open task #42" }).getAttribute("href")).toBe("/work?task=42");
+  // An approval is decided on its own page, never from this list.
+  expect(screen.queryByRole("button", { name: /approve|deny/i })).toBeNull();
+  // An agent's words keep their text direction to themselves.
+  expect(screen.getByText("Two formats depend on it.").tagName).toBe("BDI");
+});
+
+it("answers a question in place and says who was told", async () => {
+  show();
+  const send = await screen.findByRole("button", { name: "Send answer" });
+  expect((send as HTMLButtonElement).disabled).toBe(true);
+  // The recommendation is marked, not chosen for the person.
+  expect(screen.getAllByRole("radio").every((r) => !(r as HTMLInputElement).checked)).toBe(true);
+  expect(screen.getByText("The agent recommends this")).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("radio", { name: /Keep both/ }));
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: " for now " } });
+  queue = [200, queueOf([])];
+  fireEvent.click(send);
+  expect(await screen.findByText("Answer sent to builder-1.")).toBeTruthy();
+  expect(answers).toEqual([{ question_id: "Q1", option: "keep", text: "for now" }]);
+  expect(await screen.findByText("Nothing waits for you.")).toBeTruthy();
+});
+
+it("says so when nobody was told, and when the question closed first", async () => {
+  answer = [200, { delivered: null, not_delivered: "nobody was told: the agent no longer exists" }];
+  show();
+  fireEvent.click(await screen.findByRole("radio", { name: /Drop it/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Send answer" }));
+  const saved = await screen.findByText(/Answer saved, but nobody was told: the agent no longer exists/);
+  expect(saved.className).toContain("text-warn");
+
+  // The card goes with the refetch; the reason stays.
+  answer = [409, { message: 'question Q1 is already defaulted: the agent took its default "drop"' }];
+  queue = [200, queueOf([])];
+  await waitFor(() => expect((screen.getByRole("button", { name: "Send answer" }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(screen.getByRole("button", { name: "Send answer" }));
+  expect(await screen.findByText("Nothing waits for you.")).toBeTruthy();
+  expect(screen.getByRole("alert").textContent).toContain("already defaulted");
+});
+
+it("never shows a short list as the whole one", async () => {
+  queue = [
+    200,
+    {
+      rows: [bare("task", 42, "Sign the form")],
+      total: null,
+      complete: false,
+      sources: { approvals: { total: 0, shown: 0 }, questions: { error: "could not be read" }, tasks: { total: 9, shown: 1 } },
+    },
+  ];
+  show();
+  expect(await screen.findByRole("heading", { name: "Waiting for you (1+)" })).toBeTruthy();
+  expect(screen.getByRole("alert").textContent).toContain("Could not read your questions");
+  expect(screen.getByText("Showing the first 1 of 9 tasks.")).toBeTruthy();
+
+  cleanup();
+  queue = [200, { rows: [], total: null, complete: false, sources: { tasks: { error: "could not be read" } } }];
+  show();
+  expect((await screen.findByRole("alert")).textContent).toContain("Could not read your tasks");
+  expect(screen.queryByText("Nothing waits for you.")).toBeNull();
+
+  cleanup();
+  queue = [403, { message: "only a verified person has a needs-you queue" }];
+  show();
+  expect((await screen.findByRole("alert")).textContent).toContain("only a verified person");
+});
+
+it("refreshes the queue from one stream, and less often for tasks", () => {
+  vi.useFakeTimers();
+  const sources: (EventTarget & { url: string; close: () => void })[] = [];
+  vi.stubGlobal(
+    "EventSource",
+    class extends EventTarget {
+      constructor(readonly url: string) {
+        super();
+        sources.push(this);
+      }
+      close() {}
+    },
+  );
+  const client = new QueryClient();
+  const invalidate = vi.spyOn(client, "invalidateQueries");
+  const stop = connectNeedsYouLive(client, () => {});
+  expect(sources).toHaveLength(1);
+  const source = sources[0]!;
+  for (const c of ["agent.approval.requested", "agent.question.asked", "agent.task.updated"]) {
+    expect(source.url).toContain(c);
+  }
+
+  source.dispatchEvent(new Event("agent.question.asked"));
+  source.dispatchEvent(new Event("agent.question.answered"));
+  source.dispatchEvent(new Event("agent.task.updated"));
+  vi.advanceTimersByTime(2500);
+  expect(invalidate.mock.calls).toEqual([[{ queryKey: ["approvals", "needs-you"] }]]);
+  vi.advanceTimersByTime(15_000);
+  expect(invalidate).toHaveBeenCalledTimes(2);
+
+  source.dispatchEvent(new Event("agent.task.updated"));
+  stop();
+  vi.advanceTimersByTime(20_000);
+  expect(invalidate).toHaveBeenCalledTimes(2);
+});

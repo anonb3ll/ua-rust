@@ -237,7 +237,7 @@ function renderShell(initialPath: string) {
 it("keeps nav parity with 100% React links and an empty CLASSIC list", async () => {
   renderShell("/ui/app/sign-ins");
   const nav = await screen.findByRole("navigation", { name: "Main" });
-  expect(within(nav).getByRole("link", { name: "Approvals" }).getAttribute("href")).toBe("/ui/app/approvals");
+  expect(within(nav).getByRole("link", { name: "Needs you" }).getAttribute("href")).toBe("/ui/app/approvals");
   expect(within(nav).getByRole("link", { name: "Work" }).getAttribute("href")).toBe("/ui/app/work");
   expect(within(nav).getByRole("link", { name: "OAuth sign-ins" }).getAttribute("href")).toBe("/ui/app/sign-ins");
   expect(within(nav).getByRole("link", { name: "Plans" }).getAttribute("href")).toBe("/ui/app/plans");
@@ -307,7 +307,7 @@ it("switches the header from Sign out to Sign in on /approvals when auth_revoked
   expect(await within(header).findByRole("button", { name: "Sign out" })).toBeTruthy();
 
   const approvalsSource = FakeEventSource.instances.find((s) =>
-    s.url.includes("channel_prefix=agent.approval."),
+    s.url.includes("agent.approval.requested"),
   );
   expect(approvalsSource).toBeDefined();
 
@@ -319,7 +319,7 @@ it("switches the header from Sign out to Sign in on /approvals when auth_revoked
   expect(within(header).queryByRole("button", { name: "Sign out" })).toBeNull();
 });
 
-it("subscribes to agent.task. SSE only on /work and not on /sign-ins or /approvals", async () => {
+it("opens the agent.task. stream only on /work, and one stream on /approvals", async () => {
   renderShell("/ui/app/sign-ins");
   await screen.findByRole("heading", { name: "OAuth sign-ins" });
   expect(FakeEventSource.instances).toHaveLength(0);
@@ -328,8 +328,9 @@ it("subscribes to agent.task. SSE only on /work and not on /sign-ins or /approva
   FakeEventSource.instances = [];
   renderShell("/ui/app/approvals");
   await screen.findByRole("heading", { name: /Pending approvals/ });
-  expect(FakeEventSource.instances.some((s) => s.url.includes("agent.task."))).toBe(false);
-  expect(FakeEventSource.instances.some((s) => s.url.includes("agent.approval."))).toBe(true);
+  expect(FakeEventSource.instances).toHaveLength(1);
+  expect(FakeEventSource.instances[0]!.url).toContain("agent.approval.");
+  expect(FakeEventSource.instances[0]!.url).not.toContain("channel_prefix");
 
   cleanup();
   FakeEventSource.instances = [];

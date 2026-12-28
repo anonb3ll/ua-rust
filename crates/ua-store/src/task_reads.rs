@@ -20,6 +20,47 @@ pub fn task_title(conn: &Connection, org_id: &str, task_id: i64) -> UaResult<Opt
         .optional()?)
 }
 
+/// An unfinished task that may wait on a person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingTask {
+    pub id: i64,
+    pub title: String,
+    pub status: String,
+    pub next_owner: Option<String>,
+    pub waiting_on: Option<String>,
+    /// Whether its lane is `operator-only`.
+    pub operator_only: bool,
+    pub created_at: String,
+}
+
+/// The tasks of `org_id` that name a next owner or are in the `operator-only`
+/// lane, and are not finished, parked or archived, oldest first. The caller
+/// picks the owner's.
+pub fn unfinished_with_owner_or_operator_lane(conn: &Connection, org_id: &str) -> UaResult<Vec<WaitingTask>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, title, status, next_owner, waiting_on, \
+                LOWER(TRIM(COALESCE(lane, ''))) = 'operator-only' AS operator_only, created_at \
+         FROM tasks WHERE org_id = ?1 AND status NOT IN ('done', 'cancelled') \
+           AND archived_at IS NULL AND parked_at IS NULL \
+           AND (next_owner IS NOT NULL OR LOWER(TRIM(COALESCE(lane, ''))) = 'operator-only') \
+         ORDER BY created_at, id",
+    )?;
+    let rows = stmt
+        .query_map([org_id], |r| {
+            Ok(WaitingTask {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                status: r.get(2)?,
+                next_owner: r.get(3)?,
+                waiting_on: r.get(4)?,
+                operator_only: r.get(5)?,
+                created_at: r.get(6)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
 /// [`task_parent_links`]'s query. `?1` is the organization, `?2` a JSON array
 /// of task ids.
 ///

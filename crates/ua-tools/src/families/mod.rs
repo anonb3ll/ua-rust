@@ -39,6 +39,7 @@ pub mod mcp;
 pub mod memory;
 pub mod messaging;
 pub mod metrics;
+pub mod needs_you;
 pub mod node_queue;
 pub mod nodes;
 pub mod notify;

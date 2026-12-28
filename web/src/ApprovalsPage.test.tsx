@@ -81,6 +81,9 @@ const reusablePassRow = (id: number, over: Partial<ReusablePass> = {}): Reusable
   ...over,
 });
 
+/** What `needs_you` answers when nothing waits. */
+const emptyQueue = { rows: [], total: 0, complete: true, sources: {} };
+
 let listResp: [number, unknown];
 let detailResp: (id: string) => [number, unknown];
 let actionApprovalResp: (body: Record<string, unknown>) => [number, unknown];
@@ -161,7 +164,7 @@ beforeEach(() => {
   actionPassResp = (body) => [200, { ok: true, reusable_pass: { id: body.id, status: "revoked" } }];
   toolResp = (tool) => {
     if (tool === "computation_list") return [200, { computations: [] }];
-    return [200, {}];
+    return [200, emptyQueue];
   };
 
   vi.stubGlobal("EventSource", FakeEventSource);
@@ -427,7 +430,7 @@ it("renders verified and stale attestation strips while withholding pending and 
     if (tool === "computation_get") {
       return [200, { attestation_status: "verified", rows: [{ dimensions: {}, value: 5 }] }];
     }
-    return [200, {}];
+    return [200, emptyQueue];
   };
   renderRoute("/approvals");
   expect(await screen.findByRole("heading", { name: "Pending approvals (2)" })).toBeTruthy();
@@ -458,7 +461,7 @@ it("renders verified and stale attestation strips while withholding pending and 
     if (tool === "computation_get") {
       return [200, { attestation_status: "stale", rows: [{ dimensions: {}, value: 3 }] }];
     }
-    return [200, {}];
+    return [200, emptyQueue];
   };
   renderRoute("/approvals");
   expect(await screen.findByRole("link", { name: "Stale definition" })).toBeTruthy();
@@ -483,7 +486,7 @@ it("renders verified and stale attestation strips while withholding pending and 
         },
       ];
     }
-    return [200, {}];
+    return [200, emptyQueue];
   };
   renderRoute("/approvals");
   expect(await screen.findByRole("link", { name: "Unattested" })).toBeTruthy();
@@ -510,7 +513,7 @@ it("renders verified and stale attestation strips while withholding pending and 
         },
       ];
     }
-    return [200, {}];
+    return [200, emptyQueue];
   };
   renderRoute("/approvals");
   const failedAlert = await screen.findByRole("alert");
