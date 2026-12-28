@@ -1246,6 +1246,7 @@ mod bundle_corpus {
                 exported_at: ua_core::time::now(),
                 host: "corpus-host.example.com".into(),
                 tool_version: "corpus".into(),
+                ..Default::default()
             };
             hub.db()
                 .read(|c| export_bundle(c, &out, &opts))

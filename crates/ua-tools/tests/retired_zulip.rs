@@ -169,6 +169,7 @@ async fn an_existing_database_keeps_its_zulip_rows_through_every_open() {
             exported_at: "2100-01-01T00:00:00Z".into(),
             host: "test-host".into(),
             tool_version: "0.0.0-test".into(),
+            ..Default::default()
         };
         let bundle = export_org_bundle_in_memory(&conn, &opts).unwrap();
         let hash: String = conn

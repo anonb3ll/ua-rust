@@ -131,7 +131,7 @@ Layer 4 (Post-signing transparency receipt & unhashed metadata — NOT in manife
 3. **Numbers (RFC 8785 §3.2.2.3) + UA v4 Schema Constraint (Integer-Only JCS):**
    - `ua_verify::jcs` implements **RFC 8785 for the `v4` schema (safe integers; floats refused)** with zero new dependencies (no `ryu-js`, keeping `ALLOWED_NORMAL` pinned at the exact 8 crates).
    - **UA v4 bundle schema rule:** All numeric fields in `v4` manifests, receipts, checkpoints, Merkle metadata, and in-toto statements MUST be integers within the IEEE 754 safe integer range `[-(2^53 - 1), 2^53 - 1]` (`|n| <= 9007199254740991`). Any JSON floating-point number (including `-0.0`, fractional values, or scientific floats) is refused with a named reason (`unsupported_json_float`, exit `1`), preserving `SPEC.md §1.2` rule 3 while guaranteeing byte-identical RFC 8785 JCS across Rust, Go, JavaScript, and Python. Generic float serialization (`ryu-js`) will only be added later if generic JCS beyond `v4` schemas is needed.
-4. **Strict JSON parsing:** Duplicate object keys and trailing tokens remain refused (`SPEC.md §1.4`). Optional fields are omitted when absent; nullable fields are serialized as `null`.
+4. **Strict JSON parsing & v4 file canonicality:** Duplicate object keys and trailing tokens remain refused (`SPEC.md §1.4`). Optional fields are omitted when absent; nullable fields are serialized as `null`. For `v4` bundles, `manifest.json` and every listed structured `.json`/`.jsonl` file in `manifest.files` MUST match its RFC 8785 safe-integer JCS bytes verbatim (with every non-empty `.jsonl` file LF-only and ending in a trailing `\n`, `bundle_not_canonical_jcs` / `integer_out_of_safe_range` / `unsupported_json_float`, exit `1`); opaque `anchor/commit` and unhashed informational `producer.json` are explicitly excluded from JCS enforcement.
 
 #### Pinned Deterministic JCS Test Vectors
 Every JCS implementation and verifier build MUST reproduce these exact UTF-8 outputs and SHA-256 digests (floats are refused with `unsupported_json_float` and excluded from the required vector set):
@@ -261,7 +261,7 @@ The signed payload inside `attestation.dsse.json` is the **RFC 8785 JCS** encodi
 
 **Binding invariants enforced by `ua-verify` on the Statement:**
 1. `_type` MUST equal `"https://in-toto.io/Statement/v1"` (`invalid_attestation_statement`, exit `1`).
-2. `predicateType` MUST equal `"https://anonb3ll.dev/evidence/bundle/v4"` (default URI under the project's live site, pending final domain confirmation before S3 — immutable once shipped; `unsupported_predicate_type` exit `2` if unknown URI with valid signature; `invalid_attestation_statement` exit `1` if malformed).
+2. `predicateType` MUST equal `"https://anonb3ll.dev/evidence/bundle/v4"` (settled URI under the project's live site — immutable for `v4`; `unsupported_predicate_type` exit `2` if unknown URI with valid signature; `invalid_attestation_statement` exit `1` if malformed).
 3. `subject` MUST contain:
    - Exact entry for `"manifest.json"` whose `digest.sha256` equals `SHA-256(raw manifest.json bytes)` (`attestation_subject_mismatch`, exit `1`).
    - Exact 1-to-1 bijection with every `(path, sha256)` entry in `manifest.files`, sorted by `name`, with no duplicate `name` and no unlisted entries (`attestation_subject_mismatch`, exit `1`).
@@ -313,7 +313,7 @@ where `len(type)` and `len(body)` are ASCII decimal byte lengths (`type = "appli
 #### `cosign` and `in-toto` Offline Interoperability
 Because `ua` stores Ed25519 public keys as 64-char hex while `cosign` / OpenSSL expect SPKI PEM, the SPKI DER encoding of any 32-byte Ed25519 public key is a fixed 12-byte ASN.1 header (`30 2a 30 05 06 03 2b 65 70 03 21 00`, OID `1.3.101.112`) concatenated with the 32 raw public key bytes (zero ASN.1 crate dependency required).
 
-`ua evidence key-export-pem` (or `ua-verify --export-pem`) exports the pinned key as `operator.pub.pem`, allowing any auditor to verify the bundle offline with standard `cosign`:
+`ua evidence key-export-pem` exports the pinned key as `operator.pub.pem`. `attestation.dsse.json` and `operator.pub.pem` are built to the DSSE v1.0, in-toto Statement v1, and RFC 8410 Ed25519 SPKI formats (verified by independent pure-Rust format tests; **not yet tested directly with the `cosign` binary**):
 
 ```sh
 # Verify the manifest (or any individual listed file, e.g. ledger/events.jsonl) offline:
@@ -542,7 +542,7 @@ Every `v1`–`v3` invariant carries over to `v4` with zero weakening, plus new `
 | `v4-merkle-pinned-mismatch` | Valid self-consistent Merkle tree contradicting verifier's pinned prior Merkle root | Exit `1` (`pinned_merkle_mismatch` / `shortened_merkle_tree`) |
 | `v4-rekor-offline-synthetic` | Synthetic offline Sigstore bundle verified against local test root key (zero network calls) | Exit `0` (valid) / Exit `1` (`anchor_signature_invalid`) on tampered inclusion proof |
 | `v4-rfc3161-offline-synthetic` | Synthetic offline DER `TimeStampResp` verified against local test TSA CA (zero network calls) | Exit `0` (valid) / Exit `1` (`anchor_not_bound` / `anchor_signature_invalid`) on wrong digest/sig |
-| `v4-cosign-interop` | Offline `cosign verify-blob-attestation --signature attestation.dsse.json --key pub.pem --type https://anonb3ll.dev/evidence/bundle/v4 --insecure-ignore-tlog --insecure-ignore-sct manifest.json` (CI job when `cosign` is installed + pure-Rust reference DSSE verifier test always run) | Exit `0` |
+| `v4-spki-pem-pae-format` | Independent pure-Rust verification of RFC 8410 SPKI PEM, DSSE v1.0 PAE, PureEdDSA, and in-toto Statement v1 format (built to the DSSE v1.0 / in-toto v1 / RFC 8410 formats; direct `cosign` binary execution is not yet wired in CI) | Exit `0` |
 
 ---
 
@@ -565,7 +565,7 @@ Each slice is independently shippable, keeps `main` green, leaves `v1`–`v3` un
 1. **Boundary rule (Option A — Approved):** `ua_verify_depends_on_no_workspace_crate` stays strictly zero-workspace-deps (`ALLOWED_NORMAL` pinned at 8 crates); `no_workspace_crate_depends_on_ua_verify` becomes `ALLOWED_WORKSPACE_DEPENDENTS = &["ua-store"]`; `ua-store` re-exports the unified API for `ua-cli` and `ua-tools`; update `spec/evidence/SPEC.md §11`. Option B (subprocess) is rejected.
 2. **S3 default export format (Settled):** Keep `v3` as the default in S3 with `--format v4` opt-in through soak. Flipping the default to `v4` is a separate later PR requiring explicit maintainer approval.
 3. **RFC 8785 float handling (Settled):** Integer-only JCS in `ua-verify`, no `ryu-js` dependency now (`ALLOWED_NORMAL` remains the exact 8 crates). Refuse floats with a named reason (`unsupported_json_float`). Conformance claim is scoped to **RFC 8785 for the `v4` schema (safe integers; floats refused)**; float vectors are excluded from the required set.
-4. **Predicate URI namespace (Default settled; confirm before S3):** Default to `https://anonb3ll.dev/evidence/bundle/v4` (the project's live site) unless the maintainer confirms project ownership of `unifiedagent.dev` before S3 begins. Once shipped in S3, the URI is part of the signed PAE bytes and immutable for `v4`.
+4. **Predicate URI namespace (Settled):** `https://anonb3ll.dev/evidence/bundle/v4` (the project's live site), immutable for `v4` as part of the signed PAE bytes.
 5. **RFC 6962 Merkle checkpoint default (Settled):** Opt-in (`--merkle`) in S4, not emitted by default. Document explicitly that Merkle leaves commit to the exported row bytes (including redacted stubs) while `entry_hash` preserves the ledger form.
 6. **RFC 3161 feature gating (Settled):** Gate optional `rfc3161_tsa` verification behind a default-off `rfc3161` Cargo feature so default `ua-verify` never pulls an ASN.1/X.509 tree. If a narrow audited parser is not achievable, defer RFC 3161/Rekor verification and keep `not_checked` honest.
 7. **Blocking slice invariants (S1–S4):**

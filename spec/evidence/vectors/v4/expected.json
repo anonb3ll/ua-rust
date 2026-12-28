@@ -1,0 +1,175 @@
+{
+  "spec_version": "1.0",
+  "bundle_format": "ua.evidence.bundle.v4",
+  "predicate_type": "https://anonb3ll.dev/evidence/bundle/v4",
+  "vectors": [
+    {
+      "name": "v4-valid-hub",
+      "description": "Valid ua.evidence.bundle.v4 hub bundle signed with DSSE + in-toto Statement v1 (RFC 8785 JCS).",
+      "rule": "§14",
+      "trust": "../trust/trust.json",
+      "exit": 0,
+      "reason": null
+    },
+    {
+      "name": "v4-valid-org",
+      "description": "Valid ua.evidence.bundle.v4 org bundle signed with DSSE + in-toto Statement v1 (RFC 8785 JCS).",
+      "rule": "§14",
+      "trust": "../trust/trust.json",
+      "exit": 0,
+      "reason": null
+    },
+    {
+      "name": "v4-valid-hub-ignores-legacy-sig",
+      "description": "Valid v4 bundle with a legacy manifest.sig file on disk; v4 ignores manifest.sig with a warning.",
+      "rule": "§14.2",
+      "trust": "../trust/trust.json",
+      "exit": 0,
+      "reason": null
+    },
+    {
+      "name": "v4-unsigned-missing-dsse",
+      "description": "v4 bundle omitting attestation.dsse.json holds back unsigned_bundle even when a valid legacy manifest.sig is planted.",
+      "rule": "§14.2",
+      "trust": "../trust/trust.json",
+      "exit": 2,
+      "reason": "unsigned_bundle"
+    },
+    {
+      "name": "v4-unsigned-tamper-beats-held-back",
+      "description": "Unsigned v4 bundle with a tampered file refuses exit 1 (file_digest_mismatch) ahead of held-back unsigned_bundle.",
+      "rule": "§14.3",
+      "trust": "../trust/trust.json",
+      "exit": 1,
+      "reason": "file_digest_mismatch"
+    },
+    {
+      "name": "v4-unanchored",
+      "description": "Valid v4 hub bundle verified with no trust file or pinned key returns unanchored (exit 2).",
+      "rule": "§14.3",
+      "trust": null,
+      "exit": 2,
+      "reason": "unanchored"
+    },
+    {
+      "name": "v4-key-revoked",
+      "description": "Valid v4 hub bundle whose signing key is revoked in verifier trust holds back key_revoked (exit 2).",
+      "rule": "§14.3",
+      "trust": "../trust/revoked.json",
+      "exit": 2,
+      "reason": "key_revoked"
+    },
+    {
+      "name": "v4-dsse-bad-payload-type",
+      "description": "v4 attestation.dsse.json with payloadType != application/vnd.in-toto+json is refused.",
+      "rule": "§14.3",
+      "trust": "../trust/trust.json",
+      "exit": 1,
+      "reason": "invalid_attestation_envelope"
+    },
+    {
+      "name": "v4-dsse-prehashed-pae-sig",
+      "description": "v4 DSSE signature computed over SHA-256(PAE) instead of raw PAE PureEdDSA is refused.",
+      "rule": "§14.3",
+      "trust": "../trust/trust.json",
+      "exit": 1,
+      "reason": "invalid_manifest_signature"
+    },
+    {
+      "name": "v4-dsse-noncanonical-jcs-payload",
+      "description": "Valid DSSE signature over pretty-printed non-JCS in-toto statement payload is refused.",
+      "rule": "§14.3",
+      "trust": "../trust/trust.json",
+      "exit": 1,
+      "reason": "attestation_not_canonical_jcs"
+    },
+    {
+      "name": "v4-statement-subject-missing-file",
+      "description": "Valid DSSE attestation whose in-toto subject omits a manifest.files entry is refused.",
+      "rule": "§14.3",
+      "trust": "../trust/trust.json",
+      "exit": 1,
+      "reason": "attestation_subject_mismatch"
+    },
+    {
+      "name": "v4-statement-predicate-mismatch",
+      "description": "Valid DSSE attestation whose predicate.counts disagrees with manifest.json is refused.",
+      "rule": "§14.3",
+      "trust": "../trust/trust.json",
+      "exit": 1,
+      "reason": "attestation_predicate_mismatch"
+    },
+    {
+      "name": "v4-statement-unsupported-predicate-type",
+      "description": "Valid DSSE attestation carrying an unrecognized predicateType URI holds back unsupported_predicate_type (exit 2).",
+      "rule": "§14.3",
+      "trust": "../trust/trust.json",
+      "exit": 2,
+      "reason": "unsupported_predicate_type"
+    },
+    {
+      "name": "v4-manifest-missing-canonicalization",
+      "description": "v4 manifest omitting canonicalization=\"rfc8785-jcs\" is refused.",
+      "rule": "§14.2",
+      "trust": "../trust/trust.json",
+      "exit": 1,
+      "reason": "invalid_manifest"
+    },
+    {
+      "name": "v4-manifest-lists-attestation-dsse",
+      "description": "v4 manifest listing attestation.dsse.json in manifest.files is refused (invalid_manifest_path).",
+      "rule": "§14.2",
+      "trust": "../trust/trust.json",
+      "exit": 1,
+      "reason": "invalid_manifest_path"
+    },
+    {
+      "name": "v4-v3-manifest-forbids-canonicalization",
+      "description": "v3 manifest carrying v4-only canonicalization field is refused (invalid_manifest).",
+      "rule": "§14.2",
+      "trust": "../trust/trust.json",
+      "exit": 1,
+      "reason": "invalid_manifest"
+    },
+    {
+      "name": "v4-unsafe-integer-file",
+      "description": "v4 bundle whose artifacts/index.json carries integer 2^53 + 1 is refused (integer_out_of_safe_range).",
+      "rule": "§14.1",
+      "trust": "../trust/trust.json",
+      "exit": 1,
+      "reason": "integer_out_of_safe_range"
+    },
+    {
+      "name": "v4-float-file",
+      "description": "v4 bundle whose artifacts/index.json carries float 4096.0 is refused (unsupported_json_float).",
+      "rule": "§14.1",
+      "trust": "../trust/trust.json",
+      "exit": 1,
+      "reason": "unsupported_json_float"
+    },
+    {
+      "name": "v4-non-canonical-file",
+      "description": "v4 bundle whose withheld.json uses a non-canonical Unicode escape (\\u0074otal) is refused (bundle_not_canonical_jcs).",
+      "rule": "§14.1",
+      "trust": "../trust/trust.json",
+      "exit": 1,
+      "reason": "bundle_not_canonical_jcs"
+    },
+    {
+      "name": "v4-non-canonical-manifest",
+      "description": "v4 bundle whose manifest.json is pretty-printed instead of canonical RFC 8785 JCS is refused (bundle_not_canonical_jcs).",
+      "rule": "§14.1",
+      "trust": "../trust/trust.json",
+      "exit": 1,
+      "reason": "bundle_not_canonical_jcs"
+    },
+    {
+      "name": "v4-jsonl-missing-trailing-newline",
+      "description": "v4 bundle whose non-empty ledger/events.jsonl omits its trailing LF newline is refused (bundle_not_canonical_jcs).",
+      "rule": "§14.1",
+      "trust": "../trust/trust.json",
+      "exit": 1,
+      "reason": "bundle_not_canonical_jcs"
+    }
+  ]
+}

@@ -37,6 +37,17 @@ pub use ua_verify::anchor::{
     AnchorFailure, CheckedAnchor, GitCommitAnchor, git_commit_id_sha1, parse_manifest_anchor,
     parse_ssh_ed25519_public_key, ssh_fingerprint,
 };
+pub use ua_verify::dsse::{
+    self, ATTESTATION_DSSE_FILE, BUNDLE_FORMAT_V4, CANONICALIZATION_RFC8785_JCS,
+    DEFAULT_UA_V4_PREDICATE_TYPE, DSSE_PAYLOAD_TYPE_IN_TOTO, DsseEnvelope, DsseSignature,
+    IN_TOTO_STATEMENT_V1_TYPE, InTotoStatement, InTotoSubject, LEGACY_MANIFEST_SIG_FILE, UaV4BundlePredicate,
+    UaV4CheckpointSummary, UaV4MerkleRef, build_v4_subjects, dsse_pae, ed25519_public_key_hex_to_pem,
+    ed25519_spki_pem_to_public_key_hex, sign_dsse_ed25519,
+};
+pub use ua_verify::jcs::{
+    self, BundleJcsFailure, JcsError, is_opaque_bundle_file, to_jcs_bytes, to_jcs_string, to_jcs_value_bytes,
+    verify_v4_bundle_file_jcs,
+};
 
 /// Check a `git_commit_ssh` anchor with the hub's [`StoreEgressPolicy`]
 /// backstop over the signed commit text (delegating to `ua-verify`).
@@ -64,8 +75,8 @@ pub use egress::{
     is_restricted_channel, ledger_row_stub_class, parse_strict_json, restricted_channel_class,
 };
 pub use export::{
-    ExportAnchor, ExportBundleOptions, ExportBundleResult, INLINE_BUNDLE_MAX_BYTES, InlineOrgBundle,
-    OrgBundleExportOptions, OrgWindowSummary, compute_org_window_checkpoint, export_bundle,
+    BundleExportFormat, ExportAnchor, ExportBundleOptions, ExportBundleResult, INLINE_BUNDLE_MAX_BYTES,
+    InlineOrgBundle, OrgBundleExportOptions, OrgWindowSummary, compute_org_window_checkpoint, export_bundle,
     export_bundle_anchored, export_org_bundle_in_memory,
 };
 pub use export_schema::{CHANNEL_RULES, CLASS_FREE_TEXT_PAYLOAD, CLASS_UNLISTED_PAYLOAD, rule_for};
@@ -101,7 +112,7 @@ pub const BUNDLE_FORMAT: &str = BUNDLE_FORMAT_V3;
 
 /// Whether this build can verify (and sign) a bundle of manifest `format`.
 pub fn is_known_bundle_format(format: &str) -> bool {
-    matches!(format, BUNDLE_FORMAT_V1 | BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3)
+    matches!(format, BUNDLE_FORMAT_V1 | BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4)
 }
 
 /// Whether a receipt in a bundle of manifest `format` may carry principal
@@ -109,7 +120,100 @@ pub fn is_known_bundle_format(format: &str) -> bool {
 /// (`requester_pair_source`, `requester_pair_ref`,
 /// `resolver_is_requester_source`).
 pub fn receipts_carry_pairs(format: &str) -> bool {
-    matches!(format, BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3)
+    matches!(format, BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4)
+}
+
+/// Serialize a bundle JSON record according to `format`: RFC 8785 safe-integer
+/// JCS for [`BUNDLE_FORMAT_V4`] (refusing floats with `unsupported_json_float`
+/// and integers outside `[-(2^53 - 1), 2^53 - 1]` with
+/// `integer_out_of_safe_range`), and legacy bundle canonical JSON for
+/// `v1`–`v3`.
+pub fn serialize_bundle_json<T: Serialize>(value: &T, format: &str) -> UaResult<Vec<u8>> {
+    if format == BUNDLE_FORMAT_V4 {
+        to_jcs_bytes(value).map_err(|e| UaError::invalid_code(e.code(), e.to_string()))
+    } else {
+        to_canonical_bytes(value)
+    }
+}
+
+/// Build an in-toto Statement v1 carrying [`UaV4BundlePredicate`] from a `v4`
+/// [`BundleManifest`], its raw bytes on disk, and its [`BundleCheckpointFile`].
+///
+/// Refuses a manifest whose `format` is not [`BUNDLE_FORMAT_V4`] or whose
+/// `canonicalization` is missing or not [`CANONICALIZATION_RFC8785_JCS`]
+/// (never silently fills in `"rfc8785-jcs"`).
+pub fn build_v4_attestation_statement(
+    manifest: &BundleManifest,
+    manifest_raw_bytes: &[u8],
+    cp_file: &BundleCheckpointFile,
+    predicate_type: &str,
+) -> UaResult<InTotoStatement<UaV4BundlePredicate>> {
+    if manifest.format != BUNDLE_FORMAT_V4 {
+        return Err(UaError::invalid_code(
+            "invalid_manifest",
+            format!(
+                "v4 attestation statement requires format {BUNDLE_FORMAT_V4:?}, got {:?}",
+                manifest.format
+            ),
+        ));
+    }
+    let canonicalization = match manifest.canonicalization.as_deref() {
+        Some(CANONICALIZATION_RFC8785_JCS) => CANONICALIZATION_RFC8785_JCS.to_string(),
+        other => {
+            return Err(UaError::invalid_code(
+                "invalid_manifest",
+                format!(
+                    "v4 manifest must set canonicalization to {CANONICALIZATION_RFC8785_JCS:?}, got {other:?}"
+                ),
+            ));
+        }
+    };
+    let to_class = |c: CheckpointClass| match c {
+        CheckpointClass::Hub => ua_verify::model::Class::Hub,
+        CheckpointClass::Org => ua_verify::model::Class::Org,
+    };
+    let cp = &cp_file.checkpoint;
+    Ok(InTotoStatement {
+        statement_type: IN_TOTO_STATEMENT_V1_TYPE.to_string(),
+        subject: build_v4_subjects(manifest_raw_bytes, &manifest.files),
+        predicate_type: predicate_type.to_string(),
+        predicate: UaV4BundlePredicate {
+            anchor: manifest.anchor.clone(),
+            artifact_content: manifest.artifact_content.clone(),
+            canonicalization,
+            checkpoint: UaV4CheckpointSummary {
+                checkpoint_id: cp.checkpoint_id.clone(),
+                class: to_class(cp.class),
+                digest: cp_file.digest.trim().to_ascii_lowercase(),
+                format: cp_file.format.clone(),
+                hash: cp.hash.as_deref().map(|h| h.trim().to_ascii_lowercase()),
+                key_id: cp.key_id.clone(),
+                org_id: cp.org_id.clone(),
+                seq: cp.seq,
+                signed_at: cp.signed_at.clone(),
+            },
+            class: to_class(manifest.class),
+            counts: ua_verify::model::Counts {
+                events: manifest.counts.events,
+                redacted_events: manifest.counts.redacted_events,
+                unhashed_legacy_prefix: manifest.counts.unhashed_legacy_prefix,
+                approvals: manifest.counts.approvals,
+                evidence_rows: manifest.counts.evidence_rows,
+                policy_revisions: manifest.counts.policy_revisions,
+                artifacts: manifest.counts.artifacts,
+                withheld_total: manifest.counts.withheld_total,
+                computation_definitions: manifest.counts.computation_definitions,
+            },
+            format: manifest.format.clone(),
+            manifest_digest: manifest.digest.trim().to_ascii_lowercase(),
+            merkle: manifest.merkle.clone(),
+            org_id: manifest.org_id.clone(),
+            window: ua_verify::model::Window {
+                start: manifest.window.start.clone(),
+                end: manifest.window.end.clone(),
+            },
+        },
+    })
 }
 
 /// Relative path of the attested computation definition snapshot file in v3
@@ -180,7 +284,11 @@ pub const REQUIRED_BUNDLE_FILES_V3: &[&str] = &[
 
 /// Required hashed relative paths for a bundle of manifest `format`.
 pub fn required_bundle_files(format: &str) -> &'static [&'static str] {
-    if format == BUNDLE_FORMAT_V3 { REQUIRED_BUNDLE_FILES_V3 } else { REQUIRED_BUNDLE_FILES }
+    if matches!(format, BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4) {
+        REQUIRED_BUNDLE_FILES_V3
+    } else {
+        REQUIRED_BUNDLE_FILES
+    }
 }
 
 fn is_none_ref(v: &&Option<Value>) -> bool {
@@ -957,6 +1065,9 @@ pub struct ManifestCounts {
 #[serde(deny_unknown_fields)]
 pub struct BundleManifest {
     pub format: String,
+    /// Canonicalization scheme (`"rfc8785-jcs"` in [`BUNDLE_FORMAT_V4`]; omitted in `v1`–`v3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonicalization: Option<String>,
     pub class: CheckpointClass,
     pub org_id: Option<String>,
     pub artifact_content: String,
@@ -970,6 +1081,9 @@ pub struct BundleManifest {
     /// an anchored manifest on parse (`deny_unknown_fields`): fail-closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<Value>,
+    /// Optional RFC 6962 Merkle metadata (`ua.evidence.bundle.v4` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merkle: Option<UaV4MerkleRef>,
 }
 
 #[derive(Serialize)]
@@ -977,28 +1091,35 @@ struct ManifestWithoutDigest<'a> {
     #[serde(skip_serializing_if = "is_none_ref")]
     anchor: &'a Option<Value>,
     artifact_content: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    canonicalization: Option<&'a str>,
     class: CheckpointClass,
     counts: &'a ManifestCounts,
     files: &'a BTreeMap<String, String>,
     format: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    merkle: Option<&'a UaV4MerkleRef>,
     org_id: &'a Option<String>,
     window: &'a Window,
 }
 
 impl BundleManifest {
-    /// Recompute the bundle digest: SHA-256 of canonical JSON with `digest` removed.
+    /// Recompute the bundle digest: SHA-256 of canonical JSON with `digest`
+    /// removed (RFC 8785 JCS for `v4`, legacy canonical JSON for `v1`–`v3`).
     pub fn recompute_digest(&self) -> UaResult<String> {
         let body = ManifestWithoutDigest {
             anchor: &self.anchor,
             artifact_content: &self.artifact_content,
+            canonicalization: self.canonicalization.as_deref(),
             class: self.class,
             counts: &self.counts,
             files: &self.files,
             format: &self.format,
+            merkle: self.merkle.as_ref(),
             org_id: &self.org_id,
             window: &self.window,
         };
-        let bytes = to_canonical_bytes(&body)?;
+        let bytes = serialize_bundle_json(&body, &self.format)?;
         Ok(sha256_hex(&bytes))
     }
 }
@@ -1317,8 +1438,14 @@ fn is_none_pair(v: &&Option<ReceiptPair>) -> bool {
 
 impl ApprovalReceipt {
     /// Deterministic `receipt_id`: SHA-256 of the canonical JSON of every field
-    /// except `receipt_id`.
+    /// except `receipt_id` (`v1`–`v3` canonical form).
     pub fn compute_receipt_id(&self) -> UaResult<String> {
+        self.compute_receipt_id_for_format(BUNDLE_FORMAT_V3)
+    }
+
+    /// Deterministic `receipt_id` for `format`: RFC 8785 safe-integer JCS when
+    /// `format` is [`BUNDLE_FORMAT_V4`], and legacy canonical JSON for `v1`–`v3`.
+    pub fn compute_receipt_id_for_format(&self, format: &str) -> UaResult<String> {
         let body = ReceiptWithoutId {
             action_digest: &self.action_digest,
             approval_id: self.approval_id,
@@ -1344,7 +1471,7 @@ impl ApprovalReceipt {
             run_id: &self.run_id,
             tool: &self.tool,
         };
-        let bytes = to_canonical_bytes(&body)?;
+        let bytes = serialize_bundle_json(&body, format)?;
         Ok(sha256_hex(&bytes))
     }
 }

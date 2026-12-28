@@ -1263,3 +1263,303 @@ fn cli_evidence_export_sets_owner_only_modes_under_permissive_umask() {
     );
     assert_tree_private(&pre_existing);
 }
+
+/// Slice S3 (#3376): CLI `export --format v4`, offline `sign --bundle` writing
+/// `attestation.dsse.json`, offline `verify --bundle`, and offline
+/// `key-export-pem` (verifying `$UA_HOME` stays completely untouched).
+#[test]
+fn cli_v4_export_dsse_sign_verify_and_offline_key_export_pem() {
+    let hub_home = tempdir().unwrap();
+    let offline_home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+    let key_file = work.path().join("operator.key");
+    let cp_file = work.path().join("cp.json");
+
+    // 1. Offline key-generate and offline key-export-pem (from --key-file and --public-key).
+    let keygen =
+        run_ua(offline_home.path(), &["evidence", "key-generate", "--out", key_file.to_str().unwrap()]);
+    assert_eq!(keygen.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&keygen.stderr));
+    let pub_key = json_stdout(&keygen)["public_key"].as_str().unwrap().to_string();
+
+    let pem_from_file = run_ua(
+        offline_home.path(),
+        &["evidence", "key-export-pem", "--key-file", key_file.to_str().unwrap()],
+    );
+    assert_eq!(
+        pem_from_file.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&pem_from_file.stderr)
+    );
+    let pem_str = String::from_utf8_lossy(&pem_from_file.stdout).into_owned();
+    assert!(pem_str.starts_with("-----BEGIN PUBLIC KEY-----\n"), "unexpected PEM: {pem_str}");
+    assert!(pem_str.ends_with("\n-----END PUBLIC KEY-----\n"), "unexpected PEM: {pem_str}");
+
+    let pem_out_path = work.path().join("operator.pub.pem");
+    let pem_from_hex = run_ua(
+        offline_home.path(),
+        &["evidence", "key-export-pem", "--public-key", &pub_key, "--out", pem_out_path.to_str().unwrap()],
+    );
+    assert_eq!(
+        pem_from_hex.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&pem_from_hex.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&pem_out_path).unwrap(), pem_str);
+    assert_eq!(ua_store::evidence_bundle::ed25519_spki_pem_to_public_key_hex(&pem_str).unwrap(), pub_key);
+    assert!(
+        std::fs::read_dir(offline_home.path()).unwrap().next().is_none(),
+        "UA_HOME must remain empty after offline key-generate and key-export-pem"
+    );
+
+    // 2. Seed hub, add key, create & sign checkpoint.
+    let add =
+        run_ua(hub_home.path(), &["evidence", "key-add", "--key-id", "k-v4-cli", "--public-key", &pub_key]);
+    assert_eq!(add.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&add.stderr));
+
+    let db_path = hub_home.path().join("ua.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let (seq, hash): (i64, String) = conn
+        .query_row(
+            "SELECT seq, entry_hash FROM event_log WHERE entry_hash IS NOT NULL ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    drop(conn);
+
+    let cp_out = run_ua(
+        hub_home.path(),
+        &[
+            "evidence",
+            "checkpoint",
+            "--id",
+            "cp-v4-cli",
+            "--class",
+            "hub",
+            "--key-id",
+            "k-v4-cli",
+            "--seq",
+            &seq.to_string(),
+            "--hash",
+            &hash,
+            "--out",
+            cp_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(cp_out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&cp_out.stderr));
+
+    let cp_sig_out = run_ua(
+        offline_home.path(),
+        &[
+            "evidence",
+            "sign",
+            "--key-file",
+            key_file.to_str().unwrap(),
+            "--checkpoint-file",
+            cp_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(cp_sig_out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&cp_sig_out.stderr));
+    let cp_sig = String::from_utf8_lossy(&cp_sig_out.stdout).trim().to_string();
+    let attach =
+        run_ua(hub_home.path(), &["evidence", "attach", "--checkpoint", "cp-v4-cli", "--signature", &cp_sig]);
+    assert_eq!(attach.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&attach.stderr));
+
+    // 3. Default export (no --format) still writes v3.
+    let v3_dir = work.path().join("bundle-v3-default");
+    let exp_v3 = run_ua(
+        hub_home.path(),
+        &["evidence", "export", "--checkpoint", "cp-v4-cli", "--out", v3_dir.to_str().unwrap()],
+    );
+    assert_eq!(exp_v3.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&exp_v3.stderr));
+    assert_eq!(json_stdout(&exp_v3)["format"].as_str(), Some("ua.evidence.bundle.v3"));
+
+    // 4. Opt-in --format v4 export writes ua.evidence.bundle.v4 without any signature file.
+    let v4_dir = work.path().join("bundle-v4");
+    let exp_v4 = run_ua(
+        hub_home.path(),
+        &[
+            "evidence",
+            "export",
+            "--checkpoint",
+            "cp-v4-cli",
+            "--out",
+            v4_dir.to_str().unwrap(),
+            "--format",
+            "v4",
+        ],
+    );
+    assert_eq!(exp_v4.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&exp_v4.stderr));
+    assert_eq!(json_stdout(&exp_v4)["format"].as_str(), Some("ua.evidence.bundle.v4"));
+    assert!(!v4_dir.join("attestation.dsse.json").exists());
+    assert!(!v4_dir.join("manifest.sig").exists());
+
+    // 5. Offline `sign --bundle` writes `attestation.dsse.json` (NOT `manifest.sig`).
+    let sign_v4 = run_ua(
+        offline_home.path(),
+        &["evidence", "sign", "--key-file", key_file.to_str().unwrap(), "--bundle", v4_dir.to_str().unwrap()],
+    );
+    assert_eq!(sign_v4.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&sign_v4.stderr));
+    let sign_json = json_stdout(&sign_v4);
+    assert_eq!(sign_json["format"].as_str(), Some("ua.evidence.bundle.v4"));
+    assert_eq!(sign_json["predicate_type"].as_str(), Some("https://anonb3ll.dev/evidence/bundle/v4"));
+    assert!(v4_dir.join("attestation.dsse.json").exists());
+    assert!(!v4_dir.join("manifest.sig").exists());
+
+    // 6. Offline `verify --bundle` returns exit 0, ok: true, and honest v4 not_checked.
+    let ver_v4 = run_ua(
+        offline_home.path(),
+        &[
+            "evidence",
+            "verify",
+            "--bundle",
+            v4_dir.to_str().unwrap(),
+            "--anchor-key",
+            &pub_key,
+            "--anchor-key-id",
+            "k-v4-cli",
+        ],
+    );
+    assert_eq!(
+        ver_v4.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&ver_v4.stdout),
+        String::from_utf8_lossy(&ver_v4.stderr)
+    );
+    let ver_json = json_stdout(&ver_v4);
+    assert_eq!(ver_json["ok"], true);
+    assert_eq!(ver_json["authorship"]["status"], "verified");
+    let nc: Vec<&str> =
+        ver_json["not_checked"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(nc.contains(&"merkle_consistency"), "not_checked={nc:?}");
+    assert!(nc.contains(&"external_transparency_log"), "not_checked={nc:?}");
+    assert!(nc.contains(&"rfc3161_timestamp"), "not_checked={nc:?}");
+    assert!(
+        std::fs::read_dir(offline_home.path()).unwrap().next().is_none(),
+        "UA_HOME must remain completely empty after all offline v4 CLI commands"
+    );
+
+    // 7. Offline `sign --bundle` refuses v4 bundles with missing canonicalization,
+    //    pretty-printed manifest.json, non-canonical file, or out-of-range integer.
+    {
+        use ua_store::evidence_bundle::{BundleManifest, sha256_hex, to_jcs_bytes};
+
+        let make_unsigned_copy = |name: &str| {
+            let dst = work.path().join(name);
+            copy_dir_recursive(&v4_dir, &dst);
+            let _ = std::fs::remove_file(dst.join("attestation.dsse.json"));
+            dst
+        };
+
+        // 7a. Missing canonicalization.
+        let missing_canon = make_unsigned_copy("sign-refuse-missing-canon");
+        let mut m: BundleManifest =
+            serde_json::from_slice(&std::fs::read(missing_canon.join("manifest.json")).unwrap()).unwrap();
+        m.canonicalization = None;
+        m.digest = m.recompute_digest().unwrap();
+        std::fs::write(missing_canon.join("manifest.json"), to_jcs_bytes(&m).unwrap()).unwrap();
+        let out = run_ua(
+            offline_home.path(),
+            &[
+                "evidence",
+                "sign",
+                "--key-file",
+                key_file.to_str().unwrap(),
+                "--bundle",
+                missing_canon.to_str().unwrap(),
+            ],
+        );
+        assert_ne!(out.status.code(), Some(0), "missing canonicalization must refuse to sign");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("canonicalization"),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!missing_canon.join("attestation.dsse.json").exists());
+
+        // 7b. Pretty-printed manifest.json.
+        let pretty_manifest = make_unsigned_copy("sign-refuse-pretty-manifest");
+        let m: BundleManifest =
+            serde_json::from_slice(&std::fs::read(pretty_manifest.join("manifest.json")).unwrap()).unwrap();
+        std::fs::write(pretty_manifest.join("manifest.json"), serde_json::to_vec_pretty(&m).unwrap())
+            .unwrap();
+        let out = run_ua(
+            offline_home.path(),
+            &[
+                "evidence",
+                "sign",
+                "--key-file",
+                key_file.to_str().unwrap(),
+                "--bundle",
+                pretty_manifest.to_str().unwrap(),
+            ],
+        );
+        assert_ne!(out.status.code(), Some(0), "pretty-printed manifest.json must refuse to sign");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("bundle_not_canonical_jcs"),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!pretty_manifest.join("attestation.dsse.json").exists());
+
+        // 7c. Non-canonical listed file (escaped ASCII key in withheld.json, manifest resealed).
+        let non_canon_file = make_unsigned_copy("sign-refuse-non-canon-file");
+        let withheld_str = std::fs::read_to_string(non_canon_file.join("withheld.json")).unwrap();
+        let mutated = withheld_str.replace("\"total\"", "\"\\u0074otal\"");
+        std::fs::write(non_canon_file.join("withheld.json"), &mutated).unwrap();
+        let mut m: BundleManifest =
+            serde_json::from_slice(&std::fs::read(non_canon_file.join("manifest.json")).unwrap()).unwrap();
+        m.files.insert("withheld.json".into(), sha256_hex(mutated.as_bytes()));
+        m.digest = m.recompute_digest().unwrap();
+        std::fs::write(non_canon_file.join("manifest.json"), to_jcs_bytes(&m).unwrap()).unwrap();
+        let out = run_ua(
+            offline_home.path(),
+            &[
+                "evidence",
+                "sign",
+                "--key-file",
+                key_file.to_str().unwrap(),
+                "--bundle",
+                non_canon_file.to_str().unwrap(),
+            ],
+        );
+        assert_ne!(out.status.code(), Some(0), "non-canonical listed file must refuse to sign");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("bundle_not_canonical_jcs"),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!non_canon_file.join("attestation.dsse.json").exists());
+
+        // 7d. Out-of-range integer in listed file (withheld.json total = 2^53 + 1, manifest resealed).
+        let unsafe_int_file = make_unsigned_copy("sign-refuse-unsafe-int");
+        let bad_withheld = br#"{"classes":{"private_records":9007199254740993},"total":9007199254740993}"#;
+        std::fs::write(unsafe_int_file.join("withheld.json"), bad_withheld).unwrap();
+        let mut m: BundleManifest =
+            serde_json::from_slice(&std::fs::read(unsafe_int_file.join("manifest.json")).unwrap()).unwrap();
+        m.files.insert("withheld.json".into(), sha256_hex(bad_withheld));
+        m.digest = m.recompute_digest().unwrap();
+        std::fs::write(unsafe_int_file.join("manifest.json"), to_jcs_bytes(&m).unwrap()).unwrap();
+        let out = run_ua(
+            offline_home.path(),
+            &[
+                "evidence",
+                "sign",
+                "--key-file",
+                key_file.to_str().unwrap(),
+                "--bundle",
+                unsafe_int_file.to_str().unwrap(),
+            ],
+        );
+        assert_ne!(out.status.code(), Some(0), "out-of-range integer must refuse to sign");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("integer_out_of_safe_range"),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!unsafe_int_file.join("attestation.dsse.json").exists());
+    }
+}

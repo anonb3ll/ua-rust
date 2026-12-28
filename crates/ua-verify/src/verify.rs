@@ -27,12 +27,18 @@ use crate::canonical::{
     org_chain_fold, parse_jsonl_strict, parse_strict, parse_strict_json, parse_strict_json_bytes,
     same_instant, sha256_hex,
 };
+use crate::dsse::{
+    DEFAULT_UA_V4_PREDICATE_TYPE, DsseAuthorship, V4AuthorshipFile, parse_and_verify_in_toto_statement,
+    v4_authorship_file, verify_dsse_envelope, verify_predicate_matches_bundle,
+    verify_statement_binds_manifest,
+};
 use crate::extended::{
     DeferredFinding, PolicyTimeline, bundle_complete_from_genesis, config_policy_events,
     integrity_basis_extended, labels_equal, normalize_decision, verify_artifact_traces, verify_computations,
     verify_evidence_rows, verify_org_chain_extended, verify_policy_revisions,
     verify_receipts_and_cross_links_extended,
 };
+use crate::jcs::{BundleJcsFailure, verify_v4_bundle_file_jcs};
 use crate::model::*;
 
 /// Largest single file read.
@@ -59,6 +65,11 @@ pub const NOT_CHECKED: &[&str] = &[
 /// `verdict.not_checked` regardless of profile or trust inputs.
 pub const INHERENT_NOT_CHECKED: &[&str] =
     &["hub_ledger_live_comparison", "omission_after_checkpoint", "wall_clock_time", "sql_reexecution"];
+
+/// Optional `v4` verification surfaces not exercised in S3 (or when the
+/// corresponding optional proof / pinned root is absent).
+pub const V4_OPTIONAL_NOT_CHECKED: &[&str] =
+    &["merkle_consistency", "external_transparency_log", "rfc3161_timestamp"];
 
 const NO_ANCHOR_BASIS_EXTENDED: &str = "no external anchor: the bundle proves integrity and authorship as its class allows, \
      not that it existed before any time";
@@ -365,6 +376,18 @@ pub fn compute_not_checked(
     class: Option<Class>,
     trust: &Trust,
 ) -> Vec<String> {
+    compute_not_checked_for_format(conformance, has_egress, class, None, trust)
+}
+
+/// Like [`compute_not_checked`], also appending [`V4_OPTIONAL_NOT_CHECKED`]
+/// when `format` is `Some("ua.evidence.bundle.v4")`.
+pub fn compute_not_checked_for_format(
+    conformance: ConformanceProfile,
+    has_egress: bool,
+    class: Option<Class>,
+    format: Option<&str>,
+    trust: &Trust,
+) -> Vec<String> {
     let mut out = Vec::new();
     if conformance.is_extended() {
         if !has_egress {
@@ -380,6 +403,9 @@ pub fn compute_not_checked(
         }
     } else {
         out.extend(NOT_CHECKED.iter().map(|s| (*s).to_string()));
+    }
+    if format == Some(BUNDLE_FORMAT_V4) {
+        out.extend(V4_OPTIONAL_NOT_CHECKED.iter().map(|s| (*s).to_string()));
     }
     out.extend(INHERENT_NOT_CHECKED.iter().map(|s| (*s).to_string()));
     out
@@ -805,14 +831,22 @@ impl Run<'_> {
         let manifest: Manifest = parse_strict(&manifest_bytes).map_err(|e| {
             integrity("invalid_manifest", format!("invalid manifest.json: {e}"), file("manifest.json"))
         })?;
-        let nc = compute_not_checked(self.profile, self.egress.is_some(), Some(manifest.class), self.trust);
+        let nc = compute_not_checked_for_format(
+            self.profile,
+            self.egress.is_some(),
+            Some(manifest.class),
+            Some(manifest.format.as_str()),
+            self.trust,
+        );
         self.v.scope(manifest.class, manifest.org_id.clone(), nc);
 
         // Step 3: a format or content mode this verifier does not know.
-        let known_format =
-            matches!(manifest.format.as_str(), BUNDLE_FORMAT_V1 | BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3);
+        let known_format = matches!(
+            manifest.format.as_str(),
+            BUNDLE_FORMAT_V1 | BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4
+        );
         if !known_format || manifest.artifact_content != ARTIFACT_CONTENT_HASH_ONLY {
-            self.format_independent_gate(&manifest)?;
+            self.format_independent_gate(&manifest, &manifest_bytes, &disk)?;
             return Err(if known_format {
                 cannot(
                     "unsupported_artifact_content",
@@ -826,6 +860,36 @@ impl Run<'_> {
                     Some(json!({ "field": "format" })),
                 )
             });
+        }
+
+        // Enforce v4 vs v1–v3 manifest fields.
+        let is_v4 = manifest.format == BUNDLE_FORMAT_V4;
+        if is_v4 {
+            if manifest.canonicalization.as_deref() != Some(CANONICALIZATION_RFC8785_JCS) {
+                return Err(integrity(
+                    "invalid_manifest",
+                    format!(
+                        "v4 manifest must set canonicalization to {CANONICALIZATION_RFC8785_JCS:?}, got {:?}",
+                        manifest.canonicalization
+                    ),
+                    Some(json!({ "file": "manifest.json", "field": "canonicalization" })),
+                ));
+            }
+        } else {
+            if manifest.canonicalization.is_some() {
+                return Err(integrity(
+                    "invalid_manifest",
+                    format!("manifest.canonicalization is only valid in {BUNDLE_FORMAT_V4}"),
+                    Some(json!({ "file": "manifest.json", "field": "canonicalization" })),
+                ));
+            }
+            if manifest.merkle.is_some() {
+                return Err(integrity(
+                    "invalid_manifest",
+                    format!("manifest.merkle is only valid in {BUNDLE_FORMAT_V4}"),
+                    Some(json!({ "file": "manifest.json", "field": "merkle" })),
+                ));
+            }
         }
 
         // Step 4: the anchor's class, before any file rule.
@@ -883,23 +947,48 @@ impl Run<'_> {
             ));
         }
         for rel in &disk {
-            if !matches!(rel.as_str(), "manifest.json" | "manifest.sig" | "producer.json")
-                && !manifest.files.contains_key(rel)
-            {
+            if is_v4 {
+                if rel == LEGACY_MANIFEST_SIG_FILE {
+                    self.v.warnings.push(format!(
+                        "legacy {LEGACY_MANIFEST_SIG_FILE:?} is ignored in {BUNDLE_FORMAT_V4}; authorship is established solely by {ATTESTATION_DSSE_FILE}"
+                    ));
+                    continue;
+                }
+                if matches!(rel.as_str(), "manifest.json" | ATTESTATION_DSSE_FILE | "producer.json") {
+                    continue;
+                }
+            } else if matches!(rel.as_str(), "manifest.json" | LEGACY_MANIFEST_SIG_FILE | "producer.json") {
+                continue;
+            }
+            if !manifest.files.contains_key(rel) {
                 self.v.warnings.push(format!("unmanifested file {rel:?} ignored (not evidence)"));
             }
         }
 
-        // Step 6: the manifest digest and every file digest.
+        // Step 6: the manifest digest, every file digest, and (for v4) strict
+        // RFC 8785 safe-integer JCS canonicality of manifest.json and every
+        // listed structured JSON/JSONL file (excluding opaque anchor/commit
+        // and unhashed producer.json).
         self.v.bundle_digest = manifest.compute_digest().ok();
         let manifest_digest = check_manifest_digest(&manifest)?;
+        if is_v4 {
+            verify_v4_bundle_file_jcs("manifest.json", &manifest_bytes).map_err(bundle_jcs_stop)?;
+        }
         let files = self.read_listed(&manifest)?;
+        if is_v4 {
+            check_v4_listed_files_jcs(&files, anchor_unknown.is_some())?;
+        }
 
         // Step 7: the checkpoint.
         let cp_file: CheckpointFile =
             parse_strict(&files["ledger/checkpoint.json"]).map_err(invalid_checkpoint)?;
         if cp_file.format != CHECKPOINT_FORMAT {
-            if let Some(stop) = self.signatures(&cp_file.checkpoint.key_id, None, &manifest_digest)? {
+            let sig_stop = if is_v4 {
+                self.signatures_v4(&cp_file.checkpoint.key_id, None, &manifest, &manifest_bytes, &disk)?
+            } else {
+                self.signatures(&cp_file.checkpoint.key_id, None, &manifest_digest)?
+            };
+            if let Some(stop) = sig_stop {
                 self.defer(stop);
             }
             return Err(cannot(
@@ -912,11 +1001,22 @@ impl Run<'_> {
 
         // Step 8: signatures.
         let key_id = cp_file.checkpoint.key_id.clone();
-        match self.signatures(&key_id, Some((&cp_file, &cp_digest)), &manifest_digest)? {
+        let sig_stop = if is_v4 {
+            self.signatures_v4(&key_id, Some((&cp_file, &cp_digest)), &manifest, &manifest_bytes, &disk)?
+        } else {
+            self.signatures(&key_id, Some((&cp_file, &cp_digest)), &manifest_digest)?
+        };
+        match sig_stop {
             None => {
                 self.v.authorship = Claim::new(
                     Status::Verified,
-                    format!("checkpoint and manifest signatures verify under pinned key {key_id:?}"),
+                    if is_v4 {
+                        format!(
+                            "checkpoint and DSSE in-toto attestation signatures verify under pinned key {key_id:?}"
+                        )
+                    } else {
+                        format!("checkpoint and manifest signatures verify under pinned key {key_id:?}")
+                    },
                 );
             }
             Some(stop) => {
@@ -967,14 +1067,14 @@ impl Run<'_> {
         })?;
         count("evidence_rows", manifest.counts.evidence_rows, rows.len())?;
 
-        // Core profile checks v3 computations/definitions.json shape and count
-        // here; Extended profile runs full Check 10b (`verify_computations`).
+        // Core profile checks v3/v4 computations/definitions.json shape and
+        // count here; Extended profile runs full Check 10b (`verify_computations`).
         if !self.is_extended() {
-            if manifest.format == BUNDLE_FORMAT_V3 {
+            if matches!(manifest.format.as_str(), BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4) {
                 let expected = manifest.counts.computation_definitions.ok_or_else(|| {
                     integrity(
                         "count_mismatch",
-                        "v3 manifest is missing counts.computation_definitions",
+                        format!("{} manifest is missing counts.computation_definitions", manifest.format),
                         Some(json!({ "field": "counts.computation_definitions" })),
                     )
                 })?;
@@ -1138,12 +1238,11 @@ impl Run<'_> {
         // Steps 14-16 (+ extended Checks 9 & 10b): receipts, cross-links,
         // separation of duties, artifact traces, and attested computations.
         if let Some((timeline, policy_absence_provable)) = extended_timeline {
-            let pairs_in_receipts = matches!(manifest.format.as_str(), BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3);
             if verify_receipts_and_cross_links_extended(
                 &mut self.v,
                 manifest.class,
                 manifest.org_id.as_deref(),
-                pairs_in_receipts,
+                &manifest.format,
                 &events,
                 &receipts,
                 &revisions,
@@ -1308,10 +1407,21 @@ impl Run<'_> {
 
     /// Step 3's gate: the rules that do not depend on the unknown field. Any
     /// failure is the refusal the main path gives for it.
-    fn format_independent_gate(&mut self, manifest: &Manifest) -> Step<()> {
+    fn format_independent_gate(
+        &mut self,
+        manifest: &Manifest,
+        manifest_bytes: &[u8],
+        disk: &BTreeSet<String>,
+    ) -> Step<()> {
         let manifest_digest = check_manifest_digest(manifest)?;
+        if manifest.format == BUNDLE_FORMAT_V4 {
+            verify_v4_bundle_file_jcs("manifest.json", manifest_bytes).map_err(bundle_jcs_stop)?;
+        }
         check_paths(manifest)?;
         let files = self.read_listed(manifest)?;
+        if manifest.format == BUNDLE_FORMAT_V4 {
+            check_v4_listed_files_jcs(&files, false)?;
+        }
         let Some(cp_bytes) = files.get("ledger/checkpoint.json") else {
             return Err(integrity(
                 "missing_required_file",
@@ -1329,12 +1439,26 @@ impl Run<'_> {
                 .and_then(|c| c.get("key_id"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            self.signatures(key_id, None, &manifest_digest)?;
+            if manifest.format == BUNDLE_FORMAT_V4 {
+                self.signatures_v4(key_id, None, manifest, manifest_bytes, disk)?;
+            } else {
+                self.signatures(key_id, None, &manifest_digest)?;
+            }
             return Ok(());
         }
         let cp_file: CheckpointFile = parse_strict(cp_bytes).map_err(invalid_checkpoint)?;
         let cp_digest = check_checkpoint(&cp_file, manifest)?;
-        self.signatures(&cp_file.checkpoint.key_id, Some((&cp_file, &cp_digest)), &manifest_digest)?;
+        if manifest.format == BUNDLE_FORMAT_V4 {
+            self.signatures_v4(
+                &cp_file.checkpoint.key_id,
+                Some((&cp_file, &cp_digest)),
+                manifest,
+                manifest_bytes,
+                disk,
+            )?;
+        } else {
+            self.signatures(&cp_file.checkpoint.key_id, Some((&cp_file, &cp_digest)), &manifest_digest)?;
+        }
         check_pins_against_checkpoint(&cp_file.checkpoint, self.trust)
     }
 
@@ -1466,6 +1590,189 @@ impl Run<'_> {
                 "manifest.sig does not verify under the pinned key",
                 Some(json!({ "file": "manifest.sig", "key_id": key_id })),
             ));
+        }
+        Ok(None)
+    }
+
+    /// Step 8 for `ua.evidence.bundle.v4`: verify `ledger/checkpoint.json`
+    /// signature plus `attestation.dsse.json` (DSSE v1.0 PureEdDSA over raw
+    /// PAE, canonical RFC 8785 JCS in-toto Statement v1, exact subject
+    /// bijection, and predicate cross-check).
+    ///
+    /// Legacy `manifest.sig` is never consulted or substituted. Held-back
+    /// exit-2 findings (`key_revoked`, `unsigned_checkpoint`, `unsigned_bundle`,
+    /// `unknown_key`, `unanchored`, `unsupported_predicate_type`) are returned
+    /// in `Ok(Some(stop))` so later integrity/tamper checks still run and can
+    /// override exit 2 with exit 1.
+    fn signatures_v4(
+        &mut self,
+        key_id: &str,
+        checkpoint: Option<(&CheckpointFile, &str)>,
+        manifest: &Manifest,
+        manifest_bytes: &[u8],
+        disk: &BTreeSet<String>,
+    ) -> Step<Option<Stop>> {
+        let key_id = key_id.trim();
+        let key_offending = json!({ "key_id": key_id });
+        let dsse_file = || file(ATTESTATION_DSSE_FILE);
+
+        let top_level: Vec<&str> = disk.iter().map(String::as_str).collect();
+        let dsse_bytes = match v4_authorship_file(&top_level) {
+            V4AuthorshipFile::AttestationDsse { .. } => {
+                let max_file = self.max_file;
+                match self.read(ATTESTATION_DSSE_FILE, max_file) {
+                    Ok(b) => Some(b),
+                    Err(ReadErr::NotFound) => None,
+                    Err(ReadErr::Symlink(m)) => {
+                        return Err(integrity("symlink_not_allowed", m, dsse_file()));
+                    }
+                    Err(ReadErr::TooLarge(m)) => return Err(integrity("file_too_large", m, dsse_file())),
+                    Err(ReadErr::NonRegular(m) | ReadErr::Io(m)) => {
+                        return Err(refuse(On::Authorship, "invalid_attestation_envelope", m, dsse_file()));
+                    }
+                }
+            }
+            V4AuthorshipFile::Unsigned { .. } => None,
+        };
+
+        let Some(dsse_bytes) = dsse_bytes else {
+            if self.trust.is_revoked(key_id) {
+                return Ok(Some(cannot(
+                    "key_revoked",
+                    format!("key {key_id:?} is revoked by verifier trust"),
+                    Some(key_offending),
+                )));
+            }
+            if checkpoint.is_some_and(|(cp, _)| cp.signature.is_none()) {
+                return Ok(Some(cannot(
+                    "unsigned_checkpoint",
+                    "ledger/checkpoint.json carries no signature",
+                    file("ledger/checkpoint.json"),
+                )));
+            }
+            if let Some((cp, cp_digest)) = checkpoint
+                && let Some(raw_sig) = cp.signature.as_deref()
+            {
+                let cp_sig = signature_hex(raw_sig).map_err(|e| {
+                    refuse(
+                        On::Authorship,
+                        "invalid_checkpoint_signature",
+                        format!("checkpoint signature encoding: {e}"),
+                        Some(json!({ "file": "ledger/checkpoint.json", "field": "signature" })),
+                    )
+                })?;
+                if let Some(a) = &self.trust.anchor {
+                    if a.key_id.trim() != key_id {
+                        return Err(refuse(
+                            On::Authorship,
+                            "key_mismatch",
+                            format!(
+                                "pinned key id {:?} does not match bundle key id {key_id:?}",
+                                a.key_id.trim()
+                            ),
+                            Some(json!({ "expected": a.key_id.trim(), "found": key_id })),
+                        ));
+                    }
+                    if verify_ed25519(a.public_key.trim(), cp_digest, &cp_sig).is_err() {
+                        return Err(refuse(
+                            On::Authorship,
+                            "invalid_checkpoint_signature",
+                            "checkpoint signature does not verify under the pinned key",
+                            Some(json!({ "file": "ledger/checkpoint.json", "key_id": key_id })),
+                        ));
+                    }
+                } else if let Some(k) = self.trust.keys.iter().find(|k| k.key_id.trim() == key_id)
+                    && verify_ed25519(k.public_key.trim(), cp_digest, &cp_sig).is_err()
+                {
+                    return Err(refuse(
+                        On::Authorship,
+                        "invalid_checkpoint_signature",
+                        "checkpoint signature does not verify under the pinned key",
+                        Some(json!({ "file": "ledger/checkpoint.json", "key_id": key_id })),
+                    ));
+                }
+            }
+            return Ok(Some(cannot(
+                "unsigned_bundle",
+                format!("{ATTESTATION_DSSE_FILE} is missing"),
+                dsse_file(),
+            )));
+        };
+
+        let verified = verify_dsse_envelope(&dsse_bytes, key_id, self.trust)
+            .map_err(|f| refuse(On::Authorship, f.reason, f.detail, dsse_file()))?;
+        self.v.warnings.extend(verified.warnings);
+
+        let mut stmt_held_back: Option<Stop> = None;
+        match parse_and_verify_in_toto_statement(&verified.payload_bytes, DEFAULT_UA_V4_PREDICATE_TYPE) {
+            Ok(stmt) => {
+                verify_statement_binds_manifest(&stmt, manifest_bytes, &manifest.files)
+                    .map_err(|f| refuse(On::Authorship, f.reason, f.detail, dsse_file()))?;
+                if let Some((cp_file, _)) = checkpoint {
+                    verify_predicate_matches_bundle(&stmt.predicate, manifest, cp_file)
+                        .map_err(|f| refuse(On::Authorship, f.reason, f.detail, dsse_file()))?;
+                }
+            }
+            Err(f) if f.exit_code == 2 => {
+                stmt_held_back = Some(cannot(f.reason, f.detail, dsse_file()));
+            }
+            Err(f) => {
+                return Err(refuse(On::Authorship, f.reason, f.detail, dsse_file()));
+            }
+        }
+
+        // Verify `ledger/checkpoint.json` signature (unchanged `ua.evidence.checkpoint.v1`
+        // ledger hash form) alongside the DSSE envelope.
+        if let Some((cp, cp_digest)) = checkpoint
+            && let Some(raw_sig) = cp.signature.as_deref()
+        {
+            let cp_sig = signature_hex(raw_sig).map_err(|e| {
+                refuse(
+                    On::Authorship,
+                    "invalid_checkpoint_signature",
+                    format!("checkpoint signature encoding: {e}"),
+                    Some(json!({ "file": "ledger/checkpoint.json", "field": "signature" })),
+                )
+            })?;
+            if let DsseAuthorship::Verified { .. } = &verified.authorship {
+                let pk = if let Some(a) = &self.trust.anchor {
+                    a.public_key.trim()
+                } else {
+                    self.trust
+                        .keys
+                        .iter()
+                        .find(|k| k.key_id.trim() == key_id)
+                        .map(|k| k.public_key.trim())
+                        .unwrap_or("")
+                };
+                if verify_ed25519(pk, cp_digest, &cp_sig).is_err() {
+                    return Err(refuse(
+                        On::Authorship,
+                        "invalid_checkpoint_signature",
+                        "checkpoint signature does not verify under the pinned key",
+                        Some(json!({ "file": "ledger/checkpoint.json", "key_id": key_id })),
+                    ));
+                }
+            }
+        }
+
+        // Preserve v1–v3 held-back precedence: key_revoked -> unsigned_checkpoint
+        // -> unknown_key / unanchored -> unsupported_predicate_type.
+        if let DsseAuthorship::HeldBack { reason: "key_revoked", detail } = &verified.authorship {
+            return Ok(Some(cannot("key_revoked", detail.clone(), Some(key_offending))));
+        }
+        if checkpoint.is_some_and(|(cp, _)| cp.signature.is_none()) {
+            return Ok(Some(cannot(
+                "unsigned_checkpoint",
+                "ledger/checkpoint.json carries no signature",
+                file("ledger/checkpoint.json"),
+            )));
+        }
+        if let DsseAuthorship::HeldBack { reason, detail } = verified.authorship {
+            return Ok(Some(cannot(reason, detail, Some(key_offending))));
+        }
+        if let Some(stop) = stmt_held_back {
+            return Ok(Some(stop));
         }
         Ok(None)
     }
@@ -1992,7 +2299,7 @@ impl Run<'_> {
         withheld: &Withheld,
     ) -> Step<()> {
         let class = manifest.class;
-        let v2 = matches!(manifest.format.as_str(), BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3);
+        let v2 = matches!(manifest.format.as_str(), BUNDLE_FORMAT_V2 | BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4);
         let mut payloads: HashMap<usize, Value> = HashMap::new();
         let mut resolved: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
         let mut requested: BTreeMap<i64, usize> = BTreeMap::new();
@@ -2076,7 +2383,9 @@ impl Run<'_> {
                     Some(json!({ "approval_id": aid, "org_id": r.org_id })),
                 ));
             }
-            let rid = r.compute_receipt_id().map_err(|e| bad("receipt_id_mismatch", e, "receipt_id"))?;
+            let rid = r
+                .compute_receipt_id_for_format(&manifest.format)
+                .map_err(|e| bad("receipt_id_mismatch", e, "receipt_id"))?;
             if !r.receipt_id.eq_ignore_ascii_case(&rid) {
                 return Err(bad("receipt_id_mismatch", format!("receipt_id is not {rid}"), "receipt_id"));
             }
@@ -2530,9 +2839,26 @@ fn count(name: &str, manifest: u64, actual: usize) -> Step<()> {
     Ok(())
 }
 
+fn bundle_jcs_stop(f: BundleJcsFailure) -> Stop {
+    let offending = match f.line {
+        Some(line) => Some(json!({ "file": f.file, "line": line })),
+        None => Some(json!({ "file": f.file })),
+    };
+    integrity(f.reason, f.detail, offending)
+}
+
+fn check_v4_listed_files_jcs(files: &BTreeMap<String, Vec<u8>>, has_unknown_anchor: bool) -> Step<()> {
+    for (rel, bytes) in files {
+        if has_unknown_anchor && !is_bundle_file(rel, BUNDLE_FORMAT_V4) {
+            continue;
+        }
+        verify_v4_bundle_file_jcs(rel, bytes).map_err(bundle_jcs_stop)?;
+    }
+    Ok(())
+}
+
 fn check_manifest_digest(m: &Manifest) -> Step<String> {
-    let d =
-        m.compute_digest().map_err(|e| integrity("manifest_canonical_error", e, file("manifest.json")))?;
+    let d = m.compute_digest_typed().map_err(|(code, msg)| integrity(code, msg, file("manifest.json")))?;
     if !m.digest.trim().eq_ignore_ascii_case(&d) {
         return Err(integrity(
             "manifest_digest_mismatch",
@@ -2578,7 +2904,12 @@ fn safe_rel(rel: &str) -> bool {
 
 fn check_paths(m: &Manifest) -> Step<()> {
     for rel in m.files.keys() {
-        if !safe_rel(rel) || matches!(rel.as_str(), "manifest.json" | "manifest.sig" | "producer.json") {
+        if !safe_rel(rel)
+            || matches!(
+                rel.as_str(),
+                "manifest.json" | LEGACY_MANIFEST_SIG_FILE | ATTESTATION_DSSE_FILE | "producer.json"
+            )
+        {
             return Err(integrity(
                 "invalid_manifest_path",
                 format!("illegal path {rel:?} in manifest.files"),

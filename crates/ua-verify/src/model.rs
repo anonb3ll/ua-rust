@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::canonical::{PyField, py_object, sha256_hex, to_canonical_bytes};
+pub use crate::dsse::{
+    ATTESTATION_DSSE_FILE, BUNDLE_FORMAT_V4, CANONICALIZATION_RFC8785_JCS, LEGACY_MANIFEST_SIG_FILE,
+    UaV4MerkleRef,
+};
 
 /// Bundle format 1: receipts carry no principal pairs.
 pub const BUNDLE_FORMAT_V1: &str = "ua.evidence.bundle.v1";
@@ -97,7 +101,10 @@ pub const REQUIRED_FILES_V3: &[&str] = &[
 
 /// Required hashed files for `format`.
 pub fn required_files(format: &str) -> &'static [&'static str] {
-    if format == BUNDLE_FORMAT_V3 { REQUIRED_FILES_V3 } else { REQUIRED_FILES }
+    match format {
+        BUNDLE_FORMAT_V3 | BUNDLE_FORMAT_V4 => REQUIRED_FILES_V3,
+        _ => REQUIRED_FILES,
+    }
 }
 
 /// The raw anchor commit's path.
@@ -160,6 +167,8 @@ pub struct Counts {
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonicalization: Option<String>,
     pub class: Class,
     pub org_id: Option<String>,
     pub artifact_content: String,
@@ -169,19 +178,39 @@ pub struct Manifest {
     pub digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merkle: Option<UaV4MerkleRef>,
 }
 
 impl Manifest {
-    /// The bundle digest (spec §3.3): canonical JSON of the manifest without
-    /// `digest`, and without `anchor` when it is absent.
+    /// The bundle digest (spec §3.3; RFC 8785 JCS for `v4`): canonical JSON
+    /// of the manifest without `digest`, and without optional fields when they
+    /// are absent.
     pub fn compute_digest(&self) -> Result<String, String> {
-        let mut v = serde_json::to_value(self).map_err(|e| e.to_string())?;
-        let obj = v.as_object_mut().ok_or("manifest is not an object")?;
+        self.compute_digest_typed().map_err(|(_, msg)| msg)
+    }
+
+    pub(crate) fn compute_digest_typed(&self) -> Result<String, (&'static str, String)> {
+        let mut v = serde_json::to_value(self).map_err(|e| ("manifest_canonical_error", e.to_string()))?;
+        let obj =
+            v.as_object_mut().ok_or(("manifest_canonical_error", "manifest is not an object".to_string()))?;
         obj.remove("digest");
         if self.anchor.is_none() {
             obj.remove("anchor");
         }
-        Ok(sha256_hex(&to_canonical_bytes(&v)?))
+        if self.canonicalization.is_none() {
+            obj.remove("canonicalization");
+        }
+        if self.merkle.is_none() {
+            obj.remove("merkle");
+        }
+        if self.format == BUNDLE_FORMAT_V4 {
+            let bytes = crate::jcs::to_jcs_value_bytes(&v).map_err(|e| (e.code(), e.to_string()))?;
+            Ok(sha256_hex(&bytes))
+        } else {
+            let bytes = to_canonical_bytes(&v).map_err(|e| ("manifest_canonical_error", e))?;
+            Ok(sha256_hex(&bytes))
+        }
     }
 }
 
@@ -453,11 +482,24 @@ pub struct Receipt {
 
 impl Receipt {
     /// `receipt_id` (spec §8.2): canonical JSON of every member but
-    /// `receipt_id`, absent optional members left out.
+    /// `receipt_id`, absent optional members left out (`v1`–`v3` canonical
+    /// form). Use [`Self::compute_receipt_id_for_format`] when verifying
+    /// `ua.evidence.bundle.v4` bundles.
     pub fn compute_receipt_id(&self) -> Result<String, String> {
+        self.compute_receipt_id_for_format(BUNDLE_FORMAT_V3)
+    }
+
+    /// `receipt_id` for `format`: RFC 8785 safe-integer JCS when `format` is
+    /// [`BUNDLE_FORMAT_V4`], and legacy bundle canonical JSON for `v1`–`v3`.
+    pub fn compute_receipt_id_for_format(&self, format: &str) -> Result<String, String> {
         let mut v = serde_json::to_value(self).map_err(|e| e.to_string())?;
         v.as_object_mut().ok_or("receipt is not an object")?.remove("receipt_id");
-        Ok(sha256_hex(&to_canonical_bytes(&v)?))
+        if format == BUNDLE_FORMAT_V4 {
+            let bytes = crate::jcs::to_jcs_value_bytes(&v).map_err(|e| e.to_string())?;
+            Ok(sha256_hex(&bytes))
+        } else {
+            Ok(sha256_hex(&to_canonical_bytes(&v)?))
+        }
     }
 
     /// The first member only bundle format 2 defines, if any.
