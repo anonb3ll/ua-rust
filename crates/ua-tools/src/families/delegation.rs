@@ -107,6 +107,8 @@ pub const CALLBACKS: [&str; 3] = ["notify", "memory", "none"];
 pub const DELEGATION_STATUSES: [&str; 5] = ["pending", "in_flight", "completed", "cancelled", "failed"];
 const PRIORITIES: [&str; 3] = ["high", "med", "low"];
 const REASON_MAX: usize = 500;
+/// The hub service an outcome is mailed from.
+const NOTICE_SENDER: &str = "hub-delegations";
 
 // ---------------------------------------------------------------------------
 // Validation helpers.
@@ -336,7 +338,8 @@ pub struct DelegateArgs {
     pub to_agent: String,
     /// Advisory ISO-8601 deadline; delegate_list flags overdue rows, nothing expires.
     pub deadline: Option<String>,
-    /// `notify` (default), `memory` or `none`. Recorded for the completion hook.
+    /// `notify` (default) mails you when the delegation completes, fails or is
+    /// cancelled by someone else; `none` does not. `memory` is only recorded.
     pub callback: Option<String>,
     /// Child task priority: `high`, `med` (default) or `low`.
     pub priority: Option<String>,
@@ -975,6 +978,7 @@ fn transition(
     let caller = ctx.caller.clone();
     let org = caller.org_id.clone();
     let agent = agent.to_string();
+    let minimize = ctx.hub.cfg().retention.messages_days_for(&org).is_some();
     // Only a delegation of the caller's organization moves; another
     // organization's changes nothing and answers as a missing one would.
     let sql = format!("WITH actor(id) AS (SELECT ?) {sql} AND org_id = ?");
@@ -1001,9 +1005,52 @@ fn transition(
                 p.extend(d);
             }
             emit_for_org(tx, &org, &caller, channel, payload)?;
+            notify_delegator(tx, &org, id, &agent, &row, minimize)?;
         }
         Ok(n > 0)
     })
+}
+
+/// Tell the delegator how a `callback: "notify"` delegation ended, in the
+/// transaction that ended it. Nothing is sent while it is still open, or when
+/// `actor` is the delegator, who already knows. The delegator is found by id
+/// when the row records one, so the mail follows a rename and never reaches a
+/// forgotten agent's label's next holder.
+fn notify_delegator(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    id: i64,
+    actor: &str,
+    row: &Value,
+    minimize: bool,
+) -> UaResult<()> {
+    let text = |k: &str| row[k].as_str().unwrap_or_default();
+    let status = text("status");
+    if text("callback") != "notify" || !matches!(status, "completed" | "failed" | "cancelled") {
+        return Ok(());
+    }
+    // The reply row leaves the agent ids out.
+    let from_id = ua_store::principal_ids::delegator_id(tx, org, id)?;
+    let to = ua_store::questions::current_label(tx, org, from_id.as_deref(), text("from_agent"))?;
+    let Some(to) = to.filter(|to| to != actor) else { return Ok(()) };
+    let mut body = format!("Delegation {id} (task {}) to {} is {status}.", row["task_id"], text("to_agent"));
+    let words = text("callback_result").trim();
+    if !words.is_empty() {
+        body.push_str(&format!("\n{actor} wrote: {words}"));
+    }
+    let mid = format!("delegation-{id}-{status}");
+    super::messaging::send_system(
+        tx,
+        org,
+        NOTICE_SENDER,
+        &to,
+        None,
+        &mid,
+        &body,
+        row["task_id"].as_i64(),
+        minimize,
+    )?;
+    Ok(())
 }
 
 fn claim(ctx: &ToolCtx, a: ClaimArgs) -> UaResult<Value> {
@@ -1419,7 +1466,9 @@ pub fn register(r: &mut Registry) {
             "Delegate work to another agent: creates a child task addressed to to_agent and a pending \
              delegations row. to_agent must be a registered agent of your organization (not_found \
              otherwise). The spec must meet the Delegation Spec Standard. Grants the receiver no extra \
-             tools. Returns {delegation_id, task_id, memory_id}.",
+             tools. Unless callback is none or memory, you get one inform message from hub-delegations when \
+             the delegation completes, fails or is cancelled by someone else. Returns {delegation_id, \
+             task_id, memory_id}.",
             |ctx: ToolCtx, a: DelegateArgs| blocking(move || create(&ctx, a)),
         )
         .family("delegation")

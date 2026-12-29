@@ -1259,6 +1259,29 @@ async fn a_delegation_follows_its_target_through_a_rename_and_never_passes_to_th
     );
 }
 
+/// The outcome mail goes to the agent that delegated, by the id the row
+/// recorded: it follows a rename, and never reaches the old label's next
+/// holder, nor the same label in another organization.
+#[tokio::test]
+async fn outcome_mail_follows_the_delegator_through_a_rename() {
+    let h = H::new();
+    let (lead, worker) = (agent_named("lead-1", DEFAULT_ORG), agent_named("builder-1", DEFAULT_ORG));
+    for who in [&lead, &worker] {
+        h.ok(who, "agent_heartbeat", json!({})).await;
+    }
+    let x = h.text("SELECT agent_id FROM agents WHERE label = 'lead-1'").unwrap();
+    let (id, _) = h.delegate(&lead, "builder-1").await;
+    h.sql(&format!("UPDATE delegations SET from_agent_id = '{x}' WHERE id = {id}")).unwrap();
+    h.sql(&format!("UPDATE agents SET label = 'lead-9' WHERE agent_id = '{x}'")).unwrap();
+    h.ok(&Caller { session_key: Some("next".into()), ..lead.clone() }, "agent_heartbeat", json!({})).await;
+
+    let out = h.manage(&worker, "complete", json!({ "id": id })).await.unwrap();
+    assert_eq!(out["completed"], true, "{out}");
+    let mail = "SELECT group_concat(org_id || ':' || recipient) FROM message_index \
+                WHERE sender = 'hub-delegations'";
+    assert_eq!(h.text(mail), Some(format!("{DEFAULT_ORG}:lead-9")));
+}
+
 /// Slice I7c, ruling 3 of the I7c read: the run fence (`tasks.claimed_by`,
 /// `current_run_agent`) compares the labels the claim and the dispatch
 /// recorded, AND-ed onto the id match, so it is refuse-only. After the
