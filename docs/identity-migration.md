@@ -2101,8 +2101,9 @@ rows. What changed:
 
 Not in this slice:
 
-- **Who may use `any_org` is unchanged:** the default organization's lifecycle
-  operators. `organization.md` (§2, §6, acceptance 10) narrows it to hub owners.
+- **Who may use `any_org` is unchanged by this slice:** the default
+  organization's lifecycle operators. `#3432` narrowed it later to hub owners
+  (`organization.md` §2, §6, acceptance 10).
 - **Events read as raw rows** (`event_log_query` and the event streams) do not
   give an event's `org_id`, so a hub-wide reader still sees two `agent-1`
   originators as one there.

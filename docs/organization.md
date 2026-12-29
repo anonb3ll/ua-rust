@@ -346,12 +346,11 @@ today (*Bootstrap and single-operator parity*, acceptance 1).
   the target id. **The authority is hub-owner authority, which is narrower than
   membership of the `'default'` `lifecycle_operators` set:** the actor must be a
   `users.id` the bootstrap created and `human_identities` names by id (§6, *Hub
-  owners*).
-  `policy.md`'s "the default organization's lifecycle operators" and acceptance
-  10's "a `'default'` agent or a hub owner" describe today's compatibility set.
-  `#2790` made the target an id (slice I9) and left that set as it is; once the
-  authority is narrowed, a `'default'` lifecycle-operator label that is an agent or a
-  tenant-created user loses `any_org`, because neither is a hub owner.
+  owners*). `#2790` made the target an id (slice I9) and `#3432` narrowed the
+  authority: a `'default'` lifecycle-operator label that is an agent or a
+  tenant-created user is refused `any_org` (`hub_owner_required`), because
+  neither is a hub owner, and keeps its powers in its own organization. A hub
+  owner needs no `lifecycle_operators` entry for it.
 - **Hub operator and organization operator are different authorities.** A hub
   owner may suspend an organization, restore a backup, and perform exactly the two
   recovery writes above (retire/forget by id; the owner grant in §5). It cannot
@@ -1669,9 +1668,8 @@ token issuance off until these proofs pass.
   account's recent runs list only the default organization's and add
   `other_org_runs`.
   **Hub recovery.** Every operator action is scoped to the caller's
-  organization. A default-organization
-  lifecycle operator (`Authz` over `default`, which no other
-  organization's caller holds) passes `any_org=true` with `org_id` and
+  organization. A **hub owner** (§6; `ua_org::authz::require_hub_owner`, so a
+  `lifecycle_operators` agent is refused `hub_owner_required`) passes `any_org=true` with `org_id` and
   `node_id` to `node_retire` and `node_forget`: that node is
   retired, then forgotten, in its own organization, through the ordinary
   retire and forget code (open work still refuses it, and a suspended
@@ -1966,7 +1964,7 @@ token issuance off until these proofs pass.
     another organization already holds a row for it. Such a row (only
     possible if it predates the reservation) holds nothing up in the default
     organization; its own tokens and credentials are refused, and its writers
-    are refused `label_reserved`. A default-organization lifecycle operator
+    are refused `label_reserved`. A hub owner
     removes it with hub recovery, `agent_retire` then `agent_forget` by id, both
     with `any_org=true`, without touching configuration.
   - **No workspace outside the default organization yet.** The hub's
@@ -3915,9 +3913,8 @@ People and authority
     caller in B is refused on A's target (for example minting a token for A's
     agent); a hub owner may retire or forget a node or an agent in any
     organization by `(org_id, id)` (§6), while a `'default'`
-    `lifecycle_operators` label that is not a hub owner may not use `any_org` —
-    that narrowing is `#2790`'s change to `policy.md`'s lifecycle-operator
-    wording.
+    `lifecycle_operators` label that is not a hub owner may not use `any_org`
+    (`hub_owner_required`, `#3432`).
 11. **Hub scope.** A hub-scoped tool is refused to an agent and to a human
     outside `'default'`; its approval is refused to an `org_admin` and accepted
     from a hub owner; `org_create` (with its first owner) and `org_suspend` are

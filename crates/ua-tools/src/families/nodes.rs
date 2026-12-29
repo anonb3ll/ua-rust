@@ -51,9 +51,8 @@
 //! two organizations may each hold `node-1`, two nodes with their own ids,
 //! and no answer here says that another one does. A node is reassigned only
 //! to a label of its own organization, so a label hub configuration reserves
-//! is refused outside the default one (`label_reserved`). A
-//! default-organization lifecycle operator can recover another organization's
-//! node with `node_retire` / `node_forget` `any_org=true` (hub recovery),
+//! is refused outside the default one (`label_reserved`). A hub owner, and no
+//! other lifecycle operator, can recover another organization's node with `node_retire` / `node_forget` `any_org=true` (hub recovery),
 //! naming it by `(org_id, node_id)`, never by name; it acts in the node's own
 //! organization and answers without its fields.
 
@@ -968,9 +967,9 @@ pub struct RetireArgs {
     /// Why, 1-500 characters. Required; recorded on the ledger (and, for a
     /// retirement, on the row).
     pub reason: Option<String>,
-    /// Hub recovery, `node_retire` and `node_forget` only, for the default
-    /// organization's lifecycle operators: act on the node `node_id` of
-    /// organization `org_id`, there. Both are required; a name is refused
+    /// Hub recovery, `node_retire` and `node_forget` only, for hub owners
+    /// (`hub_owner_required`): act on the node `node_id` of organization
+    /// `org_id`, there. Both are required; a name is refused
     /// (`ambiguous_target`). Default false (the caller's own organization
     /// only).
     pub any_org: Option<bool>,
@@ -1432,23 +1431,17 @@ fn set_retired(
     }))
 }
 
-/// Whether an operator action asked for hub recovery (`any_org`): the
-/// caller must be a lifecycle operator of the default organization, the
-/// hub-level authority ([`lifecycle_operator`] checks it over
-/// [`ua_core::DEFAULT_ORG`], which no other organization's caller holds).
-fn hub_recovery(ctx: &ToolCtx, any_org: Option<bool>, verb: &str) -> UaResult<bool> {
+/// The caller running a retire or a forget, and whether it asked for hub
+/// recovery (`any_org`). Hub recovery is a hub owner's
+/// ([`ua_org::authz::require_hub_owner`]): a lifecycle operator that is not
+/// one is refused, and a hub owner needs no `lifecycle_operators` entry.
+/// Without `any_org` the caller is a [`lifecycle_operator`].
+fn node_operator(ctx: &ToolCtx, any_org: Option<bool>, verb: &str) -> UaResult<(String, bool)> {
     if any_org != Some(true) {
-        return Ok(false);
+        return Ok((lifecycle_operator(ctx, verb)?, false));
     }
-    if !Authz::new(ctx.hub.cfg()).holds(&ctx.caller, &[Authority::LifecycleOperator], ua_core::DEFAULT_ORG) {
-        return Err(UaError::denied(
-            "not_lifecycle_operator",
-            format!(
-                "hub recovery ({verb} with any_org) is for the default organization's lifecycle operators only"
-            ),
-        ));
-    }
-    Ok(true)
+    ua_org::authz::require_hub_owner(&ctx.caller, &format!("hub recovery ({verb} a node with any_org)"))?;
+    Ok((ctx.caller.label.clone(), true))
 }
 
 /// The node an operator action names.
@@ -1460,7 +1453,7 @@ enum Target {
 }
 
 /// The node a retire, un-retire or forget names ([`Target`]); `hub` is
-/// [`hub_recovery`]'s answer, so the authority is checked before the target.
+/// [`node_operator`]'s answer, so the authority is checked before the target.
 fn action_target(a: &RetireArgs, hub: bool) -> UaResult<Target> {
     let id = super::governance::recovery_target(
         "node",
@@ -1579,11 +1572,11 @@ where
 async fn change_retirement(ctx: ToolCtx, a: RetireArgs, retire: bool) -> UaResult<Value> {
     let verb = if retire { "retire" } else { "un-retire" };
     let audit_verb = if retire { "retire" } else { "unretire" };
-    let who = lifecycle_operator(&ctx, verb)?;
     if !retire && a.any_org == Some(true) {
+        lifecycle_operator(&ctx, verb)?;
         return Err(UaError::invalid("any_org applies to node_retire and node_forget only"));
     }
-    let hub = hub_recovery(&ctx, a.any_org, verb)?;
+    let (who, hub) = node_operator(&ctx, a.any_org, verb)?;
     let target = action_target(&a, hub)?;
     let reason = retire_reason(a.reason.as_deref())?;
     operator_action(&ctx, target, who, audit_verb, move |tx, org, name, actor| {
@@ -1723,8 +1716,7 @@ pub(crate) async fn node_reassign(ctx: ToolCtx, a: ReassignArgs) -> UaResult<Val
 /// `coordination_manage(action="node_forget")`: delete a retired node's row
 /// so its name can be registered afresh.
 pub(crate) async fn node_forget(ctx: ToolCtx, a: RetireArgs) -> UaResult<Value> {
-    let who = lifecycle_operator(&ctx, "forget")?;
-    let hub = hub_recovery(&ctx, a.any_org, "forget")?;
+    let (who, hub) = node_operator(&ctx, a.any_org, "forget")?;
     let target = action_target(&a, hub)?;
     let reason = retire_reason(a.reason.as_deref())?;
     operator_action(&ctx, target, who, "forget", move |tx, org, name, actor| {
