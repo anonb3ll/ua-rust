@@ -858,13 +858,17 @@ async fn board_and_task_detail_enforce_registry_admission_for_dependency_list() 
     let main_card = open_cards.iter().find(|c| c["id"] == m_id).unwrap();
     assert_eq!(main_card["dep_count"], 0, "denied dependency_list must not leak dep_count: {main_card}");
 
-    // Same policy denial must also apply on /ui/tasks/:id.
+    // Legacy /ui/tasks/:id redirects to the React Work drawer, and the React
+    // drawer's governed `POST /api/tools/dependency_list` enforces the same policy denial.
     let resp = hub.send(get(&format!("/ui/tasks/{m_id}"), None, Some(BUILDER))).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let html = common::text_body(resp).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers()[axum::http::header::LOCATION], format!("/ui/app/work?task={m_id}"));
+    let (dep_status, dep_body) =
+        post(&hub, "/api/tools/dependency_list", Some(BUILDER), json!({ "task_id": m_id })).await;
+    assert_eq!(dep_status, StatusCode::FORBIDDEN, "{dep_body}");
     assert!(
-        !html.contains(&format!("/ui/tasks/{p_id}")),
-        "denied dependency_list must not render dependency link on task detail: {html}"
+        dep_body.to_string().contains("deny_deps"),
+        "denied dependency_list must refuse React drawer call: {dep_body}"
     );
 
     // Policy require_approval on dependency_list must also refuse instead of bypassing approval.
@@ -964,12 +968,17 @@ async fn board_and_task_detail_pass_truthful_limit_to_threshold_policy_rules() {
     let card1 = open1.iter().find(|c| c["id"] == m1).unwrap();
     assert_eq!(card1["dep_count"], 1, "allowed threshold must return exact dep_count: {card1}");
 
-    let detail_ok = allow_hub.send(get(&format!("/ui/tasks/{m1}"), None, Some(BUILDER))).await;
-    assert_eq!(detail_ok.status(), StatusCode::OK);
-    let html_ok = common::text_body(detail_ok).await;
+    let (dep_ok_status, dep_ok) = post(
+        &allow_hub,
+        "/api/tools/dependency_list",
+        Some(BUILDER),
+        json!({ "task_id": m1, "limit": 2000 }),
+    )
+    .await;
+    assert_eq!(dep_ok_status, StatusCode::OK, "{dep_ok}");
     assert!(
-        html_ok.contains(&format!("/ui/tasks/{p1}")),
-        "threshold max: 2000 should render dependency link on task detail: {html_ok}"
+        dep_ok["dependencies"].as_array().unwrap().iter().any(|d| d["depends_on_task_id"] == p1),
+        "threshold max: 2000 should allow React drawer dependency_list: {dep_ok}"
     );
     let _ = std::fs::remove_file(&allow_path);
 
@@ -978,7 +987,7 @@ async fn board_and_task_detail_pass_truthful_limit_to_threshold_policy_rules() {
         "tight",
         "rules:\n  - name: cap_deps_500\n    type: threshold\n    tool: dependency_list\n    field: limit\n    max: 500\n",
     );
-    let (p2, m2) = seed_pair(&tight_hub).await;
+    let (_p2, m2) = seed_pair(&tight_hub).await;
     let (status, board_tight) = read(&tight_hub, "/api/board", BUILDER).await;
     assert_eq!(status, StatusCode::OK, "{board_tight}");
     assert!(
@@ -992,12 +1001,17 @@ async fn board_and_task_detail_pass_truthful_limit_to_threshold_policy_rules() {
     let card2 = open2.iter().find(|c| c["id"] == m2).unwrap();
     assert_eq!(card2["dep_count"], 0, "breached threshold must not leak dep_count: {card2}");
 
-    let detail_tight = tight_hub.send(get(&format!("/ui/tasks/{m2}"), None, Some(BUILDER))).await;
-    assert_eq!(detail_tight.status(), StatusCode::OK);
-    let html_tight = common::text_body(detail_tight).await;
+    let (dep_tight_status, dep_tight) = post(
+        &tight_hub,
+        "/api/tools/dependency_list",
+        Some(BUILDER),
+        json!({ "task_id": m2, "limit": 2000 }),
+    )
+    .await;
+    assert_eq!(dep_tight_status, StatusCode::FORBIDDEN, "{dep_tight}");
     assert!(
-        !html_tight.contains(&format!("/ui/tasks/{p2}")),
-        "breached threshold must withhold dependency link on task detail: {html_tight}"
+        dep_tight.to_string().contains("cap_deps_500"),
+        "breached threshold must refuse React drawer dependency_list: {dep_tight}"
     );
     let _ = std::fs::remove_file(&tight_path);
 
@@ -1006,7 +1020,7 @@ async fn board_and_task_detail_pass_truthful_limit_to_threshold_policy_rules() {
         "missing",
         "rules:\n  - name: require_custom_metric\n    type: threshold\n    tool: dependency_list\n    field: unknown_metric\n    max: 10\n",
     );
-    let (p3, m3) = seed_pair(&missing_hub).await;
+    let (_p3, m3) = seed_pair(&missing_hub).await;
     let (status, board_missing) = read(&missing_hub, "/api/board", BUILDER).await;
     assert_eq!(status, StatusCode::OK, "{board_missing}");
     assert!(
@@ -1020,12 +1034,17 @@ async fn board_and_task_detail_pass_truthful_limit_to_threshold_policy_rules() {
     let card3 = open3.iter().find(|c| c["id"] == m3).unwrap();
     assert_eq!(card3["dep_count"], 0, "missing threshold field must not leak dep_count: {card3}");
 
-    let detail_missing = missing_hub.send(get(&format!("/ui/tasks/{m3}"), None, Some(BUILDER))).await;
-    assert_eq!(detail_missing.status(), StatusCode::OK);
-    let html_missing = common::text_body(detail_missing).await;
+    let (dep_missing_status, dep_missing) = post(
+        &missing_hub,
+        "/api/tools/dependency_list",
+        Some(BUILDER),
+        json!({ "task_id": m3, "limit": 2000 }),
+    )
+    .await;
+    assert_eq!(dep_missing_status, StatusCode::FORBIDDEN, "{dep_missing}");
     assert!(
-        !html_missing.contains(&format!("/ui/tasks/{p3}")),
-        "missing threshold field must withhold dependency link on task detail: {html_missing}"
+        dep_missing.to_string().contains("require_custom_metric"),
+        "missing threshold field must refuse React drawer dependency_list: {dep_missing}"
     );
     let _ = std::fs::remove_file(&missing_path);
 }

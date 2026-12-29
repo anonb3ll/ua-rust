@@ -33,6 +33,40 @@ pub const OVERFLOW_READERS: usize = 4;
 /// How long a read waits for a reader once the pool and the overflow are
 /// both in use, before it fails.
 pub const READER_WAIT: Duration = Duration::from_secs(30);
+/// Default SQLite busy timeout on the writer connection.
+pub const WRITER_BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+/// WAL size threshold that triggers a bounded `PRAGMA wal_checkpoint(RESTART)`
+/// from the writer when overlapping readers prevent passive checkpoints from
+/// resetting the log. Kept above [`WAL_JOURNAL_SIZE_LIMIT_BYTES`] (32 MiB) so
+/// normal trimmed WAL files never trigger it, and well below the 64 MiB doctor
+/// warning threshold.
+pub const WAL_RESTART_TRIGGER_BYTES: u64 = 36 * 1024 * 1024;
+/// Maximum time the writer pauses new in-process reader checkouts while
+/// waiting for active readers to drain at [`WAL_RESTART_TRIGGER_BYTES`]. Keeps
+/// short-reader workloads snappy and nested `read -> write` / `read -> read`
+/// closures deadlock-free.
+pub const WAL_RESTART_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
+/// Higher WAL size threshold that escalates the reader-drain timeout to
+/// [`WAL_RESTART_HARD_DRAIN_TIMEOUT`] when moderately slow concurrent reads
+/// (for example 200-350 ms FTS searches under CPU saturation) outlast the soft
+/// 50 ms drain. Kept below the 64 MiB doctor warning threshold so WAL resets
+/// before crossing 64 MiB.
+pub const WAL_RESTART_HARD_TRIGGER_BYTES: u64 = 48 * 1024 * 1024;
+/// Escalated reader-drain timeout used once `-wal` reaches
+/// [`WAL_RESTART_HARD_TRIGGER_BYTES`]. Together with
+/// [`WAL_RESTART_BUSY_TIMEOUT`] (25 ms), stays well below `/readyz`'s 500 ms
+/// store probe timeout while letting in-flight 200-350 ms reads drain cleanly.
+pub const WAL_RESTART_HARD_DRAIN_TIMEOUT: Duration = Duration::from_millis(350);
+/// Short SQLite busy timeout used for `PRAGMA wal_checkpoint(RESTART)` once
+/// in-process readers have drained (handles any external reader process).
+pub const WAL_RESTART_BUSY_TIMEOUT: Duration = Duration::from_millis(25);
+/// Initial backoff after a busy `RESTART` attempt before trying again (both tiers).
+pub const WAL_RESTART_BACKOFF_MIN: Duration = Duration::from_millis(500);
+/// Upper bound on exponential backoff in the soft tier (`36..48 MiB`).
+pub const WAL_RESTART_BACKOFF_MAX: Duration = Duration::from_secs(2);
+/// Upper bound on exponential backoff in the hard tier (`>= 48 MiB`) so a
+/// multi-minute reader (backup/export) cannot force frequent 350 ms read pauses.
+pub const WAL_RESTART_HARD_BACKOFF_MAX: Duration = Duration::from_secs(10);
 
 /// Shared handle to the database. Cheap to clone.
 #[derive(Clone)]
@@ -42,17 +76,97 @@ pub struct Db {
 
 static NEXT_DB_ID: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Debug, Clone, Copy)]
+struct WalRestartConfig {
+    trigger_bytes: u64,
+    drain_timeout: Duration,
+    hard_trigger_bytes: u64,
+    hard_drain_timeout: Duration,
+    busy_timeout: Duration,
+    backoff_min: Duration,
+    backoff_max: Duration,
+    hard_backoff_max: Duration,
+}
+
+impl Default for WalRestartConfig {
+    fn default() -> Self {
+        Self {
+            trigger_bytes: WAL_RESTART_TRIGGER_BYTES,
+            drain_timeout: WAL_RESTART_DRAIN_TIMEOUT,
+            hard_trigger_bytes: WAL_RESTART_HARD_TRIGGER_BYTES,
+            hard_drain_timeout: WAL_RESTART_HARD_DRAIN_TIMEOUT,
+            busy_timeout: WAL_RESTART_BUSY_TIMEOUT,
+            backoff_min: WAL_RESTART_BACKOFF_MIN,
+            backoff_max: WAL_RESTART_BACKOFF_MAX,
+            hard_backoff_max: WAL_RESTART_HARD_BACKOFF_MAX,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct WalCheckpointState {
+    backoff: Duration,
+    next_attempt_at: Option<Instant>,
+    hard_tier_tried: bool,
+    soft_attempts: u64,
+    soft_ok: u64,
+    hard_attempts: u64,
+    hard_ok: u64,
+    restart_ok: u64,
+    restart_busy: u64,
+    last_pause: Duration,
+    max_pause: Duration,
+    total_pause: Duration,
+    passive_runs: u64,
+    total_passive: Duration,
+    max_passive: Duration,
+}
+
+/// Summary of bounded WAL restart checkpoints run by this [`Db`] since open.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WalRestartStats {
+    /// Soft-tier (`36..48 MiB`) `RESTART` attempts.
+    pub soft_attempts: u64,
+    /// Soft-tier `RESTART` runs that completed cleanly (`busy == false`).
+    pub soft_ok: u64,
+    /// Hard-tier (`>= 48 MiB`) `RESTART` attempts.
+    pub hard_attempts: u64,
+    /// Hard-tier `RESTART` runs that completed cleanly (`busy == false`).
+    pub hard_ok: u64,
+    /// Total `PRAGMA wal_checkpoint(RESTART)` runs that completed cleanly.
+    pub ok: u64,
+    /// Total `PRAGMA wal_checkpoint(RESTART)` runs that returned `busy`.
+    pub busy: u64,
+    /// Longest observed reader-drain + `RESTART` pause since open.
+    pub max_pause: Duration,
+    /// Cumulative reader-drain + `RESTART` pause time since open.
+    pub total_pause: Duration,
+    /// Number of `PRAGMA wal_checkpoint(PASSIVE)` preloads run under the writer lock.
+    pub passive_runs: u64,
+    /// Cumulative time spent in `PRAGMA wal_checkpoint(PASSIVE)` preloads (before `pause_start`).
+    pub total_passive: Duration,
+    /// Longest single `PRAGMA wal_checkpoint(PASSIVE)` preload.
+    pub max_passive: Duration,
+}
+
 struct Inner {
     id: u64,
     path: Option<PathBuf>,
+    wal_path: Option<PathBuf>,
+    page_size: u64,
     writer: Mutex<Connection>,
     /// Optional nanosecond deadline (since process-local epoch; `0` = disabled)
     /// checked by the writer connection's SQLite progress handler.
     writer_deadline: Arc<AtomicU64>,
     readers: Mutex<Pool>,
     reader_free: Condvar,
+    checkpoint_drained: Condvar,
     /// How long a read waits for a reader ([`READER_WAIT`]; tests shorten it).
     reader_wait: Duration,
+    /// Peak observed `-wal` file size in bytes since this [`Db`] was opened.
+    wal_peak_bytes: AtomicU64,
+    wal_restart: WalRestartConfig,
+    wal_checkpoint: Mutex<WalCheckpointState>,
     events: broadcast::Sender<Event>,
     /// Recorded parts this build does not know, opened anyway because the
     /// caller allowed it ([`Fence::allow_newer`]). Empty otherwise.
@@ -118,6 +232,41 @@ struct Pool {
     idle: Vec<Connection>,
     overflow: usize,
     vacant: usize,
+    checkpoint_draining: bool,
+}
+
+impl Pool {
+    /// In-flight readers, including slots reserved while `open_reader` runs
+    /// outside the pool lock. Derived from pool counts so it cannot drift.
+    fn active_readers(&self) -> usize {
+        debug_assert!(self.idle.len() + self.vacant <= READERS);
+        READERS.saturating_sub(self.idle.len() + self.vacant) + self.overflow
+    }
+}
+
+/// Clears `Pool::checkpoint_draining` and wakes every waiting reader on every
+/// exit path (including panics) so no reader wake-up can be lost.
+struct DrainGuard<'a>(&'a Inner);
+
+impl Drop for DrainGuard<'_> {
+    fn drop(&mut self) {
+        let mut pool = lock_pool(self.0);
+        pool.checkpoint_draining = false;
+        drop(pool);
+        self.0.reader_free.notify_all();
+    }
+}
+
+/// Restores [`WRITER_BUSY_TIMEOUT`] on the writer connection on every exit
+/// path, including panics.
+struct BusyTimeoutGuard<'a>(&'a Connection);
+
+impl Drop for BusyTimeoutGuard<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.busy_timeout(WRITER_BUSY_TIMEOUT) {
+            tracing::warn!(error = %e, "could not restore writer busy_timeout after WAL checkpoint");
+        }
+    }
 }
 
 /// Where a read connection came from, so it goes back to the right place.
@@ -175,8 +324,14 @@ impl Drop for ReaderGuard<'_> {
                 drop(conn);
             }
         }
+        let draining = pool.checkpoint_draining;
+        let notify_drained = draining && pool.active_readers() == 0;
         drop(pool);
-        self.inner.reader_free.notify_one();
+        if notify_drained {
+            self.inner.checkpoint_drained.notify_one();
+        } else if !draining {
+            self.inner.reader_free.notify_one();
+        }
     }
 }
 
@@ -261,7 +416,7 @@ impl WalCheckpointInfo {
 }
 
 fn configure(conn: &Connection) -> rusqlite::Result<()> {
-    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    conn.busy_timeout(WRITER_BUSY_TIMEOUT)?;
     // Writer-only page cache budget: 16 MiB on the single writer connection
     // (readers keep SQLite's 2 MiB default; no mmap), a 16 MiB WAL
     // autocheckpoint threshold (4,000 x 4 KiB pages) so multi-index batched
@@ -361,16 +516,35 @@ impl Db {
     ) -> Self {
         let writer_deadline = Arc::new(AtomicU64::new(0));
         let _ = install_writer_progress_handler(&mut writer, &writer_deadline);
+        let wal_path = path.as_deref().map(crate::backup::wal_sidecar_path);
+        let initial_wal =
+            wal_path.as_deref().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
+        let page_size = writer
+            .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
+            .ok()
+            .filter(|&v| v > 0)
+            .map_or(4096, |v| v as u64);
         let (events, _) = broadcast::channel(1024);
         Self {
             inner: Arc::new(Inner {
                 id: NEXT_DB_ID.fetch_add(1, Ordering::Relaxed),
                 path,
+                wal_path,
+                page_size,
                 writer: Mutex::new(writer),
                 writer_deadline,
-                readers: Mutex::new(Pool { idle: readers, overflow: 0, vacant: 0 }),
+                readers: Mutex::new(Pool {
+                    idle: readers,
+                    overflow: 0,
+                    vacant: 0,
+                    checkpoint_draining: false,
+                }),
                 reader_free: Condvar::new(),
+                checkpoint_drained: Condvar::new(),
                 reader_wait: READER_WAIT,
+                wal_peak_bytes: AtomicU64::new(initial_wal),
+                wal_restart: WalRestartConfig::default(),
+                wal_checkpoint: Mutex::new(WalCheckpointState::default()),
                 events,
                 ignored_newer,
             }),
@@ -417,14 +591,206 @@ impl Db {
         provenance: Option<ua_core::CallerProvenance>,
         f: impl FnOnce(&mut WriteTx<'_>) -> UaResult<T>,
     ) -> UaResult<T> {
-        let (out, pending) = {
-            let mut conn = self.inner.writer.lock().map_err(|_| UaError::internal("writer lock poisoned"))?;
-            run_write(&mut conn, Some(&self.inner.writer_deadline), actor, provenance, f)
-        };
+        let mut conn = self.inner.writer.lock().map_err(|_| UaError::internal("writer lock poisoned"))?;
+        let (out, pending) = run_write(&mut conn, Some(&self.inner.writer_deadline), actor, provenance, f);
+        // Broadcast committed events before any bounded WAL checkpoint runs so
+        // stream subscribers never wait on checkpoint maintenance.
         for ev in pending {
             let _ = self.inner.events.send(ev);
         }
+        // Keep WAL maintenance under the same writer lock (a later try_lock
+        // would starve under heavy concurrent writers). A committed write never
+        // fails because of checkpoint maintenance.
+        if out.is_ok() {
+            self.maybe_bound_wal_locked(&conn);
+        }
         out
+    }
+
+    fn record_wal_bytes(&self, bytes: u64) -> u64 {
+        self.inner.wal_peak_bytes.fetch_max(bytes, Ordering::Relaxed).max(bytes)
+    }
+
+    fn sample_wal_bytes(&self) -> Option<u64> {
+        let wal_path = self.inner.wal_path.as_deref()?;
+        let bytes = std::fs::metadata(wal_path).map(|m| m.len()).unwrap_or(0);
+        self.record_wal_bytes(bytes);
+        Some(bytes)
+    }
+
+    /// Peak observed `-wal` file size in bytes since this [`Db`] was opened
+    /// (also samples the current file size so the peak is never below current).
+    /// Returns `None` for in-memory databases.
+    pub fn wal_peak_bytes(&self) -> Option<u64> {
+        self.sample_wal_bytes()?;
+        Some(self.inner.wal_peak_bytes.load(Ordering::Relaxed))
+    }
+
+    /// Counts and pause/passive durations of bounded `RESTART` checkpoints run
+    /// by this [`Db`] since open.
+    pub fn wal_restart_stats(&self) -> WalRestartStats {
+        let st = self.inner.wal_checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+        WalRestartStats {
+            soft_attempts: st.soft_attempts,
+            soft_ok: st.soft_ok,
+            hard_attempts: st.hard_attempts,
+            hard_ok: st.hard_ok,
+            ok: st.restart_ok,
+            busy: st.restart_busy,
+            max_pause: st.max_pause,
+            total_pause: st.total_pause,
+            passive_runs: st.passive_runs,
+            total_passive: st.total_passive,
+            max_passive: st.max_passive,
+        }
+    }
+
+    /// Bound WAL growth under overlapping readers: when `-wal` exceeds the
+    /// trigger threshold, copy frames passively with readers running, briefly
+    /// drain in-process readers up to `drain_timeout`, and run
+    /// `PRAGMA wal_checkpoint(RESTART)` with a short busy timeout and
+    /// exponential backoff. Errors are logged only; never fails the write.
+    fn maybe_bound_wal_locked(&self, conn: &Connection) {
+        let Some(wal_bytes) = self.sample_wal_bytes() else {
+            return;
+        };
+        let cfg = self.inner.wal_restart;
+        if wal_bytes < cfg.trigger_bytes {
+            let mut st = self.inner.wal_checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+            st.backoff = Duration::ZERO;
+            st.next_attempt_at = None;
+            st.hard_tier_tried = false;
+            return;
+        }
+        let in_hard_tier = wal_bytes >= cfg.hard_trigger_bytes;
+        let now = Instant::now();
+        {
+            let mut st = self.inner.wal_checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+            if in_hard_tier && !st.hard_tier_tried {
+                // Crossing into the hard tier gets one immediate attempt with a
+                // fresh backoff schedule instead of waiting out a stale
+                // soft-tier backoff.
+                st.hard_tier_tried = true;
+                st.backoff = Duration::ZERO;
+                st.next_attempt_at = None;
+            } else if !in_hard_tier {
+                st.hard_tier_tried = false;
+                if st.next_attempt_at.is_some_and(|next| now < next) {
+                    return;
+                }
+            } else if st.next_attempt_at.is_some_and(|next| now < next) {
+                return;
+            }
+        }
+
+        // Step 1: copy frames passively while readers keep running at full speed.
+        // Timed separately from reader pause because the writer lock is held
+        // here while readers are not yet paused.
+        let passive_start = Instant::now();
+        let passive: rusqlite::Result<(i64, i64, i64)> =
+            conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)));
+        let passive_elapsed = passive_start.elapsed();
+        {
+            let mut st = self.inner.wal_checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+            st.passive_runs = st.passive_runs.saturating_add(1);
+            st.total_passive = st.total_passive.saturating_add(passive_elapsed);
+            if passive_elapsed > st.max_passive {
+                st.max_passive = passive_elapsed;
+            }
+        }
+        let log_frames = match passive {
+            Ok((_busy, log_frames, _ckpt)) => log_frames,
+            Err(e) => {
+                tracing::warn!(error = %e, wal_bytes, "passive WAL checkpoint probe failed");
+                let mut st = self.inner.wal_checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+                advance_wal_backoff(&mut st, cfg, in_hard_tier);
+                return;
+            }
+        };
+        if log_frames <= 0 || (log_frames as u64).saturating_mul(self.inner.page_size) < cfg.trigger_bytes / 2
+        {
+            return;
+        }
+
+        // Step 2: pause new reader checkouts and wait up to `drain_timeout`
+        // (escalated to `hard_drain_timeout` once `-wal` reaches
+        // `hard_trigger_bytes`) for in-process active readers to finish.
+        let drain_timeout = if in_hard_tier { cfg.hard_drain_timeout } else { cfg.drain_timeout };
+        let pause_start = Instant::now();
+        let drain_deadline = pause_start + drain_timeout;
+        let outcome = {
+            let drain_guard = {
+                let mut pool = lock_pool(&self.inner);
+                pool.checkpoint_draining = true;
+                drop(pool);
+                DrainGuard(&self.inner)
+            };
+            let mut pool = lock_pool(&self.inner);
+            while pool.active_readers() > 0 {
+                let left = drain_deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                pool = self
+                    .inner
+                    .checkpoint_drained
+                    .wait_timeout(pool, left)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+            let all_drained = pool.active_readers() == 0;
+            drop(pool);
+
+            if all_drained {
+                // Step 3a: in-process readers are drained; keep `drain_guard`
+                // held across `RESTART` so no new in-process reader takes a
+                // WAL read-mark before the log resets.
+                let res = run_restart_checkpoint(conn, cfg.busy_timeout);
+                drop(drain_guard);
+                res
+            } else {
+                // Step 3b: a slow reader outlived `drain_timeout`. Wake waiting
+                // readers first, then try a non-blocking `RESTART` (0 ms wait)
+                // in case that reader is not inside a SQLite read transaction.
+                drop(drain_guard);
+                run_restart_checkpoint(conn, Duration::ZERO)
+            }
+        };
+        let pause_elapsed = pause_start.elapsed();
+
+        let _ = self.sample_wal_bytes();
+        let mut st = self.inner.wal_checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+        if in_hard_tier {
+            st.hard_attempts = st.hard_attempts.saturating_add(1);
+        } else {
+            st.soft_attempts = st.soft_attempts.saturating_add(1);
+        }
+        st.last_pause = pause_elapsed;
+        st.total_pause = st.total_pause.saturating_add(pause_elapsed);
+        if pause_elapsed > st.max_pause {
+            st.max_pause = pause_elapsed;
+        }
+        match outcome {
+            Ok((false, _log, _ckpt)) => {
+                st.restart_ok = st.restart_ok.saturating_add(1);
+                if in_hard_tier {
+                    st.hard_ok = st.hard_ok.saturating_add(1);
+                } else {
+                    st.soft_ok = st.soft_ok.saturating_add(1);
+                }
+                st.backoff = Duration::ZERO;
+                st.next_attempt_at = None;
+                st.hard_tier_tried = false;
+            }
+            Ok((true, _log, _ckpt)) => {
+                st.restart_busy = st.restart_busy.saturating_add(1);
+                advance_wal_backoff(&mut st, cfg, in_hard_tier);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, wal_bytes, "bounded WAL RESTART checkpoint failed");
+                advance_wal_backoff(&mut st, cfg, in_hard_tier);
+            }
+        }
     }
 
     /// Apply additional schema parts on the writer connection (for example,
@@ -480,6 +846,16 @@ impl Db {
         let mut open_failed: Option<rusqlite::Error> = None;
         let mut pool = lock_pool(inner);
         loop {
+            if pool.checkpoint_draining {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(UaError::internal(format!(
+                        "no database reader came free within {wait:?} (waiting for WAL checkpoint drain)"
+                    )));
+                }
+                pool = inner.reader_free.wait_timeout(pool, left).unwrap_or_else(|e| e.into_inner()).0;
+                continue;
+            }
             if let Some(conn) = pool.idle.pop() {
                 return Ok(ReaderGuard { inner, lease: Some(Lease::Pooled(conn)) });
             }
@@ -495,13 +871,28 @@ impl Db {
                 let opened = open_reader(path);
                 pool = lock_pool(inner);
                 match opened {
+                    Ok(conn) if pool.checkpoint_draining => {
+                        if refill {
+                            pool.idle.push(conn);
+                        } else {
+                            pool.overflow = pool.overflow.saturating_sub(1);
+                            drop(conn);
+                        }
+                        if pool.active_readers() == 0 {
+                            inner.checkpoint_drained.notify_one();
+                        }
+                        continue;
+                    }
                     Ok(conn) if refill => return Ok(ReaderGuard { inner, lease: Some(Lease::Pooled(conn)) }),
                     Ok(conn) => return Ok(ReaderGuard { inner, lease: Some(Lease::Overflow(conn)) }),
                     Err(e) => {
                         if refill {
                             pool.vacant += 1;
                         } else {
-                            pool.overflow -= 1;
+                            pool.overflow = pool.overflow.saturating_sub(1);
+                        }
+                        if pool.checkpoint_draining && pool.active_readers() == 0 {
+                            inner.checkpoint_drained.notify_one();
                         }
                         open_failed = Some(e);
                         continue;
@@ -716,6 +1107,22 @@ pub(crate) fn write_on_connection<T>(
     f: impl FnOnce(&mut WriteTx<'_>) -> UaResult<T>,
 ) -> UaResult<T> {
     run_write(conn, None, None, None, f).0
+}
+
+fn advance_wal_backoff(st: &mut WalCheckpointState, cfg: WalRestartConfig, in_hard_tier: bool) {
+    let cap = if in_hard_tier { cfg.hard_backoff_max } else { cfg.backoff_max };
+    let next =
+        if st.backoff.is_zero() { cfg.backoff_min.min(cap) } else { st.backoff.saturating_mul(2).min(cap) };
+    st.backoff = next;
+    st.next_attempt_at = Some(Instant::now() + next);
+}
+
+fn run_restart_checkpoint(conn: &Connection, timeout: Duration) -> rusqlite::Result<(bool, i64, i64)> {
+    let _restore = BusyTimeoutGuard(conn);
+    conn.busy_timeout(timeout)?;
+    let (busy, log, done): (i64, i64, i64) =
+        conn.query_row("PRAGMA wal_checkpoint(RESTART)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    Ok((busy != 0, log, done))
 }
 
 /// One write transaction on `conn`: the result of `f` (or of the commit)
@@ -1433,5 +1840,583 @@ mod tests {
             .unwrap();
         assert_eq!(parents_b, 0);
         assert_eq!(fts_b, 0);
+    }
+
+    #[test]
+    fn repro_and_bound_overlapping_short_readers_wal_growth() {
+        use std::sync::atomic::AtomicBool;
+
+        // Keep test fast: 32-frame (~128 KiB) passive autocheckpoint, 256 KiB
+        // journal_size_limit, and 320 KiB restart trigger (> limit).
+        const AUTO_CKPT_FRAMES: i64 = 32;
+        const LIMIT_BYTES: i64 = 256 * 1024;
+        const TRIGGER_BYTES: u64 = 320 * 1024;
+
+        fn pct(sorted: &[u128], p: usize) -> u128 {
+            if sorted.is_empty() {
+                return 0;
+            }
+            sorted[(sorted.len().saturating_sub(1) * p) / 100]
+        }
+
+        fn run_workload(
+            restart_cfg: WalRestartConfig,
+        ) -> (u64, u64, i64, Option<WalCheckpointInfo>, WalRestartStats, Vec<u128>, Vec<u128>) {
+            let (dir, db) = file_db();
+            let inner = Arc::try_unwrap(db.inner).ok().expect("only handle");
+            let db = Db { inner: Arc::new(Inner { wal_restart: restart_cfg, ..inner }) };
+            {
+                let conn = db.inner.writer.lock().unwrap();
+                conn.pragma_update(None, "wal_autocheckpoint", AUTO_CKPT_FRAMES).unwrap();
+                conn.pragma_update(None, "journal_size_limit", LIMIT_BYTES).unwrap();
+            }
+            let wal = dir.path().join("hub.db-wal");
+            let payload = "p".repeat(3500);
+
+            for _ in 0..10 {
+                db.write(|tx| {
+                    tx.execute("INSERT INTO t (v) VALUES (?1)", [&payload])?;
+                    Ok(())
+                })
+                .unwrap();
+            }
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let read_samples: Arc<Mutex<Vec<u128>>> = Arc::new(Mutex::new(Vec::new()));
+            let mut readers = Vec::new();
+            for idx in 0..3 {
+                let db = db.clone();
+                let stop = Arc::clone(&stop);
+                let samples = Arc::clone(&read_samples);
+                readers.push(std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(idx * 4));
+                    let mut local = Vec::new();
+                    while !stop.load(Ordering::Relaxed) {
+                        let t0 = Instant::now();
+                        let _ = db.read(|c| {
+                            c.execute_batch("BEGIN DEFERRED;")?;
+                            let _: i64 = c.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))?;
+                            std::thread::sleep(Duration::from_millis(12));
+                            c.execute_batch("COMMIT;")?;
+                            Ok(())
+                        });
+                        local.push(t0.elapsed().as_micros());
+                    }
+                    samples.lock().unwrap().extend(local);
+                }));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+
+            let mut max_log_frames = 0i64;
+            let mut max_wal_bytes = 0u64;
+            let mut last_probe = None;
+            let mut write_us = Vec::with_capacity(300);
+
+            for i in 0..300 {
+                let t0 = Instant::now();
+                db.write(|tx| {
+                    tx.execute("INSERT INTO t (v) VALUES (?1)", [&payload])?;
+                    Ok(())
+                })
+                .unwrap();
+                write_us.push(t0.elapsed().as_micros());
+                if i % 30 == 29 {
+                    let sz = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+                    max_wal_bytes = max_wal_bytes.max(sz);
+                    if let Some(info) = db.wal_checkpoint_passive_try() {
+                        max_log_frames = max_log_frames.max(info.log_frames);
+                        last_probe = Some(info);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+
+            let peak_before_stop = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+            max_wal_bytes = max_wal_bytes.max(peak_before_stop);
+            let tracked_peak = db.wal_peak_bytes().unwrap();
+            let stats = db.wal_restart_stats();
+
+            stop.store(true, Ordering::Relaxed);
+            for r in readers {
+                r.join().unwrap();
+            }
+            write_us.sort_unstable();
+            let mut read_us = read_samples.lock().unwrap().clone();
+            read_us.sort_unstable();
+            (max_wal_bytes, tracked_peak, max_log_frames, last_probe, stats, write_us, read_us)
+        }
+
+        // 1. Baseline (bounded RESTART disabled): PASSIVE cannot reset WAL under
+        //    overlapping 12 ms readers; WAL grows linearly past 3x the limit.
+        let (base_wal, base_peak, base_log, base_probe, base_stats, base_w, base_r) =
+            run_workload(WalRestartConfig { trigger_bytes: u64::MAX, ..WalRestartConfig::default() });
+        assert!(pct(&base_w, 50) > 0 && pct(&base_r, 50) > 0);
+        assert!(
+            base_wal > (LIMIT_BYTES as u64) * 3,
+            "expected unbounded WAL growth > 3x limit without restart bound, got {base_wal}"
+        );
+        assert!(base_peak >= base_wal, "tracked peak {base_peak} must be >= observed {base_wal}");
+        let lp = base_probe.expect("passive probe ran");
+        assert!(lp.checkpointed_frames < lp.log_frames, "expected uncheckpointed tail: {lp:?}");
+        assert!(base_log > AUTO_CKPT_FRAMES * 6, "expected monotonic log_frames, got {base_log}");
+        assert_eq!(base_stats.ok, 0);
+
+        // 2. Bounded Option A (PASSIVE preload + bounded reader drain + RESTART):
+        //    WAL stays bounded near trigger_bytes with deterministic resets.
+        let (fix_wal, fix_peak, _fix_log, _fix_probe, fix_stats, fix_w, fix_r) =
+            run_workload(WalRestartConfig { trigger_bytes: TRIGGER_BYTES, ..WalRestartConfig::default() });
+        assert!(pct(&fix_w, 50) > 0 && pct(&fix_r, 50) > 0);
+        assert!(
+            fix_peak <= TRIGGER_BYTES * 3,
+            "expected bounded peak WAL <= 3x trigger ({}), got {fix_peak} (sampled {fix_wal})",
+            TRIGGER_BYTES * 3
+        );
+        assert!(fix_peak < base_wal / 2, "bounded peak {fix_peak} must be well below baseline {base_wal}");
+        assert!(fix_peak >= fix_wal, "tracked peak {fix_peak} must be >= sampled {fix_wal}");
+        assert!(fix_stats.ok >= 3, "expected multiple successful RESTART resets, got {fix_stats:?}");
+        assert!(
+            fix_stats.busy <= fix_stats.ok,
+            "bounded drain should succeed more often than it backs off: {fix_stats:?}"
+        );
+    }
+
+    #[test]
+    fn wal_restart_drain_wakes_all_waiting_readers_promptly() {
+        let (_dir, db) = file_db();
+        // Enter drain mode manually while 10 reader threads queue behind it.
+        let drain_guard = {
+            let mut pool = lock_pool(&db.inner);
+            pool.checkpoint_draining = true;
+            drop(pool);
+            DrainGuard(&db.inner)
+        };
+
+        const WAITERS: usize = 10;
+        let ready = Arc::new(Barrier::new(WAITERS + 1));
+        let mut handles = Vec::with_capacity(WAITERS);
+        for _ in 0..WAITERS {
+            let db = db.clone();
+            let ready = Arc::clone(&ready);
+            handles.push(std::thread::spawn(move || {
+                ready.wait();
+                let t0 = Instant::now();
+                let n: i64 =
+                    db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))?)).unwrap();
+                (n, t0.elapsed())
+            }));
+        }
+        ready.wait();
+        // Let all 10 threads enter `reader_with_wait` and block on `checkpoint_draining`.
+        std::thread::sleep(Duration::from_millis(30));
+
+        let release_at = Instant::now();
+        drop(drain_guard);
+
+        for h in handles {
+            let (n, _elapsed) = h.join().unwrap();
+            assert_eq!(n, 0);
+        }
+        let after_release = release_at.elapsed();
+        assert!(
+            after_release < Duration::from_millis(500),
+            "all {WAITERS} waiting readers should finish promptly after drain ends, took {after_release:?}"
+        );
+        assert_eq!(lock_pool(&db.inner).active_readers(), 0);
+    }
+
+    #[test]
+    fn wal_restart_drain_is_bounded_for_nested_read_calling_write_and_nested_read() {
+        // Readiness probe sanity: /readyz waits 500 ms, which must exceed even
+        // the escalated hard-tier drain + RESTART busy-timeout budget so
+        // /readyz does not flap.
+        const {
+            assert!(WAL_RESTART_TRIGGER_BYTES < WAL_RESTART_HARD_TRIGGER_BYTES);
+            assert!(WAL_RESTART_HARD_DRAIN_TIMEOUT.as_millis() + WAL_RESTART_BUSY_TIMEOUT.as_millis() < 500);
+            assert!(WAL_RESTART_DRAIN_TIMEOUT.as_millis() < WAL_RESTART_HARD_DRAIN_TIMEOUT.as_millis());
+            assert!(WAL_RESTART_BACKOFF_MIN.as_millis() == 500);
+            assert!(WAL_RESTART_HARD_BACKOFF_MAX.as_secs() >= 10);
+        }
+
+        let (_dir, db) = file_db();
+        let inner = Arc::try_unwrap(db.inner).ok().expect("only handle");
+        let db = Db {
+            inner: Arc::new(Inner {
+                wal_restart: WalRestartConfig {
+                    trigger_bytes: 32 * 1024,
+                    drain_timeout: Duration::from_millis(40),
+                    hard_trigger_bytes: 64 * 1024 * 1024,
+                    hard_drain_timeout: Duration::from_millis(40),
+                    busy_timeout: Duration::from_millis(20),
+                    backoff_min: Duration::from_millis(80),
+                    backoff_max: Duration::from_millis(200),
+                    hard_backoff_max: Duration::from_millis(400),
+                },
+                ..inner
+            }),
+        };
+        {
+            let conn = db.inner.writer.lock().unwrap();
+            conn.pragma_update(None, "wal_autocheckpoint", 10_000i64).unwrap();
+        }
+        let payload = "n".repeat(4000);
+        // Push WAL over the 32 KiB test trigger without a reader first? No,
+        // hold a reader while pushing WAL past trigger so RESTART cannot reset
+        // early, then trigger nested read->write and read->read.
+        let nested_rw_start = Instant::now();
+        db.read(|c| {
+            let _: i64 = c.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))?;
+            // Nested write inside read closure triggers drain while this
+            // ReaderGuard is active; drain_timeout bounds the wait instead of
+            // deadlocking.
+            for _ in 0..12 {
+                db.write(|tx| {
+                    tx.execute("INSERT INTO t (v) VALUES (?1)", [&payload])?;
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            nested_rw_start.elapsed() < Duration::from_secs(2),
+            "nested read->write should complete without deadlock: {:?}",
+            nested_rw_start.elapsed()
+        );
+
+        // Nested read inside a read closure while another thread triggers drain:
+        // must not deadlock and must complete promptly after drain_timeout.
+        let nested_rr_start = Instant::now();
+        let drain_started = Arc::new(Barrier::new(2));
+        let db_w = db.clone();
+        let b_w = Arc::clone(&drain_started);
+        let writer_thread = std::thread::spawn(move || {
+            b_w.wait();
+            // Clear backoff so the next commit definitely attempts a drain.
+            {
+                let mut st = db_w.inner.wal_checkpoint.lock().unwrap();
+                st.next_attempt_at = None;
+                st.backoff = Duration::ZERO;
+            }
+            db_w.write(|tx| {
+                tx.execute("INSERT INTO t (v) VALUES (?1)", [&payload])?;
+                Ok(())
+            })
+            .unwrap();
+        });
+        db.read(|c| {
+            let _: i64 = c.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))?;
+            drain_started.wait();
+            // Brief yield so writer enters checkpoint_draining before nested read.
+            std::thread::sleep(Duration::from_millis(10));
+            let inner_count: i64 =
+                db.read(|c2| Ok(c2.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))?))?;
+            assert!(inner_count >= 12);
+            Ok(())
+        })
+        .unwrap();
+        writer_thread.join().unwrap();
+        assert!(
+            nested_rr_start.elapsed() < Duration::from_secs(2),
+            "nested read->read during drain should not deadlock: {:?}",
+            nested_rr_start.elapsed()
+        );
+        assert_eq!(lock_pool(&db.inner).active_readers(), 0);
+    }
+
+    #[test]
+    fn wal_restart_long_reader_keeps_snapshot_and_wal_bounds_after_release() {
+        let (dir, db) = file_db();
+        const LIMIT_BYTES: i64 = 128 * 1024;
+        const TRIGGER_BYTES: u64 = 160 * 1024;
+        let inner = Arc::try_unwrap(db.inner).ok().expect("only handle");
+        let db = Db {
+            inner: Arc::new(Inner {
+                wal_restart: WalRestartConfig {
+                    trigger_bytes: TRIGGER_BYTES,
+                    drain_timeout: Duration::from_millis(30),
+                    hard_trigger_bytes: 64 * 1024 * 1024,
+                    hard_drain_timeout: Duration::from_millis(30),
+                    busy_timeout: Duration::from_millis(20),
+                    backoff_min: Duration::from_millis(60),
+                    backoff_max: Duration::from_millis(200),
+                    hard_backoff_max: Duration::from_millis(400),
+                },
+                ..inner
+            }),
+        };
+        {
+            let conn = db.inner.writer.lock().unwrap();
+            conn.pragma_update(None, "wal_autocheckpoint", 16i64).unwrap();
+            conn.pragma_update(None, "journal_size_limit", LIMIT_BYTES).unwrap();
+        }
+        let wal = dir.path().join("hub.db-wal");
+        let payload = "l".repeat(3500);
+        for _ in 0..5 {
+            db.write(|tx| {
+                tx.execute("INSERT INTO t (v) VALUES (?1)", [&payload])?;
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        // Start a long-running reader that pins a snapshot at 5 rows.
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let reader_db = db.clone();
+        let long_reader = std::thread::spawn(move || {
+            reader_db
+                .read(|c| {
+                    c.execute_batch("BEGIN DEFERRED;")?;
+                    let before: i64 = c.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))?;
+                    ready_tx.send(before).unwrap();
+                    release_rx.recv().unwrap();
+                    // Snapshot isolation must remain completely intact after retries.
+                    let after: i64 = c.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))?;
+                    c.execute_batch("COMMIT;")?;
+                    Ok((before, after))
+                })
+                .unwrap()
+        });
+        let seen_before = ready_rx.recv().unwrap();
+        assert_eq!(seen_before, 5);
+
+        // Push writes well past TRIGGER_BYTES while the long reader holds its snapshot.
+        let write_start = Instant::now();
+        for _ in 0..80 {
+            db.write(|tx| {
+                tx.execute("INSERT INTO t (v) VALUES (?1)", [&payload])?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert!(
+            write_start.elapsed() < Duration::from_secs(2),
+            "writes must stay responsive during long reader backoff: {:?}",
+            write_start.elapsed()
+        );
+        let peak_during_long_read = db.wal_peak_bytes().unwrap();
+        assert!(
+            peak_during_long_read > TRIGGER_BYTES,
+            "expected WAL to grow past trigger while pinned, got {peak_during_long_read}"
+        );
+        assert!(db.wal_restart_stats().busy >= 1, "expected at least one busy RESTART backoff");
+
+        // Release the long reader and verify it kept its exact snapshot.
+        release_tx.send(()).unwrap();
+        let (before, after) = long_reader.join().unwrap();
+        assert_eq!((before, after), (5, 5), "long reader must keep its snapshot");
+
+        // Wait past backoff_min and write a few rows: RESTART must reset and
+        // the next commit must trim -wal back to <= LIMIT_BYTES.
+        std::thread::sleep(Duration::from_millis(220));
+        for _ in 0..5 {
+            db.write(|tx| {
+                tx.execute("INSERT INTO t (v) VALUES (?1)", [&payload])?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let after_wal = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+        assert!(
+            after_wal <= LIMIT_BYTES as u64,
+            "expected WAL to shrink back to <= {LIMIT_BYTES} after long reader ends, got {after_wal}"
+        );
+        assert!(db.wal_restart_stats().ok >= 1, "expected RESTART to succeed after reader release");
+
+        // Peak since start preserves the earlier high-water mark even after shrink.
+        let peak_after_shrink = db.wal_peak_bytes().unwrap();
+        assert!(
+            peak_after_shrink >= peak_during_long_read && peak_after_shrink > after_wal,
+            "wal_peak_bytes ({peak_after_shrink}) must remember high-water mark ({peak_during_long_read}) after shrink ({after_wal})"
+        );
+
+        // In-memory DB returns None for wal_peak_bytes.
+        let mem = Db::open_in_memory(&[PART]).unwrap();
+        assert_eq!(mem.wal_peak_bytes(), None);
+    }
+
+    #[test]
+    fn wal_restart_escalates_drain_timeout_at_hard_trigger() {
+        use std::sync::atomic::AtomicBool;
+
+        let (_dir, db) = file_db();
+        const LIMIT_BYTES: i64 = 128 * 1024;
+        const SOFT_TRIGGER: u64 = 160 * 1024;
+        const HARD_TRIGGER: u64 = 256 * 1024;
+        let inner = Arc::try_unwrap(db.inner).ok().expect("only handle");
+        let db = Db {
+            inner: Arc::new(Inner {
+                wal_restart: WalRestartConfig {
+                    trigger_bytes: SOFT_TRIGGER,
+                    drain_timeout: Duration::from_millis(15),
+                    hard_trigger_bytes: HARD_TRIGGER,
+                    hard_drain_timeout: Duration::from_millis(180),
+                    busy_timeout: Duration::from_millis(25),
+                    backoff_min: Duration::from_millis(50),
+                    backoff_max: Duration::from_millis(200),
+                    hard_backoff_max: Duration::from_millis(400),
+                },
+                ..inner
+            }),
+        };
+        {
+            let conn = db.inner.writer.lock().unwrap();
+            conn.pragma_update(None, "wal_autocheckpoint", 16i64).unwrap();
+            conn.pragma_update(None, "journal_size_limit", LIMIT_BYTES).unwrap();
+        }
+        let payload = "h".repeat(3500);
+        for _ in 0..5 {
+            db.write(|tx| {
+                tx.execute("INSERT INTO t (v) VALUES (?1)", [&payload])?;
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        // Two staggered 70 ms readers always outlast the 15 ms soft drain but
+        // finish comfortably inside the 180 ms hard drain.
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for idx in 0..2 {
+            let db = db.clone();
+            let stop = Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(idx * 35));
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = db.read(|c| {
+                        c.execute_batch("BEGIN DEFERRED;")?;
+                        let _: i64 = c.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))?;
+                        std::thread::sleep(Duration::from_millis(70));
+                        c.execute_batch("COMMIT;")?;
+                        Ok(())
+                    });
+                }
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+
+        for _ in 0..160 {
+            db.write(|tx| {
+                tx.execute("INSERT INTO t (v) VALUES (?1)", [&payload])?;
+                Ok(())
+            })
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let peak = db.wal_peak_bytes().unwrap();
+        let stats = db.wal_restart_stats();
+        stop.store(true, Ordering::Relaxed);
+        for r in readers {
+            r.join().unwrap();
+        }
+
+        assert!(stats.hard_ok >= 2, "hard-tier drain must reset WAL despite 70 ms readers: {stats:?}");
+        assert!(stats.passive_runs >= stats.hard_attempts, "passive preloads are counted: {stats:?}");
+        assert!(
+            peak <= HARD_TRIGGER * 3,
+            "hard-tier escalation must keep WAL bounded near {HARD_TRIGGER}, got {peak} ({stats:?})"
+        );
+    }
+
+    #[test]
+    fn wal_restart_long_reader_in_hard_tier_bounds_pauses_and_lets_other_reads_finish() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let (_dir, db) = file_db();
+        const LIMIT_BYTES: i64 = 128 * 1024;
+        const SOFT_TRIGGER: u64 = 160 * 1024;
+        const HARD_TRIGGER: u64 = 224 * 1024;
+        let inner = Arc::try_unwrap(db.inner).ok().expect("only handle");
+        let db = Db {
+            inner: Arc::new(Inner {
+                wal_restart: WalRestartConfig {
+                    trigger_bytes: SOFT_TRIGGER,
+                    drain_timeout: Duration::from_millis(15),
+                    hard_trigger_bytes: HARD_TRIGGER,
+                    hard_drain_timeout: Duration::from_millis(35),
+                    busy_timeout: Duration::from_millis(15),
+                    backoff_min: Duration::from_millis(150),
+                    backoff_max: Duration::from_millis(300),
+                    hard_backoff_max: Duration::from_millis(900),
+                },
+                ..inner
+            }),
+        };
+        {
+            let conn = db.inner.writer.lock().unwrap();
+            conn.pragma_update(None, "wal_autocheckpoint", 16i64).unwrap();
+            conn.pragma_update(None, "journal_size_limit", LIMIT_BYTES).unwrap();
+        }
+        let payload = "b".repeat(3500);
+        for _ in 0..5 {
+            db.write(|tx| {
+                tx.execute("INSERT INTO t (v) VALUES (?1)", [&payload])?;
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        // Hold one long reader across ~1.6 s while writes push well past HARD_TRIGGER.
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let long_db = db.clone();
+        let long_reader = std::thread::spawn(move || {
+            long_db
+                .read(|c| {
+                    c.execute_batch("BEGIN DEFERRED;")?;
+                    let n: i64 = c.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))?;
+                    ready_tx.send(n).unwrap();
+                    release_rx.recv().unwrap();
+                    c.execute_batch("COMMIT;")?;
+                    Ok(())
+                })
+                .unwrap();
+        });
+        assert_eq!(ready_rx.recv().unwrap(), 5);
+
+        // Concurrent normal readers must keep completing between backed-off pauses.
+        let stop = Arc::new(AtomicBool::new(false));
+        let reads_done = Arc::new(AtomicUsize::new(0));
+        let read_db = db.clone();
+        let stop_r = Arc::clone(&stop);
+        let reads_done_r = Arc::clone(&reads_done);
+        let other_reader = std::thread::spawn(move || {
+            while !stop_r.load(Ordering::Relaxed) {
+                let n: i64 =
+                    read_db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))?)).unwrap();
+                assert!(n >= 5);
+                reads_done_r.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        });
+
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(1500) {
+            db.write(|tx| {
+                tx.execute("INSERT INTO t (v) VALUES (?1)", [&payload])?;
+                Ok(())
+            })
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let stats = db.wal_restart_stats();
+        let completed_between = reads_done.load(Ordering::Relaxed);
+        stop.store(true, Ordering::Relaxed);
+        release_tx.send(()).unwrap();
+        other_reader.join().unwrap();
+        long_reader.join().unwrap();
+
+        // With backoff 150 -> 300 -> 600 -> 900 ms over ~1.5 s, hard-tier attempts
+        // must stay tightly bounded (<= 5), and other reads must run freely between pauses.
+        assert!(
+            stats.hard_attempts >= 1 && stats.hard_attempts <= 6,
+            "hard-tier pauses must be bounded by exponential backoff over 1.5 s: {stats:?}"
+        );
+        assert!(
+            completed_between >= 20,
+            "other reads must keep completing between backed-off pauses, got {completed_between} ({stats:?})"
+        );
     }
 }

@@ -196,23 +196,17 @@ async fn every_page_renders_with_its_key_elements() {
 
     let pages: Vec<(String, Vec<&str>)> = vec![
         (
-            "/ui/work".into(),
+            "/ui/plans".into(),
             vec![
-                "Backlog",
-                "Wire the board",
-                "In review",
-                "name=\"_csrf\"",
+                "Ship the control center",
+                "Delegations",
                 "/login",
+                "href=\"/ui/app/work\"",
                 "href=\"/ui/app/sign-ins\"",
                 "OAuth sign-ins",
                 "href=\"/ui/computations\"",
             ],
         ),
-        ("/ui/work?project=demo&priority=high".into(), vec!["Wire the board"]),
-        ("/ui/work?q=board".into(), vec!["Ranked search", "Wire the board"]),
-        (format!("/ui/tasks/{t1}"), vec!["Wire the board", "first comment", "Blocks", &"/ui/tasks/2"]),
-        (format!("/ui/tasks/{t2}"), vec!["Waits on", "Remove dependency on #1"]),
-        ("/ui/plans".into(), vec!["Ship the control center", "Delegations"]),
         (format!("/ui/plans/{plan}"), vec!["render", "Steps"]),
         ("/ui/agents".into(), vec!["builder-1", "Open sessions", "live"]),
         ("/ui/messages".into(), vec!["hello from builder", "unread"]),
@@ -244,8 +238,16 @@ async fn every_page_renders_with_its_key_elements() {
         }
     }
 
+    // Legacy classic Work and Task detail routes redirect 302 to React /ui/app/work.
+    let resp = send(&app, get("/ui/work?project=demo&priority=high", None)).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers()[header::LOCATION], "/ui/app/work?project=demo&priority=high");
+    let resp = send(&app, get(&format!("/ui/tasks/{t1}"), None)).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers()[header::LOCATION], format!("/ui/app/work?task={t1}"));
     let resp = send(&app, get("/ui/tasks/999", None)).await;
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers()[header::LOCATION], "/ui/app/work?task=999");
     let resp = send(&app, get("/ui", None)).await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     let resp = send(&app, get("/ui/static/htmx-2.0.11.min.js", None)).await;
@@ -331,102 +333,121 @@ async fn inbox_and_approval_detail_redirect_302_to_react_app() {
 #[tokio::test]
 async fn state_changes_without_a_valid_csrf_token_are_refused() {
     let (app, state) = app(local_config());
-    let uri = "/ui/tasks";
+    call(
+        &state,
+        &builder(),
+        "kg_ontology_propose",
+        json!({ "class": { "name": "CsrfTarget", "parent": "Service", "description": "test class" } }),
+    )
+    .await
+    .unwrap();
+    let uri = "/ui/kg/review/ontology/publish";
+    let body = "kind=class&name=CsrfTarget";
     let csrf = csrf_cookie(&app, None).await;
     let other = "b".repeat(64);
 
     // No cookie, no token.
-    let resp = send(&app, form(uri, None, None, None, "title=CSRF+target")).await;
+    let resp = send(&app, form(uri, None, None, None, body)).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     // Cookie but no token.
-    let resp = send(&app, form(uri, None, Some(&csrf), None, "title=CSRF+target")).await;
+    let resp = send(&app, form(uri, None, Some(&csrf), None, body)).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     // Token that does not match the cookie, in the header and in the form.
-    let resp = send(&app, form(uri, None, Some(&csrf), Some(&other), "title=CSRF+target")).await;
+    let resp = send(&app, form(uri, None, Some(&csrf), Some(&other), body)).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    let resp =
-        send(&app, form(uri, None, Some(&csrf), None, &format!("title=CSRF+target&_csrf={other}"))).await;
+    let resp = send(&app, form(uri, None, Some(&csrf), None, &format!("{body}&_csrf={other}"))).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     // A valid token from another site.
-    let mut req = form(uri, None, Some(&csrf), Some(&csrf), "title=CSRF+target");
+    let mut req = form(uri, None, Some(&csrf), Some(&csrf), body);
     req.headers_mut().insert(header::HOST, "hub.example.com".parse().unwrap());
     req.headers_mut().insert(header::ORIGIN, "https://evil.example.net".parse().unwrap());
     assert_eq!(send(&app, req).await.status(), StatusCode::FORBIDDEN);
     // ... that forges `X-Forwarded-Host` to match its own origin. No proxy is
     // trusted (and no peer is known here), so the header counts for nothing.
-    let mut req = form(uri, None, Some(&csrf), Some(&csrf), "title=CSRF+target");
+    let mut req = form(uri, None, Some(&csrf), Some(&csrf), body);
     req.headers_mut().insert(header::HOST, "hub.example.com".parse().unwrap());
     req.headers_mut().insert(header::ORIGIN, "https://evil.example.net".parse().unwrap());
     req.headers_mut().insert("x-forwarded-host", "evil.example.net".parse().unwrap());
     assert_eq!(send(&app, req).await.status(), StatusCode::FORBIDDEN);
 
-    assert_eq!(task_count(&state), 0);
+    let ont = call(&state, &local(), "kg_ontology_get", json!({})).await.unwrap();
+    let published = ont["classes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["name"] == "CsrfTarget" && c["status"] == "published");
+    assert!(!published, "refused CSRF write must not publish ontology class: {ont}");
 }
 
 #[tokio::test]
-async fn task_forms_create_update_comment_and_link() {
-    let (app, state) = app(local_config());
+async fn work_and_task_detail_redirect_302_to_react_app_preserving_query_and_drop_classic_forms() {
+    let (app, _state) = app(local_config());
     let csrf = csrf_cookie(&app, None).await;
     let post = |uri: &str, body: &str| form(uri, None, Some(&csrf), Some(&csrf), body);
 
-    let resp =
-        send(&app, post("/ui/tasks", "title=From+the+UI&priority=high&project=demo&notes=spec+text")).await;
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    assert_eq!(resp.headers()[header::LOCATION], "/ui/tasks/1?flash=task_created");
-    let other = call(&state, &local(), "task_add", json!({ "title": "Prerequisite" })).await.unwrap()["id"]
-        .as_i64()
-        .unwrap();
+    for (from, to) in [
+        ("/ui/work", "/ui/app/work"),
+        ("/ui/work?project=demo&priority=high&q=board", "/ui/app/work?project=demo&priority=high&q=board"),
+        ("/ui/work?example=welcome", "/ui/app/work?example=welcome"),
+        ("/ui/tasks/42", "/ui/app/work?task=42"),
+        ("/ui/tasks/42?view=board&project=demo", "/ui/app/work?task=42&view=board&project=demo"),
+        ("/ui/tasks/42?task=99&view=board", "/ui/app/work?task=42&view=board"),
+    ] {
+        let resp = send(&app, get(from, None)).await;
+        assert_eq!(resp.status(), StatusCode::FOUND, "{from}");
+        assert_eq!(resp.headers()[header::LOCATION], to, "{from}");
+    }
 
-    let resp =
-        send(&app, post("/ui/tasks/1/update", "title=From+the+UI&status=blocked&priority=low&project=demo"))
-            .await;
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    assert_eq!(
-        send(&app, post("/ui/tasks/1/note", "append_note=a+new+line")).await.status(),
-        StatusCode::SEE_OTHER
-    );
-    assert_eq!(
-        send(&app, post("/ui/tasks/1/comments", "body=looks+good")).await.status(),
-        StatusCode::SEE_OTHER
-    );
-    let resp = send(&app, post("/ui/tasks/1/dependencies", &format!("depends_on_task_id={other}"))).await;
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-
-    let html = body_text(send(&app, get("/ui/tasks/1?flash=task_updated", None)).await).await;
-    assert!(html.contains("Task updated."));
-    assert!(
-        html.contains("a new line")
-            && html.contains("looks good")
-            && html.contains(&format!("/ui/tasks/{other}"))
-    );
-    assert!(html.contains("<option value=\"blocked\" selected>"));
-    assert!(html.contains("<option value=\"low\" selected>"));
-
-    // A self-dependency is refused by the tool and shown on the page.
-    let resp = send(&app, post("/ui/tasks/1/dependencies", "depends_on_task_id=1")).await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert!(body_text(resp).await.contains("cannot depend on itself"));
-
-    // Removing the edge.
-    let deps = call(&state, &local(), "dependency_list", json!({ "task_id": 1 })).await.unwrap();
-    let dep = deps["dependencies"][0]["id"].as_i64().unwrap();
-    let resp = send(&app, post(&format!("/ui/tasks/1/dependencies/{dep}/remove"), "")).await;
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    let deps = call(&state, &local(), "dependency_list", json!({ "task_id": 1 })).await.unwrap();
-    assert!(deps["dependencies"].as_array().unwrap().is_empty());
+    // All six retired classic Work form POST routes are gone (404/405 with valid CSRF, 403 without).
+    for retired in [
+        "/ui/tasks",
+        "/ui/tasks/1/update",
+        "/ui/tasks/1/note",
+        "/ui/tasks/1/comments",
+        "/ui/tasks/1/dependencies",
+        "/ui/tasks/1/dependencies/1/remove",
+    ] {
+        let no_csrf = send(&app, form(retired, None, None, None, "title=x")).await;
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN, "{retired} without CSRF");
+        let with_csrf = send(&app, post(retired, "title=x")).await;
+        assert!(
+            matches!(with_csrf.status(), StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED),
+            "{retired} should be retired, got {}",
+            with_csrf.status()
+        );
+    }
 }
 
 #[tokio::test]
 async fn a_gated_ui_write_parks_and_says_so() {
-    let mut cfg = local_config();
-    cfg.approval_tools = vec!["task_add".into()];
-    let (app, _state) = app(cfg);
-    let csrf = csrf_cookie(&app, None).await;
-    let resp = send(&app, form("/ui/tasks", None, Some(&csrf), Some(&csrf), "title=Gated")).await;
+    let mut cfg = config();
+    cfg.profiles.insert("operator".into(), "coordinator".into());
+    cfg.approval_tools = vec!["kg_ontology_publish".into()];
+    let (app, state) = app(cfg);
+    call(
+        &state,
+        &builder(),
+        "kg_ontology_propose",
+        json!({ "class": { "name": "GatedClass", "parent": "Service", "description": "gated" } }),
+    )
+    .await
+    .unwrap();
+    let csrf = csrf_cookie(&app, Some(OPERATOR_TOKEN)).await;
+    let resp = send(
+        &app,
+        form(
+            "/ui/kg/review/ontology/publish",
+            Some(OPERATOR_TOKEN),
+            Some(&csrf),
+            Some(&csrf),
+            "kind=class&name=GatedClass",
+        ),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     let loc = resp.headers()[header::LOCATION].to_str().unwrap().to_string();
-    assert_eq!(loc, "/ui/work?flash=parked&approval=1");
-    let html = body_text(send(&app, get(&loc, None)).await).await;
+    assert_eq!(loc, "/ui/kg/review?flash=parked&approval=1");
+    let html = body_text(send(&app, get(&loc, Some(OPERATOR_TOKEN))).await).await;
     assert!(html.contains("approval #1 is pending"));
 }
 
@@ -437,7 +458,8 @@ async fn profile_limits_show_as_section_errors() {
     let html = body_text(send(&app, get("/ui/plans", Some(OPERATOR_TOKEN))).await).await;
     assert!(html.contains("plan_list is not available to your profile"), "{html}");
     let resp = send(&app, get("/ui/work", Some(OPERATOR_TOKEN))).await;
-    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers()[header::LOCATION], "/ui/app/work");
 }
 
 // ---------------------------------------------------------------------------
@@ -1020,7 +1042,7 @@ fn hidden_input(html: &str, name: &str) -> Option<String> {
 async fn sign_out_is_a_post_form_with_the_session_csrf_token() {
     let hub = common::TestHub::new(common::config());
     let cookie = hub.sign_in("operator").await;
-    let page = hub.send(common::get("/ui/work", Some(&cookie), None)).await;
+    let page = hub.send(common::get("/ui/plans", Some(&cookie), None)).await;
     assert_eq!(page.status(), StatusCode::OK);
     let html = common::text_body(page).await;
 
@@ -1192,13 +1214,38 @@ async fn task_detail_loads_waits_on_and_blocks_past_2000_org_wide_edges() {
         "org-wide list should have truncated before middle's edges"
     );
 
+    // React TaskDrawer loads `waits_on` via `dependency_list(task_id=middle)` and
+    // `blocks` via `graph_neighbors` — both find `middle`'s edges past 2,000 org-wide edges.
+    let waits = call(&state, &me, "dependency_list", json!({ "task_id": middle })).await.unwrap();
+    assert!(
+        waits["dependencies"].as_array().unwrap().iter().any(|e| e["depends_on_task_id"] == prereq),
+        "missing waits_on edge: {waits}"
+    );
+    let neighbors = call(
+        &state,
+        &me,
+        "graph_neighbors",
+        json!({
+            "kind": "task",
+            "external_id": middle.to_string(),
+            "direction": "in",
+            "edge_kinds": ["depends_on"],
+            "limit": 200
+        }),
+    )
+    .await
+    .unwrap();
+    let downstream_str = downstream.to_string();
+    assert!(
+        neighbors["neighbors"].as_array().unwrap().iter().any(|n| {
+            n["node"]["external_id"] == downstream_str.as_str() || n["external_id"] == downstream_str.as_str()
+        }),
+        "missing blocks edge: {neighbors}"
+    );
+    // Legacy `/ui/tasks/{middle}` redirects cleanly to `/ui/app/work?task={middle}`.
     let resp = send(&app, get(&format!("/ui/tasks/{middle}"), None)).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let html = body_text(resp).await;
-    assert!(html.contains("Waits on"), "{html}");
-    assert!(html.contains(&format!("/ui/tasks/{prereq}")), "missing waits_on link: {html}");
-    assert!(html.contains("Blocks"), "{html}");
-    assert!(html.contains(&format!("/ui/tasks/{downstream}")), "missing blocks link: {html}");
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers()[header::LOCATION], format!("/ui/app/work?task={middle}"));
 }
 
 /// Slice M2: a Control Center session holds one membership. The hub owner
@@ -1289,13 +1336,23 @@ fn task_count(state: &AppState) -> i64 {
 #[tokio::test]
 async fn a_cookie_session_posts_to_the_ui_with_the_token_its_page_renders() {
     let mut cfg = common::config();
-    // A profile that may call `task_add`, so the write itself succeeds.
     cfg.profiles.insert("operator".into(), "coordinator".into());
     let hub = common::TestHub::new(cfg);
+    // Seed two draft ontology classes so `/ui/kg/review` renders `_csrf` form fields.
+    for name in ["SessionHtmxClass", "SessionFormClass"] {
+        call(
+            &hub.state,
+            &builder(),
+            "kg_ontology_propose",
+            json!({ "class": { "name": name, "parent": "Service", "description": "csrf session test" } }),
+        )
+        .await
+        .unwrap();
+    }
     let cookie = hub.sign_in("operator").await;
     let session_token = hub.csrf(&cookie).await;
 
-    let page = hub.send(common::get("/ui/work", Some(&cookie), None)).await;
+    let page = hub.send(common::get("/ui/kg/review", Some(&cookie), None)).await;
     assert_eq!(page.status(), StatusCode::OK);
     // A session needs no `ua_csrf` cookie: its own token is the one checked.
     assert!(
@@ -1304,12 +1361,12 @@ async fn a_cookie_session_posts_to_the_ui_with_the_token_its_page_renders() {
     );
     let html = common::text_body(page).await;
     let hx = hx_header_token(&html).expect("hx-headers carries a CSRF token");
-    let field = hidden_input(&html, "_csrf").expect("the new-task form carries a _csrf field");
+    let field = hidden_input(&html, "_csrf").expect("the review form carries a _csrf field");
     assert_eq!(hx, field, "the page renders one token");
     assert_eq!(hx, session_token, "the page renders the session's token");
 
     let post = |header_token: Option<&str>, body: &str| {
-        let mut b = Request::post("/ui/tasks")
+        let mut b = Request::post("/ui/kg/review/ontology/publish")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .header(header::COOKIE, cookie.as_str())
             .header(header::HOST, "hub.example.com")
@@ -1321,49 +1378,48 @@ async fn a_cookie_session_posts_to_the_ui_with_the_token_its_page_renders() {
     };
 
     // (a) htmx: the header token from the page.
-    let resp = hub.send(post(Some(&hx), "title=Via+htmx")).await;
+    let resp = hub.send(post(Some(&hx), "kind=class&name=SessionHtmxClass")).await;
     let status = resp.status();
     assert_eq!(status, StatusCode::SEE_OTHER, "{}", common::text_body(resp).await);
-    assert_eq!(resp.headers()[header::LOCATION], "/ui/tasks/1?flash=task_created");
+    assert_eq!(resp.headers()[header::LOCATION], "/ui/kg/review?flash=kg_ontology_published");
     // (b) no JavaScript: only the form field from the page.
-    let resp = hub.send(post(None, &format!("title=Via+form&_csrf={field}"))).await;
+    let resp = hub.send(post(None, &format!("kind=class&name=SessionFormClass&_csrf={field}"))).await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    assert_eq!(resp.headers()[header::LOCATION], "/ui/tasks/2?flash=task_created");
-    assert_eq!(task_count(&hub.state), 2);
+    assert_eq!(resp.headers()[header::LOCATION], "/ui/kg/review?flash=kg_ontology_published");
 
     // (c) a wrong token, in the header or the field.
     let wrong = "x".repeat(session_token.len());
-    assert_eq!(hub.send(post(Some(&wrong), "title=Wrong")).await.status(), StatusCode::FORBIDDEN);
-    let resp = hub.send(post(None, &format!("title=Wrong&_csrf={wrong}"))).await;
+    assert_eq!(hub.send(post(Some(&wrong), "kind=class&name=Wrong")).await.status(), StatusCode::FORBIDDEN);
+    let resp = hub.send(post(None, &format!("kind=class&name=Wrong&_csrf={wrong}"))).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     // A wrong header is not rescued by a right field.
-    let resp = hub.send(post(Some(&wrong), &format!("title=Wrong&_csrf={field}"))).await;
+    let resp = hub.send(post(Some(&wrong), &format!("kind=class&name=Wrong&_csrf={field}"))).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     // The double-submit cookie scheme does not apply to a session: a
     // matching `ua_csrf` cookie and header are still refused.
     let double = "c".repeat(64);
-    let mut req = post(Some(&double), "title=Double+submit");
+    let mut req = post(Some(&double), "kind=class&name=DoubleSubmit");
     req.headers_mut().insert(header::COOKIE, format!("{cookie}; ua_csrf={double}").parse().unwrap());
     assert_eq!(hub.send(req).await.status(), StatusCode::FORBIDDEN);
     // (d) no token at all.
-    assert_eq!(hub.send(post(None, "title=Missing")).await.status(), StatusCode::FORBIDDEN);
-    assert_eq!(hub.send(post(Some(""), "title=Empty&_csrf=")).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(hub.send(post(None, "kind=class&name=Missing")).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        hub.send(post(Some(""), "kind=class&name=Empty&_csrf=")).await.status(),
+        StatusCode::FORBIDDEN
+    );
     // The right token from another site: the origin check still runs.
-    let mut req = post(Some(&hx), "title=Cross+site");
+    let mut req = post(Some(&hx), "kind=class&name=CrossSite");
     req.headers_mut().insert(header::ORIGIN, "https://evil.example.net".parse().unwrap());
     assert_eq!(hub.send(req).await.status(), StatusCode::FORBIDDEN);
-    assert_eq!(task_count(&hub.state), 2);
 
     // No `/ui` write route takes a cookie session without the token, and the
     // refusal is `protect`'s (an HTML page), not the auth middleware's JSON
     // `missing or wrong X-CSRF-Token`, which `/ui` no longer uses.
     for uri in [
-        "/ui/tasks",
-        "/ui/tasks/1/update",
-        "/ui/tasks/1/note",
-        "/ui/tasks/1/comments",
-        "/ui/tasks/1/dependencies",
-        "/ui/tasks/1/dependencies/1/remove",
+        "/ui/kg/review/facts/1",
+        "/ui/kg/review/merges",
+        "/ui/kg/review/ontology/publish",
+        "/ui/computations/1/verify",
     ] {
         let resp =
             hub.send(common::form(uri, &[("title", "x"), ("decision", "approve")], Some(&cookie))).await;
@@ -1371,16 +1427,6 @@ async fn a_cookie_session_posts_to_the_ui_with_the_token_its_page_renders() {
         let body = common::text_body(resp).await;
         assert!(body.contains("missing or invalid CSRF token"), "{uri}: {body}");
     }
-    // ... while the page's token is accepted on a second write route.
-    let note = Request::post("/ui/tasks/1/note")
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .header(header::COOKIE, cookie.as_str())
-        .header("x-csrf-token", hx.as_str())
-        .body(Body::from("append_note=from+a+session"))
-        .unwrap();
-    let resp = hub.send(note).await;
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    assert_eq!(resp.headers()[header::LOCATION], "/ui/tasks/1?flash=note_added");
 
     // A path no `/ui` route matches, and the static files, take no write
     // without the token either.
@@ -1396,9 +1442,9 @@ async fn a_cookie_session_posts_to_the_ui_with_the_token_its_page_renders() {
     let boundary = "XyZb0undary";
     let multipart = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"_csrf\"\r\n\r\n{field}\r\n\
-         --{boundary}\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nMultipart\r\n--{boundary}--\r\n"
+         --{boundary}\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nMultipart\r\n--{boundary}--\r\n"
     );
-    let req = Request::post("/ui/tasks")
+    let req = Request::post("/ui/kg/review/ontology/publish")
         .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
         .header(header::COOKIE, cookie.as_str())
         .body(Body::from(multipart))
@@ -1406,7 +1452,6 @@ async fn a_cookie_session_posts_to_the_ui_with_the_token_its_page_renders() {
     let resp = hub.send(req).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert!(common::text_body(resp).await.contains("missing or invalid CSRF token"));
-    assert_eq!(task_count(&hub.state), 2);
 
     // (e) `/api` is unchanged: a cookie request needs the header.
     let api = |token: Option<&str>| {
@@ -1430,9 +1475,17 @@ async fn a_bearer_with_a_session_cookie_uses_the_double_submit_check() {
     cfg.profiles.insert("operator".into(), "coordinator".into());
     cfg.agent_tokens = Some(SecretString::from(format!("operator:{OPERATOR_TOKEN}")));
     let hub = common::TestHub::new(cfg);
+    call(
+        &hub.state,
+        &builder(),
+        "kg_ontology_propose",
+        json!({ "class": { "name": "BearerClass", "parent": "Service", "description": "bearer csrf test" } }),
+    )
+    .await
+    .unwrap();
     let cookie = hub.sign_in("operator").await;
     let session_token = hub.csrf(&cookie).await;
-    let uri = "/ui/tasks";
+    let uri = "/ui/kg/review/ontology/publish";
     let submit = |cookies: String, header_token: Option<&str>, body: String| {
         let mut b = Request::post(uri)
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
@@ -1446,23 +1499,26 @@ async fn a_bearer_with_a_session_cookie_uses_the_double_submit_check() {
 
     // The session's token, in the header or the field, without a `ua_csrf`
     // cookie: refused.
-    let resp = hub.send(submit(cookie.clone(), Some(&session_token), "title=Bearer".into())).await;
+    let resp =
+        hub.send(submit(cookie.clone(), Some(&session_token), "kind=class&name=BearerClass".into())).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert!(common::text_body(resp).await.contains("missing CSRF cookie"));
-    let resp = hub.send(submit(cookie.clone(), None, format!("title=Bearer&_csrf={session_token}"))).await;
+    let resp = hub
+        .send(submit(cookie.clone(), None, format!("kind=class&name=BearerClass&_csrf={session_token}")))
+        .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     // A `ua_csrf` cookie with the session's token presented: refused.
     let double = "d".repeat(64);
     let both = format!("{cookie}; ua_csrf={double}");
-    let resp = hub.send(submit(both.clone(), Some(&session_token), "title=Bearer".into())).await;
+    let resp =
+        hub.send(submit(both.clone(), Some(&session_token), "kind=class&name=BearerClass".into())).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert!(common::text_body(resp).await.contains("missing or invalid CSRF token"));
-    assert_eq!(task_count(&hub.state), 0);
 
     // The double-submit pair is what passes, as the bearer.
-    let resp = hub.send(submit(both, Some(&double), "title=Bearer".into())).await;
+    let resp = hub.send(submit(both, Some(&double), "kind=class&name=BearerClass".into())).await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    assert_eq!(task_count(&hub.state), 1);
+    assert_eq!(resp.headers()[header::LOCATION], "/ui/kg/review?flash=kg_ontology_published");
 }
 
 // ---------------------------------------------------------------------------
@@ -1626,10 +1682,8 @@ async fn refused_run_and_routine_reads_show_the_refusal() {
 }
 
 #[tokio::test]
-async fn first_task_preview_and_failed_drafts_skip_board_reads() {
+async fn first_task_preview_redirect_skips_board_reads() {
     let (app, state) = app(local_config());
-    let csrf = csrf_cookie(&app, None).await;
-    let post = |body: &str| form("/ui/tasks", None, Some(&csrf), Some(&csrf), body);
     let reads = || -> i64 {
         state
             .hub
@@ -1639,110 +1693,51 @@ async fn first_task_preview_and_failed_drafts_skip_board_reads() {
             })
             .unwrap()
     };
-    let work = body_text(send(&app, get("/ui/work", None)).await).await;
-    assert!(work.contains("try an example with two assistants"));
-    assert_eq!(reads(), 6);
-    let filtered = body_text(send(&app, get("/ui/work?project=empty", None)).await).await;
-    assert!(!filtered.contains("try an example with two assistants"));
-    assert!(filtered.contains(r#"name="project" value="empty""#));
-    let before = reads();
     let preview = send(&app, get("/ui/work?example=welcome", None)).await;
-    assert_eq!(preview.status(), StatusCode::OK);
-    let html = body_text(preview).await;
-    assert!(html.contains("new volunteers") && html.contains("bring a notebook"));
-    assert!(html.contains(r#"action="/ui/tasks""#) && html.contains(r#"name="_csrf""#));
-
-    assert!(html.contains("profile_status") && html.contains("Copy connection check"));
-    assert_eq!(send(&app, get("/ui/static/handoff.js", None)).await.status(), StatusCode::OK);
-    let marker = format!("uas_{}", "z".repeat(48));
-    let invalid = format!(
-        "title=My+invitation&notes=Keep+this+%3C%2Ftextarea%3E%3Cscript%3E+{marker}\
-         &priority=high&project=demo&lane=writing&parent_id=oops"
-    );
-    let resp = send(&app, post(&invalid)).await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
-    let html = body_text(resp).await;
-    for s in [
-        "Enter a number",
-        "My invitation",
-        "Keep this",
-        "value=\"high\" selected",
-        "value=\"demo\"",
-        "value=\"writing\"",
-        "value=\"oops\"",
-        ua_core::redact::REDACTED_MARKER,
-    ] {
-        assert!(html.contains(s), "missing {s}");
-    }
-    assert!(!html.contains("</textarea><script>") && !html.contains(&marker));
-    let resp = send(&app, post("title=+++&notes=Still+here")).await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert!(body_text(resp).await.contains("Still here"));
-    assert_eq!(reads(), before);
+    assert_eq!(preview.status(), StatusCode::FOUND);
+    assert_eq!(preview.headers()[header::LOCATION], "/ui/app/work?example=welcome");
+    assert_eq!(reads(), 0);
     assert_eq!(task_count(&state), 0);
-    assert_eq!(
-        send(&app, post("title=My+invitation&notes=Still+here")).await.status(),
-        StatusCode::SEE_OTHER
-    );
-    assert_eq!(task_count(&state), 1);
 }
 
 #[tokio::test]
 async fn two_assistants_can_draft_and_review_from_the_task_number_alone() {
     let (app, state) = app(local_config());
-    let csrf = csrf_cookie(&app, None).await;
-    let body = "title=Welcome+message&notes=Bring+a+notebook";
-    let resp = send(&app, form("/ui/tasks", None, Some(&csrf), Some(&csrf), body)).await;
-    let url = resp.headers()[header::LOCATION].to_str().unwrap();
-    let html = body_text(send(&app, get(url, None)).await).await;
-    assert!(html.contains(r#"class="panel handoff" open"#));
-    assert_eq!(html.matches("data-copy-prompt").count(), 2);
-    assert_eq!(html.matches("<textarea readonly").count(), 2);
-    for field in html.split("<textarea readonly").skip(1) {
-        let prompt = field.split("</textarea>").next().unwrap();
-        assert!(
-            prompt.contains("task #1")
-                && prompt.contains("session_packet")
-                && prompt.contains("task_comment")
-        );
-        assert!(!prompt.contains("Welcome message") && !prompt.contains("notebook"));
-    }
+    let created = call(
+        &state,
+        &local(),
+        "task_add",
+        json!({ "title": "Welcome message", "notes": "Bring a notebook" }),
+    )
+    .await
+    .unwrap();
+    let tid = created["id"].as_i64().unwrap();
     let writer = builder();
     let reviewer = Caller { label: "reviewer-2".into(), ..builder() };
-    let list = json!({"action":"list","params":{"task_id":1}});
+    let list = json!({"action":"list","params":{"task_id":tid}});
     for agent in [&writer, &reviewer] {
-        let packet = call(&state, agent, "session_packet", json!({"task_id":1})).await.unwrap();
+        let packet = call(&state, agent, "session_packet", json!({"task_id":tid})).await.unwrap();
         assert_eq!(packet["task"]["notes"], "Bring a notebook");
         assert_eq!(packet["labels"]["transcript_included"], false);
     }
     let initial = call(&state, &writer, "task_comment", list.clone()).await.unwrap();
     assert_eq!(initial["comments"], json!([]));
-    let write = json!({"action":"append","params":{"task_id":1,"body":"Welcome to our session!"}});
+    let write = json!({"action":"append","params":{"task_id":tid,"body":"Welcome to our session!"}});
     call(&state, &writer, "task_comment", write).await.unwrap();
     let comments = call(&state, &reviewer, "task_comment", list.clone()).await.unwrap();
     let draft = &comments["comments"][0];
     assert_eq!(draft["author"], writer.label);
     assert_eq!(draft["body"], "Welcome to our session!");
     let review = json!({"action":"append","params":{
-        "task_id":1,"parent_comment_id":draft["id"],"body":"Add the notebook reminder."
+        "task_id":tid,"parent_comment_id":draft["id"],"body":"Add the notebook reminder."
     }});
     call(&state, &reviewer, "task_comment", review).await.unwrap();
     let other = Caller { org_id: "other".into(), ..builder() };
     assert!(call(&state, &other, "task_comment", list).await.is_err());
-    assert!(call(&state, &other, "session_packet", json!({"task_id":1})).await.is_err());
-    let html = body_text(send(&app, get("/ui/tasks/1", None)).await).await;
-    assert!(
-        html.contains("reviewer-2")
-            && html.contains("reply to #1")
-            && html.contains("Add the notebook reminder.")
-    );
-    let t = call(&state, &local(), "task_add", json!({"title":"External request","untrusted":true}))
-        .await
-        .unwrap();
-    let html =
-        body_text(send(&app, get(&format!("/ui/tasks/{}?flash=task_created", t["id"]), None)).await).await;
-    assert!(!html.contains("data-copy-prompt"));
+    assert!(call(&state, &other, "session_packet", json!({"task_id":tid})).await.is_err());
+    let resp = send(&app, get(&format!("/ui/tasks/{tid}"), None)).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers()[header::LOCATION], format!("/ui/app/work?task={tid}"));
 }
 
 #[tokio::test]
@@ -1753,7 +1748,7 @@ async fn control_center_summary_cards_match_metric_registry_and_work_chips_exclu
 
     // Seed 2 active open tasks in project "alpha" (1 high, 1 low), plus an archived
     // open+done task and a parked open task (all in project "alpha", priority "high")
-    // that `task_list` excludes — `/ui/work` chips must match the visible cards!
+    // that `task_list` excludes.
     state
         .hub
         .db()
@@ -1793,33 +1788,12 @@ async fn control_center_summary_cards_match_metric_registry_and_work_chips_exclu
     let approvals_json = body_json(send(&router, get("/api/approvals", None)).await).await;
     assert_eq!(approvals_json["pending"].as_array().unwrap().len(), 1, "{approvals_json}");
 
-    // /ui/work unfiltered and filtered column chips match visible `task_list` cards
-    // (excluding archived and parked tasks).
-    let work_all = body_text(send(&router, get("/ui/work", None)).await).await;
-    assert!(
-        work_all.contains(r#"<h2 id="col-open"><span>Backlog</span> <span class="chip">2</span></h2>"#),
-        "{work_all}"
-    );
-    assert!(
-        work_all.contains(r#"<h2 id="col-done"><span>Done</span> <span class="chip">0</span></h2>"#),
-        "{work_all}"
-    );
-    assert!(!work_all.contains("ArchivedOpen") && !work_all.contains("ParkedOpen"), "{work_all}");
-    let work_project = body_text(send(&router, get("/ui/work?project=alpha", None)).await).await;
-    assert!(
-        work_project.contains(r#"<h2 id="col-open"><span>Backlog</span> <span class="chip">2</span></h2>"#),
-        "{work_project}"
-    );
-    let work_high = body_text(send(&router, get("/ui/work?project=alpha&priority=high", None)).await).await;
-    assert!(
-        work_high.contains(r#"<h2 id="col-open"><span>Backlog</span> <span class="chip">1</span></h2>"#),
-        "{work_high}"
-    );
-    let work_search = body_text(send(&router, get("/ui/work?q=A1", None)).await).await;
-    assert!(
-        work_search.contains(r#"<h2 id="col-open"><span>Backlog</span> <span class="chip">1</span></h2>"#),
-        "{work_search}"
-    );
+    // React Work backs onto `task_list`, which excludes archived and parked tasks.
+    let listed = call(&state, &local(), "task_list", json!({ "project": "alpha" })).await.unwrap();
+    let titles: Vec<&str> =
+        listed["tasks"].as_array().unwrap().iter().filter_map(|t| t["title"].as_str()).collect();
+    assert_eq!(titles.len(), 2, "{listed}");
+    assert!(!titles.contains(&"ArchivedOpen") && !titles.contains(&"ParkedOpen"), "{listed}");
 
     // Restricted profile (`public`, which denies `metric_query`) still loads /ui/app/approvals 200 OK.
     let mut cfg = config();
@@ -2456,17 +2430,30 @@ async fn non_default_org_task_detail_displays_resolved_dependency_creator_names(
     assert_eq!(sw.status(), StatusCode::OK);
     let orgb_cookie = common::session_cookie(&sw).unwrap();
 
-    let resp = hub.send(common::get(&format!("/ui/tasks/{middle}"), Some(&orgb_cookie), None)).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let html = common::text_body(resp).await;
-    assert!(html.contains("added by orgb-builder-renamed"), "expected renamed agent display: {html}");
-    assert!(html.contains(&format!("added by {orphan_id}")), "expected raw-id fallback: {html}");
-    assert!(!html.contains(&agent_id), "raw agent id must not appear when resolved: {html}");
+    let orgb_csrf = hub.csrf(&orgb_cookie).await;
+    let dep_mid = hub
+        .send(common::post_json(
+            "/api/tools/dependency_list",
+            &json!({ "task_id": middle }),
+            &[("cookie", orgb_cookie.as_str()), ("x-csrf-token", orgb_csrf.as_str())],
+        ))
+        .await;
+    assert_eq!(dep_mid.status(), StatusCode::OK);
+    let mid_text = common::text_body(dep_mid).await;
+    assert!(mid_text.contains("orgb-builder-renamed"), "expected renamed agent display: {mid_text}");
+    assert!(mid_text.contains(&orphan_id), "expected raw-id fallback: {mid_text}");
+    assert!(!mid_text.contains(&agent_id), "raw agent id must not appear when resolved: {mid_text}");
 
     // `downstream` waits on `middle` (added by person member `orgb-owner`).
-    let down_resp = hub.send(common::get(&format!("/ui/tasks/{downstream}"), Some(&orgb_cookie), None)).await;
-    assert_eq!(down_resp.status(), StatusCode::OK);
-    let down_html = common::text_body(down_resp).await;
-    assert!(down_html.contains("added by orgb-owner"), "expected member display: {down_html}");
-    assert!(!down_html.contains(&owner_uid), "raw user id must not appear when resolved: {down_html}");
+    let dep_down = hub
+        .send(common::post_json(
+            "/api/tools/dependency_list",
+            &json!({ "task_id": downstream }),
+            &[("cookie", orgb_cookie.as_str()), ("x-csrf-token", orgb_csrf.as_str())],
+        ))
+        .await;
+    assert_eq!(dep_down.status(), StatusCode::OK);
+    let down_text = common::text_body(dep_down).await;
+    assert!(down_text.contains("orgb-owner"), "expected member display: {down_text}");
+    assert!(!down_text.contains(&owner_uid), "raw user id must not appear when resolved: {down_text}");
 }
