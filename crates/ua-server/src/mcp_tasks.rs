@@ -84,7 +84,6 @@ pub struct TaskSpawnRequest {
     pub grant: Option<Arc<SessionGrant>>,
     pub session_anchor: Option<String>,
     pub provenance: Option<CallerProvenance>,
-    pub oauth_context: Option<ua_store::ledger::OAuthCallContext>,
     pub tool_name: String,
     pub args: Value,
 }
@@ -488,28 +487,24 @@ impl McpTaskBridge {
         Box::pin(self.spawn_task_inner(req)).await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn start_deferred_scoped(
         &self,
         caller: Caller,
         grant: Option<Arc<SessionGrant>>,
         session_anchor: Option<String>,
         provenance: Option<CallerProvenance>,
-        oauth_context: Option<ua_store::ledger::OAuthCallContext>,
         tool_name: String,
         args: Value,
     ) -> ua_core::UaResult<ua_tools::registry::DeferredCall> {
         let registry = self.registry.clone();
         let hub = self.hub.clone();
-        Box::pin(ua_store::ledger::scope_oauth_context(
-            oauth_context,
-            ua_tools::approvals::with_caller_provenance(
-                provenance,
-                ua_tools::approvals::with_verified_session_anchor(
-                    session_anchor,
-                    grant::scope(grant, async move {
-                        registry.start_deferred(&hub, &caller, &tool_name, args).await
-                    }),
+        Box::pin(ua_tools::approvals::with_caller_provenance(
+            provenance,
+            ua_tools::approvals::with_verified_session_anchor(
+                session_anchor,
+                grant::scope(
+                    grant,
+                    async move { registry.start_deferred(&hub, &caller, &tool_name, args).await },
                 ),
             ),
         ))
@@ -517,7 +512,6 @@ impl McpTaskBridge {
     }
 
     async fn spawn_task_inner(&self, req: TaskSpawnRequest) -> Result<TaskSpawnOutcome, ErrorData> {
-        let oauth_context = req.oauth_context.or_else(|| crate::auth::oauth_context_for(&req.identity));
         // Step 1: Stateless typed argument pre-check BEFORE touching capacity
         // or inserting an `mcp_tasks` row. If arguments fail typed validation,
         // delegate directly to `start_deferred` so `admit` (org/profile/policy)
@@ -530,7 +524,6 @@ impl McpTaskBridge {
                     req.grant,
                     req.session_anchor,
                     req.provenance,
-                    oauth_context,
                     req.tool_name,
                     req.args,
                 )
@@ -642,7 +635,6 @@ impl McpTaskBridge {
                 req.grant.clone(),
                 req.session_anchor.clone(),
                 req.provenance.clone(),
-                oauth_context.clone(),
                 req.tool_name.clone(),
                 req.args.clone(),
             )
@@ -672,7 +664,6 @@ impl McpTaskBridge {
         let grant_bg = req.grant;
         let anchor_bg = req.session_anchor;
         let provenance_bg = req.provenance;
-        let oauth_bg = oauth_context;
         let span = tracing::Span::current();
 
         let fut = async move {
@@ -690,14 +681,11 @@ impl McpTaskBridge {
                         deferred.abort().await;
                         return;
                     }
-                    let outcome = ua_store::ledger::scope_oauth_context(
-                        oauth_bg,
-                        ua_tools::approvals::with_caller_provenance(
-                            provenance_bg,
-                            ua_tools::approvals::with_verified_session_anchor(
-                                anchor_bg,
-                                grant::scope(grant_bg, deferred.finish()),
-                            ),
+                    let outcome = ua_tools::approvals::with_caller_provenance(
+                        provenance_bg,
+                        ua_tools::approvals::with_verified_session_anchor(
+                            anchor_bg,
+                            grant::scope(grant_bg, Box::pin(deferred.finish())),
                         ),
                     )
                     .await;
@@ -765,15 +753,15 @@ impl McpTaskBridge {
 
                     let run_fut = async move {
                         let obs_for_read = run_id_obs.clone();
-                        let outcome = ua_store::ledger::scope_oauth_context(
-                            oauth_bg,
-                            ua_tools::families::workflows::scope_run_id_observer(
-                                Some(run_id_obs),
-                                ua_tools::approvals::with_caller_provenance(
-                                    provenance_bg,
-                                    ua_tools::approvals::with_verified_session_anchor(
-                                        anchor_bg,
-                                        grant::scope(grant_bg, deferred.finish_cancellable(cancel_token)),
+                        let outcome = ua_tools::families::workflows::scope_run_id_observer(
+                            Some(run_id_obs),
+                            ua_tools::approvals::with_caller_provenance(
+                                provenance_bg,
+                                ua_tools::approvals::with_verified_session_anchor(
+                                    anchor_bg,
+                                    grant::scope(
+                                        grant_bg,
+                                        Box::pin(deferred.finish_cancellable(cancel_token)),
                                     ),
                                 ),
                             ),
@@ -815,14 +803,11 @@ impl McpTaskBridge {
                     }
                 }
                 McpTaskBackingKind::InProcess => {
-                    let outcome = ua_store::ledger::scope_oauth_context(
-                        oauth_bg,
-                        ua_tools::approvals::with_caller_provenance(
-                            provenance_bg,
-                            ua_tools::approvals::with_verified_session_anchor(
-                                anchor_bg,
-                                grant::scope(grant_bg, deferred.finish_cancellable(cancel_token)),
-                            ),
+                    let outcome = ua_tools::approvals::with_caller_provenance(
+                        provenance_bg,
+                        ua_tools::approvals::with_verified_session_anchor(
+                            anchor_bg,
+                            grant::scope(grant_bg, Box::pin(deferred.finish_cancellable(cancel_token))),
                         ),
                     )
                     .await;
@@ -1051,7 +1036,6 @@ impl McpTaskBridge {
                     let org_bg = identity.org_id.clone();
                     let tid_bg = row.task_id.clone();
                     let run_id_bg = run_id.clone();
-                    let oauth_bg = crate::auth::oauth_context_for(identity);
                     let span = tracing::Span::current();
 
                     self.calls.spawn(
@@ -1059,40 +1043,34 @@ impl McpTaskBridge {
                             let _cleanup = cleanup;
                             let run_id_obs =
                                 ua_tools::families::workflows::RunIdObserver::with_initial(run_id_bg.clone());
-                            let prepared = ua_store::ledger::scope_oauth_context(
-                                oauth_bg.clone(),
-                                ua_tools::approvals::with_caller_provenance(
-                                    provenance.clone(),
-                                    ua_tools::approvals::with_verified_session_anchor(
-                                        session_anchor.clone(),
-                                        grant::scope(grant.clone(), async {
-                                            registry
-                                                .start_deferred(
-                                                    &hub,
-                                                    &caller,
-                                                    "workflow_run",
-                                                    json!({ "name": wf_name, "run_id": run_id, "resume": true }),
-                                                )
-                                                .await
-                                        }),
-                                    ),
+                            let prepared = ua_tools::approvals::with_caller_provenance(
+                                provenance.clone(),
+                                ua_tools::approvals::with_verified_session_anchor(
+                                    session_anchor.clone(),
+                                    grant::scope(grant.clone(), async {
+                                        registry
+                                            .start_deferred(
+                                                &hub,
+                                                &caller,
+                                                "workflow_run",
+                                                json!({ "name": wf_name, "run_id": run_id, "resume": true }),
+                                            )
+                                            .await
+                                    }),
                                 ),
                             )
                             .await;
                             let outcome = match prepared {
                                 Ok(deferred) => {
-                                    ua_store::ledger::scope_oauth_context(
-                                        oauth_bg,
-                                        ua_tools::families::workflows::scope_run_id_observer(
-                                            Some(run_id_obs),
-                                            ua_tools::approvals::with_caller_provenance(
-                                                provenance,
-                                                ua_tools::approvals::with_verified_session_anchor(
-                                                    session_anchor,
-                                                    grant::scope(
-                                                        grant,
-                                                        deferred.finish_cancellable(cancel_token),
-                                                    ),
+                                    ua_tools::families::workflows::scope_run_id_observer(
+                                        Some(run_id_obs),
+                                        ua_tools::approvals::with_caller_provenance(
+                                            provenance,
+                                            ua_tools::approvals::with_verified_session_anchor(
+                                                session_anchor,
+                                                grant::scope(
+                                                    grant,
+                                                    Box::pin(deferred.finish_cancellable(cancel_token)),
                                                 ),
                                             ),
                                         ),
@@ -1281,29 +1259,25 @@ impl McpTaskBridge {
             McpTaskBackingKind::DispatchRun => {
                 if let Some(ref run_id) = row.backing_id {
                     let run_id_val = run_id.clone();
-                    let oauth_ctx = crate::auth::oauth_context_for(identity);
-                    let cancel_res = ua_store::ledger::scope_oauth_context(
-                        oauth_ctx,
-                        ua_tools::approvals::with_caller_provenance(
-                            provenance,
-                            ua_tools::approvals::with_verified_session_anchor(
-                                session_anchor,
-                                grant::scope(grant, {
-                                    let registry = self.registry.clone();
-                                    let hub = self.hub.clone();
-                                    let caller = caller.clone();
-                                    async move {
-                                        registry
-                                            .call(
-                                                &hub,
-                                                &caller,
-                                                "dispatch_cancel",
-                                                json!({ "run_id": run_id_val }),
-                                            )
-                                            .await
-                                    }
-                                }),
-                            ),
+                    let cancel_res = ua_tools::approvals::with_caller_provenance(
+                        provenance,
+                        ua_tools::approvals::with_verified_session_anchor(
+                            session_anchor,
+                            grant::scope(grant, {
+                                let registry = self.registry.clone();
+                                let hub = self.hub.clone();
+                                let caller = caller.clone();
+                                async move {
+                                    registry
+                                        .call(
+                                            &hub,
+                                            &caller,
+                                            "dispatch_cancel",
+                                            json!({ "run_id": run_id_val }),
+                                        )
+                                        .await
+                                }
+                            }),
                         ),
                     )
                     .await;
@@ -1364,20 +1338,23 @@ impl McpTaskBridge {
                 let rid_wf = row.backing_id.clone();
                 let actor_label = caller.label.clone();
                 let now_owned = self.hub.cfg().clock.now();
-                let outcome = ua_store::ledger::scope_actor(
-                    ua_store::ledger::LedgerActor::of(&caller),
-                    self.hub.db().write_async(move |tx| {
-                        mcp_tasks::cancel_workflow_task_with_event(
-                            tx,
-                            &org_wf,
-                            &tid_wf,
-                            rid_wf.as_deref(),
-                            Some("task cancelled"),
-                            &now_owned,
-                            &actor_label,
-                            operator_override,
-                        )
-                    }),
+                let outcome = ua_store::ledger::scope_grant_attribution(
+                    crate::auth::oauth_context_for(identity),
+                    ua_store::ledger::scope_actor(
+                        ua_store::ledger::LedgerActor::of(&caller),
+                        self.hub.db().write_async(move |tx| {
+                            mcp_tasks::cancel_workflow_task_with_event(
+                                tx,
+                                &org_wf,
+                                &tid_wf,
+                                rid_wf.as_deref(),
+                                Some("task cancelled"),
+                                &now_owned,
+                                &actor_label,
+                                operator_override,
+                            )
+                        }),
+                    ),
                 )
                 .await
                 .map_err(|e| ErrorData::internal_error(format!("workflow cancellation failed: {e}"), None))?;
@@ -1407,20 +1384,23 @@ impl McpTaskBridge {
         let tid_owned = row.task_id.clone();
         let actor_label = caller.label.clone();
         let now_owned = self.hub.cfg().clock.now();
-        let transitioned = ua_store::ledger::scope_actor(
-            ua_store::ledger::LedgerActor::of(&caller),
-            self.hub.db().write_async(move |tx| {
-                mcp_tasks::transition_cancelled_with_event(
-                    tx,
-                    &org_owned,
-                    &tid_owned,
-                    Some(cancel_status_message),
-                    &now_owned,
-                    &actor_label,
-                    operator_override,
-                    record_event_if_already_cancelled,
-                )
-            }),
+        let transitioned = ua_store::ledger::scope_grant_attribution(
+            crate::auth::oauth_context_for(identity),
+            ua_store::ledger::scope_actor(
+                ua_store::ledger::LedgerActor::of(&caller),
+                self.hub.db().write_async(move |tx| {
+                    mcp_tasks::transition_cancelled_with_event(
+                        tx,
+                        &org_owned,
+                        &tid_owned,
+                        Some(cancel_status_message),
+                        &now_owned,
+                        &actor_label,
+                        operator_override,
+                        record_event_if_already_cancelled,
+                    )
+                }),
+            ),
         )
         .await
         .map_err(|e| ErrorData::internal_error(format!("task cancel failed: {e}"), None))?;
@@ -3367,7 +3347,6 @@ mod tests {
                 grant: None,
                 session_anchor: None,
                 provenance: None,
-                oauth_context: None,
                 tool_name: "run_cmd".into(),
                 args: json!({}),
             })

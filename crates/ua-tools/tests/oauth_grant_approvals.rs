@@ -17,11 +17,11 @@ use ua_store::evidence_bundle::{
     BundleExportFormat, ExportBundleOptions, OrgBundleExportOptions, export_bundle,
     export_org_bundle_in_memory, snapshot_checkpoint,
 };
-use ua_store::ledger::{self, EventInput, LedgerActor, OAuthCallContext, scope_actor, scope_oauth_context};
-use ua_store::{Db, mcp_handles::oauth_grant_digest};
-use ua_tools::approvals::{
-    self, GateOutcome, RequestState, peek, peek_with_oauth_grant, stale_pass_with_oauth_grant,
+use ua_store::ledger::{
+    self, EventInput, LedgerActor, OAuthCallContext, scope_actor, scope_grant_attribution,
 };
+use ua_store::{Db, mcp_handles::oauth_grant_digest};
+use ua_tools::approvals::{self, GateOutcome, RequestState, peek, peek_for_grant, stale_pass_for_grant};
 use ua_tools::{Hub, builtin_registry};
 
 const AGENT: &str = "remote-agent";
@@ -48,11 +48,11 @@ fn agent_caller(agent_id: &str) -> Caller {
 
 fn oauth_agent_caller(agent_id: &str, grant_id: &str, client_id: &str) -> Caller {
     let mut c = agent_caller(agent_id);
-    c.oauth = Some(CallerOAuth {
+    c.oauth = Some(Box::new(CallerOAuth {
         grant_id: grant_id.to_string(),
         grant_digest: oauth_grant_digest(DEFAULT_ORG, grant_id),
         client_id: client_id.to_string(),
-    });
+    }));
     c
 }
 
@@ -193,7 +193,7 @@ async fn two_oauth_grants_sharing_agent_label_are_isolated_across_policy_and_app
     let peek_b = hub
         .db()
         .read(|c| {
-            peek_with_oauth_grant(
+            peek_for_grant(
                 c,
                 hub.cfg(),
                 DEFAULT_ORG,
@@ -262,7 +262,7 @@ async fn two_oauth_grants_sharing_agent_label_are_isolated_across_policy_and_app
     let peek_b_after_approve = hub
         .db()
         .read(|c| {
-            peek_with_oauth_grant(
+            peek_for_grant(
                 c,
                 hub.cfg(),
                 DEFAULT_ORG,
@@ -277,7 +277,7 @@ async fn two_oauth_grants_sharing_agent_label_are_isolated_across_policy_and_app
     let stale_b = hub
         .db()
         .read(|c| {
-            stale_pass_with_oauth_grant(
+            stale_pass_for_grant(
                 c,
                 hub.cfg(),
                 DEFAULT_ORG,
@@ -328,7 +328,7 @@ async fn two_oauth_grants_sharing_agent_label_are_isolated_across_policy_and_app
     let stale_a = hub
         .db()
         .read(|c| {
-            stale_pass_with_oauth_grant(
+            stale_pass_for_grant(
                 c,
                 hub.cfg(),
                 DEFAULT_ORG,
@@ -530,7 +530,7 @@ async fn legacy_old_store_null_grant_rows_fail_closed_for_oauth_and_stay_usable_
     let oauth_peek_approved = hub
         .db()
         .read(|c| {
-            peek_with_oauth_grant(
+            peek_for_grant(
                 c,
                 hub.cfg(),
                 DEFAULT_ORG,
@@ -626,7 +626,7 @@ async fn ledger_provenance_stamps_dcr_and_cimd_ids_in_clear_and_preserves_actor_
     let prov = CallerProvenance::new(ProvenanceSource::McpClientInfo, "my-client", Some("1.0"), None);
 
     // Park -> approve -> consume for BOTH DCR and CIMD clients via Registry::call
-    // WITHOUT manually calling `scope_oauth_context` — proving `Registry` seeds
+    // WITHOUT manually calling `scope_grant_attribution` — proving `Registry` seeds
     // `WriteTx` ledger provenance directly from `Caller.oauth`.
     let reg = builtin_registry();
     let mut cfg_reg = Config::for_home(dir.path());
@@ -678,7 +678,7 @@ async fn ledger_provenance_stamps_dcr_and_cimd_ids_in_clear_and_preserves_actor_
         let oa_caller = oauth_agent_caller(&agent_id, grant_id, client_id);
         let parked = scope_actor(
             actor.clone(),
-            scope_oauth_context(
+            scope_grant_attribution(
                 Some(ctx.clone()),
                 approvals::with_caller_provenance(prov.clone(), async {
                     let h = hub.clone();
@@ -694,7 +694,7 @@ async fn ledger_provenance_stamps_dcr_and_cimd_ids_in_clear_and_preserves_actor_
         approve_row(&hub, approval_id).await;
         let consumed = scope_actor(
             actor.clone(),
-            scope_oauth_context(
+            scope_grant_attribution(
                 Some(ctx.clone()),
                 approvals::with_caller_provenance(prov.clone(), async {
                     let h = hub.clone();
@@ -713,7 +713,7 @@ async fn ledger_provenance_stamps_dcr_and_cimd_ids_in_clear_and_preserves_actor_
     let bad_caller = oauth_agent_caller(&agent_id, "fam-bad-3", "Invalid Client Name");
     let _ = scope_actor(
         actor.clone(),
-        scope_oauth_context(Some(bad_client_ctx), async {
+        scope_grant_attribution(Some(bad_client_ctx), async {
             let h = hub.clone();
             let c = bad_caller.clone();
             hub.db()
@@ -934,7 +934,7 @@ async fn oauth_caller_without_valid_grant_digest_fails_closed_at_gate_and_regist
 
     for bad in invalid_cases {
         let mut caller_under_test = agent_caller(&agent_id);
-        caller_under_test.oauth = Some(bad);
+        caller_under_test.oauth = Some(Box::new(bad));
 
         // 1. Direct approval gate refuses fail-closed (`oauth_grant_missing`), never matching NULL.
         let h = hub.clone();
@@ -965,11 +965,11 @@ async fn oauth_caller_without_valid_grant_digest_fails_closed_at_gate_and_regist
 
     // Mismatched digest vs grant_id also fails closed at Registry::call.
     let mut mismatch_caller = agent_caller(&agent_id);
-    mismatch_caller.oauth = Some(CallerOAuth {
+    mismatch_caller.oauth = Some(Box::new(CallerOAuth {
         grant_id: "fam-real".into(),
         grant_digest: oauth_grant_digest(DEFAULT_ORG, "fam-other"),
         client_id: DCR_CLIENT_ID.into(),
-    });
+    }));
     let mis_err = reg.call(&hub, &mismatch_caller, TOOL, args.clone()).await.unwrap_err();
     assert_eq!(mis_err.reason_code(), Some("oauth_grant_missing"));
 

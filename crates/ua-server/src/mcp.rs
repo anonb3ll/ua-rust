@@ -364,19 +364,6 @@ impl UaMcp {
         parts.extensions.get::<VerifiedMcpSessionAnchor>().map(|a| a.0.clone())
     }
 
-    /// Authoritative OAuth grant context derived from the verified
-    /// `AuthIdentity` in the HTTP request parts (`#3425` Slice 2), mirroring
-    /// [`Self::session_anchor`]. Re-scoped across `state.calls.spawn` and
-    /// passed through `TaskSpawnRequest` because MCP handlers run outside the
-    /// HTTP request task.
-    fn oauth_context(&self, ctx: &RequestContext<RoleServer>) -> Option<ua_store::ledger::OAuthCallContext> {
-        if self.fixed_caller.is_some() {
-            return None;
-        }
-        let id = ctx.extensions.get::<axum::http::request::Parts>()?.extensions.get::<AuthIdentity>()?;
-        crate::auth::oauth_context_for(id)
-    }
-
     /// Client-asserted caller provenance for this MCP request (`docs/approvals.md`
     /// §3.3, task `#3186` Slice 1). Reads `ctx.peer.peer_info()` (available on
     /// both Streamable HTTP — including resumed sessions — and stdio) plus any
@@ -420,17 +407,11 @@ impl UaMcp {
         let (registry, hub, name) = (self.state.registry.clone(), self.state.hub.clone(), tool.to_string());
         // Its own tracked task: a shutdown waits for the call to finish (up
         // to its grace period) even if the session awaiting it is dropped.
-        let call = ua_store::ledger::scope_oauth_context(
-            self.oauth_context(ctx),
-            ua_tools::approvals::with_caller_provenance(
-                self.provenance(ctx),
-                ua_tools::approvals::with_verified_session_anchor(
-                    self.session_anchor(ctx, handle_hash_override),
-                    grant::scope(
-                        self.grant(ctx),
-                        async move { registry.call(&hub, &caller, &name, args).await },
-                    ),
-                ),
+        let call = ua_tools::approvals::with_caller_provenance(
+            self.provenance(ctx),
+            ua_tools::approvals::with_verified_session_anchor(
+                self.session_anchor(ctx, handle_hash_override),
+                grant::scope(self.grant(ctx), async move { registry.call(&hub, &caller, &name, args).await }),
             ),
         );
         let span = tracing::Span::current();
@@ -1156,7 +1137,6 @@ impl ServerHandler for UaMcp {
                     let owner = CallerOwner::from_identity(&identity)
                         .map_err(|msg| ErrorData::invalid_request(msg, None))?;
                     let spawn_req = TaskSpawnRequest {
-                        oauth_context: crate::auth::oauth_context_for(&identity),
                         identity,
                         owner,
                         caller: self.caller(&ctx),

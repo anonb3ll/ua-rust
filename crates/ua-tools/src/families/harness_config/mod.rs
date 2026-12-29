@@ -555,7 +555,7 @@ fn apply_grants(
         // (`approvals::gate_via`; slice I7c, hub #2888): by the caller's
         // agent id where the pass records one, by label where it does not,
         // and by authoritative OAuth grant digest (`#3425` Slice 2).
-        if let Some(RequestState::Approved { approval_id }) = approvals::peek_with_oauth_grant(
+        if let Some(RequestState::Approved { approval_id }) = approvals::peek_for_grant(
             c,
             hub.cfg(),
             org,

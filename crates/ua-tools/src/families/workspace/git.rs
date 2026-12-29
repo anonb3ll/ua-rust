@@ -520,7 +520,7 @@ async fn one_time_approval(
                 GateOutcome::Pending { approval_id } => {
                     let (kind, id) = approvals::requester_pair(tx, &caller)?;
                     let oauth_grant_digest = approvals::require_oauth_grant_digest(&caller)?;
-                    let stale = approvals::stale_pass_with_oauth_grant(
+                    let stale = approvals::stale_pass_for_grant(
                         tx,
                         cfg,
                         &caller.org_id,

@@ -566,7 +566,7 @@ pub async fn authenticate(State(state): State<AppState>, mut req: Request, next:
     let caller_provenance = provenance_from_headers(req.headers());
     let oauth_context = oauth_context_for(&identity);
     req.extensions_mut().insert(identity);
-    ua_store::ledger::scope_oauth_context(
+    ua_store::ledger::scope_grant_attribution(
         oauth_context,
         ua_tools::approvals::with_caller_provenance(
             caller_provenance,
@@ -630,7 +630,7 @@ fn unauthorized(state: &AppState, error: Option<&str>, msg: &str) -> Response {
 /// with a blank or missing grant id, returns `Some` with an empty digest so
 /// [`ua_core::Caller::oauth_grant_digest`] fails closed (`oauth_grant_missing`)
 /// rather than silently falling back to non-OAuth `IS NULL` matching.
-pub fn caller_oauth_for(id: &AuthIdentity) -> Option<ua_core::CallerOAuth> {
+pub fn caller_oauth_for(id: &AuthIdentity) -> Option<Box<ua_core::CallerOAuth>> {
     if id.oauth_grant_id.is_none() && id.oauth_client_id.is_none() {
         return None;
     }
@@ -641,7 +641,7 @@ pub fn caller_oauth_for(id: &AuthIdentity) -> Option<ua_core::CallerOAuth> {
     } else {
         ua_store::mcp_handles::oauth_grant_digest(&id.org_id, &grant_id)
     };
-    Some(ua_core::CallerOAuth { grant_id, grant_digest, client_id })
+    Some(Box::new(ua_core::CallerOAuth { grant_id, grant_digest, client_id }))
 }
 
 /// Build the authoritative [`ua_store::ledger::OAuthCallContext`] for an

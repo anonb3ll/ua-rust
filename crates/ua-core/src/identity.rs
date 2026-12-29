@@ -233,7 +233,7 @@ pub struct Caller {
     /// `caller_for`). Never serialized or deserialized so non-OAuth wire shapes
     /// stay byte-identical and external input cannot forge an OAuth grant.
     #[serde(default, skip_serializing, skip_deserializing)]
-    pub oauth: Option<CallerOAuth>,
+    pub oauth: Option<Box<CallerOAuth>>,
 }
 
 fn default_org() -> String {
@@ -398,11 +398,11 @@ mod tests {
 
         let mut with_oauth = Caller::local("builder-1", Transport::Http);
         let valid_digest = "a".repeat(64);
-        with_oauth.oauth = Some(CallerOAuth {
+        with_oauth.oauth = Some(Box::new(CallerOAuth {
             grant_id: "fam-1".into(),
             grant_digest: valid_digest.clone(),
             client_id: "client-1".into(),
-        });
+        }));
         assert!(with_oauth.is_oauth());
         assert_eq!(with_oauth.oauth_grant_digest(), Ok(Some(valid_digest.as_str())));
         // Wire representation is byte-identical to non-OAuth callers.
@@ -424,7 +424,7 @@ mod tests {
             CallerOAuth { grant_id: "   ".into(), grant_digest: "b".repeat(64), client_id: "c".into() },
         ] {
             let mut c = Caller::local("builder-1", Transport::Mcp);
-            c.oauth = Some(bad);
+            c.oauth = Some(Box::new(bad));
             assert_eq!(c.oauth_grant_digest(), Err("oauth_grant_missing"));
         }
     }

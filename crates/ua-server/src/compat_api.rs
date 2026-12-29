@@ -979,7 +979,7 @@ async fn approval_request(
             // say. Read-only: nothing is consumed.
             let (kind, id) = approvals::requester_pair(tx, &c)?;
             let oauth_grant_digest = approvals::require_oauth_grant_digest(&c)?;
-            if let Some(state) = approvals::peek_with_oauth_grant(
+            if let Some(state) = approvals::peek_for_grant(
                 tx,
                 cfg,
                 &c.org_id,

@@ -495,7 +495,7 @@ pub fn stale_pass(
     presented: &Value,
     subject: &[&str],
 ) -> UaResult<Option<Stale>> {
-    stale_pass_with_oauth_grant(
+    stale_pass_for_grant(
         c,
         cfg,
         org,
@@ -510,7 +510,7 @@ pub fn stale_pass(
 /// Like [`stale_pass`], scoped to `oauth_grant_digest` (`Some(digest)` for an
 /// OAuth caller; `None` matches only non-OAuth rows with `NULL` digest).
 #[allow(clippy::too_many_arguments)]
-pub fn stale_pass_with_oauth_grant(
+pub fn stale_pass_for_grant(
     c: &rusqlite::Connection,
     cfg: &Config,
     org: &str,
@@ -1231,14 +1231,14 @@ pub fn peek(
     tool: &str,
     args: &Value,
 ) -> UaResult<Option<RequestState>> {
-    peek_with_oauth_grant(c, cfg, org, (requester, requester_kind, requester_id), None, tool, args)
+    peek_for_grant(c, cfg, org, (requester, requester_kind, requester_id), None, tool, args)
 }
 
 /// Like [`peek`], carrying the caller's authoritative OAuth grant digest
 /// (`Some(dig)` matches only rows bound to `dig`; `None` matches only
 /// non-OAuth rows with `requested_by_oauth_grant_digest IS NULL`).
 #[allow(clippy::too_many_arguments)]
-pub fn peek_with_oauth_grant(
+pub fn peek_for_grant(
     c: &rusqlite::Connection,
     cfg: &Config,
     org: &str,
@@ -1342,7 +1342,7 @@ pub fn request_with_options(
     require_org(tx, &caller.org_id)?;
     let (kind, id) = requester_pair(tx, caller)?;
     let oauth_grant_digest = require_oauth_grant_digest(caller)?;
-    if let Some(state) = peek_with_oauth_grant(
+    if let Some(state) = peek_for_grant(
         tx,
         cfg,
         &caller.org_id,

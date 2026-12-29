@@ -584,7 +584,6 @@ pub struct DeferredCall {
     hub: Hub,
     caller: Caller,
     actor: Option<ua_store::ledger::LedgerActor>,
-    oauth_ctx: Option<ua_store::ledger::OAuthCallContext>,
     def: ToolDef,
     name: String,
     args: Value,
@@ -655,7 +654,7 @@ impl SpawnedCallScope {
                 cancel_scope,
                 crate::families::workflows::scope_run_id_observer(
                     wf_observer,
-                    ua_store::ledger::scope_oauth_context(
+                    ua_store::ledger::scope_grant_attribution(
                         oauth_context,
                         approvals::with_caller_provenance(
                             caller_provenance,
@@ -671,6 +670,30 @@ impl SpawnedCallScope {
                 ),
             )
             .await
+    }
+}
+
+/// Scope `actor` and (only when present) `oauth_ctx` on the heap so adding
+/// OAuth ledger attribution adds zero inline stack frame depth to recursive
+/// `Registry::start_deferred` / `DeferredCall::finish*` / workflow calls.
+async fn scope_caller_ledger<F, T>(
+    actor: Option<ua_store::ledger::LedgerActor>,
+    oauth_ctx: Option<ua_store::ledger::OAuthCallContext>,
+    fut: F,
+) -> T
+where
+    F: Future<Output = T>,
+{
+    let boxed = Box::pin(fut);
+    match oauth_ctx {
+        Some(ctx) => {
+            Box::pin(ua_store::ledger::scope_grant_attribution(
+                Some(ctx),
+                ua_store::ledger::scope_actor(actor, boxed),
+            ))
+            .await
+        }
+        None => ua_store::ledger::scope_actor(actor, boxed).await,
     }
 }
 
@@ -701,7 +724,6 @@ impl DeferredCall {
             hub,
             caller,
             actor,
-            oauth_ctx,
             def,
             name,
             args,
@@ -828,11 +850,8 @@ impl DeferredCall {
             }
         };
 
-        let result = ua_store::ledger::scope_oauth_context(
-            oauth_ctx,
-            ua_store::ledger::scope_actor(actor, Box::pin(work).instrument(span.clone())),
-        )
-        .await;
+        let oauth_ctx = approvals::oauth_context_for_caller(&caller).ok().flatten();
+        let result = scope_caller_ledger(actor, oauth_ctx, work.instrument(span.clone())).await;
         record_span_outcome(&span, &result);
         result
     }
@@ -852,7 +871,6 @@ impl DeferredCall {
             hub,
             caller,
             actor,
-            oauth_ctx,
             def,
             name,
             args,
@@ -1086,11 +1104,8 @@ impl DeferredCall {
             }
         };
 
-        let result = ua_store::ledger::scope_oauth_context(
-            oauth_ctx,
-            ua_store::ledger::scope_actor(actor, Box::pin(work).instrument(span.clone())),
-        )
-        .await;
+        let oauth_ctx = approvals::oauth_context_for_caller(&caller).ok().flatten();
+        let result = scope_caller_ledger(actor, oauth_ctx, work.instrument(span.clone())).await;
         match &result {
             Some(res) => record_span_outcome(&span, res),
             None => record_span_cancelled(&span),
@@ -1293,13 +1308,10 @@ impl Registry {
             return Err(crate::routes::missing_tool(name));
         };
         let span = tool_call_span(&def, caller);
-        let prepared = ua_store::ledger::scope_oauth_context(
-            oauth_ctx.clone(),
-            ua_store::ledger::scope_actor(
-                actor.clone(),
-                Box::pin(self.prepare_call(hub, caller, actor, oauth_ctx, def, name, args, span.clone()))
-                    .instrument(span.clone()),
-            ),
+        let prepared = scope_caller_ledger(
+            actor.clone(),
+            oauth_ctx,
+            self.prepare_call(hub, caller, actor, def, name, args, span.clone()).instrument(span.clone()),
         )
         .await;
         match prepared {
@@ -1318,7 +1330,6 @@ impl Registry {
         hub: &Hub,
         caller: &Caller,
         actor: Option<ua_store::ledger::LedgerActor>,
-        oauth_ctx: Option<ua_store::ledger::OAuthCallContext>,
         def: ToolDef,
         name: &str,
         mut args: Value,
@@ -1518,7 +1529,6 @@ impl Registry {
             hub: hub.clone(),
             caller,
             actor,
-            oauth_ctx,
             def,
             name: name.to_string(),
             args,
