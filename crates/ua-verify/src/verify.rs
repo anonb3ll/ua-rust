@@ -22,6 +22,7 @@ use crate::anchor::{
     AnchorFailure, GitCommitAnchor, check_git_anchor_with_egress, parse_manifest_anchor,
     parse_ssh_ed25519_public_key, ssh_fingerprint,
 };
+use crate::attempt_trace::{AttemptTraceReport, evaluate_attempt_trace};
 use crate::canonical::{
     GENESIS, RowFields, empty_org_chain_hash, entry_hash, is_strict_rfc3339, normalize_ts_utc,
     org_chain_fold, parse_jsonl_strict, parse_strict, parse_strict_json, parse_strict_json_bytes,
@@ -469,6 +470,8 @@ pub struct Verdict {
     pub computations_detail: Option<ComputationsReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_trace: Option<PolicyTraceReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_trace: Option<AttemptTraceReport>,
     pub unhashed_legacy_prefix: u64,
     pub redacted_events: u64,
     #[serde(skip)]
@@ -525,6 +528,7 @@ impl Verdict {
             computations: extended.then(Claim::unchecked),
             computations_detail: None,
             policy_trace: None,
+            attempt_trace: None,
             unhashed_legacy_prefix: 0,
             redacted_events: 0,
             unhashed_legacy_prefix_detail: LegacyPrefixReport::default(),
@@ -1369,9 +1373,9 @@ impl Run<'_> {
                 }
             }
         }
-        // Evaluate offline `policy_trace` (emitted by default on `v5`, and on
-        // `v1`–`v4` when `--require-proven-match` is requested; `v1`–`v3` output
-        // is untouched otherwise).
+        // Evaluate offline `policy_trace` and `attempt_trace` (emitted by
+        // default on `v5`, and on `v1`–`v4` when `--require-proven-match` is
+        // requested; `v1`–`v3` output is untouched otherwise).
         if manifest.format == BUNDLE_FORMAT_V5 || self.require_proven_match {
             let mut pt = evaluate_policy_trace(&manifest, &events, &revisions, &artifacts);
             if pt.result == TraceResult::ProvenMatch && self.v.authorship.status != Status::Verified {
@@ -1379,25 +1383,54 @@ impl Run<'_> {
                 pt.reason = "bundle_authorship_unverified".to_string();
                 pt.independently_verified = false;
             }
-            let result = pt.result;
-            let reason = pt.reason.clone();
+            let pt_result = pt.result;
+            let pt_reason = pt.reason.clone();
             self.v.policy_trace = Some(pt);
-            if result == TraceResult::Mismatch {
-                let policy_trace_reason = reason.as_str();
+
+            let mut at = evaluate_attempt_trace(&manifest, &events, &artifacts);
+            if at.result == TraceResult::ProvenMatch && self.v.authorship.status != Status::Verified {
+                at.result = TraceResult::HubAssertion;
+                at.reason = "bundle_authorship_unverified".to_string();
+                at.independently_verified = false;
+            }
+            let at_result = at.result;
+            let at_reason = at.reason.clone();
+            self.v.attempt_trace = Some(at);
+
+            if pt_result == TraceResult::Mismatch {
+                let policy_trace_reason = pt_reason.as_str();
                 return Err(integrity(
                     policy_trace_reason,
-                    format!("policy_trace mismatch ({reason})"),
-                    Some(json!({ "policy_trace": reason })),
+                    format!("policy_trace mismatch ({pt_reason})"),
+                    Some(json!({ "policy_trace": pt_reason })),
                 ));
             }
-            if self.require_proven_match && result != TraceResult::ProvenMatch {
+            if at_result == TraceResult::Mismatch {
+                let attempt_trace_reason = at_reason.as_str();
+                return Err(integrity(
+                    attempt_trace_reason,
+                    format!("attempt_trace mismatch ({at_reason})"),
+                    Some(json!({ "attempt_trace": at_reason })),
+                ));
+            }
+            if self.require_proven_match
+                && (pt_result != TraceResult::ProvenMatch || at_result != TraceResult::ProvenMatch)
+            {
                 self.defer(cannot(
                     "proven_match_required",
                     format!(
-                        "--require-proven-match requires policy_trace=proven-match, got {} ({reason})",
-                        result.as_str()
+                        "--require-proven-match requires policy_trace=proven-match and \
+                         attempt_trace=proven-match, got policy_trace={} ({pt_reason}), \
+                         attempt_trace={} ({at_reason})",
+                        pt_result.as_str(),
+                        at_result.as_str()
                     ),
-                    Some(json!({ "policy_trace": result.as_str(), "reason": reason })),
+                    Some(json!({
+                        "policy_trace": pt_result.as_str(),
+                        "policy_reason": pt_reason,
+                        "attempt_trace": at_result.as_str(),
+                        "attempt_reason": at_reason,
+                    })),
                 ));
             }
         }

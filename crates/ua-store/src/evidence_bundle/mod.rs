@@ -91,9 +91,9 @@ pub use snapshot::{
     snapshot_checkpoint, snapshot_load,
 };
 pub use verify::{
-    AnchorReport, BundleVerdict, BundleVerifyTrust, ClaimReport, ClaimStatus, ComputationsReport,
-    HubCrossCheck, LegacyPrefixReport, MAX_BUNDLE_FILE_BYTES, MAX_BUNDLE_TOTAL_BYTES, PinnedHubHead,
-    PinnedOrgHead, PolicyTraceReport, RedactedEventsReport, StoreEgressPolicy, TraceResult,
+    AnchorReport, AttemptTraceReport, BundleVerdict, BundleVerifyTrust, ClaimReport, ClaimStatus,
+    ComputationsReport, HubCrossCheck, LegacyPrefixReport, MAX_BUNDLE_FILE_BYTES, MAX_BUNDLE_TOTAL_BYTES,
+    PinnedHubHead, PinnedOrgHead, PolicyTraceReport, RedactedEventsReport, StoreEgressPolicy, TraceResult,
     load_verified_hub_cross_check, verify_bundle_dir, verify_bundle_dir_with_limits,
     verify_bundle_dir_with_options,
 };
@@ -623,6 +623,7 @@ pub fn has_ownership_arm(channel: &str) -> bool {
         || channel == "agent.git.merged"
         || channel == "agent.github.pr_merged"
         || channel.starts_with("agent.github.policy_authorization.")
+        || channel == "agent.dispatch.transition"
         || channel == "agent.delegation.created"
         || channel == "agent.delegation.claimed"
         || neutral_originator_family(channel)
@@ -717,7 +718,9 @@ pub fn row_owner(
             owner_of_all(facts, E::Deliverable, payload.get("deliverable_id"))
         }
         c if c.starts_with("agent.task.") => owner_of_all(facts, E::Task, payload.get("task_id")),
-        "agent.git.merged" | "agent.github.pr_merged" => owner_of_all(facts, E::Task, payload.get("task_id")),
+        "agent.git.merged" | "agent.github.pr_merged" | "agent.dispatch.transition" => {
+            owner_of_all(facts, E::Task, payload.get("task_id"))
+        }
         // A delegation is always its task's organization's.
         "agent.delegation.created" | "agent.delegation.claimed" => {
             owner_of_all(facts, E::Task, payload.get("task_id"))
@@ -1570,6 +1573,14 @@ pub struct ArtifactIndexEntry {
     pub recorded_policy_authorization_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_approval_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_attempt: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_fence: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_binding_origin: Option<String>,
 }
 
 /// One entry in `computations/definitions.json` (`ua.evidence.bundle.v3`,
