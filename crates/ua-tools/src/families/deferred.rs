@@ -144,9 +144,10 @@ mod tests {
 
     #[test]
     fn each_pre_gate_refuses_with_its_own_row() {
+        let cfg = ua_core::Config::default();
         let caller = Caller::system();
         for (i, (d, f)) in DEFERRED.iter().zip(PRE_GATES).enumerate() {
-            let e = f(&caller, &Value::Null).unwrap_err();
+            let e = f(&cfg, &caller, &Value::Null).unwrap_err();
             assert_eq!(e.code(), "not_implemented", "row {i}");
             assert_eq!(e.reason_code(), Some(REASON_CODE), "row {i}");
             assert!(e.to_string().contains(&format!("{} is not built", d.tool)), "row {i}: {e}");
