@@ -44,6 +44,7 @@ fn agent(label: &str, org: &str) -> Caller {
         org_id: org.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -548,6 +549,7 @@ async fn c2_full_output_is_stripped_before_approval_binding() {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let pending = env.call_as(&human, "approval_pending", json!({})).await.unwrap();
     let row = pending["pending"]

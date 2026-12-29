@@ -981,7 +981,16 @@ async fn approval_request(
             // live pass, or pending) answers as it stands, whatever the caps
             // say. Read-only: nothing is consumed.
             let (kind, id) = approvals::requester_pair(tx, &c)?;
-            if let Some(state) = approvals::peek(tx, cfg, &c.org_id, (&c.label, kind, id.as_deref()), &t, &p)? {
+            let oauth_grant_digest = approvals::require_oauth_grant_digest(&c)?;
+            if let Some(state) = approvals::peek_for_grant(
+                tx,
+                cfg,
+                &c.org_id,
+                (&c.label, kind, id.as_deref()),
+                oauth_grant_digest.as_deref(),
+                &t,
+                &p,
+            )? {
                 return Ok(RequestOutcome::Recorded(state));
             }
             // Bound the human inbox: one requester cannot queue more than

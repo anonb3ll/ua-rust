@@ -42,6 +42,7 @@ fn human_default(label: &str) -> Caller {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -68,6 +69,7 @@ fn seed_agent(hub: &Hub, org_id: &str, label: &str, profile: Profile) -> Caller 
         org_id: org_id.into(),
         principal_kind: Some(PrincipalKind::Agent),
         principal_id: Some(agent_id),
+        oauth: None,
     }
 }
 

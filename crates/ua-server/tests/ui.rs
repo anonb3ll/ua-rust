@@ -56,6 +56,7 @@ fn builder() -> Caller {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -1537,6 +1538,7 @@ fn human() -> Caller {
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -2065,6 +2067,7 @@ async fn api_action_approval_pass_enforces_human_csrf_unknown_fields_and_revokes
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: Some(ua_core::PrincipalKind::Agent),
         principal_id: Some(agent_id),
+        oauth: None,
     };
     let op = Caller {
         label: "operator".into(),
@@ -2076,6 +2079,7 @@ async fn api_action_approval_pass_enforces_human_csrf_unknown_fields_and_revokes
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
 
     // 1. Park with verified session anchor and approve as `session`-scoped reusable pass.
@@ -2237,6 +2241,7 @@ async fn profile_definition_approval_page_renders_readable_diff_with_config_prof
         org_id: ua_core::DEFAULT_ORG.into(),
         principal_kind: Some(ua_core::PrincipalKind::User),
         principal_id: Some(op_uid),
+        oauth: None,
     };
 
     let err = call(
@@ -2343,6 +2348,7 @@ async fn non_default_org_task_detail_displays_resolved_dependency_creator_names(
         org_id: "org-b".into(),
         principal_kind: Some(ua_core::PrincipalKind::Agent),
         principal_id: Some(agent_id.clone()),
+        oauth: None,
     };
     let orgb_owner = Caller {
         label: "orgb-owner".into(),
@@ -2354,6 +2360,7 @@ async fn non_default_org_task_detail_displays_resolved_dependency_creator_names(
         org_id: "org-b".into(),
         principal_kind: Some(ua_core::PrincipalKind::User),
         principal_id: Some(owner_uid.clone()),
+        oauth: None,
     };
 
     let prereq = call(&hub.state, &orgb_agent, "task_add", json!({ "title": "OrgB prereq" })).await.unwrap()

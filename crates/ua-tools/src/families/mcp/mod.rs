@@ -1999,6 +1999,7 @@ mod tests {
             org_id: ua_core::DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
         let rev = Caller { label: "rev-1".into(), profile: Profile::Reviewer, ..lead.clone() };
         let dev = Caller { label: "dev-1".into(), profile: Profile::Developer, ..lead.clone() };

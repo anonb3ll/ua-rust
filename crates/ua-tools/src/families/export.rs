@@ -2404,6 +2404,7 @@ mod tests {
                 org_id: "org-a".into(),
                 principal_kind: None,
                 principal_id: None,
+                oauth: None,
             },
         );
         let hub_admin_reader = EventReader::new(
@@ -2418,6 +2419,7 @@ mod tests {
                 org_id: ua_core::DEFAULT_ORG.into(),
                 principal_kind: None,
                 principal_id: None,
+                oauth: None,
             },
         );
 

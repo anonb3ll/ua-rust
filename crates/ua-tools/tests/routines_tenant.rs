@@ -78,6 +78,7 @@ fn agent(label: &str, org: &str) -> Caller {
         org_id: org.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -691,6 +692,7 @@ async fn stopped_and_revoked_routine_owners_are_denied_workflow_execution() {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
 
     // 1. Paused owner (tick path) and retired owner (routine_fire path) -> workflow_status = 'denied'.
@@ -1014,6 +1016,7 @@ async fn member_owner_can_pause_and_fire_own_routine_without_running_workflow_as
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let other_member = Caller { label: "member-2".into(), ..member.clone() };
     let sys_impostor = Caller { kind: ActorKind::System, enforce_profile: false, ..member.clone() };

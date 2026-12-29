@@ -75,6 +75,7 @@ fn human_caller() -> Caller {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     }
 }
 
@@ -871,6 +872,7 @@ async fn dispatch_cancel_approval_failure_keeps_task_active_and_allows_retry() {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let hub_task_id = builtin_registry()
         .call(&hub, &b1_caller, "task_add", json!({ "title": "dispatch cancel test" }))
@@ -1047,6 +1049,7 @@ async fn in_process_cancel_with_policy_reservation_stops_handler_and_records_too
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let spawned = state
         .tasks
@@ -1241,6 +1244,7 @@ async fn cancel_racing_before_dispatch_backing_id_stored_cancels_backing_run() {
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
 
     let spawned = state
@@ -1523,6 +1527,7 @@ async fn finished_dispatch_polled_after_ttl_returns_completed_and_expired_in_pro
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let spawned = bridge
         .spawn_task(ua_server::mcp_tasks::TaskSpawnRequest {
@@ -1631,6 +1636,7 @@ async fn in_handler_approval_on_run_cmd_and_langgraph_settles_cleanly_and_retry_
         org_id: DEFAULT_ORG.into(),
         principal_kind: None,
         principal_id: None,
+        oauth: None,
     };
     let lg_task_id = builtin_registry()
         .call(&hub, &b1, "task_add", json!({ "title": "langgraph task" }))

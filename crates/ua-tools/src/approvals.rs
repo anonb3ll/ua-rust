@@ -495,6 +495,31 @@ pub fn stale_pass(
     presented: &Value,
     subject: &[&str],
 ) -> UaResult<Option<Stale>> {
+    stale_pass_for_grant(
+        c,
+        cfg,
+        org,
+        (requester, requester_kind, requester_id),
+        None,
+        tool,
+        presented,
+        subject,
+    )
+}
+
+/// Like [`stale_pass`], scoped to `oauth_grant_digest` (`Some(digest)` for an
+/// OAuth caller; `None` matches only non-OAuth rows with `NULL` digest).
+#[allow(clippy::too_many_arguments)]
+pub fn stale_pass_for_grant(
+    c: &rusqlite::Connection,
+    cfg: &Config,
+    org: &str,
+    (requester, requester_kind, requester_id): (&str, Option<&str>, Option<&str>),
+    oauth_grant_digest: Option<&str>,
+    tool: &str,
+    presented: &Value,
+    subject: &[&str],
+) -> UaResult<Option<Stale>> {
     if subject.is_empty() {
         return Ok(None);
     }
@@ -502,12 +527,14 @@ pub fn stale_pass(
         "SELECT id, payload, resolved_at FROM approvals WHERE org_id = ?4 AND tool = ?1 \
          AND ((requested_by_id IS NOT NULL AND requested_by_kind = COALESCE(?6, 'agent') AND requested_by_id = ?5) \
              OR (requested_by_id IS NULL AND requested_by_kind IS NULL AND legacy_requester_ambiguous = 0 AND requested_by_unbound_human = (?6 IS 'user' AND ?5 IS NULL) AND (?6 IS NOT 'user' OR ?5 IS NULL) AND requested_by = ?2)) \
+         AND requested_by_oauth_grant_digest IS ?7 \
          AND status = 'approved' ORDER BY id DESC LIMIT ?3",
     )?;
     let rows: Vec<(i64, String, Option<String>)> = stmt
-        .query_map(params![tool, requester, STALE_SCAN, org, requester_id, requester_kind], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
+        .query_map(
+            params![tool, requester, STALE_SCAN, org, requester_id, requester_kind, oauth_grant_digest],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?
         .collect::<Result<_, _>>()?;
     for (id, text, resolved_at) in rows {
         if pass_expired(cfg, resolved_at.as_deref()) {
@@ -542,6 +569,55 @@ pub(crate) fn pass_expired(cfg: &Config, resolved_at: Option<&str>) -> bool {
 
 fn jiff_now_s() -> i64 {
     ua_core::time::now_ms() / 1000
+}
+
+/// Resolve the caller's authoritative OAuth grant digest directly from
+/// [`Caller::oauth`] (`#3425` Slice 2).
+///
+/// Approval matching never relies on an ambient task-local: a genuinely
+/// non-OAuth caller (`caller.oauth.is_none()`) yields `Ok(None)` (`IS NULL`),
+/// while an OAuth caller yields `Ok(Some(digest))` or fails closed with
+/// `oauth_grant_missing` when its grant id or digest is missing, blank, or
+/// malformed.
+pub fn require_oauth_grant_digest(caller: &Caller) -> UaResult<Option<String>> {
+    caller.oauth_grant_digest().map(|opt| opt.map(str::to_owned)).map_err(|code| {
+        UaError::denied(
+            code,
+            "OAuth-authenticated request is missing a valid OAuth grant digest; refusing fail-closed",
+        )
+    })
+}
+
+/// Derive the authoritative [`ua_store::ledger::OAuthCallContext`] for ledger
+/// provenance stamping from [`Caller::oauth`] (`#3425` Slice 2).
+///
+/// Fails closed with `oauth_grant_missing` before policy/approval when an OAuth
+/// caller carries a missing, blank, or malformed grant id/digest. Returns
+/// `Ok(None)` for genuinely non-OAuth callers.
+pub fn oauth_context_for_caller(caller: &Caller) -> UaResult<Option<ua_store::ledger::OAuthCallContext>> {
+    let _digest = require_oauth_grant_digest(caller)?;
+    let Some(ref oa) = caller.oauth else {
+        return Ok(None);
+    };
+    let ctx = ua_store::ledger::OAuthCallContext::new(
+        &caller.org_id,
+        &caller.label,
+        &oa.grant_id,
+        &oa.client_id,
+    )
+    .ok_or_else(|| {
+        UaError::denied(
+            "oauth_grant_missing",
+            "OAuth-authenticated request is missing required OAuth grant attribution; refusing fail-closed",
+        )
+    })?;
+    if ctx.grant_digest != oa.grant_digest {
+        return Err(UaError::denied(
+            "oauth_grant_missing",
+            "OAuth-authenticated caller grant digest does not match its grant id; refusing fail-closed",
+        ));
+    }
+    Ok(Some(ctx))
 }
 
 /// Evaluate the gate for one call inside the caller's write transaction.
@@ -682,6 +758,7 @@ pub(crate) fn gate_via_with_policy_detail(
         ));
     }
     let (requester_kind, requester_id) = requester_pair(tx, caller)?;
+    let oauth_grant_digest = require_oauth_grant_digest(caller)?;
 
     // A recorded denial of this exact call wins.
     let denied: Option<(i64, Option<String>)> = tx
@@ -689,8 +766,9 @@ pub(crate) fn gate_via_with_policy_detail(
             "SELECT id, reason FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
              AND ((requested_by_id IS NOT NULL AND requested_by_kind = COALESCE(?6, 'agent') AND requested_by_id = ?5) \
              OR (requested_by_id IS NULL AND requested_by_kind IS NULL AND legacy_requester_ambiguous = 0 AND requested_by_unbound_human = (?6 IS 'user' AND ?5 IS NULL) AND (?6 IS NOT 'user' OR ?5 IS NULL) AND requested_by = ?3)) \
+             AND requested_by_oauth_grant_digest IS ?7 \
              AND status = 'denied' ORDER BY id DESC LIMIT 1",
-            params![tool, canon, caller.label, org, requester_id, requester_kind],
+            params![tool, canon, caller.label, org, requester_id, requester_kind, oauth_grant_digest],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -704,17 +782,20 @@ pub(crate) fn gate_via_with_policy_detail(
         return Ok((GateOutcome::Denied { approval_id, reason }, None));
     }
 
-    // Consume the oldest live pass whose policy binding matches the live policy.
+    // Consume the oldest live pass whose policy binding and OAuth grant digest
+    // match the caller.
     let passes: Vec<(i64, Option<String>, Option<String>)> = {
         let mut stmt = tx.prepare(
             "SELECT id, resolved_at, policy_digest FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
              AND ((requested_by_id IS NOT NULL AND requested_by_kind = COALESCE(?6, 'agent') AND requested_by_id = ?5) \
              OR (requested_by_id IS NULL AND requested_by_kind IS NULL AND legacy_requester_ambiguous = 0 AND requested_by_unbound_human = (?6 IS 'user' AND ?5 IS NULL) AND (?6 IS NOT 'user' OR ?5 IS NULL) AND requested_by = ?3)) \
+             AND requested_by_oauth_grant_digest IS ?7 \
              AND status = 'approved' ORDER BY id ASC",
         )?;
-        stmt.query_map(params![tool, canon, caller.label, org, requester_id, requester_kind], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
+        stmt.query_map(
+            params![tool, canon, caller.label, org, requester_id, requester_kind, oauth_grant_digest],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?
         .collect::<Result<_, _>>()?
     };
     // The newest pass found expired, or mismatched by policy digest, if no live
@@ -745,6 +826,9 @@ pub(crate) fn gate_via_with_policy_detail(
             params![id, now, org],
         )?;
         crate::policy_binding::stamp_approval_consumed(tx, org, id, &live_policy)?;
+        if let Some(dig) = oauth_grant_digest.as_deref() {
+            ua_store::approvals::stamp_approval_oauth_grant_consumed(tx, org, id, dig)?;
+        }
         let mut event = json!({ "approval_id": id, "tool": tool, "payload_sha256": sha });
         if let Some(v) = via {
             event["via"] = json!(v);
@@ -866,6 +950,7 @@ pub(crate) fn gate_via_with_policy_detail(
         tx,
         org,
         (&caller.label, requester_kind, requester_id.as_deref()),
+        oauth_grant_digest.as_deref(),
         tool,
         &canon,
     )?;
@@ -988,6 +1073,9 @@ fn park(
         params![tool, canon, caller.label, now, org, kind, id, unbound_human],
     )?;
     let approval_id = tx.last_insert_rowid();
+    if let Some(dig) = require_oauth_grant_digest(caller)? {
+        ua_store::approvals::stamp_approval_oauth_grant_request(tx, org, approval_id, &dig)?;
+    }
     if let Some(snap) = policy_snap {
         crate::policy_binding::stamp_approval_request(tx, org, approval_id, snap, policy_rule)?;
     }
@@ -1111,6 +1199,7 @@ fn matching_pending_rows(
     c: &rusqlite::Connection,
     org: &str,
     (requester, requester_kind, requester_id): (&str, Option<&str>, Option<&str>),
+    oauth_grant_digest: Option<&str>,
     tool: &str,
     canon: &str,
 ) -> UaResult<Vec<(i64, Option<String>)>> {
@@ -1118,12 +1207,14 @@ fn matching_pending_rows(
         "SELECT id, policy_digest FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
          AND ((requested_by_id IS NOT NULL AND requested_by_kind = COALESCE(?6, 'agent') AND requested_by_id = ?5) \
          OR (requested_by_id IS NULL AND requested_by_kind IS NULL AND legacy_requester_ambiguous = 0 AND requested_by_unbound_human = (?6 IS 'user' AND ?5 IS NULL) AND (?6 IS NOT 'user' OR ?5 IS NULL) AND requested_by = ?3)) \
+         AND requested_by_oauth_grant_digest IS ?7 \
          AND status = 'pending' ORDER BY id ASC",
     )?;
     let rows = stmt
-        .query_map(params![tool, canon, requester, org, requester_id, requester_kind], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?
+        .query_map(
+            params![tool, canon, requester, org, requester_id, requester_kind, oauth_grant_digest],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?
         .collect::<Result<_, _>>()?;
     Ok(rows)
 }
@@ -1140,14 +1231,31 @@ pub fn peek(
     tool: &str,
     args: &Value,
 ) -> UaResult<Option<RequestState>> {
+    peek_for_grant(c, cfg, org, (requester, requester_kind, requester_id), None, tool, args)
+}
+
+/// Like [`peek`], carrying the caller's authoritative OAuth grant digest
+/// (`Some(dig)` matches only rows bound to `dig`; `None` matches only
+/// non-OAuth rows with `requested_by_oauth_grant_digest IS NULL`).
+#[allow(clippy::too_many_arguments)]
+pub fn peek_for_grant(
+    c: &rusqlite::Connection,
+    cfg: &Config,
+    org: &str,
+    (requester, requester_kind, requester_id): (&str, Option<&str>, Option<&str>),
+    oauth_grant_digest: Option<&str>,
+    tool: &str,
+    args: &Value,
+) -> UaResult<Option<RequestState>> {
     let canon = canonical_payload(args);
     let denied: Option<(i64, Option<String>)> = c
         .query_row(
             "SELECT id, reason FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
              AND ((requested_by_id IS NOT NULL AND requested_by_kind = COALESCE(?6, 'agent') AND requested_by_id = ?5) \
              OR (requested_by_id IS NULL AND requested_by_kind IS NULL AND legacy_requester_ambiguous = 0 AND requested_by_unbound_human = (?6 IS 'user' AND ?5 IS NULL) AND (?6 IS NOT 'user' OR ?5 IS NULL) AND requested_by = ?3)) \
+             AND requested_by_oauth_grant_digest IS ?7 \
              AND status = 'denied' ORDER BY id DESC LIMIT 1",
-            params![tool, canon, requester, org, requester_id, requester_kind],
+            params![tool, canon, requester, org, requester_id, requester_kind, oauth_grant_digest],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -1159,12 +1267,14 @@ pub fn peek(
         "SELECT id, resolved_at, policy_digest FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
          AND ((requested_by_id IS NOT NULL AND requested_by_kind = COALESCE(?6, 'agent') AND requested_by_id = ?5) \
              OR (requested_by_id IS NULL AND requested_by_kind IS NULL AND legacy_requester_ambiguous = 0 AND requested_by_unbound_human = (?6 IS 'user' AND ?5 IS NULL) AND (?6 IS NOT 'user' OR ?5 IS NULL) AND requested_by = ?3)) \
+             AND requested_by_oauth_grant_digest IS ?7 \
              AND status = 'approved' ORDER BY id ASC",
     )?;
     let passes: Vec<(i64, Option<String>, Option<String>)> = stmt
-        .query_map(params![tool, canon, requester, org, requester_id, requester_kind], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
+        .query_map(
+            params![tool, canon, requester, org, requester_id, requester_kind, oauth_grant_digest],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?
         .collect::<Result<_, _>>()?;
     let mut live_one_shot = None;
     for (approval_id, at, req_digest) in passes {
@@ -1184,10 +1294,17 @@ pub fn peek(
     if let Some(approval_id) = live_one_shot {
         return Ok(Some(RequestState::Approved { approval_id }));
     }
-    let pending = matching_pending_rows(c, org, (requester, requester_kind, requester_id), tool, &canon)?
-        .into_iter()
-        .find(|(_, d)| d.as_deref().is_none_or(|dig| dig.eq_ignore_ascii_case(&live_digest)))
-        .map(|(id, _)| id);
+    let pending = matching_pending_rows(
+        c,
+        org,
+        (requester, requester_kind, requester_id),
+        oauth_grant_digest,
+        tool,
+        &canon,
+    )?
+    .into_iter()
+    .find(|(_, d)| d.as_deref().is_none_or(|dig| dig.eq_ignore_ascii_case(&live_digest)))
+    .map(|(id, _)| id);
     Ok(pending.map(|approval_id| RequestState::Pending { approval_id }))
 }
 
@@ -1224,7 +1341,16 @@ pub fn request_with_options(
 ) -> UaResult<RequestState> {
     require_org(tx, &caller.org_id)?;
     let (kind, id) = requester_pair(tx, caller)?;
-    if let Some(state) = peek(tx, cfg, &caller.org_id, (&caller.label, kind, id.as_deref()), tool, args)? {
+    let oauth_grant_digest = require_oauth_grant_digest(caller)?;
+    if let Some(state) = peek_for_grant(
+        tx,
+        cfg,
+        &caller.org_id,
+        (&caller.label, kind, id.as_deref()),
+        oauth_grant_digest.as_deref(),
+        tool,
+        args,
+    )? {
         return Ok(state);
     }
     let now = ua_core::time::now();
@@ -1234,9 +1360,14 @@ pub fn request_with_options(
     }
     crate::policy_binding::observe_in_tx(tx, &live_policy)?;
     let canon = canonical_payload(args);
-    for (row_id, row_digest) in
-        matching_pending_rows(tx, &caller.org_id, (&caller.label, kind, id.as_deref()), tool, &canon)?
-    {
+    for (row_id, row_digest) in matching_pending_rows(
+        tx,
+        &caller.org_id,
+        (&caller.label, kind, id.as_deref()),
+        oauth_grant_digest.as_deref(),
+        tool,
+        &canon,
+    )? {
         if row_digest.as_deref().is_some_and(|d| !d.eq_ignore_ascii_case(&live_policy.digest)) {
             ua_store::approvals::expire_pending_approval_by_id(tx, &caller.org_id, row_id, &now)?;
         }

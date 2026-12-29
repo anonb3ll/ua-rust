@@ -170,6 +170,7 @@ impl Identity {
             org_id: self.org.clone(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         }
     }
 }

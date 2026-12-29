@@ -2155,6 +2155,7 @@ async fn tenant_admin_sees_own_org_signin_and_failed_signin_telemetry_only() {
             org_id: org_id.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
         let hub_ref = &hub.state.hub;
         let reg_ref = &hub.state.registry;

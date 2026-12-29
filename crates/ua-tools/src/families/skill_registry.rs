@@ -4572,6 +4572,7 @@ mod tests {
                 org_id: org.into(),
                 principal_kind: None,
                 principal_id: None,
+                oauth: None,
             },
             resolved_profile: None,
         };
@@ -4792,6 +4793,7 @@ mod tests {
                 org_id: "org-b".into(),
                 principal_kind: None,
                 principal_id: None,
+                oauth: None,
             },
             resolved_profile: None,
         };
@@ -5142,6 +5144,7 @@ mod tests {
             org_id: ua_core::DEFAULT_ORG.into(),
             principal_kind: None,
             principal_id: None,
+            oauth: None,
         };
         let ctx = ToolCtx { hub, caller, resolved_profile: None };
         let err = stage(&ctx, "ops-bot", Some("demo-skill".into()), "skills/demo-skill").unwrap_err();

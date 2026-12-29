@@ -813,6 +813,7 @@ mod tests {
                 org_id: ua_core::DEFAULT_ORG.into(),
                 principal_kind: None,
                 principal_id: None,
+                oauth: None,
             },
             operator: true,
             vault_write_scope: ua_core::VaultWriteScope::default(),
