@@ -108,3 +108,27 @@ fn require_proven_match_refuses_handoff_flags() {
         "expected usage error refusing --require-proven-match with handoff flags, got: {stderr}"
     );
 }
+
+#[test]
+fn strict_policy_distinguishes_legacy_evidence_from_tampering() {
+    let valid = "v4/bundles/v4-valid-hub";
+    let trust = "trust/trust.json";
+    let normal = run(&[valid, "--trust-file", trust, "--json"]);
+    assert_eq!(normal.status.code(), Some(0), "{normal:?}");
+
+    // Usage errors also exit 2. Require a structured verdict from the actual
+    // binary so an unsupported or ignored flag cannot satisfy the drill.
+    let strict = |bundle: &str, code: i32, reason: &str| {
+        let out = run(&[bundle, "--trust-file", trust, "--require-proven-match", "--json"]);
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        let verdict: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(verdict["exit_code"], code);
+        assert_eq!(verdict["ok"], false);
+        assert_eq!(verdict["reason"], reason);
+        verdict
+    };
+    let legacy = strict(valid, 2, "proven_match_required");
+    assert_eq!(legacy["policy_trace"]["result"], "missing-legacy");
+    assert_eq!(legacy["policy_trace"]["independently_verified"], false);
+    strict("v4/bundles/v4-unsigned-tamper-beats-held-back", 1, "file_digest_mismatch");
+}
