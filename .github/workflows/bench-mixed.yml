@@ -16,23 +16,43 @@ on:
   workflow_dispatch:
     inputs:
       tiers:
-        description: "Task and note counts, comma separated (one job each)"
+        description: "Task and note counts, comma separated (one job each; per-org when orgs is set)"
         required: true
         default: "10000,100000"
       clients:
-        description: "Concurrent client counts, comma separated (run in turn on a copy of the seeded database)"
+        description: "Concurrent client counts, comma separated (used in unpaced mode)"
         required: true
         default: "1,8,32"
       duration:
-        description: "Measured seconds per client count"
+        description: "Measured seconds per phase (1-3600)"
         required: true
         default: "60"
       warmup:
-        description: "Unmeasured warm-up seconds per client count"
+        description: "Unmeasured warm-up seconds per phase (0-1800)"
         required: true
         default: "10"
       baseline_ref:
         description: "Optional baseline ref (branch, tag or SHA) to run first on the same runner"
+        required: false
+        default: ""
+      orgs:
+        description: "Optional organization counts, comma separated (e.g. 1,5,10,15,20,30; max 50)"
+        required: false
+        default: ""
+      rate_per_org:
+        description: "Optional paced offered load per steady org in calls/min (e.g. 120)"
+        required: false
+        default: ""
+      burst_orgs:
+        description: "Optional count of unpaced write-heavy burster orgs (must be < every orgs tier)"
+        required: false
+        default: ""
+      burst_clients:
+        description: "Optional unpaced clients per burster org (1-64; harness default 8)"
+        required: false
+        default: ""
+      seed:
+        description: "Optional PRNG seed (decimal or 0x-prefixed hex)"
         required: false
         default: ""
 
@@ -56,19 +76,70 @@ jobs:
           CLIENTS: ${{ inputs.clients }}
           DURATION: ${{ inputs.duration }}
           WARMUP: ${{ inputs.warmup }}
+          BASELINE_REF: ${{ inputs.baseline_ref }}
+          ORGS: ${{ inputs.orgs }}
+          RATE_PER_ORG: ${{ inputs.rate_per_org }}
+          BURST_ORGS: ${{ inputs.burst_orgs }}
+          BURST_CLIENTS: ${{ inputs.burst_clients }}
+          SEED: ${{ inputs.seed }}
         run: |
           set -euo pipefail
-          [[ $CLIENTS =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "::error::clients must be like 1,8,32"; exit 1; }
-          [[ $DURATION =~ ^[0-9]+$ ]] || { echo "::error::duration must be whole seconds"; exit 1; }
-          [[ $WARMUP =~ ^[0-9]+$ ]] || { echo "::error::warmup must be whole seconds"; exit 1; }
-          [[ ${TIERS// /} =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "::error::tiers must be like 10000,100000"; exit 1; }
-          echo "tiers=$(printf '%s' "${TIERS// /}" | jq -Rc 'split(",") | map(tonumber)')" >> "$GITHUB_OUTPUT"
+          CLIENTS_CLEAN=${CLIENTS// /}
+          TIERS_CLEAN=${TIERS// /}
+          ORGS_CLEAN=${ORGS// /}
+
+          [[ $CLIENTS_CLEAN =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] || { echo "::error::clients must be positive integers like 1,8,32"; exit 1; }
+          [[ $DURATION =~ ^[1-9][0-9]*$ ]] && (( DURATION <= 3600 )) || { echo "::error::duration must be 1..3600 whole seconds"; exit 1; }
+          [[ $WARMUP =~ ^(0|[1-9][0-9]*)$ ]] && (( WARMUP <= 1800 )) || { echo "::error::warmup must be 0..1800 whole seconds"; exit 1; }
+          [[ $TIERS_CLEAN =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] || { echo "::error::tiers must be positive integers like 10000,100000"; exit 1; }
+          IFS=',' read -r -a tier_arr <<< "$TIERS_CLEAN"
+          (( ${#tier_arr[@]} <= 6 )) || { echo "::error::tiers supports at most 6 matrix jobs"; exit 1; }
+
+          if [ -n "$BASELINE_REF" ]; then
+            [[ $BASELINE_REF =~ ^[A-Za-z0-9._/@^~-]+$ && $BASELINE_REF != -* ]] || { echo "::error::baseline_ref must be a single git ref without leading dash or whitespace"; exit 1; }
+          fi
+
+          if [ -n "$ORGS_CLEAN" ]; then
+            [[ $ORGS_CLEAN =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] || { echo "::error::orgs must be positive integers like 1,5,10"; exit 1; }
+            IFS=',' read -r -a org_arr <<< "$ORGS_CLEAN"
+            for o in "${org_arr[@]}"; do
+              (( o <= 50 )) || { echo "::error::each orgs tier must be <= 50 (got $o)"; exit 1; }
+            done
+          fi
+
+          if [ -n "$RATE_PER_ORG" ]; then
+            [[ $RATE_PER_ORG =~ ^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$ ]] || { echo "::error::rate_per_org must be a positive decimal (calls/min)"; exit 1; }
+          fi
+
+          if [ -n "$BURST_ORGS" ]; then
+            [[ $BURST_ORGS =~ ^(0|[1-9][0-9]*)$ ]] || { echo "::error::burst_orgs must be a non-negative integer"; exit 1; }
+            if (( BURST_ORGS > 0 )); then
+              if [ -n "$ORGS_CLEAN" ]; then
+                IFS=',' read -r -a org_arr <<< "$ORGS_CLEAN"
+              else
+                org_arr=(2)
+              fi
+              for o in "${org_arr[@]}"; do
+                (( BURST_ORGS < o )) || { echo "::error::burst_orgs ($BURST_ORGS) must be less than every orgs tier (got $o)"; exit 1; }
+              done
+            fi
+          fi
+
+          if [ -n "$BURST_CLIENTS" ]; then
+            [[ $BURST_CLIENTS =~ ^[1-9][0-9]*$ ]] && (( BURST_CLIENTS <= 64 )) || { echo "::error::burst_clients must be 1..64"; exit 1; }
+          fi
+
+          if [ -n "$SEED" ]; then
+            [[ $SEED =~ ^(0x[0-9a-fA-F]{1,16}|0|[1-9][0-9]{0,19})$ ]] || { echo "::error::seed must be a u64 decimal or lowercase 0x-prefixed hex value"; exit 1; }
+          fi
+
+          echo "tiers=$(printf '%s' "$TIERS_CLEAN" | jq -Rc 'split(",") | map(tonumber)')" >> "$GITHUB_OUTPUT"
 
   bench:
     needs: plan
     runs-on: ubuntu-latest
     # Two release builds, seeding (sequential registry calls) and one phase
-    # per client count, twice with a baseline.
+    # per tier/client count, twice with a baseline.
     timeout-minutes: 300
     strategy:
       fail-fast: false
@@ -79,6 +150,11 @@ jobs:
       CLIENTS: ${{ inputs.clients }}
       DURATION: ${{ inputs.duration }}
       WARMUP: ${{ inputs.warmup }}
+      ORGS: ${{ inputs.orgs }}
+      RATE_PER_ORG: ${{ inputs.rate_per_org }}
+      BURST_ORGS: ${{ inputs.burst_orgs }}
+      BURST_CLIENTS: ${{ inputs.burst_clients }}
+      SEED: ${{ inputs.seed }}
       CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -127,16 +203,58 @@ jobs:
       - name: Run the baseline
         if: inputs.baseline_ref != ''
         run: |
+          set -euo pipefail
           mkdir -p results
-          baseline/target/release/examples/bench_mixed --tasks "$TIER" --notes "$TIER" --clients "$CLIENTS" \
-            --duration "$DURATION" --warmup "$WARMUP" --label baseline \
+          CLIENTS_CLEAN=${CLIENTS// /}
+          ORGS_CLEAN=${ORGS// /}
+          ARGS=(--clients "$CLIENTS_CLEAN" --duration "$DURATION" --warmup "$WARMUP")
+          if [ -n "$ORGS_CLEAN" ]; then
+            ARGS+=(--orgs "$ORGS_CLEAN" --tasks-per-org "$TIER" --notes-per-org "$TIER")
+          else
+            ARGS+=(--tasks "$TIER" --notes "$TIER")
+          fi
+          if [ -n "$RATE_PER_ORG" ]; then
+            ARGS+=(--rate-per-org "$RATE_PER_ORG")
+          fi
+          if [ -n "$BURST_ORGS" ]; then
+            ARGS+=(--burst-orgs "$BURST_ORGS")
+          fi
+          if [ -n "$BURST_CLIENTS" ]; then
+            ARGS+=(--burst-clients "$BURST_CLIENTS")
+          fi
+          if [ -n "$SEED" ]; then
+            ARGS+=(--seed "$SEED")
+          fi
+          baseline/target/release/examples/bench_mixed "${ARGS[@]}" \
+            --label baseline \
             --revision "$(git -C baseline rev-parse HEAD)" \
             --out "results/baseline-$TIER.json" --summary-md "results/baseline-$TIER.md"
       - name: Run the candidate
         run: |
+          set -euo pipefail
           mkdir -p results
-          candidate/target/release/examples/bench_mixed --tasks "$TIER" --notes "$TIER" --clients "$CLIENTS" \
-            --duration "$DURATION" --warmup "$WARMUP" --label candidate \
+          CLIENTS_CLEAN=${CLIENTS// /}
+          ORGS_CLEAN=${ORGS// /}
+          ARGS=(--clients "$CLIENTS_CLEAN" --duration "$DURATION" --warmup "$WARMUP")
+          if [ -n "$ORGS_CLEAN" ]; then
+            ARGS+=(--orgs "$ORGS_CLEAN" --tasks-per-org "$TIER" --notes-per-org "$TIER")
+          else
+            ARGS+=(--tasks "$TIER" --notes "$TIER")
+          fi
+          if [ -n "$RATE_PER_ORG" ]; then
+            ARGS+=(--rate-per-org "$RATE_PER_ORG")
+          fi
+          if [ -n "$BURST_ORGS" ]; then
+            ARGS+=(--burst-orgs "$BURST_ORGS")
+          fi
+          if [ -n "$BURST_CLIENTS" ]; then
+            ARGS+=(--burst-clients "$BURST_CLIENTS")
+          fi
+          if [ -n "$SEED" ]; then
+            ARGS+=(--seed "$SEED")
+          fi
+          candidate/target/release/examples/bench_mixed "${ARGS[@]}" \
+            --label candidate \
             --revision "$(git -C candidate rev-parse HEAD)" \
             --out "results/candidate-$TIER.json" --summary-md "results/candidate-$TIER.md"
       - name: Summary
