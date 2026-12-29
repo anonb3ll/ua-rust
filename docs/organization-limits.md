@@ -86,7 +86,7 @@ the runner asked for. If the wait ends while it is still refused, the answer
 is `organization_limited` and not an empty claim, so a runner can tell "no
 work" from "not allowed to look".
 
-`crates/ua-server/tests/route_guard.rs` lists every route and MCP method with
+`crates/ua-server/tests/it/route_guard.rs` lists every route and MCP method with
 how it reaches the budget; a new one without its row fails the test.
 
 ### What a refused caller sees

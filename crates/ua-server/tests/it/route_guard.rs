@@ -7,7 +7,7 @@
 //! routes behind optional features too. Each method of a route is a row of
 //! its own.
 
-#[path = "../../ua-core/tests/support/mod.rs"]
+#[path = "../../../ua-core/tests/support/mod.rs"]
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
