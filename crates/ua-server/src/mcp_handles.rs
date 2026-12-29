@@ -737,4 +737,113 @@ mod tests {
             HandleVerifyError::InvalidOrExpired
         );
     }
+
+    #[tokio::test]
+    async fn persisted_v1_hub_bearer_context_handle_verifies_while_v1_oauth_handle_fails_closed() {
+        // Fixed pre-upgrade ua-mcp-owner-v1 digest for
+        // (org="default", verified=true, auth_class="hub_bearer", kind="agent", label="builder-1", grant=None).
+        const EXPECTED_V1_HUB_BEARER_KEY: &str =
+            "2c2c829b95ef846b782a2b20946c0ed4130afafa860daf70bbbd713f77c89359";
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_home(dir.path().to_path_buf());
+        cfg.clock = Clock::fixed("2026-12-27T10:00:00Z").unwrap();
+        cfg.mcp_session_idle_timeout_s = 1800;
+        cfg.mcp_session_resume_ttl_s = 86_400;
+
+        let hub = Hub::open(cfg.clone()).unwrap();
+        let now = "2026-12-27T10:00:00+00:00";
+        let idle = "2026-12-27T10:30:00+00:00";
+        let hard = "2026-12-28T10:00:00+00:00";
+        let key = hub.db().write(|tx| ua_store::mcp_handles::ensure_signing_key(tx, now)).unwrap();
+
+        // 1. Seed a pre-upgrade v1 hub_bearer context handle directly against the fixed v1 digest.
+        let bearer_owner =
+            CallerOwner::from_identity(&agent_identity(DEFAULT_ORG, "builder-1", Some("ag-1"))).unwrap();
+        assert_eq!(bearer_owner.owner_key, EXPECTED_V1_HUB_BEARER_KEY);
+        let bearer_id = [0x11u8; HANDLE_ID_BYTES];
+        let bearer_hash = hex::encode(Sha256::digest(bearer_id));
+        let bearer_mac = compute_mac(
+            &key,
+            &bearer_id,
+            EXPECTED_V1_HUB_BEARER_KEY,
+            bearer_owner.principal_digest.as_deref(),
+        );
+        let bearer_wire = format_wire(&bearer_id, &bearer_mac);
+
+        // 2. Seed a pre-upgrade v1 OAuth context handle (computed with ua-mcp-owner-v1 and no grant digest).
+        let oauth_id_struct = AuthIdentity {
+            label: "remote-agent".into(),
+            kind: ActorKind::Agent,
+            verified: true,
+            grant: None,
+            org_id: DEFAULT_ORG.into(),
+            principal: Some((PrincipalKind::Agent, "ag-remote".into())),
+            hub_bearer: false,
+            oauth_grant_id: Some("fam-1".into()),
+            oauth_client_id: Some("client-1".into()),
+            transport: crate::uds::Transport::Tcp,
+        };
+        let oauth_v2_owner = CallerOwner::from_identity(&oauth_id_struct).unwrap();
+        let mut h = Sha256::new();
+        h.update(b"ua-mcp-owner-v1\0");
+        let org_bytes = DEFAULT_ORG.as_bytes();
+        h.update((org_bytes.len() as u64).to_be_bytes());
+        h.update(org_bytes);
+        h.update([1u8]);
+        for bytes in [b"oauth".as_slice(), b"\"agent\"".as_slice(), b"remote-agent".as_slice()] {
+            h.update((bytes.len() as u64).to_be_bytes());
+            h.update(bytes);
+        }
+        h.update([0u8]);
+        let oauth_v1_key = hex::encode(h.finalize());
+        assert_ne!(oauth_v1_key, oauth_v2_owner.owner_key);
+        let oauth_raw_id = [0x22u8; HANDLE_ID_BYTES];
+        let oauth_hash = hex::encode(Sha256::digest(oauth_raw_id));
+        let oauth_mac =
+            compute_mac(&key, &oauth_raw_id, &oauth_v1_key, oauth_v2_owner.principal_digest.as_deref());
+        let oauth_wire = format_wire(&oauth_raw_id, &oauth_mac);
+
+        hub.db()
+            .write(|tx| {
+                ua_store::mcp_handles::insert_or_return_live(
+                    tx,
+                    &NewMcpContextHandle {
+                        handle_hash: &bearer_hash,
+                        org_id: DEFAULT_ORG,
+                        owner_key: EXPECTED_V1_HUB_BEARER_KEY,
+                        principal_digest: bearer_owner.principal_digest.as_deref(),
+                        now,
+                        idle_expires_at: idle,
+                        hard_expires_at: hard,
+                    },
+                    ua_store::mcp_handles::MAX_HUB_HANDLES,
+                )?;
+                ua_store::mcp_handles::insert_or_return_live(
+                    tx,
+                    &NewMcpContextHandle {
+                        handle_hash: &oauth_hash,
+                        org_id: DEFAULT_ORG,
+                        owner_key: &oauth_v1_key,
+                        principal_digest: oauth_v2_owner.principal_digest.as_deref(),
+                        now,
+                        idle_expires_at: idle,
+                        hard_expires_at: hard,
+                    },
+                    ua_store::mcp_handles::MAX_HUB_HANDLES,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let reg = McpHandleRegistry::new(hub.db().clone(), &cfg);
+        // Saved v1 hub_bearer handle still verifies cleanly after upgrade.
+        let verified = reg.verify(&bearer_wire, DEFAULT_ORG, &bearer_owner).await.unwrap();
+        assert_eq!(verified.handle_hash, bearer_hash);
+        // Saved v1 OAuth handle fails closed under ua-mcp-owner-v2.
+        assert_eq!(
+            reg.verify(&oauth_wire, DEFAULT_ORG, &oauth_v2_owner).await.unwrap_err(),
+            HandleVerifyError::InvalidOrExpired
+        );
+    }
 }

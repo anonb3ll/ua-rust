@@ -273,19 +273,21 @@ Rules the server enforces:
   `/login?next=...` and comes back. The human picks one of
   `oauth_identities`; the grant acts as that identity under its profile
   (`public` by default). Grants never act as a human.
-- **Per-grant MCP isolation (`CallerOwner` v2).** Every accepted OAuth access
-  token binds its request identity to its grant family (`oauth_grants.family_id`)
-  and `client_id` (blank grant or client identifiers fail closed with `401`).
-  MCP caller ownership (`ua-mcp-owner-v2`) hashes the non-secret grant digest
+- **Per-grant MCP isolation (`CallerOwner` v2 for OAuth).** Every accepted
+  OAuth access token binds its request identity to its grant family
+  (`oauth_grants.family_id`) and `client_id` (blank grant or client identifiers
+  fail closed with `401`). For OAuth callers, MCP caller ownership uses
+  `ua-mcp-owner-v2` and hashes the non-secret grant digest
   (`SHA-256("ua-oauth-grant-v1\0" || len(org_id) || org_id || len(family_id) || family_id)`)
   into the caller's `owner_key`, so two distinct OAuth grants bound to the
   same `oauth_identities` agent label cannot share or hijack each other's
   `Mcp-Session-Id` sessions, `2026-07-28` `X-UA-Context-Handle` handles,
   `io.modelcontextprotocol/tasks` entries, or `session`-scoped reusable
-  approval passes. Upgrading to `ua-mcp-owner-v2` fails closed on pre-upgrade
-  (`ua-mcp-owner-v1`) persisted MCP sessions, context handles, and task
-  bindings; affected clients reconnect with a fresh `initialize` handshake or
-  handle mint.
+  approval passes. Non-OAuth callers (`hub_bearer`, `session_credential`,
+  `anonymous`) keep the `ua-mcp-owner-v1` digest unchanged across upgrades;
+  only pre-upgrade (`ua-mcp-owner-v1`) persisted OAuth MCP sessions, context
+  handles, and task bindings fail closed and require a fresh `initialize`
+  handshake or handle mint.
 - **Codes** live 120 s and work once. A replayed code revokes everything the
   first exchange issued.
 - **Refresh tokens rotate** on every use. Presenting a rotated refresh token

@@ -67,18 +67,27 @@ tokio::task_local! {
 /// Non-secret cryptographic ownership binding for one authenticated MCP HTTP caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallerOwner {
-    /// 64-char hex SHA-256 digest of
-    /// `(org_id, verified, auth_class, kind, label, grant, oauth_grant_digest)`
-    /// under domain `ua-mcp-owner-v2`.
+    /// 64-char hex SHA-256 digest of caller ownership fields:
+    /// - non-OAuth callers (`hub_bearer`, `session_credential`, `anonymous`):
+    ///   `(org_id, verified, auth_class, kind, label, grant)` under domain
+    ///   `ua-mcp-owner-v1`,
+    /// - OAuth callers (`oauth`): the same fields plus `oauth_grant_digest`
+    ///   under domain `ua-mcp-owner-v2`.
     pub owner_key: String,
     /// Optional 64-char hex SHA-256 digest of `(principal_kind, principal_id)`.
     pub principal_digest: Option<String>,
 }
 
 impl CallerOwner {
-    /// Derive a deterministic, non-secret ownership digest from `id` under
-    /// domain `ua-mcp-owner-v2`.
+    /// Derive a deterministic, non-secret ownership digest from `id`.
     /// Never includes raw bearer tokens or secret material.
+    ///
+    /// Non-OAuth callers keep the exact `ua-mcp-owner-v1` byte layout so
+    /// existing hub-bearer and session-credential MCP sessions, context
+    /// handles, and tasks stay valid across upgrades. OAuth callers use
+    /// `ua-mcp-owner-v2` with their per-grant digest so distinct grants on the
+    /// same `oauth_identities` agent label stay isolated and pre-upgrade `v1`
+    /// OAuth bindings fail closed.
     ///
     /// Fails closed if an OAuth identity is missing a non-empty
     /// `oauth_grant_id`, or if a non-OAuth identity carries `oauth_grant_id`.
@@ -111,7 +120,11 @@ impl CallerOwner {
         };
 
         let mut h = Sha256::new();
-        h.update(b"ua-mcp-owner-v2\0");
+        if oauth_grant_digest.is_some() {
+            h.update(b"ua-mcp-owner-v2\0");
+        } else {
+            h.update(b"ua-mcp-owner-v1\0");
+        }
         hash_len_prefixed(&mut h, id.org_id.as_bytes());
         h.update([u8::from(id.verified)]);
         hash_len_prefixed(&mut h, auth_class.as_bytes());
@@ -127,14 +140,9 @@ impl CallerOwner {
                 h.update([0u8]);
             }
         }
-        match &oauth_grant_digest {
-            Some(digest) => {
-                h.update([1u8]);
-                hash_len_prefixed(&mut h, digest.as_bytes());
-            }
-            None => {
-                h.update([0u8]);
-            }
+        if let Some(digest) = &oauth_grant_digest {
+            h.update([1u8]);
+            hash_len_prefixed(&mut h, digest.as_bytes());
         }
         let owner_key = hex::encode(h.finalize());
 
@@ -897,6 +905,41 @@ mod tests {
         let reg = McpSessionRegistry::new(Some(Duration::from_secs(3600)), Some(path), clock, None);
         assert!(!reg.check_access("sid-legacy-v1", &v2_owner).await);
         assert!(reg.scope_caller(v2_owner, reg.load("sid-legacy-v1")).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn persisted_v1_hub_bearer_session_still_loads_against_fixed_v1_digest() {
+        // Fixed pre-upgrade ua-mcp-owner-v1 digest for
+        // (org="default", verified=true, auth_class="hub_bearer", kind="agent", label="builder-1", grant=None).
+        const EXPECTED_V1_HUB_BEARER_KEY: &str =
+            "2c2c829b95ef846b782a2b20946c0ed4130afafa860daf70bbbd713f77c89359";
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SESSIONS_FILE_NAME);
+        let clock = Clock::fixed("2026-12-18T12:00:00Z").unwrap();
+        let owner =
+            CallerOwner::from_identity(&agent_identity("default", "builder-1", Some("ag-1"))).unwrap();
+        assert_eq!(owner.owner_key, EXPECTED_V1_HUB_BEARER_KEY);
+
+        let now_ms = clock.now_ms();
+        let file = PersistedFile {
+            version: PERSIST_VERSION,
+            sessions: vec![PersistedSession {
+                session_id: "sid-v1-bearer".into(),
+                owner_key: EXPECTED_V1_HUB_BEARER_KEY.into(),
+                principal_digest: owner.principal_digest.clone(),
+                initialize_params: InitializeRequestParams::default(),
+                created_at_ms: now_ms,
+                last_used_at_ms: now_ms,
+                disk_last_used_at_ms: now_ms,
+            }],
+        };
+        let bytes = serde_json::to_vec(&file).unwrap();
+        write_persisted_bytes(&path, &bytes).unwrap();
+
+        let reg = McpSessionRegistry::new(Some(Duration::from_secs(3600)), Some(path), clock, None);
+        assert!(reg.check_access("sid-v1-bearer", &owner).await);
+        assert!(reg.scope_caller(owner, reg.load("sid-v1-bearer")).await.unwrap().is_some());
     }
 
     #[tokio::test]
