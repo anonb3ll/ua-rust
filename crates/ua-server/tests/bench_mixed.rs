@@ -549,6 +549,7 @@ fn achieved_calls_per_s_counts_only_in_window_completions_at_all_levels() {
         steal_pct: None,
         peak_kb: None,
         wal: None,
+        wal_restart: None,
         db: None,
         events_appended: None,
     });
