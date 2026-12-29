@@ -524,8 +524,10 @@ fn eval_merge(
     let mut soft_cap: Option<AttemptTraceReport> = None;
 
     // 1. Corroborate `agent.deliverable.revised` for `(org_id, task_id, head)`
-    //    recorded strictly before the merge.
-    let rev_idx = match rev {
+    //    recorded strictly before the merge. `bound_rev_idx` is recorded only
+    //    when that revision actually carries an attempt tuple; an unbound or
+    //    absent revision provides no ordering anchor and caps at `hub-assertion`.
+    let bound_rev_idx = match rev {
         Some(r) => {
             if r.malformed {
                 return AttemptTraceReport::new(
@@ -562,6 +564,7 @@ fn eval_merge(
                     if rt.binding_origin == "operator_cited" {
                         operator_cited = true;
                     }
+                    Some(r.idx)
                 }
                 None => {
                     // A merge claiming `carried_from_revision` contradicts an
@@ -580,9 +583,9 @@ fn eval_merge(
                         );
                     }
                     revision_uncorroborated = true;
+                    None
                 }
             }
-            Some(r.idx)
         }
         None => {
             // Cross-org splice check: if the cited `run_id` appears in another
@@ -651,10 +654,14 @@ fn eval_merge(
     };
 
     // 2. Corroborate `agent.dispatch.transition` in the SAME org.
-    //    Any qualifying transition must precede the bound revision (or merge
-    //    when no prior revision exists) so a later transition can never
-    //    retroactively prove provenance.
-    let bound_idx = rev_idx.unwrap_or(m.idx);
+    //    When a bound pre-merge revision exists, anchor ordering at that
+    //    revision (`bound_rev_idx`) so a later transition cannot retroactively
+    //    prove it and a higher fence before that revision is refused. When no
+    //    bound revision exists (unbound or absent revision, already capped at
+    //    `hub-assertion`), anchor at the merge position (`m.idx`) and skip the
+    //    prior-higher-fence check while still refusing `conflicting_pair`,
+    //    wrong task, and wrong organization everywhere.
+    let bound_idx = bound_rev_idx.unwrap_or(m.idx);
     let same_org_run: Vec<&DispatchTransition> =
         transitions.iter().filter(|tr| tr.org_id == m.org_id && tr.run_id == t.run_id).collect();
     if same_org_run.is_empty() {
@@ -700,9 +707,11 @@ fn eval_merge(
 
         // Positive contradictions (always `mismatch`, even in windowed or
         // redacted bundles):
-        // (a) A strictly higher fence for the same run already ran BEFORE the
-        //     revision (or merge), so the cited attempt was already fenced out.
-        let fenced_before_bound = same_task.iter().any(|tr| tr.fence > t.fence && tr.idx < bound_idx);
+        // (a) When a bound pre-merge revision exists, a strictly higher fence
+        //     for the same run that already ran BEFORE that revision proves
+        //     the cited attempt was fenced out prior to producing it.
+        let fenced_before_bound = bound_rev_idx
+            .is_some_and(|r_idx| same_task.iter().any(|tr| tr.fence > t.fence && tr.idx < r_idx));
         // (b) Visible transition pairs the same attempt with a different fence
         //     or the same fence with a different attempt.
         let conflicting_pair = same_task.iter().any(|tr| {

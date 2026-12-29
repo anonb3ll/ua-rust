@@ -1311,3 +1311,134 @@ fn review_findings_forge_uncorroborated_shared_commit_windowed_and_ordering() {
     assert!(!ltv.ok && ltv.exit_code == 1, "transition after revision must refuse: {ltv:?}");
     assert_eq!(ltv.attempt_trace.as_ref().map(|a| a.reason.as_str()), Some("attempt_fence_mismatch"));
 }
+
+/// Ordering against an unbound or absent revision:
+/// - (B1) Unbound revision at seq 2, then resume to (2,2) at seq 3, then live_run merge (2,2) at seq 4:
+///   must NOT fail `attempt_fence_mismatch`; caps at `hub-assertion` (`uncorroborated_revision_attempt`).
+/// - (B2) No revision, dispatch (1,1) -> authz (1,1, live_run) -> resume (2,2) -> merge (1,1, live_run):
+///   must NOT fail `attempt_fence_mismatch`; caps at `hub-assertion` (`uncorroborated_revision_attempt`).
+#[test]
+fn unbound_or_absent_revision_ordering_does_not_misreport_fence_mismatch() {
+    let sk = SigningKey::from_bytes(&[0x36; 32]);
+    let key_id = "k-s2-ord-b";
+    let trust = fixture_trust(key_id, &sk);
+    let head = "1".repeat(40);
+    let commit = "2".repeat(40);
+    let payload_sha = "3".repeat(64);
+    let (_, doc_sha) = sample_policy_doc();
+
+    let chain = |specs: Vec<(&str, Value, &str)>| -> Vec<Event> {
+        let mut out = Vec::new();
+        let mut prev = ua_verify::canonical::GENESIS.to_string();
+        for (i, (ch, p, orig)) in specs.into_iter().enumerate() {
+            let e = make_event((i + 1) as i64, ch, p, orig, &prev);
+            prev = e.entry_hash.clone().unwrap();
+            out.push(e);
+        }
+        out
+    };
+
+    // B1: unbound revision -> resume to (2,2) -> merge citing live_run (2,2).
+    let b1_evs = chain(vec![
+        (
+            "agent.dispatch.transition",
+            json!({"run_id":"run-b1","task_id":10,"attempt":1,"fence":1,"state":"launched","run_state":"launched"}),
+            "builder-1",
+        ),
+        (
+            "agent.deliverable.revised",
+            json!({"deliverable_id":10,"task_id":10,"rev_no":1,"revision_id":10,"identity":head}),
+            "builder-1",
+        ),
+        (
+            "agent.dispatch.transition",
+            json!({"run_id":"run-b1","task_id":10,"attempt":2,"fence":2,"state":"launched","run_state":"launched"}),
+            "builder-1",
+        ),
+        (
+            "agent.git.merged",
+            json!({"task_id":10,"branch":"feat/b1","head":head,"target":"main","commit_hash":commit,"run_id":"run-b1","attempt":2,"fence":2,"binding_origin":"live_run"}),
+            "builder-1",
+        ),
+    ]);
+    let b1_dir = tempfile::tempdir().unwrap();
+    write_signed_v5_bundle(b1_dir.path(), &sk, key_id, Class::Hub, None, &b1_evs, &[], &[]);
+    let b1 = verify_bundle(b1_dir.path(), &trust);
+    assert!(b1.ok && b1.exit_code == 0, "B1 must not mismatch: {b1:?}");
+    let b1_at = b1.attempt_trace.expect("attempt_trace");
+    assert_eq!(b1_at.result, TraceResult::HubAssertion);
+    assert_eq!(b1_at.reason, "uncorroborated_revision_attempt");
+
+    // B2: no revision -> dispatch (1,1) -> authz (1,1, live_run) -> resume (2,2) -> merge (1,1, live_run).
+    let b2_evs = chain(vec![
+        (
+            "agent.dispatch.transition",
+            json!({"run_id":"run-b2","task_id":11,"attempt":1,"fence":1,"state":"launched","run_state":"launched"}),
+            "builder-1",
+        ),
+        (
+            "agent.github.policy_authorization.recorded",
+            json!({"authorization_id":30,"repo":"acme/widget","head_sha":head,"task_id":11,"policy_ref":"rel","expires_at":"2026-12-29T00:00:00Z","allow_in_flight":false,"payload_sha256":payload_sha,"policy_revision":1,"policy_document_sha256":doc_sha,"policy_binding_mode":"unregistered_drift","run_id":"run-b2","attempt":1,"fence":1,"binding_origin":"live_run"}),
+            "operator",
+        ),
+        (
+            "agent.dispatch.transition",
+            json!({"run_id":"run-b2","task_id":11,"attempt":2,"fence":2,"state":"launched","run_state":"launched"}),
+            "builder-1",
+        ),
+        (
+            "agent.github.policy_authorization.consumed",
+            json!({"authorization_id":30,"task_id":11,"head_sha":head,"tool":"git_merge_task","payload_sha256":payload_sha,"policy_revision":1,"policy_document_sha256":doc_sha,"policy_binding_mode":"unregistered_drift","run_id":"run-b2","attempt":1,"fence":1,"binding_origin":"live_run"}),
+            "builder-1",
+        ),
+        (
+            "agent.git.merged",
+            json!({"task_id":11,"branch":"feat/b2","head":head,"target":"main","commit_hash":commit,"policy_authorization_id":30,"policy_revision":1,"policy_document_sha256":doc_sha,"policy_binding_mode":"unregistered_drift","run_id":"run-b2","attempt":1,"fence":1,"binding_origin":"live_run"}),
+            "builder-1",
+        ),
+    ]);
+    let b2_dir = tempfile::tempdir().unwrap();
+    write_signed_v5_bundle(b2_dir.path(), &sk, key_id, Class::Hub, None, &b2_evs, &[], &[]);
+    let b2 = verify_bundle(b2_dir.path(), &trust);
+    assert!(b2.ok && b2.exit_code == 0, "B2 must not mismatch: {b2:?}");
+    let b2_at = b2.attempt_trace.expect("attempt_trace");
+    assert_eq!(b2_at.result, TraceResult::HubAssertion);
+    assert_eq!(b2_at.reason, "uncorroborated_revision_attempt");
+
+    // B3: no revision -> dispatch (1,1) -> authz consumed at fence 1 -> resume (2,2) while git runs
+    // -> merge logged at (1,1, live_run): must NOT fail `attempt_fence_mismatch`; caps at `hub-assertion`.
+    let b3_evs = chain(vec![
+        (
+            "agent.dispatch.transition",
+            json!({"run_id":"run-b3","task_id":12,"attempt":1,"fence":1,"state":"launched","run_state":"launched"}),
+            "builder-1",
+        ),
+        (
+            "agent.github.policy_authorization.recorded",
+            json!({"authorization_id":31,"repo":"acme/widget","head_sha":head,"task_id":12,"policy_ref":"rel","expires_at":"2026-12-29T00:00:00Z","allow_in_flight":false,"payload_sha256":payload_sha,"policy_revision":1,"policy_document_sha256":doc_sha,"policy_binding_mode":"unregistered_drift","run_id":"run-b3","attempt":1,"fence":1,"binding_origin":"live_run"}),
+            "operator",
+        ),
+        (
+            "agent.github.policy_authorization.consumed",
+            json!({"authorization_id":31,"task_id":12,"head_sha":head,"tool":"git_merge_task","payload_sha256":payload_sha,"policy_revision":1,"policy_document_sha256":doc_sha,"policy_binding_mode":"unregistered_drift","run_id":"run-b3","attempt":1,"fence":1,"binding_origin":"live_run"}),
+            "builder-1",
+        ),
+        (
+            "agent.dispatch.transition",
+            json!({"run_id":"run-b3","task_id":12,"attempt":2,"fence":2,"state":"launched","run_state":"launched"}),
+            "builder-1",
+        ),
+        (
+            "agent.git.merged",
+            json!({"task_id":12,"branch":"feat/b3","head":head,"target":"main","commit_hash":commit,"policy_authorization_id":31,"policy_revision":1,"policy_document_sha256":doc_sha,"policy_binding_mode":"unregistered_drift","run_id":"run-b3","attempt":1,"fence":1,"binding_origin":"live_run"}),
+            "builder-1",
+        ),
+    ]);
+    let b3_dir = tempfile::tempdir().unwrap();
+    write_signed_v5_bundle(b3_dir.path(), &sk, key_id, Class::Hub, None, &b3_evs, &[], &[]);
+    let b3 = verify_bundle(b3_dir.path(), &trust);
+    assert!(b3.ok && b3.exit_code == 0, "B3 spend->resume->merge must not mismatch: {b3:?}");
+    let b3_at = b3.attempt_trace.expect("attempt_trace");
+    assert_eq!(b3_at.result, TraceResult::HubAssertion);
+    assert_eq!(b3_at.reason, "uncorroborated_revision_attempt");
+}

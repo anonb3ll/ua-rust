@@ -462,7 +462,7 @@ async fn one_time_approval(
                 None => None,
             };
             let reconciled_attempt =
-                crate::attempt_binding::reconcile_bindings(caller_att, &[handoff_att, rev_att])?;
+                crate::attempt_binding::reconcile_bindings(caller_att, None, &[handoff_att, rev_att])?;
             continuity::require_review_at_head(tx, &caller.org_id, task_id, &head)?;
             let (outcome, policy_changed) = approvals::gate_via_with_policy_detail(
                 tx,
@@ -742,7 +742,7 @@ async fn git_merge_task(ctx: ToolCtx, a: MergeArgs) -> UaResult<Value> {
                 };
                 let auth_att = ua_store::attempt_binding::policy_authorization_attempt(tx, &org3, auth_id)?;
                 let reconciled =
-                    crate::attempt_binding::reconcile_bindings(caller_att, &[auth_att, handoff_att, rev_att])?;
+                    crate::attempt_binding::reconcile_bindings(caller_att, auth_att, &[handoff_att, rev_att])?;
                 continuity::require_review_at_head(tx, &org3, id, &h)?;
                 if dry {
                     Ok(None)

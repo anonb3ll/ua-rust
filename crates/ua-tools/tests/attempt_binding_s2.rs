@@ -867,3 +867,126 @@ async fn atomic_spend_records_live_fence_without_revision_and_unbound_revision_e
     .unwrap();
     assert!(!strict.ok && strict.exit_code == 2);
 }
+
+/// Review finding A: `policy_authorization_record(run_id=<live>)` on a task with
+/// no deliverable revision (or an unbound revision) followed by `git_merge_task`
+/// without `run_id` MUST preserve `live_run` (never falsely stamp
+/// `carried_from_revision`), so the exported `v5` bundle verifies cleanly as
+/// `hub-assertion` (`uncorroborated_revision_attempt`), NOT `mismatch`.
+#[tokio::test]
+async fn authz_only_live_run_preserves_live_origin_on_merge_without_revision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let policy_v1 = "version: 1\nenabled: true\nrules:\n  - name: allow_all\n    type: tool\n    tool: \"*\"\n    action: allow\n";
+    let (hub, reg, _) = setup_hub(tmp.path(), policy_v1);
+    let op = operator_caller();
+    let dev = agent_caller("builder-1");
+    let lead = agent_caller("lead-1");
+
+    reg.call(&hub, &op, "config_revision_manage", json!({ "action": "capture", "kind": "policy" }))
+        .await
+        .unwrap();
+    reg.call(
+        &hub,
+        &op,
+        "coordination_manage",
+        json!({ "action": "project_repo_bind", "params": { "project": "default", "repo": "acme/widget" } }),
+    )
+    .await
+    .unwrap();
+
+    let task_id =
+        reg.call(&hub, &op, "task_add", json!({ "title": "authz-only live run" })).await.unwrap()["id"]
+            .as_i64()
+            .unwrap();
+    let d1 = gated_call(
+        &reg,
+        &hub,
+        &dev,
+        &op,
+        "dispatch_task",
+        json!({ "task_id": task_id, "agent": "builder-1" }),
+    )
+    .await;
+    let run_id = d1["run_id"].as_str().unwrap().to_string();
+
+    let wt_rel = format!(".worktrees/task-{task_id}");
+    let branch = format!("task-{task_id}");
+    reg.call(&hub, &dev, "git_worktree_add", json!({ "path": wt_rel, "branch": branch })).await.unwrap();
+    let wt = tmp.path().join("repo").join(&wt_rel);
+    std::fs::write(wt.join("a.txt"), "authz\n").unwrap();
+    git(&wt, &["add", "a.txt"]);
+    git(&wt, &["commit", "-m", "feat: a"]);
+    let head = git(&wt, &["rev-parse", "HEAD"]);
+    hub.db()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE tasks SET branch = ?1, worktree_path = ?2 WHERE id = ?3",
+                (&branch, &wt_rel, task_id),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // No deliverable revision recorded. Operator authorizes citing the live run.
+    let authz = reg
+        .call(
+            &hub,
+            &op,
+            "policy_authorization_record",
+            json!({
+                "repo": "acme/widget",
+                "head_sha": head,
+                "task_id": task_id,
+                "policy_ref": "rel",
+                "run_id": run_id,
+            }),
+        )
+        .await
+        .unwrap();
+    let authz_id = authz["authorization"]["id"].as_i64().unwrap();
+    assert_eq!(authz["authorization"]["binding_origin"], "live_run");
+
+    // Mark task done and merge WITHOUT passing `run_id` on git_merge_task.
+    reg.call(&hub, &op, "task_update", json!({ "id": task_id, "status": "done" })).await.unwrap();
+    let merged = reg
+        .call(
+            &hub,
+            &lead,
+            "git_merge_task",
+            json!({ "task_id": task_id, "policy_authorization_id": authz_id }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(merged["success"], true);
+
+    let sk = SigningKey::from_bytes(&[0x44; 32]);
+    let key_id = "k-s2-authz-only";
+    let trust = trust_for(key_id, &sk);
+    let cp_id = write_signed_hub_checkpoint(&hub, &sk, key_id, "cp-s2-authz-only");
+    let dir = tempfile::tempdir().unwrap();
+    hub.db()
+        .read(|c| {
+            export_bundle(
+                c,
+                dir.path(),
+                &ExportBundleOptions {
+                    checkpoint_id: cp_id,
+                    exported_at: ua_core::time::now(),
+                    host: "test-hub".into(),
+                    tool_version: "0.1.1".into(),
+                    format: BundleExportFormat::V5,
+                    ..ExportBundleOptions::default()
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    sign_bundle_offline(dir.path(), &sk, key_id);
+
+    let v = verify_bundle_dir(dir.path(), &trust).unwrap();
+    assert!(v.ok && v.exit_code == 0, "authz-only live_run merge must not mismatch: {v:?}");
+    let at = v.attempt_trace.expect("attempt_trace");
+    assert_eq!(at.result, TraceResult::HubAssertion);
+    assert_eq!(at.reason, "uncorroborated_revision_attempt");
+    assert_eq!(at.binding_origin.as_deref(), Some("live_run"));
+}

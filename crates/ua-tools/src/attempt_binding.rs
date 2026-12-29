@@ -137,25 +137,35 @@ fn carried(mut b: AttemptBinding) -> AttemptBinding {
     b
 }
 
-/// Reconcile an explicit caller-resolved attempt binding with one or more
-/// carried bindings (from deliverable revision, handoff binding, or policy
-/// authorization). Every present source must agree identically on
-/// `(run_id, attempt, fence)`, else fails closed with `run_attempt_mismatch`.
+/// Reconcile an explicit caller-resolved attempt binding with an optional
+/// authorization binding (`auth_source`) and zero or more frozen revision /
+/// handoff bindings (`revision_sources`). Every present source must agree
+/// identically on `(run_id, attempt, fence)`, else fails closed with
+/// `run_attempt_mismatch`.
 ///
 /// Origin precedence:
 /// - If any participating source is `OperatorCited`, the merged origin stays
 ///   `OperatorCited` (never promoted to `CarriedFromRevision` or `LiveRun`).
 /// - Else if the caller presented a `RunCredential` or `LiveRun`, preserve it.
-/// - Else `CarriedFromRevision`.
+/// - Else if a frozen deliverable revision or handoff binding is among
+///   `revision_sources`, stamp `CarriedFromRevision`.
+/// - Else (`auth_source` is the only source, e.g. `policy_authorization_record`
+///   cited a live run with no bound revision), preserve `auth_source`'s own
+///   origin rather than falsely stamping `CarriedFromRevision`.
 pub(crate) fn reconcile_bindings(
     caller_resolved: Option<AttemptBinding>,
-    carried_sources: &[Option<AttemptBinding>],
+    auth_source: Option<AttemptBinding>,
+    revision_sources: &[Option<AttemptBinding>],
 ) -> UaResult<Option<AttemptBinding>> {
     let mut all: Vec<AttemptBinding> = Vec::new();
     if let Some(c) = caller_resolved.clone() {
         all.push(c);
     }
-    for s in carried_sources.iter().flatten() {
+    if let Some(a) = auth_source.clone() {
+        all.push(a);
+    }
+    let has_revision_source = revision_sources.iter().any(Option::is_some);
+    for s in revision_sources.iter().flatten() {
         all.push(s.clone());
     }
     let Some(first) = all.first().cloned() else {
@@ -177,6 +187,10 @@ pub(crate) fn reconcile_bindings(
         BindingOrigin::OperatorCited
     } else if let Some(c) = caller_resolved {
         c.binding_origin
+    } else if has_revision_source {
+        carried(first.clone()).binding_origin
+    } else if let Some(a) = auth_source {
+        a.binding_origin
     } else {
         carried(first.clone()).binding_origin
     };

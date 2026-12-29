@@ -1056,13 +1056,19 @@ optional RFC 6962 Merkle checkpoints in `ledger/merkle.json`) with:
   - `proven-match` (`independently_verified: true`): `v5` `hub` or `org` bundle
     with verified authorship where clear `agent.git.merged` carries a
     non-`operator_cited` `(run_id, attempt, fence, binding_origin)` tuple,
-    corroborated in the same organization by an earlier
-    `agent.deliverable.revised` (strictly preceding the merge) for the same
-    `(task_id, head_sha)` and tuple, by an `agent.dispatch.transition` row
-    strictly preceding that revision proving `(run_id, attempt, fence)` existed
-    for `task_id` without a higher fence already superseding it, and by any
-    referenced `agent.github.policy_authorization.{recorded,consumed}` rows
-    agreeing on `(run_id, attempt, fence)` with non-`operator_cited` origin.
+    corroborated in the same organization by an earlier bound
+    `agent.deliverable.revised` (strictly preceding the merge and carrying the
+    matching tuple) for the same `(task_id, head_sha)`, by an
+    `agent.dispatch.transition` row strictly preceding that bound revision
+    proving `(run_id, attempt, fence)` existed for `task_id` without a higher
+    fence already superseding it before that revision, and by any referenced
+    `agent.github.policy_authorization.{recorded,consumed}` rows agreeing on
+    `(run_id, attempt, fence)` with non-`operator_cited` origin. When no bound
+    pre-merge revision exists (unbound or absent revision), transition
+    existence is checked before the merge (without applying the
+    prior-higher-fence check against the merge) and the trace caps at
+    `hub-assertion` while still refusing conflicting attempt/fence pairs,
+    wrong task, and cross-org splices.
   - `hub-assertion` (`independently_verified: false`): records agree, but
     independent proof is unavailable because (a) any corroborating event used
     `binding_origin = "operator_cited"` (`operator_cited_attempt`, never

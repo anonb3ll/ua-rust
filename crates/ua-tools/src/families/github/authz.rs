@@ -292,7 +292,8 @@ async fn record(ctx: ToolCtx, a: RecordArgs) -> UaResult<Value> {
                 id,
                 explicit_run_id.as_deref(),
             )?;
-            let bound_attempt = crate::attempt_binding::reconcile_bindings(caller_attempt, &[rev_attempt])?;
+            let bound_attempt =
+                crate::attempt_binding::reconcile_bindings(caller_attempt, None, &[rev_attempt])?;
             tx.execute(
                 "INSERT INTO policy_authorizations (org_id, repo, pr, head_sha, task_id, policy_ref, authorized_by, \
                  task_claimant, status, created_at, expires_at, allow_in_flight, \
