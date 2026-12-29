@@ -978,7 +978,7 @@ async fn approval_request(
             // live pass, or pending) answers as it stands, whatever the caps
             // say. Read-only: nothing is consumed.
             let (kind, id) = approvals::requester_pair(tx, &c)?;
-            let oauth_grant_digest = tx.oauth_grant_digest_for(&c.org_id, &c.label).map(str::to_owned);
+            let oauth_grant_digest = approvals::require_oauth_grant_digest(tx, &c)?;
             if let Some(state) = approvals::peek_with_oauth_grant(
                 tx,
                 cfg,

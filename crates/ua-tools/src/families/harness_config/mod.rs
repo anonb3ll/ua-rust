@@ -1225,6 +1225,13 @@ async fn node_config(ctx: ToolCtx, a: NodeConfigArgs) -> UaResult<Value> {
     let oauth_grant_digest = ua_store::ledger::current_oauth_context()
         .filter(|ctx| ctx.matches_caller(&org, &agent))
         .map(|ctx| ctx.grant_digest);
+    if caller.transport.is_oauth() && oauth_grant_digest.is_none() {
+        return Err(UaError::denied(
+            "oauth_grant_context_missing",
+            "OAuth-authenticated request reached harness_config without an authoritative \
+             OAuth grant context; refusing fail-closed",
+        ));
+    }
     let db = ctx.hub.db();
     match action {
         "get" => {

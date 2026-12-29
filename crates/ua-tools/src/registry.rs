@@ -1308,6 +1308,21 @@ impl Registry {
         mut args: Value,
         span: tracing::Span,
     ) -> UaResult<DeferredCall> {
+        // Fail closed if an OAuth-authenticated caller reached the registry
+        // without its authoritative `OAuthCallContext` task-local (`#3425` Slice 2),
+        // so a missed spawn propagation is an explicit refusal rather than an
+        // unattributed call or silent fallback to non-OAuth `IS NULL` matching.
+        if caller.transport.is_oauth()
+            && ua_store::ledger::current_oauth_context()
+                .filter(|ctx| ctx.matches_caller(&caller.org_id, &caller.label))
+                .is_none()
+        {
+            return Err(UaError::denied(
+                "oauth_grant_context_missing",
+                "OAuth-authenticated request reached the tool gateway without an authoritative \
+                 OAuth grant context; refusing fail-closed",
+            ));
+        }
         // Strip the presentation flag before `admit` so route resolution and
         // approval payloads never carry it (a retry with `full_output` toggled
         // matches the same one-time approval). Defer an invalid-type error

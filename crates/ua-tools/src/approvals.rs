@@ -571,6 +571,26 @@ fn jiff_now_s() -> i64 {
     ua_core::time::now_ms() / 1000
 }
 
+/// Resolve the caller's authoritative OAuth grant digest inside a write
+/// transaction (`#3425` Slice 2).
+///
+/// Fails closed (`oauth_grant_context_missing`) whenever `caller` was
+/// authenticated via OAuth (`caller.transport.is_oauth()`) but `tx` carries no
+/// matching `OAuthCallContext` — ensuring a missed task-local propagation
+/// across a spawn is an explicit refusal rather than a silent fallback to
+/// non-OAuth `IS NULL` approval matching.
+pub fn require_oauth_grant_digest(tx: &WriteTx<'_>, caller: &Caller) -> UaResult<Option<String>> {
+    let digest = tx.oauth_grant_digest_for(&caller.org_id, &caller.label).map(str::to_owned);
+    if caller.transport.is_oauth() && digest.is_none() {
+        return Err(UaError::denied(
+            "oauth_grant_context_missing",
+            "OAuth-authenticated request reached the approval gate without an authoritative \
+             OAuth grant context; refusing fail-closed",
+        ));
+    }
+    Ok(digest)
+}
+
 /// Evaluate the gate for one call inside the caller's write transaction.
 /// Only approvals of the caller's organization are matched, and a new
 /// request is parked in it.
@@ -709,7 +729,7 @@ pub(crate) fn gate_via_with_policy_detail(
         ));
     }
     let (requester_kind, requester_id) = requester_pair(tx, caller)?;
-    let oauth_grant_digest = tx.oauth_grant_digest_for(org, &caller.label).map(str::to_owned);
+    let oauth_grant_digest = require_oauth_grant_digest(tx, caller)?;
 
     // A recorded denial of this exact call wins.
     let denied: Option<(i64, Option<String>)> = tx
@@ -1024,7 +1044,7 @@ fn park(
         params![tool, canon, caller.label, now, org, kind, id, unbound_human],
     )?;
     let approval_id = tx.last_insert_rowid();
-    if let Some(dig) = tx.oauth_grant_digest_for(org, &caller.label).map(str::to_owned) {
+    if let Some(dig) = require_oauth_grant_digest(tx, caller)? {
         ua_store::approvals::stamp_approval_oauth_grant_request(tx, org, approval_id, &dig)?;
     }
     if let Some(snap) = policy_snap {
@@ -1292,7 +1312,7 @@ pub fn request_with_options(
 ) -> UaResult<RequestState> {
     require_org(tx, &caller.org_id)?;
     let (kind, id) = requester_pair(tx, caller)?;
-    let oauth_grant_digest = tx.oauth_grant_digest_for(&caller.org_id, &caller.label).map(str::to_owned);
+    let oauth_grant_digest = require_oauth_grant_digest(tx, caller)?;
     if let Some(state) = peek_with_oauth_grant(
         tx,
         cfg,

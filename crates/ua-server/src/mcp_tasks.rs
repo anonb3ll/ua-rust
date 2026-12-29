@@ -84,6 +84,7 @@ pub struct TaskSpawnRequest {
     pub grant: Option<Arc<SessionGrant>>,
     pub session_anchor: Option<String>,
     pub provenance: Option<CallerProvenance>,
+    pub oauth_context: Option<ua_store::ledger::OAuthCallContext>,
     pub tool_name: String,
     pub args: Value,
 }
@@ -487,24 +488,28 @@ impl McpTaskBridge {
         Box::pin(self.spawn_task_inner(req)).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start_deferred_scoped(
         &self,
         caller: Caller,
         grant: Option<Arc<SessionGrant>>,
         session_anchor: Option<String>,
         provenance: Option<CallerProvenance>,
+        oauth_context: Option<ua_store::ledger::OAuthCallContext>,
         tool_name: String,
         args: Value,
     ) -> ua_core::UaResult<ua_tools::registry::DeferredCall> {
         let registry = self.registry.clone();
         let hub = self.hub.clone();
-        Box::pin(ua_tools::approvals::with_caller_provenance(
-            provenance,
-            ua_tools::approvals::with_verified_session_anchor(
-                session_anchor,
-                grant::scope(
-                    grant,
-                    async move { registry.start_deferred(&hub, &caller, &tool_name, args).await },
+        Box::pin(ua_store::ledger::scope_oauth_context(
+            oauth_context,
+            ua_tools::approvals::with_caller_provenance(
+                provenance,
+                ua_tools::approvals::with_verified_session_anchor(
+                    session_anchor,
+                    grant::scope(grant, async move {
+                        registry.start_deferred(&hub, &caller, &tool_name, args).await
+                    }),
                 ),
             ),
         ))
@@ -512,6 +517,7 @@ impl McpTaskBridge {
     }
 
     async fn spawn_task_inner(&self, req: TaskSpawnRequest) -> Result<TaskSpawnOutcome, ErrorData> {
+        let oauth_context = req.oauth_context.or_else(|| crate::auth::oauth_context_for(&req.identity));
         // Step 1: Stateless typed argument pre-check BEFORE touching capacity
         // or inserting an `mcp_tasks` row. If arguments fail typed validation,
         // delegate directly to `start_deferred` so `admit` (org/profile/policy)
@@ -524,6 +530,7 @@ impl McpTaskBridge {
                     req.grant,
                     req.session_anchor,
                     req.provenance,
+                    oauth_context,
                     req.tool_name,
                     req.args,
                 )
@@ -635,6 +642,7 @@ impl McpTaskBridge {
                 req.grant.clone(),
                 req.session_anchor.clone(),
                 req.provenance.clone(),
+                oauth_context.clone(),
                 req.tool_name.clone(),
                 req.args.clone(),
             )
@@ -664,7 +672,7 @@ impl McpTaskBridge {
         let grant_bg = req.grant;
         let anchor_bg = req.session_anchor;
         let provenance_bg = req.provenance;
-        let oauth_bg = ua_store::ledger::current_oauth_context();
+        let oauth_bg = oauth_context;
         let span = tracing::Span::current();
 
         let fut = async move {
@@ -1043,7 +1051,7 @@ impl McpTaskBridge {
                     let org_bg = identity.org_id.clone();
                     let tid_bg = row.task_id.clone();
                     let run_id_bg = run_id.clone();
-                    let oauth_bg = ua_store::ledger::current_oauth_context();
+                    let oauth_bg = crate::auth::oauth_context_for(identity);
                     let span = tracing::Span::current();
 
                     self.calls.spawn(
@@ -1273,25 +1281,29 @@ impl McpTaskBridge {
             McpTaskBackingKind::DispatchRun => {
                 if let Some(ref run_id) = row.backing_id {
                     let run_id_val = run_id.clone();
-                    let cancel_res = ua_tools::approvals::with_caller_provenance(
-                        provenance,
-                        ua_tools::approvals::with_verified_session_anchor(
-                            session_anchor,
-                            grant::scope(grant, {
-                                let registry = self.registry.clone();
-                                let hub = self.hub.clone();
-                                let caller = caller.clone();
-                                async move {
-                                    registry
-                                        .call(
-                                            &hub,
-                                            &caller,
-                                            "dispatch_cancel",
-                                            json!({ "run_id": run_id_val }),
-                                        )
-                                        .await
-                                }
-                            }),
+                    let oauth_ctx = crate::auth::oauth_context_for(identity);
+                    let cancel_res = ua_store::ledger::scope_oauth_context(
+                        oauth_ctx,
+                        ua_tools::approvals::with_caller_provenance(
+                            provenance,
+                            ua_tools::approvals::with_verified_session_anchor(
+                                session_anchor,
+                                grant::scope(grant, {
+                                    let registry = self.registry.clone();
+                                    let hub = self.hub.clone();
+                                    let caller = caller.clone();
+                                    async move {
+                                        registry
+                                            .call(
+                                                &hub,
+                                                &caller,
+                                                "dispatch_cancel",
+                                                json!({ "run_id": run_id_val }),
+                                            )
+                                            .await
+                                    }
+                                }),
+                            ),
                         ),
                     )
                     .await;
@@ -3351,6 +3363,7 @@ mod tests {
                 grant: None,
                 session_anchor: None,
                 provenance: None,
+                oauth_context: None,
                 tool_name: "run_cmd".into(),
                 args: json!({}),
             })

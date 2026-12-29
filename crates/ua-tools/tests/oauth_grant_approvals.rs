@@ -850,3 +850,71 @@ async fn ledger_provenance_stamps_dcr_and_cimd_ids_in_clear_and_preserves_actor_
     assert_eq!(org_clear_dcr, 2);
     assert_eq!(org_clear_cimd, 2);
 }
+
+#[tokio::test]
+async fn oauth_transport_without_scoped_context_fails_closed_at_approval_gate_and_registry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::for_home(dir.path());
+    cfg.human_identities = vec!["operator".into()];
+    cfg.approval_tools = vec![TOOL.into()];
+    let hub = Hub::open(cfg).unwrap();
+    let agent_id = register_agent(&hub);
+
+    // OAuth transports serialize identically to their underlying adapters and
+    // cannot be forged via serde Deserialize.
+    assert_eq!(serde_json::to_value(Transport::HttpOAuth).unwrap(), json!("http"));
+    assert_eq!(serde_json::to_value(Transport::McpOAuth).unwrap(), json!("mcp"));
+    assert_eq!(serde_json::from_value::<Transport>(json!("http")).unwrap(), Transport::Http);
+    assert_eq!(serde_json::from_value::<Transport>(json!("mcp")).unwrap(), Transport::Mcp);
+    assert!(serde_json::from_value::<Transport>(json!("http_oauth")).is_err());
+    assert!(serde_json::from_value::<Transport>(json!("mcp_oauth")).is_err());
+
+    // Seed a legacy NULL-digest approved pass for the agent.
+    let args = json!({ "title": "must-never-bypass-on-dropped-scope" });
+    let canon = approvals::canonical_payload(&args);
+    let now = ua_core::time::now();
+    let legacy_id: i64 = hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO approvals (org_id, tool, payload, requested_by, requested_by_kind, requested_by_id, \
+                 status, resolved_by, resolved_at, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, 'agent', ?5, 'approved', 'operator', ?6, ?6, ?6)",
+                params![DEFAULT_ORG, TOOL, canon, AGENT, agent_id, now],
+            )?;
+            Ok(tx.last_insert_rowid())
+        })
+        .unwrap();
+
+    for transport in [Transport::McpOAuth, Transport::HttpOAuth] {
+        let mut oauth_caller = agent_caller(&agent_id);
+        oauth_caller.transport = transport;
+
+        // 1. Direct approval gate with NO OAuthCallContext scoped fails closed (never matches NULL row).
+        let h = hub.clone();
+        let c = oauth_caller.clone();
+        let a = args.clone();
+        let gate_err =
+            hub.db().write_async(move |tx| approvals::gate(tx, h.cfg(), &c, TOOL, &a)).await.unwrap_err();
+        assert_eq!(gate_err.reason_code(), Some("oauth_grant_context_missing"), "{gate_err}");
+
+        // 2. Approval request with NO OAuthCallContext scoped also fails closed.
+        let h = hub.clone();
+        let c = oauth_caller.clone();
+        let a = args.clone();
+        let req_err = hub
+            .db()
+            .write_async(move |tx| approvals::request_with_options(tx, h.cfg(), &c, TOOL, &a, false))
+            .await
+            .unwrap_err();
+        assert_eq!(req_err.reason_code(), Some("oauth_grant_context_missing"), "{req_err}");
+
+        // 3. Registry::call with NO OAuthCallContext scoped fails closed before admission/tool execution.
+        let reg = builtin_registry();
+        let reg_err = reg.call(&hub, &oauth_caller, TOOL, args.clone()).await.unwrap_err();
+        assert_eq!(reg_err.reason_code(), Some("oauth_grant_context_missing"), "{reg_err}");
+    }
+
+    // Legacy NULL pass remains completely untouched (`approved`).
+    assert_eq!(hub.db().read(|c| approvals::get(c, DEFAULT_ORG, legacy_id)).unwrap().status, "approved");
+}

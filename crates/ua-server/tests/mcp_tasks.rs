@@ -1057,6 +1057,7 @@ async fn in_process_cancel_with_policy_reservation_stops_handler_and_records_too
             grant: None,
             session_anchor: None,
             provenance: None,
+            oauth_context: None,
             tool_name: "slow_policy_probe".into(),
             args: json!({}),
         })
@@ -1252,6 +1253,7 @@ async fn cancel_racing_before_dispatch_backing_id_stored_cancels_backing_run() {
             grant: None,
             session_anchor: None,
             provenance: None,
+            oauth_context: None,
             tool_name: "dispatch_task".into(),
             args: json!({}),
         })
@@ -1532,6 +1534,7 @@ async fn finished_dispatch_polled_after_ttl_returns_completed_and_expired_in_pro
             grant: None,
             session_anchor: None,
             provenance: None,
+            oauth_context: None,
             tool_name: "slow_ttl_probe".into(),
             args: json!({}),
         })

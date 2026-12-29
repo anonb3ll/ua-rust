@@ -564,12 +564,7 @@ pub async fn authenticate(State(state): State<AppState>, mut req: Request, next:
         transport_of(req.extensions().get::<ConnectInfo<UdsPeer>>().map(|ConnectInfo(peer)| *peer));
     let session_anchor = identity.grant.as_ref().map(|g| format!("cred:{}", g.credential_id));
     let caller_provenance = provenance_from_headers(req.headers());
-    let oauth_context = match (&identity.oauth_grant_id, &identity.oauth_client_id) {
-        (Some(grant_id), Some(client_id)) => {
-            ua_store::ledger::OAuthCallContext::new(&identity.org_id, &identity.label, grant_id, client_id)
-        }
-        _ => None,
-    };
+    let oauth_context = oauth_context_for(&identity);
     req.extensions_mut().insert(identity);
     ua_store::ledger::scope_oauth_context(
         oauth_context,
@@ -627,6 +622,20 @@ fn unauthorized(state: &AppState, error: Option<&str>, msg: &str) -> Response {
     (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, challenge)], axum::Json(body)).into_response()
 }
 
+/// Build the authoritative [`ua_store::ledger::OAuthCallContext`] for an
+/// OAuth-authenticated [`AuthIdentity`] (`#3425` Slice 2). Single source of
+/// truth shared by HTTP middleware (`authenticate`), MCP handlers (`mcp.rs`),
+/// and MCP tasks (`mcp_tasks.rs`). Returns `None` for non-OAuth identities or
+/// blank identifiers (fail closed).
+pub fn oauth_context_for(id: &AuthIdentity) -> Option<ua_store::ledger::OAuthCallContext> {
+    match (&id.oauth_grant_id, &id.oauth_client_id) {
+        (Some(grant_id), Some(client_id)) => {
+            ua_store::ledger::OAuthCallContext::new(&id.org_id, &id.label, grant_id, client_id)
+        }
+        _ => None,
+    }
+}
+
 /// Build the governed caller for one request, in the organization the
 /// credential resolved to ([`AuthIdentity::org_id`]): the resolver is the one
 /// source of a caller's organization besides the hub's own jobs.
@@ -636,6 +645,7 @@ pub fn caller_for(
     session_key: Option<String>,
     transport: ua_core::identity::Transport,
 ) -> ua_core::Caller {
+    let transport = if id.oauth_grant_id.is_some() { transport.as_oauth() } else { transport };
     // A session credential runs under its fixed profile; no client session
     // key can rebind it.
     if id.grant.is_some() {

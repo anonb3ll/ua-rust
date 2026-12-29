@@ -289,9 +289,14 @@ Rules the server enforces:
   handles, and task bindings fail closed and require a fresh `initialize`
   handshake or handle mint.
 - **Per-grant one-shot approval binding and ledger provenance (`approvals.v10.oauth_grant_binding`).**
-  Every OAuth request also carries its authoritative grant context (`org_id`,
-  `label`, `family_id`, `client_id`, and `ua-oauth-grant-v1` grant digest) into
-  `WriteTx` and across spawned background tasks:
+  Every OAuth request (over both `/api` and `/mcp`, including sessionful,
+  stateless `2026-07-28`, and MCP tasks) carries its authoritative grant
+  context (`org_id`, `label`, `family_id`, `client_id`, and `ua-oauth-grant-v1`
+  grant digest) into `WriteTx` and across spawned background tasks. OAuth
+  callers also carry a non-deserializable OAuth transport marker on `Caller`,
+  so any OAuth request reaching the gateway or approval gate without an
+  authoritative grant context fails closed (`oauth_grant_context_missing`)
+  rather than falling back to non-OAuth `NULL` matching:
   - One-shot approval matching (`gate`, `peek`, `request`, `park`,
     `matching_pending_rows`, and `stale_pass`) composes
     `requested_by_oauth_grant_digest` with the requester principal pair and

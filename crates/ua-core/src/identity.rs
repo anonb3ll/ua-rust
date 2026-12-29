@@ -34,12 +34,21 @@ pub enum ActorKind {
 }
 
 /// Which adapter a call came through.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transport {
     Stdio,
     Http,
+    /// HTTP API request authenticated with an OAuth access token (`#3425` Slice 2).
+    /// Serializes identically to [`Self::Http`] (`"http"`), is never accepted
+    /// by `Deserialize`, and preserves the OAuth authentication boundary on
+    /// [`Caller`] across task spawns so any missing `OAuthCallContext` fails
+    /// closed rather than falling back to non-OAuth `NULL` approval matching.
+    HttpOAuth,
     Mcp,
+    /// MCP request authenticated with an OAuth access token (`#3425` Slice 2).
+    /// Serializes identically to [`Self::Mcp`] (`"mcp"`), is never accepted by
+    /// `Deserialize`, and preserves the OAuth boundary across task spawns.
+    McpOAuth,
     Cli,
     Ui,
     Internal,
@@ -47,6 +56,61 @@ pub enum Transport {
     /// mapped to a human identity by `slack_identities`. Never treated as
     /// more trusted than `Http`; it is not a browser or passkey session.
     Slack,
+}
+
+impl Transport {
+    /// Wire/audit transport name (`"http"`, `"mcp"`, etc.). OAuth variants map
+    /// to their underlying adapter name so wire shapes and receipts stay unchanged.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdio => "stdio",
+            Self::Http | Self::HttpOAuth => "http",
+            Self::Mcp | Self::McpOAuth => "mcp",
+            Self::Cli => "cli",
+            Self::Ui => "ui",
+            Self::Internal => "internal",
+            Self::Slack => "slack",
+        }
+    }
+
+    /// True when this caller was authenticated via an OAuth access token.
+    pub const fn is_oauth(self) -> bool {
+        matches!(self, Self::HttpOAuth | Self::McpOAuth)
+    }
+
+    /// Mark an HTTP or MCP transport as OAuth-authenticated.
+    pub const fn as_oauth(self) -> Self {
+        match self {
+            Self::Http | Self::HttpOAuth => Self::HttpOAuth,
+            Self::Mcp | Self::McpOAuth => Self::McpOAuth,
+            other => other,
+        }
+    }
+}
+
+impl Serialize for Transport {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Transport {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        match s.as_str() {
+            "stdio" => Ok(Self::Stdio),
+            "http" => Ok(Self::Http),
+            "mcp" => Ok(Self::Mcp),
+            "cli" => Ok(Self::Cli),
+            "ui" => Ok(Self::Ui),
+            "internal" => Ok(Self::Internal),
+            "slack" => Ok(Self::Slack),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["stdio", "http", "mcp", "cli", "ui", "internal", "slack"],
+            )),
+        }
+    }
 }
 
 /// How client-asserted caller provenance was observed (`docs/approvals.md` §3,

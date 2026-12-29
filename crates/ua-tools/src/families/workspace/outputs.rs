@@ -137,7 +137,7 @@ pub(crate) async fn maybe_spill_result(
     value: Value,
 ) -> Value {
     use ua_core::identity::Transport;
-    if !matches!(caller.transport, Transport::Mcp | Transport::Stdio) {
+    if !matches!(caller.transport, Transport::Mcp | Transport::McpOAuth | Transport::Stdio) {
         return value;
     }
     let cfg = hub.cfg();

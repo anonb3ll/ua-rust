@@ -519,8 +519,7 @@ async fn one_time_approval(
                 )),
                 GateOutcome::Pending { approval_id } => {
                     let (kind, id) = approvals::requester_pair(tx, &caller)?;
-                    let oauth_grant_digest =
-                        tx.oauth_grant_digest_for(&caller.org_id, &caller.label).map(str::to_owned);
+                    let oauth_grant_digest = approvals::require_oauth_grant_digest(tx, &caller)?;
                     let stale = approvals::stale_pass_with_oauth_grant(
                         tx,
                         cfg,

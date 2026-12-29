@@ -1876,3 +1876,332 @@ async fn oauth_f4_slice2_http_one_shot_approval_isolation_and_ledger_provenance(
     }
     assert!(saw_a_req && saw_a_cons && saw_b_req, "missing HTTP OAuth ledger stamps: {events:?}");
 }
+
+#[cfg(feature = "mcp-server")]
+#[tokio::test]
+async fn oauth_f4_slice2_mcp_sessionful_stateless_and_task_approval_isolation() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut cfg = config();
+    cfg.workspace = Some(ws.path().to_path_buf());
+    cfg.shell_allowlist = vec!["echo".into()];
+    cfg.oauth_profile = "developer".into();
+    cfg.profiles.insert("remote-agent".into(), "developer".into());
+    cfg.profiles.insert("operator".into(), "coordinator".into());
+    cfg.approval_tools = vec!["task_add".into(), "run_cmd".into()];
+    cfg.mcp_protocol_2026_enabled = true;
+    cfg.mcp_tasks_extension_enabled = true;
+    let hub = TestHub::new(cfg);
+    birth_remote_agent(&hub);
+    let cookie = hub.sign_in("operator").await;
+    let csrf = hub.csrf(&cookie).await;
+
+    // Issue two distinct OAuth grants for the SAME `remote-agent` identity (Client A = DCR, Client B = CIMD).
+    let client_a = public_client(&hub).await;
+    let code_a = authorize(&hub, &cookie, &client_a, VERIFIER, None).await;
+    let (st_a, tok_a) = exchange(&hub, &client_a, &code_a, VERIFIER).await;
+    assert_eq!(st_a, StatusCode::OK, "{tok_a}");
+    let bearer_a = tok_a["access_token"].as_str().unwrap().to_string();
+
+    let client_b = public_client(&hub).await;
+    let code_b = authorize(&hub, &cookie, &client_b, VERIFIER, None).await;
+    let (st_b, tok_b) = exchange(&hub, &client_b, &code_b, VERIFIER).await;
+    assert_eq!(st_b, StatusCode::OK, "{tok_b}");
+    let bearer_b = tok_b["access_token"].as_str().unwrap().to_string();
+
+    let cimd_id = "https://clients.example.com/oauth/mcp-client-b.json";
+    hub.state
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute("UPDATE oauth_grants SET client_id = ?1 WHERE client_id = ?2", [cimd_id, &client_b])?;
+            tx.execute("UPDATE oauth_tokens SET client_id = ?1 WHERE client_id = ?2", [cimd_id, &client_b])?;
+            Ok(())
+        })
+        .unwrap();
+
+    let parse_rpc = |raw: &str| -> Value {
+        serde_json::from_str(raw.trim()).unwrap_or_else(|_| {
+            raw.lines()
+                .filter_map(|l| l.strip_prefix("data:").map(str::trim))
+                .filter(|d| !d.is_empty())
+                .find_map(|d| serde_json::from_str(d).ok())
+                .unwrap_or_else(|| panic!("unparseable MCP body: {raw}"))
+        })
+    };
+    let extract_approval_id = |rpc: &Value| -> i64 {
+        let text = rpc["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected approval_required tool error text: {rpc}"));
+        let v: Value = serde_json::from_str(text).unwrap_or_else(|_| panic!("expected JSON text: {text}"));
+        assert_eq!(v["error"], "approval_required", "{v}");
+        v["approval_id"].as_i64().expect("approval_id")
+    };
+    let approve = |id: i64| {
+        let hub_ref = &hub;
+        let cookie_ref = &cookie;
+        let csrf_ref = &csrf;
+        async move {
+            let r = hub_ref
+                .send(post_json(
+                    "/api/action/approval",
+                    &json!({ "id": id, "decision": "approve" }),
+                    &[("cookie", cookie_ref), ("x-csrf-token", csrf_ref)],
+                ))
+                .await;
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+    };
+
+    // Seed a pre-upgrade / non-OAuth `NULL`-digest approved row for `remote-agent`.
+    // Neither Grant A nor Grant B over `/mcp` may consume it.
+    let null_args = json!({ "title": "legacy-null-mcp-pass" });
+    let null_canon = ua_tools::approvals::canonical_payload(&null_args);
+    let now = ua_core::time::now();
+    let legacy_null_id: i64 = hub
+        .state
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO approvals (org_id, tool, payload, requested_by, requested_by_kind, requested_by_id, \
+                 status, resolved_by, resolved_at, created_at, updated_at) \
+                 VALUES ('default', 'task_add', ?1, 'remote-agent', 'agent', ?2, 'approved', 'operator', ?3, ?3, ?3)",
+                rusqlite::params![null_canon, REMOTE_ID, now],
+            )?;
+            Ok(tx.last_insert_rowid())
+        })
+        .unwrap();
+
+    // --- Path 1: Sessionful MCP (`2025-06-18`) ---
+    let init_session = |bearer: &str| {
+        let hub_ref = &hub;
+        let auth = format!("Bearer {bearer}");
+        async move {
+            let init = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "mcp-s2", "version": "1.0" } }
+            });
+            let resp = hub_ref
+                .send(post_json(
+                    "/mcp",
+                    &init,
+                    &[
+                        ("authorization", &auth),
+                        ("accept", "application/json, text/event-stream"),
+                        ("host", "localhost"),
+                    ],
+                ))
+                .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let sid = resp.headers().get("mcp-session-id").unwrap().to_str().unwrap().to_string();
+            let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+            let nresp = hub_ref
+                .send(post_json(
+                    "/mcp",
+                    &notif,
+                    &[
+                        ("authorization", &auth),
+                        ("accept", "application/json, text/event-stream"),
+                        ("mcp-session-id", &sid),
+                        ("host", "localhost"),
+                    ],
+                ))
+                .await;
+            assert!(nresp.status().is_success(), "initialized notification failed: {}", nresp.status());
+            sid
+        }
+    };
+    let sid_a = init_session(&bearer_a).await;
+    let sid_b = init_session(&bearer_b).await;
+
+    let sessionful_call = |bearer: &str, sid: &str, id: u64, tool: &str, args: Value| {
+        let hub_ref = &hub;
+        let auth = format!("Bearer {bearer}");
+        let sid = sid.to_string();
+        let req = json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": tool, "arguments": args }
+        });
+        async move {
+            let resp = hub_ref
+                .send(post_json(
+                    "/mcp",
+                    &req,
+                    &[
+                        ("authorization", &auth),
+                        ("accept", "application/json, text/event-stream"),
+                        ("mcp-session-id", &sid),
+                        ("host", "localhost"),
+                    ],
+                ))
+                .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            parse_rpc(&text_body(resp).await)
+        }
+    };
+
+    // Neither Grant A nor Grant B may consume the `NULL`-digest pass over sessionful `/mcp`.
+    let null_a = sessionful_call(&bearer_a, &sid_a, 2, "task_add", null_args.clone()).await;
+    assert_eq!(null_a["result"]["isError"], true, "Grant A must NOT spend NULL pass over /mcp: {null_a}");
+    let null_a_id = extract_approval_id(&null_a);
+    assert_ne!(null_a_id, legacy_null_id);
+    assert_eq!(
+        hub.state
+            .hub
+            .db()
+            .read(|c| ua_tools::approvals::get(c, ua_core::DEFAULT_ORG, legacy_null_id))
+            .unwrap()
+            .status,
+        "approved"
+    );
+
+    // Grant A parks a sessionful approval -> human approves -> Grant B cannot spend it -> Grant A spends it.
+    let s1_args = json!({ "title": "mcp-sessionful-isolated" });
+    let s1_park_a = sessionful_call(&bearer_a, &sid_a, 3, "task_add", s1_args.clone()).await;
+    assert_eq!(s1_park_a["result"]["isError"], true, "{s1_park_a}");
+    let s1_id_a = extract_approval_id(&s1_park_a);
+    approve(s1_id_a).await;
+
+    let s1_try_b = sessionful_call(&bearer_b, &sid_b, 4, "task_add", s1_args.clone()).await;
+    assert_eq!(
+        s1_try_b["result"]["isError"], true,
+        "Grant B must NOT spend Grant A's sessionful /mcp pass: {s1_try_b}"
+    );
+    let s1_id_b = extract_approval_id(&s1_try_b);
+    assert_ne!(s1_id_b, s1_id_a);
+
+    let s1_ok_a = sessionful_call(&bearer_a, &sid_a, 5, "task_add", s1_args.clone()).await;
+    assert_ne!(
+        s1_ok_a["result"]["isError"], true,
+        "Grant A must spend its own sessionful /mcp pass: {s1_ok_a}"
+    );
+
+    // --- Path 2: Stateless `2026-07-28` MCP ---
+    let stateless_call = |bearer: &str, id: u64, tool: &str, args: Value, caps: Value| {
+        let hub_ref = &hub;
+        let auth = format!("Bearer {bearer}");
+        let tool_owned = tool.to_string();
+        let req = json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {
+                "name": tool_owned,
+                "arguments": args,
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": caps,
+                    "io.modelcontextprotocol/clientInfo": { "name": "mcp-2026-s2", "version": "1.0" }
+                }
+            }
+        });
+        async move {
+            let resp = hub_ref
+                .send(post_json(
+                    "/mcp",
+                    &req,
+                    &[
+                        ("authorization", &auth),
+                        ("accept", "application/json, text/event-stream"),
+                        ("mcp-protocol-version", "2026-07-28"),
+                        ("mcp-method", "tools/call"),
+                        ("mcp-name", &tool_owned),
+                        ("host", "localhost"),
+                    ],
+                ))
+                .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            parse_rpc(&text_body(resp).await)
+        }
+    };
+
+    let s2_args = json!({ "title": "mcp-stateless-isolated" });
+    let s2_park_a = stateless_call(&bearer_a, 10, "task_add", s2_args.clone(), json!({})).await;
+    assert_eq!(s2_park_a["result"]["isError"], true, "{s2_park_a}");
+    let s2_id_a = extract_approval_id(&s2_park_a);
+    approve(s2_id_a).await;
+
+    let s2_try_b = stateless_call(&bearer_b, 11, "task_add", s2_args.clone(), json!({})).await;
+    assert_eq!(
+        s2_try_b["result"]["isError"], true,
+        "Grant B must NOT spend Grant A's stateless /mcp pass: {s2_try_b}"
+    );
+    assert_ne!(extract_approval_id(&s2_try_b), s2_id_a);
+
+    let s2_ok_a = stateless_call(&bearer_a, 12, "task_add", s2_args.clone(), json!({})).await;
+    assert_ne!(
+        s2_ok_a["result"]["isError"], true,
+        "Grant A must spend its own stateless /mcp pass: {s2_ok_a}"
+    );
+
+    // --- Path 3: MCP `tasks` (`io.modelcontextprotocol/tasks`) on a gated task-eligible tool (`run_cmd`) ---
+    let task_caps = json!({ "extensions": { "io.modelcontextprotocol/tasks": {} } });
+    let cmd_args = json!({ "command": ["echo", "oauth-task-s2"] });
+    let t_park_a = stateless_call(&bearer_a, 20, "run_cmd", cmd_args.clone(), task_caps.clone()).await;
+    assert_eq!(
+        t_park_a["result"]["isError"], true,
+        "MCP task gate must park approval for Grant A: {t_park_a}"
+    );
+    let t_id_a = extract_approval_id(&t_park_a);
+    assert!(
+        hub.state
+            .hub
+            .db()
+            .read(|c| ua_store::approvals::approval_oauth_grant_fields(c, ua_core::DEFAULT_ORG, t_id_a))
+            .unwrap()
+            .0
+            .is_some(),
+        "MCP task approval row must record Grant A digest (not NULL)"
+    );
+    approve(t_id_a).await;
+
+    let t_try_b = stateless_call(&bearer_b, 21, "run_cmd", cmd_args.clone(), task_caps.clone()).await;
+    assert_eq!(
+        t_try_b["result"]["isError"], true,
+        "Grant B must NOT spend Grant A's MCP task pass: {t_try_b}"
+    );
+    assert_ne!(extract_approval_id(&t_try_b), t_id_a);
+
+    let t_ok_a = stateless_call(&bearer_a, 22, "run_cmd", cmd_args.clone(), task_caps).await;
+    assert!(
+        t_ok_a["result"]["task"]["taskId"].as_str().is_some(),
+        "Grant A must consume its own pass and spawn an MCP task: {t_ok_a}"
+    );
+
+    // Verify ledger rows written across `/mcp` carry both DCR (`client_a`) and CIMD (`cimd_id`) ids + grant ids.
+    let events: Vec<(String, Value)> = hub
+        .state
+        .hub
+        .db()
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT channel, payload FROM event_log \
+                 WHERE channel IN ('agent.approval.requested', 'agent.approval.consumed') ORDER BY seq ASC",
+            )?;
+            Ok(stmt
+                .query_map([], |r| {
+                    let ch: String = r.get(0)?;
+                    let p: String = r.get(1)?;
+                    Ok((ch, serde_json::from_str::<Value>(&p).unwrap()))
+                })?
+                .collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap();
+    let mut saw_dcr_req = 0usize;
+    let mut saw_dcr_cons = 0usize;
+    let mut saw_cimd_req = 0usize;
+    for (ch, p) in &events {
+        let gid = p.get("oauth_grant_id").and_then(Value::as_str);
+        let cid = p.get("oauth_client_id").and_then(Value::as_str);
+        if ch == "agent.approval.requested" && cid == Some(client_a.as_str()) && gid.is_some() {
+            saw_dcr_req += 1;
+        }
+        if ch == "agent.approval.consumed" && cid == Some(client_a.as_str()) && gid.is_some() {
+            saw_dcr_cons += 1;
+        }
+        if ch == "agent.approval.requested" && cid == Some(cimd_id) && gid.is_some() {
+            saw_cimd_req += 1;
+        }
+    }
+    assert!(saw_dcr_req >= 4, "expected DCR requested rows across /mcp paths: {events:?}");
+    assert!(saw_dcr_cons >= 3, "expected DCR consumed rows across /mcp paths: {events:?}");
+    assert!(saw_cimd_req >= 3, "expected CIMD requested rows across /mcp paths: {events:?}");
+}
