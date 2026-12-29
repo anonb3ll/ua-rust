@@ -166,6 +166,9 @@ fn main() -> ExitCode {
         if let Some(pt) = &verdict.policy_trace {
             println!("policy_trace: {} ({})", pt.result.as_str(), pt.reason);
         }
+        if let Some(at) = &verdict.attempt_trace {
+            println!("attempt_trace: {} ({})", at.result.as_str(), at.reason);
+        }
         for w in &verdict.warnings {
             println!("warning: {w}");
         }

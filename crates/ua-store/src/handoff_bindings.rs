@@ -771,23 +771,21 @@ pub fn record_forge_merge(tx: &mut WriteTx<'_>, task_id: i64, m: &ForgeMerge<'_>
         let cited = cited_binding(tx, org, task_id, m.head, m.repo)?;
         return Ok(ForgeOutcome { recorded: false, linked, cited });
     }
-    ledger::append(
-        tx,
-        EventInput::new(
-            org,
-            PR_MERGED_CHANNEL,
-            serde_json::json!({
-                "task_id": task_id,
-                "repo": m.repo,
-                "pr": m.pr,
-                "head": m.head,
-                "merge_commit": m.merge_commit,
-                "base_ref": m.base_ref,
-                "merge_source": m.merge_source,
-            }),
-        )
-        .by(m.by),
-    )?;
+    let mut ev = serde_json::json!({
+        "task_id": task_id,
+        "repo": m.repo,
+        "pr": m.pr,
+        "head": m.head,
+        "merge_commit": m.merge_commit,
+        "base_ref": m.base_ref,
+        "merge_source": m.merge_source,
+    });
+    let forge_attempt = crate::attempt_binding::handoff_binding_attempt(tx, org, task_id, m.head, m.repo)?
+        .or(crate::attempt_binding::commit_revision_attempt(tx, org, task_id, m.head)?);
+    if let Some(ref att) = forge_attempt {
+        crate::attempt_binding::put_event_fields(&mut ev, att);
+    }
+    ledger::append(tx, EventInput::new(org, PR_MERGED_CHANNEL, ev).by(m.by))?;
     // A release `git_merge_task` already froze for this merge commit answers
     // linked on the first forge row too (D8): the row is new, the link is not.
     let already = released_binding(tx, m.org, task_id, m.merge_commit)?;

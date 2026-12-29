@@ -804,6 +804,7 @@ enum Grant {
 #[derive(Default)]
 struct Ctx {
     task: i64,
+    run_id: String,
     head: String,
     worktree: String,
     branch: String,
@@ -979,6 +980,24 @@ async fn plan_and_delegate(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
         .await;
     cx.builder_session = session["session_id"].as_str().unwrap().to_string();
     s.must_act(&s.human(), "project_repo_bind", json!({ "project": "default", "repo": REPO })).await;
+    // Dispatch the task to builder-1, interrupt attempt 1, and resume attempt 2
+    // (fence 2) so the recorded deliverable revision is bound to a live run
+    // attempt that carries through handoff, authorization, and merge.
+    let dispatched = s
+        .gated(&s.builder(), "dispatch_task", json!({ "task_id": cx.task, "agent": "builder-1" }))
+        .await
+        .expect("dispatch_task for scenario task");
+    cx.run_id = dispatched["run_id"].as_str().unwrap().to_string();
+    s.sql(&format!(
+        "UPDATE dispatch_runs SET lease_expires_at = '2000-01-01T00:00:00+00:00' WHERE run_id = '{}'",
+        cx.run_id
+    ));
+    reap_expired_leases(s.hub()).expect("reap expired lease for scenario task");
+    let resumed = s
+        .gated(&s.builder(), "dispatch_resume", json!({ "run_id": cx.run_id }))
+        .await
+        .expect("dispatch_resume for scenario task");
+    assert_eq!(resumed["fence"], 2);
     let recorded = async {
         let made = s
             .ok(
@@ -992,7 +1011,12 @@ async fn plan_and_delegate(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
             .ok(
                 &s.builder(),
                 "deliverable_revise",
-                json!({ "deliverable_id": id, "commit": cx.head, "summary": "first version" }),
+                json!({
+                    "deliverable_id": id,
+                    "commit": cx.head,
+                    "summary": "first version",
+                    "run_id": cx.run_id,
+                }),
             )
             .await?;
         let wf = s.act_ok(&s.builder(), "task_workflow_get", json!({ "task_id": cx.task })).await?;
@@ -3016,39 +3040,50 @@ async fn verify_independently(s: &Scenario, card: &mut Card, cx: &Ctx) {
         snapshot_checkpoint(tx, &cp.checkpoint_id, &now)?;
         Ok(cp.checkpoint_id)
     });
+    let v5_verdicts = (|| {
+        let cp_id = v5_hub_cp.map_err(|e| format!("hub checkpoint failed: {e}"))?;
+        let hub_v5_dir = Scratch::new("auditor-bundle-v5-hub");
+        s.hub()
+            .db()
+            .read(|c| {
+                export_bundle(
+                    c,
+                    &hub_v5_dir.0,
+                    &ExportBundleOptions {
+                        checkpoint_id: cp_id,
+                        exported_at: ua_core::time::now(),
+                        host: "factory".into(),
+                        tool_version: env!("CARGO_PKG_VERSION").into(),
+                        format: BundleExportFormat::V5,
+                        ..ExportBundleOptions::default()
+                    },
+                )?;
+                Ok(())
+            })
+            .map_err(|e| format!("hub v5 export failed: {e}"))?;
+        sign_exported_bundle_offline(&hub_v5_dir.0, &sk);
+        let hub_v5_verdict = verify_bundle_dir_with_options(
+            &hub_v5_dir.0,
+            &trust,
+            MAX_BUNDLE_FILE_BYTES,
+            MAX_BUNDLE_TOTAL_BYTES,
+            true,
+        )
+        .map_err(|e| format!("hub v5 verify failed: {e}"))?;
+
+        let org_v5 = v5_org_exported.map_err(|e| format!("org v5 export failed: {e}"))?;
+        let org_v5_files = org_v5["files"].as_object().ok_or("org v5 export missing files map")?;
+        let org_v5_dir = Scratch::new("auditor-bundle-v5-org");
+        materialize_bundle(&org_v5_dir.0, org_v5_files);
+        sign_exported_bundle_offline(&org_v5_dir.0, &sk);
+        let org_v5_verdict = verify_bundle_dir(&org_v5_dir.0, &trust).map_err(|e| format!("{e}"))?;
+        Ok::<_, String>((hub_v5_verdict, org_v5_verdict))
+    })();
     card.check(
         5,
         "verify.trace-artifact-to-policy",
         (|| {
-            let cp_id = v5_hub_cp.map_err(|e| format!("hub checkpoint failed: {e}"))?;
-            let hub_v5_dir = Scratch::new("auditor-bundle-v5-hub");
-            s.hub()
-                .db()
-                .read(|c| {
-                    export_bundle(
-                        c,
-                        &hub_v5_dir.0,
-                        &ExportBundleOptions {
-                            checkpoint_id: cp_id,
-                            exported_at: ua_core::time::now(),
-                            host: "factory".into(),
-                            tool_version: env!("CARGO_PKG_VERSION").into(),
-                            format: BundleExportFormat::V5,
-                            ..ExportBundleOptions::default()
-                        },
-                    )?;
-                    Ok(())
-                })
-                .map_err(|e| format!("hub v5 export failed: {e}"))?;
-            sign_exported_bundle_offline(&hub_v5_dir.0, &sk);
-            let hub_v5_verdict = verify_bundle_dir_with_options(
-                &hub_v5_dir.0,
-                &trust,
-                MAX_BUNDLE_FILE_BYTES,
-                MAX_BUNDLE_TOTAL_BYTES,
-                true,
-            )
-            .map_err(|e| format!("hub v5 verify failed: {e}"))?;
+            let (hub_v5_verdict, org_v5_verdict) = v5_verdicts.as_ref().map_err(Clone::clone)?;
             ensure(
                 hub_v5_verdict.ok && hub_v5_verdict.exit_code == 0,
                 format!("hub v5 strict verify failed: {hub_v5_verdict:?}"),
@@ -3065,14 +3100,6 @@ async fn verify_independently(s: &Scenario, card: &mut Card, cx: &Ctx) {
                 format!("hub v5 policy_trace not proven-match: {hub_pt:?}"),
             )?;
 
-            let org_v5 = v5_org_exported.map_err(|e| format!("org v5 export failed: {e}"))?;
-            let org_v5_files =
-                org_v5["files"].as_object().ok_or("org v5 export missing files map")?;
-            let org_v5_dir = Scratch::new("auditor-bundle-v5-org");
-            materialize_bundle(&org_v5_dir.0, org_v5_files);
-            sign_exported_bundle_offline(&org_v5_dir.0, &sk);
-            let org_v5_verdict =
-                verify_bundle_dir(&org_v5_dir.0, &trust).map_err(|e| format!("{e}"))?;
             let org_pt = org_v5_verdict
                 .policy_trace
                 .as_ref()
@@ -3105,11 +3132,45 @@ async fn verify_independently(s: &Scenario, card: &mut Card, cx: &Ctx) {
             Ok("the exported approval row carries the policy reference label (release-policy-1)".into())
         })(),
     );
-    card.not_built(
+    card.check(
         5,
         "verify.trace-artifact-to-run-attempt",
-        "a merge or release is not recorded against a run attempt: git_merge_task takes no run, and its ledger event \
-         names none",
+        (|| {
+            let (hub_v5_verdict, org_v5_verdict) = v5_verdicts.as_ref().map_err(Clone::clone)?;
+            ensure(
+                hub_v5_verdict.ok && hub_v5_verdict.exit_code == 0,
+                format!("hub v5 strict verify failed: {hub_v5_verdict:?}"),
+            )?;
+            let hub_at = hub_v5_verdict
+                .attempt_trace
+                .as_ref()
+                .ok_or("hub v5 verdict missing attempt_trace")?;
+            ensure(
+                hub_at.result == TraceResult::ProvenMatch
+                    && hub_at.independently_verified
+                    && hub_at.run_id.as_deref() == Some(cx.run_id.as_str())
+                    && hub_at.attempt == Some(2)
+                    && hub_at.fence == Some(2),
+                format!("hub v5 attempt_trace not proven-match: {hub_at:?}"),
+            )?;
+            let org_at = org_v5_verdict
+                .attempt_trace
+                .as_ref()
+                .ok_or("org v5 verdict missing attempt_trace")?;
+            ensure(
+                org_v5_verdict.ok
+                    && org_at.result == TraceResult::ProvenMatch
+                    && org_at.independently_verified
+                    && org_at.run_id.as_deref() == Some(cx.run_id.as_str())
+                    && org_at.attempt == Some(2)
+                    && org_at.fence == Some(2),
+                format!("org v5 attempt_trace not proven-match: {org_at:?}"),
+            )?;
+            Ok(format!(
+                "verified v5 hub and org bundles prove released artifact trace to run {} attempt 2 fence 2 offline",
+                cx.run_id
+            ))
+        })(),
     );
     card.check(
         5,
