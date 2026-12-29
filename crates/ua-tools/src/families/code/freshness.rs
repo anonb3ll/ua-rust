@@ -73,6 +73,8 @@ pub(super) struct Check {
     /// would not help, so alone they do not make an answer stale. One with
     /// older rows in the index is in `changed` too.
     unparsed: BTreeSet<String>,
+    /// Files indexed without the parts that have a syntax error.
+    partial: BTreeSet<String>,
     /// Files that differ from the index and were read for this answer, so it
     /// reflects them. They are in none of the sets above.
     read_now: BTreeSet<String>,
@@ -118,6 +120,12 @@ impl Check {
             out["unparsed"] = json!(self.unparsed.len());
             if with_paths {
                 out["unparsed_paths"] = json!(self.unparsed.iter().take(MAX_PATHS).collect::<Vec<_>>());
+            }
+        }
+        if !self.partial.is_empty() {
+            out["partial"] = json!(self.partial.len());
+            if with_paths {
+                out["partial_paths"] = json!(self.partial.iter().take(MAX_PATHS).collect::<Vec<_>>());
             }
         }
         if !self.read_now.is_empty() {
@@ -366,7 +374,12 @@ fn compare(
             None if fails => {}
             None => drop(out.added.insert(rel)),
             Some(_) if !same => drop(out.changed.insert(rel)),
-            Some(o) => out.outdated += usize::from(o.extractor_version != EXTRACTOR_VERSION),
+            Some(o) => {
+                out.outdated += usize::from(o.extractor_version != EXTRACTOR_VERSION);
+                if o.partial {
+                    out.partial.insert(rel);
+                }
+            }
         }
     }
     if out.reason.is_none() {
@@ -388,6 +401,7 @@ mod tests {
             ctime_ns: meta.ctime_ns,
             content_sha256: hex::encode(Sha256::digest(bytes)),
             extractor_version: EXTRACTOR_VERSION,
+            partial: false,
         }
     }
 

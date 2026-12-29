@@ -205,6 +205,9 @@ pub const V6_SCHEMA: Procedure = ua_store::code_contracts::SCHEMA;
 /// `organization.v1.tools.code_v6`: the tenant triggers of [`V6_SCHEMA`].
 pub const V6_TENANT_PART: Procedure = ua_store::code_contracts::TENANT_PART;
 
+/// `code.v7.partial`: blobs of files with a syntax error in some part.
+pub const V7_SCHEMA: Procedure = ua_store::code_views::PARTIAL_SCHEMA;
+
 pub fn schema_parts() -> Vec<SchemaPart> {
     vec![SCHEMA]
 }

@@ -776,7 +776,8 @@ token issuance off until these proofs pass.
   `organization.v1.tools.code_v4` adds their generated triggers.
   `code.v5.unparsed` (`code_view_unparsed`) and `organization.v1.tools.code_v5`,
   then `code.v6.contracts` (`code_blob_contracts`) and
-  `organization.v1.tools.code_v6`, follow the same pattern.
+  `organization.v1.tools.code_v6`, follow the same pattern. `code.v7.partial` adds one
+  column to `code_blobs`.
 - The graph canvas family applies `graph_canvas.v2.tenant_keys` to rebuild
   both keys around `org_id` and keep existing boards and history in `default`.
   `organization.v1.tools.graph` installs the organization triggers. Canvas

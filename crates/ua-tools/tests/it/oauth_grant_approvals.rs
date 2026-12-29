@@ -484,11 +484,11 @@ async fn legacy_old_store_null_grant_rows_fail_closed_for_oauth_and_stay_usable_
         })
         .unwrap();
 
-    // 2. Apply full schema parts to the existing old store: ONLY `approvals.v10.oauth_grant_binding`
-    //    is newly applied, and legacy rows remain NULL (no backfill).
+    // 2. Apply full schema parts to the existing old store: `approvals.v10.oauth_grant_binding` is the
+    //    first newly applied part, and legacy rows remain NULL (no backfill).
     let applied = old_db.apply_parts(&ua_tools::schema_parts()).unwrap();
     drop(old_db);
-    assert_eq!(applied, vec![ua_store::approvals::OAUTH_GRANT_BINDING_SCHEMA.name]);
+    assert_eq!(applied.first(), Some(&ua_store::approvals::OAUTH_GRANT_BINDING_SCHEMA.name));
 
     let mut cfg = Config::for_home(dir.path());
     cfg.db_path = Some(db_path.clone());
