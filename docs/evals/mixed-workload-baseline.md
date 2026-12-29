@@ -214,21 +214,35 @@ isolation runs, and an external HTTP+SSE driver for measuring a remote hub VM:
   `--notes-per-org`, `--rate-per-org`, `--bucket-s`):** seeds `N` synthetic
   organizations (`default`, `org-b`, `org-3`..`org-N`) and drives a fixed
   scheduled offered load per organization (default 70% reads, 25% writes, 5%
-  policy-denied writes). Records coordinated-omission-free scheduled-time
-  latency (`completed_at - scheduled_at`) alongside `service_p95_ms`, per-org
-  breakdowns (`by_org`), time-series buckets (`buckets[]`),
-  `plateau_degradation_pct` (to detect shared-core CPU burst decay), and Linux
-  `/proc/stat` `steal_pct`.
+  policy-denied writes) over a strict half-open window `[measure_from,
+  measure_until)`. Records coordinated-omission-free scheduled-time latency
+  (`completed_at - scheduled_at`) alongside `service_p95_ms`, separate
+  `drain_s`, per-org breakdowns (`by_org`), completion-time `buckets[]`
+  (including zero-completion buckets), `plateau_degradation_pct`, SSE
+  `disconnects`, and Linux `/proc/stat` `steal_pct`.
 - **Noisy-neighbor burst (`--burst-orgs`, `--burst-clients`, `--burst-sse`):**
-  designates the trailing `K` organizations as unpaced write-heavy bursters
-  (80% writes, 20% reads) while the remaining organizations run paced steady
-  traffic as victims, reporting `roles.victim` and `roles.burster` separately
-  (including per-role SSE delay and gaps).
+  designates the trailing `K` organizations (`K < org_count`) as unpaced
+  write-heavy bursters (80% writes, 20% reads) while the remaining
+  organizations run paced steady traffic as victims, reporting `roles.victim`
+  and `roles.burster` separately (including per-role SSE disconnects and gaps).
 - **Second-machine external driver (`seed-db` + `--target-url` +
-  `--credentials-file`):** on a VM sizing run, run `bench_mixed seed-db` to
-  generate a disposable database, policy file, and synthetic credentials
-  manifest for the measured hub VM, then run `bench_mixed --target-url <URL>
-  --credentials-file <FILE>` from a **second machine** over real network
-  HTTP+SSE sockets. Running the load generator on a separate host keeps the
-  measured VM's sustained CPU share and memory dedicated strictly to `ua serve`.
+  `--credentials-file`):** on a VM sizing run:
+  1. Run `bench_mixed seed-db --db cell.db --policy-out policy.yaml
+     --credentials-out creds.json --orgs <N> --tasks-per-org 1000
+     --notes-per-org 1000`. This seeds managed tokens and restricted `research`
+     session profile bindings for **all** organizations (including `default`)
+     using fresh per-run random tokens, and writes `creds.json` with mode
+     `0600`.
+  2. Copy `cell.db` and `policy.yaml` to the measured hub VM and start
+     `ua serve` pointing at them (`enforce_auth = true`, `oauth_enabled = false`,
+     `policy_file = policy.yaml`; no static `agent_tokens` or `[profiles]`
+     config overrides are needed).
+  3. On a **second machine**, run `bench_mixed --target-url <URL>
+     --credentials-file creds.json --rate-per-org 120 --warmup 180
+     --duration 300 --out result.json` (one org count per external run).
+     Running the load generator on a separate host keeps the measured VM's
+     sustained CPU share and memory dedicated strictly to `ua serve`; hub
+     `cpu`/`rss` and one-way SSE delay are reported as `null` (generator
+     resources sit under `phases[].generator`, and stream events are counted by
+     generator receive time).
 

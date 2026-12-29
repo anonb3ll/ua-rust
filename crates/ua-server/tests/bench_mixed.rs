@@ -1,10 +1,11 @@
 //! Unit and loopback-socket tests for `examples/bench_mixed.rs` (#3401 S1).
 //!
 //! Exercises CLI parsing, multi-org identity generation, paced schedule math,
-//! noisy-neighbor role aggregation, 30 s plateau bucket calculation, a tiny
-//! 3-org in-process paced + burst run, and `seed-db` + `--target-url` external
-//! HTTP+SSE execution over a real TCP loopback socket — with zero benchmark
-//! load runs.
+//! completion-time bucketing, noisy-neighbor role aggregation, comparison key
+//! matching, early SSE disconnect accounting, a tiny 3-org in-process paced +
+//! burst run, multi-client unpaced runs, and self-contained `seed-db` +
+//! `--target-url` external HTTP+SSE execution over a real TCP loopback socket —
+//! with zero benchmark load runs.
 
 #[path = "../examples/bench_mixed.rs"]
 #[allow(dead_code)]
@@ -14,15 +15,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::Router;
+use axum::response::sse::{Event as SseEvent, Sse};
+use axum::routing::get;
 use bench_mixed::{
-    BucketRec, Op, OrgRole, OrgSummaryRec, Outcome, Recorder, RunArgs, SeedDbArgs, StreamRec,
-    assign_org_roles, bench_config, build_buckets_json, build_identities, compute_scheduled_latency,
-    org_name, paced_org_interval, paced_phase_offset, parse_run, parse_seed_db, run, run_external,
-    seed_db_command, summarize_org_group, summary_markdown,
+    BucketRec, CredentialsManifest, Identity, Op, OrgRole, OrgSummaryRec, Outcome, Recorder, RunArgs,
+    SeedDbArgs, StreamRec, assign_org_roles, build_buckets_json, build_identities, compare_markdown,
+    completion_bucket, compute_scheduled_latency, in_measure_window, org_name, paced_org_interval,
+    paced_phase_offset, parse_run, parse_seed_db, run, run_external, scheduled_ticks_until, seed_db_command,
+    subscriber_external, summarize_org_group, summary_markdown,
 };
+use serde_json::json;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
-use ua_core::DEFAULT_ORG;
+use ua_core::{Config, DEFAULT_ORG};
 use ua_server::AppState;
 use ua_tools::{Hub, builtin_registry};
 
@@ -34,7 +40,7 @@ fn s(items: &[&str]) -> impl Iterator<Item = String> {
 fn parse_run_and_seed_db_validate_flags() {
     let parsed = parse_run(s(&[
         "--orgs",
-        "1,5,10,15,20,30",
+        "2,5,10,15,20,30",
         "--tasks-per-org",
         "1000",
         "--notes-per-org",
@@ -55,7 +61,7 @@ fn parse_run_and_seed_db_validate_flags() {
         "180",
     ]))
     .expect("valid paced multi-org flags");
-    assert_eq!(parsed.orgs, vec![1, 5, 10, 15, 20, 30]);
+    assert_eq!(parsed.orgs, vec![2, 5, 10, 15, 20, 30]);
     assert!(parsed.orgs_explicit);
     assert_eq!(parsed.tasks_per_org, Some(1000));
     assert_eq!(parsed.notes_per_org, Some(1000));
@@ -75,6 +81,27 @@ fn parse_run_and_seed_db_validate_flags() {
     assert!(parse_run(s(&["--rate-per-org", "0"])).is_err());
     assert!(parse_run(s(&["--rate-per-org", "-10"])).is_err());
     assert!(parse_run(s(&["--orgs", "0"])).is_err());
+
+    // Finding #4: external mode rejects multiple --orgs tiers at parse time.
+    let multi_ext = parse_run(s(&[
+        "--target-url",
+        "http://127.0.0.1:8765",
+        "--credentials-file",
+        "creds.json",
+        "--orgs",
+        "1,5,10",
+    ]));
+    assert!(multi_ext.is_err(), "external mode must reject multiple --orgs counts");
+
+    // Finding #10: --burst-orgs must be strictly less than every requested --orgs tier.
+    assert!(
+        parse_run(s(&["--orgs", "1,5", "--burst-orgs", "1"])).is_err(),
+        "must reject tier with zero victim orgs"
+    );
+    assert!(
+        parse_run(s(&["--orgs", "2", "--burst-orgs", "2"])).is_err(),
+        "must reject burst_orgs == org_count"
+    );
 
     let seed = parse_seed_db(s(&[
         "--db",
@@ -120,16 +147,155 @@ fn identities_preserve_legacy_two_org_names_and_scale_past_twenty() {
 }
 
 #[test]
-fn paced_schedule_staggers_orgs_and_measures_scheduled_latency() {
+fn paced_schedule_window_and_completion_bucketing() {
     let interval = paced_org_interval(120.0);
     assert_eq!(interval, Duration::from_millis(500));
 
     let offsets: Vec<u128> = (0..10).map(|i| paced_phase_offset(i, 10, interval).as_millis()).collect();
     assert_eq!(offsets, vec![0, 50, 100, 150, 200, 250, 300, 350, 400, 450]);
 
-    let scheduled = Instant::now();
-    let completed = scheduled + Duration::from_millis(85);
-    assert_eq!(compute_scheduled_latency(scheduled, completed), Duration::from_millis(85));
+    let origin = Instant::now();
+    let measure_from = origin + Duration::from_secs(5);
+    let measure_until = measure_from + Duration::from_secs(10);
+
+    // Finding #5: half-open window excludes exact measure_until boundary and counts exact 20 ticks.
+    assert!(in_measure_window(measure_from, measure_from, measure_until));
+    assert!(!in_measure_window(measure_until, measure_from, measure_until));
+    let measured_ticks = scheduled_ticks_until(origin, interval, measure_until)
+        .filter(|&t| in_measure_window(t, measure_from, measure_until))
+        .count();
+    assert_eq!(measured_ticks, 20);
+
+    // Scheduled latency includes queue wait; completion_bucket buckets by completion time.
+    let scheduled = measure_from;
+    let completed_late = measure_from + Duration::from_secs(65);
+    assert_eq!(compute_scheduled_latency(scheduled, completed_late), Duration::from_secs(65));
+    assert_eq!(
+        completion_bucket(measure_from + Duration::from_secs(7), measure_from, measure_until, 3),
+        Some(2)
+    );
+    assert_eq!(completion_bucket(measure_until, measure_from, measure_until, 3), None);
+
+    // Finding #2: zero-completion late buckets must appear explicitly and trigger 100% degradation.
+    let mut stalled: BTreeMap<u64, BucketRec> = BTreeMap::new();
+    stalled.insert(0, BucketRec { lat_us: vec![10_000; 40], errors: 0 });
+    stalled.insert(1, BucketRec { lat_us: vec![10_000; 40], errors: 0 });
+    let (rows, deg) = build_buckets_json(&stalled, 30, 240.0);
+    assert_eq!(rows.len(), 8, "all 8 buckets (including 6 zero-completion buckets) must be emitted");
+    assert_eq!(rows[7]["calls"], 0);
+    assert_eq!(rows[7]["calls_per_s"], 0.0);
+    assert_eq!(deg, Some(100.0));
+}
+
+#[test]
+fn compare_markdown_distinguishes_org_tiers_flags_mismatches_and_accepts_legacy() {
+    let phase = |orgs: i64, mode: &str, clients: i64, p95: f64, cps: f64| {
+        json!({
+            "orgs": orgs,
+            "mode": mode,
+            "clients": clients,
+            "sse_subscribers": clients,
+            "rate_per_org_rpm": serde_json::Value::Null,
+            "burst_orgs": 0,
+            "burst_clients": 0,
+            "burst_sse": 0,
+            "totals": { "p95_ms": p95, "calls_per_s": cps },
+            "ops": {},
+            "sse": { "delay_p95_ms": 5.0 },
+            "rss": { "peak_kb": 1024 },
+        })
+    };
+    let report = |phases: serde_json::Value, transport: &str, rate: serde_json::Value| {
+        json!({
+            "meta": { "revision": "aaa", "build_profile": "release", "host": { "os": "linux" } },
+            "workload": {
+                "seed": "0x1",
+                "tasks": 100,
+                "notes": 100,
+                "tasks_per_org": serde_json::Value::Null,
+                "notes_per_org": serde_json::Value::Null,
+                "orgs": [1, 5],
+                "rate_per_org_rpm": rate,
+                "burst_orgs": 0,
+                "burst_clients": 0,
+                "burst_sse": 0,
+                "sse_subscribers": "same as clients",
+                "duration_s": 60,
+                "warmup_s": 10,
+                "transport": transport,
+            },
+            "phases": phases,
+        })
+    };
+
+    // Finding #1: --orgs 1,5 --clients 8 must compare BOTH org=1 and org=5 phases without overwriting.
+    let base = report(
+        json!([phase(1, "unpaced", 8, 10.0, 100.0), phase(5, "unpaced", 8, 20.0, 80.0)]),
+        "in-process tower oneshot through ua_server::router (no socket)",
+        serde_json::Value::Null,
+    );
+    let cand = report(
+        json!([phase(1, "unpaced", 8, 12.0, 110.0), phase(5, "unpaced", 8, 25.0, 70.0)]),
+        "in-process tower oneshot through ua_server::router (no socket)",
+        serde_json::Value::Null,
+    );
+    let md = compare_markdown(&base, &cand);
+    assert!(!md.contains("Not comparable"), "identical workloads must be comparable:\n{md}");
+    assert!(md.contains("orgs=1 unpaced c=8"), "missing org=1 phase:\n{md}");
+    assert!(md.contains("orgs=5 unpaced c=8"), "missing org=5 phase:\n{md}");
+
+    // Mismatched transport or pacing must be flagged Not comparable.
+    let diff_transport = report(
+        json!([phase(1, "unpaced", 8, 12.0, 110.0)]),
+        "external HTTP+SSE over network sockets (generator on separate host)",
+        serde_json::Value::Null,
+    );
+    assert!(compare_markdown(&base, &diff_transport).contains("**Not comparable:**"));
+
+    // Legacy two-org unpaced JSON (missing orgs/mode/burst/tasks_per_org) compares cleanly with new two-org unpaced JSON.
+    let legacy = json!({
+        "meta": { "revision": "old", "build_profile": "release", "host": { "os": "linux" } },
+        "workload": {
+            "seed": "0x1",
+            "tasks": 100,
+            "notes": 100,
+            "sse_subscribers": "same as clients",
+            "duration_s": 60,
+            "warmup_s": 10,
+            "transport": "in-process tower oneshot through ua_server::router (no socket)",
+        },
+        "phases": [{
+            "clients": 8,
+            "sse_subscribers": 8,
+            "totals": { "p95_ms": 10.0, "calls_per_s": 100.0 },
+            "ops": {},
+            "sse": { "delay_p95_ms": 4.0 },
+            "rss": { "peak_kb": 1000 },
+        }],
+    });
+    let new_two_org = json!({
+        "meta": { "revision": "new", "build_profile": "release", "host": { "os": "linux" } },
+        "workload": {
+            "seed": "0x1",
+            "tasks": 100,
+            "notes": 100,
+            "tasks_per_org": serde_json::Value::Null,
+            "notes_per_org": serde_json::Value::Null,
+            "orgs": [2],
+            "rate_per_org_rpm": serde_json::Value::Null,
+            "burst_orgs": 0,
+            "burst_clients": 0,
+            "burst_sse": 0,
+            "sse_subscribers": "same as clients",
+            "duration_s": 60,
+            "warmup_s": 10,
+            "transport": "in-process tower oneshot through ua_server::router (no socket)",
+        },
+        "phases": [phase(2, "unpaced", 8, 9.0, 110.0)],
+    });
+    let legacy_md = compare_markdown(&legacy, &new_two_org);
+    assert!(!legacy_md.contains("Not comparable"), "legacy 2-org report must compare:\n{legacy_md}");
+    assert!(legacy_md.contains("| 8 | (all) |"), "legacy 2-org phase should match:\n{legacy_md}");
 }
 
 #[test]
@@ -171,8 +337,14 @@ fn role_assignment_noisy_neighbor_breakdown_and_plateau_buckets() {
 
     let s_victim =
         StreamRec { org: "default".into(), events: 5, delays_ms: vec![10, 20], ..Default::default() };
-    let s_burst =
-        StreamRec { org: "org-4".into(), events: 50, gaps: 1, delays_ms: vec![200], ..Default::default() };
+    let s_burst = StreamRec {
+        org: "org-4".into(),
+        events: 50,
+        gaps: 1,
+        disconnects: 2,
+        delays_ms: vec![200],
+        ..Default::default()
+    };
     let victims = vec!["default".to_string(), "org-b".to_string(), "org-3".to_string()];
     let bursters = vec!["org-4".to_string()];
 
@@ -187,12 +359,14 @@ fn role_assignment_noisy_neighbor_breakdown_and_plateau_buckets() {
     assert_eq!(v_json["p95_ms"], 90.0);
     assert_eq!(v_json["service_p95_ms"], 25.0);
     assert_eq!(v_json["sse"]["gaps"], 0);
+    assert_eq!(v_json["sse"]["disconnects"], 0);
 
     assert_eq!(b_json["role"], "burster");
     assert_eq!(b_json["org_count"], 1);
     assert_eq!(b_json["calls"], 1);
     assert_eq!(b_json["errors"], 1);
     assert_eq!(b_json["sse"]["gaps"], 1);
+    assert_eq!(b_json["sse"]["disconnects"], 2);
 
     // Plateau degradation check: early 60s = 40 calls / 30s bucket, late 180s = 30 calls / 30s bucket => +25% drop.
     let mut buckets: BTreeMap<u64, BucketRec> = BTreeMap::new();
@@ -204,10 +378,36 @@ fn role_assignment_noisy_neighbor_breakdown_and_plateau_buckets() {
     assert_eq!(rows.len(), 8);
     assert_eq!(deg, Some(25.0));
 
-    // Empty org summary stays well-formed.
     let empty: BTreeMap<String, OrgSummaryRec> = BTreeMap::new();
     let e_json = summarize_org_group(&bursters, &empty, &[], 10.0, Some(OrgRole::Burster));
     assert_eq!(e_json["calls"], 0);
+}
+
+#[tokio::test]
+async fn unpaced_multi_org_runs_every_client_tier_on_fresh_db() {
+    // Finding #6: --orgs 2 --clients 1,2 without pacing must run BOTH client tiers.
+    let args = RunArgs {
+        tasks: 2,
+        notes: 2,
+        tasks_per_org: Some(1),
+        notes_per_org: Some(1),
+        orgs: vec![2],
+        orgs_explicit: true,
+        clients: vec![1, 2],
+        rate_per_org_rpm: None,
+        duration_s: 1,
+        warmup_s: 0,
+        bucket_s: 1,
+        ..RunArgs::default()
+    };
+    let res = run(&args).await.expect("unpaced multi-client run");
+    let phases = res["phases"].as_array().expect("phases array");
+    assert_eq!(phases.len(), 2, "must execute every requested client count");
+    assert_eq!(phases[0]["clients"], 1);
+    assert_eq!(phases[1]["clients"], 2);
+    assert_eq!(phases[0]["totals"]["errors"], 0);
+    assert_eq!(phases[1]["totals"]["errors"], 0);
+    assert!(phases[0]["drain_s"].is_number());
 }
 
 #[tokio::test]
@@ -237,6 +437,8 @@ async fn paced_multi_org_and_s3_burst_run_end_to_end_in_process() {
     assert_eq!(phase["orgs"], 3);
     assert_eq!(phase["mode"], "paced");
     assert_eq!(phase["burst_orgs"], 1);
+    assert_eq!(phase["duration_s"], 1.0);
+    assert!(phase["drain_s"].is_number());
     assert_eq!(phase["totals"]["errors"], 0, "unexpected errors: {}", phase["totals"]);
     assert!(phase["totals"]["calls"].as_u64().unwrap_or(0) > 0);
     assert_eq!(phase["roles"]["victim"]["org_count"], 2);
@@ -245,6 +447,7 @@ async fn paced_multi_org_and_s3_burst_run_end_to_end_in_process() {
     assert!(phase["roles"]["burster"]["calls"].as_u64().unwrap_or(0) > 0);
     assert_eq!(phase["by_org"].as_object().unwrap().len(), 3);
     assert_eq!(phase["sse"]["open_errors"].as_array().unwrap().len(), 0);
+    assert_eq!(phase["sse"]["disconnects"], 0);
 
     let md = summary_markdown(&res);
     assert!(md.contains("role breakdown (noisy-neighbor)"), "{md}");
@@ -253,7 +456,7 @@ async fn paced_multi_org_and_s3_burst_run_end_to_end_in_process() {
 }
 
 #[tokio::test]
-async fn seed_db_and_external_http_sse_driver_work_over_real_tcp_socket() {
+async fn seed_db_is_self_contained_with_random_0600_tokens_and_external_driver_separates_metrics() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("cell.db");
@@ -271,14 +474,33 @@ async fn seed_db_and_external_http_sse_driver_work_over_real_tcp_socket() {
     };
     let seeded = seed_db_command(&seed_args).await.expect("seed-db");
     assert_eq!(seeded["orgs"], 2);
-    assert!(db_path.exists());
-    assert!(policy_path.exists());
-    assert!(creds_path.exists());
 
-    // Start a real TCP HTTP+SSE server using the seeded DB and policy.
-    let ids = build_identities(2);
-    let cfg = bench_config(dir.path(), &db_path, &policy_path, &ids);
-    let hub = Hub::open(cfg).expect("open seeded hub");
+    // Finding #8: credentials file is mode 0600 on Unix and uses fresh random tokens.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&creds_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "credentials file must be mode 0600, got {mode:o}");
+    }
+    let manifest: CredentialsManifest = serde_json::from_slice(&std::fs::read(&creds_path).unwrap()).unwrap();
+    let fixed_tokens: BTreeSet<String> = build_identities(2).into_iter().map(|i| i.token).collect();
+    for id in &manifest.identities {
+        assert!(id.token.starts_with("ua_bench_"), "expected random ua_bench_ token, got {}", id.token);
+        assert!(!fixed_tokens.contains(&id.token), "seed-db must not emit public fixed fixture tokens");
+    }
+
+    // Finding #7: start the TCP server ONLY from what seed-db wrote (NO bench_config,
+    // NO static agent_tokens, NO cfg.profiles overrides).
+    let mut cfg = Config::for_home(dir.path());
+    cfg.db_path = Some(db_path.clone());
+    cfg.policy_file = Some(policy_path.clone());
+    cfg.public_url = Some("https://hub.example.com".into());
+    cfg.enforce_auth = true;
+    cfg.oauth_enabled = false;
+    assert!(cfg.agent_tokens.is_none());
+    assert!(cfg.profiles.is_empty());
+
+    let hub = Hub::open(cfg).expect("open seeded hub without bench_config");
     let registry = Arc::new(builtin_registry());
     let ct = CancellationToken::new();
     let app = ua_server::router(AppState::new(hub, registry), ct.clone());
@@ -290,11 +512,33 @@ async fn seed_db_and_external_http_sse_driver_work_over_real_tcp_socket() {
     });
 
     let target_url = format!("http://{addr}");
+    // Verify default-org restricted identity is denied by policy without cfg.profiles.
+    let raw_client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let default_restricted = manifest
+        .identities
+        .iter()
+        .find(|i| i.org == DEFAULT_ORG && i.restricted)
+        .expect("default restricted");
+    let deny_resp = raw_client
+        .post(format!("{target_url}/api/tools/task_add"))
+        .header("authorization", format!("Bearer {}", default_restricted.token))
+        .header("x-ua-session", default_restricted.session_key())
+        .json(&json!({ "title": "should deny" }))
+        .send()
+        .await
+        .expect("restricted call");
+    assert_eq!(
+        deny_resp.status().as_u16(),
+        403,
+        "default-org restricted caller must be denied without cfg.profiles"
+    );
+
+    // Run external driver with default rate_per_org_rpm (None -> effective 120.0).
     let run_args = RunArgs {
         orgs: vec![2],
         orgs_explicit: true,
         clients_per_org: 2,
-        rate_per_org_rpm: Some(240.0),
+        rate_per_org_rpm: None,
         sse_per_org: 1,
         duration_s: 1,
         warmup_s: 0,
@@ -310,16 +554,75 @@ async fn seed_db_and_external_http_sse_driver_work_over_real_tcp_socket() {
     let phase = &res["phases"][0];
     assert_eq!(phase["orgs"], 2);
     assert_eq!(phase["mode"], "paced");
+    assert_eq!(phase["duration_s"], 1.0);
+    assert!(phase["drain_s"].is_number());
     assert_eq!(phase["totals"]["errors"], 0, "external errors: {}", phase["totals"]);
-    assert!(phase["totals"]["calls"].as_u64().unwrap_or(0) > 0);
+    assert!(phase["by_org"]["default"]["ok"].as_u64().unwrap_or(0) > 0, "default org calls must succeed");
+    assert!(phase["by_org"]["org-b"]["ok"].as_u64().unwrap_or(0) > 0, "org-b calls must succeed");
+
+    // Finding #3: external SSE delay is null and documented in not_captured.
     assert_eq!(phase["sse"]["subscribers"], 2);
     assert_eq!(phase["sse"]["open_errors"].as_array().unwrap().len(), 0);
+    assert!(phase["sse"]["delay_p50_ms"].is_null());
+    assert!(phase["sse"]["delay_p95_ms"].is_null());
+    assert!(phase["sse"]["delay_p99_ms"].is_null());
+    assert!(phase["sse"]["delay_max_ms"].is_null());
+    assert!(res["not_captured"]["external_stream_delay"].is_string());
+
+    // Finding #9: hub cpu/rss are null, generator resources sit under generator,
+    // workload reflects manifest sizes/seed/effective rpm, and revision_source is generator.
+    assert!(phase["cpu"].is_null());
+    assert!(phase["rss"].is_null());
+    assert!(phase["generator"]["cpu"].is_object() || phase["generator"]["cpu"].is_null());
+    assert!(phase["generator"]["rss"].is_object());
     assert!(phase["wal"].is_null());
     assert!(phase["db"].is_null());
-    assert!(
-        res["workload"]["transport"].as_str().unwrap_or_default().contains("external HTTP+SSE"),
-        "{}",
-        res["workload"]["transport"]
+    assert_eq!(res["workload"]["tasks"], 4);
+    assert_eq!(res["workload"]["notes"], 4);
+    assert_eq!(res["workload"]["tasks_per_org"], 2);
+    assert_eq!(res["workload"]["notes_per_org"], 2);
+    assert_eq!(res["workload"]["seed"], "0x2a");
+    assert_eq!(res["workload"]["rate_per_org_rpm"], 120.0);
+    assert_eq!(res["meta"]["revision_source"], "generator");
+}
+
+#[tokio::test]
+async fn early_server_sse_close_increments_disconnects() {
+    // Finding #11: server closing an SSE stream before stop.cancel() counts as a disconnect.
+    let app = Router::new().route(
+        "/api/events/stream",
+        get(|| async {
+            let stream = futures::stream::iter(vec![Ok::<_, std::convert::Infallible>(
+                SseEvent::default().event("agent.task.created").data(r#"{"seq":1}"#),
+            )]);
+            Sse::new(stream)
+        }),
     );
-    assert!(res["not_captured"]["server_host_metrics"].is_string());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let ct = CancellationToken::new();
+    let server_ct = ct.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).with_graceful_shutdown(async move { server_ct.cancelled().await }).await
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let who = Identity {
+        label: "a".into(),
+        org: DEFAULT_ORG.into(),
+        restricted: false,
+        token: "tok".into(),
+        peer_label: "b".into(),
+    };
+    let now = Instant::now();
+    let stop = CancellationToken::new();
+    let rec =
+        subscriber_external(client, format!("http://{addr}"), who, now, now + Duration::from_secs(5), stop)
+            .await;
+    ct.cancel();
+    let _ = server.await;
+
+    assert!(rec.open_error.is_none());
+    assert_eq!(rec.events, 1);
+    assert_eq!(rec.disconnects, 1, "early server EOF must count as a disconnect");
 }

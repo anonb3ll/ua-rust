@@ -42,6 +42,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
+use rand::RngCore;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -179,8 +180,55 @@ impl Identity {
 pub(crate) struct CredentialsManifest {
     pub(crate) schema: String,
     pub(crate) seed: String,
+    #[serde(default)]
+    pub(crate) tasks: u64,
+    #[serde(default)]
+    pub(crate) notes: u64,
+    #[serde(default)]
+    pub(crate) tasks_per_org: u64,
+    #[serde(default)]
+    pub(crate) notes_per_org: u64,
     pub(crate) orgs: Vec<String>,
     pub(crate) identities: Vec<Identity>,
+}
+
+/// Generate a fresh random bearer token for a networked benchmark hub
+/// (`seed-db`), never reusing public fixed fixture tokens on remote targets.
+fn random_bench_token() -> String {
+    let mut raw = [0u8; 32];
+    rand::rng().fill_bytes(&mut raw);
+    format!("ua_bench_{}", hex::encode(raw))
+}
+
+/// Build an identity roster for `org_count` orgs with fresh random tokens
+/// per run (used by `seed-db` for remote/networked hubs).
+pub(crate) fn build_identities_random(org_count: usize) -> Vec<Identity> {
+    let mut ids = build_identities(org_count);
+    for id in &mut ids {
+        id.token = random_bench_token();
+    }
+    ids
+}
+
+/// Write `bytes` to `path` with mode `0600` on Unix so generated remote
+/// benchmark credentials are owner-readable only.
+fn write_file_0600(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f =
+            std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)?;
+        Ok(())
+    }
 }
 
 /// Canonical organization id for index `idx` (`0` = `default`, `1` = `org-b`
@@ -497,6 +545,46 @@ pub(crate) fn compute_scheduled_latency(scheduled_at: Instant, completed_at: Ins
     completed_at.saturating_duration_since(scheduled_at)
 }
 
+/// Whether `ts` falls in the half-open measurement window `[measure_from, measure_until)`.
+pub(crate) fn in_measure_window(ts: Instant, measure_from: Instant, measure_until: Instant) -> bool {
+    ts >= measure_from && ts < measure_until
+}
+
+/// Bucket index by completion time within `[measure_from, measure_until)`.
+/// Returns `None` for completions outside the measured window so late drains
+/// do not open extra buckets and growing backlogs lower late-bucket rates.
+pub(crate) fn completion_bucket(
+    completed: Instant,
+    measure_from: Instant,
+    measure_until: Instant,
+    bucket_s: u64,
+) -> Option<u64> {
+    if !in_measure_window(completed, measure_from, measure_until) {
+        return None;
+    }
+    Some(completed.saturating_duration_since(measure_from).as_secs() / bucket_s.max(1))
+}
+
+/// Deterministic iterator of scheduled tick instants strictly inside
+/// `[first_tick, measure_until)` (half-open, so a tick landing at exactly
+/// `measure_until` is never emitted or counted).
+pub(crate) fn scheduled_ticks_until(
+    first_tick: Instant,
+    interval: Duration,
+    measure_until: Instant,
+) -> impl Iterator<Item = Instant> {
+    let mut next_tick = first_tick;
+    std::iter::from_fn(move || {
+        if next_tick < measure_until {
+            let cur = next_tick;
+            next_tick += interval;
+            Some(cur)
+        } else {
+            None
+        }
+    })
+}
+
 // --- outcomes and recording -------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -673,23 +761,26 @@ fn latency_json(sorted_us: &[u32]) -> Value {
 }
 
 /// Compute bucket time-series JSON and E2 burst-plateau degradation percent.
-/// Compares the mean throughput of the final buckets (last 180 s, or the
-/// second half when total duration is shorter) against the early window
-/// (first 60 s, or first bucket). Positive percent means throughput dropped in
-/// the late window (e.g. burst-credit exhaustion).
+/// Emits every bucket `0..total_buckets` (including zero-completion buckets)
+/// so stalls or growing backlogs appear as reduced/zero throughput rather than
+/// disappearing from the plateau check.
 pub(crate) fn build_buckets_json(
     buckets: &BTreeMap<u64, BucketRec>,
     bucket_s: u64,
-    wall_s: f64,
+    measure_duration_s: f64,
 ) -> (Vec<Value>, Option<f64>) {
     let bucket_s = bucket_s.max(1);
-    let mut rows = Vec::with_capacity(buckets.len());
-    let mut rates: Vec<(u64, f64)> = Vec::with_capacity(buckets.len());
-    for (&idx, rec) in buckets {
-        let mut lat = rec.lat_us.clone();
-        lat.sort_unstable();
+    let total_buckets = ((measure_duration_s.ceil() as u64).max(1)).div_ceil(bucket_s);
+    let mut rows = Vec::with_capacity(total_buckets as usize);
+    let mut rates: Vec<(u64, f64)> = Vec::with_capacity(total_buckets as usize);
+    for idx in 0..total_buckets {
         let start_s = (idx * bucket_s) as f64;
-        let span_s = (wall_s - start_s).clamp(0.001, bucket_s as f64);
+        let span_s = (measure_duration_s - start_s).clamp(0.001, bucket_s as f64);
+        let (mut lat, errors) = match buckets.get(&idx) {
+            Some(rec) => (rec.lat_us.clone(), rec.errors),
+            None => (Vec::new(), 0),
+        };
+        lat.sort_unstable();
         let rate = lat.len() as f64 / span_s;
         rates.push((idx, rate));
         rows.push(json!({
@@ -699,7 +790,7 @@ pub(crate) fn build_buckets_json(
             "calls_per_s": round3(rate),
             "p50_ms": ms(pct(&lat, 50.0)),
             "p95_ms": ms(pct(&lat, 95.0)),
-            "errors": rec.errors,
+            "errors": errors,
         }));
     }
     let degradation = if rates.len() < 2 {
@@ -721,7 +812,7 @@ pub(crate) fn summarize_org_group(
     orgs: &[String],
     rec_map: &BTreeMap<String, OrgSummaryRec>,
     streams: &[&StreamRec],
-    wall_s: f64,
+    duration_s: f64,
     role: Option<OrgRole>,
 ) -> Value {
     let mut all_sched = Vec::new();
@@ -762,10 +853,10 @@ pub(crate) fn summarize_org_group(
     out["org_count"] = json!(orgs.len());
     out["orgs"] = json!(orgs);
     out["offered_calls"] = json!(offered);
-    out["offered_calls_per_s"] = json!(round3(offered as f64 / wall_s.max(0.001)));
+    out["offered_calls_per_s"] = json!(round3(offered as f64 / duration_s.max(0.001)));
     out["dropped_schedule_ticks"] = json!(dropped);
     out["calls"] = json!(all_sched.len());
-    out["calls_per_s"] = json!(round3(all_sched.len() as f64 / wall_s.max(0.001)));
+    out["calls_per_s"] = json!(round3(all_sched.len() as f64 / duration_s.max(0.001)));
     out["service_p50_ms"] = json!(ms(pct(&all_svc, 50.0)));
     out["service_p95_ms"] = json!(ms(pct(&all_svc, 95.0)));
     out["service_p99_ms"] = json!(ms(pct(&all_svc, 99.0)));
@@ -779,11 +870,22 @@ pub(crate) fn summarize_org_group(
 }
 
 fn summarize_streams(streams: &[&StreamRec]) -> Value {
+    let external = streams.iter().any(|s| s.external);
     let mut delays: Vec<u32> = streams.iter().flat_map(|s| s.delays_ms.iter().copied()).collect();
     delays.sort_unstable();
     let mut opens: Vec<f64> = streams.iter().filter(|s| s.open_error.is_none()).map(|s| s.open_ms).collect();
     opens.sort_by(f64::total_cmp);
     let open_errors: Vec<&str> = streams.iter().filter_map(|s| s.open_error.as_deref()).collect();
+    let (d50, d95, d99, dmax) = if external {
+        (Value::Null, Value::Null, Value::Null, Value::Null)
+    } else {
+        (
+            json!(pct(&delays, 50.0)),
+            json!(pct(&delays, 95.0)),
+            json!(pct(&delays, 99.0)),
+            json!(delays.last().copied().unwrap_or(0)),
+        )
+    };
     json!({
         "subscribers": streams.len(),
         "open_errors": open_errors,
@@ -793,10 +895,11 @@ fn summarize_streams(streams: &[&StreamRec]) -> Value {
         "visibility_checked_delivered": streams.iter().map(|s| s.visibility_checked).sum::<u64>(),
         "gaps": streams.iter().map(|s| s.gaps).sum::<u64>(),
         "revoked": streams.iter().map(|s| s.revoked).sum::<u64>(),
-        "delay_p50_ms": pct(&delays, 50.0),
-        "delay_p95_ms": pct(&delays, 95.0),
-        "delay_p99_ms": pct(&delays, 99.0),
-        "delay_max_ms": delays.last().copied().unwrap_or(0),
+        "disconnects": streams.iter().map(|s| s.disconnects).sum::<u64>(),
+        "delay_p50_ms": d50,
+        "delay_p95_ms": d95,
+        "delay_p99_ms": d99,
+        "delay_max_ms": dmax,
     })
 }
 
@@ -956,9 +1059,25 @@ pub(crate) fn parse_run(mut it: impl Iterator<Item = String>) -> Result<RunArgs,
     if a.credentials_file.is_some() && a.target_url.is_none() {
         return Err("--credentials-file requires --target-url".into());
     }
-    if a.burst_orgs > 0 && a.rate_per_org_rpm.is_none() {
-        // Default victim pacing matches the hosted capacity plan (120 calls/min).
-        a.rate_per_org_rpm = Some(120.0);
+    if a.target_url.is_some() && a.orgs.len() > 1 {
+        return Err(
+            "--target-url accepts at most one organization count in --orgs (run one tier per external target)"
+                .into(),
+        );
+    }
+    if a.burst_orgs > 0 {
+        for &org_count in &a.orgs {
+            if a.burst_orgs >= org_count {
+                return Err(format!(
+                    "--burst-orgs ({}) must be less than every requested --orgs tier (got {org_count}) so at least one victim organization remains",
+                    a.burst_orgs
+                ));
+            }
+        }
+        if a.rate_per_org_rpm.is_none() {
+            // Default victim pacing matches the hosted capacity plan (120 calls/min).
+            a.rate_per_org_rpm = Some(120.0);
+        }
     }
     Ok(a)
 }
@@ -1063,7 +1182,9 @@ fn run_main(args: impl Iterator<Item = String>) -> anyhow::Result<()> {
 // --- seed-db command (for second-machine VM runs) ---------------------------
 
 pub(crate) async fn seed_db_command(a: &SeedDbArgs) -> anyhow::Result<Value> {
-    let ids = build_identities(a.orgs);
+    // Generate fresh random tokens per run so public fixture tokens never
+    // become valid credentials on a networked benchmark hub.
+    let ids = build_identities_random(a.orgs);
     let orgs: Vec<String> = (0..a.orgs).map(org_name).collect();
     if let Some(parent) = a.policy_out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -1076,15 +1197,25 @@ pub(crate) async fn seed_db_command(a: &SeedDbArgs) -> anyhow::Result<Value> {
     }
     std::fs::write(&a.policy_out, policy_yaml(&ids))?;
     let home = a.db.parent().unwrap_or_else(|| Path::new("."));
-    let cfg = bench_config(home, &a.db, &a.policy_out, &ids);
+    // Open strictly from DB + policy (no static agent_tokens or [profiles] in
+    // config) so a real remote `ua serve` started with only the seeded DB and
+    // policy file authenticates every organization, including `default`.
+    let mut cfg = Config::for_home(home);
+    cfg.db_path = Some(a.db.clone());
+    cfg.public_url = Some(PUBLIC_URL.into());
+    cfg.enforce_auth = true;
+    cfg.oauth_enabled = false;
+    cfg.policy_file = Some(a.policy_out.clone());
+
     let registry = Arc::new(builtin_registry());
     let hub = Hub::open(cfg)?;
     ua_tools::people::bootstrap(&hub)?;
-    add_extra_orgs(&hub, &orgs, &ids)?;
-    bind_extra_org_profiles(&hub, &ids)?;
+    seed_all_orgs_tokens_and_profiles(&hub, &orgs, &ids)?;
+    let total_tasks = a.tasks_per_org * a.orgs as u64;
+    let total_notes = a.notes_per_org * a.orgs as u64;
     let run_args = RunArgs {
-        tasks: a.tasks_per_org * a.orgs as u64,
-        notes: a.notes_per_org * a.orgs as u64,
+        tasks: total_tasks,
+        notes: total_notes,
         tasks_per_org: Some(a.tasks_per_org),
         notes_per_org: Some(a.notes_per_org),
         orgs: vec![a.orgs],
@@ -1098,10 +1229,15 @@ pub(crate) async fn seed_db_command(a: &SeedDbArgs) -> anyhow::Result<Value> {
     let manifest = CredentialsManifest {
         schema: "ua-bench-credentials/1".to_string(),
         seed: format!("{:#x}", a.seed),
+        tasks: total_tasks,
+        notes: total_notes,
+        tasks_per_org: a.tasks_per_org,
+        notes_per_org: a.notes_per_org,
         orgs,
         identities: ids,
     };
-    std::fs::write(&a.credentials_out, format!("{}\n", serde_json::to_string_pretty(&manifest)?))?;
+    let body = format!("{}\n", serde_json::to_string_pretty(&manifest)?);
+    write_file_0600(&a.credentials_out, body.as_bytes())?;
     Ok(json!({
         "db": a.db.display().to_string(),
         "policy": a.policy_out.display().to_string(),
@@ -1109,6 +1245,54 @@ pub(crate) async fn seed_db_command(a: &SeedDbArgs) -> anyhow::Result<Value> {
         "orgs": a.orgs,
         "seed": seed_report,
     }))
+}
+
+/// Seed non-default `orgs`, managed `agent_tokens` for EVERY organization
+/// (including `default`), and `session_profiles` bindings for EVERY restricted
+/// identity (including `default`) so a remote `ua serve` needs no static
+/// `agent_tokens` or `[profiles]` overrides in its config file.
+fn seed_all_orgs_tokens_and_profiles(hub: &Hub, orgs: &[String], ids: &[Identity]) -> anyhow::Result<()> {
+    let extra_orgs: Vec<String> = orgs.iter().filter(|o| o.as_str() != DEFAULT_ORG).cloned().collect();
+    let token_rows: Vec<(String, String, String)> = ids
+        .iter()
+        .map(|i| (i.org.clone(), i.label.clone(), ua_tools::families::tokens::digest(&i.token)))
+        .collect();
+    let restricted: Vec<Identity> = ids.iter().filter(|i| i.restricted).cloned().collect();
+    let profile_rows: Vec<(String, String, String)> =
+        restricted.iter().map(|i| (i.org.clone(), i.label.clone(), i.session_key())).collect();
+    hub.db().write(move |tx| {
+        for org in &extra_orgs {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
+                 VALUES (?1, ?1, ?2, 'active', '[\"developer\",\"research\"]', '2026-01-01T00:00:00+00:00')",
+                rusqlite::params![org, format!("Bench {org}")],
+            )?;
+        }
+        for (org, label, hash) in &token_rows {
+            tx.execute(
+                "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at) VALUES (?1, ?2, ?3, 't0')",
+                rusqlite::params![org, label, hash],
+            )?;
+        }
+        for (org, label, key) in &profile_rows {
+            tx.execute(
+                "INSERT INTO session_profiles (org_id, identity, session_key, profile, updated_at) \
+                 VALUES (?1, ?2, ?3, 'research', '2026-01-01T00:00:00+00:00')",
+                rusqlite::params![org, label, key],
+            )?;
+        }
+        Ok(())
+    })?;
+    for id in &restricted {
+        let got = ua_tools::sessions::resolve_profile(hub, &id.org, &id.label, Some(&id.session_key()));
+        anyhow::ensure!(
+            got == Profile::Research,
+            "{}/{}: session profile resolves to {got}",
+            id.org,
+            id.label
+        );
+    }
+    Ok(())
 }
 
 // --- the run ----------------------------------------------------------------
@@ -1176,8 +1360,8 @@ pub(crate) async fn run(a: &RunArgs) -> anyhow::Result<Value> {
             "schema": SCHEMA,
             "label": a.label,
             "started_at": started_at,
-            "meta": meta(a),
-            "workload": workload_json(a, &orgs, &ids, "in-process tower oneshot through ua_server::router (no socket)"),
+            "meta": meta(a, false),
+            "workload": workload_json(a, &orgs, &ids, "in-process tower oneshot through ua_server::router (no socket)", false),
             "seed": seed_report,
             "vm_probe": vm_probe,
             "phases": phases,
@@ -1209,23 +1393,33 @@ pub(crate) async fn run(a: &RunArgs) -> anyhow::Result<Value> {
             hub.db().checkpoint_truncate()?;
             (report, probe)
         };
-        let run_db = dir.path().join(format!("run-orgs-{org_count}.db"));
-        copy_db(&base_db, &run_db)?;
-        let cfg = bench_config(dir.path(), &run_db, &policy_path, &ids);
-        let hub = Hub::open(cfg)?;
-        let phase_out = if let Some(rpm) = a.rate_per_org_rpm {
+        if let Some(rpm) = a.rate_per_org_rpm {
+            let run_db = dir.path().join(format!("run-orgs-{org_count}.db"));
+            copy_db(&base_db, &run_db)?;
+            let cfg = bench_config(dir.path(), &run_db, &policy_path, &ids);
+            let hub = Hub::open(cfg)?;
             eprintln!(
                 "bench_mixed: {org_count} org(s), paced {rpm} calls/min/org, burst_orgs={}, {}s + {}s warmup",
                 a.burst_orgs, a.duration_s, a.warmup_s
             );
-            phase_paced_local(hub, registry.clone(), a, &orgs, &ids, rpm, &run_db).await?
+            phases.push(phase_paced_local(hub, registry.clone(), a, &orgs, &ids, rpm, &run_db).await?);
+            remove_db_files(&run_db);
         } else {
-            let clients = a.clients[0];
-            let sse = a.sse.unwrap_or(org_count * a.sse_per_org);
-            phase_unpaced(hub, registry.clone(), a, &orgs, &ids, clients, sse, &run_db).await?
-        };
-        phases.push(phase_out);
-        remove_db_files(&run_db);
+            for &clients in &a.clients {
+                let run_db = dir.path().join(format!("run-orgs-{org_count}-c{clients}.db"));
+                copy_db(&base_db, &run_db)?;
+                let cfg = bench_config(dir.path(), &run_db, &policy_path, &ids);
+                let hub = Hub::open(cfg)?;
+                let sse = a.sse.unwrap_or(clients);
+                eprintln!(
+                    "bench_mixed: {org_count} org(s), {clients} client(s), {sse} stream(s), {}s + {}s warmup",
+                    a.duration_s, a.warmup_s
+                );
+                phases
+                    .push(phase_unpaced(hub, registry.clone(), a, &orgs, &ids, clients, sse, &run_db).await?);
+                remove_db_files(&run_db);
+            }
+        }
         remove_db_files(&base_db);
         last_seed = seed_report;
         last_probe = probe;
@@ -1237,12 +1431,13 @@ pub(crate) async fn run(a: &RunArgs) -> anyhow::Result<Value> {
         "schema": SCHEMA,
         "label": a.label,
         "started_at": started_at,
-        "meta": meta(a),
+        "meta": meta(a, false),
         "workload": workload_json(
             a,
             &last_orgs,
             &last_ids,
-            "in-process tower oneshot through ua_server::router (no socket; generator shares hub process)",
+            "in-process tower oneshot through ua_server::router (no socket)",
+            false,
         ),
         "seed": last_seed,
         "vm_probe": last_probe,
@@ -1733,11 +1928,13 @@ async fn http_external(
 #[derive(Default)]
 pub(crate) struct StreamRec {
     pub(crate) org: String,
+    pub(crate) external: bool,
     pub(crate) events: u64,
     pub(crate) visibility_checked: u64,
     pub(crate) delays_ms: Vec<u32>,
     pub(crate) gaps: u64,
     pub(crate) revoked: u64,
+    pub(crate) disconnects: u64,
     pub(crate) open_ms: f64,
     pub(crate) open_error: Option<String>,
 }
@@ -1746,7 +1943,22 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-fn process_sse_buffer(buf: &mut String, measure_from_ms: u64, rec: &mut StreamRec) {
+/// Process buffered SSE blocks.
+///
+/// - Local in-process streams (`external_window == None`): filter events by
+///   hub ULID timestamp in `[measure_from_ms, measure_until_ms)` and record
+///   one-way `received_ms - minted_ms` delay (same host clock).
+/// - External second-machine streams (`external_window == Some((from, until))`):
+///   filter strictly by the generator's own monotonic receive clock
+///   `[from, until)` and never subtract the remote hub's ULID timestamp from
+///   the generator's clock (one-way delay is reported as `null`).
+fn process_sse_buffer(
+    buf: &mut String,
+    measure_from_ms: u64,
+    measure_until_ms: u64,
+    external_window: Option<(Instant, Instant)>,
+    rec: &mut StreamRec,
+) {
     while let Some(end) = buf.find("\n\n") {
         let block: String = buf.drain(..end + 2).collect();
         let mut event = "";
@@ -1763,33 +1975,45 @@ fn process_sse_buffer(buf: &mut String, measure_from_ms: u64, rec: &mut StreamRe
             "gap" => rec.gaps += 1,
             "auth_revoked" => rec.revoked += 1,
             channel => {
-                let received = now_ms();
-                let v: Value = serde_json::from_str(data_line).unwrap_or(Value::Null);
-                let minted = v["ulid"]
-                    .as_str()
-                    .and_then(|u| ulid::Ulid::from_string(u).ok())
-                    .map(|u| u.timestamp_ms());
-                if let Some(minted) = minted
-                    && minted >= measure_from_ms
-                {
-                    rec.events += 1;
-                    if channel.starts_with("agent.message.") {
-                        rec.visibility_checked += 1;
+                if let Some((from, until)) = external_window {
+                    let received_at = Instant::now();
+                    if in_measure_window(received_at, from, until) {
+                        rec.events += 1;
+                        if channel.starts_with("agent.message.") {
+                            rec.visibility_checked += 1;
+                        }
                     }
-                    rec.delays_ms.push(received.saturating_sub(minted).min(u64::from(u32::MAX)) as u32);
+                } else {
+                    let received = now_ms();
+                    let v: Value = serde_json::from_str(data_line).unwrap_or(Value::Null);
+                    let minted = v["ulid"]
+                        .as_str()
+                        .and_then(|u| ulid::Ulid::from_string(u).ok())
+                        .map(|u| u.timestamp_ms());
+                    if let Some(minted) = minted
+                        && minted >= measure_from_ms
+                        && minted < measure_until_ms
+                    {
+                        rec.events += 1;
+                        if channel.starts_with("agent.message.") {
+                            rec.visibility_checked += 1;
+                        }
+                        rec.delays_ms.push(received.saturating_sub(minted).min(u64::from(u32::MAX)) as u32);
+                    }
                 }
             }
         }
     }
 }
 
-async fn subscriber_local(
+pub(crate) async fn subscriber_local(
     app: Router,
     who: Identity,
     measure_from_ms: u64,
+    measure_until_ms: u64,
     stop: CancellationToken,
 ) -> StreamRec {
-    let mut rec = StreamRec { org: who.org.clone(), ..Default::default() };
+    let mut rec = StreamRec { org: who.org.clone(), external: false, ..Default::default() };
     let opened = Instant::now();
     let resp = match app.oneshot(request(Method::GET, "/api/events/stream", &who, None)).await {
         Ok(r) => r,
@@ -1807,22 +2031,28 @@ async fn subscriber_local(
             _ = stop.cancelled() => break,
             f = body.frame() => f,
         };
-        let Some(Ok(frame)) = frame else { break };
+        let Some(Ok(frame)) = frame else {
+            if !stop.is_cancelled() && rec.revoked == 0 {
+                rec.disconnects += 1;
+            }
+            break;
+        };
         let Ok(data) = frame.into_data() else { continue };
         buf.push_str(&String::from_utf8_lossy(&data));
-        process_sse_buffer(&mut buf, measure_from_ms, &mut rec);
+        process_sse_buffer(&mut buf, measure_from_ms, measure_until_ms, None, &mut rec);
     }
     rec
 }
 
-async fn subscriber_external(
+pub(crate) async fn subscriber_external(
     client: reqwest::Client,
     base_url: String,
     who: Identity,
-    measure_from_ms: u64,
+    measure_from: Instant,
+    measure_until: Instant,
     stop: CancellationToken,
 ) -> StreamRec {
-    let mut rec = StreamRec { org: who.org.clone(), ..Default::default() };
+    let mut rec = StreamRec { org: who.org.clone(), external: true, ..Default::default() };
     let opened = Instant::now();
     let url = format!("{base_url}/api/events/stream");
     let resp = match client
@@ -1851,9 +2081,14 @@ async fn subscriber_external(
             _ = stop.cancelled() => break,
             c = resp.chunk() => c,
         };
-        let Ok(Some(data)) = chunk else { break };
+        let Ok(Some(data)) = chunk else {
+            if !stop.is_cancelled() && rec.revoked == 0 {
+                rec.disconnects += 1;
+            }
+            break;
+        };
         buf.push_str(&String::from_utf8_lossy(&data));
-        process_sse_buffer(&mut buf, measure_from_ms, &mut rec);
+        process_sse_buffer(&mut buf, 0, 0, Some((measure_from, measure_until)), &mut rec);
     }
     rec
 }
@@ -1861,14 +2096,24 @@ async fn subscriber_external(
 fn spawn_subscriber(
     ctx: &OpCtx,
     who: Identity,
+    measure_from: Instant,
+    measure_until: Instant,
     measure_from_ms: u64,
+    measure_until_ms: u64,
     stop: CancellationToken,
 ) -> tokio::task::JoinHandle<StreamRec> {
     match ctx {
-        OpCtx::Local { app, .. } => tokio::spawn(subscriber_local(app.clone(), who, measure_from_ms, stop)),
-        OpCtx::External { client, base_url } => {
-            tokio::spawn(subscriber_external(client.clone(), base_url.clone(), who, measure_from_ms, stop))
+        OpCtx::Local { app, .. } => {
+            tokio::spawn(subscriber_local(app.clone(), who, measure_from_ms, measure_until_ms, stop))
         }
+        OpCtx::External { client, base_url } => tokio::spawn(subscriber_external(
+            client.clone(),
+            base_url.clone(),
+            who,
+            measure_from,
+            measure_until,
+            stop,
+        )),
     }
 }
 
@@ -1940,10 +2185,14 @@ struct PhaseMetricsInput<'a> {
     restricted_clients: usize,
     sse: usize,
     warmup_s: u64,
-    wall_s: f64,
+    duration_s: f64,
+    drain_s: f64,
     bucket_s: u64,
     rate_per_org_rpm: Option<f64>,
     burst_orgs: usize,
+    burst_clients: usize,
+    burst_sse: usize,
+    external: bool,
     rec: Recorder,
     streams: Vec<StreamRec>,
     handler: BTreeMap<String, Vec<u32>>,
@@ -1957,6 +2206,7 @@ struct PhaseMetricsInput<'a> {
 }
 
 fn assemble_phase_json(inp: PhaseMetricsInput<'_>) -> Value {
+    let window_s = inp.duration_s.max(0.001);
     let mut ops = Map::new();
     let mut all: Vec<u32> = Vec::new();
     let mut all_svc: Vec<u32> = Vec::new();
@@ -1974,7 +2224,7 @@ fn assemble_phase_json(inp: PhaseMetricsInput<'_>) -> Value {
         let mut o = latency_json(&r.lat_us);
         o["class"] = json!(op.class());
         o["calls"] = json!(r.lat_us.len());
-        o["calls_per_s"] = json!(round3(r.lat_us.len() as f64 / inp.wall_s.max(0.001)));
+        o["calls_per_s"] = json!(round3(r.lat_us.len() as f64 / window_s));
         o["service_p95_ms"] = json!(ms(pct(&r.service_lat_us, 95.0)));
         o["ok"] = json!(r.ok);
         o["denied"] = json!(r.denied);
@@ -1995,9 +2245,10 @@ fn assemble_phase_json(inp: PhaseMetricsInput<'_>) -> Value {
     let total_dropped: u64 = inp.rec.by_org.values().map(|o| o.dropped_ticks).sum();
     let mut totals = latency_json(&all);
     totals["offered_calls"] = json!(total_offered);
+    totals["offered_calls_per_s"] = json!(round3(total_offered as f64 / window_s));
     totals["dropped_schedule_ticks"] = json!(total_dropped);
     totals["calls"] = json!(all.len());
-    totals["calls_per_s"] = json!(round3(all.len() as f64 / inp.wall_s.max(0.001)));
+    totals["calls_per_s"] = json!(round3(all.len() as f64 / window_s));
     totals["service_p50_ms"] = json!(ms(pct(&all_svc, 50.0)));
     totals["service_p95_ms"] = json!(ms(pct(&all_svc, 95.0)));
     totals["service_p99_ms"] = json!(ms(pct(&all_svc, 99.0)));
@@ -2029,7 +2280,7 @@ fn assemble_phase_json(inp: PhaseMetricsInput<'_>) -> Value {
         let role = inp.roles.get(org).copied();
         by_org.insert(
             org.clone(),
-            summarize_org_group(std::slice::from_ref(org), &inp.rec.by_org, &org_streams, inp.wall_s, role),
+            summarize_org_group(std::slice::from_ref(org), &inp.rec.by_org, &org_streams, window_s, role),
         );
     }
 
@@ -2044,32 +2295,38 @@ fn assemble_phase_json(inp: PhaseMetricsInput<'_>) -> Value {
             inp.streams.iter().filter(|s| role_orgs.contains(&s.org)).collect();
         by_role.insert(
             role.as_str().to_string(),
-            summarize_org_group(&role_orgs, &inp.rec.by_org, &role_streams, inp.wall_s, Some(role)),
+            summarize_org_group(&role_orgs, &inp.rec.by_org, &role_streams, window_s, Some(role)),
         );
     }
 
-    let (buckets, plateau_degradation_pct) = build_buckets_json(&inp.rec.buckets, inp.bucket_s, inp.wall_s);
+    let (buckets, plateau_degradation_pct) = build_buckets_json(&inp.rec.buckets, inp.bucket_s, window_s);
 
     let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64;
-    let cpu = match (inp.ru_before, inp.ru_after) {
+    let total_elapsed_s = (window_s + inp.drain_s).max(0.001);
+    let proc_cpu = match (inp.ru_before, inp.ru_after) {
         (Some(b), Some(e)) => {
             let (user, sys) = (e.0 - b.0, e.1 - b.1);
             json!({
                 "user_s": round3(user),
                 "sys_s": round3(sys),
-                "cores_busy": round3((user + sys) / inp.wall_s.max(0.001)),
-                "utilization": round3((user + sys) / inp.wall_s.max(0.001) / cpus),
+                "cores_busy": round3((user + sys) / total_elapsed_s),
+                "utilization": round3((user + sys) / total_elapsed_s / cpus),
                 "steal_pct": inp.steal_pct,
             })
         }
         _ => Value::Null,
     };
-    let rss = match inp.peak_kb {
+    let proc_rss = match inp.peak_kb {
         Some(kb) => json!({ "peak_kb": kb, "method": "VmHWM after reset at measure start (Linux)" }),
         None => json!({
             "peak_kb": inp.ru_after.map(|r| r.2),
             "method": "getrusage ru_maxrss: process lifetime peak, in KiB",
         }),
+    };
+    let (cpu, rss, generator) = if inp.external {
+        (Value::Null, Value::Null, json!({ "cpu": proc_cpu, "rss": proc_rss }))
+    } else {
+        (proc_cpu, proc_rss, Value::Null)
     };
     let wal_json = match inp.wal {
         Some((before, after, peak)) => json!({
@@ -2093,8 +2350,11 @@ fn assemble_phase_json(inp: PhaseMetricsInput<'_>) -> Value {
         "mode": if inp.rate_per_org_rpm.is_some() { "paced" } else { "unpaced" },
         "rate_per_org_rpm": inp.rate_per_org_rpm,
         "burst_orgs": inp.burst_orgs,
+        "burst_clients": if inp.burst_orgs > 0 { inp.burst_clients } else { 0 },
+        "burst_sse": if inp.burst_orgs > 0 { inp.burst_sse } else { 0 },
         "warmup_s": inp.warmup_s,
-        "duration_s": round3(inp.wall_s),
+        "duration_s": round3(inp.duration_s),
+        "drain_s": round3(inp.drain_s),
         "bucket_s": inp.bucket_s,
         "plateau_degradation_pct": plateau_degradation_pct,
         "buckets": buckets,
@@ -2107,6 +2367,7 @@ fn assemble_phase_json(inp: PhaseMetricsInput<'_>) -> Value {
         "sse": sse_json,
         "cpu": cpu,
         "rss": rss,
+        "generator": generator,
         "wal": wal_json,
         "db": db_json,
         "ledger_events_appended": inp.events_appended,
@@ -2144,9 +2405,12 @@ async fn phase_unpaced(
 
     let warmup = Duration::from_secs(a.warmup_s);
     let measure = Duration::from_secs(a.duration_s);
+    let configured_duration_s = a.duration_s as f64;
     let t0 = Instant::now();
     let measure_from = t0 + warmup;
+    let measure_until = measure_from + measure;
     let measure_from_ms = now_ms() + warmup.as_millis() as u64;
+    let measure_until_ms = measure_from_ms + measure.as_millis() as u64;
     let bucket_s = a.bucket_s.max(1);
 
     let subs: Vec<_> = (0..sse)
@@ -2154,7 +2418,10 @@ async fn phase_unpaced(
             spawn_subscriber(
                 &ctx,
                 subscriber_identity(ids, orgs, j).clone(),
+                measure_from,
+                measure_until,
                 measure_from_ms,
+                measure_until_ms,
                 streams_stop.clone(),
             )
         })
@@ -2170,13 +2437,17 @@ async fn phase_unpaced(
                 let mut rec = Recorder::default();
                 let mut n = 0u64;
                 while !stop.is_cancelled() {
-                    let op = pick_op(mix, &mut rng);
                     let start = Instant::now();
+                    if start >= measure_until {
+                        break;
+                    }
+                    let op = pick_op(mix, &mut rng);
                     let outcome = run_op(&ctx, &who, op, i, n, &mut rng).await;
-                    let took = start.elapsed();
-                    if start >= measure_from {
-                        let b = start.saturating_duration_since(measure_from).as_secs() / bucket_s;
-                        rec.record_full(&who.org, op, took, took, Some(b), outcome);
+                    let completed = Instant::now();
+                    let took = completed.saturating_duration_since(start);
+                    if in_measure_window(start, measure_from, measure_until) {
+                        let b = completion_bucket(completed, measure_from, measure_until, bucket_s);
+                        rec.record_full(&who.org, op, took, took, b, outcome);
                     }
                     n += 1;
                 }
@@ -2185,19 +2456,19 @@ async fn phase_unpaced(
         })
         .collect();
 
-    tokio::time::sleep(warmup).await;
+    tokio::time::sleep_until(tokio::time::Instant::from_std(measure_from)).await;
     let measure_started_at = ua_core::time::now();
     let peak_reset = reset_peak_rss();
     let ru_before = rusage();
     let cpu_stat_before = read_proc_stat_cpu();
-    let wall = Instant::now();
-    tokio::time::sleep(measure).await;
+    tokio::time::sleep_until(tokio::time::Instant::from_std(measure_until)).await;
     stop.cancel();
+    let drain_start = Instant::now();
     let mut rec = Recorder::default();
     for w in workers {
         rec.merge(w.await?);
     }
-    let wall_s = wall.elapsed().as_secs_f64();
+    let drain_s = drain_start.elapsed().as_secs_f64();
     let ru_after = rusage();
     let steal_pct = cpu_steal_pct(cpu_stat_before, read_proc_stat_cpu());
     let peak_kb = if peak_reset { proc_status_kb("VmHWM:") } else { None };
@@ -2221,10 +2492,14 @@ async fn phase_unpaced(
         restricted_clients,
         sse,
         warmup_s: a.warmup_s,
-        wall_s,
+        duration_s: configured_duration_s,
+        drain_s,
         bucket_s,
         rate_per_org_rpm: None,
         burst_orgs: 0,
+        burst_clients: 0,
+        burst_sse: 0,
+        external: false,
         rec,
         streams,
         handler,
@@ -2240,6 +2515,20 @@ async fn phase_unpaced(
 
 // --- paced multi-org & S3 noisy-neighbor phase (local OR external) ----------
 
+struct PacedRunOutput {
+    rec: Recorder,
+    streams: Vec<StreamRec>,
+    duration_s: f64,
+    drain_s: f64,
+    ru_before: Option<(f64, f64, i64)>,
+    ru_after: Option<(f64, f64, i64)>,
+    steal_pct: Option<f64>,
+    peak_kb: Option<u64>,
+    measure_started_at: String,
+    total_clients: usize,
+    total_sse: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive_paced_phase(
     ctx: OpCtx,
@@ -2247,18 +2536,7 @@ async fn drive_paced_phase(
     ids: &[Identity],
     rate_per_org_rpm: f64,
     a: &RunArgs,
-) -> anyhow::Result<(
-    Recorder,
-    Vec<StreamRec>,
-    f64,
-    Option<(f64, f64, i64)>,
-    Option<(f64, f64, i64)>,
-    Option<f64>,
-    Option<u64>,
-    String,
-    usize,
-    usize,
-)> {
+) -> anyhow::Result<PacedRunOutput> {
     let roles = assign_org_roles(orgs, a.burst_orgs);
     let steady_orgs: Vec<&String> =
         orgs.iter().filter(|o| roles.get(*o).copied() != Some(OrgRole::Burster)).collect();
@@ -2268,9 +2546,12 @@ async fn drive_paced_phase(
     let streams_stop = CancellationToken::new();
     let warmup = Duration::from_secs(a.warmup_s);
     let measure = Duration::from_secs(a.duration_s);
+    let configured_duration_s = a.duration_s as f64;
     let t0 = Instant::now();
     let measure_from = t0 + warmup;
+    let measure_until = measure_from + measure;
     let measure_from_ms = now_ms() + warmup.as_millis() as u64;
+    let measure_until_ms = measure_from_ms + measure.as_millis() as u64;
     let bucket_s = a.bucket_s.max(1);
 
     // Spawn SSE subscribers per org.
@@ -2282,7 +2563,15 @@ async fn drive_paced_phase(
         let res = restricted_for(ids, org);
         for j in 0..count {
             let who = if j % 2 == 0 { ord.clone() } else { res.clone() };
-            subs.push(spawn_subscriber(&ctx, who, measure_from_ms, streams_stop.clone()));
+            subs.push(spawn_subscriber(
+                &ctx,
+                who,
+                measure_from,
+                measure_until,
+                measure_from_ms,
+                measure_until_ms,
+                streams_stop.clone(),
+            ));
         }
     }
     let total_sse = subs.len();
@@ -2308,13 +2597,17 @@ async fn drive_paced_phase(
                     let mut rec = Recorder::default();
                     let mut n = 0u64;
                     while !stop.is_cancelled() {
-                        let op = pick_op(&BURSTER_MIX, &mut rng);
                         let start = Instant::now();
+                        if start >= measure_until {
+                            break;
+                        }
+                        let op = pick_op(&BURSTER_MIX, &mut rng);
                         let outcome = run_op(&ctx, &who, op, worker_id, n, &mut rng).await;
-                        let took = start.elapsed();
-                        if start >= measure_from {
-                            let b = start.saturating_duration_since(measure_from).as_secs() / bucket_s;
-                            rec.record_full(&who.org, op, took, took, Some(b), outcome);
+                        let completed = Instant::now();
+                        let took = completed.saturating_duration_since(start);
+                        if in_measure_window(start, measure_from, measure_until) {
+                            let b = completion_bucket(completed, measure_from, measure_until, bucket_s);
+                            rec.record_full(&who.org, op, took, took, b, outcome);
                         }
                         n += 1;
                     }
@@ -2328,15 +2621,15 @@ async fn drive_paced_phase(
             let (tx, rx) = mpsc::channel::<(Instant, u64)>(PACED_QUEUE_CAP);
             let rx = Arc::new(tokio::sync::Mutex::new(rx));
 
-            // Producer pushes scheduled instants; counts offered & dropped during measure window.
+            // Producer emits strictly half-open ticks in `[t0 + phase_off, measure_until)`.
             let sched_stop = stop.clone();
             let sched_org = org.clone();
             scheduler_handles.push(tokio::spawn(async move {
-                let mut next_tick = t0 + phase_off;
-                let mut seq = 0u64;
                 let mut offered_measured = 0u64;
                 let mut dropped_measured = 0u64;
-                loop {
+                for (seq, next_tick) in
+                    scheduled_ticks_until(t0 + phase_off, interval, measure_until).enumerate()
+                {
                     tokio::select! {
                         _ = sched_stop.cancelled() => break,
                         _ = tokio::time::sleep_until(tokio::time::Instant::from_std(next_tick)) => {}
@@ -2344,15 +2637,13 @@ async fn drive_paced_phase(
                     if sched_stop.is_cancelled() {
                         break;
                     }
-                    let in_measure = next_tick >= measure_from;
+                    let in_measure = in_measure_window(next_tick, measure_from, measure_until);
                     if in_measure {
                         offered_measured += 1;
                     }
-                    if tx.try_send((next_tick, seq)).is_err() && in_measure {
+                    if tx.try_send((next_tick, seq as u64)).is_err() && in_measure {
                         dropped_measured += 1;
                     }
-                    seq += 1;
-                    next_tick += interval;
                 }
                 (sched_org, offered_measured, dropped_measured)
             }));
@@ -2378,11 +2669,13 @@ async fn drive_paced_phase(
                         let started = Instant::now();
                         let outcome = run_op(&ctx, who, op, worker_id, seq, &mut rng).await;
                         let completed = Instant::now();
-                        if scheduled_at >= measure_from {
+                        if in_measure_window(scheduled_at, measure_from, measure_until) {
                             let sched_lat = compute_scheduled_latency(scheduled_at, completed);
                             let svc_lat = completed.saturating_duration_since(started);
-                            let b = scheduled_at.saturating_duration_since(measure_from).as_secs() / bucket_s;
-                            rec.record_full(&who.org, op, sched_lat, svc_lat, Some(b), outcome);
+                            // Bucket throughput by completion time so growing backlogs
+                            // appear as falling completion rates in later buckets.
+                            let b = completion_bucket(completed, measure_from, measure_until, bucket_s);
+                            rec.record_full(&who.org, op, sched_lat, svc_lat, b, outcome);
                         }
                     }
                     rec
@@ -2391,14 +2684,14 @@ async fn drive_paced_phase(
         }
     }
 
-    tokio::time::sleep(warmup).await;
+    tokio::time::sleep_until(tokio::time::Instant::from_std(measure_from)).await;
     let measure_started_at = ua_core::time::now();
     let peak_reset = reset_peak_rss();
     let ru_before = rusage();
     let cpu_stat_before = read_proc_stat_cpu();
-    let wall = Instant::now();
-    tokio::time::sleep(measure).await;
+    tokio::time::sleep_until(tokio::time::Instant::from_std(measure_until)).await;
     stop.cancel();
+    let drain_start = Instant::now();
 
     let mut rec = Recorder::default();
     for s in scheduler_handles {
@@ -2408,7 +2701,7 @@ async fn drive_paced_phase(
     for w in worker_handles {
         rec.merge(w.await?);
     }
-    let wall_s = wall.elapsed().as_secs_f64();
+    let drain_s = drain_start.elapsed().as_secs_f64();
     let ru_after = rusage();
     let steal_pct = cpu_steal_pct(cpu_stat_before, read_proc_stat_cpu());
     let peak_kb = if peak_reset { proc_status_kb("VmHWM:") } else { None };
@@ -2418,10 +2711,11 @@ async fn drive_paced_phase(
     for s in subs {
         streams.push(s.await?);
     }
-    Ok((
+    Ok(PacedRunOutput {
         rec,
         streams,
-        wall_s,
+        duration_s: configured_duration_s,
+        drain_s,
         ru_before,
         ru_after,
         steal_pct,
@@ -2429,7 +2723,7 @@ async fn drive_paced_phase(
         measure_started_at,
         total_clients,
         total_sse,
-    ))
+    })
 }
 
 async fn phase_paced_local(
@@ -2455,33 +2749,36 @@ async fn phase_paced_local(
     let wal_peak = Arc::new(AtomicU64::new(wal_before));
     let sampler = spawn_wal_sampler(wal.clone(), wal_peak.clone(), wal_stop.clone());
 
-    let (rec, streams, wall_s, ru_before, ru_after, steal_pct, peak_kb, measure_started_at, clients, sse) =
-        drive_paced_phase(ctx, orgs, ids, rate_per_org_rpm, a).await?;
+    let out = drive_paced_phase(ctx, orgs, ids, rate_per_org_rpm, a).await?;
     wal_stop.cancel();
     ct.cancel();
     let _ = sampler.await;
 
     let (db_after, wal_after) = (file_len(db_path), file_len(&wal));
-    let (events_appended, handler) = read_handler_stats(&hub, seq_before, &measure_started_at)?;
+    let (events_appended, handler) = read_handler_stats(&hub, seq_before, &out.measure_started_at)?;
     let roles = assign_org_roles(orgs, a.burst_orgs);
     Ok(assemble_phase_json(PhaseMetricsInput {
         orgs,
         roles: &roles,
-        clients,
+        clients: out.total_clients,
         restricted_clients: 0,
-        sse,
+        sse: out.total_sse,
         warmup_s: a.warmup_s,
-        wall_s,
+        duration_s: out.duration_s,
+        drain_s: out.drain_s,
         bucket_s: a.bucket_s,
         rate_per_org_rpm: Some(rate_per_org_rpm),
         burst_orgs: a.burst_orgs,
-        rec,
-        streams,
+        burst_clients: a.burst_clients,
+        burst_sse: a.burst_sse,
+        external: false,
+        rec: out.rec,
+        streams: out.streams,
         handler,
-        ru_before,
-        ru_after,
-        steal_pct,
-        peak_kb,
+        ru_before: out.ru_before,
+        ru_after: out.ru_after,
+        steal_pct: out.steal_pct,
+        peak_kb: out.peak_kb,
         wal: Some((wal_before, wal_after, wal_peak.load(Ordering::Relaxed))),
         db: Some((db_before, db_after)),
         events_appended: Some(events_appended),
@@ -2495,6 +2792,29 @@ pub(crate) async fn run_external(a: &RunArgs, target_url: &str, creds_path: &Pat
     let started_at = ua_core::time::now();
     let manifest: CredentialsManifest = serde_json::from_slice(&std::fs::read(creds_path)?)?;
     anyhow::ensure!(!manifest.orgs.is_empty(), "credentials manifest lists no organizations");
+    anyhow::ensure!(a.orgs.len() <= 1, "--target-url accepts at most one organization count in --orgs");
+
+    let org_slice = if a.orgs_explicit {
+        let want = a.orgs[0];
+        anyhow::ensure!(
+            want <= manifest.orgs.len(),
+            "--orgs {want} exceeds credentials manifest org count ({})",
+            manifest.orgs.len()
+        );
+        &manifest.orgs[..want]
+    } else {
+        &manifest.orgs[..]
+    };
+    anyhow::ensure!(
+        a.burst_orgs == 0 || a.burst_orgs < org_slice.len(),
+        "--burst-orgs ({}) must be less than the active organization count ({}) so at least one victim remains",
+        a.burst_orgs,
+        org_slice.len()
+    );
+
+    // Intentionally uses a raw reqwest::Client rather than ua_ingress::Outbound:
+    // the operator supplies --target-url explicitly (typically a tailnet or
+    // loopback benchmark host) and direct socket behavior is part of the measurement.
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .pool_max_idle_per_host(128)
@@ -2508,54 +2828,59 @@ pub(crate) async fn run_external(a: &RunArgs, target_url: &str, creds_path: &Pat
 
     let ctx = OpCtx::External { client, base_url: target_url.to_string() };
     let rpm = a.rate_per_org_rpm.unwrap_or(120.0);
-    let org_slice = if a.orgs_explicit {
-        let want = a.orgs[0];
-        anyhow::ensure!(
-            want <= manifest.orgs.len(),
-            "--orgs {want} exceeds credentials manifest org count ({})",
-            manifest.orgs.len()
-        );
-        &manifest.orgs[..want]
-    } else {
-        &manifest.orgs[..]
-    };
 
-    let (rec, streams, wall_s, ru_before, ru_after, steal_pct, peak_kb, _started, clients, sse) =
-        drive_paced_phase(ctx, org_slice, &manifest.identities, rpm, a).await?;
+    let out = drive_paced_phase(ctx, org_slice, &manifest.identities, rpm, a).await?;
     let roles = assign_org_roles(org_slice, a.burst_orgs);
     let phase_out = assemble_phase_json(PhaseMetricsInput {
         orgs: org_slice,
         roles: &roles,
-        clients,
+        clients: out.total_clients,
         restricted_clients: 0,
-        sse,
+        sse: out.total_sse,
         warmup_s: a.warmup_s,
-        wall_s,
+        duration_s: out.duration_s,
+        drain_s: out.drain_s,
         bucket_s: a.bucket_s,
         rate_per_org_rpm: Some(rpm),
         burst_orgs: a.burst_orgs,
-        rec,
-        streams,
+        burst_clients: a.burst_clients,
+        burst_sse: a.burst_sse,
+        external: true,
+        rec: out.rec,
+        streams: out.streams,
         handler: BTreeMap::new(),
-        ru_before,
-        ru_after,
-        steal_pct,
-        peak_kb,
+        ru_before: out.ru_before,
+        ru_after: out.ru_after,
+        steal_pct: out.steal_pct,
+        peak_kb: out.peak_kb,
         wal: None,
         db: None,
         events_appended: None,
     });
 
+    // Reflect what was actually seeded in the manifest and the effective rate.
+    let mut effective_args = a.clone();
+    effective_args.tasks = manifest.tasks;
+    effective_args.notes = manifest.notes;
+    effective_args.tasks_per_org = Some(manifest.tasks_per_org);
+    effective_args.notes_per_org = Some(manifest.notes_per_org);
+    effective_args.orgs = vec![org_slice.len()];
+    effective_args.rate_per_org_rpm = Some(rpm);
+    if let Ok(s) = parse_seed(&manifest.seed) {
+        effective_args.seed = s;
+    }
+
     Ok(json!({
         "schema": SCHEMA,
         "label": a.label,
         "started_at": started_at,
-        "meta": meta(a),
+        "meta": meta(a, true),
         "workload": workload_json(
-            a,
+            &effective_args,
             org_slice,
             &manifest.identities,
             "external HTTP+SSE over network sockets (generator on separate host)",
+            true,
         ),
         "seed": Value::Null,
         "vm_probe": Value::Null,
@@ -2621,11 +2946,19 @@ fn first_line_value(path: &str, key: &str) -> Option<String> {
     s.lines().find(|l| l.starts_with(key)).and_then(|l| l.split(':').nth(1)).map(|v| v.trim().to_string())
 }
 
-fn meta(a: &RunArgs) -> Value {
+fn meta(a: &RunArgs, external: bool) -> Value {
     let revision = a.revision.clone().or_else(|| git(&["rev-parse", "HEAD"]));
+    let revision_source = if a.revision.is_some() {
+        "cli"
+    } else if external {
+        "generator"
+    } else {
+        "local"
+    };
     let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).map(|s| !s.is_empty());
     json!({
         "revision": revision,
+        "revision_source": revision_source,
         "worktree_dirty": dirty,
         "package_version": env!("CARGO_PKG_VERSION"),
         "build_profile": if cfg!(debug_assertions) { "debug" } else { "release" },
@@ -2643,10 +2976,11 @@ fn meta(a: &RunArgs) -> Value {
     })
 }
 
-fn workload_json(a: &RunArgs, orgs: &[String], ids: &[Identity], transport: &str) -> Value {
+fn workload_json(a: &RunArgs, orgs: &[String], ids: &[Identity], transport: &str, external: bool) -> Value {
     let mix = |m: &[(Op, u32)]| -> Value {
         m.iter().map(|(op, w)| (op.name().to_string(), json!(w))).collect::<Map<_, _>>().into()
     };
+    let paced = a.rate_per_org_rpm.is_some();
     json!({
         "tasks": a.tasks,
         "notes": a.notes,
@@ -2658,11 +2992,12 @@ fn workload_json(a: &RunArgs, orgs: &[String], ids: &[Identity], transport: &str
         "clients_per_org": a.clients_per_org,
         "rate_per_org_rpm": a.rate_per_org_rpm,
         "burst_orgs": a.burst_orgs,
-        "burst_clients": a.burst_clients,
-        "burst_sse": a.burst_sse,
+        "burst_clients": if a.burst_orgs > 0 { a.burst_clients } else { 0 },
+        "burst_sse": if a.burst_orgs > 0 { a.burst_sse } else { 0 },
         "sse_subscribers": match a.sse {
             Some(n) => json!(n),
-            None => json!("same as clients (or sse_per_org in paced mode)"),
+            None if paced => json!(format!("{} per steady org", a.sse_per_org)),
+            None => json!("same as clients"),
         },
         "sse_per_org": a.sse_per_org,
         "duration_s": a.duration_s,
@@ -2677,7 +3012,7 @@ fn workload_json(a: &RunArgs, orgs: &[String], ids: &[Identity], transport: &str
             "org": i.org,
             "profile": i.profile().as_str(),
             "restricted": i.restricted,
-            "token": if i.org == DEFAULT_ORG { "static" } else { "managed" },
+            "token": if external || i.org != DEFAULT_ORG { "managed" } else { "static" },
         })).collect::<Vec<_>>(),
         "ordinary_mix": mix(&ORDINARY_MIX),
         "restricted_mix": mix(&RESTRICTED_MIX),
@@ -2702,8 +3037,13 @@ fn not_captured(external: bool) -> Value {
     if external {
         base["server_host_metrics"] = json!(
             "External mode runs the load generator on a separate machine; hub CPU, peak RSS, cgroup throttling, \
-             and WAL/DB size are sampled on the measured hub VM separately so the generator never consumes the \
-             measured VM's sustained CPU share."
+             and WAL/DB size are sampled on the measured hub VM separately (reported as null here; generator \
+             process resources live under phases[].generator)."
+        );
+        base["external_stream_delay"] = json!(
+            "One-way SSE delivery delay is reported as null in external mode because the load generator and \
+             remote hub run on separate machines without synchronized clocks. Stream events are counted by \
+             generator receive time inside the measured window."
         );
     } else {
         base["socket_transport"] = json!(
@@ -2842,6 +3182,72 @@ fn delta(b: &Value, c: &Value) -> String {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PhaseKey {
+    orgs: i64,
+    mode: String,
+    clients: i64,
+    rate_milli_rpm: Option<i64>,
+    burst_orgs: i64,
+    burst_clients: i64,
+    burst_sse: i64,
+    sse_subscribers: i64,
+}
+
+impl PhaseKey {
+    fn from_phase(p: &Value) -> Self {
+        let orgs = p["orgs"].as_i64().unwrap_or(2);
+        let mode = p["mode"].as_str().unwrap_or("unpaced").to_string();
+        let clients = p["clients"].as_i64().unwrap_or(0);
+        let rate_milli_rpm = p["rate_per_org_rpm"].as_f64().map(|r| (r * 1000.0).round() as i64);
+        let burst_orgs = p["burst_orgs"].as_i64().unwrap_or(0);
+        let burst_clients = if burst_orgs > 0 { p["burst_clients"].as_i64().unwrap_or(0) } else { 0 };
+        let burst_sse = if burst_orgs > 0 { p["burst_sse"].as_i64().unwrap_or(0) } else { 0 };
+        let sse_subscribers = p["sse_subscribers"].as_i64().unwrap_or(clients);
+        Self { orgs, mode, clients, rate_milli_rpm, burst_orgs, burst_clients, burst_sse, sse_subscribers }
+    }
+
+    fn label(&self) -> String {
+        if self.orgs == 2 && self.mode == "unpaced" && self.burst_orgs == 0 {
+            format!("{}", self.clients)
+        } else {
+            let mut s = format!("orgs={} {} c={}", self.orgs, self.mode, self.clients);
+            if let Some(m) = self.rate_milli_rpm {
+                s.push_str(&format!(" rpm={:.1}", m as f64 / 1000.0));
+            }
+            if self.burst_orgs > 0 {
+                s.push_str(&format!(" burst={}", self.burst_orgs));
+            }
+            s
+        }
+    }
+}
+
+fn normalized_workload_cmp(r: &Value) -> Value {
+    let w = &r["workload"];
+    let burst_orgs = w["burst_orgs"].as_i64().unwrap_or(0);
+    let orgs = if w["orgs"].is_array() { w["orgs"].clone() } else { json!([2]) };
+    let rate = w["rate_per_org_rpm"].as_f64().map(|v| (v * 1000.0).round() as i64);
+    let transport =
+        w["transport"].as_str().unwrap_or("in-process tower oneshot through ua_server::router (no socket)");
+    json!({
+        "seed": w["seed"],
+        "tasks": w["tasks"],
+        "notes": w["notes"],
+        "tasks_per_org": w["tasks_per_org"],
+        "notes_per_org": w["notes_per_org"],
+        "orgs": orgs,
+        "rate_milli_rpm": rate,
+        "burst_orgs": burst_orgs,
+        "burst_clients": if burst_orgs > 0 { w["burst_clients"].as_i64().unwrap_or(0) } else { 0 },
+        "burst_sse": if burst_orgs > 0 { w["burst_sse"].as_i64().unwrap_or(0) } else { 0 },
+        "sse_subscribers": w["sse_subscribers"],
+        "duration_s": w["duration_s"],
+        "warmup_s": w["warmup_s"],
+        "transport": transport,
+    })
+}
+
 pub(crate) fn compare_markdown(base: &Value, cand: &Value) -> String {
     let mut s = format!(
         "### Baseline `{}` vs candidate `{}` ({} tasks, {} notes)\n\n",
@@ -2850,34 +3256,28 @@ pub(crate) fn compare_markdown(base: &Value, cand: &Value) -> String {
         num(&cand["workload"]["tasks"]),
         num(&cand["workload"]["notes"]),
     );
-    let differs = |section: &str, key: &str| base[section][key] != cand[section][key];
-    if differs("workload", "seed")
-        || differs("workload", "tasks")
-        || differs("workload", "notes")
-        || differs("workload", "duration_s")
-        || differs("workload", "warmup_s")
-        || differs("meta", "build_profile")
-        || differs("meta", "host")
+    if normalized_workload_cmp(base) != normalized_workload_cmp(cand)
+        || base["meta"]["build_profile"] != cand["meta"]["build_profile"]
+        || base["meta"]["host"] != cand["meta"]["host"]
     {
         s.push_str(
-            "**Not comparable:** the seed, size, duration, warmup, build profile or host differs.\n\n",
+            "**Not comparable:** the seed, size, organizations, pacing, burst settings, streams, duration, warmup, transport, build profile or host differs.\n\n",
         );
     }
     s.push_str(
-        "| clients | operation | base p95 ms | cand p95 ms | delta | base calls/s | cand calls/s | delta |\n\
-         |---:|---|---:|---:|---:|---:|---:|---:|\n",
+        "| phase | operation | base p95 ms | cand p95 ms | delta | base calls/s | cand calls/s | delta |\n\
+         |---|---|---:|---:|---:|---:|---:|---:|\n",
     );
-    let phases = |r: &Value| -> BTreeMap<i64, Value> {
-        r["phases"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|p| (p["clients"].as_i64().unwrap_or(0), p.clone()))
-            .collect()
-    };
-    let (bp, cp) = (phases(base), phases(cand));
-    for (clients, c) in &cp {
-        let Some(b) = bp.get(clients) else { continue };
+    let bp: BTreeMap<PhaseKey, Value> = base["phases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| (PhaseKey::from_phase(p), p.clone()))
+        .collect();
+    for c in cand["phases"].as_array().into_iter().flatten() {
+        let key = PhaseKey::from_phase(c);
+        let Some(b) = bp.get(&key) else { continue };
+        let phase_label = key.label();
         let rows = std::iter::once(("(all)".to_string(), &b["totals"], &c["totals"])).chain(
             c["ops"]
                 .as_object()
@@ -2887,7 +3287,7 @@ pub(crate) fn compare_markdown(base: &Value, cand: &Value) -> String {
         );
         for (name, bo, co) in rows {
             s.push_str(&format!(
-                "| {clients} | {name} | {} | {} | {} | {} | {} | {} |\n",
+                "| {phase_label} | {name} | {} | {} | {} | {} | {} | {} |\n",
                 num(&bo["p95_ms"]),
                 num(&co["p95_ms"]),
                 delta(&bo["p95_ms"], &co["p95_ms"]),
@@ -2897,13 +3297,13 @@ pub(crate) fn compare_markdown(base: &Value, cand: &Value) -> String {
             ));
         }
         s.push_str(&format!(
-            "| {clients} | stream delay p95 ms | {} | {} | {} | | | |\n",
+            "| {phase_label} | stream delay p95 ms | {} | {} | {} | | | |\n",
             num(&b["sse"]["delay_p95_ms"]),
             num(&c["sse"]["delay_p95_ms"]),
             delta(&b["sse"]["delay_p95_ms"], &c["sse"]["delay_p95_ms"]),
         ));
         s.push_str(&format!(
-            "| {clients} | peak RSS KiB | {} | {} | {} | | | |\n",
+            "| {phase_label} | peak RSS KiB | {} | {} | {} | | | |\n",
             num(&b["rss"]["peak_kb"]),
             num(&c["rss"]["peak_kb"]),
             delta(&b["rss"]["peak_kb"], &c["rss"]["peak_kb"]),
