@@ -88,49 +88,95 @@ jobs:
           TIERS_CLEAN=${TIERS// /}
           ORGS_CLEAN=${ORGS// /}
 
-          [[ $CLIENTS_CLEAN =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] || { echo "::error::clients must be positive integers like 1,8,32"; exit 1; }
-          [[ $DURATION =~ ^[1-9][0-9]*$ ]] && (( DURATION <= 3600 )) || { echo "::error::duration must be 1..3600 whole seconds"; exit 1; }
-          [[ $WARMUP =~ ^(0|[1-9][0-9]*)$ ]] && (( WARMUP <= 1800 )) || { echo "::error::warmup must be 0..1800 whole seconds"; exit 1; }
-          [[ $TIERS_CLEAN =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] || { echo "::error::tiers must be positive integers like 10000,100000"; exit 1; }
+          check_unique() {
+            local name=$1
+            shift
+            local -A seen=()
+            local v
+            for v in "$@"; do
+              if [ -n "${seen[$v]+x}" ]; then
+                echo "::error::$name contains duplicate value $v"
+                exit 1
+              fi
+              seen[$v]=1
+            done
+          }
+
+          # Cap digit counts before any bash arithmetic so oversized numbers cannot wrap 64-bit math.
+          [[ $CLIENTS_CLEAN =~ ^[1-9][0-9]{0,3}(,[1-9][0-9]{0,3})*$ ]] || { echo "::error::clients must be positive integers (1-9999) like 1,8,32"; exit 1; }
+          IFS=',' read -r -a client_arr <<< "$CLIENTS_CLEAN"
+          check_unique clients "${client_arr[@]}"
+
+          [[ $DURATION =~ ^[1-9][0-9]{0,3}$ ]] && (( DURATION <= 3600 )) || { echo "::error::duration must be 1..3600 whole seconds"; exit 1; }
+          [[ $WARMUP =~ ^(0|[1-9][0-9]{0,3})$ ]] && (( WARMUP <= 1800 )) || { echo "::error::warmup must be 0..1800 whole seconds"; exit 1; }
+
+          [[ $TIERS_CLEAN =~ ^[1-9][0-9]{0,6}(,[1-9][0-9]{0,6})*$ ]] || { echo "::error::tiers must be positive integers (1-9999999) like 10000,100000"; exit 1; }
           IFS=',' read -r -a tier_arr <<< "$TIERS_CLEAN"
           (( ${#tier_arr[@]} <= 6 )) || { echo "::error::tiers supports at most 6 matrix jobs"; exit 1; }
+          check_unique tiers "${tier_arr[@]}"
 
           if [ -n "$BASELINE_REF" ]; then
-            [[ $BASELINE_REF =~ ^[A-Za-z0-9._/@^~-]+$ && $BASELINE_REF != -* ]] || { echo "::error::baseline_ref must be a single git ref without leading dash or whitespace"; exit 1; }
+            [[ $BASELINE_REF =~ ^[A-Za-z0-9._/@^~+-]+$ && $BASELINE_REF != -* ]] || { echo "::error::baseline_ref must be a single git ref without leading dash or whitespace"; exit 1; }
           fi
 
           if [ -n "$ORGS_CLEAN" ]; then
-            [[ $ORGS_CLEAN =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] || { echo "::error::orgs must be positive integers like 1,5,10"; exit 1; }
+            [[ $ORGS_CLEAN =~ ^[1-9][0-9]{0,1}(,[1-9][0-9]{0,1})*$ ]] || { echo "::error::orgs must be positive integers (1-50) like 1,5,10"; exit 1; }
             IFS=',' read -r -a org_arr <<< "$ORGS_CLEAN"
+            check_unique orgs "${org_arr[@]}"
             for o in "${org_arr[@]}"; do
               (( o <= 50 )) || { echo "::error::each orgs tier must be <= 50 (got $o)"; exit 1; }
             done
           fi
 
           if [ -n "$RATE_PER_ORG" ]; then
-            [[ $RATE_PER_ORG =~ ^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$ ]] || { echo "::error::rate_per_org must be a positive decimal (calls/min)"; exit 1; }
+            [[ $RATE_PER_ORG =~ ^([1-9][0-9]{0,5}(\.[0-9]{1,6})?|0\.[0-9]{0,5}[1-9][0-9]{0,5})$ ]] || { echo "::error::rate_per_org must be a positive decimal (calls/min)"; exit 1; }
           fi
 
+          burst_count=0
           if [ -n "$BURST_ORGS" ]; then
-            [[ $BURST_ORGS =~ ^(0|[1-9][0-9]*)$ ]] || { echo "::error::burst_orgs must be a non-negative integer"; exit 1; }
-            if (( BURST_ORGS > 0 )); then
+            [[ $BURST_ORGS =~ ^(0|[1-9][0-9]{0,1})$ ]] || { echo "::error::burst_orgs must be a non-negative integer (0-99)"; exit 1; }
+            burst_count=$BURST_ORGS
+            if (( burst_count > 0 )); then
               if [ -n "$ORGS_CLEAN" ]; then
-                IFS=',' read -r -a org_arr <<< "$ORGS_CLEAN"
+                IFS=',' read -r -a burst_org_arr <<< "$ORGS_CLEAN"
               else
-                org_arr=(2)
+                burst_org_arr=(2)
               fi
-              for o in "${org_arr[@]}"; do
-                (( BURST_ORGS < o )) || { echo "::error::burst_orgs ($BURST_ORGS) must be less than every orgs tier (got $o)"; exit 1; }
+              for o in "${burst_org_arr[@]}"; do
+                (( burst_count < o )) || { echo "::error::burst_orgs ($burst_count) must be less than every orgs tier (got $o)"; exit 1; }
               done
             fi
           fi
 
           if [ -n "$BURST_CLIENTS" ]; then
-            [[ $BURST_CLIENTS =~ ^[1-9][0-9]*$ ]] && (( BURST_CLIENTS <= 64 )) || { echo "::error::burst_clients must be 1..64"; exit 1; }
+            [[ $BURST_CLIENTS =~ ^[1-9][0-9]{0,1}$ ]] && (( BURST_CLIENTS <= 64 )) || { echo "::error::burst_clients must be 1..64"; exit 1; }
           fi
 
           if [ -n "$SEED" ]; then
             [[ $SEED =~ ^(0x[0-9a-fA-F]{1,16}|0|[1-9][0-9]{0,19})$ ]] || { echo "::error::seed must be a u64 decimal or lowercase 0x-prefixed hex value"; exit 1; }
+          fi
+
+          # Budget total scheduled phase time inside the 300m job timeout,
+          # reserving 2h for release builds, sequential seeding, and drain.
+          # Matches bench_mixed::run: positive burst_orgs enables pacing.
+          if [ -n "$ORGS_CLEAN" ]; then
+            org_tiers=${#org_arr[@]}
+          else
+            org_tiers=1
+          fi
+          if [ -n "$RATE_PER_ORG" ] || (( burst_count > 0 )); then
+            phases=$org_tiers
+          else
+            phases=$(( org_tiers * ${#client_arr[@]} ))
+          fi
+          revisions=1
+          if [ -n "$BASELINE_REF" ]; then
+            revisions=2
+          fi
+          total_phase_s=$(( phases * (DURATION + WARMUP) * revisions ))
+          if (( total_phase_s > 10800 )); then
+            echo "::error::scheduled phase time ${total_phase_s}s (${phases} phases x (${DURATION}s + ${WARMUP}s) x ${revisions} rev) exceeds the 10800s (3h) phase budget inside the 300m job timeout"
+            exit 1
           fi
 
           echo "tiers=$(printf '%s' "$TIERS_CLEAN" | jq -Rc 'split(",") | map(tonumber)')" >> "$GITHUB_OUTPUT"
