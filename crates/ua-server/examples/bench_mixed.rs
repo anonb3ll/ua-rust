@@ -180,13 +180,9 @@ impl Identity {
 pub(crate) struct CredentialsManifest {
     pub(crate) schema: String,
     pub(crate) seed: String,
-    #[serde(default)]
     pub(crate) tasks: u64,
-    #[serde(default)]
     pub(crate) notes: u64,
-    #[serde(default)]
     pub(crate) tasks_per_org: u64,
-    #[serde(default)]
     pub(crate) notes_per_org: u64,
     pub(crate) orgs: Vec<String>,
     pub(crate) identities: Vec<Identity>,
@@ -210,18 +206,39 @@ pub(crate) fn build_identities_random(org_count: usize) -> Vec<Identity> {
     ids
 }
 
-/// Write `bytes` to `path` with mode `0600` on Unix so generated remote
-/// benchmark credentials are owner-readable only.
-fn write_file_0600(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+/// Atomically write `bytes` to `path` with mode `0600` on Unix by creating a
+/// brand-new `0600` sibling file (`create_new`), fsyncing it, and renaming it
+/// over `path`, so overwriting an existing readable file never exposes fresh
+/// tokens to other local users.
+pub(crate) fn write_file_0600(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         use std::io::Write;
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut f =
-            std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("credentials");
+        let mut raw = [0u8; 8];
+        rand::rng().fill_bytes(&mut raw);
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{}", hex::encode(raw)));
+        let mut f = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&tmp_path)?;
+        let write_res = (|| -> anyhow::Result<()> {
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        drop(f);
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
         Ok(())
     }
     #[cfg(not(unix))]
@@ -779,7 +796,7 @@ pub(crate) fn build_buckets_json(
     let bucket_s = bucket_s.max(1);
     let total_buckets = ((measure_duration_s.ceil() as u64).max(1)).div_ceil(bucket_s);
     let mut rows = Vec::with_capacity(total_buckets as usize);
-    let mut rates: Vec<(u64, f64)> = Vec::with_capacity(total_buckets as usize);
+    let mut counts_and_spans: Vec<(usize, f64)> = Vec::with_capacity(total_buckets as usize);
     for idx in 0..total_buckets {
         let start_s = (idx * bucket_s) as f64;
         let span_s = (measure_duration_s - start_s).clamp(0.001, bucket_s as f64);
@@ -789,7 +806,7 @@ pub(crate) fn build_buckets_json(
         };
         lat.sort_unstable();
         let rate = lat.len() as f64 / span_s;
-        rates.push((idx, rate));
+        counts_and_spans.push((lat.len(), span_s));
         rows.push(json!({
             "bucket_index": idx,
             "offset_s": idx * bucket_s,
@@ -800,14 +817,18 @@ pub(crate) fn build_buckets_json(
             "errors": errors,
         }));
     }
-    let degradation = if rates.len() < 2 {
+    let degradation = if counts_and_spans.len() < 2 {
         None
     } else {
-        let early_n = ((60 / bucket_s) as usize).clamp(1, rates.len() / 2);
-        let late_n = ((180 / bucket_s) as usize).clamp(1, rates.len() - early_n);
-        let early_avg: f64 = rates[..early_n].iter().map(|(_, r)| *r).sum::<f64>() / early_n as f64;
-        let late_avg: f64 =
-            rates[rates.len() - late_n..].iter().map(|(_, r)| *r).sum::<f64>() / late_n as f64;
+        let early_n = ((60 / bucket_s) as usize).clamp(1, counts_and_spans.len() / 2);
+        let late_n = ((180 / bucket_s) as usize).clamp(1, counts_and_spans.len() - early_n);
+        let early_calls: f64 = counts_and_spans[..early_n].iter().map(|(c, _)| *c as f64).sum();
+        let early_s: f64 = counts_and_spans[..early_n].iter().map(|(_, s)| *s).sum();
+        let late_calls: f64 =
+            counts_and_spans[counts_and_spans.len() - late_n..].iter().map(|(c, _)| *c as f64).sum();
+        let late_s: f64 = counts_and_spans[counts_and_spans.len() - late_n..].iter().map(|(_, s)| *s).sum();
+        let early_avg = early_calls / early_s.max(0.001);
+        let late_avg = late_calls / late_s.max(0.001);
         if early_avg > 0.0 { Some(round3(((early_avg - late_avg) / early_avg) * 100.0)) } else { None }
     };
     (rows, degradation)
@@ -931,6 +952,7 @@ pub(crate) struct RunArgs {
     pub(crate) burst_sse: usize,
     pub(crate) sse: Option<usize>,
     pub(crate) sse_per_org: usize,
+    pub(crate) sse_per_org_explicit: bool,
     pub(crate) duration_s: u64,
     pub(crate) warmup_s: u64,
     pub(crate) bucket_s: u64,
@@ -960,6 +982,7 @@ impl Default for RunArgs {
             burst_sse: 8,
             sse: None,
             sse_per_org: 2,
+            sse_per_org_explicit: false,
             duration_s: 60,
             warmup_s: 10,
             bucket_s: 30,
@@ -1048,7 +1071,10 @@ pub(crate) fn parse_run(mut it: impl Iterator<Item = String>) -> Result<RunArgs,
             "--burst-clients" => a.burst_clients = (num(val()?)? as usize).max(1),
             "--burst-sse" => a.burst_sse = num(val()?)? as usize,
             "--sse" => a.sse = Some(num(val()?)? as usize),
-            "--sse-per-org" => a.sse_per_org = num(val()?)? as usize,
+            "--sse-per-org" => {
+                a.sse_per_org = num(val()?)? as usize;
+                a.sse_per_org_explicit = true;
+            }
             "--duration" => a.duration_s = num(val()?)?.max(1),
             "--warmup" => a.warmup_s = num(val()?)?,
             "--bucket-s" => a.bucket_s = num(val()?)?.max(1),
@@ -1327,6 +1353,19 @@ pub(crate) fn bench_config(home: &Path, db: &Path, policy: &Path, ids: &[Identit
     cfg
 }
 
+/// Effective SSE subscriber count for an unpaced phase: `--sse` wins, then an
+/// explicit `--sse-per-org` multiplied by `org_count`, otherwise the legacy
+/// default of one stream per client.
+pub(crate) fn unpaced_sse_count(a: &RunArgs, org_count: usize, clients: usize) -> usize {
+    if let Some(n) = a.sse {
+        n
+    } else if a.sse_per_org_explicit {
+        org_count * a.sse_per_org
+    } else {
+        clients
+    }
+}
+
 pub(crate) async fn run(a: &RunArgs) -> anyhow::Result<Value> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     if let (Some(target_url), Some(creds_path)) = (&a.target_url, &a.credentials_file) {
@@ -1362,7 +1401,7 @@ pub(crate) async fn run(a: &RunArgs) -> anyhow::Result<Value> {
             copy_db(&base_db, &run_db)?;
             let cfg = bench_config(dir.path(), &run_db, &policy_path, &ids);
             let hub = Hub::open(cfg)?;
-            let sse = a.sse.unwrap_or(clients);
+            let sse = unpaced_sse_count(a, 2, clients);
             eprintln!(
                 "bench_mixed: {clients} client(s), {sse} stream(s), {}s + {}s warmup",
                 a.duration_s, a.warmup_s
@@ -1375,7 +1414,14 @@ pub(crate) async fn run(a: &RunArgs) -> anyhow::Result<Value> {
             "label": a.label,
             "started_at": started_at,
             "meta": meta(a, false),
-            "workload": workload_json(a, &orgs, &ids, "in-process tower oneshot through ua_server::router (no socket)", false),
+            "workload": workload_json(
+                a,
+                a.seed,
+                &orgs,
+                &ids,
+                "in-process tower oneshot through ua_server::router (no socket)",
+                false,
+            ),
             "seed": seed_report,
             "vm_probe": vm_probe,
             "phases": phases,
@@ -1424,7 +1470,7 @@ pub(crate) async fn run(a: &RunArgs) -> anyhow::Result<Value> {
                 copy_db(&base_db, &run_db)?;
                 let cfg = bench_config(dir.path(), &run_db, &policy_path, &ids);
                 let hub = Hub::open(cfg)?;
-                let sse = a.sse.unwrap_or(clients);
+                let sse = unpaced_sse_count(a, org_count, clients);
                 eprintln!(
                     "bench_mixed: {org_count} org(s), {clients} client(s), {sse} stream(s), {}s + {}s warmup",
                     a.duration_s, a.warmup_s
@@ -1448,6 +1494,7 @@ pub(crate) async fn run(a: &RunArgs) -> anyhow::Result<Value> {
         "meta": meta(a, false),
         "workload": workload_json(
             a,
+            a.seed,
             &last_orgs,
             &last_ids,
             "in-process tower oneshot through ua_server::router (no socket)",
@@ -2877,7 +2924,8 @@ pub(crate) async fn run_external(a: &RunArgs, target_url: &str, creds_path: &Pat
         events_appended: None,
     });
 
-    // Reflect what was actually seeded in the manifest and the effective rate.
+    // Reflect what was actually seeded in the manifest and the effective rate,
+    // while keeping `generator_seed` set to the worker traffic seed (`a.seed`).
     let mut effective_args = a.clone();
     effective_args.tasks = manifest.tasks;
     effective_args.notes = manifest.notes;
@@ -2885,9 +2933,8 @@ pub(crate) async fn run_external(a: &RunArgs, target_url: &str, creds_path: &Pat
     effective_args.notes_per_org = Some(manifest.notes_per_org);
     effective_args.orgs = vec![org_slice.len()];
     effective_args.rate_per_org_rpm = Some(rpm);
-    if let Ok(s) = parse_seed(&manifest.seed) {
-        effective_args.seed = s;
-    }
+    effective_args.seed =
+        parse_seed(&manifest.seed).map_err(|e| anyhow::anyhow!("invalid credentials manifest seed: {e}"))?;
 
     Ok(json!({
         "schema": SCHEMA,
@@ -2896,6 +2943,7 @@ pub(crate) async fn run_external(a: &RunArgs, target_url: &str, creds_path: &Pat
         "meta": meta(a, true),
         "workload": workload_json(
             &effective_args,
+            a.seed,
             org_slice,
             &manifest.identities,
             "external HTTP+SSE over network sockets (generator on separate host)",
@@ -2995,7 +3043,14 @@ fn meta(a: &RunArgs, external: bool) -> Value {
     })
 }
 
-fn workload_json(a: &RunArgs, orgs: &[String], ids: &[Identity], transport: &str, external: bool) -> Value {
+fn workload_json(
+    a: &RunArgs,
+    generator_seed: u64,
+    orgs: &[String],
+    ids: &[Identity],
+    transport: &str,
+    external: bool,
+) -> Value {
     let mix = |m: &[(Op, u32)]| -> Value {
         m.iter().map(|(op, w)| (op.name().to_string(), json!(w))).collect::<Map<_, _>>().into()
     };
@@ -3006,6 +3061,7 @@ fn workload_json(a: &RunArgs, orgs: &[String], ids: &[Identity], transport: &str
         "tasks_per_org": a.tasks_per_org,
         "notes_per_org": a.notes_per_org,
         "seed": format!("{:#x}", a.seed),
+        "generator_seed": format!("{:#x}", generator_seed),
         "orgs": a.orgs,
         "clients": a.clients,
         "clients_per_org": a.clients_per_org,
@@ -3016,6 +3072,7 @@ fn workload_json(a: &RunArgs, orgs: &[String], ids: &[Identity], transport: &str
         "sse_subscribers": match a.sse {
             Some(n) => json!(n),
             None if paced => json!(format!("{} per steady org", a.sse_per_org)),
+            None if a.sse_per_org_explicit => json!(format!("{} per org", a.sse_per_org)),
             None => json!("same as clients"),
         },
         "sse_per_org": a.sse_per_org,
@@ -3249,8 +3306,10 @@ fn normalized_workload_cmp(r: &Value) -> Value {
     let rate = w["rate_per_org_rpm"].as_f64().map(|v| (v * 1000.0).round() as i64);
     let transport =
         w["transport"].as_str().unwrap_or("in-process tower oneshot through ua_server::router (no socket)");
+    let generator_seed = if w["generator_seed"].is_null() { &w["seed"] } else { &w["generator_seed"] };
     json!({
         "seed": w["seed"],
+        "generator_seed": generator_seed,
         "tasks": w["tasks"],
         "notes": w["notes"],
         "tasks_per_org": w["tasks_per_org"],
@@ -3293,6 +3352,7 @@ pub(crate) fn compare_markdown(base: &Value, cand: &Value) -> String {
         .flatten()
         .map(|p| (PhaseKey::from_phase(p), p.clone()))
         .collect();
+    let mut mixed_throughput_definitions = false;
     for c in cand["phases"].as_array().into_iter().flatten() {
         let key = PhaseKey::from_phase(c);
         let Some(b) = bp.get(&key) else { continue };
@@ -3305,6 +3365,14 @@ pub(crate) fn compare_markdown(base: &Value, cand: &Value) -> String {
                 .filter_map(|(name, co)| b["ops"].get(name).map(|bo| (name.clone(), bo, co))),
         );
         for (name, bo, co) in rows {
+            let b_in_win = bo.get("completed_in_window").is_some_and(|v| !v.is_null());
+            let c_in_win = co.get("completed_in_window").is_some_and(|v| !v.is_null());
+            let rate_delta = if b_in_win != c_in_win {
+                mixed_throughput_definitions = true;
+                "n/a".to_string()
+            } else {
+                delta(&bo["calls_per_s"], &co["calls_per_s"])
+            };
             s.push_str(&format!(
                 "| {phase_label} | {name} | {} | {} | {} | {} | {} | {} |\n",
                 num(&bo["p95_ms"]),
@@ -3312,7 +3380,7 @@ pub(crate) fn compare_markdown(base: &Value, cand: &Value) -> String {
                 delta(&bo["p95_ms"], &co["p95_ms"]),
                 num(&bo["calls_per_s"]),
                 num(&co["calls_per_s"]),
-                delta(&bo["calls_per_s"], &co["calls_per_s"]),
+                rate_delta,
             ));
         }
         s.push_str(&format!(
@@ -3327,6 +3395,11 @@ pub(crate) fn compare_markdown(base: &Value, cand: &Value) -> String {
             num(&c["rss"]["peak_kb"]),
             delta(&b["rss"]["peak_kb"], &c["rss"]["peak_kb"]),
         ));
+    }
+    if mixed_throughput_definitions {
+        s.push_str(
+            "\n*Note:* `calls/s` deltas marked `n/a` compare reports that count throughput differently (all completions over wall time including drain vs. completions inside the measurement window); latency rows remain directly comparable.\n",
+        );
     }
     s.push('\n');
     s

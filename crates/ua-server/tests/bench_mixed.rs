@@ -24,6 +24,7 @@ use bench_mixed::{
     build_identities, compare_markdown, completion_bucket, compute_scheduled_latency, in_measure_window,
     org_name, paced_org_interval, paced_phase_offset, parse_run, parse_seed_db, run, run_external,
     scheduled_ticks_until, seed_db_command, subscriber_external, summarize_org_group, summary_markdown,
+    unpaced_sse_count, write_file_0600,
 };
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -132,6 +133,32 @@ fn parse_run_and_seed_db_validate_flags() {
         "external mode with explicit --orgs 2 must still reject --burst-orgs 2"
     );
 
+    // Unpaced SSE count precedence: --sse > explicit --sse-per-org * orgs > default clients.
+    let unpaced_default = parse_run(s(&["--orgs", "5", "--clients", "8"])).expect("unpaced default");
+    assert!(!unpaced_default.sse_per_org_explicit);
+    assert_eq!(unpaced_sse_count(&unpaced_default, 5, 8), 8);
+
+    let unpaced_per_org =
+        parse_run(s(&["--orgs", "5", "--clients", "8", "--sse-per-org", "2"])).expect("explicit sse-per-org");
+    assert!(unpaced_per_org.sse_per_org_explicit);
+    assert_eq!(unpaced_sse_count(&unpaced_per_org, 5, 8), 10);
+
+    let unpaced_explicit_total =
+        parse_run(s(&["--orgs", "5", "--clients", "8", "--sse-per-org", "2", "--sse", "3"]))
+            .expect("explicit sse overrides sse-per-org");
+    assert_eq!(unpaced_sse_count(&unpaced_explicit_total, 5, 8), 3);
+
+    // Manifest missing dataset size fields must fail deserialization instead of defaulting to 0.
+    let incomplete_manifest = json!({
+        "schema": "ua-bench-mixed-credentials/1",
+        "seed": "0x2a",
+        "orgs": ["default"],
+        "identities": []
+    });
+    let err = serde_json::from_value::<CredentialsManifest>(incomplete_manifest)
+        .expect_err("manifest without tasks/notes sizes must fail");
+    assert!(err.to_string().contains("tasks"), "unexpected error: {err}");
+
     let seed = parse_seed_db(s(&[
         "--db",
         "/tmp/bench.db",
@@ -214,6 +241,18 @@ fn paced_schedule_window_and_completion_bucketing() {
     assert_eq!(rows[7]["calls"], 0);
     assert_eq!(rows[7]["calls_per_s"], 0.0);
     assert_eq!(deg, Some(100.0));
+
+    // Short final bucket must be weighted by its actual span (sum(calls)/sum(span_s)),
+    // not averaged equally with full buckets: 61 s window, 30 s buckets, 15/15/0 calls
+    // => early 15/30 = 0.5/s, late 15/31 = 0.48387/s => ~3.226% (not 50%).
+    let mut partial_end: BTreeMap<u64, BucketRec> = BTreeMap::new();
+    partial_end.insert(0, BucketRec { lat_us: vec![10_000; 15], errors: 0 });
+    partial_end.insert(1, BucketRec { lat_us: vec![10_000; 15], errors: 0 });
+    let (partial_rows, partial_deg) = build_buckets_json(&partial_end, 30, 61.0);
+    assert_eq!(partial_rows.len(), 3);
+    assert_eq!(partial_rows[2]["calls"], 0);
+    let partial_deg = partial_deg.expect("plateau degradation");
+    assert!((partial_deg - 3.226).abs() < 0.05, "expected ~3.226% time-weighted drop, got {partial_deg}%");
 }
 
 #[test]
@@ -228,7 +267,7 @@ fn compare_markdown_distinguishes_org_tiers_flags_mismatches_and_accepts_legacy(
             "burst_orgs": 0,
             "burst_clients": 0,
             "burst_sse": 0,
-            "totals": { "p95_ms": p95, "calls_per_s": cps },
+            "totals": { "p95_ms": p95, "completed_in_window": 100, "calls_per_s": cps },
             "ops": {},
             "sse": { "delay_p95_ms": 5.0 },
             "rss": { "peak_kb": 1024 },
@@ -325,6 +364,47 @@ fn compare_markdown_distinguishes_org_tiers_flags_mismatches_and_accepts_legacy(
     let legacy_md = compare_markdown(&legacy, &new_two_org);
     assert!(!legacy_md.contains("Not comparable"), "legacy 2-org report must compare:\n{legacy_md}");
     assert!(legacy_md.contains("| 8 | (all) |"), "legacy 2-org phase should match:\n{legacy_md}");
+    // Old (no completed_in_window) vs new (with completed_in_window) prints n/a for calls/s delta
+    // and appends the counting-rule note, while keeping the numeric latency delta.
+    assert!(
+        legacy_md.contains("| 8 | (all) | 10 | 9 | -10.0% | 100 | 110 | n/a |"),
+        "expected n/a throughput delta and numeric latency delta:\n{legacy_md}"
+    );
+    assert!(
+        legacy_md.contains("count throughput differently"),
+        "expected throughput counting note under table:\n{legacy_md}"
+    );
+    // New vs new (both have completed_in_window) prints a numeric calls/s delta and no note.
+    let new_vs_new_md = compare_markdown(&base, &cand);
+    assert!(
+        new_vs_new_md.contains("| orgs=1 unpaced c=8 | (all) | 10 | 12 | +20.0% | 100 | 110 | +10.0% |"),
+        "expected numeric throughput delta for new vs new:\n{new_vs_new_md}"
+    );
+    assert!(
+        !new_vs_new_md.contains("count throughput differently"),
+        "unexpected throughput counting note for new vs new:\n{new_vs_new_md}"
+    );
+
+    // Reports with identical DB seed but different generator_seed must be flagged Not comparable,
+    // while a report missing generator_seed falls back to seed and still matches generator_seed == seed.
+    let mut ext_a = report(
+        json!([phase(2, "paced", 4, 10.0, 4.0)]),
+        "external HTTP+SSE over network sockets (generator on separate host)",
+        json!(120.0),
+    );
+    ext_a["workload"]["generator_seed"] = json!("0x1");
+    let mut ext_b = ext_a.clone();
+    ext_b["workload"]["generator_seed"] = json!("0x2");
+    assert!(
+        compare_markdown(&ext_a, &ext_b).contains("**Not comparable:**"),
+        "different generator_seed must be flagged Not comparable"
+    );
+    let mut ext_no_gen_seed = ext_a.clone();
+    ext_no_gen_seed["workload"].as_object_mut().unwrap().remove("generator_seed");
+    assert!(
+        !compare_markdown(&ext_a, &ext_no_gen_seed).contains("Not comparable"),
+        "missing generator_seed must fall back to seed"
+    );
 }
 
 #[test]
@@ -646,7 +726,8 @@ async fn seed_db_is_self_contained_with_random_0600_tokens_and_external_driver_s
         "default-org restricted caller must be denied without cfg.profiles"
     );
 
-    // Run external driver with default rate_per_org_rpm (None -> effective 120.0).
+    // Run external driver with default rate_per_org_rpm (None -> effective 120.0)
+    // and an explicit generator seed different from the manifest DB seed (42).
     let run_args = RunArgs {
         orgs: vec![2],
         orgs_explicit: true,
@@ -656,6 +737,7 @@ async fn seed_db_is_self_contained_with_random_0600_tokens_and_external_driver_s
         duration_s: 1,
         warmup_s: 0,
         bucket_s: 1,
+        seed: 0xbeef,
         target_url: Some(target_url.clone()),
         credentials_file: Some(creds_path.clone()),
         ..RunArgs::default()
@@ -695,8 +777,33 @@ async fn seed_db_is_self_contained_with_random_0600_tokens_and_external_driver_s
     assert_eq!(res["workload"]["tasks_per_org"], 2);
     assert_eq!(res["workload"]["notes_per_org"], 2);
     assert_eq!(res["workload"]["seed"], "0x2a");
+    assert_eq!(res["workload"]["generator_seed"], "0xbeef");
     assert_eq!(res["workload"]["rate_per_org_rpm"], 120.0);
     assert_eq!(res["meta"]["revision_source"], "generator");
+}
+
+#[test]
+fn write_file_0600_atomically_replaces_readable_target_with_0600_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("creds.json");
+    std::fs::write(&target, b"old-readable-content").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o644);
+    }
+
+    write_file_0600(&target, b"new-secret-tokens").expect("atomic 0600 overwrite");
+    assert_eq!(std::fs::read(&target).unwrap(), b"new-secret-tokens");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "overwritten file must be mode 0600, got {mode:o}");
+    }
+    let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(entries.len(), 1, "no leftover temporary files expected: {entries:?}");
 }
 
 #[tokio::test]
