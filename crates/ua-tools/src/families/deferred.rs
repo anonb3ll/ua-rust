@@ -113,7 +113,7 @@ pub const DEFERRED: &[Deferred] = &[
 
 /// The `pre_gate` of row `I` of [`DEFERRED`]. A `PreGate` is a plain function
 /// pointer, so each row gets its own instance.
-fn refuse<const I: usize>(_: &Caller, _: &Value) -> UaResult<()> {
+fn refuse<const I: usize>(_: &ua_core::Config, _: &Caller, _: &Value) -> UaResult<()> {
     Err(DEFERRED[I].error())
 }
 

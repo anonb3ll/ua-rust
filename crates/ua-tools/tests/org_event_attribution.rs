@@ -32,7 +32,10 @@ const ORG_B: &str = "org-b";
 const TEST_KEY_ID: &str = "org-events-partb-key";
 
 fn setup_hub() -> (Hub, Registry) {
-    let mut cfg = Config::for_home(std::env::temp_dir());
+    setup_hub_with(Config::for_home(std::env::temp_dir()))
+}
+
+fn setup_hub_with(mut cfg: Config) -> (Hub, Registry) {
     cfg.enforce_auth = true;
     cfg.human_identities = vec!["operator".into()];
     let hub = Hub::in_memory(cfg).unwrap();
@@ -189,6 +192,59 @@ async fn event_log_query_exposes_org_id_filters_and_enforces_org_forbidden_witho
     // And passing its own `default` org succeeds.
     let a_self = ok(&reg, &hub, &a_builder, "event_log_query", json!({ "org_id": DEFAULT_ORG })).await;
     assert!(a_self["events"].as_array().unwrap().iter().all(|e| e["org_id"] == DEFAULT_ORG));
+}
+
+/// Task #3440: a policy that gates these reads never asks a human about a
+/// call that would be refused `org_forbidden` after the approval.
+#[tokio::test]
+async fn a_foreign_org_filter_is_refused_before_any_approval_is_parked() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.yaml");
+    std::fs::write(
+        &policy,
+        "enabled: true\nrules:\n  \
+         - {name: gate-events, type: tool, tool: event_log_query, action: require_approval}\n  \
+         - {name: gate-activity, type: tool, tool: agent_activity, action: require_approval}\n",
+    )
+    .unwrap();
+    let mut cfg = Config::for_home(dir.path());
+    cfg.policy_file = Some(policy);
+    let (hub, reg) = setup_hub_with(cfg);
+    let calls = |org: &str| {
+        [
+            ("event_log_query", json!({ "org_id": org })),
+            ("agent_activity", json!({ "org_id": org })),
+            ("observability_manage", json!({ "action": "activity", "params": { "org_id": org } })),
+        ]
+    };
+    let parked = || -> i64 {
+        hub.db().read(|c| Ok(c.query_row("SELECT COUNT(*) FROM approvals", [], |r| r.get(0))?)).unwrap()
+    };
+
+    for (who, foreign) in [
+        (agent_in(ORG_B, "builder-1"), [DEFAULT_ORG, "no-such-org"]),
+        (agent_in(DEFAULT_ORG, "builder-1"), [ORG_B, "no-such-org"]),
+    ] {
+        for org in foreign {
+            for (tool, args) in calls(org) {
+                let ctx = format!("{} -> {tool} {org}", who.org_id);
+                let err = reg.call(&hub, &who, tool, args.clone()).await.unwrap_err();
+                assert_org_forbidden(&err, &ctx);
+                let err = reg.approval_request(&hub, &who, tool, args).await.err().expect("refused");
+                assert_org_forbidden(&err, &ctx);
+            }
+        }
+    }
+    assert_eq!(parked(), 0, "a refused filter must park nothing");
+
+    // The gate still applies to a filter the caller may use.
+    for (who, org) in [(agent_in(ORG_B, "builder-1"), ORG_B), (hub_operator(), ORG_B)] {
+        for (tool, args) in calls(org) {
+            let err = reg.call(&hub, &who, tool, args).await.unwrap_err();
+            assert!(matches!(err, UaError::ApprovalRequired { .. }), "{} {tool}: {err:?}", who.label);
+        }
+    }
+    assert!(parked() > 0);
 }
 
 #[tokio::test]

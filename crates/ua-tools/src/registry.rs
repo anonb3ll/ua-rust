@@ -226,7 +226,8 @@ pub struct ToolDef {
     /// call always records its `tool_calls` row, even inside
     /// [`page_reads`].
     pub side_effects: Option<SideEffects>,
-    /// A refusal decided on the caller and arguments alone, checked after
+    /// A refusal decided on the configuration, caller and arguments alone
+    /// (no database read), checked after
     /// admission and before any approval gate: a call it refuses parks no
     /// approval and runs nothing (it is recorded as a failed call).
     pub pre_gate: Option<PreGate>,
@@ -253,7 +254,7 @@ pub enum HandlerGate {
 }
 
 /// See [`ToolDef::pre_gate`].
-pub type PreGate = fn(&Caller, &Value) -> UaResult<()>;
+pub type PreGate = fn(&ua_core::Config, &Caller, &Value) -> UaResult<()>;
 
 /// Maps a call's arguments to the payload its approval binds.
 pub type GatePayload = fn(&ua_core::Config, &Value) -> Value;
@@ -1336,7 +1337,7 @@ impl Registry {
 
         // A refusal the tool decides on the caller and arguments alone comes
         // before any approval is parked, and is recorded as the call's failure.
-        if let Err(e) = pre_gate_check(self, &def, route.as_ref(), &caller, &args) {
+        if let Err(e) = pre_gate_check(self, hub.cfg(), &def, route.as_ref(), &caller, &args) {
             let result: UaResult<Value> = Err(e);
             let rec = Recorded { tool: name, action_tool: routed.as_deref() };
             let started_at = ua_core::time::now();
@@ -1593,7 +1594,7 @@ impl Registry {
         require_caller_org(hub, caller, false).await?;
         let Admitted { args, policy_gated, route, route_policy_gated, .. } =
             self.admit(hub, caller, name, args, false, None).await?;
-        pre_gate_check(self, def, route.as_ref(), caller, &args)?;
+        pre_gate_check(self, hub.cfg(), def, route.as_ref(), caller, &args)?;
         let plan =
             self.gate_plan(hub.cfg(), def, name, &args, policy_gated, route.as_ref(), route_policy_gated);
         if !plan.gated {
@@ -1666,7 +1667,7 @@ impl Registry {
             if let Some(act) = routed.as_deref() {
                 span_inner.record("ua.tool.action", act);
             }
-            if let Err(e) = pre_gate_check(self, def, route.as_ref(), &caller, &args) {
+            if let Err(e) = pre_gate_check(self, hub.cfg(), def, route.as_ref(), &caller, &args) {
                 let result: UaResult<T> = Err(e);
                 let rec = Recorded { tool: name, action_tool: routed.as_deref() };
                 record_call(
@@ -2688,19 +2689,20 @@ fn reserve_call(
 /// standalone tool it runs (on the action's arguments).
 fn pre_gate_check(
     reg: &Registry,
+    cfg: &ua_core::Config,
     def: &ToolDef,
     route: Option<&Route>,
     caller: &Caller,
     args: &Value,
 ) -> UaResult<()> {
     if let Some(f) = def.pre_gate {
-        f(caller, args)?;
+        f(cfg, caller, args)?;
     }
     if let Some(r) = route
         && let Some(d) = r.standalone().and_then(|s| reg.tools.get(s))
         && let Some(f) = d.pre_gate
     {
-        f(caller, &r.args)?;
+        f(cfg, caller, &r.args)?;
     }
     Ok(())
 }
