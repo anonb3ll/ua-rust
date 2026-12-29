@@ -177,6 +177,18 @@ pub fn task_claimant_id(c: &Connection, org: &str, task_id: i64) -> UaResult<Opt
     .flatten())
 }
 
+/// The agent id delegation `id` of `org` records for its delegator, if any.
+pub fn delegator_id(conn: &Connection, org: &str, id: i64) -> UaResult<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT from_agent_id FROM delegations WHERE org_id = ?1 AND id = ?2",
+            params![org, id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten())
+}
+
 /// Remove every authorization code of grant `family_id`, used or not.
 /// Called by the grant revocation path (`ua_tools::families::tokens::revoke_family`)
 /// so a revoked grant leaves no code that could still be exchanged, and no

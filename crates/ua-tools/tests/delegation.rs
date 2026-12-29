@@ -673,3 +673,74 @@ async fn gated_delegate_fails_business_checks_before_parking_approval() {
     let out = reg.call(&hub, &from, "delegate", valid_args).await.unwrap();
     assert!(out["delegation_id"].as_i64().is_some(), "{out}");
 }
+
+/// `who`'s mail from the hub's delegation service.
+async fn notices(reg: &Registry, hub: &Hub, who: &Caller) -> Vec<Value> {
+    let out = reg.call(hub, who, "message_list", json!({})).await.unwrap();
+    let all = out["messages"].as_array().unwrap().iter();
+    all.filter(|m| m["from_agent"] == "hub-delegations").cloned().collect()
+}
+
+#[tokio::test]
+async fn the_delegator_is_mailed_the_outcome_once() {
+    let (hub, reg, lead, me) = (hub(), builtin_registry(), agent("lead-1"), agent("builder-1"));
+    let made = delegate(&reg, &hub, &lead, "builder-1").await;
+    let id = made["delegation_id"].as_i64().unwrap();
+    reg.call(&hub, &me, "delegate_claim", json!({ "id": id })).await.unwrap();
+    assert!(notices(&reg, &hub, &lead).await.is_empty(), "a claim is no outcome");
+
+    // A stale finish changes nothing and mails nobody; the real one mails
+    // once, and repeating it adds nothing.
+    for (generation, mails) in [(0, 0), (1, 1), (1, 1)] {
+        let params = json!({ "id": id, "expected_claim_generation": generation, "result": "PR 7 is ready" });
+        reg.call(&hub, &me, "delegation_manage", json!({ "action": "complete", "params": params }))
+            .await
+            .unwrap();
+        assert_eq!(notices(&reg, &hub, &lead).await.len(), mails);
+    }
+    let mail = &notices(&reg, &hub, &lead).await[0];
+    assert_eq!(mail["act"], "inform");
+    assert_eq!(mail["task_id"], made["task_id"]);
+    let body = mail["body"].as_str().unwrap();
+    assert!(body.contains(&format!("Delegation {id} ")) && body.contains("is completed."), "{body}");
+    assert!(body.contains("builder-1 wrote: PR 7 is ready"), "{body}");
+    assert!(notices(&reg, &hub, &me).await.is_empty());
+}
+
+#[tokio::test]
+async fn outcome_mail_follows_the_callback_and_skips_the_delegators_own_cancel() {
+    let (hub, reg, lead, me) = (hub(), builtin_registry(), agent("lead-1"), agent("builder-1"));
+
+    // The delegator cancelling its own delegation needs no telling.
+    let own = delegate(&reg, &hub, &lead, "builder-1").await["delegation_id"].clone();
+    reg.call(&hub, &lead, "delegate_cancel", json!({ "id": own })).await.unwrap();
+    // `none` is silent, whoever ends it.
+    let args = json!({ "task_spec": SPEC, "to_agent": "builder-1", "callback": "none" });
+    let quiet = reg.call(&hub, &lead, "delegate", args).await.unwrap()["delegation_id"].clone();
+    reg.call(&hub, &me, "delegate_cancel", json!({ "id": quiet })).await.unwrap();
+    assert!(notices(&reg, &hub, &lead).await.is_empty());
+
+    // The assignee declining, or failing, is news.
+    let declined = delegate(&reg, &hub, &lead, "builder-1").await["delegation_id"].clone();
+    reg.call(&hub, &me, "delegate_cancel", json!({ "id": declined, "reason": "wrong repo" })).await.unwrap();
+    let failed = delegate(&reg, &hub, &lead, "builder-1").await["delegation_id"].clone();
+    let params = json!({ "id": failed, "reason": "no access" });
+    reg.call(&hub, &me, "delegation_manage", json!({ "action": "fail", "params": params })).await.unwrap();
+    let mut bodies: Vec<String> =
+        notices(&reg, &hub, &lead).await.iter().map(|m| m["body"].as_str().unwrap().to_string()).collect();
+    bodies.sort();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    assert!(bodies[0].contains("is cancelled.") && bodies[0].contains("wrong repo"), "{bodies:?}");
+    assert!(bodies[1].contains("is failed.") && bodies[1].contains("no access"), "{bodies:?}");
+}
+
+#[tokio::test]
+async fn a_delegator_named_like_the_mail_service_still_gets_its_delegation_closed() {
+    let (hub, reg, lead, me) = (hub(), builtin_registry(), agent("hub-delegations"), agent("builder-1"));
+    let id = delegate(&reg, &hub, &lead, "builder-1").await["delegation_id"].clone();
+    reg.call(&hub, &me, "delegate_claim", json!({ "id": id })).await.unwrap();
+    let args = json!({ "action": "complete", "params": { "id": id, "expected_claim_generation": 1, "result": "done" } });
+    let out = reg.call(&hub, &me, "delegation_manage", args).await.unwrap();
+    assert_eq!(out["completed"], true, "{out}");
+    assert!(notices(&reg, &hub, &lead).await.is_empty());
+}
