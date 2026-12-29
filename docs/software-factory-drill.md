@@ -40,6 +40,11 @@ exercise the runner itself without building Rust.
   bundle from a damaged file and a usage error. Its `policy_trace_v5` tests
   check a signed hub bundle, policy edits, missing events, a cross-organization
   splice and the limits of organization exports and unverified authorship.
+- The same verifier's `attempt_trace_v5` tests require both traces to match
+  on one signed release with attempt 2 and fence 2. They check substituted
+  attempts, stale fences, wrong commits, missing transitions and cross-org
+  splices. They also distinguish uncorroborated claims from contradictions.
+  A missing, ignored or duplicate required result stops the runner.
 
 Read `scorecard_outstanding` even on exit 0. The tests compare observed
 behavior with a [checked-in baseline](software-factory-status.md).
@@ -141,9 +146,13 @@ different release cannot satisfy this row.
   verdict, stop and correct the setup. Never count this as tamper detection.
   Verify detached receipts separately, without the strict flag.
 
-Score the run attempt separately. Leave it blocked until independent
-evidence ties the reviewed artifact to the exact resumed run, attempt
-and fence. A policy match or a detached hub attestation alone cannot do so.
+Score the run attempt separately using the same strict verdict for the
+same release. Require `attempt_trace.result` of `proven-match` and
+`attempt_trace.independently_verified` true. Compare its `run_id`,
+`attempt` and `fence` with the resumed run recorded in the drill.
+An organization bundle can prove an attempt while withholding policy.
+A policy match alone, an unbound revision or a detached hub attestation
+cannot prove the attempt. Leave any unproven row blocked.
 
 Keep the genuine bundle intact. Test one change per copy, including an
 altered artifact or head, substituted attempt, edited policy, missing row,
