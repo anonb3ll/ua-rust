@@ -1367,6 +1367,24 @@ mod tests {
     }
 
     #[test]
+    fn reserved_labels_names_the_agents_that_look_like_the_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ua.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agents (label TEXT, org_id TEXT NOT NULL);
+             INSERT INTO agents VALUES ('builder-1', 'default');",
+        )
+        .unwrap();
+        let clean = check_reserved_labels(&db_path);
+        assert_eq!(clean.status, Status::Pass, "{}", clean.detail);
+        conn.execute("INSERT INTO agents VALUES ('hub-old', 'default')", []).unwrap();
+        let found = check_reserved_labels(&db_path);
+        assert_eq!(found.status, Status::Warn, "{}", found.detail);
+        assert!(found.detail.contains("hub-old") && !found.detail.contains("builder-1"), "{}", found.detail);
+    }
+
+    #[test]
     fn check_policy_enforces_three_state_ruling() {
         let dir = tempfile::tempdir().unwrap();
 

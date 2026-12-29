@@ -1996,7 +1996,7 @@ async fn message_send(ctx: ToolCtx, a: SendArgs) -> UaResult<Value> {
     let minimize_body = ctx.hub.cfg().retention.messages_days_for(&v.org).is_some();
     // A static configuration token authenticates its agent without any
     // registration, so a verified agent is held to the same names here.
-    let agent = if ctx.caller.kind == ua_core::ActorKind::Human { None } else { v.identity.clone() };
+    let agent = if ua_org::authz::person(&ctx.caller) { None } else { v.identity.clone() };
     ctx.hub
         .db()
         .write_async(move |tx| {
